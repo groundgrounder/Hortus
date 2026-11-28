@@ -1,40 +1,58 @@
 # Working on Hortus
 
-## Build and check
+## Rust workspace
 
-Use rustup stable. On Apple Silicon, add the toolchain to `PATH` if needed:
+Use rustup stable. On Apple Silicon, prepend the toolchain to `PATH` when needed:
 
 ```sh
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-./tools/build-macos.sh
-./tools/test-macos.sh
 python3 -B tools/test-math-checks.py
 python3 -B tools/check-public-tree.py
 ```
 
-The macOS app requires Apple Silicon, macOS 27.0, Xcode 27.1 and Swift 6.4. Build with warnings treated as errors. The app is built at `build/Hortus.app`. Regression tools accept `--output`; their defaults are under `target/reports/`.
+## Platform builds
 
-## Code and dependencies
+- **macOS (Apple Silicon, macOS 26.0+, Xcode 27.1 / Swift 6.4):** `./tools/build-macos.sh`, `./tools/test-macos.sh`. Build with warnings treated as errors; output lands at `build/Hortus.app`.
+- **Linux (GTK4 / libadwaita / VTE4, `apps/linux/`):** `nix flake check` or `cargo test --manifest-path apps/linux/Cargo.toml`.
+- **Android (`arm64-v8a`, API 29+):** `./tools/build-android.sh`.
+- **iOS (`arm64`, iOS 18.0+):** `./tools/build-ios.sh --simulator`.
 
-- Keep changes focused and follow the surrounding code style. Existing comments are in Chinese and will be translated to English together later; until then, match the language of the file being edited.
-- Pin external dependencies to exact versions (`=x.y.z` for Cargo).
-- Dependencies in `crates/` must use permissive licenses such as MIT, Apache-2.0 or BSD; MPL-2.0 is also allowed. Dependencies in `apps/` may use GPL-compatible licenses.
-- The entire repository (`crates/`, `apps/`, and `tools/`) is licensed under AGPL-3.0-only. Preserve the CC0 notices on sample notes. Contributions are accepted under AGPL-3.0-only; no CLA is required.
+Regression tools accept `--output`; defaults write under `target/reports/`.
 
-## Product principles
+## Dependencies
 
-- Note folders contain user content only. Write there only when saving the user's notes, never for application state, caches, indexes or leftover temporary files. If an entire external volume is the vault, the system replacement directory `.TemporaryItems/…/NSIRD_*` may exist briefly during a save and must be cleaned afterward.
-- Store configuration in `~/.config/hortus/`; store indexes, sessions, caches and recovery drafts in the system cache directory (`~/Library/Caches/Hortus/` on macOS).
-- Native text controls own key handling, input methods, the cursor and undo. The Rust core receives edits and returns semantic structure.
-- Rust lays out Mermaid diagrams; each platform only draws them. Layout results must match across platforms and the CLI.
-- Keep RaTeX types inside `hortus-math`; platform formula renderers consume Hortus scenes. Register bundled KaTeX fonts and prepare formula drawing off the main thread. Preserve font attribution and OFL text when updating resources.
-- Keep the interface restrained: few color blocks, borders or lines. Establish hierarchy with color, weight and indentation.
-- The whole application must avoid WebView. Do not link WebKit or JavaScriptCore, import HTML through `NSAttributedString`, or bundle HTML or JavaScript assets.
-- No runtime networking or telemetry.
+- Pin external Cargo dependencies to exact versions (`=x.y.z`).
+- Keep `crates/` dependencies under permissive licenses (MIT, Apache-2.0, BSD, MPL-2.0); `apps/` dependencies must stay AGPL-3.0-only compatible.
+
+## License
+
+The entire repository (`crates/`, `apps/`, `tools/`) uses GNU AGPL-3.0-only (`LICENSE`). Preserve CC0 notices on sample notes. Contributions follow AGPL-3.0-only without a CLA.
+
+## Vault isolation
+
+Note folders hold user content only. Write inside a vault exclusively when saving user notes, never for app state, caches, indexes, or leftover temporary files. When an entire external volume is opened as a vault, `.TemporaryItems/…/NSIRD_*` may exist briefly during atomic save; clean it afterward.
+
+## State directories
+
+- Configuration: `~/.config/hortus/` (`$XDG_CONFIG_HOME/hortus/` on Linux).
+- Rebuildable caches or recovery drafts: system cache directory (`~/Library/Caches/Hortus/` on macOS).
+- Agent session snapshots: persistent app data directory (`~/Library/Application Support/Hortus/agent-sessions/` on macOS).
+
+## Native boundaries
+
+- Native text controls own key handling, input methods, cursor, undo; Rust receives edits, returning semantic structure.
+- Rust lays out Mermaid diagrams; each platform only draws scenes so layouts match across all four clients or the CLI.
+- Keep RaTeX types encapsulated inside `hortus-math`; register bundled KaTeX fonts off the main thread, preserving OFL attribution.
+
+## Runtime guardrails
+
+- Zero WebView across every client: never link WebKit or JavaScriptCore, never import HTML via `NSAttributedString`, never bundle `.html` or `.js` assets.
+- Zero runtime networking or telemetry.
+- Keep the interface restrained: establish hierarchy with color, weight, indentation rather than heavy borders or fills.
 
 ## Local samples
 
-Private local notes may be available in the ignored `fixtures/mermaid/tree/` directory. Tests that require them must print why they are skipped when the samples are absent. Never copy their text into committed files or snapshots; assert numeric and structural properties only. Do not commit generated private sample artifacts, build products, credentials or machine-specific settings.
+Private local notes may exist in ignored `fixtures/mermaid/tree/`. Tests requiring them must print why they skip when absent. Assert numeric or structural properties only; never copy private text into committed files, snapshots, or logs. Never commit build outputs, credentials, or machine-specific paths.
