@@ -160,7 +160,7 @@ When a terminal session opens protected folders such as Documents, macOS prompts
 
 Requires **GTK4 ≥ 4.16**, **libadwaita ≥ 1.6**, **VTE4 ≥ 0.76** on `x86_64` (Debian 13+, Ubuntu 25.04+, Fedora 42+, or NixOS).
 
-- **Nix flake:** `nix run github:groundgrounder/Hortus`
+- **Nix flake:** `nix profile add github:groundgrounder/Hortus`
 - **Packages from [Releases](https://github.com/groundgrounder/Hortus/releases):**
   - Debian / Ubuntu: `hortus-linux_1.0.0_amd64.deb`
   - Fedora / RHEL: `hortus-linux-1.0.0-1.x86_64.rpm`
