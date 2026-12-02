@@ -6,7 +6,7 @@
 
 use crate::core::Utf16Mapper;
 use crate::core::model::HeadingItem;
-use crate::editor::{EditState, FindBar, LinkCompletion};
+use crate::editor::{EditState, FindBar, LinkCompletion, LivePreviewController};
 use crate::knowledge::clear_box;
 use crate::platform::style::{apply_source_styles_diff_timed, create_edit_tag_table};
 use crate::platform::{
@@ -132,8 +132,8 @@ impl WindowInner {
             .top_margin(24)
             .bottom_margin(48)
             .pixels_above_lines(0)
-            .pixels_below_lines(2)
-            .pixels_inside_wrap(1)
+            .pixels_below_lines(3)
+            .pixels_inside_wrap(2)
             .vexpand(true)
             .hexpand(true)
             .build();
@@ -160,7 +160,19 @@ impl WindowInner {
         let edit_host = HortusEditHost::new();
         edit_host.set_child(Some(&edit_scrolled));
         edit_host.set_edit_view(Some(&edit_view));
-        content_stack.add_named(&edit_host, Some("edit"));
+        let edit_overlay = gtk4::Overlay::new();
+        edit_overlay.set_vexpand(true);
+        edit_overlay.set_hexpand(true);
+        edit_overlay.set_child(Some(&edit_host));
+        let decoration_area = gtk4::DrawingArea::new();
+        decoration_area.set_can_target(false);
+        decoration_area.set_focusable(false);
+        decoration_area.set_hexpand(true);
+        decoration_area.set_vexpand(true);
+        edit_overlay.add_overlay(&decoration_area);
+        let live_preview = LivePreviewController::new();
+        live_preview.bind(&edit_view, &edit_buffer, &decoration_area, &edit_scrolled);
+        content_stack.add_named(&edit_overlay, Some("edit"));
         content_stack.set_visible_child_name("reading");
 
         let notice_label = gtk4::Label::new(None);
@@ -181,6 +193,7 @@ impl WindowInner {
             .build();
 
         let find = FindBar::new();
+        find.set_on_reveal_match(live_preview.reveal_match_callback());
         let page_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         page_wrap.append(&notice);
         page_wrap.append(find.root());
@@ -242,6 +255,7 @@ impl WindowInner {
                     notice_actions,
                     find,
                     completion,
+                    live_preview,
                     edit_state: Rc::new(RefCell::new(EditState::new(relpath))),
                 },
             );
@@ -450,7 +464,7 @@ impl WindowInner {
         );
 
         let revision = prepared.revision;
-        let (edit_view, edit_buffer, edit_state, reading_slot) = {
+        let (edit_view, edit_buffer, edit_state, reading_slot, live_preview) = {
             let st = self.state.borrow();
             let Some(tab) = st.tab_by_identity(tab_id, vault_open_gen, None) else {
                 return;
@@ -460,6 +474,7 @@ impl WindowInner {
                 tab.edit_buffer.clone(),
                 tab.edit_state.clone(),
                 tab.reading_slot.clone(),
+                tab.live_preview.clone(),
             )
         };
         {
@@ -498,6 +513,8 @@ impl WindowInner {
         if detach_for_load {
             edit_view.set_buffer(Some(&edit_buffer));
         }
+        live_preview.set_runs(&applied_runs);
+        live_preview.set_enabled(!is_mmd_path(rel));
         {
             let mut edit = edit_state.borrow_mut();
             edit.suppress = false;
@@ -627,6 +644,7 @@ impl WindowInner {
             tab.edit_host.clear_timers();
             tab.find.teardown();
             tab.completion.teardown();
+            tab.live_preview.teardown();
             if self.state.borrow().tabs.is_empty() {
                 self.center_stack.set_visible_child_name("empty");
                 self.edit_badge.set_visible(false);

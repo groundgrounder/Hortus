@@ -334,7 +334,7 @@ impl WindowInner {
         anchor: EditReloadAnchor,
         payload: ReloadPayload,
     ) -> bool {
-        let Some((path, buffer, edit_state, edit_view, edit_scrolled, find)) = self
+        let Some((path, buffer, edit_state, edit_view, edit_scrolled, find, live_preview)) = self
             .state
             .borrow()
             .tab_by_identity(tab_id, vault_open_gen, Some(session_id))
@@ -346,6 +346,7 @@ impl WindowInner {
                     tab.edit_view.clone(),
                     tab.edit_scrolled.clone(),
                     tab.find.clone(),
+                    tab.live_preview.clone(),
                 )
             })
         else {
@@ -383,6 +384,7 @@ impl WindowInner {
             &styles.packed_runs,
             &mut applied_runs,
         );
+        live_preview.set_runs(&applied_runs);
         let locked = {
             let mut edit = edit_state.borrow_mut();
             edit.last_applied_runs = applied_runs;

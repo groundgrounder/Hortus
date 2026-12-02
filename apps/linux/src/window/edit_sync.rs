@@ -6,7 +6,7 @@
 
 use crate::core::Utf16Mapper;
 use crate::core::model::HeadingItem;
-use crate::core::{normalize_line_endings, task_toggle_at};
+use crate::core::{normalize_line_endings, task_checkbox_char_toggle_at};
 use crate::editor::save_sync::{finish_checkpoint_attempt, should_run_checkpoint};
 use crate::editor::session_controller::{
     EditCommitOutcome, commit_delete_to_session, commit_insert_to_session,
@@ -24,7 +24,16 @@ use std::time::{Duration, Instant};
 
 impl WindowInner {
     pub fn bind_edit_sync(self: &Rc<Self>, rel: &str) {
-        let (tab_id, vault_open_gen, edit_buffer, edit_view, edit_state, session, completion) = {
+        let (
+            tab_id,
+            vault_open_gen,
+            edit_buffer,
+            edit_view,
+            edit_state,
+            session,
+            completion,
+            live_preview,
+        ) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(rel) else {
                 return;
@@ -37,6 +46,7 @@ impl WindowInner {
                 tab.edit_state.clone(),
                 tab.session.clone(),
                 tab.completion.clone(),
+                tab.live_preview.clone(),
             )
         };
         let Some(session) = session else {
@@ -206,43 +216,30 @@ impl WindowInner {
             let weak = Rc::downgrade(self);
             let click = gtk4::GestureClick::new();
             click.set_button(1);
+            click.set_propagation_phase(gtk4::PropagationPhase::Capture);
             let weak_view = edit_view.downgrade();
             let edit_state_click = edit_state;
-            click.connect_released(move |gesture, _, x, y| {
+            let live_preview_click = live_preview;
+            click.connect_pressed(move |gesture, n_press, x, y| {
+                if n_press != 1 {
+                    return;
+                }
                 let (Some(win), Some(view_c)) = (weak.upgrade(), weak_view.upgrade()) else {
                     return;
                 };
-                let (bx, by) = view_c.window_to_buffer_coords(
-                    gtk4::TextWindowType::Widget,
-                    x as i32,
-                    y as i32,
-                );
-                let Some(iter) = view_c.iter_at_location(bx, by) else {
+                if !view_c.is_editable() {
+                    return;
+                }
+                let Some(char_off) = live_preview_click.hit_test_task_checkbox(x, y) else {
                     return;
                 };
                 let path_now = edit_state_click.borrow().path.clone();
-                let Some((start, end, _)) =
-                    win.task_toggle_span(&path_now, iter.offset().max(0) as usize)
-                else {
-                    return;
-                };
-                if iter.offset() >= start as i32 && iter.offset() <= end as i32 {
-                    win.perform_toggle_task();
+                if win.perform_toggle_task_at(&path_now, char_off) {
                     gesture.set_state(gtk4::EventSequenceState::Claimed);
                 }
             });
             edit_view.add_controller(click);
         }
-    }
-
-    pub fn task_toggle_span(&self, path: &str, caret: usize) -> Option<(usize, usize, String)> {
-        let text = self
-            .state
-            .borrow()
-            .tabs
-            .get(path)
-            .map(|tab| tab.edit_state.borrow().text.clone())?;
-        task_toggle_at(&text, caret)
     }
 
     fn note_edited(self: &Rc<Self>, path: &str) {
@@ -313,11 +310,17 @@ impl WindowInner {
                 let (Some(win), Ok(Ok((styles, outline)))) = (weak_inner.upgrade(), result) else {
                     return;
                 };
-                let Some((path_now, buffer)) = win
+                let Some((path_now, buffer, live_preview)) = win
                     .state
                     .borrow()
                     .tab_by_identity(tab_id, vault_open_gen, Some(&session_check))
-                    .map(|tab| (tab.path.clone(), tab.edit_buffer.clone()))
+                    .map(|tab| {
+                        (
+                            tab.path.clone(),
+                            tab.edit_buffer.clone(),
+                            tab.live_preview.clone(),
+                        )
+                    })
                 else {
                     return;
                 };
@@ -338,6 +341,7 @@ impl WindowInner {
                     &styles.packed_runs,
                     &mut prev_runs,
                 );
+                live_preview.set_runs(&prev_runs);
                 edit_state_bg.borrow_mut().last_applied_runs = prev_runs;
                 let apply_micros = apply_started.elapsed().as_micros() as u64;
                 {
@@ -397,11 +401,11 @@ impl WindowInner {
             let (Some(win), Ok(Ok(styles))) = (weak.upgrade(), styles) else {
                 return;
             };
-            let Some(buffer) = win
+            let Some((buffer, live_preview)) = win
                 .state
                 .borrow()
                 .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
-                .map(|t| t.edit_buffer.clone())
+                .map(|t| (t.edit_buffer.clone(), t.live_preview.clone()))
             else {
                 return;
             };
@@ -420,6 +424,7 @@ impl WindowInner {
                 &styles.packed_runs,
                 &mut prev_runs,
             );
+            live_preview.set_runs(&prev_runs);
             edit_state.borrow_mut().last_applied_runs = prev_runs;
         });
     }
@@ -578,30 +583,46 @@ impl WindowInner {
         let Some(path) = self.active_tab_path() else {
             return;
         };
-        let (editing, buffer, text) = {
+        let caret = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(&path) else {
                 return;
             };
+            tab.edit_buffer
+                .iter_at_mark(&tab.edit_buffer.get_insert())
+                .offset()
+                .max(0) as usize
+        };
+        let _ = self.perform_toggle_task_at(&path, caret);
+    }
+
+    pub fn perform_toggle_task_at(&self, path: &str, caret: usize) -> bool {
+        let (editing, editable, buffer, text) = {
+            let st = self.state.borrow();
+            let Some(tab) = st.tabs.get(path) else {
+                return false;
+            };
             (
                 tab.editing,
+                tab.edit_view.is_editable(),
                 tab.edit_buffer.clone(),
                 tab.edit_state.borrow().text.clone(),
             )
         };
-        if !editing {
-            return;
+        if !editing || !editable {
+            return false;
         }
-        let caret = buffer.iter_at_mark(&buffer.get_insert()).offset().max(0) as usize;
-        let Some((start_char, end_char, replacement)) = task_toggle_at(&text, caret) else {
-            return;
+        let Some((start_char, end_char, replacement)) = task_checkbox_char_toggle_at(&text, caret)
+        else {
+            return false;
         };
         let mut s_it = buffer.iter_at_offset(start_char as i32);
         let mut e_it = buffer.iter_at_offset(end_char as i32);
         buffer.begin_user_action();
         buffer.delete(&mut s_it, &mut e_it);
-        buffer.insert(&mut s_it, &replacement);
+        buffer.insert(&mut s_it, replacement);
         buffer.end_user_action();
+        true
     }
 
     pub fn perform_align_table(&self) {

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 /// L2 截图场景：由 `--edit-knowledge-scene` 在截图前装配真实界面状态。
 #[cfg(feature = "automation")]
-pub const L2_SCENES: [&str; 7] = [
+pub const L2_SCENES: [&str; 8] = [
     "search-backlinks",
     "tags",
     "quick-open",
@@ -15,6 +15,7 @@ pub const L2_SCENES: [&str; 7] = [
     "rename-links",
     "terminal-theme",
     "codeblock-theme",
+    "live-preview",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]

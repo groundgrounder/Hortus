@@ -211,6 +211,7 @@ impl WindowInner {
             }
             for tab in st.tabs.values() {
                 crate::platform::style::apply_tag_table_theme(&tab.edit_buffer.tag_table(), dark);
+                tab.live_preview.queue_draw();
                 if let Some(ref reading) = tab.reading {
                     reading.apply_code_theme(theme_ctx);
                     for (_, buf) in reading.text_views() {
