@@ -159,6 +159,51 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                 view.grab_focus();
             }
         }
+        "live-preview-blocks" | "live-preview-blocks-expanded" => {
+            win.left_split.set_show_sidebar(false);
+            win.right_split.set_show_sidebar(false);
+            let editing = win
+                .state
+                .borrow()
+                .tabs
+                .get(&win.active_tab_path().unwrap_or_default())
+                .is_some_and(|tab| tab.editing);
+            if !editing {
+                win.switch_edit_mode();
+            }
+            if let Some(path) = win.active_tab_path()
+                && let Some((buffer, view, blocks)) = win.state.borrow().tabs.get(&path).map(|t| {
+                    (
+                        t.edit_buffer.clone(),
+                        t.edit_view.clone(),
+                        t.live_preview_blocks.clone(),
+                    )
+                })
+            {
+                let start = buffer.start_iter();
+                buffer.place_cursor(&start);
+                view.grab_focus();
+                blocks.reposition_now();
+                if scene == "live-preview-blocks-expanded" {
+                    let blocks_delayed = blocks.clone();
+                    gtk4::glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(220),
+                        move || {
+                            let _ = blocks_delayed.enter_block_source_by_index(0);
+                            blocks_delayed.reposition_now();
+                        },
+                    );
+                } else {
+                    let blocks_delayed = blocks.clone();
+                    gtk4::glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(220),
+                        move || {
+                            blocks_delayed.reposition_now();
+                        },
+                    );
+                }
+            }
+        }
         _ => {}
     }
 }

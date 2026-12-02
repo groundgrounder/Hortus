@@ -245,6 +245,7 @@ impl WindowInner {
     fn note_edited(self: &Rc<Self>, path: &str) {
         self.update_tab_title(path);
         self.schedule_restyle(path);
+        crate::editor::live_preview_blocks_sync::schedule_edit_blocks_refresh(self, path, 380);
         self.schedule_autosave(path);
     }
 
@@ -745,6 +746,7 @@ fn schedule_buffer_rollback(
             edit_rb.borrow_mut().suppress = false;
         }
         w.reapply_styles_for_tab(&path_now);
+        crate::editor::live_preview_blocks_sync::refresh_edit_blocks_now(&w, &path_now);
         w.update_tab_notice(&path_now);
         w.update_tab_title(&path_now);
     });

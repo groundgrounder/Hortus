@@ -334,7 +334,16 @@ impl WindowInner {
         anchor: EditReloadAnchor,
         payload: ReloadPayload,
     ) -> bool {
-        let Some((path, buffer, edit_state, edit_view, edit_scrolled, find, live_preview)) = self
+        let Some((
+            path,
+            buffer,
+            edit_state,
+            edit_view,
+            edit_scrolled,
+            find,
+            live_preview,
+            live_preview_blocks,
+        )) = self
             .state
             .borrow()
             .tab_by_identity(tab_id, vault_open_gen, Some(session_id))
@@ -347,6 +356,7 @@ impl WindowInner {
                     tab.edit_scrolled.clone(),
                     tab.find.clone(),
                     tab.live_preview.clone(),
+                    tab.live_preview_blocks.clone(),
                 )
             })
         else {
@@ -375,6 +385,7 @@ impl WindowInner {
                 edit.disk_stamp = disk_stamp;
             }
         }
+        live_preview_blocks.clear_blocks();
         buffer.set_text(&text);
         let mapper = Utf16Mapper::new(&text);
         let mut applied_runs = Vec::new();

@@ -6,9 +6,13 @@
 
 use crate::core::Utf16Mapper;
 use crate::core::model::HeadingItem;
-use crate::editor::{EditState, FindBar, LinkCompletion, LivePreviewController};
+use crate::editor::live_preview_blocks::extract_edit_blocks_from_reading;
+use crate::editor::live_preview_blocks_sync::make_live_block_host_callbacks;
+use crate::editor::{
+    EditState, FindBar, LinkCompletion, LivePreviewBlocksController, LivePreviewController,
+};
 use crate::knowledge::clear_box;
-use crate::platform::style::{apply_source_styles_diff_timed, create_edit_tag_table};
+use crate::platform::style::{ThemeContext, apply_source_styles_diff_timed, create_edit_tag_table};
 use crate::platform::{
     HortusEditHost, HortusReadingViewport, READING_COLUMN_MAX_WIDTH, effective_reading_column_width,
 };
@@ -172,6 +176,9 @@ impl WindowInner {
         edit_overlay.add_overlay(&decoration_area);
         let live_preview = LivePreviewController::new();
         live_preview.bind(&edit_view, &edit_buffer, &decoration_area, &edit_scrolled);
+        let live_preview_blocks = LivePreviewBlocksController::new();
+        live_preview_blocks.bind(&edit_view, &edit_buffer, &edit_scrolled, &live_preview);
+        live_preview_blocks.bind_host(&edit_host);
         content_stack.add_named(&edit_overlay, Some("edit"));
         content_stack.set_visible_child_name("reading");
 
@@ -256,6 +263,7 @@ impl WindowInner {
                     find,
                     completion,
                     live_preview,
+                    live_preview_blocks,
                     edit_state: Rc::new(RefCell::new(EditState::new(relpath))),
                 },
             );
@@ -464,7 +472,7 @@ impl WindowInner {
         );
 
         let revision = prepared.revision;
-        let (edit_view, edit_buffer, edit_state, reading_slot, live_preview) = {
+        let (edit_view, edit_buffer, edit_state, reading_slot, live_preview, live_preview_blocks) = {
             let st = self.state.borrow();
             let Some(tab) = st.tab_by_identity(tab_id, vault_open_gen, None) else {
                 return;
@@ -475,8 +483,19 @@ impl WindowInner {
                 tab.edit_state.clone(),
                 tab.reading_slot.clone(),
                 tab.live_preview.clone(),
+                tab.live_preview_blocks.clone(),
             )
         };
+        let host_cbs =
+            make_live_block_host_callbacks(self, &shared_path, &env.vault_root, &services.core);
+        live_preview_blocks.set_host_callbacks(host_cbs);
+        let edit_blocks_payload = extract_edit_blocks_from_reading(
+            &prepared,
+            &services.diagram_engine,
+            content_width,
+            env.font_size,
+            ThemeContext::current(),
+        );
         {
             let mut edit = edit_state.borrow_mut();
             edit.suppress = true;
@@ -515,6 +534,7 @@ impl WindowInner {
         }
         live_preview.set_runs(&applied_runs);
         live_preview.set_enabled(!is_mmd_path(rel));
+        live_preview_blocks.apply_prepared_blocks(edit_blocks_payload);
         {
             let mut edit = edit_state.borrow_mut();
             edit.suppress = false;
@@ -644,6 +664,7 @@ impl WindowInner {
             tab.edit_host.clear_timers();
             tab.find.teardown();
             tab.completion.teardown();
+            tab.live_preview_blocks.teardown();
             tab.live_preview.teardown();
             if self.state.borrow().tabs.is_empty() {
                 self.center_stack.set_visible_child_name("empty");

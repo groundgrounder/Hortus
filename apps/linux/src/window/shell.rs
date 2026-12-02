@@ -669,6 +669,8 @@ impl WindowInner {
             tab.edit_host.clear_timers();
             tab.find.teardown();
             tab.completion.teardown();
+            tab.live_preview_blocks.teardown();
+            tab.live_preview.teardown();
         }
         self.focus.teardown();
         self.quick_open.close_if_open();

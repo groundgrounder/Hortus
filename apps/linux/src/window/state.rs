@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::core::model::HeadingItem;
-use crate::editor::{EditState, FindBar, LinkCompletion, LivePreviewController};
+use crate::editor::{
+    EditState, FindBar, LinkCompletion, LivePreviewBlocksController, LivePreviewController,
+};
 use crate::platform::{HortusEditHost, HortusReadingViewport};
 use crate::reading::ReadingSurfaceHandle;
 use crate::render::diagram::RenderedDiagram;
@@ -68,6 +70,7 @@ pub struct OpenNoteTab {
     pub find: FindBar,
     pub completion: LinkCompletion,
     pub live_preview: LivePreviewController,
+    pub live_preview_blocks: LivePreviewBlocksController,
     pub edit_state: Rc<RefCell<EditState>>,
 }
 

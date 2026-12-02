@@ -366,7 +366,15 @@ impl WindowInner {
                 clear_box(&reading_slot);
                 reading_slot.append(&surface.root);
                 let updated_headings = prepared.headings.clone();
-                let (find_bar, editing_now, old) = {
+                let edit_blocks_payload =
+                    crate::editor::live_preview_blocks::extract_edit_blocks_from_reading(
+                        &prepared,
+                        &services.diagram_engine,
+                        content_width,
+                        font_size,
+                        crate::platform::style::ThemeContext::current(),
+                    );
+                let (find_bar, editing_now, live_blocks, edit_rev_matches, old) = {
                     let mut st = win.state.borrow_mut();
                     let Some(tab) =
                         st.tab_by_identity_mut(tab_id, vault_open_gen, Some(&session_id))
@@ -388,8 +396,18 @@ impl WindowInner {
                     if alloc_w > 240 {
                         tab.reading_viewport.set_settled_width(alloc_w);
                     }
-                    (tab.find.clone(), tab.editing, (old_reading, old_diagrams))
+                    let rev_ok = tab.edit_state.borrow().revision == prepared.revision;
+                    (
+                        tab.find.clone(),
+                        tab.editing,
+                        tab.live_preview_blocks.clone(),
+                        rev_ok,
+                        (old_reading, old_diagrams),
+                    )
                 };
+                if edit_rev_matches {
+                    live_blocks.apply_prepared_blocks(edit_blocks_payload);
+                }
                 drop(old);
                 if !editing_now && (find_bar.is_open() || find_bar.has_targets()) {
                     find_bar.bind_reading(&surface);
@@ -601,6 +619,9 @@ impl WindowInner {
             };
             edit_host.sync_margins_for_width(sync_w);
             content_stack.set_visible_child_name("edit");
+            if let Some(tab) = self.state.borrow().tabs.get(note_path) {
+                tab.live_preview_blocks.schedule_reposition();
+            }
             if find.is_open() || find.has_targets() {
                 find.bind(&ev, &edit_buffer, ev.is_editable());
                 find.recompute_if_open();
@@ -711,6 +732,9 @@ impl WindowInner {
             edit_host.sync_margins_for_width(sync_w);
         }
         content_stack.set_visible_child_name(if new_editing { "edit" } else { "reading" });
+        if new_editing && let Some(tab) = self.state.borrow().tabs.get(&path) {
+            tab.live_preview_blocks.schedule_reposition();
+        }
         if find.is_open() || find.has_targets() {
             if new_editing {
                 find.bind(&edit_view, &edit_buffer, edit_view.is_editable());
