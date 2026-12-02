@@ -175,6 +175,38 @@ const BASE_CSS: &str = r#"
     box-shadow: 0 2px 8px alpha(black, 0.14);
 }
 
+.hortus-live-block-frame {
+    border-radius: 10px;
+}
+
+.hortus-live-block-math-card {
+    border-radius: 10px;
+    border: 1px solid alpha(currentColor, 0.08);
+    background-color: alpha(currentColor, 0.022);
+    padding: 6px 4px;
+}
+
+.hortus-live-block-image-card {
+    border-radius: 10px;
+    padding: 2px 0px;
+}
+
+.hortus-live-block-edit-btn {
+    background-color: alpha(@popover_bg_color, 0.90);
+    border: 1px solid alpha(currentColor, 0.12);
+    border-radius: 999px;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 2px;
+    opacity: 0.72;
+    box-shadow: 0 2px 6px alpha(black, 0.12);
+    transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.hortus-live-block-edit-btn:hover {
+    opacity: 1.0;
+}
+
 .hortus-diagram-fallback,
 .hortus-math-fallback,
 .hortus-media-placeholder {

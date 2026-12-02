@@ -142,6 +142,7 @@ pub struct LocalTableCell {
 pub struct LocalMediaBlock {
     pub block_id: u64,
     pub source_start: u64,
+    pub source_length: u64,
     pub display_start: u64,
     pub display_length: u64,
     pub columns: Vec<f64>,
@@ -165,6 +166,7 @@ macro_rules! adapt_media_blocks {
             .map(|b| $crate::render::media::LocalMediaBlock {
                 block_id: b.block_id,
                 source_start: b.source_start,
+                source_length: b.source_length,
                 display_start: b.display_start,
                 display_length: b.display_length,
                 columns: b.columns.clone(),
@@ -531,7 +533,9 @@ fn cell_has_links(cell: &LocalTableCell) -> bool {
 
 /// 纯文本单元格判断：无行内样式、无行内公式、无双链/Markdown 链接时可直接走轻量 `gtk4::Label`。
 pub(crate) fn is_plain_table_cell(cell: &LocalTableCell, cell_math: &[PreparedMathBlock]) -> bool {
-    cell.runs.is_empty() && cell_math.is_empty() && !cell_has_links(cell)
+    cell.runs.iter().all(|r| r.length == 0 || r.mask == 0)
+        && cell_math.is_empty()
+        && !cell_has_links(cell)
 }
 
 /// 使用内核计算列宽、对齐方式、行内样式及单元格内公式构造原生 `GtkGrid` 表格。
@@ -660,7 +664,8 @@ pub fn build_table_widget(
             if is_header {
                 tv.add_css_class("hortus-table-header");
             }
-            tv.set_size_request(col_w.round() as i32, -1);
+            // 保证最小高度大于上下边距之和（14px），防止 GTK4 视口内高为 0 时跳过首帧异步排版校验
+            tv.set_size_request(col_w.round() as i32, 28);
 
             for math_item in cell_math_list {
                 let cs = cell_mapper.utf16_to_char(math_item.block.display_start as usize);
@@ -789,7 +794,7 @@ fn attach_simple_cell_links(
     let click = gtk4::GestureClick::new();
     click.set_button(1);
     let tv_weak = tv.downgrade();
-    click.connect_pressed(move |_, _, x, y| {
+    click.connect_pressed(move |gesture, _, x, y| {
         let Some(tv) = tv_weak.upgrade() else { return };
         let (bx, by) = tv.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
         let Some(iter) = tv.iter_at_location(bx, by) else {
@@ -799,6 +804,7 @@ fn attach_simple_cell_links(
         let Some((_, _, action)) = map.iter().find(|(s, e, _)| off >= *s && off < *e) else {
             return;
         };
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
         match action {
             CellLinkAction::Note(target) => {
                 if let Some(ref cb) = on_open_link {

@@ -55,6 +55,31 @@ pub struct LinePreviewPlan {
     pub decoration: LineDecoration,
 }
 
+pub(crate) type VisibilitySnapshot = (bool, bool, Option<(usize, usize)>, Option<(usize, usize)>);
+
+#[derive(Clone, Copy, Debug)]
+pub enum LivePreviewBlockEvent {
+    SyncVisibility {
+        enabled: bool,
+        preedit_active: bool,
+        active_lines: Option<(usize, usize)>,
+        find_exposed: Option<(usize, usize)>,
+    },
+    Refolded {
+        enabled: bool,
+        preedit_active: bool,
+        active_lines: Option<(usize, usize)>,
+        find_exposed: Option<(usize, usize)>,
+    },
+    BufferLinesEdited {
+        first_line: usize,
+        last_affected_line: usize,
+        line_delta: isize,
+    },
+}
+
+type BlockEventCallback = Rc<dyn Fn(LivePreviewBlockEvent)>;
+
 #[derive(Default)]
 struct LivePreviewState {
     enabled: bool,
@@ -65,6 +90,8 @@ struct LivePreviewState {
     find_exposed: Option<(usize, usize)>,
     pending_delete: Option<(usize, usize, usize)>,
     folded_any: bool,
+    owned_block_ranges: Vec<(usize, usize)>,
+    block_event_cb: Option<BlockEventCallback>,
 }
 
 #[derive(Default)]
@@ -321,6 +348,7 @@ impl LivePreviewController {
                     &st.runs,
                     st.active_lines,
                     st.find_exposed,
+                    &st.owned_block_ranges,
                 );
             });
         }
@@ -343,14 +371,45 @@ impl LivePreviewController {
             if let Some(buffer) = self.inner.buffer.upgrade() {
                 Self::clear_all_live_tags(&self.inner, &buffer);
             }
-            let mut st = self.inner.state.borrow_mut();
-            st.active_lines = None;
-            st.find_exposed = None;
-            st.folded_any = false;
+            let preedit = {
+                let mut st = self.inner.state.borrow_mut();
+                st.active_lines = None;
+                st.find_exposed = None;
+                st.folded_any = false;
+                st.owned_block_ranges.clear();
+                st.preedit_active
+            };
+            Self::emit_block_event(
+                &self.inner,
+                LivePreviewBlockEvent::SyncVisibility {
+                    enabled: false,
+                    preedit_active: preedit,
+                    active_lines: None,
+                    find_exposed: None,
+                },
+            );
         } else {
             Self::refold_all_non_active(&self.inner);
         }
         Self::queue_draw_inner(&self.inner);
+    }
+
+    pub fn set_owned_block_ranges(&self, ranges: Vec<(usize, usize)>) {
+        self.inner.state.borrow_mut().owned_block_ranges = ranges;
+    }
+
+    pub fn set_block_event_callback(&self, cb: Option<BlockEventCallback>) {
+        self.inner.state.borrow_mut().block_event_cb = cb;
+    }
+
+    pub fn snapshot_visibility(&self) -> VisibilitySnapshot {
+        let st = self.inner.state.borrow();
+        (
+            st.enabled,
+            st.preedit_active,
+            st.active_lines,
+            st.find_exposed,
+        )
     }
 
     #[cfg(test)]
@@ -427,7 +486,7 @@ impl LivePreviewController {
             };
             Some((first, last.max(first)))
         });
-        let (enabled, prev_exposed, active) = {
+        let (enabled, preedit, prev_exposed, active) = {
             let mut st = self.inner.state.borrow_mut();
             if !st.enabled {
                 st.find_exposed = None;
@@ -438,11 +497,20 @@ impl LivePreviewController {
                 return;
             }
             st.find_exposed = next_exposed;
-            (st.enabled, prev, st.active_lines)
+            (st.enabled, st.preedit_active, prev, st.active_lines)
         };
         if !enabled {
             return;
         }
+        Self::emit_block_event(
+            &self.inner,
+            LivePreviewBlockEvent::SyncVisibility {
+                enabled,
+                preedit_active: preedit,
+                active_lines: active,
+                find_exposed: next_exposed,
+            },
+        );
         if let Some((n0, n1)) = next_exposed {
             Self::unfold_line_range(&self.inner, &buffer, n0, n1);
         }
@@ -478,10 +546,18 @@ impl LivePreviewController {
             .position(|c| c == '[')
             .map(|rel| start_local + rel)?;
 
-        let (enabled, active, exposed) = {
+        let (enabled, active, exposed, owned_by_block) = {
             let st = self.inner.state.borrow();
-            (st.enabled, st.active_lines, st.find_exposed)
+            (
+                st.enabled,
+                st.active_lines,
+                st.find_exposed,
+                is_line_in_ranges(line_idx, &st.owned_block_ranges),
+            )
         };
+        if owned_by_block {
+            return None;
+        }
         let expanded = !enabled || is_line_expanded(line_idx, active, exposed);
         let (left_char, right_char) = if expanded {
             (
@@ -539,6 +615,8 @@ impl LivePreviewController {
         st.find_exposed = None;
         st.pending_delete = None;
         st.folded_any = false;
+        st.owned_block_ranges.clear();
+        st.block_event_cb = None;
     }
 
     #[cfg(test)]
@@ -554,6 +632,13 @@ impl LivePreviewController {
     fn queue_draw_inner(inner: &Rc<LivePreviewInner>) {
         if let Some(area) = inner.overlay_area.upgrade() {
             area.queue_draw();
+        }
+    }
+
+    fn emit_block_event(inner: &Rc<LivePreviewInner>, event: LivePreviewBlockEvent) {
+        let cb = inner.state.borrow().block_event_cb.clone();
+        if let Some(cb) = cb {
+            cb(event);
         }
     }
 
@@ -576,14 +661,42 @@ impl LivePreviewController {
                 && inner.state.borrow().enabled
             {
                 let cur_range = current_active_line_range(&buffer);
+                let (active_lines, find_exposed) = {
+                    let mut st = inner.state.borrow_mut();
+                    let next = Some(match st.active_lines {
+                        Some((p0, p1)) => (p0.min(cur_range.0), p1.max(cur_range.1)),
+                        None => cur_range,
+                    });
+                    st.active_lines = next;
+                    (next, st.find_exposed)
+                };
+                Self::emit_block_event(
+                    inner,
+                    LivePreviewBlockEvent::SyncVisibility {
+                        enabled: true,
+                        preedit_active: true,
+                        active_lines,
+                        find_exposed,
+                    },
+                );
                 Self::unfold_line_range(inner, &buffer, cur_range.0, cur_range.1);
-                let mut st = inner.state.borrow_mut();
-                st.active_lines = Some(match st.active_lines {
-                    Some((p0, p1)) => (p0.min(cur_range.0), p1.max(cur_range.1)),
-                    None => cur_range,
-                });
             }
         } else {
+            let (enabled, active_lines, find_exposed) = {
+                let st = inner.state.borrow();
+                (st.enabled, st.active_lines, st.find_exposed)
+            };
+            if enabled {
+                Self::emit_block_event(
+                    inner,
+                    LivePreviewBlockEvent::SyncVisibility {
+                        enabled: true,
+                        preedit_active: false,
+                        active_lines,
+                        find_exposed,
+                    },
+                );
+            }
             Self::sync_active_lines_inner(inner);
         }
         Self::queue_draw_inner(inner);
@@ -621,6 +734,14 @@ impl LivePreviewController {
         if !enabled {
             return;
         }
+        Self::emit_block_event(
+            inner,
+            LivePreviewBlockEvent::BufferLinesEdited {
+                first_line: edited_line,
+                last_affected_line: edited_line + added_nl,
+                line_delta: added_nl as isize,
+            },
+        );
         if should_refold_edited {
             // 例如在非活动行一键点击切换任务复选框：立即重应用该行隐藏/遮罩，避免等待 260ms 闪现源码
             let last_edited = edited_line + added_nl;
@@ -634,22 +755,24 @@ impl LivePreviewController {
 
     fn on_after_delete(inner: &Rc<LivePreviewInner>, buffer: &gtk4::TextBuffer) {
         let total_chars = buffer.char_count().max(0) as usize;
-        let enabled = {
+        let (enabled, deleted_span) = {
             let mut st = inner.state.borrow_mut();
             st.known_char_count = total_chars;
+            let mut span = None;
             if let Some((del_start, del_end, del_nl)) = st.pending_delete.take() {
                 if total_chars == 0 {
                     st.runs.clear();
                     st.active_lines = None;
                     st.find_exposed = None;
                     st.folded_any = false;
+                    span = Some((0usize, del_nl, -(del_nl as isize)));
                 } else {
                     shift_applied_runs_for_delete(&mut st.runs, del_start, del_end);
+                    let del_line = buffer.iter_at_offset(del_start as i32).line().max(0) as usize;
+                    span = Some((del_line, del_line + del_nl, -(del_nl as isize)));
                     if del_nl > 0
                         && let Some((a0, a1)) = st.active_lines
                     {
-                        let del_line =
-                            buffer.iter_at_offset(del_start as i32).line().max(0) as usize;
                         let max_line = buffer.line_count().max(1) as usize - 1;
                         if del_line < a0 {
                             let new_a0 = a0.saturating_sub(del_nl).min(max_line);
@@ -662,10 +785,20 @@ impl LivePreviewController {
                     }
                 }
             }
-            st.enabled
+            (st.enabled, span)
         };
         if !enabled {
             return;
+        }
+        if let Some((first_line, last_affected_line, line_delta)) = deleted_span {
+            Self::emit_block_event(
+                inner,
+                LivePreviewBlockEvent::BufferLinesEdited {
+                    first_line,
+                    last_affected_line,
+                    line_delta,
+                },
+            );
         }
         Self::sync_active_lines_inner(inner);
         Self::queue_draw_inner(inner);
@@ -706,6 +839,17 @@ impl LivePreviewController {
             return;
         }
         inner.reentrant_guard.set(true);
+
+        let effective_active = inner.state.borrow().active_lines;
+        Self::emit_block_event(
+            inner,
+            LivePreviewBlockEvent::SyncVisibility {
+                enabled,
+                preedit_active: preedit,
+                active_lines: effective_active,
+                find_exposed: exposed,
+            },
+        );
 
         if preedit {
             Self::unfold_line_range(inner, &buffer, next.0, next.1);
@@ -779,15 +923,25 @@ impl LivePreviewController {
             return;
         };
         let active = current_active_line_range(&buffer);
-        {
+        let (enabled, preedit, exposed) = {
             let mut st = inner.state.borrow_mut();
             st.known_char_count = buffer.char_count().max(0) as usize;
             st.active_lines = Some(active);
             st.folded_any = true;
-        }
+            (st.enabled, st.preedit_active, st.find_exposed)
+        };
         Self::clear_all_live_tags(inner, &buffer);
         let total_lines = buffer.line_count().max(1) as usize;
         Self::fold_line_range_sequential(inner, &buffer, 0, total_lines - 1);
+        Self::emit_block_event(
+            inner,
+            LivePreviewBlockEvent::Refolded {
+                enabled,
+                preedit_active: preedit,
+                active_lines: Some(active),
+                find_exposed: exposed,
+            },
+        );
     }
 
     fn refresh_non_active_line_range(
@@ -859,6 +1013,9 @@ impl LivePreviewController {
     }
 
     fn fold_single_line(inner: &Rc<LivePreviewInner>, buffer: &gtk4::TextBuffer, line_idx: usize) {
+        if is_line_in_ranges(line_idx, &inner.state.borrow().owned_block_ranges) {
+            return;
+        }
         let Some(line_start_iter) = buffer.iter_at_line(line_idx as i32) else {
             return;
         };
@@ -932,7 +1089,10 @@ impl LivePreviewController {
                 run_end += 1;
             }
 
-            if !is_line_expanded(line_idx, active, exposed) && line_end > line_start {
+            if !is_line_expanded(line_idx, active, exposed)
+                && !is_line_in_ranges(line_idx, &st.owned_block_ranges)
+                && line_end > line_start
+            {
                 if let Some(ref tag) = hidden_tag {
                     buffer.remove_tag(tag, &line_iter, &line_end_iter);
                 }
@@ -1023,6 +1183,13 @@ pub(crate) fn is_line_expanded(
 ) -> bool {
     active_lines.is_some_and(|(a, b)| line >= a && line <= b)
         || find_exposed.is_some_and(|(a, b)| line >= a && line <= b)
+}
+
+pub(crate) fn is_line_in_ranges(line: usize, ranges: &[(usize, usize)]) -> bool {
+    let idx = ranges.partition_point(|&(_, end)| end < line);
+    ranges
+        .get(idx)
+        .is_some_and(|&(start, end)| line >= start && line <= end)
 }
 
 pub(crate) fn line_text_without_newline(
@@ -1655,7 +1822,7 @@ fn normalize_ranges(ranges: &mut Vec<(usize, usize)>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::{Utf16Mapper, task_checkbox_char_toggle_at};
     use crate::editor::{FindBar, LinkCompletion};
@@ -1674,7 +1841,7 @@ mod tests {
 
     /// 将同一测试进程内全部 Live Preview GTK 单测串行派发至同一个常驻 GTK 主线程，
     /// 避免 `libtest` 为每个 `#[test]` 新建工作线程导致 `ensure_gtk_test_thread()` 跳过后续用例。
-    fn run_on_gtk_test_thread(name: &'static str, f: impl FnOnce() + Send + 'static) {
+    pub(crate) fn run_on_gtk_test_thread(name: &'static str, f: impl FnOnce() + Send + 'static) {
         if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
             eprintln!("skipping {name}: headless environment without DISPLAY/WAYLAND_DISPLAY");
             return;

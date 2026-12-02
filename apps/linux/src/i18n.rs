@@ -616,6 +616,7 @@ pub enum Key {
     TermTabAgentNamed,
     CodeCopyTooltip,
     CodeCopiedTooltip,
+    LiveBlockEditSourceTooltip,
 }
 
 fn pair(key: Key) -> (&'static str, &'static str) {
@@ -1330,6 +1331,7 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::TermTabAgentNamed => ("Agent · {0}", "Agent · {0}"),
         Key::CodeCopyTooltip => ("Copy code", "复制代码"),
         Key::CodeCopiedTooltip => ("Copied", "已复制"),
+        Key::LiveBlockEditSourceTooltip => ("Edit source", "编辑源码"),
     }
 }
 
@@ -1780,6 +1782,7 @@ mod tests {
         Key::TermTabAgentNamed,
         Key::CodeCopyTooltip,
         Key::CodeCopiedTooltip,
+        Key::LiveBlockEditSourceTooltip,
     ];
 
     #[test]

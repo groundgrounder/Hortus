@@ -67,6 +67,8 @@ pub struct EditState {
     pub restyle_source: Option<glib::SourceId>,
     pub autosave_source: Option<glib::SourceId>,
     pub checkpoint_source: Option<glib::SourceId>,
+    pub blocks_refresh_gen: u64,
+    pub blocks_refresh_source: Option<glib::SourceId>,
 }
 
 impl EditState {
@@ -120,6 +122,8 @@ impl EditState {
             restyle_source: None,
             autosave_source: None,
             checkpoint_source: None,
+            blocks_refresh_gen: 0,
+            blocks_refresh_source: None,
         }
     }
 
@@ -144,6 +148,9 @@ impl EditState {
             id.remove();
         }
         if let Some(id) = self.checkpoint_source.take() {
+            id.remove();
+        }
+        if let Some(id) = self.blocks_refresh_source.take() {
             id.remove();
         }
     }

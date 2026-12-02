@@ -6,8 +6,8 @@
 //! 绘制引用/Callout 左侧竖条、H1 底部细线、水平分隔线、无序列表圆点与任务复选框。
 
 use crate::editor::live_preview::{
-    analyze_line_live_preview, is_line_expanded, line_has_callout_header, line_is_quote_like,
-    line_text_without_newline, runs_for_line,
+    analyze_line_live_preview, is_line_expanded, is_line_in_ranges, line_has_callout_header,
+    line_is_quote_like, line_text_without_newline, runs_for_line,
 };
 use crate::platform::style::{ThemeContext, is_dark_color, palette_for_theme_with};
 use gtk4::cairo;
@@ -28,6 +28,7 @@ pub(crate) fn draw_live_preview_overlay(
     runs: &[(usize, usize, u32)],
     active_lines: Option<(usize, usize)>,
     find_exposed: Option<(usize, usize)>,
+    owned_block_ranges: &[(usize, usize)],
 ) {
     if width <= 0 || height <= 0 || !view.is_mapped() {
         return;
@@ -129,6 +130,10 @@ pub(crate) fn draw_live_preview_overlay(
     let mut in_callout_block = detect_preceding_callout_block(buffer, runs, first_line);
 
     for line_idx in first_line..=last_line {
+        if is_line_in_ranges(line_idx, owned_block_ranges) {
+            in_callout_block = false;
+            continue;
+        }
         let Some(line_start_iter) = buffer.iter_at_line(line_idx as i32) else {
             continue;
         };

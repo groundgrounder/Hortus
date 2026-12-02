@@ -349,9 +349,16 @@ mod edit_layout_imp {
         }
 
         fn allocate(&self, widget: &gtk4::Widget, width: i32, height: i32, baseline: i32) {
+            let invalidated = widget
+                .downcast_ref::<super::HortusEditHost>()
+                .is_some_and(|host| host.on_pre_allocate(width, height));
             if let Some(child) = widget.first_child()
                 && child.should_layout()
             {
+                if invalidated {
+                    let _ = child.measure(gtk4::Orientation::Horizontal, -1);
+                    let _ = child.measure(gtk4::Orientation::Vertical, width);
+                }
                 child.allocate(width, height, baseline, None);
             }
             if let Some(host) = widget.downcast_ref::<super::HortusEditHost>() {
@@ -372,6 +379,8 @@ impl HortusEditLayout {
     }
 }
 
+type PreAllocateCallback = Rc<dyn Fn(i32, i32) -> bool>;
+
 mod edit_imp {
     use super::*;
 
@@ -383,6 +392,7 @@ mod edit_imp {
         pub hadj_guard: RefCell<Option<(glib::WeakRef<gtk4::Adjustment>, glib::SignalHandlerId)>>,
         pub last_width: Cell<i32>,
         pub idle_source: RefCell<Option<glib::SourceId>>,
+        pub on_pre_allocate: RefCell<Option<PreAllocateCallback>>,
     }
 
     #[glib::object_subclass]
@@ -413,6 +423,7 @@ mod edit_imp {
                 adj.disconnect(handler_id);
             }
             *self.edit_view.borrow_mut() = None;
+            *self.on_pre_allocate.borrow_mut() = None;
             if let Some(child) = self.child.borrow_mut().take() {
                 child.unparent();
             }
@@ -481,6 +492,18 @@ impl HortusEditHost {
         obj.set_hexpand(true);
         obj.set_vexpand(true);
         obj
+    }
+
+    pub fn connect_pre_allocate(&self, cb: impl Fn(i32, i32) -> bool + 'static) {
+        *self.imp().on_pre_allocate.borrow_mut() = Some(Rc::new(cb));
+    }
+
+    pub(super) fn on_pre_allocate(&self, width: i32, height: i32) -> bool {
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        let cb = self.imp().on_pre_allocate.borrow().clone();
+        cb.is_some_and(|f| f(width, height))
     }
 
     pub(super) fn on_allocated(&self, width: i32) {
@@ -653,6 +676,7 @@ impl HortusEditHost {
             adj.disconnect(handler_id);
         }
         *imp.edit_view.borrow_mut() = None;
+        *imp.on_pre_allocate.borrow_mut() = None;
     }
 }
 
