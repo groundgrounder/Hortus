@@ -140,10 +140,11 @@ impl VaultTree {
                     return;
                 };
                 let expander = gtk4::TreeExpander::new();
-                let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                row_box.set_margin_top(2);
-                row_box.set_margin_bottom(2);
+                let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 7);
+                row_box.set_margin_top(3);
+                row_box.set_margin_bottom(3);
                 let icon = gtk4::Image::new();
+                icon.add_css_class("hortus-tree-icon");
                 let label = gtk4::Label::new(None);
                 label.set_halign(gtk4::Align::Start);
                 label.set_hexpand(true);

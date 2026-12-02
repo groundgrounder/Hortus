@@ -241,6 +241,8 @@ impl ToolDock {
         root.add_css_class("hortus-tool-region");
         if region == PanelRegion::Bottom {
             root.add_css_class("hortus-bottom-panel");
+        } else {
+            root.add_css_class("hortus-sidebar-region");
         }
 
         let tab_view = adw::TabView::new();
@@ -374,7 +376,7 @@ impl ToolDock {
         root.set_margin_bottom(2);
         root.set_tooltip_text(Some(title));
 
-        let center_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let center_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
         center_box.set_halign(gtk4::Align::Center);
         center_box.set_valign(gtk4::Align::Center);
 

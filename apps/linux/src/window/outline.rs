@@ -98,6 +98,11 @@ impl WindowInner {
             lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
             lbl.set_margin_start(indent);
             lbl.add_css_class("caption");
+            match heading.level {
+                1 => lbl.add_css_class("hortus-outline-h1"),
+                2 => lbl.add_css_class("hortus-outline-h2"),
+                _ => lbl.add_css_class("hortus-outline-sub"),
+            }
 
             let btn = gtk4::Button::builder().child(&lbl).build();
             btn.add_css_class("flat");

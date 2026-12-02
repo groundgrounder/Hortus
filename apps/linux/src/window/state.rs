@@ -194,6 +194,77 @@ impl WindowState {
         })
     }
 
+    pub fn new(
+        window_id: String,
+        services: Option<Arc<AppServices>>,
+        pending_open_notes: Vec<String>,
+        math_service: Arc<MathRenderService>,
+    ) -> Self {
+        let default_w = crate::window::sidebar_resize::DEFAULT_SIDEBAR_WIDTH;
+        Self {
+            #[cfg(feature = "automation")]
+            started_at: Instant::now(),
+            self_keepalive: None,
+            services,
+            vault_ctx: None,
+            vault_sub_id: None,
+            vault_open_gen: 0,
+            window_reg_id: None,
+            window_id,
+            login_path: None,
+            initial_tabs_override: None,
+            initial_tab_views: HashMap::new(),
+            suppressing_session_save: false,
+            math_service,
+            scan_complete: false,
+            scan_micros: 0,
+            pending_open_notes,
+            tabs: HashMap::new(),
+            outline_items: Vec::new(),
+            active_outline_index: None,
+            desired_left_width: default_w,
+            desired_right_width: default_w,
+            left_sidebar_width: default_w,
+            right_sidebar_width: default_w,
+            pending_sidebar_widths: false,
+            resize_clamp_source: None,
+            bottom_revealed: false,
+            bottom_height: 260.0,
+            pending_bottom_position: false,
+            suppressing_bottom_pos: false,
+            suppressing_layout_save: false,
+            layout_save_source: None,
+            #[cfg(feature = "automation")]
+            automation_triggered: false,
+            temp_dir: crate::files::operations::prepare_edit_temp_dir(),
+            last_toast: None,
+            files_busy: false,
+            pending_file_changes: Vec::new(),
+            file_change_source: None,
+            disk_poll_source: None,
+            disk_poll_inflight: false,
+            #[cfg(feature = "automation")]
+            automation_source: None,
+            #[cfg(feature = "automation")]
+            overview_source: None,
+            close_approved: false,
+            window_close_inflight: false,
+            last_alert: None,
+            last_alert_dialog: glib::WeakRef::new(),
+            settings_dialog: None,
+            custom_agent_dialog: None,
+            disposing: false,
+            #[cfg(feature = "automation")]
+            last_stage: String::new(),
+            #[cfg(feature = "automation")]
+            theme_refreshes: 0,
+            close_requests: 0,
+            close_unsaved: 0,
+            force_close: HashSet::new(),
+            last_file_op: None,
+        }
+    }
+
     pub fn cancel_global_timers(&mut self) {
         if let Some(id) = self.disk_poll_source.take() {
             id.remove();

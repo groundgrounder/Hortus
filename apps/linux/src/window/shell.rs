@@ -7,7 +7,7 @@
 use crate::agent::ChangesPanel;
 use crate::core::{CliOptions, CommandQueue, PanelRegion, StaticToolKind};
 use crate::dock::{DockTabId, ToolDock};
-use crate::files::{VaultTree, operations::prepare_edit_temp_dir};
+use crate::files::VaultTree;
 use crate::knowledge::{BacklinksPanel, QuickOpen, SearchPanel, TagsPanel};
 use crate::reading::FocusController;
 use crate::render::math::MathRenderService;
@@ -25,12 +25,10 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "automation")]
-use std::time::Instant;
 
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -127,6 +125,7 @@ impl HortusWindow {
 
         let window_title = adw::WindowTitle::new("Hortus", "");
         let header_bar = adw::HeaderBar::new();
+        header_bar.add_css_class("hortus-header-bar");
         header_bar.set_title_widget(Some(&window_title));
 
         let left_toggle = gtk4::ToggleButton::builder()
@@ -236,19 +235,20 @@ impl HortusWindow {
         let changes_panel = ChangesPanel::new();
         let terminal_host = TerminalHost::new();
 
-        let mut static_widgets: HashMap<StaticToolKind, gtk4::Widget> = HashMap::new();
-        static_widgets.insert(StaticToolKind::Files, files_page.upcast());
-        static_widgets.insert(StaticToolKind::Search, search_panel.root().clone().upcast());
-        static_widgets.insert(StaticToolKind::Tags, tags_panel.root().clone().upcast());
-        static_widgets.insert(StaticToolKind::Outline, outline_scroll.upcast());
-        static_widgets.insert(
-            StaticToolKind::Backlinks,
-            backlinks_panel.root().clone().upcast(),
-        );
-        static_widgets.insert(
-            StaticToolKind::Changes,
-            changes_panel.root().clone().upcast(),
-        );
+        let static_widgets = HashMap::from([
+            (StaticToolKind::Files, files_page.upcast::<gtk4::Widget>()),
+            (StaticToolKind::Search, search_panel.root().clone().upcast()),
+            (StaticToolKind::Tags, tags_panel.root().clone().upcast()),
+            (StaticToolKind::Outline, outline_scroll.upcast()),
+            (
+                StaticToolKind::Backlinks,
+                backlinks_panel.root().clone().upcast(),
+            ),
+            (
+                StaticToolKind::Changes,
+                changes_panel.root().clone().upcast(),
+            ),
+        ]);
 
         let tool_dock = ToolDock::new(static_widgets);
         tool_dock.apply_default_layout();
@@ -258,11 +258,13 @@ impl HortusWindow {
         tab_view.set_vexpand(true);
         tab_view.set_hexpand(true);
         let tab_bar = adw::TabBar::new();
+        tab_bar.add_css_class("hortus-tab-bar");
         tab_bar.set_view(Some(&tab_view));
         tab_bar.set_autohide(false);
         tab_bar.set_expand_tabs(false);
 
         let tabs_container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        tabs_container.add_css_class("hortus-content-surface");
         tabs_container.set_vexpand(true);
         tabs_container.set_hexpand(true);
         tabs_container.append(&tab_bar);
@@ -379,68 +381,12 @@ impl HortusWindow {
             .map(|s| Arc::clone(&s.math_service))
             .unwrap_or_else(|| Arc::new(MathRenderService::new()));
         let window_num = NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
-        let state = Rc::new(RefCell::new(WindowState {
-            #[cfg(feature = "automation")]
-            started_at: Instant::now(),
-            self_keepalive: None,
-            services: preloaded_services,
-            vault_ctx: None,
-            vault_sub_id: None,
-            vault_open_gen: 0,
-            window_reg_id: None,
-            window_id: format!("win-{window_num}"),
-            login_path: None,
-            initial_tabs_override: None,
-            initial_tab_views: HashMap::new(),
-            suppressing_session_save: false,
-            math_service,
-            scan_complete: false,
-            scan_micros: 0,
+        let state = Rc::new(RefCell::new(WindowState::new(
+            format!("win-{window_num}"),
+            preloaded_services,
             pending_open_notes,
-            tabs: HashMap::new(),
-            outline_items: Vec::new(),
-            active_outline_index: None,
-            desired_left_width: DEFAULT_SIDEBAR_WIDTH,
-            desired_right_width: DEFAULT_SIDEBAR_WIDTH,
-            left_sidebar_width: DEFAULT_SIDEBAR_WIDTH,
-            right_sidebar_width: DEFAULT_SIDEBAR_WIDTH,
-            pending_sidebar_widths: false,
-            resize_clamp_source: None,
-            bottom_revealed: false,
-            bottom_height: 260.0,
-            pending_bottom_position: false,
-            suppressing_bottom_pos: false,
-            suppressing_layout_save: false,
-            layout_save_source: None,
-            #[cfg(feature = "automation")]
-            automation_triggered: false,
-            temp_dir: prepare_edit_temp_dir(),
-            last_toast: None,
-            files_busy: false,
-            pending_file_changes: Vec::new(),
-            file_change_source: None,
-            disk_poll_source: None,
-            disk_poll_inflight: false,
-            #[cfg(feature = "automation")]
-            automation_source: None,
-            #[cfg(feature = "automation")]
-            overview_source: None,
-            close_approved: false,
-            window_close_inflight: false,
-            last_alert: None,
-            last_alert_dialog: glib::WeakRef::new(),
-            settings_dialog: None,
-            custom_agent_dialog: None,
-            disposing: false,
-            #[cfg(feature = "automation")]
-            last_stage: String::new(),
-            #[cfg(feature = "automation")]
-            theme_refreshes: 0,
-            close_requests: 0,
-            close_unsaved: 0,
-            force_close: HashSet::new(),
-            last_file_op: None,
-        }));
+            math_service,
+        )));
 
         let inner = Rc::new(WindowInner {
             window,

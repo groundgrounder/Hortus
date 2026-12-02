@@ -584,10 +584,10 @@ pub fn build_reading_surface(
             .build()
     });
 
-    let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     content_box.add_css_class("hortus-reading-box");
-    content_box.set_margin_top(24);
-    content_box.set_margin_bottom(48);
+    content_box.set_margin_top(26);
+    content_box.set_margin_bottom(52);
     content_box.set_hexpand(true);
     content_box.set_vexpand(true);
 
@@ -829,6 +829,10 @@ fn install_text_segment(
     buffer.set_text(&data.text);
     let spans = Rc::new(data.link_spans);
 
+    let has_accent_bars = data
+        .runs
+        .iter()
+        .any(|(_, _, mask)| (mask & (64 | 4096)) != 0);
     for (cs, ce, mask) in data.runs {
         if cs < ce {
             apply_mask_tags_cached(
@@ -868,8 +872,8 @@ fn install_text_segment(
         .top_margin(if embedded { 2 } else { 0 })
         .bottom_margin(if embedded { 2 } else { 0 })
         .pixels_above_lines(0)
-        .pixels_below_lines(2)
-        .pixels_inside_wrap(1)
+        .pixels_below_lines(4)
+        .pixels_inside_wrap(2)
         .vexpand(false)
         .hexpand(true)
         .build();
@@ -956,8 +960,14 @@ fn install_text_segment(
         link_dispatcher = Some(dispatcher);
     }
 
+    let root_widget: gtk4::Widget = if has_accent_bars {
+        wrap_reading_block_bars(&text_view)
+    } else {
+        text_view.clone().upcast()
+    };
+
     let seg = TextSegment {
-        view: text_view.clone(),
+        view: text_view,
         buffer,
         source_anchors: data.source_anchors,
         source_start: data.source_start,
@@ -965,5 +975,123 @@ fn install_text_segment(
         link_spans: spans,
         link_dispatcher,
     };
-    (text_view.upcast(), seg)
+    (root_widget, seg)
+}
+
+fn wrap_reading_block_bars(text_view: &gtk4::TextView) -> gtk4::Widget {
+    let overlay = gtk4::Overlay::new();
+    overlay.set_hexpand(true);
+    overlay.set_vexpand(false);
+    overlay.set_child(Some(text_view));
+
+    let bars = gtk4::DrawingArea::new();
+    bars.set_can_target(false);
+    bars.set_focusable(false);
+    bars.set_hexpand(true);
+    bars.set_vexpand(true);
+
+    let tv_weak = text_view.downgrade();
+    bars.set_draw_func(move |_, cr, _, _| {
+        let Some(tv) = tv_weak.upgrade() else { return };
+        let buf = tv.buffer();
+        let table = buf.tag_table();
+        let accent = crate::platform::style::current_accent_rgba();
+        let fg = tv.color();
+
+        if let Some(tag) = table.lookup("quote_block") {
+            draw_tag_left_bars(
+                cr,
+                &tv,
+                &buf,
+                &tag,
+                2.0,
+                2.5,
+                (
+                    f64::from(fg.red()),
+                    f64::from(fg.green()),
+                    f64::from(fg.blue()),
+                    0.26,
+                ),
+            );
+        }
+        if let Some(tag) = table.lookup("callout_block") {
+            draw_tag_left_bars(
+                cr,
+                &tv,
+                &buf,
+                &tag,
+                0.0,
+                3.0,
+                (
+                    f64::from(accent.red()),
+                    f64::from(accent.green()),
+                    f64::from(accent.blue()),
+                    0.82,
+                ),
+            );
+        }
+    });
+
+    overlay.add_overlay(&bars);
+    overlay.set_measure_overlay(&bars, false);
+    overlay.upcast()
+}
+
+fn draw_tag_left_bars(
+    cr: &cairo::Context,
+    tv: &gtk4::TextView,
+    buf: &gtk4::TextBuffer,
+    tag: &gtk4::TextTag,
+    x: f64,
+    width: f64,
+    rgba: (f64, f64, f64, f64),
+) {
+    let mut iter = buf.start_iter();
+    cr.set_source_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
+    while !iter.is_end() {
+        if !iter.has_tag(tag) {
+            if !iter.forward_to_tag_toggle(Some(tag)) {
+                break;
+            }
+            if !iter.has_tag(tag) {
+                continue;
+            }
+        }
+        let span_start = iter;
+        let mut span_end = span_start;
+        if !span_end.forward_to_tag_toggle(Some(tag)) {
+            span_end = buf.end_iter();
+        }
+        let mut last_line_iter = span_end;
+        if last_line_iter.offset() > span_start.offset() && last_line_iter.starts_line() {
+            last_line_iter.backward_char();
+        }
+        let (by0, _) = tv.line_yrange(&span_start);
+        let (by1, bh1) = tv.line_yrange(&last_line_iter);
+        let (_, wy0) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, by0);
+        let (_, wy1) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, by1 + bh1);
+        let y = f64::from(wy0) + 2.0;
+        let h = f64::from(wy1 - wy0 - 4).max(4.0);
+        let r = (width * 0.5).min(h * 0.5);
+        cr.new_sub_path();
+        cr.arc(
+            x + r,
+            y + r,
+            r,
+            std::f64::consts::PI,
+            1.5 * std::f64::consts::PI,
+        );
+        cr.arc(x + width - r, y + r, r, 1.5 * std::f64::consts::PI, 0.0);
+        cr.arc(x + width - r, y + h - r, r, 0.0, 0.5 * std::f64::consts::PI);
+        cr.arc(
+            x + r,
+            y + h - r,
+            r,
+            0.5 * std::f64::consts::PI,
+            std::f64::consts::PI,
+        );
+        cr.close_path();
+        let _ = cr.fill();
+        iter = span_end;
+    }
 }

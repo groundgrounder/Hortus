@@ -217,20 +217,21 @@ pub fn build_diagram_card(
         drawing.set_draw_func(move |_, cr, _, _| {
             let Some(st) = weak.upgrade() else { return };
             let current = st.scene.borrow();
+            let accent = crate::platform::style::current_accent_rgba();
             let hl = st.hovered.borrow().as_ref().and_then(|hit| {
                 (hit.can_collapse || hit.link_target.is_some()).then(|| DiagramHighlight {
                     rect: hit.rect.clone(),
                     fill: SceneColor {
-                        r: 0.21,
-                        g: 0.52,
-                        b: 0.89,
-                        a: 0.10,
+                        r: f64::from(accent.red()),
+                        g: f64::from(accent.green()),
+                        b: f64::from(accent.blue()),
+                        a: 0.11,
                     },
                     border: SceneColor {
-                        r: 0.21,
-                        g: 0.52,
-                        b: 0.89,
-                        a: 0.45,
+                        r: f64::from(accent.red()),
+                        g: f64::from(accent.green()),
+                        b: f64::from(accent.blue()),
+                        a: 0.50,
                     },
                     border_width: 1.0,
                 })

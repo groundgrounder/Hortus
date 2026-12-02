@@ -107,11 +107,33 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                 }),
             );
         }
+        "terminal-theme" => {
+            win.left_split.set_show_sidebar(true);
+            win.right_split.set_show_sidebar(true);
+            win.set_bottom_panel_revealed(true);
+            win.terminal_host.apply_theme();
+            let weak = Rc::downgrade(win);
+            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
+                if let Some(w) = weak.upgrade()
+                    && let Some(tid) = w.terminal_host.tab_ids().first().copied()
+                {
+                    let demo_cmd = "printf '\\033[1;34mhortus\\033[0m \\033[32m✓\\033[0m theme-sync  \\033[33mwarn\\033[0m  \\033[31merr\\033[0m  \\033[35mtag\\033[0m  \\033[36minfo\\033[0m\\n'\n";
+                    w.terminal_host.feed_tab_command(tid, demo_cmd);
+                }
+            });
+        }
         _ => {}
     }
 }
 
 pub fn capture_scene_pngs(win: &WindowInner, output_path: &Path) -> Result<Vec<PathBuf>, String> {
+    if win.options.edit_knowledge_scene.as_deref() == Some("terminal-theme") {
+        for tid in win.terminal_host.tab_ids() {
+            if let Some(snap) = win.terminal_host.tab_snapshot(tid) {
+                println!("HORTUS_TERMINAL_THEME_METRICS={snap}");
+            }
+        }
+    }
     win.capture_window_png(output_path)?;
     let mut saved = vec![output_path.to_path_buf()];
     let own: gtk4::Window = win.window.clone().upcast();
