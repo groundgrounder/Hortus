@@ -470,120 +470,51 @@ impl State {
         self.read_only = Self::read_only_reason(&absolute, disk.as_ref());
         Ok(())
     }
-    /// 保存状态机本体；`DocumentSession::save` 与关闭前持久化共用，避免两条路径分叉。
-    fn save_body(&mut self, temporary: &Path, choice: SaveChoice) -> DocumentUpdate {
-        let started = Instant::now();
-        let result = (|| {
-            if self.read_only.is_some() || self.pending_recovery.is_some() {
-                return Ok(self.update(None));
-            }
-            if matches!(choice, SaveChoice::Normal)
-                && matches!(self.issue, DocumentIssue::Conflict | DocumentIssue::Missing)
-            {
-                self.checkpoint()?;
-                return Ok(self.update(None));
-            }
-            if !self.dirty && self.issue != DocumentIssue::Missing {
-                return Ok(self.update(None));
-            }
-            // 恢复稿只是主文件保存失败时的降级保障；缓存故障不应阻止可写的笔记先落盘。
-            let _ = self.checkpoint();
-            let _ = note::note_path(&self.root, &self.relative)?;
-            let text = self.document.text()?;
-            let bytes = self.format.encode(&text);
-            let temp = temporary.to_path_buf();
-            if matches!(choice, SaveChoice::ConflictCopy) {
-                let stem = self.path.file_stem().unwrap().to_string_lossy();
-                let ext = self.path.extension().unwrap_or_default().to_string_lossy();
-                for index in 1..=10000 {
-                    let suffix = if index == 1 {
-                        String::new()
-                    } else {
-                        format!(" {index}")
-                    };
-                    let filename = format!("{stem} (conflict copy){suffix}.{ext}");
-                    let path = self.path.with_file_name(filename);
-                    match note::atomic_replace(
-                        &path,
-                        &bytes,
-                        None,
-                        &temp,
-                        &self.root,
-                        self.permissions.clone(),
-                    ) {
-                        Ok(_) => {
-                            let relative = path
-                                .strip_prefix(&self.root)
-                                .unwrap()
-                                .to_string_lossy()
-                                .into_owned();
-                            let disk = note::read(&self.path)?;
-                            let mut update = if let Some(disk) = disk {
-                                self.propose(disk)
-                            } else {
-                                self.dirty = false;
-                                self.issue = DocumentIssue::Missing;
-                                self.recovery.clear()?;
-                                self.recovery_revision = None;
-                                self.update(None)
-                            };
-                            update.copy_path = Some(relative);
-                            return Ok(update);
-                        }
-                        Err(WriteFailure::Changed) => continue,
-                        Err(WriteFailure::Missing) => return self.conflict(true),
-                        Err(WriteFailure::Io(error)) => return Err(error.into()),
-                    }
-                }
-                return Err(CoreError::failure("document.conflict_copy_exhausted"));
-            }
-            let baseline = match choice {
-                SaveChoice::Normal => self.baseline.clone(),
-                SaveChoice::KeepMine => note::read(&self.path)?,
-                SaveChoice::Recreate => None,
-                SaveChoice::ConflictCopy => unreachable!(),
-            };
-            match note::atomic_replace(
-                &self.path,
-                &bytes,
-                baseline.as_ref(),
-                &temp,
-                &self.root,
-                self.permissions.clone(),
-            ) {
-                Ok(version) => {
-                    self.baseline = Some(version);
-                    self.dirty = false;
-                    self.issue = DocumentIssue::None;
-                    self.message.clear();
-                    // 主文件已保存，清理恢复稿失败不足以把保存降级为失败。
-                    let _ = self.recovery.clear();
-                    self.recovery_revision = None;
-                    Ok(self.update(None))
-                }
-                Err(WriteFailure::Changed) => self.conflict(false),
-                Err(WriteFailure::Missing) => self.conflict(true),
-                Err(WriteFailure::Io(error)) => Err(error.into()),
-            }
-        })();
-        let mut update = match result {
-            Ok(update) => update,
-            Err(error) => {
-                self.issue = DocumentIssue::SaveFailed;
-                let _ = error;
-                self.message = "document.save_failed".into();
-                let _ = self.checkpoint();
-                self.update(None)
-            }
-        };
-        update.save_micros = started.elapsed().as_micros() as u64;
-        update
-    }
+}
+
+struct CheckpointSnapshot {
+    text: String,
+    format: Format,
+    revision: u64,
+    recovery: Recovery,
+}
+
+struct SaveSnapshot {
+    text: String,
+    saved_revision: u64,
+    format: Format,
+    baseline: Option<DiskVersion>,
+    permissions: Option<fs::Permissions>,
+    path: PathBuf,
+    root: PathBuf,
+    relative: String,
+    recovery: Recovery,
+    should_checkpoint: bool,
+}
+
+enum SavePrep {
+    Early(DocumentUpdate),
+    ConflictCheckpoint(Option<CheckpointSnapshot>),
+    Write(SaveSnapshot),
+}
+
+enum SaveDiskOutcome {
+    Saved(DiskVersion),
+    ConflictCopy {
+        copy_relative: String,
+        disk: Option<DiskVersion>,
+    },
+    Conflict {
+        missing: bool,
+    },
 }
 
 #[derive(uniffi::Object)]
 pub struct DocumentSession {
     pub(crate) state: Mutex<State>,
+    io_lock: Mutex<()>,
+    #[cfg(test)]
+    save_io_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[uniffi::export]
@@ -643,6 +574,9 @@ impl WorkspaceCore {
                     String::new()
                 },
             }),
+            io_lock: Mutex::new(()),
+            #[cfg(test)]
+            save_io_hook: Mutex::new(None),
         }))
     }
 }
@@ -656,6 +590,13 @@ impl State {
 }
 
 impl DocumentSession {
+    fn lock_io(&self) -> MutexGuard<'_, ()> {
+        self.io_lock.lock().unwrap_or_else(|poisoned| {
+            self.io_lock.clear_poison();
+            poisoned.into_inner()
+        })
+    }
+
     pub(crate) fn lock_state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| {
             let mut state = poisoned.into_inner();
@@ -663,6 +604,293 @@ impl DocumentSession {
             self.state.clear_poison();
             state
         })
+    }
+
+    fn snapshot_checkpoint(state: &State) -> Result<Option<CheckpointSnapshot>, CoreError> {
+        if state.pending_recovery.is_some() {
+            return Ok(None);
+        }
+        if state.dirty
+            || matches!(
+                state.issue,
+                DocumentIssue::Conflict | DocumentIssue::Missing
+            )
+        {
+            Ok(Some(CheckpointSnapshot {
+                text: state.document.text()?,
+                format: state.format.clone(),
+                revision: state.document.revision(),
+                recovery: state.recovery.for_note(&state.relative),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// 必须在已持 `io_lock` 且未持 `state` 锁时调用：把恢复稿写入移出状态锁。
+    fn write_checkpoint_unlocked(&self) -> Result<(), CoreError> {
+        let snap = {
+            let state = self.lock_state();
+            Self::snapshot_checkpoint(&state)?
+        };
+        if let Some(snap) = snap {
+            snap.recovery.write_note(&snap.text, &snap.format)?;
+            let mut state = self.lock_state();
+            if state.pending_recovery.is_none() {
+                state.recovery_revision = Some(snap.revision);
+            }
+        }
+        Ok(())
+    }
+
+    /// 保存状态机本体；必须在已持 `io_lock` 且未持 `state` 锁时调用。
+    /// 磁盘编码、`atomic_replace`、`fsync` 与恢复稿写入全部在状态锁外执行，
+    /// 仅在拍快照与提交基线/状态时短持 `state` 锁。
+    fn save_unlocked(&self, temporary: &Path, choice: SaveChoice) -> DocumentUpdate {
+        let started = Instant::now();
+        let prep_result: Result<SavePrep, CoreError> = (|| {
+            let state = self.lock_state();
+            if state.read_only.is_some() || state.pending_recovery.is_some() {
+                return Ok(SavePrep::Early(state.update(None)));
+            }
+            if matches!(choice, SaveChoice::Normal)
+                && matches!(
+                    state.issue,
+                    DocumentIssue::Conflict | DocumentIssue::Missing
+                )
+            {
+                return Ok(SavePrep::ConflictCheckpoint(Self::snapshot_checkpoint(
+                    &state,
+                )?));
+            }
+            if !state.dirty && state.issue != DocumentIssue::Missing {
+                return Ok(SavePrep::Early(state.update(None)));
+            }
+            let text = state.document.text()?;
+            let saved_revision = state.document.revision();
+            Ok(SavePrep::Write(SaveSnapshot {
+                text,
+                saved_revision,
+                format: state.format.clone(),
+                baseline: state.baseline.clone(),
+                permissions: state.permissions.clone(),
+                path: state.path.clone(),
+                root: state.root.clone(),
+                relative: state.relative.clone(),
+                recovery: state.recovery.for_note(&state.relative),
+                should_checkpoint: state.pending_recovery.is_none()
+                    && (state.dirty
+                        || matches!(
+                            state.issue,
+                            DocumentIssue::Conflict | DocumentIssue::Missing
+                        )),
+            }))
+        })();
+
+        let result: Result<DocumentUpdate, CoreError> = (|| {
+            let snap = match prep_result? {
+                SavePrep::Early(update) => return Ok(update),
+                SavePrep::ConflictCheckpoint(ckpt) => {
+                    if let Some(ckpt) = ckpt {
+                        ckpt.recovery.write_note(&ckpt.text, &ckpt.format)?;
+                        let mut state = self.lock_state();
+                        if state.pending_recovery.is_none() {
+                            state.recovery_revision = Some(ckpt.revision);
+                        }
+                        return Ok(state.update(None));
+                    }
+                    return Ok(self.lock_state().update(None));
+                }
+                SavePrep::Write(snap) => snap,
+            };
+
+            // 恢复稿只是主文件保存失败时的降级保障；缓存故障不应阻止可写的笔记先落盘。
+            let checkpoint_written = snap.should_checkpoint
+                && snap.recovery.write_note(&snap.text, &snap.format).is_ok();
+            let _ = note::note_path(&snap.root, &snap.relative)?;
+            let bytes = snap.format.encode(&snap.text);
+            let temp = temporary.to_path_buf();
+
+            #[cfg(test)]
+            if let Some(hook) = self
+                .save_io_hook
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                hook();
+            }
+
+            let disk_outcome: Result<SaveDiskOutcome, CoreError> =
+                if matches!(choice, SaveChoice::ConflictCopy) {
+                    let stem = snap.path.file_stem().unwrap().to_string_lossy();
+                    let ext = snap.path.extension().unwrap_or_default().to_string_lossy();
+                    let mut found = None;
+                    for index in 1..=10000 {
+                        let suffix = if index == 1 {
+                            String::new()
+                        } else {
+                            format!(" {index}")
+                        };
+                        let filename = format!("{stem} (conflict copy){suffix}.{ext}");
+                        let path = snap.path.with_file_name(filename);
+                        match note::atomic_replace(
+                            &path,
+                            &bytes,
+                            None,
+                            &temp,
+                            &snap.root,
+                            snap.permissions.clone(),
+                        ) {
+                            Ok(_) => {
+                                let copy_relative = path
+                                    .strip_prefix(&snap.root)
+                                    .unwrap()
+                                    .to_string_lossy()
+                                    .into_owned();
+                                let disk = note::read(&snap.path)?;
+                                found = Some(SaveDiskOutcome::ConflictCopy {
+                                    copy_relative,
+                                    disk,
+                                });
+                                break;
+                            }
+                            Err(WriteFailure::Changed) => continue,
+                            Err(WriteFailure::Missing) => {
+                                found = Some(SaveDiskOutcome::Conflict { missing: true });
+                                break;
+                            }
+                            Err(WriteFailure::Io(error)) => return Err(error.into()),
+                        }
+                    }
+                    match found {
+                        Some(outcome) => Ok(outcome),
+                        None => Err(CoreError::failure("document.conflict_copy_exhausted")),
+                    }
+                } else {
+                    let baseline = match choice {
+                        SaveChoice::Normal => snap.baseline,
+                        SaveChoice::KeepMine => note::read(&snap.path)?,
+                        SaveChoice::Recreate => None,
+                        SaveChoice::ConflictCopy => unreachable!(),
+                    };
+                    match note::atomic_replace(
+                        &snap.path,
+                        &bytes,
+                        baseline.as_ref(),
+                        &temp,
+                        &snap.root,
+                        snap.permissions,
+                    ) {
+                        Ok(version) => Ok(SaveDiskOutcome::Saved(version)),
+                        Err(WriteFailure::Changed) => {
+                            Ok(SaveDiskOutcome::Conflict { missing: false })
+                        }
+                        Err(WriteFailure::Missing) => {
+                            Ok(SaveDiskOutcome::Conflict { missing: true })
+                        }
+                        Err(WriteFailure::Io(error)) => Err(error.into()),
+                    }
+                };
+
+            match disk_outcome? {
+                SaveDiskOutcome::Saved(version) => {
+                    let (update, clear_recovery) = {
+                        let mut state = self.lock_state();
+                        state.baseline = Some(version);
+                        state.issue = DocumentIssue::None;
+                        state.message.clear();
+                        if state.document.revision() == snap.saved_revision {
+                            state.dirty = false;
+                            state.recovery_revision = None;
+                            (state.update(None), true)
+                        } else {
+                            // 磁盘保存期间已有新编辑：保留 dirty=true，但基线已推进到本次落盘版本。
+                            state.dirty = true;
+                            if checkpoint_written && state.pending_recovery.is_none() {
+                                state.recovery_revision = Some(snap.saved_revision);
+                            }
+                            (state.update(None), false)
+                        }
+                    };
+                    if clear_recovery {
+                        // 主文件已保存，清理恢复稿失败不足以把保存降级为失败。
+                        let _ = snap.recovery.clear();
+                    }
+                    Ok(update)
+                }
+                SaveDiskOutcome::ConflictCopy {
+                    copy_relative,
+                    disk,
+                } => {
+                    let (mut update, clear_recovery) = {
+                        let mut state = self.lock_state();
+                        if let Some(disk) = disk {
+                            (state.propose(disk), false)
+                        } else {
+                            let same_rev = state.document.revision() == snap.saved_revision;
+                            state.dirty = !same_rev;
+                            state.issue = DocumentIssue::Missing;
+                            if same_rev {
+                                state.recovery_revision = None;
+                            }
+                            (state.update(None), same_rev)
+                        }
+                    };
+                    if clear_recovery {
+                        snap.recovery.clear()?;
+                    }
+                    update.copy_path = Some(copy_relative);
+                    Ok(update)
+                }
+                SaveDiskOutcome::Conflict { missing } => {
+                    let need_ckpt = {
+                        let mut state = self.lock_state();
+                        state.pending_external = None;
+                        state.issue = if missing {
+                            DocumentIssue::Missing
+                        } else {
+                            DocumentIssue::Conflict
+                        };
+                        state.message = if missing {
+                            "document.missing"
+                        } else {
+                            "document.conflict"
+                        }
+                        .into();
+                        if checkpoint_written
+                            && state.document.revision() == snap.saved_revision
+                            && state.pending_recovery.is_none()
+                        {
+                            state.recovery_revision = Some(snap.saved_revision);
+                            false
+                        } else {
+                            true
+                        }
+                    };
+                    if need_ckpt {
+                        self.write_checkpoint_unlocked()?;
+                    }
+                    Ok(self.lock_state().update(None))
+                }
+            }
+        })();
+
+        let mut update = match result {
+            Ok(update) => update,
+            Err(error) => {
+                let _ = error;
+                {
+                    let mut state = self.lock_state();
+                    state.issue = DocumentIssue::SaveFailed;
+                    state.message = "document.save_failed".into();
+                }
+                let _ = self.write_checkpoint_unlocked();
+                self.lock_state().update(None)
+            }
+        };
+        update.save_micros = started.elapsed().as_micros() as u64;
+        update
     }
 
     // guard 在 catch_unwind 外，内核异常不会把锁中毒带到下一次保存。
@@ -819,7 +1047,8 @@ impl DocumentSession {
         })
     }
     pub fn checkpoint(&self) -> Result<(), CoreError> {
-        self.lock_state().checkpoint()
+        let _io = self.lock_io();
+        self.write_checkpoint_unlocked()
     }
     pub fn refresh(&self) -> Result<DocumentUpdate, CoreError> {
         let mut state = self.lock_state();
@@ -857,6 +1086,7 @@ impl DocumentSession {
     /// 重命名文件或其父文件夹后的路径迁移：保留内存正文与 `dirty` 状态，
     /// 恢复稿搬到新路径；随后用户 `⌘S` 直接保存到新路径。
     pub fn relocate(&self, new_relative_path: String) -> Result<DocumentUpdate, CoreError> {
+        let _io = self.lock_io();
         self.with_core(|state| {
             state.relocate(&new_relative_path)?;
             Ok(state.update(None))
@@ -906,22 +1136,34 @@ impl DocumentSession {
         Ok(state.update(None))
     }
     pub fn save(&self, temporary: String, choice: SaveChoice) -> Result<DocumentUpdate, CoreError> {
-        let mut state = self.lock_state();
-        Ok(state.save_body(Path::new(&temporary), choice))
+        let _io = self.lock_io();
+        Ok(self.save_unlocked(Path::new(&temporary), choice))
     }
     /// 关闭、退出前调用：组合输入只写恢复稿，其余情况先写恢复稿再尝试保存笔记。
     /// 返回的 `persistence` 说明最新正文是否至少有一份已落盘。
     pub fn prepare_close(&self, temporary: String, write_note: bool) -> DocumentUpdate {
-        self.with_update(|state| {
+        let _io = self.lock_io();
+        match catch_unwind(AssertUnwindSafe(|| {
             if write_note {
-                return state.save_body(Path::new(&temporary), SaveChoice::Normal);
+                return self.save_unlocked(Path::new(&temporary), SaveChoice::Normal);
             }
-            if state.checkpoint().is_err() {
+            if self.write_checkpoint_unlocked().is_err() {
+                let mut state = self.lock_state();
                 state.issue = DocumentIssue::SaveFailed;
                 state.message = "document.save_failed".into();
+                return state.update(None);
             }
-            state.update(None)
-        })
+            self.lock_state().update(None)
+        })) {
+            Ok(update) => update,
+            Err(_) => {
+                let mut state = self.lock_state();
+                state.invalidate_derived();
+                state.issue = DocumentIssue::SaveFailed;
+                state.message = "document.save_failed".into();
+                state.update(None)
+            }
+        }
     }
     /// 最新正文是否已安全持久化（笔记文件或恢复稿）。
     pub fn persistence(&self) -> DocumentPersistence {
@@ -1642,6 +1884,65 @@ mod tests {
         assert_eq!(
             f.save(&session, SaveChoice::Normal).issue,
             DocumentIssue::None
+        );
+    }
+
+    #[test]
+    fn save_disk_io_does_not_block_concurrent_replace_and_preserves_dirty() {
+        use std::sync::Barrier;
+
+        let f = Fixture::new();
+        fs::write(f.root.join("concurrent.md"), "base\n").unwrap();
+        let session = f.open("concurrent.md");
+        let rev1 = session.replace(0, 0, "first ".into()).unwrap();
+
+        let entered_io = Arc::new(Barrier::new(2));
+        let release_io = Arc::new(Barrier::new(2));
+        {
+            let entered = Arc::clone(&entered_io);
+            let release = Arc::clone(&release_io);
+            *session.save_io_hook.lock().unwrap() = Some(Box::new(move || {
+                entered.wait();
+                release.wait();
+            }));
+        }
+
+        let session_bg = Arc::clone(&session);
+        let temp_dir = f.temporary.to_string_lossy().into_owned();
+        let handle =
+            std::thread::spawn(move || session_bg.save(temp_dir, SaveChoice::Normal).unwrap());
+
+        // 等待保存线程释放 state 锁并进入磁盘写入阶段
+        entered_io.wait();
+
+        // 此时磁盘 I/O 被屏障阻塞，但 replace 必须立即可执行且推进 revision
+        let rev2 = session.replace(0, 0, "second ".into()).unwrap();
+        assert!(rev2 > rev1, "concurrent replace must advance revision");
+
+        // 放行磁盘保存完成
+        release_io.wait();
+        let first_update = handle.join().unwrap();
+
+        // 首次落盘写入的是 rev1；回写 baseline 后必须保留 dirty == true 且不误报冲突
+        assert_eq!(first_update.issue, DocumentIssue::None);
+        assert!(
+            first_update.dirty,
+            "newer concurrent edit must keep dirty=true"
+        );
+        assert_eq!(first_update.revision, rev2);
+        assert_eq!(
+            fs::read_to_string(f.root.join("concurrent.md")).unwrap(),
+            "first base\n"
+        );
+
+        // 紧接着保存第二次编辑必须基于推进后的 baseline 直接成功，不能误报冲突
+        let second_update = f.save(&session, SaveChoice::Normal);
+        assert_eq!(second_update.issue, DocumentIssue::None);
+        assert!(!second_update.dirty);
+        assert_eq!(second_update.revision, rev2);
+        assert_eq!(
+            fs::read_to_string(f.root.join("concurrent.md")).unwrap(),
+            "second first base\n"
         );
     }
 }
