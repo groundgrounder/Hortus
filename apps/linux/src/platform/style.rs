@@ -74,7 +74,7 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-note-view {
-    line-height: 1.34;
+    line-height: 1.36;
     background-color: @view_bg_color;
     color: @view_fg_color;
 }
@@ -877,6 +877,15 @@ pub fn apply_tag_table_theme_with(
     }
     set_fg("callout", &p.callout_title);
     set_fg("task", &p.task);
+    if let Some(tag) = table.lookup("live_masked") {
+        // Pango 将 alpha == 0 视为未设置（回退为 100% 不透明），必须给非零极小 alpha 且对齐底色 RGB 才能真正隐形占位。
+        let masked_fg = if is_dark {
+            gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 0.002)
+        } else {
+            gdk::RGBA::new(1.0, 1.0, 1.0, 0.002)
+        };
+        tag.set_foreground_rgba(Some(&masked_fg));
+    }
     set_bg("find_match", &p.find_match_bg);
     set_bg("find_current", &p.find_current_bg);
 }
@@ -942,12 +951,12 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
             }
         } else {
             match level {
-                1 => (1.58, 2, 1),
-                2 => (1.36, 4, 1),
-                3 => (1.20, 3, 1),
-                4 => (1.10, 2, 0),
-                5 => (1.04, 0, 0),
-                _ => (1.0, 0, 0),
+                1 => (1.56, 2, 3),
+                2 => (1.36, 6, 3),
+                3 => (1.20, 5, 2),
+                4 => (1.10, 3, 1),
+                5 => (1.04, 1, 0),
+                _ => (1.0, 1, 0),
             }
         };
         let tag = gtk4::TextTag::builder()
@@ -1010,6 +1019,23 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
             .underline(pango::Underline::Single)
             .build(),
     );
+    if !is_reading {
+        // 实时预览专用标签：优先级低于 find_match / find_current，严禁设置 left/right_margin（F03）。
+        table.add(
+            &gtk4::TextTag::builder()
+                .name("live_hidden")
+                .invisible(true)
+                .build(),
+        );
+        // 严禁设置 background_rgba(0,0,0,0)（Pango 会把 alpha=0 渲染为纯黑块）；foreground_rgba 由 apply_tag_table_theme_with 设为极低非零 alpha。
+        table.add(
+            &gtk4::TextTag::builder()
+                .name("live_masked")
+                .strikethrough(false)
+                .underline(pango::Underline::None)
+                .build(),
+        );
+    }
     table.add(&gtk4::TextTag::builder().name("find_match").build());
     table.add(&gtk4::TextTag::builder().name("find_current").build());
 

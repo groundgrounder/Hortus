@@ -4,9 +4,12 @@
 
 pub mod completion;
 pub mod findbar;
+pub mod live_preview;
+pub mod live_preview_overlay;
 pub mod save_sync;
 pub mod session_controller;
 
 pub use completion::LinkCompletion;
 pub use findbar::FindBar;
+pub use live_preview::LivePreviewController;
 pub use session_controller::EditState;

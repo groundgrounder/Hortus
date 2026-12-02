@@ -1,0 +1,2541 @@
+// Hortus - Linux GTK4 + libadwaita 原生界面
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! 编辑模式第 1 阶段按行实时预览控制器：
+//! - 复用内核 `SourceStyleRun` 掩码，零改底层 `edit_buffer`、零插 `TextChildAnchor`、零污染撤销栈；
+//! - 切行采用对称差集 O(1) 局部更新，`Ctrl+A` / 大选区采用单次区间 `remove_tag` 快路径；
+//! - 仅对白名单语法施加 `live_hidden` / `live_masked`，严禁一刀切隐藏 `mask & 1`；
+//! - 全程仅持有控件 `WeakRef`，确保关闭标签页时零引用循环。
+
+use crate::core::task_toggle_at;
+use crate::editor::live_preview_overlay::draw_live_preview_overlay;
+use crate::platform::style::shift_applied_runs_for_delete;
+use gtk4::glib;
+use gtk4::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+pub(crate) const MASK_MARKER: u32 = 1;
+pub(crate) const MASK_STRONG: u32 = 2;
+pub(crate) const MASK_EMPHASIS: u32 = 4;
+pub(crate) const MASK_STRIKE: u32 = 8;
+pub(crate) const MASK_INLINE_CODE: u32 = 16;
+pub(crate) const MASK_CODE_BLOCK: u32 = 32;
+pub(crate) const MASK_QUOTE: u32 = 64;
+pub(crate) const MASK_LINK: u32 = 128;
+pub(crate) const MASK_IMAGE: u32 = 256;
+pub(crate) const MASK_TAG: u32 = 512;
+pub(crate) const MASK_HIGHLIGHT: u32 = 1024;
+pub(crate) const MASK_COMMENT: u32 = 2048;
+pub(crate) const MASK_CALLOUT: u32 = 4096;
+pub(crate) const MASK_FOOTNOTE: u32 = 8192;
+pub(crate) const MASK_FRONTMATTER: u32 = 16384;
+pub(crate) const MASK_RULE: u32 = 32768;
+pub(crate) const MASK_FENCED_CODE: u32 = 65536;
+pub(crate) const MASK_WIKI: u32 = 1 << 18;
+
+const PROTECTED_BLOCK_MASK: u32 = MASK_CODE_BLOCK | MASK_FENCED_CODE | MASK_FRONTMATTER;
+const LARGE_RANGE_LINE_THRESHOLD: usize = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineDecoration {
+    pub is_h1: bool,
+    pub is_quote: bool,
+    pub is_callout_header: bool,
+    pub is_rule: bool,
+    pub bullet_char: Option<usize>,
+    pub task_box: Option<(usize, bool)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinePreviewPlan {
+    pub hidden_ranges: Vec<(usize, usize)>,
+    pub masked_ranges: Vec<(usize, usize)>,
+    pub decoration: LineDecoration,
+}
+
+#[derive(Default)]
+struct LivePreviewState {
+    enabled: bool,
+    preedit_active: bool,
+    runs: Vec<(usize, usize, u32)>,
+    known_char_count: usize,
+    active_lines: Option<(usize, usize)>,
+    find_exposed: Option<(usize, usize)>,
+    pending_delete: Option<(usize, usize, usize)>,
+    folded_any: bool,
+}
+
+#[derive(Default)]
+struct LivePreviewHandlers {
+    buffer_handlers: Vec<(glib::WeakRef<gtk4::TextBuffer>, glib::SignalHandlerId)>,
+    view_handlers: Vec<(glib::WeakRef<gtk4::TextView>, glib::SignalHandlerId)>,
+    vadj_handlers: Vec<(glib::WeakRef<gtk4::Adjustment>, glib::SignalHandlerId)>,
+}
+
+impl LivePreviewHandlers {
+    fn disconnect_all(&mut self) {
+        for (weak, id) in self.buffer_handlers.drain(..) {
+            if let Some(obj) = weak.upgrade() {
+                obj.disconnect(id);
+            }
+        }
+        for (weak, id) in self.view_handlers.drain(..) {
+            if let Some(obj) = weak.upgrade() {
+                obj.disconnect(id);
+            }
+        }
+        for (weak, id) in self.vadj_handlers.drain(..) {
+            if let Some(obj) = weak.upgrade() {
+                obj.disconnect(id);
+            }
+        }
+    }
+}
+
+struct LivePreviewInner {
+    view: glib::WeakRef<gtk4::TextView>,
+    buffer: glib::WeakRef<gtk4::TextBuffer>,
+    overlay_area: glib::WeakRef<gtk4::DrawingArea>,
+    live_hidden: glib::WeakRef<gtk4::TextTag>,
+    live_masked: glib::WeakRef<gtk4::TextTag>,
+    state: RefCell<LivePreviewState>,
+    handlers: RefCell<LivePreviewHandlers>,
+    reentrant_guard: Cell<bool>,
+}
+
+impl Drop for LivePreviewInner {
+    fn drop(&mut self) {
+        self.handlers.borrow_mut().disconnect_all();
+        if let Some(area) = self.overlay_area.upgrade() {
+            area.unset_draw_func();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct LivePreviewController {
+    inner: Rc<LivePreviewInner>,
+}
+
+impl Default for LivePreviewController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LivePreviewController {
+    pub fn new() -> Self {
+        Self {
+            inner: Rc::new(LivePreviewInner {
+                view: glib::WeakRef::new(),
+                buffer: glib::WeakRef::new(),
+                overlay_area: glib::WeakRef::new(),
+                live_hidden: glib::WeakRef::new(),
+                live_masked: glib::WeakRef::new(),
+                state: RefCell::new(LivePreviewState::default()),
+                handlers: RefCell::new(LivePreviewHandlers::default()),
+                reentrant_guard: Cell::new(false),
+            }),
+        }
+    }
+
+    pub fn bind(
+        &self,
+        view: &gtk4::TextView,
+        buffer: &gtk4::TextBuffer,
+        overlay_area: &gtk4::DrawingArea,
+        scrolled: &gtk4::ScrolledWindow,
+    ) {
+        self.teardown();
+
+        self.inner.view.set(Some(view));
+        self.inner.buffer.set(Some(buffer));
+        self.inner.overlay_area.set(Some(overlay_area));
+        let table = buffer.tag_table();
+        self.inner
+            .live_hidden
+            .set(table.lookup("live_hidden").as_ref());
+        self.inner
+            .live_masked
+            .set(table.lookup("live_masked").as_ref());
+        self.inner.state.borrow_mut().known_char_count = buffer.char_count().max(0) as usize;
+
+        let mut handlers = self.inner.handlers.borrow_mut();
+
+        // 1. mark-set：监听 insert 与 selection_bound 移动，驱动 O(1) 切行展开/折叠
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = buffer.connect_mark_set(move |buf, _iter, mark| {
+                let name = mark.name();
+                if !matches!(name.as_deref(), Some("insert" | "selection_bound")) {
+                    return;
+                }
+                let Some(inner) = weak.upgrade() else { return };
+                if buf.char_count().max(0) as usize != inner.state.borrow().known_char_count {
+                    return;
+                }
+                Self::sync_active_lines_inner(&inner);
+            });
+            handlers.buffer_handlers.push((buffer.downgrade(), id));
+        }
+
+        // 2. notify::cursor-position：兜底光标变化同步
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = buffer.connect_cursor_position_notify(move |buf| {
+                let Some(inner) = weak.upgrade() else { return };
+                if buf.char_count().max(0) as usize != inner.state.borrow().known_char_count {
+                    return;
+                }
+                Self::sync_active_lines_inner(&inner);
+            });
+            handlers.buffer_handlers.push((buffer.downgrade(), id));
+        }
+
+        // 3. insert-text (after)：仅在未被 stop_signal_emission 拦截（如 CRLF 归一）后同步平移 runs
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = buffer.connect_local("insert-text", true, move |values| {
+                let inner = weak.upgrade()?;
+                let Ok(buf) = values[0].get::<gtk4::TextBuffer>() else {
+                    return None;
+                };
+                let Ok(location) = values[1].get::<gtk4::TextIter>() else {
+                    return None;
+                };
+                let Ok(text) = values[2].get::<&str>() else {
+                    return None;
+                };
+                Self::on_after_insert(&inner, &buf, &location, text);
+                None
+            });
+            handlers.buffer_handlers.push((buffer.downgrade(), id));
+        }
+
+        // 4. delete-range (before + after)：删除前捕获区间与换行数，删除后同步平移 runs 与活动行
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = buffer.connect_delete_range(move |buf, start, end| {
+                let Some(inner) = weak.upgrade() else { return };
+                let s = start.offset().max(0) as usize;
+                let e = end.offset().max(0) as usize;
+                if e > s {
+                    let deleted_nl = buf
+                        .text(start, end, true)
+                        .bytes()
+                        .filter(|&b| b == b'\n')
+                        .count();
+                    inner.state.borrow_mut().pending_delete = Some((s, e, deleted_nl));
+                }
+            });
+            handlers.buffer_handlers.push((buffer.downgrade(), id));
+        }
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = buffer.connect_local("delete-range", true, move |values| {
+                let inner = weak.upgrade()?;
+                let Ok(buf) = values[0].get::<gtk4::TextBuffer>() else {
+                    return None;
+                };
+                Self::on_after_delete(&inner, &buf);
+                None
+            });
+            handlers.buffer_handlers.push((buffer.downgrade(), id));
+        }
+
+        // 5. preedit-changed：fcitx5 输入法组合态期间保持光标行展开并暂停隐藏切换
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = view.connect_preedit_changed(move |_, preedit| {
+                let Some(inner) = weak.upgrade() else { return };
+                Self::set_preedit_active_inner(&inner, !preedit.is_empty());
+            });
+            handlers.view_handlers.push((view.downgrade(), id));
+        }
+
+        // 6. 窗口缩放改变编辑列宽留白时重绘覆盖层
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = view.connect_left_margin_notify(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    Self::queue_draw_inner(&inner);
+                }
+            });
+            handlers.view_handlers.push((view.downgrade(), id));
+        }
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = view.connect_right_margin_notify(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    Self::queue_draw_inner(&inner);
+                }
+            });
+            handlers.view_handlers.push((view.downgrade(), id));
+        }
+
+        // 7. 垂直滚动 / 视口尺寸变化时重绘覆盖层
+        let vadj = scrolled.vadjustment();
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = vadj.connect_value_changed(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    Self::queue_draw_inner(&inner);
+                }
+            });
+            handlers.vadj_handlers.push((vadj.downgrade(), id));
+        }
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = vadj.connect_changed(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    Self::queue_draw_inner(&inner);
+                }
+            });
+            handlers.vadj_handlers.push((vadj.downgrade(), id));
+        }
+
+        // 8. 覆盖层绘制函数（仅捕获 Weak，绝不形成循环引用）
+        {
+            let weak = Rc::downgrade(&self.inner);
+            overlay_area.set_draw_func(move |area, cr, width, height| {
+                let Some(inner) = weak.upgrade() else { return };
+                let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade())
+                else {
+                    return;
+                };
+                let Ok(st) = inner.state.try_borrow() else {
+                    return;
+                };
+                if !st.enabled {
+                    return;
+                }
+                draw_live_preview_overlay(
+                    area,
+                    cr,
+                    width,
+                    height,
+                    &view,
+                    &buffer,
+                    &st.runs,
+                    st.active_lines,
+                    st.find_exposed,
+                );
+            });
+        }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        let changed = {
+            let mut st = self.inner.state.borrow_mut();
+            if st.enabled == enabled {
+                false
+            } else {
+                st.enabled = enabled;
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        if !enabled {
+            if let Some(buffer) = self.inner.buffer.upgrade() {
+                Self::clear_all_live_tags(&self.inner, &buffer);
+            }
+            let mut st = self.inner.state.borrow_mut();
+            st.active_lines = None;
+            st.find_exposed = None;
+            st.folded_any = false;
+        } else {
+            Self::refold_all_non_active(&self.inner);
+        }
+        Self::queue_draw_inner(&self.inner);
+    }
+
+    #[cfg(test)]
+    pub fn is_enabled(&self) -> bool {
+        self.inner.state.borrow().enabled
+    }
+
+    /// 供单元测试模拟输入法组合态（与 `preedit-changed` 行为完全一致）。
+    #[cfg(test)]
+    pub fn set_preedit_active(&self, active: bool) {
+        Self::set_preedit_active_inner(&self.inner, active);
+    }
+
+    /// 在 `apply_source_styles_diff_timed` 完成后更新样式缓存并增量刷新受影响的非活动行。
+    pub fn set_runs(&self, new_runs: &[(usize, usize, u32)]) {
+        let Some(buffer) = self.inner.buffer.upgrade() else {
+            return;
+        };
+        let total_chars = buffer.char_count().max(0) as usize;
+        let (enabled, was_folded, dirty_char_span) = {
+            let mut st = self.inner.state.borrow_mut();
+            st.known_char_count = total_chars;
+            let dirty = if !st.folded_any {
+                Some((0, total_chars))
+            } else {
+                diff_runs_char_span(&st.runs, new_runs)
+            };
+            st.runs.clear();
+            st.runs.extend_from_slice(new_runs);
+            (st.enabled, st.folded_any, dirty)
+        };
+        if !enabled {
+            return;
+        }
+        if !was_folded {
+            Self::refold_all_non_active(&self.inner);
+        } else if let Some((dirty_start, dirty_end)) = dirty_char_span {
+            let total_lines = buffer.line_count().max(1) as usize;
+            let first_line = (buffer
+                .iter_at_offset(dirty_start.min(total_chars) as i32)
+                .line()
+                .max(0) as usize)
+                .min(total_lines - 1);
+            let last_line = (buffer
+                .iter_at_offset(dirty_end.min(total_chars) as i32)
+                .line()
+                .max(0) as usize)
+                .min(total_lines - 1);
+            Self::sync_active_lines_inner(&self.inner);
+            Self::refresh_non_active_line_range(&self.inner, &buffer, first_line, last_line);
+        }
+        Self::queue_draw_inner(&self.inner);
+    }
+
+    /// 供 `FindBar` 在跳转命中时临时展开命中所在行（含被隐藏的 URL/标记），关闭或移走后自动恢复。
+    pub fn set_exposed_char_range(&self, range: Option<(usize, usize)>) {
+        let Some(buffer) = self.inner.buffer.upgrade() else {
+            return;
+        };
+        let next_exposed = range.and_then(|(start, end)| {
+            if !self.inner.state.borrow().enabled {
+                return None;
+            }
+            let total_chars = buffer.char_count().max(0) as usize;
+            let s = start.min(total_chars);
+            let e = end.min(total_chars);
+            let s_it = buffer.iter_at_offset(s as i32);
+            let e_it = buffer.iter_at_offset(e as i32);
+            let first = s_it.line().max(0) as usize;
+            let last = if e > s && e_it.line_offset() == 0 && e_it.line() > s_it.line() {
+                (e_it.line() - 1).max(0) as usize
+            } else {
+                e_it.line().max(0) as usize
+            };
+            Some((first, last.max(first)))
+        });
+        let (enabled, prev_exposed, active) = {
+            let mut st = self.inner.state.borrow_mut();
+            if !st.enabled {
+                st.find_exposed = None;
+                return;
+            }
+            let prev = st.find_exposed;
+            if prev == next_exposed {
+                return;
+            }
+            st.find_exposed = next_exposed;
+            (st.enabled, prev, st.active_lines)
+        };
+        if !enabled {
+            return;
+        }
+        if let Some((n0, n1)) = next_exposed {
+            Self::unfold_line_range(&self.inner, &buffer, n0, n1);
+        }
+        if let Some((p0, p1)) = prev_exposed {
+            let total_lines = buffer.line_count().max(1) as usize;
+            let end_line = p1.min(total_lines.saturating_sub(1));
+            for line in p0..=end_line {
+                if !is_line_expanded(line, active, next_exposed) {
+                    Self::fold_single_line(&self.inner, &buffer, line);
+                }
+            }
+        }
+        Self::queue_draw_inner(&self.inner);
+    }
+
+    /// 判断鼠标点击坐标（`edit_view` 控件坐标）是否命中任务列表复选框（兼容非活动行绘制的 `☐`/`☑` 与活动行源码 `- [ ]`）。
+    pub fn hit_test_task_checkbox(&self, x: f64, y: f64) -> Option<usize> {
+        let view = self.inner.view.upgrade()?;
+        let buffer = self.inner.buffer.upgrade()?;
+        let (bx, by) =
+            view.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
+        let (line_iter, _) = view.line_at_y(by.max(0));
+        let (y_top, line_h) = view.line_yrange(&line_iter);
+        if by < y_top || by > y_top + line_h {
+            return None;
+        }
+        let line_idx = line_iter.line().max(0) as usize;
+        let (line_start, _, line_text) = line_text_without_newline(&buffer, &line_iter);
+        let (start_local, end_local, _) = task_toggle_at(&line_text, 0)?;
+        let box_local = line_text
+            .chars()
+            .skip(start_local)
+            .position(|c| c == '[')
+            .map(|rel| start_local + rel)?;
+
+        let (enabled, active, exposed) = {
+            let st = self.inner.state.borrow();
+            (st.enabled, st.active_lines, st.find_exposed)
+        };
+        let expanded = !enabled || is_line_expanded(line_idx, active, exposed);
+        let (left_char, right_char) = if expanded {
+            (
+                line_start + start_local,
+                line_start + (box_local + 3).min(end_local),
+            )
+        } else {
+            // GTK4 TextLayout 在行首存在 invisible(true) 字符时，iter_location 按可见字符偏移定位。
+            let vis_start = line_start + start_local;
+            (vis_start, vis_start + 3)
+        };
+        let r_left = view.iter_location(&buffer.iter_at_offset(left_char as i32));
+        let r_right = view.iter_location(&buffer.iter_at_offset(right_char as i32));
+        let min_x = r_left.x() - 4;
+        let max_x = if r_right.y() == r_left.y() && r_right.x() > r_left.x() {
+            r_right.x() + 4
+        } else {
+            r_left.x() + r_left.height().max(18) + 6
+        };
+        if bx >= min_x && bx <= max_x {
+            Some(line_start + box_local)
+        } else {
+            None
+        }
+    }
+
+    pub fn queue_draw(&self) {
+        Self::queue_draw_inner(&self.inner);
+    }
+
+    /// 返回弱引用版查找命中展开回调，供 `FindBar::set_on_reveal_match` 使用，杜绝组件间循环引用。
+    pub fn reveal_match_callback(&self) -> impl Fn(Option<(usize, usize)>) + 'static {
+        let weak = Rc::downgrade(&self.inner);
+        move |range| {
+            if let Some(inner) = weak.upgrade() {
+                let ctrl = LivePreviewController { inner };
+                ctrl.set_exposed_char_range(range);
+            }
+        }
+    }
+
+    pub fn teardown(&self) {
+        self.inner.handlers.borrow_mut().disconnect_all();
+        if let Some(area) = self.inner.overlay_area.upgrade() {
+            area.unset_draw_func();
+        }
+        self.inner.view.set(None);
+        self.inner.buffer.set(None);
+        self.inner.overlay_area.set(None);
+        self.inner.live_hidden.set(None);
+        self.inner.live_masked.set(None);
+        let mut st = self.inner.state.borrow_mut();
+        st.runs.clear();
+        st.active_lines = None;
+        st.find_exposed = None;
+        st.pending_delete = None;
+        st.folded_any = false;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_lines(&self) -> Option<(usize, usize)> {
+        self.inner.state.borrow().active_lines
+    }
+
+    #[cfg(test)]
+    pub(crate) fn weak_strong_count(&self) -> usize {
+        Rc::strong_count(&self.inner)
+    }
+
+    fn queue_draw_inner(inner: &Rc<LivePreviewInner>) {
+        if let Some(area) = inner.overlay_area.upgrade() {
+            area.queue_draw();
+        }
+    }
+
+    fn set_preedit_active_inner(inner: &Rc<LivePreviewInner>, active: bool) {
+        let changed = {
+            let mut st = inner.state.borrow_mut();
+            if st.preedit_active == active {
+                false
+            } else {
+                st.preedit_active = active;
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        if active {
+            // 输入法组合开始：确保当前光标行已展开，且期间暂停折叠切换
+            if let Some(buffer) = inner.buffer.upgrade()
+                && inner.state.borrow().enabled
+            {
+                let cur_range = current_active_line_range(&buffer);
+                Self::unfold_line_range(inner, &buffer, cur_range.0, cur_range.1);
+                let mut st = inner.state.borrow_mut();
+                st.active_lines = Some(match st.active_lines {
+                    Some((p0, p1)) => (p0.min(cur_range.0), p1.max(cur_range.1)),
+                    None => cur_range,
+                });
+            }
+        } else {
+            Self::sync_active_lines_inner(inner);
+        }
+        Self::queue_draw_inner(inner);
+    }
+
+    fn on_after_insert(
+        inner: &Rc<LivePreviewInner>,
+        buffer: &gtk4::TextBuffer,
+        location_after: &gtk4::TextIter,
+        text: &str,
+    ) {
+        let inserted_chars = text.chars().count();
+        let insert_pos = (location_after.offset().max(0) as usize).saturating_sub(inserted_chars);
+        let added_nl = text.bytes().filter(|&b| b == b'\n').count();
+        let edited_line = buffer.iter_at_offset(insert_pos as i32).line().max(0) as usize;
+        let (enabled, should_refold_edited) = {
+            let mut st = inner.state.borrow_mut();
+            st.known_char_count = buffer.char_count().max(0) as usize;
+            if inserted_chars > 0 {
+                shift_runs_for_insert_preserve(&mut st.runs, insert_pos, inserted_chars);
+            }
+            if added_nl > 0
+                && let Some((a0, a1)) = st.active_lines
+            {
+                if edited_line < a0 {
+                    st.active_lines = Some((a0 + added_nl, a1 + added_nl));
+                } else if edited_line <= a1 {
+                    st.active_lines = Some((a0, a1 + added_nl));
+                }
+            }
+            let non_active_edit =
+                st.enabled && !is_line_expanded(edited_line, st.active_lines, st.find_exposed);
+            (st.enabled, non_active_edit)
+        };
+        if !enabled {
+            return;
+        }
+        if should_refold_edited {
+            // 例如在非活动行一键点击切换任务复选框：立即重应用该行隐藏/遮罩，避免等待 260ms 闪现源码
+            let last_edited = edited_line + added_nl;
+            for line in edited_line..=last_edited {
+                Self::fold_single_line(inner, buffer, line);
+            }
+        }
+        Self::sync_active_lines_inner(inner);
+        Self::queue_draw_inner(inner);
+    }
+
+    fn on_after_delete(inner: &Rc<LivePreviewInner>, buffer: &gtk4::TextBuffer) {
+        let total_chars = buffer.char_count().max(0) as usize;
+        let enabled = {
+            let mut st = inner.state.borrow_mut();
+            st.known_char_count = total_chars;
+            if let Some((del_start, del_end, del_nl)) = st.pending_delete.take() {
+                if total_chars == 0 {
+                    st.runs.clear();
+                    st.active_lines = None;
+                    st.find_exposed = None;
+                    st.folded_any = false;
+                } else {
+                    shift_applied_runs_for_delete(&mut st.runs, del_start, del_end);
+                    if del_nl > 0
+                        && let Some((a0, a1)) = st.active_lines
+                    {
+                        let del_line =
+                            buffer.iter_at_offset(del_start as i32).line().max(0) as usize;
+                        let max_line = buffer.line_count().max(1) as usize - 1;
+                        if del_line < a0 {
+                            let new_a0 = a0.saturating_sub(del_nl).min(max_line);
+                            let new_a1 = a1.saturating_sub(del_nl).min(max_line).max(new_a0);
+                            st.active_lines = Some((new_a0, new_a1));
+                        } else if del_line <= a1 {
+                            let new_a1 = a1.saturating_sub(del_nl).max(a0).min(max_line);
+                            st.active_lines = Some((a0.min(max_line), new_a1));
+                        }
+                    }
+                }
+            }
+            st.enabled
+        };
+        if !enabled {
+            return;
+        }
+        Self::sync_active_lines_inner(inner);
+        Self::queue_draw_inner(inner);
+    }
+
+    fn sync_active_lines_inner(inner: &Rc<LivePreviewInner>) {
+        if inner.reentrant_guard.get() {
+            return;
+        }
+        let Some(buffer) = inner.buffer.upgrade() else {
+            return;
+        };
+        let next = current_active_line_range(&buffer);
+        let (enabled, preedit, prev, exposed) = {
+            let mut st = inner.state.borrow_mut();
+            if !st.enabled {
+                return;
+            }
+            if st.preedit_active {
+                // 输入法组合态期间不折叠任何已展开行，仅确保当前光标行处于展开态
+                let prev = st.active_lines;
+                let expanded_union = match prev {
+                    Some((p0, p1)) => (p0.min(next.0), p1.max(next.1)),
+                    None => next,
+                };
+                st.active_lines = Some(expanded_union);
+                (true, true, prev, st.find_exposed)
+            } else {
+                let prev = st.active_lines;
+                if prev == Some(next) {
+                    return;
+                }
+                st.active_lines = Some(next);
+                (true, false, prev, st.find_exposed)
+            }
+        };
+        if !enabled {
+            return;
+        }
+        inner.reentrant_guard.set(true);
+
+        if preedit {
+            Self::unfold_line_range(inner, &buffer, next.0, next.1);
+            inner.reentrant_guard.set(false);
+            Self::queue_draw_inner(inner);
+            return;
+        }
+
+        let total_lines = buffer.line_count().max(1) as usize;
+        let max_line = total_lines - 1;
+        let (n0, n1) = (next.0.min(max_line), next.1.min(max_line));
+
+        // 1. 展开新进入活动区间的行（大选区 / Ctrl+A 走单次区间 remove_tag 快路径）
+        match prev {
+            None => {
+                Self::unfold_line_range(inner, &buffer, n0, n1);
+            }
+            Some((raw_p0, raw_p1)) => {
+                let p0 = raw_p0.min(max_line);
+                let p1 = raw_p1.min(max_line).max(p0);
+                let next_span = n1.saturating_sub(n0) + 1;
+                if next_span > LARGE_RANGE_LINE_THRESHOLD {
+                    // Ctrl+A 或大跨行选区：单次区间移除标签，避免逐行循环
+                    Self::unfold_line_range(inner, &buffer, n0, n1);
+                } else {
+                    // 仅展开 next \ prev
+                    if n0 < p0 {
+                        let hi = n1.min(p0 - 1);
+                        Self::unfold_line_range(inner, &buffer, n0, hi);
+                    }
+                    if n1 > p1 {
+                        let lo = n0.max(p1 + 1);
+                        Self::unfold_line_range(inner, &buffer, lo, n1);
+                    }
+                }
+
+                // 2. 折叠退出活动区间的行（prev \ next）
+                let mut fold_segments: [(usize, usize); 2] = [(1, 0), (1, 0)];
+                let mut seg_count = 0usize;
+                if p0 < n0 {
+                    let hi = p1.min(n0 - 1);
+                    fold_segments[seg_count] = (p0, hi);
+                    seg_count += 1;
+                }
+                if p1 > n1 {
+                    let lo = p0.max(n1 + 1);
+                    fold_segments[seg_count] = (lo, p1);
+                    seg_count += 1;
+                }
+                for &(f0, f1) in &fold_segments[..seg_count] {
+                    let count = f1.saturating_sub(f0) + 1;
+                    if count > LARGE_RANGE_LINE_THRESHOLD {
+                        Self::fold_line_range_sequential(inner, &buffer, f0, f1);
+                    } else {
+                        for line in f0..=f1 {
+                            if !is_line_expanded(line, Some((n0, n1)), exposed) {
+                                Self::fold_single_line(inner, &buffer, line);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        inner.reentrant_guard.set(false);
+        Self::queue_draw_inner(inner);
+    }
+
+    fn refold_all_non_active(inner: &Rc<LivePreviewInner>) {
+        let Some(buffer) = inner.buffer.upgrade() else {
+            return;
+        };
+        let active = current_active_line_range(&buffer);
+        {
+            let mut st = inner.state.borrow_mut();
+            st.known_char_count = buffer.char_count().max(0) as usize;
+            st.active_lines = Some(active);
+            st.folded_any = true;
+        }
+        Self::clear_all_live_tags(inner, &buffer);
+        let total_lines = buffer.line_count().max(1) as usize;
+        Self::fold_line_range_sequential(inner, &buffer, 0, total_lines - 1);
+    }
+
+    fn refresh_non_active_line_range(
+        inner: &Rc<LivePreviewInner>,
+        buffer: &gtk4::TextBuffer,
+        first_line: usize,
+        last_line: usize,
+    ) {
+        let total_lines = buffer.line_count().max(1) as usize;
+        let f0 = first_line.min(total_lines - 1);
+        let f1 = last_line.min(total_lines - 1);
+        if f1 < f0 {
+            return;
+        }
+        let span = f1 - f0 + 1;
+        let (active, exposed) = {
+            let st = inner.state.borrow();
+            (st.active_lines, st.find_exposed)
+        };
+        if span <= LARGE_RANGE_LINE_THRESHOLD {
+            for line in f0..=f1 {
+                if !is_line_expanded(line, active, exposed) {
+                    Self::fold_single_line(inner, buffer, line);
+                }
+            }
+        } else {
+            Self::fold_line_range_sequential(inner, buffer, f0, f1);
+        }
+    }
+
+    fn clear_all_live_tags(inner: &Rc<LivePreviewInner>, buffer: &gtk4::TextBuffer) {
+        let start = buffer.start_iter();
+        let end = buffer.end_iter();
+        if let Some(tag) = inner.live_hidden.upgrade() {
+            buffer.remove_tag(&tag, &start, &end);
+        }
+        if let Some(tag) = inner.live_masked.upgrade() {
+            buffer.remove_tag(&tag, &start, &end);
+        }
+    }
+
+    fn unfold_line_range(
+        inner: &Rc<LivePreviewInner>,
+        buffer: &gtk4::TextBuffer,
+        first_line: usize,
+        last_line: usize,
+    ) {
+        if last_line < first_line {
+            return;
+        }
+        let total_lines = buffer.line_count().max(1) as usize;
+        let f0 = first_line.min(total_lines - 1);
+        let f1 = last_line.min(total_lines - 1);
+        let Some(start) = buffer.iter_at_line(f0 as i32) else {
+            return;
+        };
+        let Some(mut end) = buffer.iter_at_line(f1 as i32) else {
+            return;
+        };
+        if !end.ends_line() {
+            let _ = end.forward_to_line_end();
+        }
+        if let Some(tag) = inner.live_hidden.upgrade() {
+            buffer.remove_tag(&tag, &start, &end);
+        }
+        if let Some(tag) = inner.live_masked.upgrade() {
+            buffer.remove_tag(&tag, &start, &end);
+        }
+    }
+
+    fn fold_single_line(inner: &Rc<LivePreviewInner>, buffer: &gtk4::TextBuffer, line_idx: usize) {
+        let Some(line_start_iter) = buffer.iter_at_line(line_idx as i32) else {
+            return;
+        };
+        let (line_start, line_end_iter, line_text) =
+            line_text_without_newline(buffer, &line_start_iter);
+        let hidden_tag = inner.live_hidden.upgrade();
+        let masked_tag = inner.live_masked.upgrade();
+        if let Some(ref tag) = hidden_tag {
+            buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
+        }
+        if let Some(ref tag) = masked_tag {
+            buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
+        }
+        if line_text.is_empty() {
+            return;
+        }
+        let line_end = line_start + line_text.chars().count();
+        let plan = {
+            let st = inner.state.borrow();
+            let line_runs = runs_for_line(&st.runs, line_start, line_end);
+            analyze_line_live_preview(line_start, &line_text, line_runs)
+        };
+        apply_line_plan_tags(
+            buffer,
+            &line_start_iter,
+            line_start,
+            &plan,
+            hidden_tag.as_ref(),
+            masked_tag.as_ref(),
+        );
+    }
+
+    /// 顺序单游标扫描折叠区间：避免在大文档初载或大选区收缩时反复调用 `iter_at_line` 与二分查找。
+    fn fold_line_range_sequential(
+        inner: &Rc<LivePreviewInner>,
+        buffer: &gtk4::TextBuffer,
+        first_line: usize,
+        last_line: usize,
+    ) {
+        let total_lines = buffer.line_count().max(1) as usize;
+        let f0 = first_line.min(total_lines - 1);
+        let f1 = last_line.min(total_lines - 1);
+        if f1 < f0 {
+            return;
+        }
+        let Some(mut line_iter) = buffer.iter_at_line(f0 as i32) else {
+            return;
+        };
+        let hidden_tag = inner.live_hidden.upgrade();
+        let masked_tag = inner.live_masked.upgrade();
+        let st = inner.state.borrow();
+        let active = st.active_lines;
+        let exposed = st.find_exposed;
+        let runs = &st.runs;
+        let first_char = line_iter.offset().max(0) as usize;
+        let mut run_cursor = runs.partition_point(|&(_, e, _)| e <= first_char);
+
+        for line_idx in f0..=f1 {
+            let line_start = line_iter.offset().max(0) as usize;
+            let mut line_end_iter = line_iter;
+            if !line_end_iter.ends_line() {
+                let _ = line_end_iter.forward_to_line_end();
+            }
+            let line_end = line_end_iter.offset().max(0) as usize;
+
+            while run_cursor < runs.len() && runs[run_cursor].1 <= line_start {
+                run_cursor += 1;
+            }
+            let mut run_end = run_cursor;
+            while run_end < runs.len() && runs[run_end].0 < line_end {
+                run_end += 1;
+            }
+
+            if !is_line_expanded(line_idx, active, exposed) && line_end > line_start {
+                if let Some(ref tag) = hidden_tag {
+                    buffer.remove_tag(tag, &line_iter, &line_end_iter);
+                }
+                if let Some(ref tag) = masked_tag {
+                    buffer.remove_tag(tag, &line_iter, &line_end_iter);
+                }
+                if run_end > run_cursor {
+                    let line_text = buffer.text(&line_iter, &line_end_iter, true);
+                    let plan = analyze_line_live_preview(
+                        line_start,
+                        line_text.as_str(),
+                        &runs[run_cursor..run_end],
+                    );
+                    apply_line_plan_tags(
+                        buffer,
+                        &line_iter,
+                        line_start,
+                        &plan,
+                        hidden_tag.as_ref(),
+                        masked_tag.as_ref(),
+                    );
+                }
+            }
+
+            if line_idx < f1 && !line_iter.forward_line() {
+                break;
+            }
+        }
+    }
+}
+
+fn apply_line_plan_tags(
+    buffer: &gtk4::TextBuffer,
+    line_start_iter: &gtk4::TextIter,
+    line_start: usize,
+    plan: &LinePreviewPlan,
+    hidden_tag: Option<&gtk4::TextTag>,
+    masked_tag: Option<&gtk4::TextTag>,
+) {
+    if let Some(tag) = hidden_tag {
+        for &(s, e) in &plan.hidden_ranges {
+            if e > s && s >= line_start {
+                let mut si = *line_start_iter;
+                let _ = si.forward_chars((s - line_start) as i32);
+                let mut ei = si;
+                let _ = ei.forward_chars((e - s) as i32);
+                buffer.apply_tag(tag, &si, &ei);
+            }
+        }
+    }
+    if let Some(tag) = masked_tag {
+        for &(s, e) in &plan.masked_ranges {
+            if e > s && s >= line_start {
+                let mut si = *line_start_iter;
+                let _ = si.forward_chars((s - line_start) as i32);
+                let mut ei = si;
+                let _ = ei.forward_chars((e - s) as i32);
+                buffer.apply_tag(tag, &si, &ei);
+            }
+        }
+    }
+}
+
+/// 计算当前光标与选区覆盖的活动物理行闭区间 `(first_line, last_line)`。
+/// 若存在非空选区且末尾恰好落在某行第 0 列，则不误展开下一行。
+pub(crate) fn current_active_line_range(buffer: &gtk4::TextBuffer) -> (usize, usize) {
+    let insert = buffer.iter_at_mark(&buffer.get_insert());
+    let bound = buffer.iter_at_mark(&buffer.selection_bound());
+    let (start, end) = if insert.offset() <= bound.offset() {
+        (insert, bound)
+    } else {
+        (bound, insert)
+    };
+    let first = start.line().max(0) as usize;
+    let last =
+        if end.offset() > start.offset() && end.line_offset() == 0 && end.line() > start.line() {
+            (end.line() - 1).max(0) as usize
+        } else {
+            end.line().max(0) as usize
+        };
+    (first, last.max(first))
+}
+
+pub(crate) fn is_line_expanded(
+    line: usize,
+    active_lines: Option<(usize, usize)>,
+    find_exposed: Option<(usize, usize)>,
+) -> bool {
+    active_lines.is_some_and(|(a, b)| line >= a && line <= b)
+        || find_exposed.is_some_and(|(a, b)| line >= a && line <= b)
+}
+
+pub(crate) fn line_text_without_newline(
+    buffer: &gtk4::TextBuffer,
+    line_start_iter: &gtk4::TextIter,
+) -> (usize, gtk4::TextIter, String) {
+    let line_start = line_start_iter.offset().max(0) as usize;
+    let mut line_end_iter = *line_start_iter;
+    if !line_end_iter.ends_line() {
+        let _ = line_end_iter.forward_to_line_end();
+    }
+    let text = buffer
+        .text(line_start_iter, &line_end_iter, true)
+        .to_string();
+    (line_start, line_end_iter, text)
+}
+
+pub(crate) fn runs_for_line(
+    runs: &[(usize, usize, u32)],
+    line_start: usize,
+    line_end: usize,
+) -> &[(usize, usize, u32)] {
+    if line_end <= line_start || runs.is_empty() {
+        return &[];
+    }
+    let first = runs.partition_point(|&(_, e, _)| e <= line_start);
+    let mut last = first;
+    while last < runs.len() && runs[last].0 < line_end {
+        last += 1;
+    }
+    &runs[first..last]
+}
+
+pub(crate) fn line_is_quote_like(
+    buffer: &gtk4::TextBuffer,
+    runs: &[(usize, usize, u32)],
+    line_idx: usize,
+) -> bool {
+    let Some(start_iter) = buffer.iter_at_line(line_idx as i32) else {
+        return false;
+    };
+    let (line_start, _, line_text) = line_text_without_newline(buffer, &start_iter);
+    if line_text.is_empty() {
+        return false;
+    }
+    let line_end = line_start + line_text.chars().count();
+    let line_runs = runs_for_line(runs, line_start, line_end);
+    let plan = analyze_line_live_preview(line_start, &line_text, line_runs);
+    plan.decoration.is_quote || plan.decoration.is_callout_header
+}
+
+pub(crate) fn line_has_callout_header(
+    buffer: &gtk4::TextBuffer,
+    runs: &[(usize, usize, u32)],
+    line_idx: usize,
+) -> bool {
+    let Some(start_iter) = buffer.iter_at_line(line_idx as i32) else {
+        return false;
+    };
+    let (line_start, _, line_text) = line_text_without_newline(buffer, &start_iter);
+    if line_text.is_empty() {
+        return false;
+    }
+    let line_end = line_start + line_text.chars().count();
+    runs_for_line(runs, line_start, line_end)
+        .iter()
+        .any(|&(_, _, m)| m & MASK_CALLOUT != 0)
+}
+
+/// 文本插入后同步平移实时预览缓存的样式区间（若插入发生在同 mask 区间内，例如替换任务复选框 `[ ]`→`[x]`，保持原 mask 避免闪烁）。
+fn shift_runs_for_insert_preserve(
+    runs: &mut Vec<(usize, usize, u32)>,
+    pos: usize,
+    inserted_chars: usize,
+) {
+    if inserted_chars == 0 {
+        return;
+    }
+    let mut out: Vec<(usize, usize, u32)> = Vec::with_capacity(runs.len() + 1);
+    for (s, e, m) in runs.drain(..) {
+        if e <= pos {
+            push_merged(&mut out, s, e, m);
+        } else if s >= pos {
+            push_merged(&mut out, s + inserted_chars, e + inserted_chars, m);
+        } else {
+            // 插入落在现有 run 内部：切分并留空，交由后续 restyle 刷新
+            push_merged(&mut out, s, pos, m);
+            push_merged(&mut out, pos + inserted_chars, e + inserted_chars, m);
+        }
+    }
+    *runs = out;
+}
+
+fn push_merged(out: &mut Vec<(usize, usize, u32)>, s: usize, e: usize, m: u32) {
+    if e <= s || m == 0 {
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && last.1 == s
+        && last.2 == m
+    {
+        last.1 = e;
+    } else {
+        out.push((s, e, m));
+    }
+}
+
+/// 计算新旧 runs 发生变化的最小字符闭区间 `(min_char, max_char)`，无差异返回 `None`。
+fn diff_runs_char_span(
+    old_runs: &[(usize, usize, u32)],
+    new_runs: &[(usize, usize, u32)],
+) -> Option<(usize, usize)> {
+    let mut prefix = 0usize;
+    let common = old_runs.len().min(new_runs.len());
+    while prefix < common && old_runs[prefix] == new_runs[prefix] {
+        prefix += 1;
+    }
+    if prefix == old_runs.len() && prefix == new_runs.len() {
+        return None;
+    }
+    let mut old_end = old_runs.len();
+    let mut new_end = new_runs.len();
+    while old_end > prefix && new_end > prefix && old_runs[old_end - 1] == new_runs[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
+    for &(s, e, _) in &old_runs[prefix..old_end] {
+        lo = lo.min(s);
+        hi = hi.max(e);
+    }
+    for &(s, e, _) in &new_runs[prefix..new_end] {
+        lo = lo.min(s);
+        hi = hi.max(e);
+    }
+    if lo == usize::MAX {
+        None
+    } else {
+        Some((lo, hi))
+    }
+}
+
+/// 按白名单规则分析单个物理行在非活动态的隐藏/遮罩区间与覆盖层装饰元数据。
+pub fn analyze_line_live_preview(
+    line_start: usize,
+    line_text: &str,
+    line_runs: &[(usize, usize, u32)],
+) -> LinePreviewPlan {
+    let mut plan = LinePreviewPlan::default();
+    if line_text.is_empty() || line_runs.is_empty() {
+        return plan;
+    }
+
+    let chars: Vec<(usize, char)> = line_text.char_indices().collect();
+    let line_len = chars.len();
+    let line_end = line_start + line_len;
+
+    // 裁剪至当前行局部字符坐标 [0..line_len)
+    let mut local_runs: Vec<(usize, usize, u32)> = Vec::with_capacity(line_runs.len());
+    for &(s, e, m) in line_runs {
+        if m == 0 || e <= line_start || s >= line_end {
+            continue;
+        }
+        let ls = s.saturating_sub(line_start);
+        let le = e.min(line_end).saturating_sub(line_start);
+        if le > ls {
+            local_runs.push((ls, le, m));
+        }
+    }
+    if local_runs.is_empty() {
+        return plan;
+    }
+
+    // 围栏/缩进代码块、Frontmatter 整行保留可见
+    if local_runs
+        .iter()
+        .any(|&(_, _, m)| m & PROTECTED_BLOCK_MASK != 0)
+    {
+        return plan;
+    }
+
+    let byte_of = |ci: usize| -> usize {
+        if ci < line_len {
+            chars[ci].0
+        } else {
+            line_text.len()
+        }
+    };
+    let slice_local = |s: usize, e: usize| -> &str { &line_text[byte_of(s)..byte_of(e)] };
+    let mask_at = |ci: usize| -> u32 {
+        for &(rs, re, m) in &local_runs {
+            if ci >= rs && ci < re {
+                return m;
+            }
+            if rs > ci {
+                break;
+            }
+        }
+        0
+    };
+
+    let mut pos = 0usize;
+    let mut inline_end = line_len;
+
+    // 1. 块引用前缀 `> `（支持嵌套 `> > `）
+    while pos < line_len {
+        let mut scan = pos;
+        while scan < line_len && chars[scan].1 == ' ' {
+            scan += 1;
+        }
+        if scan < line_len && chars[scan].1 == '>' {
+            let m = mask_at(scan);
+            if m & MASK_MARKER != 0
+                && m & (PROTECTED_BLOCK_MASK | MASK_COMMENT) == 0
+                && !slice_local(pos, line_len).trim_start().starts_with("<!--")
+            {
+                let mut end = scan + 1;
+                if end < line_len && chars[end].1 == ' ' && (mask_at(end) & MASK_MARKER != 0) {
+                    end += 1;
+                }
+                plan.decoration.is_quote = true;
+                plan.hidden_ranges
+                    .push((line_start + pos, line_start + end));
+                pos = end;
+                continue;
+            }
+        }
+        break;
+    }
+    if !plan.decoration.is_quote && local_runs.iter().any(|&(_, _, m)| m & MASK_QUOTE != 0) {
+        plan.decoration.is_quote = true;
+    }
+
+    // 2. Callout 标题行 `> [!type] Title` / `> [!type]`
+    if pos < line_len && (mask_at(pos) & MASK_CALLOUT != 0) {
+        plan.decoration.is_callout_header = true;
+        let rest = slice_local(pos, line_len);
+        if rest.starts_with("[!")
+            && let Some(close_rel_byte) = rest[2..].find(']')
+        {
+            let close_byte = byte_of(pos) + 2 + close_rel_byte;
+            if let Some(close_ci) = chars.iter().position(|&(b, _)| b == close_byte)
+                && (mask_at(close_ci) & (MASK_CALLOUT | MASK_MARKER)
+                    == (MASK_CALLOUT | MASK_MARKER))
+            {
+                let after_bracket = close_ci + 1;
+                let title_tail = slice_local(after_bracket, line_len);
+                if !title_tail.trim().is_empty() {
+                    let hide_end = if after_bracket < line_len && chars[after_bracket].1 == ' ' {
+                        after_bracket + 1
+                    } else {
+                        after_bracket
+                    };
+                    plan.hidden_ranges
+                        .push((line_start + pos, line_start + hide_end));
+                    pos = hide_end;
+                } else if close_ci > pos + 2 {
+                    plan.hidden_ranges
+                        .push((line_start + pos, line_start + pos + 2));
+                    plan.hidden_ranges
+                        .push((line_start + close_ci, line_start + close_ci + 1));
+                    pos = after_bracket;
+                }
+            }
+        }
+    }
+
+    // 3. 水平分隔线 `---` / `***` / `___`（使用 live_masked 占位，不坍缩行高）
+    let mut has_rule = false;
+    for &(rs, re, m) in &local_runs {
+        if m & MASK_RULE != 0 && re > pos {
+            let s = rs.max(pos);
+            plan.masked_ranges.push((line_start + s, line_start + re));
+            has_rule = true;
+        }
+    }
+    if has_rule {
+        plan.decoration.is_rule = true;
+        return plan;
+    }
+
+    // 4. ATX 标题前缀 `# `..`###### ` 与闭合尾部 ` ##`
+    let heading_level = local_runs
+        .iter()
+        .filter(|&&(rs, re, _)| re > pos && rs < inline_end)
+        .map(|&(_, _, m)| (m >> 24) & 0xff)
+        .find(|&h| (1..=6).contains(&h))
+        .unwrap_or(0);
+    if heading_level == 1 {
+        plan.decoration.is_h1 = true;
+    }
+    if heading_level > 0 {
+        let mut scan = pos;
+        while scan < inline_end && chars[scan].1 == ' ' {
+            scan += 1;
+        }
+        if scan < inline_end
+            && chars[scan].1 == '#'
+            && ((mask_at(scan) >> 24) & 0xff) == heading_level
+            && (mask_at(scan) & MASK_MARKER != 0)
+        {
+            let mut end = scan;
+            while end < inline_end && chars[end].1 == '#' {
+                end += 1;
+            }
+            while end < inline_end
+                && matches!(chars[end].1, ' ' | '\t')
+                && (mask_at(end) & MASK_MARKER != 0)
+            {
+                end += 1;
+            }
+            plan.hidden_ranges
+                .push((line_start + pos, line_start + end));
+            pos = end;
+        }
+        // 闭合尾部 ` ##`
+        let mut tail = inline_end;
+        while tail > pos && matches!(chars[tail - 1].1, ' ' | '\t') {
+            tail -= 1;
+        }
+        let hash_end = tail;
+        while tail > pos && chars[tail - 1].1 == '#' {
+            tail -= 1;
+        }
+        if tail < hash_end
+            && tail > pos
+            && matches!(chars[tail - 1].1, ' ' | '\t')
+            && ((mask_at(tail) >> 24) & 0xff) == heading_level
+            && (mask_at(tail) & MASK_MARKER != 0)
+        {
+            let close_start = tail - 1;
+            plan.hidden_ranges
+                .push((line_start + close_start, line_start + inline_end));
+            inline_end = close_start;
+        }
+    }
+
+    // 5. 无序列表前缀 `- ` / `* ` / `+ ` 与任务列表 `- [ ] ` / `- [x] ` / `- [X] `
+    let mut bullet_pos = pos;
+    while bullet_pos < inline_end && matches!(chars[bullet_pos].1, ' ' | '\t') {
+        bullet_pos += 1;
+    }
+    if bullet_pos + 1 < inline_end
+        && matches!(chars[bullet_pos].1, '-' | '*' | '+')
+        && matches!(chars[bullet_pos + 1].1, ' ' | '\t')
+    {
+        let bm = mask_at(bullet_pos);
+        if bm & MASK_MARKER != 0 && bm & (PROTECTED_BLOCK_MASK | MASK_COMMENT | MASK_RULE) == 0 {
+            let mut after_ws = bullet_pos + 1;
+            while after_ws < inline_end && matches!(chars[after_ws].1, ' ' | '\t') {
+                after_ws += 1;
+            }
+            let is_task_syntax = after_ws + 3 <= inline_end
+                && chars[after_ws].1 == '['
+                && matches!(chars[after_ws + 1].1, ' ' | 'x' | 'X')
+                && chars[after_ws + 2].1 == ']'
+                && (after_ws + 3 == inline_end || matches!(chars[after_ws + 3].1, ' ' | '\t'))
+                && (mask_at(after_ws) & MASK_MARKER != 0);
+
+            if is_task_syntax {
+                let checked = chars[after_ws + 1].1 != ' ';
+                plan.hidden_ranges
+                    .push((line_start + bullet_pos, line_start + after_ws));
+                plan.masked_ranges
+                    .push((line_start + after_ws, line_start + after_ws + 3));
+                plan.decoration.task_box = Some((line_start + after_ws, checked));
+                pos = after_ws + 3;
+            } else {
+                plan.masked_ranges
+                    .push((line_start + bullet_pos, line_start + bullet_pos + 1));
+                plan.decoration.bullet_char = Some(line_start + bullet_pos);
+                pos = after_ws;
+            }
+        }
+    }
+
+    // 6. 行内白名单隐藏：强调/删除线/行内代码/高亮、普通链接 `[text](url)`、双链 `[[target|alias]]`
+    let mut inline_runs: Vec<(usize, usize, u32)> = Vec::new();
+    for &(rs, re, m) in &local_runs {
+        if re <= pos || rs >= inline_end {
+            continue;
+        }
+        let s = rs.max(pos);
+        let e = re.min(inline_end);
+        if e > s {
+            inline_runs.push((s, e, m));
+        }
+    }
+
+    // 6a. 双链别名 `[[target|alias]]` 隐藏 `target|`
+    let mut idx = 0usize;
+    while idx < inline_runs.len() {
+        let (s, e, m) = inline_runs[idx];
+        if (m & MASK_LINK != 0) && (m & MASK_WIKI != 0) && (m & MASK_IMAGE == 0) {
+            let group_start = s;
+            let mut group_end = e;
+            let mut next_idx = idx + 1;
+            while next_idx < inline_runs.len() {
+                let (ns, ne, nm) = inline_runs[next_idx];
+                if ns == group_end
+                    && (nm & MASK_LINK != 0)
+                    && (nm & MASK_WIKI != 0)
+                    && (nm & MASK_IMAGE == 0)
+                {
+                    group_end = ne;
+                    next_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(pipe_local) = find_first_unescaped_pipe(&chars, group_start, group_end)
+                && pipe_local + 1 < group_end
+            {
+                plan.hidden_ranges
+                    .push((line_start + group_start, line_start + pipe_local + 1));
+            }
+            idx = next_idx;
+            continue;
+        }
+        idx += 1;
+    }
+
+    // 6b. 逐个 `MASK_MARKER` 片段剥离受保护词元并按白名单隐藏
+    for i in 0..inline_runs.len() {
+        let (rs, re, m) = inline_runs[i];
+        if m & MASK_MARKER == 0
+            || m & (PROTECTED_BLOCK_MASK | MASK_COMMENT | MASK_RULE | MASK_IMAGE) != 0
+        {
+            continue;
+        }
+        let prev_mask = if i > 0 && inline_runs[i - 1].1 == rs {
+            inline_runs[i - 1].2
+        } else {
+            0
+        };
+        let next_mask = if i + 1 < inline_runs.len() && inline_runs[i + 1].0 == re {
+            inline_runs[i + 1].2
+        } else {
+            0
+        };
+
+        let mut sub_s = rs;
+        let mut sub_e = re;
+
+        // 剥离尾部受保护起始标记（紧邻图片、嵌入、标签、脚注、注释）
+        if next_mask & MASK_IMAGE != 0 {
+            let text = slice_local(sub_s, sub_e);
+            if next_mask & MASK_WIKI != 0 && text.ends_with("![[") {
+                sub_e -= 3;
+            } else if text.ends_with("![") {
+                sub_e -= 2;
+            }
+        } else if next_mask & MASK_TAG != 0 && slice_local(sub_s, sub_e).ends_with('#') {
+            sub_e -= 1;
+        } else if next_mask & MASK_FOOTNOTE != 0 && slice_local(sub_s, sub_e).ends_with("[^") {
+            sub_e -= 2;
+        } else if next_mask & MASK_COMMENT != 0 {
+            let text = slice_local(sub_s, sub_e);
+            if text.ends_with("<!--") {
+                sub_e -= 4;
+            } else if text.ends_with("%%") {
+                sub_e -= 2;
+            }
+        }
+
+        // 剥离头部受保护闭合标记（紧跟图片、嵌入、脚注、注释）
+        if sub_s < sub_e && prev_mask & MASK_IMAGE != 0 {
+            let text = slice_local(sub_s, sub_e);
+            if prev_mask & MASK_WIKI != 0 && text.starts_with("]]") {
+                sub_s += 2;
+            } else if let Some(consumed) = consume_link_closing_chars(&chars, sub_s, sub_e) {
+                sub_s += consumed;
+            }
+        } else if sub_s < sub_e && prev_mask & MASK_FOOTNOTE != 0 {
+            let text = slice_local(sub_s, sub_e);
+            if text.starts_with("]:") {
+                sub_s += 2;
+            } else if text.starts_with(']') {
+                sub_s += 1;
+            }
+        } else if sub_s < sub_e && prev_mask & MASK_COMMENT != 0 {
+            let text = slice_local(sub_s, sub_e);
+            if text.starts_with("-->") {
+                sub_s += 3;
+            } else if text.starts_with("%%") {
+                sub_s += 2;
+            }
+        }
+
+        if sub_s >= sub_e {
+            continue;
+        }
+
+        // 紧跟双链/普通链接的闭合定界符 `]]` / `](url)` / `][ref]`
+        if prev_mask & MASK_LINK != 0 && prev_mask & MASK_IMAGE == 0 {
+            if prev_mask & MASK_WIKI != 0 {
+                if slice_local(sub_s, sub_e).starts_with("]]") {
+                    plan.hidden_ranges
+                        .push((line_start + sub_s, line_start + sub_s + 2));
+                    sub_s += 2;
+                }
+            } else if let Some(consumed) = consume_link_closing_chars(&chars, sub_s, sub_e) {
+                plan.hidden_ranges
+                    .push((line_start + sub_s, line_start + sub_s + consumed));
+                sub_s += consumed;
+            }
+        }
+
+        // 紧邻双链/普通链接的开启定界符 `[[` / `[`
+        if sub_s < sub_e && next_mask & MASK_LINK != 0 && next_mask & MASK_IMAGE == 0 {
+            if next_mask & MASK_WIKI != 0 {
+                if slice_local(sub_s, sub_e).ends_with("[[") {
+                    plan.hidden_ranges
+                        .push((line_start + sub_e - 2, line_start + sub_e));
+                    sub_e -= 2;
+                }
+            } else if slice_local(sub_s, sub_e).ends_with('[')
+                && !slice_local(sub_s, sub_e).ends_with("![")
+            {
+                plan.hidden_ranges
+                    .push((line_start + sub_e - 1, line_start + sub_e));
+                sub_e -= 1;
+            }
+        }
+
+        if sub_s >= sub_e {
+            continue;
+        }
+
+        // 剩余纯行内格式标记符（** / __ / * / _ / ~~ / ` / ==）
+        let combined_neighbor_mask = prev_mask | m | next_mask;
+        let is_pure_inline_delims = (sub_s..sub_e).all(|ci| match chars[ci].1 {
+            '*' | '_' => combined_neighbor_mask & (MASK_STRONG | MASK_EMPHASIS) != 0,
+            '~' => combined_neighbor_mask & MASK_STRIKE != 0,
+            '`' => combined_neighbor_mask & MASK_INLINE_CODE != 0,
+            '=' => combined_neighbor_mask & MASK_HIGHLIGHT != 0,
+            _ => false,
+        });
+        if is_pure_inline_delims {
+            plan.hidden_ranges
+                .push((line_start + sub_s, line_start + sub_e));
+        }
+    }
+
+    normalize_ranges(&mut plan.hidden_ranges);
+    normalize_ranges(&mut plan.masked_ranges);
+    plan
+}
+
+fn find_first_unescaped_pipe(chars: &[(usize, char)], start: usize, end: usize) -> Option<usize> {
+    let mut backslashes = 0usize;
+    for (ci, &(_, ch)) in chars.iter().enumerate().take(end).skip(start) {
+        if ch == '\\' {
+            backslashes += 1;
+        } else {
+            if ch == '|' && backslashes.is_multiple_of(2) {
+                return Some(ci);
+            }
+            backslashes = 0;
+        }
+    }
+    None
+}
+
+/// 解析紧跟链接/图片文本之后的 `](...)` 或 `][...]` 闭合部分，返回消耗字符数。
+fn consume_link_closing_chars(chars: &[(usize, char)], start: usize, end: usize) -> Option<usize> {
+    if start >= end || chars[start].1 != ']' {
+        return None;
+    }
+    if start + 1 >= end {
+        return Some(1);
+    }
+    match chars[start + 1].1 {
+        '(' => {
+            let mut depth = 1usize;
+            let mut escaped = false;
+            let mut ci = start + 2;
+            while ci < end {
+                let ch = chars[ci].1;
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '(' {
+                    depth += 1;
+                } else if ch == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(ci - start + 1);
+                    }
+                }
+                ci += 1;
+            }
+            Some(end - start)
+        }
+        '[' => {
+            let mut ci = start + 2;
+            while ci < end {
+                if chars[ci].1 == ']' {
+                    return Some(ci - start + 1);
+                }
+                ci += 1;
+            }
+            Some(end - start)
+        }
+        _ => Some(1),
+    }
+}
+
+fn normalize_ranges(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        if e <= s {
+            continue;
+        }
+        if let Some(last) = out.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            out.push((s, e));
+        }
+    }
+    *ranges = out;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{Utf16Mapper, task_checkbox_char_toggle_at};
+    use crate::editor::{FindBar, LinkCompletion};
+    use crate::platform::HortusEditHost;
+    use crate::platform::style::{
+        apply_source_styles_diff_timed, create_edit_tag_table, create_tag_table_for_mode,
+        ensure_gtk_test_thread,
+    };
+    use std::sync::{OnceLock, mpsc};
+    use std::time::{Duration, Instant};
+
+    type GtkTestJob = (
+        Box<dyn FnOnce() + Send + 'static>,
+        mpsc::SyncSender<std::thread::Result<()>>,
+    );
+
+    /// 将同一测试进程内全部 Live Preview GTK 单测串行派发至同一个常驻 GTK 主线程，
+    /// 避免 `libtest` 为每个 `#[test]` 新建工作线程导致 `ensure_gtk_test_thread()` 跳过后续用例。
+    fn run_on_gtk_test_thread(name: &'static str, f: impl FnOnce() + Send + 'static) {
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            eprintln!("skipping {name}: headless environment without DISPLAY/WAYLAND_DISPLAY");
+            return;
+        }
+        static WORKER: OnceLock<Option<mpsc::Sender<GtkTestJob>>> = OnceLock::new();
+        if WORKER.get().is_none() && gtk4::is_initialized() && !gtk4::is_initialized_main_thread() {
+            // 若同进程内更早的非 Live Preview 测试已在一次性 libtest 线程初始化过 GTK，避免跨线程崩溃。
+            if !ensure_gtk_test_thread() {
+                eprintln!("skipping {name}: GTK already bound to another libtest thread");
+                return;
+            }
+        }
+        let tx_opt = WORKER.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<GtkTestJob>();
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
+            std::thread::Builder::new()
+                .name("hortus-live-preview-gtk-test".into())
+                .spawn(move || {
+                    let ok = ensure_gtk_test_thread();
+                    let _ = ready_tx.send(ok);
+                    if !ok {
+                        return;
+                    }
+                    while let Ok((job, done_tx)) = rx.recv() {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                        let _ = done_tx.send(res);
+                    }
+                })
+                .ok()?;
+            if ready_rx.recv().ok() == Some(true) {
+                Some(tx)
+            } else {
+                None
+            }
+        });
+        let Some(tx) = tx_opt else {
+            eprintln!("skipping {name}: GTK worker failed to initialize");
+            return;
+        };
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        tx.send((Box::new(f), done_tx))
+            .expect("GTK test worker channel closed");
+        match done_rx.recv().expect("GTK test worker dropped") {
+            Ok(()) => eprintln!("PASS [non-skipped]: {name}"),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// 使用真实 Rust 内核 `DocumentSession::source_styles` 计算整篇文档的字符级 runs。
+    fn kernel_runs_for_markdown(filename: &str, content: &str) -> Vec<(usize, usize, u32)> {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("TargetNote.md"), "# TargetNote\n").unwrap();
+        std::fs::write(vault.join(filename), content).unwrap();
+
+        let core = hortus_ffi::WorkspaceCore::in_directories(
+            tmp.path().join("cfg").to_string_lossy().into_owned(),
+            tmp.path().join("cache").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let root = vault.to_string_lossy().into_owned();
+        let _handle = core.open_vault(root.clone()).unwrap();
+        let session = core.open_document(root, filename.to_string()).unwrap();
+        let styles = session.source_styles(u64::MAX, true).unwrap();
+
+        let table = create_edit_tag_table();
+        let buffer = gtk4::TextBuffer::new(Some(&table));
+        buffer.set_text(content);
+        let mapper = Utf16Mapper::new(content);
+        let mut applied = Vec::new();
+        let _ = apply_source_styles_diff_timed(&buffer, &mapper, &styles.packed_runs, &mut applied);
+        applied
+    }
+
+    fn setup_live_preview_harness(
+        text: &str,
+        runs: &[(usize, usize, u32)],
+        enabled: bool,
+    ) -> (
+        gtk4::TextBuffer,
+        gtk4::TextView,
+        gtk4::ScrolledWindow,
+        gtk4::DrawingArea,
+        LivePreviewController,
+    ) {
+        let table = create_edit_tag_table();
+        let buffer = gtk4::TextBuffer::new(Some(&table));
+        buffer.set_enable_undo(true);
+        buffer.set_text(text);
+        let view = gtk4::TextView::with_buffer(&buffer);
+        view.set_editable(true);
+        let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+        let area = gtk4::DrawingArea::new();
+        area.set_can_target(false);
+        area.set_focusable(false);
+        let ctrl = LivePreviewController::new();
+        ctrl.bind(&view, &buffer, &area, &scrolled);
+        ctrl.set_runs(runs);
+        ctrl.set_enabled(enabled);
+        (buffer, view, scrolled, area, ctrl)
+    }
+
+    fn line_visible_and_masked_text(
+        buffer: &gtk4::TextBuffer,
+        line_idx: i32,
+    ) -> (String, String, String) {
+        let start = buffer.iter_at_line(line_idx).unwrap();
+        let mut end = start;
+        if !end.ends_line() {
+            let _ = end.forward_to_line_end();
+        }
+        let raw = buffer.text(&start, &end, true).to_string();
+        let visible = buffer.text(&start, &end, false).to_string();
+        let masked_tag = buffer.tag_table().lookup("live_masked").unwrap();
+        let mut masked_chars = String::new();
+        let mut it = start;
+        while it.offset() < end.offset() {
+            if it.has_tag(&masked_tag) {
+                masked_chars.push(it.char());
+            }
+            if !it.forward_char() {
+                break;
+            }
+        }
+        (raw, visible, masked_chars)
+    }
+
+    #[test]
+    fn live_preview_01_whitelist_hiding_and_preserved_constructs() {
+        run_on_gtk_test_thread(
+            "live_preview_01_whitelist_hiding_and_preserved_constructs",
+            || {
+                let doc = concat!(
+                    "---\n",
+                    "title: Frontmatter\n",
+                    "---\n",
+                    "# 主标题 ##\n",
+                    "## 二级标题\n",
+                    "正文 **粗体** __粗体二__ *斜体* _斜体二_ ~~删除~~ `code` ``code `in` `` ==高亮== 结束\n",
+                    "普通链接 [Hortus 官网](https://hortus.example/docs) 与双链 [[TargetNote]] 及 [[TargetNote|自定义别名]]\n",
+                    "> 普通引用内容\n",
+                    "\n",
+                    "> [!tip] 实用提示\n",
+                    "\n",
+                    "> [!warning]\n",
+                    "---\n",
+                    "- 无序项一\n",
+                    "  * 嵌套无序项\n",
+                    "+ 加号无序项\n",
+                    "- [ ] 待办任务\n",
+                    "* [x] 已完成任务\n",
+                    "+ [X] 大写勾选\n",
+                    "1. 有序列表项一\n",
+                    "2) 有序列表项二\n",
+                    "```rust\n",
+                    "let x = **not_bold**;\n",
+                    "```\n",
+                    "%% 块内注释 %% 与 <!-- HTML 注释 -->\n",
+                    "图片 ![配图说明](assets/demo.png) 与嵌入 ![[TargetNote]]\n",
+                    "末尾活动行\n",
+                );
+
+                let runs = kernel_runs_for_markdown("sample.md", doc);
+                let (buffer, _view, _scrolled, _area, ctrl) =
+                    setup_live_preview_harness(doc, &runs, true);
+                // 将光标置于最后一行（“末尾活动行”），其余所有行均处于非活动折叠态
+                let last_line = buffer.line_count() - 2;
+                let cur = buffer.iter_at_line(last_line).unwrap();
+                buffer.place_cursor(&cur);
+                assert_eq!(
+                    ctrl.active_lines(),
+                    Some((last_line as usize, last_line as usize))
+                );
+
+                // Frontmatter（行 0..=2）必须完整可见
+                for line in 0..=2 {
+                    let (raw, vis, masked) = line_visible_and_masked_text(&buffer, line);
+                    assert_eq!(
+                        vis, raw,
+                        "frontmatter line {line} must remain fully visible"
+                    );
+                    assert!(
+                        masked.is_empty(),
+                        "frontmatter line {line} must not be masked"
+                    );
+                }
+
+                // H1 带闭合 ##（行 3）与 H2（行 4）：隐藏 `# ` 与 ` ##`
+                let (_, vis_h1, masked_h1) = line_visible_and_masked_text(&buffer, 3);
+                assert_eq!(vis_h1, "主标题");
+                assert!(masked_h1.is_empty());
+                let (_, vis_h2, _) = line_visible_and_masked_text(&buffer, 4);
+                assert_eq!(vis_h2, "二级标题");
+
+                // 行内格式（行 5）：隐藏 ** / __ / * / _ / ~~ / ` / `` / ==
+                let (_, vis_inline, _) = line_visible_and_masked_text(&buffer, 5);
+                assert_eq!(
+                    vis_inline,
+                    "正文 粗体 粗体二 斜体 斜体二 删除 code code `in`  高亮 结束"
+                );
+
+                // 普通链接与双链/别名双链（行 6）：隐藏 [ / ](url) / [[ / ]] / TargetNote|
+                let (_, vis_links, _) = line_visible_and_masked_text(&buffer, 6);
+                assert_eq!(
+                    vis_links,
+                    "普通链接 Hortus 官网 与双链 TargetNote 及 自定义别名"
+                );
+
+                // 引用（行 7）与 Callout（行 9 有标题、行 11 无标题保留类型词）
+                let (_, vis_quote, _) = line_visible_and_masked_text(&buffer, 7);
+                assert_eq!(vis_quote, "普通引用内容");
+                let (_, vis_callout_title, _) = line_visible_and_masked_text(&buffer, 9);
+                assert_eq!(vis_callout_title, "实用提示");
+                let (_, vis_callout_empty, _) = line_visible_and_masked_text(&buffer, 11);
+                assert_eq!(vis_callout_empty, "warning");
+
+                // 水平分隔线（行 12）：使用 live_masked 占位，绝不用 live_hidden 坍缩行高
+                let (raw_hr, vis_hr, masked_hr) = line_visible_and_masked_text(&buffer, 12);
+                assert_eq!(
+                    vis_hr, raw_hr,
+                    "horizontal rule must use live_masked, not live_hidden"
+                );
+                assert_eq!(masked_hr, "---");
+
+                // 无序列表（行 13, 14, 15）：仅遮罩单个 - / * / +，保留缩进与空格
+                for (line, expected_sym) in [(13, "-"), (14, "*"), (15, "+")] {
+                    let (raw, vis, masked) = line_visible_and_masked_text(&buffer, line);
+                    assert_eq!(
+                        vis, raw,
+                        "unordered list line {line} keeps width/indent via live_masked"
+                    );
+                    assert_eq!(masked, expected_sym);
+                }
+
+                // 任务列表（行 16, 17, 18）：隐藏 `- ` / `* ` / `+ `，遮罩 `[ ]` / `[x]` / `[X]`
+                let (_, vis_t1, masked_t1) = line_visible_and_masked_text(&buffer, 16);
+                assert_eq!(vis_t1, "[ ] 待办任务");
+                assert_eq!(masked_t1, "[ ]");
+                let (_, vis_t2, masked_t2) = line_visible_and_masked_text(&buffer, 17);
+                assert_eq!(vis_t2, "[x] 已完成任务");
+                assert_eq!(masked_t2, "[x]");
+                let (_, vis_t3, masked_t3) = line_visible_and_masked_text(&buffer, 18);
+                assert_eq!(vis_t3, "[X] 大写勾选");
+                assert_eq!(masked_t3, "[X]");
+
+                // 明确保留可见项：有序列表（行 19, 20）、围栏代码块（行 21..=23）、注释（行 24）、图片与嵌入（行 25）
+                for line in 19..=25 {
+                    let (raw, vis, masked) = line_visible_and_masked_text(&buffer, line);
+                    assert_eq!(
+                        vis, raw,
+                        "preserved line {line} ({raw}) must remain 100% visible"
+                    );
+                    assert!(
+                        masked.is_empty(),
+                        "preserved line {line} ({raw}) must not be masked (got {masked:?})"
+                    );
+                }
+
+                // 独立 .mmd 文件豁免：set_enabled(false) 后全篇零 live_hidden / live_masked
+                ctrl.set_enabled(false);
+                assert!(!ctrl.is_enabled());
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+                    doc
+                );
+                ctrl.teardown();
+            },
+        );
+    }
+
+    #[test]
+    fn live_preview_02_one_mib_line_switch_is_o1_and_fast() {
+        run_on_gtk_test_thread("live_preview_02_one_mib_line_switch_is_o1_and_fast", || {
+            let unit = "## 小节标题\n正文 **粗体** 与 [文档](https://example.org/long) 及 [[Target|别名]]\n- 无序项\n- [ ] 待办\n---\n\n";
+            let mut doc = String::with_capacity(1024 * 1024 + unit.len());
+            while doc.len() < 1024 * 1024 {
+                doc.push_str(unit);
+            }
+            // 构造每行真实的掩码 runs（避免 1 MiB 额外临时盘 I/O，直接用内核等价模式验证切行 O(1)）
+            let mut runs = Vec::new();
+            let mut ch_off = 0usize;
+            for line in doc.split_inclusive('\n') {
+                let len = line.chars().count();
+                if line.starts_with("## ") {
+                    runs.push((ch_off, ch_off + 3, (2u32 << 24) | MASK_MARKER));
+                    runs.push((ch_off + 3, ch_off + len.saturating_sub(1), 2u32 << 24));
+                } else if line.starts_with("- [ ] ") {
+                    runs.push((ch_off, ch_off + 5, MASK_MARKER));
+                } else if line.starts_with("- ") {
+                    runs.push((ch_off, ch_off + 2, MASK_MARKER));
+                } else if line.starts_with("---") {
+                    runs.push((ch_off, ch_off + 3, MASK_RULE | MASK_MARKER));
+                }
+                ch_off += len;
+            }
+
+            let (buffer, _view, _scrolled, _area, ctrl) =
+                setup_live_preview_harness(&doc, &runs, true);
+            let total_lines = buffer.line_count() as usize;
+            assert!(total_lines > 8_000, "1 MiB doc should have >8000 lines");
+
+            let targets = [0, 4000, 12, 7500, 7501, 2, 6000, 100, 5000, 1];
+            let started = Instant::now();
+            let mut switches = 0usize;
+            for _ in 0..5 {
+                for &line in &targets {
+                    let target = line.min(total_lines - 1) as i32;
+                    let it = buffer.iter_at_line(target).unwrap();
+                    buffer.place_cursor(&it);
+                    switches += 1;
+                }
+            }
+            let elapsed = started.elapsed();
+            let avg_us = elapsed.as_micros() as u64 / switches as u64;
+            eprintln!(
+                "1 MiB live-preview line switches: count={switches} total={}us avg={avg_us}us",
+                elapsed.as_micros()
+            );
+            assert!(
+                avg_us < 2_500,
+                "O(1) line switch avg {avg_us}us exceeded 2.5ms budget"
+            );
+            // 核验最后停留在第 1 行：第 0 行（## 小节标题）已折叠，第 1 行展开
+            let (_, vis_line0, _) = line_visible_and_masked_text(&buffer, 0);
+            assert_eq!(vis_line0, "小节标题");
+            let (raw_line1, vis_line1, _) = line_visible_and_masked_text(&buffer, 1);
+            assert_eq!(vis_line1, raw_line1);
+            ctrl.teardown();
+        });
+    }
+
+    #[test]
+    fn live_preview_03_multiline_selection_and_ctrl_a_copy_raw_markdown() {
+        run_on_gtk_test_thread(
+            "live_preview_03_multiline_selection_and_ctrl_a_copy_raw_markdown",
+            || {
+                let mut doc = String::from(
+                    "# 标题\n**粗体** 与 [链接](https://hortus.example)\n- [ ] 任务\n[[TargetNote|别名]]\n",
+                );
+                for i in 0..90 {
+                    doc.push_str(&format!("- 列表项 **{i}**\n"));
+                }
+                let runs = kernel_runs_for_markdown("sel.md", &doc);
+                let (buffer, _view, _scrolled, _area, ctrl) =
+                    setup_live_preview_harness(&doc, &runs, true);
+
+                // 1. 选区末尾恰好落在下一行第 0 列：绝不误展开下一行
+                let s0 = buffer.iter_at_line(0).unwrap();
+                let e1_col0 = buffer.iter_at_line(1).unwrap();
+                buffer.select_range(&s0, &e1_col0);
+                assert_eq!(ctrl.active_lines(), Some((0, 0)));
+                let (_, vis_l1, _) = line_visible_and_masked_text(&buffer, 1);
+                assert_eq!(
+                    vis_l1, "粗体 与 链接",
+                    "line 1 must remain folded when selection ends at col 0"
+                );
+
+                // 2. 跨行选区（行 1..=3）：所选范围内所有隐藏标记展开，可见文本 100% 等于原始 Markdown
+                let s1 = buffer.iter_at_line(1).unwrap();
+                let mut e3 = buffer.iter_at_line(3).unwrap();
+                let _ = e3.forward_to_line_end();
+                buffer.select_range(&s1, &e3);
+                assert_eq!(ctrl.active_lines(), Some((1, 3)));
+                assert_eq!(
+                    buffer.text(&s1, &e3, false),
+                    buffer.text(&s1, &e3, true),
+                    "multiline selection visible text must equal raw Markdown source"
+                );
+
+                // 3. Ctrl+A 全选（>64 行走单次区间 remove_tag 快路径）：全篇零隐藏，复制得 100% 源码
+                let all_s = buffer.start_iter();
+                let all_e = buffer.end_iter();
+                buffer.select_range(&all_s, &all_e);
+                assert_eq!(
+                    buffer.text(&all_s, &all_e, false),
+                    doc,
+                    "Ctrl+A selection must expose 100% raw Markdown source"
+                );
+
+                // 4. 收缩选区回第 0 行：非活动行重新折叠
+                buffer.place_cursor(&all_s);
+                let (_, vis_l3, _) = line_visible_and_masked_text(&buffer, 3);
+                assert_eq!(vis_l3, "别名");
+                ctrl.teardown();
+            },
+        );
+    }
+
+    #[test]
+    fn live_preview_04_line_switch_and_restyle_preserve_native_undo_stack() {
+        run_on_gtk_test_thread(
+            "live_preview_04_line_switch_and_restyle_preserve_native_undo_stack",
+            || {
+                let initial = "# Title\n\n**Bold** paragraph\n";
+                let runs = kernel_runs_for_markdown("undo.md", initial);
+                let (buffer, _view, _scrolled, _area, ctrl) =
+                    setup_live_preview_harness(initial, &runs, true);
+                // 重置初始撤销基线
+                buffer.set_enable_undo(false);
+                buffer.set_enable_undo(true);
+
+                // 在第 2 行执行用户编辑
+                let mut end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                buffer.begin_user_action();
+                buffer.insert(&mut end, "Added **text**\n");
+                buffer.end_user_action();
+                assert!(buffer.can_undo());
+
+                // 移走光标（触发折叠）→ 刷新 runs → 移回光标（触发展开）
+                buffer.place_cursor(&buffer.start_iter());
+                let updated = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                let updated_runs = kernel_runs_for_markdown("undo.md", &updated);
+                ctrl.set_runs(&updated_runs);
+                buffer.place_cursor(&buffer.end_iter());
+
+                assert!(
+                    buffer.can_undo(),
+                    "live preview fold/unfold/restyle must never clear GTK undo stack"
+                );
+                buffer.undo();
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    initial
+                );
+                assert!(buffer.can_redo());
+                buffer.redo();
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    updated
+                );
+                ctrl.teardown();
+            },
+        );
+    }
+
+    #[test]
+    fn live_preview_05_findbar_reveals_hidden_url_and_replaces_precisely() {
+        run_on_gtk_test_thread(
+            "live_preview_05_findbar_reveals_hidden_url_and_replaces_precisely",
+            || {
+                let doc = concat!(
+                    "光标停在首行\n",
+                    "参考 [开发文档](https://secret-host.example/guide) 详情\n",
+                    "另一处 **secret-host** 标记\n",
+                );
+                let runs = kernel_runs_for_markdown("find.md", doc);
+                let (buffer, view, _scrolled, _area, ctrl) =
+                    setup_live_preview_harness(doc, &runs, true);
+                buffer.place_cursor(&buffer.start_iter());
+
+                // 确认第 1 行初始处于折叠态（URL 被隐藏）
+                let (_, vis_before, _) = line_visible_and_masked_text(&buffer, 1);
+                assert_eq!(vis_before, "参考 开发文档 详情");
+
+                let find = FindBar::new();
+                find.set_on_reveal_match(ctrl.reveal_match_callback());
+                find.bind(&view, &buffer, true);
+                find.open(true);
+                find.set_query("secret-host");
+
+                // 查找命中隐藏 URL 后，第 1 行自动展开使 find_current 清晰可见
+                let (raw_l1, vis_after_find, _) = line_visible_and_masked_text(&buffer, 1);
+                assert_eq!(
+                    vis_after_find, raw_l1,
+                    "FindBar match inside hidden URL must automatically expand line 1"
+                );
+                let cur_tag = buffer.tag_table().lookup("find_current").unwrap();
+                let url_off = doc.find("secret-host").unwrap();
+                let url_char = doc[..url_off].chars().count() as i32;
+                assert!(
+                    buffer.iter_at_offset(url_char).has_tag(&cur_tag),
+                    "find_current must land on exact hidden URL char offset"
+                );
+
+                // 跳转到下一个命中（行 2）：行 2 展开且行 1 自动恢复折叠，再跳回行 1
+                find.next();
+                let (raw_l2, vis_l2, _) = line_visible_and_masked_text(&buffer, 2);
+                assert_eq!(vis_l2, raw_l2, "next() match on line 2 must expand line 2");
+                let (_, vis_l1_refolded, _) = line_visible_and_masked_text(&buffer, 1);
+                assert_eq!(vis_l1_refolded, "参考 开发文档 详情");
+                find.next(); // 回到第 1 个命中
+
+                // 单次替换精准修改隐藏 URL，不偏位
+                find.set_replacement("public-host");
+                find.replace_current();
+                let after_one = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert!(after_one.contains("[开发文档](https://public-host.example/guide)"));
+                assert!(after_one.contains("**secret-host**"));
+
+                // 全部替换精准替换剩余命中
+                find.replace_all();
+                let after_all = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert!(!after_all.contains("secret-host"));
+                assert_eq!(after_all.matches("public-host").count(), 2);
+
+                // 关闭查找条后重新同步 runs，非活动行恢复折叠
+                let new_runs = kernel_runs_for_markdown("find.md", &after_all);
+                ctrl.set_runs(&new_runs);
+                find.close();
+                let (_, vis_after_close, _) = line_visible_and_masked_text(&buffer, 1);
+                assert_eq!(vis_after_close, "参考 开发文档 详情");
+
+                find.teardown();
+                ctrl.teardown();
+            },
+        );
+    }
+
+    #[test]
+    fn live_preview_06_link_completion_offsets_stay_exact_after_hidden_markers() {
+        run_on_gtk_test_thread(
+            "live_preview_06_link_completion_offsets_stay_exact_after_hidden_markers",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("TargetNote.md"), "# TargetNote\n").unwrap();
+
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle = core
+                    .open_vault(vault.to_string_lossy().into_owned())
+                    .unwrap();
+                handle.update_search_index(vec!["TargetNote.md".into()], vec![]);
+
+                let initial = concat!(
+                    "# 标题\n",
+                    "前文 **加粗** [链接](https://very-long-hidden-url.example/a/b/c) [[TargetNote|别名]]\n",
+                    "见 [[Tar",
+                );
+                let runs = kernel_runs_for_markdown("comp.md", initial);
+
+                let win = gtk4::Window::builder()
+                    .default_width(520)
+                    .default_height(260)
+                    .build();
+                let overlay = gtk4::Overlay::new();
+                let table = create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_text(initial);
+                let view = gtk4::TextView::with_buffer(&buffer);
+                view.set_editable(true);
+                let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+                let area = gtk4::DrawingArea::new();
+                area.set_can_target(false);
+                area.set_focusable(false);
+                overlay.set_child(Some(&scrolled));
+                overlay.add_overlay(&area);
+                win.set_child(Some(&overlay));
+                win.present();
+                view.grab_focus();
+
+                let ctx = glib::MainContext::default();
+                let ready = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < ready {
+                    if view.is_mapped() && view.has_focus() {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+
+                let ctrl = LivePreviewController::new();
+                ctrl.bind(&view, &buffer, &area, &scrolled);
+                let end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                ctrl.set_runs(&runs);
+                ctrl.set_enabled(true);
+
+                // 验证前文确实存在 live_hidden 隐藏字符（可见文本严格短于原始源码）
+                let visible_len = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                    .chars()
+                    .count();
+                let raw_len = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .chars()
+                    .count();
+                assert!(
+                    visible_len < raw_len,
+                    "preceding lines must have hidden markers (vis={visible_len}, raw={raw_len})"
+                );
+
+                let completion = LinkCompletion::new();
+                completion.set_handle(handle);
+                completion.bind(&view, &buffer, &overlay);
+                // 追加一个字符 `g` 触发真实 `buffer::changed` 补全流
+                let mut end = buffer.end_iter();
+                buffer.insert(&mut end, "g");
+
+                let wait_items = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < wait_items {
+                    if completion.item_count() > 0 {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(completion.item_count() > 0, "completion items should load");
+                completion.accept_selected();
+
+                let result = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert!(
+                    result.ends_with("\n见 [[TargetNote]]"),
+                    "completion after hidden markers drifted: {result:?}"
+                );
+                assert!(result.starts_with(
+                    "# 标题\n前文 **加粗** [链接](https://very-long-hidden-url.example/a/b/c)"
+                ));
+
+                completion.teardown();
+                ctrl.teardown();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn live_preview_07_preedit_active_keeps_cursor_line_expanded() {
+        run_on_gtk_test_thread(
+            "live_preview_07_preedit_active_keeps_cursor_line_expanded",
+            || {
+                let doc = "# 标题\n**粗体行**\n第三行\n";
+                let runs = kernel_runs_for_markdown("ime.md", doc);
+                let (buffer, _view, _scrolled, _area, ctrl) =
+                    setup_live_preview_harness(doc, &runs, true);
+
+                let line1 = buffer.iter_at_line(1).unwrap();
+                buffer.place_cursor(&line1);
+                let (raw_l1, vis_l1, _) = line_visible_and_masked_text(&buffer, 1);
+                assert_eq!(vis_l1, raw_l1);
+
+                // fcitx5 preedit 激活期间，不误折叠当前行
+                ctrl.set_preedit_active(true);
+                let line2 = buffer.iter_at_line(2).unwrap();
+                buffer.place_cursor(&line2);
+                let (_, vis_l1_during_preedit, _) = line_visible_and_masked_text(&buffer, 1);
+                assert_eq!(
+                    vis_l1_during_preedit, raw_l1,
+                    "active line must not fold while preedit_active == true"
+                );
+
+                // preedit 结束后恢复正常按行折叠
+                ctrl.set_preedit_active(false);
+                let (_, vis_l1_after, _) = line_visible_and_masked_text(&buffer, 1);
+                assert_eq!(vis_l1_after, "粗体行");
+                ctrl.teardown();
+            },
+        );
+    }
+
+    #[test]
+    fn live_preview_08_inactive_task_checkbox_click_toggles_directly() {
+        run_on_gtk_test_thread(
+            "live_preview_08_inactive_task_checkbox_click_toggles_directly",
+            || {
+                let doc = "# 清单\n- [ ] 待办甲\n* [x] 已办乙\n+ [ ] 待办丙\n";
+                let runs = kernel_runs_for_markdown("tasks.md", doc);
+
+                let win = gtk4::Window::builder()
+                    .default_width(520)
+                    .default_height(260)
+                    .build();
+                let overlay = gtk4::Overlay::new();
+                let table = create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_text(doc);
+                let view = gtk4::TextView::with_buffer(&buffer);
+                view.set_editable(true);
+                let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+                let area = gtk4::DrawingArea::new();
+                area.set_can_target(false);
+                area.set_focusable(false);
+                overlay.set_child(Some(&scrolled));
+                overlay.add_overlay(&area);
+                win.set_child(Some(&overlay));
+                win.present();
+
+                let ctx = glib::MainContext::default();
+                let ready = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < ready {
+                    if view.is_mapped() && view.height() > 50 {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+
+                let ctrl = LivePreviewController::new();
+                ctrl.bind(&view, &buffer, &area, &scrolled);
+                buffer.place_cursor(&buffer.start_iter()); // 光标停在第 0 行，任务行 1..=3 均为非活动行
+                ctrl.set_runs(&runs);
+                ctrl.set_enabled(true);
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+
+                // 计算非活动第 1 行渲染复选框 `[ ]` 的控件坐标并执行命中检测（GTK4 按行首可见缩进偏移定位）
+                let line1_start = buffer.iter_at_line(1).unwrap().offset() as usize;
+                let box_iter = buffer.iter_at_offset(line1_start as i32);
+                let box_rect = view.iter_location(&box_iter);
+                let (wx, wy) = view.buffer_to_window_coords(
+                    gtk4::TextWindowType::Widget,
+                    box_rect.x() + 4,
+                    box_rect.y() + box_rect.height() / 2,
+                );
+                let hit = ctrl.hit_test_task_checkbox(f64::from(wx), f64::from(wy));
+                assert_eq!(
+                    hit,
+                    Some(line1_start + 2),
+                    "must hit rendered checkbox on inactive line 1"
+                );
+
+                // 模拟一键点击切换（不移动光标、不展开第 1 行源码）
+                let raw_now = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                let (s_ch, e_ch, rep) =
+                    task_checkbox_char_toggle_at(&raw_now, hit.unwrap()).unwrap();
+                let mut s_it = buffer.iter_at_offset(s_ch as i32);
+                let mut e_it = buffer.iter_at_offset(e_ch as i32);
+                buffer.begin_user_action();
+                buffer.delete(&mut s_it, &mut e_it);
+                buffer.insert(&mut s_it, rep);
+                buffer.end_user_action();
+
+                let after_toggle = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert!(after_toggle.contains("\n- [x] 待办甲\n"));
+                assert_eq!(
+                    ctrl.active_lines(),
+                    Some((0, 0)),
+                    "clicking inactive checkbox must not move cursor away from line 0"
+                );
+                let (_, vis_l1, masked_l1) = line_visible_and_masked_text(&buffer, 1);
+                assert_eq!(vis_l1, "[x] 待办甲");
+                assert_eq!(masked_l1, "[x]");
+
+                // 活动行复选框同样可点击命中并切回 `[ ]`
+                let line1_it = buffer.iter_at_line(1).unwrap();
+                buffer.place_cursor(&line1_it);
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                let active_box_rect =
+                    view.iter_location(&buffer.iter_at_offset((line1_start + 2) as i32));
+                let (ax, ay) = view.buffer_to_window_coords(
+                    gtk4::TextWindowType::Widget,
+                    active_box_rect.x() + 4,
+                    active_box_rect.y() + active_box_rect.height() / 2,
+                );
+                let hit_active = ctrl.hit_test_task_checkbox(f64::from(ax), f64::from(ay));
+                assert_eq!(hit_active, Some(line1_start + 2));
+
+                ctrl.teardown();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn live_preview_09_edit_tag_table_has_zero_margins_and_valid_priorities() {
+        run_on_gtk_test_thread(
+            "live_preview_09_edit_tag_table_has_zero_margins_and_valid_priorities",
+            || {
+                for is_dark in [false, true] {
+                    let table = create_tag_table_for_mode(is_dark, false);
+                    let mut checked = 0usize;
+                    table.foreach(|tag| {
+                        checked += 1;
+                        let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
+                        assert!(
+                            !tag.property::<bool>("left-margin-set"),
+                            "F03 violation: edit tag '{name}' must not set left_margin"
+                        );
+                        assert!(
+                            !tag.property::<bool>("right-margin-set"),
+                            "F03 violation: edit tag '{name}' must not set right_margin"
+                        );
+                    });
+                    assert!(checked >= 20);
+
+                    let live_hidden = table.lookup("live_hidden").expect("live_hidden missing");
+                    let live_masked = table.lookup("live_masked").expect("live_masked missing");
+                    let find_match = table.lookup("find_match").expect("find_match missing");
+                    let find_current = table.lookup("find_current").expect("find_current missing");
+                    let marker = table.lookup("marker").expect("marker missing");
+                    let link = table.lookup("link").expect("link missing");
+
+                    assert!(live_hidden.is_invisible());
+                    assert!(live_hidden.priority() < find_match.priority());
+                    assert!(live_masked.priority() < find_match.priority());
+                    assert!(find_match.priority() < find_current.priority());
+                    assert!(live_masked.priority() > marker.priority());
+                    assert!(live_masked.priority() > link.priority());
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn live_preview_10_controller_and_overlay_drop_without_reference_cycle() {
+        run_on_gtk_test_thread(
+            "live_preview_10_controller_and_overlay_drop_without_reference_cycle",
+            || {
+                let table = create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_text("# Title\n- [ ] Item\n");
+                let view = gtk4::TextView::with_buffer(&buffer);
+                let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+                let host = HortusEditHost::new();
+                host.set_child(Some(&scrolled));
+                host.set_edit_view(Some(&view));
+                let overlay = gtk4::Overlay::new();
+                overlay.set_child(Some(&host));
+                let area = gtk4::DrawingArea::new();
+                area.set_can_target(false);
+                area.set_focusable(false);
+                overlay.add_overlay(&area);
+
+                let ctrl = LivePreviewController::new();
+                ctrl.bind(&view, &buffer, &area, &scrolled);
+                let find = FindBar::new();
+                find.set_on_reveal_match(ctrl.reveal_match_callback());
+                find.bind(&view, &buffer, true);
+
+                let weak = Rc::downgrade(&ctrl.inner);
+                assert_eq!(ctrl.weak_strong_count(), 1);
+                assert_eq!(weak.strong_count(), 1);
+
+                find.teardown();
+                ctrl.teardown();
+                host.clear_timers();
+                drop(find);
+                drop(ctrl);
+                assert_eq!(
+                    weak.strong_count(),
+                    0,
+                    "LivePreviewController leaked via signal/overlay reference cycle"
+                );
+            },
+        );
+    }
+}
