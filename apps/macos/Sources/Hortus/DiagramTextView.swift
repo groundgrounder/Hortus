@@ -76,6 +76,7 @@ struct NoteText: NSViewRepresentable {
     var knowledgeHandle: VaultHandle? = nil
     var knowledgeLocked = false
     var openLink: ((String, String?) -> Void)? = nil
+    var mathService: MathService = .shared
     func makeCoordinator() -> Host { Host() }
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
@@ -175,9 +176,12 @@ struct NoteText: NSViewRepresentable {
             document?.hasPreparedDiagrams = view?.blocks.contains { $0.prepared != nil } ?? false
         }
         private var blocks: [NoteDiagram] = []
+        private var preparedMath: [PreparedMathBlock] = []
         private var generation = 0
         private var lastWidth = 0.0
         private var lastDark = false
+        private var lastIncreasedContrast = false
+        private var lastFontSize = 0.0
         private var lastScrollerStyle: NSScroller.Style?
         private var suppress = false
         private var loading = false
@@ -226,7 +230,8 @@ struct NoteText: NSViewRepresentable {
             }
             view?.clearAttachedContent()
             view?.editingCoordinator = nil
-            input = nil; blocks = []
+            input = nil; blocks = []; preparedMath = []
+            lastWidth = 0; lastFontSize = 0; lastIncreasedContrast = false
         }
 
         func update(_ input: NoteText) {
@@ -257,8 +262,8 @@ struct NoteText: NSViewRepresentable {
             view.setAccessibilityLabel(view.isEditable ? L10n.string("Note") : L10n.string("Note, read-only"))
             view.onWidthOrThemeChange = { [weak self] in
                 guard let self else { return }
-                self.schedule()
                 self.scheduleStyles(force: true)
+                self.schedule()
                 if self.pendingInitialAnchor != nil && !self.appliedInitialAnchorOnce {
                     self.applyPendingInitialAnchorIfReady()
                 }
@@ -319,8 +324,9 @@ struct NoteText: NSViewRepresentable {
             if changed {
                 styling.reset()
                 cancelPendingInitialAnchor()
-                generation += 1; task?.cancel(); blocks = []
-                suppressSelection = true; view.expanded = []; view.install([]); suppressSelection = false
+                generation += 1; task?.cancel(); blocks = []; preparedMath = []
+                lastWidth = 0; lastFontSize = 0; lastIncreasedContrast = false
+                suppressSelection = true; view.expanded = []; view.clearEditingMath(); view.install([]); suppressSelection = false
                 syncPreparedDiagrams()
                 if let document = input.document {
                     loading = true; view.isEditable = false; view.diagramPending = true
@@ -339,8 +345,8 @@ struct NoteText: NSViewRepresentable {
                 } else { reload(input.text, preserve: false) }
             } else {
                 // 仅路径变化：保持正文、撤销栈、选区与滚动位置，只刷新依赖路径的解析结果。
-                if pathChanged || tokenChanged { schedule(force: true) } else { schedule() }
                 scheduleStyles(force: pathChanged)
+                if pathChanged || tokenChanged { schedule(force: true) } else { schedule() }
             }
         }
         private func reload(_ text: String, preserve: Bool) {
@@ -350,7 +356,7 @@ struct NoteText: NSViewRepresentable {
             pendingListRefreshRange = nil
             cancelPendingInitialAnchor()
             suppress = true; suppressSelection = true
-            view.expanded = []; view.install([]); blocks = []
+            view.expanded = []; view.clearEditingMath(); view.install([]); blocks = []; preparedMath = []
             view.resetActiveEditingLineRanges()
             syncPreparedDiagrams()
             if preserve { styling.reset() }
@@ -603,6 +609,7 @@ struct NoteText: NSViewRepresentable {
             guard let view, !view.compositionActive else { return }
             view.updateMediaProjection()
             suppressSelection = true
+            view.updateEditingMathProjection()
             view.updateActiveEditingLineRanges(invalidate: true)
             suppressSelection = false
             let selections = view.selectedRanges.map(\.rangeValue)
@@ -710,16 +717,24 @@ struct NoteText: NSViewRepresentable {
             let width = view.layoutContentWidth
             guard view.hasSettledContentWidth else { return }
             let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let contrast = view.increasedContrast
+            let fontSize = input.fontSize
             let scrollerStyle = view.formulaScrollerStyle
-            guard force || abs(width - lastWidth) > 0.25 || dark != lastDark || scrollerStyle != lastScrollerStyle else { return }
+            guard force || abs(width - lastWidth) > 0.25 || dark != lastDark || contrast != lastIncreasedContrast
+                || fontSize != lastFontSize || scrollerStyle != lastScrollerStyle else { return }
+            let themeOrContrastChanged = dark != lastDark || contrast != lastIncreasedContrast
+            let oldEditingMath = lastFontSize == fontSize ? preparedMath : []
+            let oldTableMath = lastFontSize == fontSize ? view.mediaBlocks.flatMap { $0.prepared.math.flatMap { $0 } } : []
             view.layoutRefreshCount += 1
             DiagramInspection.recordScrollStability(event: "editing_refresh", view: view,
                                                      details: ["content_width": width])
-            lastWidth = width; lastDark = dark; lastScrollerStyle = scrollerStyle
+            lastWidth = width; lastDark = dark; lastIncreasedContrast = contrast
+            lastFontSize = fontSize; lastScrollerStyle = scrollerStyle
             generation += 1; let token = generation
             task?.cancel(); view.layoutCancellationCount += 1; view.diagramPending = true
             DiagramInspection.recordScrollStability(event: "editing_cancel", view: view)
             let expected = document?.revision
+            let isMmd = input.path.lowercased().hasSuffix(".mmd")
             task = Task { [weak self] in
                 guard let self else { return }
                 do {
@@ -727,15 +742,50 @@ struct NoteText: NSViewRepresentable {
                     let source: String
                     var loaded: [NoteDiagram]
                     var media: [PreparedMedia] = []
+                    var preparedEditingMath: [PreparedMathBlock] = []
                     if let document = input.document {
-                        let snapshot = try await document.io.perform { try $0.snapshot() }
+                        let (snapshot, wire, rawMath) = try await document.io.perform { session -> (DocumentSnapshot, [MediaBlock], [MathBlock]) in
+                            let snapshot = try session.snapshot()
+                            let wire = try session.mediaBlocks(width: width, size: fontSize)
+                            let rawMath = (!isMmd && snapshot.text.contains("$")) ? try session.mathBlocks() : []
+                            return (snapshot, wire, rawMath)
+                        }
                         source = snapshot.text
-                        let wire = try await document.io.perform { try $0.mediaBlocks(width: width, size: input.fontSize) }
-                        media = await LocalImageCache.shared.prepare(wire, vault: input.vault)
+                        media = await LocalImageCache.shared.prepare(
+                            wire,
+                            vault: input.vault,
+                            size: fontSize,
+                            mathService: input.mathService,
+                            previousMath: oldTableMath
+                        )
+                        if !rawMath.isEmpty {
+                            let editingBlocks = rawMath.map { block in
+                                MathBlock(
+                                    mask: block.mask,
+                                    blockId: block.blockId,
+                                    sourceStart: block.sourceStart,
+                                    sourceLength: block.sourceLength,
+                                    displayStart: block.sourceStart,
+                                    displayLength: block.sourceLength,
+                                    displaySource: block.displaySource,
+                                    latex: block.latex,
+                                    style: block.style,
+                                    block: block.block
+                                )
+                            }
+                            preparedEditingMath = await input.mathService.prepare(
+                                editingBlocks,
+                                source: source,
+                                size: fontSize,
+                                width: width,
+                                displayText: source,
+                                previous: oldEditingMath
+                            )
+                        }
                         loaded = try await input.service.blocks(snapshot: snapshot, vault: input.vault, note: input.path, core: input.core, documentIdentity: document.diagramIdentity)
                     } else {
                         source = input.text
-                        loaded = try await input.service.blocks(source: source, mmd: input.path.lowercased().hasSuffix(".mmd"),
+                        loaded = try await input.service.blocks(source: source, mmd: isMmd,
                                                                  vault: input.vault, note: input.path, core: input.core)
                     }
                     for index in loaded.indices {
@@ -746,21 +796,30 @@ struct NoteText: NSViewRepresentable {
                             loaded[index].viewport = diagram.viewportAnchors()
                         }
                     }
-                    let rendered = await input.service.render(source: source, mmd: input.path.lowercased().hasSuffix(".mmd"),
-                                                               blocks: loaded, width: width, dark: dark, requestGeneration: UInt64(token), fontGeneration: input.fontSize.bitPattern)
+                    let rendered = await input.service.render(source: source, mmd: isMmd,
+                                                               blocks: loaded, width: width, dark: dark, requestGeneration: UInt64(token), fontGeneration: fontSize.bitPattern)
                     guard !Task.isCancelled, generation == token, !view.compositionActive, expected == document?.revision else { return }
                     let mediaItems = media.map { NoteMedia(range: NSRange(location: Int($0.block.sourceStart), length: Int($0.block.sourceLength)), prepared: $0) }
-                    let replacingRanges = rendered.map(\.range) + mediaItems.map(\.range)
+                    let blockMathRanges = view.independentBlockMathParagraphRanges(for: preparedEditingMath)
+                    let replacingRanges = rendered.map(\.range) + mediaItems.map(\.range) + blockMathRanges
                     let visibleAnchor = pendingInitialAnchor == nil
                         ? captureVisibleAnchor(in: view, excluding: replacingRanges)
                         : nil
                     blocks = rendered
+                    preparedMath = preparedEditingMath
                     performingInitialLayout = true
-                    suppressSelection = true; view.install(rendered); suppressSelection = false
+                    suppressSelection = true
+                    view.install(rendered)
+                    view.installEditingMath(preparedEditingMath, width: width, size: fontSize)
+                    suppressSelection = false
+                    if themeOrContrastChanged {
+                        view.redrawInlineMath()
+                        view.redrawMathViews()
+                    }
                     syncPreparedDiagrams()
                     view.applySourceHighlight(caret: view.selectedRange().location)
                     view.installMedia(mediaItems,
-                        width: width, size: input.fontSize, vault: input.vault, refresh: { [weak self] in self?.schedule(force: true) })
+                        width: width, size: fontSize, vault: input.vault, refresh: { [weak self] in self?.schedule(force: true) })
                     // 初次打开保持图投影；用户后续移动选择才展开。
                     if debounce { selectionChanged() }
                     view.layoutSubtreeIfNeeded()
@@ -1430,7 +1489,7 @@ final class DiagramTextView: NSTextView {
         unmarkText()
         inputContext?.discardMarkedText()
     }
-    @objc private func redrawInlineMath() {
+    @objc func redrawInlineMath() {
         for formula in inlineMathViews {
             formula.subviews.forEach { $0.needsDisplay = true }
             if formula.attachment.wide { formula.scroll.documentView?.needsDisplay = true }
@@ -1438,8 +1497,11 @@ final class DiagramTextView: NSTextView {
     }
     let editorActions = EditorActions()
     var inlineMath: [Int: InlineMathAttachment] = [:]
+    var sortedInlineMathLocations: [Int] = []
     var inlineMathViews: [InlineMathView] = []
     var inlineMathInvalidation: NSRange?
+    var editingMathBlocks: [EditingMathBlock] = []
+    var expandedMath: Set<MathIdentity> = []
     private var accessibleFormulas: [NoteMath] = []
     private var formulaAccessibility: [MathIdentity: FormulaAccessibilityElement] = [:]
     private var readingAccessibilityChildren: [Any] = []
@@ -1564,6 +1626,11 @@ final class DiagramTextView: NSTextView {
             targetLoc = head
         } else if let media = mediaBlocks.first(where: { NSLocationInRange(clampedPosition, $0.range) }),
                   let head = content.location(content.documentRange.location, offsetBy: media.range.location) {
+            targetLoc = head
+        } else if let mathBlock = editingMathBlocks.first(where: {
+                      !expandedMath.contains($0.item.identity) && NSLocationInRange(clampedPosition, $0.paragraphRange)
+                  }),
+                  let head = content.location(content.documentRange.location, offsetBy: mathBlock.paragraphRange.location) {
             targetLoc = head
         } else {
             targetLoc = location
@@ -1804,6 +1871,13 @@ final class DiagramTextView: NSTextView {
                 return true
             }
         }
+        if !expandedMath.isEmpty {
+            for block in editingMathBlocks where expandedMath.contains(block.item.identity) {
+                if NSIntersectionRange(block.paragraphRange, paragraphRange).length > 0 {
+                    return true
+                }
+            }
+        }
         return false
     }
 
@@ -1918,6 +1992,118 @@ final class DiagramTextView: NSTextView {
             delta: delta,
             limit: textStorage?.length ?? 0
         )
+        let storageLength = textStorage?.length ?? 0
+        if !isReading && !inlineMath.isEmpty {
+            var keptInline: [Int: InlineMathAttachment] = [:]
+            var removedInline = false
+            for (_, attachment) in inlineMath {
+                let item = attachment.item
+                let itemStart = item.range.location
+                let itemEnd = NSMaxRange(item.range)
+                if range.location >= itemEnd {
+                    keptInline[itemStart] = attachment
+                } else if NSMaxRange(range) <= itemStart {
+                    let newLocation = itemStart + delta
+                    if newLocation >= 0 && newLocation + item.range.length <= storageLength {
+                        let shiftedRange = NSRange(location: newLocation, length: item.range.length)
+                        attachment.item = NoteMath(range: shiftedRange, prepared: item.prepared, offset: item.offset)
+                        keptInline[newLocation] = attachment
+                    } else {
+                        removedInline = true
+                    }
+                } else {
+                    removedInline = true
+                }
+            }
+            inlineMath = keptInline
+            sortedInlineMathLocations = keptInline.keys.sorted()
+            if removedInline {
+                let valid = Set(keptInline.values.map(ObjectIdentifier.init))
+                inlineMathViews.removeAll { view in
+                    if !valid.contains(ObjectIdentifier(view.attachment)) {
+                        view.removeFromSuperview()
+                        return true
+                    }
+                    return false
+                }
+            }
+        }
+        if !isReading && !editingMathBlocks.isEmpty {
+            var keptBlocks: [EditingMathBlock] = []
+            var keptViews: [MathBlockView] = []
+            var keptIdentities = Set<MathIdentity>()
+            let currentText = textStorage?.string as NSString?
+            for (index, block) in editingMathBlocks.enumerated() {
+                guard index < mathViews.count else { break }
+                let view = mathViews[index]
+                let isExpanded = expandedMath.contains(block.item.identity)
+                if range.location >= NSMaxRange(block.paragraphRange) {
+                    keptBlocks.append(block)
+                    keptViews.append(view)
+                    keptIdentities.insert(block.item.identity)
+                } else if NSMaxRange(range) <= block.paragraphRange.location {
+                    let newSourceLoc = block.range.location + delta
+                    let newParaLoc = block.paragraphRange.location + delta
+                    let newTailStart = max(newParaLoc, block.tailStart + delta)
+                    if newParaLoc >= 0 && newParaLoc + block.paragraphRange.length <= storageLength
+                        && newSourceLoc >= 0 && newSourceLoc + block.range.length <= storageLength {
+                        let shiftedSource = NSRange(location: newSourceLoc, length: block.range.length)
+                        let shiftedPara = NSRange(location: newParaLoc, length: block.paragraphRange.length)
+                        let shiftedItem = NoteMath(range: shiftedSource, prepared: block.item.prepared, offset: block.item.offset)
+                        view.item = shiftedItem
+                        keptBlocks.append(EditingMathBlock(
+                            range: shiftedSource,
+                            paragraphRange: shiftedPara,
+                            tailStart: newTailStart,
+                            item: shiftedItem,
+                            visiblePrefix: block.visiblePrefix,
+                            prefixWidth: block.prefixWidth,
+                            isQuote: block.isQuote
+                        ))
+                        keptViews.append(view)
+                        keptIdentities.insert(shiftedItem.identity)
+                    } else {
+                        view.removeFromSuperview()
+                    }
+                } else if isExpanded {
+                    // 展开态编辑块级公式源码时保持下方实时预览锚定至防抖刷新，避免每键闪烁跳动。
+                    let newSourceLen = max(0, block.range.length + delta)
+                    let newParaLen = max(0, block.paragraphRange.length + delta)
+                    if newSourceLen >= 2, newParaLen > 0,
+                       block.range.location + newSourceLen <= storageLength,
+                       block.paragraphRange.location + newParaLen <= storageLength {
+                        let shiftedSource = NSRange(location: block.range.location, length: newSourceLen)
+                        let shiftedPara = currentText?.paragraphRange(for: shiftedSource)
+                            ?? NSRange(location: block.paragraphRange.location, length: newParaLen)
+                        let lastChar = max(shiftedSource.location, NSMaxRange(shiftedSource) - 1)
+                        let shiftedTail = currentText?.paragraphRange(for: NSRange(location: lastChar, length: 0)).location
+                            ?? shiftedPara.location
+                        let shiftedItem = NoteMath(range: shiftedSource, prepared: block.item.prepared, offset: block.item.offset)
+                        view.item = shiftedItem
+                        keptBlocks.append(EditingMathBlock(
+                            range: shiftedSource,
+                            paragraphRange: shiftedPara,
+                            tailStart: shiftedTail,
+                            item: shiftedItem,
+                            visiblePrefix: block.visiblePrefix,
+                            prefixWidth: block.prefixWidth,
+                            isQuote: block.isQuote
+                        ))
+                        keptViews.append(view)
+                        keptIdentities.insert(shiftedItem.identity)
+                    } else {
+                        view.removeFromSuperview()
+                    }
+                } else {
+                    // 非活动折叠块被编辑范围相交时立即从投影移出，待后台重扫重建。
+                    view.removeFromSuperview()
+                }
+            }
+            editingMathBlocks = keptBlocks
+            mathViews = keptViews
+            expandedMath = expandedMath.intersection(keptIdentities)
+            rebuildEditingMathParagraphs()
+        }
         // 组合时仅平移已有投影的范围，不改变展开状态、场景或组合区属性。
         updateProjectionRanges()
     }
@@ -1958,7 +2144,10 @@ final class DiagramTextView: NSTextView {
                   }) else { return nil }
             return (old.ordinal, anchor.nodeId, anchor.screenCenter)
         }.first
-        let nextProjection: [NSRange] = isReading ? [] : blocks.filter { $0.prepared != nil && !expanded.contains($0.ordinal) }.map(\.range) + projectedMediaParagraphs
+        let nextProjection: [NSRange] = isReading ? []
+            : blocks.filter { $0.prepared != nil && !expanded.contains($0.ordinal) }.map(\.range)
+                + projectedMediaParagraphs
+                + projectedMathParagraphs
         let projectionChanged = diagramStorage?.diagrams != nextProjection
         let geometryChanged = projectionChanged || installedExpanded != expanded || self.blocks.count != blocks.count || zip(self.blocks, blocks).contains { old, new in
             old.range != new.range || old.prepared?.scene.height != new.prepared?.scene.height || old.reason != new.reason
@@ -2106,18 +2295,33 @@ final class DiagramTextView: NSTextView {
                 return yes
             }
             fragment.quoteHead = !quote(line.location - 1)
-            fragment.quoteTail = !quote(NSMaxRange(line))
+            let quoteTailEnd = collapsedEditingMathBlock(at: offset).map { NSMaxRange($0.paragraphRange) } ?? NSMaxRange(line)
+            fragment.quoteTail = !quote(quoteTailEnd)
         }
         if let math = mathView(at: offset) {
             fragment.replacement = math.preferredSize
-            if let storage = textStorage, math.item.range.location > offset {
-                let prefix = (storage.string as NSString).substring(with: NSRange(location: offset, length: math.item.range.location - offset))
-                if !prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    fragment.replacementPrefix = NSAttributedString(string: prefix,
-                        attributes: [.font: bodyFont, .foregroundColor: NSColor.labelColor])
+            if isReading {
+                if let storage = textStorage, math.item.range.location > offset {
+                    let prefix = (storage.string as NSString).substring(with: NSRange(location: offset, length: math.item.range.location - offset))
+                    if !prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fragment.replacementPrefix = NSAttributedString(string: prefix,
+                            attributes: [.font: bodyFont, .foregroundColor: NSColor.labelColor])
+                    }
                 }
+            } else if let block = collapsedEditingMathBlock(at: offset), let prefix = block.visiblePrefix {
+                fragment.replacementPrefix = NSAttributedString(string: prefix,
+                    attributes: [.font: bodyFont, .foregroundColor: NSColor.labelColor])
             }
             return
+        }
+        if !isReading, editingMathBlocks.contains(where: {
+            !expandedMath.contains($0.item.identity) && offset > $0.paragraphRange.location && offset < NSMaxRange($0.paragraphRange)
+        }) {
+            fragment.replacement = .zero
+            return
+        }
+        if let expandedMathView = expandedEditingMathView(at: offset) {
+            fragment.previewHeight = expandedMathView.preferredSize.height + 12
         }
         guard let block = blocks.first(where: { NSLocationInRange(offset, $0.range) }) else { return }
         let head = offset == block.range.location
@@ -2361,6 +2565,20 @@ final class DiagramTextView: NSTextView {
 
     /// 仅清空附加内容：图、媒体、块级/行内公式、无障碍缓存与提示框。
     /// 保留 TextKit 存储、委托和通知观察者，供同一视图切换文档或复用；幂等。
+    func clearEditingMath() {
+        for view in mathViews { view.removeFromSuperview() }
+        mathViews = []
+        editingMathBlocks = []
+        expandedMath = []
+        for view in inlineMathViews { view.removeFromSuperview() }
+        inlineMathViews = []
+        inlineMath.removeAll(keepingCapacity: true)
+        sortedInlineMathLocations = []
+        inlineMathInvalidation = nil
+        clearFormulaTooltips()
+        updateProjectionRanges()
+    }
+
     func clearAttachedContent() {
         for view in diagramViews.values { view.detach() }
         diagramViews.removeAll(keepingCapacity: true)
@@ -2370,9 +2588,12 @@ final class DiagramTextView: NSTextView {
         mediaProjection.removeAll(keepingCapacity: true)
         for view in mathViews { view.removeFromSuperview() }
         mathViews = []
+        editingMathBlocks = []
+        expandedMath = []
         for view in inlineMathViews { view.removeFromSuperview() }
         inlineMathViews = []
         inlineMath.removeAll(keepingCapacity: true)
+        sortedInlineMathLocations = []
         inlineMathInvalidation = nil
         clearFormulaAccessibility()
         clearFormulaTooltips()
@@ -2464,7 +2685,10 @@ final class DiagramTextView: NSTextView {
             if let math = self.mathView(at: offset) {
                 visibleMath.insert(ObjectIdentifier(math))
                 if let fragment = fragment as? NoteLayoutFragment {
-                    let quote = fragment.sourceMask & (64 | 4096) != 0
+                    let collapsedBlock = self.collapsedEditingMathBlock(at: offset)
+                    let quote = self.isReading
+                        ? (fragment.sourceMask & (64 | 4096) != 0)
+                        : (collapsedBlock?.isQuote ?? (fragment.sourceMask & (64 | 4096) != 0))
                     if math.containerPrefix != fragment.replacementPrefix || math.quote != quote
                         || math.quoteHead != fragment.quoteHead || math.quoteTail != fragment.quoteTail {
                         math.needsDisplay = true
@@ -2474,6 +2698,17 @@ final class DiagramTextView: NSTextView {
                     math.quoteHead = fragment.quoteHead; math.quoteTail = fragment.quoteTail
                 }
                 math.frame.origin = CGPoint(x: self.textContainerInset.width - 12, y: fragment.layoutFragmentFrame.minY + self.textContainerInset.height)
+                math.isHidden = false
+            } else if let math = self.expandedEditingMathView(at: offset) {
+                visibleMath.insert(ObjectIdentifier(math))
+                if math.containerPrefix != nil || math.quote {
+                    math.containerPrefix = nil
+                    math.quote = false
+                    math.needsDisplay = true
+                }
+                let previewHeight = (fragment as? NoteLayoutFragment)?.previewHeight ?? 0
+                let y = fragment.layoutFragmentFrame.maxY - previewHeight + 12
+                math.frame.origin = CGPoint(x: self.textContainerInset.width - 12, y: y + self.textContainerInset.height)
                 math.isHidden = false
             }
             let indices = self.mediaIndices(at: offset)

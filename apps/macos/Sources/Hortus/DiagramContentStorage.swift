@@ -20,17 +20,23 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
                   !styling.runs.isEmpty, NSMaxRange(range) <= storage.length else { return nil }
             let documentText = storage.string as NSString
             let styled = styling.paragraph(storage.attributedSubstring(from: range), range: range, in: view)
-            let live = view.shouldUseLivePreview(for: range)
+            let useLivePreview = view.shouldUseLivePreview(for: range)
+            let inlineMathRanges = useLivePreview ? view.editingInlineMathRanges(in: range) : []
+            let live = useLivePreview
                 ? LivePreviewProjection.project(
                     styled,
                     range: range,
                     styling: styling,
                     fontSize: view.bodyFontSize,
-                    documentText: documentText
+                    documentText: documentText,
+                    skipInlineRanges: inlineMathRanges
                 )
                 : styled
+            let withMath = useLivePreview && !inlineMathRanges.isEmpty
+                ? view.projectEditingInlineMath(into: live, range: range)
+                : live
             let laidOut = MacTypography.applyParagraphLayout(
-                to: live,
+                to: withMath,
                 range: range,
                 styling: styling,
                 isReading: view.isReading,

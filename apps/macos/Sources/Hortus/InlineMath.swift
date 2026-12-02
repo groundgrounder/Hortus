@@ -87,6 +87,23 @@ final class InlineMathView: NSView {
     override func accessibilityChildren() -> [Any]? { [] }
     // 文字选择交给宿主；横向滚动仍由原生 scroll view 处理。
     override func hitTest(_ point: NSPoint) -> NSView? { attachment.wide ? super.hitTest(point) : nil }
+    fileprivate func activateForEditingIfNeeded() -> Bool {
+        var ancestor = superview
+        while ancestor != nil && !(ancestor is DiagramTextView) { ancestor = ancestor?.superview }
+        guard let host = ancestor as? DiagramTextView, !host.isReading, !host.compositionActive else { return false }
+        host.editingCoordinator?.userDidInteract()
+        host.window?.makeFirstResponder(host)
+        let range = attachment.item.range
+        let delimiter = attachment.item.prepared.block.block ? 2 : 1
+        let target = min(host.sourceUTF16Length, min(NSMaxRange(range), range.location + min(delimiter, range.length)))
+        host.setSelectedRange(NSRange(location: target, length: 0))
+        host.editingCoordinator?.mediaSelectionChanged()
+        return true
+    }
+    override func mouseDown(with event: NSEvent) {
+        if activateForEditingIfNeeded() { return }
+        super.mouseDown(with: event)
+    }
 }
 
 @MainActor
@@ -99,6 +116,12 @@ private final class InlineMathCanvas: NSView {
         setAccessibilityElement(false)
     }
     required init?(coder: NSCoder) { nil }
+    override func mouseDown(with event: NSEvent) {
+        var ancestor = superview
+        while ancestor != nil && !(ancestor is InlineMathView) { ancestor = ancestor?.superview }
+        if (ancestor as? InlineMathView)?.activateForEditingIfNeeded() == true { return }
+        super.mouseDown(with: event)
+    }
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         let began = ProcessInfo.processInfo.systemUptime
@@ -142,9 +165,17 @@ extension DiagramTextView {
         for item in items {
             let color = sourceStyling?.style(item.prepared.block.mask)[.foregroundColor] as? NSColor ?? .textColor
             if let old = retained[item.identity], old.item.prepared.source == item.prepared.source,
+               old.item.prepared.block.mask == item.prepared.block.mask,
+               (old.item.prepared.math != nil) == (item.prepared.math != nil),
+               old.item.prepared.reason == item.prepared.reason,
                old.availableWidth == width, old.bodySize == size, old.foreground == color,
                old.scrollbarHeight == (old.wide ? scrollbarHeight : 0) {
                 removed.removeValue(forKey: item.identity)
+                let moved = old.item.range != item.range
+                if moved && !isReading {
+                    changed.append(old.item.range)
+                    changed.append(item.range)
+                }
                 old.item = item; next[item.range.location] = old
             } else {
                 let fontSize = MathTypography.bodySize(size, mask: item.prepared.block.mask)
@@ -168,7 +199,74 @@ extension DiagramTextView {
         }
         // 新表必须在文本存储编辑前可见，原生段落回调随时可能请求附件。
         inlineMath = next
+        sortedInlineMathLocations = next.keys.sorted()
         inlineMathInvalidation = changed.reduce(nil as NSRange?) { current, range in current.map { NSUnionRange($0, range) } ?? range }
+    }
+
+    /// 返回完整落入指定非活动段落内的编辑态行内公式附件（按起点升序，O(log F + k)）。
+    func editingInlineMathAttachments(in paragraphRange: NSRange) -> [InlineMathAttachment] {
+        guard !isReading, !sortedInlineMathLocations.isEmpty, paragraphRange.length >= 2 else { return [] }
+        let paraStart = paragraphRange.location
+        var paraContentEnd = NSMaxRange(paragraphRange)
+        if let raw = textStorage?.string as NSString?, paraContentEnd <= raw.length {
+            while paraContentEnd > paraStart {
+                let unit = raw.character(at: paraContentEnd - 1)
+                if unit == 0x0A || unit == 0x0D { paraContentEnd -= 1 } else { break }
+            }
+        }
+        guard paraContentEnd - paraStart >= 2 else { return [] }
+        var low = 0, high = sortedInlineMathLocations.count
+        while low < high {
+            let mid = (low + high) / 2
+            if sortedInlineMathLocations[mid] < paraStart { low = mid + 1 } else { high = mid }
+        }
+        var result: [InlineMathAttachment] = []
+        var index = low
+        while index < sortedInlineMathLocations.count {
+            let loc = sortedInlineMathLocations[index]
+            if loc >= paraContentEnd { break }
+            if let attachment = inlineMath[loc] {
+                let r = attachment.item.range
+                if r.length >= 2 && r.location >= paraStart && NSMaxRange(r) <= paraContentEnd {
+                    result.append(attachment)
+                }
+            }
+            index += 1
+        }
+        return result
+    }
+
+    func editingInlineMathRanges(in paragraphRange: NSRange) -> [NSRange] {
+        editingInlineMathAttachments(in: paragraphRange).map(\.item.range)
+    }
+
+    /// 将非活动段落内的行内公式投影为严格等长 UTF-16：首字符 `\u{FFFC}` 挂附件，其余 `L-1` 个 `\u{2060}` 透明隐藏。
+    func projectEditingInlineMath(into source: NSAttributedString, range: NSRange) -> NSAttributedString {
+        let attachments = editingInlineMathAttachments(in: range)
+        guard !attachments.isEmpty, source.length > 0 else { return source }
+        let projected = NSMutableAttributedString(attributedString: source)
+        for attachment in attachments {
+            let r = attachment.item.range
+            let localStart = r.location - range.location
+            let localLength = r.length
+            guard localStart >= 0, localLength >= 2, localStart + localLength <= projected.length else { continue }
+            let headRange = NSRange(location: localStart, length: 1)
+            projected.replaceCharacters(in: headRange, with: "\u{FFFC}")
+            projected.addAttribute(.attachment, value: attachment, range: headRange)
+            projected.removeAttribute(.backgroundColor, range: headRange)
+            projected.removeAttribute(.strikethroughStyle, range: headRange)
+            projected.removeAttribute(.underlineStyle, range: headRange)
+
+            let tailRange = NSRange(location: localStart + 1, length: localLength - 1)
+            projected.replaceCharacters(in: tailRange, with: String(repeating: "\u{2060}", count: tailRange.length))
+            projected.addAttribute(.foregroundColor, value: NSColor.clear, range: tailRange)
+            projected.removeAttribute(.backgroundColor, range: tailRange)
+            projected.removeAttribute(.strikethroughStyle, range: tailRange)
+            projected.removeAttribute(.underlineStyle, range: tailRange)
+            projected.removeAttribute(.attachment, range: tailRange)
+        }
+        assert(projected.length == source.length, "编辑态行内公式投影必须保持严格等长 UTF-16")
+        return projected
     }
 
     func invalidateInlineMath() {

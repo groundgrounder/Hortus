@@ -111,7 +111,12 @@ final class MathBlockView: NSView {
             CGRect(x: 12, y: quoteHead ? 2 : 0, width: NoteLayoutFragment.quoteBarWidth,
                    height: max(0, bounds.height - (quoteHead ? 2 : 0) - (quoteTail ? 2 : 0))).fill()
         }
-        containerPrefix?.draw(at: CGPoint(x: 12, y: max(0, (bounds.height - (containerPrefix?.size().height ?? 0)) / 2)))
+        let prefixX: CGFloat = 12 + (quote ? MacTypography.quoteIndent(fontSize: bodySize) : 0)
+        containerPrefix?.draw(at: CGPoint(x: prefixX, y: max(0, (bounds.height - (containerPrefix?.size().height ?? 0)) / 2)))
+    }
+    func redrawCanvas() {
+        needsDisplay = true
+        canvas.needsDisplay = true
     }
     override func accessibilityChildren() -> [Any]? { [] }
     override func accessibilityHitTest(_ point: NSPoint) -> Any? {
@@ -141,7 +146,361 @@ final class MathBlockView: NSView {
     }
 }
 
+struct EditingMathBlock {
+    var range: NSRange
+    var paragraphRange: NSRange
+    var tailStart: Int
+    var item: NoteMath
+    let visiblePrefix: String?
+    let prefixWidth: Double
+    let isQuote: Bool
+}
+
 extension DiagramTextView {
+    private struct IndependentBlockMathPrefix {
+        let isQuote: Bool
+        let visiblePrefix: String?
+        let prefixWidth: Double
+    }
+
+    private func parseIndependentBlockMathPrefix(for sourceRange: NSRange, in text: NSString, size: Double) -> IndependentBlockMathPrefix? {
+        guard sourceRange.location >= 0, sourceRange.length >= 2, NSMaxRange(sourceRange) <= text.length else { return nil }
+        let paragraph = text.paragraphRange(for: sourceRange)
+        let afterLen = NSMaxRange(paragraph) - NSMaxRange(sourceRange)
+        if afterLen > 0 {
+            let after = text.substring(with: NSRange(location: NSMaxRange(sourceRange), length: afterLen))
+            guard after.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        }
+        let beforeLen = sourceRange.location - paragraph.location
+        let before = beforeLen > 0 ? text.substring(with: NSRange(location: paragraph.location, length: beforeLen)) : ""
+        let chars = Array(before.utf16)
+        let count = chars.count
+        var cursor = 0
+        var isQuote = false
+        while cursor < count {
+            var p = cursor
+            var spaces = 0
+            while p < count && spaces < 3 && chars[p] == 0x20 { p += 1; spaces += 1 }
+            if p < count && chars[p] == 0x3E { // '>'
+                isQuote = true
+                p += 1
+                if p < count && chars[p] == 0x20 { p += 1 }
+                cursor = p
+            } else {
+                break
+            }
+        }
+        let indentStart = cursor
+        while cursor < count && (chars[cursor] == 0x20 || chars[cursor] == 0x09) {
+            cursor += 1
+        }
+        let leadingWhitespace = indentStart < cursor
+            ? String(utf16CodeUnits: Array(chars[indentStart..<cursor]), count: cursor - indentStart)
+            : ""
+        let font = NSFont.systemFont(ofSize: size)
+        let quoteIndentWidth = isQuote ? Double(MacTypography.quoteIndent(fontSize: size)) : 0
+        if cursor == count {
+            let indentWidth = leadingWhitespace.isEmpty
+                ? 0
+                : Double((leadingWhitespace as NSString).size(withAttributes: [.font: font]).width)
+            return IndependentBlockMathPrefix(isQuote: isQuote, visiblePrefix: nil, prefixWidth: quoteIndentWidth + indentWidth)
+        }
+        let markerStart = cursor
+        let ch = chars[markerStart]
+        var visibleMarker: String?
+        if ch == 0x2D || ch == 0x2A || ch == 0x2B { // '-', '*', '+'
+            var s = markerStart + 1
+            while s < count && (chars[s] == 0x20 || chars[s] == 0x09) { s += 1 }
+            guard s > markerStart + 1 else { return nil }
+            if s + 2 < count && chars[s] == 0x5B
+                && (chars[s + 1] == 0x20 || chars[s + 1] == 0x78 || chars[s + 1] == 0x58)
+                && chars[s + 2] == 0x5D {
+                let checked = chars[s + 1] != 0x20
+                var t = s + 3
+                while t < count && (chars[t] == 0x20 || chars[t] == 0x09) { t += 1 }
+                guard t == count else { return nil }
+                visibleMarker = (checked ? "☑ " : "☐ ")
+            } else {
+                guard s == count else { return nil }
+                let depth = MacTypography.listNestingDepth(
+                    in: text,
+                    range: paragraph,
+                    isReading: false,
+                    styling: sourceStyling
+                )
+                let bullet = String(utf16CodeUnits: [MacTypography.unorderedBullet(forDepth: depth)], count: 1)
+                visibleMarker = bullet + " "
+            }
+        } else if ch >= 0x30 && ch <= 0x39 {
+            var d = markerStart
+            while d < count && chars[d] >= 0x30 && chars[d] <= 0x39 && (d - markerStart) < 9 { d += 1 }
+            guard d > markerStart, d < count, (chars[d] == 0x2E || chars[d] == 0x29) else { return nil }
+            var s = d + 1
+            while s < count && (chars[s] == 0x20 || chars[s] == 0x09) { s += 1 }
+            guard s > d + 1, s == count else { return nil }
+            visibleMarker = String(utf16CodeUnits: Array(chars[markerStart..<count]), count: count - markerStart)
+        } else {
+            return nil
+        }
+        guard let visibleMarker else { return nil }
+        let visible = leadingWhitespace + visibleMarker
+        let visibleWidth = Double((visible as NSString).size(withAttributes: [.font: font]).width)
+        return IndependentBlockMathPrefix(isQuote: isQuote, visiblePrefix: visible, prefixWidth: quoteIndentWidth + visibleWidth)
+    }
+
+    func independentBlockMathParagraphRanges(for prepared: [PreparedMathBlock]) -> [NSRange] {
+        guard !isReading, let text = textStorage?.string as NSString? else { return [] }
+        var result: [NSRange] = []
+        for item in prepared where item.block.block {
+            let sourceRange = NSRange(location: Int(item.block.sourceStart), length: Int(item.block.sourceLength))
+            guard parseIndependentBlockMathPrefix(for: sourceRange, in: text, size: bodyFontSize) != nil else { continue }
+            result.append(text.paragraphRange(for: sourceRange))
+        }
+        return result
+    }
+
+    func installEditingMath(_ prepared: [PreparedMathBlock], width: Double, size: Double) {
+        guard !isReading, !compositionActive else { return }
+        guard !prepared.isEmpty || !editingMathBlocks.isEmpty || !mathViews.isEmpty || !inlineMath.isEmpty else { return }
+        guard let text = textStorage?.string as NSString? else { return }
+
+        var blockOffsets: [UInt64: Int] = [:]
+        var nextInline: [NoteMath] = []
+        var nextBlocks: [EditingMathBlock] = []
+
+        for item in prepared {
+            let range = NSRange(location: Int(item.block.sourceStart), length: Int(item.block.sourceLength))
+            guard range.location >= 0, range.length >= 2, NSMaxRange(range) <= text.length else { continue }
+            let ordinal = blockOffsets[item.block.blockId, default: 0]
+            blockOffsets[item.block.blockId] = ordinal + 1
+            let noteMath = NoteMath(range: range, prepared: item, offset: ordinal)
+            if item.block.block, let prefix = parseIndependentBlockMathPrefix(for: range, in: text, size: size) {
+                let paragraphRange = text.paragraphRange(for: range)
+                let lastChar = max(range.location, NSMaxRange(range) - 1)
+                let tailStart = text.paragraphRange(for: NSRange(location: lastChar, length: 0)).location
+                nextBlocks.append(EditingMathBlock(
+                    range: range,
+                    paragraphRange: paragraphRange,
+                    tailStart: tailStart,
+                    item: noteMath,
+                    visiblePrefix: prefix.visiblePrefix,
+                    prefixWidth: prefix.prefixWidth,
+                    isQuote: prefix.isQuote
+                ))
+            } else {
+                let raw = text.substring(with: range)
+                if !raw.contains("\n") && !raw.contains("\r") {
+                    nextInline.append(noteMath)
+                }
+            }
+        }
+
+        installInlineMath(nextInline, width: width, size: size)
+        invalidateInlineMath()
+
+        let oldBlocks = editingMathBlocks
+        let oldExpanded = expandedMath
+        let oldViews = mathViews
+        let oldProjection = diagramStorage?.diagrams
+        let nextExpanded = computeExpandedMath(for: nextBlocks)
+
+        var unused = oldViews
+        let scrollerStyle = formulaScrollerStyle
+        let scrollbarHeight = MathTypography.scrollbarHeight(style: scrollerStyle)
+        var changedRanges: [NSRange] = []
+
+        let nextViews: [MathBlockView] = nextBlocks.map { block in
+            let item = block.item
+            let prefixWidth = block.prefixWidth
+            let wide = (item.prepared.math?.size.width ?? 0) > max(80, width - prefixWidth)
+            let expectedScrollbar = wide ? scrollbarHeight : 0
+            let oldIndex = unused.firstIndex {
+                $0.item.prepared.block.blockId == item.prepared.block.blockId
+                    && $0.item.prepared.block.latex == item.prepared.block.latex
+                    && ($0.item.prepared.math != nil) == (item.prepared.math != nil)
+                    && $0.item.prepared.reason == item.prepared.reason
+                    && $0.preferredSize.width == width
+                    && $0.bodySize == size
+                    && abs($0.reservedPrefixWidth - prefixWidth) < 0.25
+                    && $0.scrollbarHeight == expectedScrollbar
+            }
+            let reused = oldIndex.map { unused.remove(at: $0) }
+            let math = reused ?? MathBlockView(item, width: width, size: size, prefixWidth: prefixWidth, scrollerStyle: scrollerStyle)
+            if reused == nil || math.item.range != item.range {
+                changedRanges.append(block.paragraphRange)
+            }
+            math.item = item
+            math.onSelect = { [weak self, weak math] in
+                guard let self, let math, !self.compositionActive else { return }
+                self.editingCoordinator?.userDidInteract()
+                self.window?.makeFirstResponder(self)
+                guard let current = self.editingMathBlocks.first(where: { $0.item.identity == math.item.identity }) else { return }
+                if self.expandedMath.contains(current.item.identity) { return }
+                let target = self.editingEntryLocation(for: current)
+                self.setSelectedRange(NSRange(location: target, length: 0))
+                self.editingCoordinator?.mediaSelectionChanged()
+            }
+            if math.superview !== self {
+                math.isHidden = true
+                addSubview(math)
+            }
+            return math
+        }
+
+        for removed in unused {
+            removed.removeFromSuperview()
+        }
+        let nextIdentities = Set(nextBlocks.map(\.item.identity))
+        for old in oldBlocks {
+            if !nextIdentities.contains(old.item.identity) {
+                changedRanges.append(old.paragraphRange)
+            } else if oldExpanded.contains(old.item.identity) != nextExpanded.contains(old.item.identity) {
+                changedRanges.append(old.paragraphRange)
+            }
+        }
+        for block in nextBlocks {
+            if oldExpanded.contains(block.item.identity) != nextExpanded.contains(block.item.identity) {
+                changedRanges.append(block.paragraphRange)
+            }
+        }
+
+        editingMathBlocks = nextBlocks
+        expandedMath = nextExpanded
+        mathViews = nextViews
+        rebuildEditingMathParagraphs()
+        updateProjectionRanges()
+
+        let projectionChanged = diagramStorage?.diagrams != oldProjection
+        if projectionChanged || !changedRanges.isEmpty {
+            invalidateEditingMathRanges(changedRanges)
+        }
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    func computeExpandedMath(for blocks: [EditingMathBlock]) -> Set<MathIdentity> {
+        guard !isReading, !blocks.isEmpty else { return [] }
+        let selections = selectedRanges.map(\.rangeValue)
+        let marked = compositionActive ? markedRange() : NSRange(location: NSNotFound, length: 0)
+        let storage = textStorage?.string as NSString?
+        let textLength = storage?.length ?? sourceUTF16Length
+
+        func touches(_ query: NSRange, _ paragraphRange: NSRange) -> Bool {
+            guard query.location != NSNotFound, paragraphRange.length > 0 else { return false }
+            if query.length == 0 {
+                if NSLocationInRange(query.location, paragraphRange) { return true }
+                if query.location == NSMaxRange(paragraphRange) && NSMaxRange(paragraphRange) == textLength,
+                   let storage, NSMaxRange(paragraphRange) <= storage.length {
+                    let last = storage.character(at: NSMaxRange(paragraphRange) - 1)
+                    return last != 0x0A && last != 0x0D
+                }
+                return false
+            }
+            var effective = query
+            if let storage, NSMaxRange(query) <= storage.length {
+                let last = storage.character(at: NSMaxRange(query) - 1)
+                if (last == 0x0A || last == 0x0D) && effective.length > 1 {
+                    effective.length -= 1
+                }
+            }
+            return NSIntersectionRange(effective, paragraphRange).length > 0
+        }
+
+        var result = Set<MathIdentity>()
+        for block in blocks {
+            if selections.contains(where: { touches($0, block.paragraphRange) }) || touches(marked, block.paragraphRange) {
+                result.insert(block.item.identity)
+            }
+        }
+        return result
+    }
+
+    func updateEditingMathProjection() {
+        guard !isReading, !compositionActive, !editingMathBlocks.isEmpty else { return }
+        let nextExpanded = computeExpandedMath(for: editingMathBlocks)
+        guard nextExpanded != expandedMath else { return }
+        let toggled = expandedMath.symmetricDifference(nextExpanded)
+        let changedRanges = editingMathBlocks.filter { toggled.contains($0.item.identity) }.map(\.paragraphRange)
+        expandedMath = nextExpanded
+        rebuildEditingMathParagraphs()
+        updateProjectionRanges()
+        invalidateEditingMathRanges(changedRanges)
+        needsLayout = true
+        needsDisplay = true
+    }
+
+    func rebuildEditingMathParagraphs() {
+        mathParagraphs.removeAll(keepingCapacity: true)
+        for (index, block) in editingMathBlocks.enumerated() where index < mathViews.count {
+            if !expandedMath.contains(block.item.identity) {
+                mathParagraphs[block.paragraphRange.location] = mathViews[index]
+            }
+        }
+    }
+
+    func invalidateEditingMathRanges(_ ranges: [NSRange]) {
+        guard let storage = textStorage, storage.length > 0 else { return }
+        let clamped: [NSRange] = ranges.compactMap { raw in
+            let start = min(max(0, raw.location), storage.length)
+            let end = min(max(start, NSMaxRange(raw)), storage.length)
+            return end > start ? NSRange(location: start, length: end - start) : nil
+        }
+        guard !clamped.isEmpty else { return }
+        diagramStorage?.performEditingTransaction {
+            for range in clamped {
+                storage.edited(.editedAttributes, range: range, changeInLength: 0)
+            }
+        }
+        if let manager = textLayoutManager, let content = manager.textContentManager,
+           let minLocation = clamped.map(\.location).min(),
+           let startLoc = content.location(content.documentRange.location, offsetBy: minLocation),
+           let invalid = NSTextRange(location: startLoc, end: content.documentRange.endLocation) {
+            manager.invalidateLayout(for: invalid)
+        }
+    }
+
+    func editingEntryLocation(for block: EditingMathBlock) -> Int {
+        guard let text = textStorage?.string as NSString?, NSMaxRange(block.range) <= text.length else {
+            return min(sourceUTF16Length, block.range.location)
+        }
+        let maxInside = max(block.range.location, NSMaxRange(block.range) - 1)
+        let newline = text.range(of: "\n", options: [], range: block.range)
+        if newline.location != NSNotFound && newline.location + 1 < NSMaxRange(block.range) {
+            var pos = newline.location + 1
+            if block.isQuote {
+                var p = pos
+                var spaces = 0
+                while p < NSMaxRange(block.range) && spaces < 3 && text.character(at: p) == 0x20 { p += 1; spaces += 1 }
+                if p < NSMaxRange(block.range) && text.character(at: p) == 0x3E {
+                    p += 1
+                    if p < NSMaxRange(block.range) && text.character(at: p) == 0x20 { p += 1 }
+                    pos = p
+                }
+            }
+            return min(maxInside, pos)
+        }
+        return min(maxInside, block.range.location + min(2, block.range.length))
+    }
+
+    func collapsedEditingMathBlock(at offset: Int) -> EditingMathBlock? {
+        guard !isReading else { return nil }
+        return editingMathBlocks.first {
+            !expandedMath.contains($0.item.identity) && $0.paragraphRange.location == offset
+        }
+    }
+
+    func expandedEditingMathView(at tailOffset: Int) -> MathBlockView? {
+        guard !isReading, !expandedMath.isEmpty else { return nil }
+        guard let index = editingMathBlocks.firstIndex(where: {
+            expandedMath.contains($0.item.identity) && $0.tailStart == tailOffset
+        }), index < mathViews.count else { return nil }
+        return mathViews[index]
+    }
+
+    func redrawMathViews() {
+        for math in mathViews { math.redrawCanvas() }
+    }
+
     func installMath(_ items: [NoteMath], width: Double, size: Double) {
         guard !items.isEmpty || !mathViews.isEmpty || !inlineMath.isEmpty else { return }
         let old = mathViews
@@ -185,6 +544,6 @@ extension DiagramTextView {
         needsLayout = true
     }
     func mathView(at offset: Int) -> MathBlockView? {
-        isReading ? mathParagraphs[offset] : nil
+        mathParagraphs[offset]
     }
 }

@@ -168,7 +168,8 @@ enum LivePreviewProjection {
         range: NSRange,
         styling: SourceStyling,
         fontSize: Double,
-        documentText: NSString? = nil
+        documentText: NSString? = nil,
+        skipInlineRanges: [NSRange] = []
     ) -> NSAttributedString {
         let totalLength = source.length
         guard totalLength > 0 else { return source }
@@ -208,16 +209,29 @@ enum LivePreviewProjection {
         var actions = [CharAction](repeating: .keep, count: contentLength)
         var changed = false
 
-        func markHide(_ subrange: Range<Int>) {
-            guard !subrange.isEmpty else { return }
-            for index in subrange {
-                actions[index] = .hide
-            }
-            changed = true
+        let localSkipped: [Range<Int>] = skipInlineRanges.compactMap { skipped in
+            let inter = NSIntersectionRange(skipped, contentDocRange)
+            guard inter.length > 0 else { return nil }
+            let lower = inter.location - range.location
+            return lower..<(lower + inter.length)
         }
 
-        // 排除代码围栏/代码块/注释/Frontmatter，不误隐藏其中的符号。
+        func isSkipped(_ index: Int) -> Bool {
+            guard !localSkipped.isEmpty else { return false }
+            return localSkipped.contains { index >= $0.lowerBound && index < $0.upperBound }
+        }
+
+        func markHide(_ subrange: Range<Int>) {
+            guard !subrange.isEmpty else { return }
+            for index in subrange where !isSkipped(index) {
+                actions[index] = .hide
+                changed = true
+            }
+        }
+
+        // 排除代码围栏/代码块/注释/Frontmatter 以及行内公式源码，不误隐藏其中的符号。
         func isInlineMarker(_ index: Int) -> Bool {
+            guard !isSkipped(index) else { return false }
             let mask = masks[index]
             return (mask & 1) != 0 && (mask & (32 | 65536 | 2048 | 16384)) == 0
         }

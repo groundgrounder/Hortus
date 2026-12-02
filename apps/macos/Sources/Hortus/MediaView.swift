@@ -796,8 +796,16 @@ extension DiagramTextView {
         updateProjectionRanges()
         invalidateMediaLayout()
     }
+    var projectedMathParagraphs: [NSRange] {
+        isReading ? [] : editingMathBlocks.filter { !expandedMath.contains($0.item.identity) }.map(\.paragraphRange)
+    }
+    var collapsedProjectionRanges: [NSRange] {
+        isReading ? [] : blocks.filter { $0.prepared != nil && !expanded.contains($0.ordinal) }.map(\.range)
+            + projectedMediaParagraphs
+            + projectedMathParagraphs
+    }
     func updateProjectionRanges() {
-        diagramStorage?.diagrams = (isReading ? [] : blocks.filter { $0.prepared != nil && !expanded.contains($0.ordinal) }.map(\.range)) + projectedMediaParagraphs
+        diagramStorage?.diagrams = collapsedProjectionRanges
         diagramStorage?.inlineMedia = isReading ? [] : mediaProjection.filter { !mediaReplacesParagraph($0) }
     }
     private func paragraphRange(_ range: NSRange) -> NSRange {
