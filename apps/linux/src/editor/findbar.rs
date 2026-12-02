@@ -28,12 +28,15 @@ struct FindMatch {
     end: usize,
 }
 
+type RevealMatchCallback = Rc<dyn Fn(Option<(usize, usize)>)>;
+
 #[derive(Default)]
 struct FindState {
     targets: Vec<FindTarget>,
     buffer_changed_handler: Option<(glib::WeakRef<gtk4::TextBuffer>, glib::SignalHandlerId)>,
     scrolled: glib::WeakRef<gtk4::ScrolledWindow>,
     content_box: glib::WeakRef<gtk4::Box>,
+    on_reveal_match: Option<RevealMatchCallback>,
     editable: bool,
     matches: Vec<FindMatch>,
     current: usize,
@@ -164,14 +167,19 @@ impl FindBar {
             let weak = Rc::downgrade(inner);
             inner.bar.connect_search_mode_enabled_notify(move |bar| {
                 if !bar.is_search_mode() {
-                    let view = weak.upgrade().and_then(|inner| {
-                        inner
-                            .state
-                            .borrow()
-                            .targets
-                            .first()
-                            .and_then(|t| t.view.upgrade())
-                    });
+                    let (view, reveal) = weak
+                        .upgrade()
+                        .map(|inner| {
+                            let st = inner.state.borrow();
+                            (
+                                st.targets.first().and_then(|t| t.view.upgrade()),
+                                st.on_reveal_match.clone(),
+                            )
+                        })
+                        .unwrap_or((None, None));
+                    if let Some(cb) = reveal {
+                        cb(None);
+                    }
                     if let Some(view) = view {
                         view.grab_focus();
                     }
@@ -274,6 +282,11 @@ impl FindBar {
         &self.inner.bar
     }
 
+    /// 设置编辑态查找命中展开回调（由实时预览控制器在跳转命中时展开隐藏标记/URL 所在行）。
+    pub fn set_on_reveal_match(&self, cb: impl Fn(Option<(usize, usize)>) + 'static) {
+        self.inner.state.borrow_mut().on_reveal_match = Some(Rc::new(cb));
+    }
+
     /// 绑定单一原生正文控件（编辑视图）。
     pub fn bind(&self, view: &gtk4::TextView, buffer: &gtk4::TextBuffer, editable: bool) {
         let effective_editable = editable && view.is_editable();
@@ -358,7 +371,7 @@ impl FindBar {
 
     /// 切模式等待目标表面重建前立即解绑旧视图并清理残留高亮，防止操作隐藏编辑缓冲。
     pub fn unbind_and_clear(&self) {
-        let old_targets = {
+        let (old_targets, reveal) = {
             let mut st = self.inner.state.borrow_mut();
             Self::disconnect_buffer_signal(&mut st);
             if let Some(old) = st.debounce_source.take() {
@@ -369,8 +382,11 @@ impl FindBar {
             st.editable = false;
             st.matches.clear();
             st.current = 0;
-            std::mem::take(&mut st.targets)
+            (std::mem::take(&mut st.targets), st.on_reveal_match.clone())
         };
+        if let Some(cb) = reveal {
+            cb(None);
+        }
         Self::clear_target_highlights(&old_targets);
         self.inner.replace_box.set_visible(false);
     }
@@ -429,7 +445,7 @@ impl FindBar {
         Self::recompute(&self.inner, true, true);
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn close(&self) {
         Self::close_impl(&self.inner);
     }
@@ -479,7 +495,7 @@ impl FindBar {
         }
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn next(&self) {
         Self::next_impl(&self.inner);
     }
@@ -503,6 +519,7 @@ impl FindBar {
             }
             st.scrolled.set(None);
             st.content_box.set(None);
+            st.on_reveal_match = None;
             st.matches.clear();
             std::mem::take(&mut st.targets)
         };
@@ -561,7 +578,7 @@ impl FindBar {
         let s = buffer.iter_at_offset(start as i32);
         let e = buffer.iter_at_offset(end as i32);
         buffer
-            .text(&s, &e, false)
+            .text(&s, &e, true)
             .as_str()
             .eq_ignore_ascii_case(query)
     }
@@ -660,7 +677,7 @@ impl FindBar {
         };
         // 实时全量扫描当前可编辑缓冲，不受可视高亮上限截断，也不依赖过期 90ms 缓存。
         let text = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
             .to_string();
         let ranges = find_char_ranges(&text, &entry_query, usize::MAX);
         if ranges.is_empty() {
@@ -709,7 +726,7 @@ impl FindBar {
                     break;
                 }
                 let text = buffer
-                    .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
                     .to_string();
                 for (start, end) in find_char_ranges(&text, &query, remaining) {
                     matches.push(FindMatch {
@@ -747,7 +764,7 @@ impl FindBar {
     }
 
     fn refresh_view(inner: &Rc<FindBarInner>, scroll: bool) {
-        let (targets, matches, current, scrolled, content_box) = {
+        let (targets, matches, current, scrolled, content_box, reveal) = {
             let st = inner.state.borrow();
             (
                 st.targets.clone(),
@@ -755,6 +772,7 @@ impl FindBar {
                 st.current,
                 st.scrolled.upgrade(),
                 st.content_box.upgrade(),
+                st.on_reveal_match.clone(),
             )
         };
         Self::apply_highlights(inner, &targets, &matches, current);
@@ -762,6 +780,11 @@ impl FindBar {
             return;
         }
         let Some(m) = matches.get(current) else {
+            if scrolled.is_none()
+                && let Some(cb) = reveal
+            {
+                cb(None);
+            }
             return;
         };
         let Some(target) = targets.get(m.target_idx) else {
@@ -770,6 +793,11 @@ impl FindBar {
         let (Some(view), Some(buffer)) = (target.view.upgrade(), target.buffer.upgrade()) else {
             return;
         };
+        if scrolled.is_none()
+            && let Some(cb) = reveal
+        {
+            cb(Some((m.start, m.end)));
+        }
         let mut iter = buffer.iter_at_offset(m.start as i32);
         if let (Some(scrolled), Some(content_box)) = (scrolled, content_box) {
             let rect = view.iter_location(&iter);
@@ -916,7 +944,7 @@ mod tests {
         find.set_replacement("DONE");
         find.replace_all();
         let after_immediate = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
             .to_string();
         assert!(!after_immediate.contains("NEEDLE"));
         assert_eq!(after_immediate.matches("DONE").count(), 3);
@@ -933,13 +961,13 @@ mod tests {
         find.set_replacement("ok");
         find.replace_all();
         let after_many = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
             .to_string();
         assert_eq!(after_many.matches("tok").count(), 0);
         assert_eq!(after_many.matches("ok").count(), total);
         buffer.undo();
         let after_undo = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
             .to_string();
         assert_eq!(after_undo.matches("tok").count(), total);
 
@@ -950,7 +978,7 @@ mod tests {
         find.replace_current();
         find.replace_all();
         let after_ro = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
             .to_string();
         assert_eq!(after_ro.matches("BLOCKED").count(), 0);
         assert_eq!(after_ro.matches("tok").count(), total);

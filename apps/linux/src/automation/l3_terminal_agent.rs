@@ -301,7 +301,7 @@ async fn run_suite(
         .map(|t| t.edit_buffer.clone())
     {
         let prev = buf
-            .text(&buf.start_iter(), &buf.end_iter(), false)
+            .text(&buf.start_iter(), &buf.end_iter(), true)
             .to_string();
         buf.set_text(&format!("{prev}\n{dangerous_sel}"));
         let end_off = buf.char_count();
@@ -1106,7 +1106,7 @@ async fn run_suite(
                 .map(|t| t.edit_buffer.clone())
             {
                 let cur = buf
-                    .text(&buf.start_iter(), &buf.end_iter(), false)
+                    .text(&buf.start_iter(), &buf.end_iter(), true)
                     .to_string();
                 buf.set_text(&format!("{cur}\nMULTI_WINDOW_SYNC_OK\n"));
             }
@@ -1169,7 +1169,7 @@ async fn run_suite(
                     .map(|t| t.edit_buffer.clone())
                 {
                     let cur = buf
-                        .text(&buf.start_iter(), &buf.end_iter(), false)
+                        .text(&buf.start_iter(), &buf.end_iter(), true)
                         .to_string();
                     buf.set_text(&format!("{cur}\nUNSAVED_IN_WIN2\n"));
                 }

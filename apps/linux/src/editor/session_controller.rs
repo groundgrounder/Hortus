@@ -189,7 +189,7 @@ pub fn compute_return_list_prefix(buffer: &gtk4::TextBuffer) -> Option<String> {
     };
     let mut line_start = start;
     line_start.set_line_offset(0);
-    let line_before = buffer.text(&line_start, &start, false);
+    let line_before = buffer.text(&line_start, &start, true);
     line_list_continuation(line_before.as_str())
 }
 
@@ -586,18 +586,18 @@ mod tests {
         buffer.insert(&mut end, "\n");
         buffer.end_user_action();
         assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
             "- item\n"
         );
         // 撤销再重做还原 "\n" 也绝不触发续写
         buffer.undo();
         assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
             "- item"
         );
         buffer.redo();
         assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
             "- item\n"
         );
         buffer.undo();
@@ -607,13 +607,13 @@ mod tests {
         buffer.place_cursor(&end);
         assert!(execute_native_list_return(&view, &buffer, &edit_state));
         assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
             "- item\n- "
         );
         assert_eq!(session.snapshot().unwrap().text, "- item\n- ");
         buffer.undo();
         assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
             "- item"
         );
         assert_eq!(session.snapshot().unwrap().text, "- item");
@@ -625,7 +625,7 @@ mod tests {
         buffer.end_user_action();
         let expected = "- item\nline2😀\nline3";
         assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
             expected
         );
         assert_eq!(edit_state.borrow().text, expected);

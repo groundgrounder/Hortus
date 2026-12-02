@@ -15,5 +15,6 @@ pub use model::{
 };
 pub use text::{
     Utf16Mapper, decode_source_styles, find_char_ranges, line_list_continuation,
-    normalize_line_endings, task_toggle_at, utf16_offset_to_char_offset,
+    normalize_line_endings, task_checkbox_char_toggle_at, task_toggle_at,
+    utf16_offset_to_char_offset,
 };

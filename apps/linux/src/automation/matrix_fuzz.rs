@@ -1280,7 +1280,7 @@ async fn verify_fuzz_invariants(win: &Rc<WindowInner>, configured_font: f64) -> 
             .text(
                 &tab.edit_buffer.start_iter(),
                 &tab.edit_buffer.end_iter(),
-                false,
+                true,
             )
             .to_string();
         if edit.text != buf_text {

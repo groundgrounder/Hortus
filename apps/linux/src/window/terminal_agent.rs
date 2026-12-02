@@ -156,7 +156,7 @@ impl WindowInner {
         let tab = st.tabs.get(&active_path)?;
         if tab.editing {
             let (start, end) = tab.edit_buffer.selection_bounds()?;
-            let txt = start.text(&end).to_string();
+            let txt = tab.edit_buffer.text(&start, &end, true).to_string();
             if txt.is_empty() { None } else { Some(txt) }
         } else {
             let reading = tab.reading.as_ref()?;

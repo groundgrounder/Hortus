@@ -228,14 +228,57 @@ pub fn task_toggle_at(text: &str, caret_char: usize) -> Option<(usize, usize, St
     let line = &text[line_start_byte..line_end_byte];
     let indent = line.len() - line.trim_start().len();
     let rest = &line[indent..];
-    // 仅识别行首标记，避免误改正文中的字面量。
-    let open = ["- [ ] ", "- [x] ", "- [X] "]
-        .into_iter()
-        .find(|prefix| rest.starts_with(prefix))?;
+    // 仅识别行首标记（兼容 - / * / +），避免误改正文中的字面量。
+    let bullet = rest.as_bytes().first().copied()?;
+    if !matches!(bullet, b'-' | b'*' | b'+') {
+        return None;
+    }
+    let after_bullet = &rest[1..];
+    let spaces = after_bullet
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    if spaces == 0 {
+        return None;
+    }
+    let box_tail = &after_bullet[spaces..];
+    let (checked, box_len) = if box_tail.starts_with("[ ] ") {
+        (false, 4usize)
+    } else if box_tail.starts_with("[x] ") || box_tail.starts_with("[X] ") {
+        (true, 4usize)
+    } else if box_tail == "[ ]" {
+        (false, 3usize)
+    } else if box_tail == "[x]" || box_tail == "[X]" {
+        (true, 3usize)
+    } else {
+        return None;
+    };
     let start = line_start_char + line[..indent].chars().count();
-    let end = start + open.chars().count();
-    let replacement = if open == "- [ ] " { "- [x] " } else { "- [ ] " };
-    Some((start, end, replacement.to_string()))
+    let end = start + 1 + spaces + box_len;
+    let replacement = format!(
+        "{}{}{}{}",
+        bullet as char,
+        &after_bullet[..spaces],
+        if checked { "[ ]" } else { "[x]" },
+        if box_len == 4 { " " } else { "" }
+    );
+    Some((start, end, replacement))
+}
+
+/// 仅翻转任务列表 `[ ]` ↔ `[x]` 内部单个状态字符的区间，避免点击非活动行复选框时整段删插引起闪动。
+pub fn task_checkbox_char_toggle_at(
+    text: &str,
+    caret_char: usize,
+) -> Option<(usize, usize, &'static str)> {
+    let (start, _end, replacement) = task_toggle_at(text, caret_char)?;
+    let rel_bracket = replacement.chars().position(|c| c == '[')?;
+    let inner_char = start + rel_bracket + 1;
+    let next_ch = if replacement.contains("[x]") {
+        "x"
+    } else {
+        " "
+    };
+    Some((inner_char, inner_char + 1, next_ch))
 }
 
 /// 在文本中按 ASCII 大小写不敏感查找全部匹配，返回字符偏移区间（零整篇 `Vec<char>` 分配）。

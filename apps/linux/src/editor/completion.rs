@@ -132,7 +132,7 @@ impl LinkCompletion {
         }
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn accept_selected(&self) {
         Self::accept_impl(&self.inner);
     }
@@ -147,7 +147,7 @@ impl LinkCompletion {
         self.inner.panel.can_focus()
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn item_count(&self) -> usize {
         self.inner.state.borrow().items.len()
     }
@@ -292,7 +292,7 @@ impl LinkCompletion {
             return;
         };
         let text = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
             .to_string();
         if validate_completion_span(&text, link_start, cursor_char, is_embed).is_none() {
             Self::hide_inner(inner);
@@ -321,7 +321,7 @@ impl LinkCompletion {
         // 仅读取当前光标所在行切片（line_start..cursor），避免每次按键对整篇大文档构造 Vec<char>。
         let mut line_start_iter = insert;
         line_start_iter.set_line_offset(0);
-        let prefix = buffer.text(&line_start_iter, &insert, false).to_string();
+        let prefix = buffer.text(&line_start_iter, &insert, true).to_string();
         let Some(open) = prefix.rfind("[[") else {
             Self::hide_inner(inner);
             return;
@@ -341,7 +341,7 @@ impl LinkCompletion {
 
         // 仅在确认处于未闭合 `[[` 上下文时才构造补全候选文本。
         let text = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
             .to_string();
         let mapper = Utf16Mapper::new(&text);
         let link_start_u16 = mapper.char_to_utf16(link_start_char) as u64;
@@ -440,7 +440,7 @@ impl LinkCompletion {
             (st.link_start, st.expected_cursor_char, st.is_embed)
         };
         let text = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
             .to_string();
         if expected_cursor != Some(cursor_char)
             || link_start.is_none_or(|ls| {
@@ -518,7 +518,7 @@ impl LinkCompletion {
             return;
         }
         let text = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
             .to_string();
         let Some((start_char, embed, cursor_byte)) =
             validate_completion_span(&text, link_start, cursor_char, is_embed)
@@ -713,7 +713,7 @@ mod tests {
         );
         LinkCompletion::accept_impl(&completion.inner);
         let out = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
             .to_string();
         assert_eq!(out, "见 ![[Target]]");
         completion.teardown();
@@ -880,7 +880,7 @@ mod tests {
         }
         LinkCompletion::accept_impl(&completion.inner);
         assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
             "[[Tar ordinary tail"
         );
 
@@ -900,7 +900,7 @@ mod tests {
         view.set_editable(false);
         LinkCompletion::accept_impl(&completion.inner);
         assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
             "[[Tar"
         );
 
