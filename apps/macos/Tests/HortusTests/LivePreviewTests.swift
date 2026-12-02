@@ -134,9 +134,9 @@ struct LivePreviewTests {
         let aliasRange = ns.range(of: "友好别名")
         #expect((f.coordinator.styling.mask(at: aliasRange.location) & (1 << 18)) != 0)
 
-        // 6. 无序列表转换为 `•` 并保留前导缩进，任务列表转换为 `☐`/`☑`，有序列表保持可见。
+        // 6. 无序列表按层级转换为 `•`/`◦`/`▪` 并保留前导缩进，任务列表转换为 `☐`/`☑`，有序列表保持可见。
         #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "- 无序一")) == "• 无序一")
-        #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "  * 缩进无序二")) == "  • 缩进无序二")
+        #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "  * 缩进无序二")) == "  ◦ 缩进无序二")
         #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "+ 无序三")) == "• 无序三")
         #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "- [ ] 待办一")) == "☐ 待办一")
         #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "  * [x] 已完成二")) == "  ☑ 已完成二")

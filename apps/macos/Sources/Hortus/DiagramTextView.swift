@@ -183,6 +183,7 @@ struct NoteText: NSViewRepresentable {
         private var loading = false
         private var suppressSelection = false
         private var changeScheduled = false
+        private var pendingListRefreshRange: NSRange?
         private var scrollObserver: NSObjectProtocol?
         private var liveScrollObserver: NSObjectProtocol?
         private var outlineScrollTask: Task<Void, Never>?
@@ -212,6 +213,7 @@ struct NoteText: NSViewRepresentable {
             view?.finishComposition()
             task?.cancel(); task = nil; generation += 1
             outlineScrollTask?.cancel(); outlineScrollTask = nil
+            pendingListRefreshRange = nil
             cancelPendingInitialAnchor()
             if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver); self.scrollObserver = nil }
             if let liveScrollObserver { NotificationCenter.default.removeObserver(liveScrollObserver); self.liveScrollObserver = nil }
@@ -345,6 +347,7 @@ struct NoteText: NSViewRepresentable {
             guard let view else { return }
             let selection = view.selectedRange()
             let origin = view.enclosingScrollView?.contentView.bounds.origin ?? .zero
+            pendingListRefreshRange = nil
             cancelPendingInitialAnchor()
             suppress = true; suppressSelection = true
             view.expanded = []; view.install([]); blocks = []
@@ -525,6 +528,9 @@ struct NoteText: NSViewRepresentable {
             view.shiftBlocks(for: original, delta: delta)
             blocks = view.blocks
             syncPreparedDiagrams()
+            if view.isLivePreviewDocument {
+                recordPendingListRefresh(in: storage.string as NSString, original: original, editedRange: editedRange, delta: delta)
+            }
             scheduleStyles()
             generation += 1; task?.cancel()
             if !view.compositionActive { view.diagramPending = true }
@@ -538,10 +544,46 @@ struct NoteText: NSViewRepresentable {
                 }
             }
         }
+        private func recordPendingListRefresh(in documentText: NSString, original: NSRange, editedRange: NSRange, delta: Int) {
+            let limit = documentText.length
+            if let existing = pendingListRefreshRange {
+                let shifted = LivePreviewProjection.shift([existing], for: original, delta: delta, limit: limit).first
+                pendingListRefreshRange = shifted.flatMap { $0.length > 0 ? $0 : nil }
+            }
+            if let follow = MacTypography.followingListBlockRange(
+                in: documentText,
+                after: editedRange,
+                styling: styling,
+                includeEditedStartLine: editedRange.length == 0
+            ) {
+                if let existing = pendingListRefreshRange {
+                    pendingListRefreshRange = NSUnionRange(existing, follow)
+                } else {
+                    pendingListRefreshRange = follow
+                }
+            }
+        }
+        private func flushPendingListRefresh(in view: DiagramTextView) {
+            guard let pending = pendingListRefreshRange else { return }
+            pendingListRefreshRange = nil
+            guard view.isLivePreviewDocument, !view.compositionActive,
+                  let storage = view.textStorage, let diagramStorage = view.diagramStorage,
+                  storage.length > 0 else { return }
+            let start = min(max(0, pending.location), storage.length)
+            let end = min(max(start, NSMaxRange(pending)), storage.length)
+            let clamped = NSRange(location: start, length: end - start)
+            guard clamped.length > 0 else { return }
+            diagramStorage.performEditingTransaction {
+                storage.edited(.editedAttributes, range: clamped, changeInLength: 0)
+            }
+            view.needsLayout = true
+            view.needsDisplay = true
+        }
         func textDidChange(_ notification: Notification) {
             guard !suppress, let view else { return }
             document?.compositionChanged(view.compositionActive)
             guard !view.compositionActive else { return }
+            flushPendingListRefresh(in: view)
             view.linkCompletion.update(view: view, handle: input?.knowledgeHandle, edited: true)
             selectionChanged()
             scheduleStyles()

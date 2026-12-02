@@ -5,7 +5,6 @@ import HortusApple
 /// 仅在非活动行的显示 NSTextParagraph 中执行白名单标记隐藏与语义字符等长替换。
 enum LivePreviewProjection {
     private static let wordJoiner: UTF16.CodeUnit = 0x2060
-    private static let bullet: UTF16.CodeUnit = 0x2022
     private static let uncheckedBox: UTF16.CodeUnit = 0x2610
     private static let checkedBox: UTF16.CodeUnit = 0x2611
 
@@ -168,7 +167,8 @@ enum LivePreviewProjection {
         _ source: NSAttributedString,
         range: NSRange,
         styling: SourceStyling,
-        fontSize: Double
+        fontSize: Double,
+        documentText: NSString? = nil
     ) -> NSAttributedString {
         let totalLength = source.length
         guard totalLength > 0 else { return source }
@@ -361,7 +361,7 @@ enum LivePreviewProjection {
                 }
             }
 
-            // 4. 列表前缀：无序列表 `-`/`*`/`+` -> `•`，任务复选框 -> `☐`/`☑`，有序列表保留原样。
+            // 4. 列表前缀：无序列表 `-`/`*`/`+` -> `•`/`◦`/`▪`，任务复选框 -> `☐`/`☑`，有序列表保留原样。
             if !calloutHandled && cursor < contentLength && (masks[cursor] & (0xFF << 24)) == 0 {
                 var m = cursor
                 while m < contentLength && (chars[m] == 0x20 || chars[m] == 0x09) {
@@ -389,7 +389,23 @@ enum LivePreviewProjection {
                                 changed = true
                                 cursor = s + 3
                             } else {
-                                actions[m] = .replace(bullet, mask: baseMask)
+                                let depth: Int
+                                if let documentText {
+                                    depth = MacTypography.listNestingDepth(
+                                        in: documentText,
+                                        range: range,
+                                        isReading: false,
+                                        styling: styling
+                                    )
+                                } else {
+                                    depth = MacTypography.listNestingDepth(
+                                        in: raw,
+                                        range: NSRange(location: 0, length: totalLength),
+                                        isReading: false,
+                                        styling: nil
+                                    )
+                                }
+                                actions[m] = .replace(MacTypography.unorderedBullet(forDepth: depth), mask: baseMask)
                                 changed = true
                                 cursor = s
                             }

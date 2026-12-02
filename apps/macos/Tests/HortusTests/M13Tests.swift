@@ -465,7 +465,12 @@ struct M13Tests {
         #expect(MacTypography.headingSpacing(level: 3, fontSize: 15) == (24, 8))
         #expect(MacTypography.headingSpacing(level: 4, fontSize: 15) == (18, 6))
         #expect(MacTypography.baseListIndent(fontSize: 15) == 17)
+        #expect(MacTypography.listIndentStep(fontSize: 15) == 22)
         #expect(MacTypography.quoteIndent(fontSize: 15) == 16)
+        #expect(MacTypography.unorderedBullet(forDepth: 0) == 0x2022)
+        #expect(MacTypography.unorderedBullet(forDepth: 1) == 0x25E6)
+        #expect(MacTypography.unorderedBullet(forDepth: 2) == 0x25AA)
+        #expect(MacTypography.unorderedBullet(forDepth: 3) == 0x2022)
 
         // 12 pt / 20 pt 自适应缩放
         #expect(MacTypography.bodyLineSpacing(fontSize: 12) == 6)
@@ -474,6 +479,8 @@ struct M13Tests {
         #expect(MacTypography.codeBlockLineSpacing(fontSize: 20) == 6)
         #expect(MacTypography.baseListIndent(fontSize: 12) == 14)
         #expect(MacTypography.baseListIndent(fontSize: 20) == 23)
+        #expect(MacTypography.listIndentStep(fontSize: 12) == 17)
+        #expect(MacTypography.listIndentStep(fontSize: 20) == 29)
 
         // 阅读态 vs 编辑态段距协调，行内代码保持正文行距
         let readingBody = MacTypography.paragraphStyle(for: 0, fontSize: 15, isReading: true)
@@ -985,5 +992,358 @@ struct M13Tests {
         #expect(focus.inspectionBarVisible)
 
         await editing.close()
+    }
+
+    // MARK: - M13b v2 A2-list：多级嵌套列表层级缩进台阶、符号循环、折行悬挂对齐、任务点击与父级缩进联动
+
+    private func markerStartX(in view: DiagramTextView, lineContaining needle: String, markerToken: String? = nil) throws -> (x: CGFloat, text: String, length: Int, lineLength: Int) {
+        let ns = view.string as NSString
+        let found = ns.range(of: needle)
+        try #require(found.location != NSNotFound, "未找到目标行: \(needle)")
+        let lineRange = ns.lineRange(for: NSRange(location: found.location, length: 0))
+        let storage = try #require(view.diagramStorage)
+        let paragraph = try #require(storage.textContentStorage(storage, textParagraphWith: lineRange))
+        let rendered = paragraph.attributedString
+        let renderedNS = rendered.string as NSString
+
+        let localMarkerOffset: Int
+        if let markerToken {
+            let tokenRange = renderedNS.range(of: markerToken)
+            try #require(tokenRange.location != NSNotFound, "显示段落未包含标记 \(markerToken): \(rendered.string)")
+            localMarkerOffset = tokenRange.location
+        } else {
+            var idx = 0
+            while idx < renderedNS.length {
+                let u = renderedNS.character(at: idx)
+                if u == 0x20 || u == 0x09 || u == 0x2060 {
+                    idx += 1
+                } else {
+                    break
+                }
+            }
+            localMarkerOffset = idx
+        }
+
+        let manager = try #require(view.textLayoutManager)
+        let content = try #require(manager.textContentManager)
+        manager.ensureLayout(for: content.documentRange)
+        let loc = try #require(content.location(content.documentRange.location, offsetBy: lineRange.location))
+        let fragment = try #require(manager.textLayoutFragment(for: loc))
+        let firstLine = try #require(fragment.textLineFragments.first)
+        let x = fragment.layoutFragmentFrame.minX + firstLine.typographicBounds.minX + firstLine.locationForCharacter(at: localMarkerOffset).x
+        let visible = rendered.string.replacingOccurrences(of: "\u{2060}", with: "").trimmingCharacters(in: .newlines)
+        return (x, visible, rendered.length, lineRange.length)
+    }
+
+    @Test func listNestingDepthCoversTwoSpaceFourSpaceTabLooseAndQuotedBlocks() throws {
+        func depth(_ text: String, containing needle: String, isReading: Bool) throws -> Int {
+            let ns = text as NSString
+            let found = ns.range(of: needle)
+            try #require(found.location != NSNotFound)
+            let line = ns.lineRange(for: NSRange(location: found.location, length: 0))
+            return MacTypography.listNestingDepth(in: ns, range: line, isReading: isReading)
+        }
+
+        let twoSpaces = "- L1\n  - L2\n    - L3\n      - L4\n  - L2b\n"
+        #expect(try depth(twoSpaces, containing: "L1", isReading: false) == 0)
+        #expect(try depth(twoSpaces, containing: "L2\n", isReading: false) == 1)
+        #expect(try depth(twoSpaces, containing: "L3", isReading: false) == 2)
+        #expect(try depth(twoSpaces, containing: "L4", isReading: false) == 3)
+        #expect(try depth(twoSpaces, containing: "L2b", isReading: false) == 1)
+
+        let fourSpaces = "- L1\n    - L2\n        - L3\n            - L4\n"
+        #expect(try depth(fourSpaces, containing: "L1", isReading: false) == 0)
+        #expect(try depth(fourSpaces, containing: "L2", isReading: false) == 1)
+        #expect(try depth(fourSpaces, containing: "L3", isReading: false) == 2)
+        #expect(try depth(fourSpaces, containing: "L4", isReading: false) == 3)
+
+        let tabs = "- L1\n\t- L2\n\t\t- L3\n\t\t\t- L4\n"
+        #expect(try depth(tabs, containing: "L1", isReading: false) == 0)
+        #expect(try depth(tabs, containing: "L2", isReading: false) == 1)
+        #expect(try depth(tabs, containing: "L3", isReading: false) == 2)
+        #expect(try depth(tabs, containing: "L4", isReading: false) == 3)
+
+        let readingCompressed = "• L1\n  • L2\n      • L3\n          • L4\n"
+        #expect(try depth(readingCompressed, containing: "L1", isReading: true) == 0)
+        #expect(try depth(readingCompressed, containing: "L2", isReading: true) == 1)
+        #expect(try depth(readingCompressed, containing: "L3", isReading: true) == 2)
+        #expect(try depth(readingCompressed, containing: "L4", isReading: true) == 3)
+
+        // 松散列表跳过单空行，连续两个空行重置块，引用深度变化自动断开，首项缩进 >= 2 自动压入隐式根 0。
+        let looseAndReset = "- A\n\n  - A1\n\n    - A2\n\n\n    - Standalone\n> - Q1\n>   - Q2\n"
+        #expect(try depth(looseAndReset, containing: "A1", isReading: false) == 1)
+        #expect(try depth(looseAndReset, containing: "A2", isReading: false) == 2)
+        #expect(try depth(looseAndReset, containing: "Standalone", isReading: false) == 1)
+        #expect(try depth(looseAndReset, containing: "Q1", isReading: false) == 0)
+        #expect(try depth(looseAndReset, containing: "Q2", isReading: false) == 1)
+    }
+
+    @Test func nestedListsShowClearStepIndentCyclicBulletsAndZeroActiveJumpAcrossIndentStyles() async throws {
+        let wrapTail = String(repeating: "用于验证嵌套多级列表在窄宽折行时仍精准悬挂对齐正文首字的示例长句。", count: 3)
+        let source = """
+        # 多级嵌套列表区分度验证
+
+        - 二空一级 \(wrapTail)
+          - 二空二级 \(wrapTail)
+            - 二空三级 \(wrapTail)
+              - 二空四级 \(wrapTail)
+
+        普通段落分隔
+
+        - 四空一级
+            - 四空二级
+                - 四空三级
+                    - 四空四级
+
+        另一段落分隔
+
+        - 制表一级
+        \t- 制表二级
+        \t\t- 制表三级
+        \t\t\t- 制表四级
+
+        > - 引用一级
+        >   - 引用二级
+        >     - 引用三级
+
+        - 混合一级
+          - [ ] 混合任务二级
+            1. 混合有序三级 \(wrapTail)
+              - 混合无序四级
+
+        尾行停靠点
+        """
+
+        let expectedStep = MacTypography.listIndentStep(fontSize: 15)
+        let expectedBullets = ["•", "◦", "▪", "•"]
+        let groups: [(name: String, needles: [String])] = [
+            ("2空格", ["二空一级", "二空二级", "二空三级", "二空四级"]),
+            ("4空格", ["四空一级", "四空二级", "四空三级", "四空四级"]),
+            ("Tab", ["制表一级", "制表二级", "制表三级", "制表四级"]),
+        ]
+
+        // 1. 阅读态：验证 2 空格 / 4 空格 / Tab 三种写法均具备 ~22 pt 台阶缩进、•→◦→▪→• 符号循环、等长与折行悬挂对齐。
+        let reading = try ReadingTests.Fixture(source)
+        reading.editing.window.setContentSize(NSSize(width: 520, height: 720))
+        reading.editing.scroll.frame = NSRect(x: 0, y: 0, width: 520, height: 720)
+        try await reading.start()
+        reading.editing.layoutHost()
+
+        for group in groups {
+            var xs: [CGFloat] = []
+            for (depth, needle) in group.needles.enumerated() {
+                let info = try markerStartX(in: reading.view, lineContaining: needle)
+                #expect(info.length == info.lineLength, "阅读态必须保持 UTF-16 等长(\(needle))")
+                let trimmed = info.text.trimmingCharacters(in: .whitespaces)
+                #expect(trimmed.hasPrefix(expectedBullets[depth]),
+                        "阅读态(\(group.name) depth=\(depth)) 符号应为 \(expectedBullets[depth])，实得: \(trimmed)")
+                xs.append(info.x)
+            }
+            for i in 1..<xs.count {
+                let delta = xs[i] - xs[i - 1]
+                #expect(abs(delta - expectedStep) <= 2.0,
+                        "阅读态(\(group.name)) 第 \(i)->\(i + 1) 级缩进步距应约 \(expectedStep) pt，实得 \(delta) pt (xs=\(xs))")
+            }
+        }
+        // 阅读态折行悬挂对齐（1–4 级 + 混合有序三级）
+        for needle in ["二空一级", "二空二级", "二空三级", "二空四级", "混合有序三级"] {
+            try verifyHangingIndent(in: reading.view, lineContaining: needle, firstBodyToken: needle)
+        }
+        // 引用内嵌套列表符号与缩进台阶
+        let readQ1 = try markerStartX(in: reading.view, lineContaining: "引用一级")
+        let readQ2 = try markerStartX(in: reading.view, lineContaining: "引用二级")
+        let readQ3 = try markerStartX(in: reading.view, lineContaining: "引用三级")
+        #expect(readQ1.text.trimmingCharacters(in: .whitespaces).hasPrefix("•"))
+        #expect(readQ2.text.trimmingCharacters(in: .whitespaces).hasPrefix("◦"))
+        #expect(readQ3.text.trimmingCharacters(in: .whitespaces).hasPrefix("▪"))
+        #expect(abs((readQ2.x - readQ1.x) - expectedStep) <= 2.0)
+        #expect(abs((readQ3.x - readQ2.x) - expectedStep) <= 2.0)
+        await reading.close()
+
+        // 2. 编辑态：非活动行 + 活动行标记 X 零横跳、符号循环、UTF-16 等长、折行悬挂对齐、⌘C 纯源码。
+        let editing = try EditingTests.Fixture(source)
+        editing.window.setContentSize(NSSize(width: 520, height: 720))
+        editing.scroll.frame = NSRect(x: 0, y: 0, width: 520, height: 720)
+        try await editing.ready()
+        for _ in 0..<400 where editing.coordinator.styling.pending {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let ns = source as NSString
+        let tailLoc = ns.range(of: "尾行停靠点").location
+        editing.view.setSelectedRange(NSRange(location: tailLoc, length: 0))
+        editing.layoutHost()
+
+        for group in groups {
+            var inactiveXs: [CGFloat] = []
+            for (depth, needle) in group.needles.enumerated() {
+                let info = try markerStartX(in: editing.view, lineContaining: needle)
+                #expect(info.length == info.lineLength, "编辑态非活动行必须保持 UTF-16 等长(\(needle))")
+                let trimmed = info.text.trimmingCharacters(in: .whitespaces)
+                #expect(trimmed.hasPrefix(expectedBullets[depth]),
+                        "编辑态非活动行(\(group.name) depth=\(depth)) 符号应为 \(expectedBullets[depth])，实得: \(trimmed)")
+                inactiveXs.append(info.x)
+            }
+            for i in 1..<inactiveXs.count {
+                let delta = inactiveXs[i] - inactiveXs[i - 1]
+                #expect(abs(delta - expectedStep) <= 2.0,
+                        "编辑态非活动行(\(group.name)) 第 \(i)->\(i + 1) 级步距应约 \(expectedStep) pt，实得 \(delta) pt (xs=\(inactiveXs))")
+            }
+
+            // 逐行切换为活动行，验证 `- ` 与 `•`/`◦`/`▪` 停在相同 X 坐标（偏差 <= 2 pt）。
+            for (depth, needle) in group.needles.enumerated() {
+                let loc = ns.range(of: needle).location
+                editing.view.setSelectedRange(NSRange(location: loc, length: 0))
+                editing.layoutHost()
+                let active = try markerStartX(in: editing.view, lineContaining: needle, markerToken: "-")
+                #expect(active.length == active.lineLength)
+                #expect(abs(active.x - inactiveXs[depth]) <= 2.0,
+                        "活动/非活动行切换标记 X 跳动过大(\(group.name) depth=\(depth)): inactive=\(inactiveXs[depth]), active=\(active.x)")
+            }
+            editing.view.setSelectedRange(NSRange(location: tailLoc, length: 0))
+            editing.layoutHost()
+        }
+
+        // 编辑态非活动行折行悬挂对齐
+        for needle in ["二空一级", "二空二级", "二空三级", "二空四级", "混合有序三级"] {
+            try verifyHangingIndent(in: editing.view, lineContaining: needle, firstBodyToken: needle)
+        }
+
+        // ⌘C 复制多级嵌套列表区域，确保不含投影符号 `•`/`◦`/`▪`/`☐` 或 `\u{2060}`。
+        let copyStart = ns.range(of: "- 二空一级").location
+        let copyEnd = NSMaxRange(ns.range(of: "- 混合无序四级"))
+        let copyRange = NSRange(location: copyStart, length: copyEnd - copyStart)
+        editing.view.setSelectedRange(copyRange)
+        editing.layoutHost()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.declareTypes(editing.view.writablePasteboardTypes, owner: nil)
+        #expect(editing.view.writeSelection(to: pasteboard, types: editing.view.writablePasteboardTypes))
+        let copied = try #require(pasteboard.string(forType: .string))
+        #expect(copied == ns.substring(with: copyRange))
+        #expect(!copied.contains("•"))
+        #expect(!copied.contains("◦"))
+        #expect(!copied.contains("▪"))
+        #expect(!copied.contains("☐"))
+        #expect(!copied.contains("\u{2060}"))
+
+        await editing.close()
+    }
+
+    @Test func nestedTaskCheckboxesClickAndParentIndentRefreshImmediatelyWithoutUndoPollution() async throws {
+        let source = """
+        # 嵌套任务与父级缩进联动
+
+        - 父项
+          - 二级项
+            - 三级项
+              - 四级项
+          - [ ] 二级任务
+            - [x] 三级已完成任务
+
+        尾行停靠点
+        """
+
+        let f = try EditingTests.Fixture(source)
+        try await f.ready()
+        for _ in 0..<400 where f.coordinator.styling.pending {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let ns = source as NSString
+        let tailLoc = ns.range(of: "尾行停靠点").location
+        f.view.setSelectedRange(NSRange(location: tailLoc, length: 0))
+        f.layoutHost()
+
+        // 1. 嵌套任务复选框点击（二级与三级）无回归，且不展开源码。
+        for (markerNeedle, expectedAfter) in [
+            ("- [ ] 二级任务", "  - [x] 二级任务"),
+            ("- [x] 三级已完成任务", "    - [ ] 三级已完成任务"),
+        ] {
+            let cur = f.view.string as NSString
+            let taskLoc = cur.range(of: markerNeedle).location
+            try #require(taskLoc != NSNotFound)
+            let boxRect = f.view.firstRect(forCharacterRange: NSRange(location: taskLoc, length: 1), actualRange: nil)
+            #expect(!boxRect.isEmpty)
+            let winPt = f.window.convertPoint(fromScreen: CGPoint(x: boxRect.midX, y: boxRect.midY))
+            let click = try #require(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: winPt, modifierFlags: [], timestamp: 0,
+                windowNumber: f.window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+            f.view.mouseDown(with: click)
+            f.layoutHost()
+            #expect(f.view.string.contains(expectedAfter))
+        }
+        // 撤销两次任务点击回到干净基线。
+        f.view.undoManager?.undo()
+        f.view.undoManager?.undo()
+        for _ in 0..<200 where f.coordinator.styling.pending {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        f.layoutHost()
+        #expect(f.view.string == source)
+        #expect(f.view.undoManager?.canUndo != true)
+
+        // 2. 光标停在 `  - 二级项`，初始状态下非活动的 `三级项` 为 `▪`（depth 2）、`四级项` 为 `•`（depth 3）。
+        let level2Range = (f.view.string as NSString).range(of: "二级项")
+        f.view.setSelectedRange(NSRange(location: level2Range.location, length: 0))
+        f.layoutHost()
+
+        let level3Before = try markerStartX(in: f.view, lineContaining: "三级项")
+        let level4Before = try markerStartX(in: f.view, lineContaining: "四级项")
+        #expect(level3Before.text.trimmingCharacters(in: .whitespaces).hasPrefix("▪"))
+        #expect(level4Before.text.trimmingCharacters(in: .whitespaces).hasPrefix("•"))
+
+        // 3. 在 `  - 二级项` 上执行 Shift+Tab 减少缩进，不移动光标至子项，子项符号与缩进应立即刷新：
+        //    `三级项` 变为 depth 1 (`◦`)、`四级项` 变为 depth 2 (`▪`)，且均左移约 1 级步距（22 pt）。
+        f.view.undoManager?.groupsByEvent = false
+        defer { f.view.undoManager?.groupsByEvent = true }
+        f.view.undoManager?.beginUndoGrouping()
+        f.view.insertBacktab(nil)
+        f.view.undoManager?.endUndoGrouping()
+        f.layoutHost()
+        #expect(f.view.string.contains("\n- 二级项\n"))
+
+        let level3AfterBacktab = try markerStartX(in: f.view, lineContaining: "三级项")
+        let level4AfterBacktab = try markerStartX(in: f.view, lineContaining: "四级项")
+        #expect(level3AfterBacktab.text.trimmingCharacters(in: .whitespaces).hasPrefix("◦"),
+                "Shift+Tab 后三级项应即时刷新为 ◦，实得: \(level3AfterBacktab.text)")
+        #expect(level4AfterBacktab.text.trimmingCharacters(in: .whitespaces).hasPrefix("▪"),
+                "Shift+Tab 后四级项应即时刷新为 ▪，实得: \(level4AfterBacktab.text)")
+        #expect(abs((level3Before.x - level3AfterBacktab.x) - MacTypography.listIndentStep(fontSize: 15)) <= 2.0)
+        #expect(abs((level4Before.x - level4AfterBacktab.x) - MacTypography.listIndentStep(fontSize: 15)) <= 2.0)
+
+        // 4. 在 `- 二级项` 上按 Tab 缩进为 `    - 二级项`（与 `    - 三级项` 同级），
+        //    子项即时刷新：`三级项` 仍为 depth 1 (`◦`)、`四级项` 仍为 depth 2 (`▪`)；
+        //    再验证撤销栈零污染：第 1 步撤销回退 Tab，第 2 步撤销回退 Shift+Tab 并恢复原 `  - 二级项` 与子项 `▪`/`•`。
+        f.view.undoManager?.beginUndoGrouping()
+        f.view.insertTab(nil)
+        f.view.undoManager?.endUndoGrouping()
+        f.layoutHost()
+        #expect(f.view.string.contains("\n    - 二级项\n"))
+
+        for _ in 0..<200 where f.coordinator.styling.pending {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        f.view.undoManager?.undo()
+        for _ in 0..<200 where f.coordinator.styling.pending {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        f.layoutHost()
+        #expect(f.view.string.contains("\n- 二级项\n"))
+        let level4AfterUndo1 = try markerStartX(in: f.view, lineContaining: "四级项")
+        #expect(level4AfterUndo1.text.trimmingCharacters(in: .whitespaces).hasPrefix("▪"))
+
+        f.view.undoManager?.undo()
+        for _ in 0..<200 where f.coordinator.styling.pending {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        f.layoutHost()
+        #expect(f.view.string == source)
+        #expect(f.view.undoManager?.canUndo != true)
+        let level4AfterUndo2 = try markerStartX(in: f.view, lineContaining: "四级项")
+        #expect(level4AfterUndo2.text.trimmingCharacters(in: .whitespaces).hasPrefix("•"))
+        #expect(abs(level4AfterUndo2.x - level4Before.x) <= 2.0)
+        #expect(try await f.text() == source)
+
+        await f.close()
     }
 }

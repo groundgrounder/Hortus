@@ -18,9 +18,16 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
         guard diagrams.contains(where: { NSLocationInRange(range.location, $0) }) else {
             guard let view = editor, let styling = view.sourceStyling, let storage = textStorage,
                   !styling.runs.isEmpty, NSMaxRange(range) <= storage.length else { return nil }
+            let documentText = storage.string as NSString
             let styled = styling.paragraph(storage.attributedSubstring(from: range), range: range, in: view)
             let live = view.shouldUseLivePreview(for: range)
-                ? LivePreviewProjection.project(styled, range: range, styling: styling, fontSize: view.bodyFontSize)
+                ? LivePreviewProjection.project(
+                    styled,
+                    range: range,
+                    styling: styling,
+                    fontSize: view.bodyFontSize,
+                    documentText: documentText
+                )
                 : styled
             let laidOut = MacTypography.applyParagraphLayout(
                 to: live,
@@ -29,7 +36,8 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
                 isReading: view.isReading,
                 isMmd: view.representedPath.lowercased().hasSuffix(".mmd"),
                 fontSize: view.bodyFontSize,
-                availableWidth: view.layoutContentWidth
+                availableWidth: view.layoutContentWidth,
+                documentText: documentText
             )
             let hidden = inlineMedia.map { NSIntersectionRange($0, range) }.filter { $0.length > 0 }
             guard !hidden.isEmpty else { return NSTextParagraph(attributedString: laidOut) }

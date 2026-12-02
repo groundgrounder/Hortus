@@ -7,8 +7,11 @@ import HortusApple
 enum MacTypography {
     private static let wordJoiner: UTF16.CodeUnit = 0x2060
     private static let bullet: UTF16.CodeUnit = 0x2022
+    private static let hollowBullet: UTF16.CodeUnit = 0x25E6
+    private static let squareBullet: UTF16.CodeUnit = 0x25AA
     private static let uncheckedBox: UTF16.CodeUnit = 0x2610
     private static let checkedBox: UTF16.CodeUnit = 0x2611
+    private static let maxListBlockLookbackLines = 256
 
     /// 标题字号倍率：H1 1.80×（27 pt）、H2 1.35×（~20 pt）、H3 1.18×（~18 pt）、H4–H6 1.0×。
     static func headingScale(level: Int) -> Double {
@@ -90,6 +93,20 @@ enum MacTypography {
         (fontSize * 1.15).rounded()
     }
 
+    /// 嵌套列表每级缩进台阶（15 pt 时 22 pt，对标 Newsprint ~1.5em）。
+    static func listIndentStep(fontSize: Double) -> CGFloat {
+        (fontSize * 1.45).rounded()
+    }
+
+    /// 无序列表按嵌套深度循环呈现符号（严格 1 个 UTF-16 code unit）：• → ◦ → ▪ → •。
+    static func unorderedBullet(forDepth depth: Int) -> UTF16.CodeUnit {
+        switch max(0, depth) % 3 {
+        case 1: return hollowBullet
+        case 2: return squareBullet
+        default: return bullet
+        }
+    }
+
     /// 引用块与 Callout 段落文字左缩进（15 pt 时 16 pt）。
     static func quoteIndent(fontSize: Double) -> CGFloat {
         max(12, (16.0 * fontSize / 15.0).rounded())
@@ -124,7 +141,307 @@ enum MacTypography {
         return paragraph
     }
 
-    /// 为最终显示段落补齐列表悬挂缩进（阅读态与编辑态活动/非活动行统一生效）以及空行段距收口。
+    private struct ParsedListBlockLine {
+        let isBlank: Bool
+        let isList: Bool
+        let quoteDepth: Int
+        let column: Int
+    }
+
+    private struct ListPrefixInfo {
+        let leadingStart: Int
+        let markerIndex: Int
+        let prefixEnd: Int
+        let isUnorderedBullet: Bool
+    }
+
+    /// 解析文档中单行的引用层数、引用后的前导视觉列宽以及是否为列表项（零堆分配）。
+    @MainActor
+    private static func parseListBlockLine(
+        in documentText: NSString,
+        lineRange: NSRange,
+        isReading: Bool,
+        styling: SourceStyling?
+    ) -> ParsedListBlockLine {
+        var contentEnd = NSMaxRange(lineRange)
+        while contentEnd > lineRange.location {
+            let unit = documentText.character(at: contentEnd - 1)
+            if unit == 0x0A || unit == 0x0D {
+                contentEnd -= 1
+            } else {
+                break
+            }
+        }
+
+        var cursor = lineRange.location
+        var quoteDepth = 0
+        if !isReading {
+            while cursor < contentEnd {
+                while cursor < contentEnd && documentText.character(at: cursor) == wordJoiner {
+                    cursor += 1
+                }
+                var p = cursor
+                var spaces = 0
+                while p < contentEnd && spaces < 3 && documentText.character(at: p) == 0x20 {
+                    p += 1
+                    spaces += 1
+                }
+                if p < contentEnd && documentText.character(at: p) == 0x3E { // '>'
+                    quoteDepth += 1
+                    p += 1
+                    if p < contentEnd && documentText.character(at: p) == 0x20 {
+                        p += 1
+                    }
+                    cursor = p
+                } else {
+                    break
+                }
+            }
+        }
+
+        var column = 0
+        while cursor < contentEnd {
+            let ch = documentText.character(at: cursor)
+            if ch == 0x20 {
+                column += 1
+                cursor += 1
+            } else if ch == 0x09 {
+                column = ((column / 4) + 1) * 4
+                cursor += 1
+            } else if ch == wordJoiner {
+                cursor += 1
+            } else {
+                break
+            }
+        }
+
+        if cursor >= contentEnd {
+            if isReading, let styling, contentEnd > lineRange.location {
+                var mask: UInt32 = 0
+                styling.overlapping(NSRange(location: lineRange.location, length: contentEnd - lineRange.location)) { run, _ in
+                    mask |= run.mask
+                }
+                if (mask & (64 | 4096)) != 0 { quoteDepth = 1 }
+            }
+            return ParsedListBlockLine(isBlank: true, isList: false, quoteDepth: quoteDepth, column: column)
+        }
+
+        if let styling {
+            var lineMask: UInt32 = 0
+            styling.overlapping(NSRange(location: lineRange.location, length: contentEnd - lineRange.location)) { run, _ in
+                lineMask |= run.mask
+            }
+            if isReading && (lineMask & (64 | 4096)) != 0 {
+                quoteDepth = 1
+            }
+            if (lineMask & (32 | 65536 | 16384 | 32768)) != 0 {
+                return ParsedListBlockLine(isBlank: false, isList: false, quoteDepth: quoteDepth, column: column)
+            }
+        }
+
+        let ch = documentText.character(at: cursor)
+        let isList: Bool
+        if isReading {
+            if ch == bullet || ch == hollowBullet || ch == squareBullet || ch == uncheckedBox || ch == checkedBox {
+                var s = cursor + 1
+                while s < contentEnd && documentText.character(at: s) == wordJoiner { s += 1 }
+                isList = s == contentEnd || documentText.character(at: s) == 0x20 || documentText.character(at: s) == 0x09
+            } else if ch >= 0x30 && ch <= 0x39 {
+                var d = cursor
+                while d < contentEnd && (d - cursor) < 9 {
+                    let u = documentText.character(at: d)
+                    if u >= 0x30 && u <= 0x39 { d += 1 } else { break }
+                }
+                if d > cursor && d < contentEnd {
+                    let delim = documentText.character(at: d)
+                    if delim == 0x2E || delim == 0x29 {
+                        var s = d + 1
+                        while s < contentEnd && documentText.character(at: s) == wordJoiner { s += 1 }
+                        isList = s < contentEnd && (documentText.character(at: s) == 0x20 || documentText.character(at: s) == 0x09)
+                    } else {
+                        isList = false
+                    }
+                } else {
+                    isList = false
+                }
+            } else {
+                isList = false
+            }
+        } else {
+            if ch == 0x2D || ch == 0x2A || ch == 0x2B { // '-', '*', '+'
+                let next = cursor + 1
+                if next < contentEnd && (documentText.character(at: next) == 0x20 || documentText.character(at: next) == 0x09) {
+                    // 排除 `- - -` / `* * *` 等水平分隔线误判为列表项。
+                    if ch == 0x2D || ch == 0x2A {
+                        var sameCount = 1
+                        var onlyRuleChars = true
+                        var probe = next
+                        while probe < contentEnd {
+                            let u = documentText.character(at: probe)
+                            if u == ch {
+                                sameCount += 1
+                            } else if u != 0x20 && u != 0x09 {
+                                onlyRuleChars = false
+                                break
+                            }
+                            probe += 1
+                        }
+                        isList = !(onlyRuleChars && sameCount >= 3)
+                    } else {
+                        isList = true
+                    }
+                } else {
+                    isList = false
+                }
+            } else if ch >= 0x30 && ch <= 0x39 {
+                var d = cursor
+                while d < contentEnd && (d - cursor) < 9 {
+                    let u = documentText.character(at: d)
+                    if u >= 0x30 && u <= 0x39 { d += 1 } else { break }
+                }
+                if d > cursor && d < contentEnd {
+                    let delim = documentText.character(at: d)
+                    if (delim == 0x2E || delim == 0x29) && d + 1 < contentEnd {
+                        let after = documentText.character(at: d + 1)
+                        isList = after == 0x20 || after == 0x09
+                    } else {
+                        isList = false
+                    }
+                } else {
+                    isList = false
+                }
+            } else {
+                isList = false
+            }
+        }
+
+        return ParsedListBlockLine(isBlank: false, isList: isList, quoteDepth: quoteDepth, column: column)
+    }
+
+    /// 通过相邻列表块单调缩进栈计算当前列表项的嵌套层级（0 为顶层）。
+    /// 统一兼容 2 空格、4 空格、Tab 及阅读态压缩前导缩进，回溯上限 256 行保证长文 O(1) 性能。
+    @MainActor
+    static func listNestingDepth(
+        in documentText: NSString,
+        range: NSRange,
+        isReading: Bool,
+        styling: SourceStyling? = nil
+    ) -> Int {
+        let docLength = documentText.length
+        guard docLength > 0, range.location != NSNotFound, range.location >= 0, range.location < docLength else {
+            return 0
+        }
+        let currentLineRange = documentText.lineRange(for: NSRange(location: range.location, length: 0))
+        let current = parseListBlockLine(in: documentText, lineRange: currentLineRange, isReading: isReading, styling: styling)
+        guard current.isList else { return 0 }
+
+        let targetQuoteDepth = current.quoteDepth
+        var reversedColumns: [Int] = [current.column]
+        reversedColumns.reserveCapacity(16)
+
+        var cursor = currentLineRange.location
+        var consecutiveBlanks = 0
+        var scannedLines = 0
+        while cursor > 0 && scannedLines < maxListBlockLookbackLines {
+            let prevLineRange = documentText.lineRange(for: NSRange(location: cursor - 1, length: 0))
+            guard prevLineRange.location < cursor else { break }
+            cursor = prevLineRange.location
+            scannedLines += 1
+
+            let parsed = parseListBlockLine(in: documentText, lineRange: prevLineRange, isReading: isReading, styling: styling)
+            if parsed.isBlank {
+                if !isReading && parsed.quoteDepth != targetQuoteDepth {
+                    break
+                }
+                consecutiveBlanks += 1
+                if consecutiveBlanks >= 2 { break }
+                continue
+            }
+            if !parsed.isList || parsed.quoteDepth != targetQuoteDepth {
+                break
+            }
+            consecutiveBlanks = 0
+            reversedColumns.append(parsed.column)
+        }
+
+        var stack: [Int] = []
+        stack.reserveCapacity(8)
+        if let firstColumn = reversedColumns.last, firstColumn >= 2 {
+            stack.append(0)
+        }
+        for column in reversedColumns.reversed() {
+            while let top = stack.last, top >= column {
+                stack.removeLast()
+            }
+            stack.append(column)
+        }
+        return max(0, stack.count - 1)
+    }
+
+    /// 编辑态修改某行缩进或删改父列表项后，定位紧随其后受影响的同一连续列表块范围用于局部属性失效。
+    @MainActor
+    static func followingListBlockRange(
+        in documentText: NSString,
+        after editedRange: NSRange,
+        styling: SourceStyling? = nil,
+        includeEditedStartLine: Bool = false
+    ) -> NSRange? {
+        let docLength = documentText.length
+        guard docLength > 0, editedRange.location != NSNotFound else { return nil }
+        let clampedStart = min(max(0, editedRange.location), docLength)
+        let clampedEnd = min(max(clampedStart, NSMaxRange(editedRange)), docLength)
+
+        let scanStart: Int
+        if includeEditedStartLine && clampedStart < docLength {
+            scanStart = documentText.lineRange(for: NSRange(location: clampedStart, length: 0)).location
+        } else if clampedEnd > clampedStart {
+            var queryLength = clampedEnd - clampedStart
+            let lastUnit = documentText.character(at: clampedEnd - 1)
+            if lastUnit == 0x0A || lastUnit == 0x0D {
+                queryLength -= 1
+            }
+            let coveredLines = documentText.lineRange(for: NSRange(location: clampedStart, length: max(0, queryLength)))
+            scanStart = NSMaxRange(coveredLines)
+        } else if clampedStart < docLength {
+            let coveredLines = documentText.lineRange(for: NSRange(location: clampedStart, length: 0))
+            scanStart = NSMaxRange(coveredLines)
+        } else {
+            return nil
+        }
+
+        guard scanStart < docLength else { return nil }
+        var cursor = scanStart
+        var consecutiveBlanks = 0
+        var scannedLines = 0
+        var listStart: Int?
+        var listEnd = scanStart
+
+        while cursor < docLength && scannedLines < maxListBlockLookbackLines {
+            let lineRange = documentText.lineRange(for: NSRange(location: cursor, length: 0))
+            guard NSMaxRange(lineRange) > cursor else { break }
+            scannedLines += 1
+
+            let parsed = parseListBlockLine(in: documentText, lineRange: lineRange, isReading: false, styling: styling)
+            if parsed.isBlank {
+                consecutiveBlanks += 1
+                if consecutiveBlanks >= 2 { break }
+                cursor = NSMaxRange(lineRange)
+                continue
+            }
+            if !parsed.isList {
+                break
+            }
+            consecutiveBlanks = 0
+            if listStart == nil { listStart = lineRange.location }
+            listEnd = NSMaxRange(lineRange)
+            cursor = NSMaxRange(lineRange)
+        }
+
+        guard let start = listStart, listEnd > start else { return nil }
+        return NSRange(location: start, length: listEnd - start)
+    }
+
+    /// 为最终显示段落补齐列表分级缩进、无序层级符号（阅读态等长替换）、悬挂对齐以及空行段距收口。
     @MainActor
     static func applyParagraphLayout(
         to source: NSAttributedString,
@@ -133,7 +450,8 @@ enum MacTypography {
         isReading: Bool,
         isMmd: Bool,
         fontSize: Double,
-        availableWidth: CGFloat
+        availableWidth: CGFloat,
+        documentText: NSString? = nil
     ) -> NSAttributedString {
         guard !isMmd, source.length > 0 else { return source }
         let raw = source.string as NSString
@@ -213,26 +531,89 @@ enum MacTypography {
         let baseStyle = (source.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
             ?? paragraphStyle(for: 0, fontSize: fontSize, isReading: isReading)
 
-        if let prefixEnd = listPrefixEnd(chars: chars, masks: masks, isReading: isReading) {
-            let blockIndent = quoteLeftIndent + baseListIndent(fontSize: fontSize)
-            let measuredEnd = measureVisiblePrefixWidth(
-                source,
-                prefixLength: prefixEnd,
-                paragraphStyle: baseStyle,
-                startingX: blockIndent
-            )
-            let maxIndent = max(blockIndent, availableWidth * 0.45)
-            let headIndent = min(measuredEnd, maxIndent)
+        if let info = listPrefixInfo(chars: chars, masks: masks, isReading: isReading) {
+            let depth: Int
+            if let documentText {
+                depth = listNestingDepth(in: documentText, range: range, isReading: isReading, styling: styling)
+            } else {
+                depth = listNestingDepth(in: raw, range: NSRange(location: 0, length: source.length), isReading: isReading, styling: nil)
+            }
 
             let updated = NSMutableAttributedString(attributedString: source)
+            if isReading && info.isUnorderedBullet && depth > 0 && chars[info.markerIndex] == bullet {
+                let desiredBullet = unorderedBullet(forDepth: depth)
+                if desiredBullet != bullet {
+                    updated.replaceCharacters(
+                        in: NSRange(location: info.markerIndex, length: 1),
+                        with: String(utf16CodeUnits: [desiredBullet], count: 1)
+                    )
+                }
+            }
+
+            let blockIndent = quoteLeftIndent + baseListIndent(fontSize: fontSize)
+            let maxIndent = max(blockIndent, availableWidth * 0.45)
+            let targetMarkerX = min(blockIndent + CGFloat(depth) * listIndentStep(fontSize: fontSize), maxIndent)
             let mutable = (baseStyle.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
-            mutable.firstLineHeadIndent = blockIndent
+
+            var tabCount = 0
+            var lastTabIndex = -1
+            if info.leadingStart < info.markerIndex {
+                for index in info.leadingStart..<info.markerIndex where chars[index] == 0x09 {
+                    tabCount += 1
+                    lastTabIndex = index
+                }
+            }
+
+            let firstLineHeadIndent: CGFloat
+            if tabCount > 0 {
+                firstLineHeadIndent = blockIndent
+                let prefixBeforeLeadingWidth = measureVisibleRangeWidth(
+                    updated,
+                    range: 0..<info.leadingStart,
+                    paragraphStyle: baseStyle,
+                    startingX: 0
+                )
+                let trailingSpaceWidth = measureVisibleRangeWidth(
+                    updated,
+                    range: (lastTabIndex + 1)..<info.markerIndex,
+                    paragraphStyle: baseStyle,
+                    startingX: 0
+                )
+                let minStartX = firstLineHeadIndent + prefixBeforeLeadingWidth
+                let endOfTabsX = targetMarkerX - trailingSpaceWidth
+                if endOfTabsX > minStartX + 0.5 {
+                    let delta = endOfTabsX - minStartX
+                    mutable.tabStops = (1...tabCount).map { step in
+                        NSTextTab(textAlignment: .left, location: minStartX + delta * CGFloat(step) / CGFloat(tabCount))
+                    }
+                    mutable.defaultTabInterval = baseStyle.defaultTabInterval > 0 ? baseStyle.defaultTabInterval : 28
+                }
+            } else {
+                let leadingWhitespaceWidth = measureVisibleRangeWidth(
+                    updated,
+                    range: info.leadingStart..<info.markerIndex,
+                    paragraphStyle: baseStyle,
+                    startingX: 0
+                )
+                firstLineHeadIndent = max(blockIndent, targetMarkerX - leadingWhitespaceWidth)
+            }
+
+            let measuredEnd = measureVisiblePrefixWidth(
+                updated,
+                prefixLength: info.prefixEnd,
+                paragraphStyle: mutable,
+                startingX: firstLineHeadIndent
+            )
+            let headIndent = min(measuredEnd, maxIndent)
+
+            mutable.firstLineHeadIndent = firstLineHeadIndent
             mutable.headIndent = headIndent
             if isFirstParagraph { mutable.paragraphSpacingBefore = 0 }
             if isReading {
                 mutable.paragraphSpacing = readingListParagraphSpacing(fontSize: fontSize)
             }
             updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
+            assert(updated.length == source.length, "列表排版布局必须保持严格等长 UTF-16")
             return updated
         }
 
@@ -259,6 +640,10 @@ enum MacTypography {
 
     /// 识别当前显示段落是否为列表项，返回正文起点的本地 UTF-16 偏移（含前导缩进、列表符/复选框/编号及紧随空白）。
     static func listPrefixEnd(chars: [UTF16.CodeUnit], masks: [UInt32], isReading: Bool) -> Int? {
+        listPrefixInfo(chars: chars, masks: masks, isReading: isReading)?.prefixEnd
+    }
+
+    private static func listPrefixInfo(chars: [UTF16.CodeUnit], masks: [UInt32], isReading: Bool) -> ListPrefixInfo? {
         let count = chars.count
         guard count > 0 else { return nil }
 
@@ -289,6 +674,7 @@ enum MacTypography {
             }
         }
 
+        let leadingStart = cursor
         // 前导缩进（空格、Tab 与已被隐藏的零宽字符）。
         while cursor < count && (chars[cursor] == 0x20 || chars[cursor] == 0x09 || chars[cursor] == wordJoiner) {
             cursor += 1
@@ -297,14 +683,15 @@ enum MacTypography {
         let m = cursor
         let ch = chars[m]
 
-        // 1. 阅读态或编辑态非活动行的无序列表圆点 `•`
-        if ch == bullet {
+        // 1. 阅读态或编辑态非活动行的无序列表符号 `•` / `◦` / `▪`
+        if ch == bullet || ch == hollowBullet || ch == squareBullet {
             guard isReading || isSourceMarker(m) else { return nil }
             var s = m + 1
             while s < count && chars[s] == wordJoiner { s += 1 }
             let spaceStart = s
             while s < count && (chars[s] == 0x20 || chars[s] == 0x09 || chars[s] == wordJoiner) { s += 1 }
-            return (s > spaceStart || s == count) ? s : nil
+            guard s > spaceStart || s == count else { return nil }
+            return ListPrefixInfo(leadingStart: leadingStart, markerIndex: m, prefixEnd: s, isUnorderedBullet: true)
         }
 
         // 2. 阅读态或编辑态非活动行的任务复选框 `☐` / `☑`
@@ -314,7 +701,8 @@ enum MacTypography {
             while s < count && chars[s] == wordJoiner { s += 1 }
             let spaceStart = s
             while s < count && (chars[s] == 0x20 || chars[s] == 0x09 || chars[s] == wordJoiner) { s += 1 }
-            return (s > spaceStart || s == count) ? s : nil
+            guard s > spaceStart || s == count else { return nil }
+            return ListPrefixInfo(leadingStart: leadingStart, markerIndex: m, prefixEnd: s, isUnorderedBullet: false)
         }
 
         // 3. 编辑态活动行无序列表与任务列表：`- ` / `* ` / `+ ` 及 `- [ ] ` / `- [x] `
@@ -330,9 +718,9 @@ enum MacTypography {
                 && (s + 3 == count || chars[s + 3] == 0x20 || chars[s + 3] == 0x09) {
                 var t = s + 3
                 while t < count && (chars[t] == 0x20 || chars[t] == 0x09) { t += 1 }
-                return t
+                return ListPrefixInfo(leadingStart: leadingStart, markerIndex: m, prefixEnd: t, isUnorderedBullet: false)
             }
-            return s
+            return ListPrefixInfo(leadingStart: leadingStart, markerIndex: m, prefixEnd: s, isUnorderedBullet: false)
         }
 
         // 4. 有序列表（阅读态与编辑态统一）：`1. ` / `10. ` / `1) `
@@ -348,7 +736,8 @@ enum MacTypography {
             while s < count && chars[s] == wordJoiner { s += 1 }
             let spaceStart = s
             while s < count && (chars[s] == 0x20 || chars[s] == 0x09 || chars[s] == wordJoiner) { s += 1 }
-            return s > spaceStart ? s : nil
+            guard s > spaceStart else { return nil }
+            return ListPrefixInfo(leadingStart: leadingStart, markerIndex: m, prefixEnd: s, isUnorderedBullet: false)
         }
 
         return nil
@@ -362,9 +751,25 @@ enum MacTypography {
         startingX: CGFloat = 0
     ) -> CGFloat {
         guard prefixLength > 0, prefixLength <= attributed.length else { return startingX }
+        return measureVisibleRangeWidth(
+            attributed,
+            range: 0..<prefixLength,
+            paragraphStyle: paragraphStyle,
+            startingX: startingX
+        )
+    }
+
+    private static func measureVisibleRangeWidth(
+        _ attributed: NSAttributedString,
+        range: Range<Int>,
+        paragraphStyle: NSParagraphStyle,
+        startingX: CGFloat
+    ) -> CGFloat {
+        guard !range.isEmpty, range.lowerBound >= 0, range.upperBound <= attributed.length else { return startingX }
         let raw = attributed.string as NSString
-        var chars = [UTF16.CodeUnit](repeating: 0, count: prefixLength)
-        raw.getCharacters(&chars, range: NSRange(location: 0, length: prefixLength))
+        let length = range.count
+        var chars = [UTF16.CodeUnit](repeating: 0, count: length)
+        raw.getCharacters(&chars, range: NSRange(location: range.lowerBound, length: length))
 
         var x: CGFloat = startingX
         var segment = NSMutableAttributedString()
@@ -388,7 +793,7 @@ enum MacTypography {
         }
 
         var index = 0
-        while index < prefixLength {
+        while index < length {
             let unit = chars[index]
             if unit == wordJoiner {
                 index += 1
@@ -402,10 +807,10 @@ enum MacTypography {
             }
             let start = index
             index += 1
-            while index < prefixLength && chars[index] != wordJoiner && chars[index] != 0x09 {
+            while index < length && chars[index] != wordJoiner && chars[index] != 0x09 {
                 index += 1
             }
-            segment.append(attributed.attributedSubstring(from: NSRange(location: start, length: index - start)))
+            segment.append(attributed.attributedSubstring(from: NSRange(location: range.lowerBound + start, length: index - start)))
         }
         flushSegment()
         return x
@@ -586,9 +991,14 @@ final class SourceStyling {
         }
         // 原始存储只保留统一的正文属性；语义样式在等长的显示段落中生成。
         // 变更通知仅使受影响段落失效，不把样式写进文本或撤销记录。
+        var invalidationRange = range
+        if !initial && view.isLivePreviewDocument,
+           let follow = MacTypography.followingListBlockRange(in: storage.string as NSString, after: range, styling: self) {
+            invalidationRange = NSUnionRange(invalidationRange, follow)
+        }
         view.diagramStorage?.performEditingTransaction {
             if initial { storage.setAttributes(base, range: NSRange(location: 0, length: storage.length)) }
-            storage.edited(.editedAttributes, range: range, changeInLength: 0)
+            storage.edited(.editedAttributes, range: invalidationRange, changeInLength: 0)
         }
         appliedCharacters += range.length; applications += 1
         view.needsLayout = true; view.needsDisplay = true
