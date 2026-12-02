@@ -37,6 +37,26 @@ enum EditingInspection {
             view.layoutSubtreeIfNeeded()
             return ["expanded_source": view.expanded.contains(block.ordinal), "preview_visible": view.diagramViews[block.ordinal]?.isHidden == false]
         }
+        if mode == "live-preview-snapshot" {
+            try await wait { view.sourceStyling?.pending == false }
+            if let arg = arguments.first(where: { $0.hasPrefix("--edit-caret-match=") }) {
+                let needle = String(arg.dropFirst("--edit-caret-match=".count))
+                let found = (view.string as NSString).range(of: needle)
+                if found.location != NSNotFound {
+                    view.setSelectedRange(NSRange(location: found.location, length: 0))
+                    view.scrollRangeToVisible(NSRange(location: found.location, length: 0))
+                }
+            }
+            view.layoutSubtreeIfNeeded()
+            view.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(150))
+            return [
+                "reading": view.isReading,
+                "active_lines": view.activeEditingLineRanges.map { ["location": $0.location, "length": $0.length] },
+                "selection": ["location": view.selectedRange().location, "length": view.selectedRange().length],
+                "undo_clean": view.undoManager?.canUndo != true,
+            ]
+        }
         if mode == "shutdown-failure" {
             view.insertText("退出恢复😀", replacementRange: NSRange(location: 0, length: 0))
             // 笔记写入失败，但恢复稿可写：退出应快速放行。

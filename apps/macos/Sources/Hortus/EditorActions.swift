@@ -83,10 +83,15 @@ final class EditorActions {
     func clickTask(in view: DiagramTextView, event: NSEvent) -> Bool {
         let point = view.convert(event.locationInWindow, from: nil)
         let position = view.characterIndexForInsertion(at: point)
-        guard let (_, lineRange, match) = item(in: view, at: position), match.range(at: 4).location != NSNotFound else { return false }
-        let check = NSRange(location: lineRange.location + match.range(at: 4).location, length: 3)
-        let rect = view.firstRect(forCharacterRange: check, actualRange: nil)
-        guard let window = view.window, rect.insetBy(dx: -2, dy: -2).contains(window.convertPoint(toScreen: event.locationInWindow)) else { return false }
+        guard let (line, lineRange, match) = item(in: view, at: position), match.range(at: 4).location != NSNotFound else { return false }
+        let marker = line.substring(with: match.range(at: 2))
+        let isProjectedTask = view.shouldUseLivePreview(for: lineRange)
+            && (marker == "-" || marker == "*" || marker == "+")
+        let targetRange = isProjectedTask
+            ? NSRange(location: lineRange.location + match.range(at: 2).location, length: 1)
+            : NSRange(location: lineRange.location + match.range(at: 4).location, length: 3)
+        let rect = view.firstRect(forCharacterRange: targetRange, actualRange: nil)
+        guard let window = view.window, rect.insetBy(dx: -3, dy: -2).contains(window.convertPoint(toScreen: event.locationInWindow)) else { return false }
         window.makeFirstResponder(view)
         return toggleTask(in: view, at: position)
     }
