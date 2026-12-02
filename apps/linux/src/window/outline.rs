@@ -387,18 +387,22 @@ pub(crate) fn launch_edit_scroll_sync(
     scroll_gen: u64,
     attempts_left: u8,
 ) {
+    let (tab_id, vault_open_gen, text) = {
+        let st = win.state.borrow();
+        let Some(tab) = st.tabs.get(rel) else {
+            return;
+        };
+        (
+            tab.tab_id,
+            st.vault_open_gen,
+            tab.edit_state.borrow().text.clone(),
+        )
+    };
     if anchor_u16 == 0 {
         let start_iter = edit_buffer.start_iter();
         edit_buffer.place_cursor(&start_iter);
         edit_scrolled.vadjustment().set_value(0.0);
     } else {
-        let text = win
-            .state
-            .borrow()
-            .tabs
-            .get(rel)
-            .map(|t| t.text.clone())
-            .unwrap_or_default();
         let byte_off =
             crate::core::text::Utf16Mapper::new(&text).utf16_to_byte(anchor_u16 as usize);
         let char_off = text[..byte_off.min(text.len())].chars().count() as i32;
@@ -409,7 +413,8 @@ pub(crate) fn launch_edit_scroll_sync(
     let initial_scroll = edit_scrolled.vadjustment().value();
     schedule_edit_scroll_sync(
         Rc::downgrade(win),
-        rel.to_string(),
+        tab_id,
+        vault_open_gen,
         anchor_u16,
         scroll_gen,
         expected_cursor,
@@ -418,9 +423,11 @@ pub(crate) fn launch_edit_scroll_sync(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_edit_scroll_sync(
     weak_win: std::rc::Weak<WindowInner>,
-    rel: String,
+    tab_id: u64,
+    vault_open_gen: u64,
     anchor_u16: u64,
     expected_gen: u64,
     expected_cursor: i32,
@@ -431,13 +438,11 @@ pub(crate) fn schedule_edit_scroll_sync(
         let Some(win) = weak_win.upgrade() else {
             return;
         };
-        if win.state.borrow().disposing {
-            return;
-        }
         let info = {
             let st = win.state.borrow();
-            st.tabs.get(&rel).map(|tab| {
+            st.tab_by_identity(tab_id, vault_open_gen, None).map(|tab| {
                 (
+                    tab.path.clone(),
                     tab.editing,
                     tab.edit_scroll_gen,
                     tab.edit_view.is_mapped(),
@@ -449,8 +454,17 @@ pub(crate) fn schedule_edit_scroll_sync(
                 )
             })
         };
-        let Some((editing, cur_gen, mapped, view_w, host_w, edit_host, edit_scrolled, edit_buffer)) =
-            info
+        let Some((
+            rel,
+            editing,
+            cur_gen,
+            mapped,
+            view_w,
+            host_w,
+            edit_host,
+            edit_scrolled,
+            edit_buffer,
+        )) = info
         else {
             return;
         };
@@ -463,28 +477,29 @@ pub(crate) fn schedule_edit_scroll_sync(
         {
             return;
         }
-        if (!mapped || view_w <= 0 || host_w <= 0) && attempts_left > 0 {
-            let retry = move || {
-                schedule_edit_scroll_sync(
-                    weak_win,
-                    rel,
-                    anchor_u16,
-                    expected_gen,
-                    expected_cursor,
-                    initial_scroll,
-                    attempts_left - 1,
-                );
-            };
-            if attempts_left > 6 {
-                glib::idle_add_local_once(retry);
-            } else {
-                glib::timeout_add_local_once(Duration::from_millis(16), retry);
+        if !mapped || view_w <= 0 || host_w <= 0 {
+            if attempts_left > 0 {
+                let retry = move || {
+                    schedule_edit_scroll_sync(
+                        weak_win,
+                        tab_id,
+                        vault_open_gen,
+                        anchor_u16,
+                        expected_gen,
+                        expected_cursor,
+                        initial_scroll,
+                        attempts_left - 1,
+                    );
+                };
+                if attempts_left > 6 {
+                    glib::idle_add_local_once(retry);
+                } else {
+                    glib::timeout_add_local_once(Duration::from_millis(16), retry);
+                }
             }
             return;
         }
-        if host_w > 0 {
-            edit_host.sync_margins_for_width(host_w);
-        }
+        edit_host.sync_margins_for_width(host_w);
         if anchor_u16 == 0 {
             let start_iter = edit_buffer.start_iter();
             edit_buffer.place_cursor(&start_iter);

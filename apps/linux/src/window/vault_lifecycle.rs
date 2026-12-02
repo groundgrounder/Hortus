@@ -292,11 +292,12 @@ impl WindowInner {
             let Some(win) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            let (paths, root, busy, disposing, inflight) = {
+            let (paths, root, open_gen, busy, disposing, inflight) = {
                 let st = win.state.borrow();
                 (
                     st.tabs.keys().cloned().collect::<Vec<_>>(),
                     st.vault_root().unwrap_or_default(),
+                    st.vault_open_gen,
                     st.files_busy,
                     st.disposing,
                     st.disk_poll_inflight,
@@ -320,7 +321,7 @@ impl WindowInner {
                     return;
                 };
                 win.state.borrow_mut().disk_poll_inflight = false;
-                if win.state.borrow().disposing {
+                if win.state.borrow().disposing || win.state.borrow().vault_open_gen != open_gen {
                     return;
                 }
                 for (path, current) in stamps {
@@ -358,80 +359,169 @@ impl WindowInner {
     }
 
     pub fn handle_window_close(self: &Rc<Self>) -> glib::Propagation {
+        self.handle_window_close_inner(true)
+    }
+
+    fn handle_window_close_inner(self: &Rc<Self>, allow_retry: bool) -> glib::Propagation {
         {
             let mut st = self.state.borrow_mut();
             st.close_requests += 1;
+            if st.close_approved {
+                drop(st);
+                self.persist_session_before_close();
+                self.teardown();
+                return glib::Propagation::Proceed;
+            }
+            if st.window_close_inflight {
+                return glib::Propagation::Stop;
+            }
         }
-        if self.state.borrow().close_approved {
-            self.persist_session_before_close();
-            self.teardown();
-            return glib::Propagation::Proceed;
+        struct CloseTabSnapshot {
+            tab_id: u64,
+            path: String,
+            vault_root: String,
+            session: Arc<hortus_ffi::DocumentSession>,
+            edit_seq: u64,
+            revision: u64,
+            needs_save: bool,
+            edit_view: gtk4::TextView,
         }
-        let pending: Vec<(String, String, Arc<hortus_ffi::DocumentSession>)> = {
+        let (open_gen, all_tabs) = {
             let st = self.state.borrow();
             let fallback_root = st.vault_root().unwrap_or_default();
-            st.tabs
+            let list: Vec<CloseTabSnapshot> = st
+                .tabs
                 .iter()
                 .filter_map(|(path, tab)| {
+                    let session = tab.session.clone()?;
                     let root = if tab.vault_root.is_empty() {
                         fallback_root.clone()
                     } else {
                         tab.vault_root.clone()
                     };
-                    tab.session
-                        .clone()
-                        .map(|session| (path.clone(), root, session))
+                    let edit = tab.edit_state.borrow();
+                    let needs_save =
+                        session.persistence() == DocumentPersistence::Unsaved || edit.dirty;
+                    Some(CloseTabSnapshot {
+                        tab_id: tab.tab_id,
+                        path: path.clone(),
+                        vault_root: root,
+                        session,
+                        edit_seq: edit.edit_seq,
+                        revision: edit.revision,
+                        needs_save,
+                        edit_view: tab.edit_view.clone(),
+                    })
                 })
-                .collect()
+                .collect();
+            (st.vault_open_gen, list)
         };
-        let unsaved: Vec<(String, String, Arc<hortus_ffi::DocumentSession>)> = pending
-            .into_iter()
-            .filter(|(_, _, session)| session.persistence() == DocumentPersistence::Unsaved)
+        let unsaved_jobs: Vec<(String, String, Arc<hortus_ffi::DocumentSession>)> = all_tabs
+            .iter()
+            .filter(|item| item.needs_save)
+            .map(|item| {
+                let temp = if item.vault_root.is_empty() {
+                    std::env::temp_dir()
+                } else {
+                    self.save_temp_for(&item.vault_root, &item.path)
+                };
+                (
+                    item.path.clone(),
+                    temp.to_string_lossy().into_owned(),
+                    Arc::clone(&item.session),
+                )
+            })
             .collect();
-        self.state.borrow_mut().close_unsaved = unsaved.len() as u32;
-        if unsaved.is_empty() {
+        self.state.borrow_mut().close_unsaved = unsaved_jobs.len() as u32;
+        if unsaved_jobs.is_empty() {
             self.persist_session_before_close();
             self.teardown();
             return glib::Propagation::Proceed;
         }
+        {
+            let mut st = self.state.borrow_mut();
+            st.window_close_inflight = true;
+            for tab in st.tabs.values() {
+                tab.edit_state.borrow_mut().close_inflight = true;
+            }
+        }
+        for item in &all_tabs {
+            item.edit_view.set_editable(false);
+        }
+        let tracked: Vec<(u64, String, u64, u64, Arc<hortus_ffi::DocumentSession>)> = all_tabs
+            .into_iter()
+            .map(|item| {
+                (
+                    item.tab_id,
+                    item.path,
+                    item.edit_seq,
+                    item.revision,
+                    item.session,
+                )
+            })
+            .collect();
+        let job_paths: Vec<String> = unsaved_jobs.iter().map(|(p, _, _)| p.clone()).collect();
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
-            let Some(win) = weak.upgrade() else { return };
-            let jobs: Vec<(String, String, Arc<hortus_ffi::DocumentSession>)> = unsaved
-                .iter()
-                .map(|(path, tab_root, session)| {
-                    let temp = if tab_root.is_empty() {
-                        std::env::temp_dir()
-                    } else {
-                        win.save_temp_for(tab_root, path)
-                    };
-                    (
-                        path.clone(),
-                        temp.to_string_lossy().into_owned(),
-                        Arc::clone(session),
-                    )
-                })
-                .collect();
-            let results = gio::spawn_blocking(move || {
-                jobs.into_iter()
+            let blocking = gio::spawn_blocking(move || {
+                unsaved_jobs
+                    .into_iter()
                     .map(|(path, temp, session)| {
                         let update = session.prepare_close(temp, true);
                         (path, update.persistence)
                     })
                     .collect::<Vec<_>>()
             })
-            .await
-            .unwrap_or_default();
+            .await;
             let Some(win) = weak.upgrade() else { return };
             if win.state.borrow().disposing {
                 return;
             }
-            let still_unsaved: Vec<String> = results
-                .into_iter()
-                .filter(|(_, persistence)| *persistence == DocumentPersistence::Unsaved)
-                .map(|(path, _)| path)
-                .collect();
+            let mut still_unsaved = crate::editor::save_sync::evaluate_window_close_results(
+                &job_paths,
+                blocking.map_err(|_| ()),
+            );
+            let mut concurrent_changed = Vec::new();
+            {
+                let st = win.state.borrow();
+                if st.vault_open_gen != open_gen {
+                    drop(st);
+                    win.unlock_tabs_after_window_close();
+                    return;
+                }
+                for (tab_id, old_path, seq_before, rev_before, session) in &tracked {
+                    if let Some(tab) = st.tab_by_identity(*tab_id, open_gen, Some(session)) {
+                        let edit = tab.edit_state.borrow();
+                        let changed = edit.edit_seq != *seq_before || edit.revision != *rev_before;
+                        let unsaved_now = session.persistence() == DocumentPersistence::Unsaved;
+                        if changed {
+                            concurrent_changed.push(tab.path.clone());
+                        } else if unsaved_now
+                            && !still_unsaved
+                                .iter()
+                                .any(|p| p == &tab.path || p == old_path)
+                        {
+                            still_unsaved.push(tab.path.clone());
+                        }
+                    }
+                }
+            }
+            if still_unsaved.is_empty() && !concurrent_changed.is_empty() {
+                win.unlock_tabs_after_window_close();
+                if allow_retry {
+                    let _ = win.handle_window_close_inner(false);
+                    return;
+                }
+                still_unsaved.extend(concurrent_changed);
+            } else {
+                for p in concurrent_changed {
+                    if !still_unsaved.contains(&p) {
+                        still_unsaved.push(p);
+                    }
+                }
+            }
             if still_unsaved.is_empty() {
+                win.state.borrow_mut().window_close_inflight = false;
                 win.state.borrow_mut().close_approved = true;
                 win.window.close();
             } else {
@@ -439,6 +529,24 @@ impl WindowInner {
             }
         });
         glib::Propagation::Stop
+    }
+
+    fn unlock_tabs_after_window_close(&self) {
+        let views: Vec<(gtk4::TextView, bool)> = {
+            let mut st = self.state.borrow_mut();
+            st.window_close_inflight = false;
+            st.tabs
+                .values()
+                .map(|tab| {
+                    let mut edit = tab.edit_state.borrow_mut();
+                    edit.close_inflight = false;
+                    (tab.edit_view.clone(), edit.is_edit_locked())
+                })
+                .collect()
+        };
+        for (view, locked) in views {
+            view.set_editable(!locked);
+        }
     }
 
     fn ask_exit_with_unsaved(self: &Rc<Self>, paths: &[String]) {
@@ -466,8 +574,11 @@ impl WindowInner {
             if let Some(win) = weak.upgrade() {
                 win.state.borrow_mut().last_alert_dialog.set(None);
                 if response == "quit" {
+                    win.state.borrow_mut().window_close_inflight = false;
                     win.state.borrow_mut().close_approved = true;
                     win.window.close();
+                } else {
+                    win.unlock_tabs_after_window_close();
                 }
             }
         });

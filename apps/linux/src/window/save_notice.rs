@@ -4,17 +4,12 @@
 
 //! 标签页标题、状态通知条（冲突/缺失/恢复/失败）、原子保存与竞态安全重载。
 
-use crate::core::Utf16Mapper;
-use crate::core::model::HeadingItem;
 use crate::editor::save_sync::{
-    DiskStamp, NoticeTransition, RefreshDecision, compute_notice_transition, merge_refresh_update,
+    DiskStamp, NoticeTransition, apply_session_update_to_edit, compute_notice_transition,
     merge_save_update, read_disk_stamp, save_error_detail,
 };
-use crate::files::operations::{
-    resolve_save_temp, save_temp_for as resolve_save_temp_for, short_error,
-};
+use crate::files::operations::{resolve_save_temp, save_temp_for as resolve_save_temp_for};
 use crate::knowledge::clear_box;
-use crate::platform::style::apply_source_styles_diff_timed;
 use crate::window::shell::WindowInner;
 use gtk4::gio;
 use gtk4::glib;
@@ -193,7 +188,7 @@ impl WindowInner {
     }
 
     pub fn request_save(self: &Rc<Self>, path: &str, choice: SaveChoice, announce: bool) {
-        let (session, edit_state, vault_root) = {
+        let (tab_id, vault_open_gen, session, edit_state, vault_root) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
                 return;
@@ -209,7 +204,13 @@ impl WindowInner {
                 };
                 root
             };
-            (session, tab.edit_state.clone(), vault_root)
+            (
+                tab.tab_id,
+                st.vault_open_gen,
+                session,
+                tab.edit_state.clone(),
+                vault_root,
+            )
         };
         let (save_temp, same_volume) = self.save_temp_info(&vault_root, path);
         let (saved_text, saved_seq) = {
@@ -239,7 +240,14 @@ impl WindowInner {
             })
             .await;
             let Some(win) = weak.upgrade() else { return };
-            let path_now = edit_state.borrow().path.clone();
+            let Some(path_now) = win
+                .state
+                .borrow()
+                .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
+                .map(|tab| tab.path.clone())
+            else {
+                return;
+            };
             let queued = {
                 let mut edit = edit_state.borrow_mut();
                 edit.save_inflight = false;
@@ -255,6 +263,8 @@ impl WindowInner {
                     }
                     let seq_matches = edit_state.borrow().edit_seq == saved_seq;
                     win.apply_save_update(
+                        tab_id,
+                        vault_open_gen,
                         &path_now,
                         &session_id,
                         update,
@@ -298,6 +308,8 @@ impl WindowInner {
     #[allow(clippy::too_many_arguments)]
     fn apply_save_update(
         self: &Rc<Self>,
+        tab_id: u64,
+        vault_open_gen: u64,
         path: &str,
         session_id: &Arc<DocumentSession>,
         update: DocumentUpdate,
@@ -309,13 +321,7 @@ impl WindowInner {
         let Some(edit_state) = self
             .state
             .borrow()
-            .tabs
-            .get(path)
-            .filter(|tab| {
-                tab.session
-                    .as_ref()
-                    .is_some_and(|s| Arc::ptr_eq(s, session_id))
-            })
+            .tab_by_identity(tab_id, vault_open_gen, Some(session_id))
             .map(|tab| tab.edit_state.clone())
         else {
             return;
@@ -327,6 +333,11 @@ impl WindowInner {
             saved_stamp,
         );
         let saved_clean = seq_matches && update.issue == DocumentIssue::None && !update.dirty;
+        if saved_clean {
+            let mut edit = edit_state.borrow_mut();
+            edit.checkpoint_failures = 0;
+            edit.checkpoint_backoff_ticks = 0;
+        }
         if saved_clean && let Some(handle) = self.state.borrow().vault_handle() {
             handle.upsert_note_content(path.to_string(), saved_text);
         }
@@ -372,6 +383,10 @@ impl WindowInner {
     }
 
     pub fn request_close_tab(self: &Rc<Self>, page: adw::TabPage) {
+        self.request_close_tab_inner(page, true);
+    }
+
+    fn request_close_tab_inner(self: &Rc<Self>, page: adw::TabPage, allow_retry: bool) {
         let Some(path) = self.path_for_page(&page) else {
             self.tab_view.close_page_finish(&page, true);
             return;
@@ -380,7 +395,7 @@ impl WindowInner {
             self.tab_view.close_page_finish(&page, true);
             return;
         }
-        let (session, edit_state, tab_vault_root) = {
+        let (tab_id, vault_open_gen, session, edit_state, edit_view, tab_vault_root) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(&path) else {
                 self.tab_view.close_page_finish(&page, true);
@@ -391,7 +406,14 @@ impl WindowInner {
             } else {
                 st.vault_root().unwrap_or_default()
             };
-            (tab.session.clone(), tab.edit_state.clone(), root)
+            (
+                tab.tab_id,
+                st.vault_open_gen,
+                tab.session.clone(),
+                tab.edit_state.clone(),
+                tab.edit_view.clone(),
+                root,
+            )
         };
         let needs_protection = session
             .as_ref()
@@ -402,371 +424,86 @@ impl WindowInner {
             self.tab_view.close_page_finish(&page, true);
             return;
         }
+        let (edit_seq_before, rev_before) = {
+            let mut edit = edit_state.borrow_mut();
+            if edit.close_inflight {
+                return;
+            }
+            edit.close_inflight = true;
+            (edit.edit_seq, edit.revision)
+        };
+        edit_view.set_editable(false);
         let weak = Rc::downgrade(self);
         let page_bg = page;
         let path_bg = path;
         glib::MainContext::default().spawn_local(async move {
             let Some(win) = weak.upgrade() else { return };
-            let can_close = if let Some(session) = session {
-                let vault_root = if !tab_vault_root.is_empty() {
-                    tab_vault_root
-                } else {
-                    win.state.borrow().vault_root().unwrap_or_default()
-                };
-                let temp = if vault_root.is_empty() {
-                    std::env::temp_dir()
-                } else {
-                    win.save_temp_for(&vault_root, &path_bg)
-                };
-                let temp = temp.to_string_lossy().into_owned();
-                let fallback = Arc::clone(&session);
-                let update = gio::spawn_blocking(move || session.prepare_close(temp, true))
-                    .await
-                    .unwrap_or_else(|_| fallback.failed_save("document.save_failed".into()));
-                let can_close = update.persistence != DocumentPersistence::Unsaved;
-                let mut edit = edit_state.borrow_mut();
-                edit.dirty = update.dirty;
-                edit.issue = Some(update.issue);
-                edit.message = update.message.clone();
-                can_close
-            } else {
-                true
-            };
-            let Some(win) = weak.upgrade() else { return };
-            if can_close {
+            let Some(session) = session else {
+                edit_state.borrow_mut().close_inflight = false;
                 win.tab_view.close_page_finish(&page_bg, true);
-            } else {
-                win.ask_unsaved_close(&page_bg, &path_bg);
-            }
-        });
-    }
-
-    fn conflict_use_disk(self: &Rc<Self>, path: &str) {
-        let session = {
-            let st = self.state.borrow();
-            st.tabs.get(path).and_then(|tab| tab.session.clone())
-        };
-        let Some(session) = session else { return };
-        let weak = Rc::downgrade(self);
-        let path = path.to_string();
-        glib::MainContext::default().spawn_local(async move {
-            let session_bg = Arc::clone(&session);
-            let result = gio::spawn_blocking(move || {
-                let proposed = session_bg.use_disk()?;
-                session_bg.accept_external(proposed.revision)
-            })
-            .await;
-            let Some(win) = weak.upgrade() else { return };
-            match result {
-                Ok(Ok(_)) => {
-                    win.reload_tab_from_session(&path, true);
-                    win.show_toast(crate::i18n::tr(crate::i18n::Key::ToastLoadedDisk));
-                }
-                Ok(Err(err)) => win.show_toast(&crate::i18n::fmt1(
-                    crate::i18n::Key::ToastLoadDiskFailed,
-                    err,
-                )),
-                Err(_) => win.show_toast(crate::i18n::tr(crate::i18n::Key::ErrThread)),
-            }
-        });
-    }
-
-    pub fn recover_draft(self: &Rc<Self>, path: &str, restore: bool) {
-        let session = {
-            let st = self.state.borrow();
-            st.tabs.get(path).and_then(|tab| tab.session.clone())
-        };
-        let Some(session) = session else { return };
-        let weak = Rc::downgrade(self);
-        let path = path.to_string();
-        glib::MainContext::default().spawn_local(async move {
-            let update = gio::spawn_blocking(move || session.recover(restore)).await;
-            let Some(win) = weak.upgrade() else { return };
-            match update {
-                Ok(Ok(update)) => {
-                    let ro = update.read_only_reason.clone();
-                    if let Some(tab) = win.state.borrow().tabs.get(&path) {
-                        tab.edit_state.borrow_mut().read_only_reason = ro.clone();
-                        tab.edit_view.set_editable(ro.is_none());
-                    }
-                    win.reload_tab_from_session(&path, false);
-                    win.show_toast(if restore {
-                        crate::i18n::tr(crate::i18n::Key::ToastDraftRestored)
-                    } else {
-                        crate::i18n::tr(crate::i18n::Key::ToastDraftDiscarded)
-                    });
-                }
-                Ok(Err(err)) => win.show_toast(&short_error(
-                    crate::i18n::tr(crate::i18n::Key::ToastDraftFailed),
-                    &err.to_string(),
-                )),
-                Err(_) => win.show_toast(crate::i18n::tr(crate::i18n::Key::ErrThread)),
-            }
-        });
-    }
-
-    pub fn reload_tab_from_session(self: &Rc<Self>, path: &str, preserve_scroll: bool) {
-        let (session, edit_state, edit_seq_before, anchor) = {
-            let st = self.state.borrow();
-            let Some(tab) = st.tabs.get(path) else {
                 return;
             };
-            let anchor = crate::editor::save_sync::capture_edit_reload_anchor(
-                preserve_scroll,
-                tab.reading.as_ref().map(|r| &r.scrolled),
-                tab.editing,
-                &tab.edit_scrolled,
-                &tab.edit_buffer,
-            );
-            (
-                tab.session.clone(),
-                tab.edit_state.clone(),
-                tab.edit_state.borrow().edit_seq,
-                anchor,
-            )
-        };
-        let Some(session) = session else { return };
-        let weak = Rc::downgrade(self);
-        let path = path.to_string();
-        glib::MainContext::default().spawn_local(async move {
-            let session_bg = Arc::clone(&session);
-            let result = gio::spawn_blocking(move || {
-                let snapshot = session_bg.snapshot().map_err(|e| e.to_string())?;
-                let styles = session_bg
-                    .source_styles(u64::MAX, true)
-                    .map_err(|e| e.to_string())?;
-                let outline = session_bg.outline().map_err(|e| e.to_string())?;
-                let revision = snapshot.revision;
-                Ok::<_, String>((snapshot.text, revision, styles, outline))
-            })
-            .await;
-            let (Some(win), Ok(Ok((text, revision, styles, outline)))) = (weak.upgrade(), result)
+            let session_id = Arc::clone(&session);
+            let vault_root = if !tab_vault_root.is_empty() {
+                tab_vault_root
+            } else {
+                win.state.borrow().vault_root().unwrap_or_default()
+            };
+            let temp = if vault_root.is_empty() {
+                std::env::temp_dir()
+            } else {
+                win.save_temp_for(&vault_root, &path_bg)
+            };
+            let temp = temp.to_string_lossy().into_owned();
+            let fallback = Arc::clone(&session);
+            let update = gio::spawn_blocking(move || session.prepare_close(temp, true))
+                .await
+                .unwrap_or_else(|_| fallback.failed_save("document.save_failed".into()));
+            let Some(win) = weak.upgrade() else { return };
+            let Some((path_now, view_now)) = win
+                .state
+                .borrow()
+                .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
+                .map(|tab| (tab.path.clone(), tab.edit_view.clone()))
             else {
                 return;
             };
-            if win.state.borrow().disposing {
-                return;
-            }
-            let (buffer, seq_now) = {
-                let st = win.state.borrow();
-                let Some(tab) = st.tabs.get(&path) else {
-                    return;
-                };
-                (tab.edit_buffer.clone(), tab.edit_state.borrow().edit_seq)
-            };
-            if seq_now != edit_seq_before {
-                return;
-            }
-            {
-                let mut edit = edit_state.borrow_mut();
-                edit.suppress = true;
-                edit.text = text.clone();
-                edit.revision = revision;
-                edit.last_applied_runs.clear();
-                edit.last_saved_stamp = None;
-                if let Some(reason) = edit.read_only_reason.clone() {
-                    edit.issue = Some(DocumentIssue::SaveFailed);
-                    edit.message = reason;
-                } else {
-                    edit.issue = None;
-                    edit.message.clear();
-                }
-                edit.dirty = false;
-            }
-            buffer.set_text(&text);
-            let mapper = Utf16Mapper::new(&text);
-            let mut applied_runs = Vec::new();
-            let _ = apply_source_styles_diff_timed(
-                &buffer,
-                &mapper,
-                &styles.packed_runs,
-                &mut applied_runs,
-            );
-            {
-                let mut edit = edit_state.borrow_mut();
-                edit.last_applied_runs = applied_runs;
-                edit.suppress = false;
-            }
-            let locked = {
+            let seq_changed = {
                 let edit = edit_state.borrow();
-                edit.issue == Some(DocumentIssue::Recovery) || edit.read_only_reason.is_some()
+                edit.edit_seq != edit_seq_before || edit.revision != rev_before
             };
-            if let Some(tab) = win.state.borrow().tabs.get(&path) {
-                tab.edit_view.set_editable(!locked);
-                crate::editor::save_sync::restore_edit_reload_anchor(
-                    anchor,
-                    &tab.edit_scrolled,
-                    &tab.edit_buffer,
-                );
-            }
-            if let Some(find) = win
-                .state
-                .borrow()
-                .tabs
-                .get(&path)
-                .map(|tab| tab.find.clone())
-            {
-                find.refresh_highlights();
-            }
-            let headings: Vec<HeadingItem> = outline
-                .headings
-                .into_iter()
-                .map(HeadingItem::from)
-                .collect();
-            let is_active = win.active_tab_path().as_deref() == Some(path.as_str());
-            if let Some(tab) = win.state.borrow_mut().tabs.get_mut(&path) {
-                tab.text = text;
-                tab.headings = headings.clone();
-                tab.edit_state.borrow_mut().reading_reloads += 1;
-            }
-            if is_active {
-                win.render_outline(&path, &headings);
-            }
-            win.refresh_reading_tab(
-                &path,
-                anchor
-                    .reading_fraction
-                    .map(crate::window::reading_layout::ReadingScrollTarget::Fraction),
-            );
-            win.update_disk_stamp(&path);
-            win.update_tab_title(&path);
-            win.update_tab_notice(&path);
-        });
-    }
-
-    pub fn refresh_document_tab(self: &Rc<Self>, path: &str) {
-        let (session, dirty_before, refresh_gen, edit_seq_before, vault_root) = {
-            let st = self.state.borrow();
-            let Some(tab) = st.tabs.get(path) else {
-                return;
-            };
-            let mut edit = tab.edit_state.borrow_mut();
-            edit.refresh_gen = edit.refresh_gen.wrapping_add(1);
-            let root = if !tab.vault_root.is_empty() {
-                tab.vault_root.clone()
-            } else {
-                st.vault_root().unwrap_or_default()
-            };
-            (
-                tab.session.clone(),
-                edit.dirty,
-                edit.refresh_gen,
-                edit.edit_seq,
-                root,
-            )
-        };
-        let Some(session) = session else { return };
-        let weak = Rc::downgrade(self);
-        let path = path.to_string();
-        let session_id = Arc::clone(&session);
-        glib::MainContext::default().spawn_local(async move {
-            let path_bg = path.clone();
-            let outcome = gio::spawn_blocking(move || {
-                let res = session.refresh();
-                let stamp = (!vault_root.is_empty())
-                    .then(|| read_disk_stamp(&vault_root, &path_bg))
-                    .flatten();
-                (res, stamp)
-            })
-            .await;
-            let (Some(win), Ok((Ok(update), current_stamp))) = (weak.upgrade(), outcome) else {
-                return;
-            };
-            if win.state.borrow().disposing {
-                return;
-            }
-            let external_text = update.text.clone();
-            let revision = update.revision;
-            let decision = {
-                let st = win.state.borrow();
-                let Some(tab) = st.tabs.get(&path) else {
-                    return;
+            if seq_changed {
+                let locked = {
+                    let mut edit = edit_state.borrow_mut();
+                    edit.close_inflight = false;
+                    edit.is_edit_locked()
                 };
-                if !tab
-                    .session
-                    .as_ref()
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &session_id))
-                {
-                    return;
+                view_now.set_editable(!locked);
+                if allow_retry {
+                    win.request_close_tab_inner(page_bg, false);
+                } else {
+                    edit_state.borrow_mut().close_inflight = true;
+                    view_now.set_editable(false);
+                    win.ask_unsaved_close(&page_bg, &path_now, tab_id);
                 }
-                let mut edit = tab.edit_state.borrow_mut();
-                let decision = merge_refresh_update(
-                    &mut edit,
-                    &update,
-                    dirty_before,
-                    refresh_gen,
-                    edit_seq_before,
-                    current_stamp,
-                );
-                if let RefreshDecision::Apply { locked, .. } = decision {
-                    tab.edit_view.set_editable(!locked);
-                }
-                decision
-            };
-            let effective_issue = match decision {
-                RefreshDecision::Ignore => return,
-                RefreshDecision::Reschedule => {
-                    win.refresh_document_tab(&path);
-                    return;
-                }
-                RefreshDecision::Apply {
-                    effective_issue, ..
-                } => effective_issue,
-            };
-            match effective_issue {
-                DocumentIssue::Conflict
-                | DocumentIssue::Missing
-                | DocumentIssue::Recovery
-                | DocumentIssue::SaveFailed => {
-                    win.update_tab_notice(&path);
-                    win.update_tab_title(&path);
-                }
-                _ => {
-                    if external_text.is_some() {
-                        let session = win
-                            .state
-                            .borrow()
-                            .tabs
-                            .get(&path)
-                            .and_then(|tab| tab.session.clone());
-                        if let Some(session) = session {
-                            let accepted =
-                                gio::spawn_blocking(move || session.accept_external(revision))
-                                    .await;
-                            let Some(win) = weak.upgrade() else { return };
-                            match accepted {
-                                Ok(Ok(_)) => {
-                                    win.reload_tab_from_session(&path, true);
-                                    win.show_toast(crate::i18n::tr(
-                                        crate::i18n::Key::ToastExternalRefreshed,
-                                    ));
-                                }
-                                Ok(Err(err)) => win.show_toast(&crate::i18n::fmt1(
-                                    crate::i18n::Key::ToastRefreshFailed,
-                                    err,
-                                )),
-                                Err(_) => {
-                                    win.show_toast(crate::i18n::tr(crate::i18n::Key::ErrThread))
-                                }
-                            }
-                        }
-                    } else {
-                        win.update_tab_notice(&path);
-                        win.update_tab_title(&path);
-                    }
+                return;
+            }
+            let can_close = update.persistence != DocumentPersistence::Unsaved
+                && session_id.persistence() != DocumentPersistence::Unsaved;
+            {
+                let mut edit = edit_state.borrow_mut();
+                apply_session_update_to_edit(&mut edit, &update);
+                if can_close {
+                    edit.close_inflight = false;
                 }
             }
+            if can_close {
+                win.tab_view.close_page_finish(&page_bg, true);
+            } else {
+                win.update_tab_title(&path_now);
+                win.update_tab_notice(&path_now);
+                win.ask_unsaved_close(&page_bg, &path_now, tab_id);
+            }
         });
-    }
-
-    pub fn update_disk_stamp(&self, path: &str) {
-        let Some(root) = self.state.borrow().vault_root() else {
-            return;
-        };
-        let stamp = read_disk_stamp(&root, path);
-        let st = self.state.borrow();
-        if let Some(tab) = st.tabs.get(path) {
-            tab.edit_state.borrow_mut().disk_stamp = stamp;
-        }
     }
 }

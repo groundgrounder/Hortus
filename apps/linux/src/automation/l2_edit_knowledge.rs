@@ -358,7 +358,7 @@ async fn run_edit_knowledge_checks(win: &Rc<WindowInner>) -> serde_json::Value {
         let end = buffer.end_iter();
         buffer.place_cursor(&end);
     }
-    win.insert_into_edit(note, "\n");
+    let _ = win.trigger_edit_return(note);
     let list_continuation_live = wait_for(1500, || {
         win.tab_facts(note)
             .is_some_and(|f| f.text.contains("- 续写条目\n- "))

@@ -17,10 +17,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "automation")]
 use std::time::Instant;
 
+pub fn allocate_tab_id() -> u64 {
+    static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct OpenNoteTab {
+    pub tab_id: u64,
     pub path: String,
     pub shared_path: Rc<RefCell<String>>,
     pub vault_root: String,
@@ -118,6 +125,7 @@ pub struct WindowState {
     #[cfg(feature = "automation")]
     pub overview_source: Option<glib::SourceId>,
     pub close_approved: bool,
+    pub window_close_inflight: bool,
     pub last_alert: Option<String>,
     pub last_alert_dialog: glib::WeakRef<adw::AlertDialog>,
     pub settings_dialog: Option<crate::settings::SettingsDialog>,
@@ -144,6 +152,48 @@ impl WindowState {
         self.vault_ctx.as_ref().map(|ctx| Arc::clone(&ctx.handle))
     }
 
+    pub fn tab_by_identity(
+        &self,
+        tab_id: u64,
+        vault_open_gen: u64,
+        session_id: Option<&Arc<DocumentSession>>,
+    ) -> Option<&OpenNoteTab> {
+        if self.disposing || self.vault_open_gen != vault_open_gen {
+            return None;
+        }
+        self.tabs.values().find(|tab| {
+            tab.tab_id == tab_id
+                && match session_id {
+                    Some(expected) => tab
+                        .session
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, expected)),
+                    None => true,
+                }
+        })
+    }
+
+    pub fn tab_by_identity_mut(
+        &mut self,
+        tab_id: u64,
+        vault_open_gen: u64,
+        session_id: Option<&Arc<DocumentSession>>,
+    ) -> Option<&mut OpenNoteTab> {
+        if self.disposing || self.vault_open_gen != vault_open_gen {
+            return None;
+        }
+        self.tabs.values_mut().find(|tab| {
+            tab.tab_id == tab_id
+                && match session_id {
+                    Some(expected) => tab
+                        .session
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, expected)),
+                    None => true,
+                }
+        })
+    }
+
     pub fn cancel_global_timers(&mut self) {
         if let Some(id) = self.disk_poll_source.take() {
             id.remove();
@@ -166,5 +216,227 @@ impl WindowState {
                 id.remove();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::CliOptions;
+    use crate::window::HortusWindow;
+    use gtk4::gio;
+    use gtk4::glib;
+    use gtk4::prelude::*;
+    use libadwaita as adw;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn f10_and_f17_tab_identity_loading_lock_and_mode_switch_session_persist() {
+        if !crate::platform::style::ensure_gtk_test_thread() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_a = tmp.path().join("vault-a");
+        std::fs::create_dir_all(&vault_a).unwrap();
+        std::fs::write(vault_a.join("doc.md"), "# Doc A\n\n- item\n").unwrap();
+
+        let core = hortus_ffi::WorkspaceCore::in_directories(
+            tmp.path().join("cfg").to_string_lossy().into_owned(),
+            tmp.path().join("cache").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let services = crate::services::AppServices::init_for_test(core);
+
+        let app = adw::Application::builder()
+            .application_id("org.hortus.test.L8TabIdentityAndLoadingLock")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        let passed = Rc::new(RefCell::new(false));
+        let passed_act = Rc::clone(&passed);
+        let vault_act = vault_a.clone();
+        let svcs_act = Arc::clone(&services);
+
+        app.connect_activate(move |app| {
+            let opts = CliOptions {
+                vault: Some(vault_act.clone()),
+                ..Default::default()
+            };
+            let win = HortusWindow::new_with_services(app, opts, Some(Arc::clone(&svcs_act)));
+            win.present();
+            let inner = Rc::clone(&win.inner);
+            let app_done = app.clone();
+            let passed_done = Rc::clone(&passed_act);
+            let svcs_done = Arc::clone(&svcs_act);
+            glib::MainContext::default().spawn_local(async move {
+                let deadline = Instant::now() + Duration::from_secs(6);
+                while Instant::now() < deadline {
+                    if inner.state.borrow().scan_complete {
+                        break;
+                    }
+                    glib::timeout_future(Duration::from_millis(20)).await;
+                }
+                assert!(inner.state.borrow().scan_complete);
+
+                // 1. F17: 未加载完成前 edit_view 必须为 editable(false)
+                inner.open_note_at("doc.md", None);
+                let initial_editable = inner.state.borrow().tabs.get("doc.md").map(|t| {
+                    (
+                        t.edit_view.is_editable(),
+                        t.edit_state.borrow().session_bound,
+                    )
+                });
+                assert_eq!(initial_editable, Some((false, false)));
+
+                // 等待加载完成后解锁
+                let load_deadline = Instant::now() + Duration::from_secs(6);
+                while Instant::now() < load_deadline {
+                    if inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("doc.md")
+                        .is_some_and(|t| t.source_loaded && t.reading_loaded)
+                    {
+                        break;
+                    }
+                    glib::timeout_future(Duration::from_millis(20)).await;
+                }
+                let (tab_id_1, open_gen_1, sess_1, editable_1) = {
+                    let st = inner.state.borrow();
+                    let tab = st.tabs.get("doc.md").unwrap();
+                    (
+                        tab.tab_id,
+                        st.vault_open_gen,
+                        tab.session.clone().unwrap(),
+                        tab.edit_view.is_editable(),
+                    )
+                };
+                assert!(editable_1, "loaded writable tab must unlock edit_view");
+
+                // 2. F17: 打开不存在的笔记加载失败后保持 editable(false)
+                inner.open_note_at("missing-note.md", None);
+                let miss_deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < miss_deadline {
+                    if inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("missing-note.md")
+                        .is_some_and(|t| t.source_loaded)
+                    {
+                        break;
+                    }
+                    glib::timeout_future(Duration::from_millis(20)).await;
+                }
+                assert!(
+                    !inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("missing-note.md")
+                        .unwrap()
+                        .edit_view
+                        .is_editable(),
+                    "failed load tab must remain non-editable"
+                );
+                inner.close_tab_by_path("missing-note.md");
+
+                // 3. F10: tab_by_identity 严格校验 (tab_id, vault_open_gen, Arc::ptr_eq)
+                assert!(
+                    inner
+                        .state
+                        .borrow()
+                        .tab_by_identity(tab_id_1, open_gen_1, Some(&sess_1))
+                        .is_some()
+                );
+                assert!(
+                    inner
+                        .state
+                        .borrow()
+                        .tab_by_identity(tab_id_1, open_gen_1 + 1, Some(&sess_1))
+                        .is_none()
+                );
+                // 关闭并重开同名页：新 tab_id 必大于旧值，旧 (tab_id_1, sess_1) 被拒绝
+                inner.close_tab_by_path("doc.md");
+                let close_deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < close_deadline {
+                    if !inner.state.borrow().tabs.contains_key("doc.md") {
+                        break;
+                    }
+                    glib::timeout_future(Duration::from_millis(15)).await;
+                }
+                inner.open_note_at("doc.md", None);
+                let reopen_deadline = Instant::now() + Duration::from_secs(6);
+                while Instant::now() < reopen_deadline {
+                    if inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("doc.md")
+                        .is_some_and(|t| t.source_loaded && t.reading_loaded)
+                    {
+                        break;
+                    }
+                    glib::timeout_future(Duration::from_millis(20)).await;
+                }
+                let tab_id_2 = inner.state.borrow().tabs.get("doc.md").unwrap().tab_id;
+                assert!(tab_id_2 > tab_id_1);
+                assert!(
+                    inner
+                        .state
+                        .borrow()
+                        .tab_by_identity(tab_id_1, open_gen_1, Some(&sess_1))
+                        .is_none(),
+                    "stale worker for closed/reopened tab must be rejected"
+                );
+
+                // 4. F17: 单纯切编辑模式立即持久化窗口会话（views["doc.md"] == "editing"）
+                inner.switch_edit_mode();
+                let session_json = svcs_done.core.session_json().unwrap_or_default();
+                assert!(
+                    session_json.contains("\"doc.md\":\"editing\""),
+                    "switch_edit_mode must persist editing view in session_json: {session_json}"
+                );
+                // F15: 验证 WindowInner::trigger_edit_return 走原生列表续写
+                {
+                    let buf = inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("doc.md")
+                        .unwrap()
+                        .edit_buffer
+                        .clone();
+                    let mut end = buf.end_iter();
+                    buf.place_cursor(&end);
+                    buf.insert(&mut end, "- task");
+                }
+                assert!(inner.trigger_edit_return("doc.md"));
+                assert!(
+                    inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("doc.md")
+                        .unwrap()
+                        .edit_state
+                        .borrow()
+                        .text
+                        .contains("- task\n- ")
+                );
+
+                *passed_done.borrow_mut() = true;
+                inner.state.borrow_mut().close_approved = true;
+                inner.window.close();
+                glib::idle_add_local_once(move || app_done.quit());
+            });
+        });
+        app.run_with_args(&Vec::<String>::new());
+        assert!(
+            *passed.borrow(),
+            "F10/F17 GTK window integration test must complete"
+        );
     }
 }

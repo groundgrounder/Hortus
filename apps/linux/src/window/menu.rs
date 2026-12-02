@@ -34,7 +34,7 @@ impl WindowInner {
         dialog.present(Some(&self.window));
     }
 
-    pub fn ask_unsaved_close(self: &Rc<Self>, page: &adw::TabPage, path: &str) {
+    pub fn ask_unsaved_close(self: &Rc<Self>, page: &adw::TabPage, path: &str, tab_id: u64) {
         let dialog = adw::AlertDialog::builder()
             .heading(crate::i18n::tr(crate::i18n::Key::UnsavedHeading))
             .body(crate::i18n::fmt1(
@@ -60,9 +60,23 @@ impl WindowInner {
         dialog.connect_response(None, move |_, response| {
             if let Some(win) = weak.upgrade() {
                 win.state.borrow_mut().last_alert_dialog.set(None);
+                let unlock = {
+                    let st = win.state.borrow();
+                    st.tabs
+                        .values()
+                        .find(|tab| tab.tab_id == tab_id)
+                        .map(|tab| {
+                            let mut edit = tab.edit_state.borrow_mut();
+                            edit.close_inflight = false;
+                            (tab.edit_view.clone(), edit.is_edit_locked())
+                        })
+                };
                 if response == "close" {
                     win.tab_view.close_page_finish(&page, true);
                 } else {
+                    if let Some((view, locked)) = unlock {
+                        view.set_editable(!locked);
+                    }
                     win.tab_view.close_page_finish(&page, false);
                 }
             }

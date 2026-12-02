@@ -16,7 +16,7 @@ use crate::reading::{PrepareReadingRequest, build_reading_surface, prepare_readi
 use crate::window::commands::WindowCommand;
 use crate::window::reading_layout::is_mmd_path;
 use crate::window::shell::WindowInner;
-use crate::window::state::OpenNoteTab;
+use crate::window::state::{OpenNoteTab, allocate_tab_id};
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -124,7 +124,7 @@ impl WindowInner {
             effective_reading_column_width(initial_vp_w, Some(READING_COLUMN_MAX_WIDTH));
         let edit_view = gtk4::TextView::builder()
             .buffer(&edit_buffer)
-            .editable(true)
+            .editable(false)
             .cursor_visible(true)
             .wrap_mode(gtk4::WrapMode::WordChar)
             .left_margin(initial_side_offset)
@@ -202,45 +202,51 @@ impl WindowInner {
         page.set_title(file_title);
         page.set_tooltip(relpath);
 
-        self.state.borrow_mut().tabs.insert(
-            relpath.to_string(),
-            OpenNoteTab {
-                path: relpath.to_string(),
-                shared_path,
-                vault_root: vault_root.clone(),
-                page: page.clone(),
-                content_stack,
-                reading_scrolled,
-                reading_viewport,
-                reading_slot,
-                reading: None,
-                prepared_diagrams: Vec::new(),
-                layout_width: 0.0,
-                reading_generation: 0,
-                reading_revision: 0,
-                surface_rebuilds: 0,
-                in_place_relayouts: 0,
-                edit_scroll_gen: 0,
-                edit_host,
-                edit_scrolled,
-                edit_view,
-                edit_buffer,
-                text: String::new(),
-                headings: Vec::new(),
-                session: None,
-                editing: false,
-                source_loaded: false,
-                reading_loaded: false,
-                pending_heading: heading,
-                pending_scroll: None,
-                notice,
-                notice_label,
-                notice_actions,
-                find,
-                completion,
-                edit_state: Rc::new(RefCell::new(EditState::new(relpath))),
-            },
-        );
+        let tab_id = allocate_tab_id();
+        let vault_open_gen = {
+            let mut st = self.state.borrow_mut();
+            st.tabs.insert(
+                relpath.to_string(),
+                OpenNoteTab {
+                    tab_id,
+                    path: relpath.to_string(),
+                    shared_path,
+                    vault_root: vault_root.clone(),
+                    page: page.clone(),
+                    content_stack,
+                    reading_scrolled,
+                    reading_viewport,
+                    reading_slot,
+                    reading: None,
+                    prepared_diagrams: Vec::new(),
+                    layout_width: 0.0,
+                    reading_generation: 0,
+                    reading_revision: 0,
+                    surface_rebuilds: 0,
+                    in_place_relayouts: 0,
+                    edit_scroll_gen: 0,
+                    edit_host,
+                    edit_scrolled,
+                    edit_view,
+                    edit_buffer,
+                    text: String::new(),
+                    headings: Vec::new(),
+                    session: None,
+                    editing: false,
+                    source_loaded: false,
+                    reading_loaded: false,
+                    pending_heading: heading,
+                    pending_scroll: None,
+                    notice,
+                    notice_label,
+                    notice_actions,
+                    find,
+                    completion,
+                    edit_state: Rc::new(RefCell::new(EditState::new(relpath))),
+                },
+            );
+            st.vault_open_gen
+        };
         self.tab_view.set_selected_page(&page);
         self.center_stack.set_visible_child_name("tabs");
         self.sync_active_tab_ui();
@@ -306,12 +312,19 @@ impl WindowInner {
             .unwrap_or_else(|_| Err(crate::i18n::tr(crate::i18n::Key::ErrThread).into()));
 
             let Some(win) = weak.upgrade() else { return };
-            if win.state.borrow().disposing {
+            let still_matches = win
+                .state
+                .borrow()
+                .tab_by_identity(tab_id, vault_open_gen, None)
+                .is_some_and(|tab| tab.session.is_none());
+            if !still_matches {
                 return;
             }
             match load_result {
                 Ok((session, text, initial_meta, headings, packed_runs, prepared)) => {
                     win.install_loaded_tab(
+                        tab_id,
+                        vault_open_gen,
                         &rel,
                         session,
                         text,
@@ -328,13 +341,20 @@ impl WindowInner {
                 Err(err) => {
                     let widgets = {
                         let mut st = win.state.borrow_mut();
-                        st.tabs.get_mut(&rel).map(|tab| {
-                            tab.source_loaded = true;
-                            tab.reading_loaded = true;
-                            (tab.edit_buffer.clone(), tab.reading_slot.clone())
-                        })
+                        st.tab_by_identity_mut(tab_id, vault_open_gen, None)
+                            .map(|tab| {
+                                tab.source_loaded = true;
+                                tab.reading_loaded = true;
+                                tab.edit_state.borrow_mut().session_bound = false;
+                                (
+                                    tab.edit_view.clone(),
+                                    tab.edit_buffer.clone(),
+                                    tab.reading_slot.clone(),
+                                )
+                            })
                     };
-                    if let Some((edit_buffer, reading_slot)) = widgets {
+                    if let Some((edit_view, edit_buffer, reading_slot)) = widgets {
+                        edit_view.set_editable(false);
                         let msg = crate::i18n::fmt1(crate::i18n::Key::ReadNoteFailed, &err);
                         edit_buffer.set_text(&msg);
                         clear_box(&reading_slot);
@@ -353,6 +373,8 @@ impl WindowInner {
     #[allow(clippy::too_many_arguments)]
     fn install_loaded_tab(
         self: &Rc<Self>,
+        tab_id: u64,
+        vault_open_gen: u64,
         rel: &str,
         session: Arc<DocumentSession>,
         text: String,
@@ -430,7 +452,7 @@ impl WindowInner {
         let revision = prepared.revision;
         let (edit_view, edit_buffer, edit_state, reading_slot) = {
             let st = self.state.borrow();
-            let Some(tab) = st.tabs.get(rel) else {
+            let Some(tab) = st.tab_by_identity(tab_id, vault_open_gen, None) else {
                 return;
             };
             (
@@ -443,6 +465,7 @@ impl WindowInner {
         {
             let mut edit = edit_state.borrow_mut();
             edit.suppress = true;
+            edit.session_bound = true;
             edit.text = text.clone();
             edit.revision = revision;
             edit.dirty = initial_dirty;
@@ -453,6 +476,9 @@ impl WindowInner {
             } else if let Some(reason) = initial_read_only {
                 edit.issue = Some(DocumentIssue::SaveFailed);
                 edit.message = reason;
+            } else if initial_issue == DocumentIssue::None {
+                edit.issue = None;
+                edit.message.clear();
             } else {
                 edit.issue = Some(initial_issue);
                 edit.message = initial_message;
@@ -490,7 +516,7 @@ impl WindowInner {
                 Some("reading") => false,
                 _ => default_edit,
             };
-            let Some(tab) = st.tabs.get_mut(rel) else {
+            let Some(tab) = st.tab_by_identity_mut(tab_id, vault_open_gen, None) else {
                 return;
             };
             let old_reading = tab.reading.replace(surface);

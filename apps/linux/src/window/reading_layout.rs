@@ -225,13 +225,16 @@ impl WindowInner {
         restore_scroll: Option<ReadingScrollTarget>,
     ) {
         let is_mmd = is_mmd_path(note_path);
-        let (session, generation, reading_viewport) = {
+        let (tab_id, vault_open_gen, session, generation, reading_viewport) = {
             let mut st = self.state.borrow_mut();
+            let open_gen = st.vault_open_gen;
             let Some(tab) = st.tabs.get_mut(note_path) else {
                 return;
             };
             tab.reading_generation = tab.reading_generation.wrapping_add(1);
             (
+                tab.tab_id,
+                open_gen,
                 tab.session.clone(),
                 tab.reading_generation,
                 tab.reading_viewport.clone(),
@@ -253,6 +256,7 @@ impl WindowInner {
         let main_thread = std::thread::current().id();
         let weak = Rc::downgrade(self);
         let rel = note_path.to_string();
+        let session_id = Arc::clone(&session);
         let core_bg = Arc::clone(&services.core);
         let diag_bg = Arc::clone(&services.diagram_engine);
         let math_bg = Arc::clone(&services.math_service);
@@ -278,37 +282,27 @@ impl WindowInner {
             .await;
 
             let Some(win) = weak.upgrade() else { return };
-            if win.state.borrow().disposing {
-                return;
-            }
             if let Ok(Ok(prepared)) = res {
-                let current = win
+                let Some((rel_now, shared_path)) = win
                     .state
                     .borrow()
-                    .tabs
-                    .get(&rel)
-                    .map(|tab| tab.reading_generation);
-                if current != Some(generation) {
+                    .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
+                    .filter(|tab| tab.reading_generation == generation)
+                    .map(|tab| (tab.path.clone(), Rc::clone(&tab.shared_path)))
+                else {
                     return;
-                }
+                };
                 let Some(handle) = win.state.borrow().vault_handle() else {
                     return;
                 };
                 let env = win.make_reading_env(
-                    &rel,
+                    &rel_now,
                     vault_root.clone(),
                     Arc::clone(&services.core),
                     handle,
                     Arc::clone(&services.diagram_engine),
                     Arc::clone(&services.math_service),
                 );
-                let shared_path = win
-                    .state
-                    .borrow()
-                    .tabs
-                    .get(&rel)
-                    .map(|tab| Rc::clone(&tab.shared_path))
-                    .unwrap_or_else(|| Rc::new(RefCell::new(rel.clone())));
                 let weak_c = Rc::downgrade(&win);
                 let path_c = Rc::clone(&shared_path);
                 let vault_c = vault_root;
@@ -319,15 +313,15 @@ impl WindowInner {
                     &prepared,
                     &env,
                     Rc::new(move |ordinal, collapsed, new_scene| {
-                        let rel_now = path_c.borrow().clone();
+                        let rel_cur = path_c.borrow().clone();
                         let _ = core_c.remember_diagram(
                             vault_c.clone(),
-                            rel_now.clone(),
+                            rel_cur.clone(),
                             ordinal,
                             collapsed.clone(),
                         );
                         if let Some(win_c) = weak_c.upgrade()
-                            && let Some(tab) = win_c.state.borrow_mut().tabs.get_mut(&rel_now)
+                            && let Some(tab) = win_c.state.borrow_mut().tabs.get_mut(&rel_cur)
                             && let Some(d) = tab
                                 .prepared_diagrams
                                 .iter_mut()
@@ -339,9 +333,9 @@ impl WindowInner {
                         }
                     }),
                     Rc::new(move |ordinal, new_scene| {
-                        let rel_now = path_scene.borrow().clone();
+                        let rel_cur = path_scene.borrow().clone();
                         if let Some(win_s) = weak_scene.upgrade()
-                            && let Some(tab) = win_s.state.borrow_mut().tabs.get_mut(&rel_now)
+                            && let Some(tab) = win_s.state.borrow_mut().tabs.get_mut(&rel_cur)
                             && let Some(d) = tab
                                 .prepared_diagrams
                                 .iter_mut()
@@ -352,14 +346,13 @@ impl WindowInner {
                         }
                     }),
                 );
-                let rel_latest = shared_path.borrow().clone();
-                let reading_slot = win
+                let Some((rel_latest, reading_slot)) = win
                     .state
                     .borrow()
-                    .tabs
-                    .get(&rel_latest)
-                    .map(|tab| tab.reading_slot.clone());
-                let Some(reading_slot) = reading_slot else {
+                    .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
+                    .filter(|tab| tab.reading_generation == generation)
+                    .map(|tab| (tab.path.clone(), tab.reading_slot.clone()))
+                else {
                     return;
                 };
                 clear_box(&reading_slot);
@@ -367,7 +360,9 @@ impl WindowInner {
                 let updated_headings = prepared.headings.clone();
                 let (find_bar, editing_now, old) = {
                     let mut st = win.state.borrow_mut();
-                    let Some(tab) = st.tabs.get_mut(&rel_latest) else {
+                    let Some(tab) =
+                        st.tab_by_identity_mut(tab_id, vault_open_gen, Some(&session_id))
+                    else {
                         return;
                     };
                     let old_reading = tab.reading.replace(surface.clone());
@@ -375,8 +370,10 @@ impl WindowInner {
                         std::mem::replace(&mut tab.prepared_diagrams, prepared.diagrams);
                     tab.reading_loaded = true;
                     tab.reading_revision = prepared.revision;
-                    tab.text = prepared.source_text;
-                    tab.headings = updated_headings.clone();
+                    if !tab.editing {
+                        tab.text = prepared.source_text;
+                        tab.headings = updated_headings.clone();
+                    }
                     tab.layout_width = content_width;
                     tab.surface_rebuilds = tab.surface_rebuilds.saturating_add(1);
                     let alloc_w = tab.reading_viewport.last_allocated_width();
@@ -386,18 +383,18 @@ impl WindowInner {
                     (tab.find.clone(), tab.editing, (old_reading, old_diagrams))
                 };
                 drop(old);
-                if !editing_now && find_bar.is_open() {
+                if !editing_now && (find_bar.is_open() || find_bar.has_targets()) {
                     find_bar.bind_reading(&surface);
                     find_bar.recompute_if_open();
                 }
-                if win.active_tab_path().as_deref() == Some(rel.as_str()) {
-                    win.render_outline(&rel, &updated_headings);
+                if !editing_now && win.active_tab_path().as_deref() == Some(rel_latest.as_str()) {
+                    win.render_outline(&rel_latest, &updated_headings);
                 }
                 if let Some(target) = restore_scroll {
                     let expected_token = surface.scroll_token();
                     schedule_reading_scroll_restore(
                         Rc::downgrade(&win),
-                        rel.clone(),
+                        rel_latest,
                         target,
                         expected_token,
                         0.0,
@@ -572,6 +569,7 @@ impl WindowInner {
                 tab.content_stack.clone(),
                 tab.edit_host.clone(),
                 tab.reading_viewport.width(),
+                tab.find.clone(),
             ))
         };
         if let Some((
@@ -583,6 +581,7 @@ impl WindowInner {
             content_stack,
             edit_host,
             vp_w,
+            find,
         )) = mapper_u16
         {
             let sync_w = if edit_host.width() > 0 {
@@ -594,6 +593,10 @@ impl WindowInner {
             };
             edit_host.sync_margins_for_width(sync_w);
             content_stack.set_visible_child_name("edit");
+            if find.is_open() || find.has_targets() {
+                find.bind(&ev, &edit_buffer, ev.is_editable());
+                find.recompute_if_open();
+            }
             self.sync_active_tab_ui();
             launch_edit_scroll_sync(
                 self,
@@ -605,6 +608,7 @@ impl WindowInner {
                 10,
             );
             ev.grab_focus();
+            self.persist_window_session();
         }
     }
 
@@ -629,6 +633,8 @@ impl WindowInner {
             content_stack,
             edit_host,
             vp_w,
+            find,
+            reading,
         ) = {
             let mut st = self.state.borrow_mut();
             let Some(tab) = st.tabs.get_mut(&path) else {
@@ -682,6 +688,8 @@ impl WindowInner {
                 tab.content_stack.clone(),
                 tab.edit_host.clone(),
                 tab.reading_viewport.width(),
+                tab.find.clone(),
+                tab.reading.clone(),
             )
         };
         if new_editing {
@@ -695,20 +703,25 @@ impl WindowInner {
             edit_host.sync_margins_for_width(sync_w);
         }
         content_stack.set_visible_child_name(if new_editing { "edit" } else { "reading" });
+        if find.is_open() || find.has_targets() {
+            if new_editing {
+                find.bind(&edit_view, &edit_buffer, edit_view.is_editable());
+                find.recompute_if_open();
+            } else if !needs_reading_refresh && let Some(ref surface) = reading {
+                find.bind_reading(surface);
+                find.recompute_if_open();
+            } else {
+                find.unbind_and_clear();
+            }
+        }
         self.sync_active_tab_ui();
         if !new_editing {
             if needs_reading_refresh {
                 self.refresh_reading_tab(&path, Some(ReadingScrollTarget::SourceUtf16(anchor_u16)));
             } else {
                 self.check_active_tab_width_alignment();
-                if let Some(reading) = self
-                    .state
-                    .borrow()
-                    .tabs
-                    .get(&path)
-                    .and_then(|t| t.reading.clone())
-                {
-                    reading.content_box.queue_resize();
+                if let Some(surface) = reading {
+                    surface.content_box.queue_resize();
                 }
                 self.scroll_to_utf16_offset(&path, anchor_u16);
             }
@@ -725,5 +738,6 @@ impl WindowInner {
             edit_view.grab_focus();
         }
         self.sync_active_outline_highlight();
+        self.persist_window_session();
     }
 }

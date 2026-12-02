@@ -426,6 +426,7 @@ impl HortusWindow {
             #[cfg(feature = "automation")]
             overview_source: None,
             close_approved: false,
+            window_close_inflight: false,
             last_alert: None,
             last_alert_dialog: glib::WeakRef::new(),
             settings_dialog: None,

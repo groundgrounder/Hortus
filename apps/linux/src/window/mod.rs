@@ -9,6 +9,7 @@ pub mod file_ops;
 pub mod menu;
 pub mod outline;
 pub mod reading_layout;
+pub mod reload_sync;
 pub mod save_notice;
 pub mod session;
 pub mod shell;

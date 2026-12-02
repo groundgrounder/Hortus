@@ -6,42 +6,105 @@
 
 use crate::core::Utf16Mapper;
 use crate::core::model::HeadingItem;
-use crate::core::{line_list_continuation, task_toggle_at};
-use crate::platform::style::{
-    apply_source_styles_diff_timed, shift_applied_runs_for_delete, shift_applied_runs_for_insert,
+use crate::core::{normalize_line_endings, task_toggle_at};
+use crate::editor::save_sync::{finish_checkpoint_attempt, should_run_checkpoint};
+use crate::editor::session_controller::{
+    EditCommitOutcome, commit_delete_to_session, commit_insert_to_session,
+    execute_native_list_return, should_continue_list_on_key,
 };
+use crate::platform::style::apply_source_styles_diff_timed;
 use crate::window::shell::WindowInner;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use hortus_ffi::{DocumentIssue, SaveChoice};
+use hortus_ffi::{DocumentSession, SaveChoice};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl WindowInner {
     pub fn bind_edit_sync(self: &Rc<Self>, rel: &str) {
-        let (edit_buffer, edit_view, edit_state, session) = {
+        let (tab_id, vault_open_gen, edit_buffer, edit_view, edit_state, session, completion) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(rel) else {
                 return;
             };
             (
+                tab.tab_id,
+                st.vault_open_gen,
                 tab.edit_buffer.clone(),
                 tab.edit_view.clone(),
                 tab.edit_state.clone(),
                 tab.session.clone(),
+                tab.completion.clone(),
             )
         };
         let Some(session) = session else {
             return;
         };
-        let mut edit = edit_state.borrow_mut();
-        edit.suppress = false;
-        let locked = edit.issue == Some(DocumentIssue::Recovery) || edit.read_only_reason.is_some();
+        let locked = {
+            let mut edit = edit_state.borrow_mut();
+            edit.suppress = false;
+            edit.is_edit_locked()
+        };
         edit_view.set_editable(!locked);
-        drop(edit);
         self.update_tab_notice(rel);
+
+        {
+            let edit_pre = edit_state.clone();
+            edit_view.connect_preedit_changed(move |_, preedit| {
+                edit_pre.borrow_mut().preedit_active = !preedit.is_empty();
+            });
+        }
+        {
+            let edit_begin = edit_state.clone();
+            edit_buffer.connect_begin_user_action(move |_| {
+                let mut edit = edit_begin.borrow_mut();
+                if edit.user_action_depth == 0 {
+                    edit.user_action_failed = false;
+                    edit.pending_deleted_in_action = None;
+                }
+                edit.user_action_depth = edit.user_action_depth.saturating_add(1);
+            });
+            let edit_end = edit_state.clone();
+            edit_buffer.connect_end_user_action(move |_| {
+                let mut edit = edit_end.borrow_mut();
+                edit.user_action_depth = edit.user_action_depth.saturating_sub(1);
+                if edit.user_action_depth == 0 {
+                    edit.user_action_failed = false;
+                    edit.pending_deleted_in_action = None;
+                }
+            });
+        }
+        {
+            let key = gtk4::EventControllerKey::new();
+            key.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let weak_view = edit_view.downgrade();
+            let weak_buf = edit_buffer.downgrade();
+            let edit_key = edit_state.clone();
+            let completion_key = completion;
+            key.connect_key_pressed(move |_, keyval, _, state| {
+                let (Some(view), Some(buf)) = (weak_view.upgrade(), weak_buf.upgrade()) else {
+                    return glib::Propagation::Proceed;
+                };
+                let preedit_active = edit_key.borrow().preedit_active;
+                if !should_continue_list_on_key(
+                    keyval,
+                    state,
+                    preedit_active,
+                    completion_key.is_popup_visible(),
+                    view.is_editable(),
+                ) {
+                    return glib::Propagation::Proceed;
+                }
+                if execute_native_list_return(&view, &buf, &edit_key) {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            edit_view.add_controller(key);
+        }
 
         {
             let weak = Rc::downgrade(self);
@@ -49,63 +112,48 @@ impl WindowInner {
             let session_ins = Arc::clone(&session);
             let weak_buf = edit_buffer.downgrade();
             let weak_view = edit_view.downgrade();
-            edit_buffer.connect_insert_text(move |_, location, text| {
+            edit_buffer.connect_insert_text(move |buf, location, text| {
                 if text.is_empty() {
                     return;
                 }
                 let Some(win) = weak.upgrade() else { return };
-                let mut edit = edit_state_ins.borrow_mut();
-                if edit.suppress {
+                if edit_state_ins.borrow().suppress {
                     return;
                 }
-                let char_off = location.offset().max(0) as usize;
-                let mapper = Utf16Mapper::new(&edit.text);
-                let start_u16 = mapper.char_to_utf16(char_off) as u64;
-                let byte = mapper.char_to_byte(char_off);
-                match session_ins.replace(start_u16, 0, text.to_string()) {
-                    Ok(revision) => {
-                        let inserted_chars = text.chars().count();
-                        edit.text.insert_str(byte, text);
-                        shift_applied_runs_for_insert(
-                            &mut edit.last_applied_runs,
-                            char_off,
-                            inserted_chars,
-                        );
-                        edit.edit_seq = edit.edit_seq.wrapping_add(1);
-                        edit.revision = revision;
-                        edit.dirty = true;
-                        let prefix = if text == "\n" {
-                            let before = &edit.text[..byte];
-                            let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
-                            line_list_continuation(&before[line_start..])
-                        } else {
-                            None
-                        };
-                        let insert_at = char_off + inserted_chars;
+                if text.contains('\r') {
+                    let normalized = normalize_line_endings(text);
+                    buf.stop_signal_emission_by_name("insert-text");
+                    buf.insert(location, &normalized);
+                    return;
+                }
+                let outcome = {
+                    let mut edit = edit_state_ins.borrow_mut();
+                    let res =
+                        commit_insert_to_session(&mut edit, &session_ins, location.offset(), text);
+                    if matches!(res, EditCommitOutcome::Committed) {
                         schedule_note_edited(&win, &edit_state_ins, &mut edit);
-                        drop(edit);
-                        if let Some(prefix) = prefix {
-                            let weak_b = weak_buf.clone();
-                            glib::idle_add_local_once(move || {
-                                let Some(buffer) = weak_b.upgrade() else {
-                                    return;
-                                };
-                                let caret = buffer.iter_at_mark(&buffer.get_insert()).offset();
-                                if caret != insert_at as i32 {
-                                    return;
-                                }
-                                buffer.begin_user_action();
-                                buffer.insert(&mut buffer.iter_at_offset(caret), &prefix);
-                                buffer.end_user_action();
-                            });
-                        }
                     }
-                    Err(err) => {
-                        let expected_text =
-                            record_replace_error(&mut edit, &weak_view, &err.to_string());
-                        drop(edit);
-                        schedule_buffer_rollback(&win, &edit_state_ins, &weak_buf, expected_text);
+                    res
+                };
+                if let EditCommitOutcome::Rollback {
+                    expected_seq,
+                    rollback_gen,
+                    lock_view,
+                } = outcome
+                {
+                    if let (Some(locked), Some(view)) = (lock_view, weak_view.upgrade()) {
+                        view.set_editable(!locked);
                     }
+                    schedule_buffer_rollback(
+                        &win,
+                        tab_id,
+                        vault_open_gen,
+                        &session_ins,
+                        &edit_state_ins,
+                        &weak_buf,
+                        expected_seq,
+                        rollback_gen,
+                    );
                 }
             });
         }
@@ -118,40 +166,38 @@ impl WindowInner {
             let weak_view = edit_view.downgrade();
             edit_buffer.connect_delete_range(move |_, start, end| {
                 let Some(win) = weak.upgrade() else { return };
-                let mut edit = edit_state_del.borrow_mut();
-                if edit.suppress {
-                    return;
-                }
-                let char_start = start.offset().max(0) as usize;
-                let char_end = end.offset().max(0) as usize;
-                if char_end <= char_start {
-                    return;
-                }
-                let mapper = Utf16Mapper::new(&edit.text);
-                let start_u16 = mapper.char_to_utf16(char_start) as u64;
-                let end_u16 = mapper.char_to_utf16(char_end) as u64;
-                let byte_start = mapper.char_to_byte(char_start);
-                let byte_end = mapper.char_to_byte(char_end);
-                match session_del.replace(start_u16, end_u16 - start_u16, String::new()) {
-                    Ok(revision) => {
-                        edit.text.replace_range(byte_start..byte_end, "");
-                        shift_applied_runs_for_delete(
-                            &mut edit.last_applied_runs,
-                            char_start,
-                            char_end,
-                        );
-                        edit.edit_seq = edit.edit_seq.wrapping_add(1);
-                        edit.revision = revision;
-                        edit.dirty = true;
+                let outcome = {
+                    let mut edit = edit_state_del.borrow_mut();
+                    let res = commit_delete_to_session(
+                        &mut edit,
+                        &session_del,
+                        start.offset(),
+                        end.offset(),
+                    );
+                    if matches!(res, EditCommitOutcome::Committed) {
                         schedule_note_edited(&win, &edit_state_del, &mut edit);
-                        drop(edit);
                     }
-                    Err(err) => {
-                        let expected_text =
-                            record_replace_error(&mut edit, &weak_view, &err.to_string());
-                        drop(edit);
-                        schedule_buffer_rollback(&win, &edit_state_del, &weak_buf, expected_text);
+                    res
+                };
+                if let EditCommitOutcome::Rollback {
+                    expected_seq,
+                    rollback_gen,
+                    lock_view,
+                } = outcome
+                {
+                    if let (Some(locked), Some(view)) = (lock_view, weak_view.upgrade()) {
+                        view.set_editable(!locked);
                     }
+                    schedule_buffer_rollback(
+                        &win,
+                        tab_id,
+                        vault_open_gen,
+                        &session_del,
+                        &edit_state_del,
+                        &weak_buf,
+                        expected_seq,
+                        rollback_gen,
+                    );
                 }
             });
         }
@@ -206,7 +252,7 @@ impl WindowInner {
     }
 
     fn schedule_restyle(self: &Rc<Self>, path: &str) {
-        let (session, edit_state, generation) = {
+        let (tab_id, vault_open_gen, session, edit_state, generation) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
                 return;
@@ -223,56 +269,65 @@ impl WindowInner {
                 edit.restyle_gen += 1;
                 edit.restyle_gen
             };
-            (session, edit_state, generation)
+            (
+                tab.tab_id,
+                st.vault_open_gen,
+                session,
+                edit_state,
+                generation,
+            )
         };
         let weak = Rc::downgrade(self);
         let edit_timer = edit_state.clone();
+        let session_id = Arc::clone(&session);
         let src_id = glib::timeout_add_local_once(Duration::from_millis(260), move || {
             edit_timer.borrow_mut().restyle_source = None;
             let Some(win) = weak.upgrade() else { return };
-            let path_now = edit_timer.borrow().path.clone();
             let current = win
                 .state
                 .borrow()
-                .tabs
-                .get(&path_now)
+                .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
                 .map(|tab| tab.edit_state.borrow().restyle_gen);
             if current != Some(generation) {
                 return;
             }
             let session_bg = Arc::clone(&session);
+            let session_check = Arc::clone(&session);
             let edit_state_bg = edit_timer.clone();
             let weak_inner = Rc::downgrade(&win);
             glib::MainContext::default().spawn_local(async move {
                 let started = Instant::now();
                 let result = gio::spawn_blocking(move || {
-                    let styles = session_bg
-                        .source_styles(u64::MAX, true)
-                        .map_err(|e| e.to_string())?;
-                    let outline = session_bg.outline().map_err(|e| e.to_string())?;
-                    Ok::<_, String>((styles, outline))
+                    for _ in 0..3 {
+                        let styles = session_bg
+                            .source_styles(u64::MAX, true)
+                            .map_err(|e| e.to_string())?;
+                        let outline = session_bg.outline().map_err(|e| e.to_string())?;
+                        if styles.revision == outline.revision {
+                            return Ok::<_, String>((styles, outline));
+                        }
+                    }
+                    Err("restyle.revision_mismatch".into())
                 })
                 .await;
                 let (Some(win), Ok(Ok((styles, outline)))) = (weak_inner.upgrade(), result) else {
                     return;
                 };
-                if win.state.borrow().disposing {
+                let Some((path_now, buffer)) = win
+                    .state
+                    .borrow()
+                    .tab_by_identity(tab_id, vault_open_gen, Some(&session_check))
+                    .map(|tab| (tab.path.clone(), tab.edit_buffer.clone()))
+                else {
                     return;
-                }
-                let (text, revision, path_now) = {
+                };
+                let (text, revision) = {
                     let edit = edit_state_bg.borrow();
-                    (edit.text.clone(), edit.revision, edit.path.clone())
+                    (edit.text.clone(), edit.revision)
                 };
-                if styles.revision != revision {
+                if styles.revision != revision || outline.revision != revision {
                     return;
                 }
-                let buffer = {
-                    let st = win.state.borrow();
-                    let Some(tab) = st.tabs.get(&path_now) else {
-                        return;
-                    };
-                    tab.edit_buffer.clone()
-                };
                 let mapper = Utf16Mapper::new(&text);
                 let apply_started = Instant::now();
                 let mut prev_runs =
@@ -300,8 +355,11 @@ impl WindowInner {
                     .collect();
                 let is_active = win.active_tab_path().as_deref() == Some(path_now.as_str());
                 let mut headings_changed = false;
-                if let Some(tab) = win.state.borrow_mut().tabs.get_mut(&path_now)
-                    && tab.headings != headings
+                if let Some(tab) = win.state.borrow_mut().tab_by_identity_mut(
+                    tab_id,
+                    vault_open_gen,
+                    Some(&session_check),
+                ) && tab.headings != headings
                 {
                     tab.headings = headings.clone();
                     headings_changed = true;
@@ -319,51 +377,60 @@ impl WindowInner {
     }
 
     pub fn reapply_styles_for_tab(self: &Rc<Self>, path: &str) {
-        let (session, edit_state) = {
+        let (tab_id, vault_open_gen, session, edit_state) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
                 return;
             };
-            (tab.session.clone(), tab.edit_state.clone())
+            (
+                tab.tab_id,
+                st.vault_open_gen,
+                tab.session.clone(),
+                tab.edit_state.clone(),
+            )
         };
         let Some(session) = session else { return };
         let weak = Rc::downgrade(self);
+        let session_id = Arc::clone(&session);
         glib::MainContext::default().spawn_local(async move {
             let styles = gio::spawn_blocking(move || session.source_styles(u64::MAX, true)).await;
             let (Some(win), Ok(Ok(styles))) = (weak.upgrade(), styles) else {
                 return;
             };
-            let (text, revision, path_now) = {
+            let Some(buffer) = win
+                .state
+                .borrow()
+                .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
+                .map(|t| t.edit_buffer.clone())
+            else {
+                return;
+            };
+            let (text, revision) = {
                 let edit = edit_state.borrow();
-                (edit.text.clone(), edit.revision, edit.path.clone())
+                (edit.text.clone(), edit.revision)
             };
             if styles.revision != revision {
                 return;
             }
-            if let Some(buffer) = win
-                .state
-                .borrow()
-                .tabs
-                .get(&path_now)
-                .map(|t| t.edit_buffer.clone())
-            {
-                let mapper = Utf16Mapper::new(&text);
-                let mut prev_runs = std::mem::take(&mut edit_state.borrow_mut().last_applied_runs);
-                let _ = apply_source_styles_diff_timed(
-                    &buffer,
-                    &mapper,
-                    &styles.packed_runs,
-                    &mut prev_runs,
-                );
-                edit_state.borrow_mut().last_applied_runs = prev_runs;
-            }
+            let mapper = Utf16Mapper::new(&text);
+            let mut prev_runs = std::mem::take(&mut edit_state.borrow_mut().last_applied_runs);
+            let _ = apply_source_styles_diff_timed(
+                &buffer,
+                &mapper,
+                &styles.packed_runs,
+                &mut prev_runs,
+            );
+            edit_state.borrow_mut().last_applied_runs = prev_runs;
         });
     }
 
-    fn schedule_autosave(self: &Rc<Self>, path: &str) {
-        let (edit_state, generation) = {
+    pub(crate) fn schedule_autosave(self: &Rc<Self>, path: &str) {
+        let (tab_id, vault_open_gen, session_id, edit_state, generation) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
+                return;
+            };
+            let Some(session) = tab.session.clone() else {
                 return;
             };
             let edit_state = tab.edit_state.clone();
@@ -375,21 +442,28 @@ impl WindowInner {
                 edit.autosave_gen += 1;
                 edit.autosave_gen
             };
-            (edit_state, generation)
+            (
+                tab.tab_id,
+                st.vault_open_gen,
+                session,
+                edit_state,
+                generation,
+            )
         };
         let weak = Rc::downgrade(self);
         let edit_timer = edit_state.clone();
         let src_id = glib::timeout_add_local_once(Duration::from_millis(1000), move || {
             edit_timer.borrow_mut().autosave_source = None;
             let Some(win) = weak.upgrade() else { return };
-            let path_now = edit_timer.borrow().path.clone();
-            let (current, dirty) = {
+            let Some((path_now, current, dirty)) = ({
                 let st = win.state.borrow();
-                let Some(tab) = st.tabs.get(&path_now) else {
-                    return;
-                };
-                let edit = tab.edit_state.borrow();
-                (edit.autosave_gen, edit.dirty)
+                st.tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
+                    .map(|tab| {
+                        let edit = tab.edit_state.borrow();
+                        (tab.path.clone(), edit.autosave_gen, edit.dirty)
+                    })
+            }) else {
+                return;
             };
             if current != generation || !dirty {
                 return;
@@ -400,40 +474,52 @@ impl WindowInner {
     }
 
     pub fn start_checkpoint_timer(self: &Rc<Self>, rel: &str) {
-        let Some(edit_state) = self
-            .state
-            .borrow()
-            .tabs
-            .get(rel)
-            .map(|tab| tab.edit_state.clone())
-        else {
+        let Some((tab_id, vault_open_gen, edit_state)) = ({
+            let st = self.state.borrow();
+            st.tabs
+                .get(rel)
+                .map(|tab| (tab.tab_id, st.vault_open_gen, tab.edit_state.clone()))
+        }) else {
             return;
         };
         let weak = Rc::downgrade(self);
-        let edit_timer = edit_state.clone();
         let src_id = glib::timeout_add_seconds_local(4, move || {
             let Some(win) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if win.state.borrow().disposing {
-                return glib::ControlFlow::Break;
-            }
-            let path_now = edit_timer.borrow().path.clone();
-            let session = {
+            let dispatch = {
                 let st = win.state.borrow();
-                let Some(tab) = st.tabs.get(&path_now) else {
+                if st.disposing || st.vault_open_gen != vault_open_gen {
+                    return glib::ControlFlow::Break;
+                }
+                let Some(tab) = st.tab_by_identity(tab_id, vault_open_gen, None) else {
                     return glib::ControlFlow::Break;
                 };
                 let mut edit = tab.edit_state.borrow_mut();
-                if !edit.dirty || edit.edit_seq == edit.last_checkpoint_seq {
-                    return glib::ControlFlow::Continue;
-                }
-                edit.last_checkpoint_seq = edit.edit_seq;
-                tab.session.clone()
+                should_run_checkpoint(&mut edit)
+                    .and_then(|seq| tab.session.clone().map(|s| (seq, s)))
             };
-            if let Some(session) = session {
-                std::thread::spawn(move || {
-                    let _ = session.checkpoint();
+            if let Some((attempted_seq, session)) = dispatch {
+                let weak_done = Rc::downgrade(&win);
+                let session_id = Arc::clone(&session);
+                glib::MainContext::default().spawn_local(async move {
+                    let ok = gio::spawn_blocking(move || session.checkpoint().is_ok())
+                        .await
+                        .unwrap_or(false);
+                    let Some(win) = weak_done.upgrade() else {
+                        return;
+                    };
+                    if let Some(tab) = win.state.borrow().tab_by_identity(
+                        tab_id,
+                        vault_open_gen,
+                        Some(&session_id),
+                    ) {
+                        finish_checkpoint_attempt(
+                            &mut tab.edit_state.borrow_mut(),
+                            attempted_seq,
+                            ok,
+                        );
+                    }
                 });
             }
             glib::ControlFlow::Continue
@@ -460,14 +546,32 @@ impl WindowInner {
             )
         };
         if editing {
-            find.bind(&edit_view, &edit_buffer, true);
-            find.open(replace);
+            let can_edit = edit_view.is_editable();
+            find.bind(&edit_view, &edit_buffer, can_edit);
+            find.open(replace && can_edit);
         } else if let Some(surface) = reading {
             find.bind_reading(&surface);
             find.open(false);
         } else {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastReadingNotReady));
         }
+    }
+
+    #[cfg(any(test, feature = "automation"))]
+    pub fn trigger_edit_return(&self, path: &str) -> bool {
+        let Some((view, buf, edit_state)) = ({
+            let st = self.state.borrow();
+            st.tabs.get(path).map(|tab| {
+                (
+                    tab.edit_view.clone(),
+                    tab.edit_buffer.clone(),
+                    tab.edit_state.clone(),
+                )
+            })
+        }) else {
+            return false;
+        };
+        execute_native_list_return(&view, &buf, &edit_state)
     }
 
     pub fn perform_toggle_task(&self) {
@@ -540,22 +644,6 @@ impl WindowInner {
     }
 }
 
-fn record_replace_error(
-    edit: &mut crate::editor::EditState,
-    weak_view: &glib::WeakRef<gtk4::TextView>,
-    reason: &str,
-) -> String {
-    edit.issue = Some(DocumentIssue::SaveFailed);
-    edit.message = reason.to_string();
-    if reason.contains("read_only") || reason.contains("readonly") {
-        edit.read_only_reason = Some(reason.to_string());
-        if let Some(view) = weak_view.upgrade() {
-            view.set_editable(false);
-        }
-    }
-    edit.text.clone()
-}
-
 fn schedule_note_edited(
     win: &Rc<WindowInner>,
     edit_state: &Rc<std::cell::RefCell<crate::editor::EditState>>,
@@ -585,30 +673,58 @@ fn schedule_note_edited(
     edit.note_edited_source = Some(src_id);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn schedule_buffer_rollback(
     win: &Rc<WindowInner>,
+    tab_id: u64,
+    vault_open_gen: u64,
+    session: &Arc<DocumentSession>,
     edit_state: &Rc<std::cell::RefCell<crate::editor::EditState>>,
     weak_buf: &glib::WeakRef<gtk4::TextBuffer>,
-    expected_text: String,
+    expected_seq: u64,
+    expected_rollback_gen: u64,
 ) {
     let weak_win = Rc::downgrade(win);
     let edit_rb = Rc::clone(edit_state);
     let weak_b = weak_buf.clone();
+    let session_id = Arc::clone(session);
     glib::idle_add_local_once(move || {
+        let Some(w) = weak_win.upgrade() else { return };
+        let Some(path_now) = w
+            .state
+            .borrow()
+            .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
+            .map(|tab| tab.path.clone())
+        else {
+            return;
+        };
+        let should_apply = {
+            let edit = edit_rb.borrow();
+            edit.edit_seq == expected_seq && edit.rollback_gen == expected_rollback_gen
+        };
+        if !should_apply {
+            return;
+        }
+        let authoritative = session_id.snapshot().ok();
         if let Some(buf) = weak_b.upgrade() {
-            {
+            let text_to_set = {
                 let mut edit = edit_rb.borrow_mut();
+                if edit.edit_seq != expected_seq || edit.rollback_gen != expected_rollback_gen {
+                    return;
+                }
+                if let Some(snap) = authoritative {
+                    edit.text = snap.text;
+                    edit.revision = snap.revision;
+                }
                 edit.suppress = true;
                 edit.last_applied_runs.clear();
-            }
-            buf.set_text(&expected_text);
+                edit.text.clone()
+            };
+            buf.set_text(&text_to_set);
             edit_rb.borrow_mut().suppress = false;
         }
-        if let Some(w) = weak_win.upgrade() {
-            let p = edit_rb.borrow().path.clone();
-            w.reapply_styles_for_tab(&p);
-            w.update_tab_notice(&p);
-            w.update_tab_title(&p);
-        }
+        w.reapply_styles_for_tab(&path_now);
+        w.update_tab_notice(&path_now);
+        w.update_tab_title(&path_now);
     });
 }
