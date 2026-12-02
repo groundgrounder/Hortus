@@ -729,7 +729,7 @@ impl FindBar {
             let Some(buffer) = target.buffer.upgrade() else {
                 continue;
             };
-            buffer.begin_irreversible_action();
+            // 纯 TextTag 操作本身不进入 GTK 原生撤销历史，切勿调用 begin_irreversible_action。
             let start = buffer.start_iter();
             let end = buffer.end_iter();
             buffer.remove_tag_by_name("find_match", &start, &end);
@@ -746,7 +746,6 @@ impl FindBar {
                     buffer.apply_tag_by_name("find_match", &s, &e);
                 }
             }
-            buffer.end_irreversible_action();
         }
         if !matches.is_empty() {
             inner

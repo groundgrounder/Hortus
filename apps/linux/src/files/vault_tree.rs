@@ -435,6 +435,9 @@ fn apply_batches_to_index(
         }
         for entry in &batch.upserted {
             let item = TreeEntryItem::from(entry);
+            if entries.get(&item.path) == Some(&item) {
+                continue;
+            }
             dirty_parents.insert(item.parent.clone());
             if let Some(prev) = entries.insert(item.path.clone(), item.clone())
                 && prev.parent != item.parent
@@ -552,5 +555,120 @@ mod tests {
         apply_batches_to_index(&[b2], &mut entries, &mut children, &mut dirty, |_| {});
         assert!(sorted_children_for_parent("dir", &entries, &children).is_empty());
         assert!(!children.contains_key("dir"));
+    }
+
+    #[test]
+    fn content_only_upsert_skips_store_splice_and_preserves_tree_state() {
+        if !crate::platform::style::ensure_gtk_test_thread() {
+            return;
+        }
+        use std::cell::Cell;
+
+        let tree = VaultTree::new();
+        let initial = TreeBatch {
+            upserted: vec![
+                TreeEntry {
+                    path: "dir".into(),
+                    parent: String::new(),
+                    name: "dir".into(),
+                    directory: true,
+                },
+                TreeEntry {
+                    path: "dir/a.md".into(),
+                    parent: "dir".into(),
+                    name: "a.md".into(),
+                    directory: false,
+                },
+                TreeEntry {
+                    path: "root.md".into(),
+                    parent: String::new(),
+                    name: "root.md".into(),
+                    directory: false,
+                },
+            ],
+            removed: Vec::new(),
+            scan_complete: true,
+            scan_micros: 100,
+            errors: Vec::new(),
+        };
+        tree.apply_batches(&[initial]);
+        tree.select_path("dir/a.md");
+
+        let root_changes = Rc::new(Cell::new(0u32));
+        {
+            let c = Rc::clone(&root_changes);
+            tree.inner
+                .root_store
+                .connect_items_changed(move |_, _, _, _| c.set(c.get() + 1));
+        }
+        let dir_changes = Rc::new(Cell::new(0u32));
+        if let Some(dir_store) = tree.inner.dir_stores.borrow().get("dir").cloned() {
+            let c = Rc::clone(&dir_changes);
+            dir_store.connect_items_changed(move |_, _, _, _| c.set(c.get() + 1));
+        }
+
+        let selected_before = tree.inner.selection.selected();
+        let content_save = TreeBatch {
+            upserted: vec![
+                TreeEntry {
+                    path: "dir/a.md".into(),
+                    parent: "dir".into(),
+                    name: "a.md".into(),
+                    directory: false,
+                },
+                TreeEntry {
+                    path: "root.md".into(),
+                    parent: String::new(),
+                    name: "root.md".into(),
+                    directory: false,
+                },
+            ],
+            removed: Vec::new(),
+            scan_complete: false,
+            scan_micros: 0,
+            errors: Vec::new(),
+        };
+        tree.apply_batches(&[content_save]);
+        assert_eq!(root_changes.get(), 0, "root store must not splice on save");
+        assert_eq!(dir_changes.get(), 0, "dir store must not splice on save");
+        assert_eq!(
+            tree.inner.selection.selected(),
+            selected_before,
+            "selection must survive content-only save"
+        );
+        let model = tree
+            .inner
+            .selection
+            .model()
+            .and_downcast::<gtk4::TreeListModel>()
+            .unwrap();
+        let dir_expanded = (0..model.n_items()).any(|idx| {
+            model
+                .item(idx)
+                .and_downcast::<gtk4::TreeListRow>()
+                .is_some_and(|row| {
+                    row.item()
+                        .and_downcast::<VaultNode>()
+                        .is_some_and(|n| n.path() == "dir")
+                        && row.is_expanded()
+                })
+        });
+        assert!(dir_expanded, "expanded folder must stay expanded on save");
+
+        let structural = TreeBatch {
+            upserted: vec![TreeEntry {
+                path: "dir/b.md".into(),
+                parent: "dir".into(),
+                name: "b.md".into(),
+                directory: false,
+            }],
+            removed: vec!["root.md".into()],
+            scan_complete: false,
+            scan_micros: 0,
+            errors: Vec::new(),
+        };
+        tree.apply_batches(&[structural]);
+        assert!(root_changes.get() > 0, "removal must update root store");
+        assert!(dir_changes.get() > 0, "new child must update dir store");
     }
 }

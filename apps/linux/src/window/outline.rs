@@ -47,8 +47,14 @@ fn tab_current_utf16(tab: &crate::window::state::OpenNoteTab) -> u64 {
         let Ok(edit) = tab.edit_state.try_borrow() else {
             return 0;
         };
-        let by = (scroll_val - f64::from(tab.edit_view.top_margin()) + 4.0).max(0.0) as i32;
-        let (iter, _) = tab.edit_view.line_at_y(by);
+        let by = if tab.edit_view.height() > 0 {
+            tab.edit_view
+                .window_to_buffer_coords(gtk4::TextWindowType::Widget, 0, 4)
+                .1
+        } else {
+            (scroll_val - f64::from(tab.edit_view.top_margin())).max(0.0) as i32
+        };
+        let (iter, _) = tab.edit_view.line_at_y(by.max(0));
         let char_off = iter.offset().max(0) as usize;
         edit.text
             .chars()

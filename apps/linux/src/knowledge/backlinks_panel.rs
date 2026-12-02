@@ -135,21 +135,27 @@ impl BacklinksPanel {
     }
 
     /// 切换激活笔记或磁盘变化后异步刷新；相同路径且 `force` 为假时跳过重复查询。
+    /// 同一路径后台刷新期间保留现有列表，待结果返回后再原子替换，避免闪烁。
     pub fn update(&self, path: Option<String>, force: bool) {
-        let (handle, generation) = {
+        let (handle, generation, same_path) = {
             let mut st = self.inner.state.borrow_mut();
             if !force && !st.dirty && st.path == path {
                 return;
             }
+            let same_path = path.is_some() && st.path == path;
             st.dirty = false;
             st.path = path.clone();
             st.updates += 1;
             st.generation = st.generation.wrapping_add(1);
-            st.row_buttons.clear();
-            st.rows = 0;
-            (st.handle.clone(), st.generation)
+            if !same_path {
+                st.row_buttons.clear();
+                st.rows = 0;
+            }
+            (st.handle.clone(), st.generation, same_path)
         };
-        clear_box(&self.inner.list);
+        if !same_path {
+            clear_box(&self.inner.list);
+        }
         let Some(path) = path else {
             self.inner.state.borrow_mut().loading = false;
             self.inner.title.set_label(tr(Key::NoNoteOpen));
@@ -160,9 +166,11 @@ impl BacklinksPanel {
             return;
         };
         self.inner.state.borrow_mut().loading = true;
-        self.inner
-            .title
-            .set_label(&fmt1(Key::BacklinksQuerying, &path));
+        if !same_path {
+            self.inner
+                .title
+                .set_label(&fmt1(Key::BacklinksQuerying, &path));
+        }
 
         let weak = Rc::downgrade(&self.inner);
         glib::MainContext::default().spawn_local(async move {
@@ -180,6 +188,7 @@ impl BacklinksPanel {
                 st.rows = links.len();
                 st.row_buttons.clear();
             }
+            clear_box(&inner.list);
             inner
                 .title
                 .set_label(&fmt2(Key::BacklinksCount, &path, links.len()));
@@ -258,5 +267,30 @@ mod tests {
         assert_eq!(weak.strong_count(), 1);
         drop(panel);
         assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn same_path_refresh_keeps_existing_rows_until_async_result_arrives() {
+        if !crate::platform::style::ensure_gtk_test_thread() {
+            return;
+        }
+        let panel = BacklinksPanel::new();
+        panel.inner.state.borrow_mut().path = Some("a.md".into());
+        panel.inner.list.append(&gtk4::Label::new(Some("existing")));
+        assert!(panel.inner.list.first_child().is_some());
+
+        // 同一路径触发刷新时（无 handle 提前返回前）不应预先清空列表
+        panel.update(Some("a.md".into()), true);
+        assert!(
+            panel.inner.list.first_child().is_some(),
+            "same-path refresh must not clear list synchronously"
+        );
+
+        // 切换到其他路径时才立即清空旧列表
+        panel.update(Some("b.md".into()), true);
+        assert!(
+            panel.inner.list.first_child().is_none(),
+            "path switch should clear stale rows"
+        );
     }
 }
