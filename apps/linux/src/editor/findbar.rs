@@ -199,7 +199,7 @@ impl FindBar {
                     if inner.state.borrow().query != query {
                         return;
                     }
-                    Self::recompute(&inner, true);
+                    Self::recompute(&inner, true, true);
                 });
                 inner.state.borrow_mut().debounce_source = Some(id);
             });
@@ -276,9 +276,14 @@ impl FindBar {
 
     /// 绑定单一原生正文控件（编辑视图）。
     pub fn bind(&self, view: &gtk4::TextView, buffer: &gtk4::TextBuffer, editable: bool) {
-        {
+        let effective_editable = editable && view.is_editable();
+        let old_targets = {
             let mut st = self.inner.state.borrow_mut();
             Self::disconnect_buffer_signal(&mut st);
+            if let Some(old) = st.debounce_source.take() {
+                old.remove();
+            }
+            let prev = std::mem::take(&mut st.targets);
             let v_ref = glib::WeakRef::new();
             v_ref.set(Some(view));
             let b_ref = glib::WeakRef::new();
@@ -293,7 +298,8 @@ impl FindBar {
                     return;
                 };
                 if inner.bar.is_search_mode() {
-                    Self::schedule_recompute(&inner, true);
+                    // 正文编辑触发的后台重算仅更新匹配计数与高亮，禁止滚离用户光标。
+                    Self::schedule_recompute(&inner, true, false);
                 }
             });
             let h_ref = glib::WeakRef::new();
@@ -301,19 +307,25 @@ impl FindBar {
             st.buffer_changed_handler = Some((h_ref, handler_id));
             st.scrolled.set(None);
             st.content_box.set(None);
-            st.editable = editable;
+            st.editable = effective_editable;
             st.matches.clear();
             st.current = 0;
             st.query = self.inner.entry.text().to_string();
-        }
-        self.inner.replace_box.set_visible(editable);
+            prev
+        };
+        Self::clear_target_highlights(&old_targets);
+        self.inner.replace_box.set_visible(effective_editable);
     }
 
     /// 绑定分段块级阅读表面，顺序扫描全部 `TextSegment`。
     pub fn bind_reading(&self, surface: &ReadingSurfaceHandle) {
-        {
+        let old_targets = {
             let mut st = self.inner.state.borrow_mut();
             Self::disconnect_buffer_signal(&mut st);
+            if let Some(old) = st.debounce_source.take() {
+                old.remove();
+            }
+            let prev = std::mem::take(&mut st.targets);
             st.targets = surface
                 .text_views()
                 .into_iter()
@@ -334,8 +346,45 @@ impl FindBar {
             st.matches.clear();
             st.current = 0;
             st.query = self.inner.entry.text().to_string();
-        }
+            prev
+        };
+        Self::clear_target_highlights(&old_targets);
         self.inner.replace_box.set_visible(false);
+    }
+
+    pub fn has_targets(&self) -> bool {
+        !self.inner.state.borrow().targets.is_empty()
+    }
+
+    /// 切模式等待目标表面重建前立即解绑旧视图并清理残留高亮，防止操作隐藏编辑缓冲。
+    pub fn unbind_and_clear(&self) {
+        let old_targets = {
+            let mut st = self.inner.state.borrow_mut();
+            Self::disconnect_buffer_signal(&mut st);
+            if let Some(old) = st.debounce_source.take() {
+                old.remove();
+            }
+            st.scrolled.set(None);
+            st.content_box.set(None);
+            st.editable = false;
+            st.matches.clear();
+            st.current = 0;
+            std::mem::take(&mut st.targets)
+        };
+        Self::clear_target_highlights(&old_targets);
+        self.inner.replace_box.set_visible(false);
+    }
+
+    fn clear_target_highlights(targets: &[FindTarget]) {
+        for target in targets {
+            let Some(buffer) = target.buffer.upgrade() else {
+                continue;
+            };
+            let start = buffer.start_iter();
+            let end = buffer.end_iter();
+            buffer.remove_tag_by_name("find_match", &start, &end);
+            buffer.remove_tag_by_name("find_current", &start, &end);
+        }
     }
 
     fn disconnect_buffer_signal(st: &mut FindState) {
@@ -346,7 +395,7 @@ impl FindBar {
         }
     }
 
-    fn schedule_recompute(inner: &Rc<FindBarInner>, keep_current: bool) {
+    fn schedule_recompute(inner: &Rc<FindBarInner>, keep_current: bool, scroll: bool) {
         if let Some(old) = inner.state.borrow_mut().debounce_source.take() {
             old.remove();
         }
@@ -357,18 +406,27 @@ impl FindBar {
             };
             inner.state.borrow_mut().debounce_source = None;
             if inner.bar.is_search_mode() {
-                Self::recompute(&inner, keep_current);
+                Self::recompute(&inner, keep_current, scroll);
             }
         });
         inner.state.borrow_mut().debounce_source = Some(src);
     }
 
     pub fn open(&self, editable: bool) {
-        self.inner.replace_box.set_visible(editable);
+        let allow_replace = {
+            let st = self.inner.state.borrow();
+            let view_editable = st
+                .targets
+                .first()
+                .and_then(|t| t.view.upgrade())
+                .is_some_and(|v| v.is_editable());
+            editable && st.editable && view_editable
+        };
+        self.inner.replace_box.set_visible(allow_replace);
         self.inner.bar.set_search_mode(true);
         self.inner.entry.grab_focus();
         self.inner.entry.select_region(0, -1);
-        Self::recompute(&self.inner, true);
+        Self::recompute(&self.inner, true, true);
     }
 
     #[cfg(feature = "automation")]
@@ -380,29 +438,29 @@ impl FindBar {
         self.inner.bar.is_search_mode()
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn set_query(&self, query: &str) {
         self.inner.entry.set_text(query);
         self.inner.state.borrow_mut().query = query.to_string();
-        Self::recompute(&self.inner, true);
+        Self::recompute(&self.inner, true, true);
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn set_replacement(&self, text: &str) {
         self.inner.replace_entry.set_text(text);
     }
 
-    /// 源码样式重放会清空所有标签；查找条打开时重新施加匹配高亮。
+    /// 重载后查找条打开时重新施加匹配高亮，但不抢走当前视口滚动位置。
     pub fn refresh_highlights(&self) {
         if self.inner.bar.is_search_mode() {
-            Self::highlight_and_scroll(&self.inner);
+            Self::refresh_view(&self.inner, false);
         }
     }
 
-    /// 表面重建后若查找条仍处于打开状态，重新在各分段中计算高亮。
+    /// 表面重建或模式切换后若查找条仍处于打开状态，重算高亮但不抢走滚动锚点。
     pub fn recompute_if_open(&self) {
         if self.inner.bar.is_search_mode() {
-            Self::recompute(&self.inner, true);
+            Self::recompute(&self.inner, true, false);
         }
     }
 
@@ -426,26 +484,29 @@ impl FindBar {
         Self::next_impl(&self.inner);
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn replace_current(&self) {
         Self::replace_current_impl(&self.inner);
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn replace_all(&self) {
         Self::replace_all_impl(&self.inner);
     }
 
     pub fn teardown(&self) {
-        let mut st = self.inner.state.borrow_mut();
-        Self::disconnect_buffer_signal(&mut st);
-        if let Some(src) = st.debounce_source.take() {
-            src.remove();
-        }
-        st.targets.clear();
-        st.scrolled.set(None);
-        st.content_box.set(None);
-        st.matches.clear();
+        let old_targets = {
+            let mut st = self.inner.state.borrow_mut();
+            Self::disconnect_buffer_signal(&mut st);
+            if let Some(src) = st.debounce_source.take() {
+                src.remove();
+            }
+            st.scrolled.set(None);
+            st.content_box.set(None);
+            st.matches.clear();
+            std::mem::take(&mut st.targets)
+        };
+        Self::clear_target_highlights(&old_targets);
     }
 
     fn close_impl(inner: &Rc<FindBarInner>) {
@@ -469,7 +530,7 @@ impl FindBar {
             }
             st.current = (st.current + 1) % st.matches.len();
         }
-        Self::highlight_and_scroll(inner);
+        Self::refresh_view(inner, true);
     }
 
     fn prev_impl(inner: &Rc<FindBarInner>) {
@@ -481,7 +542,7 @@ impl FindBar {
             let len = st.matches.len();
             st.current = (st.current + len - 1) % len;
         }
-        Self::highlight_and_scroll(inner);
+        Self::refresh_view(inner, true);
     }
 
     fn buffer_range_matches(
@@ -499,7 +560,10 @@ impl FindBar {
         }
         let s = buffer.iter_at_offset(start as i32);
         let e = buffer.iter_at_offset(end as i32);
-        buffer.text(&s, &e, false).as_str() == query
+        buffer
+            .text(&s, &e, false)
+            .as_str()
+            .eq_ignore_ascii_case(query)
     }
 
     fn replace_current_impl(inner: &Rc<FindBarInner>) {
@@ -510,6 +574,14 @@ impl FindBar {
         let needs_recompute = {
             let st = inner.state.borrow();
             if !st.editable {
+                return;
+            }
+            let view_editable = st
+                .targets
+                .first()
+                .and_then(|t| t.view.upgrade())
+                .is_some_and(|v| v.is_editable());
+            if !view_editable {
                 return;
             }
             if st.query != entry_query {
@@ -526,7 +598,7 @@ impl FindBar {
             }
         };
         if needs_recompute {
-            Self::recompute(inner, true);
+            Self::recompute(inner, true, false);
         }
         let (buffer, m) = {
             let st = inner.state.borrow();
@@ -536,14 +608,16 @@ impl FindBar {
             let Some(&m) = st.matches.get(st.current) else {
                 return;
             };
-            let Some(buffer) = st
-                .targets
-                .get(m.target_idx)
-                .and_then(|t| t.buffer.upgrade())
+            let Some(target) = st.targets.get(m.target_idx) else {
+                return;
+            };
+            let (Some(view), Some(buffer)) = (target.view.upgrade(), target.buffer.upgrade())
             else {
                 return;
             };
-            if !Self::buffer_range_matches(&buffer, m.start, m.end, &entry_query) {
+            if !view.is_editable()
+                || !Self::buffer_range_matches(&buffer, m.start, m.end, &entry_query)
+            {
                 return;
             }
             (buffer, m)
@@ -558,7 +632,7 @@ impl FindBar {
         }
         buffer.end_user_action();
         inner.state.borrow_mut().replaced += 1;
-        Self::recompute(inner, true);
+        Self::recompute(inner, true, true);
         inner.entry.grab_focus();
     }
 
@@ -567,57 +641,49 @@ impl FindBar {
         if entry_query.is_empty() {
             return;
         }
-        let needs_recompute = {
+        let (buffer, replacement) = {
             let st = inner.state.borrow();
             if !st.editable {
                 return;
             }
-            let Some(buffer) = st.targets.first().and_then(|t| t.buffer.upgrade()) else {
+            let Some(target) = st.targets.first() else {
                 return;
             };
-            st.query != entry_query
-                || st
-                    .matches
-                    .iter()
-                    .filter(|m| m.target_idx == 0)
-                    .any(|m| !Self::buffer_range_matches(&buffer, m.start, m.end, &entry_query))
-        };
-        if needs_recompute {
-            Self::recompute(inner, true);
-        }
-        let (buffer, ranges, replacement) = {
-            let st = inner.state.borrow();
-            if !st.editable {
+            let (Some(view), Some(buffer)) = (target.view.upgrade(), target.buffer.upgrade())
+            else {
+                return;
+            };
+            if !view.is_editable() {
                 return;
             }
-            let Some(buffer) = st.targets.first().and_then(|t| t.buffer.upgrade()) else {
-                return;
-            };
-            let ranges: Vec<(usize, usize)> = st
-                .matches
-                .iter()
-                .filter(|m| m.target_idx == 0)
-                .filter(|m| Self::buffer_range_matches(&buffer, m.start, m.end, &entry_query))
-                .map(|m| (m.start, m.end))
-                .collect();
-            (buffer, ranges, inner.replace_entry.text().to_string())
+            (buffer, inner.replace_entry.text().to_string())
         };
+        // 实时全量扫描当前可编辑缓冲，不受可视高亮上限截断，也不依赖过期 90ms 缓存。
+        let text = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string();
+        let ranges = find_char_ranges(&text, &entry_query, usize::MAX);
         if ranges.is_empty() {
+            Self::recompute(inner, true, false);
             return;
         }
+        let start_all = buffer.start_iter();
+        let end_all = buffer.end_iter();
+        buffer.remove_tag_by_name("find_match", &start_all, &end_all);
+        buffer.remove_tag_by_name("find_current", &start_all, &end_all);
         buffer.begin_user_action();
         for (start, end) in ranges.iter().rev() {
             let mut s = buffer.iter_at_offset(*start as i32);
             let mut e = buffer.iter_at_offset(*end as i32);
             buffer.delete(&mut s, &mut e);
-            buffer.insert(&mut buffer.iter_at_offset(*start as i32), &replacement);
+            buffer.insert(&mut s, &replacement);
         }
         buffer.end_user_action();
         inner.state.borrow_mut().replaced += ranges.len() as u32;
-        Self::recompute(inner, true);
+        Self::recompute(inner, true, false);
     }
 
-    fn recompute(inner: &Rc<FindBarInner>, keep_current: bool) {
+    fn recompute(inner: &Rc<FindBarInner>, keep_current: bool, scroll: bool) {
         let (buffers, query, keep) = {
             let st = inner.state.borrow();
             let buffers: Vec<(usize, gtk4::TextBuffer)> = st
@@ -666,7 +732,7 @@ impl FindBar {
             }
             (st.matches.len(), st.current, st.query.is_empty())
         };
-        Self::highlight_and_scroll(inner);
+        Self::refresh_view(inner, scroll);
         if matches_len == 0 {
             inner.status.set_label(if is_empty_query {
                 ""
@@ -680,7 +746,7 @@ impl FindBar {
         }
     }
 
-    fn highlight_and_scroll(inner: &Rc<FindBarInner>) {
+    fn refresh_view(inner: &Rc<FindBarInner>, scroll: bool) {
         let (targets, matches, current, scrolled, content_box) = {
             let st = inner.state.borrow();
             (
@@ -692,6 +758,9 @@ impl FindBar {
             )
         };
         Self::apply_highlights(inner, &targets, &matches, current);
+        if !scroll {
+            return;
+        }
         let Some(m) = matches.get(current) else {
             return;
         };
@@ -770,5 +839,148 @@ mod tests {
         find.teardown();
         drop(find);
         assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn f14_edit_does_not_steal_scroll_rebind_clears_tags_and_replace_all_uncapped() {
+        if !crate::platform::style::ensure_gtk_test_thread() {
+            return;
+        }
+        let table = crate::platform::style::create_edit_tag_table();
+        let buffer = gtk4::TextBuffer::new(Some(&table));
+        buffer.set_enable_undo(true);
+        let mut lines = String::from("NEEDLE at line 0\n");
+        for i in 1..140 {
+            lines.push_str(&format!("filler line {i:03} content here\n"));
+        }
+        buffer.set_text(&lines);
+        let view = gtk4::TextView::with_buffer(&buffer);
+        view.set_editable(true);
+        let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+        let find = FindBar::new();
+        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        root_box.append(find.root());
+        root_box.append(&scrolled);
+        scrolled.set_vexpand(true);
+        let win = gtk4::Window::builder()
+            .default_width(520)
+            .default_height(220)
+            .child(&root_box)
+            .build();
+        win.present();
+
+        let ctx = glib::MainContext::default();
+        let ready = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < ready {
+            ctx.iteration(false);
+            if scrolled.vadjustment().upper() > scrolled.vadjustment().page_size() + 200.0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 1. 打开查找定位第 1 行后手动滚到底部编辑：90ms 重算绝不把视口拉回顶部
+        find.bind(&view, &buffer, true);
+        find.open(true);
+        find.set_query("NEEDLE");
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+        let adj = scrolled.vadjustment();
+        let bottom = (adj.upper() - adj.page_size()).max(0.0);
+        adj.set_value(bottom);
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+        let scroll_at_bottom = adj.value();
+        assert!(scroll_at_bottom > 100.0, "should be scrolled near bottom");
+
+        // 在文末新增同 query 匹配，等待 90ms 重算完成
+        let mut end = buffer.end_iter();
+        buffer.insert(&mut end, "bottom edit NEEDLE\n");
+        let wait_recompute = std::time::Instant::now() + Duration::from_millis(200);
+        while std::time::Instant::now() < wait_recompute {
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            adj.value() >= scroll_at_bottom - 40.0,
+            "background recompute on edit must not jump viewport back to top match (before={scroll_at_bottom}, after={})",
+            adj.value()
+        );
+        assert_eq!(find.inner.state.borrow().matches.len(), 2);
+
+        // 2. 90ms 重算前文末追加的新匹配，立即 replace_all 也必须全量替换不漏项
+        let mut end = buffer.end_iter();
+        buffer.insert(&mut end, "tail NEEDLE immediate");
+        find.set_replacement("DONE");
+        find.replace_all();
+        let after_immediate = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string();
+        assert!(!after_immediate.contains("NEEDLE"));
+        assert_eq!(after_immediate.matches("DONE").count(), 3);
+
+        // 3. 超过 MAX_HIGHLIGHTS（4000）的匹配量：replace_all 仍全量替换且支持一步撤销
+        let total = MAX_HIGHLIGHTS + 25;
+        let mut many = String::with_capacity(total * 5);
+        for i in 0..total {
+            many.push_str("tok");
+            many.push(if i % 10 == 9 { '\n' } else { ' ' });
+        }
+        buffer.set_text(&many);
+        find.set_query("tok");
+        find.set_replacement("ok");
+        find.replace_all();
+        let after_many = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string();
+        assert_eq!(after_many.matches("tok").count(), 0);
+        assert_eq!(after_many.matches("ok").count(), total);
+        buffer.undo();
+        let after_undo = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string();
+        assert_eq!(after_undo.matches("tok").count(), total);
+
+        // 4. 只读视图禁止替换
+        view.set_editable(false);
+        find.set_query("tok");
+        find.set_replacement("BLOCKED");
+        find.replace_current();
+        find.replace_all();
+        let after_ro = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string();
+        assert_eq!(after_ro.matches("BLOCKED").count(), 0);
+        assert_eq!(after_ro.matches("tok").count(), total);
+
+        // 5. 重绑或解绑必须清理旧缓冲区全部查找标签
+        let find_match_tag = table.lookup("find_match").unwrap();
+        let find_cur_tag = table.lookup("find_current").unwrap();
+        let has_any_find_tag = |buf: &gtk4::TextBuffer| {
+            let mut it = buf.start_iter();
+            loop {
+                if it.has_tag(&find_match_tag) || it.has_tag(&find_cur_tag) {
+                    return true;
+                }
+                if !it.forward_to_tag_toggle(None::<&gtk4::TextTag>) {
+                    return false;
+                }
+            }
+        };
+        assert!(has_any_find_tag(&buffer));
+        find.unbind_and_clear();
+        assert!(
+            !has_any_find_tag(&buffer),
+            "unbind_and_clear must remove old find tags"
+        );
+        assert!(!find.has_targets());
+
+        find.teardown();
+        win.close();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
     }
 }

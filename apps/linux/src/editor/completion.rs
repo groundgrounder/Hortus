@@ -21,6 +21,7 @@ struct CompletionState {
     handle: Option<Arc<VaultHandle>>,
     generation: u64,
     link_start: Option<u64>,
+    expected_cursor_char: Option<usize>,
     is_embed: bool,
     items: Vec<LinkCompletionInfo>,
     selected: usize,
@@ -109,6 +110,10 @@ impl LinkCompletion {
         Self::hide_inner(&self.inner);
     }
 
+    pub fn is_popup_visible(&self) -> bool {
+        self.inner.panel.is_visible()
+    }
+
     pub fn teardown(&self) {
         Self::hide_inner(&self.inner);
         self.inner.view.set(None);
@@ -174,11 +179,31 @@ impl LinkCompletion {
 
         {
             let weak = Rc::downgrade(&self.inner);
+            buffer.connect_cursor_position_notify(move |buf| {
+                if let Some(inner) = weak.upgrade() {
+                    Self::validate_or_hide_on_cursor_move(&inner, buf);
+                }
+            });
+        }
+
+        {
+            let weak = Rc::downgrade(&self.inner);
             view.connect_preedit_changed(move |_, preedit| {
                 if let Some(inner) = weak.upgrade() {
                     inner.preedit_active.set(!preedit.is_empty());
                 }
             });
+        }
+
+        {
+            let focus = gtk4::EventControllerFocus::new();
+            let weak = Rc::downgrade(&self.inner);
+            focus.connect_leave(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    Self::hide_inner(&inner);
+                }
+            });
+            view.add_controller(focus);
         }
 
         let key = gtk4::EventControllerKey::new();
@@ -190,6 +215,16 @@ impl LinkCompletion {
                 let Some(inner) = weak.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
+                let Some(view) = inner.view.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                let view_ready = view.is_editable() && view.has_focus() && view.is_mapped();
+                if !view_ready {
+                    if inner.panel.is_visible() {
+                        Self::hide_inner(&inner);
+                    }
+                    return glib::Propagation::Proceed;
+                }
                 if !should_handle_completion_key(
                     inner.panel.is_visible(),
                     inner.preedit_active.get(),
@@ -224,9 +259,44 @@ impl LinkCompletion {
     fn hide_inner(inner: &Rc<CompletionInner>) {
         inner.panel.set_visible(false);
         let mut st = inner.state.borrow_mut();
+        if let Some(src) = st.debounce_source.take() {
+            src.remove();
+        }
+        st.generation = st.generation.wrapping_add(1);
         st.items.clear();
         st.link_start = None;
+        st.expected_cursor_char = None;
         st.is_embed = false;
+    }
+
+    fn validate_or_hide_on_cursor_move(inner: &Rc<CompletionInner>, buffer: &gtk4::TextBuffer) {
+        let (link_start, expected_cursor, is_embed, active) = {
+            let st = inner.state.borrow();
+            (
+                st.link_start,
+                st.expected_cursor_char,
+                st.is_embed,
+                inner.panel.is_visible() || st.link_start.is_some() || st.debounce_source.is_some(),
+            )
+        };
+        if !active {
+            return;
+        }
+        let cursor_char = buffer.iter_at_mark(&buffer.get_insert()).offset().max(0) as usize;
+        if expected_cursor != Some(cursor_char) {
+            Self::hide_inner(inner);
+            return;
+        }
+        let Some(link_start) = link_start else {
+            Self::hide_inner(inner);
+            return;
+        };
+        let text = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string();
+        if validate_completion_span(&text, link_start, cursor_char, is_embed).is_none() {
+            Self::hide_inner(inner);
+        }
     }
 
     fn move_selection(inner: &Rc<CompletionInner>, down: bool) {
@@ -293,8 +363,9 @@ impl LinkCompletion {
             if let Some(old) = st.debounce_source.take() {
                 old.remove();
             }
-            st.generation += 1;
+            st.generation = st.generation.wrapping_add(1);
             st.link_start = Some(link_start_u16);
+            st.expected_cursor_char = Some(cursor_char);
             st.is_embed = embed;
             st.last_query = query.clone();
             st.generation
@@ -354,11 +425,31 @@ impl LinkCompletion {
     }
 
     fn show_at_cursor(inner: &Rc<CompletionInner>, view: &gtk4::TextView) {
+        if !view.is_editable() || !view.has_focus() || !view.is_mapped() {
+            Self::hide_inner(inner);
+            return;
+        }
         let Some(overlay) = inner.overlay.upgrade() else {
             return;
         };
         let buffer = view.buffer();
         let iter = buffer.iter_at_mark(&buffer.get_insert());
+        let cursor_char = iter.offset().max(0) as usize;
+        let (link_start, expected_cursor, is_embed) = {
+            let st = inner.state.borrow();
+            (st.link_start, st.expected_cursor_char, st.is_embed)
+        };
+        let text = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+            .to_string();
+        if expected_cursor != Some(cursor_char)
+            || link_start.is_none_or(|ls| {
+                validate_completion_span(&text, ls, cursor_char, is_embed).is_none()
+            })
+        {
+            Self::hide_inner(inner);
+            return;
+        }
         let rect = view.iter_location(&iter);
         let (x, y_bottom) = view.buffer_to_window_coords(
             gtk4::TextWindowType::Widget,
@@ -397,7 +488,7 @@ impl LinkCompletion {
     }
 
     fn accept_impl(inner: &Rc<CompletionInner>) {
-        let (target, link_start, is_embed) = {
+        let (target, link_start, expected_cursor, is_embed) = {
             let st = inner.state.borrow();
             let Some(item) = st.items.get(st.selected) else {
                 return;
@@ -405,22 +496,37 @@ impl LinkCompletion {
             let Some(link_start) = st.link_start else {
                 return;
             };
-            (item.insert_target.clone(), link_start, st.is_embed)
+            (
+                item.insert_target.clone(),
+                link_start,
+                st.expected_cursor_char,
+                st.is_embed,
+            )
         };
         let Some(view) = inner.view.upgrade() else {
+            Self::hide_inner(inner);
             return;
         };
+        if !view.is_editable() || !view.has_focus() || !view.is_mapped() {
+            Self::hide_inner(inner);
+            return;
+        }
         let buffer = view.buffer();
+        let cursor_char = buffer.iter_at_mark(&buffer.get_insert()).offset().max(0) as usize;
+        if expected_cursor != Some(cursor_char) {
+            Self::hide_inner(inner);
+            return;
+        }
         let text = buffer
             .text(&buffer.start_iter(), &buffer.end_iter(), false)
             .to_string();
-        let mapper = Utf16Mapper::new(&text);
-        let start_char = mapper.utf16_to_char(link_start as usize);
-        let start_byte = mapper.char_to_byte(start_char);
-        let embed = is_embed || text.get(start_byte..).is_some_and(|s| s.starts_with("![["));
-        let cursor_char = buffer.iter_at_mark(&buffer.get_insert()).offset().max(0) as usize;
-        let has_closer = buffer.iter_at_offset(cursor_char as i32).char() == ']'
-            && buffer.iter_at_offset(cursor_char as i32 + 1).char() == ']';
+        let Some((start_char, embed, cursor_byte)) =
+            validate_completion_span(&text, link_start, cursor_char, is_embed)
+        else {
+            Self::hide_inner(inner);
+            return;
+        };
+        let has_closer = text.get(cursor_byte..).is_some_and(|s| s.starts_with("]]"));
         let delete_end = cursor_char + if has_closer { 2 } else { 0 };
         let insert = if embed {
             format!("![[{target}]]")
@@ -448,6 +554,41 @@ impl LinkCompletion {
     }
 }
 
+/// 实时校验 `link_start..cursor` 仍处于有效未闭合 `[[` 或 `![[` 同行上下文内，防止过期偏移误删正文。
+pub fn validate_completion_span(
+    text: &str,
+    link_start_u16: u64,
+    cursor_char: usize,
+    is_embed: bool,
+) -> Option<(usize, bool, usize)> {
+    let mapper = Utf16Mapper::new(text);
+    let start_char = mapper.utf16_to_char(link_start_u16 as usize);
+    if mapper.try_char_to_utf16(start_char) != Some(link_start_u16 as usize) {
+        return None;
+    }
+    let start_byte = mapper.try_char_to_byte(start_char)?;
+    let cursor_byte = mapper.try_char_to_byte(cursor_char)?;
+    let tail = text.get(start_byte..)?;
+    let (embed, open_chars, open_bytes) = if tail.starts_with("![[") {
+        (true, 3usize, 3usize)
+    } else if !is_embed && tail.starts_with("[[") {
+        (false, 2usize, 2usize)
+    } else {
+        return None;
+    };
+    if cursor_char < start_char + open_chars || cursor_byte < start_byte + open_bytes {
+        return None;
+    }
+    let query = text.get(start_byte + open_bytes..cursor_byte)?;
+    if query
+        .chars()
+        .any(|c| matches!(c, '[' | ']' | '#' | '|' | '\n' | '\r'))
+    {
+        return None;
+    }
+    Some((start_char, embed, cursor_byte))
+}
+
 fn should_handle_completion_key(
     visible: bool,
     preedit_active: bool,
@@ -457,8 +598,12 @@ fn should_handle_completion_key(
     if !visible || preedit_active {
         return false;
     }
-    let mods =
-        state & (ModifierType::SHIFT_MASK | ModifierType::CONTROL_MASK | ModifierType::ALT_MASK);
+    let mods = state
+        & (ModifierType::SHIFT_MASK
+            | ModifierType::CONTROL_MASK
+            | ModifierType::ALT_MASK
+            | ModifierType::SUPER_MASK
+            | ModifierType::META_MASK);
     mods.is_empty()
 }
 
@@ -524,10 +669,27 @@ mod tests {
             .unwrap();
         handle.update_search_index(vec!["Target.md".into()], vec![]);
 
+        let win = gtk4::Window::builder()
+            .default_width(480)
+            .default_height(240)
+            .build();
         let overlay = gtk4::Overlay::new();
         let buffer = gtk4::TextBuffer::new(None);
         let view = gtk4::TextView::with_buffer(&buffer);
         overlay.set_child(Some(&view));
+        win.set_child(Some(&overlay));
+        win.present();
+        view.grab_focus();
+
+        let ctx = glib::MainContext::default();
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < ready_deadline {
+            if view.is_mapped() && view.has_focus() {
+                break;
+            }
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         let completion = LinkCompletion::new();
         completion.set_handle(handle);
@@ -537,7 +699,6 @@ mod tests {
         buffer.place_cursor(&end);
         LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
 
-        let ctx = glib::MainContext::default();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
             if !completion.inner.state.borrow().items.is_empty() {
@@ -556,6 +717,10 @@ mod tests {
             .to_string();
         assert_eq!(out, "见 ![[Target]]");
         completion.teardown();
+        win.close();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
     }
 
     #[test]
@@ -586,5 +751,163 @@ mod tests {
             false,
             ModifierType::CONTROL_MASK
         ));
+        assert!(!should_handle_completion_key(
+            true,
+            false,
+            ModifierType::SUPER_MASK
+        ));
+    }
+
+    #[test]
+    fn f12_span_validation_hide_timer_cancel_and_stale_cursor_never_deletes() {
+        // 1. 纯逻辑 span 校验
+        assert_eq!(
+            validate_completion_span("[[Tar", 0, 5, false),
+            Some((0, false, 5))
+        );
+        assert_eq!(
+            validate_completion_span("见 ![[Tar", 2, 8, true),
+            Some((2, true, 10))
+        );
+        assert_eq!(validate_completion_span("[[Tar]] tail", 0, 12, false), None);
+        assert_eq!(validate_completion_span("[[Tar\nnext", 0, 10, false), None);
+        assert_eq!(validate_completion_span("[[Tar#head", 0, 10, false), None);
+        assert_eq!(validate_completion_span("[[Tar|alias", 0, 11, false), None);
+        assert_eq!(validate_completion_span("plain text", 0, 5, false), None);
+
+        if !crate::platform::style::ensure_gtk_test_thread() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("Target.md"), "# Target\n").unwrap();
+
+        let core = hortus_ffi::WorkspaceCore::in_directories(
+            tmp.path().join("cfg").to_string_lossy().into_owned(),
+            tmp.path().join("cache").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let handle = core
+            .open_vault(vault.to_string_lossy().into_owned())
+            .unwrap();
+        handle.update_search_index(vec!["Target.md".into()], vec![]);
+
+        let win = gtk4::Window::builder()
+            .default_width(480)
+            .default_height(240)
+            .build();
+        let overlay = gtk4::Overlay::new();
+        let buffer = gtk4::TextBuffer::new(None);
+        let view = gtk4::TextView::with_buffer(&buffer);
+        overlay.set_child(Some(&view));
+        win.set_child(Some(&overlay));
+        win.present();
+        view.grab_focus();
+
+        let ctx = glib::MainContext::default();
+        let ready = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < ready {
+            if view.is_mapped() && view.has_focus() {
+                break;
+            }
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let completion = LinkCompletion::new();
+        completion.set_handle(handle);
+        completion.bind(&view, &buffer, &overlay);
+
+        // 2. hide_inner 必须同步取消 debounce_source 并递增 generation，迟到结果绝不重弹
+        buffer.set_text("[[Tar");
+        let end = buffer.end_iter();
+        buffer.place_cursor(&end);
+        LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
+        let gen_before = completion.inner.state.borrow().generation;
+        assert!(completion.inner.state.borrow().debounce_source.is_some());
+        completion.hide();
+        assert!(completion.inner.state.borrow().debounce_source.is_none());
+        assert_ne!(completion.inner.state.borrow().generation, gen_before);
+        let wait_hide = std::time::Instant::now() + Duration::from_millis(220);
+        while std::time::Instant::now() < wait_hide {
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !completion.is_popup_visible(),
+            "hidden completion must not reappear from cancelled timer"
+        );
+
+        // 3. 光标纯移动至同行后文立即隐藏，即使强行触发 accept_impl 也绝不删正文
+        buffer.set_text("[[Tar ordinary tail");
+        let at_five = buffer.iter_at_offset(5);
+        buffer.place_cursor(&at_five);
+        LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
+        let wait_pop = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < wait_pop {
+            if completion.is_popup_visible() && !completion.inner.state.borrow().items.is_empty() {
+                break;
+            }
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(completion.is_popup_visible());
+
+        // 模拟鼠标点击同行后文（无 changed 信号，仅 cursor-position 通知）
+        let end = buffer.end_iter();
+        buffer.place_cursor(&end);
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+        assert!(
+            !completion.is_popup_visible(),
+            "moving cursor away from active [[ must hide completion immediately"
+        );
+
+        // 即使强行塞入过期 link_start 并调用 accept_impl，也不得删掉普通正文
+        {
+            let mut st = completion.inner.state.borrow_mut();
+            st.link_start = Some(0);
+            st.expected_cursor_char = Some(5);
+            st.items = vec![LinkCompletionInfo {
+                path: "Target.md".into(),
+                title: "Target".into(),
+                insert_target: "Target".into(),
+                matched_alias: None,
+            }];
+            st.selected = 0;
+        }
+        LinkCompletion::accept_impl(&completion.inner);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            "[[Tar ordinary tail"
+        );
+
+        // 不可编辑视图同样拒绝接受
+        buffer.set_text("[[Tar");
+        let end = buffer.end_iter();
+        buffer.place_cursor(&end);
+        LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
+        let wait_ro = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < wait_ro {
+            if !completion.inner.state.borrow().items.is_empty() {
+                break;
+            }
+            ctx.iteration(false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        view.set_editable(false);
+        LinkCompletion::accept_impl(&completion.inner);
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), false),
+            "[[Tar"
+        );
+
+        completion.teardown();
+        win.close();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
     }
 }
