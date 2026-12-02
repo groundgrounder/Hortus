@@ -1,0 +1,772 @@
+// Hortus - Linux GTK4 + libadwaita 原生界面
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! L10b 编辑态块级原地实时预览专项自动化单测（对应验收项 A2 ①–⑧）。
+
+use crate::core::Utf16Mapper;
+use crate::editor::findbar::FindBar;
+use crate::editor::live_preview::{LivePreviewController, tests::run_on_gtk_test_thread};
+use crate::editor::live_preview_blocks::{
+    EditBlockKind, LiveBlockHostCallbacks, LiveBlockSlot, LivePreviewBlocksController,
+    PrepareEditBlocksRequest, accent_rgba_bits, prepare_edit_blocks_bg,
+};
+use crate::platform::HortusEditHost;
+use crate::platform::style::{
+    ThemeContext, apply_source_styles_diff_timed, create_edit_tag_table, create_tag_table_for_mode,
+};
+use crate::render::math::MathRenderService;
+use gtk4::cairo;
+use gtk4::glib;
+use gtk4::prelude::*;
+use hortus_ffi::{DiagramEngine, WorkspaceCore};
+use std::path::Path;
+use std::sync::Arc;
+
+const FOUR_BLOCKS_SAMPLE: &str = "\
+# 块级实时预览综合文档
+
+首段正文保留普通段落样式与 **行内加粗**。
+
+```mermaid
+flowchart LR
+    A[开始] --> B[解析] --> C[渲染]
+```
+
+公式前的过渡正文。
+
+$$
+\\int_0^1 x^2 \\, dx = \\frac{1}{3}
+$$
+
+图片前的过渡正文。
+
+![测试样例图](sample.png)
+
+表格前的过渡正文。
+
+| 指标项 | 说明 | 状态 |
+| --- | :---: | ---: |
+| Alpha | 原生块级渲染 | 100 |
+| Beta | 零缓冲侵入 | 200 |
+
+尾段正文用于验证末尾换行不被吞没。
+";
+
+fn write_sample_png(path: &Path) {
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 240, 120).unwrap();
+    {
+        let cr = cairo::Context::new(&surface).unwrap();
+        cr.set_source_rgb(0.18, 0.45, 0.78);
+        let _ = cr.paint();
+        cr.set_source_rgb(0.95, 0.97, 1.0);
+        cr.rectangle(24.0, 24.0, 192.0, 72.0);
+        let _ = cr.fill();
+    }
+    let mut file = std::fs::File::create(path).unwrap();
+    surface.write_to_png(&mut file).unwrap();
+}
+
+fn pump_gtk(iterations: usize) {
+    let ctx = glib::MainContext::default();
+    for _ in 0..iterations {
+        if !ctx.iteration(false) {
+            break;
+        }
+    }
+}
+
+fn count_slot_children(root: &impl IsA<gtk4::Widget>) -> usize {
+    let mut count = 0usize;
+    let mut child = root.first_child();
+    while let Some(w) = child {
+        if w.is::<LiveBlockSlot>() {
+            count += 1;
+        } else {
+            count += count_slot_children(&w);
+        }
+        child = w.next_sibling();
+    }
+    count
+}
+
+fn count_visible_slot_children(root: &impl IsA<gtk4::Widget>) -> usize {
+    let mut count = 0usize;
+    let mut child = root.first_child();
+    while let Some(w) = child {
+        if w.is::<LiveBlockSlot>() {
+            if w.is_visible() {
+                count += 1;
+            }
+        } else {
+            count += count_visible_slot_children(&w);
+        }
+        child = w.next_sibling();
+    }
+    count
+}
+
+struct TestBlockHarness {
+    _tmp: tempfile::TempDir,
+    window: gtk4::Window,
+    host: HortusEditHost,
+    view: gtk4::TextView,
+    buffer: gtk4::TextBuffer,
+    find: FindBar,
+    live_preview: LivePreviewController,
+    blocks: LivePreviewBlocksController,
+    core: Arc<WorkspaceCore>,
+    session: Arc<hortus_ffi::DocumentSession>,
+    diagram_engine: Arc<DiagramEngine>,
+    math_service: Arc<MathRenderService>,
+    vault_root: String,
+    note_rel: String,
+    raw_text: String,
+}
+
+impl TestBlockHarness {
+    fn new(note_rel: &str, markdown: &str, dark: bool) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        write_sample_png(&vault_dir.join("sample.png"));
+        std::fs::write(vault_dir.join(note_rel), markdown).unwrap();
+        std::fs::write(vault_dir.join("OtherNote.md"), "# Other Note\n\nBody.\n").unwrap();
+
+        let core = WorkspaceCore::in_directories(
+            tmp.path().join("cfg").to_string_lossy().into_owned(),
+            tmp.path().join("cache").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let vault_root = vault_dir.to_string_lossy().into_owned();
+        let session = core
+            .open_document(vault_root.clone(), note_rel.to_string())
+            .unwrap();
+        let diagram_engine = DiagramEngine::new().unwrap();
+        let math_service = Arc::new(MathRenderService::new());
+
+        let tag_table = create_tag_table_for_mode(dark, false);
+        let buffer = gtk4::TextBuffer::new(Some(&tag_table));
+        buffer.set_enable_undo(false);
+        buffer.set_text(markdown);
+        buffer.set_enable_undo(true);
+
+        let view = gtk4::TextView::builder()
+            .buffer(&buffer)
+            .editable(true)
+            .cursor_visible(true)
+            .wrap_mode(gtk4::WrapMode::WordChar)
+            .left_margin(64)
+            .right_margin(64)
+            .top_margin(24)
+            .bottom_margin(48)
+            .pixels_below_lines(3)
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        let scrolled = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::External)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vexpand(true)
+            .hexpand(true)
+            .child(&view)
+            .build();
+        let host = HortusEditHost::new();
+        host.set_child(Some(&scrolled));
+        host.set_edit_view(Some(&view));
+
+        let overlay = gtk4::Overlay::new();
+        overlay.set_child(Some(&host));
+        let area = gtk4::DrawingArea::new();
+        area.set_can_target(false);
+        area.set_focusable(false);
+        overlay.add_overlay(&area);
+
+        let live_preview = LivePreviewController::new();
+        live_preview.bind(&view, &buffer, &area, &scrolled);
+        let blocks = LivePreviewBlocksController::new();
+        blocks.bind(&view, &buffer, &scrolled, &live_preview);
+        blocks.bind_host(&host);
+
+        let find = FindBar::new();
+        find.set_on_reveal_match(live_preview.reveal_match_callback());
+        let page_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        page_box.append(find.root());
+        page_box.append(&overlay);
+
+        let window = gtk4::Window::builder()
+            .default_width(1160)
+            .default_height(920)
+            .child(&page_box)
+            .build();
+        window.present();
+        pump_gtk(60);
+
+        let styles = session.source_styles(u64::MAX, true).unwrap();
+        let mapper = Utf16Mapper::new(markdown);
+        let mut applied_runs = Vec::new();
+        let _ = apply_source_styles_diff_timed(
+            &buffer,
+            &mapper,
+            &styles.packed_runs,
+            &mut applied_runs,
+        );
+        let start = buffer.start_iter();
+        buffer.place_cursor(&start);
+        live_preview.set_runs(&applied_runs);
+        let is_mmd = note_rel.to_ascii_lowercase().ends_with(".mmd");
+        live_preview.set_enabled(!is_mmd);
+
+        let harness = Self {
+            _tmp: tmp,
+            window,
+            host,
+            view,
+            buffer,
+            find,
+            live_preview,
+            blocks,
+            core,
+            session,
+            diagram_engine,
+            math_service,
+            vault_root,
+            note_rel: note_rel.to_string(),
+            raw_text: markdown.to_string(),
+        };
+        harness.prepare_and_apply_bg(dark);
+        harness
+    }
+
+    fn prepare_and_apply_bg(&self, dark: bool) {
+        let col_w = self.blocks.effective_column_width(820.0);
+        let req = PrepareEditBlocksRequest {
+            note_path: self.note_rel.clone(),
+            vault_root: self.vault_root.clone(),
+            session: Arc::clone(&self.session),
+            core: Arc::clone(&self.core),
+            diagram_engine: Arc::clone(&self.diagram_engine),
+            math_service: Arc::clone(&self.math_service),
+            content_width: col_w,
+            font_size: 15.0,
+            dark,
+            high_contrast: false,
+            accent_rgba_bits: accent_rgba_bits(ThemeContext::current().accent),
+        };
+        // 真实工作线程后台准备，验证零主线程阻塞
+        let payload = std::thread::spawn(move || prepare_edit_blocks_bg(&req))
+            .join()
+            .unwrap()
+            .unwrap();
+        self.blocks.apply_prepared_blocks(payload);
+        pump_gtk(80);
+        self.blocks.reposition_now();
+        pump_gtk(40);
+    }
+
+    fn place_cursor_on_line(&self, line: usize) {
+        let iter = self.buffer.iter_at_line(line as i32).unwrap();
+        self.buffer.place_cursor(&iter);
+        pump_gtk(40);
+        self.blocks.reposition_now();
+        pump_gtk(20);
+    }
+
+    fn teardown_all(&self) {
+        self.find.teardown();
+        self.blocks.teardown();
+        self.live_preview.teardown();
+        self.host.clear_timers();
+        self.window.close();
+        pump_gtk(40);
+    }
+}
+
+#[test]
+fn live_preview_blocks_01_four_block_types_fold_mount_and_preserve_raw_buffer() {
+    run_on_gtk_test_thread(
+        "live_preview_blocks_01_four_block_types_fold_mount_and_preserve_raw_buffer",
+        || {
+            let h = TestBlockHarness::new("four-blocks.md", FOUR_BLOCKS_SAMPLE, false);
+            let snaps = h.blocks.debug_snapshots();
+            assert_eq!(snaps.len(), 4, "expected 4 renderable blocks: {snaps:?}");
+
+            let kinds: Vec<EditBlockKind> = snaps.iter().map(|s| s.kind).collect();
+            assert_eq!(
+                kinds,
+                vec![
+                    EditBlockKind::Mermaid,
+                    EditBlockKind::DisplayMath,
+                    EditBlockKind::Image,
+                    EditBlockKind::Table,
+                ]
+            );
+
+            let hidden_tag = h.buffer.tag_table().lookup("live_hidden").unwrap();
+            let masked_tag = h.buffer.tag_table().lookup("live_masked").unwrap();
+            for s in &snaps {
+                assert!(
+                    s.folded,
+                    "block {:?} should be folded when inactive",
+                    s.kind
+                );
+                assert!(s.mounted, "block {:?} should mount overlay widget", s.kind);
+                assert!(!s.dirty, "block {:?} should be clean after prepare", s.kind);
+                assert!(
+                    s.applied_pad_px.is_some(),
+                    "block {:?} should have live_block_pad_* applied",
+                    s.kind
+                );
+                assert!(
+                    s.size.0 >= 160 && s.size.1 >= 24,
+                    "invalid size {:?}",
+                    s.size
+                );
+
+                let anchor = h.buffer.iter_at_line(s.first_line as i32).unwrap();
+                assert!(
+                    anchor.has_tag(&masked_tag),
+                    "anchor line {} for {:?} must carry live_masked",
+                    s.first_line,
+                    s.kind
+                );
+                let mut last_end = h.buffer.iter_at_line(s.last_line as i32).unwrap();
+                if !last_end.ends_line() {
+                    let _ = last_end.forward_to_line_end();
+                }
+                // last_line 之后的换行符绝不能被 live_hidden 吞掉
+                assert!(
+                    !last_end.has_tag(&hidden_tag),
+                    "trailing newline after last_line {} for {:?} must remain visible",
+                    s.last_line,
+                    s.kind
+                );
+            }
+
+            assert_eq!(count_slot_children(&h.view), 4);
+            let raw_in_buf = h
+                .buffer
+                .text(&h.buffer.start_iter(), &h.buffer.end_iter(), true)
+                .to_string();
+            assert_eq!(
+                raw_in_buf, h.raw_text,
+                "edit_buffer text must stay 100% unchanged"
+            );
+            assert!(
+                !raw_in_buf.contains('\u{fffc}'),
+                "edit_buffer must never contain U+FFFC / TextChildAnchor"
+            );
+
+            h.teardown_all();
+        },
+    );
+}
+
+#[test]
+fn live_preview_blocks_02_cursor_click_edit_and_findbar_expand_and_refold() {
+    run_on_gtk_test_thread(
+        "live_preview_blocks_02_cursor_click_edit_and_findbar_expand_and_refold",
+        || {
+            let h = TestBlockHarness::new("interactive.md", FOUR_BLOCKS_SAMPLE, false);
+            let initial = h.blocks.debug_snapshots();
+            assert_eq!(initial.len(), 4);
+
+            // 1. 光标移入 Mermaid 块：仅 Mermaid 展开源码并卸载覆盖控件，其余 3 块保持渲染
+            let mermaid_line = initial[0].first_line + 1;
+            h.place_cursor_on_line(mermaid_line);
+            let after_cursor = h.blocks.debug_snapshots();
+            assert!(!after_cursor[0].folded && !after_cursor[0].mounted);
+            assert!(after_cursor[0].applied_pad_px.is_none());
+            assert!(after_cursor[1..].iter().all(|s| s.folded && s.mounted));
+            assert_eq!(count_visible_slot_children(&h.view), 3);
+
+            // 移出回到首行：Mermaid 自动恢复折叠与渲染
+            h.place_cursor_on_line(0);
+            let after_leave = h.blocks.debug_snapshots();
+            assert!(after_leave.iter().all(|s| s.folded && s.mounted));
+            assert_eq!(count_visible_slot_children(&h.view), 4);
+
+            // 2. 点击公式块“编辑源码”按钮：光标自动跳入块内并立即展开源码
+            assert!(h.blocks.click_block_edit_button(1));
+            pump_gtk(40);
+            let after_click = h.blocks.debug_snapshots();
+            let cursor_line = h.buffer.iter_at_mark(&h.buffer.get_insert()).line().max(0) as usize;
+            assert!(
+                cursor_line >= after_click[1].first_line && cursor_line <= after_click[1].last_line,
+                "cursor_line={cursor_line} should be inside math block [{}..={}]",
+                after_click[1].first_line,
+                after_click[1].last_line
+            );
+            assert!(!after_click[1].folded && !after_click[1].mounted);
+            assert!(after_click[0].folded && after_click[2].folded && after_click[3].folded);
+
+            // 移回首行恢复全部渲染
+            h.place_cursor_on_line(0);
+            assert_eq!(count_visible_slot_children(&h.view), 4);
+
+            // 3. FindBar 命中表格内源码（"Alpha"）：立即展开表格并卸载覆盖控件；关闭 FindBar 后恢复渲染
+            h.find.bind(&h.view, &h.buffer, true);
+            h.find.open(false);
+            h.find.set_query("Alpha");
+            pump_gtk(40);
+            let after_find = h.blocks.debug_snapshots();
+            assert!(
+                !after_find[3].folded && !after_find[3].mounted,
+                "FindBar match inside table must unfold table: {:?}",
+                after_find[3]
+            );
+            assert_eq!(count_visible_slot_children(&h.view), 3);
+
+            h.find.close();
+            pump_gtk(40);
+            let after_close_find = h.blocks.debug_snapshots();
+            assert!(
+                after_close_find[3].folded && after_close_find[3].mounted,
+                "closing FindBar must refold table"
+            );
+            assert_eq!(count_visible_slot_children(&h.view), 4);
+
+            h.teardown_all();
+        },
+    );
+}
+
+#[test]
+fn live_preview_blocks_03_ctrl_a_and_cross_block_selection_expose_raw_markdown() {
+    run_on_gtk_test_thread(
+        "live_preview_blocks_03_ctrl_a_and_cross_block_selection_expose_raw_markdown",
+        || {
+            let h = TestBlockHarness::new("selection.md", FOUR_BLOCKS_SAMPLE, false);
+            let snaps = h.blocks.debug_snapshots();
+            assert_eq!(snaps.len(), 4);
+
+            // 1. 跨 Mermaid 与公式块的选区：两块均展开并露出完整原始源码
+            let sel_start = h.buffer.iter_at_line(snaps[0].first_line as i32).unwrap();
+            let mut sel_end = h.buffer.iter_at_line(snaps[1].last_line as i32).unwrap();
+            if !sel_end.ends_line() {
+                let _ = sel_end.forward_to_line_end();
+            }
+            h.buffer.select_range(&sel_start, &sel_end);
+            pump_gtk(40);
+            let mid = h.blocks.debug_snapshots();
+            assert!(!mid[0].folded && !mid[0].mounted);
+            assert!(!mid[1].folded && !mid[1].mounted);
+            assert!(mid[2].folded && mid[3].folded);
+            let visible_slice = h.buffer.text(&sel_start, &sel_end, false).to_string();
+            let raw_slice = h.buffer.text(&sel_start, &sel_end, true).to_string();
+            assert_eq!(visible_slice, raw_slice);
+
+            // 2. Ctrl+A 全选：全部 4 块展开，零覆盖控件，可见文本 100% 等于原始 Markdown 源码
+            let start = h.buffer.start_iter();
+            let end = h.buffer.end_iter();
+            h.buffer.select_range(&start, &end);
+            pump_gtk(40);
+            let all = h.blocks.debug_snapshots();
+            assert!(all.iter().all(|s| !s.folded && !s.mounted));
+            assert_eq!(count_slot_children(&h.view), 0);
+            let visible_all = h.buffer.text(&start, &end, false).to_string();
+            assert_eq!(visible_all, h.raw_text);
+
+            // 取消选区回到首行后恢复全部 4 块原地渲染
+            h.place_cursor_on_line(0);
+            assert_eq!(count_slot_children(&h.view), 4);
+
+            h.teardown_all();
+        },
+    );
+}
+
+#[test]
+fn live_preview_blocks_04_fold_unfold_and_recompute_preserve_native_undo_stack() {
+    run_on_gtk_test_thread(
+        "live_preview_blocks_04_fold_unfold_and_recompute_preserve_native_undo_stack",
+        || {
+            let h = TestBlockHarness::new("undo.md", FOUR_BLOCKS_SAMPLE, false);
+            assert!(
+                !h.buffer.can_undo(),
+                "initial load should have clean undo stack"
+            );
+
+            // 执行一次用户编辑
+            h.buffer.begin_user_action();
+            let mut it = h.buffer.iter_at_line(2).unwrap();
+            h.buffer.insert(&mut it, "新增前缀 ");
+            h.buffer.end_user_action();
+            pump_gtk(30);
+            assert!(
+                h.buffer.can_undo(),
+                "user edit must populate GTK undo stack"
+            );
+            let edited_text = h
+                .buffer
+                .text(&h.buffer.start_iter(), &h.buffer.end_iter(), true)
+                .to_string();
+            assert!(edited_text.contains("新增前缀 "));
+
+            // 反复进入/离开不同块并重新提交块数据（验证零污染原生撤销栈）
+            let snaps = h.blocks.debug_snapshots();
+            h.place_cursor_on_line(snaps[0].first_line);
+            h.place_cursor_on_line(0);
+            assert!(h.blocks.click_block_edit_button(1));
+            pump_gtk(30);
+            h.place_cursor_on_line(0);
+            h.prepare_and_apply_bg(false);
+            assert!(
+                h.buffer.can_undo(),
+                "block fold/unfold/recompute must never clear GTK native undo stack"
+            );
+
+            h.buffer.undo();
+            pump_gtk(30);
+            let after_undo = h
+                .buffer
+                .text(&h.buffer.start_iter(), &h.buffer.end_iter(), true)
+                .to_string();
+            assert_eq!(
+                after_undo, h.raw_text,
+                "undo must restore exact original text"
+            );
+
+            assert!(h.buffer.can_redo());
+            h.buffer.redo();
+            pump_gtk(30);
+            let after_redo = h
+                .buffer
+                .text(&h.buffer.start_iter(), &h.buffer.end_iter(), true)
+                .to_string();
+            assert_eq!(
+                after_redo, edited_text,
+                "redo must restore exact edited text"
+            );
+
+            h.teardown_all();
+        },
+    );
+}
+
+#[test]
+fn live_preview_blocks_05_mmd_file_and_inline_mixed_image_and_embed_exemptions() {
+    run_on_gtk_test_thread(
+        "live_preview_blocks_05_mmd_file_and_inline_mixed_image_and_embed_exemptions",
+        || {
+            // 1. 独立 .mmd 文件始终保持纯源码可见，零块折叠
+            let mmd_src = "flowchart TD\n    Start --> End\n";
+            let h_mmd = TestBlockHarness::new("diagram.mmd", mmd_src, false);
+            assert!(h_mmd.blocks.debug_snapshots().is_empty());
+            assert_eq!(count_slot_children(&h_mmd.view), 0);
+            let mmd_visible = h_mmd
+                .buffer
+                .text(&h_mmd.buffer.start_iter(), &h_mmd.buffer.end_iter(), false)
+                .to_string();
+            assert_eq!(mmd_visible, mmd_src);
+            h_mmd.teardown_all();
+
+            // 2. 同行混排图片与笔记嵌入豁免；独立本地图片与独立远程零联网图片占位正常块级渲染
+            let mixed_md = "\
+# 图片与嵌入豁免验证
+
+同行正文前 ![行内图](sample.png) 同行正文后
+
+![[OtherNote]]
+
+![独立本地图](sample.png)
+
+![远程占位](https://example.invalid/demo.png)
+";
+            let h_mix = TestBlockHarness::new("mixed.md", mixed_md, false);
+            let snaps = h_mix.blocks.debug_snapshots();
+            assert_eq!(
+                snaps.len(),
+                2,
+                "only standalone local + standalone remote image should render as blocks: {snaps:?}"
+            );
+            assert!(snaps.iter().all(|s| s.kind == EditBlockKind::Image));
+            // 第 2 行（同行混排）与第 4 行（笔记嵌入）不得被任何块接管
+            assert!(snaps.iter().all(|s| s.first_line != 2 && s.first_line != 4));
+            let line2_start = h_mix.buffer.iter_at_line(2).unwrap();
+            let mut line2_end = line2_start;
+            let _ = line2_end.forward_to_line_end();
+            assert_eq!(
+                h_mix.buffer.text(&line2_start, &line2_end, false).as_str(),
+                "同行正文前 ![行内图](sample.png) 同行正文后"
+            );
+            let line4_start = h_mix.buffer.iter_at_line(4).unwrap();
+            let mut line4_end = line4_start;
+            let _ = line4_end.forward_to_line_end();
+            assert_eq!(
+                h_mix.buffer.text(&line4_start, &line4_end, false).as_str(),
+                "![[OtherNote]]"
+            );
+
+            // 3. preedit_active == true 时移出已展开块不触发新折叠
+            let img_line = snaps[0].first_line;
+            h_mix.place_cursor_on_line(img_line);
+            assert!(!h_mix.blocks.debug_snapshots()[0].folded);
+            h_mix.live_preview.set_preedit_active(true);
+            h_mix.place_cursor_on_line(0);
+            assert!(
+                !h_mix.blocks.debug_snapshots()[0].folded,
+                "preedit_active must not trigger new block folding"
+            );
+            h_mix.live_preview.set_preedit_active(false);
+            pump_gtk(40);
+            assert!(
+                h_mix.blocks.debug_snapshots()[0].folded,
+                "ending preedit must restore block folding"
+            );
+
+            h_mix.teardown_all();
+        },
+    );
+}
+
+#[test]
+fn live_preview_blocks_06_pad_tags_have_zero_left_or_right_margins() {
+    run_on_gtk_test_thread(
+        "live_preview_blocks_06_pad_tags_have_zero_left_or_right_margins",
+        || {
+            for dark in [false, true] {
+                let h = TestBlockHarness::new("margins.md", FOUR_BLOCKS_SAMPLE, dark);
+                let pad_names = h.blocks.pad_tag_names();
+                assert!(
+                    !pad_names.is_empty(),
+                    "at least one live_block_pad_* tag must be created (dark={dark})"
+                );
+                let table = h.buffer.tag_table();
+                let find_match_prio = table.lookup("find_match").unwrap().priority();
+                table.foreach(|tag| {
+                    let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
+                    assert!(
+                        !tag.is_left_margin_set(),
+                        "F03 violation: edit tag '{name}' set left_margin (dark={dark})"
+                    );
+                    assert!(
+                        !tag.is_right_margin_set(),
+                        "F03 violation: edit tag '{name}' set right_margin (dark={dark})"
+                    );
+                    if name.starts_with("live_block_pad_") {
+                        assert!(
+                            tag.priority() < find_match_prio,
+                            "pad tag '{name}' priority must stay below find_match"
+                        );
+                    }
+                });
+                h.teardown_all();
+            }
+            let base_table = create_edit_tag_table();
+            base_table.foreach(|tag| {
+                assert!(!tag.is_left_margin_set());
+                assert!(!tag.is_right_margin_set());
+            });
+        },
+    );
+}
+
+#[test]
+fn live_preview_blocks_07_window_resize_repositions_within_bounds_without_overlap() {
+    run_on_gtk_test_thread(
+        "live_preview_blocks_07_window_resize_repositions_within_bounds_without_overlap",
+        || {
+            let h = TestBlockHarness::new("resize.md", FOUR_BLOCKS_SAMPLE, false);
+
+            for width in [1160i32, 680, 1440] {
+                h.window.set_default_size(width, 920);
+                h.host.sync_margins_for_width(width);
+                h.window.queue_resize();
+                pump_gtk(80);
+                h.blocks.reposition_now();
+                pump_gtk(40);
+
+                let vw = h.view.width();
+                let lm = h.view.left_margin();
+                let rm = h.view.right_margin();
+                let expected_col_w = (vw - lm - rm).max(160);
+                let snaps = h.blocks.debug_snapshots();
+                assert_eq!(snaps.len(), 4);
+
+                let mut prev_bottom: Option<i32> = None;
+                for s in &snaps {
+                    assert!(s.folded && s.mounted);
+                    let (x, y) = s.pos.expect("mounted block must have coordinates");
+                    let (w, height) = s.size;
+                    assert!(
+                        (x - lm).abs() <= 1,
+                        "width={width}: overlay x={x} should align to left_margin={lm}"
+                    );
+                    assert!(
+                        w <= expected_col_w + 1 && x + w <= vw - rm + 1,
+                        "width={width}: overlay [{x}..{}] exceeds column [{lm}..{}]",
+                        x + w,
+                        vw - rm
+                    );
+                    if let Some(pb) = prev_bottom {
+                        assert!(
+                            y >= pb,
+                            "width={width}: block {:?} y={y} overlaps previous block bottom={pb}",
+                            s.kind
+                        );
+                    }
+                    prev_bottom = Some(y + height);
+                }
+            }
+
+            h.teardown_all();
+        },
+    );
+}
+
+#[test]
+fn live_preview_blocks_08_teardown_removes_all_overlays_and_zero_ref_cycles() {
+    run_on_gtk_test_thread(
+        "live_preview_blocks_08_teardown_removes_all_overlays_and_zero_ref_cycles",
+        || {
+            let h = TestBlockHarness::new("teardown.md", FOUR_BLOCKS_SAMPLE, false);
+            h.blocks
+                .set_host_callbacks(LiveBlockHostCallbacks::default());
+            h.find.bind(&h.view, &h.buffer, true);
+
+            assert_eq!(count_slot_children(&h.view), 4);
+            assert!(!h.blocks.pad_tag_names().is_empty());
+
+            let view = h.view.clone();
+            let buffer = h.buffer.clone();
+            let probe = h.blocks.downgrade_probe();
+            h.teardown_all();
+
+            assert_eq!(
+                count_slot_children(&view),
+                0,
+                "all LiveBlockSlot overlays must be removed from TextView after teardown"
+            );
+            let mut leftover_pads = 0usize;
+            buffer.tag_table().foreach(|tag| {
+                if tag
+                    .name()
+                    .is_some_and(|n| n.as_str().starts_with("live_block_pad_"))
+                {
+                    leftover_pads += 1;
+                }
+            });
+            assert_eq!(
+                leftover_pads, 0,
+                "all live_block_pad_* tags must be removed from TextTagTable after teardown"
+            );
+            assert_eq!(
+                h.blocks.weak_strong_count(),
+                1,
+                "LivePreviewBlocksController must have zero external strong references after teardown"
+            );
+            assert_eq!(
+                h.live_preview.weak_strong_count(),
+                1,
+                "LivePreviewController must have zero external strong references after teardown"
+            );
+            drop(h);
+            assert_eq!(
+                probe.strong_count(),
+                0,
+                "Weak::strong_count() must reach 0 after teardown and drop"
+            );
+        },
+    );
+}

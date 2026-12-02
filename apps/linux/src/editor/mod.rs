@@ -5,6 +5,10 @@
 pub mod completion;
 pub mod findbar;
 pub mod live_preview;
+pub mod live_preview_blocks;
+pub mod live_preview_blocks_sync;
+#[cfg(test)]
+mod live_preview_blocks_tests;
 pub mod live_preview_overlay;
 pub mod save_sync;
 pub mod session_controller;
@@ -12,4 +16,5 @@ pub mod session_controller;
 pub use completion::LinkCompletion;
 pub use findbar::FindBar;
 pub use live_preview::LivePreviewController;
+pub use live_preview_blocks::LivePreviewBlocksController;
 pub use session_controller::EditState;
