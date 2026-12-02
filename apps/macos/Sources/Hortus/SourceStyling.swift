@@ -10,6 +10,39 @@ enum MacTypography {
     private static let uncheckedBox: UTF16.CodeUnit = 0x2610
     private static let checkedBox: UTF16.CodeUnit = 0x2611
 
+    /// 标题字号倍率：H1 1.80×（27 pt）、H2 1.35×（~20 pt）、H3 1.18×（~18 pt）、H4–H6 1.0×。
+    static func headingScale(level: Int) -> Double {
+        switch level {
+        case 1: return 1.80
+        case 2: return 1.35
+        case 3: return 1.18
+        default: return 1.0
+        }
+    }
+
+    /// 标题原生系统字体（保持系统无衬线字体与浅/深配色，不改 apps/apple）。
+    static func headingFont(for mask: UInt32, fontSize: Double) -> NSFont? {
+        let heading = Int(mask >> 24)
+        guard heading > 0 else { return nil }
+        let size = fontSize * headingScale(level: heading)
+        let code = (mask & 48) != 0
+        let weight: NSFont.Weight
+        if code {
+            weight = .regular
+        } else if heading <= 2 || (mask & 2) != 0 {
+            weight = .bold
+        } else {
+            weight = .semibold
+        }
+        var font = code
+            ? NSFont.monospacedSystemFont(ofSize: size, weight: weight)
+            : NSFont.systemFont(ofSize: size, weight: weight)
+        if mask & 4 != 0 {
+            font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+        }
+        return font
+    }
+
     /// 正文与列表行距：按字号自适应，15 pt 时 7 pt（约 1.55–1.6× 视觉行高）。
     static func bodyLineSpacing(fontSize: Double) -> CGFloat {
         max(4, (fontSize * 0.46).rounded())
@@ -22,34 +55,44 @@ enum MacTypography {
 
     /// 标题多行折行行距：与各级标题字号协调。
     static func headingLineSpacing(level: Int, fontSize: Double) -> CGFloat {
-        let headingSize = fontSize * ([1: 1.6, 2: 1.35, 3: 1.15][level] ?? 1.0)
+        let headingSize = fontSize * headingScale(level: level)
         return max(5, (headingSize * 0.30).rounded())
     }
 
-    /// 标题段前/段后呼吸留白：以 15 pt 为基线按字号比例缩放。
+    /// Newsprint 风格标题段前/段后章节留白：以 15 pt 为基线按字号比例缩放。
     static func headingSpacing(level: Int, fontSize: Double) -> (before: CGFloat, after: CGFloat) {
         let scale = fontSize / 15.0
         switch level {
-        case 1: return ((18 * scale).rounded(), (10 * scale).rounded())
-        case 2: return ((16 * scale).rounded(), (8 * scale).rounded())
-        case 3: return ((12 * scale).rounded(), (6 * scale).rounded())
-        default: return ((10 * scale).rounded(), (4 * scale).rounded())
+        case 1: return ((24 * scale).rounded(), (18 * scale).rounded())
+        case 2: return ((30 * scale).rounded(), (10 * scale).rounded())
+        case 3: return ((24 * scale).rounded(), (8 * scale).rounded())
+        default: return ((18 * scale).rounded(), (6 * scale).rounded())
         }
     }
 
-    /// 阅读态正文段后柔和间距（15 pt 时 7 pt）。
+    /// 阅读态普通段落段后留白（15 pt 时 13 pt），拉开块间阅读节奏。
     static func readingBodyParagraphSpacing(fontSize: Double) -> CGFloat {
-        max(4, (7.0 * fontSize / 15.0).rounded())
+        max(6, (fontSize * 0.85).rounded())
     }
 
-    /// 阅读态列表项紧凑呼吸间距（15 pt 时 4 pt）。
+    /// 阅读态列表项紧凑呼吸间距（15 pt 时 5 pt）。
     static func readingListParagraphSpacing(fontSize: Double) -> CGFloat {
-        max(2, (3.5 * fontSize / 15.0).rounded())
+        max(3, (5.0 * fontSize / 15.0).rounded())
     }
 
-    /// 编辑态正文段后轻量间距，避免与 Markdown 原生空行叠加过宽。
+    /// 编辑态正文段后轻量间距（2 pt），保留 Markdown 原生空行不叠加过宽。
     static func editingBodyParagraphSpacing(fontSize: Double) -> CGFloat {
-        1
+        2
+    }
+
+    /// 列表统一块级左缩进（15 pt 时 17 pt），相对正文形成清晰块级层次。
+    static func baseListIndent(fontSize: Double) -> CGFloat {
+        (fontSize * 1.15).rounded()
+    }
+
+    /// 引用块与 Callout 段落文字左缩进（15 pt 时 16 pt）。
+    static func quoteIndent(fontSize: Double) -> CGFloat {
+        max(12, (16.0 * fontSize / 15.0).rounded())
     }
 
     static func paragraphStyle(for mask: UInt32, fontSize: Double, isReading: Bool) -> NSMutableParagraphStyle {
@@ -107,10 +150,11 @@ enum MacTypography {
         // 纯空行不额外叠加 paragraphSpacing，避免编辑/阅读态空行被拉得过宽。
         if contentLength == 0 {
             if let existing = source.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle,
-               existing.paragraphSpacing > 0 || existing.headIndent > 0 {
+               existing.paragraphSpacing > 0 || existing.paragraphSpacingBefore > 0 || existing.headIndent > 0 || existing.firstLineHeadIndent > 0 {
                 let updated = NSMutableAttributedString(attributedString: source)
                 let mutable = (existing.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
                 mutable.paragraphSpacing = 0
+                mutable.paragraphSpacingBefore = 0
                 mutable.firstLineHeadIndent = 0
                 mutable.headIndent = 0
                 updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
@@ -124,9 +168,30 @@ enum MacTypography {
         styling.overlapping(contentDocRange) { run, _ in
             paragraphMask |= run.mask
         }
-        // 代码块、Frontmatter、标题、水平分隔线不套用列表悬挂缩进。
-        guard (paragraphMask & (32 | 65536 | 16384 | 32768)) == 0,
-              (paragraphMask & (0xFF << 24)) == 0 else {
+        let isFirstParagraph = range.location == 0
+        let headingLevel = Int(paragraphMask >> 24)
+        let isQuote = (paragraphMask & (64 | 4096)) != 0
+        let quoteLeftIndent = isQuote ? quoteIndent(fontSize: fontSize) : 0
+
+        // 标题段落：文首（offset == 0）段前距归零；引用内标题同步应用引用左缩进。
+        if headingLevel > 0 {
+            let baseStyle = (source.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+                ?? paragraphStyle(for: paragraphMask, fontSize: fontSize, isReading: isReading)
+            let needsZeroBefore = isFirstParagraph && baseStyle.paragraphSpacingBefore > 0
+            if !needsZeroBefore && !isQuote { return source }
+            let updated = NSMutableAttributedString(attributedString: source)
+            let mutable = (baseStyle.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+            if needsZeroBefore { mutable.paragraphSpacingBefore = 0 }
+            if isQuote {
+                mutable.firstLineHeadIndent = quoteLeftIndent
+                mutable.headIndent = quoteLeftIndent
+            }
+            updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
+            return updated
+        }
+
+        // 代码块、Frontmatter、水平分隔线不套用列表悬挂缩进或引用文字缩进。
+        guard (paragraphMask & (32 | 65536 | 16384 | 32768)) == 0 else {
             return source
         }
 
@@ -145,25 +210,51 @@ enum MacTypography {
             }
         }
 
-        guard let prefixEnd = listPrefixEnd(chars: chars, masks: masks, isReading: isReading) else {
-            return source
-        }
-
         let baseStyle = (source.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
             ?? paragraphStyle(for: 0, fontSize: fontSize, isReading: isReading)
-        let prefixWidth = measureVisiblePrefixWidth(source, prefixLength: prefixEnd, paragraphStyle: baseStyle)
-        let maxIndent = max(0, availableWidth * 0.45)
-        let headIndent = min(prefixWidth, maxIndent)
 
-        let updated = NSMutableAttributedString(attributedString: source)
-        let mutable = (baseStyle.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
-        mutable.firstLineHeadIndent = 0
-        mutable.headIndent = headIndent
-        if isReading {
-            mutable.paragraphSpacing = readingListParagraphSpacing(fontSize: fontSize)
+        if let prefixEnd = listPrefixEnd(chars: chars, masks: masks, isReading: isReading) {
+            let blockIndent = quoteLeftIndent + baseListIndent(fontSize: fontSize)
+            let measuredEnd = measureVisiblePrefixWidth(
+                source,
+                prefixLength: prefixEnd,
+                paragraphStyle: baseStyle,
+                startingX: blockIndent
+            )
+            let maxIndent = max(blockIndent, availableWidth * 0.45)
+            let headIndent = min(measuredEnd, maxIndent)
+
+            let updated = NSMutableAttributedString(attributedString: source)
+            let mutable = (baseStyle.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+            mutable.firstLineHeadIndent = blockIndent
+            mutable.headIndent = headIndent
+            if isFirstParagraph { mutable.paragraphSpacingBefore = 0 }
+            if isReading {
+                mutable.paragraphSpacing = readingListParagraphSpacing(fontSize: fontSize)
+            }
+            updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
+            return updated
         }
-        updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
-        return updated
+
+        if isQuote {
+            let updated = NSMutableAttributedString(attributedString: source)
+            let mutable = (baseStyle.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+            mutable.firstLineHeadIndent = quoteLeftIndent
+            mutable.headIndent = quoteLeftIndent
+            if isFirstParagraph { mutable.paragraphSpacingBefore = 0 }
+            updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
+            return updated
+        }
+
+        if isFirstParagraph && baseStyle.paragraphSpacingBefore > 0 {
+            let updated = NSMutableAttributedString(attributedString: source)
+            let mutable = (baseStyle.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+            mutable.paragraphSpacingBefore = 0
+            updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
+            return updated
+        }
+
+        return source
     }
 
     /// 识别当前显示段落是否为列表项，返回正文起点的本地 UTF-16 偏移（含前导缩进、列表符/复选框/编号及紧随空白）。
@@ -263,18 +354,19 @@ enum MacTypography {
         return nil
     }
 
-    /// 精确测量列表可见前缀宽度：忽略 `\u{2060}` 零宽隐藏字符，保留尾随空格宽度并按段落 Tab 位推进。
+    /// 精确测量列表可见前缀终点 X：从 `startingX` 起步，忽略 `\u{2060}` 零宽隐藏字符，保留尾随空格宽度并按段落 Tab 位推进。
     static func measureVisiblePrefixWidth(
         _ attributed: NSAttributedString,
         prefixLength: Int,
-        paragraphStyle: NSParagraphStyle
+        paragraphStyle: NSParagraphStyle,
+        startingX: CGFloat = 0
     ) -> CGFloat {
-        guard prefixLength > 0, prefixLength <= attributed.length else { return 0 }
+        guard prefixLength > 0, prefixLength <= attributed.length else { return startingX }
         let raw = attributed.string as NSString
         var chars = [UTF16.CodeUnit](repeating: 0, count: prefixLength)
         raw.getCharacters(&chars, range: NSRange(location: 0, length: prefixLength))
 
-        var x: CGFloat = 0
+        var x: CGFloat = startingX
         var segment = NSMutableAttributedString()
 
         func flushSegment() {
@@ -405,7 +497,11 @@ final class SourceStyling {
                             openPhases = lastPhases
                         }
                     } else { again = true }
-                } catch { view.diagramIssue = L10n.string("Diagram analysis failed"); return }
+                } catch {
+                    view.diagramIssue = L10n.string("Diagram analysis failed")
+                    view.editingCoordinator?.didApplyStyles()
+                    return
+                }
                 guard again else { return }
                 again = false
                 next = Self.request(document.io, since: revision, force: self.force)
@@ -533,6 +629,9 @@ final class SourceStyling {
     func style(_ mask: UInt32) -> [NSAttributedString.Key: Any] {
         if let cached = attributes[mask] { return cached }
         var result = SourceStylePalette.attributes(for: mask, fontSize: fontSize, contrast: contrast)
+        if let headingFont = MacTypography.headingFont(for: mask, fontSize: fontSize) {
+            result[.font] = headingFont
+        }
         result[.paragraphStyle] = MacTypography.paragraphStyle(for: mask, fontSize: fontSize, isReading: isReading)
         attributes[mask] = result
         return result

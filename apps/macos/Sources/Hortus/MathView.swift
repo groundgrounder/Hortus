@@ -107,8 +107,8 @@ final class MathBlockView: NSView {
     required init?(coder: NSCoder) { nil }
     override func draw(_ dirtyRect: NSRect) {
         if quote {
-            NSColor.controlAccentColor.withAlphaComponent(0.22).setFill()
-            CGRect(x: 0, y: quoteHead ? 2 : 0, width: 2,
+            NSColor.secondaryLabelColor.withAlphaComponent(0.32).setFill()
+            CGRect(x: 12, y: quoteHead ? 2 : 0, width: NoteLayoutFragment.quoteBarWidth,
                    height: max(0, bounds.height - (quoteHead ? 2 : 0) - (quoteTail ? 2 : 0))).fill()
         }
         containerPrefix?.draw(at: CGPoint(x: 12, y: max(0, (bounds.height - (containerPrefix?.size().height ?? 0)) / 2)))

@@ -700,6 +700,7 @@ final class Workspace {
         }
         document.sourceAnchor = start
         document.sourceSelectionLength = length
+        document.sourceAnchorViewportOffset = nil
         guard let view = document.mountedTextView else { return }
         if document.reading {
             view.readingCoordinator?.reveal(source: start, length: length)
@@ -762,6 +763,7 @@ final class Workspace {
                 if let reveal = pendingSearchReveals.removeValue(forKey: path) {
                     document.sourceAnchor = reveal.start
                     document.sourceSelectionLength = reveal.length
+                    document.sourceAnchorViewportOffset = nil
                 }
                 document.reading = reading
                 self.bind(document)
@@ -1024,7 +1026,11 @@ final class Workspace {
         guard current?.document === document, !document.marked else { return }
         document.sourceAnchor = anchor
         document.sourceSelectionLength = selectionLength
+        document.sourceAnchorViewportOffset = nil
         if document.reading {
+            if document.initialSourceStyles == nil {
+                document.initialSourceStyles = SourceStyling.request(document.io, since: .max, force: true)
+            }
             document.reading = false
             scheduleSessionSave()
         }
@@ -1037,19 +1043,27 @@ final class Workspace {
             AnchorInspection.record("toggle_enter", AnchorInspection.snapshot(entryView, document: document))
         }
         if document.reading {
+            document.sourceAnchorViewportOffset = nil
             if let view = textView, let coordinator = view.readingCoordinator {
                 let selected = view.selectedRange()
                 let position = selected.length > 0 ? selected.location : coordinator.visibleInsertionPosition()
                 var mapped: Int?
+                var anchorDisplayPosition: Int?
                 if selected.length == 0, coordinator.atDocumentBottom() {
                     // 无选区且视口在文末：保留 EOF；显式选区仍按选区映射。
                     mapped = coordinator.sourceLength
                 } else if let position, let source = coordinator.sourcePosition(at: position) {
                     mapped = source
+                    anchorDisplayPosition = position
                 } else if let fallback = coordinator.visibleInsertionPosition() {
                     mapped = coordinator.sourcePosition(at: fallback)
+                    anchorDisplayPosition = fallback
                 }
                 if let mapped { document.sourceAnchor = mapped }
+                if selected.length == 0 { document.sourceSelectionLength = 0 }
+                document.sourceAnchorViewportOffset = anchorDisplayPosition.flatMap {
+                    view.viewportOffsetForCharacter(at: $0)
+                }
                 if AnchorInspection.isActive {
                     var details = AnchorInspection.snapshot(view, document: document)
                     details["sample_position"] = position ?? NSNotFound
@@ -1063,7 +1077,11 @@ final class Workspace {
                 AnchorInspection.record("toggle_reading_unavailable",
                                         AnchorInspection.snapshot(textView, document: document))
             }
+            if document.initialSourceStyles == nil {
+                document.initialSourceStyles = SourceStyling.request(document.io, since: .max, force: true)
+            }
         } else {
+            document.sourceAnchorViewportOffset = nil
             // 只接受真正的编辑表面；过渡中仍挂载的阅读面使用显示坐标，不能写进源码锚点。
             let editing = textView.flatMap { $0.isReading ? nil : $0 }
             if let editing {
@@ -1072,6 +1090,8 @@ final class Workspace {
                    selected.location <= editing.sourceUTF16Length,
                    editing.sourceUTF16Length > 0 || document.text.isEmpty {
                     document.sourceAnchor = selected.location
+                    document.sourceSelectionLength = 0
+                    document.sourceAnchorViewportOffset = editing.viewportOffsetForCharacter(at: selected.location)
                 }
             }
             if AnchorInspection.isActive {

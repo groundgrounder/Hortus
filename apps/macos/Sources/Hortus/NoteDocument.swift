@@ -30,6 +30,8 @@ final class NoteDocument {
     }
     var sourceAnchor = 0
     var sourceSelectionLength = 0
+    /// 阅读↔编辑模式切换时保留目标行相对视口顶部的垂直偏移（仅当目标行原在可视区内时写入，消费后即清空）。
+    var sourceAnchorViewportOffset: CGFloat?
     var marked = false
     var knowledgeRenameLocked = false
     @ObservationIgnored private var completingLink = false

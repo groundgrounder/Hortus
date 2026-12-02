@@ -186,8 +186,14 @@ struct NoteText: NSViewRepresentable {
         private var scrollObserver: NSObjectProtocol?
         private var liveScrollObserver: NSObjectProtocol?
         private var outlineScrollTask: Task<Void, Never>?
+        private struct PendingInitialAnchor {
+            let location: Int
+            let length: Int
+            let viewportOffset: CGFloat?
+        }
+
         /// 只读切入编辑等初始定位的首屏保锚状态；首轮样式与媒体落稳或用户主动交互后立即释放。
-        private var pendingInitialAnchor: (location: Int, length: Int)?
+        private var pendingInitialAnchor: PendingInitialAnchor?
         private var awaitingInitialStyles = false
         private var awaitingInitialMedia = false
         private var appliedInitialAnchorOnce = false
@@ -196,6 +202,10 @@ struct NoteText: NSViewRepresentable {
         private var lastAnchorScrollY: CGFloat?
         private var initialAnchorToken = 0
         var hasPendingInitialAnchor: Bool { pendingInitialAnchor != nil }
+        #if DEBUG
+        /// 仅单测观测首屏定位触发次数，确认首轮样式完成前不会对无样式纯正文做无效跳动。
+        private(set) var initialAnchorApplyCount = 0
+        #endif
 
         func detach() {
             view?.linkCompletion.close()
@@ -351,22 +361,31 @@ struct NoteText: NSViewRepresentable {
             view.isEditable = document != nil && document?.readOnlyReason == nil && document?.issue != .recovery
                 && document?.knowledgeRenameLocked == false && input?.knowledgeLocked == false
             if !preserve, let document,
-               (document.sourceSelectionLength > 0 || document.sourceAnchor > 0) {
+               (document.sourceSelectionLength > 0 || document.sourceAnchor > 0 || document.sourceAnchorViewportOffset != nil) {
+                let preservedOffset = document.sourceAnchorViewportOffset
+                document.sourceAnchorViewportOffset = nil
                 let location = min(max(0, document.sourceAnchor), view.sourceUTF16Length)
                 let length = min(max(0, document.sourceSelectionLength), max(0, view.sourceUTF16Length - location))
-                pendingInitialAnchor = (location: location, length: length)
+                pendingInitialAnchor = PendingInitialAnchor(location: location, length: length, viewportOffset: preservedOffset)
                 awaitingInitialStyles = view.sourceUTF16Length > 0
                 awaitingInitialMedia = true
                 appliedInitialAnchorOnce = false
                 lastAnchorScrollY = nil
                 initialAnchorToken += 1
+                #if DEBUG
+                initialAnchorApplyCount = 0
+                #endif
                 applyingInitialAnchor = true
                 suppressSelection = true
                 view.setSelectedRange(NSRange(location: location, length: length))
                 view.updateActiveEditingLineRanges(invalidate: false)
                 suppressSelection = false
                 applyingInitialAnchor = false
-                applyPendingInitialAnchorIfReady()
+                if !awaitingInitialStyles {
+                    applyPendingInitialAnchorIfReady()
+                }
+            } else if !preserve {
+                document?.sourceAnchorViewportOffset = nil
             }
             schedule(force: true)
             scheduleStyles(force: true)
@@ -407,6 +426,8 @@ struct NoteText: NSViewRepresentable {
         private func applyPendingInitialAnchorIfReady() {
             guard let anchor = pendingInitialAnchor, let view, !loading, !view.compositionActive,
                   !applyingInitialAnchor else { return }
+            // 等待首轮样式就绪后再一次性对齐，避免先按无样式纯正文跳动再二次重排。
+            guard !awaitingInitialStyles else { return }
             guard view.window != nil, view.hasSettledContentWidth,
                   let scroll = view.enclosingScrollView, scroll.contentView.bounds.height > 1 else { return }
             applyingInitialAnchor = true
@@ -417,15 +438,75 @@ struct NoteText: NSViewRepresentable {
             }
             let location = min(max(0, anchor.location), view.sourceUTF16Length)
             let length = min(max(0, anchor.length), max(0, view.sourceUTF16Length - location))
-            view.revealCharacter(at: location, length: length, alignTop: true)
+            view.setSelectedRange(NSRange(location: location, length: length))
             view.updateActiveEditingLineRanges(invalidate: true)
+            view.revealCharacter(
+                at: location,
+                length: length,
+                alignTop: anchor.viewportOffset == nil,
+                viewportOffset: anchor.viewportOffset
+            )
             view.applySourceHighlight(caret: location)
             document?.updateActiveHeading(for: location)
             appliedInitialAnchorOnce = true
+            #if DEBUG
+            initialAnchorApplyCount += 1
+            #endif
             lastAnchorScrollY = scroll.contentView.bounds.origin.y
             if !awaitingInitialStyles && !awaitingInitialMedia {
                 pendingInitialAnchor = nil
                 lastAnchorScrollY = nil
+            }
+        }
+        /// 异步安装图表或媒体前采集当前可视区稳定正文行相对视口顶部的垂直偏移。
+        private func captureVisibleAnchor(in view: DiagramTextView, excluding ranges: [NSRange]) -> (location: Int, offset: CGFloat)? {
+            let visible = view.visibleRect
+            guard visible.height > 1, visible.minY > 0.5, view.sourceUTF16Length > 0 else { return nil }
+            let x = view.textContainerInset.width + 1
+            let probes = [visible.minY + 4, visible.minY + 24, visible.minY + 64, visible.midY, visible.maxY - 24]
+            var fallback: (location: Int, offset: CGFloat)?
+            for y in probes where y >= visible.minY && y <= visible.maxY {
+                let pos = view.characterIndexForInsertion(at: CGPoint(x: x, y: y))
+                guard pos != NSNotFound, pos >= 0, pos < view.sourceUTF16Length else { continue }
+                guard let rect = view.characterLineRect(at: pos, ensureLayout: false),
+                      !rect.isEmpty, rect.maxY > visible.minY + 0.5, rect.minY < visible.maxY - 0.5 else { continue }
+                let offset = rect.minY - visible.minY
+                let inReplacingBlock = ranges.contains { NSLocationInRange(pos, $0) }
+                if !inReplacingBlock { return (pos, offset) }
+                if fallback == nil { fallback = (pos, offset) }
+            }
+            if let fallback { return fallback }
+            if let manager = view.textLayoutManager, let content = manager.textContentManager,
+               let start = manager.textViewportLayoutController.viewportRange?.location {
+                var found: (Int, CGFloat)?
+                manager.enumerateTextLayoutFragments(from: start, options: []) { fragment in
+                    let rect = fragment.layoutFragmentFrame.offsetBy(dx: view.textContainerInset.width, dy: view.textContainerInset.height)
+                    if !rect.isEmpty, rect.maxY > visible.minY + 0.5, rect.minY < visible.maxY - 0.5 {
+                        let pos = content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
+                        if pos >= 0, pos < view.sourceUTF16Length {
+                            found = (pos, rect.minY - visible.minY)
+                            return false
+                        }
+                    }
+                    return true
+                }
+                return found
+            }
+            return nil
+        }
+        /// 图表或媒体安装引起前文高度变化后，单帧同步按 deltaY 补偿滚动偏移，钉住当前可视行。
+        private func restoreVisibleAnchor(_ anchor: (location: Int, offset: CGFloat), in view: DiagramTextView) {
+            guard let scroll = view.enclosingScrollView else { return }
+            let clip = scroll.contentView
+            for _ in 0..<3 {
+                view.layoutSubtreeIfNeeded()
+                guard let target = view.characterLineRect(at: anchor.location, ensureLayout: true),
+                      !target.isEmpty else { break }
+                let maxY = max(0, view.frame.height - clip.bounds.height)
+                let desiredY = min(maxY, max(0, target.minY - anchor.offset))
+                if abs(desiredY - clip.bounds.origin.y) <= 0.25 { break }
+                clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
+                scroll.reflectScrolledClipView(clip)
             }
         }
         private func scheduleStyles(force: Bool = false) {
@@ -626,21 +707,28 @@ struct NoteText: NSViewRepresentable {
                     let rendered = await input.service.render(source: source, mmd: input.path.lowercased().hasSuffix(".mmd"),
                                                                blocks: loaded, width: width, dark: dark, requestGeneration: UInt64(token), fontGeneration: input.fontSize.bitPattern)
                     guard !Task.isCancelled, generation == token, !view.compositionActive, expected == document?.revision else { return }
+                    let mediaItems = media.map { NoteMedia(range: NSRange(location: Int($0.block.sourceStart), length: Int($0.block.sourceLength)), prepared: $0) }
+                    let replacingRanges = rendered.map(\.range) + mediaItems.map(\.range)
+                    let visibleAnchor = pendingInitialAnchor == nil
+                        ? captureVisibleAnchor(in: view, excluding: replacingRanges)
+                        : nil
                     blocks = rendered
                     performingInitialLayout = true
                     suppressSelection = true; view.install(rendered); suppressSelection = false
                     syncPreparedDiagrams()
                     view.applySourceHighlight(caret: view.selectedRange().location)
-                    view.installMedia(media.map { NoteMedia(range: NSRange(location: Int($0.block.sourceStart), length: Int($0.block.sourceLength)), prepared: $0) },
+                    view.installMedia(mediaItems,
                         width: width, size: input.fontSize, vault: input.vault, refresh: { [weak self] in self?.schedule(force: true) })
                     // 初次打开保持图投影；用户后续移动选择才展开。
                     if debounce { selectionChanged() }
                     view.layoutSubtreeIfNeeded()
-                    performingInitialLayout = false
                     if pendingInitialAnchor != nil {
                         awaitingInitialMedia = false
                         applyPendingInitialAnchorIfReady()
+                    } else if let visibleAnchor, !view.lastInstallRestoredDiagramViewport {
+                        restoreVisibleAnchor(visibleAnchor, in: view)
                     }
+                    performingInitialLayout = false
                     view.diagramPending = false
                     view.layoutRenderCount += 1
                     DiagramInspection.recordScrollStability(event: "editing_render", view: view)
@@ -694,8 +782,22 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     var reason: String?
     var noticeWidth = 0.0
     var sourceMask: UInt32 = 0
+    var headingLevel: Int = 0
+    var quoteTextIndent: CGFloat = 16
     var quoteHead = true
     var quoteTail = true
+    static let quoteBarWidth: CGFloat = 3
+    static let h1RuleHeight: CGFloat = 1
+    /// H1 底部 1 pt 细分割线在当前片段内的 Y 坐标（落在标题文字底部留白内，不压字）。
+    var h1RuleLocalY: CGFloat {
+        let lastLine = textLineFragments.last(where: { $0.characterRange.length > 0 }) ?? textLineFragments.last
+        let textBottom = lastLine?.typographicBounds.maxY ?? layoutFragmentFrame.height
+        let trailing = layoutFragmentFrame.height - textBottom
+        if trailing >= 8 {
+            return floor(textBottom + min(trailing * 0.45, 8))
+        }
+        return floor(textBottom + 6)
+    }
     override var layoutFragmentFrame: CGRect {
         guard let replacement else {
             var frame = super.layoutFragmentFrame
@@ -711,12 +813,19 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         var rect = super.renderingSurfaceBounds
         if reason != nil { rect.size.width = max(rect.width, noticeWidth) }
         if sourceMask & (32 | 64 | 4096) != 0 {
-            // 原生表面默认只覆盖字形；块底色与左侧竖条也要纳入绘制范围。
-            rect = rect.union(CGRect(x: -12, y: 0, width: noticeWidth + 17, height: layoutFragmentFrame.height))
+            // 原生表面默认只覆盖字形；块底色与位于正文列左沿的 3 pt 引用竖条也要纳入绘制范围。
+            let leftExtend = min(-12, -layoutFragmentFrame.minX)
+            rect = rect.union(CGRect(x: leftExtend, y: 0, width: noticeWidth + 5 - leftExtend, height: layoutFragmentFrame.height))
         }
         if sourceMask & 32768 != 0 {
             // 非活动分隔线源码隐藏后字形宽度为零，水平细线仍须纳入完整绘制表面。
             rect = rect.union(CGRect(x: 0, y: 0, width: noticeWidth, height: layoutFragmentFrame.height))
+        }
+        if headingLevel == 1 {
+            // H1 底部 1 pt 细分割线覆盖正文列宽，纳入绘制表面防止裁切。
+            let ruleWidth = max(0, noticeWidth - layoutFragmentFrame.minX)
+            rect = rect.union(CGRect(x: 0, y: 0, width: ruleWidth,
+                                     height: max(layoutFragmentFrame.height, h1RuleLocalY + Self.h1RuleHeight)))
         }
         return rect
     }
@@ -733,9 +842,21 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
             if sourceMask & 32 != 0 {
                 NSColor.quaternaryLabelColor.withAlphaComponent(0.07).setFill(); rect.fill()
             } else {
-                NSColor.controlAccentColor.withAlphaComponent(0.22).setFill()
-                CGRect(x: point.x - 12, y: point.y + (quoteHead ? 2 : 0), width: 2,
-                       height: max(0, rect.height - (quoteHead ? 2 : 0) - (quoteTail ? 2 : 0))).fill()
+                let isCallout = (sourceMask & 4096) != 0
+                (isCallout
+                    ? NSColor.controlAccentColor.withAlphaComponent(0.35)
+                    : NSColor.secondaryLabelColor.withAlphaComponent(0.32)).setFill()
+                let firstLine = textLineFragments.first(where: { $0.characterRange.length > 0 }) ?? textLineFragments.first
+                let lastLine = textLineFragments.last(where: { $0.characterRange.length > 0 }) ?? textLineFragments.last
+                let topInset = quoteHead ? max(2, (firstLine?.typographicBounds.minY ?? 2) - 2) : 0
+                let bottomY = quoteTail
+                    ? min(layoutFragmentFrame.height - 2, (lastLine?.typographicBounds.maxY ?? layoutFragmentFrame.height) + 2)
+                    : layoutFragmentFrame.height
+                // TextKit 2 会把段落左缩进计入 layoutFragmentFrame.minX（point.x 已包含缩进）；
+                // 扣除 layoutFragmentFrame.minX 让 3 pt 引用竖条稳稳对齐正文列左沿，与缩进文字留出清晰间距。
+                let barX = point.x - layoutFragmentFrame.minX
+                CGRect(x: barX, y: point.y + topInset, width: Self.quoteBarWidth,
+                       height: max(0, bottomY - topInset)).fill()
             }
             NSGraphicsContext.restoreGraphicsState()
         }
@@ -747,6 +868,15 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
             context.restoreGState()
         }
         super.draw(at: point, in: context)
+        if headingLevel == 1 {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            NSColor.separatorColor.withAlphaComponent(0.60).setFill()
+            let ruleWidth = max(0, noticeWidth - layoutFragmentFrame.minX)
+            CGRect(x: point.x, y: point.y + h1RuleLocalY,
+                   width: ruleWidth, height: Self.h1RuleHeight).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
         drawReason(at: point, in: context)
     }
     private func drawReason(at point: CGPoint, in context: CGContext) {
@@ -1337,6 +1467,7 @@ final class DiagramTextView: NSTextView {
     var representedPath = ""
     var representedDocument: ObjectIdentifier?
     private var diagramViewportAnchor: (ordinal: UInt32, nodeID: String, screen: ScenePoint)?
+    private(set) var lastInstallRestoredDiagramViewport = false
     var sourceTypingAttributes: [NSAttributedString.Key: Any]?
     weak var sourceStyling: SourceStyling?
     override var typingAttributes: [NSAttributedString.Key: Any] {
@@ -1357,31 +1488,25 @@ final class DiagramTextView: NSTextView {
         readingCoordinator?.didMoveToWindow()
         editingCoordinator?.didMoveToWindow()
     }
-    /// 先迁移原生视口，再按实际片段定位；避免长文的估算高度把目标夹在可视区外。
-    func revealCharacter(at position: Int, length: Int = 0, alignTop: Bool = false) {
+    /// 将相对视口顶部的目标偏移限制在安全可视区间内，确保目标行始终与视口相交且不跑偏到屏外。
+    static func clampedViewportOffset(_ offset: CGFloat, targetHeight: CGFloat, viewportHeight: CGFloat) -> CGFloat {
+        let minVisible = min(24, max(0, targetHeight))
+        let minOffset = -(max(0, targetHeight - minVisible))
+        let maxOffset = max(0, viewportHeight - minVisible)
+        return min(max(offset, minOffset), maxOffset)
+    }
+
+    /// 返回字符偏移所在精确视觉行的文档坐标矩形（若落在折叠图表/媒体内部则回退至块首段）。
+    func characterLineRect(at position: Int, ensureLayout: Bool = false) -> CGRect? {
         let clampedPosition = min(max(0, position), sourceUTF16Length)
-        let clampedLength = min(max(0, length), max(0, sourceUTF16Length - clampedPosition))
-        setSelectedRange(NSRange(location: clampedPosition, length: clampedLength))
         guard let manager = textLayoutManager, let content = manager.textContentManager,
-              let location = content.location(content.documentRange.location, offsetBy: clampedPosition) else { return }
-        func resolvedLocation() -> any NSTextLocation {
-            if manager.textLayoutFragment(for: location) != nil { return location }
-            // 若锚点落在折叠的图表或媒体块中间段落，回退至该块首段以拿到有效片段几何。
-            if let block = blocks.first(where: { NSLocationInRange(clampedPosition, $0.range) }),
-               let head = content.location(content.documentRange.location, offsetBy: block.range.location) {
-                return head
-            }
-            if let media = mediaBlocks.first(where: { NSLocationInRange(clampedPosition, $0.range) }),
-               let head = content.location(content.documentRange.location, offsetBy: media.range.location) {
-                return head
-            }
-            return location
-        }
-        func ensureLayoutAroundTarget() {
+              let location = content.location(content.documentRange.location, offsetBy: clampedPosition) else { return nil }
+        if ensureLayout {
             if sourceUTF16Length < 65536 && mathViews.isEmpty {
                 manager.ensureLayout(for: content.documentRange)
             } else {
-                let end = content.location(location, offsetBy: min(1, sourceUTF16Length - clampedPosition)) ?? content.documentRange.endLocation
+                let lookahead = min(4096, sourceUTF16Length - clampedPosition)
+                let end = content.location(location, offsetBy: lookahead) ?? content.documentRange.endLocation
                 if let range = NSTextRange(location: content.documentRange.location, end: end) {
                     manager.ensureLayout(for: range)
                 } else if let range = NSTextRange(location: location, end: end) {
@@ -1389,36 +1514,68 @@ final class DiagramTextView: NSTextView {
                 }
             }
         }
-        func targetLineRect() -> CGRect? {
-            let targetLoc = resolvedLocation()
-            guard let fragment = manager.textLayoutFragment(for: targetLoc) else { return nil }
-            let fragmentOrigin = CGPoint(x: fragment.layoutFragmentFrame.minX + textContainerInset.width,
-                                         y: fragment.layoutFragmentFrame.minY + textContainerInset.height)
-            let local = content.offset(from: fragment.rangeInElement.location, to: targetLoc)
-            if let line = fragment.textLineFragments.first(where: {
-                NSLocationInRange(local, $0.characterRange) || local == NSMaxRange($0.characterRange)
-            }) {
-                return line.typographicBounds.offsetBy(dx: fragmentOrigin.x, dy: fragmentOrigin.y)
-            }
+        let targetLoc: any NSTextLocation
+        if manager.textLayoutFragment(for: location) != nil {
+            targetLoc = location
+        } else if let block = blocks.first(where: { NSLocationInRange(clampedPosition, $0.range) }),
+                  let head = content.location(content.documentRange.location, offsetBy: block.range.location) {
+            targetLoc = head
+        } else if let media = mediaBlocks.first(where: { NSLocationInRange(clampedPosition, $0.range) }),
+                  let head = content.location(content.documentRange.location, offsetBy: media.range.location) {
+            targetLoc = head
+        } else {
+            targetLoc = location
+        }
+        guard let fragment = manager.textLayoutFragment(for: targetLoc) else { return nil }
+        if let noteFragment = fragment as? NoteLayoutFragment, noteFragment.replacement != nil {
             return fragment.layoutFragmentFrame.offsetBy(dx: textContainerInset.width, dy: textContainerInset.height)
         }
-        ensureLayoutAroundTarget()
+        let fragmentOrigin = CGPoint(x: fragment.layoutFragmentFrame.minX + textContainerInset.width,
+                                     y: fragment.layoutFragmentFrame.minY + textContainerInset.height)
+        let local = content.offset(from: fragment.rangeInElement.location, to: targetLoc)
+        if let line = fragment.textLineFragments.first(where: {
+            NSLocationInRange(local, $0.characterRange) || local == NSMaxRange($0.characterRange)
+        }) {
+            return line.typographicBounds.offsetBy(dx: fragmentOrigin.x, dy: fragmentOrigin.y)
+        }
+        return fragment.layoutFragmentFrame.offsetBy(dx: textContainerInset.width, dy: textContainerInset.height)
+    }
+
+    /// 仅当目标字符所在行当前处于可视区内时，返回其相对视口顶部的精确垂直偏移。
+    func viewportOffsetForCharacter(at position: Int) -> CGFloat? {
+        let visible = visibleRect
+        guard visible.height > 1, let target = characterLineRect(at: position, ensureLayout: false),
+              !target.isEmpty else { return nil }
+        guard target.maxY > visible.minY + 0.5, target.minY < visible.maxY - 0.5 else { return nil }
+        return Self.clampedViewportOffset(target.minY - visible.minY, targetHeight: target.height, viewportHeight: visible.height)
+    }
+
+    /// 先迁移原生视口，再按实际片段定位；避免长文的估算高度把目标夹在可视区外。
+    func revealCharacter(at position: Int, length: Int = 0, alignTop: Bool = false, viewportOffset: CGFloat? = nil) {
+        let clampedPosition = min(max(0, position), sourceUTF16Length)
+        let clampedLength = min(max(0, length), max(0, sourceUTF16Length - clampedPosition))
+        setSelectedRange(NSRange(location: clampedPosition, length: clampedLength))
+        guard textLayoutManager?.textContentManager != nil else { return }
+        _ = characterLineRect(at: clampedPosition, ensureLayout: true)
         needsLayout = true; layoutSubtreeIfNeeded()
-        if alignTop, let scroll = enclosingScrollView {
+        if (alignTop || viewportOffset != nil), let scroll = enclosingScrollView {
             let clip = scroll.contentView
-            let topPadding = min(40, max(16, clip.bounds.height * 0.08))
+            let defaultTopPadding = min(40, max(16, clip.bounds.height * 0.08))
             for _ in 0..<3 {
-                ensureLayoutAroundTarget()
+                let ensured = characterLineRect(at: clampedPosition, ensureLayout: true)
                 needsLayout = true; layoutSubtreeIfNeeded()
-                guard let target = targetLineRect() else { break }
+                guard let target = characterLineRect(at: clampedPosition, ensureLayout: false) ?? ensured else { break }
                 let maxY = max(0, frame.height - clip.bounds.height)
                 let desiredY: CGFloat
-                if clampedPosition >= sourceUTF16Length {
+                if clampedPosition >= sourceUTF16Length && viewportOffset == nil {
                     desiredY = maxY
                 } else {
-                    desiredY = min(maxY, max(0, target.minY - topPadding))
+                    let offset = viewportOffset.map {
+                        Self.clampedViewportOffset($0, targetHeight: target.height, viewportHeight: clip.bounds.height)
+                    } ?? defaultTopPadding
+                    desiredY = min(maxY, max(0, target.minY - offset))
                 }
-                if abs(clip.bounds.origin.y - desiredY) <= 1 { break }
+                if abs(clip.bounds.origin.y - desiredY) <= 0.5 { break }
                 clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
                 scroll.reflectScrolledClipView(clip)
             }
@@ -1428,7 +1585,7 @@ final class DiagramTextView: NSTextView {
         needsLayout = true; layoutSubtreeIfNeeded()
         scrollRangeToVisible(selectedRange())
         for _ in 0..<2 {
-            guard let target = targetLineRect() else { break }
+            guard let target = characterLineRect(at: clampedPosition, ensureLayout: false) else { break }
             guard !visibleRect.intersects(target) else { break }
             _ = scrollToVisible(target)
         }
@@ -1749,6 +1906,7 @@ final class DiagramTextView: NSTextView {
         let started = ProcessInfo.processInfo.systemUptime
         defer { installMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000; recordMainWork(since: started) }
         guard !compositionActive else { return }
+        lastInstallRestoredDiagramViewport = false
         // 提交时重新取屏幕锚点，避免后台请求期间的主动滚动被旧坐标拉回。
         diagramViewportAnchor = self.blocks.lazy.compactMap { old in
             guard let next = blocks.first(where: { $0.ordinal == old.ordinal && $0.documentIdentity == old.documentIdentity && $0.sourceStart == old.sourceStart }),
@@ -1863,6 +2021,7 @@ final class DiagramTextView: NSTextView {
         guard abs(origin.y - clip.bounds.origin.y) > 0.25 else { return }
         clip.scroll(to: origin)
         scroll.reflectScrolledClipView(clip)
+        lastInstallRestoredDiagramViewport = true
     }
     func configure(_ fragment: NoteLayoutFragment, at offset: Int) {
         fragment.replacement = nil
@@ -1874,6 +2033,8 @@ final class DiagramTextView: NSTextView {
         fragment.extraLineHeight = ceil(bodyFont.ascender - bodyFont.descender + bodyFont.leading)
             + MacTypography.bodyLineSpacing(fontSize: Double(bodyFont.pointSize))
         fragment.sourceMask = 0
+        fragment.headingLevel = 0
+        fragment.quoteTextIndent = MacTypography.quoteIndent(fontSize: bodyFontSize)
         let media = mediaIndices(at: offset)
         if let index = media.first, index < mediaViews.count {
             if mediaReplacesParagraph(mediaBlocks[index].range) {
@@ -1884,8 +2045,14 @@ final class DiagramTextView: NSTextView {
         }
         if let storage = textStorage, offset < storage.length, let styling = sourceStyling {
             fragment.sourceMask = styling.mask(at: offset)
+            fragment.headingLevel = Int(fragment.sourceMask >> 24)
             let line = storage.mutableString.lineRange(for: NSRange(location: offset, length: 0))
-            styling.overlapping(line) { run, _ in fragment.sourceMask |= run.mask & (32 | 64 | 4096 | 32768) }
+            styling.overlapping(line) { run, _ in
+                fragment.sourceMask |= run.mask & (32 | 64 | 4096 | 32768)
+                let level = Int(run.mask >> 24)
+                if level > 0 && fragment.headingLevel == 0 { fragment.headingLevel = level }
+            }
+            if fragment.sourceMask & 32 != 0 { fragment.headingLevel = 0 }
         }
         if fragment.sourceMask & (64 | 4096) != 0, let storage = textStorage, let styling = sourceStyling {
             let line = storage.mutableString.lineRange(for: NSRange(location: offset, length: 0))

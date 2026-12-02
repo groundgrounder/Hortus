@@ -91,6 +91,7 @@ struct ReadingText: NSViewRepresentable {
         private var knowledge: KnowledgeMarkupInfo?
         private var installedKnowledgeVersion = 0
         private var pendingRevealLength = 0
+        private var pendingRevealViewportOffset: CGFloat?
         private var fallbacks: [Bool] = []
         var displayedAt = 0.0
         var firstRefreshStartedAt = 0.0
@@ -239,7 +240,7 @@ struct ReadingText: NSViewRepresentable {
             input = nil; model = nil; ranges = []; collapsedSpaceOffsets = [:]; fallbacks = []; rendered = []; source = ""
             preparedMath = []; knowledge = nil
             pendingInitialSource = nil; pendingAnchor = nil
-            pendingRevealSource = nil
+            pendingRevealSource = nil; pendingRevealViewportOffset = nil
         }
         func refresh(force: Bool = false) {
             debounceTask?.cancel(); debounceTask = nil
@@ -460,17 +461,24 @@ struct ReadingText: NSViewRepresentable {
             let layoutStart = ProcessInfo.processInfo.systemUptime
             if let pending = pendingRevealSource {
                 // 模型就绪前到达的更新 reveal 优先于初始锚点，较早的请求不能覆盖它。
+                let preservedOffset = pendingRevealViewportOffset
                 pendingRevealSource = nil
+                pendingRevealViewportOffset = nil
                 pendingInitialSource = nil
+                input.document.sourceAnchorViewportOffset = nil
                 // 先让滚动容器按新内容增高，再迁移视口；否则文末 reveal 没有可滚动距离。
                 view.layoutSubtreeIfNeeded()
-                reveal(source: pending, length: pendingRevealLength)
+                reveal(source: pending, length: pendingRevealLength, viewportOffset: preservedOffset)
             } else if let source = pendingInitialSource {
                 pendingInitialSource = nil
+                let preservedOffset = input.document.sourceAnchorViewportOffset
+                input.document.sourceAnchorViewportOffset = nil
                 // 新视图已在文首；避免为零锚点重复迁移视口、重排首屏。
                 view.layoutSubtreeIfNeeded()
                 let length = input.document.sourceSelectionLength
-                if source != 0 || length > 0 || view.visibleRect.minY > 0.5 { reveal(source: source, length: length) }
+                if source != 0 || length > 0 || preservedOffset != nil || view.visibleRect.minY > 0.5 {
+                    reveal(source: source, length: length, viewportOffset: preservedOffset)
+                }
                 if AnchorInspection.isActive {
                     var details = AnchorInspection.snapshot(view, document: input.document)
                     details["source"] = source
@@ -845,7 +853,7 @@ struct ReadingText: NSViewRepresentable {
             }
             return min(view.sourceUTF16Length, ranges[index].location + max(0, displayLocal))
         }
-        func reveal(source: Int, length: Int = 0) {
+        func reveal(source: Int, length: Int = 0, viewportOffset: CGFloat? = nil) {
             guard let view else { return }
             revealGeneration += 1
             let request = revealGeneration
@@ -854,6 +862,7 @@ struct ReadingText: NSViewRepresentable {
             guard model != nil, !ranges.isEmpty else {
                 pendingRevealSource = source
                 pendingRevealLength = length
+                pendingRevealViewportOffset = viewportOffset
                 if inspect {
                     var details = before
                     details["source"] = source
@@ -865,6 +874,7 @@ struct ReadingText: NSViewRepresentable {
             guard view.window != nil, let clip = view.enclosingScrollView?.contentView else {
                 pendingRevealSource = source
                 pendingRevealLength = length
+                pendingRevealViewportOffset = viewportOffset
                 if inspect {
                     var details = before
                     details["source"] = source
@@ -874,18 +884,38 @@ struct ReadingText: NSViewRepresentable {
                 return
             }
             pendingRevealSource = nil
+            pendingRevealViewportOffset = nil
             let position = min(displayPosition(source: source), view.sourceUTF16Length)
-            view.revealCharacter(at: position)
-            for _ in 0..<3 {
-                view.layoutSubtreeIfNeeded()
-                let target = rect(at: position)
-                let visible = view.visibleRect
-                guard !target.isEmpty, !visible.contains(target) else { break }
-                let delta = target.minY < visible.minY
-                    ? target.minY - visible.minY
-                    : target.maxY - visible.maxY
-                clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: max(0, clip.bounds.origin.y + delta)))
-                view.enclosingScrollView?.reflectScrolledClipView(clip)
+            if let viewportOffset {
+                view.revealCharacter(at: position, length: 0, alignTop: false, viewportOffset: viewportOffset)
+                for _ in 0..<3 {
+                    view.layoutSubtreeIfNeeded()
+                    let target = view.characterLineRect(at: position, ensureLayout: true) ?? rect(at: position)
+                    guard !target.isEmpty else { break }
+                    let maxY = max(0, view.frame.height - clip.bounds.height)
+                    let clampedOffset = DiagramTextView.clampedViewportOffset(
+                        viewportOffset,
+                        targetHeight: target.height,
+                        viewportHeight: clip.bounds.height
+                    )
+                    let desiredY = min(maxY, max(0, target.minY - clampedOffset))
+                    if abs(clip.bounds.origin.y - desiredY) <= 0.5 { break }
+                    clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
+                    view.enclosingScrollView?.reflectScrolledClipView(clip)
+                }
+            } else {
+                view.revealCharacter(at: position)
+                for _ in 0..<3 {
+                    view.layoutSubtreeIfNeeded()
+                    let target = rect(at: position)
+                    let visible = view.visibleRect
+                    guard !target.isEmpty, !visible.contains(target) else { break }
+                    let delta = target.minY < visible.minY
+                        ? target.minY - visible.minY
+                        : target.maxY - visible.maxY
+                    clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: max(0, clip.bounds.origin.y + delta)))
+                    view.enclosingScrollView?.reflectScrolledClipView(clip)
+                }
             }
             if length > 0 {
                 let end = min(view.sourceUTF16Length, max(position + 1, displayPosition(source: source + length)))
@@ -913,7 +943,7 @@ struct ReadingText: NSViewRepresentable {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.revealGeneration == request,
                       let source = self.pendingRevealSource, self.view?.window != nil else { return }
-                self.reveal(source: source, length: self.pendingRevealLength)
+                self.reveal(source: source, length: self.pendingRevealLength, viewportOffset: self.pendingRevealViewportOffset)
             }
         }
         func rect(at position: Int) -> CGRect {

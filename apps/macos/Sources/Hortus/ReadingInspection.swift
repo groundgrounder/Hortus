@@ -59,6 +59,7 @@ enum AnchorInspection {
             row["document_reading"] = document.reading
             row["anchor"] = document.sourceAnchor
             row["anchor_length"] = document.sourceSelectionLength
+            if let offset = document.sourceAnchorViewportOffset { row["anchor_viewport_offset"] = Double(offset) }
             row["doc_utf16"] = document.text.utf16.count
             row["revision"] = document.revision
         }
