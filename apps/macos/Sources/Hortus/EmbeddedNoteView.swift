@@ -212,11 +212,15 @@ actor EmbedRenderer {
 
 /// 嵌入卡片中失败图源码回退框的滚动容器：内容未竖向溢出或已在顶/底边界继续滚动时，整场手势透传给外层文档。
 @MainActor
-private final class EmbeddedFallbackScrollView: NSScrollView {
+final class EmbeddedFallbackScrollView: NSScrollView {
     private enum Route { case undecided, outer, inner }
+    private static let momentumContinuityWindow: TimeInterval = 0.25
+
     private var activeGesture: Route?
     private var lastTouchRoute: Route?
+    private var lastTouchEndedTimestamp: TimeInterval?
     private var activeMomentum: Route?
+    private var lastMomentumTimestamp: TimeInterval?
     private var pendingEvents: [NSEvent] = []
 
     private var canScrollVertically: Bool {
@@ -234,8 +238,32 @@ private final class EmbeddedFallbackScrollView: NSScrollView {
         return atTopEdge || atBottomEdge
     }
 
+    private func isWithinWindow(_ previous: TimeInterval?, now: TimeInterval) -> Bool {
+        guard let previous else { return false }
+        let dt = now - previous
+        return dt >= 0 && dt <= Self.momentumContinuityWindow
+    }
+
+    private func validLastTouchRoute(at timestamp: TimeInterval) -> Route? {
+        guard let route = lastTouchRoute, isWithinWindow(lastTouchEndedTimestamp, now: timestamp) else {
+            return nil
+        }
+        return route
+    }
+
+    private func validActiveMomentum(at timestamp: TimeInterval) -> Route? {
+        guard let route = activeMomentum, isWithinWindow(lastMomentumTimestamp, now: timestamp) else {
+            return nil
+        }
+        return route
+    }
+
     private func resetAll() {
-        activeGesture = nil; lastTouchRoute = nil; activeMomentum = nil
+        activeGesture = nil
+        lastTouchRoute = nil
+        lastTouchEndedTimestamp = nil
+        activeMomentum = nil
+        lastMomentumTimestamp = nil
         pendingEvents.removeAll(keepingCapacity: true)
     }
 
@@ -246,11 +274,12 @@ private final class EmbeddedFallbackScrollView: NSScrollView {
         }
     }
 
-    private func commitPending(to route: Route, terminal: Bool) {
+    private func commitPending(to route: Route, terminal: Bool, timestamp: TimeInterval) {
         let buffered = pendingEvents
         pendingEvents.removeAll(keepingCapacity: true)
         activeGesture = terminal ? nil : route
         lastTouchRoute = route
+        lastTouchEndedTimestamp = terminal ? timestamp : nil
         for bufferedEvent in buffered { dispatch(bufferedEvent, to: route) }
     }
 
@@ -282,7 +311,11 @@ private final class EmbeddedFallbackScrollView: NSScrollView {
                 }
                 pendingEvents.append(event)
                 if dy != 0 {
-                    commitPending(to: shouldForwardVertically(deltaY: dy) ? .outer : .inner, terminal: false)
+                    commitPending(
+                        to: shouldForwardVertically(deltaY: dy) ? .outer : .inner,
+                        terminal: false,
+                        timestamp: event.timestamp
+                    )
                 }
                 return
             }
@@ -294,32 +327,62 @@ private final class EmbeddedFallbackScrollView: NSScrollView {
                         resetAll()
                     } else {
                         pendingEvents.append(event)
-                        commitPending(to: shouldForwardVertically(deltaY: dy) ? .outer : .inner, terminal: true)
+                        commitPending(
+                            to: shouldForwardVertically(deltaY: dy) ? .outer : .inner,
+                            terminal: true,
+                            timestamp: event.timestamp
+                        )
                     }
                 case .outer:
                     activeGesture = nil
-                    if isCancelled { lastTouchRoute = nil }
+                    if isCancelled {
+                        lastTouchRoute = nil
+                        lastTouchEndedTimestamp = nil
+                    } else {
+                        lastTouchRoute = .outer
+                        lastTouchEndedTimestamp = event.timestamp
+                    }
                     nextResponder?.scrollWheel(with: event)
                 case .inner:
                     activeGesture = nil
-                    if isCancelled { lastTouchRoute = nil }
+                    if isCancelled {
+                        lastTouchRoute = nil
+                        lastTouchEndedTimestamp = nil
+                    } else {
+                        lastTouchRoute = .inner
+                        lastTouchEndedTimestamp = event.timestamp
+                    }
                     super.scrollWheel(with: event)
                 case nil:
-                    let route = lastTouchRoute ?? .outer
-                    if isCancelled { lastTouchRoute = nil }
-                    dispatch(event, to: route)
+                    if isCancelled {
+                        let route = validLastTouchRoute(at: event.timestamp) ?? .outer
+                        lastTouchRoute = nil
+                        lastTouchEndedTimestamp = nil
+                        dispatch(event, to: route)
+                    } else if let route = validLastTouchRoute(at: event.timestamp) {
+                        lastTouchEndedTimestamp = event.timestamp
+                        dispatch(event, to: route)
+                    } else {
+                        lastTouchRoute = nil
+                        lastTouchEndedTimestamp = nil
+                        dispatch(event, to: .outer)
+                    }
                 }
                 return
             }
             if activeGesture == nil {
+                resetAll()
                 activeGesture = .undecided
-                pendingEvents.removeAll(keepingCapacity: true)
             }
             switch activeGesture {
             case .undecided:
                 pendingEvents.append(event)
                 if dy != 0 {
-                    commitPending(to: shouldForwardVertically(deltaY: dy) ? .outer : .inner, terminal: false)
+                    commitPending(
+                        to: shouldForwardVertically(deltaY: dy) ? .outer : .inner,
+                        terminal: false,
+                        timestamp: event.timestamp
+                    )
                 }
             case .outer: nextResponder?.scrollWheel(with: event)
             case .inner: super.scrollWheel(with: event)
@@ -327,20 +390,39 @@ private final class EmbeddedFallbackScrollView: NSScrollView {
             }
             return
         }
+        // 惯性动量阶段：仅在时间窗内承接刚结束于本视图的接触手势；外部竖向惯性滑入一律透传给外层文档。
         if momentum.contains(.began) {
-            let route = lastTouchRoute ?? (shouldForwardVertically(deltaY: dy) ? .outer : .inner)
+            let route = validLastTouchRoute(at: event.timestamp) ?? .outer
+            lastTouchRoute = nil
+            lastTouchEndedTimestamp = nil
             activeMomentum = route
+            lastMomentumTimestamp = event.timestamp
             dispatch(event, to: route)
             return
         }
         if momentum.contains(.ended) || momentum.contains(.cancelled) {
-            let route = activeMomentum ?? lastTouchRoute ?? .outer
-            activeMomentum = nil; lastTouchRoute = nil
+            let route = validActiveMomentum(at: event.timestamp)
+                ?? validLastTouchRoute(at: event.timestamp)
+                ?? .outer
+            activeMomentum = nil
+            lastMomentumTimestamp = nil
+            lastTouchRoute = nil
+            lastTouchEndedTimestamp = nil
             dispatch(event, to: route)
             return
         }
-        let route = activeMomentum ?? lastTouchRoute ?? (shouldForwardVertically(deltaY: dy) ? .outer : .inner)
+        let route: Route
+        if let active = validActiveMomentum(at: event.timestamp) {
+            route = active
+        } else {
+            activeMomentum = nil
+            lastMomentumTimestamp = nil
+            lastTouchRoute = nil
+            lastTouchEndedTimestamp = nil
+            route = .outer
+        }
         activeMomentum = route
+        lastMomentumTimestamp = event.timestamp
         dispatch(event, to: route)
     }
 }

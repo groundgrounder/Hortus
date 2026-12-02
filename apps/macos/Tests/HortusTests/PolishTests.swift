@@ -63,7 +63,8 @@ struct PolishTests {
         phase: CGScrollPhase? = nil,
         momentumPhase: CGMomentumScrollPhase? = nil,
         continuous: Bool = true,
-        shift: Bool = false
+        shift: Bool = false,
+        timestamp: TimeInterval? = nil
     ) throws -> NSEvent {
         let units: CGScrollEventUnit = continuous ? .pixel : .line
         let cg = try #require(CGEvent(scrollWheelEvent2Source: nil, units: units, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
@@ -71,7 +72,11 @@ struct PolishTests {
         cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase?.rawValue ?? 0))
         cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentumPhase?.rawValue ?? 0))
         if shift { cg.flags = .maskShift }
-        cg.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
+        if let timestamp {
+            cg.timestamp = CGEventTimestamp((timestamp * 1_000_000_000.0).rounded())
+        } else {
+            cg.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
+        }
         return try #require(NSEvent(cgEvent: cg))
     }
 
@@ -182,6 +187,173 @@ struct PolishTests {
         ]
         for event in edgeGesture { inner.scrollWheel(with: event) }
         #expect(outer.phases == [.mayBegin, .began, .changed, .ended])
+    }
+
+    @Test func formulaScrollViewIgnoresStaleTouchAndMomentumWhenExternalVerticalMomentumEnters() throws {
+        final class OuterScrollProbe: NSScrollView {
+            var phases: [NSEvent.Phase] = []
+            var momentumPhases: [NSEvent.Phase] = []
+            var momentumDeltasY: [CGFloat] = []
+            override func scrollWheel(with event: NSEvent) {
+                if !event.phase.isEmpty { phases.append(event.phase) }
+                if !event.momentumPhase.isEmpty {
+                    momentumPhases.append(event.momentumPhase)
+                    momentumDeltasY.append(event.scrollingDeltaY)
+                }
+            }
+        }
+        let outer = OuterScrollProbe(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let inner = FormulaScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 80))
+        inner.borderType = .noBorder
+        inner.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 80))
+        outer.addSubview(inner)
+        inner.contentView.scroll(to: CGPoint(x: 120, y: 0))
+
+        // 1) 无惯性横向拖动结束后，1.0s 后外部垂直惯性滑入，全部动量帧必须透传给外层。
+        let t0: TimeInterval = 100.0
+        let slowDragEnd = try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended, timestamp: t0)
+        let slowHorizontalDrag = [
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin, timestamp: t0 - 0.03),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .began, timestamp: t0 - 0.02),
+            try Self.makeScrollEvent(dx: -18, dy: 0, phase: .changed, timestamp: t0 - 0.01),
+            slowDragEnd,
+        ]
+        for event in slowHorizontalDrag { inner.scrollWheel(with: event) }
+        #expect(outer.phases.isEmpty)
+        #expect(outer.momentumPhases.isEmpty)
+
+        let extAfterSlow1 = try Self.makeScrollEvent(dx: 0, dy: -24, momentumPhase: .continuous, timestamp: t0 + 1.0)
+        let extAfterSlow2 = try Self.makeScrollEvent(dx: 0, dy: 0, momentumPhase: .end, timestamp: t0 + 1.02)
+        #expect(abs((extAfterSlow1.timestamp - slowDragEnd.timestamp) - 1.0) < 0.01)
+        inner.scrollWheel(with: extAfterSlow1)
+        inner.scrollWheel(with: extAfterSlow2)
+        #expect(outer.momentumPhases == [.changed, .ended])
+        #expect(outer.momentumDeltasY == [-24, 0])
+
+        // 2) 横向惯性在 momentum.begin 后中断（未收 momentum.end），1.0s 后外部垂直惯性滑入，同样全部透传给外层。
+        outer.phases.removeAll()
+        outer.momentumPhases.removeAll()
+        outer.momentumDeltasY.removeAll()
+        let t1: TimeInterval = 200.0
+        let interruptedHorizontal = [
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin, timestamp: t1 - 0.03),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .began, timestamp: t1 - 0.02),
+            try Self.makeScrollEvent(dx: -18, dy: 0, phase: .changed, timestamp: t1 - 0.01),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended, timestamp: t1),
+            try Self.makeScrollEvent(dx: -12, dy: 0, momentumPhase: .begin, timestamp: t1 + 0.01),
+        ]
+        for event in interruptedHorizontal { inner.scrollWheel(with: event) }
+        #expect(outer.phases.isEmpty)
+        #expect(outer.momentumPhases.isEmpty)
+
+        let extAfterInterrupted = [
+            try Self.makeScrollEvent(dx: 0, dy: -24, momentumPhase: .continuous, timestamp: t1 + 1.0),
+            try Self.makeScrollEvent(dx: 0, dy: 0, momentumPhase: .end, timestamp: t1 + 1.02),
+        ]
+        for event in extAfterInterrupted { inner.scrollWheel(with: event) }
+        #expect(outer.momentumPhases == [.changed, .ended])
+        #expect(outer.momentumDeltasY == [-24, 0])
+
+        // 3) 正常紧随其后的横向惯性（ended 后 0.02s 内紧接 momentum.begin -> continuous -> end）仍锁定给内层不回退。
+        outer.phases.removeAll()
+        outer.momentumPhases.removeAll()
+        outer.momentumDeltasY.removeAll()
+        let t2: TimeInterval = 300.0
+        let normalHorizontalWithMomentum = [
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin, timestamp: t2 - 0.03),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .began, timestamp: t2 - 0.02),
+            try Self.makeScrollEvent(dx: -18, dy: 0, phase: .changed, timestamp: t2 - 0.01),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended, timestamp: t2),
+            try Self.makeScrollEvent(dx: -10, dy: 0, momentumPhase: .begin, timestamp: t2 + 0.01),
+            try Self.makeScrollEvent(dx: -4, dy: -6, momentumPhase: .continuous, timestamp: t2 + 0.02),
+            try Self.makeScrollEvent(dx: 0, dy: 0, momentumPhase: .end, timestamp: t2 + 0.04),
+        ]
+        for event in normalHorizontalWithMomentum { inner.scrollWheel(with: event) }
+        #expect(outer.phases.isEmpty)
+        #expect(outer.momentumPhases.isEmpty)
+    }
+
+    @Test func embeddedFallbackScrollViewIgnoresStaleTouchAndMomentumWhenExternalVerticalMomentumEnters() throws {
+        final class OuterScrollProbe: NSScrollView {
+            var phases: [NSEvent.Phase] = []
+            var momentumPhases: [NSEvent.Phase] = []
+            var momentumDeltasY: [CGFloat] = []
+            override func scrollWheel(with event: NSEvent) {
+                if !event.phase.isEmpty { phases.append(event.phase) }
+                if !event.momentumPhase.isEmpty {
+                    momentumPhases.append(event.momentumPhase)
+                    momentumDeltasY.append(event.scrollingDeltaY)
+                }
+            }
+        }
+        let outer = OuterScrollProbe(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let fallback = EmbeddedFallbackScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 100))
+        fallback.borderType = .noBorder
+        fallback.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 400))
+        outer.addSubview(fallback)
+        fallback.contentView.scroll(to: CGPoint(x: 0, y: 60))
+
+        // 1) 回退框内无惯性慢滑结束后，1.0s 后外部垂直惯性滑入，必须全部透传给外层。
+        let t0: TimeInterval = 400.0
+        let slowInner = [
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin, timestamp: t0 - 0.03),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .began, timestamp: t0 - 0.02),
+            try Self.makeScrollEvent(dx: 0, dy: -16, phase: .changed, timestamp: t0 - 0.01),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended, timestamp: t0),
+        ]
+        for event in slowInner { fallback.scrollWheel(with: event) }
+        #expect(outer.phases.isEmpty)
+        #expect(outer.momentumPhases.isEmpty)
+
+        let extAfterSlow = [
+            try Self.makeScrollEvent(dx: 0, dy: -24, momentumPhase: .continuous, timestamp: t0 + 1.0),
+            try Self.makeScrollEvent(dx: 0, dy: 0, momentumPhase: .end, timestamp: t0 + 1.02),
+        ]
+        for event in extAfterSlow { fallback.scrollWheel(with: event) }
+        #expect(outer.momentumPhases == [.changed, .ended])
+        #expect(outer.momentumDeltasY == [-24, 0])
+
+        // 2) 回退框内惯性在 momentum.begin 后中断（漏收 end），1.0s 后外部垂直惯性滑入，同样全部透传给外层。
+        outer.phases.removeAll()
+        outer.momentumPhases.removeAll()
+        outer.momentumDeltasY.removeAll()
+        let t1: TimeInterval = 500.0
+        let interruptedInner = [
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin, timestamp: t1 - 0.03),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .began, timestamp: t1 - 0.02),
+            try Self.makeScrollEvent(dx: 0, dy: -16, phase: .changed, timestamp: t1 - 0.01),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended, timestamp: t1),
+            try Self.makeScrollEvent(dx: 0, dy: -10, momentumPhase: .begin, timestamp: t1 + 0.01),
+        ]
+        for event in interruptedInner { fallback.scrollWheel(with: event) }
+        #expect(outer.phases.isEmpty)
+        #expect(outer.momentumPhases.isEmpty)
+
+        let extAfterInterrupted = [
+            try Self.makeScrollEvent(dx: 0, dy: -24, momentumPhase: .continuous, timestamp: t1 + 1.0),
+            try Self.makeScrollEvent(dx: 0, dy: 0, momentumPhase: .end, timestamp: t1 + 1.02),
+        ]
+        for event in extAfterInterrupted { fallback.scrollWheel(with: event) }
+        #expect(outer.momentumPhases == [.changed, .ended])
+        #expect(outer.momentumDeltasY == [-24, 0])
+
+        // 3) 正常紧随其后的内部惯性（0.02s 内紧接）仍归内层处理。
+        outer.phases.removeAll()
+        outer.momentumPhases.removeAll()
+        outer.momentumDeltasY.removeAll()
+        let t2: TimeInterval = 600.0
+        let normalInnerMomentum = [
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin, timestamp: t2 - 0.03),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .began, timestamp: t2 - 0.02),
+            try Self.makeScrollEvent(dx: 0, dy: -16, phase: .changed, timestamp: t2 - 0.01),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended, timestamp: t2),
+            try Self.makeScrollEvent(dx: 0, dy: -10, momentumPhase: .begin, timestamp: t2 + 0.01),
+            try Self.makeScrollEvent(dx: 0, dy: -6, momentumPhase: .continuous, timestamp: t2 + 0.02),
+            try Self.makeScrollEvent(dx: 0, dy: 0, momentumPhase: .end, timestamp: t2 + 0.04),
+        ]
+        for event in normalInnerMomentum { fallback.scrollWheel(with: event) }
+        #expect(outer.phases.isEmpty)
+        #expect(outer.momentumPhases.isEmpty)
     }
 
     @Test func editingAndReadingTablesScrollOuterDocumentAndKeepWideHorizontalScroll() async throws {

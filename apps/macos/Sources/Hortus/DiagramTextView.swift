@@ -692,10 +692,14 @@ final class FormulaScrollView: NSScrollView {
 
     /// 触控板起手微量偏移阈值：吸收首帧 1–2 pt 的斜向抖动，避免把垂直起手误锁为横向滚动。
     private static let axisLockThreshold: CGFloat = 2.0
+    /// 接触结束到惯性开始、以及相邻惯性帧之间的连续时间窗（秒）。
+    private static let momentumContinuityWindow: TimeInterval = 0.25
 
     private var activeGesture: GestureRoute?
     private var lastTouchRoute: GestureRoute?
+    private var lastTouchEndedTimestamp: TimeInterval?
     private var activeMomentum: GestureRoute?
+    private var lastMomentumTimestamp: TimeInterval?
     private var pendingEvents: [NSEvent] = []
     private var pendingAbsX: CGFloat = 0
     private var pendingAbsY: CGFloat = 0
@@ -731,6 +735,26 @@ final class FormulaScrollView: NSScrollView {
         return atLeadingEdge || atTrailingEdge
     }
 
+    private func isWithinWindow(_ previous: TimeInterval?, now: TimeInterval) -> Bool {
+        guard let previous else { return false }
+        let dt = now - previous
+        return dt >= 0 && dt <= Self.momentumContinuityWindow
+    }
+
+    private func validLastTouchRoute(at timestamp: TimeInterval) -> GestureRoute? {
+        guard let route = lastTouchRoute, isWithinWindow(lastTouchEndedTimestamp, now: timestamp) else {
+            return nil
+        }
+        return route
+    }
+
+    private func validActiveMomentum(at timestamp: TimeInterval) -> GestureRoute? {
+        guard let route = activeMomentum, isWithinWindow(lastMomentumTimestamp, now: timestamp) else {
+            return nil
+        }
+        return route
+    }
+
     private func clearPending() {
         pendingEvents.removeAll(keepingCapacity: true)
         pendingAbsX = 0
@@ -741,7 +765,9 @@ final class FormulaScrollView: NSScrollView {
     private func resetAllGestureState() {
         activeGesture = nil
         lastTouchRoute = nil
+        lastTouchEndedTimestamp = nil
         activeMomentum = nil
+        lastMomentumTimestamp = nil
         clearPending()
     }
 
@@ -768,12 +794,13 @@ final class FormulaScrollView: NSScrollView {
         return .inner
     }
 
-    private func resolveUndecidedIfReady(terminal: Bool) {
+    private func resolveUndecidedIfReady(terminal: Bool, timestamp: TimeInterval) {
         guard let route = decideRoute(absX: pendingAbsX, absY: pendingAbsY, signedX: pendingSignedX, terminal: terminal) else {
             if terminal {
                 clearPending()
                 activeGesture = nil
                 lastTouchRoute = nil
+                lastTouchEndedTimestamp = nil
             }
             return
         }
@@ -781,6 +808,7 @@ final class FormulaScrollView: NSScrollView {
         clearPending()
         activeGesture = terminal ? nil : route
         lastTouchRoute = route
+        lastTouchEndedTimestamp = terminal ? timestamp : nil
         for bufferedEvent in buffered {
             dispatch(bufferedEvent, to: route)
         }
@@ -796,7 +824,7 @@ final class FormulaScrollView: NSScrollView {
                 super.scrollWheel(with: event)
                 return
             }
-            if activeMomentum == .inner && (momentum.contains(.ended) || momentum.contains(.cancelled)) {
+            if validActiveMomentum(at: event.timestamp) == .inner && (momentum.contains(.ended) || momentum.contains(.cancelled)) {
                 resetAllGestureState()
                 super.scrollWheel(with: event)
                 return
@@ -844,7 +872,7 @@ final class FormulaScrollView: NSScrollView {
                 pendingAbsX += dx
                 pendingAbsY += dy
                 pendingSignedX += signedDx
-                resolveUndecidedIfReady(terminal: false)
+                resolveUndecidedIfReady(terminal: false, timestamp: event.timestamp)
                 return
             }
             if phase.contains(.ended) || phase.contains(.cancelled) {
@@ -858,28 +886,50 @@ final class FormulaScrollView: NSScrollView {
                         pendingAbsX += dx
                         pendingAbsY += dy
                         pendingSignedX += signedDx
-                        resolveUndecidedIfReady(terminal: true)
+                        resolveUndecidedIfReady(terminal: true, timestamp: event.timestamp)
                     }
                 case .outer:
                     activeGesture = nil
-                    if isCancelled { lastTouchRoute = nil }
+                    if isCancelled {
+                        lastTouchRoute = nil
+                        lastTouchEndedTimestamp = nil
+                    } else {
+                        lastTouchRoute = .outer
+                        lastTouchEndedTimestamp = event.timestamp
+                    }
                     nextResponder?.scrollWheel(with: event)
                 case .inner:
                     activeGesture = nil
-                    if isCancelled { lastTouchRoute = nil }
+                    if isCancelled {
+                        lastTouchRoute = nil
+                        lastTouchEndedTimestamp = nil
+                    } else {
+                        lastTouchRoute = .inner
+                        lastTouchEndedTimestamp = event.timestamp
+                    }
                     super.scrollWheel(with: event)
                 case nil:
-                    let fallback = lastTouchRoute ?? .outer
-                    if isCancelled { lastTouchRoute = nil }
-                    dispatch(event, to: fallback)
+                    if isCancelled {
+                        let fallback = validLastTouchRoute(at: event.timestamp) ?? .outer
+                        lastTouchRoute = nil
+                        lastTouchEndedTimestamp = nil
+                        dispatch(event, to: fallback)
+                    } else if let route = validLastTouchRoute(at: event.timestamp) {
+                        lastTouchEndedTimestamp = event.timestamp
+                        dispatch(event, to: route)
+                    } else {
+                        lastTouchRoute = nil
+                        lastTouchEndedTimestamp = nil
+                        dispatch(event, to: .outer)
+                    }
                 }
                 return
             }
 
             // .changed / .stationary
             if activeGesture == nil {
+                resetAllGestureState()
                 activeGesture = .undecided
-                clearPending()
             }
             switch activeGesture {
             case .undecided:
@@ -887,7 +937,7 @@ final class FormulaScrollView: NSScrollView {
                 pendingAbsX += dx
                 pendingAbsY += dy
                 pendingSignedX += signedDx
-                resolveUndecidedIfReady(terminal: false)
+                resolveUndecidedIfReady(terminal: false, timestamp: event.timestamp)
             case .outer:
                 nextResponder?.scrollWheel(with: event)
             case .inner:
@@ -898,35 +948,44 @@ final class FormulaScrollView: NSScrollView {
             return
         }
 
-        // 惯性动量阶段：沿用刚结束的接触手势锁轴；若指针在惯性中途移入，再按当前增量判定。
+        // 惯性动量阶段：仅在时间窗内承接刚结束的接触手势；外部惯性中途滑入或陈旧状态直接按当帧增量判定。
         if momentum.contains(.began) {
             let route: GestureRoute
-            if let lastTouchRoute {
-                route = lastTouchRoute
+            if let inherited = validLastTouchRoute(at: event.timestamp) {
+                route = inherited
             } else {
                 route = decideRoute(absX: dx, absY: dy, signedX: signedDx, terminal: true) ?? .outer
             }
+            lastTouchRoute = nil
+            lastTouchEndedTimestamp = nil
             activeMomentum = route
+            lastMomentumTimestamp = event.timestamp
             dispatch(event, to: route)
             return
         }
         if momentum.contains(.ended) || momentum.contains(.cancelled) {
-            let route = activeMomentum ?? lastTouchRoute ?? .outer
+            let route = validActiveMomentum(at: event.timestamp)
+                ?? validLastTouchRoute(at: event.timestamp)
+                ?? .outer
             activeMomentum = nil
+            lastMomentumTimestamp = nil
             lastTouchRoute = nil
+            lastTouchEndedTimestamp = nil
             dispatch(event, to: route)
             return
         }
         let route: GestureRoute
-        if let activeMomentum {
-            route = activeMomentum
-        } else if let lastTouchRoute {
-            route = lastTouchRoute
-            activeMomentum = route
+        if let active = validActiveMomentum(at: event.timestamp) {
+            route = active
         } else {
+            activeMomentum = nil
+            lastMomentumTimestamp = nil
+            lastTouchRoute = nil
+            lastTouchEndedTimestamp = nil
             route = decideRoute(absX: dx, absY: dy, signedX: signedDx, terminal: true) ?? .outer
-            activeMomentum = route
         }
+        activeMomentum = route
+        lastMomentumTimestamp = event.timestamp
         dispatch(event, to: route)
     }
 
