@@ -52,13 +52,10 @@ pub async fn wait_for(timeout_ms: u64, mut predicate: impl FnMut() -> bool) -> b
     }
 }
 
-pub fn capture_widget_png<W: IsA<gtk4::Widget> + IsA<gtk4::Native>>(
+pub fn capture_widget_rgba<W: IsA<gtk4::Widget> + IsA<gtk4::Native>>(
     widget: &W,
-    output_path: &Path,
-) -> Result<(), String> {
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    output_path: Option<&Path>,
+) -> Result<(i32, i32, Vec<u8>), String> {
     let width = widget.width().max(1);
     let height = widget.height().max(1);
     let paintable = gtk4::WidgetPaintable::new(Some(widget));
@@ -71,9 +68,37 @@ pub fn capture_widget_png<W: IsA<gtk4::Widget> + IsA<gtk4::Native>>(
         .ok_or_else(|| "窗口 GskRenderer 不可用".to_string())?;
     let bounds = gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
     let texture = renderer.render_texture(&node, Some(&bounds));
-    texture
-        .save_to_png(output_path)
-        .map_err(|e| format!("保存 PNG 失败：{e}"))?;
+    if let Some(path) = output_path {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        texture
+            .save_to_png(path)
+            .map_err(|e| format!("保存 PNG 失败：{e}"))?;
+    }
+    let tw = texture.width().max(1);
+    let th = texture.height().max(1);
+    let stride = (tw as usize) * 4;
+    let mut bytes = vec![0u8; stride * (th as usize)];
+    texture.download(&mut bytes, stride);
+    Ok((tw, th, bytes))
+}
+
+pub fn count_diff_pixels(a: &[u8], b: &[u8]) -> usize {
+    if a.len() != b.len() {
+        return a.len().max(b.len()) / 4;
+    }
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .filter(|(pa, pb)| pa != pb)
+        .count()
+}
+
+pub fn capture_widget_png<W: IsA<gtk4::Widget> + IsA<gtk4::Native>>(
+    widget: &W,
+    output_path: &Path,
+) -> Result<(), String> {
+    let _ = capture_widget_rgba(widget, Some(output_path))?;
     Ok(())
 }
 
@@ -125,6 +150,13 @@ impl WindowInner {
 
     pub fn capture_window_png(&self, output_path: &Path) -> Result<(), String> {
         capture_widget_png(&self.window, output_path)
+    }
+
+    pub fn capture_window_rgba(
+        &self,
+        output_path: Option<&Path>,
+    ) -> Result<(i32, i32, Vec<u8>), String> {
+        capture_widget_rgba(&self.window, output_path)
     }
 
     pub fn tab_facts(&self, path: &str) -> Option<TabFacts> {
@@ -344,16 +376,17 @@ impl WindowInner {
                 })
                 .collect()
         };
-        let edit_left_margin = tab.edit_view.left_margin();
-        let edit_right_margin = tab.edit_view.right_margin();
         let edit_top_margin = tab.edit_view.top_margin();
         let edit_allocated_width = tab.edit_view.width();
-        let edit_host_w = if edit_allocated_width > 0 {
-            edit_allocated_width
+        let (edit_left_margin, edit_right_margin, edit_column_width) = if edit_allocated_width > 0 {
+            let left = tab.edit_view.left_margin();
+            let right = tab.edit_view.right_margin();
+            (left, right, (edit_allocated_width - left - right).max(0))
         } else {
-            tab.reading_viewport.width()
+            let hint_w = tab.reading_viewport.width();
+            let side = crate::platform::viewport::expected_edit_side_offset(hint_w);
+            (side, side, (hint_w - side * 2).max(0))
         };
-        let edit_column_width = (edit_host_w - edit_left_margin - edit_right_margin).max(0);
         let mut snap = serde_json::json!({
             "found": true,
             "note": note,

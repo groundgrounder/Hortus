@@ -4,7 +4,7 @@
 
 //! L2 全流程自检前半段（A 编辑与原子保存、B 外部冲突与关闭保护、C 查找替换、D 1MiB 大文档）。
 
-use crate::automation::driver::{collect_temp_leftovers, wait_for};
+use crate::automation::driver::{collect_temp_leftovers, count_diff_pixels, wait_for};
 use crate::automation::l2_knowledge_files::run_knowledge_files_and_misc;
 use crate::core::Utf16Mapper;
 use crate::files::operations::count_dir_files;
@@ -154,6 +154,7 @@ async fn run_edit_knowledge_checks(win: &Rc<WindowInner>) -> serde_json::Value {
         ),
     );
     win.restore_or_clear_undo(note);
+    let text_before_insert = win.tab_facts(note).map(|f| f.text).unwrap_or_default();
     let undo_baseline = win
         .state
         .borrow()
@@ -170,20 +171,25 @@ async fn run_edit_knowledge_checks(win: &Rc<WindowInner>) -> serde_json::Value {
             .is_some_and(|tab| tab.edit_state.borrow().text.contains("L2 增量输入标记"))
     })
     .await;
+    let dirty_marker_ready = wait_for(1500, || {
+        win.tab_facts(note)
+            .is_some_and(|f| f.title.starts_with('●'))
+    })
+    .await;
     let session_text_after_typing = win.session_text(note).await.unwrap_or_default();
+    let undo_after_insert = win
+        .state
+        .borrow()
+        .tabs
+        .get(note)
+        .map(|tab| tab.edit_buffer.can_undo())
+        .unwrap_or(false);
     edit.insert("typed_synced".into(), serde_json::json!(typed_synced));
     edit.insert(
         "session_matches_buffer".into(),
         serde_json::json!(session_text_after_typing.contains("L2 增量输入标记")),
     );
-    edit.insert(
-        "dirty_marker".into(),
-        serde_json::json!(
-            win.tab_facts(note)
-                .map(|f| f.title.starts_with('●'))
-                .unwrap_or(false)
-        ),
-    );
+    edit.insert("dirty_marker".into(), serde_json::json!(dirty_marker_ready));
 
     {
         let (buffer, session) = {
@@ -203,17 +209,53 @@ async fn run_edit_knowledge_checks(win: &Rc<WindowInner>) -> serde_json::Value {
             }
         }
     }
+    // 等待真实 260ms 样式重放完成后再检验原生撤销栈是否保持存活
+    glib::timeout_future(Duration::from_millis(340)).await;
     let undo_after_styles = win
         .state
         .borrow()
         .tabs
         .get(note)
         .map(|tab| tab.edit_buffer.can_undo())
-        .unwrap_or(true);
+        .unwrap_or(false);
+    // 打开查找高亮并确认不清空撤销栈
+    win.find_open(false);
+    let find = {
+        win.state
+            .borrow()
+            .tabs
+            .get(note)
+            .map(|tab| tab.find.clone())
+    };
+    if let Some(find) = find {
+        find.set_query("增量输入");
+        glib::timeout_future(Duration::from_millis(120)).await;
+        find.close();
+    }
+    let undo_after_find = win
+        .state
+        .borrow()
+        .tabs
+        .get(note)
+        .map(|tab| tab.edit_buffer.can_undo())
+        .unwrap_or(false);
+    let undo_preserved_before_save =
+        !undo_baseline && undo_after_insert && undo_after_styles && undo_after_find;
     edit.insert(
         "styles_clear_of_undo".into(),
-        serde_json::json!(!undo_after_styles || undo_after_styles == undo_baseline),
+        serde_json::json!(undo_preserved_before_save),
     );
+    edit.insert(
+        "undo_after_styles_and_find".into(),
+        serde_json::json!({
+            "baseline": undo_baseline,
+            "after_insert": undo_after_insert,
+            "after_styles": undo_after_styles,
+            "after_find": undo_after_find,
+            "preserved": undo_preserved_before_save,
+        }),
+    );
+    let _ = &text_before_insert;
 
     let saves_before = win.tab_facts(note).map(|f| f.saves).unwrap_or(0);
     let _ = gtk4::prelude::WidgetExt::activate_action(&win.window, "win.save-note", None);
@@ -385,6 +427,9 @@ async fn run_edit_knowledge_checks(win: &Rc<WindowInner>) -> serde_json::Value {
         "autosave_ms".into(),
         serde_json::json!(autosave_started.elapsed().as_millis() as u64),
     );
+
+    let visual_loop = run_edit_visual_loop(win, note).await;
+    edit.insert("visual_edit_loop".into(), visual_loop);
 
     // L2d-2：验证未保存与已保存编辑内容切回阅读视图后立即刷新预览及大纲。
     if !win.tab_facts(note).is_some_and(|f| f.editing) {
@@ -1315,4 +1360,303 @@ async fn run_edit_knowledge_checks(win: &Rc<WindowInner>) -> serde_json::Value {
     )
     .await;
     serde_json::Value::Object(report)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_edit_visual_loop(win: &Rc<WindowInner>, note: &str) -> serde_json::Value {
+    let media_dir = std::env::var_os("HORTUS_EDIT_VISUAL_DIR").map(PathBuf::from);
+    if !win.tab_facts(note).is_some_and(|f| f.editing) {
+        win.switch_edit_mode();
+        let _ = wait_for(2000, || win.tab_facts(note).is_some_and(|f| f.editing)).await;
+    }
+    let Some((edit_view, edit_buffer, edit_scrolled, content_stack)) =
+        win.state.borrow().tabs.get(note).map(|tab| {
+            (
+                tab.edit_view.clone(),
+                tab.edit_buffer.clone(),
+                tab.edit_scrolled.clone(),
+                tab.content_stack.clone(),
+            )
+        })
+    else {
+        return serde_json::json!({"error": "tab missing"});
+    };
+
+    let capture = |name: &str| -> Vec<u8> {
+        let end = edit_buffer.end_iter();
+        edit_buffer.place_cursor(&end);
+        edit_view.scroll_mark_onscreen(&edit_buffer.get_insert());
+        let path = media_dir.as_ref().map(|d| d.join(name));
+        win.capture_window_rgba(path.as_deref())
+            .map(|(_, _, bytes)| bytes)
+            .unwrap_or_default()
+    };
+
+    let Some(display) = gtk4::gdk::Display::default() else {
+        return serde_json::json!({"error": "display unavailable"});
+    };
+    let clipboard = display.clipboard();
+
+    // 切到末尾并采集粘贴前基线帧
+    {
+        let end = edit_buffer.end_iter();
+        edit_buffer.place_cursor(&end);
+        edit_view.scroll_mark_onscreen(&edit_buffer.get_insert());
+    }
+    glib::timeout_future(Duration::from_millis(120)).await;
+    let frame_before_paste = capture("01-before-paste.png");
+
+    // 1) 单行粘贴
+    clipboard.set_text("\nPASTE_SINGLE_VISIBLE_LINE");
+    edit_buffer.paste_clipboard(&clipboard, None, true);
+    let paste_single_ok = wait_for(3000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| f.text.contains("PASTE_SINGLE_VISIBLE_LINE"))
+    })
+    .await;
+    glib::timeout_future(Duration::from_millis(120)).await;
+    let frame_after_paste_single = capture("02-after-paste-single.png");
+    let diff_paste_single = count_diff_pixels(&frame_before_paste, &frame_after_paste_single);
+
+    // 2) 多行粘贴
+    {
+        let end = edit_buffer.end_iter();
+        edit_buffer.place_cursor(&end);
+    }
+    clipboard.set_text("\nPASTE_MULTI_1\nPASTE_MULTI_2\n");
+    edit_buffer.paste_clipboard(&clipboard, None, true);
+    let paste_multi_ok = wait_for(3000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| f.text.contains("PASTE_MULTI_1\nPASTE_MULTI_2"))
+    })
+    .await;
+
+    // 3) 选区替换粘贴
+    let sel_selected = {
+        let full = edit_buffer
+            .text(&edit_buffer.start_iter(), &edit_buffer.end_iter(), true)
+            .to_string();
+        if let Some(byte) = full.find("PASTE_MULTI_1") {
+            let start_char = full[..byte].chars().count() as i32;
+            let end_char = start_char + "PASTE_MULTI_1".chars().count() as i32;
+            let s = edit_buffer.iter_at_offset(start_char);
+            let e = edit_buffer.iter_at_offset(end_char);
+            edit_buffer.select_range(&s, &e);
+            true
+        } else {
+            false
+        }
+    };
+    clipboard.set_text("PASTE_REPLACED_1");
+    edit_buffer.paste_clipboard(&clipboard, None, true);
+    let paste_replace_ok = sel_selected
+        && wait_for(3000, || {
+            win.tab_facts(note).is_some_and(|f| {
+                f.text.contains("PASTE_REPLACED_1") && !f.text.contains("PASTE_MULTI_1")
+            })
+        })
+        .await;
+
+    // 4) 超长无空格行粘贴 + 等待 >300ms restyle
+    let restyles_before = win.tab_facts(note).map(|f| f.restyles).unwrap_or(0);
+    {
+        let end = edit_buffer.end_iter();
+        edit_buffer.place_cursor(&end);
+    }
+    let long_token = format!("\n{}\n", "W".repeat(960));
+    clipboard.set_text(&long_token);
+    edit_buffer.paste_clipboard(&clipboard, None, true);
+    let paste_long_ok = wait_for(3000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| f.text.contains(&"W".repeat(960)))
+    })
+    .await;
+    let restyle_fired = wait_for(1500, || {
+        win.tab_facts(note)
+            .is_some_and(|f| f.restyles > restyles_before)
+    })
+    .await;
+    glib::timeout_future(Duration::from_millis(120)).await;
+    let frame_after_paste_restyle = capture("03-after-paste-restyle.png");
+
+    let hadj = edit_scrolled.hadjustment();
+    let hadj_after_long_paste = (hadj.value(), hadj.upper(), hadj.page_size());
+    let can_undo_after_restyle = edit_buffer.can_undo();
+    let stack_after_restyle = content_stack
+        .visible_child_name()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+
+    // 5) restyle 后继续键入 -> 像素变化 -> Ctrl+Z 撤销并落盘校验 -> 重做
+    win.insert_into_edit(note, "TYPED_AFTER_RESTYLE_VISIBLE\n");
+    let typed_after_restyle_ok = wait_for(2000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| f.text.contains("TYPED_AFTER_RESTYLE_VISIBLE"))
+    })
+    .await;
+    glib::timeout_future(Duration::from_millis(120)).await;
+    let frame_after_restyle_typing = capture("04-after-restyle-typing.png");
+    let diff_after_restyle_typing =
+        count_diff_pixels(&frame_after_paste_restyle, &frame_after_restyle_typing);
+
+    let can_undo_before_ctrl_z = edit_buffer.can_undo();
+    edit_buffer.undo();
+    let undo_removed_typed = wait_for(2000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| !f.text.contains("TYPED_AFTER_RESTYLE_VISIBLE"))
+    })
+    .await;
+    glib::timeout_future(Duration::from_millis(120)).await;
+    let frame_after_undo = capture("05-after-undo.png");
+    let diff_after_undo = count_diff_pixels(&frame_after_restyle_typing, &frame_after_undo);
+    let session_after_undo = win.session_text(note).await.unwrap_or_default();
+    let saves_before_undo_save = win.tab_facts(note).map(|f| f.saves).unwrap_or(0);
+    win.request_save(note, SaveChoice::Normal, false);
+    let _ = wait_for(6000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| !f.dirty && f.saves > saves_before_undo_save)
+    })
+    .await;
+    let disk_after_undo = win.read_disk_note(note).unwrap_or_default();
+    let undo_synced_disk = undo_removed_typed
+        && !session_after_undo.contains("TYPED_AFTER_RESTYLE_VISIBLE")
+        && disk_after_undo == session_after_undo;
+
+    edit_buffer.redo();
+    let redo_restored_typed = wait_for(2000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| f.text.contains("TYPED_AFTER_RESTYLE_VISIBLE"))
+    })
+    .await;
+
+    // 先保存干净，准备进入真实 1000ms 自动保存 + 2.5s 稳定期闭环
+    let saves_sync = win.tab_facts(note).map(|f| f.saves).unwrap_or(0);
+    win.request_save(note, SaveChoice::Normal, false);
+    let _ = wait_for(6000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| !f.dirty && f.saves > saves_sync)
+    })
+    .await;
+    glib::timeout_future(Duration::from_millis(400)).await;
+
+    // 6) 键入 -> 等待真实 1000ms 自动保存 -> 静待 2.5s（跨双层防抖与 2s 轮询）-> 继续键入并截图像素对比
+    let baseline_facts = win.tab_facts(note).unwrap_or_default();
+    let refreshes_before = baseline_facts.refreshes;
+    let poll_refreshes_before = baseline_facts.poll_refreshes;
+    let saves_before_auto = baseline_facts.saves;
+
+    win.insert_into_edit(note, "\nAUTOSAVE_LOOP_MARKER_VISIBLE\n");
+    let _ = wait_for(2000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| f.dirty && f.text.contains("AUTOSAVE_LOOP_MARKER_VISIBLE"))
+    })
+    .await;
+    glib::timeout_future(Duration::from_millis(120)).await;
+    let _frame_before_autosave = capture("06-before-autosave.png");
+
+    let real_autosave_ok = wait_for(4000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| !f.dirty && f.saves > saves_before_auto)
+    })
+    .await;
+    let can_undo_after_autosave = edit_buffer.can_undo();
+
+    // 跨越 220-520ms+ 双层监听防抖与 2s 磁盘轮询周期
+    glib::timeout_future(Duration::from_millis(2500)).await;
+    let after_settle_facts = win.tab_facts(note).unwrap_or_default();
+    let refreshes_delta = after_settle_facts
+        .refreshes
+        .saturating_sub(refreshes_before);
+    let poll_refreshes_delta = after_settle_facts
+        .poll_refreshes
+        .saturating_sub(poll_refreshes_before);
+    let frame_after_autosave_settle = capture("07-after-autosave-settle.png");
+
+    win.insert_into_edit(note, "POST_AUTOSAVE_VISIBLE_INPUT\n");
+    let post_autosave_synced = wait_for(2000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| f.text.contains("POST_AUTOSAVE_VISIBLE_INPUT"))
+    })
+    .await;
+    glib::timeout_future(Duration::from_millis(150)).await;
+    let frame_after_autosave_typing = capture("08-after-autosave-typing.png");
+    let diff_after_autosave_typing =
+        count_diff_pixels(&frame_after_autosave_settle, &frame_after_autosave_typing);
+
+    let final_hadj = edit_scrolled.hadjustment();
+    let final_facts = win.tab_facts(note).unwrap_or_default();
+    let final_stack = content_stack
+        .visible_child_name()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let can_undo_final = edit_buffer.can_undo();
+
+    // 等自动保存落盘或收尾保存，保证后续 B 阶段处于干净态
+    let saves_fin = final_facts.saves;
+    win.request_save(note, SaveChoice::Normal, false);
+    let _ = wait_for(6000, || {
+        win.tab_facts(note)
+            .is_some_and(|f| !f.dirty && f.saves > saves_fin)
+    })
+    .await;
+
+    serde_json::json!({
+        "paste_single_ok": paste_single_ok,
+        "diff_paste_single_pixels": diff_paste_single,
+        "paste_multi_ok": paste_multi_ok,
+        "paste_replace_ok": paste_replace_ok,
+        "paste_long_ok": paste_long_ok,
+        "restyle_fired": restyle_fired,
+        "stack_after_restyle": stack_after_restyle,
+        "hadj_after_long_paste": {
+            "value": hadj_after_long_paste.0,
+            "upper": hadj_after_long_paste.1,
+            "page_size": hadj_after_long_paste.2,
+            "ok": hadj_after_long_paste.0 == 0.0
+                && (hadj_after_long_paste.2 <= 0.0
+                    || hadj_after_long_paste.1 <= hadj_after_long_paste.2 + 1.0),
+        },
+        "can_undo_after_restyle": can_undo_after_restyle,
+        "typed_after_restyle_ok": typed_after_restyle_ok,
+        "diff_after_restyle_typing_pixels": diff_after_restyle_typing,
+        "can_undo_before_ctrl_z": can_undo_before_ctrl_z,
+        "undo_synced_disk": undo_synced_disk,
+        "diff_after_undo_pixels": diff_after_undo,
+        "redo_restored_typed": redo_restored_typed,
+        "real_autosave_ok": real_autosave_ok,
+        "can_undo_after_autosave": can_undo_after_autosave,
+        "refreshes_delta": refreshes_delta,
+        "poll_refreshes_delta": poll_refreshes_delta,
+        "post_autosave_synced": post_autosave_synced,
+        "diff_after_autosave_typing_pixels": diff_after_autosave_typing,
+        "editing_final": final_facts.editing,
+        "content_stack_final": final_stack,
+        "can_undo_final": can_undo_final,
+        "hadj_final_value": final_hadj.value(),
+        "passed": paste_single_ok
+            && diff_paste_single > 0
+            && paste_multi_ok
+            && paste_replace_ok
+            && paste_long_ok
+            && restyle_fired
+            && stack_after_restyle == "edit"
+            && hadj_after_long_paste.0 == 0.0
+            && can_undo_after_restyle
+            && typed_after_restyle_ok
+            && diff_after_restyle_typing > 0
+            && can_undo_before_ctrl_z
+            && undo_synced_disk
+            && diff_after_undo > 0
+            && redo_restored_typed
+            && real_autosave_ok
+            && can_undo_after_autosave
+            && refreshes_delta == 0
+            && poll_refreshes_delta == 0
+            && post_autosave_synced
+            && diff_after_autosave_typing > 0
+            && final_facts.editing
+            && final_stack == "edit"
+            && can_undo_final
+            && final_hadj.value() == 0.0,
+    })
 }
