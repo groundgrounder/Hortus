@@ -252,3 +252,77 @@ fn style_patches_reconstruct_full_analysis_after_400_seeded_edits() {
         );
     }
 }
+
+#[test]
+fn tab_nested_lists_mark_only_real_markers_without_consuming_tabs_or_newlines() {
+    for bullet in ['-', '*', '+'] {
+        let source = format!(
+            "{bullet} 制表一级\n\t{bullet} 制表二级\n\t\t{bullet} 制表三级\n\t\t\t{bullet} 制表四级\n"
+        );
+        let spans = markdown::analyze(&source);
+        let markers: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.kind == Kind::Marker)
+            .map(|s| &source[s.bytes.clone()])
+            .collect();
+        let expected_marker = format!("{bullet} ");
+        assert_eq!(markers, vec![expected_marker.as_str(); 4], "{source:?}");
+        for label in ["制表一级", "制表二级", "制表三级", "制表四级"] {
+            let start = source.find(label).unwrap();
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| s.kind == Kind::UnorderedList && s.bytes.start == start),
+                "缺少 UnorderedList 起点 {label}: {spans:?}"
+            );
+        }
+    }
+
+    let ordered = "1. 制表有序一\n\t1. 制表有序二\n\t2. 制表有序二之二\n\t\t1) 制表有序三\n\t\t\t1. 制表有序四\n";
+    let ordered_spans = markdown::analyze(ordered);
+    let ordered_markers: Vec<&str> = ordered_spans
+        .iter()
+        .filter(|s| s.kind == Kind::Marker)
+        .map(|s| &ordered[s.bytes.clone()])
+        .collect();
+    assert_eq!(ordered_markers, vec!["1. ", "1. ", "2. ", "1) ", "1. "]);
+    for label in [
+        "制表有序一",
+        "制表有序二",
+        "制表有序二之二",
+        "制表有序三",
+        "制表有序四",
+    ] {
+        let start = ordered.find(label).unwrap();
+        assert!(
+            ordered_spans
+                .iter()
+                .any(|s| s.kind == Kind::OrderedList && s.bytes.start == start),
+            "缺少 OrderedList 起点 {label}: {ordered_spans:?}"
+        );
+    }
+
+    let tasks = "- [ ] 一级任务\n\t- [x] 二级任务\n\t\t- [X] 三级任务\n";
+    let task_spans = markdown::analyze(tasks);
+    for span in task_spans.iter().filter(|s| s.kind == Kind::Marker) {
+        let slice = &tasks[span.bytes.clone()];
+        assert!(
+            !slice.contains(['\r', '\n', '\t']),
+            "Marker 不应包含换行或容器 Tab: {slice:?}"
+        );
+    }
+    let task_markers: Vec<&str> = task_spans
+        .iter()
+        .filter(|s| s.kind == Kind::Task)
+        .map(|s| &tasks[s.bytes.clone()])
+        .collect();
+    assert_eq!(task_markers, vec!["[ ]", "[x]", "[X]"]);
+
+    let crlf_mixed = "- 一级\r\n  \t- 二级\r\n\t\t- 三级\r\n";
+    let crlf_markers: Vec<&str> = markdown::analyze(crlf_mixed)
+        .into_iter()
+        .filter(|s| s.kind == Kind::Marker)
+        .map(|s| &crlf_mixed[s.bytes])
+        .collect();
+    assert_eq!(crlf_markers, vec!["- ", "- ", "- "]);
+}

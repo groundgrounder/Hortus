@@ -416,20 +416,41 @@ fn analyze_into(
             Event::Start(Tag::Item) => {
                 // Item 范围包含顶层允许的 1–3 个前导空格；嵌套项的外层缩进
                 // 不在该范围内。把语法缩进与无序标记一起交给阅读投影。
-                let indent = source.bytes().take_while(|b| *b == b' ').count();
-                let leading = if matches!(source.as_bytes().get(indent), Some(b'-' | b'+' | b'*')) {
-                    indent
+                // 当 pulldown-cmark 把前导换行或 Tab 缩进纳入 Item 范围时，
+                // 跳过该前导空白定位真实列表符，避免把换行或容器 Tab 标成 Marker。
+                let leading_ws = source
+                    .bytes()
+                    .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                    .count();
+                let item_offset = if source[..leading_ws]
+                    .bytes()
+                    .any(|b| matches!(b, b'\r' | b'\n' | b'\t'))
+                {
+                    leading_ws
                 } else {
                     0
                 };
-                let n = source.bytes().take_while(|b| b.is_ascii_digit()).count();
-                let marker = if n > 0 && matches!(source.as_bytes().get(n), Some(b'.' | b')')) {
+                let item_start = r.start + item_offset;
+                let item_source = &source[item_offset..];
+                let indent = item_source.bytes().take_while(|b| *b == b' ').count();
+                let leading =
+                    if matches!(item_source.as_bytes().get(indent), Some(b'-' | b'+' | b'*')) {
+                        indent
+                    } else {
+                        0
+                    };
+                let n = item_source
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                let marker = if n > 0 && matches!(item_source.as_bytes().get(n), Some(b'.' | b')'))
+                {
                     n + 1
                 } else {
-                    leading + 1
+                    (leading + 1).min(item_source.len())
                 };
                 let prefix = marker
-                    + source[marker..]
+                    + item_source[marker..]
                         .bytes()
                         .take_while(|b| matches!(b, b' ' | b'\t'))
                         .count();
@@ -440,11 +461,11 @@ fn analyze_into(
                     } else {
                         Kind::UnorderedList
                     },
-                    r.start + prefix..r.end,
+                    item_start + prefix..r.end,
                 );
-                push(spans, Kind::Marker, r.start..r.start + prefix);
+                push(spans, Kind::Marker, item_start..item_start + prefix);
                 if math {
-                    let line_start = line_start(text, r.start);
+                    let line_start = line_start(text, item_start);
                     let columns = |value: &str| {
                         value.chars().fold(0, |column, c| {
                             if c == '\t' {
@@ -454,11 +475,11 @@ fn analyze_into(
                             }
                         })
                     };
-                    let empty_marker = source[prefix..].starts_with(['\n', '\r']);
-                    let target = columns(&text[line_start..r.start + prefix])
+                    let empty_marker = item_source[prefix..].starts_with(['\n', '\r']);
+                    let target = columns(&text[line_start..item_start + prefix])
                         + usize::from(empty_marker && prefix == marker);
-                    let mut offset = r.start;
-                    for (index, line) in split_lines_inclusive(source).enumerate() {
+                    let mut offset = item_start;
+                    for (index, line) in split_lines_inclusive(item_source).enumerate() {
                         if index > 0 {
                             let mut column = 0;
                             let count = line

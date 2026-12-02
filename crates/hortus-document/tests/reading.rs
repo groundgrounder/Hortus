@@ -544,3 +544,102 @@ fn blocks_keep_original_utf16_ranges_across_blank_lines_and_unicode() {
     assert!(title_block.source.start == model.blocks[0].source.end);
     assert_eq!(title_block.content.text.trim(), "标题");
 }
+
+#[test]
+fn tab_nested_unordered_ordered_and_task_lists_preserve_tabs_newlines_and_utf16_mapping() {
+    let mut cases: Vec<(String, String, Vec<&str>)> = Vec::new();
+    for bullet in ['-', '*', '+'] {
+        cases.push((
+            format!(
+                "{bullet} 制表一级😀\n\t{bullet} 制表二级\n\t\t{bullet} 制表三级\n\t\t\t{bullet} 制表四级\n"
+            ),
+            "• 制表一级😀\n\t• 制表二级\n\t\t• 制表三级\n\t\t\t• 制表四级\n".into(),
+            vec!["制表一级😀", "制表二级", "制表三级", "制表四级"],
+        ));
+    }
+    cases.push((
+        "1. 有序一级😀\n\t1. 有序二级\n\t2. 有序二之二\n\t\t1) 有序三级\n\t\t\t1. 有序四级\n"
+            .into(),
+        "1. 有序一级😀\n\t1. 有序二级\n\t2. 有序二之二\n\t\t1) 有序三级\n\t\t\t1. 有序四级\n"
+            .into(),
+        vec![
+            "有序一级😀",
+            "有序二级",
+            "有序二之二",
+            "有序三级",
+            "有序四级",
+        ],
+    ));
+    cases.push((
+        "- [ ] 任务一级😀\n\t- [x] 任务二级\n\t\t- [X] 任务三级\n".into(),
+        "☐  任务一级😀\n\t☑  任务二级\n\t\t☑  任务三级\n".into(),
+        vec!["任务一级😀", "任务二级", "任务三级"],
+    ));
+    cases.push((
+        "- 混合一级\r\n  \t- 混合二级\r\n\t\t- 混合三级\r\n".into(),
+        "• 混合一级\r\n  \t• 混合二级\r\n\t\t• 混合三级\r\n".into(),
+        vec!["混合一级", "混合二级", "混合三级"],
+    ));
+
+    for (source, expected, tokens) in cases {
+        let mut cache = Cache::default();
+        let model = cache.model(&source, false);
+        let rendered: String = model
+            .blocks
+            .iter()
+            .map(|b| b.content.text.as_str())
+            .collect();
+        assert_eq!(rendered, expected, "{source:?}");
+        assert_same_rendering(&model, &Cache::default().model(&source, false));
+
+        let source_utf16: Vec<u16> = source.encode_utf16().collect();
+        for block in &model.blocks {
+            let source_len = block.source.len();
+            let mut display_end = 0;
+            for run in &block.content.runs {
+                assert_eq!(run.display.start, display_end);
+                assert!(run.source.start <= run.source.end && run.source.end <= source_len);
+                display_end = run.display.end;
+            }
+            assert_eq!(display_end, block.content.text.encode_utf16().count());
+        }
+
+        for token in tokens {
+            let mut matched = false;
+            for block in &model.blocks {
+                if let Some(byte_pos) = block.content.text.find(token) {
+                    let disp_start = block.content.text[..byte_pos].encode_utf16().count();
+                    let token_len16 = token.encode_utf16().count();
+                    let run = block
+                        .content
+                        .runs
+                        .iter()
+                        .find(|r| r.display.start <= disp_start && disp_start < r.display.end)
+                        .expect("应找到覆盖正文的 display run");
+                    assert_eq!(run.display.len(), run.source.len());
+                    let offset_in_run = disp_start - run.display.start;
+                    let src_start = block.source.start + run.source.start + offset_in_run;
+                    let mapped =
+                        String::from_utf16(&source_utf16[src_start..src_start + token_len16])
+                            .unwrap();
+                    assert_eq!(mapped, token, "UTF-16 映射错位: {source:?}");
+                    matched = true;
+                }
+            }
+            assert!(matched, "阅读输出缺少正文 {token:?}: {rendered:?}");
+        }
+    }
+
+    // Tab 嵌套列表项内含多行块级数学公式时，续行缩进应被正确识别与剥离。
+    let math_source = "- 外层\n\t- $$\n\t  x^2=1\n\t  $$\n";
+    let model = Document::new(math_source).reading(false).unwrap();
+    let formulas: Vec<_> = model.blocks.iter().flat_map(|b| &b.content.math).collect();
+    assert_eq!(formulas.len(), 1);
+    assert_eq!(formulas[0].display_source, "$$\nx^2=1\n$$");
+    let rendered: String = model
+        .blocks
+        .iter()
+        .map(|b| b.content.text.as_str())
+        .collect();
+    assert_eq!(rendered, "• 外层\n\t• \u{fffc}\n");
+}
