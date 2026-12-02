@@ -35,23 +35,29 @@ struct StyledSourceTests {
             }
             return rects
         }
-        let original = positions(), applications = f.coordinator.styling.applications
+        struct LineBand: Equatable { let x, y, height: CGFloat }
+        func verticalGeometry(_ rects: [CGRect]) -> [LineBand] {
+            rects.map { LineBand(x: $0.minX, y: $0.minY, height: $0.height) }
+        }
+        let original = positions(), originalVertical = verticalGeometry(original), applications = f.coordinator.styling.applications
         view.setSelectedRange(NSRange(location: 0, length: 0))
         var steps = 0
         while view.selectedRange().location < view.sourceUTF16Length && steps < 500 {
             let before = view.selectedRange()
             view.moveDown(nil); view.layoutSubtreeIfNeeded()
-            #expect(positions() == original)
+            // 编辑态按行实时预览会在活动行展开标记符改变水平行宽，但每行纵向坐标与行高必须保持零抖动。
+            #expect(verticalGeometry(positions()) == originalVertical)
             steps += 1
             if view.selectedRange() == before { view.moveToEndOfDocument(nil) }
         }
         while view.selectedRange().location > 0 && steps < 1000 {
             let before = view.selectedRange()
             view.moveUp(nil); view.layoutSubtreeIfNeeded()
-            #expect(positions() == original)
+            #expect(verticalGeometry(positions()) == originalVertical)
             steps += 1
             if view.selectedRange() == before { view.moveToBeginningOfDocument(nil) }
         }
+        #expect(positions() == original)
         #expect(f.coordinator.styling.applications == applications)
         #expect(!f.document.dirty)
         #expect(view.undoManager?.canUndo != true)
