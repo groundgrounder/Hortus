@@ -39,6 +39,17 @@ pub fn effective_reading_column_width(viewport_w: i32, max_w: Option<i32>) -> (i
     (col_w, side_offset)
 }
 
+/// 按宿主实际宽度计算源码编辑区左右留白，保证正文列宽不低于 120px 且不超过 920px。
+pub fn expected_edit_side_offset(width: i32) -> i32 {
+    if width <= 0 {
+        return 0;
+    }
+    let (_, raw_side_offset) =
+        effective_reading_column_width(width, Some(READING_COLUMN_MAX_WIDTH));
+    let max_side_offset = (width - 120).max(0) / 2;
+    raw_side_offset.min(max_side_offset)
+}
+
 type WidthCallback = Rc<dyn Fn(i32)>;
 
 mod imp {
@@ -48,16 +59,13 @@ mod imp {
         pub child: RefCell<Option<gtk4::Widget>>,
         pub max_content_width: Cell<i32>,
         pub horizontal_padding: Cell<i32>,
-        pub last_viewport_w: Cell<i32>,
         pub last_allocated_w: Cell<i32>,
         pub settled_w: Cell<i32>,
         pub resize_alloc_count: Cell<u32>,
         pub reflow_count: Cell<u32>,
-        pub viewport_idle_source: RefCell<Option<glib::SourceId>>,
         pub idle_source: RefCell<Option<glib::SourceId>>,
         pub debounce_source: RefCell<Option<glib::SourceId>>,
         pub on_relayout: RefCell<Option<WidthCallback>>,
-        pub on_viewport_width: RefCell<Option<WidthCallback>>,
     }
 
     impl Default for HortusReadingViewport {
@@ -66,16 +74,13 @@ mod imp {
                 child: RefCell::new(None),
                 max_content_width: Cell::new(READING_COLUMN_MAX_WIDTH),
                 horizontal_padding: Cell::new(H_PADDING_WIDE * 2),
-                last_viewport_w: Cell::new(0),
                 last_allocated_w: Cell::new(0),
                 settled_w: Cell::new(0),
                 resize_alloc_count: Cell::new(0),
                 reflow_count: Cell::new(0),
-                viewport_idle_source: RefCell::new(None),
                 idle_source: RefCell::new(None),
                 debounce_source: RefCell::new(None),
                 on_relayout: RefCell::new(None),
-                on_viewport_width: RefCell::new(None),
             }
         }
     }
@@ -89,9 +94,6 @@ mod imp {
 
     impl ObjectImpl for HortusReadingViewport {
         fn dispose(&self) {
-            if let Some(src) = self.viewport_idle_source.borrow_mut().take() {
-                src.remove();
-            }
             if let Some(src) = self.idle_source.borrow_mut().take() {
                 src.remove();
             }
@@ -99,7 +101,6 @@ mod imp {
                 src.remove();
             }
             *self.on_relayout.borrow_mut() = None;
-            *self.on_viewport_width.borrow_mut() = None;
             let old = self.child.borrow_mut().take();
             if let Some(child) = old {
                 child.unparent();
@@ -156,10 +157,6 @@ mod imp {
                 child.allocate(col_w, height, baseline, Some(transform));
             }
             let avail_w = col_w.max(MIN_VIEWPORT_WIDTH);
-            if width > 0 && self.last_viewport_w.get() != width {
-                self.last_viewport_w.set(width);
-                self.schedule_viewport_width_callback();
-            }
             if self.last_allocated_w.get() != avail_w {
                 self.last_allocated_w.set(avail_w);
                 self.resize_alloc_count
@@ -170,31 +167,6 @@ mod imp {
     }
 
     impl HortusReadingViewport {
-        fn schedule_viewport_width_callback(&self) {
-            if let Some(src) = self.viewport_idle_source.borrow_mut().take() {
-                src.remove();
-            }
-            let weak = self.obj().downgrade();
-            let id = glib::idle_add_local_once(move || {
-                let Some(obj) = weak.upgrade() else { return };
-                let imp = obj.imp();
-                imp.viewport_idle_source.borrow_mut().take();
-                let last_vp_w = imp.last_viewport_w.get();
-                let vp_w = if last_vp_w > 0 {
-                    last_vp_w
-                } else {
-                    obj.width()
-                };
-                let cb = imp.on_viewport_width.borrow().clone();
-                if let Some(cb) = cb
-                    && vp_w > 0
-                {
-                    cb(vp_w);
-                }
-            });
-            *self.viewport_idle_source.borrow_mut() = Some(id);
-        }
-
         fn cancel_pending(&self) {
             if let Some(src) = self.idle_source.borrow_mut().take() {
                 src.remove();
@@ -285,10 +257,6 @@ impl HortusReadingViewport {
         *self.imp().on_relayout.borrow_mut() = Some(Rc::new(cb));
     }
 
-    pub fn connect_viewport_width(&self, cb: impl Fn(i32) + 'static) {
-        *self.imp().on_viewport_width.borrow_mut() = Some(Rc::new(cb));
-    }
-
     pub fn set_max_content_width(&self, max_w: Option<i32>) {
         let normalized = max_w.filter(|&w| w > 0).unwrap_or(0);
         let imp = self.imp();
@@ -332,9 +300,6 @@ impl HortusReadingViewport {
 
     pub fn clear_timers(&self) {
         let imp = self.imp();
-        if let Some(src) = imp.viewport_idle_source.borrow_mut().take() {
-            src.remove();
-        }
         if let Some(src) = imp.idle_source.borrow_mut().take() {
             src.remove();
         }
@@ -342,7 +307,68 @@ impl HortusReadingViewport {
             src.remove();
         }
         *imp.on_relayout.borrow_mut() = None;
-        *imp.on_viewport_width.borrow_mut() = None;
+    }
+}
+
+mod edit_layout_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct HortusEditLayout;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for HortusEditLayout {
+        const NAME: &'static str = "HortusEditLayout";
+        type Type = super::HortusEditLayout;
+        type ParentType = gtk4::LayoutManager;
+    }
+
+    impl ObjectImpl for HortusEditLayout {}
+
+    impl LayoutManagerImpl for HortusEditLayout {
+        fn request_mode(&self, widget: &gtk4::Widget) -> gtk4::SizeRequestMode {
+            widget
+                .first_child()
+                .map(|c| c.request_mode())
+                .unwrap_or(gtk4::SizeRequestMode::ConstantSize)
+        }
+
+        fn measure(
+            &self,
+            widget: &gtk4::Widget,
+            orientation: gtk4::Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            let Some(child) = widget.first_child() else {
+                return (0, 0, -1, -1);
+            };
+            if !child.should_layout() {
+                return (0, 0, -1, -1);
+            }
+            child.measure(orientation, for_size)
+        }
+
+        fn allocate(&self, widget: &gtk4::Widget, width: i32, height: i32, baseline: i32) {
+            if let Some(child) = widget.first_child()
+                && child.should_layout()
+            {
+                child.allocate(width, height, baseline, None);
+            }
+            if let Some(host) = widget.downcast_ref::<super::HortusEditHost>() {
+                host.on_allocated(width);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct HortusEditLayout(ObjectSubclass<edit_layout_imp::HortusEditLayout>)
+        @extends gtk4::LayoutManager;
+}
+
+impl HortusEditLayout {
+    fn new() -> Self {
+        glib::Object::new()
     }
 }
 
@@ -353,6 +379,8 @@ mod edit_imp {
     pub struct HortusEditHost {
         pub child: RefCell<Option<gtk4::Widget>>,
         pub edit_view: RefCell<Option<glib::WeakRef<gtk4::TextView>>>,
+        pub margin_guards: RefCell<Vec<(glib::WeakRef<gtk4::TextView>, glib::SignalHandlerId)>>,
+        pub hadj_guard: RefCell<Option<(glib::WeakRef<gtk4::Adjustment>, glib::SignalHandlerId)>>,
         pub last_width: Cell<i32>,
         pub idle_source: RefCell<Option<glib::SourceId>>,
     }
@@ -365,9 +393,24 @@ mod edit_imp {
     }
 
     impl ObjectImpl for HortusEditHost {
+        fn constructed(&self) {
+            self.parent_constructed();
+            self.obj().set_layout_manager(Some(HortusEditLayout::new()));
+        }
+
         fn dispose(&self) {
             if let Some(src) = self.idle_source.borrow_mut().take() {
                 src.remove();
+            }
+            for (weak_view, handler_id) in self.margin_guards.borrow_mut().drain(..) {
+                if let Some(view) = weak_view.upgrade() {
+                    view.disconnect(handler_id);
+                }
+            }
+            if let Some((weak_adj, handler_id)) = self.hadj_guard.borrow_mut().take()
+                && let Some(adj) = weak_adj.upgrade()
+            {
+                adj.disconnect(handler_id);
             }
             *self.edit_view.borrow_mut() = None;
             if let Some(child) = self.child.borrow_mut().take() {
@@ -377,43 +420,31 @@ mod edit_imp {
     }
 
     impl WidgetImpl for HortusEditHost {
-        fn request_mode(&self) -> gtk4::SizeRequestMode {
+        fn focus(&self, direction: gtk4::DirectionType) -> bool {
             self.child
                 .borrow()
                 .as_ref()
-                .map(|c| c.request_mode())
-                .unwrap_or(gtk4::SizeRequestMode::ConstantSize)
+                .is_some_and(|child| child.child_focus(direction))
         }
 
-        fn measure(&self, orientation: gtk4::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
-            let child = self.child.borrow().clone();
-            let Some(child) = child else {
-                return (0, 0, -1, -1);
-            };
-            let (min, nat, min_base, nat_base) = child.measure(orientation, for_size);
-            if orientation == gtk4::Orientation::Horizontal {
-                // 避免缩窗瞬间旧居中边距 (255*2) 暂时顶破 AdwToastOverlay 最小宽度预算。
-                let safe_min = min.clamp(0, MIN_VIEWPORT_WIDTH);
-                (safe_min, nat.max(safe_min), min_base, nat_base)
-            } else {
-                (min, nat, min_base, nat_base)
+        fn grab_focus(&self) -> bool {
+            if let Some(view) = self
+                .edit_view
+                .borrow()
+                .as_ref()
+                .and_then(glib::WeakRef::upgrade)
+            {
+                return view.grab_focus();
             }
-        }
-
-        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
-            let child = self.child.borrow().clone();
-            if let Some(child) = child {
-                child.allocate(width, height, baseline, None);
-            }
-            if width > 0 && self.last_width.get() != width {
-                self.last_width.set(width);
-                self.schedule_margin_sync();
-            }
+            self.child
+                .borrow()
+                .as_ref()
+                .is_some_and(gtk4::prelude::WidgetExt::grab_focus)
         }
     }
 
     impl HortusEditHost {
-        fn schedule_margin_sync(&self) {
+        pub(super) fn schedule_margin_sync(&self) {
             if let Some(src) = self.idle_source.borrow_mut().take() {
                 src.remove();
             }
@@ -421,9 +452,9 @@ mod edit_imp {
             let id = glib::idle_add_local_once(move || {
                 let Some(obj) = weak.upgrade() else { return };
                 obj.imp().idle_source.borrow_mut().take();
-                let last_w = obj.imp().last_width.get();
-                let w = if last_w > 0 { last_w } else { obj.width() };
-                obj.sync_margins_for_width(w);
+                let w = obj.width();
+                let effective = if w > 0 { w } else { obj.imp().last_width.get() };
+                obj.sync_margins_for_width(effective);
             });
             *self.idle_source.borrow_mut() = Some(id);
         }
@@ -431,7 +462,8 @@ mod edit_imp {
 }
 
 glib::wrapper! {
-    /// 轻量编辑视图外包容器：保持 `edit_scrolled` 原生虚拟滚动，同步 `edit_view` 居中列宽留白。
+    /// 轻量编辑视图外包容器：采用标准 `BinLayout` 保持 `edit_scrolled` 原生虚拟滚动，
+    /// 并独占按宿主真实宽度同步 `edit_view` 居中列宽留白与水平滚动归零。
     pub struct HortusEditHost(ObjectSubclass<edit_imp::HortusEditHost>)
         @extends gtk4::Widget,
         @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
@@ -451,8 +483,37 @@ impl HortusEditHost {
         obj
     }
 
+    pub(super) fn on_allocated(&self, width: i32) {
+        if width <= 0 {
+            return;
+        }
+        let imp = self.imp();
+        let expected = expected_edit_side_offset(width);
+        let margins_stale = imp
+            .edit_view
+            .borrow()
+            .as_ref()
+            .and_then(glib::WeakRef::upgrade)
+            .is_some_and(|view| view.left_margin() != expected || view.right_margin() != expected);
+        let hadj_drifted = imp
+            .child
+            .borrow()
+            .as_ref()
+            .and_then(|c| c.downcast_ref::<gtk4::ScrolledWindow>())
+            .is_some_and(|s| s.hadjustment().value().abs() > 0.01);
+        if imp.last_width.get() != width || margins_stale || hadj_drifted {
+            imp.last_width.set(width);
+            imp.schedule_margin_sync();
+        }
+    }
+
     pub fn set_child(&self, child: Option<&impl IsA<gtk4::Widget>>) {
         let imp = self.imp();
+        if let Some((weak_adj, handler_id)) = imp.hadj_guard.borrow_mut().take()
+            && let Some(adj) = weak_adj.upgrade()
+        {
+            adj.disconnect(handler_id);
+        }
         let old = imp.child.borrow_mut().take();
         if let Some(old_child) = old {
             old_child.unparent();
@@ -460,22 +521,83 @@ impl HortusEditHost {
         if let Some(child) = child {
             let widget: gtk4::Widget = child.clone().upcast();
             widget.set_parent(self);
+            if let Some(scrolled) = widget.downcast_ref::<gtk4::ScrolledWindow>() {
+                let hadj = scrolled.hadjustment();
+                if hadj.value().abs() > 0.01 {
+                    hadj.set_value(0.0);
+                }
+                let weak_hadj = hadj.downgrade();
+                let handler_id = hadj.connect_value_changed(move |adj| {
+                    if adj.value().abs() > 0.01 {
+                        adj.set_value(0.0);
+                    }
+                });
+                *imp.hadj_guard.borrow_mut() = Some((weak_hadj, handler_id));
+            }
             *imp.child.borrow_mut() = Some(widget);
         }
     }
 
     pub fn set_edit_view(&self, view: Option<&gtk4::TextView>) {
-        *self.imp().edit_view.borrow_mut() = view.map(glib::object::ObjectExt::downgrade);
+        let imp = self.imp();
+        for (weak_view, handler_id) in imp.margin_guards.borrow_mut().drain(..) {
+            if let Some(old_view) = weak_view.upgrade() {
+                old_view.disconnect(handler_id);
+            }
+        }
+        *imp.edit_view.borrow_mut() = view.map(glib::object::ObjectExt::downgrade);
+        if let Some(view) = view {
+            let mut guards = imp.margin_guards.borrow_mut();
+            let weak_host_l = self.downgrade();
+            let id_l = view.connect_left_margin_notify(move |v| {
+                let Some(host) = weak_host_l.upgrade() else {
+                    return;
+                };
+                let w = host.width();
+                let real_w = if w > 0 {
+                    w
+                } else {
+                    host.imp().last_width.get()
+                };
+                if real_w > 0 && v.left_margin() != expected_edit_side_offset(real_w) {
+                    host.imp().schedule_margin_sync();
+                }
+            });
+            guards.push((view.downgrade(), id_l));
+
+            let weak_host_r = self.downgrade();
+            let id_r = view.connect_right_margin_notify(move |v| {
+                let Some(host) = weak_host_r.upgrade() else {
+                    return;
+                };
+                let w = host.width();
+                let real_w = if w > 0 {
+                    w
+                } else {
+                    host.imp().last_width.get()
+                };
+                if real_w > 0 && v.right_margin() != expected_edit_side_offset(real_w) {
+                    host.imp().schedule_margin_sync();
+                }
+            });
+            guards.push((view.downgrade(), id_r));
+        }
     }
 
-    pub fn sync_margins_for_width(&self, width: i32) {
-        if width <= 0 {
+    pub fn sync_margins_for_width(&self, hint_width: i32) {
+        let real_w = {
+            let w = self.width();
+            if w > 0 {
+                w
+            } else {
+                self.imp().last_width.get()
+            }
+        };
+        let effective_w = if real_w > 0 { real_w } else { hint_width };
+        if effective_w <= 0 {
             return;
         }
-        let (_, raw_side_offset) =
-            effective_reading_column_width(width, Some(READING_COLUMN_MAX_WIDTH));
-        let max_side_offset = (width - 120).max(0) / 2;
-        let side_offset = raw_side_offset.min(max_side_offset);
+        let side_offset = expected_edit_side_offset(effective_w);
         let Some(view) = self
             .imp()
             .edit_view
@@ -494,7 +616,19 @@ impl HortusEditHost {
             view.set_right_margin(side_offset);
             changed = true;
         }
-        if changed || view.measure(gtk4::Orientation::Horizontal, -1).0 > width {
+        if let Some(scrolled) = self
+            .imp()
+            .child
+            .borrow()
+            .as_ref()
+            .and_then(|c| c.downcast_ref::<gtk4::ScrolledWindow>())
+        {
+            let hadj = scrolled.hadjustment();
+            if hadj.value().abs() > 0.01 {
+                hadj.set_value(0.0);
+            }
+        }
+        if changed || view.measure(gtk4::Orientation::Horizontal, -1).0 > effective_w {
             view.queue_resize();
             if let Some(child) = self.imp().child.borrow().as_ref() {
                 child.queue_resize();
@@ -507,6 +641,16 @@ impl HortusEditHost {
         let imp = self.imp();
         if let Some(src) = imp.idle_source.borrow_mut().take() {
             src.remove();
+        }
+        for (weak_view, handler_id) in imp.margin_guards.borrow_mut().drain(..) {
+            if let Some(view) = weak_view.upgrade() {
+                view.disconnect(handler_id);
+            }
+        }
+        if let Some((weak_adj, handler_id)) = imp.hadj_guard.borrow_mut().take()
+            && let Some(adj) = weak_adj.upgrade()
+        {
+            adj.disconnect(handler_id);
         }
         *imp.edit_view.borrow_mut() = None;
     }
@@ -648,6 +792,8 @@ mod tests {
         host.set_child(Some(&scrolled));
         host.set_edit_view(Some(&edit_view));
 
+        let _ = host.measure(gtk4::Orientation::Horizontal, -1);
+        let _ = host.measure(gtk4::Orientation::Vertical, 1440);
         host.allocate(1440, 800, -1, None);
         let ctx = glib::MainContext::default();
         while ctx.pending() {
@@ -660,6 +806,8 @@ mod tests {
             READING_COLUMN_MAX_WIDTH
         );
 
+        let _ = host.measure(gtk4::Orientation::Horizontal, -1);
+        let _ = host.measure(gtk4::Orientation::Vertical, 700);
         host.allocate(700, 800, -1, None);
         while ctx.pending() {
             ctx.iteration(false);
@@ -672,6 +820,8 @@ mod tests {
         );
 
         // 极窄平铺窗口：钳制 side_offset <= ((width - 120).max(0)) / 2，保证正文列宽 >= 120
+        let _ = host.measure(gtk4::Orientation::Horizontal, -1);
+        let _ = host.measure(gtk4::Orientation::Vertical, 140);
         host.allocate(140, 800, -1, None);
         while ctx.pending() {
             ctx.iteration(false);
@@ -689,6 +839,130 @@ mod tests {
         drop(scrolled);
         drop(host);
         assert!(weak_host.upgrade().is_none(), "HortusEditHost cycle leaked");
+        assert!(weak_view.upgrade().is_none(), "TextView cycle leaked");
+    }
+
+    #[test]
+    fn edit_host_rejects_stale_width_and_keeps_hadj_zero_across_resizes_and_long_line() {
+        if !crate::platform::style::ensure_gtk_test_thread() {
+            return;
+        }
+        let ctx = glib::MainContext::default();
+        let flush = || {
+            for _ in 0..8 {
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            }
+        };
+
+        let host = HortusEditHost::new();
+        let edit_view = gtk4::TextView::builder()
+            .wrap_mode(gtk4::WrapMode::WordChar)
+            .editable(true)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        let long_line = format!(
+            "# Heading\n\nIntro paragraph.\n\n{}\n\nTail line.\n",
+            "X".repeat(2000)
+        );
+        edit_view.buffer().set_text(&long_line);
+        let scrolled = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::External)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&edit_view)
+            .build();
+        host.set_child(Some(&scrolled));
+        host.set_edit_view(Some(&edit_view));
+
+        let win = gtk4::Window::builder()
+            .default_width(1440)
+            .default_height(600)
+            .child(&host)
+            .build();
+        gtk4::prelude::WidgetExt::realize(&win);
+
+        // 模拟宽屏阅读 -> 快速切编辑 -> 窄窗分配 (1440 -> 640 -> 360 -> 1440)
+        for &target_w in &[1440, 640, 360, 1440] {
+            let (min_w, _, _, _) = host.measure(gtk4::Orientation::Horizontal, -1);
+            let _ = host.measure(gtk4::Orientation::Vertical, target_w);
+            assert!(
+                min_w <= target_w,
+                "HortusEditHost min_w={min_w} exceeded target_w={target_w}"
+            );
+            host.allocate(target_w, 600, -1, None);
+            flush();
+
+            // 模拟来自旧阅读视口的过期宽度覆写：已有实宽时必须被拒绝
+            host.sync_margins_for_width(1440);
+            flush();
+
+            let expected = expected_edit_side_offset(target_w);
+            assert_eq!(edit_view.left_margin(), expected, "w={target_w}");
+            assert_eq!(edit_view.right_margin(), expected, "w={target_w}");
+            assert!(
+                target_w - edit_view.left_margin() - edit_view.right_margin()
+                    <= READING_COLUMN_MAX_WIDTH
+            );
+
+            // 模拟恶意残留 460px 边距后以相同宽度重新 allocate：不得因等宽而跳过校正
+            if target_w == 640 {
+                edit_view.set_left_margin(460);
+                edit_view.set_right_margin(460);
+                let _ = host.measure(gtk4::Orientation::Horizontal, -1);
+                let _ = host.measure(gtk4::Orientation::Vertical, 640);
+                host.allocate(640, 600, -1, None);
+                flush();
+                assert_eq!(edit_view.left_margin(), expected);
+                assert_eq!(edit_view.right_margin(), expected);
+            }
+
+            let hadj = scrolled.hadjustment();
+            assert_eq!(hadj.value(), 0.0, "hadj value drifted at w={target_w}");
+            if hadj.page_size() > 0.0 {
+                assert!(
+                    hadj.upper() <= hadj.page_size() + 1.0,
+                    "hadj upper {} > page_size {} at w={target_w}",
+                    hadj.upper(),
+                    hadj.page_size()
+                );
+            }
+
+            let start = edit_view.buffer().start_iter();
+            edit_view.buffer().place_cursor(&start);
+            let visible = edit_view.visible_rect();
+            let loc = edit_view.iter_location(&start);
+            if visible.width() > 0 && visible.height() > 0 {
+                assert!(
+                    loc.x() >= visible.x() && loc.x() < visible.x() + visible.width(),
+                    "cursor x={} outside visible [{}, {}) at w={target_w}",
+                    loc.x(),
+                    visible.x(),
+                    visible.x() + visible.width()
+                );
+            }
+        }
+
+        let weak_host = host.downgrade();
+        let weak_scrolled = scrolled.downgrade();
+        let weak_view = edit_view.downgrade();
+        win.set_child(None::<&gtk4::Widget>);
+        win.destroy();
+        host.clear_timers();
+        host.set_child(None::<&gtk4::Widget>);
+        scrolled.set_child(None::<&gtk4::Widget>);
+        drop(edit_view);
+        drop(scrolled);
+        drop(host);
+        flush();
+        assert!(weak_host.upgrade().is_none(), "HortusEditHost cycle leaked");
+        assert!(
+            weak_scrolled.upgrade().is_none(),
+            "ScrolledWindow cycle leaked"
+        );
         assert!(weak_view.upgrade().is_none(), "TextView cycle leaked");
     }
 

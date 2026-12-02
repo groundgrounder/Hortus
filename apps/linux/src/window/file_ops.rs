@@ -21,23 +21,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl WindowInner {
-    pub fn maybe_refresh_tab(self: &Rc<Self>, path: &str) {
-        let (session, should_refresh) = {
-            let st = self.state.borrow();
-            let Some(tab) = st.tabs.get(path) else {
-                return;
-            };
-            let edit = tab.edit_state.borrow();
-            let recent = edit
-                .last_saved_at
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
-            (tab.session.clone(), !edit.save_inflight && !recent)
-        };
-        if session.is_some() && should_refresh {
-            self.refresh_document_tab(path);
-        }
-    }
-
     pub fn handle_vault_batches(self: &Rc<Self>, batches: &[TreeBatch]) {
         let mut changed = Vec::new();
         for batch in batches {
@@ -83,11 +66,19 @@ impl WindowInner {
 
     pub fn process_file_changes(self: &Rc<Self>, paths: &[String]) {
         let mut seen = HashSet::new();
+        let mut any_external = false;
         for path in paths {
             if !seen.insert(path.as_str()) {
                 continue;
             }
-            self.maybe_refresh_tab(path);
+            let is_open = self.state.borrow().tabs.contains_key(path);
+            if is_open {
+                if self.maybe_refresh_tab(path) {
+                    any_external = true;
+                }
+            } else {
+                any_external = true;
+            }
         }
         let (open_paths, vault_root) = {
             let st = self.state.borrow();
@@ -100,11 +91,13 @@ impl WindowInner {
             let missing = vault_root
                 .as_deref()
                 .is_some_and(|root| !root.is_empty() && !Path::new(root).join(&rel).exists());
-            if missing {
-                self.maybe_refresh_tab(&rel);
+            if missing && self.maybe_refresh_tab(&rel) {
+                any_external = true;
             }
         }
-        self.refresh_knowledge_after_write();
+        if any_external {
+            self.refresh_knowledge_after_write();
+        }
     }
 
     pub fn install_tree_context_menu(self: &Rc<Self>) {

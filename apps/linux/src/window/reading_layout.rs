@@ -473,7 +473,7 @@ impl WindowInner {
             return;
         };
         let target = f64::from(avail_w).max(260.0);
-        let (loaded, editing, current, viewport, edit_host) = {
+        let (loaded, editing, current, viewport) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(&path) else {
                 return;
@@ -483,15 +483,8 @@ impl WindowInner {
                 tab.editing,
                 tab.layout_width,
                 tab.reading_viewport.clone(),
-                tab.edit_host.clone(),
             )
         };
-        if !editing {
-            let vp_w = viewport.width();
-            if vp_w > 0 {
-                edit_host.sync_margins_for_width(vp_w);
-            }
-        }
         if !loaded || editing {
             return;
         }
@@ -509,7 +502,7 @@ impl WindowInner {
         let Some(path) = self.active_tab_path() else {
             return;
         };
-        let (loaded, editing, current, alloc_w, viewport, edit_host) = {
+        let (loaded, editing, current, alloc_w, viewport) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(&path) else {
                 return;
@@ -520,15 +513,8 @@ impl WindowInner {
                 tab.layout_width,
                 tab.reading_viewport.last_allocated_width(),
                 tab.reading_viewport.clone(),
-                tab.edit_host.clone(),
             )
         };
-        if !editing {
-            let vp_w = viewport.width();
-            if vp_w > 0 {
-                edit_host.sync_margins_for_width(vp_w);
-            }
-        }
         if !loaded || editing || alloc_w <= 240 {
             return;
         }
@@ -599,10 +585,10 @@ impl WindowInner {
             vp_w,
         )) = mapper_u16
         {
-            let sync_w = if vp_w > 0 {
-                vp_w
-            } else if edit_host.width() > 0 {
+            let sync_w = if edit_host.width() > 0 {
                 edit_host.width()
+            } else if vp_w > 0 {
+                vp_w
             } else {
                 self.reading_viewport_width_hint()
             };
@@ -699,10 +685,10 @@ impl WindowInner {
             )
         };
         if new_editing {
-            let sync_w = if vp_w > 0 {
-                vp_w
-            } else if edit_host.width() > 0 {
+            let sync_w = if edit_host.width() > 0 {
                 edit_host.width()
+            } else if vp_w > 0 {
+                vp_w
             } else {
                 self.reading_viewport_width_hint()
             };

@@ -4,6 +4,7 @@
 
 //! 每标签独立文档会话状态：增量编辑同步、世代防竞态与定时器管理。
 
+use crate::editor::save_sync::DiskStamp;
 use gtk4::glib;
 use hortus_ffi::{DocumentIssue, SaveChoice};
 use std::time::Instant;
@@ -33,12 +34,17 @@ pub struct EditState {
     pub last_style_micros: u64,
     pub load_style_micros: u64,
     pub last_saved_at: Option<Instant>,
+    pub last_saved_stamp: Option<DiskStamp>,
     pub refreshes: u32,
     #[allow(dead_code)]
     pub deferred_refreshes: u32,
     pub poll_refreshes: u32,
     pub last_refresh_issue: Option<DocumentIssue>,
-    pub disk_stamp: Option<(u64, u128)>,
+    pub disk_stamp: Option<DiskStamp>,
+    pub last_applied_runs: Vec<(usize, usize, u32)>,
+    pub note_edited_pending: bool,
+    pub note_edited_source: Option<glib::SourceId>,
+    pub rendered_notice: Option<(DocumentIssue, String)>,
     pub restyle_source: Option<glib::SourceId>,
     pub autosave_source: Option<glib::SourceId>,
     pub checkpoint_source: Option<glib::SourceId>,
@@ -69,11 +75,16 @@ impl EditState {
             last_style_micros: 0,
             load_style_micros: 0,
             last_saved_at: None,
+            last_saved_stamp: None,
             refreshes: 0,
             deferred_refreshes: 0,
             poll_refreshes: 0,
             last_refresh_issue: None,
             disk_stamp: None,
+            last_applied_runs: Vec::new(),
+            note_edited_pending: false,
+            note_edited_source: None,
+            rendered_notice: None,
             restyle_source: None,
             autosave_source: None,
             checkpoint_source: None,
@@ -81,6 +92,10 @@ impl EditState {
     }
 
     pub fn cancel_timers(&mut self) {
+        self.note_edited_pending = false;
+        if let Some(id) = self.note_edited_source.take() {
+            id.remove();
+        }
         if let Some(id) = self.restyle_source.take() {
             id.remove();
         }

@@ -233,6 +233,59 @@ impl WindowInner {
         });
     }
 
+    pub fn maybe_refresh_tab(self: &Rc<Self>, path: &str) -> bool {
+        let vault_root = {
+            let st = self.state.borrow();
+            match st.tabs.get(path) {
+                Some(tab) if !tab.vault_root.is_empty() => tab.vault_root.clone(),
+                Some(_) => st.vault_root().unwrap_or_default(),
+                None => return false,
+            }
+        };
+        let current = (!vault_root.is_empty())
+            .then(|| crate::editor::save_sync::read_disk_stamp(&vault_root, path))
+            .flatten();
+        self.maybe_refresh_tab_with_stamp(path, current, false)
+    }
+
+    pub fn maybe_refresh_tab_with_stamp(
+        self: &Rc<Self>,
+        path: &str,
+        current_stamp: Option<crate::editor::save_sync::DiskStamp>,
+        from_poll: bool,
+    ) -> bool {
+        let should_refresh = {
+            let st = self.state.borrow();
+            let Some(tab) = st.tabs.get(path) else {
+                return false;
+            };
+            if tab.session.is_none() || !tab.source_loaded {
+                return false;
+            }
+            let mut edit = tab.edit_state.borrow_mut();
+            let refresh = crate::editor::save_sync::should_refresh_for_stamp(
+                edit.save_inflight,
+                edit.last_saved_stamp,
+                current_stamp,
+            );
+            if !refresh {
+                if current_stamp.is_some() && edit.last_saved_stamp == current_stamp {
+                    edit.disk_stamp = current_stamp;
+                }
+                false
+            } else {
+                if from_poll {
+                    edit.poll_refreshes += 1;
+                }
+                true
+            }
+        };
+        if should_refresh {
+            self.refresh_document_tab(path);
+        }
+        should_refresh
+    }
+
     pub fn start_disk_poll_timer(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         let source_id = glib::timeout_add_seconds_local(2, move || {
@@ -271,40 +324,24 @@ impl WindowInner {
                     return;
                 }
                 for (path, current) in stamps {
-                    let (known, loaded) = {
+                    let (known, issue, loaded) = {
                         let st = win.state.borrow();
                         let Some(tab) = st.tabs.get(&path) else {
                             continue;
                         };
+                        let edit = tab.edit_state.borrow();
                         (
-                            tab.edit_state.borrow().disk_stamp,
+                            edit.disk_stamp,
+                            edit.issue,
                             tab.source_loaded && tab.session.is_some(),
                         )
                     };
                     if !loaded {
                         continue;
                     }
-                    let changed = match (known, current) {
-                        (Some(known), Some(current)) => known != current,
-                        (Some(_), None) => true,
-                        _ => false,
-                    };
-                    if changed {
-                        let counted = {
-                            let st = win.state.borrow();
-                            match st.tabs.get(&path) {
-                                Some(tab) => {
-                                    tab.edit_state.borrow_mut().poll_refreshes += 1;
-                                    true
-                                }
-                                None => false,
-                            }
-                        };
-                        if counted {
-                            win.refresh_document_tab(&path);
-                        }
-                    }
-                    if current.is_some() {
+                    if crate::editor::save_sync::poll_detected_disk_change(known, current, issue) {
+                        win.maybe_refresh_tab_with_stamp(&path, current, true);
+                    } else if known.is_none() && current.is_some() {
                         let st = win.state.borrow();
                         if let Some(tab) = st.tabs.get(&path) {
                             let mut edit = tab.edit_state.borrow_mut();

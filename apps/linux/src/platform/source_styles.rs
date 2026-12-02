@@ -119,6 +119,9 @@ impl MaskTagSet {
     }
 }
 
+/// 标记新插入字符区间的源码标签状态未知，下次差量更新时需先剥离其旧源码标签。
+const DIRTY_MASK: u32 = u32::MAX;
+
 fn apply_cached(
     buffer: &gtk4::TextBuffer,
     tag: &Option<gtk4::TextTag>,
@@ -128,6 +131,202 @@ fn apply_cached(
     if let Some(tag) = tag {
         buffer.apply_tag(tag, s, e);
     }
+}
+
+fn remove_cached(
+    buffer: &gtk4::TextBuffer,
+    tag: &Option<gtk4::TextTag>,
+    s: &gtk4::TextIter,
+    e: &gtk4::TextIter,
+) {
+    if let Some(tag) = tag {
+        buffer.remove_tag(tag, s, e);
+    }
+}
+
+impl MaskTagSet {
+    /// 仅移除源码语义标签，绝不触碰 `find_match` / `find_current` 等非源码标签。
+    pub fn remove_all_source_tags(
+        &self,
+        buffer: &gtk4::TextBuffer,
+        s: &gtk4::TextIter,
+        e: &gtk4::TextIter,
+    ) {
+        for tag in self.heading.iter().skip(1) {
+            remove_cached(buffer, tag, s, e);
+        }
+        remove_cached(buffer, &self.marker, s, e);
+        remove_cached(buffer, &self.strong, s, e);
+        remove_cached(buffer, &self.emphasis, s, e);
+        remove_cached(buffer, &self.strike, s, e);
+        remove_cached(buffer, &self.code, s, e);
+        remove_cached(buffer, &self.codeblock, s, e);
+        remove_cached(buffer, &self.quote_block, s, e);
+        remove_cached(buffer, &self.link, s, e);
+        remove_cached(buffer, &self.unresolved_link, s, e);
+        remove_cached(buffer, &self.tag, s, e);
+        remove_cached(buffer, &self.highlight, s, e);
+        remove_cached(buffer, &self.comment, s, e);
+        remove_cached(buffer, &self.callout, s, e);
+        remove_cached(buffer, &self.callout_block, s, e);
+        remove_cached(buffer, &self.frontmatter, s, e);
+        remove_cached(buffer, &self.task, s, e);
+    }
+}
+
+/// 按预解析标签集合仅对 `prev_mask -> next_mask` 发生变化的源码标签执行移除与施加。
+fn update_mask_tags_delta(
+    buffer: &gtk4::TextBuffer,
+    tags: &MaskTagSet,
+    s: &gtk4::TextIter,
+    e: &gtk4::TextIter,
+    prev_mask: u32,
+    next_mask: u32,
+) {
+    let prev_h = (prev_mask >> 24) & 0xff;
+    let next_h = (next_mask >> 24) & 0xff;
+    if prev_h != next_h {
+        if (1..=6).contains(&prev_h) {
+            remove_cached(buffer, &tags.heading[prev_h as usize], s, e);
+        }
+        if (1..=6).contains(&next_h) {
+            apply_cached(buffer, &tags.heading[next_h as usize], s, e);
+        }
+    }
+
+    let sync_flag = |bit: u32, tag: &Option<gtk4::TextTag>| {
+        let prev_on = prev_mask & bit != 0;
+        let next_on = next_mask & bit != 0;
+        if prev_on != next_on {
+            if prev_on {
+                remove_cached(buffer, tag, s, e);
+            } else {
+                apply_cached(buffer, tag, s, e);
+            }
+        }
+    };
+
+    sync_flag(1, &tags.marker);
+    sync_flag(2, &tags.strong);
+    sync_flag(4, &tags.emphasis);
+    sync_flag(8, &tags.strike);
+    sync_flag(16, &tags.code);
+    sync_flag(32 | 65536, &tags.codeblock);
+    sync_flag(64, &tags.quote_block);
+
+    let prev_link = (prev_mask & 128) != 0 && (prev_mask & (1 << 19)) == 0;
+    let next_link = (next_mask & 128) != 0 && (next_mask & (1 << 19)) == 0;
+    if prev_link != next_link {
+        if prev_link {
+            remove_cached(buffer, &tags.link, s, e);
+        } else {
+            apply_cached(buffer, &tags.link, s, e);
+        }
+    }
+    let prev_unresolved = (prev_mask & 128) != 0 && (prev_mask & (1 << 19)) != 0;
+    let next_unresolved = (next_mask & 128) != 0 && (next_mask & (1 << 19)) != 0;
+    if prev_unresolved != next_unresolved {
+        if prev_unresolved {
+            remove_cached(buffer, &tags.unresolved_link, s, e);
+        } else {
+            apply_cached(buffer, &tags.unresolved_link, s, e);
+        }
+    }
+
+    sync_flag(512 | 8192, &tags.tag);
+    sync_flag(1024, &tags.highlight);
+    sync_flag(2048, &tags.comment);
+
+    let prev_callout = prev_mask & 4096 != 0;
+    let next_callout = next_mask & 4096 != 0;
+    if prev_callout != next_callout {
+        if prev_callout {
+            remove_cached(buffer, &tags.callout, s, e);
+            remove_cached(buffer, &tags.callout_block, s, e);
+        } else {
+            apply_cached(buffer, &tags.callout, s, e);
+            apply_cached(buffer, &tags.callout_block, s, e);
+        }
+    }
+
+    sync_flag(16384, &tags.frontmatter);
+    sync_flag(131072, &tags.task);
+}
+
+fn push_merged_run(out: &mut Vec<(usize, usize, u32)>, start: usize, end: usize, mask: u32) {
+    if end <= start || mask == 0 {
+        return;
+    }
+    match out.last_mut() {
+        Some((_, last_end, last_mask)) if *last_end == start && *last_mask == mask => {
+            *last_end = end;
+        }
+        _ => out.push((start, end, mask)),
+    }
+}
+
+/// 文本插入后同步平移已缓存的样式区间，并把新插入区间标为待清理，
+/// 避免未变更段落因整体偏移被误判为需要重贴标签。
+pub fn shift_applied_runs_for_insert(
+    runs: &mut Vec<(usize, usize, u32)>,
+    pos: usize,
+    inserted_chars: usize,
+) {
+    if inserted_chars == 0 {
+        return;
+    }
+    let mut out = Vec::with_capacity(runs.len() + 2);
+    let mut dirty_inserted = false;
+    for (s, e, m) in runs.drain(..) {
+        if e <= pos {
+            push_merged_run(&mut out, s, e, m);
+        } else if s >= pos {
+            if !dirty_inserted {
+                push_merged_run(&mut out, pos, pos + inserted_chars, DIRTY_MASK);
+                dirty_inserted = true;
+            }
+            push_merged_run(&mut out, s + inserted_chars, e + inserted_chars, m);
+        } else {
+            push_merged_run(&mut out, s, pos, m);
+            if !dirty_inserted {
+                push_merged_run(&mut out, pos, pos + inserted_chars, DIRTY_MASK);
+                dirty_inserted = true;
+            }
+            push_merged_run(&mut out, pos + inserted_chars, e + inserted_chars, m);
+        }
+    }
+    if !dirty_inserted {
+        push_merged_run(&mut out, pos, pos + inserted_chars, DIRTY_MASK);
+    }
+    *runs = out;
+}
+
+/// 文本删除后同步裁剪并左移已缓存的样式区间。
+pub fn shift_applied_runs_for_delete(
+    runs: &mut Vec<(usize, usize, u32)>,
+    del_start: usize,
+    del_end: usize,
+) {
+    if del_end <= del_start {
+        return;
+    }
+    let del_len = del_end - del_start;
+    let mut out = Vec::with_capacity(runs.len());
+    for (s, e, m) in runs.drain(..) {
+        if e <= del_start {
+            push_merged_run(&mut out, s, e, m);
+        } else if s >= del_end {
+            push_merged_run(&mut out, s - del_len, e - del_len, m);
+        } else {
+            if s < del_start {
+                push_merged_run(&mut out, s, del_start, m);
+            }
+            if e > del_end {
+                push_merged_run(&mut out, del_start, e - del_len, m);
+            }
+        }
+    }
+    *runs = out;
 }
 
 /// 按预解析标签集合应用语义 mask；与按名称版本行为一致，但无逐段名称查表。
@@ -191,12 +390,14 @@ pub fn apply_mask_tags_cached(
     }
 }
 
+#[cfg(test)]
 pub fn apply_source_styles(buffer: &gtk4::TextBuffer, text: &str, packed_runs: &[u8]) {
     let mapper = Utf16Mapper::new(text);
     apply_source_styles_with(buffer, &mapper, packed_runs);
 }
 
-/// 复用已构建的 `Utf16Mapper` 重放样式；样式与标签变更包裹在不可撤销动作中，绝不进入原生撤销栈。
+/// 复用已构建的 `Utf16Mapper` 重放样式；仅操作源码标签且不清空 GTK 原生撤销栈。
+#[cfg(any(test, feature = "automation"))]
 pub fn apply_source_styles_with(
     buffer: &gtk4::TextBuffer,
     mapper: &Utf16Mapper,
@@ -205,7 +406,8 @@ pub fn apply_source_styles_with(
     let _ = apply_source_styles_timed(buffer, mapper, packed_runs);
 }
 
-/// 同上，但返回 `(映射+合并耗时, 标签应用耗时)` 的微秒值。
+/// 无缓存全量重放样式（仅剥离源码标签，绝不调用全缓冲 `remove_all_tags` 或清空撤销栈）。
+#[cfg(any(test, feature = "automation"))]
 pub fn apply_source_styles_timed(
     buffer: &gtk4::TextBuffer,
     mapper: &Utf16Mapper,
@@ -216,33 +418,138 @@ pub fn apply_source_styles_timed(
     let plan_micros = plan_started.elapsed().as_micros() as u64;
 
     let tag_started = std::time::Instant::now();
-    buffer.begin_irreversible_action();
-    {
-        let start = buffer.start_iter();
-        let end = buffer.end_iter();
-        buffer.remove_all_tags(&start, &end);
-        let total = buffer.char_count() as usize;
-        let tags = MaskTagSet::new(&buffer.tag_table());
-        let mut cursor = buffer.start_iter();
-        let mut cursor_offset = 0usize;
-        for (char_start, char_end, mask) in merged {
-            let char_start = char_start.min(total);
-            let char_end = char_end.min(total);
-            if char_end <= char_start {
-                continue;
-            }
-            if char_start < cursor_offset {
-                cursor = buffer.iter_at_offset(char_start as i32);
-            } else {
-                let _ = cursor.forward_chars((char_start - cursor_offset) as i32);
-            }
-            cursor_offset = char_start;
-            let mut end_iter = cursor;
-            let _ = end_iter.forward_chars((char_end - char_start) as i32);
-            apply_mask_tags_cached(buffer, &tags, &cursor, &end_iter, mask);
+    let total = buffer.char_count().max(0) as usize;
+    let tags = MaskTagSet::new(&buffer.tag_table());
+    let start = buffer.start_iter();
+    let end = buffer.end_iter();
+    tags.remove_all_source_tags(buffer, &start, &end);
+    let mut cursor = buffer.start_iter();
+    let mut cursor_offset = 0usize;
+    for (char_start, char_end, mask) in merged {
+        let char_start = char_start.min(total);
+        let char_end = char_end.min(total);
+        if char_end <= char_start {
+            continue;
+        }
+        if char_start < cursor_offset {
+            cursor = buffer.iter_at_offset(char_start as i32);
+        } else if char_start > cursor_offset {
+            let _ = cursor.forward_chars((char_start - cursor_offset) as i32);
+        }
+        cursor_offset = char_start;
+        let mut end_iter = cursor;
+        let _ = end_iter.forward_chars((char_end - char_start) as i32);
+        apply_mask_tags_cached(buffer, &tags, &cursor, &end_iter, mask);
+    }
+    (plan_micros, tag_started.elapsed().as_micros() as u64)
+}
+
+/// 局部差量重放源码样式：仅对 `mask` 实际变化的字符区间移除旧源码标签并施加新源码标签，
+/// 完全不触碰未变化段落与查找高亮标签，且绝不清空 GTK 原生撤销栈。
+pub fn apply_source_styles_diff_timed(
+    buffer: &gtk4::TextBuffer,
+    mapper: &Utf16Mapper,
+    packed_runs: &[u8],
+    prev_runs: &mut Vec<(usize, usize, u32)>,
+) -> (u64, u64) {
+    let plan_started = std::time::Instant::now();
+    let total = buffer.char_count().max(0) as usize;
+    let mut next_runs = Vec::new();
+    for (s, e, m) in merge_source_runs(mapper, packed_runs) {
+        let s = s.min(total);
+        let e = e.min(total);
+        if e > s && m != 0 {
+            push_merged_run(&mut next_runs, s, e, m);
         }
     }
-    buffer.end_irreversible_action();
+    let plan_micros = plan_started.elapsed().as_micros() as u64;
+
+    let tag_started = std::time::Instant::now();
+    let tags = MaskTagSet::new(&buffer.tag_table());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut pos = 0usize;
+    let mut cursor = buffer.start_iter();
+    let mut cursor_offset = 0usize;
+
+    while i < prev_runs.len() || j < next_runs.len() {
+        while i < prev_runs.len() && prev_runs[i].1.min(total) <= pos {
+            i += 1;
+        }
+        while j < next_runs.len() && next_runs[j].1 <= pos {
+            j += 1;
+        }
+        if i >= prev_runs.len() && j >= next_runs.len() {
+            break;
+        }
+        let ps = if i < prev_runs.len() {
+            prev_runs[i].0.min(total)
+        } else {
+            total
+        };
+        let pe = if i < prev_runs.len() {
+            prev_runs[i].1.min(total)
+        } else {
+            total
+        };
+        let ns = if j < next_runs.len() {
+            next_runs[j].0
+        } else {
+            total
+        };
+        let ne = if j < next_runs.len() {
+            next_runs[j].1
+        } else {
+            total
+        };
+
+        if pos < ps && pos < ns {
+            pos = ps.min(ns);
+            continue;
+        }
+
+        let prev_active = i < prev_runs.len() && ps <= pos && pos < pe;
+        let next_active = j < next_runs.len() && ns <= pos && pos < ne;
+        let prev_mask = if prev_active { prev_runs[i].2 } else { 0 };
+        let next_mask = if next_active { next_runs[j].2 } else { 0 };
+
+        let mut seg_end = total;
+        if prev_active {
+            seg_end = seg_end.min(pe);
+        } else if i < prev_runs.len() && ps > pos {
+            seg_end = seg_end.min(ps);
+        }
+        if next_active {
+            seg_end = seg_end.min(ne);
+        } else if j < next_runs.len() && ns > pos {
+            seg_end = seg_end.min(ns);
+        }
+        if seg_end <= pos {
+            break;
+        }
+
+        if prev_mask != next_mask {
+            if pos < cursor_offset {
+                cursor = buffer.iter_at_offset(pos as i32);
+            } else if pos > cursor_offset {
+                let _ = cursor.forward_chars((pos - cursor_offset) as i32);
+            }
+            cursor_offset = pos;
+            let mut end_iter = cursor;
+            let _ = end_iter.forward_chars((seg_end - pos) as i32);
+            if prev_mask == DIRTY_MASK {
+                tags.remove_all_source_tags(buffer, &cursor, &end_iter);
+                if next_mask != 0 {
+                    apply_mask_tags_cached(buffer, &tags, &cursor, &end_iter, next_mask);
+                }
+            } else {
+                update_mask_tags_delta(buffer, &tags, &cursor, &end_iter, prev_mask, next_mask);
+            }
+        }
+        pos = seg_end;
+    }
+
+    *prev_runs = next_runs;
     (plan_micros, tag_started.elapsed().as_micros() as u64)
 }
 
@@ -409,5 +716,203 @@ mod tests {
             let expected_tag = table.lookup(&format!("h{lvl}")).unwrap();
             assert!(s.has_tag(&expected_tag), "cached h{lvl} missing");
         }
+    }
+
+    fn encode_run(buf: &mut Vec<u8>, start_u16: u64, len_u16: u64, mask: u32) {
+        buf.extend_from_slice(&start_u16.to_le_bytes());
+        buf.extend_from_slice(&len_u16.to_le_bytes());
+        buf.extend_from_slice(&mask.to_le_bytes());
+    }
+
+    #[test]
+    fn source_styles_and_find_tags_preserve_native_undo_stack() {
+        if !crate::platform::style::ensure_gtk_test_thread() {
+            return;
+        }
+        use crate::platform::style::create_edit_tag_table;
+
+        let table = create_edit_tag_table();
+        let buffer = gtk4::TextBuffer::new(Some(&table));
+        buffer.set_enable_undo(true);
+        buffer.set_text("# Title\n\nBody\n");
+        buffer.set_enable_undo(false);
+        buffer.set_enable_undo(true);
+
+        buffer.begin_user_action();
+        let mut end = buffer.end_iter();
+        buffer.insert(&mut end, "Added line\n");
+        buffer.end_user_action();
+        assert!(buffer.can_undo(), "user edit must populate undo stack");
+
+        let text = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+            .to_string();
+        let mapper = Utf16Mapper::new(&text);
+        let mut packed = Vec::new();
+        encode_run(&mut packed, 0, 2, (1u32 << 24) | 1);
+        encode_run(&mut packed, 2, 6, 1u32 << 24);
+        let mut prev_runs = Vec::new();
+        let _ = apply_source_styles_diff_timed(&buffer, &mapper, &packed, &mut prev_runs);
+        let _ = apply_source_styles_timed(&buffer, &mapper, &packed);
+
+        let s = buffer.iter_at_offset(9);
+        let e = buffer.iter_at_offset(13);
+        buffer.apply_tag_by_name("find_match", &s, &e);
+        assert!(
+            buffer.can_undo(),
+            "source style replay and find highlights must never clear undo stack"
+        );
+
+        buffer.undo();
+        let after_undo = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+            .to_string();
+        assert_eq!(after_undo, "# Title\n\nBody\n");
+        assert!(buffer.can_redo());
+
+        buffer.redo();
+        let after_redo = buffer
+            .text(&buffer.start_iter(), &buffer.end_iter(), true)
+            .to_string();
+        assert_eq!(after_redo, "# Title\n\nBody\nAdded line\n");
+    }
+
+    #[test]
+    fn diff_styles_clears_removed_heading_marker_completely() {
+        if !crate::platform::style::ensure_gtk_test_thread() {
+            return;
+        }
+        use crate::platform::style::create_edit_tag_table;
+
+        let table = create_edit_tag_table();
+        let buffer = gtk4::TextBuffer::new(Some(&table));
+        let initial = "# Heading\n\nBody\n";
+        buffer.set_text(initial);
+
+        let mut packed = Vec::new();
+        encode_run(&mut packed, 0, 2, (1u32 << 24) | 1);
+        encode_run(&mut packed, 2, 8, 1u32 << 24);
+
+        let mut prev_runs = Vec::new();
+        let mapper1 = Utf16Mapper::new(initial);
+        let _ = apply_source_styles_diff_timed(&buffer, &mapper1, &packed, &mut prev_runs);
+        let h1 = table.lookup("h1").unwrap();
+        let marker = table.lookup("marker").unwrap();
+        assert!(buffer.iter_at_offset(0).has_tag(&h1));
+        assert!(buffer.iter_at_offset(0).has_tag(&marker));
+        assert!(buffer.iter_at_offset(3).has_tag(&h1));
+
+        let mut s = buffer.iter_at_offset(0);
+        let mut e = buffer.iter_at_offset(2);
+        buffer.delete(&mut s, &mut e);
+        shift_applied_runs_for_delete(&mut prev_runs, 0, 2);
+
+        let after_text = "Heading\n\nBody\n";
+        let mapper2 = Utf16Mapper::new(after_text);
+        let _ = apply_source_styles_diff_timed(&buffer, &mapper2, &[], &mut prev_runs);
+
+        for off in 0..7 {
+            let it = buffer.iter_at_offset(off);
+            assert!(!it.has_tag(&h1), "stale h1 tag remained at offset {off}");
+            assert!(
+                !it.has_tag(&marker),
+                "stale marker tag remained at offset {off}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_styles_does_not_touch_unchanged_first_paragraph_or_find_tags() {
+        if !crate::platform::style::ensure_gtk_test_thread() {
+            return;
+        }
+        use crate::platform::style::create_edit_tag_table;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let table = create_edit_tag_table();
+        let buffer = gtk4::TextBuffer::new(Some(&table));
+        let mut text = String::new();
+        let mut packed1 = Vec::new();
+        let mut u16_pos = 0u64;
+        for idx in 1..=200 {
+            let para = format!("## Para {idx}\n\nBody line {idx} with **bold** target.\n\n");
+            let head_len = format!("## Para {idx}\n").encode_utf16().count() as u64;
+            encode_run(&mut packed1, u16_pos, 3, (2u32 << 24) | 1);
+            encode_run(&mut packed1, u16_pos + 3, head_len - 3, 2u32 << 24);
+            let bold_rel = para.find("**bold**").unwrap();
+            let bold_u16 = para[..bold_rel].encode_utf16().count() as u64;
+            encode_run(&mut packed1, u16_pos + bold_u16, 8, 2);
+            u16_pos += para.encode_utf16().count() as u64;
+            text.push_str(&para);
+        }
+        let p1_end = text.find("## Para 2").unwrap() as i32;
+        buffer.set_text(&text);
+
+        let mut prev_runs = Vec::new();
+        let mapper1 = Utf16Mapper::new(&text);
+        let _ = apply_source_styles_diff_timed(&buffer, &mapper1, &packed1, &mut prev_runs);
+
+        // 在第 1 段打上查找高亮标签，确认差量重放绝不清除或触碰第 1 段
+        let fm_start = buffer.iter_at_offset(15);
+        let fm_end = buffer.iter_at_offset(20);
+        let fc_start = buffer.iter_at_offset(21);
+        let fc_end = buffer.iter_at_offset(27);
+        buffer.apply_tag_by_name("find_match", &fm_start, &fm_end);
+        buffer.apply_tag_by_name("find_current", &fc_start, &fc_end);
+
+        let p1_tag_mutations = Rc::new(Cell::new(0u32));
+        {
+            let m = Rc::clone(&p1_tag_mutations);
+            buffer.connect_apply_tag(move |_, _, s, e| {
+                if s.offset() < p1_end && e.offset() > 0 {
+                    m.set(m.get() + 1);
+                }
+            });
+        }
+        {
+            let m = Rc::clone(&p1_tag_mutations);
+            buffer.connect_remove_tag(move |_, _, s, e| {
+                if s.offset() < p1_end && e.offset() > 0 {
+                    m.set(m.get() + 1);
+                }
+            });
+        }
+
+        // 编辑第 200 段末尾，追加一段 **tail**
+        let insert_char_pos = buffer.char_count() as usize;
+        let tail = "**tail**\n";
+        let mut end = buffer.end_iter();
+        buffer.insert(&mut end, tail);
+        shift_applied_runs_for_insert(&mut prev_runs, insert_char_pos, tail.chars().count());
+        let mut packed2 = packed1;
+        encode_run(&mut packed2, u16_pos, 8, 2);
+        text.push_str(tail);
+
+        let mapper2 = Utf16Mapper::new(&text);
+        let _ = apply_source_styles_diff_timed(&buffer, &mapper2, &packed2, &mut prev_runs);
+
+        assert_eq!(
+            p1_tag_mutations.get(),
+            0,
+            "editing paragraph 200 must not apply or remove any tag in paragraph 1"
+        );
+        let find_match = table.lookup("find_match").unwrap();
+        let find_current = table.lookup("find_current").unwrap();
+        assert!(
+            buffer.iter_at_offset(16).has_tag(&find_match),
+            "find_match tag must survive source style diff"
+        );
+        assert!(
+            buffer.iter_at_offset(22).has_tag(&find_current),
+            "find_current tag must survive source style diff"
+        );
+        let strong = table.lookup("strong").unwrap();
+        assert!(
+            buffer
+                .iter_at_offset(insert_char_pos as i32 + 2)
+                .has_tag(&strong),
+            "new strong run at paragraph 200 must be styled"
+        );
     }
 }

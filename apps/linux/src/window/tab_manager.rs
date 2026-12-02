@@ -4,10 +4,11 @@
 
 //! 标签页创建、后台首屏加载、页面关闭销毁与活跃标签界面同步。
 
+use crate::core::Utf16Mapper;
 use crate::core::model::HeadingItem;
 use crate::editor::{EditState, FindBar, LinkCompletion};
 use crate::knowledge::clear_box;
-use crate::platform::style::{apply_source_styles, create_edit_tag_table};
+use crate::platform::style::{apply_source_styles_diff_timed, create_edit_tag_table};
 use crate::platform::{
     HortusEditHost, HortusReadingViewport, READING_COLUMN_MAX_WIDTH, effective_reading_column_width,
 };
@@ -159,14 +160,6 @@ impl WindowInner {
         let edit_host = HortusEditHost::new();
         edit_host.set_child(Some(&edit_scrolled));
         edit_host.set_edit_view(Some(&edit_view));
-        {
-            let host_weak = edit_host.downgrade();
-            reading_viewport.connect_viewport_width(move |vp_w| {
-                if let Some(host) = host_weak.upgrade() {
-                    host.sync_margins_for_width(vp_w);
-                }
-            });
-        }
         content_stack.add_named(&edit_host, Some("edit"));
         content_stack.set_visible_child_name("reading");
 
@@ -471,7 +464,10 @@ impl WindowInner {
         }
         edit_buffer.set_text(&text);
         let style_started = Instant::now();
-        apply_source_styles(&edit_buffer, &text, packed_runs);
+        let mut applied_runs = Vec::new();
+        let mapper = Utf16Mapper::new(&text);
+        let _ =
+            apply_source_styles_diff_timed(&edit_buffer, &mapper, packed_runs, &mut applied_runs);
         let load_style_micros = style_started.elapsed().as_micros() as u64;
         if detach_for_load {
             edit_view.set_buffer(Some(&edit_buffer));
@@ -479,6 +475,7 @@ impl WindowInner {
         {
             let mut edit = edit_state.borrow_mut();
             edit.suppress = false;
+            edit.last_applied_runs = applied_runs;
             edit.load_style_micros = load_style_micros;
             edit.last_style_micros = load_style_micros;
         }
@@ -528,13 +525,11 @@ impl WindowInner {
                 },
             )
         };
-        let want_edit = edit_launch.is_some();
         if let Some((stack, host, edit_scrolled, edit_buffer, scroll_gen)) = edit_launch {
-            let vp_w = viewport.width();
-            let sync_w = if vp_w > 0 {
-                vp_w
-            } else if host.width() > 0 {
+            let sync_w = if host.width() > 0 {
                 host.width()
+            } else if viewport.width() > 0 {
+                viewport.width()
             } else {
                 self.reading_viewport_width_hint()
             };
@@ -556,18 +551,6 @@ impl WindowInner {
         drop(old);
 
         let alloc_w = viewport.last_allocated_width();
-        let vp_w = viewport.width();
-        if !want_edit && vp_w > 0 {
-            let host = self
-                .state
-                .borrow()
-                .tabs
-                .get(rel)
-                .map(|tab| tab.edit_host.clone());
-            if let Some(host) = host {
-                host.sync_margins_for_width(vp_w);
-            }
-        }
         if alloc_w > 240 {
             let clamped = f64::from(alloc_w).max(260.0);
             let needs_relayout = clamped < content_width || (clamped - content_width).abs() >= 16.0;

@@ -10,11 +10,12 @@ use libadwaita as adw;
 use std::cell::RefCell;
 use std::sync::Once;
 
-#[cfg(feature = "automation")]
-pub use crate::platform::source_styles::apply_source_styles_timed;
 pub use crate::platform::source_styles::{
-    MaskTagSet, apply_mask_tags_cached, apply_source_styles, apply_source_styles_with,
+    MaskTagSet, apply_mask_tags_cached, apply_source_styles_diff_timed,
+    shift_applied_runs_for_delete, shift_applied_runs_for_insert,
 };
+#[cfg(feature = "automation")]
+pub use crate::platform::source_styles::{apply_source_styles_timed, apply_source_styles_with};
 
 const BASE_CSS: &str = r#"
 .hortus-sidebar-switcher {

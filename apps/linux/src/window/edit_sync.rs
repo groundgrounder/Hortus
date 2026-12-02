@@ -7,7 +7,9 @@
 use crate::core::Utf16Mapper;
 use crate::core::model::HeadingItem;
 use crate::core::{line_list_continuation, task_toggle_at};
-use crate::platform::style::apply_source_styles_with;
+use crate::platform::style::{
+    apply_source_styles_diff_timed, shift_applied_runs_for_delete, shift_applied_runs_for_insert,
+};
 use crate::window::shell::WindowInner;
 use gtk4::gio;
 use gtk4::glib;
@@ -48,6 +50,9 @@ impl WindowInner {
             let weak_buf = edit_buffer.downgrade();
             let weak_view = edit_view.downgrade();
             edit_buffer.connect_insert_text(move |_, location, text| {
+                if text.is_empty() {
+                    return;
+                }
                 let Some(win) = weak.upgrade() else { return };
                 let mut edit = edit_state_ins.borrow_mut();
                 if edit.suppress {
@@ -57,10 +62,15 @@ impl WindowInner {
                 let mapper = Utf16Mapper::new(&edit.text);
                 let start_u16 = mapper.char_to_utf16(char_off) as u64;
                 let byte = mapper.char_to_byte(char_off);
-                let path_now = edit.path.clone();
                 match session_ins.replace(start_u16, 0, text.to_string()) {
                     Ok(revision) => {
+                        let inserted_chars = text.chars().count();
                         edit.text.insert_str(byte, text);
+                        shift_applied_runs_for_insert(
+                            &mut edit.last_applied_runs,
+                            char_off,
+                            inserted_chars,
+                        );
                         edit.edit_seq = edit.edit_seq.wrapping_add(1);
                         edit.revision = revision;
                         edit.dirty = true;
@@ -71,9 +81,9 @@ impl WindowInner {
                         } else {
                             None
                         };
-                        let insert_at = char_off + text.chars().count();
+                        let insert_at = char_off + inserted_chars;
+                        schedule_note_edited(&win, &edit_state_ins, &mut edit);
                         drop(edit);
-                        win.note_edited(&path_now);
                         if let Some(prefix) = prefix {
                             let weak_b = weak_buf.clone();
                             glib::idle_add_local_once(move || {
@@ -122,15 +132,19 @@ impl WindowInner {
                 let end_u16 = mapper.char_to_utf16(char_end) as u64;
                 let byte_start = mapper.char_to_byte(char_start);
                 let byte_end = mapper.char_to_byte(char_end);
-                let path_now = edit.path.clone();
                 match session_del.replace(start_u16, end_u16 - start_u16, String::new()) {
                     Ok(revision) => {
                         edit.text.replace_range(byte_start..byte_end, "");
+                        shift_applied_runs_for_delete(
+                            &mut edit.last_applied_runs,
+                            char_start,
+                            char_end,
+                        );
                         edit.edit_seq = edit.edit_seq.wrapping_add(1);
                         edit.revision = revision;
                         edit.dirty = true;
+                        schedule_note_edited(&win, &edit_state_del, &mut edit);
                         drop(edit);
-                        win.note_edited(&path_now);
                     }
                     Err(err) => {
                         let expected_text =
@@ -186,19 +200,6 @@ impl WindowInner {
     }
 
     fn note_edited(self: &Rc<Self>, path: &str) {
-        let is_active = self.active_tab_path().as_deref() == Some(path);
-        let completion = if is_active {
-            self.state
-                .borrow()
-                .tabs
-                .get(path)
-                .map(|tab| tab.completion.clone())
-        } else {
-            None
-        };
-        if let Some(completion) = completion {
-            completion.hide();
-        }
         self.update_tab_title(path);
         self.schedule_restyle(path);
         self.schedule_autosave(path);
@@ -274,16 +275,15 @@ impl WindowInner {
                 };
                 let mapper = Utf16Mapper::new(&text);
                 let apply_started = Instant::now();
-                apply_source_styles_with(&buffer, &mapper, &styles.packed_runs);
-                if let Some(find) = win
-                    .state
-                    .borrow()
-                    .tabs
-                    .get(&path_now)
-                    .map(|tab| tab.find.clone())
-                {
-                    find.refresh_highlights();
-                }
+                let mut prev_runs =
+                    std::mem::take(&mut edit_state_bg.borrow_mut().last_applied_runs);
+                let _ = apply_source_styles_diff_timed(
+                    &buffer,
+                    &mapper,
+                    &styles.packed_runs,
+                    &mut prev_runs,
+                );
+                edit_state_bg.borrow_mut().last_applied_runs = prev_runs;
                 let apply_micros = apply_started.elapsed().as_micros() as u64;
                 {
                     let mut edit = edit_state_bg.borrow_mut();
@@ -299,11 +299,19 @@ impl WindowInner {
                     .map(HeadingItem::from)
                     .collect();
                 let is_active = win.active_tab_path().as_deref() == Some(path_now.as_str());
-                if let Some(tab) = win.state.borrow_mut().tabs.get_mut(&path_now) {
+                let mut headings_changed = false;
+                if let Some(tab) = win.state.borrow_mut().tabs.get_mut(&path_now)
+                    && tab.headings != headings
+                {
                     tab.headings = headings.clone();
+                    headings_changed = true;
                 }
                 if is_active {
-                    win.render_outline(&path_now, &headings);
+                    if headings_changed {
+                        win.render_outline(&path_now, &headings);
+                    } else {
+                        win.schedule_outline_highlight_sync();
+                    }
                 }
             });
         });
@@ -340,7 +348,14 @@ impl WindowInner {
                 .map(|t| t.edit_buffer.clone())
             {
                 let mapper = Utf16Mapper::new(&text);
-                apply_source_styles_with(&buffer, &mapper, &styles.packed_runs);
+                let mut prev_runs = std::mem::take(&mut edit_state.borrow_mut().last_applied_runs);
+                let _ = apply_source_styles_diff_timed(
+                    &buffer,
+                    &mapper,
+                    &styles.packed_runs,
+                    &mut prev_runs,
+                );
+                edit_state.borrow_mut().last_applied_runs = prev_runs;
             }
         });
     }
@@ -541,6 +556,35 @@ fn record_replace_error(
     edit.text.clone()
 }
 
+fn schedule_note_edited(
+    win: &Rc<WindowInner>,
+    edit_state: &Rc<std::cell::RefCell<crate::editor::EditState>>,
+    edit: &mut crate::editor::EditState,
+) {
+    if edit.note_edited_pending {
+        return;
+    }
+    edit.note_edited_pending = true;
+    let weak_win = Rc::downgrade(win);
+    let edit_idle = Rc::clone(edit_state);
+    let src_id = glib::idle_add_local_once(move || {
+        let path_now = {
+            let mut edit = edit_idle.borrow_mut();
+            edit.note_edited_pending = false;
+            edit.note_edited_source = None;
+            edit.path.clone()
+        };
+        let Some(win) = weak_win.upgrade() else {
+            return;
+        };
+        if win.state.borrow().disposing {
+            return;
+        }
+        win.note_edited(&path_now);
+    });
+    edit.note_edited_source = Some(src_id);
+}
+
 fn schedule_buffer_rollback(
     win: &Rc<WindowInner>,
     edit_state: &Rc<std::cell::RefCell<crate::editor::EditState>>,
@@ -552,7 +596,11 @@ fn schedule_buffer_rollback(
     let weak_b = weak_buf.clone();
     glib::idle_add_local_once(move || {
         if let Some(buf) = weak_b.upgrade() {
-            edit_rb.borrow_mut().suppress = true;
+            {
+                let mut edit = edit_rb.borrow_mut();
+                edit.suppress = true;
+                edit.last_applied_runs.clear();
+            }
             buf.set_text(&expected_text);
             edit_rb.borrow_mut().suppress = false;
         }

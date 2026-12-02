@@ -6,22 +6,24 @@
 
 use crate::core::Utf16Mapper;
 use crate::core::model::HeadingItem;
-use crate::editor::save_sync::read_disk_stamp;
+use crate::editor::save_sync::{
+    DiskStamp, NoticeTransition, RefreshDecision, compute_notice_transition, merge_refresh_update,
+    merge_save_update, read_disk_stamp, save_error_detail,
+};
 use crate::files::operations::{
     resolve_save_temp, save_temp_for as resolve_save_temp_for, short_error,
 };
 use crate::knowledge::clear_box;
-use crate::platform::style::apply_source_styles_with;
+use crate::platform::style::apply_source_styles_diff_timed;
 use crate::window::shell::WindowInner;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use hortus_ffi::{DocumentIssue, DocumentPersistence, DocumentUpdate, SaveChoice};
+use hortus_ffi::{DocumentIssue, DocumentPersistence, DocumentSession, DocumentUpdate, SaveChoice};
 use libadwaita as adw;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
 
 impl WindowInner {
     pub fn update_tab_title(&self, path: &str) {
@@ -52,20 +54,44 @@ impl WindowInner {
     }
 
     pub fn update_tab_notice(self: &Rc<Self>, path: &str) {
-        let (notice, label, actions, issue, message, edit_state) = {
+        let (notice, label, actions, transition, edit_state) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
                 return;
             };
             let edit = tab.edit_state.borrow();
+            let transition = compute_notice_transition(
+                edit.issue,
+                &edit.message,
+                &edit.rendered_notice,
+                tab.notice.is_visible(),
+                tab.notice.reveals_child(),
+            );
             (
                 tab.notice.clone(),
                 tab.notice_label.clone(),
                 tab.notice_actions.clone(),
-                edit.issue,
-                edit.message.clone(),
+                transition,
                 tab.edit_state.clone(),
             )
+        };
+        let (issue, message) = match transition {
+            NoticeTransition::NoChange => return,
+            NoticeTransition::Hide => {
+                edit_state.borrow_mut().rendered_notice = None;
+                clear_box(&actions);
+                if let Some(row) = label.parent().and_downcast::<gtk4::Box>() {
+                    row.remove_css_class("hortus-notice-error");
+                    row.remove_css_class("hortus-notice-warning");
+                }
+                notice.set_reveal_child(false);
+                notice.set_visible(false);
+                return;
+            }
+            NoticeTransition::Render(issue, message) => {
+                edit_state.borrow_mut().rendered_notice = Some((issue, message.clone()));
+                (issue, message)
+            }
         };
         clear_box(&actions);
         let Some(row) = label.parent().and_downcast::<gtk4::Box>() else {
@@ -73,149 +99,83 @@ impl WindowInner {
         };
         row.remove_css_class("hortus-notice-error");
         row.remove_css_class("hortus-notice-warning");
-        let issue = match issue {
-            Some(DocumentIssue::None) | None => {
-                notice.set_reveal_child(false);
-                notice.set_visible(false);
-                return;
-            }
-            Some(other) => other,
-        };
-        let add_button = |text: &str, destructive: bool, handler: Box<dyn Fn()>| {
+        let add_button = |text: &str, destructive: bool, action: fn(&Rc<Self>, &str)| {
             let btn = gtk4::Button::with_label(text);
             btn.add_css_class("flat");
             btn.add_css_class("caption");
             if destructive {
                 btn.add_css_class("destructive-action");
             }
-            btn.connect_clicked(move |_| handler());
+            let weak = Rc::downgrade(self);
+            let es = edit_state.clone();
+            btn.connect_clicked(move |_| {
+                if let Some(win) = weak.upgrade() {
+                    let p = es.borrow().path.clone();
+                    action(&win, &p);
+                }
+            });
             actions.append(&btn);
         };
         match issue {
             DocumentIssue::Conflict => {
                 label.set_text(&crate::i18n::fmt1(crate::i18n::Key::NoticeConflict, path));
                 row.add_css_class("hortus-notice-warning");
-                let weak = Rc::downgrade(self);
-                let es = edit_state.clone();
                 add_button(
                     crate::i18n::tr(crate::i18n::Key::BtnKeepMine),
                     false,
-                    Box::new(move || {
-                        if let Some(win) = weak.upgrade() {
-                            let p = es.borrow().path.clone();
-                            win.request_save(&p, SaveChoice::KeepMine, true);
-                        }
-                    }),
+                    |w, p| w.request_save(p, SaveChoice::KeepMine, true),
                 );
-                let weak = Rc::downgrade(self);
-                let es = edit_state.clone();
                 add_button(
                     crate::i18n::tr(crate::i18n::Key::BtnUseDisk),
                     false,
-                    Box::new(move || {
-                        if let Some(win) = weak.upgrade() {
-                            let p = es.borrow().path.clone();
-                            win.conflict_use_disk(&p);
-                        }
-                    }),
+                    |w, p| w.conflict_use_disk(p),
                 );
-                let weak = Rc::downgrade(self);
-                let es = edit_state.clone();
                 add_button(
                     crate::i18n::tr(crate::i18n::Key::BtnConflictCopy),
                     false,
-                    Box::new(move || {
-                        if let Some(win) = weak.upgrade() {
-                            let p = es.borrow().path.clone();
-                            win.request_save(&p, SaveChoice::ConflictCopy, true);
-                        }
-                    }),
+                    |w, p| w.request_save(p, SaveChoice::ConflictCopy, true),
                 );
             }
             DocumentIssue::Missing => {
                 label.set_text(&crate::i18n::fmt1(crate::i18n::Key::NoticeMissing, path));
                 row.add_css_class("hortus-notice-error");
-                let weak = Rc::downgrade(self);
-                let es = edit_state.clone();
                 add_button(
                     crate::i18n::tr(crate::i18n::Key::BtnRecreate),
                     false,
-                    Box::new(move || {
-                        if let Some(win) = weak.upgrade() {
-                            let p = es.borrow().path.clone();
-                            win.request_save(&p, SaveChoice::Recreate, true);
-                        }
-                    }),
+                    |w, p| w.request_save(p, SaveChoice::Recreate, true),
                 );
-                let weak = Rc::downgrade(self);
-                let es = edit_state.clone();
                 add_button(
                     crate::i18n::tr(crate::i18n::Key::BtnCloseTab),
                     true,
-                    Box::new(move || {
-                        if let Some(win) = weak.upgrade() {
-                            let p = es.borrow().path.clone();
-                            win.close_tab_by_path(&p);
-                        }
-                    }),
+                    |w, p| w.close_tab_by_path(p),
                 );
             }
             DocumentIssue::Recovery => {
                 label.set_text(&crate::i18n::fmt1(crate::i18n::Key::NoticeRecovery, path));
                 row.add_css_class("hortus-notice-warning");
-                let weak = Rc::downgrade(self);
-                let es = edit_state.clone();
                 add_button(
                     crate::i18n::tr(crate::i18n::Key::BtnRestoreDraft),
                     false,
-                    Box::new(move || {
-                        if let Some(win) = weak.upgrade() {
-                            let p = es.borrow().path.clone();
-                            win.recover_draft(&p, true);
-                        }
-                    }),
+                    |w, p| w.recover_draft(p, true),
                 );
-                let weak = Rc::downgrade(self);
-                let es = edit_state.clone();
                 add_button(
                     crate::i18n::tr(crate::i18n::Key::BtnDiscardDraft),
                     true,
-                    Box::new(move || {
-                        if let Some(win) = weak.upgrade() {
-                            let p = es.borrow().path.clone();
-                            win.recover_draft(&p, false);
-                        }
-                    }),
+                    |w, p| w.recover_draft(p, false),
                 );
             }
             DocumentIssue::SaveFailed => {
-                let detail = match message.as_str() {
-                    "document.save_failed" => crate::i18n::tr(crate::i18n::Key::SaveErrWrite),
-                    "readonly.no_write_permission" | "document.read_only" => {
-                        crate::i18n::tr(crate::i18n::Key::SaveErrPermission)
-                    }
-                    "readonly.invalid_utf8" => crate::i18n::tr(crate::i18n::Key::SaveErrUtf8),
-                    "note.different_volume" => crate::i18n::tr(crate::i18n::Key::SaveErrMountRoot),
-                    "" => crate::i18n::tr(crate::i18n::Key::SaveErrUnknown),
-                    other => other,
-                };
+                let detail = save_error_detail(&message);
                 label.set_text(&crate::i18n::fmt2(
                     crate::i18n::Key::NoticeSaveFailed,
                     path,
                     detail,
                 ));
                 row.add_css_class("hortus-notice-error");
-                let weak = Rc::downgrade(self);
-                let es = edit_state;
                 add_button(
                     crate::i18n::tr(crate::i18n::Key::BtnRetry),
                     false,
-                    Box::new(move || {
-                        if let Some(win) = weak.upgrade() {
-                            let p = es.borrow().path.clone();
-                            win.request_save(&p, SaveChoice::Normal, true);
-                        }
-                    }),
+                    |w, p| w.request_save(p, SaveChoice::Normal, true),
                 );
             }
             DocumentIssue::None => {}
@@ -263,9 +223,21 @@ impl WindowInner {
             (edit.text.clone(), edit.edit_seq)
         };
         let weak = Rc::downgrade(self);
+        let session_id = Arc::clone(&session);
+        let root_bg = vault_root;
+        let path_bg = path.to_string();
         glib::MainContext::default().spawn_local(async move {
             let temp = save_temp.to_string_lossy().into_owned();
-            let update = gio::spawn_blocking(move || session.save(temp, choice)).await;
+            let outcome = gio::spawn_blocking(move || {
+                let res = session.save(temp, choice);
+                let stamp = if matches!(&res, Ok(u) if u.issue == DocumentIssue::None) {
+                    read_disk_stamp(&root_bg, &path_bg)
+                } else {
+                    None
+                };
+                (res, stamp)
+            })
+            .await;
             let Some(win) = weak.upgrade() else { return };
             let path_now = edit_state.borrow().path.clone();
             let queued = {
@@ -273,8 +245,8 @@ impl WindowInner {
                 edit.save_inflight = false;
                 edit.save_queued.take()
             };
-            match update {
-                Ok(Ok(mut update)) => {
+            match outcome {
+                Ok((Ok(mut update), saved_stamp)) => {
                     if !same_volume
                         && update.issue == DocumentIssue::SaveFailed
                         && update.message == "document.save_failed"
@@ -282,14 +254,22 @@ impl WindowInner {
                         update.message = "note.different_volume".into();
                     }
                     let seq_matches = edit_state.borrow().edit_seq == saved_seq;
-                    win.apply_save_update(&path_now, update, saved_text, saved_seq, announce);
+                    win.apply_save_update(
+                        &path_now,
+                        &session_id,
+                        update,
+                        saved_text,
+                        saved_seq,
+                        saved_stamp,
+                        announce,
+                    );
                     if let Some((q_choice, q_announce)) = queued {
                         win.request_save(&path_now, q_choice, q_announce);
                     } else if !seq_matches {
                         win.request_save(&path_now, SaveChoice::Normal, false);
                     }
                 }
-                Ok(Err(err)) => {
+                Ok((Err(err), _)) => {
                     {
                         let mut edit = edit_state.borrow_mut();
                         edit.issue = Some(DocumentIssue::SaveFailed);
@@ -315,12 +295,15 @@ impl WindowInner {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_save_update(
         self: &Rc<Self>,
         path: &str,
+        session_id: &Arc<DocumentSession>,
         update: DocumentUpdate,
         saved_text: String,
         saved_seq: u64,
+        saved_stamp: Option<DiskStamp>,
         announce: bool,
     ) {
         let Some(edit_state) = self
@@ -328,26 +311,21 @@ impl WindowInner {
             .borrow()
             .tabs
             .get(path)
+            .filter(|tab| {
+                tab.session
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(s, session_id))
+            })
             .map(|tab| tab.edit_state.clone())
         else {
             return;
         };
-        let seq_matches = {
-            let mut edit = edit_state.borrow_mut();
-            let seq_matches = edit.edit_seq == saved_seq;
-            if seq_matches {
-                edit.dirty = update.dirty;
-                edit.revision = update.revision;
-            } else {
-                edit.dirty = true;
-            }
-            edit.issue = Some(update.issue);
-            edit.message = update.message.clone();
-            edit.last_save_micros = update.save_micros;
-            edit.saves += 1;
-            edit.last_saved_at = Some(Instant::now());
-            seq_matches
-        };
+        let seq_matches = merge_save_update(
+            &mut edit_state.borrow_mut(),
+            &update,
+            saved_seq,
+            saved_stamp,
+        );
         let saved_clean = seq_matches && update.issue == DocumentIssue::None && !update.dirty;
         if saved_clean && let Some(handle) = self.state.borrow().vault_handle() {
             handle.upsert_note_content(path.to_string(), saved_text);
@@ -367,7 +345,6 @@ impl WindowInner {
         self.update_tab_title(path);
         self.update_tab_notice(path);
         if saved_clean {
-            self.update_disk_stamp(path);
             self.refresh_knowledge_after_write();
             self.notify_sibling_windows_written(&[path.to_string()]);
         }
@@ -585,6 +562,8 @@ impl WindowInner {
                 edit.suppress = true;
                 edit.text = text.clone();
                 edit.revision = revision;
+                edit.last_applied_runs.clear();
+                edit.last_saved_stamp = None;
                 if let Some(reason) = edit.read_only_reason.clone() {
                     edit.issue = Some(DocumentIssue::SaveFailed);
                     edit.message = reason;
@@ -596,8 +575,18 @@ impl WindowInner {
             }
             buffer.set_text(&text);
             let mapper = Utf16Mapper::new(&text);
-            apply_source_styles_with(&buffer, &mapper, &styles.packed_runs);
-            edit_state.borrow_mut().suppress = false;
+            let mut applied_runs = Vec::new();
+            let _ = apply_source_styles_diff_timed(
+                &buffer,
+                &mapper,
+                &styles.packed_runs,
+                &mut applied_runs,
+            );
+            {
+                let mut edit = edit_state.borrow_mut();
+                edit.last_applied_runs = applied_runs;
+                edit.suppress = false;
+            }
             let locked = {
                 let edit = edit_state.borrow();
                 edit.issue == Some(DocumentIssue::Recovery) || edit.read_only_reason.is_some()
@@ -646,66 +635,84 @@ impl WindowInner {
     }
 
     pub fn refresh_document_tab(self: &Rc<Self>, path: &str) {
-        let (session, dirty_before, refresh_gen) = {
+        let (session, dirty_before, refresh_gen, edit_seq_before, vault_root) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
                 return;
             };
             let mut edit = tab.edit_state.borrow_mut();
             edit.refresh_gen = edit.refresh_gen.wrapping_add(1);
-            (tab.session.clone(), edit.dirty, edit.refresh_gen)
+            let root = if !tab.vault_root.is_empty() {
+                tab.vault_root.clone()
+            } else {
+                st.vault_root().unwrap_or_default()
+            };
+            (
+                tab.session.clone(),
+                edit.dirty,
+                edit.refresh_gen,
+                edit.edit_seq,
+                root,
+            )
         };
         let Some(session) = session else { return };
         let weak = Rc::downgrade(self);
         let path = path.to_string();
+        let session_id = Arc::clone(&session);
         glib::MainContext::default().spawn_local(async move {
-            let update = gio::spawn_blocking(move || session.refresh()).await;
-            let (Some(win), Ok(Ok(update))) = (weak.upgrade(), update) else {
+            let path_bg = path.clone();
+            let outcome = gio::spawn_blocking(move || {
+                let res = session.refresh();
+                let stamp = (!vault_root.is_empty())
+                    .then(|| read_disk_stamp(&vault_root, &path_bg))
+                    .flatten();
+                (res, stamp)
+            })
+            .await;
+            let (Some(win), Ok((Ok(update), current_stamp))) = (weak.upgrade(), outcome) else {
                 return;
             };
             if win.state.borrow().disposing {
                 return;
             }
-            let issue = update.issue;
             let external_text = update.text.clone();
             let revision = update.revision;
-            let read_only_reason = update.read_only_reason.clone();
-            let (locked, effective_issue) = {
+            let decision = {
                 let st = win.state.borrow();
                 let Some(tab) = st.tabs.get(&path) else {
                     return;
                 };
+                if !tab
+                    .session
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &session_id))
+                {
+                    return;
+                }
                 let mut edit = tab.edit_state.borrow_mut();
-                if edit.refresh_gen != refresh_gen {
-                    return;
+                let decision = merge_refresh_update(
+                    &mut edit,
+                    &update,
+                    dirty_before,
+                    refresh_gen,
+                    edit_seq_before,
+                    current_stamp,
+                );
+                if let RefreshDecision::Apply { locked, .. } = decision {
+                    tab.edit_view.set_editable(!locked);
                 }
-                if dirty_before && !edit.dirty && issue == DocumentIssue::Conflict {
-                    return;
-                }
-                edit.read_only_reason = read_only_reason.clone();
-                let effective_issue = if issue == DocumentIssue::None {
-                    if let Some(ref reason) = read_only_reason {
-                        edit.message = reason.clone();
-                        DocumentIssue::SaveFailed
-                    } else {
-                        edit.message = update.message.clone();
-                        DocumentIssue::None
-                    }
-                } else {
-                    edit.message = update.message.clone();
-                    issue
-                };
-                edit.issue = Some(effective_issue);
-                edit.dirty = update.dirty;
-                edit.revision = revision;
-                edit.refreshes += 1;
-                edit.last_refresh_issue = Some(effective_issue);
-                let locked =
-                    effective_issue == DocumentIssue::Recovery || read_only_reason.is_some();
-                tab.edit_view.set_editable(!locked);
-                (locked, effective_issue)
+                decision
             };
-            let _ = locked;
+            let effective_issue = match decision {
+                RefreshDecision::Ignore => return,
+                RefreshDecision::Reschedule => {
+                    win.refresh_document_tab(&path);
+                    return;
+                }
+                RefreshDecision::Apply {
+                    effective_issue, ..
+                } => effective_issue,
+            };
             match effective_issue {
                 DocumentIssue::Conflict
                 | DocumentIssue::Missing
