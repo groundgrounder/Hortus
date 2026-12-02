@@ -24,7 +24,7 @@ enum FocusMeasurement {
 
 /// 专注模式快捷键；只接受精确的设备无关修饰键组合。
 enum FocusKeyCommand: Equatable {
-    case search, exit, nextMatch, previousMatch, fit, actualSize, zoomIn, zoomOut
+    case search, exit, nextMatch, previousMatch, fit, actualSize, zoomIn, zoomOut, toggleBar
 
     static func resolve(_ event: NSEvent) -> FocusKeyCommand? {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -38,6 +38,7 @@ enum FocusKeyCommand: Equatable {
         case (.command, "1"): return .actualSize
         case (.command, "="), (.command, "+"): return .zoomIn
         case (.command, "-"), (.command, "_"): return .zoomOut
+        case ([.command, .option], "t"): return .toggleBar
         default: return nil
         }
     }
@@ -93,12 +94,24 @@ struct FocusOverlay: NSViewRepresentable {
     }
 }
 
-/// 专注模式：顶栏克制操作区 + 可缩放平移的矢量画布。
+/// 悬浮玻璃控制条外层容器：承载轻阴影，隐藏或淡出期间直接透传命中事件给底层画布。
+private final class FloatingFocusBarContainer: NSView {
+    var passThroughHitTest = false
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !passThroughHitTest, !isHidden, alphaValue > 0.05 else { return nil }
+        return super.hitTest(point)
+    }
+}
+
+/// 专注模式：全屏铺满矢量画布 + 顶部悬浮可隐藏玻璃控制条。
 @MainActor
 final class FocusModeView: NSView {
     let session: DiagramFocusSession
     let canvas: FocusCanvasView
-    private let bar = NSView()
+    private let barContainer = FloatingFocusBarContainer()
+    private let bar = NSVisualEffectView()
+    private let divider = NSView()
     private let percentLabel = NSTextField(labelWithString: "100%")
     private let fitButton = NSButton(title: L10n.string("Fit"), target: nil, action: nil)
     private let actualButton = NSButton(title: L10n.string("100%"), target: nil, action: nil)
@@ -106,10 +119,20 @@ final class FocusModeView: NSView {
     private let matchLabel = NSTextField(labelWithString: "")
     private let hiddenButton = NSButton(title: "", target: nil, action: nil)
     private let exportButton = NSButton(title: DiagramExportStrings.export, target: nil, action: nil)
+    private let pinButton = NSButton()
+    private let hideButton = NSButton()
     private let closeButton = NSButton()
     private let onExit: () -> Void
     private let onOpenLink: (String, String?) -> Void
     private var searchVisible = false
+    private(set) var barVisible = true
+    private(set) var barPinned = false
+    private var pointerInHotZone = false
+    private var pointerOverBar = false
+    private var exportMenuOpen = false
+    private var hideTask: Task<Void, Never>?
+    private var trackingArea: NSTrackingArea?
+    var autoHideDelay: Duration = .milliseconds(1200)
     private var documentRevision: UInt64
     private var documentRefreshToken: Int
     private var revisionTask: Task<Void, Never>?
@@ -128,24 +151,39 @@ final class FocusModeView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+
+        barContainer.wantsLayer = true
+        barContainer.layer?.masksToBounds = false
+        barContainer.layer?.zPosition = 1
+        bar.material = .popover
+        bar.blendingMode = .withinWindow
+        bar.state = .active
         bar.wantsLayer = true
-        bar.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.94).cgColor
-        // 画布层在翻转坐标下可能盖到顶栏；显式把顶栏放到最上层。
-        bar.layer?.zPosition = 1
-        addSubview(bar)
+        bar.layer?.cornerRadius = Self.barHeight / 2
+        bar.layer?.masksToBounds = true
+        bar.layer?.borderWidth = 0.5
+        barContainer.addSubview(bar)
+        divider.wantsLayer = true
+
+        // 画布全屏铺满，悬浮控制条叠放于画布之上。
         addSubview(canvas)
+        addSubview(barContainer)
 
         percentLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         percentLabel.textColor = .secondaryLabelColor
         percentLabel.alignment = .right
         fitButton.bezelStyle = .inline
+        fitButton.isBordered = false
         fitButton.controlSize = .small
-        fitButton.font = .systemFont(ofSize: 12)
+        fitButton.font = .systemFont(ofSize: 12, weight: .medium)
+        fitButton.contentTintColor = .labelColor
         fitButton.target = self
         fitButton.action = #selector(fit)
         actualButton.bezelStyle = .inline
+        actualButton.isBordered = false
         actualButton.controlSize = .small
-        actualButton.font = .systemFont(ofSize: 12)
+        actualButton.font = .systemFont(ofSize: 12, weight: .medium)
+        actualButton.contentTintColor = .labelColor
         actualButton.target = self
         actualButton.action = #selector(actualSize)
         searchField.placeholderString = L10n.string("Find node")
@@ -161,21 +199,42 @@ final class FocusModeView: NSView {
         hiddenButton.target = self
         hiddenButton.action = #selector(expandHidden)
         hiddenButton.isHidden = true
-        closeButton.bezelStyle = .inline
-        closeButton.isBordered = false
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: L10n.string("Close"))
-        closeButton.target = self
-        closeButton.action = #selector(close)
         exportButton.bezelStyle = .inline
+        exportButton.isBordered = false
         exportButton.controlSize = .small
-        exportButton.font = .systemFont(ofSize: 12)
+        exportButton.font = .systemFont(ofSize: 12, weight: .medium)
+        exportButton.contentTintColor = .labelColor
         exportButton.image = NSImage(systemSymbolName: "square.and.arrow.up",
                                      accessibilityDescription: DiagramExportStrings.export)
         exportButton.imagePosition = .imageLeading
         exportButton.target = self
         exportButton.action = #selector(showExportMenu(_:))
         exportButton.isEnabled = false
-        for view in [percentLabel, fitButton, actualButton, searchField, matchLabel, hiddenButton, exportButton, closeButton] {
+        pinButton.bezelStyle = .inline
+        pinButton.isBordered = false
+        pinButton.target = self
+        pinButton.action = #selector(togglePin)
+        hideButton.bezelStyle = .inline
+        hideButton.isBordered = false
+        hideButton.image = NSImage(systemSymbolName: "chevron.up",
+                                   accessibilityDescription: L10n.string("Hide toolbar"))
+        hideButton.toolTip = L10n.string("Hide toolbar")
+        hideButton.setAccessibilityLabel(L10n.string("Hide toolbar"))
+        hideButton.contentTintColor = .secondaryLabelColor
+        hideButton.target = self
+        hideButton.action = #selector(hideBarManually)
+        closeButton.bezelStyle = .inline
+        closeButton.isBordered = false
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: L10n.string("Close"))
+        closeButton.toolTip = L10n.string("Close")
+        closeButton.setAccessibilityLabel(L10n.string("Close"))
+        closeButton.contentTintColor = .secondaryLabelColor
+        closeButton.target = self
+        closeButton.action = #selector(close)
+        updatePinButton()
+        updateChromeAppearance()
+        for view in [percentLabel, fitButton, actualButton, searchField, matchLabel, hiddenButton,
+                     divider, exportButton, pinButton, hideButton, closeButton] {
             bar.addSubview(view)
         }
         canvas.onScale = { [weak self] value in self?.percentLabel.stringValue = "\(Int((value * 100).rounded()))%" }
@@ -207,48 +266,235 @@ final class FocusModeView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.textBackgroundColor.setFill()
         dirtyRect.fill()
-        NSColor.separatorColor.withAlphaComponent(0.7).setFill()
-        NSRect(x: 0, y: topInset + FocusModeView.barHeight - 1, width: bounds.width, height: 1).fill()
     }
-    static let barHeight: CGFloat = 46
-    /// 正文铺到系统工具栏下面；顶栏必须让开这一层，否则被工具栏盖住。
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateChromeAppearance()
+    }
+    static let barHeight: CGFloat = 38
+    static let barTopGap: CGFloat = 8
+    static let hotZoneHeight: CGFloat = 56
+    /// 正文铺到系统工具栏下面；悬浮条必须让开这一层，否则被工具栏盖住。
     private var topInset: CGFloat {
         guard let window, let content = window.contentView else { return 8 }
         return max(8, content.bounds.height - window.contentLayoutRect.height)
     }
+    private var isSearchFieldFocused: Bool {
+        guard let responder = window?.firstResponder as? NSView else { return false }
+        return responder === searchField || responder.isDescendant(of: searchField)
+    }
+    private var shouldKeepBarVisible: Bool {
+        barPinned || searchVisible || isSearchFieldFocused || pointerOverBar || pointerInHotZone || exportMenuOpen
+    }
+    private func updateChromeAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+            bar.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(dark ? 0.52 : 0.34).cgColor
+            barContainer.layer?.shadowColor = NSColor.black.cgColor
+            barContainer.layer?.shadowOpacity = dark ? 0.42 : 0.16
+            barContainer.layer?.shadowRadius = 14
+            barContainer.layer?.shadowOffset = CGSize(width: 0, height: -4)
+            divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(dark ? 0.45 : 0.32).cgColor
+        }
+    }
+    private func updatePinButton() {
+        let title = barPinned ? L10n.string("Unpin toolbar") : L10n.string("Pin toolbar")
+        pinButton.image = NSImage(systemSymbolName: barPinned ? "pin.fill" : "pin",
+                                  accessibilityDescription: title)
+        pinButton.toolTip = title
+        pinButton.setAccessibilityLabel(title)
+        pinButton.contentTintColor = barPinned ? .controlAccentColor : .secondaryLabelColor
+    }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+    override func mouseEntered(with event: NSEvent) {
+        updatePointer(at: convert(event.locationInWindow, from: nil))
+    }
+    override func mouseMoved(with event: NSEvent) {
+        updatePointer(at: convert(event.locationInWindow, from: nil))
+    }
+    override func mouseExited(with event: NSEvent) {
+        pointerOverBar = false
+        pointerInHotZone = false
+        scheduleAutoHideIfNeeded()
+    }
+    func updatePointer(at point: CGPoint) {
+        let insideBounds = bounds.contains(point)
+        let inBar = insideBounds && barVisible && !barContainer.isHidden
+            && barContainer.frame.insetBy(dx: -8, dy: -8).contains(point)
+        let inHotZone = insideBounds && point.y >= 0 && point.y <= topInset + Self.hotZoneHeight
+        pointerOverBar = inBar
+        pointerInHotZone = inHotZone
+        if inBar || inHotZone {
+            showBar(animated: true)
+        } else {
+            scheduleAutoHideIfNeeded()
+        }
+    }
+    private func showBar(animated: Bool) {
+        hideTask?.cancel()
+        hideTask = nil
+        barContainer.passThroughHitTest = false
+        guard !barVisible || barContainer.isHidden || barContainer.alphaValue < 0.99 else { return }
+        barVisible = true
+        barContainer.isHidden = false
+        if animated && window != nil {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.16
+                barContainer.animator().alphaValue = 1
+            }
+        } else {
+            barContainer.alphaValue = 1
+        }
+    }
+    private func hideBar(animated: Bool) {
+        hideTask?.cancel()
+        hideTask = nil
+        barVisible = false
+        barContainer.passThroughHitTest = true
+        if animated && window != nil {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.18
+                barContainer.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.barVisible else { return }
+                    self.barContainer.isHidden = true
+                }
+            })
+        } else {
+            barContainer.alphaValue = 0
+            barContainer.isHidden = true
+        }
+    }
+    private func scheduleAutoHideIfNeeded() {
+        hideTask?.cancel()
+        hideTask = nil
+        guard barVisible, !shouldKeepBarVisible else { return }
+        let delay = autoHideDelay
+        hideTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, !Task.isCancelled, !self.shouldKeepBarVisible else { return }
+            self.hideBar(animated: true)
+        }
+    }
     override func layout() {
         super.layout()
-        let top = topInset
-        bar.frame = NSRect(x: 0, y: top, width: bounds.width, height: Self.barHeight)
-        canvas.frame = NSRect(x: 0, y: top + Self.barHeight,
-                              width: bounds.width, height: max(0, bounds.height - top - Self.barHeight))
-        let right = bounds.width - 12
-        closeButton.frame = NSRect(x: right - 22, y: 12, width: 22, height: 22)
-        percentLabel.frame = NSRect(x: 14, y: 14, width: 52, height: 18)
-        fitButton.frame = NSRect(x: 74, y: 10, width: 42, height: 24)
-        actualButton.frame = NSRect(x: 118, y: 10, width: 52, height: 24)
+        canvas.frame = bounds
+        let top = topInset + Self.barTopGap
+        let barH = Self.barHeight
+        let padX: CGFloat = 12
+        let gap: CGFloat = 6
+        let percentWidth: CGFloat = 44
+        let fitWidth: CGFloat = 38
+        let actualWidth: CGFloat = 46
         exportButton.sizeToFit()
-        let exportWidth = max(64, exportButton.fittingSize.width)
-        exportButton.frame = NSRect(x: closeButton.frame.minX - 8 - exportWidth,
-                                    y: 10, width: exportWidth, height: 24)
-        hiddenButton.sizeToFit()
+        let exportWidth = max(62, exportButton.fittingSize.width)
+        let iconSize: CGFloat = 24
+        let dividerWidth: CGFloat = 1
+        let actionsWidth = dividerWidth + gap + exportWidth + gap + iconSize + 2 + iconSize + 2 + iconSize
+
+        if !searchVisible {
+            hiddenButton.isHidden = true
+            matchLabel.isHidden = true
+        }
         matchLabel.sizeToFit()
-        let searchX: CGFloat = 182
-        let available = max(120, exportButton.frame.minX - 8 - searchX)
-        searchField.frame = NSRect(x: searchX, y: 9, width: min(240, available), height: 26)
-        matchLabel.frame.origin = CGPoint(x: searchField.frame.maxX + 8, y: 14)
-        hiddenButton.frame.origin = CGPoint(x: matchLabel.frame.maxX + 10, y: 11)
-        if !searchVisible { hiddenButton.isHidden = true; matchLabel.isHidden = true }
+        hiddenButton.sizeToFit()
+        let showMatch = searchVisible && !matchLabel.stringValue.isEmpty
+        let showHidden = searchVisible && !hiddenButton.isHidden && !hiddenButton.title.isEmpty
+        let matchWidth: CGFloat = showMatch ? ceil(matchLabel.fittingSize.width) : 0
+        let hiddenWidth: CGFloat = showHidden ? ceil(hiddenButton.fittingSize.width) : 0
+
+        let leftGroupWidth = percentWidth + gap + fitWidth + 4 + actualWidth
+        let maxBarWidth = max(240, bounds.width - 32)
+        var searchWidth: CGFloat = 0
+        if searchVisible {
+            let fixed = padX * 2 + leftGroupWidth + gap + (showMatch ? gap + matchWidth : 0)
+                + (showHidden ? gap + hiddenWidth : 0) + gap + actionsWidth
+            searchWidth = min(210, max(96, maxBarWidth - fixed))
+        }
+        let searchGroupWidth = searchVisible
+            ? (gap + searchWidth + (showMatch ? gap + matchWidth : 0) + (showHidden ? gap + hiddenWidth : 0))
+            : 0
+        let desiredWidth = padX * 2 + leftGroupWidth + searchGroupWidth + gap + actionsWidth
+        let barWidth = min(maxBarWidth, desiredWidth)
+        let barX = floor((bounds.width - barWidth) / 2)
+        barContainer.frame = NSRect(x: max(16, barX), y: top, width: barWidth, height: barH)
+        bar.frame = barContainer.bounds
+        bar.layer?.cornerRadius = barH / 2
+        barContainer.layer?.shadowPath = CGPath(
+            roundedRect: barContainer.bounds,
+            cornerWidth: barH / 2,
+            cornerHeight: barH / 2,
+            transform: nil
+        )
+
+        var x = padX
+        percentLabel.frame = NSRect(x: x, y: floor((barH - 16) / 2), width: percentWidth, height: 16)
+        x += percentWidth + gap
+        fitButton.frame = NSRect(x: x, y: floor((barH - 22) / 2), width: fitWidth, height: 22)
+        x += fitWidth + 4
+        actualButton.frame = NSRect(x: x, y: floor((barH - 22) / 2), width: actualWidth, height: 22)
+        x += actualWidth
+
+        if searchVisible {
+            x += gap
+            let rightEdge = barWidth - padX - actionsWidth - gap - (showMatch ? gap + matchWidth : 0)
+                - (showHidden ? gap + hiddenWidth : 0)
+            let actualSearchWidth = max(72, min(searchWidth, rightEdge - x))
+            searchField.frame = NSRect(x: x, y: floor((barH - 24) / 2), width: actualSearchWidth, height: 24)
+            x += actualSearchWidth
+            if showMatch {
+                x += gap
+                matchLabel.isHidden = false
+                matchLabel.frame = NSRect(x: x, y: floor((barH - 16) / 2), width: matchWidth, height: 16)
+                x += matchWidth
+            } else {
+                matchLabel.isHidden = true
+            }
+            if showHidden {
+                x += gap
+                hiddenButton.frame = NSRect(x: x, y: floor((barH - 20) / 2), width: hiddenWidth, height: 20)
+            }
+        }
+
+        var right = barWidth - padX
+        closeButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
+        right -= iconSize + 2
+        hideButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
+        right -= iconSize + 2
+        pinButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
+        right -= iconSize + gap
+        exportButton.frame = NSRect(x: right - exportWidth, y: floor((barH - 22) / 2), width: exportWidth, height: 22)
+        right -= exportWidth + gap
+        divider.frame = NSRect(x: right - dividerWidth, y: 10, width: dividerWidth, height: barH - 20)
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { return }
+        updateChromeAppearance()
         needsLayout = true
         layoutSubtreeIfNeeded()
         window.makeFirstResponder(canvas)
+        scheduleAutoHideIfNeeded()
     }
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil { canvas.persistNow() }
+        if newWindow == nil {
+            hideTask?.cancel(); hideTask = nil
+            revisionTask?.cancel(); revisionTask = nil
+            canvas.persistNow()
+        }
         super.viewWillMove(toWindow: newWindow)
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -260,6 +506,7 @@ final class FocusModeView: NSView {
         }
         switch FocusKeyCommand.resolve(event) {
         case .search?: showSearch(); return true
+        case .toggleBar?: toggleBar(); return true
         case .exit?: onExit(); return true
         default: break
         }
@@ -274,8 +521,45 @@ final class FocusModeView: NSView {
     @objc private func actualSize() { canvas.actualSize() }
     @objc private func close() { onExit() }
     @objc private func expandHidden() { canvas.expandHiddenMatches() }
+    @objc private func togglePin() {
+        barPinned.toggle()
+        updatePinButton()
+        if barPinned {
+            showBar(animated: true)
+        } else {
+            scheduleAutoHideIfNeeded()
+        }
+    }
+    @objc private func hideBarManually() {
+        if searchVisible {
+            closeSearch(scheduleHide: false)
+        }
+        if barPinned {
+            barPinned = false
+            updatePinButton()
+        }
+        pointerOverBar = false
+        pointerInHotZone = false
+        hideBar(animated: true)
+    }
+    private func toggleBar() {
+        if barVisible {
+            hideBarManually()
+        } else {
+            showBar(animated: true)
+            scheduleAutoHideIfNeeded()
+        }
+    }
     @objc private func showExportMenu(_ sender: NSButton) {
         guard canvas.canExport else { return }
+        exportMenuOpen = true
+        hideTask?.cancel()
+        hideTask = nil
+        showBar(animated: false)
+        defer {
+            exportMenuOpen = false
+            scheduleAutoHideIfNeeded()
+        }
         let menu = NSMenu()
         for format in DiagramExportFormat.allCases {
             let item = NSMenuItem(title: format.menuTitle,
@@ -296,9 +580,20 @@ final class FocusModeView: NSView {
         searchVisible = true
         searchField.isHidden = false
         matchLabel.isHidden = false
+        showBar(animated: true)
         needsLayout = true
+        layoutSubtreeIfNeeded()
         window?.makeFirstResponder(searchField)
         searchField.currentEditor()?.selectAll(nil)
+    }
+    private func closeSearch(scheduleHide: Bool = true) {
+        searchVisible = false
+        searchField.isHidden = true
+        matchLabel.isHidden = true
+        hiddenButton.isHidden = true
+        needsLayout = true
+        window?.makeFirstResponder(canvas)
+        if scheduleHide { scheduleAutoHideIfNeeded() }
     }
     private func updateMatches(_ index: Int, _ count: Int, _ hidden: Int) {
         matchLabel.stringValue = count > 0 ? "\(min(index + 1, count)) / \(count)" : ""
@@ -314,12 +609,13 @@ extension FocusModeView: NSSearchFieldDelegate {
     func controlTextDidChange(_ notification: Notification) {
         canvas.search(searchField.stringValue)
     }
+    func controlTextDidEndEditing(_ notification: Notification) {
+        scheduleAutoHideIfNeeded()
+    }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         if selector == #selector(NSResponder.cancelOperation(_:)) {
             if searchField.stringValue.isEmpty {
-                searchVisible = false
-                searchField.isHidden = true
-                window?.makeFirstResponder(canvas)
+                closeSearch()
             } else {
                 searchField.stringValue = ""
                 canvas.search("")
@@ -342,14 +638,38 @@ extension FocusModeView {
     var inspectionExportEnabled: Bool { exportButton.isEnabled }
     var inspectionExportFrame: NSRect { exportButton.frame }
     var inspectionExportTitles: [String] { DiagramExportFormat.allCases.map(\.menuTitle) }
+    var inspectionBarVisible: Bool { barVisible && !barContainer.isHidden && barContainer.alphaValue > 0.5 }
+    var inspectionBarPinned: Bool { barPinned }
+    var inspectionBarFrame: NSRect { barContainer.frame }
+    var inspectionBarVisualEffectView: NSVisualEffectView { bar }
+    var inspectionPinButton: NSButton { pinButton }
+    var inspectionHideButton: NSButton { hideButton }
+    var inspectionTopInset: CGFloat { topInset }
+    func inspectionMovePointer(to point: CGPoint) { updatePointer(at: point) }
+    func inspectionPointerExit() {
+        pointerOverBar = false
+        pointerInHotZone = false
+        scheduleAutoHideIfNeeded()
+    }
+    func inspectionSetBarVisible(_ visible: Bool) {
+        if visible {
+            showBar(animated: false)
+        } else {
+            hideBar(animated: false)
+        }
+    }
+    func inspectionTogglePin() { togglePin() }
+    func inspectionHideBar() { hideBarManually() }
+    func inspectionCloseSearch() { closeSearch() }
     var inspectionLayout: [String: Any] {
-        ["focus": NSStringFromRect(frame), "bar": NSStringFromRect(bar.frame),
+        ["focus": NSStringFromRect(frame), "bar": NSStringFromRect(barContainer.frame),
          "canvas": NSStringFromRect(canvas.frame), "bounds": NSStringFromRect(bounds),
-         "bar_hidden": bar.isHidden, "canvas_hidden": canvas.isHidden,
+         "bar_hidden": barContainer.isHidden, "canvas_hidden": canvas.isHidden,
+         "bar_visible": barVisible, "bar_pinned": barPinned, "bar_floating": true,
          "percent": NSStringFromRect(percentLabel.frame), "percent_hidden": percentLabel.isHidden,
          "fit": NSStringFromRect(fitButton.frame), "fit_hidden": fitButton.isHidden,
          "top_inset": topInset,
-         "bar_alpha": bar.alphaValue, "bar_layer_hidden": bar.layer?.isHidden ?? false,
+         "bar_alpha": barContainer.alphaValue, "bar_layer_hidden": barContainer.layer?.isHidden ?? false,
          "bar_bg": bar.layer?.backgroundColor.map { String(describing: $0) } ?? "nil",
          "subviews": subviews.map { "\(type(of: $0)) \(NSStringFromRect($0.frame)) hidden=\($0.isHidden) alpha=\($0.alphaValue)" },
          "window": window.map { NSStringFromRect($0.frame) } ?? "",
