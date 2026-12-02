@@ -37,6 +37,53 @@ enum EditingInspection {
             view.layoutSubtreeIfNeeded()
             return ["expanded_source": view.expanded.contains(block.ordinal), "preview_visible": view.diagramViews[block.ordinal]?.isHidden == false]
         }
+        if mode == "table-editor-snapshot" {
+            try await wait { view.sourceStyling?.pending == false && !view.diagramPending && view.mediaViews.contains { $0.tableCanvas != nil } }
+            guard let media = view.mediaViews.first(where: { $0.tableCanvas != nil }),
+                  let canvas = media.tableCanvas else { throw CocoaError(.coderValueNotFound) }
+            let row = arguments.first(where: { $0.hasPrefix("--table-click-row=") })
+                .flatMap { Int($0.dropFirst("--table-click-row=".count)) } ?? 1
+            let col = arguments.first(where: { $0.hasPrefix("--table-click-col=") })
+                .flatMap { Int($0.dropFirst("--table-click-col=".count)) } ?? 0
+            // 将外层正文光标停在文末，使标题与前文保持完整实时预览渲染。
+            view.setSelectedRange(NSRange(location: view.sourceUTF16Length, length: 0))
+            view.editingCoordinator?.mediaSelectionChanged()
+            view.layoutSubtreeIfNeeded()
+            let rect = canvas.cellFrame(row: row, column: col)
+            view.tableEditor.beginEditing(mediaView: media, row: row, column: col, clickPointInCanvas: CGPoint(x: rect.midX, y: rect.midY))
+            view.layoutSubtreeIfNeeded()
+            if let seqArg = arguments.first(where: { $0.hasPrefix("--table-actions=") }) {
+                let steps = String(seqArg.dropFirst("--table-actions=".count)).split(separator: ",").map(String.init)
+                for step in steps {
+                    if step == "exit" {
+                        view.tableEditor.cellEditor.cancelOperation(nil)
+                    } else if step.hasPrefix("click:") {
+                        let parts = step.dropFirst("click:".count).split(separator: ":").compactMap { Int($0) }
+                        if parts.count == 2 {
+                            view.tableEditor.beginEditing(mediaView: media, row: parts[0], column: parts[1])
+                        }
+                    } else if step.hasPrefix("type:") {
+                        let text = String(step.dropFirst("type:".count))
+                        view.tableEditor.cellEditor.string = text
+                    } else if step == "tab" {
+                        view.tableEditor.cellEditor.insertTab(nil)
+                    } else if let action = TableAction(rawValue: step) {
+                        view.tableEditor.performAction(action)
+                    }
+                    view.layoutSubtreeIfNeeded()
+                }
+            }
+            try await Task.sleep(for: .milliseconds(320))
+            try await wait { !view.diagramPending && view.sourceStyling?.pending == false }
+            view.layoutSubtreeIfNeeded()
+            view.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(120))
+            return [
+                "table_active": view.tableEditor.isActive,
+                "action_bar_visible": !view.tableEditor.actionBar.isHidden,
+                "media_projection_count": view.mediaProjection.count,
+            ]
+        }
         if mode == "live-preview-snapshot" {
             try await wait { view.sourceStyling?.pending == false }
             if let arg = arguments.first(where: { $0.hasPrefix("--edit-caret-match=") }) {

@@ -226,7 +226,12 @@ extension DiagramTextView {
         findBarMonitor = nil
     }
     override func mouseDown(with event: NSEvent) {
-        if !isReading { editingCoordinator?.userDidInteract() }
+        if !isReading {
+            editingCoordinator?.userDidInteract()
+            if tableEditor.isActive {
+                tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false)
+            }
+        }
         if isReading, readingCoordinator?.clickKnowledge(event) == true || readingCoordinator?.clickTask(event) == true { return }
         if !isReading, !compositionActive, event.modifierFlags.contains(.command),
            let position = knowledgeCharacter(at: event), let onCommandLink,

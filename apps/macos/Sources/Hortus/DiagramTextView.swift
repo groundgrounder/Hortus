@@ -214,6 +214,7 @@ struct NoteText: NSViewRepresentable {
 
         func detach() {
             view?.linkCompletion.close()
+            view?.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false)
             view?.finishComposition()
             task?.cancel(); task = nil; generation += 1
             outlineScrollTask?.cancel(); outlineScrollTask = nil
@@ -239,7 +240,11 @@ struct NoteText: NSViewRepresentable {
             let changed = self.input?.vault != input.vault
                 || self.input?.document !== input.document || (input.document == nil && self.input?.text != input.text)
             let tokenChanged = self.input?.refreshToken != input.refreshToken
-            if changed { view?.linkCompletion.close(); view?.finishComposition() }
+            if changed {
+                view?.linkCompletion.close()
+                view?.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false)
+                view?.finishComposition()
+            }
             else if pathChanged { view?.linkCompletion.close() }
             if changed, self.input?.document?.viewOwner === self {
                 self.input?.document?.onReload = nil
@@ -259,6 +264,7 @@ struct NoteText: NSViewRepresentable {
             if changed { view.font = .systemFont(ofSize: input.fontSize) }
             view.isEditable = input.document != nil && input.document?.readOnlyReason == nil && input.document?.issue != .recovery
                 && input.document?.knowledgeRenameLocked == false && !input.knowledgeLocked && !loading
+            if !view.isEditable { view.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false) }
             view.setAccessibilityLabel(view.isEditable ? L10n.string("Note") : L10n.string("Note, read-only"))
             view.onWidthOrThemeChange = { [weak self] in
                 guard let self else { return }
@@ -315,11 +321,17 @@ struct NoteText: NSViewRepresentable {
             }
             view.onCommit = { [weak self] in self?.textDidChange(Notification(name: NSText.didChangeNotification)) }
             input.document?.onReload = { [weak self] text in self?.reload(text, preserve: true) }
-            input.document?.onClosing = { [weak view] in view?.isEditable = false }
+            input.document?.onClosing = { [weak view] in
+                view?.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false)
+                view?.isEditable = false
+            }
             input.document?.onStateChange = { [weak self, weak view] in
                 guard let self, let view else { return }
                 view.isEditable = document?.readOnlyReason == nil && document?.issue != .recovery
                     && document?.knowledgeRenameLocked == false && self.input?.knowledgeLocked == false && !loading
+                if !view.isEditable {
+                    view.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false)
+                }
             }
             if changed {
                 styling.reset()
@@ -356,6 +368,7 @@ struct NoteText: NSViewRepresentable {
             pendingListRefreshRange = nil
             cancelPendingInitialAnchor()
             suppress = true; suppressSelection = true
+            view.tableEditor.tearDown()
             view.expanded = []; view.clearEditingMath(); view.install([]); blocks = []; preparedMath = []
             view.resetActiveEditingLineRanges()
             syncPreparedDiagrams()
@@ -880,6 +893,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     var replacement: CGSize?
     var replacementPrefix: NSAttributedString?
     var previewHeight: CGFloat = 0
+    var tableActionBarMargin: CGFloat = 0
     var reason: String?
     var noticeWidth = 0.0
     var sourceMask: UInt32 = 0
@@ -905,11 +919,15 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
             frame.size.height += previewHeight
             return frame
         }
-        return CGRect(origin: super.layoutFragmentFrame.origin, size: replacement)
+        return CGRect(
+            origin: super.layoutFragmentFrame.origin,
+            size: CGSize(width: replacement.width, height: replacement.height + tableActionBarMargin)
+        )
     }
     override var renderingSurfaceBounds: CGRect {
         if let replacement {
-            return CGRect(x: 0, y: reason == nil ? 0 : -24, width: replacement.width, height: replacement.height + (reason == nil ? 0 : 24))
+            let totalHeight = replacement.height + tableActionBarMargin
+            return CGRect(x: 0, y: reason == nil ? 0 : -24, width: replacement.width, height: totalHeight + (reason == nil ? 0 : 24))
         }
         var rect = super.renderingSurfaceBounds
         if reason != nil { rect.size.width = max(rect.width, noticeWidth) }
@@ -930,7 +948,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         }
         return rect
     }
-    override var topMargin: CGFloat { super.topMargin + (reason == nil ? 0 : 24) }
+    override var topMargin: CGFloat { super.topMargin + (reason == nil ? 0 : 24) + tableActionBarMargin }
     override func draw(at point: CGPoint, in context: CGContext) {
         if replacement != nil {
             drawReason(at: point, in: context)
@@ -1485,6 +1503,7 @@ final class DiagramTextView: NSTextView {
     }
     /// 保留已显示的组合正文，再结束输入法会话；文档切换和失焦共用同一收尾顺序。
     func finishComposition() {
+        tableEditor.cellEditor.finishComposition()
         guard hasMarkedText() else { return }
         unmarkText()
         inputContext?.discardMarkedText()
@@ -1496,6 +1515,7 @@ final class DiagramTextView: NSTextView {
         }
     }
     let editorActions = EditorActions()
+    lazy var tableEditor = TableEditorController(host: self)
     var inlineMath: [Int: InlineMathAttachment] = [:]
     var sortedInlineMathLocations: [Int] = []
     var inlineMathViews: [InlineMathView] = []
@@ -1956,9 +1976,19 @@ final class DiagramTextView: NSTextView {
         UndoMenuState.scheduleRefresh()
     }
     func shiftBlocks(for range: NSRange, delta: Int) {
+        let preservedActiveTable = !isReading && tableEditor.isActive
+            ? tableEditor.handleTextShift(original: range, delta: delta, storage: (textStorage?.string ?? "") as NSString)
+            : nil
         var keptMedia: [NoteMedia] = []
         var keptViews: [MediaView] = []
+        var preservedOldRange: NSRange?
         for (index, var item) in mediaBlocks.enumerated() {
+            if let preserved = preservedActiveTable, mediaViews[index] === preserved.mediaView {
+                preservedOldRange = item.range
+                item.range = preserved.newMediaRange
+                keptMedia.append(item); keptViews.append(mediaViews[index])
+                continue
+            }
             if range.location >= NSMaxRange(item.range) { }
             else if NSMaxRange(range) <= item.range.location { item.range.location += delta }
             else { mediaViews[index].detach(); mediaViews[index].removeFromSuperview(); continue }
@@ -1966,6 +1996,9 @@ final class DiagramTextView: NSTextView {
         }
         mediaBlocks = keptMedia; mediaViews = keptViews
         mediaProjection = mediaProjection.compactMap { item in
+            if let preserved = preservedActiveTable, let old = preservedOldRange, item == old {
+                return preserved.newMediaRange
+            }
             if range.location >= NSMaxRange(item) { return item }
             if NSMaxRange(range) <= item.location { return NSRange(location: item.location + delta, length: item.length) }
             return nil
@@ -2258,6 +2291,7 @@ final class DiagramTextView: NSTextView {
         fragment.replacement = nil
         fragment.replacementPrefix = nil
         fragment.previewHeight = 0
+        fragment.tableActionBarMargin = 0
         fragment.reason = nil
         fragment.noticeWidth = layoutContentWidth
         let bodyFont = sourceTypingAttributes?[.font] as? NSFont ?? font ?? NSFont.systemFont(ofSize: 15)
@@ -2270,6 +2304,9 @@ final class DiagramTextView: NSTextView {
         if let index = media.first, index < mediaViews.count {
             if mediaReplacesParagraph(mediaBlocks[index].range) {
                 fragment.replacement = mediaViews[index].preferredSize
+                if !isReading && tableEditor.isActive && tableEditor.activeMediaView === mediaViews[index] {
+                    fragment.tableActionBarMargin = 24
+                }
                 return
             }
             fragment.previewHeight = media.reduce(0) { $0 + mediaViews[$1].preferredSize.height }
@@ -2580,6 +2617,7 @@ final class DiagramTextView: NSTextView {
     }
 
     func clearAttachedContent() {
+        tableEditor.tearDown()
         for view in diagramViews.values { view.detach() }
         diagramViews.removeAll(keepingCapacity: true)
         for view in mediaViews { view.detach(); view.removeFromSuperview() }
@@ -2712,7 +2750,8 @@ final class DiagramTextView: NSTextView {
                 math.isHidden = false
             }
             let indices = self.mediaIndices(at: offset)
-            var mediaY = fragment.layoutFragmentFrame.minY
+            let topOffset = (fragment as? NoteLayoutFragment)?.tableActionBarMargin ?? 0
+            var mediaY = fragment.layoutFragmentFrame.minY + topOffset
             if let index = indices.first, !self.mediaReplacesParagraph(self.mediaBlocks[index].range) {
                 mediaY = fragment.layoutFragmentFrame.maxY - indices.reduce(0) { $0 + self.mediaViews[$1].preferredSize.height }
             }
@@ -2743,6 +2782,9 @@ final class DiagramTextView: NSTextView {
         for media in mediaViews where !visibleMedia.contains(ObjectIdentifier(media)) { media.isHidden = true }
         for math in mathViews where !visibleMath.contains(ObjectIdentifier(math)) { math.isHidden = true }
         oldInlineViews.filter { old in !inlineMathViews.contains { $0 === old } }.forEach { $0.removeFromSuperview() }
+        if !isReading && tableEditor.isActive {
+            tableEditor.repositionActionBar()
+        }
         resizeDocument()
         restoreDiagramViewport()
         recordMediaDisplay()

@@ -6,27 +6,33 @@ import CoreGraphics
 
 @MainActor
 enum UndoCommandRouter {
-    private static func target(in window: NSWindow?) -> NSTextView? {
+    private static func target(in window: NSWindow?, forRedo: Bool) -> NSTextView? {
         guard let text = window?.firstResponder as? NSTextView,
               text.isEditable, !text.hasMarkedText() else { return nil }
+        if let cellEditor = text as? TableCellEditorTextView {
+            let localAvailable = forRedo ? cellEditor.localUndoManager.canRedo : cellEditor.localUndoManager.canUndo
+            if localAvailable { return cellEditor }
+            guard let host = cellEditor.hostTextView, host.isEditable, !host.hasMarkedText() else { return nil }
+            return host
+        }
         return text
     }
 
     static func canUndo(in window: NSWindow? = NSApp.keyWindow) -> Bool {
-        target(in: window)?.undoManager?.canUndo == true
+        target(in: window, forRedo: false)?.undoManager?.canUndo == true
     }
 
     static func canRedo(in window: NSWindow? = NSApp.keyWindow) -> Bool {
-        target(in: window)?.undoManager?.canRedo == true
+        target(in: window, forRedo: true)?.undoManager?.canRedo == true
     }
 
     static func undo(in window: NSWindow? = NSApp.keyWindow) {
-        guard let manager = target(in: window)?.undoManager, manager.canUndo else { return }
+        guard let manager = target(in: window, forRedo: false)?.undoManager, manager.canUndo else { return }
         manager.undo()
     }
 
     static func redo(in window: NSWindow? = NSApp.keyWindow) {
-        guard let manager = target(in: window)?.undoManager, manager.canRedo else { return }
+        guard let manager = target(in: window, forRedo: true)?.undoManager, manager.canRedo else { return }
         manager.redo()
     }
 }
@@ -86,8 +92,9 @@ enum FindShortcut {
     private static func perform() {
         guard NSApp.isActive, let window = NSApp.keyWindow,
               let text = window.firstResponder as? NSTextView else { return }
-        // 只在正文或查找栏字段上响应；终端等其他响应者保持原行为。
-        guard text is DiagramTextView || String(describing: type(of: text)).contains("FindPatternField") else { return }
+        // 只在正文、表格格内编辑器或查找栏字段上响应；终端等其他响应者保持原行为。
+        guard text is DiagramTextView || text is TableCellEditorTextView
+            || String(describing: type(of: text)).contains("FindPatternField") else { return }
         actionCount += 1
         EditorFind.perform(.showReplaceInterface)
     }

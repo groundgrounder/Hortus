@@ -1122,9 +1122,17 @@ final class Workspace {
             }
         }
     }
-    func saveCurrent() { if let document = current?.document { Task { await document.saveNow() } } }
+    func saveCurrent() {
+        if let document = current?.document {
+            document.mountedTextView?.tableEditor.commitCurrentCellIfPossible()
+            Task { await document.saveNow() }
+        }
+    }
     func saveAllDocuments() async {
-        for document in tabs.compactMap(\.document) { await document.saveNow() }
+        for document in tabs.compactMap(\.document) {
+            document.mountedTextView?.tableEditor.commitCurrentCellIfPossible()
+            await document.saveNow()
+        }
     }
 
     func rememberDiagram(note: String, block: UInt32, collapsed: [String]) {

@@ -62,24 +62,41 @@ enum TableVisualStyle {
 }
 
 @MainActor
-private final class TableCanvas: NSView {
+final class TableCanvas: NSView {
     override var isFlipped: Bool { true }
-    let columns: [Double]
-    private let texts: [NSAttributedString]
-    let heights: [CGFloat]
-    private let increasedContrast: Bool
-    private let cellLinks: [[TableCellLink]]
-    private let cellTags: [[TableCellTag]]
+    private(set) var columns: [Double] = []
+    private var texts: [NSAttributedString] = []
+    private var rawSources: [String] = []
+    private var baseHeights: [CGFloat] = []
+    private(set) var heights: [CGFloat] = []
+    private var fontSize: Double = 15
+    private var increasedContrast: Bool = false
+    private var cellLinks: [[TableCellLink]] = []
+    private var cellTags: [[TableCellTag]] = []
     private var cellElements: [TableCellAccessibilityElement] = []
     private var layoutCache: [Int: (storage: NSTextStorage, layout: NSLayoutManager, container: NSTextContainer)] = [:]
+    private(set) var activeEditingCell: TableCellCoord?
+    private var activeRowMinHeight: CGFloat?
     var edit: (() -> Void)?
+    var onSelectCell: ((Int, Int, CGPoint) -> Void)?
+    var onContextMenu: ((Int, Int) -> NSMenu?)?
     var onOpenLink: ((String, String?) -> Void)?
     var onShowTag: ((String) -> Void)?
 
     init(_ block: MediaBlock, size: Double, math: [[PreparedMathBlock]], knowledge: KnowledgeMarkupInfo? = nil,
          increasedContrast: Bool = false) {
-        columns = block.columns
+        super.init(frame: .zero)
+        setAccessibilityElement(true); setAccessibilityRole(.table)
+        update(block, size: size, math: math, knowledge: knowledge, increasedContrast: increasedContrast)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func update(_ block: MediaBlock, size: Double, math: [[PreparedMathBlock]], knowledge: KnowledgeMarkupInfo? = nil,
+                increasedContrast: Bool = false) {
+        self.columns = block.columns
+        self.fontSize = size
         self.increasedContrast = increasedContrast
+        layoutCache.removeAll(keepingCapacity: true)
         let styling = SourceStyling(); styling.installReading([], size: size)
         var resolvedLookup: [String: Bool] = [:]
         if let links = knowledge?.links {
@@ -91,7 +108,9 @@ private final class TableCanvas: NSView {
         var allLinks: [[TableCellLink]] = []
         var allTags: [[TableCellTag]] = []
         var cellLabels: [String] = []
+        var sources: [String] = []
         let texts = block.cells.enumerated().map { index, cell -> NSAttributedString in
+            sources.append(cell.source)
             let header: UInt32 = index < block.columns.count ? 2 : 0
             let parsedLinks = Self.extractWikilinks(from: cell.source)
             var linkCursor = 0
@@ -158,17 +177,17 @@ private final class TableCanvas: NSView {
             return text
         }
         self.texts = texts
+        self.rawSources = sources
         self.cellLinks = allLinks
         self.cellTags = allTags
-        heights = (0..<Int(block.rows)).map { row in
+        self.baseHeights = (0..<Int(block.rows)).map { row in
             (0..<block.columns.count).map { column in
                 let text = texts[row * block.columns.count + column]
                 return ceil(text.boundingRect(with: CGSize(width: max(1, block.columns[column] - 20), height: .greatestFiniteMagnitude),
                     options: [.usesLineFragmentOrigin, .usesFontLeading]).height) + 16
             }.max() ?? 36
         }
-        super.init(frame: CGRect(x: 0, y: 0, width: columns.reduce(0, +), height: heights.reduce(0, +)))
-        setAccessibilityElement(true); setAccessibilityRole(.table)
+        recomputeHeightsAndFrame()
         setAccessibilityLabel(cellLabels.joined(separator: ", "))
         toolTip = math.flatMap { $0 }.compactMap(\.reason).joined(separator: "\n")
         setAccessibilityHelp(toolTip)
@@ -177,9 +196,124 @@ private final class TableCanvas: NSView {
                 TableCellAccessibilityElement(owner: self, row: index / columns.count,
                                               column: index % columns.count, label: label)
             }
+        } else {
+            cellElements = []
+        }
+        needsDisplay = true
+    }
+
+    func setActiveEditingCell(_ coord: TableCellCoord?, minimumRowHeight: CGFloat?) {
+        activeEditingCell = coord
+        activeRowMinHeight = minimumRowHeight
+        recomputeHeightsAndFrame()
+        needsDisplay = true
+    }
+
+    /// 内存级乐观更新：在后台 Rust 重新排版完成前的 0 ms 内立即响应单元格编辑与行列增删。
+    func applyOptimistic(model: TableModel, activeCell: TableCellCoord?) {
+        let oldCols = columns.count
+        let oldRows = baseHeights.count
+        let newCols = model.columnCount
+        let newRows = model.rowCount
+        guard newCols > 0, newRows > 0 else { return }
+
+        let styling = SourceStyling(); styling.installReading([], size: fontSize)
+        func styledPlain(_ source: String, row: Int, column: Int) -> NSAttributedString {
+            let header: UInt32 = row == 0 ? 2 : 0
+            let display = source.replacingOccurrences(of: "<br>", with: "\n")
+                .replacingOccurrences(of: "\\|", with: "|")
+            let attr = NSMutableAttributedString(string: display, attributes: styling.style(header))
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = 4
+            paragraph.alignment = model.alignments[column].textAlignment
+            paragraph.lineBreakMode = .byWordWrapping
+            attr.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: attr.length))
+            return attr
+        }
+
+        let defaultColWidth: Double = max(92, columns.last ?? 110)
+        if oldCols != newCols {
+            var nextCols = Array(columns.prefix(newCols))
+            while nextCols.count < newCols { nextCols.append(defaultColWidth) }
+            columns = nextCols
+        }
+
+        var nextTexts: [NSAttributedString] = []
+        var nextSources: [String] = []
+        nextTexts.reserveCapacity(newRows * newCols)
+        nextSources.reserveCapacity(newRows * newCols)
+
+        let canPreserveRich = (oldCols == newCols)
+        for r in 0..<newRows {
+            for c in 0..<newCols {
+                let src = model.rows[r][c]
+                nextSources.append(src)
+                if canPreserveRich, r < oldRows {
+                    let oldIdx = r * oldCols + c
+                    if oldIdx < texts.count, oldIdx < rawSources.count, rawSources[oldIdx] == src {
+                        let copy = NSMutableAttributedString(attributedString: texts[oldIdx])
+                        let paragraph = NSMutableParagraphStyle()
+                        paragraph.lineSpacing = 4
+                        paragraph.alignment = model.alignments[c].textAlignment
+                        paragraph.lineBreakMode = .byWordWrapping
+                        copy.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: copy.length))
+                        nextTexts.append(copy)
+                        continue
+                    }
+                }
+                nextTexts.append(styledPlain(src, row: r, column: c))
+            }
+        }
+
+        texts = nextTexts
+        rawSources = nextSources
+        layoutCache.removeAll(keepingCapacity: true)
+        baseHeights = (0..<newRows).map { row in
+            (0..<newCols).map { column in
+                let text = texts[row * newCols + column]
+                let measured = ceil(text.boundingRect(
+                    with: CGSize(width: max(1, columns[column] - 20), height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading]).height) + 16
+                return max(34, measured)
+            }.max() ?? 36
+        }
+        activeEditingCell = activeCell
+        activeRowMinHeight = nil
+        recomputeHeightsAndFrame()
+        needsDisplay = true
+    }
+
+    private func recomputeHeightsAndFrame() {
+        var computed = baseHeights
+        if let active = activeEditingCell, let minH = activeRowMinHeight,
+           active.row >= 0, active.row < computed.count {
+            computed[active.row] = max(computed[active.row], minH)
+        }
+        heights = computed
+        let totalWidth = columns.reduce(0, +)
+        let totalHeight = heights.reduce(0, +)
+        if abs(frame.width - totalWidth) > 0.25 || abs(frame.height - totalHeight) > 0.25 {
+            frame.size = CGSize(width: totalWidth, height: totalHeight)
         }
     }
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func cellCoordinate(at point: CGPoint) -> TableCellCoord? {
+        guard !columns.isEmpty, !heights.isEmpty else { return nil }
+        var y: CGFloat = 0
+        var matchedRow: Int?
+        for (row, height) in heights.enumerated() {
+            if point.y >= y && point.y < y + height { matchedRow = row; break }
+            y += height
+        }
+        var x: CGFloat = 0
+        var matchedCol: Int?
+        for (col, width) in columns.enumerated() {
+            if point.x >= x && point.x < x + width { matchedCol = col; break }
+            x += width
+        }
+        guard let row = matchedRow, let col = matchedCol else { return nil }
+        return TableCellCoord(row: row, column: col)
+    }
 
     private static func accessibleText(for cell: TableCell) -> String {
         let label = NSMutableString(string: cell.text)
@@ -310,8 +444,13 @@ private final class TableCanvas: NSView {
             }
             var x: CGFloat = 0
             for (column, width) in columns.enumerated() {
-                texts[row * columns.count + column].draw(with: CGRect(x: x + 10, y: y + 8, width: width - 20, height: height - 8),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading])
+                if activeEditingCell != TableCellCoord(row: row, column: column) {
+                    let index = row * columns.count + column
+                    if index < texts.count {
+                        texts[index].draw(with: CGRect(x: x + 10, y: y + 8, width: width - 20, height: height - 8),
+                            options: [.usesLineFragmentOrigin, .usesFontLeading])
+                    }
+                }
                 x += width
             }
             y += height
@@ -325,6 +464,20 @@ private final class TableCanvas: NSView {
         }
         NSColor.separatorColor.setStroke()
         bodyLines.stroke()
+
+        // 高亮当前活动编辑格：克制的语义淡底 + 1.5 pt controlAccentColor 细框。
+        if let active = activeEditingCell {
+            let rect = cellFrame(row: active.row, column: active.column)
+            if !rect.isEmpty {
+                let inset = rect.insetBy(dx: 0.75, dy: 0.75)
+                let path = NSBezierPath(roundedRect: inset, xRadius: 3, yRadius: 3)
+                NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.11 : 0.06).setFill()
+                path.fill()
+                NSColor.controlAccentColor.withAlphaComponent(highContrast ? 0.95 : (isDark ? 0.85 : 0.78)).setStroke()
+                path.lineWidth = 1.5
+                path.stroke()
+            }
+        }
     }
 
     override func resetCursorRects() {
@@ -377,8 +530,8 @@ private final class TableCanvas: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
         if onOpenLink != nil || onShowTag != nil {
-            let point = convert(event.locationInWindow, from: nil)
             if let (cell, index) = hitTestCell(at: point) {
                 if let link = cellLinks[cell].first(where: { NSLocationInRange(index, $0.range) }),
                    let onOpenLink {
@@ -392,7 +545,22 @@ private final class TableCanvas: NSView {
                 }
             }
         }
+        if let onSelectCell, let coord = cellCoordinate(at: point) {
+            onSelectCell(coord.row, coord.column, point)
+            return
+        }
         edit?()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if let onContextMenu {
+            let point = convert(event.locationInWindow, from: nil)
+            let coord = cellCoordinate(at: point) ?? TableCellCoord(row: 0, column: 0)
+            if let menu = onContextMenu(coord.row, coord.column) {
+                return menu
+            }
+        }
+        return super.menu(for: event)
     }
 
     private func layout(for cell: Int) -> (layout: NSLayoutManager, container: NSTextContainer)? {
@@ -437,16 +605,22 @@ private final class TableCanvas: NSView {
 /// 表格的局部滚动和图片的快速查看均使用原生控件。
 final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     override var isFlipped: Bool { true }
-    let prepared: PreparedMedia
+    private(set) var prepared: PreparedMedia
     let vault: String
-    let renderWidth: Double
-    let renderSize: Double
-    let knowledgeVersion: Int
-    let renderDark: Bool
-    let renderIncreasedContrast: Bool
-    let renderScrollerStyle: NSScroller.Style
+    private(set) var renderWidth: Double
+    private(set) var renderSize: Double
+    private(set) var knowledgeVersion: Int
+    private(set) var renderDark: Bool
+    private(set) var renderIncreasedContrast: Bool
+    private(set) var renderScrollerStyle: NSScroller.Style
     private(set) var preferredSize: CGSize
     var onEdit: (() -> Void)?
+    var onSelectTableCell: ((Int, Int, CGPoint) -> Void)? {
+        didSet { tableCanvas?.onSelectCell = onSelectTableCell }
+    }
+    var onTableContextMenu: ((Int, Int) -> NSMenu?)? {
+        didSet { tableCanvas?.onContextMenu = onTableContextMenu }
+    }
     var onOpenLink: ((String, String?) -> Void)? {
         didSet { tableCanvas?.onOpenLink = onOpenLink }
     }
@@ -462,7 +636,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     private var watchers: [DispatchSourceFileSystemObject] = []
     private var previewItem: NSURL?
     private var decodeFailed = false
-    private var tableCanvas: TableCanvas?
+    private(set) var tableCanvas: TableCanvas?
     private var tableScroll: FormulaScrollView?
     var imagePending: Bool { decoding != nil }
     var hasDecodedImage: Bool { image != nil }
@@ -546,6 +720,100 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
             }
         }
         return true
+    }
+
+    /// 原地更新可视化表格：保留 `TableCanvas` 实例与已挂载格内编辑器，避免后台刷新踢掉焦点或打断输入法。
+    func updateTable(_ next: PreparedMedia, width: Double, size: Double,
+                     knowledge: KnowledgeMarkupInfo? = nil, knowledgeVersion: Int = 0,
+                     dark: Bool = false, increasedContrast: Bool = false,
+                     scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle) {
+        guard let canvas = tableCanvas, !next.block.columns.isEmpty else { return }
+        self.prepared = next
+        self.renderWidth = width
+        self.renderSize = size
+        self.knowledgeVersion = knowledgeVersion
+        self.renderDark = dark
+        self.renderIncreasedContrast = increasedContrast
+        self.renderScrollerStyle = scrollerStyle
+        canvas.update(next.block, size: size, math: next.math, knowledge: knowledge, increasedContrast: increasedContrast)
+        syncSizeFromTableCanvas(notifySizeChange: false)
+    }
+
+    func applyOptimisticTable(model: TableModel, activeCell: TableCellCoord?) {
+        guard let canvas = tableCanvas else { return }
+        canvas.applyOptimistic(model: model, activeCell: activeCell)
+        syncSizeFromTableCanvas(notifySizeChange: true)
+    }
+
+    func syncSizeFromTableCanvas(notifySizeChange: Bool = true) {
+        guard let canvas = tableCanvas else { return }
+        let tableScrolls = canvas.frame.width > renderWidth + 0.5
+        let scrollbarHeight = tableScrolls ? MathTypography.scrollbarHeight(style: renderScrollerStyle) : 0
+        let nextSize = CGSize(width: min(renderWidth, canvas.frame.width), height: canvas.frame.height + scrollbarHeight + 12)
+        let savedResponder = window?.firstResponder
+        let responderInsideCanvas = (savedResponder as? NSView).map { $0 === canvas || $0.isDescendant(of: canvas) } ?? false
+
+        if tableScrolls {
+            if let scroll = tableScroll {
+                scroll.scrollerStyle = renderScrollerStyle
+                scroll.frame = CGRect(origin: .zero, size: CGSize(width: nextSize.width, height: canvas.frame.height + scrollbarHeight))
+            } else {
+                let scroll = FormulaScrollView(frame: CGRect(origin: .zero, size: CGSize(width: nextSize.width, height: canvas.frame.height + scrollbarHeight)))
+                scroll.borderType = .noBorder
+                scroll.drawsBackground = false
+                scroll.contentView.drawsBackground = false
+                scroll.scrollerStyle = renderScrollerStyle
+                scroll.hasHorizontalScroller = true
+                scroll.hasVerticalScroller = false
+                scroll.verticalScrollElasticity = .none
+                scroll.autohidesScrollers = true
+                if responderInsideCanvas, let editor = savedResponder as? TableCellEditorTextView {
+                    editor.suppressResignNotification = true
+                }
+                canvas.removeFromSuperview()
+                scroll.documentView = canvas
+                tableScroll = scroll
+                addSubview(scroll)
+                if responderInsideCanvas, let responder = savedResponder {
+                    window?.makeFirstResponder(responder)
+                    if let editor = responder as? TableCellEditorTextView {
+                        editor.suppressResignNotification = false
+                    }
+                }
+            }
+        } else if let scroll = tableScroll {
+            if responderInsideCanvas, let editor = savedResponder as? TableCellEditorTextView {
+                editor.suppressResignNotification = true
+            }
+            scroll.documentView = nil
+            scroll.removeFromSuperview()
+            tableScroll = nil
+            canvas.frame.origin = .zero
+            addSubview(canvas)
+            if responderInsideCanvas, let responder = savedResponder {
+                window?.makeFirstResponder(responder)
+                if let editor = responder as? TableCellEditorTextView {
+                    editor.suppressResignNotification = false
+                }
+            }
+        } else {
+            canvas.frame.origin = .zero
+        }
+
+        let sizeChanged = abs(preferredSize.width - nextSize.width) > 0.5 || abs(preferredSize.height - nextSize.height) > 0.5
+        preferredSize = nextSize
+        frame.size = nextSize
+        if notifySizeChange && sizeChanged {
+            onSizeChange?()
+        }
+    }
+
+    func scrollTableCellToVisible(_ cellRectInCanvas: NSRect) {
+        guard let scroll = tableScroll, let canvas = tableCanvas else { return }
+        let target = cellRectInCanvas.insetBy(dx: -8, dy: 0).intersection(canvas.bounds)
+        guard !target.isEmpty else { return }
+        _ = scroll.contentView.scrollToVisible(target)
+        scroll.reflectScrolledClipView(scroll.contentView)
     }
 
     func existingEmbed(matching key: EmbedRequest.ReuseKey) -> EmbeddedNoteView? {
@@ -738,12 +1006,38 @@ extension DiagramTextView {
         let contrast = increasedContrast
         let scrollerStyle = formulaScrollerStyle
         var reusable = mediaViews
+        let activeTableView = !isReading ? tableEditor.activeMediaView : nil
+        let activeTableRange = !isReading ? tableEditor.activeProjectedRange : nil
+        let activeItemIndex: Int? = {
+            guard activeTableView != nil else { return nil }
+            let tableIndices = next.indices.filter { !next[$0].prepared.block.columns.isEmpty }
+            guard !tableIndices.isEmpty else { return nil }
+            if let activeTableRange {
+                if let exact = tableIndices.first(where: { next[$0].range == activeTableRange }) {
+                    return exact
+                }
+                if let overlap = tableIndices.first(where: { NSIntersectionRange(next[$0].range, activeTableRange).length > 0 }) {
+                    return overlap
+                }
+                return tableIndices.min(by: { abs(next[$0].range.location - activeTableRange.location) < abs(next[$1].range.location - activeTableRange.location) })
+            }
+            return nil
+        }()
+        var syncedActiveTable: (range: NSRange, media: MediaView)?
         mediaPaintedAt = 0
         mediaBlocks = next
-        mediaViews = next.map { item in
+        mediaViews = next.enumerated().map { itemIndex, item in
             let media: MediaView
-            if let matchIndex = reusable.firstIndex(where: {
-                $0.canReuse(for: item.prepared, width: width, size: size, vault: vault,
+            if itemIndex == activeItemIndex,
+               let activeTableView,
+               let activeIdx = reusable.firstIndex(where: { $0 === activeTableView }) {
+                media = reusable.remove(at: activeIdx)
+                media.updateTable(item.prepared, width: width, size: size,
+                                  knowledge: knowledge, knowledgeVersion: knowledgeVersion,
+                                  dark: dark, increasedContrast: contrast, scrollerStyle: scrollerStyle)
+                syncedActiveTable = (item.range, media)
+            } else if let matchIndex = reusable.firstIndex(where: {
+                $0 !== activeTableView && $0.canReuse(for: item.prepared, width: width, size: size, vault: vault,
                             knowledgeVersion: knowledgeVersion, dark: dark, increasedContrast: contrast,
                             scrollerStyle: scrollerStyle)
             }) {
@@ -762,17 +1056,38 @@ extension DiagramTextView {
             media.onImageDisplayed = { [weak self] in self?.recordMediaDisplay() }
             prepare?(item, media)
             if !isReading {
-                media.onEdit = { [weak self, weak media] in
-                    guard let self, let media, !compositionActive,
-                          let index = mediaViews.firstIndex(where: { $0 === media }) else { return }
-                    window?.makeFirstResponder(self)
-                    setSelectedRange(NSRange(location: mediaBlocks[index].range.location, length: 0))
-                    editingCoordinator?.mediaSelectionChanged()
+                if !item.prepared.block.columns.isEmpty {
+                    media.onEdit = nil
+                    media.onSelectTableCell = { [weak self, weak media] row, column, point in
+                        guard let self, let media else { return }
+                        self.tableEditor.beginEditing(mediaView: media, row: row, column: column, clickPointInCanvas: point)
+                    }
+                    media.onTableContextMenu = { [weak self, weak media] row, column in
+                        guard let self, let media else { return nil }
+                        return self.tableEditor.makeContextMenu(for: media, row: row, column: column)
+                    }
+                } else {
+                    media.onSelectTableCell = nil
+                    media.onTableContextMenu = nil
+                    media.onEdit = { [weak self, weak media] in
+                        guard let self, let media, !compositionActive,
+                              let index = mediaViews.firstIndex(where: { $0 === media }) else { return }
+                        window?.makeFirstResponder(self)
+                        setSelectedRange(NSRange(location: mediaBlocks[index].range.location, length: 0))
+                        editingCoordinator?.mediaSelectionChanged()
+                    }
                 }
             } else {
                 media.onEdit = nil
+                media.onSelectTableCell = nil
+                media.onTableContextMenu = nil
             }
             return media
+        }
+        if let syncedActiveTable {
+            tableEditor.syncAfterMediaInstall(mediaRange: syncedActiveTable.range, mediaView: syncedActiveTable.media)
+        } else if activeTableView != nil {
+            tableEditor.endSession(commit: false, moveCaretTo: nil, restoreFocus: false)
         }
         reusable.forEach { $0.detach(); $0.removeFromSuperview() }
         updateMediaProjection()
@@ -786,8 +1101,14 @@ extension DiagramTextView {
     }
     func updateMediaProjection() {
         let selections = selectedRanges.map(\.rangeValue)
+        let activeTableRange = !isReading ? tableEditor.activeProjectedRange : nil
         let projected = mediaBlocks.filter { item in
-            isReading || !selections.contains { selection in
+            if isReading { return true }
+            if let activeTableRange,
+               activeTableRange == item.range || NSIntersectionRange(activeTableRange, item.range).length > 0 {
+                return true
+            }
+            return !selections.contains { selection in
                 selection.length == 0 ? NSLocationInRange(selection.location, item.range) : NSIntersectionRange(selection, item.range).length > 0
             }
         }.map(\.range)
