@@ -316,6 +316,7 @@ struct NoteText: NSViewRepresentable {
             let origin = view.enclosingScrollView?.contentView.bounds.origin ?? .zero
             suppress = true; suppressSelection = true
             view.expanded = []; view.install([]); blocks = []
+            view.resetActiveEditingLineRanges()
             syncPreparedDiagrams()
             if preserve { styling.reset() }
             view.string = text; view.sourceUTF16Length = view.textStorage?.length ?? 0
@@ -323,6 +324,7 @@ struct NoteText: NSViewRepresentable {
             view.setSelectedRange(NSRange(location: preserve ? min(selection.location, view.sourceUTF16Length) : 0,
                                           length: preserve ? min(selection.length, max(0, view.sourceUTF16Length - selection.location)) : 0))
             view.enclosingScrollView?.contentView.scroll(to: preserve ? origin : .zero)
+            view.updateActiveEditingLineRanges(invalidate: false)
             suppress = false; suppressSelection = false
             view.isEditable = document != nil && document?.readOnlyReason == nil && document?.issue != .recovery
                 && document?.knowledgeRenameLocked == false && input?.knowledgeLocked == false
@@ -331,6 +333,7 @@ struct NoteText: NSViewRepresentable {
                 let location = min(document.sourceAnchor, view.sourceUTF16Length)
                 let length = min(document.sourceSelectionLength, max(0, view.sourceUTF16Length - location))
                 view.setSelectedRange(NSRange(location: location, length: length))
+                view.updateActiveEditingLineRanges(invalidate: false)
                 view.scrollRangeToVisible(view.selectedRange())
             }
             schedule(force: true)
@@ -381,6 +384,9 @@ struct NoteText: NSViewRepresentable {
         private func selectionChanged() {
             guard let view, !view.compositionActive else { return }
             view.updateMediaProjection()
+            suppressSelection = true
+            view.updateActiveEditingLineRanges(invalidate: true)
+            suppressSelection = false
             let selections = view.selectedRanges.map(\.rangeValue)
             let expanded = Set(view.blocks.filter { block in
                 selections.contains { selection in
@@ -579,6 +585,10 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         if sourceMask & (32 | 64 | 4096) != 0 {
             // 原生表面默认只覆盖字形；块底色与左侧竖条也要纳入绘制范围。
             rect = rect.union(CGRect(x: -12, y: 0, width: noticeWidth + 17, height: layoutFragmentFrame.height))
+        }
+        if sourceMask & 32768 != 0 {
+            // 非活动分隔线源码隐藏后字形宽度为零，水平细线仍须纳入完整绘制表面。
+            rect = rect.union(CGRect(x: 0, y: 0, width: noticeWidth, height: layoutFragmentFrame.height))
         }
         return rect
     }
@@ -1368,8 +1378,87 @@ final class DiagramTextView: NSTextView {
     var onDocumentHeightChange: (() -> Void)?
     var expanded: Set<UInt32> = []
     private var installedExpanded: Set<UInt32> = []
+    private(set) var activeEditingLineRanges: [NSRange] = []
+    private(set) var livePreviewInvalidationCount = 0
+    private(set) var livePreviewInvalidatedCharacters = 0
+    private(set) var lastLivePreviewInvalidatedRanges: [NSRange] = []
+    private var updatingActiveLines = false
     private var settingMarked = false
     var compositionActive: Bool { settingMarked || hasMarkedText() }
+
+    var isLivePreviewDocument: Bool {
+        !isReading && !representedPath.lowercased().hasSuffix(".mmd")
+    }
+
+    func resetActiveEditingLineRanges() {
+        activeEditingLineRanges = []
+        livePreviewInvalidationCount = 0
+        livePreviewInvalidatedCharacters = 0
+        lastLivePreviewInvalidatedRanges = []
+    }
+
+    func isLineActiveForEditing(_ paragraphRange: NSRange) -> Bool {
+        guard paragraphRange.length > 0 else { return true }
+        if compositionActive {
+            let marked = markedRange()
+            if marked.location != NSNotFound {
+                if marked.length == 0 {
+                    if NSLocationInRange(marked.location, paragraphRange) { return true }
+                } else if NSIntersectionRange(marked, paragraphRange).length > 0 {
+                    return true
+                }
+            }
+        }
+        for active in activeEditingLineRanges {
+            if active.length == 0 {
+                if NSLocationInRange(active.location, paragraphRange) { return true }
+            } else if NSIntersectionRange(active, paragraphRange).length > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    func shouldUseLivePreview(for paragraphRange: NSRange) -> Bool {
+        guard isLivePreviewDocument else { return false }
+        return !isLineActiveForEditing(paragraphRange)
+    }
+
+    func updateActiveEditingLineRanges(invalidate: Bool) {
+        guard !updatingActiveLines else { return }
+        if invalidate && compositionActive { return }
+        guard isLivePreviewDocument, let storage = textStorage, storage.length > 0 else {
+            activeEditingLineRanges = []
+            return
+        }
+        let next = LivePreviewProjection.activeLineRanges(
+            in: storage.string as NSString,
+            selections: selectedRanges.map(\.rangeValue),
+            markedRange: compositionActive ? markedRange() : NSRange(location: NSNotFound, length: 0)
+        )
+        guard next != activeEditingLineRanges else { return }
+        let diff = LivePreviewProjection.symmetricDifference(
+            old: activeEditingLineRanges,
+            new: next,
+            limit: storage.length
+        )
+        activeEditingLineRanges = next
+        guard invalidate, !diff.isEmpty, let diagramStorage else { return }
+        let start = ProcessInfo.processInfo.systemUptime
+        updatingActiveLines = true
+        defer { updatingActiveLines = false }
+        diagramStorage.performEditingTransaction {
+            for range in diff where range.length > 0 && NSMaxRange(range) <= storage.length {
+                storage.edited(.editedAttributes, range: range, changeInLength: 0)
+            }
+        }
+        livePreviewInvalidationCount += 1
+        lastLivePreviewInvalidatedRanges = diff
+        livePreviewInvalidatedCharacters += diff.reduce(0) { $0 + $1.length }
+        needsLayout = true
+        needsDisplay = true
+        recordMainWork(since: start)
+    }
     var findPanelActionCount = 0
     var findBarMonitor: FindBarMonitor?
     var lastCancelledFindBarMonitor: FindBarMonitor?
@@ -1435,6 +1524,12 @@ final class DiagramTextView: NSTextView {
             if let prepared = block.prepared { diagramViews[block.ordinal]?.update(prepared) }
             return block.range.length > 0 ? block : nil
         }
+        activeEditingLineRanges = LivePreviewProjection.shift(
+            activeEditingLineRanges,
+            for: range,
+            delta: delta,
+            limit: textStorage?.length ?? 0
+        )
         // 组合时仅平移已有投影的范围，不改变展开状态、场景或组合区属性。
         updateProjectionRanges()
     }
@@ -1881,6 +1976,7 @@ final class DiagramTextView: NSTextView {
         blocks = []
         expanded = []
         installedExpanded = []
+        resetActiveEditingLineRanges()
         diagramViewportAnchor = nil
         diagramPending = false
         diagramIssue = nil

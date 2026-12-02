@@ -19,9 +19,12 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
             guard let view = editor, let styling = view.sourceStyling, let storage = textStorage,
                   !styling.runs.isEmpty, NSMaxRange(range) <= storage.length else { return nil }
             let styled = styling.paragraph(storage.attributedSubstring(from: range), range: range, in: view)
+            let live = view.shouldUseLivePreview(for: range)
+                ? LivePreviewProjection.project(styled, range: range, styling: styling, fontSize: view.bodyFontSize)
+                : styled
             let hidden = inlineMedia.map { NSIntersectionRange($0, range) }.filter { $0.length > 0 }
-            guard !hidden.isEmpty else { return NSTextParagraph(attributedString: styled) }
-            let projected = NSMutableAttributedString(attributedString: styled)
+            guard !hidden.isEmpty else { return NSTextParagraph(attributedString: live) }
+            let projected = NSMutableAttributedString(attributedString: live)
             for item in hidden {
                 let local = NSRange(location: item.location - range.location, length: item.length)
                 projected.replaceCharacters(in: local, with: String(repeating: "\u{2060}", count: local.length))
