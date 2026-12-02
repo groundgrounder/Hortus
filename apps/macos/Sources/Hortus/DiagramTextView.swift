@@ -178,6 +178,7 @@ struct NoteText: NSViewRepresentable {
         private var generation = 0
         private var lastWidth = 0.0
         private var lastDark = false
+        private var lastScrollerStyle: NSScroller.Style?
         private var suppress = false
         private var loading = false
         private var suppressSelection = false
@@ -464,11 +465,12 @@ struct NoteText: NSViewRepresentable {
             let width = view.layoutContentWidth
             guard view.hasSettledContentWidth else { return }
             let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            guard force || abs(width - lastWidth) > 0.25 || dark != lastDark else { return }
+            let scrollerStyle = view.formulaScrollerStyle
+            guard force || abs(width - lastWidth) > 0.25 || dark != lastDark || scrollerStyle != lastScrollerStyle else { return }
             view.layoutRefreshCount += 1
             DiagramInspection.recordScrollStability(event: "editing_refresh", view: view,
                                                      details: ["content_width": width])
-            lastWidth = width; lastDark = dark
+            lastWidth = width; lastDark = dark; lastScrollerStyle = scrollerStyle
             generation += 1; let token = generation
             task?.cancel(); view.layoutCancellationCount += 1; view.diagramPending = true
             DiagramInspection.recordScrollStability(event: "editing_cancel", view: view)
@@ -680,33 +682,252 @@ extension NSView {
 }
 
 /// 原生滚动区可能直接接到窗口的命中查询，转给宿主缓存的公式对象；
-/// 垂直滚轮或无横向溢出时将事件透传给外层文档滚动视图，避免吞掉正文上下滚动。
+/// 仅处理横向滚动：禁用垂直弹性，并按手势完整生命周期锁轴，避免内层 NSScrollView 劫持外层文档垂直滚动。
 final class FormulaScrollView: NSScrollView {
-    override func scrollWheel(with event: NSEvent) {
-        let documentWidth = documentView?.bounds.width ?? 0
+    private enum GestureRoute {
+        case undecided
+        case outer
+        case inner
+    }
+
+    /// 触控板起手微量偏移阈值：吸收首帧 1–2 pt 的斜向抖动，避免把垂直起手误锁为横向滚动。
+    private static let axisLockThreshold: CGFloat = 2.0
+
+    private var activeGesture: GestureRoute?
+    private var lastTouchRoute: GestureRoute?
+    private var activeMomentum: GestureRoute?
+    private var pendingEvents: [NSEvent] = []
+    private var pendingAbsX: CGFloat = 0
+    private var pendingAbsY: CGFloat = 0
+    private var pendingSignedX: CGFloat = 0
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureScrollBehavior()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureScrollBehavior()
+    }
+
+    private func configureScrollBehavior() {
+        hasVerticalScroller = false
+        verticalScrollElasticity = .none
+    }
+
+    private var canScrollHorizontally: Bool {
+        guard let documentWidth = documentView?.bounds.width else { return false }
+        return documentWidth > contentView.bounds.width + 0.5
+    }
+
+    private func isAtHorizontalEdge(for deltaX: CGFloat) -> Bool {
+        guard let documentWidth = documentView?.bounds.width else { return true }
         let visibleWidth = contentView.bounds.width
-        let canScrollHorizontally = documentWidth > visibleWidth + 0.5
-        let dx = abs(event.scrollingDeltaX)
-        let dy = abs(event.scrollingDeltaY)
+        let maxX = max(0, documentWidth - visibleWidth)
+        let originX = contentView.bounds.origin.x
+        let atLeadingEdge = originX <= 0.5 && deltaX > 0
+        let atTrailingEdge = originX >= maxX - 0.5 && deltaX < 0
+        return atLeadingEdge || atTrailingEdge
+    }
+
+    private func clearPending() {
+        pendingEvents.removeAll(keepingCapacity: true)
+        pendingAbsX = 0
+        pendingAbsY = 0
+        pendingSignedX = 0
+    }
+
+    private func resetAllGestureState() {
+        activeGesture = nil
+        lastTouchRoute = nil
+        activeMomentum = nil
+        clearPending()
+    }
+
+    private func dispatch(_ event: NSEvent, to route: GestureRoute) {
+        switch route {
+        case .outer, .undecided:
+            nextResponder?.scrollWheel(with: event)
+        case .inner:
+            super.scrollWheel(with: event)
+        }
+    }
+
+    private func decideRoute(absX: CGFloat, absY: CGFloat, signedX: CGFloat, terminal: Bool) -> GestureRoute? {
+        guard absX > 0 || absY > 0 else { return nil }
+        if !terminal && max(absX, absY) < Self.axisLockThreshold {
+            return nil
+        }
+        if absY >= absX {
+            return .outer
+        }
+        if absY > 0 && isAtHorizontalEdge(for: signedX) {
+            return .outer
+        }
+        return .inner
+    }
+
+    private func resolveUndecidedIfReady(terminal: Bool) {
+        guard let route = decideRoute(absX: pendingAbsX, absY: pendingAbsY, signedX: pendingSignedX, terminal: terminal) else {
+            if terminal {
+                clearPending()
+                activeGesture = nil
+                lastTouchRoute = nil
+            }
+            return
+        }
+        let buffered = pendingEvents
+        clearPending()
+        activeGesture = terminal ? nil : route
+        lastTouchRoute = route
+        for bufferedEvent in buffered {
+            dispatch(bufferedEvent, to: route)
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let phase = event.phase
+        let momentum = event.momentumPhase
+
         if !canScrollHorizontally {
-            nextResponder?.scrollWheel(with: event)
-            return
-        }
-        if dy > 0 && dy >= dx {
-            nextResponder?.scrollWheel(with: event)
-            return
-        }
-        if dy > 0 {
-            let originX = contentView.bounds.origin.x
-            let maxX = max(0, documentWidth - visibleWidth)
-            let atLeadingEdge = originX <= 0.5 && event.scrollingDeltaX > 0
-            let atTrailingEdge = originX >= maxX - 0.5 && event.scrollingDeltaX < 0
-            if atLeadingEdge || atTrailingEdge {
-                nextResponder?.scrollWheel(with: event)
+            if activeGesture == .inner && (phase.contains(.ended) || phase.contains(.cancelled)) {
+                resetAllGestureState()
+                super.scrollWheel(with: event)
                 return
             }
+            if activeMomentum == .inner && (momentum.contains(.ended) || momentum.contains(.cancelled)) {
+                resetAllGestureState()
+                super.scrollWheel(with: event)
+                return
+            }
+            resetAllGestureState()
+            nextResponder?.scrollWheel(with: event)
+            return
         }
-        super.scrollWheel(with: event)
+
+        let rawDx = event.scrollingDeltaX
+        let rawDy = event.scrollingDeltaY
+        let isShiftMouseWheelHorizontal = phase.isEmpty && momentum.isEmpty
+            && !event.hasPreciseScrollingDeltas
+            && event.modifierFlags.contains(.shift)
+            && rawDx == 0 && rawDy != 0
+        let signedDx = isShiftMouseWheelHorizontal ? rawDy : rawDx
+        let dx = abs(signedDx)
+        let dy = isShiftMouseWheelHorizontal ? 0 : abs(rawDy)
+
+        // 传统鼠标滚轮或无相位离散事件：按当帧方向与横向边界即时分流。
+        if phase.isEmpty && momentum.isEmpty {
+            resetAllGestureState()
+            if (dx == 0 && dy == 0) || (dy > 0 && dy >= dx) || (dy > 0 && isAtHorizontalEdge(for: signedDx)) {
+                nextResponder?.scrollWheel(with: event)
+            } else {
+                super.scrollWheel(with: event)
+            }
+            return
+        }
+
+        // 触控板/精密设备的接触阶段：整场手势保持同一接收者，确保相位成对送达。
+        if !phase.isEmpty {
+            if phase.contains(.mayBegin) {
+                resetAllGestureState()
+                activeGesture = .undecided
+                pendingEvents.append(event)
+                return
+            }
+            if phase.contains(.began) {
+                if activeGesture != .undecided {
+                    resetAllGestureState()
+                    activeGesture = .undecided
+                }
+                pendingEvents.append(event)
+                pendingAbsX += dx
+                pendingAbsY += dy
+                pendingSignedX += signedDx
+                resolveUndecidedIfReady(terminal: false)
+                return
+            }
+            if phase.contains(.ended) || phase.contains(.cancelled) {
+                let isCancelled = phase.contains(.cancelled)
+                switch activeGesture {
+                case .undecided:
+                    if isCancelled {
+                        resetAllGestureState()
+                    } else {
+                        pendingEvents.append(event)
+                        pendingAbsX += dx
+                        pendingAbsY += dy
+                        pendingSignedX += signedDx
+                        resolveUndecidedIfReady(terminal: true)
+                    }
+                case .outer:
+                    activeGesture = nil
+                    if isCancelled { lastTouchRoute = nil }
+                    nextResponder?.scrollWheel(with: event)
+                case .inner:
+                    activeGesture = nil
+                    if isCancelled { lastTouchRoute = nil }
+                    super.scrollWheel(with: event)
+                case nil:
+                    let fallback = lastTouchRoute ?? .outer
+                    if isCancelled { lastTouchRoute = nil }
+                    dispatch(event, to: fallback)
+                }
+                return
+            }
+
+            // .changed / .stationary
+            if activeGesture == nil {
+                activeGesture = .undecided
+                clearPending()
+            }
+            switch activeGesture {
+            case .undecided:
+                pendingEvents.append(event)
+                pendingAbsX += dx
+                pendingAbsY += dy
+                pendingSignedX += signedDx
+                resolveUndecidedIfReady(terminal: false)
+            case .outer:
+                nextResponder?.scrollWheel(with: event)
+            case .inner:
+                super.scrollWheel(with: event)
+            case nil:
+                nextResponder?.scrollWheel(with: event)
+            }
+            return
+        }
+
+        // 惯性动量阶段：沿用刚结束的接触手势锁轴；若指针在惯性中途移入，再按当前增量判定。
+        if momentum.contains(.began) {
+            let route: GestureRoute
+            if let lastTouchRoute {
+                route = lastTouchRoute
+            } else {
+                route = decideRoute(absX: dx, absY: dy, signedX: signedDx, terminal: true) ?? .outer
+            }
+            activeMomentum = route
+            dispatch(event, to: route)
+            return
+        }
+        if momentum.contains(.ended) || momentum.contains(.cancelled) {
+            let route = activeMomentum ?? lastTouchRoute ?? .outer
+            activeMomentum = nil
+            lastTouchRoute = nil
+            dispatch(event, to: route)
+            return
+        }
+        let route: GestureRoute
+        if let activeMomentum {
+            route = activeMomentum
+        } else if let lastTouchRoute {
+            route = lastTouchRoute
+            activeMomentum = route
+        } else {
+            route = decideRoute(absX: dx, absY: dy, signedX: signedDx, terminal: true) ?? .outer
+            activeMomentum = route
+        }
+        dispatch(event, to: route)
     }
 
     override func accessibilityHitTest(_ point: NSPoint) -> Any? {
@@ -1639,8 +1860,8 @@ final class DiagramTextView: NSTextView {
         guard !placing, let manager = textLayoutManager, let content = manager.textContentManager else { return }
         placing = true
         defer { placing = false }
-        for view in diagramViews.values { view.isHidden = true }
-        for view in mediaViews { view.isHidden = true }
+        var visibleDiagrams = Set<UInt32>()
+        var visibleMedia = Set<ObjectIdentifier>()
         var visibleMath = Set<ObjectIdentifier>()
         let oldInlineViews = inlineMathViews
         let retainedInline = Dictionary(oldInlineViews.map { (ObjectIdentifier($0.attachment), $0) }, uniquingKeysWith: { first, _ in first })
@@ -1703,6 +1924,7 @@ final class DiagramTextView: NSTextView {
             }
             for index in indices {
                 let media = self.mediaViews[index]
+                visibleMedia.insert(ObjectIdentifier(media))
                 media.frame.origin = CGPoint(x: self.textContainerInset.width, y: mediaY + self.textContainerInset.height)
                 media.isHidden = false; media.becameVisible()
                 mediaY += media.preferredSize.height
@@ -1711,6 +1933,7 @@ final class DiagramTextView: NSTextView {
                 if !self.expanded.contains(block.ordinal) { return block.range.location == offset }
                 return block.tailStart == offset
             }), let view = self.diagramViews[block.ordinal] {
+                visibleDiagrams.insert(block.ordinal)
                 let preview = self.expanded.contains(block.ordinal)
                 let previewHeight = (fragment as? NoteLayoutFragment)?.previewHeight ?? 0
                 let y = preview ? fragment.layoutFragmentFrame.maxY - previewHeight + 12 : fragment.layoutFragmentFrame.minY
@@ -1721,7 +1944,9 @@ final class DiagramTextView: NSTextView {
             }
         }
         let enumerated = ProcessInfo.processInfo.systemUptime
-        // 滚动时保留仍可见的公式，避免先隐藏再显示触发整块重绘和额外原生布局。
+        // 滚动时保留仍可见的媒体、图表和公式，避免先隐藏再显示触发重绘、布局抖动或滚动目标重置。
+        for (ordinal, view) in diagramViews where !visibleDiagrams.contains(ordinal) { view.isHidden = true }
+        for media in mediaViews where !visibleMedia.contains(ObjectIdentifier(media)) { media.isHidden = true }
         for math in mathViews where !visibleMath.contains(ObjectIdentifier(math)) { math.isHidden = true }
         oldInlineViews.filter { old in !inlineMathViews.contains { $0 === old } }.forEach { $0.removeFromSuperview() }
         resizeDocument()

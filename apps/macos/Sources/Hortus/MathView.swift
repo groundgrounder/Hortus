@@ -94,6 +94,8 @@ final class MathBlockView: NSView {
         scroll.contentView.drawsBackground = false
         scroll.scrollerStyle = scrollerStyle
         scroll.hasHorizontalScroller = wide; scroll.hasVerticalScroller = false
+        scroll.verticalScrollElasticity = .none
+        scroll.horizontalScrollElasticity = wide ? .automatic : .none
         scroll.autohidesScrollers = true
         canvas.frame = CGRect(x: 0, y: 0, width: max(availableWidth, item.prepared.math?.size.width ?? 0),
                               height: preferredSize.height - scrollbarHeight)

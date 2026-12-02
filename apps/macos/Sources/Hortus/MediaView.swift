@@ -386,6 +386,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     let knowledgeVersion: Int
     let renderDark: Bool
     let renderIncreasedContrast: Bool
+    let renderScrollerStyle: NSScroller.Style
     private(set) var preferredSize: CGSize
     var onEdit: (() -> Void)?
     var onOpenLink: ((String, String?) -> Void)? {
@@ -404,21 +405,27 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     private var previewItem: NSURL?
     private var decodeFailed = false
     private var tableCanvas: TableCanvas?
+    private var tableScroll: FormulaScrollView?
     var imagePending: Bool { decoding != nil }
     var hasDecodedImage: Bool { image != nil }
 
     init(_ prepared: PreparedMedia, width: Double, size: Double, vault: String,
          knowledge: KnowledgeMarkupInfo? = nil, knowledgeVersion: Int = 0,
-         dark: Bool = false, increasedContrast: Bool = false) {
+         dark: Bool = false, increasedContrast: Bool = false,
+         scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle) {
         self.prepared = prepared; self.vault = vault
         self.renderWidth = width; self.renderSize = size; self.knowledgeVersion = knowledgeVersion
         self.renderDark = dark; self.renderIncreasedContrast = increasedContrast
+        self.renderScrollerStyle = scrollerStyle
         let block = prepared.block
         var table: TableCanvas?
+        var tableScrolls = false
+        var tableScrollbarHeight = 0.0
         if !block.columns.isEmpty {
             let canvas = TableCanvas(block, size: size, math: prepared.math, knowledge: knowledge); table = canvas
-            let scrolls = canvas.frame.width > width + 0.5
-            preferredSize = CGSize(width: min(width, canvas.frame.width), height: canvas.frame.height + (scrolls ? 15 : 0) + 12)
+            tableScrolls = canvas.frame.width > width + 0.5
+            tableScrollbarHeight = tableScrolls ? MathTypography.scrollbarHeight(style: scrollerStyle) : 0
+            preferredSize = CGSize(width: min(width, canvas.frame.width), height: canvas.frame.height + tableScrollbarHeight + 12)
         } else if prepared.imageSize.width > 0 {
             let maximum = min(width, block.imageWidth.map(Double.init) ?? width)
             let scale = min(1, maximum / prepared.imageSize.width)
@@ -431,11 +438,24 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         if prepared.reason.isEmpty, !block.imagePath.isEmpty { previewItem = NSURL(fileURLWithPath: block.imagePath) }
         if let table {
             tableCanvas = table
-            let scroll = FormulaScrollView(frame: CGRect(origin: .zero, size: CGSize(width: preferredSize.width, height: preferredSize.height - 12)))
-            scroll.drawsBackground = false; scroll.hasHorizontalScroller = table.frame.width > width + 0.5
-            scroll.hasVerticalScroller = false; scroll.autohidesScrollers = true
-            scroll.documentView = table; addSubview(scroll)
             table.edit = { [weak self] in self?.onEdit?() }
+            if tableScrolls {
+                let scroll = FormulaScrollView(frame: CGRect(origin: .zero, size: CGSize(width: preferredSize.width, height: table.frame.height + tableScrollbarHeight)))
+                scroll.borderType = .noBorder
+                scroll.drawsBackground = false
+                scroll.contentView.drawsBackground = false
+                scroll.scrollerStyle = scrollerStyle
+                scroll.hasHorizontalScroller = true
+                scroll.hasVerticalScroller = false
+                scroll.verticalScrollElasticity = .none
+                scroll.autohidesScrollers = true
+                scroll.documentView = table
+                tableScroll = scroll
+                addSubview(scroll)
+            } else {
+                table.frame.origin = .zero
+                addSubview(table)
+            }
         } else {
             setAccessibilityElement(true)
             setAccessibilityRole(prepared.reason.hasPrefix("embed.") ? .staticText : .image)
@@ -447,7 +467,8 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func canReuse(for next: PreparedMedia, width: Double, size: Double, vault: String,
-                  knowledgeVersion: Int, dark: Bool = false, increasedContrast: Bool = false) -> Bool {
+                  knowledgeVersion: Int, dark: Bool = false, increasedContrast: Bool = false,
+                  scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle) -> Bool {
         guard self.vault == vault, abs(renderWidth - width) < 0.25, renderSize == size else { return false }
         guard prepared.reason == next.reason, prepared.version == next.version,
               prepared.imageSize == next.imageSize else { return false }
@@ -459,6 +480,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
             guard self.knowledgeVersion == knowledgeVersion,
                   renderDark == dark,
                   renderIncreasedContrast == increasedContrast,
+                  renderScrollerStyle == scrollerStyle,
                   a.cells == b.cells,
                   prepared.math.map({ $0.map(\.block.latex) }) == next.math.map({ $0.map(\.block.latex) }) else {
                 return false
@@ -516,6 +538,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
 
     #if DEBUG
     var inspectionEmbeddedCard: EmbeddedNoteView? { embeddedCard }
+    var inspectionTableScrollView: FormulaScrollView? { tableScroll }
     var inspectionTableCellLinks: [[(range: NSRange, target: String, heading: String?, broken: Bool)]] {
         tableCanvas?.inspectionLinks ?? []
     }
@@ -654,6 +677,7 @@ extension DiagramTextView {
         let oldSizes = mediaViews.map(\.preferredSize), oldProjection = mediaProjection
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let contrast = increasedContrast
+        let scrollerStyle = formulaScrollerStyle
         var reusable = mediaViews
         mediaPaintedAt = 0
         mediaBlocks = next
@@ -661,13 +685,14 @@ extension DiagramTextView {
             let media: MediaView
             if let matchIndex = reusable.firstIndex(where: {
                 $0.canReuse(for: item.prepared, width: width, size: size, vault: vault,
-                            knowledgeVersion: knowledgeVersion, dark: dark, increasedContrast: contrast)
+                            knowledgeVersion: knowledgeVersion, dark: dark, increasedContrast: contrast,
+                            scrollerStyle: scrollerStyle)
             }) {
                 media = reusable.remove(at: matchIndex)
             } else {
                 media = MediaView(item.prepared, width: width, size: size, vault: vault,
                                   knowledge: knowledge, knowledgeVersion: knowledgeVersion,
-                                  dark: dark, increasedContrast: contrast)
+                                  dark: dark, increasedContrast: contrast, scrollerStyle: scrollerStyle)
                 media.isHidden = true
                 addSubview(media)
             }

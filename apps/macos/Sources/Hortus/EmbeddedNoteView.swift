@@ -210,6 +210,141 @@ actor EmbedRenderer {
     }
 }
 
+/// 嵌入卡片中失败图源码回退框的滚动容器：内容未竖向溢出或已在顶/底边界继续滚动时，整场手势透传给外层文档。
+@MainActor
+private final class EmbeddedFallbackScrollView: NSScrollView {
+    private enum Route { case undecided, outer, inner }
+    private var activeGesture: Route?
+    private var lastTouchRoute: Route?
+    private var activeMomentum: Route?
+    private var pendingEvents: [NSEvent] = []
+
+    private var canScrollVertically: Bool {
+        guard let docHeight = documentView?.bounds.height else { return false }
+        return docHeight > contentView.bounds.height + 0.5
+    }
+
+    private func shouldForwardVertically(deltaY: CGFloat) -> Bool {
+        guard canScrollVertically else { return true }
+        guard let docHeight = documentView?.bounds.height else { return true }
+        let originY = contentView.bounds.origin.y
+        let maxY = max(0, docHeight - contentView.bounds.height)
+        let atTopEdge = originY <= 0.5 && deltaY > 0
+        let atBottomEdge = originY >= maxY - 0.5 && deltaY < 0
+        return atTopEdge || atBottomEdge
+    }
+
+    private func resetAll() {
+        activeGesture = nil; lastTouchRoute = nil; activeMomentum = nil
+        pendingEvents.removeAll(keepingCapacity: true)
+    }
+
+    private func dispatch(_ event: NSEvent, to route: Route) {
+        switch route {
+        case .outer, .undecided: nextResponder?.scrollWheel(with: event)
+        case .inner: super.scrollWheel(with: event)
+        }
+    }
+
+    private func commitPending(to route: Route, terminal: Bool) {
+        let buffered = pendingEvents
+        pendingEvents.removeAll(keepingCapacity: true)
+        activeGesture = terminal ? nil : route
+        lastTouchRoute = route
+        for bufferedEvent in buffered { dispatch(bufferedEvent, to: route) }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if !canScrollVertically {
+            resetAll()
+            nextResponder?.scrollWheel(with: event)
+            return
+        }
+        let phase = event.phase
+        let momentum = event.momentumPhase
+        let dy = event.scrollingDeltaY
+        if phase.isEmpty && momentum.isEmpty {
+            resetAll()
+            dispatch(event, to: shouldForwardVertically(deltaY: dy) ? .outer : .inner)
+            return
+        }
+        if !phase.isEmpty {
+            if phase.contains(.mayBegin) {
+                resetAll()
+                activeGesture = .undecided
+                pendingEvents.append(event)
+                return
+            }
+            if phase.contains(.began) {
+                if activeGesture != .undecided {
+                    resetAll()
+                    activeGesture = .undecided
+                }
+                pendingEvents.append(event)
+                if dy != 0 {
+                    commitPending(to: shouldForwardVertically(deltaY: dy) ? .outer : .inner, terminal: false)
+                }
+                return
+            }
+            if phase.contains(.ended) || phase.contains(.cancelled) {
+                let isCancelled = phase.contains(.cancelled)
+                switch activeGesture {
+                case .undecided:
+                    if isCancelled || dy == 0 {
+                        resetAll()
+                    } else {
+                        pendingEvents.append(event)
+                        commitPending(to: shouldForwardVertically(deltaY: dy) ? .outer : .inner, terminal: true)
+                    }
+                case .outer:
+                    activeGesture = nil
+                    if isCancelled { lastTouchRoute = nil }
+                    nextResponder?.scrollWheel(with: event)
+                case .inner:
+                    activeGesture = nil
+                    if isCancelled { lastTouchRoute = nil }
+                    super.scrollWheel(with: event)
+                case nil:
+                    let route = lastTouchRoute ?? .outer
+                    if isCancelled { lastTouchRoute = nil }
+                    dispatch(event, to: route)
+                }
+                return
+            }
+            if activeGesture == nil {
+                activeGesture = .undecided
+                pendingEvents.removeAll(keepingCapacity: true)
+            }
+            switch activeGesture {
+            case .undecided:
+                pendingEvents.append(event)
+                if dy != 0 {
+                    commitPending(to: shouldForwardVertically(deltaY: dy) ? .outer : .inner, terminal: false)
+                }
+            case .outer: nextResponder?.scrollWheel(with: event)
+            case .inner: super.scrollWheel(with: event)
+            case nil: nextResponder?.scrollWheel(with: event)
+            }
+            return
+        }
+        if momentum.contains(.began) {
+            let route = lastTouchRoute ?? (shouldForwardVertically(deltaY: dy) ? .outer : .inner)
+            activeMomentum = route
+            dispatch(event, to: route)
+            return
+        }
+        if momentum.contains(.ended) || momentum.contains(.cancelled) {
+            let route = activeMomentum ?? lastTouchRoute ?? .outer
+            activeMomentum = nil; lastTouchRoute = nil
+            dispatch(event, to: route)
+            return
+        }
+        let route = activeMomentum ?? lastTouchRoute ?? (shouldForwardVertically(deltaY: dy) ? .outer : .inner)
+        activeMomentum = route
+        dispatch(event, to: route)
+    }
+}
+
 /// 阅读视图里的原生嵌入卡片：标题栏可跳转，正文沿用阅读排版，边界状态退化为提示条。
 @MainActor
 final class EmbeddedNoteView: NSView {
@@ -404,11 +539,14 @@ final class EmbeddedNoteView: NSView {
     }
 
     private func sourceFallback(_ source: String, reason: String) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = EmbeddedFallbackScrollView()
+        scroll.borderType = .noBorder
         scroll.drawsBackground = false
+        scroll.contentView.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.hasHorizontalScroller = false
+        scroll.horizontalScrollElasticity = .none
         let text = NSTextView()
         text.isEditable = false
         text.isSelectable = true

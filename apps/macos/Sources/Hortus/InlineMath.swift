@@ -11,6 +11,7 @@ final class InlineMathAttachment: NSTextAttachment {
     let naturalSize: CGSize
     let ascent: Double
     let descent: Double
+    let scrollerStyle: NSScroller.Style
     let scrollbarHeight: Double
     private let layoutBounds: CGRect
     var maximumDrawMilliseconds = 0.0
@@ -18,6 +19,7 @@ final class InlineMathAttachment: NSTextAttachment {
     init(_ item: NoteMath, width: Double, size: Double, foreground: NSColor, scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle,
          bodyAscent: Double? = nil) {
         self.item = item; availableWidth = max(1, width); bodySize = size; self.foreground = foreground
+        self.scrollerStyle = scrollerStyle
         if let math = item.prepared.math {
             naturalSize = math.size; ascent = math.ascent; descent = math.descent
         } else {
@@ -71,7 +73,9 @@ final class InlineMathView: NSView {
             scroll.frame = bounds; scroll.autoresizingMask = [.width, .height]
             scroll.drawsBackground = false; scroll.contentView.drawsBackground = false
             scroll.borderType = .noBorder; scroll.hasHorizontalScroller = true
-            scroll.hasVerticalScroller = false; scroll.autohidesScrollers = true
+            scroll.scrollerStyle = attachment.scrollerStyle
+            scroll.hasVerticalScroller = false; scroll.verticalScrollElasticity = .none
+            scroll.autohidesScrollers = true
             scroll.documentView = canvas; addSubview(scroll)
         } else { addSubview(canvas) }
         toolTip = attachment.item.prepared.reason
