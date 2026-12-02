@@ -5,5 +5,6 @@
 pub mod host;
 pub mod process;
 pub mod sanitize;
+pub mod theme;
 
 pub use host::{TerminalHost, TerminalHostCallbacks};

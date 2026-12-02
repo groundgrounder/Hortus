@@ -11,12 +11,11 @@ use crate::terminal::process::{
     build_terminal_env, is_pid_alive, signal_process_group, terminate_pids_sync, user_shell_program,
 };
 use crate::terminal::sanitize::{sanitize_selection_for_terminal, shell_quote_relative_path};
-use gtk4::gdk;
+use crate::terminal::theme::{TerminalPalette, apply_vte_theme};
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
-use libadwaita as adw;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -57,7 +56,11 @@ struct TerminalTab {
     region: PanelRegion,
     title: String,
     stack: gtk4::Stack,
+    viewport: gtk4::Box,
+    bg_probe: gtk4::Box,
     vte: vte4::Terminal,
+    #[cfg_attr(not(any(test, feature = "automation")), allow(dead_code))]
+    last_palette: TerminalPalette,
     status_bar: gtk4::Box,
     status_label: gtk4::Label,
     restart_btn: gtk4::Button,
@@ -140,17 +143,45 @@ impl TerminalHost {
     }
 
     pub fn apply_theme(&self) {
-        let dark = adw::StyleManager::default().is_dark();
-        let vtes: Vec<vte4::Terminal> = self
-            .inner
+        Self::sync_all_tabs_theme(&self.inner);
+        let weak = Rc::downgrade(&self.inner);
+        glib::timeout_add_local_once(Duration::from_millis(60), move || {
+            if let Some(this) = weak.upgrade()
+                && !this.state.borrow().disposing
+            {
+                Self::sync_all_tabs_theme(&this);
+            }
+        });
+    }
+
+    fn sync_all_tabs_theme(inner: &Rc<TerminalHostInner>) {
+        let targets: Vec<(u64, vte4::Terminal, gtk4::Box, gtk4::Box)> = inner
             .state
             .borrow()
             .tabs
             .values()
-            .map(|t| t.vte.clone())
+            .map(|t| (t.id, t.vte.clone(), t.viewport.clone(), t.bg_probe.clone()))
             .collect();
-        for vte in vtes {
-            apply_vte_colors(&vte, dark);
+        for (id, vte, viewport, bg_probe) in targets {
+            let palette = apply_vte_theme(&vte, viewport.upcast_ref(), bg_probe.upcast_ref());
+            if let Some(tab) = inner.state.borrow_mut().tabs.get_mut(&id) {
+                tab.last_palette = palette;
+            }
+        }
+    }
+
+    fn sync_single_tab_theme(inner: &Rc<TerminalHostInner>, tab_id: u64) {
+        let target = inner
+            .state
+            .borrow()
+            .tabs
+            .get(&tab_id)
+            .map(|t| (t.vte.clone(), t.viewport.clone(), t.bg_probe.clone()));
+        if let Some((vte, viewport, bg_probe)) = target {
+            let palette = apply_vte_theme(&vte, viewport.upcast_ref(), bg_probe.upcast_ref());
+            if let Some(tab) = inner.state.borrow_mut().tabs.get_mut(&tab_id) {
+                tab.last_palette = palette;
+            }
         }
     }
 
@@ -506,8 +537,6 @@ impl TerminalHost {
         vte.set_scroll_on_keystroke(true);
         vte.set_allow_hyperlink(true);
 
-        let dark = adw::StyleManager::default().is_dark();
-        apply_vte_colors(&vte, dark);
         let font_opt = inner.state.borrow().terminal_font.clone();
         vte.set_font(Some(&font_description_for(font_opt.as_deref())));
 
@@ -540,24 +569,79 @@ impl TerminalHost {
         status_bar.append(&close_btn);
         status_bar.set_visible(false);
 
+        let viewport = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        viewport.add_css_class("hortus-terminal-surface");
+        viewport.add_css_class("hortus-terminal-viewport");
+        viewport.set_vexpand(true);
+        viewport.set_hexpand(true);
+
+        let bg_probe = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        bg_probe.add_css_class("hortus-terminal-bg-probe");
+        bg_probe.set_can_target(false);
+        bg_probe.set_focusable(false);
+        bg_probe.set_halign(gtk4::Align::Start);
+        bg_probe.set_valign(gtk4::Align::Start);
+
+        let vscrollbar =
+            gtk4::Scrollbar::new(gtk4::Orientation::Vertical, vte.vadjustment().as_ref());
+        vscrollbar.add_css_class("hortus-terminal-scrollbar");
+        vscrollbar.set_vexpand(true);
+        vscrollbar.set_focusable(false);
+
+        viewport.append(&bg_probe);
+        viewport.append(&vte);
+        viewport.append(&vscrollbar);
+
+        let last_palette = apply_vte_theme(&vte, viewport.upcast_ref(), bg_probe.upcast_ref());
+
+        {
+            let weak = Rc::downgrade(inner);
+            viewport.connect_map(move |_| {
+                if let Some(this) = weak.upgrade()
+                    && !this.state.borrow().disposing
+                {
+                    Self::sync_single_tab_theme(&this, id);
+                    let weak_idle = Rc::downgrade(&this);
+                    glib::idle_add_local_once(move || {
+                        if let Some(this_idle) = weak_idle.upgrade()
+                            && !this_idle.state.borrow().disposing
+                        {
+                            Self::sync_single_tab_theme(&this_idle, id);
+                        }
+                    });
+                }
+            });
+        }
+
         let term_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         term_box.set_vexpand(true);
         term_box.set_hexpand(true);
         term_box.append(&status_bar);
-        term_box.append(&vte);
+        term_box.append(&viewport);
 
-        let prep_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        prep_box.set_valign(gtk4::Align::Center);
-        prep_box.set_halign(gtk4::Align::Center);
+        let prep_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        prep_box.add_css_class("hortus-terminal-surface");
+        prep_box.add_css_class("hortus-terminal-preparing");
+        prep_box.set_valign(gtk4::Align::Fill);
+        prep_box.set_halign(gtk4::Align::Fill);
+        prep_box.set_vexpand(true);
+        prep_box.set_hexpand(true);
+        let prep_inner = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        prep_inner.set_valign(gtk4::Align::Center);
+        prep_inner.set_halign(gtk4::Align::Center);
+        prep_inner.set_vexpand(true);
         let spinner = gtk4::Spinner::new();
+        spinner.set_size_request(24, 24);
         spinner.set_spinning(true);
         let preparing_label =
             gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::TermPreparingMsg)));
         preparing_label.add_css_class("dim-label");
         let cancel_prep_btn = gtk4::Button::with_label(crate::i18n::tr(crate::i18n::Key::Cancel));
-        prep_box.append(&spinner);
-        prep_box.append(&preparing_label);
-        prep_box.append(&cancel_prep_btn);
+        cancel_prep_btn.add_css_class("pill");
+        prep_inner.append(&spinner);
+        prep_inner.append(&preparing_label);
+        prep_inner.append(&cancel_prep_btn);
+        prep_box.append(&prep_inner);
 
         let stack = gtk4::Stack::new();
         stack.set_vexpand(true);
@@ -634,7 +718,10 @@ impl TerminalHost {
                     region,
                     title: title.clone(),
                     stack,
+                    viewport,
+                    bg_probe,
                     vte,
+                    last_palette,
                     status_bar,
                     status_label,
                     restart_btn,
@@ -831,6 +918,19 @@ impl TerminalHost {
             .and_then(|f| f.family())
             .map(|s| s.to_string())
             .unwrap_or_default();
+        let container_bg =
+            crate::terminal::theme::sample_mapped_surface_bg(tab.viewport.upcast_ref())
+                .unwrap_or(tab.last_palette.container_bg);
+        let bg_diff = TerminalPalette::max_channel_diff(&tab.last_palette.bg, &container_bg);
+        let rgba_str = |c: &gtk4::gdk::RGBA| {
+            format!(
+                "rgba({:.0}, {:.0}, {:.0}, {:.2})",
+                c.red() * 255.0,
+                c.green() * 255.0,
+                c.blue() * 255.0,
+                c.alpha()
+            )
+        };
         Some(serde_json::json!({
             "id": tab.id,
             "kind": kind_str,
@@ -846,6 +946,15 @@ impl TerminalHost {
             "screen_text": screen_text,
             "title": tab.title,
             "has_focus": tab.vte.has_focus(),
+            "theme_is_dark": tab.last_palette.is_dark,
+            "theme_high_contrast": tab.last_palette.high_contrast,
+            "theme_bg": rgba_str(&tab.last_palette.bg),
+            "theme_fg": rgba_str(&tab.last_palette.fg),
+            "theme_cursor": rgba_str(&tab.last_palette.cursor),
+            "theme_highlight": rgba_str(&tab.last_palette.highlight_bg),
+            "theme_fg_bg_contrast": tab.last_palette.fg_bg_contrast,
+            "theme_container_bg": rgba_str(&container_bg),
+            "theme_bg_max_channel_diff": bg_diff,
         }))
     }
 
@@ -912,68 +1021,6 @@ fn font_description_for(terminal_font: Option<&str>) -> pango::FontDescription {
     desc
 }
 
-fn rgba(r: u8, g: u8, b: u8) -> gdk::RGBA {
-    gdk::RGBA::new(
-        f32::from(r) / 255.0,
-        f32::from(g) / 255.0,
-        f32::from(b) / 255.0,
-        1.0,
-    )
-}
-
-fn apply_vte_colors(vte: &vte4::Terminal, dark: bool) {
-    let (fg, bg, palette) = if dark {
-        (
-            rgba(235, 237, 240),
-            rgba(28, 30, 34),
-            [
-                rgba(46, 52, 64),
-                rgba(224, 108, 117),
-                rgba(152, 195, 121),
-                rgba(229, 192, 123),
-                rgba(97, 175, 239),
-                rgba(198, 120, 221),
-                rgba(86, 182, 194),
-                rgba(215, 218, 224),
-                rgba(76, 86, 106),
-                rgba(240, 128, 138),
-                rgba(169, 212, 138),
-                rgba(242, 207, 140),
-                rgba(120, 193, 250),
-                rgba(214, 143, 235),
-                rgba(107, 201, 212),
-                rgba(248, 249, 251),
-            ],
-        )
-    } else {
-        (
-            rgba(36, 41, 47),
-            rgba(250, 250, 252),
-            [
-                rgba(36, 41, 47),
-                rgba(207, 34, 46),
-                rgba(17, 99, 41),
-                rgba(154, 103, 0),
-                rgba(9, 105, 218),
-                rgba(130, 80, 223),
-                rgba(27, 124, 131),
-                rgba(110, 119, 129),
-                rgba(87, 96, 106),
-                rgba(220, 56, 68),
-                rgba(26, 127, 55),
-                rgba(191, 135, 0),
-                rgba(33, 139, 255),
-                rgba(164, 117, 249),
-                rgba(49, 146, 170),
-                rgba(255, 255, 255),
-            ],
-        )
-    };
-    let refs: [&gdk::RGBA; 16] = std::array::from_fn(|i| &palette[i]);
-    vte.set_colors(Some(&fg), Some(&bg), &refs);
-    vte.set_color_cursor(Some(&fg));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,6 +1033,21 @@ mod tests {
         let host = TerminalHost::new();
         let weak = Rc::downgrade(&host.inner);
         assert_eq!(weak.strong_count(), 1);
+        host.teardown();
+        drop(host);
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn terminal_host_with_tabs_and_theme_sync_has_zero_reference_cycle() {
+        if !crate::platform::style::ensure_gtk_test_thread() {
+            return;
+        }
+        crate::platform::style::install_css();
+        let host = TerminalHost::new();
+        let weak = Rc::downgrade(&host.inner);
+        let (_id, _flag) = host.create_preparing_agent_tab_in_region(PanelRegion::Bottom);
+        host.apply_theme();
         host.teardown();
         drop(host);
         assert_eq!(weak.strong_count(), 0);

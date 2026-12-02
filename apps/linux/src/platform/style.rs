@@ -18,6 +18,28 @@ pub use crate::platform::source_styles::{
 pub use crate::platform::source_styles::{apply_source_styles_timed, apply_source_styles_with};
 
 const BASE_CSS: &str = r#"
+.hortus-header-bar {
+    border-bottom: 1px solid alpha(currentColor, 0.07);
+}
+
+.hortus-tab-bar {
+    background-color: @window_bg_color;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+
+.hortus-content-surface {
+    background-color: @view_bg_color;
+    color: @view_fg_color;
+}
+
+.hortus-sidebar-region {
+    background-color: @sidebar_bg_color;
+}
+
+.hortus-sidebar-region separator {
+    background-color: alpha(currentColor, 0.08);
+}
+
 .hortus-sidebar-switcher {
     padding: 6px 8px;
 }
@@ -32,20 +54,34 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-tree-list row {
-    border-radius: 6px;
+    border-radius: 7px;
     margin: 1px 6px;
-    padding: 2px 4px;
+    padding: 3px 6px;
+    transition: background-color 120ms ease;
+}
+
+.hortus-tree-list row:hover {
+    background-color: alpha(currentColor, 0.05);
+}
+
+.hortus-tree-list row:selected {
+    background-color: alpha(@accent_bg_color, 0.15);
+    color: @accent_color;
+}
+
+.hortus-tree-icon {
+    opacity: 0.78;
 }
 
 .hortus-note-view {
-    line-height: 1.28;
+    line-height: 1.34;
     background-color: @view_bg_color;
     color: @view_fg_color;
 }
 
 .hortus-outline-row {
-    padding: 5px 10px;
-    border-radius: 6px;
+    padding: 4px 10px;
+    border-radius: 7px;
     font-size: 0.94em;
 }
 
@@ -55,26 +91,37 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-outline-sub {
-    opacity: 0.82;
+    opacity: 0.80;
 }
 
 .hortus-outline-btn {
-    border-radius: 6px;
+    border-radius: 7px;
+    padding: 4px 10px;
+    min-height: 26px;
+    transition: background-color 120ms ease, color 120ms ease;
+}
+
+.hortus-outline-btn:hover {
+    background-color: alpha(currentColor, 0.055);
 }
 
 .hortus-outline-btn.hortus-outline-active {
-    background-color: alpha(@accent_bg_color, 0.14);
+    background-color: alpha(@accent_bg_color, 0.15);
     color: @accent_color;
     font-weight: 600;
 }
 
 .hortus-panel-header {
-    padding: 6px 10px 4px 10px;
+    padding: 8px 10px 6px 10px;
 }
 
 .hortus-bottom-panel {
     border-top: 1px solid alpha(currentColor, 0.10);
-    background-color: @headerbar_bg_color;
+    background-color: @window_bg_color;
+}
+
+.hortus-bottom-panel separator {
+    background-color: alpha(currentColor, 0.07);
 }
 
 .hortus-sidebar-resize-handle {
@@ -94,15 +141,17 @@ const BASE_CSS: &str = r#"
 
 .hortus-mode-badge {
     font-size: 0.82em;
-    padding: 2px 8px;
+    font-weight: 600;
+    padding: 3px 10px;
     border-radius: 999px;
-    background-color: alpha(@accent_bg_color, 0.16);
+    background-color: alpha(@accent_bg_color, 0.15);
     color: @accent_color;
+    border: 1px solid alpha(@accent_bg_color, 0.24);
 }
 
 .hortus-reading-view,
 .hortus-embedded-reading-view {
-    line-height: 1.28;
+    line-height: 1.40;
     background-color: transparent;
     color: @view_fg_color;
 }
@@ -112,26 +161,27 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-diagram-card {
-    border-radius: 10px;
-    border: 1px solid alpha(currentColor, 0.10);
-    background-color: alpha(currentColor, 0.02);
+    border-radius: 12px;
+    border: 1px solid alpha(currentColor, 0.09);
+    background-color: alpha(currentColor, 0.025);
     padding: 4px;
 }
 
 .hortus-diagram-tools {
-    background-color: alpha(@window_bg_color, 0.86);
+    background-color: alpha(@popover_bg_color, 0.92);
     border: 1px solid alpha(currentColor, 0.12);
     border-radius: 999px;
-    padding: 2px;
+    padding: 2px 4px;
+    box-shadow: 0 2px 8px alpha(black, 0.14);
 }
 
 .hortus-diagram-fallback,
 .hortus-math-fallback,
 .hortus-media-placeholder {
-    border-radius: 8px;
-    border: 1px solid alpha(currentColor, 0.14);
-    background-color: alpha(currentColor, 0.04);
-    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid alpha(currentColor, 0.11);
+    background-color: alpha(currentColor, 0.035);
+    padding: 10px 14px;
 }
 
 .hortus-fallback-code {
@@ -140,32 +190,33 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-embed-card {
-    border-radius: 10px;
-    border: 1px solid alpha(currentColor, 0.12);
-    border-left: 3px solid alpha(@accent_bg_color, 0.55);
-    background-color: alpha(currentColor, 0.03);
-    padding: 8px 10px;
+    border-radius: 12px;
+    border: 1px solid alpha(currentColor, 0.09);
+    border-left: 3px solid alpha(@accent_bg_color, 0.65);
+    background-color: alpha(currentColor, 0.025);
+    padding: 10px 12px;
 }
 
 .hortus-embed-header {
     padding: 2px 4px;
     font-weight: 600;
     font-size: 0.92em;
+    border-radius: 6px;
 }
 
 .hortus-table-wrap {
-    border-radius: 8px;
-    border: 1px solid alpha(currentColor, 0.10);
+    border-radius: 10px;
+    border: 1px solid alpha(currentColor, 0.09);
     background-color: alpha(currentColor, 0.015);
 }
 
 .hortus-table-header-cell {
-    border-bottom: 1px solid alpha(currentColor, 0.18);
-    background-color: alpha(currentColor, 0.04);
+    border-bottom: 1px solid alpha(currentColor, 0.13);
+    background-color: alpha(currentColor, 0.045);
 }
 
 .hortus-table-body-cell {
-    border-bottom: 1px solid alpha(currentColor, 0.08);
+    border-bottom: 1px solid alpha(currentColor, 0.065);
 }
 
 .hortus-table-cell-text {
@@ -186,14 +237,14 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-reading-hr {
-    margin: 6px 0px;
-    opacity: 0.55;
+    margin: 8px 0px;
+    opacity: 0.45;
 }
 
 .hortus-notice {
     padding: 6px 12px;
     background-color: alpha(@accent_bg_color, 0.12);
-    border-bottom: 1px solid alpha(currentColor, 0.10);
+    border-bottom: 1px solid alpha(currentColor, 0.08);
 }
 
 .hortus-notice-error {
@@ -209,14 +260,19 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-find-bar {
-    background-color: @headerbar_bg_color;
-    border-bottom: 1px solid alpha(currentColor, 0.10);
-    padding: 2px 8px;
+    background-color: @window_bg_color;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+    padding: 4px 10px;
 }
 
 .hortus-result-row {
-    padding: 6px 10px;
-    border-radius: 6px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    transition: background-color 120ms ease;
+}
+
+.hortus-result-row:hover {
+    background-color: alpha(currentColor, 0.055);
 }
 
 .hortus-result-title {
@@ -239,8 +295,8 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-quick-open-list row {
-    padding: 5px 10px;
-    border-radius: 6px;
+    padding: 6px 10px;
+    border-radius: 7px;
 }
 
 .hortus-completion-popover {
@@ -249,15 +305,15 @@ const BASE_CSS: &str = r#"
 
 .hortus-completion-panel {
     background-color: @popover_bg_color;
-    border: 1px solid alpha(currentColor, 0.14);
-    border-radius: 10px;
-    box-shadow: 0 4px 16px alpha(black, 0.18);
-    padding: 4px;
+    border: 1px solid alpha(currentColor, 0.12);
+    border-radius: 12px;
+    box-shadow: 0 6px 20px alpha(black, 0.18), 0 1px 4px alpha(black, 0.08);
+    padding: 6px;
 }
 
 .hortus-completion-popover row {
-    padding: 4px 10px;
-    border-radius: 5px;
+    padding: 5px 10px;
+    border-radius: 7px;
 }
 
 .hortus-math-inline-fallback {
@@ -267,9 +323,15 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-tag-chip {
-    padding: 4px 10px;
+    padding: 4px 11px;
     border-radius: 999px;
     font-size: 0.90em;
+    background-color: alpha(currentColor, 0.055);
+    transition: background-color 120ms ease;
+}
+
+.hortus-tag-chip:hover {
+    background-color: alpha(currentColor, 0.10);
 }
 
 .hortus-tag-chip.hortus-tag-chip-selected {
@@ -284,59 +346,123 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-backlink-row {
-    padding: 5px 10px;
-    border-radius: 6px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    transition: background-color 120ms ease;
+}
+
+.hortus-backlink-row:hover {
+    background-color: alpha(currentColor, 0.055);
 }
 
 .hortus-tool-strip {
-    min-height: 32px;
-    padding: 2px 6px;
+    min-height: 36px;
+    padding: 4px 6px;
     background-color: transparent;
 }
 
 .hortus-tool-tab {
     min-width: 0;
     min-height: 26px;
-    padding: 2px 8px;
-    border-radius: 6px;
-    transition: background-color 120ms ease;
+    padding: 3px 9px;
+    border-radius: 7px;
+    color: alpha(@window_fg_color, 0.74);
+    transition: background-color 140ms ease, color 140ms ease;
 }
 
 .hortus-tool-tab.hortus-tool-tab-sidebar {
     min-width: 0;
-    padding: 2px 8px;
+    padding: 3px 8px;
 }
 
 .hortus-tool-tab.hortus-tool-tab-bottom {
-    padding: 2px 10px;
+    padding: 3px 10px;
 }
 
 .hortus-tool-tab:hover {
     background-color: alpha(currentColor, 0.06);
+    color: @window_fg_color;
 }
 
 .hortus-tool-tab.selected {
-    background-color: alpha(currentColor, 0.11);
+    background-color: alpha(@accent_bg_color, 0.15);
+    color: @accent_color;
     font-weight: 600;
 }
 
 .hortus-tool-action-btn,
 .hortus-tool-action-btn > button,
 .hortus-tool-action-btn button {
-    min-width: 24px;
-    min-height: 24px;
+    min-width: 26px;
+    min-height: 26px;
     padding: 2px;
     margin: 0;
+    border-radius: 6px;
 }
 
 .hortus-tool-empty {
-    padding: 16px;
+    padding: 18px;
+}
+
+.hortus-terminal-surface {
+    background-color: @view_bg_color;
+    color: @view_fg_color;
+}
+
+.hortus-terminal-viewport {
+    padding: 8px 4px 8px 12px;
+}
+
+.hortus-terminal-bg-probe {
+    color: @view_bg_color;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+}
+
+.hortus-terminal-scrollbar {
+    background-color: transparent;
+    border: none;
+    padding: 2px 2px;
+}
+
+.hortus-terminal-scrollbar trough {
+    background-color: transparent;
+    border: none;
+    min-width: 6px;
+}
+
+.hortus-terminal-scrollbar slider {
+    min-width: 5px;
+    min-height: 28px;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.22);
+    transition: background-color 140ms ease;
+}
+
+.hortus-terminal-scrollbar slider:hover {
+    background-color: alpha(currentColor, 0.42);
+}
+
+.hortus-terminal-scrollbar slider:active {
+    background-color: alpha(@accent_bg_color, 0.72);
 }
 
 .hortus-terminal-status {
-    padding: 4px 10px;
-    background-color: alpha(@warning_bg_color, 0.16);
-    border-bottom: 1px solid alpha(currentColor, 0.10);
+    padding: 6px 12px;
+    background-color: alpha(@warning_bg_color, 0.13);
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+
+.hortus-terminal-status button {
+    border-radius: 6px;
+    padding: 2px 8px;
+    min-height: 24px;
+}
+
+.hortus-terminal-preparing {
+    padding: 20px 24px;
 }
 
 .hortus-diff-hunk-header {
@@ -433,60 +559,244 @@ pub fn update_editor_font_size_css(font_size_px: f64) {
     });
 }
 
-struct TagThemePalette {
-    marker: gdk::RGBA,
-    code_bg: gdk::RGBA,
-    quote: gdk::RGBA,
-    link: gdk::RGBA,
-    tag: gdk::RGBA,
-    highlight_bg: gdk::RGBA,
-    comment: gdk::RGBA,
-    frontmatter: gdk::RGBA,
-    unresolved_link: gdk::RGBA,
-    callout_bg: gdk::RGBA,
-    task: gdk::RGBA,
-    find_match_bg: gdk::RGBA,
-    find_current_bg: gdk::RGBA,
+/// Adwaita 默认蓝色强调色回退（`#3584E4`），用于无显示上下文或未初始化状态。
+pub const DEFAULT_ACCENT_RGBA: gdk::RGBA = gdk::RGBA::new(0.208, 0.518, 0.894, 1.0);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThemeContext {
+    pub is_dark: bool,
+    pub high_contrast: bool,
+    pub accent: gdk::RGBA,
 }
 
-fn palette_for_theme(is_dark: bool) -> TagThemePalette {
-    if is_dark {
-        TagThemePalette {
-            marker: gdk::RGBA::new(0.66, 0.69, 0.75, 0.78),
-            code_bg: gdk::RGBA::new(0.70, 0.75, 0.82, 0.18),
-            quote: gdk::RGBA::new(0.72, 0.76, 0.82, 0.94),
-            link: gdk::RGBA::new(0.47, 0.73, 1.0, 1.0),
-            tag: gdk::RGBA::new(0.45, 0.76, 0.96, 1.0),
-            highlight_bg: gdk::RGBA::new(0.88, 0.68, 0.12, 0.32),
-            comment: gdk::RGBA::new(0.64, 0.68, 0.74, 0.78),
-            frontmatter: gdk::RGBA::new(0.67, 0.70, 0.76, 0.85),
-            unresolved_link: gdk::RGBA::new(0.66, 0.70, 0.77, 0.92),
-            callout_bg: gdk::RGBA::new(0.38, 0.66, 0.98, 0.14),
-            task: gdk::RGBA::new(0.47, 0.73, 1.0, 1.0),
-            find_match_bg: gdk::RGBA::new(0.78, 0.62, 0.10, 0.42),
-            find_current_bg: gdk::RGBA::new(0.90, 0.48, 0.10, 0.62),
-        }
-    } else {
-        TagThemePalette {
-            marker: gdk::RGBA::new(0.42, 0.45, 0.50, 0.72),
-            code_bg: gdk::RGBA::new(0.50, 0.54, 0.60, 0.14),
-            quote: gdk::RGBA::new(0.36, 0.40, 0.45, 0.95),
-            link: gdk::RGBA::new(0.11, 0.44, 0.84, 1.0),
-            tag: gdk::RGBA::new(0.12, 0.45, 0.76, 1.0),
-            highlight_bg: gdk::RGBA::new(0.96, 0.83, 0.18, 0.34),
-            comment: gdk::RGBA::new(0.43, 0.46, 0.51, 0.76),
-            frontmatter: gdk::RGBA::new(0.42, 0.45, 0.50, 0.82),
-            unresolved_link: gdk::RGBA::new(0.48, 0.51, 0.57, 0.92),
-            callout_bg: gdk::RGBA::new(0.21, 0.52, 0.89, 0.08),
-            task: gdk::RGBA::new(0.11, 0.44, 0.84, 1.0),
-            find_match_bg: gdk::RGBA::new(0.98, 0.86, 0.30, 0.42),
-            find_current_bg: gdk::RGBA::new(0.98, 0.62, 0.16, 0.62),
+impl ThemeContext {
+    pub fn current() -> Self {
+        if adw::is_initialized() {
+            let mgr = adw::StyleManager::default();
+            let raw_accent = mgr.accent_color_rgba();
+            let accent = if raw_accent.alpha() > 0.05 {
+                gdk::RGBA::new(raw_accent.red(), raw_accent.green(), raw_accent.blue(), 1.0)
+            } else {
+                DEFAULT_ACCENT_RGBA
+            };
+            Self {
+                is_dark: mgr.is_dark(),
+                high_contrast: mgr.is_high_contrast(),
+                accent,
+            }
+        } else {
+            Self {
+                is_dark: false,
+                high_contrast: false,
+                accent: DEFAULT_ACCENT_RGBA,
+            }
         }
     }
 }
 
-pub fn apply_tag_table_theme(table: &gtk4::TextTagTable, is_dark: bool) {
-    let p = palette_for_theme(is_dark);
+pub fn current_accent_rgba() -> gdk::RGBA {
+    ThemeContext::current().accent
+}
+
+fn srgb_to_linear(channel: f32) -> f64 {
+    let c = f64::from(channel.clamp(0.0, 1.0));
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// 按 WCAG 2.1 标准计算 sRGB 颜色的相对亮度（`0.0..=1.0`）。
+pub fn relative_luminance(c: &gdk::RGBA) -> f64 {
+    0.2126 * srgb_to_linear(c.red())
+        + 0.7152 * srgb_to_linear(c.green())
+        + 0.0722 * srgb_to_linear(c.blue())
+}
+
+/// 按 WCAG 2.1 标准计算两色对比度（`1.0..=21.0`）。
+pub fn contrast_ratio(a: &gdk::RGBA, b: &gdk::RGBA) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// 基于真实表面背景亮度自动判别深底/浅底，不盲信单一布尔标志。
+pub fn is_dark_color(bg: &gdk::RGBA) -> bool {
+    relative_luminance(bg) < 0.179
+}
+
+/// 将前景色按 Porter-Duff `source-over` 合成到不透明底色上。
+pub fn composite_over(fg: &gdk::RGBA, bg: &gdk::RGBA) -> gdk::RGBA {
+    let a = fg.alpha().clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    gdk::RGBA::new(
+        (fg.red() * a + bg.red() * inv).clamp(0.0, 1.0),
+        (fg.green() * a + bg.green() * inv).clamp(0.0, 1.0),
+        (fg.blue() * a + bg.blue() * inv).clamp(0.0, 1.0),
+        1.0,
+    )
+}
+
+/// 在不透明 RGB 空间对两色做线性混合（`t = 0.0` 返回 `base`，`t = 1.0` 返回 `target`）。
+pub fn blend_rgba(base: &gdk::RGBA, target: &gdk::RGBA, t: f32) -> gdk::RGBA {
+    let k = t.clamp(0.0, 1.0);
+    let inv = 1.0 - k;
+    gdk::RGBA::new(
+        (base.red() * inv + target.red() * k).clamp(0.0, 1.0),
+        (base.green() * inv + target.green() * k).clamp(0.0, 1.0),
+        (base.blue() * inv + target.blue() * k).clamp(0.0, 1.0),
+        1.0,
+    )
+}
+
+/// 在保持色相的前提下，将 `color` 朝高对比极点微调直至满足 `min_contrast`。
+pub fn adjust_for_contrast(color: gdk::RGBA, bg: &gdk::RGBA, min_contrast: f64) -> gdk::RGBA {
+    let opaque = composite_over(&color, bg);
+    if contrast_ratio(&opaque, bg) >= min_contrast {
+        return opaque;
+    }
+    let pole = if is_dark_color(bg) {
+        gdk::RGBA::new(0.98, 0.99, 1.0, 1.0)
+    } else {
+        gdk::RGBA::new(0.05, 0.06, 0.08, 1.0)
+    };
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    for _ in 0..16 {
+        let mid = (lo + hi) * 0.5;
+        let candidate = blend_rgba(&opaque, &pole, mid);
+        if contrast_ratio(&candidate, bg) >= min_contrast {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    blend_rgba(&opaque, &pole, hi)
+}
+
+/// 基于强调色生成同色系微偏移邻色（用于区分 `#标签` 与 `[[双链]]`）。
+fn accent_tag_neighbor(accent: &gdk::RGBA, is_dark: bool) -> gdk::RGBA {
+    let tint = if is_dark {
+        gdk::RGBA::new(0.24, 0.78, 0.82, 1.0)
+    } else {
+        gdk::RGBA::new(0.06, 0.48, 0.56, 1.0)
+    };
+    blend_rgba(accent, &tint, 0.28)
+}
+
+pub struct TagThemePalette {
+    pub marker: gdk::RGBA,
+    pub code_bg: gdk::RGBA,
+    pub codeblock_bg: gdk::RGBA,
+    pub quote: gdk::RGBA,
+    pub link: gdk::RGBA,
+    pub tag: gdk::RGBA,
+    pub highlight_bg: gdk::RGBA,
+    pub comment: gdk::RGBA,
+    pub frontmatter: gdk::RGBA,
+    pub unresolved_link: gdk::RGBA,
+    pub callout_bg: gdk::RGBA,
+    pub callout_title: gdk::RGBA,
+    pub task: gdk::RGBA,
+    pub find_match_bg: gdk::RGBA,
+    pub find_current_bg: gdk::RGBA,
+}
+
+pub fn palette_for_theme_with(
+    is_dark: bool,
+    accent: gdk::RGBA,
+    high_contrast: bool,
+) -> TagThemePalette {
+    let surface_bg = if is_dark {
+        gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0)
+    } else {
+        gdk::RGBA::new(1.0, 1.0, 1.0, 1.0)
+    };
+    let min_accent_contrast = if high_contrast { 6.5 } else { 4.5 };
+    let accent_opaque = gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), 1.0);
+    let link = adjust_for_contrast(accent_opaque, &surface_bg, min_accent_contrast);
+    let tag = adjust_for_contrast(
+        accent_tag_neighbor(&accent_opaque, is_dark),
+        &surface_bg,
+        min_accent_contrast,
+    );
+    let callout_alpha = match (is_dark, high_contrast) {
+        (true, true) => 0.22,
+        (true, false) => 0.13,
+        (false, true) => 0.14,
+        (false, false) => 0.08,
+    };
+    let callout_bg = gdk::RGBA::new(
+        accent_opaque.red(),
+        accent_opaque.green(),
+        accent_opaque.blue(),
+        callout_alpha,
+    );
+
+    if is_dark {
+        TagThemePalette {
+            marker: gdk::RGBA::new(0.64, 0.68, 0.74, if high_contrast { 0.88 } else { 0.66 }),
+            code_bg: gdk::RGBA::new(0.72, 0.77, 0.84, if high_contrast { 0.24 } else { 0.15 }),
+            codeblock_bg: gdk::RGBA::new(1.0, 1.0, 1.0, if high_contrast { 0.09 } else { 0.045 }),
+            quote: gdk::RGBA::new(0.73, 0.77, 0.83, if high_contrast { 0.98 } else { 0.90 }),
+            link,
+            tag,
+            highlight_bg: gdk::RGBA::new(0.92, 0.72, 0.16, if high_contrast { 0.42 } else { 0.30 }),
+            comment: gdk::RGBA::new(0.62, 0.66, 0.73, if high_contrast { 0.86 } else { 0.72 }),
+            frontmatter: gdk::RGBA::new(0.66, 0.70, 0.77, if high_contrast { 0.92 } else { 0.82 }),
+            unresolved_link: gdk::RGBA::new(
+                0.66,
+                0.70,
+                0.76,
+                if high_contrast { 0.96 } else { 0.88 },
+            ),
+            callout_bg,
+            callout_title: link,
+            task: link,
+            find_match_bg: gdk::RGBA::new(0.82, 0.64, 0.10, 0.44),
+            find_current_bg: gdk::RGBA::new(0.92, 0.50, 0.12, 0.66),
+        }
+    } else {
+        TagThemePalette {
+            marker: gdk::RGBA::new(0.42, 0.45, 0.50, if high_contrast { 0.85 } else { 0.62 }),
+            code_bg: gdk::RGBA::new(0.46, 0.51, 0.58, if high_contrast { 0.18 } else { 0.11 }),
+            codeblock_bg: gdk::RGBA::new(0.0, 0.0, 0.0, if high_contrast { 0.065 } else { 0.032 }),
+            quote: gdk::RGBA::new(0.35, 0.39, 0.44, if high_contrast { 0.98 } else { 0.92 }),
+            link,
+            tag,
+            highlight_bg: gdk::RGBA::new(0.97, 0.84, 0.20, if high_contrast { 0.45 } else { 0.34 }),
+            comment: gdk::RGBA::new(0.42, 0.46, 0.51, if high_contrast { 0.86 } else { 0.72 }),
+            frontmatter: gdk::RGBA::new(0.40, 0.44, 0.50, if high_contrast { 0.90 } else { 0.80 }),
+            unresolved_link: gdk::RGBA::new(
+                0.46,
+                0.50,
+                0.56,
+                if high_contrast { 0.96 } else { 0.88 },
+            ),
+            callout_bg,
+            callout_title: link,
+            task: link,
+            find_match_bg: gdk::RGBA::new(0.98, 0.86, 0.30, 0.44),
+            find_current_bg: gdk::RGBA::new(0.98, 0.60, 0.14, 0.66),
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn palette_for_theme(is_dark: bool) -> TagThemePalette {
+    let ctx = ThemeContext::current();
+    palette_for_theme_with(is_dark, ctx.accent, ctx.high_contrast)
+}
+
+pub fn apply_tag_table_theme_with(
+    table: &gtk4::TextTagTable,
+    is_dark: bool,
+    accent: gdk::RGBA,
+    high_contrast: bool,
+) {
+    let p = palette_for_theme_with(is_dark, accent, high_contrast);
     let set_fg = |name: &str, rgba: &gdk::RGBA| {
         if let Some(tag) = table.lookup(name) {
             tag.set_foreground_rgba(Some(rgba));
@@ -499,6 +809,9 @@ pub fn apply_tag_table_theme(table: &gtk4::TextTagTable, is_dark: bool) {
     };
     set_fg("marker", &p.marker);
     set_bg("code", &p.code_bg);
+    if let Some(tag) = table.lookup("codeblock") {
+        tag.set_paragraph_background_rgba(Some(&p.codeblock_bg));
+    }
     set_fg("quote", &p.quote);
     set_fg("quote_block", &p.quote);
     set_fg("link", &p.link);
@@ -510,9 +823,15 @@ pub fn apply_tag_table_theme(table: &gtk4::TextTagTable, is_dark: bool) {
     if let Some(tag) = table.lookup("callout_block") {
         tag.set_paragraph_background_rgba(Some(&p.callout_bg));
     }
+    set_fg("callout", &p.callout_title);
     set_fg("task", &p.task);
     set_bg("find_match", &p.find_match_bg);
     set_bg("find_current", &p.find_current_bg);
+}
+
+pub fn apply_tag_table_theme(table: &gtk4::TextTagTable, is_dark: bool) {
+    let ctx = ThemeContext::current();
+    apply_tag_table_theme_with(table, is_dark, ctx.accent, ctx.high_contrast);
 }
 
 pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextTagTable {
@@ -530,6 +849,7 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
         &gtk4::TextTag::builder()
             .name("codeblock")
             .family("monospace")
+            .scale(0.93)
             .build(),
     );
     if is_reading {
@@ -538,12 +858,16 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
                 .name("callout_block")
                 .left_margin(10)
                 .right_margin(10)
+                .pixels_above_lines(3)
+                .pixels_below_lines(3)
                 .build(),
         );
         table.add(
             &gtk4::TextTag::builder()
                 .name("quote_block")
                 .left_margin(16)
+                .pixels_above_lines(2)
+                .pixels_below_lines(2)
                 .build(),
         );
     } else {
@@ -555,13 +879,24 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
     table.add(&gtk4::TextTag::builder().name("callout").weight(600).build());
 
     for level in 1u8..=6 {
-        let (scale, above, below) = match level {
-            1 => (1.65, 2, 0),
-            2 => (1.38, 4, 0),
-            3 => (1.20, 2, 0),
-            4 => (1.10, 2, 0),
-            5 => (1.04, 0, 0),
-            _ => (1.0, 0, 0),
+        let (scale, above, below) = if is_reading {
+            match level {
+                1 => (1.65, 6, 3),
+                2 => (1.38, 8, 2),
+                3 => (1.20, 6, 2),
+                4 => (1.10, 4, 1),
+                5 => (1.04, 2, 0),
+                _ => (1.0, 2, 0),
+            }
+        } else {
+            match level {
+                1 => (1.58, 2, 1),
+                2 => (1.36, 4, 1),
+                3 => (1.20, 3, 1),
+                4 => (1.10, 2, 0),
+                5 => (1.04, 0, 0),
+                _ => (1.0, 0, 0),
+            }
         };
         let tag = gtk4::TextTag::builder()
             .name(format!("h{level}"))
@@ -672,6 +1007,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn base_css_has_zero_parse_errors() {
+        if !ensure_gtk_test_thread() {
+            return;
+        }
+        let provider = gtk4::CssProvider::new();
+        let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let errors_cb = std::rc::Rc::clone(&errors);
+        provider.connect_parsing_error(move |_, section, err| {
+            errors_cb.borrow_mut().push(format!(
+                "{}:{} - {}",
+                section.start_location().lines() + 1,
+                section.start_location().line_chars() + 1,
+                err
+            ));
+        });
+        provider.load_from_string(BASE_CSS);
+        assert!(
+            errors.borrow().is_empty(),
+            "BASE_CSS parse errors: {:?}",
+            errors.borrow()
+        );
+    }
+
+    #[test]
     fn tag_table_switches_between_light_and_dark_themes() {
         if !ensure_gtk_test_thread() {
             return;
@@ -731,5 +1090,73 @@ mod tests {
             assert!(!edit_quote.property::<bool>("left-margin-set"));
             assert!(!edit_quote.property::<bool>("right-margin-set"));
         }
+    }
+
+    #[test]
+    fn accent_and_high_contrast_drive_tag_table_sync_and_keep_find_distinct() {
+        if !ensure_gtk_test_thread() {
+            return;
+        }
+        let blue = gdk::RGBA::new(0.208, 0.518, 0.894, 1.0);
+        let orange = gdk::RGBA::new(0.902, 0.380, 0.0, 1.0);
+        let table = create_tag_table_for_mode(true, false);
+
+        apply_tag_table_theme_with(&table, true, blue, false);
+        let link_blue = table.lookup("link").unwrap().foreground_rgba().unwrap();
+        let callout_blue = table
+            .lookup("callout_block")
+            .unwrap()
+            .paragraph_background_rgba()
+            .unwrap();
+        let task_blue = table.lookup("task").unwrap().foreground_rgba().unwrap();
+        let codeblock_bg = table
+            .lookup("codeblock")
+            .unwrap()
+            .paragraph_background_rgba()
+            .unwrap();
+        assert!(codeblock_bg.alpha() > 0.0);
+
+        apply_tag_table_theme_with(&table, true, orange, false);
+        let link_orange = table.lookup("link").unwrap().foreground_rgba().unwrap();
+        let callout_orange = table
+            .lookup("callout_block")
+            .unwrap()
+            .paragraph_background_rgba()
+            .unwrap();
+        let task_orange = table.lookup("task").unwrap().foreground_rgba().unwrap();
+        let unresolved = table
+            .lookup("unresolved_link")
+            .unwrap()
+            .foreground_rgba()
+            .unwrap();
+        let find_match = table
+            .lookup("find_match")
+            .unwrap()
+            .background_rgba()
+            .unwrap();
+        let find_current = table
+            .lookup("find_current")
+            .unwrap()
+            .background_rgba()
+            .unwrap();
+
+        assert_ne!(link_blue, link_orange);
+        assert_ne!(callout_blue, callout_orange);
+        assert_ne!(task_blue, task_orange);
+        assert_ne!(link_orange, unresolved);
+        assert_ne!(find_match, find_current);
+
+        let dark_bg = gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0);
+        assert!(contrast_ratio(&link_orange, &dark_bg) >= 4.5);
+
+        apply_tag_table_theme_with(&table, true, blue, true);
+        let link_hc = table.lookup("link").unwrap().foreground_rgba().unwrap();
+        let callout_hc = table
+            .lookup("callout_block")
+            .unwrap()
+            .paragraph_background_rgba()
+            .unwrap();
+        assert!(contrast_ratio(&link_hc, &dark_bg) >= 6.5);
+        assert!(callout_hc.alpha() > callout_blue.alpha());
     }
 }

@@ -210,6 +210,11 @@ impl WindowInner {
             }
             for tab in st.tabs.values() {
                 crate::platform::style::apply_tag_table_theme(&tab.edit_buffer.tag_table(), dark);
+                if let Some(ref reading) = tab.reading {
+                    for (_, buf) in reading.text_views() {
+                        crate::platform::style::apply_tag_table_theme(&buf.tag_table(), dark);
+                    }
+                }
             }
             st.tabs.keys().cloned().collect()
         };
