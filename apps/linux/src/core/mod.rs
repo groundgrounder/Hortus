@@ -14,6 +14,6 @@ pub use model::{
     is_note_file_name, sort_tree_entries,
 };
 pub use text::{
-    Utf16Mapper, decode_source_styles, find_char_ranges, line_list_continuation, task_toggle_at,
-    utf16_offset_to_char_offset,
+    Utf16Mapper, decode_source_styles, find_char_ranges, line_list_continuation,
+    normalize_line_endings, task_toggle_at, utf16_offset_to_char_offset,
 };

@@ -113,11 +113,19 @@ impl Utf16Mapper {
             .unwrap_or_else(|| *self.utf16_offsets.last().unwrap_or(&0))
     }
 
+    pub fn try_char_to_utf16(&self, char_index: usize) -> Option<usize> {
+        self.utf16_offsets.get(char_index).copied()
+    }
+
     pub fn char_to_byte(&self, char_index: usize) -> usize {
         self.byte_offsets
             .get(char_index)
             .copied()
             .unwrap_or_else(|| *self.byte_offsets.last().unwrap_or(&0))
+    }
+
+    pub fn try_char_to_byte(&self, char_index: usize) -> Option<usize> {
+        self.byte_offsets.get(char_index).copied()
     }
 
     pub fn byte_to_utf16(&self, target_byte: usize) -> usize {
@@ -133,6 +141,26 @@ impl Utf16Mapper {
             .partition_point(|&b| b < target_byte)
             .min(self.utf16_offsets.len().saturating_sub(1))
     }
+}
+
+/// 将粘贴或输入中的 `\r\n` 与孤立 `\r` 统一归一为 `\n`，与内核解码/落盘口径保持一致。
+pub fn normalize_line_endings(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\r') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// 按当前行推断回车续写前缀：无序列表、有序列表与任务项（含缩进与已完成状态）。
@@ -309,6 +337,32 @@ mod tests {
                 length_utf16: 9,
                 mask: (2u32 << 24) | 1,
             }]
+        );
+    }
+
+    #[test]
+    fn f11_utf16_mapper_checked_bounds_and_f16_crlf_normalization() {
+        let text = "a中😀b";
+        let mapper = Utf16Mapper::new(text);
+        assert_eq!(mapper.char_len(), 4);
+        assert_eq!(mapper.try_char_to_utf16(0), Some(0));
+        assert_eq!(mapper.try_char_to_utf16(2), Some(2));
+        assert_eq!(mapper.try_char_to_utf16(3), Some(4));
+        assert_eq!(mapper.try_char_to_utf16(4), Some(5));
+        assert_eq!(mapper.try_char_to_utf16(5), None);
+        assert_eq!(mapper.try_char_to_utf16(usize::MAX), None);
+
+        assert_eq!(mapper.try_char_to_byte(0), Some(0));
+        assert_eq!(mapper.try_char_to_byte(1), Some(1));
+        assert_eq!(mapper.try_char_to_byte(2), Some(4));
+        assert_eq!(mapper.try_char_to_byte(3), Some(8));
+        assert_eq!(mapper.try_char_to_byte(4), Some(9));
+        assert_eq!(mapper.try_char_to_byte(5), None);
+
+        assert_eq!(normalize_line_endings("plain\nline"), "plain\nline");
+        assert_eq!(
+            normalize_line_endings("a\r\nb\r\n😀\rc\r\n"),
+            "a\nb\n😀\nc\n"
         );
     }
 }

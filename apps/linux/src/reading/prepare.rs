@@ -228,27 +228,46 @@ pub struct PrepareReadingRequest {
 /// 在后台线程准备整篇笔记的 Reading 数据：解码模型、渲染 Mermaid、排版公式、清洗/解码图片及解析嵌入。
 pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedReadingNote, String> {
     let is_mmd = req.note_path.to_ascii_lowercase().ends_with(".mmd");
-    let wire = req
-        .session
-        .reading_model()
-        .map_err(|e| crate::i18n::fmt1(crate::i18n::Key::ReadNoteFailed, e))?;
+    let mut consistent = None;
+    for _ in 0..3 {
+        let wire = req
+            .session
+            .reading_model()
+            .map_err(|e| crate::i18n::fmt1(crate::i18n::Key::ReadNoteFailed, e))?;
+        let snapshot = req
+            .session
+            .snapshot()
+            .map_err(|e| crate::i18n::fmt1(crate::i18n::Key::ReadNoteFailed, e))?;
+        let outline = req
+            .session
+            .outline()
+            .map_err(|e| crate::i18n::fmt1(crate::i18n::Key::ReadNoteFailed, e))?;
+        if wire.revision != snapshot.revision || wire.revision != outline.revision {
+            continue;
+        }
+        let math_blocks = req.session.math_blocks().unwrap_or_default();
+        let raw_media_blocks = req
+            .session
+            .media_blocks(req.content_width.max(160.0), req.font_size)
+            .unwrap_or_default();
+        let after = req
+            .session
+            .outline()
+            .map_err(|e| crate::i18n::fmt1(crate::i18n::Key::ReadNoteFailed, e))?;
+        if after.revision == wire.revision {
+            consistent = Some((wire, snapshot, outline, math_blocks, raw_media_blocks));
+            break;
+        }
+    }
+    let (wire, snapshot, outline, math_blocks, raw_media_blocks) =
+        consistent.ok_or_else(|| "reading.revision_changed".to_string())?;
     let model = DecodedReadingModel::decode(&wire)?;
-    let snapshot = req
-        .session
-        .snapshot()
-        .map_err(|e| crate::i18n::fmt1(crate::i18n::Key::ReadNoteFailed, e))?;
     let source_text = snapshot.text;
-    let headings: Vec<HeadingItem> = req
-        .session
-        .outline()
-        .map(|o| o.headings.into_iter().map(HeadingItem::from).collect())
-        .unwrap_or_default();
-
-    let math_blocks = req.session.math_blocks().unwrap_or_default();
-    let raw_media_blocks = req
-        .session
-        .media_blocks(req.content_width.max(160.0), req.font_size)
-        .unwrap_or_default();
+    let headings: Vec<HeadingItem> = outline
+        .headings
+        .into_iter()
+        .map(HeadingItem::from)
+        .collect();
     let media_blocks = crate::adapt_media_blocks!(&raw_media_blocks);
     let knowledge = req
         .handle
@@ -523,5 +542,48 @@ mod tests {
             [prep.diagrams[1].source_start as usize..prep.diagrams[1].source_end as usize];
         assert!(slice.contains(block2));
         assert!(!slice.contains(block1));
+    }
+
+    #[test]
+    fn f16_reading_prepare_produces_single_revision_consistent_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("Rev.md"), "# First\n\nBody text.\n").unwrap();
+
+        let core = WorkspaceCore::in_directories(
+            tmp.path().join("cfg").to_string_lossy().into_owned(),
+            tmp.path().join("cache").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let handle = core
+            .open_vault(vault.to_string_lossy().into_owned())
+            .unwrap();
+        let session = core
+            .open_document(vault.to_string_lossy().into_owned(), "Rev.md".into())
+            .unwrap();
+        let rev = session.replace(0, 0, "# Updated\n\n".into()).unwrap();
+
+        let prep = prepare_reading_note_bg(&PrepareReadingRequest {
+            note_path: "Rev.md".into(),
+            vault_root: vault.to_string_lossy().into_owned(),
+            session: Arc::clone(&session),
+            core,
+            handle: Some(handle),
+            diagram_engine: DiagramEngine::new().unwrap(),
+            math_service: Arc::new(MathRenderService::new()),
+            content_width: 680.0,
+            font_size: 15.0,
+            dark: false,
+            main_thread: std::thread::current().id(),
+        })
+        .unwrap();
+
+        assert_eq!(prep.revision, rev);
+        assert_eq!(prep.source_text, session.snapshot().unwrap().text);
+        assert_eq!(
+            prep.headings.first().map(|h| h.title.as_str()),
+            Some("Updated")
+        );
     }
 }

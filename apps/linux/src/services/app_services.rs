@@ -43,6 +43,21 @@ impl AppServices {
         Ok((services, font_warning))
     }
 
+    #[cfg(test)]
+    pub fn init_for_test(core: Arc<WorkspaceCore>) -> Arc<Self> {
+        let diagram_engine = DiagramEngine::new().expect("DiagramEngine::new");
+        let windows = Arc::new(WindowRegistry::new());
+        let config = ConfigService::new(Arc::clone(&core), Arc::clone(&windows));
+        Arc::new(Self {
+            core,
+            diagram_engine,
+            math_service: Arc::new(MathRenderService::new()),
+            vaults: Arc::new(VaultRegistry::new()),
+            windows,
+            config,
+        })
+    }
+
     /// 全局单点注册 `adw::StyleManager::default().connect_dark_notify`，通过弱注册表广播给存活窗口。
     pub fn ensure_dark_listener(&self) {
         let windows = Arc::clone(&self.windows);
