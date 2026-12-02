@@ -22,9 +22,18 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
             let live = view.shouldUseLivePreview(for: range)
                 ? LivePreviewProjection.project(styled, range: range, styling: styling, fontSize: view.bodyFontSize)
                 : styled
+            let laidOut = MacTypography.applyParagraphLayout(
+                to: live,
+                range: range,
+                styling: styling,
+                isReading: view.isReading,
+                isMmd: view.representedPath.lowercased().hasSuffix(".mmd"),
+                fontSize: view.bodyFontSize,
+                availableWidth: view.layoutContentWidth
+            )
             let hidden = inlineMedia.map { NSIntersectionRange($0, range) }.filter { $0.length > 0 }
-            guard !hidden.isEmpty else { return NSTextParagraph(attributedString: live) }
-            let projected = NSMutableAttributedString(attributedString: live)
+            guard !hidden.isEmpty else { return NSTextParagraph(attributedString: laidOut) }
+            let projected = NSMutableAttributedString(attributedString: laidOut)
             for item in hidden {
                 let local = NSRange(location: item.location - range.location, length: item.length)
                 projected.replaceCharacters(in: local, with: String(repeating: "\u{2060}", count: local.length))

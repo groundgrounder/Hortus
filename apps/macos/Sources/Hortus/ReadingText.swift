@@ -742,27 +742,69 @@ struct ReadingText: NSViewRepresentable {
             return view.visibleRect.maxY >= content - view.textContainerInset.height - 0.5
         }
 
-        /// 命中测试在顶部内边距或图块上可能返回文末；先换到正文内的点，再用实际片段校验。
+        /// 命中测试在顶部内边距或图块/表格/公式块上可能返回 0 或文末；优先校验覆盖顶部的已挂载替换视图与片段几何。
         func visibleInsertionPosition() -> Int? {
             guard let view, !ranges.isEmpty else { return nil }
             let visible = view.visibleRect
+            let topProbeY = max(visible.minY + 1, view.textContainerInset.height + 1)
+            // 1. 视口顶部恰好落在图表、表格/媒体或块级公式上时，直接返回该块的显示起点，避免命中测试回退为 0。
+            if visible.minY > 0.5 {
+                var overlayHit: (minY: CGFloat, location: Int)?
+                func considerOverlay(_ frame: CGRect, location: Int) {
+                    guard location >= 0, location < view.sourceUTF16Length,
+                          frame.minY <= topProbeY + 2, frame.maxY > visible.minY + 0.5 else { return }
+                    if overlayHit == nil || frame.minY < overlayHit!.minY {
+                        overlayHit = (frame.minY, location)
+                    }
+                }
+                for block in view.blocks {
+                    if let diagramView = view.diagramViews[block.ordinal], !diagramView.isHidden {
+                        considerOverlay(diagramView.frame, location: block.range.location)
+                    }
+                }
+                for (item, mediaView) in zip(view.mediaBlocks, view.mediaViews) where !mediaView.isHidden {
+                    considerOverlay(mediaView.frame, location: item.range.location)
+                }
+                for mathView in view.mathViews where !mathView.isHidden {
+                    considerOverlay(mathView.frame, location: mathView.item.range.location)
+                }
+                if let overlayHit { return overlayHit.location }
+            }
+            // 2. 常规正文使用原生命中测试并用实际片段校验是否确实位于可视区。
             let x = view.textContainerInset.width + 1
-            let candidates = [max(visible.minY + 1, view.textContainerInset.height + 1),
-                              visible.minY + 1]
+            let candidates = [topProbeY, visible.minY + 1, visible.minY + 16]
             for y in candidates {
                 let position = view.characterIndexForInsertion(at: CGPoint(x: x, y: y))
                 guard position != NSNotFound, position >= 0, position < view.sourceUTF16Length,
                       ranges.contains(where: { NSLocationInRange(position, $0) }) else { continue }
                 let target = rect(at: position)
-                if target.maxY > visible.minY + 0.5, target.minY < visible.maxY - 0.5 { return position }
+                if !target.isEmpty, target.maxY > visible.minY + 0.5, target.minY < visible.maxY - 0.5 { return position }
             }
-            // 命中测试仍不可信时，退到与视口顶部相交的块起点。
+            // 3. TextKit 2 片段直接按坐标查询，覆盖替换片段或段落间距处的命中空洞。
+            if let manager = view.textLayoutManager, let content = manager.textContentManager {
+                for y in candidates {
+                    let point = CGPoint(x: max(0, x - view.textContainerInset.width),
+                                        y: max(0, y - view.textContainerInset.height))
+                    if let fragment = manager.textLayoutFragment(for: point) {
+                        let offset = content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
+                        if offset >= 0, offset < view.sourceUTF16Length {
+                            let target = fragment.layoutFragmentFrame.offsetBy(dx: view.textContainerInset.width, dy: view.textContainerInset.height)
+                            if !target.isEmpty, target.maxY > visible.minY + 0.5, target.minY < visible.maxY - 0.5 {
+                                return offset
+                            }
+                        }
+                    }
+                }
+            }
+            // 4. 命中测试仍不可信时，退到与视口顶部相交的块起点。
             let content = max(view.frame.height,
                               (view.textLayoutManager?.usageBoundsForTextContainer.maxY ?? 0) + view.textContainerInset.height * 2)
             for index in ranges.indices {
-                let top = rect(at: ranges[index].location).minY
-                let bottom = index + 1 < ranges.count ? rect(at: ranges[index + 1].location).minY : content
-                if bottom > visible.minY + 0.5, top < visible.maxY - 0.5 { return ranges[index].location }
+                let topRect = rect(at: ranges[index].location)
+                guard !topRect.isEmpty else { continue }
+                let nextTop = index + 1 < ranges.count ? rect(at: ranges[index + 1].location).minY : content
+                let bottom = max(topRect.maxY, nextTop > topRect.minY ? nextTop : content)
+                if bottom > visible.minY + 0.5, topRect.minY < visible.maxY - 0.5 { return ranges[index].location }
             }
             return nil
         }
@@ -770,7 +812,8 @@ struct ReadingText: NSViewRepresentable {
         func sourcePosition(at position: Int) -> Int? {
             guard let model, !ranges.isEmpty, let view,
                   position != NSNotFound, position >= 0, position <= view.sourceUTF16Length else { return nil }
-            if let index = ranges.firstIndex(where: { NSLocationInRange(position, $0) }) {
+            if let index = ranges.firstIndex(where: { NSLocationInRange(position, $0) })
+                ?? ranges.firstIndex(where: { $0.length == 0 && position == $0.location }) {
                 let block = model.blocks[index]
                 var local = position - ranges[index].location
                 if let removed = collapsedSpaceOffsets[index] {

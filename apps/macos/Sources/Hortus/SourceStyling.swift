@@ -1,6 +1,324 @@
 import AppKit
+import CoreText
 import HortusCore
 import HortusApple
+
+/// macOS 端排版节奏与列表悬挂缩进（仅收口于 macOS 层，不改 apps/apple）。
+enum MacTypography {
+    private static let wordJoiner: UTF16.CodeUnit = 0x2060
+    private static let bullet: UTF16.CodeUnit = 0x2022
+    private static let uncheckedBox: UTF16.CodeUnit = 0x2610
+    private static let checkedBox: UTF16.CodeUnit = 0x2611
+
+    /// 正文与列表行距：按字号自适应，15 pt 时 7 pt（约 1.55–1.6× 视觉行高）。
+    static func bodyLineSpacing(fontSize: Double) -> CGFloat {
+        max(4, (fontSize * 0.46).rounded())
+    }
+
+    /// 代码块内部略紧凑行距：15 pt 时 5 pt。
+    static func codeBlockLineSpacing(fontSize: Double) -> CGFloat {
+        max(3, (fontSize * 0.30).rounded())
+    }
+
+    /// 标题多行折行行距：与各级标题字号协调。
+    static func headingLineSpacing(level: Int, fontSize: Double) -> CGFloat {
+        let headingSize = fontSize * ([1: 1.6, 2: 1.35, 3: 1.15][level] ?? 1.0)
+        return max(5, (headingSize * 0.30).rounded())
+    }
+
+    /// 标题段前/段后呼吸留白：以 15 pt 为基线按字号比例缩放。
+    static func headingSpacing(level: Int, fontSize: Double) -> (before: CGFloat, after: CGFloat) {
+        let scale = fontSize / 15.0
+        switch level {
+        case 1: return ((18 * scale).rounded(), (10 * scale).rounded())
+        case 2: return ((16 * scale).rounded(), (8 * scale).rounded())
+        case 3: return ((12 * scale).rounded(), (6 * scale).rounded())
+        default: return ((10 * scale).rounded(), (4 * scale).rounded())
+        }
+    }
+
+    /// 阅读态正文段后柔和间距（15 pt 时 7 pt）。
+    static func readingBodyParagraphSpacing(fontSize: Double) -> CGFloat {
+        max(4, (7.0 * fontSize / 15.0).rounded())
+    }
+
+    /// 阅读态列表项紧凑呼吸间距（15 pt 时 4 pt）。
+    static func readingListParagraphSpacing(fontSize: Double) -> CGFloat {
+        max(2, (3.5 * fontSize / 15.0).rounded())
+    }
+
+    /// 编辑态正文段后轻量间距，避免与 Markdown 原生空行叠加过宽。
+    static func editingBodyParagraphSpacing(fontSize: Double) -> CGFloat {
+        1
+    }
+
+    static func paragraphStyle(for mask: UInt32, fontSize: Double, isReading: Bool) -> NSMutableParagraphStyle {
+        let heading = Int(mask >> 24)
+        let isCodeBlock = (mask & (32 | 65536)) != 0
+        let isFrontmatter = (mask & 16384) != 0
+        let isRule = (mask & 32768) != 0
+        let paragraph = NSMutableParagraphStyle()
+        if heading > 0 {
+            paragraph.lineSpacing = headingLineSpacing(level: heading, fontSize: fontSize)
+            let spacing = headingSpacing(level: heading, fontSize: fontSize)
+            paragraph.paragraphSpacingBefore = spacing.before
+            paragraph.paragraphSpacing = spacing.after
+        } else if isCodeBlock {
+            paragraph.lineSpacing = codeBlockLineSpacing(fontSize: fontSize)
+            paragraph.paragraphSpacingBefore = 0
+            paragraph.paragraphSpacing = 0
+        } else if isFrontmatter || isRule {
+            paragraph.lineSpacing = bodyLineSpacing(fontSize: fontSize)
+            paragraph.paragraphSpacingBefore = 0
+            paragraph.paragraphSpacing = 0
+        } else {
+            paragraph.lineSpacing = bodyLineSpacing(fontSize: fontSize)
+            paragraph.paragraphSpacingBefore = 0
+            paragraph.paragraphSpacing = isReading
+                ? readingBodyParagraphSpacing(fontSize: fontSize)
+                : editingBodyParagraphSpacing(fontSize: fontSize)
+        }
+        return paragraph
+    }
+
+    /// 为最终显示段落补齐列表悬挂缩进（阅读态与编辑态活动/非活动行统一生效）以及空行段距收口。
+    @MainActor
+    static func applyParagraphLayout(
+        to source: NSAttributedString,
+        range: NSRange,
+        styling: SourceStyling,
+        isReading: Bool,
+        isMmd: Bool,
+        fontSize: Double,
+        availableWidth: CGFloat
+    ) -> NSAttributedString {
+        guard !isMmd, source.length > 0 else { return source }
+        let raw = source.string as NSString
+        var contentLength = source.length
+        while contentLength > 0 {
+            let ch = raw.character(at: contentLength - 1)
+            if ch == 0x0A || ch == 0x0D {
+                contentLength -= 1
+            } else {
+                break
+            }
+        }
+
+        // 纯空行不额外叠加 paragraphSpacing，避免编辑/阅读态空行被拉得过宽。
+        if contentLength == 0 {
+            if let existing = source.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle,
+               existing.paragraphSpacing > 0 || existing.headIndent > 0 {
+                let updated = NSMutableAttributedString(attributedString: source)
+                let mutable = (existing.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                mutable.paragraphSpacing = 0
+                mutable.firstLineHeadIndent = 0
+                mutable.headIndent = 0
+                updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
+                return updated
+            }
+            return source
+        }
+
+        var paragraphMask: UInt32 = 0
+        let contentDocRange = NSRange(location: range.location, length: contentLength)
+        styling.overlapping(contentDocRange) { run, _ in
+            paragraphMask |= run.mask
+        }
+        // 代码块、Frontmatter、标题、水平分隔线不套用列表悬挂缩进。
+        guard (paragraphMask & (32 | 65536 | 16384 | 32768)) == 0,
+              (paragraphMask & (0xFF << 24)) == 0 else {
+            return source
+        }
+
+        var chars = [UTF16.CodeUnit](repeating: 0, count: contentLength)
+        raw.getCharacters(&chars, range: NSRange(location: 0, length: contentLength))
+
+        var masks: [UInt32] = []
+        if !isReading {
+            masks = [UInt32](repeating: 0, count: contentLength)
+            styling.overlapping(contentDocRange) { run, intersection in
+                let localStart = intersection.location - range.location
+                let localEnd = localStart + intersection.length
+                for index in localStart..<localEnd {
+                    masks[index] = run.mask
+                }
+            }
+        }
+
+        guard let prefixEnd = listPrefixEnd(chars: chars, masks: masks, isReading: isReading) else {
+            return source
+        }
+
+        let baseStyle = (source.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+            ?? paragraphStyle(for: 0, fontSize: fontSize, isReading: isReading)
+        let prefixWidth = measureVisiblePrefixWidth(source, prefixLength: prefixEnd, paragraphStyle: baseStyle)
+        let maxIndent = max(0, availableWidth * 0.45)
+        let headIndent = min(prefixWidth, maxIndent)
+
+        let updated = NSMutableAttributedString(attributedString: source)
+        let mutable = (baseStyle.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+        mutable.firstLineHeadIndent = 0
+        mutable.headIndent = headIndent
+        if isReading {
+            mutable.paragraphSpacing = readingListParagraphSpacing(fontSize: fontSize)
+        }
+        updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
+        return updated
+    }
+
+    /// 识别当前显示段落是否为列表项，返回正文起点的本地 UTF-16 偏移（含前导缩进、列表符/复选框/编号及紧随空白）。
+    static func listPrefixEnd(chars: [UTF16.CodeUnit], masks: [UInt32], isReading: Bool) -> Int? {
+        let count = chars.count
+        guard count > 0 else { return nil }
+
+        func isSourceMarker(_ index: Int) -> Bool {
+            guard !isReading, index < masks.count else { return true }
+            let mask = masks[index]
+            return (mask & 1) != 0 && (mask & (32 | 65536 | 2048 | 16384 | 32768 | 16 | 256)) == 0
+        }
+
+        var cursor = 0
+        // 编辑态支持引用块内嵌套列表（如 `> - item`）；非活动行 `> ` 已被投影为 `\u{2060}`，直接跳过。
+        if !isReading {
+            while cursor < count {
+                while cursor < count && chars[cursor] == wordJoiner { cursor += 1 }
+                var p = cursor
+                var spaces = 0
+                while p < count && spaces < 3 && chars[p] == 0x20 && isSourceMarker(p) {
+                    p += 1
+                    spaces += 1
+                }
+                if p < count && chars[p] == 0x3E && isSourceMarker(p) { // '>'
+                    p += 1
+                    if p < count && chars[p] == 0x20 && isSourceMarker(p) { p += 1 }
+                    cursor = p
+                } else {
+                    break
+                }
+            }
+        }
+
+        // 前导缩进（空格、Tab 与已被隐藏的零宽字符）。
+        while cursor < count && (chars[cursor] == 0x20 || chars[cursor] == 0x09 || chars[cursor] == wordJoiner) {
+            cursor += 1
+        }
+        guard cursor < count else { return nil }
+        let m = cursor
+        let ch = chars[m]
+
+        // 1. 阅读态或编辑态非活动行的无序列表圆点 `•`
+        if ch == bullet {
+            guard isReading || isSourceMarker(m) else { return nil }
+            var s = m + 1
+            while s < count && chars[s] == wordJoiner { s += 1 }
+            let spaceStart = s
+            while s < count && (chars[s] == 0x20 || chars[s] == 0x09 || chars[s] == wordJoiner) { s += 1 }
+            return (s > spaceStart || s == count) ? s : nil
+        }
+
+        // 2. 阅读态或编辑态非活动行的任务复选框 `☐` / `☑`
+        if ch == uncheckedBox || ch == checkedBox {
+            guard isReading || isSourceMarker(m) else { return nil }
+            var s = m + 1
+            while s < count && chars[s] == wordJoiner { s += 1 }
+            let spaceStart = s
+            while s < count && (chars[s] == 0x20 || chars[s] == 0x09 || chars[s] == wordJoiner) { s += 1 }
+            return (s > spaceStart || s == count) ? s : nil
+        }
+
+        // 3. 编辑态活动行无序列表与任务列表：`- ` / `* ` / `+ ` 及 `- [ ] ` / `- [x] `
+        if !isReading && (ch == 0x2D || ch == 0x2A || ch == 0x2B) && isSourceMarker(m) {
+            var s = m + 1
+            while s < count && (chars[s] == 0x20 || chars[s] == 0x09) { s += 1 }
+            guard s > m + 1 else { return nil }
+            if s + 2 < count
+                && chars[s] == 0x5B // '['
+                && (chars[s + 1] == 0x20 || chars[s + 1] == 0x78 || chars[s + 1] == 0x58)
+                && chars[s + 2] == 0x5D // ']'
+                && isSourceMarker(s) && isSourceMarker(s + 1) && isSourceMarker(s + 2)
+                && (s + 3 == count || chars[s + 3] == 0x20 || chars[s + 3] == 0x09) {
+                var t = s + 3
+                while t < count && (chars[t] == 0x20 || chars[t] == 0x09) { t += 1 }
+                return t
+            }
+            return s
+        }
+
+        // 4. 有序列表（阅读态与编辑态统一）：`1. ` / `10. ` / `1) `
+        if ch >= 0x30 && ch <= 0x39 {
+            var d = m
+            while d < count && chars[d] >= 0x30 && chars[d] <= 0x39 && (d - m) < 9 && (isReading || isSourceMarker(d)) {
+                d += 1
+            }
+            guard d > m, d < count, (chars[d] == 0x2E || chars[d] == 0x29), (isReading || isSourceMarker(d)) else {
+                return nil
+            }
+            var s = d + 1
+            while s < count && chars[s] == wordJoiner { s += 1 }
+            let spaceStart = s
+            while s < count && (chars[s] == 0x20 || chars[s] == 0x09 || chars[s] == wordJoiner) { s += 1 }
+            return s > spaceStart ? s : nil
+        }
+
+        return nil
+    }
+
+    /// 精确测量列表可见前缀宽度：忽略 `\u{2060}` 零宽隐藏字符，保留尾随空格宽度并按段落 Tab 位推进。
+    static func measureVisiblePrefixWidth(
+        _ attributed: NSAttributedString,
+        prefixLength: Int,
+        paragraphStyle: NSParagraphStyle
+    ) -> CGFloat {
+        guard prefixLength > 0, prefixLength <= attributed.length else { return 0 }
+        let raw = attributed.string as NSString
+        var chars = [UTF16.CodeUnit](repeating: 0, count: prefixLength)
+        raw.getCharacters(&chars, range: NSRange(location: 0, length: prefixLength))
+
+        var x: CGFloat = 0
+        var segment = NSMutableAttributedString()
+
+        func flushSegment() {
+            guard segment.length > 0 else { return }
+            let line = CTLineCreateWithAttributedString(segment)
+            let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            x += max(0, width)
+            segment = NSMutableAttributedString()
+        }
+
+        func advanceTab() {
+            let stops = paragraphStyle.tabStops
+            if let next = stops.first(where: { $0.location > x + 0.001 }) {
+                x = next.location
+            } else {
+                let interval = paragraphStyle.defaultTabInterval > 0 ? paragraphStyle.defaultTabInterval : 28
+                x = (floor(x / interval) + 1) * interval
+            }
+        }
+
+        var index = 0
+        while index < prefixLength {
+            let unit = chars[index]
+            if unit == wordJoiner {
+                index += 1
+                continue
+            }
+            if unit == 0x09 {
+                flushSegment()
+                advanceTab()
+                index += 1
+                continue
+            }
+            let start = index
+            index += 1
+            while index < prefixLength && chars[index] != wordJoiner && chars[index] != 0x09 {
+                index += 1
+            }
+            segment.append(attributed.attributedSubstring(from: NSRange(location: start, length: index - start)))
+        }
+        flushSegment()
+        return x
+    }
+}
 
 /// 仅为原生显示设置属性。文档会话始终只接收字符变更，保存不序列化属性。
 @MainActor
@@ -30,6 +348,7 @@ final class SourceStyling {
     private var attributes: [UInt32: [NSAttributedString.Key: Any]] = [:]
     private var fontSize = 0.0
     private var contrast = false
+    private(set) var isReading = false
 
     func reset() {
         generation += 1; task?.cancel(); task = nil
@@ -42,8 +361,8 @@ final class SourceStyling {
     func schedule(view: DiagramTextView, document: NoteDocument?, size: Double, force: Bool = false) {
         guard let document, !view.compositionActive else { return }
         let contrast = view.increasedContrast
-        if fontSize != size || self.contrast != contrast {
-            fontSize = size; self.contrast = contrast; attributes = [:]; self.force = true
+        if fontSize != size || self.contrast != contrast || isReading != view.isReading {
+            fontSize = size; self.contrast = contrast; isReading = view.isReading; attributes = [:]; self.force = true
         }
         self.force = self.force || force
         guard self.force || revision != document.revision else { return }
@@ -69,9 +388,12 @@ final class SourceStyling {
                     if styles.revision == document.revision {
                         lastCoreMilliseconds = styles.coreMilliseconds; lastFFIMilliseconds = styles.ffiMilliseconds
                         let applyStart = ProcessInfo.processInfo.systemUptime
+                        view.editingCoordinator?.willApplyStyles()
                         apply(styles.runs, to: view)
                         revision = styles.revision
-                        view.layoutSubtreeIfNeeded(); view.displayIfNeeded()
+                        view.layoutSubtreeIfNeeded()
+                        view.editingCoordinator?.didApplyStyles()
+                        view.displayIfNeeded()
                         lastPhases = ["queue_ms": styles.queuedMilliseconds, "core_ms": styles.coreMilliseconds,
                             "ffi_ms": styles.ffiMilliseconds, "main_wait_ms": (applyStart - styles.decodedAt) * 1000,
                             "apply_display_ms": (ProcessInfo.processInfo.systemUptime - applyStart) * 1000]
@@ -203,13 +525,15 @@ final class SourceStyling {
     }
     func installReading(_ next: [SourceStyleRun], size: Double) {
         fontSize = size
+        isReading = true
         attributes = [:]
         runs = zip(next, next.dropFirst()).allSatisfy { pair in pair.0.start <= pair.1.start }
             ? next : next.sorted { $0.start < $1.start }
     }
     func style(_ mask: UInt32) -> [NSAttributedString.Key: Any] {
         if let cached = attributes[mask] { return cached }
-        let result = SourceStylePalette.attributes(for: mask, fontSize: fontSize, contrast: contrast)
+        var result = SourceStylePalette.attributes(for: mask, fontSize: fontSize, contrast: contrast)
+        result[.paragraphStyle] = MacTypography.paragraphStyle(for: mask, fontSize: fontSize, isReading: isReading)
         attributes[mask] = result
         return result
     }
