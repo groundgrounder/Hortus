@@ -323,9 +323,15 @@ struct M13Tests {
         try #require(lines.count >= 2, "测试样本需折成至少 2 行: \(needle)")
 
         let localBodyOffset = bodyRange.location - lineRange.location
-        let firstLineBodyX = lines[0].typographicBounds.minX + lines[0].locationForCharacter(at: localBodyOffset).x
-        let secondLineStartX = lines[1].typographicBounds.minX + lines[1].locationForCharacter(at: lines[1].characterRange.location).x
-        #expect(firstLineBodyX > 4, "列表前缀应具有正宽度: \(needle)")
+        // TextKit 2 将段落公共左缩进（如 baseListIndent）计入 layoutFragmentFrame.minX，line.typographicBounds 为片段局部坐标。
+        let fragmentMinX = fragment.layoutFragmentFrame.minX
+        let firstLineStartX = fragmentMinX + lines[0].typographicBounds.minX
+        let firstLineBodyX = firstLineStartX + lines[0].locationForCharacter(at: localBodyOffset).x
+        let secondLineStartX = fragmentMinX + lines[1].typographicBounds.minX + lines[1].locationForCharacter(at: lines[1].characterRange.location).x
+        let expectedBaseIndent = MacTypography.baseListIndent(fontSize: view.bodyFontSize)
+        #expect(firstLineStartX >= expectedBaseIndent - 0.5,
+                "列表项应具整体块级左缩进(\(needle)): firstLineStartX=\(firstLineStartX), expected>=\(expectedBaseIndent)")
+        #expect(firstLineBodyX > expectedBaseIndent + 4, "列表前缀应具有正宽度: \(needle)")
         #expect(abs(secondLineStartX - firstLineBodyX) <= 1.5,
                 "折行悬挂缩进未对齐(\(needle)): firstBodyX=\(firstLineBodyX), secondLineX=\(secondLineStartX)")
     }
@@ -448,19 +454,26 @@ struct M13Tests {
     }
 
     @Test func typographySpacingScalesWithFontSizeAndCoordinatesReadingVsEditing() {
-        // 15 pt 基线
+        // 15 pt 基线（Newsprint 排版结构升级）
+        #expect(MacTypography.headingScale(level: 1) == 1.80)
+        #expect(MacTypography.headingScale(level: 2) == 1.35)
+        #expect(MacTypography.headingScale(level: 3) == 1.18)
         #expect(MacTypography.bodyLineSpacing(fontSize: 15) == 7)
         #expect(MacTypography.codeBlockLineSpacing(fontSize: 15) == 5)
-        #expect(MacTypography.headingSpacing(level: 1, fontSize: 15) == (18, 10))
-        #expect(MacTypography.headingSpacing(level: 2, fontSize: 15) == (16, 8))
-        #expect(MacTypography.headingSpacing(level: 3, fontSize: 15) == (12, 6))
-        #expect(MacTypography.headingSpacing(level: 4, fontSize: 15) == (10, 4))
+        #expect(MacTypography.headingSpacing(level: 1, fontSize: 15) == (24, 18))
+        #expect(MacTypography.headingSpacing(level: 2, fontSize: 15) == (30, 10))
+        #expect(MacTypography.headingSpacing(level: 3, fontSize: 15) == (24, 8))
+        #expect(MacTypography.headingSpacing(level: 4, fontSize: 15) == (18, 6))
+        #expect(MacTypography.baseListIndent(fontSize: 15) == 17)
+        #expect(MacTypography.quoteIndent(fontSize: 15) == 16)
 
         // 12 pt / 20 pt 自适应缩放
         #expect(MacTypography.bodyLineSpacing(fontSize: 12) == 6)
         #expect(MacTypography.bodyLineSpacing(fontSize: 20) == 9)
         #expect(MacTypography.codeBlockLineSpacing(fontSize: 12) == 4)
         #expect(MacTypography.codeBlockLineSpacing(fontSize: 20) == 6)
+        #expect(MacTypography.baseListIndent(fontSize: 12) == 14)
+        #expect(MacTypography.baseListIndent(fontSize: 20) == 23)
 
         // 阅读态 vs 编辑态段距协调，行内代码保持正文行距
         let readingBody = MacTypography.paragraphStyle(for: 0, fontSize: 15, isReading: true)
@@ -468,13 +481,388 @@ struct M13Tests {
         let inlineCode = MacTypography.paragraphStyle(for: 16, fontSize: 15, isReading: true)
         let codeBlock = MacTypography.paragraphStyle(for: 32, fontSize: 15, isReading: true)
         #expect(readingBody.lineSpacing == 7)
-        #expect(readingBody.paragraphSpacing >= 6 && readingBody.paragraphSpacing <= 8)
-        #expect(MacTypography.readingListParagraphSpacing(fontSize: 15) >= 3 && MacTypography.readingListParagraphSpacing(fontSize: 15) <= 4)
+        #expect(readingBody.paragraphSpacing == 13)
+        #expect(MacTypography.readingListParagraphSpacing(fontSize: 15) == 5)
         #expect(editingBody.lineSpacing == 7)
-        #expect(editingBody.paragraphSpacing >= 0 && editingBody.paragraphSpacing <= 2)
+        #expect(editingBody.paragraphSpacing == 2)
         #expect(inlineCode.lineSpacing == 7)
         #expect(codeBlock.lineSpacing == 5)
         #expect(codeBlock.paragraphSpacing == 0)
+    }
+
+    // MARK: - M13b A1：双向切换精确视口偏移保锚与异步图表/表格安装零跳动补偿
+
+    @Test func readEditRoundTripPreservesViewportOffsetAcrossPrecedingDiagramsAndTables() async throws {
+        let source = Self.longRichDocument
+        let reading = try ReadingTests.Fixture(source)
+        reading.view.minimumDocumentHeightForTesting = 0
+        try await reading.start(mathService: MathTests.service())
+        let ns = source as NSString
+
+        // 目标位于前置表格、公式与 Mermaid 图块之后的下半段正文。
+        let targetNeedle = "下半段第 45 段"
+        let targetSourceRange = ns.range(of: targetNeedle)
+        try #require(targetSourceRange.location != NSNotFound)
+
+        // 将阅读视口滚动至使目标行距离视口顶部约 120 pt。
+        let desiredOffset: CGFloat = 120
+        let targetDisplayPos = reading.coordinator.displayPosition(source: targetSourceRange.location)
+        let targetDisplayRect = try #require(reading.view.characterLineRect(at: targetDisplayPos, ensureLayout: true))
+        let readingScroll = reading.editing.scroll
+        readingScroll.contentView.scroll(to: CGPoint(x: 0, y: max(0, targetDisplayRect.minY - desiredOffset)))
+        readingScroll.reflectScrolledClipView(readingScroll.contentView)
+        reading.editing.layoutHost()
+
+        let readingOffsetBefore = try #require(reading.view.viewportOffsetForCharacter(at: targetDisplayPos))
+        #expect(abs(readingOffsetBefore - desiredOffset) <= 2.0)
+
+        // 模拟阅读→编辑切换：携带 sourceAnchor 与 sourceAnchorViewportOffset。
+        reading.document.sourceAnchor = targetSourceRange.location
+        reading.document.sourceSelectionLength = 0
+        reading.document.sourceAnchorViewportOffset = readingOffsetBefore
+        reading.coordinator.detach()
+
+        let editWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 820, height: 560),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        editWindow.isReleasedWhenClosed = false
+        defer { editWindow.close() }
+        let (_, editView, editCoord) = try await makeEditingSurfaceAndAttach(
+            document: reading.document,
+            path: reading.editing.path,
+            vault: reading.editing.vault.path,
+            service: reading.editing.service,
+            core: reading.editing.core,
+            window: editWindow,
+            attachAfterReload: true
+        )
+
+        // 前置图表与表格均已异步安装完成，且偏移已消费清空。
+        #expect(reading.document.sourceAnchorViewportOffset == nil)
+        #expect(!editCoord.hasPendingInitialAnchor)
+        #expect(editView.blocks.contains { $0.prepared != nil })
+        #expect(!editView.mediaViews.isEmpty)
+
+        // 目标行稳稳停在原相对视口位置（~120 pt）附近，不再跳回顶端或强制贴顶。
+        let editTargetRect = try #require(editView.characterLineRect(at: targetSourceRange.location, ensureLayout: true))
+        let editOffsetAfter = editTargetRect.minY - editView.visibleRect.minY
+        #expect(abs(editOffsetAfter - readingOffsetBefore) <= 4.0,
+                "切入编辑后相对视口偏移偏差过大: before=\(readingOffsetBefore), after=\(editOffsetAfter)")
+
+        // 反向编辑→阅读切回：记录编辑态当前锚点行的相对视口偏移，挂载全新阅读表面验证按相同相对位置平稳对齐。
+        let editOffsetForReturn = try #require(editView.viewportOffsetForCharacter(at: targetSourceRange.location))
+        #expect(abs(editOffsetForReturn - readingOffsetBefore) <= 4.0)
+        reading.document.sourceAnchor = targetSourceRange.location
+        reading.document.sourceSelectionLength = 0
+        reading.document.sourceAnchorViewportOffset = editOffsetForReturn
+        editCoord.detach()
+
+        let returnWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 820, height: 560),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        returnWindow.isReleasedWhenClosed = false
+        defer { returnWindow.close() }
+        let returnScroll = DiagramScrollView(frame: NSRect(x: 0, y: 0, width: 820, height: 560))
+        returnScroll.hasVerticalScroller = true
+        returnScroll.autohidesScrollers = true
+        let returnView = DiagramTextView(diagramLayout: true)
+        returnView.isReading = true
+        returnView.isEditable = false
+        returnView.isSelectable = true
+        returnView.isRichText = true
+        returnView.allowsUndo = false
+        returnView.isVerticallyResizable = true
+        returnView.isHorizontallyResizable = false
+        returnView.textContainerInset = NSSize(width: 30, height: 24)
+        returnView.textContainer?.lineFragmentPadding = 0
+        returnView.textContainer?.widthTracksTextView = true
+        returnView.autoresizingMask = [.width]
+        returnScroll.documentView = returnView
+        let returnCoord = ReadingText.Coordinator()
+        returnCoord.view = returnView
+        returnView.readingCoordinator = returnCoord
+        returnWindow.contentView = returnScroll
+        returnWindow.makeKeyAndOrderFront(nil)
+        returnWindow.layoutIfNeeded()
+        returnCoord.update(ReadingText(
+            mathService: MathTests.service(),
+            document: reading.document,
+            path: reading.editing.path,
+            vault: reading.editing.vault.path,
+            fontSize: 15,
+            service: reading.editing.service,
+            core: reading.editing.core,
+            openSource: { _, _ in },
+            remember: { _, _ in }
+        ))
+        for _ in 0..<600 {
+            returnWindow.contentView?.layoutSubtreeIfNeeded()
+            returnScroll.layoutSubtreeIfNeeded()
+            if !returnCoord.pending && !returnView.diagramPending
+                && returnCoord.model?.revision == reading.document.revision {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        returnScroll.layoutSubtreeIfNeeded()
+        #expect(!returnCoord.pending)
+        #expect(reading.document.sourceAnchorViewportOffset == nil)
+        let returnDisplayPos = returnCoord.displayPosition(source: targetSourceRange.location)
+        let returnRect = try #require(returnView.characterLineRect(at: returnDisplayPos, ensureLayout: true))
+        let returnOffsetAfter = returnRect.minY - returnView.visibleRect.minY
+        #expect(abs(returnOffsetAfter - editOffsetForReturn) <= 4.0,
+                "切回阅读后相对视口偏移偏差过大: before=\(editOffsetForReturn), after=\(returnOffsetAfter)")
+
+        returnCoord.detach()
+        await reading.close()
+    }
+
+    @Test func asyncDiagramAndTableInstallCompensatesViewportWithoutJump() async throws {
+        let source = Self.longRichDocument
+        let f = try EditingTests.Fixture(source)
+        f.view.minimumDocumentHeightForTesting = 0
+        try await f.ready()
+        for _ in 0..<400 where f.coordinator.styling.pending || f.view.diagramPending {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        f.layoutHost()
+
+        // 卸载前文已装入的图表与媒体以模拟“前文尚未撑高”，手动滚动将目标行置于距离视口顶部 ~130 pt。
+        let ns = source as NSString
+        let targetRange = ns.range(of: "下半段第 45 段")
+        try #require(targetRange.location != NSNotFound)
+        f.view.setSelectedRange(NSRange(location: targetRange.location, length: 0))
+        f.view.clearAttachedContent()
+        f.layoutHost()
+
+        let targetBefore = try #require(f.view.characterLineRect(at: targetRange.location, ensureLayout: true))
+        let desiredOffset: CGFloat = 130
+        f.scroll.contentView.scroll(to: CGPoint(x: 0, y: max(0, targetBefore.minY - desiredOffset)))
+        f.scroll.reflectScrolledClipView(f.scroll.contentView)
+        f.layoutHost()
+        f.coordinator.userDidInteract()
+        #expect(!f.coordinator.hasPendingInitialAnchor)
+
+        let offsetBeforeInstall = try #require(f.view.viewportOffsetForCharacter(at: targetRange.location))
+        let scrollYBeforeInstall = f.scroll.contentView.bounds.origin.y
+        #expect(abs(offsetBeforeInstall - desiredOffset) <= 2.0)
+
+        // 触发异步 schedule() 安装前文 Mermaid 图与表格，验证视口同步按 deltaY 补偿，目标行稳钉原屏幕 Y。
+        f.coordinator.schedule(force: true)
+        for _ in 0..<500 where f.view.diagramPending || f.view.mediaViews.isEmpty {
+            f.layoutHost()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        f.layoutHost()
+        #expect(f.view.blocks.contains { $0.prepared != nil })
+        #expect(!f.view.mediaViews.isEmpty)
+
+        let targetAfter = try #require(f.view.characterLineRect(at: targetRange.location, ensureLayout: true))
+        let offsetAfterInstall = targetAfter.minY - f.view.visibleRect.minY
+        #expect(abs(offsetAfterInstall - offsetBeforeInstall) <= 3.0,
+                "前文图表/表格装入导致可视行跳动: before=\(offsetBeforeInstall), after=\(offsetAfterInstall), scrollBefore=\(scrollYBeforeInstall), scrollAfter=\(f.scroll.contentView.bounds.origin.y)")
+
+        await f.close()
+    }
+
+    // MARK: - M13b A2：Newsprint 排版结构升级（H1 底线/首段段前距、引用左缩进与 3pt 竖条、列表块缩进、表格表头/斑马纹）
+
+    @Test func newsprintHeadingsQuotesListsAndTableVisualStyles() async throws {
+        let source = """
+        # 文档主标题
+
+        普通正文段落，用于检验块间阅读留白与默认系统无衬线字体的整体层次。
+
+        ## 第二章 章节分隔
+
+        ### 2.1 三级小节
+
+        > 这是一段引用块文字，检验左缩进与 3 pt 左侧引用竖条。
+        > - 引用块内部嵌套列表项，保持相对引用块的进一步缩进。
+
+        > [!note] 提示卡片
+        > 提示正文内容。
+
+        - 普通无序列表项
+        - [ ] 非活动任务复选框点击回归校验
+
+        | 维度 | 指标 | 说明 |
+        | --- | --- | --- |
+        | 第一行 | 100 | 奇数数据行 |
+        | 第二行 | 200 | 偶数数据行斑马纹 |
+        | 第三行 | 300 | 奇数数据行 |
+        | 第四行 | 400 | 偶数数据行斑马纹 |
+
+        尾行光标停靠点
+        """
+
+        // 1. 编辑态检验：H1 27pt + 首段段前距归零 + 底线纳入绘制表面 + H2/H3 大段前距 + 引用缩进 + 列表块缩进 + 非活动复选框点击。
+        let editing = try EditingTests.Fixture(source)
+        try await editing.ready()
+        for _ in 0..<400 where editing.coordinator.styling.pending || editing.view.diagramPending {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let ns = source as NSString
+        editing.view.setSelectedRange(NSRange(location: ns.range(of: "尾行光标停靠点").location, length: 0))
+        editing.layoutHost()
+
+        let editStorage = try #require(editing.view.diagramStorage)
+        let h1Line = ns.lineRange(for: ns.range(of: "# 文档主标题"))
+        let h1Para = try #require(editStorage.textContentStorage(editStorage, textParagraphWith: h1Line)).attributedString
+        let h1Style = try #require(h1Para.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        let h1Font = try #require(h1Para.attribute(.font, at: 2, effectiveRange: nil) as? NSFont)
+        #expect(h1Font.pointSize == 27)
+        #expect(h1Style.paragraphSpacingBefore == 0)
+        #expect(h1Style.paragraphSpacing == 18)
+
+        let editManager = try #require(editing.view.textLayoutManager)
+        let editContent = try #require(editManager.textContentManager)
+        editManager.ensureLayout(for: editContent.documentRange)
+        let h1Fragment = try #require(editManager.textLayoutFragment(for: editContent.documentRange.location) as? NoteLayoutFragment)
+        #expect(h1Fragment.headingLevel == 1)
+        #expect(h1Fragment.renderingSurfaceBounds.width >= h1Fragment.noticeWidth - 1)
+        #expect(h1Fragment.renderingSurfaceBounds.maxY >= h1Fragment.h1RuleLocalY + NoteLayoutFragment.h1RuleHeight - 0.5)
+
+        let h2Line = ns.lineRange(for: ns.range(of: "## 第二章"))
+        let h2Para = try #require(editStorage.textContentStorage(editStorage, textParagraphWith: h2Line)).attributedString
+        let h2Style = try #require(h2Para.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        let h2Font = try #require(h2Para.attribute(.font, at: 3, effectiveRange: nil) as? NSFont)
+        #expect(abs(h2Font.pointSize - 20.25) < 0.01)
+        #expect(h2Style.paragraphSpacingBefore == 30)
+        #expect(h2Style.paragraphSpacing == 10)
+
+        let h3Line = ns.lineRange(for: ns.range(of: "### 2.1"))
+        let h3Para = try #require(editStorage.textContentStorage(editStorage, textParagraphWith: h3Line)).attributedString
+        let h3Style = try #require(h3Para.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        let h3Font = try #require(h3Para.attribute(.font, at: 4, effectiveRange: nil) as? NSFont)
+        #expect(abs(h3Font.pointSize - 17.7) < 0.01)
+        #expect(h3Style.paragraphSpacingBefore == 24)
+        #expect(h3Style.paragraphSpacing == 8)
+
+        let quoteLine = ns.lineRange(for: ns.range(of: "> 这是一段引用块文字"))
+        let quotePara = try #require(editStorage.textContentStorage(editStorage, textParagraphWith: quoteLine)).attributedString
+        let quoteStyle = try #require(quotePara.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        #expect(quoteStyle.firstLineHeadIndent == 16)
+        #expect(quoteStyle.headIndent == 16)
+        #expect(NoteLayoutFragment.quoteBarWidth == 3)
+        let quoteLoc = try #require(editContent.location(editContent.documentRange.location, offsetBy: quoteLine.location))
+        let quoteFragment = try #require(editManager.textLayoutFragment(for: quoteLoc) as? NoteLayoutFragment)
+        #expect(quoteFragment.layoutFragmentFrame.minX >= 15.5)
+        #expect(quoteFragment.renderingSurfaceBounds.minX <= -quoteFragment.layoutFragmentFrame.minX + 0.5)
+
+        let quoteListLine = ns.lineRange(for: ns.range(of: "> - 引用块内部嵌套列表项"))
+        let quoteListPara = try #require(editStorage.textContentStorage(editStorage, textParagraphWith: quoteListLine)).attributedString
+        let quoteListStyle = try #require(quoteListPara.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        #expect(quoteListStyle.firstLineHeadIndent == 33)
+        #expect(quoteListStyle.headIndent > quoteListStyle.firstLineHeadIndent)
+
+        let listLine = ns.lineRange(for: ns.range(of: "- 普通无序列表项"))
+        let listPara = try #require(editStorage.textContentStorage(editStorage, textParagraphWith: listLine)).attributedString
+        let listStyle = try #require(listPara.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        #expect(listStyle.firstLineHeadIndent == 17)
+        #expect(listStyle.headIndent > 17)
+
+        // 启用 firstLineHeadIndent 后，编辑态非活动行复选框点击仍精确命中并切换。
+        let taskRange = ns.range(of: "- [ ] 非活动任务复选框点击回归校验")
+        let boxRect = editing.view.firstRect(forCharacterRange: NSRange(location: taskRange.location, length: 1), actualRange: nil)
+        #expect(!boxRect.isEmpty)
+        let boxWindowPoint = editing.window.convertPoint(fromScreen: CGPoint(x: boxRect.midX, y: boxRect.midY))
+        let boxClick = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: boxWindowPoint, modifierFlags: [], timestamp: 0,
+            windowNumber: editing.window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        editing.view.mouseDown(with: boxClick)
+        editing.layoutHost()
+        #expect(editing.view.string.contains("- [x] 非活动任务复选框点击回归校验"))
+        await editing.close()
+
+        // 2. 阅读态检验：H1 首段段前距归零与底线、表格表头底色与偶数行斑马纹（亮/暗双主题像素验证）+ canReuse 校验。
+        let reading = try ReadingTests.Fixture(source)
+        try await reading.start()
+        reading.editing.layoutHost()
+
+        let readStorage = try #require(reading.view.diagramStorage)
+        let readNS = reading.view.string as NSString
+        let readH1Line = readNS.lineRange(for: NSRange(location: 0, length: 0))
+        let readH1Para = try #require(readStorage.textContentStorage(readStorage, textParagraphWith: readH1Line)).attributedString
+        let readH1Style = try #require(readH1Para.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        #expect(readH1Style.paragraphSpacingBefore == 0)
+        #expect(readH1Style.paragraphSpacing == 18)
+
+        let tableMedia = try #require(reading.view.mediaViews.first { $0.tableCanvasView != nil })
+        let tableCanvas = try #require(tableMedia.tableCanvasView)
+        #expect(tableMedia.canReuse(for: tableMedia.prepared, width: tableMedia.renderWidth, size: tableMedia.renderSize,
+                                    vault: tableMedia.vault, knowledgeVersion: tableMedia.knowledgeVersion,
+                                    dark: tableMedia.renderDark, increasedContrast: tableMedia.renderIncreasedContrast,
+                                    scrollerStyle: tableMedia.renderScrollerStyle))
+        #expect(!tableMedia.canReuse(for: tableMedia.prepared, width: tableMedia.renderWidth, size: tableMedia.renderSize,
+                                     vault: tableMedia.vault, knowledgeVersion: tableMedia.knowledgeVersion,
+                                     dark: !tableMedia.renderDark, increasedContrast: tableMedia.renderIncreasedContrast,
+                                     scrollerStyle: tableMedia.renderScrollerStyle))
+        #expect(!tableMedia.canReuse(for: tableMedia.prepared, width: tableMedia.renderWidth, size: tableMedia.renderSize,
+                                     vault: tableMedia.vault, knowledgeVersion: tableMedia.knowledgeVersion,
+                                     dark: tableMedia.renderDark, increasedContrast: !tableMedia.renderIncreasedContrast,
+                                     scrollerStyle: tableMedia.renderScrollerStyle))
+
+        // 在浅色与深色两种外观下离屏绘制 TableCanvas，取各行右侧空白背景像素验证表头底色与偶数行斑马纹。
+        func renderTableRowLuminance(appearanceName: NSAppearance.Name, background: NSColor) throws -> [CGFloat] {
+            let appearance = try #require(NSAppearance(named: appearanceName))
+            tableCanvas.appearance = appearance
+            let width = max(1, Int(ceil(tableCanvas.bounds.width)))
+            let height = max(1, Int(ceil(tableCanvas.bounds.height)))
+            let rep = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            let baseCtx = try #require(NSGraphicsContext(bitmapImageRep: rep))
+            let cg = baseCtx.cgContext
+            cg.saveGState()
+            cg.translateBy(x: 0, y: CGFloat(height))
+            cg.scaleBy(x: 1, y: -1)
+            let flippedCtx = NSGraphicsContext(cgContext: cg, flipped: true)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = flippedCtx
+            appearance.performAsCurrentDrawingAppearance {
+                background.setFill()
+                NSRect(x: 0, y: 0, width: width, height: height).fill()
+                tableCanvas.draw(tableCanvas.bounds)
+            }
+            flippedCtx.flushGraphics()
+            NSGraphicsContext.restoreGraphicsState()
+            cg.restoreGState()
+
+            let rowHeight = CGFloat(height) / 5.0
+            let sampleX = max(2, width - 3)
+            return (0..<5).map { row in
+                // NSBitmapImageRep 坐标系 y=0 在顶部，直接与 flipped TableCanvas 一致。
+                let sampleY = min(height - 2, max(2, Int(floor((CGFloat(row) + 0.5) * rowHeight))))
+                let color = rep.colorAt(x: sampleX, y: sampleY)?.usingColorSpace(.deviceRGB) ?? .black
+                return 0.299 * color.redComponent + 0.587 * color.greenComponent + 0.114 * color.blueComponent
+            }
+        }
+
+        let lightLuma = try renderTableRowLuminance(appearanceName: .aqua, background: .white)
+        // 浅色底（白底）：表头比奇数行更暗，偶数行（row 2, 4）比奇数行（row 1, 3）略暗且浅于表头。
+        #expect(lightLuma[0] < lightLuma[1] - 0.02, "浅色表头底色未生效: \(lightLuma)")
+        #expect(lightLuma[2] < lightLuma[1] - 0.01, "浅色偶数行斑马纹未生效: \(lightLuma)")
+        #expect(lightLuma[4] < lightLuma[3] - 0.01, "浅色偶数行斑马纹未生效: \(lightLuma)")
+        #expect(lightLuma[0] < lightLuma[2] - 0.01, "浅色表头应深于偶数斑马纹: \(lightLuma)")
+
+        let darkLuma = try renderTableRowLuminance(appearanceName: .darkAqua, background: NSColor(white: 0.12, alpha: 1))
+        // 深色底（深灰底）：表头比奇数行更亮，偶数行（row 2, 4）比奇数行（row 1, 3）略亮且低于表头。
+        #expect(darkLuma[0] > darkLuma[1] + 0.02, "深色表头底色未生效: \(darkLuma)")
+        #expect(darkLuma[2] > darkLuma[1] + 0.01, "深色偶数行斑马纹未生效: \(darkLuma)")
+        #expect(darkLuma[4] > darkLuma[3] + 0.01, "深色偶数行斑马纹未生效: \(darkLuma)")
+        #expect(darkLuma[0] > darkLuma[2] + 0.01, "深色表头应亮于偶数斑马纹: \(darkLuma)")
+
+        await reading.close()
     }
 
     // MARK: - A3：Mermaid 专注模式全屏画布与悬浮玻璃可隐藏顶栏

@@ -24,7 +24,7 @@ struct StyledSourceTests {
         #expect(!f.document.dirty)
         #expect(view.undoManager?.canUndo != true)
         let title = (source as NSString).range(of: "# 样式化源码")
-        #expect((f.coordinator.styling.style(f.coordinator.styling.mask(at: title.location))[.font] as? NSFont)?.pointSize == 24)
+        #expect((f.coordinator.styling.style(f.coordinator.styling.mask(at: title.location))[.font] as? NSFont)?.pointSize == 27)
         func positions() -> [CGRect] {
             guard let manager = view.textLayoutManager, let content = manager.textContentManager else { return [] }
             manager.ensureLayout(for: content.documentRange)
@@ -139,7 +139,7 @@ struct StyledSourceTests {
         try await ready(f)
         #expect(f.view.increasedContrast)
         #expect((f.coordinator.styling.style(1)[.foregroundColor] as? NSColor)?.isEqual(NSColor.secondaryLabelColor) == true)
-        #expect(abs(((f.coordinator.styling.style(1 << 24)[.font] as? NSFont)?.pointSize ?? 0) - 28.8) < 0.001)
+        #expect(abs(((f.coordinator.styling.style(1 << 24)[.font] as? NSFont)?.pointSize ?? 0) - 32.4) < 0.001)
         #expect(f.view.string == source); #expect(!f.document.dirty)
         #expect(f.view.undoManager?.canUndo != true)
         let rotor = try #require(f.view.accessibilityCustomRotors().first)

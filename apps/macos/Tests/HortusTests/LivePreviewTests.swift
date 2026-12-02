@@ -105,7 +105,7 @@ struct LivePreviewTests {
         let h1 = try paragraphAttributedString(in: f.view, forLineContaining: "# 一级标题")
         #expect(visibleText(h1) == "一级标题")
         #expect((h1.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor) == NSColor.clear)
-        #expect((h1.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize == 24)
+        #expect((h1.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.pointSize == 27)
 
         let h2 = try paragraphAttributedString(in: f.view, forLineContaining: "## 闭合标题 ##")
         #expect(visibleText(h2) == "闭合标题")
