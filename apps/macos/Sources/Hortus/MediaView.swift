@@ -40,12 +40,34 @@ private final class TableCellAccessibilityElement: NSAccessibilityElement {
     }
 }
 
+/// 表格行底色与表头分隔线样式（浅/深及增强对比度自适应）。
+enum TableVisualStyle {
+    static func headerFillColor(dark: Bool, increasedContrast: Bool) -> NSColor {
+        let alpha: CGFloat = increasedContrast ? (dark ? 0.14 : 0.10) : (dark ? 0.08 : 0.055)
+        return NSColor.labelColor.withAlphaComponent(alpha)
+    }
+
+    static func evenRowFillColor(dark: Bool, increasedContrast: Bool) -> NSColor {
+        let alpha: CGFloat = increasedContrast ? (dark ? 0.07 : 0.05) : (dark ? 0.038 : 0.028)
+        return NSColor.labelColor.withAlphaComponent(alpha)
+    }
+
+    static func headerDividerColor(increasedContrast: Bool) -> NSColor {
+        increasedContrast ? NSColor.secondaryLabelColor.withAlphaComponent(0.65)
+            : NSColor.separatorColor.withAlphaComponent(0.85)
+    }
+
+    static let headerDividerWidth: CGFloat = 1.0
+    static let bodyDividerWidth: CGFloat = 0.5
+}
+
 @MainActor
 private final class TableCanvas: NSView {
     override var isFlipped: Bool { true }
     let columns: [Double]
     private let texts: [NSAttributedString]
     let heights: [CGFloat]
+    private let increasedContrast: Bool
     private let cellLinks: [[TableCellLink]]
     private let cellTags: [[TableCellTag]]
     private var cellElements: [TableCellAccessibilityElement] = []
@@ -54,8 +76,10 @@ private final class TableCanvas: NSView {
     var onOpenLink: ((String, String?) -> Void)?
     var onShowTag: ((String) -> Void)?
 
-    init(_ block: MediaBlock, size: Double, math: [[PreparedMathBlock]], knowledge: KnowledgeMarkupInfo? = nil) {
+    init(_ block: MediaBlock, size: Double, math: [[PreparedMathBlock]], knowledge: KnowledgeMarkupInfo? = nil,
+         increasedContrast: Bool = false) {
         columns = block.columns
+        self.increasedContrast = increasedContrast
         let styling = SourceStyling(); styling.installReading([], size: size)
         var resolvedLookup: [String: Bool] = [:]
         if let links = knowledge?.links {
@@ -252,11 +276,38 @@ private final class TableCanvas: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        // 只画行线不画竖线：列之间靠内边距分开，界面少线
+        // 表头柔和语义底色 + 1 pt 底边线，偶数数据行微弱斑马纹；只画行线不画竖线。
+        let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let bestContrast = effectiveAppearance.bestMatch(from: [
+            .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua, .aqua, .darkAqua
+        ])
+        let highContrast = increasedContrast || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            || bestContrast == .accessibilityHighContrastAqua || bestContrast == .accessibilityHighContrastDarkAqua
         var y: CGFloat = 0
-        NSColor.separatorColor.setStroke()
-        let lines = NSBezierPath(); lines.lineWidth = 0.5
+        let bodyLines = NSBezierPath()
+        bodyLines.lineWidth = TableVisualStyle.bodyDividerWidth
         for (row, height) in heights.enumerated() {
+            let rowRect = CGRect(x: 0, y: y, width: bounds.width, height: height)
+            if row == 0 {
+                TableVisualStyle.headerFillColor(dark: isDark, increasedContrast: highContrast).setFill()
+                let radius: CGFloat = min(4, height / 2, bounds.width / 2)
+                if heights.count == 1 {
+                    NSBezierPath(roundedRect: rowRect, xRadius: radius, yRadius: radius).fill()
+                } else {
+                    let path = NSBezierPath()
+                    path.move(to: CGPoint(x: rowRect.minX, y: rowRect.maxY))
+                    path.appendArc(from: CGPoint(x: rowRect.minX, y: rowRect.minY),
+                                   to: CGPoint(x: rowRect.maxX, y: rowRect.minY), radius: radius)
+                    path.appendArc(from: CGPoint(x: rowRect.maxX, y: rowRect.minY),
+                                   to: CGPoint(x: rowRect.maxX, y: rowRect.maxY), radius: radius)
+                    path.line(to: CGPoint(x: rowRect.maxX, y: rowRect.maxY))
+                    path.close()
+                    path.fill()
+                }
+            } else if row % 2 == 0 {
+                TableVisualStyle.evenRowFillColor(dark: isDark, increasedContrast: highContrast).setFill()
+                rowRect.fill()
+            }
             var x: CGFloat = 0
             for (column, width) in columns.enumerated() {
                 texts[row * columns.count + column].draw(with: CGRect(x: x + 10, y: y + 8, width: width - 20, height: height - 8),
@@ -264,9 +315,16 @@ private final class TableCanvas: NSView {
                 x += width
             }
             y += height
-            lines.move(to: CGPoint(x: 0, y: y)); lines.line(to: CGPoint(x: bounds.width, y: y))
+            if row == 0 {
+                TableVisualStyle.headerDividerColor(increasedContrast: highContrast).setFill()
+                CGRect(x: 0, y: y - TableVisualStyle.headerDividerWidth, width: bounds.width, height: TableVisualStyle.headerDividerWidth).fill()
+            } else {
+                bodyLines.move(to: CGPoint(x: 0, y: y))
+                bodyLines.line(to: CGPoint(x: bounds.width, y: y))
+            }
         }
-        lines.stroke()
+        NSColor.separatorColor.setStroke()
+        bodyLines.stroke()
     }
 
     override func resetCursorRects() {
@@ -422,7 +480,8 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         var tableScrolls = false
         var tableScrollbarHeight = 0.0
         if !block.columns.isEmpty {
-            let canvas = TableCanvas(block, size: size, math: prepared.math, knowledge: knowledge); table = canvas
+            let canvas = TableCanvas(block, size: size, math: prepared.math, knowledge: knowledge,
+                                     increasedContrast: increasedContrast); table = canvas
             tableScrolls = canvas.frame.width > width + 0.5
             tableScrollbarHeight = tableScrolls ? MathTypography.scrollbarHeight(style: scrollerStyle) : 0
             preferredSize = CGSize(width: min(width, canvas.frame.width), height: canvas.frame.height + tableScrollbarHeight + 12)
