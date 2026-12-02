@@ -57,11 +57,29 @@ struct PolishTests {
 
     // MARK: 3.4 块级公式与表格垂直滚轮透传
 
+    private static func makeScrollEvent(
+        dx: Int32,
+        dy: Int32,
+        phase: CGScrollPhase? = nil,
+        momentumPhase: CGMomentumScrollPhase? = nil,
+        continuous: Bool = true,
+        shift: Bool = false
+    ) throws -> NSEvent {
+        let units: CGScrollEventUnit = continuous ? .pixel : .line
+        let cg = try #require(CGEvent(scrollWheelEvent2Source: nil, units: units, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
+        cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: continuous ? 1 : 0)
+        cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase?.rawValue ?? 0))
+        cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentumPhase?.rawValue ?? 0))
+        if shift { cg.flags = .maskShift }
+        cg.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
+        return try #require(NSEvent(cgEvent: cg))
+    }
+
     @Test func formulaScrollViewPassesVerticalWheelToOuterResponder() throws {
         final class OuterScrollProbe: NSScrollView {
-            var forwardedEvents = 0
+            var forwardedEvents: [NSEvent] = []
             override func scrollWheel(with event: NSEvent) {
-                forwardedEvents += 1
+                forwardedEvents.append(event)
             }
         }
         let outer = OuterScrollProbe(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
@@ -70,17 +88,290 @@ struct PolishTests {
         inner.documentView = wideDoc
         outer.addSubview(inner)
 
-        let verticalCG = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: -24, wheel2: 0, wheel3: 0))
-        let verticalEvent = try #require(NSEvent(cgEvent: verticalCG))
+        #expect(inner.verticalScrollElasticity == .none)
+        #expect(!inner.hasVerticalScroller)
+
+        let verticalEvent = try Self.makeScrollEvent(dx: 0, dy: -24, continuous: true)
         inner.scrollWheel(with: verticalEvent)
-        #expect(outer.forwardedEvents == 1)
+        #expect(outer.forwardedEvents.count == 1)
+
+        // 传统非精确鼠标滚轮垂直滚动应透传给外层。
+        let mouseVertical = try Self.makeScrollEvent(dx: 0, dy: -3, continuous: false)
+        #expect(!mouseVertical.hasPreciseScrollingDeltas)
+        inner.scrollWheel(with: mouseVertical)
+        #expect(outer.forwardedEvents.count == 2)
 
         // 横向可滚且以横向为主时不透传。
         inner.contentView.scroll(to: CGPoint(x: 100, y: 0))
-        let horizontalCG = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: -24, wheel3: 0))
-        let horizontalEvent = try #require(NSEvent(cgEvent: horizontalCG))
+        let horizontalEvent = try Self.makeScrollEvent(dx: -24, dy: 0, continuous: true)
         inner.scrollWheel(with: horizontalEvent)
-        #expect(outer.forwardedEvents == 1)
+        #expect(outer.forwardedEvents.count == 2)
+
+        // Shift + 传统鼠标滚轮横向滚动时由内层处理。
+        let shiftMouseWheel = try Self.makeScrollEvent(dx: 0, dy: -3, continuous: false, shift: true)
+        inner.scrollWheel(with: shiftMouseWheel)
+        #expect(outer.forwardedEvents.count == 2)
+
+        // 横向抵边时带垂直分量的斜向滚轮不阻断外层垂直滚动。
+        inner.contentView.scroll(to: CGPoint(x: 0, y: 0))
+        let leadingEdgeDiagonal = try Self.makeScrollEvent(dx: 12, dy: -4, continuous: true)
+        inner.scrollWheel(with: leadingEdgeDiagonal)
+        #expect(outer.forwardedEvents.count == 3)
+
+        inner.contentView.scroll(to: CGPoint(x: 600, y: 0))
+        let trailingEdgeDiagonal = try Self.makeScrollEvent(dx: -12, dy: -4, continuous: true)
+        inner.scrollWheel(with: trailingEdgeDiagonal)
+        #expect(outer.forwardedEvents.count == 4)
+    }
+
+    @Test func formulaScrollViewLocksFullTrackpadGestureLifecycleAndMomentum() throws {
+        final class OuterScrollProbe: NSScrollView {
+            var phases: [NSEvent.Phase] = []
+            var momentumPhases: [NSEvent.Phase] = []
+            override func scrollWheel(with event: NSEvent) {
+                if !event.phase.isEmpty { phases.append(event.phase) }
+                if !event.momentumPhase.isEmpty { momentumPhases.append(event.momentumPhase) }
+            }
+        }
+        let outer = OuterScrollProbe(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let inner = FormulaScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 80))
+        inner.borderType = .noBorder
+        inner.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 80))
+        outer.addSubview(inner)
+        inner.contentView.scroll(to: CGPoint(x: 100, y: 0))
+
+        // 1) 零增量 mayBegin/began + 起手微斜抖动 + 垂直主导 changed + 后续斜帧 + ended + momentum 全周期必须全部锁给外层。
+        let verticalGesture = [
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin),
+            try Self.makeScrollEvent(dx: -1, dy: 0, phase: .began),
+            try Self.makeScrollEvent(dx: 0, dy: -16, phase: .changed),
+            try Self.makeScrollEvent(dx: -6, dy: -2, phase: .changed),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended),
+            try Self.makeScrollEvent(dx: 0, dy: -14, momentumPhase: .begin),
+            try Self.makeScrollEvent(dx: -4, dy: -6, momentumPhase: .continuous),
+            try Self.makeScrollEvent(dx: 0, dy: 0, momentumPhase: .end),
+        ]
+        for event in verticalGesture { inner.scrollWheel(with: event) }
+        #expect(outer.phases == [.mayBegin, .began, .changed, .changed, .ended])
+        #expect(outer.momentumPhases == [.began, .changed, .ended])
+
+        // 2) 手势复位后，水平主导触控板手势（含零增量初帧）全周期锁给内层，外层零拦截。
+        outer.phases.removeAll()
+        outer.momentumPhases.removeAll()
+        let horizontalGesture = [
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .began),
+            try Self.makeScrollEvent(dx: -18, dy: -2, phase: .changed),
+            try Self.makeScrollEvent(dx: -3, dy: -5, phase: .changed),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended),
+            try Self.makeScrollEvent(dx: -10, dy: 0, momentumPhase: .begin),
+            try Self.makeScrollEvent(dx: -4, dy: 0, momentumPhase: .continuous),
+            try Self.makeScrollEvent(dx: 0, dy: 0, momentumPhase: .end),
+        ]
+        for event in horizontalGesture { inner.scrollWheel(with: event) }
+        #expect(outer.phases.isEmpty)
+        #expect(outer.momentumPhases.isEmpty)
+
+        // 3) 处于横向左边界时，向边界外推且带垂直分量的手势直接锁给外层，不阻断垂直滚动。
+        inner.contentView.scroll(to: .zero)
+        let edgeGesture = [
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .began),
+            try Self.makeScrollEvent(dx: 14, dy: -4, phase: .changed),
+            try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended),
+        ]
+        for event in edgeGesture { inner.scrollWheel(with: event) }
+        #expect(outer.phases == [.mayBegin, .began, .changed, .ended])
+    }
+
+    @Test func editingAndReadingTablesScrollOuterDocumentAndKeepWideHorizontalScroll() async throws {
+        let filler = (0..<28).map { "## Section \($0)\n\nParagraph text for scroll range verification \($0).\n\n" }.joined()
+        let narrowTable = "| Name | Value |\n| --- | --- |\n| Alpha | 1 |\n| Beta | 2 |\n"
+        let wideHeader = (1...10).map { "ColumnLongHeader\($0)" }.joined(separator: " | ")
+        let wideSep = (1...10).map { _ in "---" }.joined(separator: " | ")
+        let wideRow = (1...10).map { "UnbreakableLongToken\($0)XYZ" }.joined(separator: " | ")
+        let wideTable = "| \(wideHeader) |\n| \(wideSep) |\n| \(wideRow) |\n"
+
+        // --- ① 非溢出表格（编辑态）：不创建多余内层 NSScrollView，触控板相位与传统滚轮真正滚动外层 DiagramScrollView ---
+        let editingNarrow = try EditingTests.Fixture("# Top\n\n\(narrowTable)\n\(filler)")
+        try await editingNarrow.ready()
+        editingNarrow.view.setSelectedRange(NSRange(location: editingNarrow.view.sourceUTF16Length, length: 0))
+        editingNarrow.coordinator.mediaSelectionChanged()
+        editingNarrow.layoutHost()
+        let editNarrowMedia = try #require(editingNarrow.view.mediaViews.first)
+        #expect(editNarrowMedia.inspectionTableScrollView == nil)
+        let editNarrowCanvas = try #require(editNarrowMedia.tableCanvasView)
+        #expect(editNarrowCanvas.superview === editNarrowMedia)
+
+        editingNarrow.scroll.contentView.scroll(to: CGPoint(x: 0, y: 120))
+        editingNarrow.scroll.reflectScrolledClipView(editingNarrow.scroll.contentView)
+        let beforeEditNarrowY = editingNarrow.scroll.contentView.bounds.origin.y
+        editNarrowCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin, continuous: false))
+        editNarrowCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: 0, phase: .began, continuous: false))
+        editNarrowCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -4, phase: .changed, continuous: false))
+        editNarrowCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended, continuous: false))
+        let afterEditNarrowPhasedY = editingNarrow.scroll.contentView.bounds.origin.y
+        #expect(afterEditNarrowPhasedY > beforeEditNarrowY + 10)
+
+        editNarrowCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -4, continuous: false))
+        #expect(editingNarrow.scroll.contentView.bounds.origin.y > afterEditNarrowPhasedY + 10)
+        await editingNarrow.close()
+
+        // --- ② 宽表格（编辑态）：真实 DiagramTextView + MediaView 树中触控板/传统滚轮滚动外层，横向与抵边均正常 ---
+        let source = "# Top\n\n\(narrowTable)\n\(wideTable)\n\(filler)"
+        let editing = try EditingTests.Fixture(source)
+        try await editing.ready()
+        editing.view.setSelectedRange(NSRange(location: editing.view.sourceUTF16Length, length: 0))
+        editing.coordinator.mediaSelectionChanged()
+        editing.layoutHost()
+        try #require(editing.view.mediaViews.count == 2)
+
+        let editWideMedia = editing.view.mediaViews[1]
+        let editWideScroll = try #require(editWideMedia.inspectionTableScrollView)
+        let editWideCanvas = try #require(editWideMedia.tableCanvasView)
+        #expect(editWideScroll.verticalScrollElasticity == .none)
+        #expect(editWideScroll.borderType == .noBorder)
+        #expect(editWideCanvas.bounds.width > editWideScroll.contentView.bounds.width + 0.5)
+        #expect(editWideCanvas.bounds.height <= editWideScroll.contentView.bounds.height + 0.5)
+
+        editing.scroll.contentView.scroll(to: CGPoint(x: 0, y: 120))
+        editing.scroll.reflectScrolledClipView(editing.scroll.contentView)
+        editWideScroll.contentView.scroll(to: .zero)
+        let beforeEditWideY = editing.scroll.contentView.bounds.origin.y
+        // 含零增量 mayBegin/began + 起手微斜帧 + 垂直主导 changed + ended + momentum 全周期真正滚动外层 DiagramScrollView。
+        editWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin, continuous: false))
+        editWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: -1, dy: 0, phase: .began, continuous: false))
+        editWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -5, phase: .changed, continuous: false))
+        editWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended, continuous: false))
+        editWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -3, momentumPhase: .begin, continuous: false))
+        editWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: 0, momentumPhase: .end, continuous: false))
+        let afterEditWideTrackpadY = editing.scroll.contentView.bounds.origin.y
+        #expect(afterEditWideTrackpadY > beforeEditWideY + 10)
+
+        // ⑤ 传统非精确鼠标滚轮在宽表格上同样真正滚动外层 DiagramScrollView。
+        let mouseWheel = try Self.makeScrollEvent(dx: 0, dy: -4, continuous: false)
+        #expect(!mouseWheel.hasPreciseScrollingDeltas)
+        editWideCanvas.scrollWheel(with: mouseWheel)
+        #expect(editing.scroll.contentView.bounds.origin.y > afterEditWideTrackpadY + 10)
+
+        // ④ 宽表格横向滚动仍正常（含 Shift+滚轮横向滚动），且横向抵边时不阻断外层垂直滚动。
+        editWideScroll.contentView.scroll(to: .zero)
+        editWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -5, continuous: false, shift: true))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(editWideScroll.contentView.bounds.origin.x > 10)
+
+        editWideScroll.contentView.scroll(to: .zero)
+        let beforeEdgeY = editing.scroll.contentView.bounds.origin.y
+        editWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 6, dy: -3, continuous: false))
+        #expect(editing.scroll.contentView.bounds.origin.y > beforeEdgeY + 5)
+
+        // legacy 滚动条风格下宽表格内层内容高度同样不产生垂直溢出。
+        editing.scroll.scrollerStyle = .legacy
+        NotificationCenter.default.post(name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
+        try await editing.ready()
+        editing.view.setSelectedRange(NSRange(location: editing.view.sourceUTF16Length, length: 0))
+        editing.coordinator.mediaSelectionChanged()
+        editing.layoutHost()
+        let legacyWideMedia = try #require(editing.view.mediaViews.last)
+        let legacyWideScroll = try #require(legacyWideMedia.inspectionTableScrollView)
+        let legacyWideCanvas = try #require(legacyWideMedia.tableCanvasView)
+        legacyWideScroll.layoutSubtreeIfNeeded()
+        #expect(legacyWideScroll.scrollerStyle == .legacy)
+        #expect(legacyWideCanvas.bounds.height <= legacyWideScroll.contentView.bounds.height + 0.5)
+        await editing.close()
+
+        // --- 阅读模式 ---
+        let reading = try ReadingTests.Fixture(source)
+        try await reading.start(mathService: Self.mathService())
+        reading.editing.layoutHost()
+        try #require(reading.view.mediaViews.count == 2)
+        let readWideMedia = reading.view.mediaViews[1]
+        let readWideScroll = try #require(readWideMedia.inspectionTableScrollView)
+        let readWideCanvas = try #require(readWideMedia.tableCanvasView)
+
+        reading.editing.scroll.contentView.scroll(to: CGPoint(x: 0, y: 120))
+        reading.editing.scroll.reflectScrolledClipView(reading.editing.scroll.contentView)
+        let beforeReadY = reading.editing.scroll.contentView.bounds.origin.y
+        readWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: 0, phase: .mayBegin, continuous: false))
+        readWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: 0, phase: .began, continuous: false))
+        readWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -5, phase: .changed, continuous: false))
+        readWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: 0, phase: .ended, continuous: false))
+        readWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -3, momentumPhase: .begin, continuous: false))
+        readWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: 0, momentumPhase: .end, continuous: false))
+        let afterReadTrackpadY = reading.editing.scroll.contentView.bounds.origin.y
+        #expect(afterReadTrackpadY > beforeReadY + 10)
+
+        readWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -4, continuous: false))
+        #expect(reading.editing.scroll.contentView.bounds.origin.y > afterReadTrackpadY + 10)
+
+        readWideScroll.contentView.scroll(to: .zero)
+        readWideCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -5, continuous: false, shift: true))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(readWideScroll.contentView.bounds.origin.x > 10)
+        await reading.close()
+    }
+
+    @Test func embeddedCardTableMathAndDiagramScrollOuterDocument() async throws {
+        let wideHeader = (1...8).map { "EmbeddedHeader\($0)" }.joined(separator: " | ")
+        let wideSep = (1...8).map { _ in "---" }.joined(separator: " | ")
+        let wideRow = (1...8).map { "EmbeddedWideToken\($0)ABC" }.joined(separator: " | ")
+        let childNote = "# Embedded\n\n| \(wideHeader) |\n| \(wideSep) |\n| \(wideRow) |\n"
+        let wideMathBody = (1...18).map { "a_{\($0)} + b_{\($0)}" }.joined(separator: " + ")
+        let wideInlineMath = "Inline wide $" + wideMathBody + "$ tail"
+        let wideMath = "$$" + wideMathBody + "$$"
+        let filler = (0..<24).map { "## Tail \($0)\n\nScrollable body content \($0).\n\n" }.joined()
+        let hostNote = "# Host\n\n![[child]]\n\n\(wideInlineMath)\n\n\(wideMath)\n\n```mermaid\nflowchart LR\n  A --> B\n```\n\n\(filler)"
+
+        let reading = try ReadingTests.Fixture(hostNote)
+        try childNote.write(to: reading.editing.vault.appendingPathComponent("child.md"), atomically: true, encoding: .utf8)
+        let handle = try reading.editing.core.openVault(path: reading.editing.vault.path)
+        handle.updateSearchIndex(upserted: ["note.md", "child.md"], removed: [])
+        defer { handle.close() }
+
+        try await reading.start(mathService: Self.mathService(), knowledgeHandle: handle)
+        let embedMedia = try #require(reading.view.mediaViews.first)
+        for _ in 0..<250 {
+            reading.editing.layoutHost()
+            if let card = embedMedia.inspectionEmbeddedCard,
+               let nestedText = card.inspectionReadingView?.inspectionTextView,
+               let nestedTable = nestedText.mediaViews.first?.tableCanvasView,
+               nestedTable.window != nil {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let card = try #require(embedMedia.inspectionEmbeddedCard)
+        let nestedText = try #require(card.inspectionReadingView?.inspectionTextView)
+        let nestedTableMedia = try #require(nestedText.mediaViews.first)
+        let nestedTableCanvas = try #require(nestedTableMedia.tableCanvasView)
+
+        // 1) 嵌入卡片内嵌套宽表格的垂直滚轮必须一路送达最外层 DiagramScrollView。
+        reading.editing.scroll.contentView.scroll(to: CGPoint(x: 0, y: 100))
+        reading.editing.scroll.reflectScrolledClipView(reading.editing.scroll.contentView)
+        let beforeEmbedY = reading.editing.scroll.contentView.bounds.origin.y
+        nestedTableCanvas.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -4, continuous: false))
+        #expect(reading.editing.scroll.contentView.bounds.origin.y > beforeEmbedY + 10)
+
+        // 2) 宽行内公式、宽块级公式与 Mermaid 图表的垂直滚轮同样滚动外层 DiagramScrollView。
+        let inlineMathView = try #require(reading.view.inlineMathViews.first { $0.attachment.wide })
+        #expect(inlineMathView.scroll.verticalScrollElasticity == .none)
+        let inlineMathDoc = try #require(inlineMathView.scroll.documentView)
+        let beforeInlineMathY = reading.editing.scroll.contentView.bounds.origin.y
+        inlineMathDoc.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -4, continuous: false))
+        #expect(reading.editing.scroll.contentView.bounds.origin.y > beforeInlineMathY + 10)
+
+        let mathView = try #require(reading.view.mathViews.first)
+        #expect(mathView.scroll.verticalScrollElasticity == .none)
+        let mathDoc = try #require(mathView.scroll.documentView)
+        let beforeMathY = reading.editing.scroll.contentView.bounds.origin.y
+        mathDoc.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -4, continuous: false))
+        #expect(reading.editing.scroll.contentView.bounds.origin.y > beforeMathY + 10)
+
+        let diagramView = try #require(reading.view.diagramViews.values.first)
+        let beforeDiagramY = reading.editing.scroll.contentView.bounds.origin.y
+        diagramView.scrollWheel(with: try Self.makeScrollEvent(dx: 0, dy: -4, continuous: false))
+        #expect(reading.editing.scroll.contentView.bounds.origin.y > beforeDiagramY + 10)
+        await reading.close()
     }
 
     // MARK: 3.5 嵌入缓存复用、身份防碰撞与滚动锚定

@@ -388,7 +388,7 @@ struct InlineMathTests {
         let font = (CTRunGetAttributes(try #require(runs.first)) as NSDictionary)[kCTFontAttributeName] as! CTFont
         #expect(CTFontGetSymbolicTraits(font).contains(.traitMonoSpace))
         #expect(width + 20 <= table.prepared.block.columns[0] + 0.01)
-        let help = f.view.mediaViews.flatMap { $0.subviews }.compactMap { ($0 as? NSScrollView)?.documentView?.accessibilityHelp() }
+        let help = f.view.mediaViews.compactMap { $0.tableCanvasView?.accessibilityHelp() }
         #expect(help.contains { $0.contains("unknowncommand") })
         await f.close()
     }
