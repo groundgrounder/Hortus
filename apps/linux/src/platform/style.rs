@@ -227,6 +227,57 @@ const BASE_CSS: &str = r#"
     font-weight: 700;
 }
 
+.hortus-code-card {
+    border-radius: 10px;
+    border: 1px solid alpha(currentColor, 0.13);
+    background-color: alpha(currentColor, 0.058);
+}
+
+.hortus-code-header {
+    padding: 4px 8px 4px 14px;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+    background-color: alpha(currentColor, 0.025);
+}
+
+.hortus-code-lang {
+    font-family: monospace;
+    font-size: 0.80em;
+    font-weight: 600;
+    opacity: 0.72;
+}
+
+.hortus-code-copy-btn {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px 4px;
+    border-radius: 6px;
+    opacity: 0.72;
+    transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.hortus-code-copy-btn:hover {
+    opacity: 1.0;
+}
+
+.hortus-code-copy-floating {
+    margin: 6px 8px 0px 0px;
+    background-color: alpha(@view_bg_color, 0.82);
+    border: 1px solid alpha(currentColor, 0.11);
+}
+
+.hortus-code-scroll {
+    background-color: transparent;
+}
+
+.hortus-code-view,
+.hortus-code-view text {
+    font-family: monospace;
+    font-size: 0.94em;
+    line-height: 1.45;
+    background-color: transparent;
+    color: @view_fg_color;
+}
+
 .hortus-focus-overlay {
     background-color: @window_bg_color;
 }
@@ -518,8 +569,9 @@ thread_local! {
 
 fn format_font_css(font_size_px: f64) -> String {
     let px = font_size_px.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+    let code_px = (px * 0.94).max(11.0);
     format!(
-        ".hortus-note-view, .hortus-reading-view, .hortus-embedded-reading-view {{ font-size: {px:.1}px; }}\n"
+        ".hortus-note-view, .hortus-reading-view, .hortus-embedded-reading-view {{ font-size: {px:.1}px; }}\n.hortus-code-view {{ font-size: {code_px:.1}px; }}\n"
     )
 }
 
@@ -738,8 +790,8 @@ pub fn palette_for_theme_with(
     if is_dark {
         TagThemePalette {
             marker: gdk::RGBA::new(0.64, 0.68, 0.74, if high_contrast { 0.88 } else { 0.66 }),
-            code_bg: gdk::RGBA::new(0.72, 0.77, 0.84, if high_contrast { 0.24 } else { 0.15 }),
-            codeblock_bg: gdk::RGBA::new(1.0, 1.0, 1.0, if high_contrast { 0.09 } else { 0.045 }),
+            code_bg: gdk::RGBA::new(0.76, 0.82, 0.90, if high_contrast { 0.28 } else { 0.18 }),
+            codeblock_bg: gdk::RGBA::new(1.0, 1.0, 1.0, if high_contrast { 0.135 } else { 0.092 }),
             quote: gdk::RGBA::new(0.73, 0.77, 0.83, if high_contrast { 0.98 } else { 0.90 }),
             link,
             tag,
@@ -761,8 +813,8 @@ pub fn palette_for_theme_with(
     } else {
         TagThemePalette {
             marker: gdk::RGBA::new(0.42, 0.45, 0.50, if high_contrast { 0.85 } else { 0.62 }),
-            code_bg: gdk::RGBA::new(0.46, 0.51, 0.58, if high_contrast { 0.18 } else { 0.11 }),
-            codeblock_bg: gdk::RGBA::new(0.0, 0.0, 0.0, if high_contrast { 0.065 } else { 0.032 }),
+            code_bg: gdk::RGBA::new(0.42, 0.48, 0.56, if high_contrast { 0.20 } else { 0.13 }),
+            codeblock_bg: gdk::RGBA::new(0.0, 0.0, 0.0, if high_contrast { 0.095 } else { 0.060 }),
             quote: gdk::RGBA::new(0.35, 0.39, 0.44, if high_contrast { 0.98 } else { 0.92 }),
             link,
             tag,
@@ -849,7 +901,7 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
         &gtk4::TextTag::builder()
             .name("codeblock")
             .family("monospace")
-            .scale(0.93)
+            .scale(0.95)
             .build(),
     );
     if is_reading {
@@ -940,6 +992,7 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
         &gtk4::TextTag::builder()
             .name("code")
             .family("monospace")
+            .scale(0.94)
             .build(),
     );
     table.add(&gtk4::TextTag::builder().name("highlight").build());
@@ -1158,5 +1211,35 @@ mod tests {
             .unwrap();
         assert!(contrast_ratio(&link_hc, &dark_bg) >= 6.5);
         assert!(callout_hc.alpha() > callout_blue.alpha());
+    }
+
+    #[test]
+    fn edit_codeblock_contrast_and_zero_margins_hold() {
+        if !ensure_gtk_test_thread() {
+            return;
+        }
+        let dark = palette_for_theme_with(true, DEFAULT_ACCENT_RGBA, false);
+        let dark_hc = palette_for_theme_with(true, DEFAULT_ACCENT_RGBA, true);
+        let light = palette_for_theme_with(false, DEFAULT_ACCENT_RGBA, false);
+        let light_hc = palette_for_theme_with(false, DEFAULT_ACCENT_RGBA, true);
+
+        assert!((0.085..=0.10).contains(&dark.codeblock_bg.alpha()));
+        assert!(dark_hc.codeblock_bg.alpha() > dark.codeblock_bg.alpha());
+        assert!((0.055..=0.068).contains(&light.codeblock_bg.alpha()));
+        assert!(light_hc.codeblock_bg.alpha() > light.codeblock_bg.alpha());
+        assert!(dark.code_bg.alpha() > 0.15);
+        assert!(light.code_bg.alpha() > 0.11);
+
+        for is_dark in [false, true] {
+            let edit_tbl = create_tag_table_for_mode(is_dark, false);
+            let cb = edit_tbl.lookup("codeblock").unwrap();
+            let inline = edit_tbl.lookup("code").unwrap();
+            assert!((cb.scale() - 0.95).abs() < 1e-6);
+            assert!((inline.scale() - 0.94).abs() < 1e-6);
+            assert!(!cb.property::<bool>("left-margin-set"));
+            assert!(!cb.property::<bool>("right-margin-set"));
+            assert!(!inline.property::<bool>("left-margin-set"));
+            assert!(!inline.property::<bool>("right-margin-set"));
+        }
     }
 }

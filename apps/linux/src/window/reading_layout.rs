@@ -196,7 +196,8 @@ impl WindowInner {
 
     pub fn refresh_all_reading_tabs(self: &Rc<Self>) {
         self.terminal_host.apply_theme();
-        let dark = adw::StyleManager::default().is_dark();
+        let theme_ctx = crate::platform::style::ThemeContext::current();
+        let dark = theme_ctx.is_dark;
         let paths: Vec<String> = {
             #[cfg(feature = "automation")]
             let st = self.state.borrow_mut();
@@ -211,6 +212,7 @@ impl WindowInner {
             for tab in st.tabs.values() {
                 crate::platform::style::apply_tag_table_theme(&tab.edit_buffer.tag_table(), dark);
                 if let Some(ref reading) = tab.reading {
+                    reading.apply_code_theme(theme_ctx);
                     for (_, buf) in reading.text_views() {
                         crate::platform::style::apply_tag_table_theme(&buf.tag_table(), dark);
                     }

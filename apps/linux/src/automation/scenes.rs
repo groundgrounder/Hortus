@@ -122,6 +122,10 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                 }
             });
         }
+        "codeblock-theme" => {
+            win.left_split.set_show_sidebar(false);
+            win.right_split.set_show_sidebar(false);
+        }
         _ => {}
     }
 }
@@ -133,6 +137,13 @@ pub fn capture_scene_pngs(win: &WindowInner, output_path: &Path) -> Result<Vec<P
                 println!("HORTUS_TERMINAL_THEME_METRICS={snap}");
             }
         }
+    }
+    if win.options.edit_knowledge_scene.as_deref() == Some("codeblock-theme") {
+        let ctx = crate::platform::style::ThemeContext::current();
+        println!(
+            "HORTUS_CODEBLOCK_THEME_METRICS={}",
+            crate::render::code_block::format_contrast_report(ctx)
+        );
     }
     win.capture_window_png(output_path)?;
     let mut saved = vec![output_path.to_path_buf()];

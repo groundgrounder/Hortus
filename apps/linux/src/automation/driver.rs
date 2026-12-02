@@ -477,12 +477,15 @@ impl WindowInner {
                 "text_box_bounds".into(),
                 serde_json::json!(
                     reading
-                        .map(|r| box_bounds(
-                            r.text_views()
-                                .into_iter()
-                                .map(|(v, _)| v.upcast())
-                                .collect()
-                        ))
+                        .map(|r| box_bounds(r.text_segment_widgets()))
+                        .unwrap_or_default()
+                ),
+            );
+            obj.insert(
+                "code_block_box_bounds".into(),
+                serde_json::json!(
+                    reading
+                        .map(|r| box_bounds(r.code_block_widgets()))
                         .unwrap_or_default()
                 ),
             );

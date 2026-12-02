@@ -11,6 +11,7 @@ use crate::reading::prepare::NoteReadingStats;
 use crate::reading::prepare::PreparedReadingNote;
 use crate::reading::prepare::{DecodedBlock, DecodedReadingModel, DecodedRun};
 use crate::reading::surface::ReadingEnv;
+use crate::render::code_block::{CodeBlockCard, build_code_block_card, extract_fence_language};
 use crate::render::diagram::{DiagramExportKind, DiagramExportMeta, RenderedDiagram};
 use crate::render::diagram_card::{DiagramCallbacks, DiagramCard, build_diagram_card};
 use crate::render::embed::{
@@ -94,6 +95,11 @@ pub enum AssembledSegment {
         source_start: u64,
         source_end: u64,
     },
+    CodeBlock {
+        card: CodeBlockCard,
+        source_start: u64,
+        source_end: u64,
+    },
     Hr {
         source_start: u64,
         source_end: u64,
@@ -106,11 +112,13 @@ enum BlockBreakKind {
     Image(ImageBlock),
     DisplayMath(DisplayMathBlock),
     Embed(EmbedCard),
+    CodeBlock(CodeBlockCard),
     Hr,
 }
 
 struct BlockBreak {
-    char_pos: usize,
+    char_start: usize,
+    char_end: usize,
     source_start: u64,
     source_end: u64,
     kind: BlockBreakKind,
@@ -233,7 +241,8 @@ pub fn assemble_reading_segments(
                 let zw_char = disp_mapper.byte_to_char(zw_byte);
                 if seen_hr_chars.insert(zw_char) {
                     block_breaks.push(BlockBreak {
-                        char_pos: zw_char,
+                        char_start: zw_char,
+                        char_end: zw_char + 1,
                         source_start: blk_src_u16,
                         source_end: blk_src_u16 + blk.source_length,
                         kind: BlockBreakKind::Hr,
@@ -338,7 +347,8 @@ pub fn assemble_reading_segments(
                 env.content_width,
             );
             block_breaks.push(BlockBreak {
-                char_pos,
+                char_start: char_pos,
+                char_end: char_pos + 1,
                 source_start: blk.source_start,
                 source_end: blk.source_start + blk.source_length,
                 kind: BlockBreakKind::Diagram(card),
@@ -365,7 +375,8 @@ pub fn assemble_reading_segments(
                 let math_block = build_display_math_widget(m, env.content_width);
                 let src_start = blk.source_start + m.block.source_start;
                 block_breaks.push(BlockBreak {
-                    char_pos,
+                    char_start: char_pos,
+                    char_end: char_pos + 1,
                     source_start: src_start,
                     source_end: src_start + m.block.source_length,
                     kind: BlockBreakKind::DisplayMath(math_block),
@@ -435,7 +446,8 @@ pub fn assemble_reading_segments(
                     embed_body_builder.clone(),
                 );
                 block_breaks.push(BlockBreak {
-                    char_pos,
+                    char_start: char_pos,
+                    char_end: char_pos + 1,
                     source_start: src_u16,
                     source_end: src_u16 + link.length_utf16,
                     kind: BlockBreakKind::Embed(card),
@@ -452,7 +464,8 @@ pub fn assemble_reading_segments(
                 Some(env.callbacks.on_open_external.clone()),
             );
             block_breaks.push(BlockBreak {
-                char_pos,
+                char_start: char_pos,
+                char_end: char_pos + 1,
                 source_start: item.block.source_start,
                 source_end: item
                     .block
@@ -463,7 +476,8 @@ pub fn assemble_reading_segments(
         } else {
             let img = build_image_widget(item, env.content_width, env.parent_window.as_ref());
             block_breaks.push(BlockBreak {
-                char_pos,
+                char_start: char_pos,
+                char_end: char_pos + 1,
                 source_start: item.block.source_start,
                 source_end: item.block.source_start + 1,
                 kind: BlockBreakKind::Image(img),
@@ -471,8 +485,32 @@ pub fn assemble_reading_segments(
         }
     }
 
-    block_breaks.sort_by_key(|b| b.char_pos);
-    block_breaks.dedup_by_key(|b| b.char_pos);
+    for cb in extract_code_block_spans(
+        model,
+        text,
+        source_text,
+        &block_disp_starts_u16,
+        &disp_mapper,
+        &src_mapper,
+    ) {
+        let card = build_code_block_card(
+            &cb.code,
+            cb.language,
+            cb.source_byte_start,
+            cb.source_byte_end,
+            env.on_open_source.clone(),
+        );
+        block_breaks.push(BlockBreak {
+            char_start: cb.char_start,
+            char_end: cb.char_end,
+            source_start: cb.source_start_u16,
+            source_end: cb.source_end_u16,
+            kind: BlockBreakKind::CodeBlock(card),
+        });
+    }
+
+    block_breaks.sort_by_key(|b| (b.char_start, b.char_end));
+    block_breaks.dedup_by_key(|b| b.char_start);
     char_runs.sort_by_key(|r| r.char_start);
     inline_anchors.sort_by_key(|a| a.0);
     inline_anchors.dedup_by_key(|a| a.0);
@@ -514,7 +552,10 @@ fn split_into_segments(
     let mut cursors = SegmentCursors::default();
 
     for brk in block_breaks {
-        let raw_end = brk.char_pos.min(total_chars);
+        let raw_end = brk.char_start.min(total_chars);
+        if raw_end < raw_start {
+            continue;
+        }
         if raw_end > raw_start
             && let Some(seg) = build_text_segment_slice(
                 text,
@@ -560,6 +601,11 @@ fn split_into_segments(
                 source_start: brk.source_start,
                 source_end: brk.source_end,
             },
+            BlockBreakKind::CodeBlock(card) => AssembledSegment::CodeBlock {
+                card,
+                source_start: brk.source_start,
+                source_end: brk.source_end,
+            },
             BlockBreakKind::Hr => AssembledSegment::Hr {
                 source_start: brk.source_start,
                 source_end: brk.source_end,
@@ -567,7 +613,7 @@ fn split_into_segments(
         };
         last_src_u16 = brk.source_end.max(last_src_u16);
         segments.push(brk_seg);
-        raw_start = (brk.char_pos + 1).min(total_chars);
+        raw_start = brk.char_end.max(brk.char_start + 1).min(total_chars);
     }
 
     if raw_start < total_chars {
@@ -879,6 +925,173 @@ pub fn compute_stats(prepared: &PreparedReadingNote) -> NoteReadingStats {
     s
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ExtractedCodeBlock {
+    char_start: usize,
+    char_end: usize,
+    source_start_u16: u64,
+    source_end_u16: u64,
+    source_byte_start: u64,
+    source_byte_end: u64,
+    code: String,
+    language: Option<String>,
+}
+
+fn find_opening_fence_line(
+    source_text: &str,
+    blk_b0: usize,
+    body_b0: usize,
+) -> Option<(usize, &str)> {
+    let prefix = source_text.get(blk_b0..body_b0)?;
+    let mut end = prefix.len();
+    for _ in 0..4 {
+        let trimmed = prefix[..end].trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        let line_start = trimmed.rfind('\n').map_or(0, |i| i + 1);
+        let line = &trimmed[line_start..];
+        let stripped = line.trim_start_matches([' ', '\t', '>']).trim_end();
+        if stripped.is_empty() {
+            end = line_start;
+            continue;
+        }
+        return Some((blk_b0 + line_start, line));
+    }
+    None
+}
+
+fn extract_code_block_spans(
+    model: &DecodedReadingModel,
+    text: &str,
+    source_text: &str,
+    block_disp_starts_u16: &[usize],
+    disp_mapper: &Utf16Mapper,
+    src_mapper: &Utf16Mapper,
+) -> Vec<ExtractedCodeBlock> {
+    const CODE_BLOCK_MASK: u32 = 32 | 65536;
+    const FENCED_CODE_MASK: u32 = 65536;
+
+    let mut out = Vec::new();
+    for (idx, blk) in model.blocks.iter().enumerate() {
+        if blk.diagram {
+            continue;
+        }
+        let blk_disp_u16 = block_disp_starts_u16[idx];
+        let blk_src_u16 = blk.source_start;
+        let blk_src_end_u16 = blk.source_start + blk.source_length;
+        let blk_src_b0 = src_mapper.utf16_to_byte(blk_src_u16 as usize);
+        let blk_src_b1 = src_mapper.utf16_to_byte(blk_src_end_u16 as usize);
+
+        let slice = &model.runs[blk.run_start..blk.run_start + blk.run_len];
+        let mut active: Option<(usize, usize, u64, u64, bool)> = None;
+
+        let flush = |out: &mut Vec<ExtractedCodeBlock>, span: (usize, usize, u64, u64, bool)| {
+            let (disp_s_u16, disp_e_u16, src_s_rel, src_e_rel, is_fenced) = span;
+            let char_start = disp_mapper.utf16_to_char(disp_s_u16);
+            let char_end = disp_mapper.utf16_to_char(disp_e_u16);
+            if char_end <= char_start {
+                return;
+            }
+            let b0 = disp_mapper.char_to_byte(char_start);
+            let b1 = disp_mapper.char_to_byte(char_end);
+            let Some(raw_code) = text.get(b0..b1) else {
+                return;
+            };
+            let display_code = raw_code
+                .strip_suffix("\r\n")
+                .or_else(|| raw_code.strip_suffix('\n'))
+                .unwrap_or(raw_code);
+            if display_code.is_empty() && raw_code.trim().is_empty() {
+                return;
+            }
+
+            let body_src_u16 = blk_src_u16 + src_s_rel;
+            let body_src_b0 = src_mapper.utf16_to_byte(body_src_u16 as usize);
+            let body_end_u16 = (blk_src_u16 + src_e_rel).min(blk_src_end_u16);
+            let body_end_b1 = src_mapper.utf16_to_byte(body_end_u16 as usize);
+
+            let (language, source_start_u16, source_end_u16, source_byte_start, source_byte_end) =
+                if is_fenced {
+                    if let Some((fence_b0, fence_line)) =
+                        find_opening_fence_line(source_text, blk_src_b0, body_src_b0)
+                    {
+                        let lang = extract_fence_language(fence_line);
+                        let start_u16 = src_mapper.byte_to_utf16(fence_b0) as u64;
+                        let is_whole_block = fence_b0 == blk_src_b0;
+                        let (end_u16, end_b1) = if is_whole_block {
+                            (blk_src_end_u16, blk_src_b1)
+                        } else {
+                            (body_end_u16, body_end_b1)
+                        };
+                        (lang, start_u16, end_u16, fence_b0 as u64, end_b1 as u64)
+                    } else {
+                        (
+                            None,
+                            body_src_u16,
+                            body_end_u16,
+                            body_src_b0 as u64,
+                            body_end_b1 as u64,
+                        )
+                    }
+                } else {
+                    (
+                        None,
+                        body_src_u16,
+                        body_end_u16,
+                        body_src_b0 as u64,
+                        body_end_b1 as u64,
+                    )
+                };
+
+            out.push(ExtractedCodeBlock {
+                char_start,
+                char_end,
+                source_start_u16,
+                source_end_u16,
+                source_byte_start,
+                source_byte_end,
+                code: display_code.to_string(),
+                language,
+            });
+        };
+
+        for run in slice {
+            if run.mask & CODE_BLOCK_MASK == 0 || run.length == 0 {
+                if let Some(span) = active.take() {
+                    flush(&mut out, span);
+                }
+                continue;
+            }
+            let r_s = blk_disp_u16 + run.start as usize;
+            let r_e = r_s + run.length as usize;
+            let r_src_s = run.source_start;
+            let r_src_e = run.source_start + run.source_length;
+            let is_fenced = (run.mask & FENCED_CODE_MASK) != 0;
+
+            match active.as_mut() {
+                Some((_s, e, _ss, se, fenced)) if *e == r_s && *fenced == is_fenced => {
+                    *e = r_e;
+                    *se = (*se).max(r_src_e);
+                }
+                Some(_) => {
+                    if let Some(prev) = active.take() {
+                        flush(&mut out, prev);
+                    }
+                    active = Some((r_s, r_e, r_src_s, r_src_e, is_fenced));
+                }
+                None => {
+                    active = Some((r_s, r_e, r_src_s, r_src_e, is_fenced));
+                }
+            }
+        }
+        if let Some(span) = active.take() {
+            flush(&mut out, span);
+        }
+    }
+    out
+}
+
 fn find_char_near_utf16(
     text: &str,
     mapper: &Utf16Mapper,
@@ -957,5 +1170,71 @@ mod tests {
         assert_eq!(seg.link_spans[0].char_start, 6);
         assert_eq!(seg.link_spans[0].char_end, 11);
         assert_eq!(seg.source_anchors, vec![(0, 0), (10, 6)]);
+    }
+
+    #[test]
+    fn extract_code_block_spans_splits_fenced_and_indented_and_skips_mermaid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let note = concat!(
+            "# Demo\n\n",
+            "Intro paragraph.\n\n",
+            "```python\n",
+            "def greet(name: str) -> str:\n",
+            "    return f\"hi {name}\"\n",
+            "```\n\n",
+            "```\n",
+            "plain_fence_value = 7\n",
+            "```\n\n",
+            "    indented_line = 99\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "  A --> B\n",
+            "```\n"
+        );
+        std::fs::write(vault.join("CodeDemo.md"), note).unwrap();
+
+        let core = hortus_ffi::WorkspaceCore::in_directories(
+            tmp.path().join("cfg").to_string_lossy().into_owned(),
+            tmp.path().join("cache").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let session = core
+            .open_document(vault.to_string_lossy().into_owned(), "CodeDemo.md".into())
+            .unwrap();
+        let wire = session.reading_model().unwrap();
+        let model = DecodedReadingModel::decode(&wire).unwrap();
+        let disp_mapper = Utf16Mapper::new(&model.text);
+        let src_mapper = Utf16Mapper::new(note);
+        let block_starts: Vec<usize> = model
+            .blocks
+            .iter()
+            .map(|b| b.display_start as usize)
+            .collect();
+
+        let extracted = extract_code_block_spans(
+            &model,
+            &model.text,
+            note,
+            &block_starts,
+            &disp_mapper,
+            &src_mapper,
+        );
+        assert_eq!(
+            extracted.len(),
+            3,
+            "should extract fenced python, unlabeled fenced, and indented code blocks while skipping mermaid"
+        );
+        assert_eq!(extracted[0].language.as_deref(), Some("python"));
+        assert!(extracted[0].code.contains("def greet(name: str) -> str:"));
+        assert_eq!(extracted[1].language, None);
+        assert_eq!(extracted[1].code, "plain_fence_value = 7");
+        assert_eq!(extracted[2].language, None);
+        assert!(extracted[2].code.contains("indented_line = 99"));
+        assert!(
+            extracted.iter().all(|b| !b.code.contains("flowchart LR")),
+            "mermaid diagram block must not be turned into a code card"
+        );
     }
 }

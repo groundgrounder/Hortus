@@ -15,6 +15,7 @@ use crate::reading::assemble::{
 #[cfg(feature = "automation")]
 use crate::reading::prepare::NoteReadingStats;
 use crate::reading::prepare::PreparedReadingNote;
+use crate::render::code_block::CodeBlockCard;
 use crate::render::diagram::RenderedDiagram;
 use crate::render::diagram_card::{DiagramCard, build_diagram_card};
 use crate::render::embed::{
@@ -97,6 +98,11 @@ pub enum ReadingSegment {
         source_start: u64,
         source_end: u64,
     },
+    CodeBlock {
+        card: CodeBlockCard,
+        source_start: u64,
+        source_end: u64,
+    },
     Hr {
         separator: gtk4::Separator,
         source_start: u64,
@@ -113,6 +119,7 @@ impl ReadingSegment {
             Self::Image { image, .. } => image.widget(),
             Self::DisplayMath { math, .. } => math.widget(),
             Self::Embed { embed, .. } => embed.widget(),
+            Self::CodeBlock { card, .. } => card.widget(),
             Self::Hr { separator, .. } => separator.upcast_ref(),
         }
     }
@@ -125,6 +132,7 @@ impl ReadingSegment {
             | Self::Image { source_start, .. }
             | Self::DisplayMath { source_start, .. }
             | Self::Embed { source_start, .. }
+            | Self::CodeBlock { source_start, .. }
             | Self::Hr { source_start, .. } => *source_start,
         }
     }
@@ -137,6 +145,7 @@ impl ReadingSegment {
             | Self::Image { source_end, .. }
             | Self::DisplayMath { source_end, .. }
             | Self::Embed { source_end, .. }
+            | Self::CodeBlock { source_end, .. }
             | Self::Hr { source_end, .. } => *source_end,
         }
     }
@@ -212,23 +221,43 @@ impl ReadingSurfaceHandle {
             .iter()
             .filter_map(|seg| match seg {
                 ReadingSegment::Text(t) => Some((t.view.clone(), t.buffer.clone())),
+                ReadingSegment::CodeBlock { card, .. } => {
+                    Some((card.text_view().clone(), card.buffer().clone()))
+                }
                 _ => None,
             })
             .collect()
     }
 
+    pub fn apply_code_theme(&self, ctx: crate::platform::style::ThemeContext) {
+        for seg in &self.segments {
+            if let ReadingSegment::CodeBlock { card, .. } = seg {
+                card.apply_theme(ctx);
+            }
+        }
+    }
+
     pub fn plain_text(&self) -> String {
         let mut parts = Vec::new();
         for seg in &self.segments {
-            if let ReadingSegment::Text(t) = seg {
-                let raw = t
-                    .buffer
-                    .text(&t.buffer.start_iter(), &t.buffer.end_iter(), false)
-                    .to_string();
-                let cleaned = raw.replace('\u{fffc}', "");
-                if !cleaned.trim().is_empty() {
-                    parts.push(cleaned);
+            match seg {
+                ReadingSegment::Text(t) => {
+                    let raw = t
+                        .buffer
+                        .text(&t.buffer.start_iter(), &t.buffer.end_iter(), false)
+                        .to_string();
+                    let cleaned = raw.replace('\u{fffc}', "");
+                    if !cleaned.trim().is_empty() {
+                        parts.push(cleaned);
+                    }
                 }
+                ReadingSegment::CodeBlock { card, .. } => {
+                    let code = card.code_text();
+                    if !code.trim().is_empty() {
+                        parts.push(code);
+                    }
+                }
+                _ => {}
             }
         }
         parts.join("\n\n")
@@ -449,6 +478,29 @@ impl ReadingSurfaceHandle {
             .iter()
             .filter_map(|seg| match seg {
                 ReadingSegment::DisplayMath { math, .. } => Some(math.widget().clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "automation")]
+    pub fn text_segment_widgets(&self) -> Vec<gtk4::Widget> {
+        self.segments
+            .iter()
+            .filter_map(|seg| match seg {
+                ReadingSegment::Text(t) => Some(t.view.clone().upcast()),
+                ReadingSegment::CodeBlock { card, .. } => Some(card.widget().clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "automation")]
+    pub fn code_block_widgets(&self) -> Vec<gtk4::Widget> {
+        self.segments
+            .iter()
+            .filter_map(|seg| match seg {
+                ReadingSegment::CodeBlock { card, .. } => Some(card.widget().clone()),
                 _ => None,
             })
             .collect()
@@ -799,6 +851,18 @@ fn mount_assembled_segments(
                     source_end,
                 });
             }
+            AssembledSegment::CodeBlock {
+                card,
+                source_start,
+                source_end,
+            } => {
+                container.append(card.widget());
+                segments.push(ReadingSegment::CodeBlock {
+                    card,
+                    source_start,
+                    source_end,
+                });
+            }
             AssembledSegment::Hr {
                 source_start,
                 source_end,
@@ -1093,5 +1157,176 @@ fn draw_tag_left_bars(
         cr.close_path();
         let _ = cr.fill();
         iter = span_end;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::FindBar;
+    use crate::platform::style::{DEFAULT_ACCENT_RGBA, ThemeContext};
+    use crate::reading::prepare::{PrepareReadingRequest, prepare_reading_note_bg};
+    use gtk4::glib;
+
+    #[test]
+    fn reading_surface_code_block_cards_support_find_plain_text_and_zero_cycles() {
+        if !crate::platform::style::ensure_gtk_test_thread() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let note = concat!(
+            "# Code Reading\n\n",
+            "Prose mentions FINDME_TOKEN before code.\n\n",
+            "```python\n",
+            "def FINDME_TOKEN(limit: int) -> int:\n",
+            "    return limit + 1\n",
+            "```\n\n",
+            "```\n",
+            "echo plain_block\n",
+            "```\n\n",
+            "```mermaid\n",
+            "flowchart LR\n",
+            "  A --> B\n",
+            "```\n"
+        );
+        std::fs::write(vault.join("CodeSurface.md"), note).unwrap();
+
+        let core = WorkspaceCore::in_directories(
+            tmp.path().join("cfg").to_string_lossy().into_owned(),
+            tmp.path().join("cache").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let handle = core
+            .open_vault(vault.to_string_lossy().into_owned())
+            .unwrap();
+        let session = core
+            .open_document(
+                vault.to_string_lossy().into_owned(),
+                "CodeSurface.md".into(),
+            )
+            .unwrap();
+        let diagram_engine = DiagramEngine::new().unwrap();
+        let math_service = Arc::new(MathRenderService::new());
+
+        let prepared = prepare_reading_note_bg(&PrepareReadingRequest {
+            note_path: "CodeSurface.md".into(),
+            vault_root: vault.to_string_lossy().into_owned(),
+            session,
+            core: Arc::clone(&core),
+            handle: Some(Arc::clone(&handle)),
+            diagram_engine: Arc::clone(&diagram_engine),
+            math_service: Arc::clone(&math_service),
+            content_width: 720.0,
+            font_size: 15.0,
+            dark: true,
+            main_thread: std::thread::current().id(),
+        })
+        .unwrap();
+
+        let env = ReadingEnv {
+            note_path: "CodeSurface.md".into(),
+            shared_note_path: Rc::new(RefCell::new("CodeSurface.md".into())),
+            vault_root: vault.to_string_lossy().into_owned(),
+            core,
+            handle,
+            diagram_engine,
+            math_service,
+            font_size: 15.0,
+            content_width: 720.0,
+            ancestors: vec!["CodeSurface.md".into()],
+            depth: 0,
+            parent_window: None,
+            scrolled: None,
+            callbacks: EmbedCallbacks {
+                on_open_note: Rc::new(|_, _| {}),
+                on_open_external: Rc::new(|_| {}),
+                on_open_tag: Rc::new(|_| {}),
+                on_export_diagram: Rc::new(|_, _| {}),
+                on_open_focus: Rc::new(|_, _| {}),
+            },
+            on_open_source: Rc::new(|_, _| {}),
+            on_open_tag: Rc::new(|_| {}),
+        };
+
+        let surface =
+            build_reading_surface(&prepared, &env, Rc::new(|_, _, _| {}), Rc::new(|_, _| {}));
+
+        let code_cards: Vec<&CodeBlockCard> = surface
+            .segments
+            .iter()
+            .filter_map(|seg| match seg {
+                ReadingSegment::CodeBlock { card, .. } => Some(card),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(code_cards.len(), 2);
+        assert_eq!(code_cards[0].language(), Some("python"));
+        assert_eq!(code_cards[1].language(), None);
+
+        let text_views = surface.text_views();
+        assert!(
+            text_views.len() >= 3,
+            "text_views() must include prose and both code block views, got {}",
+            text_views.len()
+        );
+        let plain = surface.plain_text();
+        assert!(plain.contains("def FINDME_TOKEN(limit: int) -> int:"));
+        assert!(plain.contains("echo plain_block"));
+
+        // FindBar 跨正文与代码块双向高亮
+        let find = FindBar::new();
+        find.bind_reading(&surface);
+        find.open(false);
+        find.set_query("FINDME_TOKEN");
+        let code_buf = code_cards[0].buffer();
+        let find_match = code_buf.tag_table().lookup("find_match").unwrap();
+        let find_cur = code_buf.tag_table().lookup("find_current").unwrap();
+        let mut it = code_buf.start_iter();
+        let mut found_highlight = false;
+        while !it.is_end() {
+            if it.has_tag(&find_match) || it.has_tag(&find_cur) {
+                found_highlight = true;
+                break;
+            }
+            if !it.forward_to_tag_toggle(None::<&gtk4::TextTag>) {
+                break;
+            }
+        }
+        assert!(
+            found_highlight,
+            "FindBar must highlight matches inside reading-mode code block cards"
+        );
+
+        // 实时切换亮色/暗色主题
+        surface.apply_code_theme(ThemeContext {
+            is_dark: false,
+            high_contrast: false,
+            accent: DEFAULT_ACCENT_RGBA,
+        });
+        surface.apply_code_theme(ThemeContext {
+            is_dark: true,
+            high_contrast: true,
+            accent: DEFAULT_ACCENT_RGBA,
+        });
+
+        let weak_card0 = code_cards[0].widget().downgrade();
+        let weak_card1 = code_cards[1].widget().downgrade();
+        find.teardown();
+        drop(find);
+        drop(surface);
+        let ctx = glib::MainContext::default();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+        assert!(
+            weak_card0.upgrade().is_none(),
+            "CodeBlockCard[0] leaked after ReadingSurfaceHandle drop"
+        );
+        assert!(
+            weak_card1.upgrade().is_none(),
+            "CodeBlockCard[1] leaked after ReadingSurfaceHandle drop"
+        );
     }
 }

@@ -614,6 +614,8 @@ pub enum Key {
     ToastCopiedMcpConfig,
     AgentProfileNotFound,
     TermTabAgentNamed,
+    CodeCopyTooltip,
+    CodeCopiedTooltip,
 }
 
 fn pair(key: Key) -> (&'static str, &'static str) {
@@ -1326,6 +1328,8 @@ fn pair(key: Key) -> (&'static str, &'static str) {
             "未找到指定的 Agent 配置档。请打开设置检查。",
         ),
         Key::TermTabAgentNamed => ("Agent · {0}", "Agent · {0}"),
+        Key::CodeCopyTooltip => ("Copy code", "复制代码"),
+        Key::CodeCopiedTooltip => ("Copied", "已复制"),
     }
 }
 
@@ -1774,6 +1778,8 @@ mod tests {
         Key::ToastCopiedMcpConfig,
         Key::AgentProfileNotFound,
         Key::TermTabAgentNamed,
+        Key::CodeCopyTooltip,
+        Key::CodeCopiedTooltip,
     ];
 
     #[test]
