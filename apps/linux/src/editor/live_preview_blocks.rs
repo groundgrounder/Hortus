@@ -172,10 +172,10 @@ mod slot_imp {
 
     impl WidgetImpl for LiveBlockSlot {
         fn request_mode(&self) -> gtk4::SizeRequestMode {
-            gtk4::SizeRequestMode::HeightForWidth
+            gtk4::SizeRequestMode::ConstantSize
         }
 
-        fn measure(&self, orientation: gtk4::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+        fn measure(&self, orientation: gtk4::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
             let max_vw = self.max_viewport_width.get();
             let raw_w = self.target_width.get().max(MIN_COLUMN_WIDTH_PX);
             let w = if max_vw > 0 {
@@ -189,26 +189,21 @@ mod slot_imp {
                     let Some(child) = self.child.borrow().clone() else {
                         return (24, 24, -1, -1);
                     };
-                    let width_for = if for_size > 0 {
-                        if max_vw > 0 {
-                            for_size.min(max_vw).max(1)
-                        } else {
-                            for_size
-                        }
-                    } else {
-                        w
-                    };
-                    let (min_h, nat_h, _, _) =
-                        child.measure(gtk4::Orientation::Vertical, width_for);
+                    let (min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, w);
                     let full_h = nat_h.max(min_h).max(24);
                     self.full_height.set(full_h);
                     let max_vh = self.max_viewport_height.get();
-                    let clamped_h = if max_vh > 0 {
+                    let clamped_nat = if max_vh > 0 {
                         full_h.min(max_vh).max(1)
                     } else {
                         full_h
                     };
-                    (clamped_h, clamped_h, -1, -1)
+                    let clamped_min = if max_vh > 0 {
+                        min_h.max(24).min(max_vh).max(1)
+                    } else {
+                        min_h.max(24)
+                    };
+                    (clamped_min.min(clamped_nat), clamped_nat, -1, -1)
                 }
             }
         }

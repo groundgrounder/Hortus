@@ -438,6 +438,16 @@ impl WindowInner {
     pub fn apply_config_update(self: &Rc<Self>, cfg: &ConfigSnapshot) {
         self.terminal_host.apply_font(cfg.terminal_font.clone());
         self.sync_agent_profiles_menus(cfg);
+        let live_previews: Vec<_> = self
+            .state
+            .borrow()
+            .tabs
+            .values()
+            .map(|t| t.live_preview.clone())
+            .collect();
+        for lp in live_previews {
+            lp.refresh_typography(cfg.font_size);
+        }
         self.refresh_all_reading_tabs();
     }
 

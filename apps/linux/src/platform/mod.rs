@@ -7,6 +7,7 @@ pub mod icons;
 pub mod pangocairo;
 pub mod source_styles;
 pub mod style;
+pub mod typography;
 pub mod viewport;
 
 pub use viewport::{

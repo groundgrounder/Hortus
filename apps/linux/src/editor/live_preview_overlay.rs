@@ -6,16 +6,18 @@
 //! 绘制引用/Callout 左侧竖条、H1 底部细线、水平分隔线、无序列表圆点与任务复选框。
 
 use crate::editor::live_preview::{
-    analyze_line_live_preview, is_line_expanded, is_line_in_ranges, line_has_callout_header,
-    line_is_quote_like, line_text_without_newline, runs_for_line,
+    PROTECTED_BLOCK_MASK, analyze_line_live_preview, is_line_expanded, is_line_in_ranges,
+    line_has_callout_header, line_is_quote_like, line_text_without_newline, runs_for_line,
 };
 use crate::platform::style::{ThemeContext, is_dark_color, palette_for_theme_with};
+use crate::platform::typography::{MonotonicListStack, inspect_line_quote_and_indent, parse_list_line};
 use gtk4::cairo;
 use gtk4::gdk;
 use gtk4::graphene;
 use gtk4::prelude::*;
 
 const MAX_CALLOUT_LOOKBACK_LINES: usize = 64;
+const MAX_LIST_LOOKBACK_LINES: usize = 192;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_live_preview_overlay(
@@ -128,6 +130,8 @@ pub(crate) fn draw_live_preview_overlay(
     };
 
     let mut in_callout_block = detect_preceding_callout_block(buffer, runs, first_line);
+    let visible_list_depths =
+        compute_visible_list_depths(buffer, runs, owned_block_ranges, first_line, last_line);
 
     for line_idx in first_line..=last_line {
         if is_line_in_ranges(line_idx, owned_block_ranges) {
@@ -157,10 +161,10 @@ pub(crate) fn draw_live_preview_overlay(
         };
         let line_h = f64::from(line_h_buf.max(1));
 
-        // 1. 引用块 / Callout 左侧竖条（位于正文列左外缘留白处，不遮文字且不动 TextTag::left_margin）
+        // 1. 引用块 / Callout 左侧 3px 竖条（位于正文列左外缘留白处，不遮文字且不动 TextTag::left_margin）
         if dec.is_quote || dec.is_callout_header {
             let is_callout = in_callout_block || dec.is_callout_header;
-            let bar_w = if is_callout { 3.0 } else { 2.5 };
+            let bar_w = 3.0;
             let bar_x = (col_left_ax - 12.0).max(clip_x + 4.0);
             let prev_is_same = line_idx > 0
                 && line_is_quote_like(buffer, runs, line_idx - 1)
@@ -179,7 +183,7 @@ pub(crate) fn draw_live_preview_overlay(
                     &quote_bar_color
                 },
             );
-            rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 1.25);
+            rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 1.5);
             let _ = cr.fill();
         }
 
@@ -211,7 +215,7 @@ pub(crate) fn draw_live_preview_overlay(
             }
         }
 
-        // 4. 无序列表居中圆点（•）
+        // 4. 多级无序列表矢量符号：depth % 3 对应 0 实心圆点 • / 1 空心圆环 ◦ / 2 实心小方点 ▪
         if let Some(bullet_char) = dec.bullet_char {
             let hidden_before: usize = plan
                 .hidden_ranges
@@ -232,10 +236,36 @@ pub(crate) fn draw_live_preview_overlay(
                 };
                 let cx = bx_ax + cell_w * 0.5;
                 let cy = by_ax + glyph_h * 0.52;
-                let radius = (glyph_h * 0.14).clamp(2.3, 3.3);
+                let depth = visible_list_depths
+                    .get(line_idx.saturating_sub(first_line))
+                    .copied()
+                    .unwrap_or(0);
                 set_source_rgba(cr, &bullet_color);
-                cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
-                let _ = cr.fill();
+                match depth % 3 {
+                    0 => {
+                        let radius = (glyph_h * 0.145).clamp(2.4, 3.4);
+                        cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
+                        let _ = cr.fill();
+                    }
+                    1 => {
+                        let radius = (glyph_h * 0.15).clamp(2.5, 3.5);
+                        cr.set_line_width((glyph_h * 0.075).clamp(1.25, 1.65));
+                        cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
+                        let _ = cr.stroke();
+                    }
+                    _ => {
+                        let side = (glyph_h * 0.25).clamp(4.4, 6.0);
+                        rounded_rect(
+                            cr,
+                            (cx - side * 0.5).round(),
+                            (cy - side * 0.5).round(),
+                            side,
+                            side,
+                            0.9,
+                        );
+                        let _ = cr.fill();
+                    }
+                }
             }
         }
 
@@ -302,6 +332,71 @@ fn detect_preceding_callout_block(
         }
     }
     false
+}
+
+/// 有界向上回溯连续列表块并运行共享单调缩进栈，计算可视区间 `[first_line..=last_line]` 每行列表嵌套层级。
+fn compute_visible_list_depths(
+    buffer: &gtk4::TextBuffer,
+    runs: &[(usize, usize, u32)],
+    owned_block_ranges: &[(usize, usize)],
+    first_line: usize,
+    last_line: usize,
+) -> Vec<usize> {
+    let visible_len = last_line.saturating_sub(first_line) + 1;
+    let mut depths = vec![0usize; visible_len];
+    let min_lookback = first_line.saturating_sub(MAX_LIST_LOOKBACK_LINES);
+    let mut start_line = first_line;
+    while start_line > min_lookback {
+        let prev = start_line - 1;
+        if is_line_in_ranges(prev, owned_block_ranges) {
+            break;
+        }
+        let Some(it) = buffer.iter_at_line(prev as i32) else {
+            break;
+        };
+        let (ls, _, txt) = line_text_without_newline(buffer, &it);
+        let le = ls + txt.chars().count();
+        let line_runs = runs_for_line(runs, ls, le);
+        if line_runs
+            .iter()
+            .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
+        {
+            break;
+        }
+        if parse_list_line(&txt).is_some() {
+            start_line = prev;
+            continue;
+        }
+        let (_, indent_cols, is_blank) = inspect_line_quote_and_indent(&txt);
+        if is_blank || indent_cols > 0 {
+            start_line = prev;
+            continue;
+        }
+        break;
+    }
+
+    let mut stack = MonotonicListStack::new();
+    for line_idx in start_line..=last_line {
+        let owned = is_line_in_ranges(line_idx, owned_block_ranges);
+        if owned {
+            stack.reset();
+            continue;
+        }
+        let Some(it) = buffer.iter_at_line(line_idx as i32) else {
+            continue;
+        };
+        let (ls, _, txt) = line_text_without_newline(buffer, &it);
+        let le = ls + txt.chars().count();
+        let in_protected = runs_for_line(runs, ls, le)
+            .iter()
+            .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0);
+        if let Some((_, depth)) = stack.feed_line(&txt, in_protected, None)
+            && line_idx >= first_line
+        {
+            depths[line_idx - first_line] = depth;
+        }
+    }
+    depths
 }
 
 fn buf_to_area(

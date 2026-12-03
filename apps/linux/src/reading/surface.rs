@@ -5,7 +5,14 @@
 //! 分段块级 Reading View 表面组装：合并连续文本段（随 `HortusReadingViewport` 统一居中列宽）+ 原生块级控件，
 //! 支持原地宽度重排（零销毁重建）、精准跨段滚动锚点与双链坐标命中。
 
-use crate::platform::style::{MaskTagSet, apply_mask_tags_cached, create_reading_tag_table};
+use crate::platform::style::{
+    MaskTagSet, ThemeContext, apply_mask_tags_cached, create_reading_tag_table_for_font,
+};
+use crate::platform::typography::{
+    ListMarkerKind, MonotonicListStack, measure_prefix_width_px, reading_list_below_px,
+    reading_list_layout_metrics, reading_prose_below_px, sync_first_line_no_top_pad,
+    unordered_bullet_for_depth,
+};
 #[cfg(feature = "automation")]
 use crate::reading::assemble::compute_stats;
 use crate::reading::assemble::{
@@ -58,6 +65,24 @@ pub struct ReadingEnv {
 }
 
 #[derive(Clone)]
+struct ReadingListLineMeta {
+    line_idx: i32,
+    depth: usize,
+    quote_extra: i32,
+    marker_text: String,
+    is_task: bool,
+}
+
+#[derive(Clone)]
+struct ReadingListLayoutState {
+    font_size: f64,
+    embedded: bool,
+    last_avail_w: Rc<std::cell::Cell<i32>>,
+    lines: Rc<Vec<ReadingListLineMeta>>,
+    applied_tags: Rc<RefCell<Vec<gtk4::TextTag>>>,
+}
+
+#[derive(Clone)]
 pub struct TextSegment {
     pub view: gtk4::TextView,
     pub buffer: gtk4::TextBuffer,
@@ -68,6 +93,7 @@ pub struct TextSegment {
     pub link_spans: Rc<Vec<LinkSpan>>,
     #[cfg_attr(not(feature = "automation"), allow(dead_code))]
     pub link_dispatcher: Option<Rc<LinkDispatcher>>,
+    list_layout: Option<ReadingListLayoutState>,
 }
 
 #[derive(Clone)]
@@ -264,8 +290,16 @@ impl ReadingSurfaceHandle {
     }
 
     pub fn relayout_to_width(&self, avail_w: f64) {
+        let rounded_w = avail_w.round().max(120.0) as i32;
         for seg in &self.segments {
             match seg {
+                ReadingSegment::Text(t) => {
+                    if let Some(ref layout) = t.list_layout
+                        && (rounded_w - layout.last_avail_w.get()).abs() >= 4
+                    {
+                        apply_reading_list_layout(&t.view, &t.buffer, layout, avail_w);
+                    }
+                }
                 ReadingSegment::Diagram { card, .. } => card.relayout_to_width(avail_w),
                 ReadingSegment::Embed { embed, .. } => embed.relayout_to_width(avail_w),
                 _ => {}
@@ -784,10 +818,11 @@ fn mount_assembled_segments(
     embedded: bool,
 ) -> Vec<ReadingSegment> {
     let mut segments = Vec::with_capacity(assembled.len());
-    for item in assembled {
+    for (seg_idx, item) in assembled.into_iter().enumerate() {
         match item {
             AssembledSegment::Text(data) => {
-                let (widget_to_append, seg) = install_text_segment(data, env, embedded);
+                let (widget_to_append, seg) =
+                    install_text_segment(data, env, embedded, seg_idx == 0);
                 container.append(&widget_to_append);
                 segments.push(ReadingSegment::Text(seg));
             }
@@ -882,13 +917,180 @@ fn mount_assembled_segments(
     segments
 }
 
+fn prepare_reading_list_metadata(
+    text: &mut str,
+    runs: &[(i32, i32, u32)],
+) -> (Vec<(i32, i32)>, Vec<ReadingListLineMeta>) {
+    let mut hidden_indent_ranges: Vec<(i32, i32)> = Vec::new();
+    let mut list_lines: Vec<ReadingListLineMeta> = Vec::new();
+    let mut bullet_replacements: Vec<(usize, char)> = Vec::new();
+
+    let mut stack = MonotonicListStack::new();
+    let mut run_cursor = 0usize;
+    let mut line_char_start = 0i32;
+    let mut line_byte_start = 0usize;
+
+    for (line_idx, raw_line) in text.split_inclusive('\n').enumerate() {
+        let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
+        let line_chars = raw_line.chars().count() as i32;
+        let line_char_end = line_char_start + line_chars;
+
+        while run_cursor < runs.len() && runs[run_cursor].1 <= line_char_start {
+            run_cursor += 1;
+        }
+        let mut combined_mask = 0u32;
+        let mut scan = run_cursor;
+        while scan < runs.len() && runs[scan].0 < line_char_end {
+            combined_mask |= runs[scan].2;
+            scan += 1;
+        }
+
+        let in_protected = (combined_mask & (32 | 65536 | 16384)) != 0;
+        let (group, quote_extra) = if (combined_mask & 4096) != 0 {
+            (2usize, 16i32)
+        } else if (combined_mask & 64) != 0 {
+            (1usize, 18i32)
+        } else {
+            (0usize, 0i32)
+        };
+
+        if let Some((parsed, depth)) = stack.feed_line(line_no_nl, in_protected, Some(group)) {
+            if parsed.indent_char_end > parsed.indent_char_start {
+                hidden_indent_ranges.push((
+                    line_char_start + parsed.indent_char_start as i32,
+                    line_char_start + parsed.indent_char_end as i32,
+                ));
+            }
+            let mut marker_text =
+                line_no_nl[parsed.marker_byte_start..parsed.content_byte_start].to_string();
+            if parsed.kind == ListMarkerKind::Unordered && parsed.is_reading_symbol {
+                let sym = unordered_bullet_for_depth(depth);
+                if depth > 0 {
+                    bullet_replacements.push((line_byte_start + parsed.marker_byte_start, sym));
+                    if let Some(first_ch) = marker_text.chars().next() {
+                        let mut updated = String::with_capacity(marker_text.len());
+                        updated.push(sym);
+                        updated.push_str(&marker_text[first_ch.len_utf8()..]);
+                        marker_text = updated;
+                    }
+                }
+            }
+            list_lines.push(ReadingListLineMeta {
+                line_idx: line_idx as i32,
+                depth,
+                quote_extra,
+                marker_text,
+                is_task: matches!(parsed.kind, ListMarkerKind::Task { .. }),
+            });
+        }
+
+        line_char_start = line_char_end;
+        line_byte_start += raw_line.len();
+    }
+
+    if !bullet_replacements.is_empty() {
+        // 安全原地替换：'•'/'◦'/'▪' 均为精确 3 字节 UTF-8、单标量、单 UTF-16，不改变任何偏移。
+        let bytes = unsafe { text.as_bytes_mut() };
+        for (byte_pos, sym) in bullet_replacements {
+            let mut encoded = [0u8; 4];
+            let s = sym.encode_utf8(&mut encoded);
+            if s.len() == 3 && byte_pos + 3 <= bytes.len() {
+                bytes[byte_pos..byte_pos + 3].copy_from_slice(s.as_bytes());
+            }
+        }
+    }
+
+    (hidden_indent_ranges, list_lines)
+}
+
+fn apply_reading_list_layout(
+    text_view: &gtk4::TextView,
+    buffer: &gtk4::TextBuffer,
+    layout: &ReadingListLayoutState,
+    avail_w: f64,
+) {
+    let start_all = buffer.start_iter();
+    let end_all = buffer.end_iter();
+    {
+        let applied = layout.applied_tags.borrow();
+        for tag in applied.iter() {
+            buffer.remove_tag(tag, &start_all, &end_all);
+        }
+    }
+
+    let tag_table = buffer.tag_table();
+    let below_px = reading_list_below_px(layout.font_size, layout.embedded);
+    let mut width_cache: HashMap<(String, bool), i32> = HashMap::new();
+    let mut used_tags: HashMap<(i32, i32), gtk4::TextTag> = HashMap::new();
+
+    for meta in layout.lines.iter() {
+        let Some(line_start) = buffer.iter_at_line(meta.line_idx) else {
+            continue;
+        };
+        let mut line_end = line_start;
+        if !line_end.ends_line() {
+            let _ = line_end.forward_to_line_end();
+        }
+        if line_end.offset() == line_start.offset() && !line_end.is_end() {
+            let _ = line_end.forward_char();
+        }
+        if line_end.offset() <= line_start.offset() {
+            continue;
+        }
+
+        let marker_w = *width_cache
+            .entry((meta.marker_text.clone(), meta.is_task))
+            .or_insert_with(|| {
+                let semibold = meta.is_task.then_some((0, meta.marker_text.len()));
+                measure_prefix_width_px(text_view, &meta.marker_text, semibold, false)
+            });
+
+        let (left_margin, neg_indent) = reading_list_layout_metrics(
+            layout.font_size,
+            avail_w,
+            meta.depth,
+            meta.quote_extra,
+            marker_w,
+        );
+
+        let tag = used_tags
+            .entry((left_margin, neg_indent))
+            .or_insert_with(|| {
+                let name = format!(
+                    "reading_list_m{left_margin}_i{}_b{below_px}",
+                    (-neg_indent).max(0)
+                );
+                if let Some(existing) = tag_table.lookup(&name) {
+                    existing
+                } else {
+                    let created = gtk4::TextTag::builder()
+                        .name(&name)
+                        .left_margin(left_margin)
+                        .indent(neg_indent)
+                        .pixels_below_lines(below_px)
+                        .build();
+                    tag_table.add(&created);
+                    created
+                }
+            });
+        buffer.apply_tag(tag, &line_start, &line_end);
+    }
+
+    *layout.applied_tags.borrow_mut() = used_tags.into_values().collect();
+    layout.last_avail_w.set(avail_w.round().max(120.0) as i32);
+}
+
 fn install_text_segment(
-    data: TextSegmentData,
+    mut data: TextSegmentData,
     env: &ReadingEnv,
     embedded: bool,
+    is_first_segment: bool,
 ) -> (gtk4::Widget, TextSegment) {
-    let tag_table = create_reading_tag_table();
+    let tag_table = create_reading_tag_table_for_font(env.font_size, embedded);
     let tag_set = MaskTagSet::new(&tag_table);
+    let (hidden_indent_ranges, list_lines) =
+        prepare_reading_list_metadata(&mut data.text, &data.runs);
+
     let buffer = gtk4::TextBuffer::new(Some(&tag_table));
     buffer.set_text(&data.text);
     let spans = Rc::new(data.link_spans);
@@ -897,6 +1099,10 @@ fn install_text_segment(
         .runs
         .iter()
         .any(|(_, _, mask)| (mask & (64 | 4096)) != 0);
+    let has_h1 = data
+        .runs
+        .iter()
+        .any(|(_, _, mask)| ((mask >> 24) & 0xff) == 1);
     for (cs, ce, mask) in data.runs {
         if cs < ce {
             apply_mask_tags_cached(
@@ -906,6 +1112,21 @@ fn install_text_segment(
                 &buffer.iter_at_offset(ce),
                 mask,
             );
+        }
+    }
+
+    if let Some(indent_hidden) = tag_table.lookup("reading_list_indent_hidden") {
+        let total = buffer.char_count();
+        for (cs, ce) in hidden_indent_ranges {
+            let s = cs.clamp(0, total);
+            let e = ce.clamp(0, total);
+            if e > s {
+                buffer.apply_tag(
+                    &indent_hidden,
+                    &buffer.iter_at_offset(s),
+                    &buffer.iter_at_offset(e),
+                );
+            }
         }
     }
 
@@ -926,6 +1147,10 @@ fn install_text_segment(
         }
     }
 
+    if is_first_segment {
+        sync_first_line_no_top_pad(&buffer);
+    }
+
     let text_view = gtk4::TextView::builder()
         .buffer(&buffer)
         .editable(false)
@@ -936,7 +1161,7 @@ fn install_text_segment(
         .top_margin(if embedded { 2 } else { 0 })
         .bottom_margin(if embedded { 2 } else { 0 })
         .pixels_above_lines(0)
-        .pixels_below_lines(4)
+        .pixels_below_lines(reading_prose_below_px(env.font_size, embedded))
         .pixels_inside_wrap(2)
         .vexpand(false)
         .hexpand(true)
@@ -977,6 +1202,20 @@ fn install_text_segment(
             }
         }
     }
+
+    let list_layout = if list_lines.is_empty() {
+        None
+    } else {
+        let state = ReadingListLayoutState {
+            font_size: env.font_size,
+            embedded,
+            last_avail_w: Rc::new(std::cell::Cell::new(0)),
+            lines: Rc::new(list_lines),
+            applied_tags: Rc::new(RefCell::new(Vec::new())),
+        };
+        apply_reading_list_layout(&text_view, &buffer, &state, env.content_width);
+        Some(state)
+    };
 
     let mut link_dispatcher = None;
     if !spans.is_empty() {
@@ -1024,7 +1263,7 @@ fn install_text_segment(
         link_dispatcher = Some(dispatcher);
     }
 
-    let root_widget: gtk4::Widget = if has_accent_bars {
+    let root_widget: gtk4::Widget = if has_accent_bars || has_h1 {
         wrap_reading_block_bars(&text_view)
     } else {
         text_view.clone().upcast()
@@ -1038,6 +1277,7 @@ fn install_text_segment(
         source_end: data.source_end,
         link_spans: spans,
         link_dispatcher,
+        list_layout,
     };
     (root_widget, seg)
 }
@@ -1059,26 +1299,35 @@ fn wrap_reading_block_bars(text_view: &gtk4::TextView) -> gtk4::Widget {
         let Some(tv) = tv_weak.upgrade() else { return };
         let buf = tv.buffer();
         let table = buf.tag_table();
-        let accent = crate::platform::style::current_accent_rgba();
+        let theme = ThemeContext::current();
+        let accent = theme.accent;
         let fg = tv.color();
 
         if let Some(tag) = table.lookup("quote_block") {
+            let quote_alpha = if theme.high_contrast {
+                0.52
+            } else if theme.is_dark {
+                0.30
+            } else {
+                0.24
+            };
             draw_tag_left_bars(
                 cr,
                 &tv,
                 &buf,
                 &tag,
                 2.0,
-                2.5,
+                3.0,
                 (
                     f64::from(fg.red()),
                     f64::from(fg.green()),
                     f64::from(fg.blue()),
-                    0.26,
+                    quote_alpha,
                 ),
             );
         }
         if let Some(tag) = table.lookup("callout_block") {
+            let callout_alpha = if theme.high_contrast { 0.96 } else { 0.84 };
             draw_tag_left_bars(
                 cr,
                 &tv,
@@ -1090,7 +1339,28 @@ fn wrap_reading_block_bars(text_view: &gtk4::TextView) -> gtk4::Widget {
                     f64::from(accent.red()),
                     f64::from(accent.green()),
                     f64::from(accent.blue()),
-                    0.82,
+                    callout_alpha,
+                ),
+            );
+        }
+        if let Some(tag) = table.lookup("h1") {
+            let h1_alpha = if theme.high_contrast {
+                0.34
+            } else if theme.is_dark {
+                0.16
+            } else {
+                0.14
+            };
+            draw_reading_h1_rules(
+                cr,
+                &tv,
+                &buf,
+                &tag,
+                (
+                    f64::from(fg.red()),
+                    f64::from(fg.green()),
+                    f64::from(fg.blue()),
+                    h1_alpha,
                 ),
             );
         }
@@ -1099,6 +1369,49 @@ fn wrap_reading_block_bars(text_view: &gtk4::TextView) -> gtk4::Widget {
     overlay.add_overlay(&bars);
     overlay.set_measure_overlay(&bars, false);
     overlay.upcast()
+}
+
+fn draw_reading_h1_rules(
+    cr: &cairo::Context,
+    tv: &gtk4::TextView,
+    buf: &gtk4::TextBuffer,
+    tag: &gtk4::TextTag,
+    rgba: (f64, f64, f64, f64),
+) {
+    let x0 = f64::from(tv.left_margin().max(0));
+    let x1 = f64::from((tv.width() - tv.right_margin().max(0)).max(tv.left_margin() + 8));
+    if x1 <= x0 + 8.0 {
+        return;
+    }
+    let mut iter = buf.start_iter();
+    cr.set_source_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
+    cr.set_line_width(1.0);
+    while !iter.is_end() {
+        if !iter.has_tag(tag) {
+            if !iter.forward_to_tag_toggle(Some(tag)) {
+                break;
+            }
+            if !iter.has_tag(tag) {
+                continue;
+            }
+        }
+        let span_start = iter;
+        let mut span_end = span_start;
+        if !span_end.forward_to_tag_toggle(Some(tag)) {
+            span_end = buf.end_iter();
+        }
+        let mut last_line_iter = span_end;
+        if last_line_iter.offset() > span_start.offset() && last_line_iter.starts_line() {
+            last_line_iter.backward_char();
+        }
+        let (by1, bh1) = tv.line_yrange(&last_line_iter);
+        let (_, wy1) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, by1 + bh1);
+        let rule_y = (f64::from(wy1) - 5.5).floor() + 0.5;
+        cr.move_to(x0, rule_y);
+        cr.line_to(x1, rule_y);
+        let _ = cr.stroke();
+        iter = span_end;
+    }
 }
 
 fn draw_tag_left_bars(
@@ -1327,6 +1640,190 @@ mod tests {
         assert!(
             weak_card1.upgrade().is_none(),
             "CodeBlockCard[1] leaked after ReadingSurfaceHandle drop"
+        );
+    }
+
+    #[test]
+    fn reading_surface_multilevel_lists_hanging_indent_h1_overlay_and_narrow_clamp() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "reading_surface_multilevel_lists_hanging_indent_h1_overlay_and_narrow_clamp",
+            || {
+                crate::platform::style::install_css();
+                crate::platform::style::update_editor_font_size_css(15.0);
+
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                let note = concat!(
+                    "# 首行标题与底线测试\n\n",
+                    "这是一段普通正文段落，用于核验阅读态行距与正文段后留白层次。\n\n",
+                    "- 一级无序列表超长折行验证内容：用来测试当这一条中文与英文混合长文本超过阅读列宽自动换行到第二行时，折行起点应当像素级对齐首行正文首字。\n",
+                    "  - 二级无序列表空心圆环符号验证与缩进台阶测试文本。\n",
+                    "    - 三级无序列表小方点符号验证与更深一级缩进台阶测试文本。\n",
+                    "      - 四级循环回实心圆点验证。\n",
+                    "12. 有序列表超长折行对齐测试内容：确保两位数字前缀在阅读态发生自动折行之后，第二行文字左侧与首行正文首字精确左对齐。\n",
+                    "- [ ] 任务列表超长折行对齐测试内容：确保复选框符号在阅读态发生自动折行之后，第二行文字左侧与首行正文首字精确左对齐。\n",
+                    "- [x] 已完成任务条目。\n\n",
+                    "> 引用块正文内容。\n\n",
+                    "> [!note] 提示标题\n",
+                    "> 提示块正文内容。\n"
+                );
+                std::fs::write(vault.join("TypoRead.md"), note).unwrap();
+
+                let core = WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle = core
+                    .open_vault(vault.to_string_lossy().into_owned())
+                    .unwrap();
+                let session = core
+                    .open_document(vault.to_string_lossy().into_owned(), "TypoRead.md".into())
+                    .unwrap();
+                let diagram_engine = DiagramEngine::new().unwrap();
+                let math_service = Arc::new(MathRenderService::new());
+
+                let prepared = prepare_reading_note_bg(&PrepareReadingRequest {
+                    note_path: "TypoRead.md".into(),
+                    vault_root: vault.to_string_lossy().into_owned(),
+                    session,
+                    core: Arc::clone(&core),
+                    handle: Some(Arc::clone(&handle)),
+                    diagram_engine: Arc::clone(&diagram_engine),
+                    math_service: Arc::clone(&math_service),
+                    content_width: 480.0,
+                    font_size: 15.0,
+                    dark: false,
+                    main_thread: std::thread::current().id(),
+                })
+                .unwrap();
+
+                let env = ReadingEnv {
+                    note_path: "TypoRead.md".into(),
+                    shared_note_path: Rc::new(RefCell::new("TypoRead.md".into())),
+                    vault_root: vault.to_string_lossy().into_owned(),
+                    core,
+                    handle,
+                    diagram_engine,
+                    math_service,
+                    font_size: 15.0,
+                    content_width: 480.0,
+                    ancestors: vec!["TypoRead.md".into()],
+                    depth: 0,
+                    parent_window: None,
+                    scrolled: None,
+                    callbacks: EmbedCallbacks {
+                        on_open_note: Rc::new(|_, _| {}),
+                        on_open_external: Rc::new(|_| {}),
+                        on_open_tag: Rc::new(|_| {}),
+                        on_export_diagram: Rc::new(|_, _| {}),
+                        on_open_focus: Rc::new(|_, _| {}),
+                    },
+                    on_open_source: Rc::new(|_, _| {}),
+                    on_open_tag: Rc::new(|_| {}),
+                };
+
+                let surface = build_reading_surface(
+                    &prepared,
+                    &env,
+                    Rc::new(|_, _, _| {}),
+                    Rc::new(|_, _| {}),
+                );
+
+                // 1. 验证原地替换层级循环符号 • / ◦ / ▪
+                let plain = surface.plain_text();
+                assert!(plain.contains("• 一级无序列表"), "missing L0 bullet in {plain}");
+                assert!(plain.contains("◦ 二级无序列表"), "missing L1 hollow bullet in {plain}");
+                assert!(plain.contains("▪ 三级无序列表"), "missing L2 square bullet in {plain}");
+                assert!(plain.contains("• 四级循环"), "missing L3 wrapped bullet in {plain}");
+
+                // 2. 验证首段 H1 触发 Overlay 包裹（绘制底线 + 竖条）与首行段前距归零
+                let first_child = surface.content_box.first_child().unwrap();
+                assert!(
+                    first_child.is::<gtk4::Overlay>(),
+                    "reading text segment with H1 must be wrapped in gtk4::Overlay"
+                );
+                let (tv, buf) = surface.text_views().into_iter().next().unwrap();
+                let first_tag = buf.tag_table().lookup("first_line_no_top_pad").unwrap();
+                assert!(buf.start_iter().has_tag(&first_tag));
+
+                // 3. 真实 GTK4 布局测量：块级台阶缩进 + 折行第 2 行像素级悬挂对齐（误差 <= 2px）
+                let win = gtk4::Window::builder()
+                    .default_width(480)
+                    .default_height(720)
+                    .child(&surface.root)
+                    .build();
+                win.present();
+                let ctx = glib::MainContext::default();
+                for _ in 0..40 {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    if tv.is_mapped() && tv.width() >= 400 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
+
+                let full = buf.text(&buf.start_iter(), &buf.end_iter(), true).to_string();
+                let char_of = |needle: &str| -> i32 {
+                    let b = full.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+                    full[..b].chars().count() as i32
+                };
+
+                let x_l0 = tv.iter_location(&buf.iter_at_offset(char_of("一级无序"))).x();
+                let x_l1 = tv.iter_location(&buf.iter_at_offset(char_of("二级无序"))).x();
+                let x_l2 = tv.iter_location(&buf.iter_at_offset(char_of("三级无序"))).x();
+                assert!(
+                    x_l0 < x_l1 && x_l1 < x_l2,
+                    "expected stepped list indentation x0({x_l0}) < x1({x_l1}) < x2({x_l2})"
+                );
+
+                for needle in ["一级无序", "有序列表", "任务列表"] {
+                    let content_off = char_of(needle);
+                    let content_it = buf.iter_at_offset(content_off);
+                    let content_rect = tv.iter_location(&content_it);
+                    let mut scan = content_it;
+                    let mut wrapped_x = None;
+                    while !scan.ends_line() && scan.forward_char() {
+                        let r = tv.iter_location(&scan);
+                        if r.y() > content_rect.y() + 4 {
+                            wrapped_x = Some(r.x());
+                            break;
+                        }
+                    }
+                    let line2_x = wrapped_x
+                        .unwrap_or_else(|| panic!("expected '{needle}' list line to wrap onto line 2"));
+                    assert!(
+                        (line2_x - content_rect.x()).abs() <= 2,
+                        "reading hanging indent mismatch for '{needle}': line1_x={}, line2_x={line2_x}",
+                        content_rect.x()
+                    );
+                }
+
+                // 4. 窄窗 45% 保护：缩窄至 260px 后深层列表 left_margin <= round(260 * 0.45)
+                surface.relayout_to_width(260.0);
+                let l3_it = buf.iter_at_offset(char_of("四级循环"));
+                let mut l3_line_start = l3_it;
+                l3_line_start.set_line_offset(0);
+                let max_narrow = (260.0f64 * 0.45).round() as i32;
+                let applied_left = l3_line_start
+                    .tags()
+                    .into_iter()
+                    .find(|t| t.name().is_some_and(|n| n.starts_with("reading_list_")))
+                    .map(|t| t.left_margin())
+                    .expect("expected reading_list_* tag on L3 item");
+                assert!(
+                    applied_left <= max_narrow,
+                    "narrow window guard failed: left_margin={applied_left} > {max_narrow}"
+                );
+
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            },
         );
     }
 }

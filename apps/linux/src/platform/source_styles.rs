@@ -441,6 +441,7 @@ pub fn apply_source_styles_timed(
         let _ = end_iter.forward_chars((char_end - char_start) as i32);
         apply_mask_tags_cached(buffer, &tags, &cursor, &end_iter, mask);
     }
+    crate::platform::typography::sync_first_line_no_top_pad(buffer);
     (plan_micros, tag_started.elapsed().as_micros() as u64)
 }
 
@@ -549,6 +550,7 @@ pub fn apply_source_styles_diff_timed(
         pos = seg_end;
     }
 
+    crate::platform::typography::sync_first_line_no_top_pad(buffer);
     *prev_runs = next_runs;
     (plan_micros, tag_started.elapsed().as_micros() as u64)
 }

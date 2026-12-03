@@ -11,9 +11,14 @@
 use crate::core::task_toggle_at;
 use crate::editor::live_preview_overlay::draw_live_preview_overlay;
 use crate::platform::style::shift_applied_runs_for_delete;
+use crate::platform::typography::{
+    BASE_FONT_SIZE, ListMarkerKind, apply_edit_tab_stops, apply_tag_table_typography,
+    measure_prefix_width_px, parse_list_line, quantize_edit_hang_px, sync_first_line_no_top_pad,
+};
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 pub(crate) const MASK_MARKER: u32 = 1;
@@ -35,8 +40,10 @@ pub(crate) const MASK_RULE: u32 = 32768;
 pub(crate) const MASK_FENCED_CODE: u32 = 65536;
 pub(crate) const MASK_WIKI: u32 = 1 << 18;
 
-const PROTECTED_BLOCK_MASK: u32 = MASK_CODE_BLOCK | MASK_FENCED_CODE | MASK_FRONTMATTER;
+pub(crate) const PROTECTED_BLOCK_MASK: u32 = MASK_CODE_BLOCK | MASK_FENCED_CODE | MASK_FRONTMATTER;
 const LARGE_RANGE_LINE_THRESHOLD: usize = 64;
+const MAX_HANG_TAG_POOL: usize = 64;
+const MAX_PREFIX_WIDTH_CACHE: usize = 512;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LineDecoration {
@@ -79,8 +86,8 @@ pub enum LivePreviewBlockEvent {
 }
 
 type BlockEventCallback = Rc<dyn Fn(LivePreviewBlockEvent)>;
+type PrefixWidthCache = HashMap<(String, Option<(usize, usize)>), i32>;
 
-#[derive(Default)]
 struct LivePreviewState {
     enabled: bool,
     preedit_active: bool,
@@ -92,6 +99,33 @@ struct LivePreviewState {
     folded_any: bool,
     owned_block_ranges: Vec<(usize, usize)>,
     block_event_cb: Option<BlockEventCallback>,
+    font_size: f64,
+    last_col_w: i32,
+    max_cached_prefix_w: i32,
+    hang_pool: HashMap<i32, gtk4::TextTag>,
+    prefix_width_cache: PrefixWidthCache,
+}
+
+impl Default for LivePreviewState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preedit_active: false,
+            runs: Vec::new(),
+            known_char_count: 0,
+            active_lines: None,
+            find_exposed: None,
+            pending_delete: None,
+            folded_any: false,
+            owned_block_ranges: Vec::new(),
+            block_event_cb: None,
+            font_size: BASE_FONT_SIZE,
+            last_col_w: 0,
+            max_cached_prefix_w: 0,
+            hang_pool: HashMap::new(),
+            prefix_width_cache: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -187,7 +221,14 @@ impl LivePreviewController {
         self.inner
             .live_masked
             .set(table.lookup("live_masked").as_ref());
-        self.inner.state.borrow_mut().known_char_count = buffer.char_count().max(0) as usize;
+        let font_size = {
+            let mut st = self.inner.state.borrow_mut();
+            st.known_char_count = buffer.char_count().max(0) as usize;
+            st.last_col_w = current_edit_column_width(view);
+            st.font_size
+        };
+        apply_edit_tab_stops(view, font_size);
+        sync_first_line_no_top_pad(buffer);
 
         let mut handlers = self.inner.handlers.borrow_mut();
 
@@ -282,11 +323,12 @@ impl LivePreviewController {
             handlers.view_handlers.push((view.downgrade(), id));
         }
 
-        // 6. 窗口缩放改变编辑列宽留白时重绘覆盖层
+        // 6. 窗口缩放改变编辑列宽留白时重绘覆盖层并按需同步窄窗悬挂缩进保护
         {
             let weak = Rc::downgrade(&self.inner);
             let id = view.connect_left_margin_notify(move |_| {
                 if let Some(inner) = weak.upgrade() {
+                    Self::on_column_width_maybe_changed(&inner);
                     Self::queue_draw_inner(&inner);
                 }
             });
@@ -296,6 +338,7 @@ impl LivePreviewController {
             let weak = Rc::downgrade(&self.inner);
             let id = view.connect_right_margin_notify(move |_| {
                 if let Some(inner) = weak.upgrade() {
+                    Self::on_column_width_maybe_changed(&inner);
                     Self::queue_draw_inner(&inner);
                 }
             });
@@ -442,8 +485,10 @@ impl LivePreviewController {
             (st.enabled, st.folded_any, dirty)
         };
         if !enabled {
+            sync_first_line_no_top_pad(&buffer);
             return;
         }
+        sync_first_line_no_top_pad(&buffer);
         if !was_folded {
             Self::refold_all_non_active(&self.inner);
         } else if let Some((dirty_start, dirty_end)) = dirty_char_span {
@@ -460,6 +505,29 @@ impl LivePreviewController {
                 .min(total_lines - 1);
             Self::sync_active_lines_inner(&self.inner);
             Self::refresh_non_active_line_range(&self.inner, &buffer, first_line, last_line);
+        }
+        Self::queue_draw_inner(&self.inner);
+    }
+
+    /// 字号变更或初始化时同步更新编辑态标题段距、紧凑制表位与列表负值悬挂缩进。
+    pub fn refresh_typography(&self, font_size: f64) {
+        let enabled = {
+            let mut st = self.inner.state.borrow_mut();
+            st.font_size = font_size;
+            st.prefix_width_cache.clear();
+            st.max_cached_prefix_w = 0;
+            st.enabled
+        };
+        if let Some(view) = self.inner.view.upgrade() {
+            apply_edit_tab_stops(&view, font_size);
+        }
+        if let Some(buffer) = self.inner.buffer.upgrade() {
+            apply_tag_table_typography(&buffer.tag_table(), false, font_size, false);
+            sync_first_line_no_top_pad(&buffer);
+            if enabled && self.inner.state.borrow().folded_any {
+                let total_lines = buffer.line_count().max(1) as usize;
+                Self::refresh_hang_all_lines(&self.inner, &buffer, 0, total_lines - 1);
+            }
         }
         Self::queue_draw_inner(&self.inner);
     }
@@ -617,6 +685,10 @@ impl LivePreviewController {
         st.folded_any = false;
         st.owned_block_ranges.clear();
         st.block_event_cb = None;
+        st.hang_pool.clear();
+        st.prefix_width_cache.clear();
+        st.max_cached_prefix_w = 0;
+        st.last_col_w = 0;
     }
 
     #[cfg(test)]
@@ -731,6 +803,9 @@ impl LivePreviewController {
                 st.enabled && !is_line_expanded(edited_line, st.active_lines, st.find_exposed);
             (st.enabled, non_active_edit)
         };
+        if edited_line == 0 {
+            sync_first_line_no_top_pad(buffer);
+        }
         if !enabled {
             return;
         }
@@ -742,11 +817,15 @@ impl LivePreviewController {
                 line_delta: added_nl as isize,
             },
         );
+        let last_edited = edited_line + added_nl;
         if should_refold_edited {
             // 例如在非活动行一键点击切换任务复选框：立即重应用该行隐藏/遮罩，避免等待 260ms 闪现源码
-            let last_edited = edited_line + added_nl;
             for line in edited_line..=last_edited {
                 Self::fold_single_line(inner, buffer, line);
+            }
+        } else if added_nl <= LARGE_RANGE_LINE_THRESHOLD {
+            for line in edited_line..=last_edited {
+                Self::sync_hang_single_line(inner, buffer, line, true, None);
             }
         }
         Self::sync_active_lines_inner(inner);
@@ -787,6 +866,9 @@ impl LivePreviewController {
             }
             (st.enabled, span)
         };
+        if deleted_span.is_some_and(|(first_line, _, _)| first_line == 0) {
+            sync_first_line_no_top_pad(buffer);
+        }
         if !enabled {
             return;
         }
@@ -799,6 +881,17 @@ impl LivePreviewController {
                     line_delta,
                 },
             );
+            if total_chars > 0 {
+                let expanded = {
+                    let st = inner.state.borrow();
+                    is_line_expanded(first_line, st.active_lines, st.find_exposed)
+                };
+                if expanded {
+                    Self::sync_hang_single_line(inner, buffer, first_line, true, None);
+                } else {
+                    Self::fold_single_line(inner, buffer, first_line);
+                }
+            }
         }
         Self::sync_active_lines_inner(inner);
         Self::queue_draw_inner(inner);
@@ -965,6 +1058,8 @@ impl LivePreviewController {
             for line in f0..=f1 {
                 if !is_line_expanded(line, active, exposed) {
                     Self::fold_single_line(inner, buffer, line);
+                } else {
+                    Self::sync_hang_single_line(inner, buffer, line, true, None);
                 }
             }
         } else {
@@ -979,6 +1074,16 @@ impl LivePreviewController {
             buffer.remove_tag(&tag, &start, &end);
         }
         if let Some(tag) = inner.live_masked.upgrade() {
+            buffer.remove_tag(&tag, &start, &end);
+        }
+        let hang_tags: Vec<gtk4::TextTag> = inner
+            .state
+            .borrow()
+            .hang_pool
+            .values()
+            .cloned()
+            .collect();
+        for tag in hang_tags {
             buffer.remove_tag(&tag, &start, &end);
         }
     }
@@ -1010,6 +1115,11 @@ impl LivePreviewController {
         if let Some(tag) = inner.live_masked.upgrade() {
             buffer.remove_tag(&tag, &start, &end);
         }
+        if f1 - f0 < LARGE_RANGE_LINE_THRESHOLD {
+            for line in f0..=f1 {
+                Self::sync_hang_single_line(inner, buffer, line, true, None);
+            }
+        }
     }
 
     fn fold_single_line(inner: &Rc<LivePreviewInner>, buffer: &gtk4::TextBuffer, line_idx: usize) {
@@ -1030,6 +1140,7 @@ impl LivePreviewController {
             buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
         }
         if line_text.is_empty() {
+            apply_hang_tag_to_line(buffer, &line_start_iter, &line_end_iter, None);
             return;
         }
         let line_end = line_start + line_text.chars().count();
@@ -1046,6 +1157,7 @@ impl LivePreviewController {
             hidden_tag.as_ref(),
             masked_tag.as_ref(),
         );
+        Self::sync_hang_single_line(inner, buffer, line_idx, false, Some(&plan));
     }
 
     /// 顺序单游标扫描折叠区间：避免在大文档初载或大选区收缩时反复调用 `iter_at_line` 与二分查找。
@@ -1064,12 +1176,25 @@ impl LivePreviewController {
         let Some(mut line_iter) = buffer.iter_at_line(f0 as i32) else {
             return;
         };
+        let view_opt = inner.view.upgrade();
+        let col_w = view_opt
+            .as_ref()
+            .map(current_edit_column_width)
+            .unwrap_or(720);
         let hidden_tag = inner.live_hidden.upgrade();
         let masked_tag = inner.live_masked.upgrade();
-        let st = inner.state.borrow();
-        let active = st.active_lines;
-        let exposed = st.find_exposed;
-        let runs = &st.runs;
+        let mut st = inner.state.borrow_mut();
+        st.last_col_w = col_w;
+        let LivePreviewState {
+            active_lines,
+            find_exposed,
+            ref runs,
+            ref owned_block_ranges,
+            ref mut hang_pool,
+            ref mut prefix_width_cache,
+            ref mut max_cached_prefix_w,
+            ..
+        } = *st;
         let first_char = line_iter.offset().max(0) as usize;
         let mut run_cursor = runs.partition_point(|&(_, e, _)| e <= first_char);
 
@@ -1089,37 +1214,403 @@ impl LivePreviewController {
                 run_end += 1;
             }
 
-            if !is_line_expanded(line_idx, active, exposed)
-                && !is_line_in_ranges(line_idx, &st.owned_block_ranges)
-                && line_end > line_start
-            {
-                if let Some(ref tag) = hidden_tag {
-                    buffer.remove_tag(tag, &line_iter, &line_end_iter);
-                }
-                if let Some(ref tag) = masked_tag {
-                    buffer.remove_tag(tag, &line_iter, &line_end_iter);
-                }
-                if run_end > run_cursor {
+            let owned = is_line_in_ranges(line_idx, owned_block_ranges);
+            let expanded = is_line_expanded(line_idx, active_lines, find_exposed);
+
+            if !owned && line_end > line_start {
+                let line_runs = &runs[run_cursor..run_end];
+                if !expanded {
+                    if let Some(ref tag) = hidden_tag {
+                        buffer.remove_tag(tag, &line_iter, &line_end_iter);
+                    }
+                    if let Some(ref tag) = masked_tag {
+                        buffer.remove_tag(tag, &line_iter, &line_end_iter);
+                    }
+                    let line_text = if run_end > run_cursor {
+                        Some(buffer.text(&line_iter, &line_end_iter, true))
+                    } else {
+                        None
+                    };
+                    let plan = line_text.as_deref().map(|txt| {
+                        let p = analyze_line_live_preview(line_start, txt, line_runs);
+                        apply_line_plan_tags(
+                            buffer,
+                            &line_iter,
+                            line_start,
+                            &p,
+                            hidden_tag.as_ref(),
+                            masked_tag.as_ref(),
+                        );
+                        p
+                    });
+                    if let Some(ref view) = view_opt {
+                        let txt_ref = line_text
+                            .as_deref()
+                            .map(std::borrow::Cow::Borrowed)
+                            .unwrap_or_else(|| {
+                                std::borrow::Cow::Owned(
+                                    buffer.text(&line_iter, &line_end_iter, true).to_string(),
+                                )
+                            });
+                        let q_px = compute_edit_line_hang_px(
+                            view,
+                            line_start,
+                            txt_ref.as_ref(),
+                            line_runs,
+                            false,
+                            plan.as_ref(),
+                            col_w,
+                            prefix_width_cache,
+                            max_cached_prefix_w,
+                        );
+                        let hang_tag = get_or_create_hang_tag(buffer, hang_pool, q_px);
+                        apply_hang_tag_to_line(buffer, &line_iter, &line_end_iter, hang_tag.as_ref());
+                    }
+                } else if let Some(ref view) = view_opt {
                     let line_text = buffer.text(&line_iter, &line_end_iter, true);
-                    let plan = analyze_line_live_preview(
+                    let q_px = compute_edit_line_hang_px(
+                        view,
                         line_start,
                         line_text.as_str(),
-                        &runs[run_cursor..run_end],
+                        line_runs,
+                        true,
+                        None,
+                        col_w,
+                        prefix_width_cache,
+                        max_cached_prefix_w,
                     );
-                    apply_line_plan_tags(
-                        buffer,
-                        &line_iter,
-                        line_start,
-                        &plan,
-                        hidden_tag.as_ref(),
-                        masked_tag.as_ref(),
-                    );
+                    let hang_tag = get_or_create_hang_tag(buffer, hang_pool, q_px);
+                    apply_hang_tag_to_line(buffer, &line_iter, &line_end_iter, hang_tag.as_ref());
                 }
+            } else if !owned {
+                apply_hang_tag_to_line(buffer, &line_iter, &line_end_iter, None);
             }
 
             if line_idx < f1 && !line_iter.forward_line() {
                 break;
             }
+        }
+    }
+
+    fn on_column_width_maybe_changed(inner: &Rc<LivePreviewInner>) {
+        let Some(view) = inner.view.upgrade() else {
+            return;
+        };
+        let col_w = current_edit_column_width(&view);
+        let needs_refresh = {
+            let mut st = inner.state.borrow_mut();
+            let prev = st.last_col_w;
+            if !st.enabled || !st.folded_any || (col_w - prev).abs() < 8 {
+                false
+            } else {
+                st.last_col_w = col_w;
+                let prev_cap = (f64::from(prev.max(120)) * 0.45).round() as i32;
+                let next_cap = (f64::from(col_w.max(120)) * 0.45).round() as i32;
+                st.max_cached_prefix_w > prev_cap.min(next_cap)
+            }
+        };
+        if needs_refresh && let Some(buffer) = inner.buffer.upgrade() {
+            let total_lines = buffer.line_count().max(1) as usize;
+            Self::refresh_hang_all_lines(inner, &buffer, 0, total_lines - 1);
+        }
+    }
+
+    fn refresh_hang_all_lines(
+        inner: &Rc<LivePreviewInner>,
+        buffer: &gtk4::TextBuffer,
+        first_line: usize,
+        last_line: usize,
+    ) {
+        let Some(view) = inner.view.upgrade() else {
+            return;
+        };
+        let total_lines = buffer.line_count().max(1) as usize;
+        let f0 = first_line.min(total_lines - 1);
+        let f1 = last_line.min(total_lines - 1);
+        if f1 < f0 {
+            return;
+        }
+        let Some(mut line_iter) = buffer.iter_at_line(f0 as i32) else {
+            return;
+        };
+        let col_w = current_edit_column_width(&view);
+        let mut st = inner.state.borrow_mut();
+        st.last_col_w = col_w;
+        let LivePreviewState {
+            active_lines,
+            find_exposed,
+            ref runs,
+            ref owned_block_ranges,
+            ref mut hang_pool,
+            ref mut prefix_width_cache,
+            ref mut max_cached_prefix_w,
+            ..
+        } = *st;
+        let first_char = line_iter.offset().max(0) as usize;
+        let mut run_cursor = runs.partition_point(|&(_, e, _)| e <= first_char);
+
+        for line_idx in f0..=f1 {
+            let line_start = line_iter.offset().max(0) as usize;
+            let mut line_end_iter = line_iter;
+            if !line_end_iter.ends_line() {
+                let _ = line_end_iter.forward_to_line_end();
+            }
+            let line_end = line_end_iter.offset().max(0) as usize;
+            while run_cursor < runs.len() && runs[run_cursor].1 <= line_start {
+                run_cursor += 1;
+            }
+            let mut run_end = run_cursor;
+            while run_end < runs.len() && runs[run_end].0 < line_end {
+                run_end += 1;
+            }
+            if !is_line_in_ranges(line_idx, owned_block_ranges) {
+                if line_end > line_start {
+                    let line_text = buffer.text(&line_iter, &line_end_iter, true);
+                    let line_runs = &runs[run_cursor..run_end];
+                    let expanded = is_line_expanded(line_idx, active_lines, find_exposed);
+                    let plan = if !expanded {
+                        Some(analyze_line_live_preview(
+                            line_start,
+                            line_text.as_str(),
+                            line_runs,
+                        ))
+                    } else {
+                        None
+                    };
+                    let q_px = compute_edit_line_hang_px(
+                        &view,
+                        line_start,
+                        line_text.as_str(),
+                        line_runs,
+                        expanded,
+                        plan.as_ref(),
+                        col_w,
+                        prefix_width_cache,
+                        max_cached_prefix_w,
+                    );
+                    let hang_tag = get_or_create_hang_tag(buffer, hang_pool, q_px);
+                    apply_hang_tag_to_line(buffer, &line_iter, &line_end_iter, hang_tag.as_ref());
+                } else {
+                    apply_hang_tag_to_line(buffer, &line_iter, &line_end_iter, None);
+                }
+            }
+            if line_idx < f1 && !line_iter.forward_line() {
+                break;
+            }
+        }
+    }
+
+    fn sync_hang_single_line(
+        inner: &Rc<LivePreviewInner>,
+        buffer: &gtk4::TextBuffer,
+        line_idx: usize,
+        expanded: bool,
+        plan_hint: Option<&LinePreviewPlan>,
+    ) {
+        let Some(view) = inner.view.upgrade() else {
+            return;
+        };
+        let Some(line_start_iter) = buffer.iter_at_line(line_idx as i32) else {
+            return;
+        };
+        let (line_start, line_end_iter, line_text) =
+            line_text_without_newline(buffer, &line_start_iter);
+        if line_text.is_empty() {
+            apply_hang_tag_to_line(buffer, &line_start_iter, &line_end_iter, None);
+            return;
+        }
+        let col_w = current_edit_column_width(&view);
+        let line_end = line_start + line_text.chars().count();
+        let mut st = inner.state.borrow_mut();
+        if is_line_in_ranges(line_idx, &st.owned_block_ranges) {
+            return;
+        }
+        let LivePreviewState {
+            ref runs,
+            ref mut hang_pool,
+            ref mut prefix_width_cache,
+            ref mut max_cached_prefix_w,
+            ..
+        } = *st;
+        let line_runs = runs_for_line(runs, line_start, line_end);
+        let owned_plan;
+        let plan_ref = if expanded {
+            None
+        } else if let Some(hint) = plan_hint {
+            Some(hint)
+        } else {
+            owned_plan = analyze_line_live_preview(line_start, &line_text, line_runs);
+            Some(&owned_plan)
+        };
+        let q_px = compute_edit_line_hang_px(
+            &view,
+            line_start,
+            &line_text,
+            line_runs,
+            expanded,
+            plan_ref,
+            col_w,
+            prefix_width_cache,
+            max_cached_prefix_w,
+        );
+        let hang_tag = get_or_create_hang_tag(buffer, hang_pool, q_px);
+        apply_hang_tag_to_line(buffer, &line_start_iter, &line_end_iter, hang_tag.as_ref());
+    }
+}
+
+fn current_edit_column_width(view: &gtk4::TextView) -> i32 {
+    let vw = view.width();
+    if vw > 0 {
+        (vw - view.left_margin().max(0) - view.right_margin().max(0)).max(120)
+    } else {
+        720
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_edit_line_hang_px(
+    view: &gtk4::TextView,
+    line_start: usize,
+    line_text: &str,
+    line_runs: &[(usize, usize, u32)],
+    expanded: bool,
+    plan: Option<&LinePreviewPlan>,
+    col_w: i32,
+    width_cache: &mut PrefixWidthCache,
+    max_cached_prefix_w: &mut i32,
+) -> i32 {
+    if line_text.is_empty()
+        || line_runs
+            .iter()
+            .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
+    {
+        return 0;
+    }
+    let Some(parsed) = parse_list_line(line_text) else {
+        return 0;
+    };
+    let raw_prefix = &line_text[..parsed.content_byte_start];
+    if raw_prefix.is_empty() {
+        return 0;
+    }
+    let is_task = matches!(parsed.kind, ListMarkerKind::Task { .. });
+
+    let (visible_prefix, semibold_span) = if let Some(plan) = plan.filter(|_| !expanded) {
+        let hidden_ranges = &plan.hidden_ranges;
+        let mut vis = String::with_capacity(raw_prefix.len());
+        let mut semi_start: Option<usize> = None;
+        let mut semi_end: Option<usize> = None;
+        for (ci, (_, ch)) in raw_prefix.char_indices().enumerate() {
+            let abs_char = line_start + ci;
+            if hidden_ranges
+                .iter()
+                .any(|&(hs, he)| abs_char >= hs && abs_char < he)
+            {
+                continue;
+            }
+            let b0 = vis.len();
+            vis.push(ch);
+            if is_task {
+                if ch == '[' && semi_start.is_none() {
+                    semi_start = Some(b0);
+                } else if ch == ']' && semi_start.is_some() && semi_end.is_none() {
+                    semi_end = Some(vis.len());
+                }
+            }
+        }
+        let semi = semi_start.zip(semi_end);
+        (vis, semi)
+    } else {
+        let semi = if is_task {
+            raw_prefix
+                .find('[')
+                .and_then(|s| raw_prefix[s..].find(']').map(|rel| (s, s + rel + 1)))
+        } else {
+            None
+        };
+        (raw_prefix.to_string(), semi)
+    };
+
+    if visible_prefix.is_empty() {
+        return 0;
+    }
+
+    let key = (visible_prefix, semibold_span);
+    let raw_w = if let Some(&cached) = width_cache.get(&key) {
+        cached
+    } else {
+        let measured = measure_prefix_width_px(view, &key.0, key.1, true);
+        if width_cache.len() >= MAX_PREFIX_WIDTH_CACHE {
+            width_cache.clear();
+        }
+        width_cache.insert(key, measured);
+        *max_cached_prefix_w = (*max_cached_prefix_w).max(measured);
+        measured
+    };
+
+    quantize_edit_hang_px(raw_w, col_w)
+}
+
+fn get_or_create_hang_tag(
+    buffer: &gtk4::TextBuffer,
+    pool: &mut HashMap<i32, gtk4::TextTag>,
+    q_px: i32,
+) -> Option<gtk4::TextTag> {
+    if q_px <= 0 {
+        return None;
+    }
+    if let Some(tag) = pool.get(&q_px) {
+        return Some(tag.clone());
+    }
+    if pool.len() >= MAX_HANG_TAG_POOL {
+        return pool
+            .iter()
+            .min_by_key(|&(&k, _)| (k - q_px).abs())
+            .map(|(_, tag)| tag.clone());
+    }
+    let name = format!("live_hang_{q_px}");
+    let table = buffer.tag_table();
+    let tag = if let Some(existing) = table.lookup(&name) {
+        existing
+    } else {
+        // 严守 F03：live_hang_<px> 仅设置负值 indent，严禁设置任何 left_margin / right_margin。
+        let created = gtk4::TextTag::builder().name(&name).indent(-q_px).build();
+        table.add(&created);
+        created
+    };
+    pool.insert(q_px, tag.clone());
+    Some(tag)
+}
+
+fn apply_hang_tag_to_line(
+    buffer: &gtk4::TextBuffer,
+    line_start_iter: &gtk4::TextIter,
+    line_end_iter: &gtk4::TextIter,
+    desired_tag: Option<&gtk4::TextTag>,
+) {
+    let mut already_exact = false;
+    let mut stale: Vec<gtk4::TextTag> = Vec::new();
+    for tag in line_start_iter.tags() {
+        if tag.name().is_some_and(|n| n.starts_with("live_hang_")) {
+            if desired_tag.is_some_and(|d| d == &tag) {
+                already_exact = true;
+            } else {
+                stale.push(tag);
+            }
+        }
+    }
+    for tag in stale {
+        buffer.remove_tag(&tag, line_start_iter, line_end_iter);
+    }
+    if let Some(tag) = desired_tag
+        && !already_exact
+    {
+        if line_end_iter.offset() > line_start_iter.offset() {
+            buffer.apply_tag(tag, line_start_iter, line_end_iter);
+        } else if !line_end_iter.is_end() {
+            let mut next = *line_start_iter;
+            let _ = next.forward_char();
+            buffer.apply_tag(tag, line_start_iter, &next);
         }
     }
 }
@@ -1847,6 +2338,11 @@ pub(crate) mod tests {
             return;
         }
         static WORKER: OnceLock<Option<mpsc::Sender<GtkTestJob>>> = OnceLock::new();
+        if WORKER.get().is_none() && gtk4::is_initialized_main_thread() {
+            f();
+            eprintln!("PASS [non-skipped]: {name}");
+            return;
+        }
         if WORKER.get().is_none() && gtk4::is_initialized() && !gtk4::is_initialized_main_thread() {
             // 若同进程内更早的非 Live Preview 测试已在一次性 libtest 线程初始化过 GTK，避免跨线程崩溃。
             if !ensure_gtk_test_thread() {
@@ -2704,5 +3200,195 @@ pub(crate) mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn live_preview_11_list_hanging_indent_active_inactive_tabs_and_f03_zero_margins() {
+        run_on_gtk_test_thread(
+            "live_preview_11_list_hanging_indent_active_inactive_tabs_and_f03_zero_margins",
+            || {
+                crate::platform::style::install_css();
+                crate::platform::style::update_editor_font_size_css(15.0);
+
+                let text = concat!(
+                    "# 标题\n",
+                    "- 一级无序列表超长折行验证内容：用来测试编辑态非活动行与活动行在超长内容自动折行后第二行像素级左对齐首行正文起点。\n",
+                    "\t- Tab 缩进二级列表超长折行验证内容：验证紧凑 TabArray 制表位下折行第二行与首行正文起点精确对齐。\n",
+                    "12. 有序列表超长折行验证内容：确保两位数字前缀在编辑态自动折行之后第二行与首行正文起点像素级左对齐。\n",
+                    "- [ ] 任务列表超长折行验证内容：确保任务复选框在非活动态与活动态之间切换时第二行都能像素级对齐首行正文起点。\n",
+                    "末尾普通段落。\n"
+                );
+
+                let table = create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_enable_undo(true);
+                buffer.set_text(text);
+                buffer.set_enable_undo(false);
+                buffer.set_enable_undo(true);
+
+                // 先制造一条用户可撤销编辑，验证悬挂缩进与切行绝不清空原生撤销栈
+                buffer.begin_user_action();
+                let mut end_it = buffer.end_iter();
+                buffer.insert(&mut end_it, "\n");
+                buffer.end_user_action();
+                assert!(buffer.can_undo());
+
+                let full_now = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                let runs = kernel_runs_for_markdown("HangTest.md", &full_now);
+
+                let view = gtk4::TextView::builder()
+                    .buffer(&buffer)
+                    .wrap_mode(gtk4::WrapMode::WordChar)
+                    .left_margin(24)
+                    .right_margin(24)
+                    .build();
+                view.add_css_class("hortus-note-view");
+                let scrolled = gtk4::ScrolledWindow::builder()
+                    .hexpand(true)
+                    .vexpand(true)
+                    .child(&view)
+                    .build();
+                let overlay = gtk4::Overlay::new();
+                overlay.set_child(Some(&scrolled));
+                let area = gtk4::DrawingArea::new();
+                area.set_can_target(false);
+                area.set_focusable(false);
+                overlay.add_overlay(&area);
+
+                let ctrl = LivePreviewController::new();
+                ctrl.bind(&view, &buffer, &area, &scrolled);
+                ctrl.refresh_typography(15.0);
+                ctrl.set_runs(&runs);
+                ctrl.set_enabled(true);
+
+                // 校验紧凑制表位 >= 12 级
+                let tabs = view.tabs().expect("edit_view must configure TabArray");
+                assert!(tabs.size() >= 12);
+
+                let win = gtk4::Window::builder()
+                    .default_width(500)
+                    .default_height(640)
+                    .child(&overlay)
+                    .build();
+                win.present();
+                let ctx = glib::MainContext::default();
+                let pump = |rounds: usize| {
+                    for _ in 0..rounds {
+                        while ctx.pending() {
+                            ctx.iteration(false);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                };
+                pump(25);
+
+                let assert_wrapped_aligned = |needle: &str, mode_label: &str| {
+                    let b = full_now.find(needle).unwrap();
+                    let content_off = full_now[..b].chars().count() as i32;
+                    let content_it = buffer.iter_at_offset(content_off);
+                    let content_rect = view.iter_location(&content_it);
+                    let mut scan = content_it;
+                    let mut wrapped_x = None;
+                    while !scan.ends_line() && scan.forward_char() {
+                        let r = view.iter_location(&scan);
+                        if r.y() > content_rect.y() + 4 {
+                            wrapped_x = Some(r.x());
+                            break;
+                        }
+                    }
+                    let line2_x = wrapped_x.unwrap_or_else(|| {
+                        panic!("expected '{needle}' ({mode_label}) to wrap onto line 2")
+                    });
+                    assert!(
+                        (line2_x - content_rect.x()).abs() <= 2,
+                        "edit hanging indent mismatch for '{needle}' ({mode_label}): line1_x={}, line2_x={line2_x}",
+                        content_rect.x()
+                    );
+                };
+
+                // 1. 光标落在末尾段落：四类列表均为非活动态，校验像素级悬挂对齐 <= 2px
+                let tail_iter = buffer.iter_at_line(5).unwrap();
+                buffer.place_cursor(&tail_iter);
+                pump(10);
+                for needle in ["一级无序", "Tab 缩进", "有序列表", "任务列表"] {
+                    assert_wrapped_aligned(needle, "inactive");
+                }
+
+                // 2. 光标依次移入任务列表行与无序列表行：校验活动态动态切换悬挂缩进仍 <= 2px
+                for (line_idx, needle) in [(4, "任务列表"), (1, "一级无序"), (2, "Tab 缩进")] {
+                    let it = buffer.iter_at_line(line_idx).unwrap();
+                    buffer.place_cursor(&it);
+                    pump(10);
+                    assert_wrapped_aligned(needle, "active");
+                }
+
+                // 3. F03 全表严格零左右边距断言（包含所有动态池化 live_hang_* 与 first_line_no_top_pad）
+                let mut found_hang_tag = false;
+                buffer.tag_table().foreach(|tag| {
+                    let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
+                    if name.starts_with("live_hang_") {
+                        found_hang_tag = true;
+                        assert!(tag.indent() < 0, "live_hang tag '{name}' must use negative indent");
+                    }
+                    assert!(
+                        !tag.property::<bool>("left-margin-set"),
+                        "F03 violation: edit tag '{name}' set left_margin"
+                    );
+                    assert!(
+                        !tag.property::<bool>("right-margin-set"),
+                        "F03 violation: edit tag '{name}' set right_margin"
+                    );
+                });
+                assert!(found_hang_tag, "expected pooled live_hang_* tags in edit tag table");
+                assert!(buffer.can_undo(), "live hanging indents must preserve native undo stack");
+
+                ctrl.teardown();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn live_preview_12_one_mib_list_cursor_switch_stays_o1() {
+        run_on_gtk_test_thread("live_preview_12_one_mib_list_cursor_switch_stays_o1", || {
+            let mut text = String::with_capacity(1024 * 1024 + 4096);
+            text.push_str("# 大文档列表性能测试\n\n");
+            let unit = "- [ ] 这是一条用于 1 MiB 编辑态列表悬挂缩进切行性能验证的常规待办条目，包含 **加粗** 与 `code`。\n";
+            while text.len() < 1024 * 1024 {
+                text.push_str(unit);
+            }
+            let runs = kernel_runs_for_markdown("BigList.md", &text);
+            let table = create_edit_tag_table();
+            let buffer = gtk4::TextBuffer::new(Some(&table));
+            buffer.set_text(&text);
+            let view = gtk4::TextView::with_buffer(&buffer);
+            let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+            let area = gtk4::DrawingArea::new();
+
+            let ctrl = LivePreviewController::new();
+            ctrl.bind(&view, &buffer, &area, &scrolled);
+            ctrl.refresh_typography(15.0);
+            ctrl.set_runs(&runs);
+            ctrl.set_enabled(true);
+
+            let total_lines = buffer.line_count().max(1) as usize;
+            let started = std::time::Instant::now();
+            for step in 0..40usize {
+                let target_line = ((step * 173) % total_lines) as i32;
+                let it = buffer.iter_at_line(target_line).unwrap();
+                buffer.place_cursor(&it);
+            }
+            let elapsed_ms = started.elapsed().as_millis();
+            assert!(
+                elapsed_ms < 250,
+                "40 cursor line switches on 1 MiB list doc took {elapsed_ms}ms (expected < 250ms)"
+            );
+            ctrl.teardown();
+        });
     }
 }

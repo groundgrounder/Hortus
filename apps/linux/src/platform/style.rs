@@ -74,7 +74,7 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-note-view {
-    line-height: 1.36;
+    line-height: 1.52;
     background-color: @view_bg_color;
     color: @view_fg_color;
 }
@@ -151,7 +151,7 @@ const BASE_CSS: &str = r#"
 
 .hortus-reading-view,
 .hortus-embedded-reading-view {
-    line-height: 1.40;
+    line-height: 1.58;
     background-color: transparent;
     color: @view_fg_color;
 }
@@ -240,15 +240,24 @@ const BASE_CSS: &str = r#"
     border-radius: 10px;
     border: 1px solid alpha(currentColor, 0.09);
     background-color: alpha(currentColor, 0.015);
+    line-height: 1.28;
 }
 
 .hortus-table-header-cell {
-    border-bottom: 1px solid alpha(currentColor, 0.13);
-    background-color: alpha(currentColor, 0.045);
+    border-bottom: 1px solid alpha(currentColor, 0.16);
+    background-color: alpha(currentColor, 0.055);
 }
 
 .hortus-table-body-cell {
     border-bottom: 1px solid alpha(currentColor, 0.065);
+}
+
+.hortus-table-row-even {
+    background-color: alpha(currentColor, 0.024);
+}
+
+.hortus-table-last-row {
+    border-bottom: none;
 }
 
 .hortus-table-cell-text {
@@ -602,8 +611,9 @@ thread_local! {
 fn format_font_css(font_size_px: f64) -> String {
     let px = font_size_px.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
     let code_px = (px * 0.94).max(11.0);
+    let table_px = (px * 0.93).max(11.0);
     format!(
-        ".hortus-note-view, .hortus-reading-view, .hortus-embedded-reading-view {{ font-size: {px:.1}px; }}\n.hortus-code-view {{ font-size: {code_px:.1}px; }}\n"
+        ".hortus-note-view, .hortus-reading-view, .hortus-embedded-reading-view {{ font-size: {px:.1}px; }}\n.hortus-code-view {{ font-size: {code_px:.1}px; }}\n.hortus-table-wrap {{ font-size: {table_px:.1}px; }}\n"
     )
 }
 
@@ -927,7 +937,16 @@ pub fn apply_tag_table_theme(table: &gtk4::TextTagTable, is_dark: bool) {
     apply_tag_table_theme_with(table, is_dark, ctx.accent, ctx.high_contrast);
 }
 
-pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextTagTable {
+pub fn create_tag_table_for_mode_with_font(
+    is_dark: bool,
+    is_reading: bool,
+    font_size: f64,
+    embedded: bool,
+) -> gtk4::TextTagTable {
+    use crate::platform::typography::{
+        heading_metrics, reading_callout_margins, reading_quote_margins,
+    };
+
     let table = gtk4::TextTagTable::new();
 
     // 块级/引用容器标签必须先于行内高亮与链接标签加入，确保链接蓝、查找高亮等覆盖引用灰。
@@ -946,21 +965,23 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
             .build(),
     );
     if is_reading {
+        let (c_left, c_right, c_above, c_below) = reading_callout_margins(font_size, embedded);
+        let (q_left, q_above, q_below) = reading_quote_margins(font_size, embedded);
         table.add(
             &gtk4::TextTag::builder()
                 .name("callout_block")
-                .left_margin(10)
-                .right_margin(10)
-                .pixels_above_lines(3)
-                .pixels_below_lines(3)
+                .left_margin(c_left)
+                .right_margin(c_right)
+                .pixels_above_lines(c_above)
+                .pixels_below_lines(c_below)
                 .build(),
         );
         table.add(
             &gtk4::TextTag::builder()
                 .name("quote_block")
-                .left_margin(16)
-                .pixels_above_lines(2)
-                .pixels_below_lines(2)
+                .left_margin(q_left)
+                .pixels_above_lines(q_above)
+                .pixels_below_lines(q_below)
                 .build(),
         );
     } else {
@@ -972,34 +993,25 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
     table.add(&gtk4::TextTag::builder().name("callout").weight(600).build());
 
     for level in 1u8..=6 {
-        let (scale, above, below) = if is_reading {
-            match level {
-                1 => (1.65, 6, 3),
-                2 => (1.38, 8, 2),
-                3 => (1.20, 6, 2),
-                4 => (1.10, 4, 1),
-                5 => (1.04, 2, 0),
-                _ => (1.0, 2, 0),
-            }
-        } else {
-            match level {
-                1 => (1.56, 2, 3),
-                2 => (1.36, 6, 3),
-                3 => (1.20, 5, 2),
-                4 => (1.10, 3, 1),
-                5 => (1.04, 1, 0),
-                _ => (1.0, 1, 0),
-            }
-        };
+        let m = heading_metrics(level, is_reading, font_size, embedded);
         let tag = gtk4::TextTag::builder()
             .name(format!("h{level}"))
-            .scale(scale)
-            .weight(700)
-            .pixels_above_lines(above)
-            .pixels_below_lines(below)
+            .scale(m.scale)
+            .weight(m.weight)
+            .line_height(m.line_height)
+            .pixels_above_lines(m.above_px)
+            .pixels_below_lines(m.below_px)
             .build();
         table.add(&tag);
     }
+
+    // 高于 h1–h6 的文档首段段前距归零标签：仅设 pixels_above_lines(0)，严禁设任何左右边距（F03）。
+    table.add(
+        &gtk4::TextTag::builder()
+            .name("first_line_no_top_pad")
+            .pixels_above_lines(0)
+            .build(),
+    );
 
     table.add(&gtk4::TextTag::builder().name("marker").build());
     table.add(&gtk4::TextTag::builder().name("strong").weight(700).build());
@@ -1024,7 +1036,7 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
     table.add(
         &gtk4::TextTag::builder()
             .name("blank_line")
-            .scale(0.38)
+            .scale(if is_reading { 0.26 } else { 0.38 })
             .pixels_above_lines(0)
             .pixels_below_lines(0)
             .build(),
@@ -1051,7 +1063,14 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
             .underline(pango::Underline::Single)
             .build(),
     );
-    if !is_reading {
+    if is_reading {
+        table.add(
+            &gtk4::TextTag::builder()
+                .name("reading_list_indent_hidden")
+                .invisible(true)
+                .build(),
+        );
+    } else {
         // 实时预览专用标签：优先级低于 find_match / find_current，严禁设置 left/right_margin（F03）。
         table.add(
             &gtk4::TextTag::builder()
@@ -1076,18 +1095,37 @@ pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextT
 }
 
 #[cfg(test)]
+pub fn create_tag_table_for_mode(is_dark: bool, is_reading: bool) -> gtk4::TextTagTable {
+    create_tag_table_for_mode_with_font(
+        is_dark,
+        is_reading,
+        crate::platform::typography::BASE_FONT_SIZE,
+        false,
+    )
+}
+
+#[cfg(test)]
 pub fn create_tag_table_for_theme(is_dark: bool) -> gtk4::TextTagTable {
     create_tag_table_for_mode(is_dark, true)
 }
 
-pub fn create_reading_tag_table() -> gtk4::TextTagTable {
+pub fn create_reading_tag_table_for_font(font_size: f64, embedded: bool) -> gtk4::TextTagTable {
     let is_dark = adw::is_initialized() && adw::StyleManager::default().is_dark();
-    create_tag_table_for_mode(is_dark, true)
+    create_tag_table_for_mode_with_font(is_dark, true, font_size, embedded)
 }
 
-pub fn create_edit_tag_table() -> gtk4::TextTagTable {
+pub fn create_reading_tag_table() -> gtk4::TextTagTable {
+    create_reading_tag_table_for_font(crate::platform::typography::BASE_FONT_SIZE, false)
+}
+
+pub fn create_edit_tag_table_for_font(font_size: f64) -> gtk4::TextTagTable {
     let is_dark = adw::is_initialized() && adw::StyleManager::default().is_dark();
-    create_tag_table_for_mode(is_dark, false)
+    create_tag_table_for_mode_with_font(is_dark, false, font_size, false)
+}
+
+#[cfg(test)]
+pub fn create_edit_tag_table() -> gtk4::TextTagTable {
+    create_edit_tag_table_for_font(crate::platform::typography::BASE_FONT_SIZE)
 }
 
 #[allow(dead_code)]
@@ -1190,9 +1228,14 @@ mod tests {
             let read_callout = read_tbl.lookup("callout_block").unwrap();
             let read_quote = read_tbl.lookup("quote_block").unwrap();
             assert!(read_callout.property::<bool>("left-margin-set"));
-            assert_eq!(read_callout.left_margin(), 10);
+            assert_eq!(read_callout.left_margin(), 16);
+            assert_eq!(read_callout.right_margin(), 12);
+            assert_eq!(read_callout.pixels_above_lines(), 4);
+            assert_eq!(read_callout.pixels_below_lines(), 5);
             assert!(read_quote.property::<bool>("left-margin-set"));
-            assert_eq!(read_quote.left_margin(), 16);
+            assert_eq!(read_quote.left_margin(), 18);
+            assert_eq!(read_quote.pixels_above_lines(), 4);
+            assert_eq!(read_quote.pixels_below_lines(), 6);
 
             let edit_callout = edit_tbl.lookup("callout_block").unwrap();
             let edit_quote = edit_tbl.lookup("quote_block").unwrap();
@@ -1200,6 +1243,10 @@ mod tests {
             assert!(!edit_callout.property::<bool>("right-margin-set"));
             assert!(!edit_quote.property::<bool>("left-margin-set"));
             assert!(!edit_quote.property::<bool>("right-margin-set"));
+            let edit_first = edit_tbl.lookup("first_line_no_top_pad").unwrap();
+            assert!(!edit_first.property::<bool>("left-margin-set"));
+            assert!(!edit_first.property::<bool>("right-margin-set"));
+            assert!(edit_first.priority() > edit_tbl.lookup("h1").unwrap().priority());
         }
     }
 

@@ -12,7 +12,9 @@ use crate::editor::{
     EditState, FindBar, LinkCompletion, LivePreviewBlocksController, LivePreviewController,
 };
 use crate::knowledge::clear_box;
-use crate::platform::style::{ThemeContext, apply_source_styles_diff_timed, create_edit_tag_table};
+use crate::platform::style::{
+    ThemeContext, apply_source_styles_diff_timed, create_edit_tag_table_for_font,
+};
 use crate::platform::{
     HortusEditHost, HortusReadingViewport, READING_COLUMN_MAX_WIDTH, effective_reading_column_width,
 };
@@ -119,7 +121,8 @@ impl WindowInner {
         }
         content_stack.add_named(&reading_scrolled, Some("reading"));
 
-        let tag_table = create_edit_tag_table();
+        let initial_font_size = services.config.snapshot().font_size;
+        let tag_table = create_edit_tag_table_for_font(initial_font_size);
         let edit_buffer = gtk4::TextBuffer::new(Some(&tag_table));
         edit_buffer.set_enable_undo(true);
         edit_buffer.set_text(crate::i18n::tr(crate::i18n::Key::RenderingReading));
@@ -176,6 +179,7 @@ impl WindowInner {
         edit_overlay.add_overlay(&decoration_area);
         let live_preview = LivePreviewController::new();
         live_preview.bind(&edit_view, &edit_buffer, &decoration_area, &edit_scrolled);
+        live_preview.refresh_typography(initial_font_size);
         let live_preview_blocks = LivePreviewBlocksController::new();
         live_preview_blocks.bind(&edit_view, &edit_buffer, &edit_scrolled, &live_preview);
         live_preview_blocks.bind_host(&edit_host);

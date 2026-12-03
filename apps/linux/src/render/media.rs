@@ -582,6 +582,12 @@ pub fn build_table_widget(
             } else {
                 "hortus-table-body-cell"
             });
+            if r > 0 && r % 2 == 0 {
+                frame.add_css_class("hortus-table-row-even");
+            }
+            if rows > 0 && r == rows - 1 {
+                frame.add_css_class("hortus-table-last-row");
+            }
             frame.set_hexpand(true);
 
             if is_plain {
@@ -600,10 +606,10 @@ pub fn build_table_widget(
                     2 => gtk4::Justification::Right,
                     _ => gtk4::Justification::Left,
                 });
-                lbl.set_margin_start(6);
-                lbl.set_margin_end(6);
-                lbl.set_margin_top(7);
-                lbl.set_margin_bottom(7);
+                lbl.set_margin_start(10);
+                lbl.set_margin_end(10);
+                lbl.set_margin_top(8);
+                lbl.set_margin_bottom(8);
                 lbl.set_size_request(col_w.round() as i32, -1);
                 lbl.add_css_class("hortus-table-cell-text");
                 if is_header {
@@ -655,17 +661,17 @@ pub fn build_table_widget(
                     2 => gtk4::Justification::Right,
                     _ => gtk4::Justification::Left,
                 })
-                .left_margin(6)
-                .right_margin(6)
-                .top_margin(7)
-                .bottom_margin(7)
+                .left_margin(10)
+                .right_margin(10)
+                .top_margin(8)
+                .bottom_margin(8)
                 .build();
             tv.add_css_class("hortus-table-cell-text");
             if is_header {
                 tv.add_css_class("hortus-table-header");
             }
-            // 保证最小高度大于上下边距之和（14px），防止 GTK4 视口内高为 0 时跳过首帧异步排版校验
-            tv.set_size_request(col_w.round() as i32, 28);
+            // 保证最小高度 >= 30px 且大于上下边距之和（16px），并补足左右内边距 20px 以免文本区比内核列宽偏窄
+            tv.set_size_request((col_w + 20.0).round() as i32, 32);
 
             for math_item in cell_math_list {
                 let cs = cell_mapper.utf16_to_char(math_item.block.display_start as usize);
@@ -968,5 +974,110 @@ mod tests {
         assert!(cache.total_bytes <= 64 * 1024 * 1024);
         assert!(cache.get(&mk_key(0, 10)).is_none());
         assert_eq!(cache.get(&mk_key(4, 10)).as_deref(), Some("big-4"));
+    }
+
+    #[test]
+    fn table_widget_applies_zebra_last_row_classes_and_rich_min_height() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "table_widget_applies_zebra_last_row_classes_and_rich_min_height",
+            || {
+                let make_plain = |t: &str| LocalTableCell {
+                    source: t.into(),
+                    text: t.into(),
+                    runs: Vec::new(),
+                    math: Vec::new(),
+                };
+                let rich_cell = LocalTableCell {
+                    source: "**加粗** 单元格".into(),
+                    text: "加粗 单元格".into(),
+                    runs: vec![LocalMediaRun {
+                        start: 0,
+                        length: 2,
+                        mask: 2,
+                    }],
+                    math: Vec::new(),
+                };
+                let block = LocalMediaBlock {
+                    block_id: 1,
+                    source_start: 0,
+                    source_length: 100,
+                    display_start: 0,
+                    display_length: 1,
+                    columns: vec![120.0, 140.0],
+                    alignments: vec![0, 0],
+                    cells: vec![
+                        make_plain("列 A"),
+                        make_plain("列 B"),
+                        make_plain("行 1"),
+                        rich_cell,
+                        make_plain("行 2"),
+                        make_plain("斑马纹"),
+                        make_plain("行 3"),
+                        make_plain("末行"),
+                    ],
+                    rows: 4,
+                    image_target: String::new(),
+                    image_alt: String::new(),
+                    image_path: String::new(),
+                    image_reason: String::new(),
+                    image_wiki: false,
+                    image_width: None,
+                };
+                let media = PreparedMedia {
+                    block,
+                    texture: None,
+                    image_width: 0.0,
+                    reason: String::new(),
+                    cell_math: vec![Vec::new(); 8],
+                    sanitized_svg_external_refs: 0,
+                    sanitized_svg_scripts: 0,
+                };
+                let tbl = build_table_widget(&media, 600.0, None, None);
+                let scroll = tbl.widget().downcast_ref::<gtk4::ScrolledWindow>().unwrap();
+                let viewport = scroll.child().unwrap();
+                let grid = viewport
+                    .downcast_ref::<gtk4::Grid>()
+                    .cloned()
+                    .or_else(|| {
+                        viewport
+                            .downcast_ref::<gtk4::Viewport>()
+                            .and_then(|vp| vp.child())
+                            .and_then(|c| c.downcast::<gtk4::Grid>().ok())
+                    })
+                    .expect("expected GtkGrid inside table ScrolledWindow");
+
+                for r in 0..4i32 {
+                    for c in 0..2i32 {
+                        let frame = grid.child_at(c, r).expect("missing cell frame");
+                        assert_eq!(frame.has_css_class("hortus-table-header-cell"), r == 0);
+                        assert_eq!(frame.has_css_class("hortus-table-body-cell"), r > 0);
+                        assert_eq!(
+                            frame.has_css_class("hortus-table-row-even"),
+                            r > 0 && r % 2 == 0
+                        );
+                        assert_eq!(frame.has_css_class("hortus-table-last-row"), r == 3);
+                        let inner = frame.first_child().unwrap();
+                        if let Some(lbl) = inner.downcast_ref::<gtk4::Label>() {
+                            assert_eq!(lbl.margin_start(), 10);
+                            assert_eq!(lbl.margin_end(), 10);
+                            assert_eq!(lbl.margin_top(), 8);
+                            assert_eq!(lbl.margin_bottom(), 8);
+                        } else if let Some(tv) = inner.downcast_ref::<gtk4::TextView>() {
+                            assert_eq!(tv.left_margin(), 10);
+                            assert_eq!(tv.right_margin(), 10);
+                            assert_eq!(tv.top_margin(), 8);
+                            assert_eq!(tv.bottom_margin(), 8);
+                            assert!(
+                                tv.size_request().1 >= 30,
+                                "rich table cell min_height must be >= 30, got {}",
+                                tv.size_request().1
+                            );
+                        } else {
+                            panic!("unexpected table cell child widget");
+                        }
+                    }
+                }
+            },
+        );
     }
 }
