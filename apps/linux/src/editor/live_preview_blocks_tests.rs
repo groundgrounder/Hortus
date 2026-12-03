@@ -116,6 +116,7 @@ struct TestBlockHarness {
     live_preview: LivePreviewController,
     blocks: LivePreviewBlocksController,
     core: Arc<WorkspaceCore>,
+    handle: Arc<hortus_ffi::VaultHandle>,
     session: Arc<hortus_ffi::DocumentSession>,
     diagram_engine: Arc<DiagramEngine>,
     math_service: Arc<MathRenderService>,
@@ -139,6 +140,8 @@ impl TestBlockHarness {
         )
         .unwrap();
         let vault_root = vault_dir.to_string_lossy().into_owned();
+        let handle = core.open_vault(vault_root.clone()).unwrap();
+        handle.update_search_index(vec![note_rel.to_string(), "OtherNote.md".into()], vec![]);
         let session = core
             .open_document(vault_root.clone(), note_rel.to_string())
             .unwrap();
@@ -227,6 +230,7 @@ impl TestBlockHarness {
             live_preview,
             blocks,
             core,
+            handle,
             session,
             diagram_engine,
             math_service,
@@ -245,6 +249,7 @@ impl TestBlockHarness {
             vault_root: self.vault_root.clone(),
             session: Arc::clone(&self.session),
             core: Arc::clone(&self.core),
+            handle: Some(Arc::clone(&self.handle)),
             diagram_engine: Arc::clone(&self.diagram_engine),
             math_service: Arc::clone(&self.math_service),
             content_width: col_w,
@@ -254,10 +259,12 @@ impl TestBlockHarness {
             accent_rgba_bits: accent_rgba_bits(ThemeContext::current().accent),
         };
         // 真实工作线程后台准备，验证零主线程阻塞
-        let payload = std::thread::spawn(move || prepare_edit_blocks_bg(&req))
+        let mut payload = std::thread::spawn(move || prepare_edit_blocks_bg(&req))
             .join()
             .unwrap()
             .unwrap();
+        self.live_preview
+            .set_inline_math(std::mem::take(&mut payload.inline_math));
         self.blocks.apply_prepared_blocks(payload);
         pump_gtk(80);
         self.blocks.reposition_now();
@@ -561,11 +568,18 @@ fn live_preview_blocks_05_mmd_file_and_inline_mixed_image_and_embed_exemptions()
             assert_eq!(mmd_visible, mmd_src);
             h_mmd.teardown_all();
 
-            // 2. 同行混排图片与笔记嵌入豁免；独立本地图片与独立远程零联网图片占位正常块级渲染
+            // 2. 同行混排图片、同行混排嵌入与 YAML Frontmatter 严格豁免；
+            //    独立行 `![[OtherNote]]` 正确渲染为原生 `EmbedCard`，独立本地/远程图片正常块级渲染
             let mixed_md = "\
+---
+title: 豁免与嵌入边界
+---
+
 # 图片与嵌入豁免验证
 
 同行正文前 ![行内图](sample.png) 同行正文后
+
+前文 ![[OtherNote]] 后文
 
 ![[OtherNote]]
 
@@ -577,41 +591,64 @@ fn live_preview_blocks_05_mmd_file_and_inline_mixed_image_and_embed_exemptions()
             let snaps = h_mix.blocks.debug_snapshots();
             assert_eq!(
                 snaps.len(),
-                2,
-                "only standalone local + standalone remote image should render as blocks: {snaps:?}"
+                3,
+                "standalone embed + standalone local + standalone remote image should render as blocks: {snaps:?}"
             );
-            assert!(snaps.iter().all(|s| s.kind == EditBlockKind::Image));
-            // 第 2 行（同行混排）与第 4 行（笔记嵌入）不得被任何块接管
-            assert!(snaps.iter().all(|s| s.first_line != 2 && s.first_line != 4));
-            let line2_start = h_mix.buffer.iter_at_line(2).unwrap();
-            let mut line2_end = line2_start;
-            let _ = line2_end.forward_to_line_end();
             assert_eq!(
-                h_mix.buffer.text(&line2_start, &line2_end, false).as_str(),
+                snaps.iter().map(|s| s.kind).collect::<Vec<_>>(),
+                vec![
+                    EditBlockKind::Embed,
+                    EditBlockKind::Image,
+                    EditBlockKind::Image,
+                ]
+            );
+            // Frontmatter（0..=2）、同行混排图片（6）与同行混排嵌入（8）不得被任何块接管
+            assert!(
+                snaps
+                    .iter()
+                    .all(|s| s.first_line > 2 && s.first_line != 6 && s.first_line != 8)
+            );
+            for fm_line in 0..=2 {
+                let s = h_mix.buffer.iter_at_line(fm_line).unwrap();
+                let mut e = s;
+                let _ = e.forward_to_line_end();
+                assert_eq!(
+                    h_mix.buffer.text(&s, &e, false).as_str(),
+                    h_mix.buffer.text(&s, &e, true).as_str(),
+                    "YAML frontmatter line {fm_line} must stay raw source"
+                );
+            }
+            let line6_start = h_mix.buffer.iter_at_line(6).unwrap();
+            let mut line6_end = line6_start;
+            let _ = line6_end.forward_to_line_end();
+            assert_eq!(
+                h_mix.buffer.text(&line6_start, &line6_end, false).as_str(),
                 "同行正文前 ![行内图](sample.png) 同行正文后"
             );
-            let line4_start = h_mix.buffer.iter_at_line(4).unwrap();
-            let mut line4_end = line4_start;
-            let _ = line4_end.forward_to_line_end();
+            let line8_start = h_mix.buffer.iter_at_line(8).unwrap();
+            let mut line8_end = line8_start;
+            let _ = line8_end.forward_to_line_end();
             assert_eq!(
-                h_mix.buffer.text(&line4_start, &line4_end, false).as_str(),
-                "![[OtherNote]]"
+                h_mix.buffer.text(&line8_start, &line8_end, false).as_str(),
+                "前文 ![[OtherNote]] 后文"
             );
+            assert!(snaps[0].folded && snaps[0].mounted);
+            assert_eq!(h_mix.blocks.embed_cards().len(), 1);
 
             // 3. preedit_active == true 时移出已展开块不触发新折叠
-            let img_line = snaps[0].first_line;
+            let img_line = snaps[1].first_line;
             h_mix.place_cursor_on_line(img_line);
-            assert!(!h_mix.blocks.debug_snapshots()[0].folded);
+            assert!(!h_mix.blocks.debug_snapshots()[1].folded);
             h_mix.live_preview.set_preedit_active(true);
             h_mix.place_cursor_on_line(0);
             assert!(
-                !h_mix.blocks.debug_snapshots()[0].folded,
+                !h_mix.blocks.debug_snapshots()[1].folded,
                 "preedit_active must not trigger new block folding"
             );
             h_mix.live_preview.set_preedit_active(false);
             pump_gtk(40);
             assert!(
-                h_mix.blocks.debug_snapshots()[0].folded,
+                h_mix.blocks.debug_snapshots()[1].folded,
                 "ending preedit must restore block folding"
             );
 
@@ -914,6 +951,293 @@ fn live_preview_blocks_09_fenced_code_block_cards_lifecycle_theme_and_exemptions
                 assert!(
                     w.upgrade().is_none(),
                     "CodeBlockCard[{idx}] leaked reference cycle after teardown"
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn live_preview_blocks_10_standalone_embed_cards_lifecycle_theme_resize_and_zero_cycles() {
+    run_on_gtk_test_thread(
+        "live_preview_blocks_10_standalone_embed_cards_lifecycle_theme_resize_and_zero_cycles",
+        || {
+            use crate::platform::style::DEFAULT_ACCENT_RGBA;
+
+            let md = concat!(
+                "---\n",
+                "title: 嵌入卡片专项验证\n",
+                "---\n\n",
+                "# 嵌入综合页\n\n",
+                "前文 ![[EmbeddedNote]] 后文\n\n",
+                "![[EmbeddedNote]]\n\n",
+                "![[EmbeddedNote#核心片段]]\n\n",
+                "![[Flow.mmd]]\n\n",
+                "尾段锚点。\n",
+            );
+
+            // 创建含内嵌正文、公式、代码与独立 .mmd 图表的测试库
+            let tmp = tempfile::tempdir().unwrap();
+            let vault_dir = tmp.path().join("vault");
+            std::fs::create_dir_all(&vault_dir).unwrap();
+            std::fs::write(
+                vault_dir.join("EmbeddedNote.md"),
+                concat!(
+                    "# 被嵌入笔记\n\n",
+                    "包含正文、[[OtherNote]] 与行内公式 $a^2 + b^2 = c^2$。\n\n",
+                    "## 核心片段\n\n",
+                    "```rust\n",
+                    "let embedded_ok = true;\n",
+                    "```\n",
+                ),
+            )
+            .unwrap();
+            std::fs::write(vault_dir.join("OtherNote.md"), "# Other\n").unwrap();
+            std::fs::write(
+                vault_dir.join("Flow.mmd"),
+                "flowchart LR\n    Start --> Done\n",
+            )
+            .unwrap();
+            std::fs::write(vault_dir.join("embed-main.md"), md).unwrap();
+
+            let core = WorkspaceCore::in_directories(
+                tmp.path().join("cfg").to_string_lossy().into_owned(),
+                tmp.path().join("cache").to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            let vault_root = vault_dir.to_string_lossy().into_owned();
+            let handle = core.open_vault(vault_root.clone()).unwrap();
+            handle.update_search_index(
+                vec![
+                    "EmbeddedNote.md".into(),
+                    "OtherNote.md".into(),
+                    "Flow.mmd".into(),
+                    "embed-main.md".into(),
+                ],
+                vec![],
+            );
+            let session = core
+                .open_document(vault_root.clone(), "embed-main.md".into())
+                .unwrap();
+            let diagram_engine = DiagramEngine::new().unwrap();
+            let math_service = Arc::new(MathRenderService::new());
+
+            let tag_table = create_tag_table_for_mode(true, false);
+            let buffer = gtk4::TextBuffer::new(Some(&tag_table));
+            buffer.set_enable_undo(false);
+            buffer.set_text(md);
+            buffer.set_enable_undo(true);
+
+            let view = gtk4::TextView::builder()
+                .buffer(&buffer)
+                .editable(true)
+                .cursor_visible(true)
+                .wrap_mode(gtk4::WrapMode::WordChar)
+                .left_margin(64)
+                .right_margin(64)
+                .top_margin(24)
+                .bottom_margin(48)
+                .vexpand(true)
+                .hexpand(true)
+                .build();
+            let scrolled = gtk4::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk4::PolicyType::External)
+                .vscrollbar_policy(gtk4::PolicyType::Automatic)
+                .vexpand(true)
+                .hexpand(true)
+                .child(&view)
+                .build();
+            let host = HortusEditHost::new();
+            host.set_child(Some(&scrolled));
+            host.set_edit_view(Some(&view));
+            let overlay = gtk4::Overlay::new();
+            overlay.set_child(Some(&host));
+            let area = gtk4::DrawingArea::new();
+            area.set_can_target(false);
+            area.set_focusable(false);
+            overlay.add_overlay(&area);
+
+            let live_preview = LivePreviewController::new();
+            live_preview.bind(&view, &buffer, &area, &scrolled);
+            let blocks = LivePreviewBlocksController::new();
+            blocks.bind(&view, &buffer, &scrolled, &live_preview);
+            blocks.bind_host(&host);
+
+            let find = FindBar::new();
+            find.set_on_reveal_match(live_preview.reveal_match_callback());
+            let page_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            page_box.append(find.root());
+            page_box.append(&overlay);
+            let window = gtk4::Window::builder()
+                .default_width(1160)
+                .default_height(920)
+                .child(&page_box)
+                .build();
+            window.present();
+            pump_gtk(60);
+
+            let styles = session.source_styles(u64::MAX, true).unwrap();
+            let mapper = Utf16Mapper::new(md);
+            let mut applied_runs = Vec::new();
+            let _ = apply_source_styles_diff_timed(
+                &buffer,
+                &mapper,
+                &styles.packed_runs,
+                &mut applied_runs,
+            );
+            let end_line = buffer.iter_at_line(buffer.line_count() - 2).unwrap();
+            buffer.place_cursor(&end_line);
+            live_preview.set_runs(&applied_runs);
+            live_preview.set_enabled(true);
+
+            let col_w = blocks.effective_column_width(820.0);
+            let req = PrepareEditBlocksRequest {
+                note_path: "embed-main.md".into(),
+                vault_root,
+                session: Arc::clone(&session),
+                core: Arc::clone(&core),
+                handle: Some(Arc::clone(&handle)),
+                diagram_engine: Arc::clone(&diagram_engine),
+                math_service: Arc::clone(&math_service),
+                content_width: col_w,
+                font_size: 15.0,
+                dark: true,
+                high_contrast: false,
+                accent_rgba_bits: accent_rgba_bits(ThemeContext::current().accent),
+            };
+            let payload = std::thread::spawn(move || prepare_edit_blocks_bg(&req))
+                .join()
+                .unwrap()
+                .unwrap();
+            blocks.apply_prepared_blocks(payload);
+            pump_gtk(80);
+            blocks.reposition_now();
+            pump_gtk(40);
+
+            // 1. 仅 3 条独立行嵌入折叠为 EmbedCard，同行混排与 Frontmatter 严格豁免
+            let snaps = blocks.debug_snapshots();
+            assert_eq!(
+                snaps.len(),
+                3,
+                "expected 3 standalone EmbedCards (note, note#heading, diagram.mmd): {snaps:?}"
+            );
+            assert!(snaps.iter().all(|s| s.kind == EditBlockKind::Embed && s.folded && s.mounted));
+            assert_eq!(count_visible_slot_children(&view), 3);
+
+            // 验证零 U+FFFC 与零 edit_buffer 改动
+            let raw_buf = buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                .to_string();
+            assert_eq!(raw_buf, md);
+            assert!(!raw_buf.contains('\u{fffc}'));
+            // 同行混排 `前文 ![[EmbeddedNote]] 后文`（行 6）保持原样可见
+            let l6s = buffer.iter_at_line(6).unwrap();
+            let mut l6e = l6s;
+            let _ = l6e.forward_to_line_end();
+            assert_eq!(buffer.text(&l6s, &l6e, false).as_str(), "前文 ![[EmbeddedNote]] 后文");
+
+            // 2. 验证内嵌卡片 CSS 类与主题切换刷新
+            let embeds = blocks.embed_cards();
+            assert_eq!(embeds.len(), 3);
+            assert!(embeds[0].widget().has_css_class("hortus-embed-card"));
+            let inner_bufs = embeds[0].embedded_text_buffers();
+            assert!(
+                !inner_bufs.is_empty(),
+                "note embed card must contain embedded reading TextBuffer"
+            );
+            let link_tag = inner_bufs[0].tag_table().lookup("link").unwrap();
+            blocks.apply_theme(ThemeContext {
+                is_dark: false,
+                high_contrast: false,
+                accent: DEFAULT_ACCENT_RGBA,
+            });
+            let light_link = link_tag.foreground_rgba().unwrap();
+            blocks.apply_theme(ThemeContext {
+                is_dark: true,
+                high_contrast: false,
+                accent: DEFAULT_ACCENT_RGBA,
+            });
+            let dark_link = link_tag.foreground_rgba().unwrap();
+            assert_ne!(
+                light_link, dark_link,
+                "apply_theme must refresh embedded note TextTagTable colors"
+            );
+
+            // 3. 点击编辑按钮、光标移入、FindBar 命中与 Ctrl+A 展开复折
+            assert!(blocks.click_block_edit_button(0));
+            pump_gtk(40);
+            assert!(!blocks.debug_snapshots()[0].folded);
+            assert!(blocks.debug_snapshots()[1].folded && blocks.debug_snapshots()[2].folded);
+            buffer.place_cursor(&buffer.iter_at_line(buffer.line_count() - 2).unwrap());
+            pump_gtk(40);
+            assert!(blocks.debug_snapshots().iter().all(|s| s.folded && s.mounted));
+
+            find.bind(&view, &buffer, true);
+            find.open(false);
+            find.set_query("核心片段");
+            pump_gtk(40);
+            assert!(!blocks.debug_snapshots()[1].folded);
+            find.close();
+            pump_gtk(40);
+            assert!(blocks.debug_snapshots()[1].folded);
+
+            let s0 = buffer.start_iter();
+            let s1 = buffer.end_iter();
+            buffer.select_range(&s0, &s1);
+            pump_gtk(40);
+            assert!(blocks.debug_snapshots().iter().all(|s| !s.folded && !s.mounted));
+            assert_eq!(buffer.text(&s0, &s1, false).as_str(), md);
+            buffer.place_cursor(&buffer.iter_at_line(buffer.line_count() - 2).unwrap());
+            pump_gtk(40);
+            assert!(blocks.debug_snapshots().iter().all(|s| s.folded && s.mounted));
+
+            // 4. 窗口缩放重排传播（含 .mmd 嵌入图表）与边界不重叠验证
+            for width in [1160i32, 700, 1360] {
+                window.set_default_size(width, 920);
+                host.sync_margins_for_width(width);
+                window.queue_resize();
+                pump_gtk(80);
+                blocks.reposition_now();
+                pump_gtk(40);
+                let vw = view.width();
+                let lm = view.left_margin();
+                let rm = view.right_margin();
+                let col = (vw - lm - rm).max(160);
+                let mut prev_bottom: Option<i32> = None;
+                for s in blocks.debug_snapshots() {
+                    let (x, y) = s.pos.expect("embed overlay must be positioned");
+                    assert!(s.size.0 <= col + 1 && x + s.size.0 <= vw - rm + 1);
+                    if let Some(pb) = prev_bottom {
+                        assert!(y >= pb, "embed cards overlapped on width={width}");
+                    }
+                    prev_bottom = Some(y + s.size.1);
+                }
+            }
+
+            // 5. teardown + drop 零循环引用与零残留覆盖层
+            let embed_weaks: Vec<_> = embeds.iter().map(|e| e.widget().downgrade()).collect();
+            drop(embeds);
+            drop(inner_bufs);
+            drop(link_tag);
+            let probe = blocks.downgrade_probe();
+            find.teardown();
+            blocks.teardown();
+            live_preview.teardown();
+            host.clear_timers();
+            window.close();
+            drop(blocks);
+            drop(live_preview);
+            drop(find);
+            drop(view);
+            drop(buffer);
+            drop(host);
+            drop(window);
+            pump_gtk(60);
+            assert_eq!(probe.strong_count(), 0);
+            for (idx, w) in embed_weaks.iter().enumerate() {
+                assert!(
+                    w.upgrade().is_none(),
+                    "EmbedCard[{idx}] leaked reference cycle after teardown"
                 );
             }
         },

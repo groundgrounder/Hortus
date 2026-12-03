@@ -367,15 +367,13 @@ impl WindowInner {
                 clear_box(&reading_slot);
                 reading_slot.append(&surface.root);
                 let updated_headings = prepared.headings.clone();
-                let edit_blocks_payload =
-                    crate::editor::live_preview_blocks::extract_edit_blocks_from_reading(
+                let mut edit_blocks_payload =
+                    crate::editor::live_preview_blocks_sync::extract_edit_preview_from_reading(
                         &prepared,
-                        &services.diagram_engine,
+                        &env,
                         content_width,
-                        font_size,
-                        crate::platform::style::ThemeContext::current(),
                     );
-                let (find_bar, editing_now, live_blocks, edit_rev_matches, old) = {
+                let (find_bar, editing_now, live_preview, live_blocks, edit_rev_matches, old) = {
                     let mut st = win.state.borrow_mut();
                     let Some(tab) =
                         st.tab_by_identity_mut(tab_id, vault_open_gen, Some(&session_id))
@@ -401,12 +399,14 @@ impl WindowInner {
                     (
                         tab.find.clone(),
                         tab.editing,
+                        tab.live_preview.clone(),
                         tab.live_preview_blocks.clone(),
                         rev_ok,
                         (old_reading, old_diagrams),
                     )
                 };
                 if edit_rev_matches {
+                    live_preview.set_inline_math(std::mem::take(&mut edit_blocks_payload.inline_math));
                     live_blocks.apply_prepared_blocks(edit_blocks_payload);
                 }
                 drop(old);

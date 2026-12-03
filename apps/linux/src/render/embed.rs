@@ -4,6 +4,8 @@
 
 //! 嵌入笔记、标题切片与 `.mmd` 图表解析（通过 `EmbedBodyBuilder` 回调解耦，彻底消除 `reading ↔ embed` 循环依赖）。
 
+use crate::platform::style::ThemeContext;
+use crate::render::code_block::CodeBlockCard;
 use crate::render::diagram::{
     DiagramExportKind, DiagramExportMeta, RenderedDiagram, format_diagram_failure,
     render_block_with_engine,
@@ -40,6 +42,7 @@ pub struct EmbedRequest {
     pub math_service: Arc<MathRenderService>,
 }
 
+#[derive(Clone)]
 pub struct PreparedEmbed {
     pub info: EmbedContentInfo,
     pub media: Vec<PreparedMedia>,
@@ -53,10 +56,23 @@ impl EmbedRequest {
     }
 }
 
-/// 嵌入正文回调返回值：控件及嵌套的可重排图表卡片列表。
+/// 嵌入正文回调返回值：控件及嵌套的可重排/可刷新主题子组件列表。
 pub struct EmbedBodyResult {
     pub widget: gtk4::Widget,
     pub diagrams: Vec<DiagramCard>,
+    pub code_cards: Vec<CodeBlockCard>,
+    pub text_views: Vec<(gtk4::TextView, gtk4::TextBuffer)>,
+    pub hr_separators: Vec<gtk4::Separator>,
+    pub nested_embeds: Vec<EmbedCard>,
+}
+
+#[derive(Default)]
+struct EmbedInnerRefs {
+    diagrams: Vec<DiagramCard>,
+    code_cards: Vec<CodeBlockCard>,
+    text_views: Vec<(gtk4::TextView, gtk4::TextBuffer)>,
+    hr_separators: Vec<gtk4::Separator>,
+    nested_embeds: Vec<EmbedCard>,
 }
 
 /// 由 `reading` 层注入的子正文构建回调，避免 `render` 反向依赖 `reading`。
@@ -71,11 +87,12 @@ pub type EmbedBodyBuilder = Rc<
     ) -> EmbedBodyResult,
 >;
 
-/// 原生块级嵌入卡片句柄：支持原地向内传播宽度重排。
+/// 原生块级嵌入卡片句柄：支持原地向内传播宽度重排、主题刷新与标题栏右侧轻量编辑动作按钮。
 #[derive(Clone)]
 pub struct EmbedCard {
     root: gtk4::Widget,
-    diagrams: Rc<RefCell<Vec<DiagramCard>>>,
+    header_row: gtk4::Box,
+    refs: Rc<RefCell<EmbedInnerRefs>>,
 }
 
 impl EmbedCard {
@@ -83,19 +100,65 @@ impl EmbedCard {
         &self.root
     }
 
+    /// 在嵌入卡片标题栏最右侧追加克制的编辑铅笔按钮，不遮挡标题跳转链接。
+    pub fn append_header_action_button(&self, button: &gtk4::Button) {
+        button.add_css_class("hortus-embed-edit-btn");
+        button.set_valign(gtk4::Align::Center);
+        self.header_row.append(button);
+    }
+
     pub fn relayout_to_width(&self, avail_w: f64) {
         let body_w = EmbedRequest::content_width(avail_w);
-        for card in self.diagrams.borrow().iter() {
+        let refs = self.refs.borrow();
+        for card in &refs.diagrams {
             card.relayout_to_width(body_w);
         }
+        for nested in &refs.nested_embeds {
+            nested.relayout_to_width(body_w);
+        }
+    }
+
+    /// 亮/暗/高对比度/强调色变化时原地同步刷新嵌入卡片内部文本标签表、代码块、分隔线与嵌套嵌入。
+    pub fn apply_theme(&self, ctx: ThemeContext) {
+        let refs = self.refs.borrow();
+        for (view, buf) in &refs.text_views {
+            crate::platform::style::apply_tag_table_theme(&buf.tag_table(), ctx.is_dark);
+            view.queue_draw();
+            if let Some(parent) = view.parent() {
+                parent.queue_draw();
+            }
+        }
+        for card in &refs.code_cards {
+            card.apply_theme(ctx);
+        }
+        for sep in &refs.hr_separators {
+            if ctx.high_contrast {
+                sep.add_css_class("hortus-reading-hr-hc");
+            } else {
+                sep.remove_css_class("hortus-reading-hr-hc");
+            }
+        }
+        for nested in &refs.nested_embeds {
+            nested.apply_theme(ctx);
+        }
+        self.root.queue_draw();
+    }
+
+    #[cfg(test)]
+    pub fn embedded_text_buffers(&self) -> Vec<gtk4::TextBuffer> {
+        self.refs
+            .borrow()
+            .text_views
+            .iter()
+            .map(|(_, buf)| buf.clone())
+            .collect()
     }
 
     #[cfg(feature = "automation")]
     pub fn is_relayout_pending(&self) -> bool {
-        self.diagrams
-            .borrow()
-            .iter()
-            .any(DiagramCard::is_relayout_pending)
+        let refs = self.refs.borrow();
+        refs.diagrams.iter().any(DiagramCard::is_relayout_pending)
+            || refs.nested_embeds.iter().any(EmbedCard::is_relayout_pending)
     }
 }
 
@@ -261,11 +324,16 @@ pub fn build_embed_card(
     card.set_hexpand(true);
     card.set_size_request(120, -1);
 
-    let diagrams: Rc<RefCell<Vec<DiagramCard>>> = Rc::new(RefCell::new(Vec::new()));
+    let refs: Rc<RefCell<EmbedInnerRefs>> = Rc::new(RefCell::new(EmbedInnerRefs::default()));
+
+    let header_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    header_row.set_hexpand(true);
+    header_row.set_halign(gtk4::Align::Fill);
 
     let header_btn = gtk4::Button::new();
     header_btn.add_css_class("flat");
     header_btn.add_css_class("hortus-embed-header");
+    header_btn.set_hexpand(true);
     header_btn.set_halign(gtk4::Align::Fill);
 
     let hbox = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -287,7 +355,8 @@ pub fn build_embed_card(
     hbox.append(&icon);
     hbox.append(&title_label);
     header_btn.set_child(Some(&hbox));
-    card.append(&header_btn);
+    header_row.append(&header_btn);
+    card.append(&header_row);
 
     let body_slot = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     card.append(&body_slot);
@@ -302,7 +371,7 @@ pub fn build_embed_card(
             prepared,
             &callbacks,
             &body_builder,
-            &diagrams,
+            &refs,
         );
     } else {
         let loading = gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::EmbedLoading)));
@@ -316,7 +385,7 @@ pub fn build_embed_card(
         let header_weak = header_btn.downgrade();
         let title_weak = title_label.downgrade();
         let icon_weak = icon.downgrade();
-        let diagrams_weak = Rc::downgrade(&diagrams);
+        let refs_weak = Rc::downgrade(&refs);
         glib::MainContext::default().spawn_local(async move {
             let req_job = req_bg.clone();
             let res = gio::spawn_blocking(move || prepare_embed_bg(&req_job))
@@ -335,7 +404,7 @@ pub fn build_embed_card(
             }
             match res {
                 Ok(prepared) => {
-                    if let Some(diagrams_rc) = diagrams_weak.upgrade() {
+                    if let Some(refs_rc) = refs_weak.upgrade() {
                         populate_embed_card(
                             &body_slot,
                             &header_btn,
@@ -345,7 +414,7 @@ pub fn build_embed_card(
                             prepared,
                             &callbacks,
                             &body_builder,
-                            &diagrams_rc,
+                            &refs_rc,
                         );
                     }
                 }
@@ -358,7 +427,8 @@ pub fn build_embed_card(
 
     EmbedCard {
         root: card.upcast(),
-        diagrams,
+        header_row,
+        refs,
     }
 }
 
@@ -372,7 +442,7 @@ fn populate_embed_card(
     prepared: PreparedEmbed,
     callbacks: &EmbedCallbacks,
     body_builder: &EmbedBodyBuilder,
-    diagrams_out: &Rc<RefCell<Vec<DiagramCard>>>,
+    refs_out: &Rc<RefCell<EmbedInnerRefs>>,
 ) {
     let info = &prepared.info;
     let mut title = if info.display_title.is_empty() {
@@ -414,7 +484,12 @@ fn populate_embed_card(
                 callbacks,
             );
             body_slot.append(&body.widget);
-            diagrams_out.borrow_mut().extend(body.diagrams);
+            let mut refs = refs_out.borrow_mut();
+            refs.diagrams.extend(body.diagrams);
+            refs.code_cards.extend(body.code_cards);
+            refs.text_views.extend(body.text_views);
+            refs.hr_separators.extend(body.hr_separators);
+            refs.nested_embeds.extend(body.nested_embeds);
         }
         "diagram" => {
             if let Some(diagram) = prepared.diagrams.into_iter().next() {
@@ -462,7 +537,7 @@ fn populate_embed_card(
                     EmbedRequest::content_width(req.width),
                 );
                 body_slot.append(diag_card.widget());
-                diagrams_out.borrow_mut().push(diag_card);
+                refs_out.borrow_mut().diagrams.push(diag_card);
             } else {
                 show_embed_message(
                     body_slot,

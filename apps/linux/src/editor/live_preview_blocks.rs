@@ -10,8 +10,12 @@
 
 use crate::core::Utf16Mapper;
 use crate::editor::live_preview::{LivePreviewBlockEvent, LivePreviewController};
+use crate::editor::live_preview_math::{
+    EditInlineMathItem, collect_edit_inline_math, extract_edit_inline_math_from_reading,
+};
 use crate::platform::style::ThemeContext;
 use crate::reading::prepare::{DecodedReadingModel, PreparedReadingNote};
+use crate::reading::surface::make_embed_body_builder;
 use crate::render::code_block::{CodeBlockCard, build_code_block_card, extract_fence_language};
 use crate::render::diagram::{
     DiagramExportKind, DiagramExportMeta, RenderedDiagram, format_diagram_failure,
@@ -19,6 +23,9 @@ use crate::render::diagram::{
 };
 use crate::render::diagram_card::{
     DiagramCallbacks, DiagramCard, build_diagram_card, diagram_render_width,
+};
+use crate::render::embed::{
+    EmbedCallbacks, EmbedCard, EmbedRequest, PreparedEmbed, build_embed_card, prepare_embed_bg,
 };
 use crate::render::math::{MathRenderService, PreparedMathBlock};
 use crate::render::math_widgets::build_display_math_widget;
@@ -31,7 +38,9 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
-use hortus_ffi::{DiagramEngine, DiagramIdentity, DocumentSession, WorkspaceCore};
+use hortus_ffi::{
+    DiagramEngine, DiagramIdentity, DocumentSession, ResolvedLinkInfo, VaultHandle, WorkspaceCore,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -55,6 +64,7 @@ pub enum EditBlockKind {
     Image,
     Table,
     CodeBlock,
+    Embed,
 }
 
 #[derive(Clone)]
@@ -78,11 +88,26 @@ pub enum PreparedEditBlockData {
         code: String,
         language: Option<String>,
     },
+    Embed {
+        target: String,
+        heading: Option<String>,
+        alias: Option<String>,
+        note_path: String,
+        vault_root: String,
+        font_size: f64,
+        dark: bool,
+        handle: Arc<VaultHandle>,
+        core: Arc<WorkspaceCore>,
+        diagram_engine: Arc<DiagramEngine>,
+        math_service: Arc<MathRenderService>,
+        prepared: PreparedEmbed,
+    },
 }
 
 type DiagramCollapseCallback = Rc<dyn Fn(u32, Vec<String>, hortus_ffi::SceneData)>;
 type DiagramSceneCallback = Rc<dyn Fn(u32, hortus_ffi::SceneData)>;
 type OwnedRangesCallback = Rc<dyn Fn(Vec<(usize, usize)>)>;
+type PreparedEmbedEntry = (String, Option<String>, Option<String>, PreparedEmbed);
 
 #[derive(Clone)]
 pub struct PreparedEditBlock {
@@ -102,6 +127,7 @@ pub struct PreparedEditBlocksPayload {
     pub width_bucket: i32,
     pub content_width: f64,
     pub blocks: Vec<PreparedEditBlock>,
+    pub inline_math: Vec<EditInlineMathItem>,
 }
 
 pub struct PrepareEditBlocksRequest {
@@ -109,6 +135,7 @@ pub struct PrepareEditBlocksRequest {
     pub vault_root: String,
     pub session: Arc<DocumentSession>,
     pub core: Arc<WorkspaceCore>,
+    pub handle: Option<Arc<VaultHandle>>,
     pub diagram_engine: Arc<DiagramEngine>,
     pub math_service: Arc<MathRenderService>,
     pub content_width: f64,
@@ -126,7 +153,9 @@ pub struct LiveBlockHostCallbacks {
     pub on_diagram_scene_updated: Option<DiagramSceneCallback>,
     pub on_open_link: Option<LinkOpenCallback>,
     pub on_open_uri: Option<LinkOpenUriCallback>,
+    pub on_open_tag: Option<Rc<dyn Fn(String)>>,
     pub on_focus_diagram: Option<Rc<dyn Fn(u32)>>,
+    pub on_open_focus_note: Option<Rc<dyn Fn(String, u32)>>,
     pub on_export_diagram: Option<Rc<dyn Fn(DiagramExportKind, DiagramExportMeta)>>,
     pub on_request_width_refresh: Option<Rc<dyn Fn(f64)>>,
 }
@@ -445,7 +474,7 @@ fn utf16_span_to_block_info(
     })
 }
 
-/// 后台工作线程执行：采集当前修订号下的 4 类可渲染块并完成全部渲染准备（零主线程阻塞）。
+/// 后台工作线程执行：采集当前修订号下的可渲染块（Mermaid / 块级公式 / 图片 / 表格 / 围栏代码 / 独立行嵌入）与行内公式并完成渲染准备（零主线程阻塞）。
 pub fn prepare_edit_blocks_bg(
     req: &PrepareEditBlocksRequest,
 ) -> Result<PreparedEditBlocksPayload, String> {
@@ -460,6 +489,7 @@ pub fn prepare_edit_blocks_bg(
             width_bucket,
             content_width: req.content_width,
             blocks: Vec::new(),
+            inline_math: Vec::new(),
         });
     }
 
@@ -558,31 +588,26 @@ pub fn prepare_edit_blocks_bg(
         }
     }
 
-    let display_math_raw: Vec<_> = math_blocks
-        .into_iter()
-        .filter(|m| m.block && !m.latex.trim().is_empty())
-        .collect();
-    let prepared_math = if !display_math_raw.is_empty() {
-        req.math_service
-            .prepare_blocks(&display_math_raw, req.font_size, false)
+    let prepared_math = if source_text.contains('$') {
+        let non_empty_math: Vec<_> = math_blocks
+            .into_iter()
+            .filter(|m| !m.latex.trim().is_empty())
+            .collect();
+        if !non_empty_math.is_empty() {
+            req.math_service
+                .prepare_blocks(&non_empty_math, req.font_size, false)
+        } else {
+            Vec::new()
+        }
     } else {
         Vec::new()
     };
+    let inline_math = collect_edit_inline_math(&source_text, &prepared_math);
 
     let adapted_media = crate::adapt_media_blocks!(&raw_media_blocks);
-    let filtered_media: Vec<_> = adapted_media
-        .into_iter()
-        .filter(|b| {
-            if !b.columns.is_empty() {
-                true
-            } else {
-                !(b.image_wiki && b.image_reason.starts_with("embed."))
-            }
-        })
-        .collect();
-    let prepared_media = if !filtered_media.is_empty() {
+    let prepared_media = if !adapted_media.is_empty() {
         prepare_media_blocks_bg(
-            &filtered_media,
+            &adapted_media,
             &req.vault_root,
             req.font_size,
             &req.math_service,
@@ -591,21 +616,102 @@ pub fn prepare_edit_blocks_bg(
         Vec::new()
     };
 
+    let mut prepared_embeds: HashMap<usize, PreparedEmbedEntry> = HashMap::new();
+    let has_standalone_embed = prepared_media.iter().any(|item| {
+        item.block.columns.is_empty()
+            && item.block.image_wiki
+            && item.reason.starts_with("embed.")
+            && utf16_span_to_block_info(
+                &source_text,
+                &src_mapper,
+                item.block.source_start,
+                item.block.source_length,
+            )
+            .is_some_and(|s| s.standalone_line)
+    });
+    if has_standalone_embed
+        && let Some(ref handle) = req.handle
+    {
+        let know = handle.knowledge_markup(req.note_path.clone(), source_text.clone());
+        let embed_links: Vec<&ResolvedLinkInfo> = know
+            .links
+            .iter()
+            .filter(|l| l.embed && !l.attachment && !l.in_diagram)
+            .collect();
+        for (idx, item) in prepared_media.iter().enumerate() {
+            if !(item.block.columns.is_empty()
+                && item.block.image_wiki
+                && item.reason.starts_with("embed."))
+            {
+                continue;
+            }
+            let Some(span) = utf16_span_to_block_info(
+                &source_text,
+                &src_mapper,
+                item.block.source_start,
+                item.block.source_length,
+            ) else {
+                continue;
+            };
+            if !span.standalone_line {
+                continue;
+            }
+            let src_u16 = item.block.source_start;
+            if let Some(link) = embed_links
+                .iter()
+                .find(|l| src_u16 >= l.start_utf16 && src_u16 < l.start_utf16 + l.length_utf16)
+            {
+                let embed_req = EmbedRequest {
+                    source_path: req.note_path.clone(),
+                    target: link.target.clone(),
+                    heading: link.heading.clone(),
+                    alias: link.alias.clone(),
+                    ancestors: vec![req.note_path.clone()],
+                    depth: 0,
+                    width: req.content_width.max(240.0),
+                    font_size: req.font_size,
+                    dark: req.dark,
+                    vault_root: req.vault_root.clone(),
+                    handle: Arc::clone(handle),
+                    core: Arc::clone(&req.core),
+                    diagram_engine: Arc::clone(&req.diagram_engine),
+                    math_service: Arc::clone(&req.math_service),
+                };
+                if let Ok(pre) = prepare_embed_bg(&embed_req) {
+                    prepared_embeds.insert(
+                        idx,
+                        (
+                            link.target.clone(),
+                            link.heading.clone(),
+                            link.alias.clone(),
+                            pre,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
     let fenced_code = extract_fenced_code_blocks_for_edit(&model, &source_text, &src_mapper);
 
     let blocks = collect_prepared_edit_blocks(
         &source_text,
         &shared_source,
         &req.note_path,
+        &req.vault_root,
+        &req.core,
+        req.handle.as_ref(),
         &req.diagram_engine,
+        &req.math_service,
         diagrams,
         &prepared_math,
         &prepared_media,
+        &prepared_embeds,
         fenced_code,
         req.dark,
         req.high_contrast,
         req.accent_rgba_bits,
-        font_size_bits,
+        req.font_size,
         width_bucket,
     );
 
@@ -616,19 +722,24 @@ pub fn prepare_edit_blocks_bg(
         width_bucket,
         content_width: req.content_width,
         blocks,
+        inline_math,
     })
 }
 
-/// 复用初次打开或刷新阅读态已后台准备好的 `PreparedReadingNote`，避免重复解析与解码。
+/// 复用初次打开或刷新阅读态已后台准备好的 `PreparedReadingNote`（含嵌入卡片与行内公式），零重复解析与排版。
+#[allow(clippy::too_many_arguments)]
 pub fn extract_edit_blocks_from_reading(
     prepared: &PreparedReadingNote,
+    vault_root: &str,
+    core: &Arc<WorkspaceCore>,
+    handle: Option<&Arc<VaultHandle>>,
     diagram_engine: &Arc<DiagramEngine>,
+    math_service: &Arc<MathRenderService>,
     content_width: f64,
     font_size: f64,
     theme: ThemeContext,
 ) -> PreparedEditBlocksPayload {
     let width_bucket = quantize_width_bucket(content_width);
-    let font_size_bits = font_size.to_bits();
     let accent_bits = accent_rgba_bits(theme.accent);
     if prepared.is_mmd || is_mmd_path(&prepared.path) {
         return PreparedEditBlocksPayload {
@@ -638,6 +749,7 @@ pub fn extract_edit_blocks_from_reading(
             width_bucket,
             content_width,
             blocks: Vec::new(),
+            inline_math: Vec::new(),
         };
     }
 
@@ -667,21 +779,58 @@ pub fn extract_edit_blocks_from_reading(
         }
     }
 
+    let mut prepared_embeds: HashMap<usize, PreparedEmbedEntry> = HashMap::new();
+    if let Some(know) = &prepared.knowledge
+        && !prepared.embeds.is_empty()
+    {
+        let embed_links: Vec<&ResolvedLinkInfo> = know
+            .links
+            .iter()
+            .filter(|l| l.embed && !l.attachment && !l.in_diagram)
+            .collect();
+        for (&idx, pre) in &prepared.embeds {
+            let Some(item) = prepared.media.get(idx) else {
+                continue;
+            };
+            let src_u16 = item.block.source_start;
+            if let Some(link) = embed_links
+                .iter()
+                .find(|l| src_u16 >= l.start_utf16 && src_u16 < l.start_utf16 + l.length_utf16)
+            {
+                prepared_embeds.insert(
+                    idx,
+                    (
+                        link.target.clone(),
+                        link.heading.clone(),
+                        link.alias.clone(),
+                        pre.clone(),
+                    ),
+                );
+            }
+        }
+    }
+
+    let inline_math = extract_edit_inline_math_from_reading(prepared);
     let fenced_code = extract_fenced_code_blocks_for_edit(&prepared.model, source_text, &mapper);
 
     let blocks = collect_prepared_edit_blocks(
         source_text,
         &shared_source,
         &prepared.path,
+        vault_root,
+        core,
+        handle,
         diagram_engine,
+        math_service,
         diagram_entries,
         &prepared.math,
         &prepared.media,
+        &prepared_embeds,
         fenced_code,
         theme.is_dark,
         theme.high_contrast,
         accent_bits,
-        font_size_bits,
+        font_size,
         width_bucket,
     );
 
@@ -692,6 +841,7 @@ pub fn extract_edit_blocks_from_reading(
         width_bucket,
         content_width,
         blocks,
+        inline_math,
     }
 }
 
@@ -828,15 +978,20 @@ fn collect_prepared_edit_blocks(
     source_text: &str,
     shared_source: &Arc<str>,
     note_path: &str,
+    vault_root: &str,
+    core: &Arc<WorkspaceCore>,
+    handle: Option<&Arc<VaultHandle>>,
     diagram_engine: &Arc<DiagramEngine>,
+    math_service: &Arc<MathRenderService>,
     diagrams: Vec<(u64, u64, RenderedDiagram)>,
     prepared_math: &[PreparedMathBlock],
     prepared_media: &[PreparedMedia],
+    prepared_embeds: &HashMap<usize, PreparedEmbedEntry>,
     fenced_code: Vec<(u64, u64, String, Option<String>)>,
     dark: bool,
     high_contrast: bool,
     accent_bits: [u32; 4],
-    font_size_bits: u64,
+    font_size: f64,
     width_bucket: i32,
 ) -> Vec<PreparedEditBlock> {
     let mapper = Utf16Mapper::new(source_text);
@@ -846,7 +1001,7 @@ fn collect_prepared_edit_blocks(
         (width_bucket & 0xff) as u8,
         ((width_bucket >> 8) & 0xff) as u8,
     ];
-    let font_bytes = font_size_bits.to_le_bytes();
+    let font_bytes = font_size.to_bits().to_le_bytes();
     let accent_bytes: Vec<u8> = accent_bits.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut blocks = Vec::new();
 
@@ -923,11 +1078,9 @@ fn collect_prepared_edit_blocks(
         });
     }
 
-    for item in prepared_media {
+    for (media_idx, item) in prepared_media.iter().enumerate() {
         let is_table = !item.block.columns.is_empty();
-        if !is_table && item.block.image_wiki && item.reason.starts_with("embed.") {
-            continue;
-        }
+        let is_embed = !is_table && item.block.image_wiki && item.reason.starts_with("embed.");
         let Some(span) = utf16_span_to_block_info(
             source_text,
             &mapper,
@@ -937,12 +1090,58 @@ fn collect_prepared_edit_blocks(
             continue;
         };
         if !is_table && !span.standalone_line {
-            // 同行混排正文的图片必须保留源码，避免吞字
+            // 同行混排正文的图片与笔记嵌入（如 `前文 ![[OtherNote]] 后文`）必须保留源码，避免吞字
             continue;
         }
         let snippet = source_text
             .get(span.source_start_byte..span.source_end_byte)
             .unwrap_or("");
+        if is_embed {
+            let (Some(vault_handle), Some((target, heading, alias, pre))) =
+                (handle, prepared_embeds.get(&media_idx))
+            else {
+                continue;
+            };
+            let resolved = pre.info.resolved_path.as_deref().unwrap_or("");
+            let heading_str = pre.info.heading.as_deref().unwrap_or("");
+            let fp = hash_bytes(
+                6,
+                &[
+                    snippet.as_bytes(),
+                    pre.info.kind.as_bytes(),
+                    resolved.as_bytes(),
+                    pre.info.display_title.as_bytes(),
+                    heading_str.as_bytes(),
+                    pre.info.content.as_bytes(),
+                    &theme_bytes,
+                    &font_bytes,
+                    &accent_bytes,
+                ],
+            );
+            blocks.push(PreparedEditBlock {
+                kind: EditBlockKind::Embed,
+                first_line: span.first_line,
+                last_line: span.last_line,
+                source_start_char: span.source_start_char,
+                source_end_char: span.source_end_char,
+                fingerprint: fp,
+                data: PreparedEditBlockData::Embed {
+                    target: target.clone(),
+                    heading: heading.clone(),
+                    alias: alias.clone(),
+                    note_path: note_path.to_string(),
+                    vault_root: vault_root.to_string(),
+                    font_size,
+                    dark,
+                    handle: Arc::clone(vault_handle),
+                    core: Arc::clone(core),
+                    diagram_engine: Arc::clone(diagram_engine),
+                    math_service: Arc::clone(math_service),
+                    prepared: pre.clone(),
+                },
+            });
+            continue;
+        }
         if is_table {
             let fp = hash_bytes(
                 4,
@@ -1049,6 +1248,7 @@ struct ManagedBlock {
     slot: LiveBlockSlot,
     diagram_card: Option<DiagramCard>,
     code_card: Option<CodeBlockCard>,
+    embed_card: Option<EmbedCard>,
     #[cfg(test)]
     edit_button: gtk4::Button,
 }
@@ -1351,7 +1551,7 @@ impl LivePreviewBlocksController {
                 st.next_block_id = st.next_block_id.wrapping_add(1);
                 st.next_block_id
             };
-            let (slot, diagram_card, code_card, _edit_button) =
+            let (slot, diagram_card, code_card, embed_card, _edit_button) =
                 Self::build_managed_block_widget(&self.inner, block_id, &item, col_w, &host_cbs);
             {
                 let weak = Rc::downgrade(&self.inner);
@@ -1379,6 +1579,7 @@ impl LivePreviewBlocksController {
                 slot,
                 diagram_card,
                 code_card,
+                embed_card,
                 #[cfg(test)]
                 edit_button: _edit_button,
             });
@@ -1457,18 +1658,20 @@ impl LivePreviewBlocksController {
         Self::schedule_reposition_inner(&self.inner);
     }
 
-    /// 主题 / 强调色 / 高对比度变化时，原地刷新已挂载编辑态代码块卡片的语法高亮配色。
+    /// 主题 / 强调色 / 高对比度变化时，原地刷新已挂载编辑态代码块卡片与嵌入卡片配色。
     pub fn apply_theme(&self, ctx: ThemeContext) {
-        let cards: Vec<CodeBlockCard> = self
-            .inner
-            .state
-            .borrow()
-            .blocks
-            .iter()
-            .filter_map(|b| b.code_card.clone())
-            .collect();
-        for card in cards {
+        let (code_cards, embed_cards): (Vec<CodeBlockCard>, Vec<EmbedCard>) = {
+            let st = self.inner.state.borrow();
+            (
+                st.blocks.iter().filter_map(|b| b.code_card.clone()).collect(),
+                st.blocks.iter().filter_map(|b| b.embed_card.clone()).collect(),
+            )
+        };
+        for card in code_cards {
             card.apply_theme(ctx);
+        }
+        for embed in embed_cards {
+            embed.apply_theme(ctx);
         }
     }
 
@@ -1480,6 +1683,17 @@ impl LivePreviewBlocksController {
             .blocks
             .iter()
             .filter_map(|b| b.code_card.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn embed_cards(&self) -> Vec<EmbedCard> {
+        self.inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .filter_map(|b| b.embed_card.clone())
             .collect()
     }
 
@@ -2049,9 +2263,10 @@ impl LivePreviewBlocksController {
         let col_w = compute_effective_column_width(&view, 640.0);
         let new_bucket = quantize_width_bucket(f64::from(col_w));
 
-        let (bucket_changed, needs_table_refresh, diagrams_to_relayout) = {
+        let (bucket_changed, needs_table_refresh, diagrams_to_relayout, embeds_to_relayout) = {
             let mut st = inner.state.borrow_mut();
             let mut diagrams = Vec::new();
+            let mut embeds = Vec::new();
             let mut has_table = false;
             for blk in &st.blocks {
                 blk.slot.set_target_width(col_w);
@@ -2061,6 +2276,9 @@ impl LivePreviewBlocksController {
                 if let Some(ref card) = blk.diagram_card {
                     diagrams.push(card.clone());
                 }
+                if let Some(ref embed) = blk.embed_card {
+                    embeds.push(embed.clone());
+                }
             }
             let changed = st.last_width_bucket != 0
                 && (new_bucket - st.last_width_bucket).abs() >= WIDTH_BUCKET_PX;
@@ -2068,11 +2286,14 @@ impl LivePreviewBlocksController {
                 st.last_width_bucket = new_bucket;
             }
             st.last_col_w = col_w;
-            (changed, has_table, diagrams)
+            (changed, has_table, diagrams, embeds)
         };
 
         for card in diagrams_to_relayout {
             card.relayout_to_width(f64::from(col_w));
+        }
+        for embed in embeds_to_relayout {
+            embed.relayout_to_width(f64::from(col_w));
         }
 
         Self::schedule_reposition_inner(inner);
@@ -2148,6 +2369,7 @@ impl LivePreviewBlocksController {
         LiveBlockSlot,
         Option<DiagramCard>,
         Option<CodeBlockCard>,
+        Option<EmbedCard>,
         gtk4::Button,
     ) {
         let edit_btn = gtk4::Button::builder()
@@ -2248,7 +2470,7 @@ impl LivePreviewBlocksController {
                 );
                 root_widget.add_css_class("hortus-live-block-frame");
                 let slot = LiveBlockSlot::new(col_w, &root_widget);
-                (slot, Some(card), None, edit_btn)
+                (slot, Some(card), None, None, edit_btn)
             }
             PreparedEditBlockData::DisplayMath { math } => {
                 let block = build_display_math_widget(math, f64::from(col_w));
@@ -2261,7 +2483,7 @@ impl LivePreviewBlocksController {
                 attach_single_click_to_edit(&frame, Rc::downgrade(inner), block_id);
                 let overlay = wrap_with_floating_edit_button(&frame, &edit_btn);
                 let slot = LiveBlockSlot::new(col_w, &overlay);
-                (slot, None, None, edit_btn)
+                (slot, None, None, None, edit_btn)
             }
             PreparedEditBlockData::Image { media } => {
                 let parent_win = host_cbs
@@ -2278,7 +2500,7 @@ impl LivePreviewBlocksController {
                 attach_single_click_to_edit(&frame, Rc::downgrade(inner), block_id);
                 let overlay = wrap_with_floating_edit_button(&frame, &edit_btn);
                 let slot = LiveBlockSlot::new(col_w, &overlay);
-                (slot, None, None, edit_btn)
+                (slot, None, None, None, edit_btn)
             }
             PreparedEditBlockData::Table { media } => {
                 let block = build_table_widget(
@@ -2302,7 +2524,7 @@ impl LivePreviewBlocksController {
                 attach_single_click_to_edit(&frame, Rc::downgrade(inner), block_id);
                 attach_double_click_to_edit(&frame, Rc::downgrade(inner), block_id, &edit_btn);
                 let slot = LiveBlockSlot::new(col_w, &frame);
-                (slot, None, None, edit_btn)
+                (slot, None, None, None, edit_btn)
             }
             PreparedEditBlockData::CodeBlock { code, language } => {
                 let weak_src = Rc::downgrade(inner);
@@ -2323,7 +2545,83 @@ impl LivePreviewBlocksController {
                 attach_double_click_to_edit(card.widget(), Rc::downgrade(inner), block_id, &edit_btn);
                 card.widget().add_css_class("hortus-live-block-frame");
                 let slot = LiveBlockSlot::new(col_w, card.widget());
-                (slot, None, Some(card), edit_btn)
+                (slot, None, Some(card), None, edit_btn)
+            }
+            PreparedEditBlockData::Embed {
+                target,
+                heading,
+                alias,
+                note_path,
+                vault_root,
+                font_size,
+                dark,
+                handle,
+                core,
+                diagram_engine,
+                math_service,
+                prepared,
+            } => {
+                let host_link = host_cbs.on_open_link.clone();
+                let host_uri = host_cbs.on_open_uri.clone();
+                let host_tag = host_cbs.on_open_tag.clone();
+                let host_export = host_cbs.on_export_diagram.clone();
+                let host_focus_note = host_cbs.on_open_focus_note.clone();
+                let embed_cbs = EmbedCallbacks {
+                    on_open_note: Rc::new(move |t, h| {
+                        if let Some(ref cb) = host_link {
+                            cb(t, h);
+                        }
+                    }),
+                    on_open_external: Rc::new(move |u| {
+                        if let Some(ref cb) = host_uri {
+                            cb(u);
+                        }
+                    }),
+                    on_open_tag: Rc::new(move |tag| {
+                        if let Some(ref cb) = host_tag {
+                            cb(tag);
+                        }
+                    }),
+                    on_export_diagram: Rc::new(move |kind, meta| {
+                        if let Some(ref cb) = host_export {
+                            cb(kind, meta);
+                        }
+                    }),
+                    on_open_focus: Rc::new(move |target_note, ord| {
+                        if let Some(ref cb) = host_focus_note {
+                            cb(target_note, ord);
+                        }
+                    }),
+                };
+                let embed_req = EmbedRequest {
+                    source_path: note_path.clone(),
+                    target: target.clone(),
+                    heading: heading.clone(),
+                    alias: alias.clone(),
+                    ancestors: vec![note_path.clone()],
+                    depth: 0,
+                    width: f64::from(col_w),
+                    font_size: *font_size,
+                    dark: *dark,
+                    vault_root: vault_root.clone(),
+                    handle: Arc::clone(handle),
+                    core: Arc::clone(core),
+                    diagram_engine: Arc::clone(diagram_engine),
+                    math_service: Arc::clone(math_service),
+                };
+                let card = build_embed_card(
+                    embed_req,
+                    Some(prepared.clone()),
+                    embed_cbs,
+                    make_embed_body_builder(),
+                );
+                edit_btn.remove_css_class("circular");
+                card.append_header_action_button(&edit_btn);
+                // 双击嵌入卡片空白/正文区展开 `![[...]]` 源码（保留单击标题跳转、卡片内双链与滚动透传）
+                attach_double_click_to_edit(card.widget(), Rc::downgrade(inner), block_id, &edit_btn);
+                card.widget().add_css_class("hortus-live-block-frame");
+                let slot = LiveBlockSlot::new(col_w, card.widget());
+                (slot, None, None, Some(card), edit_btn)
             }
         }
     }

@@ -263,6 +263,51 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                 );
             }
         }
+        "l12-edit" | "l12-edit-expanded" => {
+            win.left_split.set_show_sidebar(false);
+            win.right_split.set_show_sidebar(false);
+            let editing = win
+                .state
+                .borrow()
+                .tabs
+                .get(&win.active_tab_path().unwrap_or_default())
+                .is_some_and(|tab| tab.editing);
+            if !editing {
+                win.switch_edit_mode();
+            }
+            if let Some(path) = win.active_tab_path()
+                && let Some((buffer, view, blocks)) = win.state.borrow().tabs.get(&path).map(|t| {
+                    (
+                        t.edit_buffer.clone(),
+                        t.edit_view.clone(),
+                        t.live_preview_blocks.clone(),
+                    )
+                })
+            {
+                let full = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                let target_char = if scene == "l12-edit-expanded" {
+                    full.find("\\frac")
+                        .or_else(|| full.find('$'))
+                        .map(|b| full[..b].chars().count())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let iter = buffer.iter_at_offset(target_char as i32);
+                buffer.place_cursor(&iter);
+                view.grab_focus();
+                blocks.reposition_now();
+                let blocks_delayed = blocks.clone();
+                gtk4::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(220),
+                    move || {
+                        blocks_delayed.reposition_now();
+                    },
+                );
+            }
+        }
         _ => {}
     }
 }

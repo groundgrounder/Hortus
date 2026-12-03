@@ -386,6 +386,7 @@ impl WindowInner {
             }
         }
         live_preview_blocks.clear_blocks();
+        live_preview.clear_inline_math();
         buffer.set_text(&text);
         let mapper = Utf16Mapper::new(&text);
         let mut applied_runs = Vec::new();

@@ -6,14 +6,15 @@
 
 use crate::core::Utf16Mapper;
 use crate::core::model::HeadingItem;
-use crate::editor::live_preview_blocks::extract_edit_blocks_from_reading;
-use crate::editor::live_preview_blocks_sync::make_live_block_host_callbacks;
+use crate::editor::live_preview_blocks_sync::{
+    extract_edit_preview_from_reading, make_live_block_host_callbacks,
+};
 use crate::editor::{
     EditState, FindBar, LinkCompletion, LivePreviewBlocksController, LivePreviewController,
 };
 use crate::knowledge::clear_box;
 use crate::platform::style::{
-    ThemeContext, apply_source_styles_diff_timed, create_edit_tag_table_for_font,
+    apply_source_styles_diff_timed, create_edit_tag_table_for_font,
 };
 use crate::platform::{
     HortusEditHost, HortusReadingViewport, READING_COLUMN_MAX_WIDTH, effective_reading_column_width,
@@ -493,13 +494,9 @@ impl WindowInner {
         let host_cbs =
             make_live_block_host_callbacks(self, &shared_path, &env.vault_root, &services.core);
         live_preview_blocks.set_host_callbacks(host_cbs);
-        let edit_blocks_payload = extract_edit_blocks_from_reading(
-            &prepared,
-            &services.diagram_engine,
-            content_width,
-            env.font_size,
-            ThemeContext::current(),
-        );
+        let mut edit_blocks_payload =
+            extract_edit_preview_from_reading(&prepared, &env, content_width);
+        let edit_inline_math = std::mem::take(&mut edit_blocks_payload.inline_math);
         {
             let mut edit = edit_state.borrow_mut();
             edit.suppress = true;
@@ -536,6 +533,7 @@ impl WindowInner {
         if detach_for_load {
             edit_view.set_buffer(Some(&edit_buffer));
         }
+        live_preview.set_inline_math(edit_inline_math);
         live_preview.set_runs(&applied_runs);
         live_preview.set_enabled(!is_mmd_path(rel));
         live_preview_blocks.apply_prepared_blocks(edit_blocks_payload);

@@ -277,6 +277,7 @@ impl ReadingSurfaceHandle {
                         separator.remove_css_class("hortus-reading-hr-hc");
                     }
                 }
+                ReadingSegment::Embed { embed, .. } => embed.apply_theme(ctx),
                 _ => {}
             }
         }
@@ -638,7 +639,7 @@ fn map_reading_char_to_source_utf16(anchors: &[(u64, i32)], char_off: i32) -> u6
     }
 }
 
-fn make_embed_body_builder() -> EmbedBodyBuilder {
+pub fn make_embed_body_builder() -> EmbedBodyBuilder {
     Rc::new(|req, info, media, math, diagrams, callbacks| {
         let mut next_ancestors = req.ancestors.clone();
         if let Some(ref p) = info.resolved_path {
@@ -816,17 +817,29 @@ pub fn build_embedded_note_body(
     body_box.set_halign(gtk4::Align::Fill);
 
     let segments = mount_assembled_segments(&body_box, assembled, env, true);
-    let nested_diagrams = segments
-        .into_iter()
-        .filter_map(|seg| match seg {
-            ReadingSegment::Diagram { card, .. } => Some(card),
-            _ => None,
-        })
-        .collect();
+    let mut nested_diagrams = Vec::new();
+    let mut code_cards = Vec::new();
+    let mut text_views = Vec::new();
+    let mut hr_separators = Vec::new();
+    let mut nested_embeds = Vec::new();
+    for seg in segments {
+        match seg {
+            ReadingSegment::Diagram { card, .. } => nested_diagrams.push(card),
+            ReadingSegment::CodeBlock { card, .. } => code_cards.push(card),
+            ReadingSegment::Text(t) => text_views.push((t.view, t.buffer)),
+            ReadingSegment::Hr { separator, .. } => hr_separators.push(separator),
+            ReadingSegment::Embed { embed, .. } => nested_embeds.push(embed),
+            _ => {}
+        }
+    }
 
     EmbedBodyResult {
         widget: body_box.upcast(),
         diagrams: nested_diagrams,
+        code_cards,
+        text_views,
+        hr_separators,
+        nested_embeds,
     }
 }
 
