@@ -561,14 +561,16 @@ final class TableCellEditorTextView: NSTextView {
     }
 
     func requiredHeight(forCellWidth width: CGFloat) -> CGFloat {
-        guard let layout = layoutManager, let container = textContainer else { return 36 }
+        guard let layout = layoutManager, let container = textContainer else {
+            return TableCanvas.minimumRowHeight(fontSize: Double(font?.pointSize ?? 15))
+        }
         let contentWidth = max(1, width - textContainerInset.width * 2)
         if abs(container.containerSize.width - contentWidth) > 0.25 {
             container.containerSize = CGSize(width: contentWidth, height: .greatestFiniteMagnitude)
         }
         layout.ensureLayout(for: container)
         let used = layout.usedRect(for: container).height
-        let lineHeight = ceil((font?.ascender ?? 12) - (font?.descender ?? -3) + (font?.leading ?? 0)) + 4
+        let lineHeight = ceil((font?.ascender ?? 12) - (font?.descender ?? -3) + (font?.leading ?? 0))
         return ceil(max(used, lineHeight)) + textContainerInset.height * 2
     }
 
@@ -850,7 +852,7 @@ final class TableActionBar: NSVisualEffectView {
         blendingMode = .withinWindow
         state = .active
         wantsLayer = true
-        layer?.cornerRadius = 7
+        layer?.cornerRadius = 6
         layer?.masksToBounds = false
         layer?.borderWidth = 0.5
         layer?.shadowOpacity = 0.14
@@ -894,12 +896,12 @@ final class TableActionBar: NSVisualEffectView {
             (.editSource, nil, L10n.string("Source"), L10n.string("Edit Source")),
         ]
 
-        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
         let separatorAfter: Set<TableAction> = [.deleteRow, .deleteColumn, .alignRight]
 
-        var x: CGFloat = 5
-        let height: CGFloat = 26
-        let buttonHeight: CGFloat = 20
+        var x: CGFloat = 4
+        let height: CGFloat = 22
+        let buttonHeight: CGFloat = 18
         let buttonY: CGFloat = (height - buttonHeight) / 2
 
         for (action, image, title, tip) in specs {
@@ -909,17 +911,17 @@ final class TableActionBar: NSVisualEffectView {
             let width: CGFloat
             if let title {
                 button.title = title
-                button.font = .systemFont(ofSize: 11.5, weight: .medium)
+                button.font = .systemFont(ofSize: 11, weight: .medium)
                 button.imagePosition = .noImage
                 let measured = (title as NSString).size(withAttributes: [.font: button.font!]).width
-                width = ceil(measured) + 12
+                width = ceil(measured) + 10
             } else {
                 button.title = ""
                 button.image = image?.withSymbolConfiguration(symbolConfig) ?? image
                 button.image?.isTemplate = true
                 button.imagePosition = .imageOnly
                 button.imageScaling = .scaleProportionallyDown
-                width = 22
+                width = 21
             }
             button.frame = NSRect(x: x, y: buttonY, width: width, height: buttonHeight)
             addSubview(button)
@@ -928,14 +930,14 @@ final class TableActionBar: NSVisualEffectView {
 
             if separatorAfter.contains(action) {
                 x += 2
-                let sep = NSView(frame: NSRect(x: x, y: 6, width: 1, height: height - 12))
+                let sep = NSView(frame: NSRect(x: x, y: 5, width: 1, height: height - 10))
                 sep.wantsLayer = true
                 addSubview(sep)
                 separators.append(sep)
                 x += 5
             }
         }
-        x += 3
+        x += 2
         barSize = CGSize(width: x, height: height)
         frame.size = barSize
     }
@@ -1138,16 +1140,15 @@ final class TableEditorController {
         let align = cell.column < current.model.alignments.count ? current.model.alignments[cell.column] : .left
         let content = current.model.cellSource(at: cell)
 
-        canvas.setActiveEditingCell(cell, minimumRowHeight: nil)
         cellEditor.configureStyle(fontSize: host.bodyFontSize, isHeader: cell.row == 0, alignment: align)
         cellEditor.loadContent(content, selectAll: selectAll)
 
-        let cellRect = canvas.cellFrame(row: cell.row, column: cell.column)
-        let neededHeight = cellEditor.requiredHeight(forCellWidth: cellRect.width)
-        if neededHeight > cellRect.height + 0.5 {
-            canvas.setActiveEditingCell(cell, minimumRowHeight: neededHeight)
-            mediaView.syncSizeFromTableCanvas()
-        }
+        let colWidth = cell.column < canvas.columns.count ? canvas.columns[cell.column] : 0
+        let baseHeight = canvas.baseRowHeight(at: cell.row)
+        let neededHeight = colWidth > 0 ? cellEditor.requiredHeight(forCellWidth: colWidth) : baseHeight
+        let targetMinHeight: CGFloat? = neededHeight > baseHeight + 0.5 ? neededHeight : nil
+        canvas.setActiveEditingCell(cell, minimumRowHeight: targetMinHeight)
+        mediaView.syncSizeFromTableCanvas(notifySizeChange: true)
         let finalRect = canvas.cellFrame(row: cell.row, column: cell.column)
         cellEditor.frame = finalRect
         if cellEditor.superview !== canvas {
@@ -1168,17 +1169,12 @@ final class TableEditorController {
             cellEditor.setSelectedRange(NSRange(location: clamped, length: 0))
         }
 
-        // 更新并展示紧凑悬浮操作条，并为表格顶部预留不压字的呼吸空间。
-        if actionBar.superview !== host {
-            host.addSubview(actionBar)
+        // 以纯浮层更新并展示紧凑悬浮操作条，进出编辑不改变文档高度、不触发布局失效。
+        if actionBar.superview !== host || host.subviews.last !== actionBar {
+            host.addSubview(actionBar, positioned: .above, relativeTo: nil)
         }
         actionBar.update(model: current.model, activeCell: cell)
-        let wasBarHidden = actionBar.isHidden
         actionBar.isHidden = false
-        if wasBarHidden {
-            host.invalidateMediaLayout(for: mediaView)
-            host.layoutSubtreeIfNeeded()
-        }
         repositionActionBar()
         canvas.needsDisplay = true
     }
@@ -1191,15 +1187,30 @@ final class TableEditorController {
     }
 
     private func scrollCellIntoOuterViewport(mediaView: MediaView, cellRectInCanvas: NSRect, canvas: TableCanvas) {
-        guard let host else { return }
+        guard let host, let scroll = host.enclosingScrollView else { return }
         let rectInHost = host.convert(cellRectInCanvas, from: canvas)
-        let padded = rectInHost.insetBy(dx: -8, dy: -36)
-        if !host.visibleRect.contains(rectInHost) {
-            _ = host.scrollToVisible(padded)
+        let visible = host.visibleRect
+        guard !rectInHost.isEmpty, visible.height > 1 else { return }
+        // 活动格在垂直方向已完全可见时绝不触发外层滚动，避免无谓点亮滚动条。
+        if rectInHost.minY >= visible.minY && rectInHost.maxY <= visible.maxY {
+            return
+        }
+        let clip = scroll.contentView
+        let maxY = max(0, host.frame.height - clip.bounds.height)
+        let desiredY: CGFloat
+        if rectInHost.minY < visible.minY {
+            desiredY = max(0, rectInHost.minY - 8)
+        } else {
+            desiredY = min(maxY, rectInHost.maxY - visible.height + 8)
+        }
+        if abs(clip.bounds.origin.y - desiredY) > 0.5 {
+            clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
+            scroll.reflectScrolledClipView(clip)
         }
     }
 
-    /// 定位紧凑悬浮操作条于表格顶部外沿右上角，绝不遮挡单元格文字且不裁切出界。
+    /// 纯浮层定位紧凑悬浮操作条于表格顶部外沿右上角（不改变文档高度）；
+    /// 当顶部放不下或贴近视口上沿时自动平滑改停表格底部外沿，避免遮挡表头/活动格或被裁切。
     func repositionActionBar() {
         guard let host, let mediaView = session?.mediaView, !actionBar.isHidden else { return }
         let barSize = actionBar.barSize
@@ -1208,15 +1219,19 @@ final class TableEditorController {
         let minX = max(8, host.textContainerInset.width)
         let maxX = max(minX, host.bounds.width - host.textContainerInset.width - barSize.width)
         let desiredX = min(maxX, max(minX, mediaFrame.maxX - barSize.width))
-        let aboveY = mediaFrame.minY - barSize.height - 6
+        let aboveY = mediaFrame.minY - barSize.height - 4
+        let minVisibleTop = max(4, host.visibleRect.minY + 4)
         let desiredY: CGFloat
-        if aboveY >= 4 {
+        if aboveY >= minVisibleTop {
             desiredY = aboveY
         } else {
-            // 表格紧贴文档顶端时停靠在表格底部外沿，避免被窗口顶边裁切。
+            // 表格紧贴文档或视口顶端时平滑改停表格底部外沿，避免遮挡表头或被视口上沿裁切。
             desiredY = mediaFrame.maxY - 4
         }
-        actionBar.frame = NSRect(origin: CGPoint(x: floor(desiredX), y: floor(desiredY)), size: barSize)
+        let nextFrame = NSRect(origin: CGPoint(x: floor(desiredX), y: floor(desiredY)), size: barSize)
+        if actionBar.frame != nextFrame {
+            actionBar.frame = nextFrame
+        }
     }
 
     // MARK: - 原子写回与撤销支持
@@ -1283,12 +1298,13 @@ final class TableEditorController {
 
         // 先在内存画布上乐观更新结构/文本，确保 0 ms 无闪烁反馈。
         if let mediaView = current.mediaView {
-            mediaView.applyOptimisticTable(model: nextModel, activeCell: current.activeCell)
+            mediaView.applyOptimisticTable(model: nextModel, activeCell: current.activeCell, notifySizeChange: false)
         }
 
         isApplyingAtomicEdit = true
         cellEditor.suppressResignNotification = true
         let savedSelection = host.selectedRange()
+        let savedOrigin = host.enclosingScrollView?.contentView.bounds.origin
         host.breakUndoCoalescing()
         var replaced = false
         if host.shouldChangeText(in: oldRange, replacementString: replacement) {
@@ -1301,12 +1317,31 @@ final class TableEditorController {
         host.breakUndoCoalescing()
         if replaced {
             host.undoManager?.setActionName(actionName)
-            // 保持外层正文选区不落入表格内且在合法长度范围内。
-            let clampedLoc = min(max(0, savedSelection.location), storage.length)
+            // 保持外层正文选区不落入表格内、随表后长度平移且在合法范围内。
+            let delta = newLength - oldRange.length
+            let adjustedLoc: Int
+            if savedSelection.location >= NSMaxRange(oldRange) {
+                adjustedLoc = savedSelection.location + delta
+            } else if savedSelection.location > oldRange.location {
+                adjustedLoc = oldRange.location
+            } else {
+                adjustedLoc = savedSelection.location
+            }
+            let clampedLoc = min(max(0, adjustedLoc), storage.length)
             let clampedLen = min(max(0, savedSelection.length), storage.length - clampedLoc)
             let safeSel = NSRange(location: clampedLoc, length: clampedLen)
             if host.selectedRange() != safeSel {
                 host.setSelectedRange(safeSel)
+            }
+            // 原子写回期间钉住外层滚动位置，避免远端旧选区拽动视口。
+            if let scroll = host.enclosingScrollView, let savedOrigin {
+                let clip = scroll.contentView
+                let maxY = max(0, host.frame.height - clip.bounds.height)
+                let targetY = min(maxY, max(0, savedOrigin.y))
+                if abs(clip.bounds.origin.y - targetY) > 0.5 || abs(clip.bounds.origin.x - savedOrigin.x) > 0.5 {
+                    clip.scroll(to: CGPoint(x: savedOrigin.x, y: targetY))
+                    scroll.reflectScrolledClipView(clip)
+                }
             }
         }
         cellEditor.suppressResignNotification = false
@@ -1378,7 +1413,7 @@ final class TableEditorController {
             session = current
             mountCellEditor(selectAll: true)
         } else {
-            let after = NSMaxRange(current.fullRange)
+            let after = caretOffsetAfterTable(current)
             endSession(commit: false, moveCaretTo: after, restoreFocus: true)
         }
     }
@@ -1399,8 +1434,19 @@ final class TableEditorController {
     private func escapeAndExit() {
         _ = commitCurrentCell()
         guard let current = session else { return }
-        let after = NSMaxRange(current.fullRange)
+        let after = caretOffsetAfterTable(current)
         endSession(commit: false, moveCaretTo: after, restoreFocus: true)
+    }
+
+    /// 计算退出表格后落到表后首行的安全光标偏移：跳过表格末行换行符，避免落入折叠表格内部。
+    private func caretOffsetAfterTable(_ current: Session) -> Int {
+        guard let storage = host?.textStorage else { return NSMaxRange(current.fullRange) }
+        var after = NSMaxRange(current.fullRange)
+        let text = storage.string as NSString
+        if after < text.length && text.character(at: after) == 0x0A {
+            after += 1
+        }
+        return min(after, text.length)
     }
 
     private func handleEditorLostFocus() {
@@ -1671,7 +1717,6 @@ final class TableEditorController {
 
         let cell = current.activeCell
         let align = cell.column < current.model.alignments.count ? current.model.alignments[cell.column] : .left
-        canvas.setActiveEditingCell(cell, minimumRowHeight: nil)
         // 只同步排版几何与基础样式，不覆盖用户正在输入的草稿与 IME markedText。
         if !cellEditor.isComposing {
             let savedSelection = cellEditor.selectedRange()
@@ -1680,12 +1725,12 @@ final class TableEditorController {
             let loc = min(savedSelection.location, len)
             cellEditor.setSelectedRange(NSRange(location: loc, length: min(savedSelection.length, len - loc)))
         }
-        let cellRect = canvas.cellFrame(row: cell.row, column: cell.column)
-        let neededHeight = cellEditor.requiredHeight(forCellWidth: cellRect.width)
-        if neededHeight > cellRect.height + 0.5 {
-            canvas.setActiveEditingCell(cell, minimumRowHeight: neededHeight)
-            mediaView.syncSizeFromTableCanvas()
-        }
+        let colWidth = cell.column < canvas.columns.count ? canvas.columns[cell.column] : 0
+        let baseHeight = canvas.baseRowHeight(at: cell.row)
+        let neededHeight = colWidth > 0 ? cellEditor.requiredHeight(forCellWidth: colWidth) : baseHeight
+        let targetMinHeight: CGFloat? = neededHeight > baseHeight + 0.5 ? neededHeight : nil
+        canvas.setActiveEditingCell(cell, minimumRowHeight: targetMinHeight)
+        mediaView.syncSizeFromTableCanvas(notifySizeChange: false)
         let finalRect = canvas.cellFrame(row: cell.row, column: cell.column)
         cellEditor.frame = finalRect
         if cellEditor.superview !== canvas {
@@ -1725,6 +1770,7 @@ final class TableEditorController {
         isTransitioningCell = false
 
         guard let host else { return }
+        let savedOrigin = host.enclosingScrollView?.contentView.bounds.origin
         if restoreFocus {
             host.window?.makeFirstResponder(host)
         }
@@ -1735,7 +1781,15 @@ final class TableEditorController {
         } else {
             host.updateMediaProjection()
         }
-        host.invalidateMediaLayout(for: mediaView)
+        if let scroll = host.enclosingScrollView, let savedOrigin {
+            let clip = scroll.contentView
+            let maxY = max(0, host.frame.height - clip.bounds.height)
+            let targetY = min(maxY, max(0, savedOrigin.y))
+            if abs(clip.bounds.origin.y - targetY) > 0.5 || abs(clip.bounds.origin.x - savedOrigin.x) > 0.5 {
+                clip.scroll(to: CGPoint(x: savedOrigin.x, y: targetY))
+                scroll.reflectScrolledClipView(clip)
+            }
+        }
         UndoMenuState.scheduleRefresh()
     }
 

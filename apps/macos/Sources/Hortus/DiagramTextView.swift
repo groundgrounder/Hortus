@@ -484,12 +484,14 @@ struct NoteText: NSViewRepresentable {
         private func captureVisibleAnchor(in view: DiagramTextView, excluding ranges: [NSRange]) -> (location: Int, offset: CGFloat)? {
             let visible = view.visibleRect
             guard visible.height > 1, visible.minY > 0.5, view.sourceUTF16Length > 0 else { return nil }
+            let activeTableStart = (!view.isReading && view.tableEditor.isActive) ? view.tableEditor.activeProjectedRange?.location : nil
             let x = view.textContainerInset.width + 1
             let probes = [visible.minY + 4, visible.minY + 24, visible.minY + 64, visible.midY, visible.maxY - 24]
             var fallback: (location: Int, offset: CGFloat)?
             for y in probes where y >= visible.minY && y <= visible.maxY {
                 let pos = view.characterIndexForInsertion(at: CGPoint(x: x, y: y))
                 guard pos != NSNotFound, pos >= 0, pos < view.sourceUTF16Length else { continue }
+                if let activeTableStart, pos >= activeTableStart { continue }
                 guard let rect = view.characterLineRect(at: pos, ensureLayout: false),
                       !rect.isEmpty, rect.maxY > visible.minY + 0.5, rect.minY < visible.maxY - 0.5 else { continue }
                 let offset = rect.minY - visible.minY
@@ -498,6 +500,7 @@ struct NoteText: NSViewRepresentable {
                 if fallback == nil { fallback = (pos, offset) }
             }
             if let fallback { return fallback }
+            if activeTableStart != nil { return nil }
             if let manager = view.textLayoutManager, let content = manager.textContentManager,
                let start = manager.textViewportLayoutController.viewportRange?.location {
                 var found: (Int, CGFloat)?
@@ -668,6 +671,9 @@ struct NoteText: NSViewRepresentable {
                     applyPendingInitialAnchorIfReady()
                 }
             }
+            if let view, !view.isReading, view.tableEditor.isActive {
+                view.tableEditor.repositionActionBar()
+            }
             scheduleActiveHeadingSync()
         }
         private func scheduleActiveHeadingSync() {
@@ -818,6 +824,12 @@ struct NoteText: NSViewRepresentable {
                     let visibleAnchor = pendingInitialAnchor == nil
                         ? captureVisibleAnchor(in: view, excluding: replacingRanges)
                         : nil
+                    let editingTableActive = !view.isReading && view.tableEditor.isActive
+                    let mediaCountBefore = view.mediaViews.count
+                    let mediaSizesBefore = view.mediaViews.map(\.preferredSize)
+                    let projectionBefore = view.diagramStorage?.diagrams
+                    let blockHeightsBefore = view.blocks.map { $0.prepared?.scene.height ?? -1 }
+                    let mathHeightsBefore = view.mathViews.map(\.preferredSize.height)
                     blocks = rendered
                     preparedMath = preparedEditingMath
                     performingInitialLayout = true
@@ -835,11 +847,25 @@ struct NoteText: NSViewRepresentable {
                         width: width, size: fontSize, vault: input.vault, refresh: { [weak self] in self?.schedule(force: true) })
                     // 初次打开保持图投影；用户后续移动选择才展开。
                     if debounce { selectionChanged() }
-                    view.layoutSubtreeIfNeeded()
+                    let activeTableGeometryUnchanged: Bool = {
+                        guard editingTableActive && view.tableEditor.isActive else { return false }
+                        guard view.mediaViews.count == mediaCountBefore,
+                              view.diagramStorage?.diagrams == projectionBefore,
+                              view.blocks.map({ $0.prepared?.scene.height ?? -1 }) == blockHeightsBefore,
+                              view.mathViews.map(\.preferredSize.height) == mathHeightsBefore else {
+                            return false
+                        }
+                        return zip(mediaSizesBefore, view.mediaViews.map(\.preferredSize)).allSatisfy { old, new in
+                            abs(old.width - new.width) <= 0.5 && abs(old.height - new.height) <= 0.5
+                        }
+                    }()
+                    if !activeTableGeometryUnchanged || view.needsLayout {
+                        view.layoutSubtreeIfNeeded()
+                    }
                     if pendingInitialAnchor != nil {
                         awaitingInitialMedia = false
                         applyPendingInitialAnchorIfReady()
-                    } else if let visibleAnchor, !view.lastInstallRestoredDiagramViewport {
+                    } else if !activeTableGeometryUnchanged, let visibleAnchor, !view.lastInstallRestoredDiagramViewport {
                         restoreVisibleAnchor(visibleAnchor, in: view)
                     }
                     performingInitialLayout = false
@@ -893,7 +919,6 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     var replacement: CGSize?
     var replacementPrefix: NSAttributedString?
     var previewHeight: CGFloat = 0
-    var tableActionBarMargin: CGFloat = 0
     var reason: String?
     var noticeWidth = 0.0
     var sourceMask: UInt32 = 0
@@ -921,13 +946,12 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         }
         return CGRect(
             origin: super.layoutFragmentFrame.origin,
-            size: CGSize(width: replacement.width, height: replacement.height + tableActionBarMargin)
+            size: replacement
         )
     }
     override var renderingSurfaceBounds: CGRect {
         if let replacement {
-            let totalHeight = replacement.height + tableActionBarMargin
-            return CGRect(x: 0, y: reason == nil ? 0 : -24, width: replacement.width, height: totalHeight + (reason == nil ? 0 : 24))
+            return CGRect(x: 0, y: reason == nil ? 0 : -24, width: replacement.width, height: replacement.height + (reason == nil ? 0 : 24))
         }
         var rect = super.renderingSurfaceBounds
         if reason != nil { rect.size.width = max(rect.width, noticeWidth) }
@@ -948,7 +972,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         }
         return rect
     }
-    override var topMargin: CGFloat { super.topMargin + (reason == nil ? 0 : 24) + tableActionBarMargin }
+    override var topMargin: CGFloat { super.topMargin + (reason == nil ? 0 : 24) }
     override func draw(at point: CGPoint, in context: CGContext) {
         if replacement != nil {
             drawReason(at: point, in: context)
@@ -1934,6 +1958,17 @@ final class DiagramTextView: NSTextView {
                 storage.edited(.editedAttributes, range: range, changeInLength: 0)
             }
         }
+        // 对因选区移出而失效的屏外活动行（如文档顶部的 H1 标题）立即补齐单行布局，
+        // 避免 TextKit 2 用默认估算行高替换真实高度导致文档总高瞬间跳动。
+        if let manager = textLayoutManager, let content = manager.textContentManager {
+            for range in diff where range.length > 0 && NSMaxRange(range) <= storage.length {
+                if let startLoc = content.location(content.documentRange.location, offsetBy: range.location),
+                   let endLoc = content.location(content.documentRange.location, offsetBy: NSMaxRange(range)),
+                   let textRange = NSTextRange(location: startLoc, end: endLoc) {
+                    manager.ensureLayout(for: textRange)
+                }
+            }
+        }
         livePreviewInvalidationCount += 1
         lastLivePreviewInvalidatedRanges = diff
         livePreviewInvalidatedCharacters += diff.reduce(0) { $0 + $1.length }
@@ -2291,7 +2326,6 @@ final class DiagramTextView: NSTextView {
         fragment.replacement = nil
         fragment.replacementPrefix = nil
         fragment.previewHeight = 0
-        fragment.tableActionBarMargin = 0
         fragment.reason = nil
         fragment.noticeWidth = layoutContentWidth
         let bodyFont = sourceTypingAttributes?[.font] as? NSFont ?? font ?? NSFont.systemFont(ofSize: 15)
@@ -2304,9 +2338,6 @@ final class DiagramTextView: NSTextView {
         if let index = media.first, index < mediaViews.count {
             if mediaReplacesParagraph(mediaBlocks[index].range) {
                 fragment.replacement = mediaViews[index].preferredSize
-                if !isReading && tableEditor.isActive && tableEditor.activeMediaView === mediaViews[index] {
-                    fragment.tableActionBarMargin = 24
-                }
                 return
             }
             fragment.previewHeight = media.reduce(0) { $0 + mediaViews[$1].preferredSize.height }
@@ -2750,8 +2781,7 @@ final class DiagramTextView: NSTextView {
                 math.isHidden = false
             }
             let indices = self.mediaIndices(at: offset)
-            let topOffset = (fragment as? NoteLayoutFragment)?.tableActionBarMargin ?? 0
-            var mediaY = fragment.layoutFragmentFrame.minY + topOffset
+            var mediaY = fragment.layoutFragmentFrame.minY
             if let index = indices.first, !self.mediaReplacesParagraph(self.mediaBlocks[index].range) {
                 mediaY = fragment.layoutFragmentFrame.maxY - indices.reduce(0) { $0 + self.mediaViews[$1].preferredSize.height }
             }

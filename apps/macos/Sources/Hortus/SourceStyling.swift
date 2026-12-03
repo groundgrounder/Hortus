@@ -823,6 +823,7 @@ final class SourceStyling {
     var task: Task<Void, Never>?
     private var again = false
     private var force = false
+    private var requiresFullInvalidation = true
     private var revision: UInt64 = .max
     var appliedRevision: UInt64 { revision }
     private var generation = 0
@@ -849,7 +850,7 @@ final class SourceStyling {
 
     func reset() {
         generation += 1; task?.cancel(); task = nil
-        runs = []; revision = .max; force = true; again = false; pending = false
+        runs = []; revision = .max; force = true; requiresFullInvalidation = true; again = false; pending = false
         openedAt = ProcessInfo.processInfo.systemUptime
         openMilliseconds = 0
         openDisplayedAt = 0
@@ -860,7 +861,9 @@ final class SourceStyling {
         let contrast = view.increasedContrast
         if fontSize != size || self.contrast != contrast || isReading != view.isReading {
             fontSize = size; self.contrast = contrast; isReading = view.isReading; attributes = [:]; self.force = true
+            requiresFullInvalidation = true
         }
+        if force { requiresFullInvalidation = true }
         self.force = self.force || force
         guard self.force || revision != document.revision else { return }
         // 原生字符通知、提交通知与 SwiftUI 更新可能指向同一次编辑。
@@ -886,11 +889,15 @@ final class SourceStyling {
                         lastCoreMilliseconds = styles.coreMilliseconds; lastFFIMilliseconds = styles.ffiMilliseconds
                         let applyStart = ProcessInfo.processInfo.systemUptime
                         view.editingCoordinator?.willApplyStyles()
-                        apply(styles.runs, to: view)
+                        let invalidated = apply(styles.runs, to: view)
                         revision = styles.revision
-                        view.layoutSubtreeIfNeeded()
+                        if invalidated {
+                            view.layoutSubtreeIfNeeded()
+                        }
                         view.editingCoordinator?.didApplyStyles()
-                        view.displayIfNeeded()
+                        if invalidated {
+                            view.displayIfNeeded()
+                        }
                         lastPhases = ["queue_ms": styles.queuedMilliseconds, "core_ms": styles.coreMilliseconds,
                             "ffi_ms": styles.ffiMilliseconds, "main_wait_ms": (applyStart - styles.decodedAt) * 1000,
                             "apply_display_ms": (ProcessInfo.processInfo.systemUptime - applyStart) * 1000]
@@ -961,18 +968,22 @@ final class SourceStyling {
             runs[index] = run
         }
     }
-    func apply(_ patch: [SourceStyleRun], to view: DiagramTextView) {
-        guard !view.compositionActive, let storage = view.textStorage else { return }
+    @discardableResult
+    func apply(_ patch: [SourceStyleRun], to view: DiagramTextView) -> Bool {
+        guard !view.compositionActive, let storage = view.textStorage else { return false }
         let base = style(view.representedPath.lowercased().hasSuffix(".mmd") ? 32 : 0)
         view.sourceTypingAttributes = base; view.defaultParagraphStyle = base[.paragraphStyle] as? NSParagraphStyle
         view.typingAttributes = base
-        if storage.length == 0 { runs = []; return }
-        guard let head = patch.first, let tail = patch.last else { return }
+        if storage.length == 0 { runs = []; return false }
+        guard let head = patch.first, let tail = patch.last else { return false }
         let start = ProcessInfo.processInfo.systemUptime
         let lower = head.start, upper = tail.start + tail.length
         let range = NSRange(location: Int(lower), length: Int(upper - lower))
-        guard NSMaxRange(range) <= storage.length else { return }
+        guard NSMaxRange(range) <= storage.length else { return false }
         let initial = runs.isEmpty
+        let fullInvalidate = initial || requiresFullInvalidation
+        requiresFullInvalidation = false
+        let previousRuns = fullInvalidate ? [] : runs
         if lower == 0 && upper == UInt64(storage.length) { runs = patch }
         else {
             let a = firstRun(endingAfter: lower)
@@ -991,18 +1002,94 @@ final class SourceStyling {
         }
         // 原始存储只保留统一的正文属性；语义样式在等长的显示段落中生成。
         // 变更通知仅使受影响段落失效，不把样式写进文本或撤销记录。
-        var invalidationRange = range
+        // 当并发编辑导致 Rust 回退返回全篇样式时，按实际字符掩码差异收窄失效范围，避免整篇重建导致长文高度塌缩与滚动条跳动。
+        let effectiveRange: NSRange?
+        if fullInvalidate {
+            effectiveRange = range
+        } else {
+            effectiveRange = Self.maskDiffRange(old: previousRuns, new: runs, limit: storage.length)
+        }
+        guard let targetRange = effectiveRange else {
+            applications += 1
+            view.recordMainWork(since: start)
+            return false
+        }
+        // 若样式变更完全落在已折叠的可视化表格/媒体段落内，显示段落为不可见占位且不消费源码样式，无需触发布局失效。
+        if !fullInvalidate,
+           view.projectedMediaParagraphs.contains(where: {
+               targetRange.location >= $0.location && NSMaxRange(targetRange) <= NSMaxRange($0)
+           }) {
+            appliedCharacters += targetRange.length
+            applications += 1
+            view.recordMainWork(since: start)
+            return false
+        }
+        var invalidationRange = targetRange
         if !initial && view.isLivePreviewDocument,
-           let follow = MacTypography.followingListBlockRange(in: storage.string as NSString, after: range, styling: self) {
+           let follow = MacTypography.followingListBlockRange(in: storage.string as NSString, after: targetRange, styling: self) {
             invalidationRange = NSUnionRange(invalidationRange, follow)
         }
         view.diagramStorage?.performEditingTransaction {
             if initial { storage.setAttributes(base, range: NSRange(location: 0, length: storage.length)) }
             storage.edited(.editedAttributes, range: invalidationRange, changeInLength: 0)
         }
-        appliedCharacters += range.length; applications += 1
+        appliedCharacters += targetRange.length; applications += 1
         view.needsLayout = true; view.needsDisplay = true
         view.recordMainWork(since: start)
+        return true
+    }
+
+    /// 逐边界比较新旧样式 run 掩码，返回掩码实际发生变化的最小连续 UTF-16 范围（无变化返回 nil）。
+    private static func maskDiffRange(old: [SourceStyleRun], new: [SourceStyleRun], limit: Int) -> NSRange? {
+        guard limit > 0 else { return nil }
+        let uLimit = UInt64(limit)
+        func sameRun(_ lhs: SourceStyleRun, _ rhs: SourceStyleRun) -> Bool {
+            lhs.start == rhs.start && lhs.length == rhs.length && lhs.mask == rhs.mask
+        }
+        var prefix = 0
+        let minCount = min(old.count, new.count)
+        while prefix < minCount && sameRun(old[prefix], new[prefix]) {
+            prefix += 1
+        }
+        var oldEnd = old.count
+        var newEnd = new.count
+        while oldEnd > prefix && newEnd > prefix && sameRun(old[oldEnd - 1], new[newEnd - 1]) {
+            oldEnd -= 1
+            newEnd -= 1
+        }
+        if prefix == oldEnd && prefix == newEnd { return nil }
+
+        var pos: UInt64 = prefix > 0 ? min(uLimit, new[prefix - 1].start + new[prefix - 1].length) : 0
+        let endLimit: UInt64 = newEnd < new.count ? min(uLimit, new[newEnd].start) : uLimit
+        var a = prefix
+        var b = prefix
+        var diffStart: UInt64?
+        var diffEnd: UInt64 = 0
+
+        while pos < endLimit {
+            while a < oldEnd && (old[a].length == 0 || old[a].start + old[a].length <= pos) { a += 1 }
+            while b < newEnd && (new[b].length == 0 || new[b].start + new[b].length <= pos) { b += 1 }
+            let oldRun = a < oldEnd ? old[a] : nil
+            let newRun = b < newEnd ? new[b] : nil
+            let oldMask: UInt32 = oldRun.flatMap { ($0.start <= pos && pos < $0.start + $0.length) ? $0.mask : nil } ?? 0
+            let newMask: UInt32 = newRun.flatMap { ($0.start <= pos && pos < $0.start + $0.length) ? $0.mask : nil } ?? 0
+
+            func nextEdge(_ run: SourceStyleRun?) -> UInt64 {
+                guard let run else { return endLimit }
+                if run.start > pos { return min(run.start, endLimit) }
+                return min(run.start + run.length, endLimit)
+            }
+            let nextPos = min(nextEdge(oldRun), nextEdge(newRun))
+            let stepEnd = nextPos > pos ? nextPos : min(pos + 1, endLimit)
+            if oldMask != newMask {
+                if diffStart == nil { diffStart = pos }
+                diffEnd = stepEnd
+            }
+            pos = stepEnd
+        }
+
+        guard let start = diffStart, diffEnd > start else { return nil }
+        return NSRange(location: Int(start), length: Int(diffEnd - start))
     }
     func paragraph(_ source: NSAttributedString, range: NSRange, in view: DiagramTextView) -> NSAttributedString {
         let result = NSMutableAttributedString(attributedString: source)

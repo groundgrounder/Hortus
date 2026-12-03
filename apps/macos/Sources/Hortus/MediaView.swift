@@ -180,12 +180,15 @@ final class TableCanvas: NSView {
         self.rawSources = sources
         self.cellLinks = allLinks
         self.cellTags = allTags
+        let minRowHeight = Self.minimumRowHeight(fontSize: size)
         self.baseHeights = (0..<Int(block.rows)).map { row in
             (0..<block.columns.count).map { column in
                 let text = texts[row * block.columns.count + column]
-                return ceil(text.boundingRect(with: CGSize(width: max(1, block.columns[column] - 20), height: .greatestFiniteMagnitude),
+                let measured = ceil(text.boundingRect(
+                    with: CGSize(width: max(1, block.columns[column] - 20), height: .greatestFiniteMagnitude),
                     options: [.usesLineFragmentOrigin, .usesFontLeading]).height) + 16
-            }.max() ?? 36
+                return max(minRowHeight, measured)
+            }.max() ?? minRowHeight
         }
         recomputeHeightsAndFrame()
         setAccessibilityLabel(cellLabels.joined(separator: ", "))
@@ -200,6 +203,17 @@ final class TableCanvas: NSView {
             cellElements = []
         }
         needsDisplay = true
+    }
+
+    /// 统一单行与空行的最小行高，确保 `TableCanvas.update`、`applyOptimistic` 与格内编辑器测量同口径。
+    static func minimumRowHeight(fontSize: Double) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: fontSize)
+        return ceil(font.ascender - font.descender + font.leading) + 16
+    }
+
+    func baseRowHeight(at row: Int) -> CGFloat {
+        guard row >= 0, row < baseHeights.count else { return Self.minimumRowHeight(fontSize: fontSize) }
+        return baseHeights[row]
     }
 
     func setActiveEditingCell(_ coord: TableCellCoord?, minimumRowHeight: CGFloat?) {
@@ -268,14 +282,15 @@ final class TableCanvas: NSView {
         texts = nextTexts
         rawSources = nextSources
         layoutCache.removeAll(keepingCapacity: true)
+        let minRowHeight = Self.minimumRowHeight(fontSize: fontSize)
         baseHeights = (0..<newRows).map { row in
             (0..<newCols).map { column in
                 let text = texts[row * newCols + column]
                 let measured = ceil(text.boundingRect(
                     with: CGSize(width: max(1, columns[column] - 20), height: .greatestFiniteMagnitude),
                     options: [.usesLineFragmentOrigin, .usesFontLeading]).height) + 16
-                return max(34, measured)
-            }.max() ?? 36
+                return max(minRowHeight, measured)
+            }.max() ?? minRowHeight
         }
         activeEditingCell = activeCell
         activeRowMinHeight = nil
@@ -722,11 +737,13 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         return true
     }
 
-    /// 原地更新可视化表格：保留 `TableCanvas` 实例与已挂载格内编辑器，避免后台刷新踢掉焦点或打断输入法。
+    /// 原地更新可视化表格：保留 `TableCanvas` 实例、既有 `activeRowMinHeight` 与已挂载格内编辑器，
+    /// 避免后台刷新踢掉焦点、打断输入法或引起无意义的尺寸抖动。
     func updateTable(_ next: PreparedMedia, width: Double, size: Double,
                      knowledge: KnowledgeMarkupInfo? = nil, knowledgeVersion: Int = 0,
                      dark: Bool = false, increasedContrast: Bool = false,
-                     scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle) {
+                     scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle,
+                     notifySizeChange: Bool = false) {
         guard let canvas = tableCanvas, !next.block.columns.isEmpty else { return }
         self.prepared = next
         self.renderWidth = width
@@ -736,13 +753,13 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         self.renderIncreasedContrast = increasedContrast
         self.renderScrollerStyle = scrollerStyle
         canvas.update(next.block, size: size, math: next.math, knowledge: knowledge, increasedContrast: increasedContrast)
-        syncSizeFromTableCanvas(notifySizeChange: false)
+        syncSizeFromTableCanvas(notifySizeChange: notifySizeChange)
     }
 
-    func applyOptimisticTable(model: TableModel, activeCell: TableCellCoord?) {
+    func applyOptimisticTable(model: TableModel, activeCell: TableCellCoord?, notifySizeChange: Bool = true) {
         guard let canvas = tableCanvas else { return }
         canvas.applyOptimistic(model: model, activeCell: activeCell)
-        syncSizeFromTableCanvas(notifySizeChange: true)
+        syncSizeFromTableCanvas(notifySizeChange: notifySizeChange)
     }
 
     func syncSizeFromTableCanvas(notifySizeChange: Bool = true) {
@@ -1001,7 +1018,10 @@ extension DiagramTextView {
                       refresh: @escaping () -> Void,
                       prepare: ((NoteMedia, MediaView) -> Void)? = nil) {
         guard !next.isEmpty || !mediaBlocks.isEmpty else { return }
-        let oldSizes = mediaViews.map(\.preferredSize), oldProjection = mediaProjection
+        let oldMediaCount = mediaViews.count
+        let oldSizes = mediaViews.map(\.preferredSize)
+        let oldSizeByView = Dictionary(uniqueKeysWithValues: mediaViews.map { (ObjectIdentifier($0), $0.preferredSize) })
+        let oldProjection = mediaProjection
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let contrast = increasedContrast
         let scrollerStyle = formulaScrollerStyle
@@ -1089,10 +1109,31 @@ extension DiagramTextView {
         } else if activeTableView != nil {
             tableEditor.endSession(commit: false, moveCaretTo: nil, restoreFocus: false)
         }
+        let viewsChanged = mediaViews.count != oldMediaCount
+            || mediaViews.contains { oldSizeByView[ObjectIdentifier($0)] == nil }
+            || !reusable.isEmpty
         reusable.forEach { $0.detach(); $0.removeFromSuperview() }
         updateMediaProjection()
-        if oldProjection == mediaProjection, oldSizes != mediaViews.map(\.preferredSize) { invalidateMediaLayout() }
-        needsLayout = true; needsDisplay = true
+        var sizeInvalidated = false
+        if oldProjection == mediaProjection {
+            if mediaViews.count != oldMediaCount {
+                invalidateMediaLayout()
+                sizeInvalidated = true
+            } else {
+                for (index, media) in mediaViews.enumerated() {
+                    let prev = oldSizeByView[ObjectIdentifier(media)] ?? oldSizes[index]
+                    if abs(prev.width - media.preferredSize.width) > 0.5
+                        || abs(prev.height - media.preferredSize.height) > 0.5 {
+                        invalidateMediaLayout(for: media)
+                        sizeInvalidated = true
+                    }
+                }
+            }
+        }
+        if viewsChanged || oldProjection != mediaProjection || sizeInvalidated {
+            needsLayout = true
+        }
+        needsDisplay = true
     }
     func recordMediaDisplay() {
         guard mediaPaintedAt == 0, mediaViews.contains(where: { !$0.isHidden }),
@@ -1154,18 +1195,24 @@ extension DiagramTextView {
     func invalidateMediaLayout(for media: MediaView? = nil) {
         guard let content = textLayoutManager?.textContentManager else { return }
         let anchor = (media != nil && isReading && !isEmbedded) ? readingCoordinator?.visibleAnchor() : nil
-        let localStart: Int? = media.flatMap { target in
+        let targetRange: NSRange? = media.flatMap { target in
             mediaViews.firstIndex(where: { $0 === target }).flatMap { index in
-                index < mediaBlocks.count ? mediaBlocks[index].range.location : nil
+                index < mediaBlocks.count ? mediaBlocks[index].range : nil
             }
         }
-        if let localStart, let storage = textStorage, localStart < storage.length,
-           let startLocation = content.location(content.documentRange.location, offsetBy: localStart),
-           let invalidRange = NSTextRange(location: startLocation, end: content.documentRange.endLocation) {
-            content.performEditingTransaction {
-                storage.edited(.editedAttributes, range: NSRange(location: localStart, length: storage.length - localStart), changeInLength: 0)
+        if let targetRange, let storage = textStorage,
+           targetRange.location >= 0, NSMaxRange(targetRange) <= storage.length {
+            let paraRange = paragraphRange(targetRange)
+            if paraRange.length > 0, NSMaxRange(paraRange) <= storage.length,
+               let startLocation = content.location(content.documentRange.location, offsetBy: paraRange.location),
+               let endLocation = content.location(content.documentRange.location, offsetBy: NSMaxRange(paraRange)),
+               let invalidRange = NSTextRange(location: startLocation, end: endLocation) {
+                // 仅使当前受影响的单个媒体段落失效，让 TextKit 2 增量平移后续片段，避免波及下文导致高度塌缩。
+                content.performEditingTransaction {
+                    storage.edited(.editedAttributes, range: paraRange, changeInLength: 0)
+                }
+                textLayoutManager?.invalidateLayout(for: invalidRange)
             }
-            textLayoutManager?.invalidateLayout(for: invalidRange)
         } else {
             if let storage = textStorage, storage.length > 0 {
                 content.performEditingTransaction { storage.edited(.editedAttributes, range: NSRange(location: 0, length: storage.length), changeInLength: 0) }
