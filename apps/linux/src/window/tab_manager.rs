@@ -139,8 +139,10 @@ impl WindowInner {
             .right_margin(initial_side_offset)
             .top_margin(24)
             .bottom_margin(48)
-            .pixels_above_lines(0)
-            .pixels_below_lines(3)
+            // 使用 pixels_above_lines(3) + pixels_below_lines(0)（首行由 first_line_no_top_pad 归零），
+            // 保持行间 3px 视觉节律同时规避 GTK4 4.22 在 bottom_margin 命中含 invisible 字符行触发 GNOME/gtk#8346 闪退。
+            .pixels_above_lines(3)
+            .pixels_below_lines(0)
             .pixels_inside_wrap(2)
             .vexpand(true)
             .hexpand(true)

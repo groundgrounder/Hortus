@@ -2109,7 +2109,13 @@ fn compute_edit_list_tag_params(
     };
     let target_list_left =
         edit_list_extra_left_margin(font_size, f64::from(col_w), depth, quote_extra);
-    let below_px = reading_list_below_px(font_size, false);
+    // 编辑态列表使用 pixels_above_lines（首行归零）+ pixels_below_lines(0)，
+    // 保持相邻列表项 5px 视觉间距同时规避 GTK4 4.22 GNOME/gtk#8346 底距命中崩溃。
+    let above_px = if line_start == 0 {
+        0
+    } else {
+        reading_list_below_px(font_size, false)
+    };
     let is_task = matches!(parsed.kind, ListMarkerKind::Task { .. });
 
     if !expanded && let Some(plan) = plan {
@@ -2163,7 +2169,7 @@ fn compute_edit_list_tag_params(
             max_cached_prefix_w,
         );
         let hang_px = quantize_edit_hang_px(raw_w, col_w);
-        Some((target_list_left, hang_px, below_px))
+        Some((target_list_left, hang_px, above_px))
     } else {
         // 活动行：展开前导空白时令 active_left = target_list_left - raw_before_marker_px，确保标记 X 坐标横跳 <= 2px
         let before_marker = &line_text[..parsed.marker_byte_start];
@@ -2192,7 +2198,7 @@ fn compute_edit_list_tag_params(
             max_cached_prefix_w,
         );
         let hang_px = quantize_edit_hang_px(raw_full_w, col_w);
-        Some((active_left, hang_px, below_px))
+        Some((active_left, hang_px, above_px))
     }
 }
 
@@ -2201,8 +2207,8 @@ fn get_or_create_list_tag(
     pool: &mut HashMap<(i32, i32, i32), gtk4::TextTag>,
     params: (i32, i32, i32),
 ) -> Option<gtk4::TextTag> {
-    let (left, hang, below) = params;
-    if left <= 0 && hang <= 0 && below <= 0 {
+    let (left, hang, above) = params;
+    if left <= 0 && hang <= 0 && above <= 0 {
         return None;
     }
     if let Some(tag) = pool.get(&params) {
@@ -2211,18 +2217,22 @@ fn get_or_create_list_tag(
     if pool.len() >= MAX_LIST_TAG_POOL {
         return pool
             .iter()
-            .min_by_key(|&(&(l, h, b), _)| (l - left).abs() * 2 + (h - hang).abs() + (b - below).abs())
+            .min_by_key(|&(&(l, h, a), _)| {
+                (l - left).abs() * 2 + (h - hang).abs() + (a - above).abs()
+            })
             .map(|(_, tag)| tag.clone());
     }
-    let name = format!("live_list_m{left}_h{hang}_b{below}");
+    let name = format!("live_list_m{left}_h{hang}_a{above}");
     let table = buffer.tag_table();
     let tag = if let Some(existing) = table.lookup(&name) {
         existing
     } else {
-        // 严守 F03：凡启用 left_margin 的编辑态列表标签必须同时 accumulative_margin(true)，绝不覆盖居中列宽。
+        // 严守 F03：凡启用 left_margin 的编辑态列表标签必须同时 accumulative_margin(true)，绝不覆盖居中列宽；
+        // 显式 pixels_below_lines(0) 避免 GTK4 4.22 在 bottom_margin 命中含 live_hidden 列表行崩溃。
         let mut builder = gtk4::TextTag::builder()
             .name(&name)
-            .pixels_below_lines(below);
+            .pixels_above_lines(above)
+            .pixels_below_lines(0);
         if left > 0 {
             builder = builder.accumulative_margin(true).left_margin(left);
         }

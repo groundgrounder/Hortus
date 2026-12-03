@@ -1266,6 +1266,7 @@ struct BlocksState {
     viewport_h: i32,
     next_block_id: u64,
     blocks: Vec<ManagedBlock>,
+    collapsed_line_tag: Option<gtk4::TextTag>,
     pad_tags: HashMap<i32, gtk4::TextTag>,
     host_callbacks: LiveBlockHostCallbacks,
     reposition_source: Option<glib::SourceId>,
@@ -1319,6 +1320,7 @@ impl Drop for LivePreviewBlocksInner {
             detach_overlay_container(&view, &mut st.blocks);
         }
         st.blocks.clear();
+        st.collapsed_line_tag = None;
         st.pad_tags.clear();
         st.host_callbacks = LiveBlockHostCallbacks::default();
     }
@@ -1630,7 +1632,10 @@ impl LivePreviewBlocksController {
         {
             let mut st = self.inner.state.borrow_mut();
             let BlocksState {
-                blocks, pad_tags, ..
+                blocks,
+                collapsed_line_tag,
+                pad_tags,
+                ..
             } = &mut *st;
             for blk in blocks.iter_mut() {
                 if blk.folded {
@@ -1638,6 +1643,7 @@ impl LivePreviewBlocksController {
                         &buffer,
                         self.inner.live_hidden.upgrade().as_ref(),
                         self.inner.live_masked.upgrade().as_ref(),
+                        collapsed_line_tag.as_ref(),
                         blk.applied_pad_px.and_then(|px| pad_tags.get(&px)),
                         blk.first_line,
                         blk.last_line,
@@ -1805,12 +1811,21 @@ impl LivePreviewBlocksController {
                         table.remove(tag);
                     }
                 }
+                if let Some(tag) = st.collapsed_line_tag.take() {
+                    buf.remove_tag(&tag, &start, &end);
+                    if let Some(name) = tag.name()
+                        && table.lookup(name.as_str()).is_some()
+                    {
+                        table.remove(&tag);
+                    }
+                }
                 for blk in &st.blocks {
                     if blk.folded {
                         Self::clear_block_tags_on_range_with_tags(
                             buf,
                             hidden.as_ref(),
                             masked.as_ref(),
+                            None,
                             None,
                             blk.first_line,
                             blk.last_line,
@@ -1901,6 +1916,7 @@ impl LivePreviewBlocksController {
         let mut owned = Vec::new();
         {
             let mut st = inner.state.borrow_mut();
+            let collapsed_tag = st.collapsed_line_tag.clone();
             let pad_tags = st.pad_tags.clone();
             for blk in &mut st.blocks {
                 if edit_last < blk.first_line {
@@ -1921,6 +1937,7 @@ impl LivePreviewBlocksController {
                             &buffer,
                             hidden.as_ref(),
                             masked.as_ref(),
+                            collapsed_tag.as_ref(),
                             blk.applied_pad_px.and_then(|px| pad_tags.get(&px)),
                             clear_first,
                             clear_last,
@@ -1970,6 +1987,7 @@ impl LivePreviewBlocksController {
             let preedit = st.preedit_active;
             let active = st.active_lines;
             let exposed = st.find_exposed;
+            let collapsed_tag = get_or_create_collapsed_line_tag(&buffer, &mut st.collapsed_line_tag);
             let pad_tags_snapshot = st.pad_tags.clone();
 
             for blk in &mut st.blocks {
@@ -1996,6 +2014,7 @@ impl LivePreviewBlocksController {
                                 &buffer,
                                 hidden.as_ref(),
                                 masked.as_ref(),
+                                Some(&collapsed_tag),
                                 blk.applied_pad_px.and_then(|px| pad_tags_snapshot.get(&px)),
                                 blk.first_line,
                                 blk.last_line,
@@ -2021,6 +2040,7 @@ impl LivePreviewBlocksController {
                             &buffer,
                             hidden.as_ref(),
                             masked.as_ref(),
+                            &collapsed_tag,
                             blk.first_line,
                             blk.last_line,
                         );
@@ -2102,12 +2122,22 @@ impl LivePreviewBlocksController {
                     .slot
                     .set_viewport_bounds(effective_w, max_vw, max_vh);
                 let block_h = st.blocks[idx].slot.measure_full_height(effective_w);
-                let anchor_h = buffer
-                    .iter_at_line(first_line as i32)
-                    .map(|it| view.iter_location(&it).height())
-                    .filter(|&h| h > 0)
-                    .unwrap_or(22);
-                let extra_below = (block_h + BLOCK_TOP_GAP + BLOCK_BOTTOM_GAP - anchor_h).max(0);
+                let old_pad = st.blocks[idx].applied_pad_px.unwrap_or(0);
+                // 实测 first_line..=last_line 在折叠行高压缩标签下的真实垂直占用高度（扣除当前已挂的 old_pad 避免反馈震荡）
+                let occupied_h = match (
+                    buffer.iter_at_line(first_line as i32),
+                    buffer.iter_at_line(last_line as i32),
+                ) {
+                    (Some(first_it), Some(last_it)) => {
+                        let (y0, h0) = view.line_yrange(&first_it);
+                        let (y1, h1) = view.line_yrange(&last_it);
+                        let total_with_pad = (y1 + h1 - y0).max(h0).max(0);
+                        (total_with_pad - old_pad).max(0)
+                    }
+                    _ => 22,
+                };
+                let extra_below =
+                    (block_h + BLOCK_TOP_GAP + BLOCK_BOTTOM_GAP - occupied_h).max(0);
                 let pad_px = quantize_pad_px(extra_below);
                 active_pad_values.insert(pad_px);
 
@@ -2116,11 +2146,11 @@ impl LivePreviewBlocksController {
                         && let Some(old_tag) = st.pad_tags.get(&old_px).cloned()
                     {
                         apply_or_remove_tag_on_lines(
-                            &buffer, &old_tag, first_line, first_line, false,
+                            &buffer, &old_tag, last_line, last_line, false,
                         );
                     }
                     let new_tag = get_or_create_pad_tag(&buffer, &mut st.pad_tags, pad_px);
-                    apply_or_remove_tag_on_lines(&buffer, &new_tag, first_line, first_line, true);
+                    apply_or_remove_tag_on_lines(&buffer, &new_tag, last_line, last_line, true);
                     st.blocks[idx].applied_pad_px = Some(pad_px);
                 }
                 st.blocks[idx].last_size = (effective_w, block_h);
@@ -2144,9 +2174,9 @@ impl LivePreviewBlocksController {
                 let Some(anchor_iter) = buffer.iter_at_line(blk.first_line as i32) else {
                     continue;
                 };
-                let loc = view.iter_location(&anchor_iter);
+                let (anchor_y, _) = view.line_yrange(&anchor_iter);
                 let xpos = col_x;
-                let block_top = (loc.y() + BLOCK_TOP_GAP).max(0);
+                let block_top = (anchor_y + BLOCK_TOP_GAP).max(0);
                 blk.block_top = block_top;
 
                 // 超高块（如高度超过视口的巨型树图）按当前可视窗口切片定位，确保 GtkTextViewChild 高度不超视口
@@ -2630,40 +2660,64 @@ impl LivePreviewBlocksController {
         buffer: &gtk4::TextBuffer,
         hidden: Option<&gtk4::TextTag>,
         masked: Option<&gtk4::TextTag>,
+        collapsed_line: &gtk4::TextTag,
         first_line: usize,
         last_line: usize,
     ) {
-        let Some(anchor_start) = buffer.iter_at_line(first_line as i32) else {
+        let total_lines = buffer.line_count().max(1) as usize;
+        let f0 = first_line.min(total_lines - 1);
+        let f1 = last_line.min(total_lines - 1).max(f0);
+        let Some(range_start) = buffer.iter_at_line(f0 as i32) else {
             return;
         };
-        let Some(mut last_end) = buffer.iter_at_line(last_line as i32) else {
+        let Some(mut range_end_incl_nl) = buffer.iter_at_line(f1 as i32) else {
             return;
         };
-        if !last_end.ends_line() {
-            let _ = last_end.forward_to_line_end();
+        if !range_end_incl_nl.ends_line() {
+            let _ = range_end_incl_nl.forward_to_line_end();
+        }
+        if !range_end_incl_nl.is_end() && range_end_incl_nl.char() == '\n' {
+            let _ = range_end_incl_nl.forward_char();
         }
         if let Some(tag) = hidden {
-            buffer.remove_tag(tag, &anchor_start, &last_end);
+            buffer.remove_tag(tag, &range_start, &range_end_incl_nl);
         }
         if let Some(tag) = masked {
-            buffer.remove_tag(tag, &anchor_start, &last_end);
+            buffer.remove_tag(tag, &range_start, &range_end_incl_nl);
         }
+        buffer.remove_tag(collapsed_line, &range_start, &range_end_incl_nl);
 
-        // 锚点行保留首字符作 live_masked 占位（避免长表头/长图链折行撑高锚点行），
-        // 其余正文及 first_line 换行符至 last_line 行尾（不含 last_line 之后的换行符）施加 live_hidden。
-        let mut mask_end = anchor_start;
-        if !mask_end.ends_line() && mask_end.offset() < last_end.offset() {
-            let _ = mask_end.forward_char();
-        }
-        if let Some(tag) = masked
-            && mask_end.offset() > anchor_start.offset()
-        {
-            buffer.apply_tag(tag, &anchor_start, &mask_end);
-        }
-        if let Some(tag) = hidden
-            && last_end.offset() > mask_end.offset()
-        {
-            buffer.apply_tag(tag, &mask_end, &last_end);
+        // 铁律：严禁对任何 `\n` 或折叠块行挂载 `live_hidden`（`invisible(true)`）。
+        // GTK4 4.22.5 的 `gtk_text_layout_get_iter_at_position` 在 `bottom_margin` 命中时会把原始行字节数传给
+        // `gtk_text_iter_set_visible_line_index`（GNOME/gtk#8346）；改用 `live_masked`（零 `invisible`）+
+        // `live_block_collapsed_line`（`size(1)` + `line_height(0.0)` + 零段距 + 透明段落底色）逐行折叠，
+        // 既避免跨行 `GtkTextLineDisplay` 拼接、也避免 `last_line` 挂 `live_block_pad_<px>` 时因原始/可见字节差越界崩溃。
+        let Some(mut line_iter) = buffer.iter_at_line(f0 as i32) else {
+            return;
+        };
+        for line_idx in f0..=f1 {
+            let mut line_end = line_iter;
+            if !line_end.ends_line() {
+                let _ = line_end.forward_to_line_end();
+            }
+            if let Some(tag) = masked
+                && line_end.offset() > line_iter.offset()
+            {
+                buffer.apply_tag(tag, &line_iter, &line_end);
+            }
+            let mut collapsed_end = line_end;
+            if (line_idx < f1 || line_end.offset() == line_iter.offset())
+                && !collapsed_end.is_end()
+                && collapsed_end.char() == '\n'
+            {
+                let _ = collapsed_end.forward_char();
+            }
+            if collapsed_end.offset() > line_iter.offset() {
+                buffer.apply_tag(collapsed_line, &line_iter, &collapsed_end);
+            }
+            if line_idx < f1 && !line_iter.forward_line() {
+                break;
+            }
         }
     }
 
@@ -2674,11 +2728,18 @@ impl LivePreviewBlocksController {
         last_line: usize,
         pad_px: Option<i32>,
     ) {
-        let pad_tag = pad_px.and_then(|px| inner.state.borrow().pad_tags.get(&px).cloned());
+        let (collapsed_tag, pad_tag) = {
+            let st = inner.state.borrow();
+            (
+                st.collapsed_line_tag.clone(),
+                pad_px.and_then(|px| st.pad_tags.get(&px).cloned()),
+            )
+        };
         Self::clear_block_tags_on_range_with_tags(
             buffer,
             inner.live_hidden.upgrade().as_ref(),
             inner.live_masked.upgrade().as_ref(),
+            collapsed_tag.as_ref(),
             pad_tag.as_ref(),
             first_line,
             last_line,
@@ -2689,6 +2750,7 @@ impl LivePreviewBlocksController {
         buffer: &gtk4::TextBuffer,
         hidden: Option<&gtk4::TextTag>,
         masked: Option<&gtk4::TextTag>,
+        collapsed_line: Option<&gtk4::TextTag>,
         pad_tag: Option<&gtk4::TextTag>,
         first_line: usize,
         last_line: usize,
@@ -2705,10 +2767,16 @@ impl LivePreviewBlocksController {
         if !end.ends_line() {
             let _ = end.forward_to_line_end();
         }
+        if !end.is_end() && end.char() == '\n' {
+            let _ = end.forward_char();
+        }
         if let Some(tag) = hidden {
             buffer.remove_tag(tag, &start, &end);
         }
         if let Some(tag) = masked {
+            buffer.remove_tag(tag, &start, &end);
+        }
+        if let Some(tag) = collapsed_line {
             buffer.remove_tag(tag, &start, &end);
         }
         if let Some(tag) = pad_tag {
@@ -2858,11 +2926,53 @@ fn apply_or_remove_tag_on_lines(
     if !end.ends_line() {
         let _ = end.forward_to_line_end();
     }
+    if end.offset() == start.offset() && !end.is_end() {
+        let _ = end.forward_char();
+    }
     if apply {
         buffer.apply_tag(tag, &start, &end);
     } else {
         buffer.remove_tag(tag, &start, &end);
     }
+}
+
+fn get_or_create_collapsed_line_tag(
+    buffer: &gtk4::TextBuffer,
+    slot: &mut Option<gtk4::TextTag>,
+) -> gtk4::TextTag {
+    if let Some(existing) = slot.as_ref() {
+        return existing.clone();
+    }
+    const NAME: &str = "live_block_collapsed_line";
+    let table = buffer.tag_table();
+    let tag = if let Some(found) = table.lookup(NAME) {
+        found
+    } else {
+        // 严守 F03：仅压缩折叠块源码行高并清除 codeblock 段落底色，严禁设置 left_margin / right_margin；
+        // 优先级低于 live_block_pad_<px> 与 find_match，使 last_line 上的 pad 补偿标签可准确覆盖 pixels_below_lines。
+        let transparent = gdk::RGBA::new(0.0, 0.0, 0.0, 0.0);
+        let created = gtk4::TextTag::builder()
+            .name(NAME)
+            .size(1)
+            .line_height(0.0)
+            .pixels_above_lines(0)
+            .pixels_below_lines(0)
+            .pixels_inside_wrap(0)
+            .paragraph_background_rgba(&transparent)
+            .build();
+        table.add(&created);
+        if let Some(find_match) = table.lookup("find_match") {
+            let p = find_match.priority();
+            if p > 1 {
+                created.set_priority(p - 2);
+            } else if p > 0 {
+                created.set_priority(p - 1);
+            }
+        }
+        created
+    };
+    *slot = Some(tag.clone());
+    tag
 }
 
 fn get_or_create_pad_tag(

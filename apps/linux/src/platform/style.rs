@@ -1039,15 +1039,16 @@ pub fn create_tag_table_for_mode_with_font(
                 .build(),
         );
     } else {
-        // 编辑态使用 GTK4 原生 accumulative_margin(true) 在 TextView 居中 side_offset 上累加内缩，绝不覆盖居中列宽（F03）。
+        // 编辑态使用 GTK4 原生 accumulative_margin(true) 在 TextView 居中 side_offset 上累加内缩，绝不覆盖居中列宽（F03）；
+        // 同时保持 pixels_below_lines(0) 以规避 GTK4 4.22 GNOME/gtk#8346 在含 live_hidden 引用/Callout 行底距命中崩溃。
         table.add(
             &gtk4::TextTag::builder()
                 .name("callout_block")
                 .accumulative_margin(true)
                 .left_margin(c_left)
                 .right_margin(c_right)
-                .pixels_above_lines(c_above)
-                .pixels_below_lines(c_below)
+                .pixels_above_lines(c_above + c_below / 2)
+                .pixels_below_lines(0)
                 .build(),
         );
         table.add(
@@ -1055,8 +1056,8 @@ pub fn create_tag_table_for_mode_with_font(
                 .name("quote_block")
                 .accumulative_margin(true)
                 .left_margin(q_left)
-                .pixels_above_lines(q_above)
-                .pixels_below_lines(q_below)
+                .pixels_above_lines(q_above + q_below / 2)
+                .pixels_below_lines(0)
                 .build(),
         );
     }

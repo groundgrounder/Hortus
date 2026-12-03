@@ -75,13 +75,15 @@ pub fn heading_metrics(
             _ => (1.40, 12, 4),
         }
     } else {
+        // 编辑态严禁设置 pixels_below_lines >= 2（规避 GTK4 4.22 在 bottom_margin 命中含 live_hidden 标题行触发 GNOME/gtk#8346 闪退），
+        // 统一以紧凑 line_height + pixels_above_lines 保持阅读/编辑一致的标题视觉高度与 H1 底线位置。
         match level {
-            1 => (1.08, 16, 10),
-            2 => (1.24, 16, 6),
-            3 => (1.30, 12, 4),
-            4 => (1.34, 10, 3),
-            5 => (1.38, 8, 2),
-            _ => (1.38, 8, 2),
+            1 => (1.24, 16, 0),
+            2 => (1.34, 16, 0),
+            3 => (1.36, 12, 0),
+            4 => (1.38, 10, 0),
+            5 => (1.40, 8, 0),
+            _ => (1.40, 8, 0),
         }
     };
     HeadingMetrics {
@@ -170,20 +172,29 @@ pub fn apply_tag_table_typography(
         let (left, above, below) = reading_quote_margins(font_size, embedded);
         if !is_reading {
             tag.set_accumulative_margin(true);
+            tag.set_left_margin(left);
+            tag.set_pixels_above_lines(above + below / 2);
+            tag.set_pixels_below_lines(0);
+        } else {
+            tag.set_left_margin(left);
+            tag.set_pixels_above_lines(above);
+            tag.set_pixels_below_lines(below);
         }
-        tag.set_left_margin(left);
-        tag.set_pixels_above_lines(above);
-        tag.set_pixels_below_lines(below);
     }
     if let Some(tag) = table.lookup("callout_block") {
         let (left, right, above, below) = reading_callout_margins(font_size, embedded);
         if !is_reading {
             tag.set_accumulative_margin(true);
+            tag.set_left_margin(left);
+            tag.set_right_margin(right);
+            tag.set_pixels_above_lines(above + below / 2);
+            tag.set_pixels_below_lines(0);
+        } else {
+            tag.set_left_margin(left);
+            tag.set_right_margin(right);
+            tag.set_pixels_above_lines(above);
+            tag.set_pixels_below_lines(below);
         }
-        tag.set_left_margin(left);
-        tag.set_right_margin(right);
-        tag.set_pixels_above_lines(above);
-        tag.set_pixels_below_lines(below);
     }
     if is_reading {
         if let Some(tag) = table.lookup("reading_bullet_masked") {
@@ -772,12 +783,13 @@ mod tests {
         assert!((e15.scale - 1.78).abs() < 1e-6);
         assert_eq!(e15.weight, 700);
         assert_eq!(e15.above_px, 16);
-        assert_eq!(e15.below_px, 10);
+        assert_eq!(e15.below_px, 0);
         for level in 1u8..=6 {
             let r = heading_metrics(level, true, 15.0, false);
             let e = heading_metrics(level, false, 15.0, false);
             assert!((r.scale - e.scale).abs() < 1e-6);
             assert_eq!(r.weight, e.weight);
+            assert_eq!(e.below_px, 0);
         }
     }
 

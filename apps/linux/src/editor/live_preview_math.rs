@@ -394,8 +394,9 @@ pub fn get_or_create_math_w_tag(
     Some(tag)
 }
 
-/// 计算超高行内公式（如分式/求和）在正文行上的轻量垂直微调参数 `(above_px, below_px, inside_wrap_px)`；
-/// 仅在公式显著超出标准行高时触发，严格零 `left/right_margin`。
+/// 计算超高行内公式（如分式/求和）在正文行上的轻量垂直微调参数 `(above_px, line_height_x100, inside_wrap_px)`；
+/// 严禁设置 `pixels_below_lines > 0`（规避 GTK4 4.22 GNOME/gtk#8346 在含 `live_hidden` 行底距命中崩溃），
+/// 改用 `line_height` 半行距对称撑开行内公式上下安全区，严格零 `left/right_margin`。
 pub fn compute_math_vpad_params(
     line_math: &[EditInlineMathItem],
     unspaced_h: f64,
@@ -431,27 +432,39 @@ pub fn compute_math_vpad_params(
             ((clamped + 1) / 2) * 2
         }
     };
+    // 下伸部通过 `line_height`（文本行盒内半行距）对称撑开，绝不写入 `pixels_below_lines`
+    let lh_x100 = if max_extra_below > 0 {
+        let target_h = est_line_h + f64::from(max_extra_below.min(20)) * 2.0;
+        let raw_x100 = ((target_h / unspaced_h.max(8.0)) * 100.0).ceil() as i32;
+        (((raw_x100 + 4) / 5) * 5).clamp(160, 250)
+    } else {
+        0
+    };
+    let lh_top_gain = if lh_x100 > 0 {
+        (((f64::from(lh_x100) / 100.0) * unspaced_h - est_line_h) * 0.5).max(0.0) as i32
+    } else {
+        0
+    };
     let above_q = if is_first_line {
         0
     } else {
-        quant2(max_extra_above)
+        quant2(max_extra_above.saturating_sub(lh_top_gain))
     };
-    let below_q = quant2(max_extra_below);
     let wrap_q = quant2((2 + max_extra_above + max_extra_below).min(24));
-    if above_q == 0 && below_q == 0 && wrap_q <= 2 {
+    if above_q == 0 && lh_x100 == 0 && wrap_q <= 2 {
         return None;
     }
-    Some((above_q, below_q, wrap_q))
+    Some((above_q, lh_x100, wrap_q))
 }
 
-/// 获取或创建池化的 `live_math_vpad_*` 垂直留白标签（上限 32 条；严格零 `left/right_margin`）。
+/// 获取或创建池化的 `live_math_vpad_*` 垂直留白标签（上限 32 条；严格零 `left/right_margin` 与零 `pixels_below_lines`）。
 pub fn get_or_create_math_vpad_tag(
     buffer: &gtk4::TextBuffer,
     pool: &mut HashMap<(i32, i32, i32), gtk4::TextTag>,
     params: (i32, i32, i32),
 ) -> Option<gtk4::TextTag> {
-    let (above, below, wrap) = params;
-    if above <= 0 && below <= 0 && wrap <= 2 {
+    let (above, lh_x100, wrap) = params;
+    if above <= 0 && lh_x100 <= 0 && wrap <= 2 {
         return None;
     }
     if let Some(tag) = pool.get(&params) {
@@ -460,21 +473,25 @@ pub fn get_or_create_math_vpad_tag(
     if pool.len() >= MAX_MATH_VPAD_TAG_POOL {
         return pool
             .iter()
-            .min_by_key(|&(&(a, b, w), _)| (a - above).abs() + (b - below).abs() + (w - wrap).abs())
+            .min_by_key(|&(&(a, lh, w), _)| {
+                (a - above).abs() + (lh - lh_x100).abs() + (w - wrap).abs()
+            })
             .map(|(_, tag)| tag.clone());
     }
-    let name = format!("live_math_vpad_a{above}_b{below}_w{wrap}");
+    let name = format!("live_math_vpad_a{above}_lh{lh_x100}_w{wrap}");
     let table = buffer.tag_table();
     let tag = if let Some(existing) = table.lookup(&name) {
         existing
     } else {
-        // 严守 F03：绝不设置 left_margin / right_margin
-        let mut builder = gtk4::TextTag::builder().name(&name);
+        // 严守 F03 与 GNOME/gtk#8346 防护：绝不设置 left_margin / right_margin，且显式 pixels_below_lines(0)
+        let mut builder = gtk4::TextTag::builder()
+            .name(&name)
+            .pixels_below_lines(0);
         if above > 0 {
             builder = builder.pixels_above_lines(above);
         }
-        if below > 0 {
-            builder = builder.pixels_below_lines(3 + below);
+        if lh_x100 > 0 {
+            builder = builder.line_height(f32::from(lh_x100 as i16) / 100.0);
         }
         if wrap > 2 {
             builder = builder.pixels_inside_wrap(wrap);
@@ -644,6 +661,8 @@ mod tests {
                 .right_margin(64)
                 .top_margin(24)
                 .bottom_margin(48)
+                .pixels_above_lines(3)
+                .pixels_below_lines(0)
                 .vexpand(true)
                 .hexpand(true)
                 .build();
@@ -1165,6 +1184,126 @@ mod tests {
                     "1 MiB doc with lists + inline math cursor switching took {elapsed_ms}ms (expected O(1) < 400ms)"
                 );
                 ctrl.teardown();
+            },
+        );
+    }
+
+    #[test]
+    fn live_preview_math_04_inline_math_no_invisible_newline_and_click_hit_test_safety() {
+        run_on_gtk_test_thread(
+            "live_preview_math_04_inline_math_no_invisible_newline_and_click_hit_test_safety",
+            || {
+                let doc = concat!(
+                    "# 标题中文多字节测试 $E = mc^2$\n\n",
+                    "中文段落含 **粗体** 与 *斜体* 及 [外部链接](https://example.invalid/very-long-url-segment) 还有 $a_1 + b_2 = c_3$ 与行尾公式 $\\frac{\\alpha + \\beta}{\\gamma}$\n",
+                    "短句\n",
+                    "行首直接公式 $\\sum_{i=1}^n x_i^2$ 中间中文再接同行混排 $$x^2 + y^2 = r^2$$ 再接行尾 $z = 0$\n",
+                    "- 一级中文列表含 **加粗** 与多处公式 $f(x) = \\sin(x)$ 及 [[TargetNote|中文别名]] 行尾 $\\pi$\n",
+                    "  - 二级中文列表含 [文档链接](https://example.invalid/path) 与行尾公式 $\\sqrt{a^2 + b^2}$\n",
+                    "- [x] 已完成中文任务含公式 $\\theta \\in [0, 2\\pi]$ 结束\n",
+                    "> 引用中文含 *斜体* 与行尾公式 $\\nabla \\cdot E = \\frac{\\rho}{\\varepsilon_0}$\n",
+                    "短锚点\n",
+                );
+
+                let h = InlineMathTestHarness::new("inline-math-hit-test.md", doc);
+                let hidden_tag = h.buffer.tag_table().lookup("live_hidden").unwrap();
+
+                // 1. 静态不变量：全 buffer 每一个 '\n' 均严禁挂载 live_hidden
+                let mut nl_count = 0usize;
+                let mut it = h.buffer.start_iter();
+                loop {
+                    if it.char() == '\n' {
+                        nl_count += 1;
+                        assert!(
+                            !it.has_tag(&hidden_tag),
+                            "newline at line {} offset {} must never have live_hidden",
+                            it.line(),
+                            it.offset()
+                        );
+                    }
+                    if !it.forward_char() {
+                        break;
+                    }
+                }
+                assert!(nl_count >= 10, "expected >= 10 newlines, got {nl_count}");
+
+                // 2. 确认所有可挂于含 live_hidden 行的编辑态标签均保持 pixels_below_lines <= 1（防 GNOME/gtk#8346）
+                h.buffer.tag_table().foreach(|tag| {
+                    let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
+                    if !name.starts_with("live_block_pad_") && tag.is_pixels_below_lines_set() {
+                        assert!(
+                            tag.pixels_below_lines() <= 1,
+                            "edit tag '{name}' set pixels_below_lines={} > 1 (unsafe with live_hidden on GTK4 4.22)",
+                            tag.pixels_below_lines()
+                        );
+                    }
+                });
+
+                // 3. 对所有非活动行全网格扫描 iter_at_location / iter_at_position（含左页边距、行首、公式槽内、行尾右侧空白及行底边像素）
+                let vw = h.view.width().max(900);
+                let line_count = h.buffer.line_count();
+                let mut tested_points = 0usize;
+                for line in 0..(line_count - 1) {
+                    let line_it = h.buffer.iter_at_line(line).unwrap();
+                    let (y_top, line_h) = h.view.line_yrange(&line_it);
+                    let y_samples = [
+                        y_top,
+                        y_top + (line_h / 4).max(1),
+                        y_top + (line_h / 2).max(1),
+                        y_top + line_h.saturating_sub(1),
+                    ];
+                    for by in y_samples {
+                        let mut bx = 0i32;
+                        while bx <= vw + 40 {
+                            if let Some(loc_it) = h.view.iter_at_location(bx, by) {
+                                assert!(
+                                    loc_it.offset() >= 0 && loc_it.offset() <= h.buffer.char_count()
+                                );
+                            }
+                            if let Some((pos_it, trailing)) = h.view.iter_at_position(bx, by) {
+                                assert!(
+                                    pos_it.offset() >= 0 && pos_it.offset() <= h.buffer.char_count()
+                                );
+                                assert!(trailing >= 0);
+                            }
+                            tested_points += 1;
+                            bx += 12;
+                        }
+                    }
+                }
+                // 额外探测文档底部空白区（超出末行 120px）点击安全
+                let last_it = h.buffer.iter_at_line(line_count - 1).unwrap();
+                let (last_y, last_h) = h.view.line_yrange(&last_it);
+                for extra_y in [0, 20, 120] {
+                    let by = last_y + last_h + extra_y;
+                    let _ = h.view.iter_at_location(120, by);
+                    let _ = h.view.iter_at_position(120, by);
+                    tested_points += 1;
+                }
+                assert!(
+                    tested_points > 500,
+                    "grid scan must probe > 500 points, got {tested_points}"
+                );
+                eprintln!(
+                    "live_preview_math_04: scanned {tested_points} (x,y) points across {} non-active lines (nl_count={nl_count}): 0 crash",
+                    line_count - 1
+                );
+
+                h.teardown();
+
+                // 4. 边界验证：无尾换行 EOF 末行含 live_hidden 公式，光标停在首行，点击末行下方 120px 空白区亦 0 崩溃
+                let eof_doc = "首行锚点\n末行含公式与 **粗体** 还有 $x^2 + y^2 = r^2$";
+                let h_eof = InlineMathTestHarness::new("inline-math-eof.md", eof_doc);
+                h_eof.place_cursor_on_line(0);
+                let eof_last = h_eof.buffer.iter_at_line(1).unwrap();
+                let (ey, eh) = h_eof.view.line_yrange(&eof_last);
+                for dy in [0, eh / 2, eh.saturating_sub(1), eh + 10, eh + 120] {
+                    for bx in [0, 80, 320, 900] {
+                        let _ = h_eof.view.iter_at_location(bx, ey + dy);
+                        let _ = h_eof.view.iter_at_position(bx, ey + dy);
+                    }
+                }
+                h_eof.teardown();
             },
         );
     }

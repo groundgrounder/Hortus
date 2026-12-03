@@ -163,7 +163,8 @@ impl TestBlockHarness {
             .right_margin(64)
             .top_margin(24)
             .bottom_margin(48)
-            .pixels_below_lines(3)
+            .pixels_above_lines(3)
+            .pixels_below_lines(0)
             .vexpand(true)
             .hexpand(true)
             .build();
@@ -782,18 +783,18 @@ fn live_preview_blocks_08_teardown_removes_all_overlays_and_zero_ref_cycles() {
                 0,
                 "all LiveBlockSlot overlays must be removed from TextView after teardown"
             );
-            let mut leftover_pads = 0usize;
+            let mut leftover_block_tags = 0usize;
             buffer.tag_table().foreach(|tag| {
-                if tag
-                    .name()
-                    .is_some_and(|n| n.as_str().starts_with("live_block_pad_"))
-                {
-                    leftover_pads += 1;
+                if tag.name().is_some_and(|n| {
+                    n.as_str().starts_with("live_block_pad_")
+                        || n.as_str() == "live_block_collapsed_line"
+                }) {
+                    leftover_block_tags += 1;
                 }
             });
             assert_eq!(
-                leftover_pads, 0,
-                "all live_block_pad_* tags must be removed from TextTagTable after teardown"
+                leftover_block_tags, 0,
+                "all live_block_pad_* / live_block_collapsed_line tags must be removed from TextTagTable after teardown"
             );
             assert_eq!(
                 h.blocks.weak_strong_count(),
@@ -1240,6 +1241,260 @@ fn live_preview_blocks_10_standalone_embed_cards_lifecycle_theme_resize_and_zero
                     "EmbedCard[{idx}] leaked reference cycle after teardown"
                 );
             }
+        },
+    );
+}
+
+#[test]
+fn live_preview_blocks_11_multiline_fold_no_invisible_newline_and_click_hit_test_safety() {
+    run_on_gtk_test_thread(
+        "live_preview_blocks_11_multiline_fold_no_invisible_newline_and_click_hit_test_safety",
+        || {
+            // 构造包含 >= 5 KB (> 120 行，中英文混排) 围栏代码块、多行 Mermaid 图表、
+            // 多行 GFM 表格、多行 $$ 块级公式及独立行 ![[OtherNote]] 嵌入卡片的文档
+            let mut md = String::with_capacity(8192);
+            md.push_str("# 多行折叠安全与坐标命中回归\n\n首段正文锚点。\n\n```rust\n");
+            for i in 0..130 {
+                if i == 10 || i == 60 {
+                    md.push('\n');
+                }
+                md.push_str(&format!(
+                    "pub fn sample_block_line_{i:03}(input: &str) -> usize {{ /* 中文注释验证多字节偏移 {i:03} */ input.len() + {i} }}\n"
+                ));
+            }
+            md.push_str("```\n\n代码块之后的过渡正文段落。\n\n");
+            md.push_str(concat!(
+                "```mermaid\n",
+                "flowchart TD\n",
+                "    A[开始节点] --> B[解析结构]\n",
+                "    B --> C[生成场景]\n",
+                "    C --> D[渲染完成]\n",
+                "```\n\n",
+                "图表之后的过渡正文段落。\n\n",
+                "| 指标项 | 中文说明 | 数值 |\n",
+                "| --- | :---: | ---: |\n",
+                "| Row1 | 第一行内容 | 100 |\n",
+                "| Row2 | 第二行内容 | 200 |\n",
+                "| Row3 | 第三行内容 | 300 |\n\n",
+                "表格之后的过渡正文段落。\n\n",
+                "$$\n",
+                "\\begin{aligned}\n",
+                "f(x) &= \\int_0^x t^2 \\, dt \\\\\n",
+                "     &= \\frac{x^3}{3}\n",
+                "\\end{aligned}\n",
+                "$$\n\n",
+                "公式之后的过渡正文段落。\n\n",
+                "![[OtherNote]]\n\n",
+                "尾段锚点正文。\n",
+            ));
+            assert!(
+                md.len() >= 5 * 1024,
+                "fenced code block sample must be >= 5 KB, got {} bytes",
+                md.len()
+            );
+
+            let h = TestBlockHarness::new("multiline-safety.md", &md, false);
+            let snaps = h.blocks.debug_snapshots();
+            assert_eq!(
+                snaps.len(),
+                5,
+                "expected 5 folded blocks (CodeBlock, Mermaid, Table, DisplayMath, Embed): {snaps:?}"
+            );
+            assert_eq!(
+                snaps.iter().map(|s| s.kind).collect::<Vec<_>>(),
+                vec![
+                    EditBlockKind::CodeBlock,
+                    EditBlockKind::Mermaid,
+                    EditBlockKind::Table,
+                    EditBlockKind::DisplayMath,
+                    EditBlockKind::Embed,
+                ]
+            );
+            assert!(snaps.iter().all(|s| s.folded && s.mounted));
+            assert!(
+                snaps[0].last_line - snaps[0].first_line >= 130,
+                "code block must span > 120 lines"
+            );
+
+            // 静态不变量：遍历整个 edit_buffer 的每一个 '\n'，断言均未挂载 live_hidden
+            let hidden_tag = h.buffer.tag_table().lookup("live_hidden").unwrap();
+            let mut it = h.buffer.start_iter();
+            let mut nl_count = 0usize;
+            loop {
+                if it.char() == '\n' {
+                    nl_count += 1;
+                    assert!(
+                        !it.has_tag(&hidden_tag),
+                        "newline at line {} offset {} must never carry live_hidden",
+                        it.line(),
+                        it.offset()
+                    );
+                }
+                if !it.forward_char() {
+                    break;
+                }
+            }
+            assert!(nl_count > 140);
+
+            // 崩溃回归扫描：对每个折叠块的整个垂直带网格调用 iter_at_location / iter_at_position，并记录实测折叠行高
+            let vw = h.view.width().max(900);
+            let lm = h.view.left_margin().max(0);
+            let rm = h.view.right_margin().max(0);
+            let x_probes = [
+                0,
+                (lm / 2).max(1),
+                lm,
+                lm + 8,
+                lm + 40,
+                vw / 2,
+                (vw - rm - 8).max(lm + 16),
+                (vw - rm + 8).max(lm + 20),
+                vw + 24,
+            ];
+            let mut hit_points = 0usize;
+            for s in &snaps {
+                let first_it = h.buffer.iter_at_line(s.first_line as i32).unwrap();
+                let last_it = h.buffer.iter_at_line(s.last_line as i32).unwrap();
+                let (y_start, first_h) = h.view.line_yrange(&first_it);
+                let (last_y, last_h) = h.view.line_yrange(&last_it);
+                let y_end = last_y + last_h;
+                let lines_cnt = s.last_line - s.first_line + 1;
+                let pad_px = s.applied_pad_px.unwrap_or(0);
+                let occupied_wo_pad = (y_end - y_start - pad_px).max(0);
+                eprintln!(
+                    "live_preview_blocks_11: kind={:?} lines={} first_h={}px occupied_wo_pad={}px ({:.2}px/line) card_h={}px pad_px={}px total_h={}px",
+                    s.kind,
+                    lines_cnt,
+                    first_h,
+                    occupied_wo_pad,
+                    f64::from(occupied_wo_pad) / (lines_cnt as f64),
+                    s.size.1,
+                    pad_px,
+                    y_end - y_start
+                );
+                assert!(
+                    y_end > y_start,
+                    "folded block {:?} yrange invalid: {y_start}..{y_end}",
+                    s.kind
+                );
+                let step_y = ((y_end - y_start) / 10).clamp(4, 32);
+                let mut by = y_start;
+                while by <= y_end {
+                    for &bx in &x_probes {
+                        if let Some(it) = h.view.iter_at_location(bx, by) {
+                            assert!(it.offset() >= 0 && it.offset() <= h.buffer.char_count());
+                        }
+                        if let Some((it, trailing)) = h.view.iter_at_position(bx, by) {
+                            assert!(it.offset() >= 0 && it.offset() <= h.buffer.char_count());
+                            assert!(trailing >= 0);
+                        }
+                        hit_points += 1;
+                    }
+                    by += step_y;
+                }
+                // 额外采样底边最后 1 像素（精确命中 live_block_pad_<px> 底缘）
+                for &bx in &x_probes {
+                    let _ = h.view.iter_at_location(bx, y_end - 1);
+                    let _ = h.view.iter_at_position(bx, y_end - 1);
+                    hit_points += 1;
+                }
+            }
+            assert!(hit_points > 200);
+
+            // 布局无重叠断言：每个折叠块后紧接的下一段正文 Y 坐标 >= 卡片底部
+            for s in &snaps {
+                let (_, card_y) = s.pos.expect("folded block must have pos");
+                let card_h = s.size.1;
+                let card_bottom = card_y + card_h;
+                let next_line = s.last_line + 1;
+                if next_line < h.buffer.line_count() as usize {
+                    let next_it = h.buffer.iter_at_line(next_line as i32).unwrap();
+                    let (next_y, _) = h.view.line_yrange(&next_it);
+                    assert!(
+                        next_y >= card_bottom,
+                        "block {:?} card bottom={card_bottom} overlaps next line {next_line} y={next_y}",
+                        s.kind
+                    );
+                }
+            }
+
+            // 展开复原断言：光标进入超长代码块后行高与标签 100% 复原，含块内空行均恢复正常且移出后无残留重新折叠
+            let code_first = snaps[0].first_line;
+            let code_last = snaps[0].last_line;
+            h.place_cursor_on_line(code_first + 2);
+            let expanded_snaps = h.blocks.debug_snapshots();
+            assert!(!expanded_snaps[0].folded && !expanded_snaps[0].mounted);
+            let sample_it = h.buffer.iter_at_line((code_first + 2) as i32).unwrap();
+            let (_, expanded_h) = h.view.line_yrange(&sample_it);
+            assert!(
+                expanded_h >= 14,
+                "expanded code block line height must restore to normal (>=14px), got {expanded_h}px"
+            );
+            let collapsed_tag = h.buffer.tag_table().lookup("live_block_collapsed_line");
+            if let Some(ref ctag) = collapsed_tag {
+                let mut check_it = h.buffer.iter_at_line(code_first as i32).unwrap();
+                let mut check_end = h.buffer.iter_at_line(code_last as i32).unwrap();
+                if !check_end.ends_line() {
+                    let _ = check_end.forward_to_line_end();
+                }
+                while check_it.offset() <= check_end.offset() {
+                    assert!(
+                        !check_it.has_tag(ctag),
+                        "expanded block must have zero residual live_block_collapsed_line at offset {}",
+                        check_it.offset()
+                    );
+                    if !check_it.forward_char() {
+                        break;
+                    }
+                }
+            }
+            let block_start = h.buffer.iter_at_line(code_first as i32).unwrap();
+            let mut block_end = h.buffer.iter_at_line(code_last as i32).unwrap();
+            if !block_end.ends_line() {
+                let _ = block_end.forward_to_line_end();
+            }
+            assert_eq!(
+                h.buffer.text(&block_start, &block_end, false).as_str(),
+                h.buffer.text(&block_start, &block_end, true).as_str(),
+                "expanded code block must expose 100% raw text"
+            );
+            // 跨折叠块选区安全（选区横跨整个超长代码块与图表）
+            let sel_start = h.buffer.iter_at_line(code_first.saturating_sub(1) as i32).unwrap();
+            let sel_end = h.buffer.iter_at_line((snaps[1].last_line + 1) as i32).unwrap();
+            h.buffer.select_range(&sel_start, &sel_end);
+            pump_gtk(40);
+            assert!(!h.blocks.debug_snapshots()[0].folded);
+            assert!(!h.blocks.debug_snapshots()[1].folded);
+            h.place_cursor_on_line(0);
+            assert!(
+                h.blocks.debug_snapshots().iter().all(|s| s.folded && s.mounted),
+                "moving cursor back to line 0 must refold all 5 blocks"
+            );
+
+            // F03 标签表全量合规断言
+            let table = h.buffer.tag_table();
+            let find_prio = table.lookup("find_match").unwrap().priority();
+            table.foreach(|tag| {
+                let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
+                if tag.is_left_margin_set() || tag.is_right_margin_set() {
+                    assert!(
+                        tag.is_accumulative_margin(),
+                        "F03 violation: edit tag '{name}' set non-accumulative margin"
+                    );
+                }
+                if name.starts_with("live_block_") {
+                    assert!(
+                        !tag.is_left_margin_set() && !tag.is_right_margin_set(),
+                        "F03 violation: '{name}' must not set left/right margin"
+                    );
+                    assert!(
+                        tag.priority() < find_prio,
+                        "'{name}' priority must stay below find_match"
+                    );
+                }
+            });
+
+            h.teardown_all();
         },
     );
 }
