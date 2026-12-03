@@ -2141,12 +2141,15 @@ pub fn apply_code_tag_table_theme(table: &gtk4::TextTagTable, ctx: ThemeContext)
     set_bg("find_current", &base.find_current_bg);
 }
 
-/// 阅读态原生代码块卡片句柄：保留只读 `GtkTextView` 交互、`FindBar` 查找与主题实时刷新。
+/// 阅读态与编辑态共享原生代码块卡片句柄：保留只读 `GtkTextView` 交互、`FindBar` 查找、编辑按钮挂载与主题实时刷新。
 #[derive(Clone)]
 pub struct CodeBlockCard {
     root: gtk4::Widget,
     text_view: gtk4::TextView,
     buffer: gtk4::TextBuffer,
+    tools_box: gtk4::Box,
+    copy_btn: gtk4::Button,
+    has_header: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     hscroll: gtk4::ScrolledWindow,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2180,6 +2183,21 @@ impl CodeBlockCard {
     #[cfg(test)]
     pub fn language(&self) -> Option<&str> {
         self.language.as_deref()
+    }
+
+    /// 在右上角工具区（有语言顶栏时位于复制按钮左侧，无顶栏时置于轻量悬浮胶囊内）前置附加动作按钮（如编辑态“编辑源码”铅笔钮）。
+    pub fn prepend_action_button(&self, btn: &gtk4::Button) {
+        btn.add_css_class("flat");
+        btn.add_css_class("hortus-code-copy-btn");
+        btn.set_focus_on_click(false);
+        btn.set_valign(gtk4::Align::Center);
+        if !self.has_header {
+            self.copy_btn.remove_css_class("hortus-code-copy-floating");
+            self.copy_btn.set_valign(gtk4::Align::Center);
+            self.tools_box.add_css_class("hortus-code-tools-floating");
+            self.text_view.set_right_margin(72);
+        }
+        self.tools_box.prepend(btn);
     }
 
     /// 原地同步代码卡片语法高亮与查找高亮配色（无控件重建、无引用循环）。
@@ -2317,6 +2335,9 @@ pub fn build_code_block_card(
     card.set_hexpand(true);
     card.set_halign(gtk4::Align::Fill);
 
+    let tools_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    let copy_btn;
+
     if let Some(ref lang_text) = language
         && !lang_text.trim().is_empty()
     {
@@ -2330,9 +2351,12 @@ pub fn build_code_block_card(
         lang_lbl.set_hexpand(true);
         lang_lbl.set_ellipsize(pango::EllipsizeMode::End);
 
-        let copy_btn = build_copy_button(&buffer, false);
+        copy_btn = build_copy_button(&buffer, false);
+        tools_box.set_halign(gtk4::Align::End);
+        tools_box.set_valign(gtk4::Align::Center);
+        tools_box.append(&copy_btn);
         header.append(&lang_lbl);
-        header.append(&copy_btn);
+        header.append(&tools_box);
         attach_double_click_open_source(
             &header,
             source_byte_start,
@@ -2347,9 +2371,12 @@ pub fn build_code_block_card(
         overlay.set_halign(gtk4::Align::Fill);
         overlay.set_child(Some(&hscroll));
 
-        let copy_btn = build_copy_button(&buffer, true);
-        overlay.add_overlay(&copy_btn);
-        overlay.set_measure_overlay(&copy_btn, false);
+        copy_btn = build_copy_button(&buffer, true);
+        tools_box.set_halign(gtk4::Align::End);
+        tools_box.set_valign(gtk4::Align::Start);
+        tools_box.append(&copy_btn);
+        overlay.add_overlay(&tools_box);
+        overlay.set_measure_overlay(&tools_box, false);
         card.append(&overlay);
     }
 
@@ -2359,6 +2386,9 @@ pub fn build_code_block_card(
         root: card.upcast(),
         text_view,
         buffer,
+        tools_box,
+        copy_btn,
+        has_header,
         hscroll,
         language: language.filter(|l| !l.trim().is_empty()),
     }

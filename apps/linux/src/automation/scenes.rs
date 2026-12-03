@@ -217,7 +217,7 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                 win.switch_edit_mode();
             }
         }
-        "typography-edit" => {
+        "typography-edit" | "typography-edit-active-list" => {
             win.left_split.set_show_sidebar(false);
             win.right_split.set_show_sidebar(false);
             let editing = win
@@ -241,8 +241,13 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                 let full = buffer
                     .text(&buffer.start_iter(), &buffer.end_iter(), true)
                     .to_string();
+                let needle = if scene == "typography-edit-active-list" {
+                    "二级列表"
+                } else {
+                    "普通正文"
+                };
                 let target_char = full
-                    .find("普通正文")
+                    .find(needle)
                     .map(|b| full[..b].chars().count())
                     .unwrap_or_else(|| full.chars().count());
                 let iter = buffer.iter_at_offset(target_char as i32);

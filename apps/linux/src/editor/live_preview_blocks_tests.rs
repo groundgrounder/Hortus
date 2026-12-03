@@ -636,15 +636,17 @@ fn live_preview_blocks_06_pad_tags_have_zero_left_or_right_margins() {
                 let find_match_prio = table.lookup("find_match").unwrap().priority();
                 table.foreach(|tag| {
                     let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
-                    assert!(
-                        !tag.is_left_margin_set(),
-                        "F03 violation: edit tag '{name}' set left_margin (dark={dark})"
-                    );
-                    assert!(
-                        !tag.is_right_margin_set(),
-                        "F03 violation: edit tag '{name}' set right_margin (dark={dark})"
-                    );
+                    if tag.is_left_margin_set() || tag.is_right_margin_set() {
+                        assert!(
+                            tag.is_accumulative_margin(),
+                            "F03 violation: edit tag '{name}' set non-accumulative margin (dark={dark})"
+                        );
+                    }
                     if name.starts_with("live_block_pad_") {
+                        assert!(
+                            !tag.is_left_margin_set() && !tag.is_right_margin_set(),
+                            "F03 violation: pad tag '{name}' must keep zero margins (dark={dark})"
+                        );
                         assert!(
                             tag.priority() < find_match_prio,
                             "pad tag '{name}' priority must stay below find_match"
@@ -655,8 +657,13 @@ fn live_preview_blocks_06_pad_tags_have_zero_left_or_right_margins() {
             }
             let base_table = create_edit_tag_table();
             base_table.foreach(|tag| {
-                assert!(!tag.is_left_margin_set());
-                assert!(!tag.is_right_margin_set());
+                let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
+                if tag.is_left_margin_set() || tag.is_right_margin_set() {
+                    assert!(
+                        tag.is_accumulative_margin(),
+                        "F03 violation: base edit tag '{name}' set non-accumulative margin"
+                    );
+                }
             });
         },
     );
@@ -767,6 +774,148 @@ fn live_preview_blocks_08_teardown_removes_all_overlays_and_zero_ref_cycles() {
                 0,
                 "Weak::strong_count() must reach 0 after teardown and drop"
             );
+        },
+    );
+}
+
+#[test]
+fn live_preview_blocks_09_fenced_code_block_cards_lifecycle_theme_and_exemptions() {
+    run_on_gtk_test_thread(
+        "live_preview_blocks_09_fenced_code_block_cards_lifecycle_theme_and_exemptions",
+        || {
+            use crate::platform::style::DEFAULT_ACCENT_RGBA;
+
+            let md = concat!(
+                "# 代码块实时预览专项验证\n\n",
+                "正文引导段落。\n\n",
+                "```rust\n",
+                "pub fn FIND_CODE_TOKEN(limit: usize) -> usize {\n",
+                "    limit + 42\n",
+                "}\n",
+                "```\n\n",
+                "~~~python\n",
+                "def greet(name: str) -> str:\n",
+                "    return f\"hello {name}\"\n",
+                "~~~\n\n",
+                "```\n",
+                "echo unlabeled_fence\n",
+                "```\n\n",
+                "    indented_code_must_stay_text = 1\n\n",
+                "```mermaid\n",
+                "flowchart LR\n",
+                "    A --> B\n",
+                "```\n"
+            );
+
+            let h = TestBlockHarness::new("code-blocks.md", md, true);
+            let snaps = h.blocks.debug_snapshots();
+            assert_eq!(
+                snaps.len(),
+                4,
+                "expected 3 fenced CodeBlock cards + 1 Mermaid block (indented exempt): {snaps:?}"
+            );
+            assert_eq!(
+                snaps.iter().map(|s| s.kind).collect::<Vec<_>>(),
+                vec![
+                    EditBlockKind::CodeBlock,
+                    EditBlockKind::CodeBlock,
+                    EditBlockKind::CodeBlock,
+                    EditBlockKind::Mermaid,
+                ]
+            );
+            assert!(snaps.iter().all(|s| s.folded && s.mounted));
+            assert_eq!(count_visible_slot_children(&h.view), 4);
+
+            // 验证零 U+FFFC、零 edit_buffer 改动与语法高亮标签生效
+            let raw = h
+                .buffer
+                .text(&h.buffer.start_iter(), &h.buffer.end_iter(), true)
+                .to_string();
+            assert_eq!(raw, md);
+            assert!(!raw.contains('\u{fffc}'));
+
+            let cards = h.blocks.code_cards();
+            assert_eq!(cards.len(), 3);
+            assert_eq!(cards[0].language(), Some("rust"));
+            assert_eq!(cards[1].language(), Some("python"));
+            assert_eq!(cards[2].language(), None);
+            let kw_tag = cards[0]
+                .buffer()
+                .tag_table()
+                .lookup("syn_keyword")
+                .expect("syn_keyword missing");
+            assert!(cards[0].buffer().start_iter().has_tag(&kw_tag));
+
+            // 主题实时联动：切换亮/暗后语法色即时刷新
+            h.blocks.apply_theme(ThemeContext {
+                is_dark: false,
+                high_contrast: false,
+                accent: DEFAULT_ACCENT_RGBA,
+            });
+            let light_kw = kw_tag.foreground_rgba().unwrap();
+            h.blocks.apply_theme(ThemeContext {
+                is_dark: true,
+                high_contrast: false,
+                accent: DEFAULT_ACCENT_RGBA,
+            });
+            let dark_kw = kw_tag.foreground_rgba().unwrap();
+            assert_ne!(light_kw, dark_kw, "apply_theme must update code card colors");
+
+            // 原生撤销栈完整保留
+            h.buffer.begin_user_action();
+            let mut it = h.buffer.iter_at_line(2).unwrap();
+            h.buffer.insert(&mut it, "前缀 ");
+            h.buffer.end_user_action();
+            pump_gtk(20);
+            assert!(h.buffer.can_undo());
+
+            // 1. 点击编辑按钮展开第 0 个代码块源码，移出后自动复折
+            assert!(h.blocks.click_block_edit_button(0));
+            pump_gtk(40);
+            let after_btn = h.blocks.debug_snapshots();
+            assert!(!after_btn[0].folded && !after_btn[0].mounted);
+            assert!(after_btn[1].folded && after_btn[2].folded && after_btn[3].folded);
+            h.place_cursor_on_line(0);
+            assert!(h.blocks.debug_snapshots().iter().all(|s| s.folded && s.mounted));
+
+            // 2. FindBar 命中代码块内 token 立即展开，关闭后复折
+            h.find.bind(&h.view, &h.buffer, true);
+            h.find.open(false);
+            h.find.set_query("FIND_CODE_TOKEN");
+            pump_gtk(40);
+            assert!(!h.blocks.debug_snapshots()[0].folded);
+            h.find.close();
+            pump_gtk(40);
+            assert!(h.blocks.debug_snapshots()[0].folded);
+
+            // 3. Ctrl+A 全选立即暴露 100% 原始围栏 Markdown 源码，退出选区复折
+            let s0 = h.buffer.start_iter();
+            let s1 = h.buffer.end_iter();
+            h.buffer.select_range(&s0, &s1);
+            pump_gtk(40);
+            assert!(h.blocks.debug_snapshots().iter().all(|s| !s.folded && !s.mounted));
+            assert_eq!(
+                h.buffer.text(&s0, &s1, false).as_str(),
+                h.buffer.text(&s0, &s1, true).as_str()
+            );
+            h.place_cursor_on_line(0);
+            assert!(h.blocks.debug_snapshots().iter().all(|s| s.folded && s.mounted));
+            assert!(h.buffer.can_undo());
+
+            // 4. teardown + drop 零循环引用（控制器 + 所有 CodeBlockCard）
+            let card_weaks: Vec<_> = cards.iter().map(|c| c.widget().downgrade()).collect();
+            drop(cards);
+            let probe = h.blocks.downgrade_probe();
+            h.teardown_all();
+            drop(h);
+            pump_gtk(40);
+            assert_eq!(probe.strong_count(), 0);
+            for (idx, w) in card_weaks.iter().enumerate() {
+                assert!(
+                    w.upgrade().is_none(),
+                    "CodeBlockCard[{idx}] leaked reference cycle after teardown"
+                );
+            }
         },
     );
 }

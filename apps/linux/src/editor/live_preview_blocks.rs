@@ -12,6 +12,7 @@ use crate::core::Utf16Mapper;
 use crate::editor::live_preview::{LivePreviewBlockEvent, LivePreviewController};
 use crate::platform::style::ThemeContext;
 use crate::reading::prepare::{DecodedReadingModel, PreparedReadingNote};
+use crate::render::code_block::{CodeBlockCard, build_code_block_card, extract_fence_language};
 use crate::render::diagram::{
     DiagramExportKind, DiagramExportMeta, RenderedDiagram, format_diagram_failure,
     render_block_with_engine,
@@ -53,6 +54,7 @@ pub enum EditBlockKind {
     DisplayMath,
     Image,
     Table,
+    CodeBlock,
 }
 
 #[derive(Clone)]
@@ -71,6 +73,10 @@ pub enum PreparedEditBlockData {
     },
     Table {
         media: PreparedMedia,
+    },
+    CodeBlock {
+        code: String,
+        language: Option<String>,
     },
 }
 
@@ -585,6 +591,8 @@ pub fn prepare_edit_blocks_bg(
         Vec::new()
     };
 
+    let fenced_code = extract_fenced_code_blocks_for_edit(&model, &source_text, &src_mapper);
+
     let blocks = collect_prepared_edit_blocks(
         &source_text,
         &shared_source,
@@ -593,6 +601,7 @@ pub fn prepare_edit_blocks_bg(
         diagrams,
         &prepared_math,
         &prepared_media,
+        fenced_code,
         req.dark,
         req.high_contrast,
         req.accent_rgba_bits,
@@ -658,6 +667,8 @@ pub fn extract_edit_blocks_from_reading(
         }
     }
 
+    let fenced_code = extract_fenced_code_blocks_for_edit(&prepared.model, source_text, &mapper);
+
     let blocks = collect_prepared_edit_blocks(
         source_text,
         &shared_source,
@@ -666,6 +677,7 @@ pub fn extract_edit_blocks_from_reading(
         diagram_entries,
         &prepared.math,
         &prepared.media,
+        fenced_code,
         theme.is_dark,
         theme.high_contrast,
         accent_bits,
@@ -683,6 +695,134 @@ pub fn extract_edit_blocks_from_reading(
     }
 }
 
+fn find_opening_fence_line_edit(
+    source_text: &str,
+    blk_b0: usize,
+    body_b0: usize,
+) -> Option<(usize, &str)> {
+    let prefix = source_text.get(blk_b0..body_b0)?;
+    let mut end = prefix.len();
+    for _ in 0..4 {
+        let trimmed = prefix[..end].trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        let line_start = trimmed.rfind('\n').map_or(0, |i| i + 1);
+        let line = &trimmed[line_start..];
+        let stripped = line.trim_start_matches([' ', '\t', '>']).trim_end();
+        if stripped.is_empty() {
+            end = line_start;
+            continue;
+        }
+        return Some((blk_b0 + line_start, line));
+    }
+    None
+}
+
+/// 从已解码的阅读模型提取全部非 Mermaid 顶级围栏代码块（支持 ```` ``` ```` / `~~~` 及无语言围栏），
+/// 保持与阅读态 `CodeBlockCard` 100% 同源解析。
+fn extract_fenced_code_blocks_for_edit(
+    model: &DecodedReadingModel,
+    source_text: &str,
+    src_mapper: &Utf16Mapper,
+) -> Vec<(u64, u64, String, Option<String>)> {
+    const FENCED_CODE_MASK: u32 = 65536;
+    let disp_mapper = Utf16Mapper::new(&model.text);
+    let mut out = Vec::new();
+    for blk in &model.blocks {
+        if blk.diagram {
+            continue;
+        }
+        let blk_disp_u16 = blk.display_start as usize;
+        let blk_src_u16 = blk.source_start;
+        let blk_src_end_u16 = blk.source_start + blk.source_length;
+        let blk_src_b0 = src_mapper.utf16_to_byte(blk_src_u16 as usize);
+
+        let slice = &model.runs[blk.run_start..blk.run_start + blk.run_len];
+        let mut active: Option<(usize, usize, u64, u64)> = None;
+        let mut flush = |span: (usize, usize, u64, u64)| {
+            let (disp_s_u16, disp_e_u16, src_s_rel, src_e_rel) = span;
+            let cs = disp_mapper.utf16_to_char(disp_s_u16);
+            let ce = disp_mapper.utf16_to_char(disp_e_u16);
+            if ce <= cs {
+                return;
+            }
+            let b0 = disp_mapper.char_to_byte(cs);
+            let b1 = disp_mapper.char_to_byte(ce);
+            let Some(raw_code) = model.text.get(b0..b1) else {
+                return;
+            };
+            let display_code = raw_code
+                .strip_suffix("\r\n")
+                .or_else(|| raw_code.strip_suffix('\n'))
+                .unwrap_or(raw_code);
+            if display_code.is_empty() && raw_code.trim().is_empty() {
+                return;
+            }
+            let body_src_u16 = blk_src_u16 + src_s_rel;
+            let body_src_b0 = src_mapper.utf16_to_byte(body_src_u16 as usize);
+            let body_end_u16 = (blk_src_u16 + src_e_rel).min(blk_src_end_u16);
+            let Some((fence_b0, fence_line)) =
+                find_opening_fence_line_edit(source_text, blk_src_b0, body_src_b0)
+            else {
+                return;
+            };
+            // 仅接管顶级围栏块，避免误吞引用/列表外层容器前缀
+            if fence_b0 != blk_src_b0 {
+                return;
+            }
+            let lang = extract_fence_language(fence_line);
+            if lang
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case("mermaid"))
+            {
+                return;
+            }
+            let start_u16 = src_mapper.byte_to_utf16(fence_b0) as u64;
+            let end_u16 = blk_src_end_u16.max(body_end_u16);
+            if end_u16 > start_u16 {
+                out.push((
+                    start_u16,
+                    end_u16 - start_u16,
+                    display_code.to_string(),
+                    lang,
+                ));
+            }
+        };
+        for run in slice {
+            if (run.mask & FENCED_CODE_MASK) == 0 || run.length == 0 {
+                if let Some(span) = active.take() {
+                    flush(span);
+                }
+                continue;
+            }
+            let r_s = blk_disp_u16 + run.start as usize;
+            let r_e = r_s + run.length as usize;
+            let r_src_s = run.source_start;
+            let r_src_e = run.source_start + run.source_length;
+            match active.as_mut() {
+                Some((_, e, _, se)) if *e == r_s => {
+                    *e = r_e;
+                    *se = (*se).max(r_src_e);
+                }
+                Some(_) => {
+                    if let Some(prev) = active.take() {
+                        flush(prev);
+                    }
+                    active = Some((r_s, r_e, r_src_s, r_src_e));
+                }
+                None => {
+                    active = Some((r_s, r_e, r_src_s, r_src_e));
+                }
+            }
+        }
+        if let Some(span) = active.take() {
+            flush(span);
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_prepared_edit_blocks(
     source_text: &str,
@@ -692,6 +832,7 @@ fn collect_prepared_edit_blocks(
     diagrams: Vec<(u64, u64, RenderedDiagram)>,
     prepared_math: &[PreparedMathBlock],
     prepared_media: &[PreparedMedia],
+    fenced_code: Vec<(u64, u64, String, Option<String>)>,
     dark: bool,
     high_contrast: bool,
     accent_bits: [u32; 4],
@@ -846,6 +987,36 @@ fn collect_prepared_edit_blocks(
         }
     }
 
+    for (u16_start, u16_len, code, language) in fenced_code {
+        let Some(span) = utf16_span_to_block_info(source_text, &mapper, u16_start, u16_len) else {
+            continue;
+        };
+        let snippet = source_text
+            .get(span.source_start_byte..span.source_end_byte)
+            .unwrap_or("");
+        let lang_str = language.as_deref().unwrap_or("");
+        let fp = hash_bytes(
+            5,
+            &[
+                snippet.as_bytes(),
+                code.as_bytes(),
+                lang_str.as_bytes(),
+                &[u8::from(dark), u8::from(high_contrast)],
+                &font_bytes,
+                &accent_bytes,
+            ],
+        );
+        blocks.push(PreparedEditBlock {
+            kind: EditBlockKind::CodeBlock,
+            first_line: span.first_line,
+            last_line: span.last_line,
+            source_start_char: span.source_start_char,
+            source_end_char: span.source_end_char,
+            fingerprint: fp,
+            data: PreparedEditBlockData::CodeBlock { code, language },
+        });
+    }
+
     blocks.sort_by_key(|b| (b.first_line, b.last_line));
     let mut disjoint: Vec<PreparedEditBlock> = Vec::with_capacity(blocks.len());
     for blk in blocks {
@@ -877,6 +1048,7 @@ struct ManagedBlock {
     last_size: (i32, i32),
     slot: LiveBlockSlot,
     diagram_card: Option<DiagramCard>,
+    code_card: Option<CodeBlockCard>,
     #[cfg(test)]
     edit_button: gtk4::Button,
 }
@@ -1179,7 +1351,7 @@ impl LivePreviewBlocksController {
                 st.next_block_id = st.next_block_id.wrapping_add(1);
                 st.next_block_id
             };
-            let (slot, diagram_card, _edit_button) =
+            let (slot, diagram_card, code_card, _edit_button) =
                 Self::build_managed_block_widget(&self.inner, block_id, &item, col_w, &host_cbs);
             {
                 let weak = Rc::downgrade(&self.inner);
@@ -1206,6 +1378,7 @@ impl LivePreviewBlocksController {
                 last_size: (col_w, 0),
                 slot,
                 diagram_card,
+                code_card,
                 #[cfg(test)]
                 edit_button: _edit_button,
             });
@@ -1282,6 +1455,32 @@ impl LivePreviewBlocksController {
 
     pub fn schedule_reposition(&self) {
         Self::schedule_reposition_inner(&self.inner);
+    }
+
+    /// 主题 / 强调色 / 高对比度变化时，原地刷新已挂载编辑态代码块卡片的语法高亮配色。
+    pub fn apply_theme(&self, ctx: ThemeContext) {
+        let cards: Vec<CodeBlockCard> = self
+            .inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .filter_map(|b| b.code_card.clone())
+            .collect();
+        for card in cards {
+            card.apply_theme(ctx);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn code_cards(&self) -> Vec<CodeBlockCard> {
+        self.inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .filter_map(|b| b.code_card.clone())
+            .collect()
     }
 
     #[cfg(any(test, feature = "automation"))]
@@ -1945,7 +2144,12 @@ impl LivePreviewBlocksController {
         item: &PreparedEditBlock,
         col_w: i32,
         host_cbs: &LiveBlockHostCallbacks,
-    ) -> (LiveBlockSlot, Option<DiagramCard>, gtk4::Button) {
+    ) -> (
+        LiveBlockSlot,
+        Option<DiagramCard>,
+        Option<CodeBlockCard>,
+        gtk4::Button,
+    ) {
         let edit_btn = gtk4::Button::builder()
             .icon_name("document-edit-symbolic")
             .tooltip_text(crate::i18n::tr(
@@ -2044,7 +2248,7 @@ impl LivePreviewBlocksController {
                 );
                 root_widget.add_css_class("hortus-live-block-frame");
                 let slot = LiveBlockSlot::new(col_w, &root_widget);
-                (slot, Some(card), edit_btn)
+                (slot, Some(card), None, edit_btn)
             }
             PreparedEditBlockData::DisplayMath { math } => {
                 let block = build_display_math_widget(math, f64::from(col_w));
@@ -2057,7 +2261,7 @@ impl LivePreviewBlocksController {
                 attach_single_click_to_edit(&frame, Rc::downgrade(inner), block_id);
                 let overlay = wrap_with_floating_edit_button(&frame, &edit_btn);
                 let slot = LiveBlockSlot::new(col_w, &overlay);
-                (slot, None, edit_btn)
+                (slot, None, None, edit_btn)
             }
             PreparedEditBlockData::Image { media } => {
                 let parent_win = host_cbs
@@ -2074,7 +2278,7 @@ impl LivePreviewBlocksController {
                 attach_single_click_to_edit(&frame, Rc::downgrade(inner), block_id);
                 let overlay = wrap_with_floating_edit_button(&frame, &edit_btn);
                 let slot = LiveBlockSlot::new(col_w, &overlay);
-                (slot, None, edit_btn)
+                (slot, None, None, edit_btn)
             }
             PreparedEditBlockData::Table { media } => {
                 let block = build_table_widget(
@@ -2098,7 +2302,28 @@ impl LivePreviewBlocksController {
                 attach_single_click_to_edit(&frame, Rc::downgrade(inner), block_id);
                 attach_double_click_to_edit(&frame, Rc::downgrade(inner), block_id, &edit_btn);
                 let slot = LiveBlockSlot::new(col_w, &frame);
-                (slot, None, edit_btn)
+                (slot, None, None, edit_btn)
+            }
+            PreparedEditBlockData::CodeBlock { code, language } => {
+                let weak_src = Rc::downgrade(inner);
+                let card = build_code_block_card(
+                    code,
+                    language.clone(),
+                    0,
+                    0,
+                    Rc::new(move |_, _| {
+                        if let Some(inner) = weak_src.upgrade() {
+                            Self::enter_block_source_inner(&inner, block_id, None);
+                        }
+                    }),
+                );
+                edit_btn.remove_css_class("circular");
+                card.prepend_action_button(&edit_btn);
+                // 双击代码卡片任意非按钮区域立即展开源码（保留单击/复制按钮交互）
+                attach_double_click_to_edit(card.widget(), Rc::downgrade(inner), block_id, &edit_btn);
+                card.widget().add_css_class("hortus-live-block-frame");
+                let slot = LiveBlockSlot::new(col_w, card.widget());
+                (slot, None, Some(card), edit_btn)
             }
         }
     }
