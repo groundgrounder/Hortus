@@ -4,7 +4,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$(pwd)"
-export PATH="/opt/homebrew/opt/rustup/bin:${HOME}/.cargo/bin:/opt/homebrew/bin:${PATH}"
+export PATH="$PATH:$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin"
 
 MODE=""
 ARCHIVE_DIR=""
@@ -80,6 +80,7 @@ build_ipa() {
   local build_num
   build_num="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 
+  # Hortus declares no App Intents. Skip the metadata task for this archive.
   xcodebuild build \
     -project apps/ios/Hortus.xcodeproj \
     -scheme Hortus \
@@ -90,13 +91,14 @@ build_ipa() {
     CODE_SIGNING_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \
+    LM_SKIP_METADATA_EXTRACTION=YES \
     CURRENT_PROJECT_VERSION="$build_num"
 
   local built_app="apps/ios/DerivedData/Build/Products/Release-iphoneos/Hortus.app"
   test -d "$built_app"
 
   mkdir -p build/ios/Payload
-  rm -rf build/ios/Payload/Hortus.app build/ios/Hortus-unsigned.ipa build/ios/Hortus-unsigned.ipa.sha256
+  rm -rf build/ios/Payload/Hortus.app build/ios/Hortus-unsigned.ipa
   ditto "$built_app" build/ios/Payload/Hortus.app
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_num" build/ios/Payload/Hortus.app/Info.plist
   rm -rf build/ios/Payload/Hortus.app/_CodeSignature
@@ -104,15 +106,12 @@ build_ipa() {
   (
     cd build/ios
     zip -qry Hortus-unsigned.ipa Payload
-    shasum -a 256 Hortus-unsigned.ipa > Hortus-unsigned.ipa.sha256
     rm -rf Payload
   )
 
   if [[ -n "$ARCHIVE_DIR" ]]; then
     mkdir -p "$ARCHIVE_DIR"
     cp -f build/ios/Hortus-unsigned.ipa "$ARCHIVE_DIR/Hortus-unsigned.ipa"
-    cp -f build/ios/Hortus-unsigned.ipa.sha256 "$ARCHIVE_DIR/Hortus-unsigned.ipa.sha256"
-    (cd "$ARCHIVE_DIR" && shasum -a 256 -c Hortus-unsigned.ipa.sha256)
   fi
   echo "Built unsigned IPA: $ROOT/build/ios/Hortus-unsigned.ipa"
 }

@@ -2,11 +2,15 @@ name: Linux packages
 
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      package:
+        description: Package job to run (deb-and-tarball or rpm)
+        type: string
+        required: true
   push:
     branches:
       - main
-    tags:
-      - 'v*'
     paths:
       - 'apps/linux/**'
       - 'crates/**'
@@ -31,11 +35,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: linux-packages-${{ inputs.package || 'all' }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   linux-deb-and-tarball:
+    if: inputs.package == '' || inputs.package == 'deb-and-tarball'
     name: Linux .deb and .tar.gz (Debian 13)
     runs-on: ubuntu-24.04
     container:
@@ -104,14 +113,10 @@ jobs:
       - name: Build .tar.gz and .deb packages
         run: bash tools/package-linux.sh --tarball --deb
 
-      - name: Verify checksums, package metadata, installation, and smoke tests
+      - name: Verify package metadata, installation, and smoke tests
         run: |
           set -euo pipefail
           expected_version="$(python3 -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("apps/linux/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')"
-          (
-            cd build/linux/dist
-            sha256sum -c ./*.sha256
-          )
           deb_path="$(ls -1 build/linux/dist/hortus-linux_*_amd64.deb | head -n 1)"
           dpkg-deb -I "$deb_path"
           dpkg-deb -c "$deb_path"
@@ -155,10 +160,10 @@ jobs:
           path: |
             build/linux/dist/*.deb
             build/linux/dist/*.tar.gz
-            build/linux/dist/*.sha256
           if-no-files-found: error
 
   linux-rpm:
+    if: inputs.package == '' || inputs.package == 'rpm'
     name: Linux .rpm (Fedora 43)
     runs-on: ubuntu-24.04
     container:
@@ -217,14 +222,10 @@ jobs:
           python3 -B tools/linux-third-party-notices.py --check
           bash tools/package-linux.sh --rpm
 
-      - name: Verify checksums, package metadata, installation, and smoke tests
+      - name: Verify package metadata, installation, and smoke tests
         run: |
           set -euo pipefail
           expected_version="$(python3 -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("apps/linux/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')"
-          (
-            cd build/linux/dist
-            sha256sum -c ./*.rpm.sha256
-          )
           rpm_path="$(ls -1 build/linux/dist/hortus-linux-*.x86_64.rpm | head -n 1)"
           rpm -qpi "$rpm_path"
           rpm -qpl "$rpm_path"
@@ -259,7 +260,5 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: hortus-linux-rpm
-          path: |
-            build/linux/dist/*.rpm
-            build/linux/dist/*.rpm.sha256
+          path: build/linux/dist/*.rpm
           if-no-files-found: error

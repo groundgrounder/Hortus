@@ -51,7 +51,7 @@ elif [[ -n "$profile" ]]; then
   fail "--notary-profile requires --developer-id"
 fi
 [[ "$(uname -m)" == arm64 ]] || fail "Packaging requires an Apple Silicon Mac"
-for command in hdiutil codesign ditto shasum xcrun plutil; do
+for command in hdiutil codesign ditto xcrun plutil; do
   command -v "$command" >/dev/null || fail "Missing tool: $command"
 done
 if [[ -n "$identity" ]]; then
@@ -98,8 +98,12 @@ else
   codesign --force --sign - "$work/staging/Hortus.app"
 fi
 codesign --verify --deep --strict --verbose=2 "$work/staging/Hortus.app"
-hdiutil create -volname Hortus -srcfolder "$work/staging" -format UDZO \
-  -ov "$work/Hortus.dmg"
+if diskutil image create from --help >/dev/null 2>&1; then
+  diskutil image create from --volumeName Hortus --format UDZO "$work/staging" "$work/Hortus.dmg"
+else
+  hdiutil create -volname Hortus -srcfolder "$work/staging" -format UDZO \
+    -ov "$work/Hortus.dmg"
+fi
 if [[ -n "$identity" ]]; then
   codesign --sign "$identity" --timestamp "$work/Hortus.dmg"
   notarize "$work/Hortus.dmg" dmg
@@ -108,5 +112,4 @@ if [[ -n "$identity" ]]; then
 fi
 hdiutil verify "$work/Hortus.dmg"
 mv -f "$work/Hortus.dmg" "$output"
-checksum="$(shasum -a 256 "$output")"
-printf '%s  %s\n' "${checksum%% *}" "$(basename "$output")" | tee "$output.sha256"
+printf 'Created %s\n' "$output"

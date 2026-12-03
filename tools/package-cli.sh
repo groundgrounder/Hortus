@@ -11,7 +11,7 @@ Usage: tools/package-cli.sh [--skip-build [--binary PATH]] [--output PATH] [--va
 
 Defaults: build/hortus-cli-${version}-arm64.tar.gz (version from apps/macos/Info.plist).
 Produces a standalone macOS arm64 CLI tarball containing hortus, LICENSE, and
-ThirdPartyNotices.txt, plus a matching .sha256 checksum file.
+ThirdPartyNotices.txt.
 EOF
 }
 
@@ -42,7 +42,7 @@ done
 [[ -z "$binary" ]] || $skip_build || fail "--binary requires --skip-build"
 [[ "$output" == *.tar.gz ]] || fail "--output must end in .tar.gz"
 [[ "$(uname -m)" == arm64 ]] || fail "Packaging requires an Apple Silicon Mac"
-for command in tar shasum strip plutil lipo otool codesign python3; do
+for command in tar strip plutil lipo otool codesign python3; do
   command -v "$command" >/dev/null || fail "Missing tool: $command"
 done
 
@@ -125,5 +125,4 @@ python3 -B tools/third-party-notices.py --output "$stage/ThirdPartyNotices.txt"
 COPYFILE_DISABLE=1 tar -czf "$work/archive.tar.gz" -C "$work" "$stage_name"
 mv -f "$work/archive.tar.gz" "$output"
 
-checksum="$(shasum -a 256 "$output")"
-printf '%s  %s\n' "${checksum%% *}" "$(basename "$output")" | tee "$output.sha256"
+printf 'Created %s\n' "$output"

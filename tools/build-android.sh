@@ -1,7 +1,7 @@
-#!/bin/zsh
+#!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
 set -euo pipefail
-cd "${0:A:h:h}"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 mode="debug"
 while (( $# > 0 )); do
@@ -15,24 +15,23 @@ while (( $# > 0 )); do
       shift
       ;;
     -h|--help)
-      print "用法: ./tools/build-android.sh [--debug | --release]"
+      printf '%s\n' '用法: ./tools/build-android.sh [--debug | --release]'
       exit 0
       ;;
     *)
-      print -u2 "未知参数: $1"
+      printf '未知参数: %s\n' "$1" >&2
       exit 2
       ;;
   esac
 done
 
 # 1. 自动探测 Rust、JDK、Android SDK 与 Android NDK
-if ! command -v cargo >/dev/null 2>&1 &&
-   [[ -d "$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin" ]]; then
-  export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
+  export PATH="$HOME/.cargo/bin:$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"
 fi
 
 if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
-  print -u2 "错误：未找到 cargo / rustc 工具链"
+  printf '%s\n' '错误：未找到 cargo / rustc 工具链' >&2
   exit 1
 fi
 
@@ -47,7 +46,7 @@ if [[ -z "${JAVA_HOME:-}" || ! -x "${JAVA_HOME}/bin/java" ]]; then
   done
 fi
 if [[ -z "${JAVA_HOME:-}" || ! -x "${JAVA_HOME}/bin/java" ]]; then
-  print -u2 "错误：未找到可用的 JDK（请设置 JAVA_HOME）"
+  printf '%s\n' '错误：未找到可用的 JDK（请设置 JAVA_HOME）' >&2
   exit 1
 fi
 export PATH="$JAVA_HOME/bin:$PATH"
@@ -60,7 +59,7 @@ if [[ -z "${ANDROID_HOME:-}" || ! -d "$ANDROID_HOME" ]]; then
   fi
 fi
 if [[ -z "${ANDROID_HOME:-}" || ! -d "$ANDROID_HOME" ]]; then
-  print -u2 "错误：未找到 Android SDK（请设置 ANDROID_HOME 或 ANDROID_SDK_ROOT）"
+  printf '%s\n' '错误：未找到 Android SDK（请设置 ANDROID_HOME 或 ANDROID_SDK_ROOT）' >&2
   exit 1
 fi
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
@@ -69,19 +68,17 @@ ndk_dir=""
 if [[ -n "${ANDROID_NDK_HOME:-}" && -d "${ANDROID_NDK_HOME}" ]]; then
   ndk_dir="$ANDROID_NDK_HOME"
 elif [[ -d "$ANDROID_HOME/ndk" ]]; then
-  ndk_candidates=( "$ANDROID_HOME/ndk/"*(N/nOn) )
-  if (( ${#ndk_candidates} > 0 )); then
-    ndk_dir="${ndk_candidates[1]}"
-  fi
+  ndk_dir="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
 fi
 if [[ -z "$ndk_dir" && -d "/opt/homebrew/share/android-ndk" ]]; then
   ndk_dir="/opt/homebrew/share/android-ndk"
 fi
 if [[ -z "$ndk_dir" || ! -d "$ndk_dir" ]]; then
-  print -u2 "错误：未找到 Android NDK（请设置 ANDROID_NDK_HOME）"
+  printf '%s\n' '错误：未找到 Android NDK（请设置 ANDROID_NDK_HOME）' >&2
   exit 1
 fi
-export ANDROID_NDK_HOME="${ndk_dir:A}"
+ANDROID_NDK_HOME="$(cd "$ndk_dir" && pwd -P)"
+export ANDROID_NDK_HOME
 
 ndk_bin=""
 for host_tag in darwin-arm64 darwin-x86_64 linux-x86_64; do
@@ -91,50 +88,38 @@ for host_tag in darwin-arm64 darwin-x86_64 linux-x86_64; do
   fi
 done
 if [[ -z "$ndk_bin" ]]; then
-  print -u2 "错误：在 $ANDROID_NDK_HOME 中未找到 aarch64-linux-android29-clang"
+  printf '错误：在 %s 中未找到 aarch64-linux-android29-clang\n' "$ANDROID_NDK_HOME" >&2
   exit 1
 fi
 
 # 2. 路径重映射，防止本机用户路径或临时目录进入二进制
-base_rust_flags=()
-if (( ${+CARGO_ENCODED_RUSTFLAGS} )); then
-  if [[ -n "$CARGO_ENCODED_RUSTFLAGS" ]]; then
-    base_rust_flags=("${(@ps:\x1f:)CARGO_ENCODED_RUSTFLAGS}")
-  fi
-else
-  base_rust_flags=(${=RUSTFLAGS:-})
-fi
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 rust_sysroot="$(rustc --print sysroot)"
 target_dir="${CARGO_TARGET_DIR:-target}"
-base_rust_flags+=(
-  "--remap-path-prefix=$HOME=/home"
-  "--remap-path-prefix=${cargo_home:a}=/cargo"
-  "--remap-path-prefix=$PWD=/hortus"
-  "--remap-path-prefix=${rust_sysroot:a}=/rustc-sysroot"
-)
-if [[ -n "${TMPDIR:-}" ]]; then
-  temporary_dir="${TMPDIR%/}"
-  base_rust_flags+=("--remap-path-prefix=${temporary_dir:a}=/tmp")
-  if [[ "${temporary_dir:A}" != "${temporary_dir:a}" ]]; then
-    base_rust_flags+=("--remap-path-prefix=${temporary_dir:A}=/tmp")
-  fi
-fi
-if [[ "${cargo_home:A}" != "${cargo_home:a}" ]]; then
-  base_rust_flags+=("--remap-path-prefix=${cargo_home:A}=/cargo")
-fi
-if [[ "${PWD:A}" != "$PWD" ]]; then
-  base_rust_flags+=("--remap-path-prefix=${PWD:A}=/hortus")
-fi
-if [[ "${rust_sysroot:A}" != "${rust_sysroot:a}" ]]; then
-  base_rust_flags+=("--remap-path-prefix=${rust_sysroot:A}=/rustc-sysroot")
-fi
+base_rust_flags="$(python3 -B - "$HOME" "$cargo_home" "$PWD" "$rust_sysroot" "${TMPDIR:-}" <<'PY'
+import os
+import sys
+
+separator = "\x1f"
+encoded = os.environ.get("CARGO_ENCODED_RUSTFLAGS")
+if encoded is None:
+    flags = os.environ.get("RUSTFLAGS", "").split()
+else:
+    flags = encoded.split(separator) if encoded else []
+destinations = ("/home", "/cargo", "/hortus", "/rustc-sysroot", "/tmp")
+for source, destination in zip(sys.argv[1:], destinations):
+    if source:
+        for path in dict.fromkeys((os.path.abspath(source), os.path.realpath(source))):
+            flags.append(f"--remap-path-prefix={path}={destination}")
+sys.stdout.write(separator.join(flags))
+PY
+)"
 
 # 3. 交叉编译 aarch64-linux-android cdylib (API 29+, 16KB 页对齐)
-android_rust_flags=("${base_rust_flags[@]}" "-C" "link-arg=-Wl,-z,max-page-size=16384")
-print "交叉编译 hortus-ffi (aarch64-linux-android, API 29)..."
+android_rust_flags="${base_rust_flags}"$'\x1f-C\x1flink-arg=-Wl,-z,max-page-size=16384'
+printf '%s\n' '交叉编译 hortus-ffi (aarch64-linux-android, API 29)...'
 env \
-  CARGO_ENCODED_RUSTFLAGS="${(pj:\x1f:)android_rust_flags}" \
+  CARGO_ENCODED_RUSTFLAGS="$android_rust_flags" \
   CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android29-clang" \
   CXX_aarch64_linux_android="$ndk_bin/aarch64-linux-android29-clang++" \
   AR_aarch64_linux_android="$ndk_bin/llvm-ar" \
@@ -147,17 +132,17 @@ cp "$target_dir/aarch64-linux-android/release/libhortus_ffi.so" "$jni_dir/libhor
 "$ndk_bin/llvm-strip" --strip-unneeded "$jni_dir/libhortus_ffi.so"
 
 # 4. 使用主机库通过 hortus-bindgen 生成 Kotlin UniFFI 绑定
-print "生成 Kotlin UniFFI 绑定..."
+printf '%s\n' '生成 Kotlin UniFFI 绑定...'
 host_ext="dylib"
 if [[ "$(uname -s)" == "Linux" ]]; then
   host_ext="so"
 fi
-env CARGO_ENCODED_RUSTFLAGS="${(pj:\x1f:)base_rust_flags}" \
+env CARGO_ENCODED_RUSTFLAGS="$base_rust_flags" \
   cargo build --locked --release -p hortus-ffi --lib
 kotlin_out="apps/android/app/build/generated/uniffi/kotlin"
 rm -rf "$kotlin_out"
 mkdir -p "$kotlin_out"
-env CARGO_ENCODED_RUSTFLAGS="${(pj:\x1f:)base_rust_flags}" \
+env CARGO_ENCODED_RUSTFLAGS="$base_rust_flags" \
   cargo run --locked --release -p hortus-ffi --features bindgen --bin hortus-bindgen -- generate \
     --library "$target_dir/release/libhortus_ffi.${host_ext}" \
     --language kotlin \
@@ -168,7 +153,7 @@ env CARGO_ENCODED_RUSTFLAGS="${(pj:\x1f:)base_rust_flags}" \
 test -f "$kotlin_out/io/github/groundgrounder/hortus/core/hortus_ffi.kt"
 
 # 5. 汇聚单一事实来源资产（KaTeX 字体、OFL、GPL 许可与第三方声明）
-print "准备 Android 资产..."
+printf '%s\n' '准备 Android 资产...'
 assets_out="apps/android/app/build/generated/hortusAssets"
 rm -rf "$assets_out"
 mkdir -p "$assets_out/Fonts/KaTeX"
@@ -205,7 +190,7 @@ else
   apk_dst="build/android/hortus-debug.apk"
 fi
 
-print "构建 Android APK ($mode, versionCode=$build_number)..."
+printf '构建 Android APK (%s, versionCode=%s)...\n' "$mode" "$build_number"
 (
   cd apps/android
   ./gradlew "$gradle_task" "-PhortusVersionCode=$build_number" "-PhortusNdkPath=$ANDROID_NDK_HOME" --no-daemon
@@ -213,11 +198,4 @@ print "构建 Android APK ($mode, versionCode=$build_number)..."
 
 mkdir -p build/android
 cp "$apk_src" "$apk_dst"
-if [[ "$mode" == "release" ]] && (( has_release_signing == 1 )); then
-  (
-    cd build/android
-    shasum -a 256 "hortus-release-arm64.apk" > "hortus-release-arm64.apk.sha256"
-  )
-  print "生成校验文件：$PWD/${apk_dst}.sha256"
-fi
-print "构建完成：$PWD/$apk_dst"
+printf '构建完成：%s/%s\n' "$PWD" "$apk_dst"

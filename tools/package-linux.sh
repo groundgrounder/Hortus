@@ -73,14 +73,6 @@ ensure_release_bins() {
   BINS_READY=1
 }
 
-write_sha256() {
-  local artifact="$1"
-  (
-    cd "$(dirname "$artifact")"
-    sha256sum "$(basename "$artifact")" > "$(basename "$artifact").sha256"
-  )
-}
-
 run_nix() {
   nix build .#hortus-cli -o "${ROOT}/build/linux/result-cli"
   nix build .#hortus-linux -o "${ROOT}/build/linux/result-linux"
@@ -123,7 +115,6 @@ run_tarball() {
 
   local gui_tgz="${DIST_DIR}/hortus-linux-${VERSION}-${ARCH}.tar.gz"
   tar -C "${ROOT}/build/linux/stage-gui" -czf "$gui_tgz" "hortus-linux-${VERSION}-${ARCH}"
-  write_sha256 "$gui_tgz"
 
   mkdir -p "${cli_stage}/bin" "${cli_stage}/share/licenses/hortus-cli"
   cp -f "${ROOT}/build/linux/bin/hortus" "${cli_stage}/bin/hortus"
@@ -132,7 +123,6 @@ run_tarball() {
 
   local cli_tgz="${DIST_DIR}/hortus-cli-${VERSION}-${ARCH}.tar.gz"
   tar -C "${ROOT}/build/linux/stage-cli" -czf "$cli_tgz" "hortus-cli-${VERSION}-${ARCH}"
-  write_sha256 "$cli_tgz"
 
   echo "Tarballs written:"
   echo "  ${gui_tgz}"
@@ -149,7 +139,6 @@ run_deb() {
       cd "${ROOT}/apps/linux"
       cargo deb --no-build --offline -o "$out_deb"
     )
-    write_sha256 "$out_deb"
     echo "Debian package written (cargo-deb): ${out_deb}"
     return 0
   fi
@@ -201,7 +190,6 @@ EOF
     dpkg-deb --root-owner-group --build "$stage" "$out_deb"
     dpkg-deb -I "$out_deb" >/dev/null
     dpkg-deb -c "$out_deb" >/dev/null
-    write_sha256 "$out_deb"
     echo "Debian package written (host dpkg-deb): ${out_deb}"
     return 0
   fi
@@ -216,7 +204,6 @@ EOF
       -v "${DIST_DIR}:/work/dist" \
       docker.m.daocloud.io/library/debian:stable \
       bash -c "dpkg-deb --root-owner-group --build /work/stage /work/dist/hortus-linux_${VERSION}_amd64.deb && dpkg-deb -I /work/dist/hortus-linux_${VERSION}_amd64.deb && dpkg-deb -c /work/dist/hortus-linux_${VERSION}_amd64.deb"
-    write_sha256 "$out_deb"
     echo "Debian package written (offline container dpkg-deb): ${out_deb}"
     return 0
   fi
@@ -239,7 +226,6 @@ run_rpm() {
       echo "ERROR: cargo-generate-rpm did not produce ${out_rpm}" >&2
       return 1
     fi
-    write_sha256 "$out_rpm"
     echo "RPM package written (cargo-generate-rpm): ${out_rpm}"
     return 0
   fi
@@ -312,7 +298,6 @@ EOF
       return 1
     fi
     cp -f "$built_rpm" "$out_rpm"
-    write_sha256 "$out_rpm"
     echo "RPM package written (host rpmbuild): ${out_rpm}"
     return 0
   fi
@@ -332,7 +317,6 @@ EOF
         echo "ERROR: container rpmbuild did not produce ${out_rpm}" >&2
         return 1
       fi
-      write_sha256 "$out_rpm"
       echo "RPM package written (offline container rpmbuild): ${out_rpm}"
       return 0
     fi

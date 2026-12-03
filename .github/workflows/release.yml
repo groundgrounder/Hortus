@@ -1,0 +1,514 @@
+name: Release packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      allow_unsigned_android:
+        description: Allow an unsigned Android APK for this branch test run if signing secrets are missing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-packages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-version:
+    name: Verify release version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    if: github.event_name != 'push' || !github.event.deleted
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Read and compare all platform versions
+        id: version
+        shell: bash
+        run: |
+          python3 -B - <<'PY'
+          import os
+          import plistlib
+          import re
+          import tomllib
+          from pathlib import Path
+
+          def read_plist_version(path):
+              return plistlib.loads(Path(path).read_bytes())["CFBundleShortVersionString"]
+
+          android = Path("apps/android/app/build.gradle.kts").read_text(encoding="utf-8")
+          android_versions = re.findall(r'^\s*versionName\s*=\s*"([^"]+)"\s*$', android, re.MULTILINE)
+          if len(android_versions) != 1:
+              raise SystemExit("Expected exactly one Android versionName")
+
+          # The iOS Xcode project sources its version from the app's Info.plist.
+          project = Path("apps/ios/Hortus.xcodeproj/project.pbxproj")
+          plist_paths = set(re.findall(r'^\s*INFOPLIST_FILE\s*=\s*"?([^";]+)"?;', project.read_text(), re.MULTILINE))
+          if len(plist_paths) != 1:
+              raise SystemExit("Expected a single iOS Info.plist across configurations")
+          ios_plist = project.parent.parent / plist_paths.pop()
+
+          version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          versions = {
+              "Rust workspace": version,
+              "macOS": read_plist_version("apps/macos/Info.plist"),
+              "Linux": tomllib.loads(Path("apps/linux/Cargo.toml").read_text())["package"]["version"],
+              "Android": android_versions[0],
+              "iOS": read_plist_version(ios_plist),
+          }
+          for platform, candidate in versions.items():
+              print(f"{platform}: {candidate}")
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or set(versions.values()) != {version}:
+              raise SystemExit("Release versions must be identical and use X.Y.Z")
+
+          ref = os.environ["GITHUB_REF"]
+          if ref.startswith("refs/tags/v") and ref != f"refs/tags/v{version}":
+              raise SystemExit(f"Release tag does not match v{version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"version={version}", file=output)
+          PY
+
+  macos:
+    name: Build macOS DMG and CLI archive
+    needs: verify-version
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify required macOS toolchain
+        shell: bash
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+          rustc --version
+          cargo --version
+          test "$(sw_vers -productVersion | cut -d. -f1)" -ge 27
+          test "$(xcodebuild -version | sed -n '1s/^Xcode //p')" = "27.1"
+          swift --version 2>&1 | grep -E 'Apple Swift version 6\.4([ .]|$)'
+
+      - name: Run macOS system-font diagram test
+        run: cargo test -p hortus-diagram research_ports_and_labels_use_centered_generic_rules
+
+      - name: Build and test macOS app
+        run: ./tools/test-macos.sh
+
+      - name: Check public tree and app bundle
+        run: python3 -B tools/check-public-tree.py
+
+      - name: Package macOS app and standalone CLI
+        run: |
+          ./tools/package-dmg.sh --skip-build
+          ./tools/package-cli.sh --skip-build
+
+      - name: Upload macOS packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hortus-macos-packages
+          path: |
+            build/Hortus-${{ needs.verify-version.outputs.version }}-arm64.dmg
+            build/hortus-cli-${{ needs.verify-version.outputs.version }}-arm64.tar.gz
+          if-no-files-found: error
+
+      - name: Archive macOS app bundle for macOS 26 runtime check
+        run: ditto -c -k --keepParent build/Hortus.app build/Hortus-macos.zip
+
+      - name: Upload macOS app bundle for the smoke test
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-smoke-app
+          path: build/Hortus-macos.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  macos-26-smoke:
+    name: macOS 26 runtime and CLI compatibility
+    needs: macos
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Verify macOS 26 environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          test "$(sw_vers -productVersion | cut -d. -f1)" = "26"
+
+      - name: Download macOS app bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: macos-smoke-app
+          path: /tmp/hortus-macos-artifact
+
+      - name: Extract macOS app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          ditto -x -k /tmp/hortus-macos-artifact/Hortus-macos.zip build
+          test -d build/Hortus.app
+
+      - name: Verify signing, deployment target, bundled CLI, and public tree on macOS 26
+        shell: bash
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict build/Hortus.app
+          app_build="$(vtool -show-build build/Hortus.app/Contents/MacOS/Hortus)"
+          echo "$app_build"
+          echo "$app_build" | grep -Eq 'minos[[:space:]]+26\.0'
+          cli_build="$(vtool -show-build build/Hortus.app/Contents/Helpers/hortus)"
+          echo "$cli_build"
+          echo "$cli_build" | grep -Eq 'minos[[:space:]]+26\.0'
+          expected_version="$(python3 -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"])')"
+          version="$(build/Hortus.app/Contents/Helpers/hortus --version)"
+          test "$version" = "hortus ${expected_version}"
+          build/Hortus.app/Contents/Helpers/hortus guide >/dev/null
+          build/Hortus.app/Contents/Helpers/hortus search --vault fixtures/demo-vault learning >/dev/null
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          tmp_svg="$tmp_dir/learning-map.svg"
+          build/Hortus.app/Contents/Helpers/hortus mermaid render "fixtures/demo-vault/Learning/Learning map.md" --block 1 --out "$tmp_svg" >/dev/null
+          test -s "$tmp_svg"
+          python3 -B tools/check-public-tree.py
+
+      - name: Smoke-launch macOS app on macOS 26
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          metrics_path="$tmp_dir/demo-metrics.json"
+          HORTUS_CONFIG_DIR="$tmp_dir/config" \
+            HORTUS_CACHE_DIR="$tmp_dir/cache" \
+            build/Hortus.app/Contents/MacOS/Hortus \
+            --vault="$PWD/fixtures/demo-vault" \
+            --note="Learning/Learning map.md" \
+            --metrics="$metrics_path"
+          cat "$metrics_path"
+          python3 -B - "$metrics_path" <<'PY'
+          import json, sys
+          data = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert data["selected"] == "Learning/Learning map.md", data
+          assert data["notes"] >= 7, data
+          assert data["current_characters"] > 0, data
+          assert data["peak_rss_bytes"] > 0, data
+          print("PASS: Hortus.app launched and rendered demo-vault")
+          PY
+
+  ios:
+    name: Build and audit unsigned iOS IPA
+    needs: verify-version
+    runs-on: xcode-27
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      VERSION: ${{ needs.verify-version.outputs.version }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare iOS Rust target and dependencies
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo fetch --locked
+
+      - name: Build unsigned IPA
+        run: ./tools/build-ios.sh --ipa
+
+      - name: Check IPA dependencies, resources, paths, and versions
+        shell: bash
+        run: |
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+          export BUILD_NUMBER
+          python3 -B - <<'PY'
+          import os
+          import runpy
+          import zipfile
+          from pathlib import Path
+
+          ipa = Path("build/ios/Hortus-unsigned.ipa")
+          info = runpy.run_path("tools/check-ios-smoke.py")["audit_ipa"](ipa)
+          if info["short_version"] != os.environ["VERSION"] or info["build_version"] != os.environ["BUILD_NUMBER"]:
+              raise SystemExit("IPA version or build number does not match the release")
+
+          forbidden_paths = {b"/Users/", b"/private/var/folders/", b"/home/runner/"}
+          for variable in ("GITHUB_WORKSPACE", "RUNNER_TEMP", "HOME"):
+              if path := os.environ.get(variable):
+                  forbidden_paths.update((os.fsencode(path), os.fsencode(Path(path).resolve())))
+          web_frameworks = (b"/WebKit.framework/", b"/JavaScriptCore.framework/")
+          with zipfile.ZipFile(ipa) as archive:
+              for entry in archive.infolist():
+                  if entry.is_dir():
+                      continue
+                  contents = archive.read(entry)
+                  if any(path in contents for path in forbidden_paths):
+                      raise SystemExit(f"Local build path found in {entry.filename}")
+                  if any(framework in contents for framework in web_frameworks):
+                      raise SystemExit(f"Web framework reference found in {entry.filename}")
+          print(f"PASS: arm64 IPA {info['short_version']} ({info['build_version']})")
+          PY
+          mv build/ios/Hortus-unsigned.ipa "build/ios/Hortus-${VERSION}-ios-arm64-unsigned.ipa"
+
+      - name: Upload iOS package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hortus-ios-package
+          path: build/ios/Hortus-${{ env.VERSION }}-ios-arm64-unsigned.ipa
+          if-no-files-found: error
+
+  linux-deb-and-tarball:
+    needs: verify-version
+    uses: ./.github/workflows/linux-packages.yml
+    with:
+      package: deb-and-tarball
+
+  linux-rpm:
+    needs: verify-version
+    uses: ./.github/workflows/linux-packages.yml
+    with:
+      package: rpm
+
+  android:
+    name: Build and audit Android APK
+    needs: verify-version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.verify-version.outputs.version }}
+      ANDROID_BUILD_TOOLS: 35.0.0
+      ANDROID_NDK_VERSION: 30.0.16248370
+    steps:
+      - name: Require Android signing credentials
+        id: signing
+        shell: bash
+        env:
+          HAS_SIGNING_SECRETS: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' }}
+          ALLOW_UNSIGNED: ${{ github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v') && inputs.allow_unsigned_android }}
+        run: |
+          if [[ "$HAS_SIGNING_SECRETS" != true && "$ALLOW_UNSIGNED" != true ]]; then
+            echo "::error::Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD."
+            exit 1
+          fi
+          echo "signed=$HAS_SIGNING_SECRETS" >> "$GITHUB_OUTPUT"
+
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare JDK 17, Rust, Android SDK and NDK
+        shell: bash
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          java -version
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+
+          rustup toolchain install 1.95.0 --profile minimal --target aarch64-linux-android
+          rustup override set 1.95.0
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-36" "build-tools;$ANDROID_BUILD_TOOLS" "ndk;$ANDROID_NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Build Android release APK
+        id: apk
+        shell: bash
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          HORTUS_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          HORTUS_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          HORTUS_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ "$SIGNED" == true ]]; then
+            signing_dir="$(mktemp -d "$RUNNER_TEMP/hortus-signing.XXXXXX")"
+            trap 'rm -rf -- "$signing_dir"' EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            export HORTUS_ANDROID_KEYSTORE="$signing_dir/release.keystore"
+            (umask 077; printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$HORTUS_ANDROID_KEYSTORE")
+            test -s "$HORTUS_ANDROID_KEYSTORE"
+            source_apk=build/android/hortus-release-arm64.apk
+            apk="build/android/Hortus-${VERSION}-android-arm64.apk"
+          else
+            unset HORTUS_ANDROID_KEYSTORE HORTUS_ANDROID_KEYSTORE_PASSWORD HORTUS_ANDROID_KEY_ALIAS HORTUS_ANDROID_KEY_PASSWORD
+            source_apk=build/android/hortus-release-unsigned.apk
+            apk="build/android/Hortus-${VERSION}-android-arm64-unsigned.apk"
+          fi
+          unset ANDROID_KEYSTORE_BASE64
+
+          ./tools/build-android.sh --release
+          mv "$source_apk" "$apk"
+          echo "path=$apk" >> "$GITHUB_OUTPUT"
+
+      - name: Verify APK signature, permissions, ABI and 16 KB page alignment
+        shell: bash
+        env:
+          APK: ${{ steps.apk.outputs.path }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          sdk_bin="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          if [[ "$SIGNED" == true ]]; then
+            "$sdk_bin/apksigner" verify "$APK"
+          elif "$sdk_bin/apksigner" verify "$APK" >/dev/null 2>&1; then
+            echo "::error::Expected an unsigned APK for this run."
+            exit 1
+          fi
+
+          permissions="$("$sdk_bin/aapt2" dump permissions "$APK")"
+          if [[ "$permissions" == *"'android.permission.INTERNET'"* ]]; then
+            echo "::error::APK requests the INTERNET permission."
+            exit 1
+          fi
+          "$sdk_bin/zipalign" -c -P 16 4 "$APK"
+
+          python3 -B - <<'PY'
+          import os
+          import subprocess
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          readelf = Path(os.environ["ANDROID_NDK_HOME"]) / "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          with zipfile.ZipFile(os.environ["APK"]) as archive, tempfile.TemporaryDirectory() as temp:
+              libraries = [item for item in archive.infolist() if item.filename.startswith("lib/") and item.filename.endswith(".so")]
+              if ("lib/arm64-v8a/libhortus_ffi.so" not in {item.filename for item in libraries}
+                      or any(not item.filename.startswith("lib/arm64-v8a/") for item in libraries)):
+                  raise SystemExit("Expected native libraries for arm64-v8a only")
+              library = Path(temp) / "library.so"
+              for item in libraries:
+                  if item.compress_type != zipfile.ZIP_STORED:
+                      raise SystemExit(f"Expected uncompressed native library: {item.filename}")
+                  library.write_bytes(archive.read(item))
+                  output = subprocess.check_output([readelf, "-h", "-lW", library], text=True)
+                  rows = [line.split() for line in output.splitlines()]
+                  if ["Machine:", "AArch64"] not in rows:
+                      raise SystemExit(f"Expected AArch64 ELF library: {item.filename}")
+                  alignments = [int(row[-1], 16) for row in rows if row and row[0] == "LOAD"]
+                  if not alignments or min(alignments) < 16384:
+                      raise SystemExit(f"ELF load segments are not 16 KB aligned: {item.filename}")
+              print(f"PASS: {len(libraries)} arm64-v8a libraries with 16 KB ZIP and ELF alignment")
+          PY
+
+      - name: Upload Android package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hortus-android-package
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Create or update draft GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify-version, macos, macos-26-smoke, ios, linux-deb-and-tarball, linux-rpm, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.verify-version.outputs.version }}
+    steps:
+      - name: Download release packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: hortus-*
+          path: artifacts
+
+      - name: Verify exact release package inventory
+        shell: bash
+        run: |
+          python3 -B - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          expected = {
+              f"Hortus-{version}-arm64.dmg",
+              f"hortus-cli-{version}-arm64.tar.gz",
+              f"Hortus-{version}-ios-arm64-unsigned.ipa",
+              f"hortus-linux_{version}_amd64.deb",
+              f"hortus-linux-{version}-1.x86_64.rpm",
+              f"hortus-linux-{version}-x86_64-linux.tar.gz",
+              f"hortus-cli-{version}-x86_64-linux.tar.gz",
+              f"Hortus-{version}-android-arm64.apk",
+          }
+          files = [path for path in Path("artifacts").rglob("*") if path.is_file()]
+          if any(path.suffix == ".sha256" for path in files):
+              raise SystemExit("Release artifacts contain a standalone checksum file")
+          if len(files) != 8 or {path.name for path in files} != expected:
+              raise SystemExit(f"Expected exactly eight install packages; got {sorted(path.name for path in files)}")
+          Path("release").mkdir()
+          for path in files:
+              if path.stat().st_size == 0:
+                  raise SystemExit(f"Empty release package: {path.name}")
+              shutil.move(path, Path("release") / path.name)
+          print("PASS: eight install packages, zero standalone checksum files")
+          PY
+
+      - name: Upload packages to a draft only
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq --slurp --arg tag "$tag" '[.[][] | select(.tag_name == $tag)]')"
+          if [[ "$(jq 'length' <<< "$releases")" == 0 ]]; then
+            gh release create "$tag" --verify-tag --draft --title "Hortus ${VERSION}" --generate-notes
+          elif ! jq -e 'length == 1 and .[0].draft' <<< "$releases" >/dev/null; then
+            echo "::error::Refusing to modify a published or ambiguous release for $tag."
+            exit 1
+          fi
+
+          release="$(gh release view "$tag" --json isDraft,assets)"
+          jq -e '.isDraft' <<< "$release" >/dev/null
+          previous_assets="$(jq -r '.assets[].name' <<< "$release")"
+          while IFS= read -r asset; do
+            [[ -n "$asset" ]] || continue
+            if [[ "$asset" != *.sha256 && ! -f "release/$asset" ]]; then
+              echo "::error::Unexpected attachment on the existing draft: $asset"
+              exit 1
+            fi
+          done <<< "$previous_assets"
+
+          gh release upload "$tag" release/* --clobber
+          while IFS= read -r asset; do
+            if [[ "$asset" == *.sha256 ]]; then
+              gh release delete-asset "$tag" "$asset" --yes
+            fi
+          done <<< "$previous_assets"
+
+          release="$(gh release view "$tag" --json isDraft,assets)"
+          actual="$(jq -r '.assets[].name' <<< "$release" | LC_ALL=C sort)"
+          expected="$(for file in release/*; do basename "$file"; done | LC_ALL=C sort)"
+          jq -e '.isDraft' <<< "$release" >/dev/null
+          test "$actual" = "$expected"
