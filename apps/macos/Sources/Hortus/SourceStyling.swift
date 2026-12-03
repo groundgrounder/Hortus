@@ -892,7 +892,9 @@ final class SourceStyling {
                     let styles = try await next.value
                     guard token == generation, !Task.isCancelled else { return }
                     guard !view.compositionActive else { self.force = true; return }
-                    if styles.revision == document.revision {
+                    // 切入编辑态时预计算可能先于 NSTextStorage 装入。空表面不能消费非空正文的修订。
+                    if styles.revision == document.revision,
+                       view.sourceUTF16Length > 0 || styles.runs.isEmpty {
                         lastCoreMilliseconds = styles.coreMilliseconds; lastFFIMilliseconds = styles.ffiMilliseconds
                         let applyStart = ProcessInfo.processInfo.systemUptime
                         view.editingCoordinator?.willApplyStyles()
@@ -934,7 +936,9 @@ final class SourceStyling {
                             openCoreMilliseconds = lastCoreMilliseconds; openFFIMilliseconds = lastFFIMilliseconds
                             openPhases = lastPhases
                         }
-                    } else { again = true }
+                    } else if styles.revision != document.revision {
+                        again = true
+                    }
                 } catch {
                     view.diagramIssue = L10n.string("Diagram analysis failed")
                     view.editingCoordinator?.didApplyStyles()

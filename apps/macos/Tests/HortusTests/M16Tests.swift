@@ -126,6 +126,30 @@ struct M16Tests {
         await editing.close()
     }
 
+    @Test func prefetchedStylesDoNotConsumeTypographyBeforeTheEditorLoads() async throws {
+        let source = "---\ntitle: Draft\n---\n# Sample\n\nSee[^a].\n\n[^a]: A public definition.\n"
+        let f = try EditingTests.Fixture(source)
+        try await ready(f)
+        let view = DiagramTextView(diagramLayout: true)
+        let styling = SourceStyling()
+        view.sourceStyling = styling
+        f.document.initialSourceStyles = SourceStyling.request(f.document.io, since: .max, force: true)
+        styling.schedule(view: view, document: f.document, size: 15, force: true)
+        for _ in 0..<500 where styling.pending { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(!styling.pending)
+        view.string = source
+        view.sourceUTF16Length = source.utf16.count
+        view.setSelectedRange(NSRange(location: view.sourceUTF16Length, length: 0))
+        styling.schedule(view: view, document: f.document, size: 15, force: true)
+        for _ in 0..<500 where styling.pending { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(!styling.pending)
+        #expect(view.collapsedTypography.first?.properties == "title: Draft")
+        #expect(view.editingTypography.footnotes.count == 2)
+        #expect(view.string == source)
+        view.tearDownForRemoval()
+        await f.close()
+    }
+
     @Test func propertiesAndFencesExpandOnClickSelectionAndArrows() async throws {
         let source = "---\ntitle: Public sample\n---\n# Heading\n\n~~~swift\nlet probe = 42\n~~~\n\n```\n```\n\nParking"
         let f = try EditingTests.Fixture(source)
