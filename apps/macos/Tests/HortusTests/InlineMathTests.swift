@@ -274,7 +274,7 @@ struct InlineMathTests {
             f.view.copy(nil)
             #expect(Set(NSPasteboard.general.types ?? []) == Set([.string, NSPasteboard.PasteboardType("NSStringPboardType")]))
             let copied = try #require(NSPasteboard.general.string(forType: .string))
-            #expect(copied == (source.contains("frac") ? "$$\n\\frac{1}{2}\n$$\n\nnote ·\n$a\n+b$\n" : "Plain text.\n"))
+            #expect(copied == (source.contains("frac") ? "$$\n\\frac{1}{2}\n$$\n\nNote\n$a\n+b$\n" : "Plain text.\n"))
             #expect(f.view.writablePasteboardTypes == [.string])
             let board = NSPasteboard.withUniqueName()
             defer { board.releaseGlobally() }

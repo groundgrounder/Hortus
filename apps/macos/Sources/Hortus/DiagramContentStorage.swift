@@ -29,7 +29,8 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
                     styling: styling,
                     fontSize: view.bodyFontSize,
                     documentText: documentText,
-                    skipInlineRanges: inlineMathRanges
+                    skipInlineRanges: inlineMathRanges,
+                    footnotes: view.editingTypography.footnotes
                 )
                 : styled
             let withMath = useLivePreview && !inlineMathRanges.isEmpty

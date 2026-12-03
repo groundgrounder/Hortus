@@ -169,7 +169,8 @@ enum LivePreviewProjection {
         styling: SourceStyling,
         fontSize: Double,
         documentText: NSString? = nil,
-        skipInlineRanges: [NSRange] = []
+        skipInlineRanges: [NSRange] = [],
+        footnotes: [Int: EditingTypography.Footnote] = [:]
     ) -> NSAttributedString {
         let totalLength = source.length
         guard totalLength > 0 else { return source }
@@ -425,12 +426,16 @@ enum LivePreviewProjection {
                             }
                         }
                     } else if ch >= 0x30 && ch <= 0x39 {
-                        // 有序列表前缀保持原样可见，跳过至正文。
+                        // 有序列表编号保留原字符，使用与阅读态一致的正文样式。
                         var s = m
                         while s < contentLength && chars[s] >= 0x30 && chars[s] <= 0x39 && isInlineMarker(s) {
                             s += 1
                         }
                         if s < contentLength && (chars[s] == 0x2E || chars[s] == 0x29) && isInlineMarker(s) {
+                            for index in m...s {
+                                actions[index] = .replace(chars[index], mask: masks[index] & ~UInt32(1))
+                            }
+                            changed = true
                             s += 1
                             while s < contentLength && (chars[s] == 0x20 || chars[s] == 0x09) && isInlineMarker(s) {
                                 s += 1
@@ -454,6 +459,32 @@ enum LivePreviewProjection {
             }
         }
 
+        // The Rust reading model supplies numbering and offsets for both references and definitions.
+        var index = 0
+        while index < contentLength {
+            if masks[index] & 2048 != 0 {
+                let start = index
+                while index < contentLength && masks[index] & 2048 != 0 { index += 1 }
+                let comment = EditingTypography.commentRange(around: NSRange(location: start, length: index - start), in: raw)
+                let end = min(contentLength, NSMaxRange(comment))
+                let extraSpace = end < contentLength && comment.location > 0
+                    && chars[comment.location - 1] == 0x20 && chars[end] == 0x20
+                markHide(comment.location..<(end + (extraSpace ? 1 : 0)))
+                index = end
+            } else if let footnote = footnotes[range.location + index], footnote.length <= contentLength - index {
+                let units = Array(footnote.display.utf16)
+                if units.count <= footnote.length {
+                    for (offset, unit) in units.enumerated() {
+                        actions[index + offset] = .replace(unit, mask: 8192 | (masks[index] & 64))
+                    }
+                    markHide((index + units.count)..<(index + footnote.length))
+                    changed = true
+                }
+                index += footnote.length
+            } else {
+                index += 1
+            }
+        }
         guard changed else { return source }
         return buildProjectedString(
             from: source,
@@ -666,7 +697,7 @@ enum LivePreviewProjection {
         fontSize: Double
     ) -> NSAttributedString {
         let projected = NSMutableAttributedString(attributedString: source)
-        let calloutFont = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let calloutAttributes = MacTypography.calloutTitleAttributes(fontSize: fontSize)
         var index = 0
         while index < actions.count {
             switch actions[index] {
@@ -698,14 +729,7 @@ enum LivePreviewProjection {
                     let replacement = String(utf16CodeUnits: [unit], count: 1)
                     projected.replaceCharacters(in: runRange, with: replacement)
                 }
-                let existing = projected.attributes(at: index, effectiveRange: nil)
-                let mask = (existing[.sourceStyle] as? UInt32) ?? 0
-                if (mask & 16) == 0 {
-                    projected.addAttribute(.font, value: calloutFont, range: runRange)
-                }
-                if (mask & (128 | 512 | (1 << 18))) == 0 {
-                    projected.addAttribute(.foregroundColor, value: NSColor.controlAccentColor, range: runRange)
-                }
+                projected.addAttributes(calloutAttributes, range: runRange)
                 index += 1
             }
         }

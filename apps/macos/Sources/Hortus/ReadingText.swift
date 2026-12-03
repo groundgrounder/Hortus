@@ -68,7 +68,8 @@ struct ReadingText: NSViewRepresentable {
         var model: ReadingViewModel?
         private var preparedMath: [PreparedMathBlock] = []
         var ranges: [NSRange] = []
-        private var collapsedSpaceOffsets: [Int: [Int]] = [:]
+        private var omittedOffsets: [Int: [Int]] = [:]
+        private var propertiesLabelDeltas: [Int] = []
         var task: Task<Void, Never>?
         private var debounceTask: Task<Void, Never>?
         private var scrollObserver: NSObjectProtocol?
@@ -237,7 +238,7 @@ struct ReadingText: NSViewRepresentable {
                 input?.document.onReload = nil; input?.document.onClosing = nil
                 input?.document.onStateChange = nil; input?.document.viewOwner = nil
             }
-            input = nil; model = nil; ranges = []; collapsedSpaceOffsets = [:]; fallbacks = []; rendered = []; source = ""
+            input = nil; model = nil; ranges = []; omittedOffsets = [:]; propertiesLabelDeltas = []; fallbacks = []; rendered = []; source = ""
             preparedMath = []; knowledge = nil
             pendingInitialSource = nil; pendingAnchor = nil
             pendingRevealSource = nil; pendingRevealViewportOffset = nil
@@ -414,7 +415,7 @@ struct ReadingText: NSViewRepresentable {
                 guard let index = blockIndices[item.block.blockId], index < ranges.count else { return nil }
                 let block = result.model.blocks[index]
                 let rawLocal = Int(item.block.displayStart - block.displayStart)
-                let local = rawLocal - (collapsedSpaceOffsets[index]?.filter { $0 < rawLocal }.count ?? 0)
+                let local = projectedDisplayOffset(rawLocal, block: index)
                 return NoteMedia(range: NSRange(location: ranges[index].location + local, length: Int(item.block.displayLength)), prepared: item)
             }
             view.installMedia(items, width: width, size: input.fontSize, vault: input.vault,
@@ -437,17 +438,9 @@ struct ReadingText: NSViewRepresentable {
                                            handle: handle, vault: input.vault, width: width, size: input.fontSize,
                                            dark: dark, service: input.service, mathService: input.mathService,
                                            knowledgeVersion: installedKnowledgeVersion)
-                if let existing = media.existingEmbed(matching: request.reuseKey) {
-                    existing.onOpen = { [weak self] path, heading in self?.input?.openResolvedLink?(path, heading) }
-                    existing.onOpenLink = { [weak self] path, heading in self?.input?.openResolvedLink?(path, heading) }
-                    existing.onShowTag = { [weak self] tag in self?.input?.showTag?(tag) }
-                    continue
-                }
-                let card = EmbeddedNoteView(request)
-                card.onOpen = { [weak self] path, heading in self?.input?.openResolvedLink?(path, heading) }
-                card.onOpenLink = { [weak self] path, heading in self?.input?.openResolvedLink?(path, heading) }
-                card.onShowTag = { [weak self] tag in self?.input?.showTag?(tag) }
-                media.installEmbed(card)
+                media.installEmbed(request,
+                    open: { [weak self] path, heading in self?.input?.openResolvedLink?(path, heading) },
+                    showTag: { [weak self] tag in self?.input?.showTag?(tag) })
             }
             view.installMath(formulas, width: width, size: input.fontSize)
             view.installFormulaAccessibility(formulas)
@@ -526,19 +519,17 @@ struct ReadingText: NSViewRepresentable {
                 return firstRun.start == 0 && (firstRun.mask & 16384) != 0
             }()
             var fallback = [Bool](repeating: false, count: next.blocks.count)
-            var hasFallback = false
             var ordinal: UInt32 = 0
             for (index, block) in next.blocks.enumerated() where block.diagram {
                 ordinal += 1
                 if diagrams.first(where: { $0.ordinal == ordinal })?.prepared == nil {
                     fallback[index] = true
-                    hasFallback = true
                 }
             }
             var mutableDisplayText: NSMutableString?
             var blockLengths = [Int](repeating: 0, count: next.blocks.count)
             var labelDeltas = [Int](repeating: 0, count: next.blocks.count)
-            var nextCollapsedSpaces: [Int: [Int]] = [:]
+            var nextOmittedOffsets: [Int: [Int]] = [:]
             var displayShift = 0
             let mayHaveInlineComments: Bool = {
                 let utf8 = source.utf8
@@ -549,8 +540,9 @@ struct ReadingText: NSViewRepresentable {
                 }
                 return false
             }()
-            let sourceText: NSString = (hasFallback || mayHaveInlineComments) ? (source as NSString) : ""
-            let nextNSString: NSString? = mayHaveInlineComments ? (next.text as NSString) : nil
+            let sourceText = source as NSString
+            let nextNSString = next.text as NSString
+            var calloutTitles: [Int: [Range<Int>]] = [:]
             for (index, block) in next.blocks.enumerated() {
                 let originalLength = Int(block.displayLength)
                 let displayStart = Int(block.displayStart) + displayShift
@@ -574,7 +566,7 @@ struct ReadingText: NSViewRepresentable {
                     blockLengths[index] = originalLength + labelDeltas[index]
                 } else {
                     var removedLocal: [Int] = []
-                    if let nextNSString, !block.diagram && block.runRange.count >= 2 {
+                    if mayHaveInlineComments, !block.diagram && block.runRange.count >= 2 {
                         let firstRun = next.run(at: block.runRange.lowerBound)
                         if firstRun.mask & 32 == 0 {
                             var prev = firstRun
@@ -599,6 +591,51 @@ struct ReadingText: NSViewRepresentable {
                             }
                         }
                     }
+                    for runIndex in block.runRange {
+                        let run = next.run(at: runIndex)
+                        let local = Int(run.start)
+                        let start = Int(block.displayStart + run.start)
+                        let end = start + Int(run.length)
+                        if run.mask & 4096 != 0, run.mask & 2 != 0 {
+                            let prefix = nextNSString.substring(with: NSRange(location: start, length: Int(run.length)))
+                            guard prefix.hasSuffix(" ·") else { continue }
+                            let lineEnd = NSMaxRange(nextNSString.lineRange(for: NSRange(location: start, length: 0)))
+                            var title = end
+                            while title < lineEnd, [0x20, 0x09].contains(nextNSString.character(at: title)) { title += 1 }
+                            let custom = title < lineEnd && ![0x0A, 0x0D].contains(nextNSString.character(at: title))
+                            if custom {
+                                removedLocal.append(contentsOf: local..<(title - Int(block.displayStart)))
+                            } else {
+                                removedLocal.append(contentsOf: (local + Int(run.length) - 2)..<(title - Int(block.displayStart)))
+                            }
+                            let titleStart = custom ? title : start
+                            if !custom {
+                                let type = String(prefix.dropLast(2))
+                                let formatted = type.prefix(1).uppercased() + type.dropFirst().lowercased()
+                                if formatted.utf16.count == type.utf16.count && formatted != type {
+                                    let mutable: NSMutableString
+                                    if let existing = mutableDisplayText { mutable = existing }
+                                    else { mutable = NSMutableString(string: next.text); mutableDisplayText = mutable }
+                                    mutable.replaceCharacters(in: NSRange(location: displayStart + local, length: formatted.utf16.count), with: formatted)
+                                }
+                            }
+                            calloutTitles[index, default: []].append((titleStart - Int(block.displayStart))..<(lineEnd - Int(block.displayStart)))
+                        } else if run.length == 3, nextNSString.character(at: start) == 0x0A,
+                                  nextNSString.character(at: start + 1) == 0xFFFC, nextNSString.character(at: start + 2) == 0x0A {
+                            let sourceRange = NSRange(location: Int(block.sourceStart + run.sourceStart), length: Int(run.sourceLength))
+                            guard NSMaxRange(sourceRange) <= sourceText.length else { continue }
+                            let line = sourceText.lineRange(for: sourceRange)
+                            let before = NSRange(location: line.location, length: sourceRange.location - line.location)
+                            let after = NSRange(location: NSMaxRange(sourceRange), length: NSMaxRange(line) - NSMaxRange(sourceRange))
+                            guard sourceText.substring(with: before).trimmingCharacters(in: .whitespaces).isEmpty,
+                                  sourceText.substring(with: after).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                            removedLocal.append(local)
+                            if end < nextNSString.length, [0x0A, 0x0D].contains(nextNSString.character(at: end)) {
+                                removedLocal.append(local + 2)
+                            }
+                        }
+                    }
+                    removedLocal = Array(Set(removedLocal)).sorted()
                     if !removedLocal.isEmpty {
                         let mutable: NSMutableString
                         if let existing = mutableDisplayText { mutable = existing }
@@ -609,7 +646,7 @@ struct ReadingText: NSViewRepresentable {
                                 mutable.deleteCharacters(in: NSRange(location: pos, length: 1))
                             }
                         }
-                        nextCollapsedSpaces[index] = removedLocal
+                        nextOmittedOffsets[index] = removedLocal
                         blockLengths[index] = originalLength - removedLocal.count
                     } else {
                         blockLengths[index] = originalLength
@@ -643,7 +680,7 @@ struct ReadingText: NSViewRepresentable {
                             } else if start >= 1 {
                                 start += labelDeltas[index]
                             }
-                        } else if !nextCollapsedSpaces.isEmpty, let removed = nextCollapsedSpaces[index] {
+                        } else if !nextOmittedOffsets.isEmpty, let removed = nextOmittedOffsets[index] {
                             let removedBefore = removed.filter { $0 < start }.count
                             let removedInside = removed.filter { $0 >= start && $0 < start + runLength }.count
                             start -= removedBefore
@@ -652,9 +689,30 @@ struct ReadingText: NSViewRepresentable {
                         if runLength == 0 { continue }
                         let sourceStart = Int(block.sourceStart + run.sourceStart)
                         var mask = run.mask
+                        if calloutTitles[index]?.contains(where: {
+                            Int(run.start) < $0.upperBound && Int(run.start + run.length) > $0.lowerBound
+                        }) == true {
+                            mask |= (1 << 20) | 4096
+                        }
                         if mask & (1 << 18) != 0, let index = unresolved.firstIndex(endingAfter: sourceStart),
                            unresolved[index].contains(sourceStart) { mask |= 1 << 19 }
-                        runs.append(SourceStyleRun(start: UInt64(offset + start), length: UInt64(runLength), mask: mask))
+                        // An empty quote line projects to a newline whose Rust run has no quote bit.
+                        // Recover the container from the mapped source line to keep the rule continuous.
+                        if mask & (32 | 16384 | 64) == 0, run.length == run.sourceLength,
+                           sourceStart < sourceText.length,
+                           [0x0A, 0x0D].contains(sourceText.character(at: sourceStart)) {
+                            let line = sourceText.lineRange(for: NSRange(location: sourceStart, length: 0))
+                            let raw = sourceText.substring(with: line)
+                            if raw.contains(">"), raw.allSatisfy({ $0 == ">" || $0.isWhitespace }) {
+                                let newline = min(runLength, NSMaxRange(line) - sourceStart)
+                                runs.append(SourceStyleRun(start: UInt64(offset + start), length: UInt64(newline), mask: mask | 64))
+                                start += newline
+                                runLength -= newline
+                            }
+                        }
+                        if runLength > 0 {
+                            runs.append(SourceStyleRun(start: UInt64(offset + start), length: UInt64(runLength), mask: mask))
+                        }
                     }
                 }
                 offset += length
@@ -676,7 +734,7 @@ struct ReadingText: NSViewRepresentable {
             let formulas = math.compactMap { item -> NoteMath? in
                 guard let index = indices[item.block.blockId] else { return nil }
                 let rawLocal = Int(item.block.displayStart - next.blocks[index].displayStart)
-                let local = rawLocal - (nextCollapsedSpaces[index]?.filter { $0 < rawLocal }.count ?? 0)
+                let local = rawLocal - (nextOmittedOffsets[index]?.filter { $0 < rawLocal }.count ?? 0)
                 return NoteMath(range: NSRange(location: nextRanges[index].location + local, length: Int(item.block.displayLength)),
                                 prepared: item, offset: local)
             }
@@ -700,7 +758,7 @@ struct ReadingText: NSViewRepresentable {
             view.invalidateInlineMath()
             phaseMilliseconds["swift_assembly_ms"] = assemblyMilliseconds
             phaseMilliseconds["text_storage_ms"] = (ProcessInfo.processInfo.systemUptime - assemblyStart) * 1000 - assemblyMilliseconds
-            model = next; ranges = nextRanges; collapsedSpaceOffsets = nextCollapsedSpaces; fallbacks = fallback; view.sourceUTF16Length = storage.length
+            model = next; ranges = nextRanges; omittedOffsets = nextOmittedOffsets; propertiesLabelDeltas = labelDeltas; fallbacks = fallback; view.sourceUTF16Length = storage.length
             view.install(nextDiagrams)
             input.document.hasPreparedDiagrams = view.blocks.contains { $0.prepared != nil }
             view.needsLayout = true
@@ -817,16 +875,27 @@ struct ReadingText: NSViewRepresentable {
             return nil
         }
 
+        private func originalDisplayOffset(_ offset: Int, block: Int) -> Int {
+            let delta = propertiesLabelDeltas[block]
+            var local = delta == 0 ? offset : max(0, offset - delta)
+            if let omitted = omittedOffsets[block] {
+                for offset in omitted where offset <= local { local += 1 }
+            }
+            return local
+        }
+
+        private func projectedDisplayOffset(_ offset: Int, block: Int) -> Int {
+            let removed = omittedOffsets[block]?.filter { $0 < offset }.count ?? 0
+            return offset - removed + (offset > 0 ? propertiesLabelDeltas[block] : 0)
+        }
+
         func sourcePosition(at position: Int) -> Int? {
             guard let model, !ranges.isEmpty, let view,
                   position != NSNotFound, position >= 0, position <= view.sourceUTF16Length else { return nil }
             if let index = ranges.firstIndex(where: { NSLocationInRange(position, $0) })
                 ?? ranges.firstIndex(where: { $0.length == 0 && position == $0.location }) {
                 let block = model.blocks[index]
-                var local = position - ranges[index].location
-                if let removed = collapsedSpaceOffsets[index] {
-                    for offset in removed where offset <= local { local += 1 }
-                }
+                let local = originalDisplayOffset(position - ranges[index].location, block: index)
                 guard let run = model.firstRun(in: block.runRange, matching: {
                     local >= Int($0.start) && local < Int($0.start + $0.length)
                 }) else { return Int(block.sourceStart) }
@@ -847,10 +916,7 @@ struct ReadingText: NSViewRepresentable {
                 local < Int($0.sourceStart + $0.sourceLength)
             })
             let adjustment = run.map { $0.length == $0.sourceLength ? max(0, local - Int($0.sourceStart)) : 0 } ?? 0
-            var displayLocal = Int(run?.start ?? 0) + adjustment
-            if let removed = collapsedSpaceOffsets[index] {
-                displayLocal -= removed.filter { $0 < displayLocal }.count
-            }
+            let displayLocal = projectedDisplayOffset(Int(run?.start ?? 0) + adjustment, block: index)
             return min(view.sourceUTF16Length, ranges[index].location + max(0, displayLocal))
         }
         func reveal(source: Int, length: Int = 0, viewportOffset: CGFloat? = nil) {
@@ -981,10 +1047,7 @@ struct ReadingText: NSViewRepresentable {
         private func sourceEnd(at position: Int) -> Int {
             guard let model, let i = ranges.firstIndex(where: { NSLocationInRange(position, $0) }) else { return source.utf16.count }
             let block = model.blocks[i]
-            var local = position - ranges[i].location
-            if let removed = collapsedSpaceOffsets[i] {
-                for offset in removed where offset <= local { local += 1 }
-            }
+            let local = originalDisplayOffset(position - ranges[i].location, block: i)
             guard let run = model.firstRun(in: block.runRange, matching: {
                 local >= Int($0.start) && local < Int($0.start + $0.length)
             }) else { return Int(block.sourceStart + block.sourceLength) }
@@ -1031,15 +1094,12 @@ struct ReadingText: NSViewRepresentable {
             guard let view, let input, input.document.readOnlyReason == nil, !input.document.dirty, !pending, let model else { return false }
             let position = view.characterIndexForInsertion(at: view.convert(event.locationInWindow, from: nil))
             guard let i = ranges.firstIndex(where: { NSLocationInRange(position, $0) }) else { return false }
-            var local = position - ranges[i].location
-            if let removed = collapsedSpaceOffsets[i] {
-                for offset in removed where offset <= local { local += 1 }
-            }
+            let local = originalDisplayOffset(position - ranges[i].location, block: i)
             guard let run = model.firstRun(in: model.blocks[i].runRange, matching: {
                       $0.mask & 131072 != 0 && local >= Int($0.start)
                           && local < Int($0.start + $0.length)
                   }) else { return false }
-            let displayRunStart = Int(run.start) - (collapsedSpaceOffsets[i]?.filter { $0 < Int(run.start) }.count ?? 0)
+            let displayRunStart = projectedDisplayOffset(Int(run.start), block: i)
             let checkRange = NSRange(location: ranges[i].location + displayRunStart, length: 1)
             let rect = view.firstRect(forCharacterRange: checkRange, actualRange: nil)
             guard let window = view.window, rect.insetBy(dx: -2, dy: -2).contains(window.convertPoint(toScreen: event.locationInWindow)) else { return false }

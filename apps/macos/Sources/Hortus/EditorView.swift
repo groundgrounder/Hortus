@@ -92,8 +92,11 @@ struct EditorView: View {
                          onFocus: { workspace.enterFocus(block: $0) },
                          refreshToken: workspace.diagramRefreshToken,
                          knowledgeHandle: workspace.context?.handle,
+                         knowledgeVersion: workspace.context?.knowledgeVersion ?? 0,
                          knowledgeLocked: workspace.context?.knowledgeRewritePaths.contains(path) == true,
-                         openLink: { workspace.openLink(source: path, target: $0, heading: $1) })
+                         openLink: { workspace.openLink(source: path, target: $0, heading: $1) },
+                         openResolvedLink: { workspace.openResolvedLink(path: $0, heading: $1) },
+                         showTag: { workspace.showTag($0) })
                 .opacity(readable == nil ? 0 : 1)
                 .allowsHitTesting(readable != nil)
                 .accessibilityHidden(readable == nil)

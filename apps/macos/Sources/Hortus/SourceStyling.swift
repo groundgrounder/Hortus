@@ -73,19 +73,25 @@ enum MacTypography {
         }
     }
 
-    /// 阅读态普通段落段后留白（15 pt 时 13 pt），拉开块间阅读节奏。
-    static func readingBodyParagraphSpacing(fontSize: Double) -> CGFloat {
-        max(6, (fontSize * 0.85).rounded())
+    static func bodyParagraphSpacing(fontSize: Double) -> CGFloat {
+        max(2, 4 * fontSize / 15)
     }
 
-    /// 阅读态列表项紧凑呼吸间距（15 pt 时 5 pt）。
-    static func readingListParagraphSpacing(fontSize: Double) -> CGFloat {
-        max(3, (5.0 * fontSize / 15.0).rounded())
+    static func listParagraphSpacing(fontSize: Double) -> CGFloat {
+        5 * fontSize / 15
     }
 
-    /// 编辑态正文段后轻量间距（2 pt），保留 Markdown 原生空行不叠加过宽。
-    static func editingBodyParagraphSpacing(fontSize: Double) -> CGFloat {
-        2
+    static func codeBlockPadding(fontSize: Double) -> CGFloat {
+        (5 * fontSize / 15).rounded()
+    }
+
+    static func propertiesLineHeight(fontSize: Double) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: fontSize)
+        return ceil(font.ascender - font.descender + font.leading) + codeBlockPadding(fontSize: fontSize)
+    }
+
+    static func calloutTitleAttributes(fontSize: Double) -> [NSAttributedString.Key: Any] {
+        [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold), .foregroundColor: NSColor.controlAccentColor]
     }
 
     /// 列表统一块级左缩进（15 pt 时 17 pt），相对正文形成清晰块级层次。
@@ -112,7 +118,7 @@ enum MacTypography {
         max(12, (16.0 * fontSize / 15.0).rounded())
     }
 
-    static func paragraphStyle(for mask: UInt32, fontSize: Double, isReading: Bool) -> NSMutableParagraphStyle {
+    static func paragraphStyle(for mask: UInt32, fontSize: Double) -> NSMutableParagraphStyle {
         let heading = Int(mask >> 24)
         let isCodeBlock = (mask & (32 | 65536)) != 0
         let isFrontmatter = (mask & 16384) != 0
@@ -134,9 +140,7 @@ enum MacTypography {
         } else {
             paragraph.lineSpacing = bodyLineSpacing(fontSize: fontSize)
             paragraph.paragraphSpacingBefore = 0
-            paragraph.paragraphSpacing = isReading
-                ? readingBodyParagraphSpacing(fontSize: fontSize)
-                : editingBodyParagraphSpacing(fontSize: fontSize)
+            paragraph.paragraphSpacing = bodyParagraphSpacing(fontSize: fontSize)
         }
         return paragraph
     }
@@ -465,20 +469,11 @@ enum MacTypography {
             }
         }
 
-        // 纯空行不额外叠加 paragraphSpacing，避免编辑/阅读态空行被拉得过宽。
         if contentLength == 0 {
-            if let existing = source.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle,
-               existing.paragraphSpacing > 0 || existing.paragraphSpacingBefore > 0 || existing.headIndent > 0 || existing.firstLineHeadIndent > 0 {
-                let updated = NSMutableAttributedString(attributedString: source)
-                let mutable = (existing.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
-                mutable.paragraphSpacing = 0
-                mutable.paragraphSpacingBefore = 0
-                mutable.firstLineHeadIndent = 0
-                mutable.headIndent = 0
-                updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
-                return updated
-            }
-            return source
+            let updated = NSMutableAttributedString(attributedString: source)
+            updated.addAttributes([.font: NSFont.systemFont(ofSize: fontSize), .paragraphStyle: NSParagraphStyle.default],
+                                  range: NSRange(location: 0, length: updated.length))
+            return updated
         }
 
         var paragraphMask: UInt32 = 0
@@ -490,11 +485,22 @@ enum MacTypography {
         let headingLevel = Int(paragraphMask >> 24)
         let isQuote = (paragraphMask & (64 | 4096)) != 0
         let quoteLeftIndent = isQuote ? quoteIndent(fontSize: fontSize) : 0
+        if paragraphMask & (32 | 16384 | 4096) == 0,
+           raw.character(at: 0) == 0x2060 || isQuote,
+           let documentText, NSMaxRange(range) <= documentText.length {
+            let rawLine = documentText.substring(with: range)
+            if rawLine.contains(">"), rawLine.allSatisfy({ $0 == ">" || $0.isWhitespace }) {
+                let updated = NSMutableAttributedString(attributedString: source)
+                updated.addAttributes([.font: NSFont.systemFont(ofSize: fontSize), .paragraphStyle: NSParagraphStyle.default],
+                                      range: NSRange(location: 0, length: updated.length))
+                return updated
+            }
+        }
 
         // 标题段落：文首（offset == 0）段前距归零；引用内标题同步应用引用左缩进。
         if headingLevel > 0 {
             let baseStyle = (source.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
-                ?? paragraphStyle(for: paragraphMask, fontSize: fontSize, isReading: isReading)
+                ?? paragraphStyle(for: paragraphMask, fontSize: fontSize)
             let needsZeroBefore = isFirstParagraph && baseStyle.paragraphSpacingBefore > 0
             if !needsZeroBefore && !isQuote { return source }
             let updated = NSMutableAttributedString(attributedString: source)
@@ -529,7 +535,7 @@ enum MacTypography {
         }
 
         let baseStyle = (source.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
-            ?? paragraphStyle(for: 0, fontSize: fontSize, isReading: isReading)
+            ?? paragraphStyle(for: 0, fontSize: fontSize)
 
         if let info = listPrefixInfo(chars: chars, masks: masks, isReading: isReading) {
             let depth: Int
@@ -609,9 +615,7 @@ enum MacTypography {
             mutable.firstLineHeadIndent = firstLineHeadIndent
             mutable.headIndent = headIndent
             if isFirstParagraph { mutable.paragraphSpacingBefore = 0 }
-            if isReading {
-                mutable.paragraphSpacing = readingListParagraphSpacing(fontSize: fontSize)
-            }
+            mutable.paragraphSpacing = listParagraphSpacing(fontSize: fontSize)
             updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
             assert(updated.length == source.length, "列表排版布局必须保持严格等长 UTF-16")
             return updated
@@ -847,9 +851,12 @@ final class SourceStyling {
     private var fontSize = 0.0
     private var contrast = false
     private(set) var isReading = false
+    private var typographyRevision: UInt64?
+    private var unresolved: [NSRange] = []
 
     func reset() {
         generation += 1; task?.cancel(); task = nil
+        typographyRevision = nil; unresolved = []
         runs = []; revision = .max; force = true; requiresFullInvalidation = true; again = false; pending = false
         openedAt = ProcessInfo.processInfo.systemUptime
         openMilliseconds = 0
@@ -865,7 +872,7 @@ final class SourceStyling {
         }
         if force { requiresFullInvalidation = true }
         self.force = self.force || force
-        guard self.force || revision != document.revision else { return }
+        guard self.force || revision != document.revision || (view.isLivePreviewDocument && typographyRevision != document.revision) else { return }
         // 原生字符通知、提交通知与 SwiftUI 更新可能指向同一次编辑。
         guard !pending || requestedRevision != document.revision || self.force else { return }
         requestedRevision = document.revision
@@ -891,6 +898,25 @@ final class SourceStyling {
                         view.editingCoordinator?.willApplyStyles()
                         let invalidated = apply(styles.runs, to: view)
                         revision = styles.revision
+                        if view.isLivePreviewDocument, typographyRevision != styles.revision {
+                            let semanticRuns = runs
+                            let beginsWithPropertiesFence = view.textStorage.map {
+                                $0.length >= 4 && $0.mutableString.substring(to: 3) == "---"
+                            } ?? false
+                            let needsAnalysis = beginsWithPropertiesFence
+                                || semanticRuns.contains(where: { $0.mask & (65536 | 16384 | 8192 | 2048) != 0 })
+                            let analyzed = needsAnalysis ? try await document.io.perform { session in
+                                guard let text = try session.initial().text else { return EditingTypography() }
+                                let reading = semanticRuns.contains(where: { $0.mask & 8192 != 0 })
+                                    ? try ReadingViewModel(session.readingModelSince(since: .max)) : nil
+                                return EditingTypography(text: text, runs: semanticRuns, reading: reading)
+                            } : EditingTypography()
+                            guard token == generation, !Task.isCancelled else { return }
+                            if styles.revision == document.revision && !view.compositionActive {
+                                view.installEditingTypography(analyzed)
+                                typographyRevision = styles.revision
+                            }
+                        }
                         if invalidated {
                             view.layoutSubtreeIfNeeded()
                         }
@@ -958,6 +984,12 @@ final class SourceStyling {
         }
     }
     func shift(for range: NSRange, delta: Int) {
+        unresolved = unresolved.compactMap { item in
+            if NSMaxRange(range) <= item.location {
+                return NSRange(location: item.location + delta, length: item.length)
+            }
+            return range.location >= NSMaxRange(item) ? item : nil
+        }
         let end = NSMaxRange(range)
         for index in firstRun(endingAfter: UInt64(range.location))..<runs.count {
             var run = runs[index]
@@ -1091,6 +1123,17 @@ final class SourceStyling {
         guard let start = diffStart, diffEnd > start else { return nil }
         return NSRange(location: Int(start), length: Int(diffEnd - start))
     }
+    func updateUnresolved(_ next: [NSRange], in view: DiagramTextView) {
+        guard next != unresolved, !view.compositionActive, let storage = view.textStorage else { return }
+        let changed = LivePreviewProjection.symmetricDifference(old: unresolved, new: next, limit: storage.length)
+        unresolved = next
+        view.diagramStorage?.performEditingTransaction {
+            for range in changed { storage.edited(.editedAttributes, range: range, changeInLength: 0) }
+        }
+        view.needsLayout = true
+        view.needsDisplay = true
+    }
+
     func paragraph(_ source: NSAttributedString, range: NSRange, in view: DiagramTextView) -> NSAttributedString {
         let result = NSMutableAttributedString(attributedString: source)
         let marked = view.compositionActive ? view.markedRange() : NSRange(location: NSNotFound, length: 0)
@@ -1106,7 +1149,21 @@ final class SourceStyling {
             }
         }
         apply(style(codeMask), range)
-        overlapping(range) { run, intersection in apply(style(run.mask | codeMask), intersection) }
+        overlapping(range) { run, intersection in
+            apply(style(run.mask | codeMask), intersection)
+            guard run.mask & (1 << 18) != 0 else { return }
+            var lower = 0, upper = unresolved.count
+            while lower < upper {
+                let midpoint = (lower + upper) / 2
+                if NSMaxRange(unresolved[midpoint]) <= intersection.location { lower = midpoint + 1 }
+                else { upper = midpoint }
+            }
+            for index in lower..<unresolved.count {
+                let missing = unresolved[index]
+                if missing.location >= NSMaxRange(intersection) { break }
+                apply(style(run.mask | codeMask | (1 << 19)), NSIntersectionRange(missing, intersection))
+            }
+        }
         if view.isReading {
             for (local, unit) in result.string.utf16.enumerated() where unit == 0xfffc {
                 if let attachment = view.inlineMath[range.location + local] {
@@ -1126,10 +1183,13 @@ final class SourceStyling {
     func style(_ mask: UInt32) -> [NSAttributedString.Key: Any] {
         if let cached = attributes[mask] { return cached }
         var result = SourceStylePalette.attributes(for: mask, fontSize: fontSize, contrast: contrast)
+        if mask & (1 << 20) != 0 {
+            result.merge(MacTypography.calloutTitleAttributes(fontSize: fontSize)) { _, title in title }
+        }
         if let headingFont = MacTypography.headingFont(for: mask, fontSize: fontSize) {
             result[.font] = headingFont
         }
-        result[.paragraphStyle] = MacTypography.paragraphStyle(for: mask, fontSize: fontSize, isReading: isReading)
+        result[.paragraphStyle] = MacTypography.paragraphStyle(for: mask, fontSize: fontSize)
         attributes[mask] = result
         return result
     }

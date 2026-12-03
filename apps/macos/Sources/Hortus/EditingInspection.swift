@@ -101,6 +101,12 @@ enum EditingInspection {
                 "reading": view.isReading,
                 "active_lines": view.activeEditingLineRanges.map { ["location": $0.location, "length": $0.length] },
                 "selection": ["location": view.selectedRange().location, "length": view.selectedRange().length],
+                "folded_properties": view.collapsedTypography.contains(where: { $0.properties != nil }),
+                "folded_fences": view.collapsedTypography.filter { $0.hidden.count == 2 }.count,
+                "folded_comment_lines": view.collapsedTypography.filter { $0.hidden.count == 1 && $0.properties == nil }.count,
+                "footnote_markers": view.editingTypography.footnotes.count,
+                "font_size": view.bodyFontSize,
+                "scroll_y": view.enclosingScrollView?.contentView.bounds.minY ?? 0,
                 "undo_clean": view.undoManager?.canUndo != true,
             ]
         }

@@ -126,7 +126,7 @@ struct LivePreviewTests {
 
         // 4. 普通链接隐藏 `[` 与 `](url)`，相邻链接与紧邻注释不串扰。
         let links = try paragraphAttributedString(in: f.view, forLineContaining: "[公开链接]")
-        #expect(visibleText(links) == "链接：公开链接 与 相邻A相邻B%%紧邻注释%%。")
+        #expect(visibleText(links) == "链接：公开链接 与 相邻A相邻B。")
 
         // 5. 双链隐藏 `[[`、`target|` 与 `]]`，正确处理 `\|` 转义，并保留 `1 << 18` 掩码供 ⌘+点击。
         let wikis = try paragraphAttributedString(in: f.view, forLineContaining: "[[长目标路径|友好别名]]")
@@ -168,11 +168,11 @@ struct LivePreviewTests {
             #expect(fragment.renderingSurfaceBounds.width >= fragment.noticeWidth - 1)
         }
 
-        // 9. 明确保留可见：Frontmatter、围栏代码块、注释、标签、脚注、图片/嵌入源码。
-        #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "title: LivePreview")) == "title: LivePreview")
+        // 9. 属性头、围栏与注释折叠，脚注用阅读态编号，媒体投影继续沿用既有路径。
+        #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "title: LivePreview")) == "")
         let fmOpen = try #require(storage.textContentStorage(storage, textParagraphWith: ns.lineRange(for: NSRange(location: 0, length: 0)))).attributedString
-        #expect(visibleText(fmOpen) == "---")
-        #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "```swift")) == "```swift")
+        #expect(visibleText(fmOpen) == "")
+        #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "```swift")) == "")
         #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "let x =")) == "let x = \"**代码内不隐藏**\"")
         let preservedLine = ns.lineRange(for: ns.range(of: "保留元素："))
         let styledPreserved = f.coordinator.styling.paragraph(
@@ -184,12 +184,13 @@ struct LivePreviewTests {
             styledPreserved,
             range: preservedLine,
             styling: f.coordinator.styling,
-            fontSize: f.view.bodyFontSize
+            fontSize: f.view.bodyFontSize,
+            footnotes: f.view.editingTypography.footnotes
         )
-        #expect(visibleText(livePreserved) == "保留元素：#标签/嵌套、脚注[^fn1]、%%行内注释%%、<!--HTML注释-->、![图片](missing.png)、![[未解析嵌入]]。")
+        #expect(visibleText(livePreserved) == "保留元素：#标签/嵌套、脚注[1]、、、![图片](missing.png)、![[未解析嵌入]]。")
         // 含图片/嵌入的行在 DiagramContentStorage 中仍正常走现有 mediaProjection，不冲突。
         #expect(!f.view.mediaBlocks.isEmpty)
-        #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "[^fn1]:")) == "[^fn1]: 脚注定义正文")
+        #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "[^fn1]:")) == "[1] 脚注定义正文")
 
         // 10. 光标进入任意行立即展开源码，离开即恢复实时预览。
         let h1Loc = ns.range(of: "# 一级标题").location

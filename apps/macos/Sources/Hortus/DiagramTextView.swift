@@ -74,8 +74,11 @@ struct NoteText: NSViewRepresentable {
     var refreshToken: Int = 0
 
     var knowledgeHandle: VaultHandle? = nil
+    var knowledgeVersion = 0
     var knowledgeLocked = false
     var openLink: ((String, String?) -> Void)? = nil
+    var openResolvedLink: ((String, String?) -> Void)? = nil
+    var showTag: ((String) -> Void)? = nil
     var mathService: MathService = .shared
     func makeCoordinator() -> Host { Host() }
     func makeNSView(context: Context) -> NSView {
@@ -219,6 +222,8 @@ struct NoteText: NSViewRepresentable {
             task?.cancel(); task = nil; generation += 1
             outlineScrollTask?.cancel(); outlineScrollTask = nil
             pendingListRefreshRange = nil
+            knowledgeTask?.cancel()
+            knowledgeKey = nil
             cancelPendingInitialAnchor()
             if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver); self.scrollObserver = nil }
             if let liveScrollObserver { NotificationCenter.default.removeObserver(liveScrollObserver); self.liveScrollObserver = nil }
@@ -255,6 +260,7 @@ struct NoteText: NSViewRepresentable {
             input.document?.viewOwner = self
             guard let view else { return }
             view.representedPath = input.path
+            if pathChanged && !changed { view.updateTypographyProjection(invalidate: true) }
             view.bodyFontSize = input.fontSize
             view.updateColumnInset()
             installScrollObserver(for: view)
@@ -366,11 +372,18 @@ struct NoteText: NSViewRepresentable {
             let selection = view.selectedRange()
             let origin = view.enclosingScrollView?.contentView.bounds.origin ?? .zero
             pendingListRefreshRange = nil
+            knowledgeTask?.cancel()
+            knowledgeKey = nil
+            appliedKnowledgeKey = nil
+            editingEmbeds = []
             cancelPendingInitialAnchor()
             suppress = true; suppressSelection = true
             view.tableEditor.tearDown()
             view.expanded = []; view.clearEditingMath(); view.install([]); blocks = []; preparedMath = []
             view.resetActiveEditingLineRanges()
+            view.editingTypography = EditingTypography()
+            view.collapsedTypography = []
+            view.updateProjectionRanges()
             syncPreparedDiagrams()
             if preserve { styling.reset() }
             view.string = text; view.sourceUTF16Length = view.textStorage?.length ?? 0
@@ -461,6 +474,7 @@ struct NoteText: NSViewRepresentable {
             let location = min(max(0, anchor.location), view.sourceUTF16Length)
             let length = min(max(0, anchor.length), max(0, view.sourceUTF16Length - location))
             view.setSelectedRange(NSRange(location: location, length: length))
+            view.updateTypographyProjection(invalidate: true)
             view.updateActiveEditingLineRanges(invalidate: true)
             view.revealCharacter(
                 at: location,
@@ -534,10 +548,83 @@ struct NoteText: NSViewRepresentable {
                 scroll.reflectScrolledClipView(clip)
             }
         }
-        private func scheduleStyles(force: Bool = false) {
-            guard let view, let input else { return }
-            styling.schedule(view: view, document: document, size: input.fontSize, force: force)
+        private struct KnowledgeKey: Equatable {
+            let document: ObjectIdentifier
+            let revision: UInt64
+            let path: String
+            let version: Int
         }
+
+        private var knowledgeKey: KnowledgeKey?
+        private var knowledgeTask: Task<Void, Never>?
+        private var editingEmbeds: [ResolvedLinkInfo] = []
+        private var appliedKnowledgeKey: KnowledgeKey?
+
+        private func scheduleStyles(force: Bool = false) {
+            guard !loading, let view, let input else { return }
+            styling.schedule(view: view, document: document, size: input.fontSize, force: force)
+            updateUnresolvedLinks(input, in: view)
+        }
+
+        private func updateUnresolvedLinks(_ input: NoteText, in view: DiagramTextView) {
+            guard !view.compositionActive, view.isLivePreviewDocument, let document = input.document,
+                  let handle = input.knowledgeHandle else {
+                knowledgeTask?.cancel()
+                knowledgeKey = nil
+                appliedKnowledgeKey = nil
+                editingEmbeds = []
+                styling.updateUnresolved([], in: view)
+                return
+            }
+            let key = KnowledgeKey(document: ObjectIdentifier(document), revision: document.revision,
+                                   path: input.path, version: input.knowledgeVersion)
+            guard key != knowledgeKey else { return }
+            knowledgeKey = key
+            knowledgeTask?.cancel()
+            let io = document.io
+            knowledgeTask = Task { [weak self, weak view] in
+                let text = try? await io.perform { try $0.initial().text }
+                guard !Task.isCancelled, let text else { return }
+                let markup = await Task.detached {
+                    guard text.contains("[[") else { return ([NSRange](), [ResolvedLinkInfo]()) }
+                    let links = handle.knowledgeMarkup(path: key.path, text: text).links
+                    let missing = links.compactMap { link -> NSRange? in
+                        guard !link.inDiagram, !link.attachment, link.resolvedPath == nil else { return nil }
+                        return NSRange(location: Int(link.startUtf16), length: Int(link.lengthUtf16))
+                    }
+                    return (missing.sorted { $0.location < $1.location },
+                            links.filter { $0.embed && !$0.attachment && !$0.inDiagram })
+                }.value
+                guard !Task.isCancelled, let self, let view, self.knowledgeKey == key else { return }
+                if view.compositionActive { self.knowledgeKey = nil; return }
+                self.appliedKnowledgeKey = key
+                self.editingEmbeds = markup.1
+                self.styling.updateUnresolved(markup.0, in: view)
+                self.installEditingEmbeds(in: view)
+            }
+        }
+
+        private func installEditingEmbeds(in view: DiagramTextView) {
+            guard let input, let handle = input.knowledgeHandle, let key = appliedKnowledgeKey,
+                  key == knowledgeKey, key.revision == input.document?.revision, !editingEmbeds.isEmpty else { return }
+            let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            for (item, media) in zip(view.mediaBlocks, view.mediaViews) {
+                guard item.prepared.block.imageWiki, item.prepared.reason.hasPrefix("embed."),
+                      let link = editingEmbeds.first(where: {
+                          let start = Int($0.startUtf16)
+                          return NSIntersectionRange(item.range, NSRange(location: start, length: Int($0.lengthUtf16))).length > 0
+                      }) else { continue }
+                let request = EmbedRequest(source: input.path, target: link.target, heading: link.heading,
+                                           alias: link.alias, ancestors: [input.path], depth: 0,
+                                           handle: handle, vault: input.vault, width: view.layoutContentWidth,
+                                           size: input.fontSize, dark: dark, service: input.service,
+                                           mathService: input.mathService, knowledgeVersion: input.knowledgeVersion)
+                media.installEmbed(request,
+                    open: { [weak self] path, heading in self?.input?.openResolvedLink?(path, heading) },
+                    showTag: { [weak self] tag in self?.input?.showTag?(tag) })
+            }
+        }
+
         func textStorage(_ storage: NSTextStorage, didProcessEditing editedMask: NSTextStorageEditActions,
                          range editedRange: NSRange, changeInLength delta: Int) {
             guard !suppress, editedMask.contains(.editedCharacters), let view else { return }
@@ -626,6 +713,7 @@ struct NoteText: NSViewRepresentable {
             view.updateMediaProjection()
             suppressSelection = true
             view.updateEditingMathProjection()
+            view.updateTypographyProjection(invalidate: true)
             view.updateActiveEditingLineRanges(invalidate: true)
             suppressSelection = false
             let selections = view.selectedRanges.map(\.rangeValue)
@@ -821,6 +909,7 @@ struct NoteText: NSViewRepresentable {
                     let mediaItems = media.map { NoteMedia(range: NSRange(location: Int($0.block.sourceStart), length: Int($0.block.sourceLength)), prepared: $0) }
                     let blockMathRanges = view.independentBlockMathParagraphRanges(for: preparedEditingMath)
                     let replacingRanges = rendered.map(\.range) + mediaItems.map(\.range) + blockMathRanges
+                        + view.collapsedTypography.flatMap(\.hidden)
                     let visibleAnchor = pendingInitialAnchor == nil
                         ? captureVisibleAnchor(in: view, excluding: replacingRanges)
                         : nil
@@ -845,6 +934,7 @@ struct NoteText: NSViewRepresentable {
                     view.applySourceHighlight(caret: view.selectedRange().location)
                     view.installMedia(mediaItems,
                         width: width, size: fontSize, vault: input.vault, refresh: { [weak self] in self?.schedule(force: true) })
+                    installEditingEmbeds(in: view)
                     // 初次打开保持图投影；用户后续移动选择才展开。
                     if debounce { selectionChanged() }
                     let activeTableGeometryUnchanged: Bool = {
@@ -926,6 +1016,11 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     var quoteTextIndent: CGFloat = 16
     var quoteHead = true
     var quoteTail = true
+    var codeBlockHead = false
+    var codeBlockTail = false
+    var blockPadding: CGFloat = 0
+    var propertiesLine: NSAttributedString?
+    var enhancedContrast = false
     static let quoteBarWidth: CGFloat = 3
     static let h1RuleHeight: CGFloat = 1
     /// H1 底部 1 pt 细分割线在当前片段内的 Y 坐标（落在标题文字底部留白内，不压字）。
@@ -972,8 +1067,22 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         }
         return rect
     }
-    override var topMargin: CGFloat { super.topMargin + (reason == nil ? 0 : 24) }
+    override var topMargin: CGFloat {
+        super.topMargin + (reason == nil ? 0 : 24) + (codeBlockHead ? blockPadding : 0)
+    }
+
+    override var bottomMargin: CGFloat {
+        super.bottomMargin + (codeBlockTail ? blockPadding : 0)
+    }
     override func draw(at point: CGPoint, in context: CGContext) {
+        if let propertiesLine {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            propertiesLine.draw(with: CGRect(origin: point, size: CGSize(width: noticeWidth, height: layoutFragmentFrame.height)),
+                                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+            NSGraphicsContext.restoreGraphicsState()
+            return
+        }
         if replacement != nil {
             drawReason(at: point, in: context)
             return
@@ -983,12 +1092,18 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
             NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
             let rect = CGRect(x: point.x - 5, y: point.y, width: noticeWidth + 10, height: layoutFragmentFrame.height)
             if sourceMask & 32 != 0 {
-                NSColor.quaternaryLabelColor.withAlphaComponent(0.07).setFill(); rect.fill()
+                NSColor.labelColor.withAlphaComponent(enhancedContrast ? 0.10 : 0.045).setFill()
+                rect.fill()
             } else {
                 let isCallout = (sourceMask & 4096) != 0
+                let barX = point.x - layoutFragmentFrame.minX
+                if isCallout {
+                    NSColor.controlAccentColor.withAlphaComponent(enhancedContrast ? 0.12 : 0.055).setFill()
+                    CGRect(x: barX, y: point.y, width: noticeWidth, height: layoutFragmentFrame.height).fill()
+                }
                 (isCallout
-                    ? NSColor.controlAccentColor.withAlphaComponent(0.35)
-                    : NSColor.secondaryLabelColor.withAlphaComponent(0.32)).setFill()
+                    ? NSColor.controlAccentColor.withAlphaComponent(enhancedContrast ? 1 : 0.75)
+                    : NSColor.secondaryLabelColor.withAlphaComponent(enhancedContrast ? 0.65 : 0.32)).setFill()
                 let firstLine = textLineFragments.first(where: { $0.characterRange.length > 0 }) ?? textLineFragments.first
                 let lastLine = textLineFragments.last(where: { $0.characterRange.length > 0 }) ?? textLineFragments.last
                 let topInset = quoteHead ? max(2, (firstLine?.typographicBounds.minY ?? 2) - 2) : 0
@@ -997,7 +1112,6 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
                     : layoutFragmentFrame.height
                 // TextKit 2 会把段落左缩进计入 layoutFragmentFrame.minX（point.x 已包含缩进）；
                 // 扣除 layoutFragmentFrame.minX 让 3 pt 引用竖条稳稳对齐正文列左沿，与缩进文字留出清晰间距。
-                let barX = point.x - layoutFragmentFrame.minX
                 CGRect(x: barX, y: point.y + topInset, width: Self.quoteBarWidth,
                        height: max(0, bottomY - topInset)).fill()
             }
@@ -1467,6 +1581,14 @@ final class DiagramTextView: NSTextView {
     var onLinkCompletionState: ((Bool) -> Void)?
     var onCommandLink: ((Int) -> Void)?
 
+    override func moveUp(_ sender: Any?) {
+        if !enterHiddenTypographyLine(up: true) { super.moveUp(sender) }
+    }
+
+    override func moveDown(_ sender: Any?) {
+        if !enterHiddenTypographyLine(up: false) { super.moveDown(sender) }
+    }
+
     override func keyDown(with event: NSEvent) {
         if !isReading { editingCoordinator?.userDidInteract() }
         if !isReading, linkCompletion.keyDown(event, in: self) { return }
@@ -1853,6 +1975,8 @@ final class DiagramTextView: NSTextView {
     var mediaBlocks: [NoteMedia] = []
     var mediaViews: [MediaView] = []
     var mediaProjection: [NSRange] = []
+    var editingTypography = EditingTypography()
+    var collapsedTypography: [EditingTypography.Block] = []
     var mediaPaintedAt = 0.0
     var diagramPending = false
     var diagramIssue: String?
@@ -1991,6 +2115,9 @@ final class DiagramTextView: NSTextView {
     }
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        if replacementRange.location != NSNotFound, !compositionActive {
+            updateTypographyProjection(invalidate: true, editing: replacementRange)
+        }
         settingMarked = true
         onCompositionState?(true)
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
@@ -2011,6 +2138,7 @@ final class DiagramTextView: NSTextView {
         UndoMenuState.scheduleRefresh()
     }
     func shiftBlocks(for range: NSRange, delta: Int) {
+        shiftEditingTypography(for: range, delta: delta)
         let preservedActiveTable = !isReading && tableEditor.isActive
             ? tableEditor.handleTextShift(original: range, delta: delta, storage: (textStorage?.string ?? "") as NSString)
             : nil
@@ -2216,6 +2344,7 @@ final class DiagramTextView: NSTextView {
             : blocks.filter { $0.prepared != nil && !expanded.contains($0.ordinal) }.map(\.range)
                 + projectedMediaParagraphs
                 + projectedMathParagraphs
+                + collapsedTypography.flatMap(\.hidden)
         let projectionChanged = diagramStorage?.diagrams != nextProjection
         let geometryChanged = projectionChanged || installedExpanded != expanded || self.blocks.count != blocks.count || zip(self.blocks, blocks).contains { old, new in
             old.range != new.range || old.prepared?.scene.height != new.prepared?.scene.height || old.reason != new.reason
@@ -2327,13 +2456,44 @@ final class DiagramTextView: NSTextView {
         fragment.replacementPrefix = nil
         fragment.previewHeight = 0
         fragment.reason = nil
+        fragment.propertiesLine = nil
+        fragment.codeBlockHead = false
+        fragment.codeBlockTail = false
+        fragment.blockPadding = 0
+        fragment.quoteHead = true
+        fragment.quoteTail = true
         fragment.noticeWidth = layoutContentWidth
+        fragment.enhancedContrast = increasedContrast
         let bodyFont = sourceTypingAttributes?[.font] as? NSFont ?? font ?? NSFont.systemFont(ofSize: 15)
         fragment.extraLineHeight = ceil(bodyFont.ascender - bodyFont.descender + bodyFont.leading)
             + MacTypography.bodyLineSpacing(fontSize: Double(bodyFont.pointSize))
         fragment.sourceMask = 0
         fragment.headingLevel = 0
         fragment.quoteTextIndent = MacTypography.quoteIndent(fontSize: bodyFontSize)
+        let typographyBlock = collapsedTypographyBlock(at: offset)
+        if let storage = textStorage, offset < storage.length {
+            let properties: String?
+            if let fields = typographyBlock?.properties, offset == typographyBlock?.range.location {
+                properties = EditingTypography.properties(fields)
+            } else if isReading, offset == 0, (sourceStyling?.mask(at: offset) ?? 0) & 16384 != 0 {
+                let line = storage.mutableString.lineRange(for: NSRange(location: 0, length: 0))
+                properties = storage.mutableString.substring(with: line).trimmingCharacters(in: .newlines)
+            } else {
+                properties = nil
+            }
+            if let properties {
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineBreakMode = .byTruncatingTail
+                fragment.propertiesLine = NSAttributedString(string: properties,
+                    attributes: [.font: bodyFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: paragraph])
+                fragment.replacement = CGSize(width: layoutContentWidth, height: MacTypography.propertiesLineHeight(fontSize: bodyFontSize))
+                return
+            }
+        }
+        if typographyBlock?.hidden.contains(where: { NSLocationInRange(offset, $0) }) == true {
+            fragment.replacement = .zero
+            return
+        }
         let media = mediaIndices(at: offset)
         if let index = media.first, index < mediaViews.count {
             if mediaReplacesParagraph(mediaBlocks[index].range) {
@@ -2352,19 +2512,49 @@ final class DiagramTextView: NSTextView {
                 if level > 0 && fragment.headingLevel == 0 { fragment.headingLevel = level }
             }
             if fragment.sourceMask & 32 != 0 { fragment.headingLevel = 0 }
-        }
-        if fragment.sourceMask & (64 | 4096) != 0, let storage = textStorage, let styling = sourceStyling {
-            let line = storage.mutableString.lineRange(for: NSRange(location: offset, length: 0))
-            func quote(_ position: Int) -> Bool {
-                guard position >= 0, position < storage.length else { return false }
-                let range = storage.mutableString.lineRange(for: NSRange(location: position, length: 0))
-                var yes = false
-                styling.overlapping(range) { run, _ in yes = yes || run.mask & (64 | 4096) != 0 }
-                return yes
+            if fragment.sourceMask & (1 | 64 | 32) == 1 {
+                let raw = storage.mutableString.substring(with: line)
+                if raw.contains(">"), raw.allSatisfy({ $0 == ">" || $0.isWhitespace }) { fragment.sourceMask |= 64 }
             }
-            fragment.quoteHead = !quote(line.location - 1)
-            let quoteTailEnd = collapsedEditingMathBlock(at: offset).map { NSMaxRange($0.paragraphRange) } ?? NSMaxRange(line)
-            fragment.quoteTail = !quote(quoteTailEnd)
+        }
+        if fragment.sourceMask & (32 | 64 | 4096) != 0, let storage = textStorage, let styling = sourceStyling {
+            let line = storage.mutableString.lineRange(for: NSRange(location: offset, length: 0))
+            func adjacentMask(at position: Int) -> UInt32 {
+                guard position >= 0, position < storage.length else { return 0 }
+                let range = storage.mutableString.lineRange(for: NSRange(location: position, length: 0))
+                var mask: UInt32 = 0
+                styling.overlapping(range) { run, _ in mask |= run.mask }
+                if mask & (1 | 64 | 32) == 1 {
+                    let raw = storage.mutableString.substring(with: range)
+                    if raw.contains(">"), raw.allSatisfy({ $0 == ">" || $0.isWhitespace }) { mask |= 64 }
+                }
+                return mask
+            }
+            if fragment.sourceMask & 32 != 0 {
+                fragment.blockPadding = MacTypography.codeBlockPadding(fontSize: bodyFontSize)
+                let previous = line.location - 1
+                let next = NSMaxRange(line)
+                fragment.codeBlockHead = typographyBlock?.hidden.contains { NSLocationInRange(previous, $0) } == true
+                    || adjacentMask(at: previous) & 32 == 0
+                fragment.codeBlockTail = typographyBlock?.hidden.contains { NSLocationInRange(next, $0) } == true
+                    || adjacentMask(at: next) & 32 == 0
+            }
+            if fragment.sourceMask & (64 | 4096) != 0 {
+                let end = collapsedEditingMathBlock(at: offset).map { NSMaxRange($0.paragraphRange) } ?? NSMaxRange(line)
+                fragment.quoteHead = adjacentMask(at: line.location - 1) & (64 | 4096) == 0
+                fragment.quoteTail = adjacentMask(at: end) & (64 | 4096) == 0
+                // Rust 标记整段引用，Callout 语义只附着在标题行。
+                if fragment.sourceMask & 4096 == 0, !fragment.quoteHead {
+                    var start = line.location
+                    while start > 0 {
+                        let prior = start - 1
+                        let mask = adjacentMask(at: prior)
+                        if mask & 4096 != 0 { fragment.sourceMask |= 4096; break }
+                        guard mask & 64 != 0 else { break }
+                        start = storage.mutableString.lineRange(for: NSRange(location: prior, length: 0)).location
+                    }
+                }
+            }
         }
         if let math = mathView(at: offset) {
             fragment.replacement = math.preferredSize
@@ -2396,7 +2586,9 @@ final class DiagramTextView: NSTextView {
         if let prepared = block.prepared {
             if expanded.contains(block.ordinal) {
                 if offset == block.tailStart { fragment.previewHeight = prepared.scene.height + 12 }
-            } else { fragment.replacement = head ? CGSize(width: prepared.scene.width, height: prepared.scene.height) : .zero }
+            } else {
+                fragment.replacement = head ? CGSize(width: prepared.scene.width, height: prepared.scene.height) : .zero
+            }
         }
         if head { fragment.reason = block.reason }
     }

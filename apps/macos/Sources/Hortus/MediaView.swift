@@ -838,6 +838,14 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         return card
     }
 
+    func installEmbed(_ request: EmbedRequest, open: ((String, String?) -> Void)?, showTag: ((String) -> Void)?) {
+        let card = existingEmbed(matching: request.reuseKey) ?? EmbeddedNoteView(request)
+        card.onOpen = open
+        card.onOpenLink = open
+        card.onShowTag = showTag
+        installEmbed(card)
+    }
+
     func installEmbed(_ card: EmbeddedNoteView) {
         if embeddedCard === card { return }
         embeddedCard?.cancel()
@@ -1165,6 +1173,7 @@ extension DiagramTextView {
         isReading ? [] : blocks.filter { $0.prepared != nil && !expanded.contains($0.ordinal) }.map(\.range)
             + projectedMediaParagraphs
             + projectedMathParagraphs
+            + collapsedTypography.flatMap(\.hidden)
     }
     func updateProjectionRanges() {
         diagramStorage?.diagrams = collapsedProjectionRanges

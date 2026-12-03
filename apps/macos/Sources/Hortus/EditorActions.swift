@@ -233,6 +233,7 @@ extension DiagramTextView {
             }
         }
         if isReading, readingCoordinator?.clickKnowledge(event) == true || readingCoordinator?.clickTask(event) == true { return }
+        if !isReading, openCollapsedTypography(at: event) { return }
         if !isReading, !compositionActive, event.modifierFlags.contains(.command),
            let position = knowledgeCharacter(at: event), let onCommandLink,
            (sourceStyling?.mask(at: position) ?? 0) & (1 << 18) != 0 {
