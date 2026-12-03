@@ -93,6 +93,7 @@ pub fn draw_unordered_bullet(
     let cx = slot_x + (h * 0.22).clamp(3.6, 5.2);
     let cy = glyph_top + h * 0.52;
     set_source_rgba(cr, &colors.bullet);
+    cr.new_path();
     match depth % 3 {
         0 => {
             let radius = (h * 0.145).clamp(2.4, 3.4);

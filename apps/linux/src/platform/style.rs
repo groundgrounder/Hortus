@@ -221,12 +221,14 @@ const BASE_CSS: &str = r#"
     font-size: 0.90em;
 }
 
-.hortus-embed-card {
+.hortus-embed-card,
+.hortus-note-view .hortus-embed-card {
     border-radius: 12px;
     border: 1px solid alpha(currentColor, 0.09);
     border-left: 3px solid alpha(@accent_bg_color, 0.65);
     background-color: alpha(currentColor, 0.025);
     padding: 10px 12px;
+    line-height: 1.25;
 }
 
 .hortus-embed-header {
@@ -234,6 +236,19 @@ const BASE_CSS: &str = r#"
     font-weight: 600;
     font-size: 0.92em;
     border-radius: 6px;
+}
+
+.hortus-embed-edit-btn {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px 4px;
+    border-radius: 6px;
+    opacity: 0.72;
+    transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.hortus-embed-edit-btn:hover {
+    opacity: 1.0;
 }
 
 .hortus-table-wrap {
@@ -952,6 +967,18 @@ pub fn apply_tag_table_theme_with(
             tag.set_foreground_rgba(Some(&masked_fg));
         }
     }
+    let math_fallback_bg = if is_dark {
+        gdk::RGBA::new(0.95, 0.48, 0.45, if high_contrast { 0.24 } else { 0.14 })
+    } else {
+        gdk::RGBA::new(0.76, 0.18, 0.18, if high_contrast { 0.18 } else { 0.10 })
+    };
+    let math_fallback_fg = if is_dark {
+        gdk::RGBA::new(0.99, 0.72, 0.69, 1.0)
+    } else {
+        gdk::RGBA::new(0.62, 0.14, 0.14, 1.0)
+    };
+    set_bg("live_math_fallback", &math_fallback_bg);
+    set_fg("live_math_fallback", &math_fallback_fg);
     set_bg("find_match", &p.find_match_bg);
     set_bg("find_current", &p.find_current_bg);
 }
@@ -1162,6 +1189,13 @@ pub fn create_tag_table_for_mode_with_font(
             &gtk4::TextTag::builder()
                 .name("live_task_checked_spacing")
                 .letter_spacing(edit_task_checked_letter_spacing_pango(font_size))
+                .build(),
+        );
+        table.add(
+            &gtk4::TextTag::builder()
+                .name("live_math_fallback")
+                .family("monospace")
+                .scale(0.94)
                 .build(),
         );
     }

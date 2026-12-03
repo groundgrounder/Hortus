@@ -6,9 +6,12 @@
 //! 绘制列内引用/Callout 左侧 3px 竖条、H1 底部细线、水平分隔线，并调用共享原语绘制三级无序矢量符号与圆角任务复选框。
 
 use crate::editor::live_preview::{
-    MASK_CALLOUT, PROTECTED_BLOCK_MASK, analyze_line_live_preview, is_line_expanded,
+    MASK_CALLOUT, PROTECTED_BLOCK_MASK, analyze_line_live_preview_with_math, is_line_expanded,
     is_line_in_ranges, line_has_callout_header, line_is_quote_like, line_text_without_newline,
     runs_for_line,
+};
+use crate::editor::live_preview_math::{
+    EditInlineMathItem, draw_inline_math_in_slot, inline_math_for_line, measure_dollar_and_baseline,
 };
 use crate::platform::list_markers::{
     ListMarkerColors, draw_rounded_rect, draw_task_checkbox, draw_unordered_bullet,
@@ -35,6 +38,7 @@ pub(crate) fn draw_live_preview_overlay(
     view: &gtk4::TextView,
     buffer: &gtk4::TextBuffer,
     runs: &[(usize, usize, u32)],
+    inline_math: &[EditInlineMathItem],
     active_lines: Option<(usize, usize)>,
     find_exposed: Option<(usize, usize)>,
     owned_block_ranges: &[(usize, usize)],
@@ -105,6 +109,8 @@ pub(crate) fn draw_live_preview_overlay(
     let mut in_callout_block = detect_preceding_callout_block(buffer, runs, first_line);
     let visible_list_depths =
         compute_visible_list_depths(buffer, runs, owned_block_ranges, first_line, last_line);
+    let col_w = (view_w - left_margin - right_margin).max(120);
+    let mut dollar_metrics: [Option<(i32, f64, f64)>; 7] = [None; 7];
 
     for line_idx in first_line..=last_line {
         if is_line_in_ranges(line_idx, owned_block_ranges) {
@@ -118,7 +124,8 @@ pub(crate) fn draw_live_preview_overlay(
             line_text_without_newline(buffer, &line_start_iter);
         let line_end = line_start + line_text.chars().count();
         let line_runs = runs_for_line(runs, line_start, line_end);
-        let plan = analyze_line_live_preview(line_start, &line_text, line_runs);
+        let line_math = inline_math_for_line(inline_math, line_start, line_end);
+        let plan = analyze_line_live_preview_with_math(line_start, &line_text, line_runs, line_math);
         let dec = &plan.decoration;
         let expanded = is_line_expanded(line_idx, active_lines, find_exposed);
 
@@ -245,6 +252,58 @@ pub(crate) fn draw_live_preview_overlay(
                     f64::from(r_start.height()),
                     checked,
                     &marker_colors,
+                );
+            }
+        }
+
+        // 6. 行内 `$...$`（含同行混排 `$$...$$`）公式矢量绘制：基线对齐正文并按槽宽安全裁剪
+        if !line_math.is_empty()
+            && !line_runs
+                .iter()
+                .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
+        {
+            let line_heading_level = line_runs
+                .iter()
+                .map(|&(_, _, m)| ((m >> 24) & 0xff) as u8)
+                .find(|&h| (1..=6).contains(&h))
+                .unwrap_or(0);
+            for item in line_math {
+                let Some(ref math) = item.math else {
+                    continue;
+                };
+                if item.char_start < line_start
+                    || item.char_end > line_end
+                    || item.char_end <= item.char_start
+                {
+                    continue;
+                }
+                // GTK4 中 `cursor_locations` 会正确折算同行前置 `invisible(true)` 标签与多字节 UTF-8 偏移，
+                // 避免 `iter_location` 在同行含隐藏标记或多项行内公式时产生字节偏移错位。
+                let m_iter = buffer.iter_at_offset(item.char_start as i32);
+                let (loc, _) = view.cursor_locations(Some(&m_iter));
+                let Some((slot_x_ax, loc_top_ax)) = buf_to_area(view, area, loc.x(), loc.y())
+                else {
+                    continue;
+                };
+                let lvl = if item.heading_level() > 0 {
+                    item.heading_level()
+                } else {
+                    line_heading_level
+                };
+                let idx = (lvl as usize).min(6);
+                let (_, unspaced_h, baseline_0) = *dollar_metrics[idx]
+                    .get_or_insert_with(|| measure_dollar_and_baseline(view, idx as u8));
+                draw_inline_math_in_slot(
+                    cr,
+                    math,
+                    slot_x_ax,
+                    loc_top_ax,
+                    f64::from(loc.height().max(12)),
+                    unspaced_h,
+                    baseline_0,
+                    col_w,
+                    col_right_ax,
+                    fg,
                 );
             }
         }

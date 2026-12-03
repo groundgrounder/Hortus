@@ -9,6 +9,7 @@ pub mod live_preview_blocks;
 pub mod live_preview_blocks_sync;
 #[cfg(test)]
 mod live_preview_blocks_tests;
+pub mod live_preview_math;
 pub mod live_preview_overlay;
 pub mod save_sync;
 pub mod session_controller;

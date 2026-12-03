@@ -9,6 +9,12 @@
 //! - 全程仅持有控件 `WeakRef`，确保关闭标签页时零引用循环。
 
 use crate::core::task_toggle_at;
+use crate::editor::live_preview_math::{
+    EditInlineMathItem, compute_math_slot_width_px, compute_math_vpad_params,
+    diff_inline_math_char_span, get_or_create_math_vpad_tag, get_or_create_math_w_tag,
+    inline_math_for_line, measure_dollar_and_baseline, quantize_math_extra_px,
+    remove_pooled_math_tags_on_range, shift_inline_math_for_delete, shift_inline_math_for_insert,
+};
 use crate::editor::live_preview_overlay::draw_live_preview_overlay;
 use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
 use crate::platform::style::shift_applied_runs_for_delete;
@@ -65,6 +71,7 @@ pub struct LineDecoration {
 pub struct LinePreviewPlan {
     pub hidden_ranges: Vec<(usize, usize)>,
     pub masked_ranges: Vec<(usize, usize)>,
+    pub math_fallback_ranges: Vec<(usize, usize)>,
     pub decoration: LineDecoration,
 }
 
@@ -99,6 +106,7 @@ struct LivePreviewState {
     enabled: bool,
     preedit_active: bool,
     runs: Vec<(usize, usize, u32)>,
+    inline_math: Vec<EditInlineMathItem>,
     known_char_count: usize,
     active_lines: Option<(usize, usize)>,
     find_exposed: Option<(usize, usize)>,
@@ -109,7 +117,11 @@ struct LivePreviewState {
     font_size: f64,
     last_col_w: i32,
     max_cached_prefix_w: i32,
+    max_cached_math_w: i32,
     list_tag_pool: HashMap<(i32, i32, i32), gtk4::TextTag>,
+    math_w_tag_pool: HashMap<i32, gtk4::TextTag>,
+    math_vpad_tag_pool: HashMap<(i32, i32, i32), gtk4::TextTag>,
+    dollar_metrics_cache: [Option<(i32, f64, f64)>; 7],
     prefix_width_cache: PrefixWidthCache,
 }
 
@@ -119,6 +131,7 @@ impl Default for LivePreviewState {
             enabled: false,
             preedit_active: false,
             runs: Vec::new(),
+            inline_math: Vec::new(),
             known_char_count: 0,
             active_lines: None,
             find_exposed: None,
@@ -129,7 +142,11 @@ impl Default for LivePreviewState {
             font_size: BASE_FONT_SIZE,
             last_col_w: 0,
             max_cached_prefix_w: 0,
+            max_cached_math_w: 0,
             list_tag_pool: HashMap::new(),
+            math_w_tag_pool: HashMap::new(),
+            math_vpad_tag_pool: HashMap::new(),
+            dollar_metrics_cache: [None; 7],
             prefix_width_cache: HashMap::new(),
         }
     }
@@ -171,6 +188,7 @@ struct LivePreviewInner {
     live_bullet_spacing: glib::WeakRef<gtk4::TextTag>,
     live_task_unchecked_spacing: glib::WeakRef<gtk4::TextTag>,
     live_task_checked_spacing: glib::WeakRef<gtk4::TextTag>,
+    live_math_fallback: glib::WeakRef<gtk4::TextTag>,
     state: RefCell<LivePreviewState>,
     handlers: RefCell<LivePreviewHandlers>,
     reentrant_guard: Cell<bool>,
@@ -208,6 +226,7 @@ impl LivePreviewController {
                 live_bullet_spacing: glib::WeakRef::new(),
                 live_task_unchecked_spacing: glib::WeakRef::new(),
                 live_task_checked_spacing: glib::WeakRef::new(),
+                live_math_fallback: glib::WeakRef::new(),
                 state: RefCell::new(LivePreviewState::default()),
                 handlers: RefCell::new(LivePreviewHandlers::default()),
                 reentrant_guard: Cell::new(false),
@@ -243,6 +262,9 @@ impl LivePreviewController {
         self.inner
             .live_task_checked_spacing
             .set(table.lookup("live_task_checked_spacing").as_ref());
+        self.inner
+            .live_math_fallback
+            .set(table.lookup("live_math_fallback").as_ref());
         let font_size = {
             let mut st = self.inner.state.borrow_mut();
             st.known_char_count = buffer.char_count().max(0) as usize;
@@ -345,20 +367,31 @@ impl LivePreviewController {
             handlers.view_handlers.push((view.downgrade(), id));
         }
 
-        // 6. 窗口映射或缩放改变编辑列宽留白时重绘覆盖层并按需同步真实 Pango 列表缩进
+        // 6. 窗口映射或缩放改变编辑列宽留白时重绘覆盖层并按需同步真实 Pango 列表缩进与行内公式槽宽
         {
             let weak = Rc::downgrade(&self.inner);
             let id = view.connect_map(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    let should_refresh = {
+                    let (refresh_lists, refresh_math) = {
                         let mut st = inner.state.borrow_mut();
                         st.prefix_width_cache.clear();
                         st.max_cached_prefix_w = 0;
-                        st.enabled && st.folded_any && !st.list_tag_pool.is_empty()
+                        st.dollar_metrics_cache = [None; 7];
+                        st.max_cached_math_w = 0;
+                        let active = st.enabled && st.folded_any;
+                        (
+                            active && !st.list_tag_pool.is_empty(),
+                            active && !st.inline_math.is_empty(),
+                        )
                     };
-                    if should_refresh && let Some(buffer) = inner.buffer.upgrade() {
-                        let total_lines = buffer.line_count().max(1) as usize;
-                        Self::refresh_hang_all_lines(&inner, &buffer, 0, total_lines - 1);
+                    if let Some(buffer) = inner.buffer.upgrade() {
+                        if refresh_lists {
+                            let total_lines = buffer.line_count().max(1) as usize;
+                            Self::refresh_hang_all_lines(&inner, &buffer, 0, total_lines - 1);
+                        }
+                        if refresh_math {
+                            Self::refresh_inline_math_lines(&inner, &buffer);
+                        }
                     }
                     Self::queue_draw_inner(&inner);
                 }
@@ -430,6 +463,7 @@ impl LivePreviewController {
                     &view,
                     &buffer,
                     &st.runs,
+                    &st.inline_math,
                     st.active_lines,
                     st.find_exposed,
                     &st.owned_block_ranges,
@@ -550,14 +584,80 @@ impl LivePreviewController {
         Self::queue_draw_inner(&self.inner);
     }
 
-    /// 字号变更或初始化时同步更新编辑态标题段距、紧凑制表位与列表负值悬挂缩进。
+    /// 更新编辑态行内公式缓存（含同行混排 `$$...$$`），仅增量刷新差异区间内的非活动行。
+    pub fn set_inline_math(&self, new_items: Vec<EditInlineMathItem>) {
+        let Some(buffer) = self.inner.buffer.upgrade() else {
+            self.inner.state.borrow_mut().inline_math = new_items;
+            return;
+        };
+        let total_chars = buffer.char_count().max(0) as usize;
+        let (enabled, was_folded, dirty_char_span) = {
+            let mut st = self.inner.state.borrow_mut();
+            let dirty = diff_inline_math_char_span(&st.inline_math, &new_items);
+            if dirty.is_none() {
+                return;
+            }
+            st.inline_math = new_items;
+            st.max_cached_math_w = 0;
+            (st.enabled, st.folded_any, dirty)
+        };
+        if !enabled || !was_folded {
+            return;
+        }
+        if let Some((dirty_start, dirty_end)) = dirty_char_span {
+            let total_lines = buffer.line_count().max(1) as usize;
+            let first_line = (buffer
+                .iter_at_offset(dirty_start.min(total_chars) as i32)
+                .line()
+                .max(0) as usize)
+                .min(total_lines - 1);
+            let last_line = (buffer
+                .iter_at_offset(dirty_end.min(total_chars) as i32)
+                .line()
+                .max(0) as usize)
+                .min(total_lines - 1);
+            Self::refresh_non_active_line_range(&self.inner, &buffer, first_line, last_line);
+        }
+        Self::queue_draw_inner(&self.inner);
+    }
+
+    /// 立即清空所有缓存的行内公式并清理其占位标签。
+    pub fn clear_inline_math(&self) {
+        self.set_inline_math(Vec::new());
+    }
+
+    #[cfg(test)]
+    pub fn inline_math_snapshot(&self) -> Vec<(usize, usize, String, bool)> {
+        self.inner
+            .state
+            .borrow()
+            .inline_math
+            .iter()
+            .map(|m| (m.char_start, m.char_end, m.latex.clone(), m.math.is_some()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn math_w_tag_names(&self) -> Vec<String> {
+        self.inner
+            .state
+            .borrow()
+            .math_w_tag_pool
+            .keys()
+            .map(|px| format!("live_math_w_{px}"))
+            .collect()
+    }
+
+    /// 字号变更或初始化时同步更新编辑态标题段距、紧凑制表位、列表负值悬挂缩进与行内公式槽宽。
     pub fn refresh_typography(&self, font_size: f64) {
-        let enabled = {
+        let (enabled, has_math) = {
             let mut st = self.inner.state.borrow_mut();
             st.font_size = font_size;
             st.prefix_width_cache.clear();
             st.max_cached_prefix_w = 0;
-            st.enabled
+            st.dollar_metrics_cache = [None; 7];
+            st.max_cached_math_w = 0;
+            (st.enabled, !st.inline_math.is_empty())
         };
         if let Some(view) = self.inner.view.upgrade() {
             apply_edit_tab_stops(&view, font_size);
@@ -568,6 +668,9 @@ impl LivePreviewController {
             if enabled && self.inner.state.borrow().folded_any {
                 let total_lines = buffer.line_count().max(1) as usize;
                 Self::refresh_hang_all_lines(&self.inner, &buffer, 0, total_lines - 1);
+                if has_math {
+                    Self::refresh_inline_math_lines(&self.inner, &buffer);
+                }
             }
         }
         Self::queue_draw_inner(&self.inner);
@@ -724,6 +827,28 @@ impl LivePreviewController {
         if let Some(area) = self.inner.overlay_area.upgrade() {
             area.unset_draw_func();
         }
+        if let Some(buffer) = self.inner.buffer.upgrade() {
+            let start = buffer.start_iter();
+            let end = buffer.end_iter();
+            let table = buffer.tag_table();
+            let st = self.inner.state.borrow();
+            for tag in st.math_w_tag_pool.values() {
+                buffer.remove_tag(tag, &start, &end);
+                if let Some(name) = tag.name()
+                    && table.lookup(name.as_str()).is_some()
+                {
+                    table.remove(tag);
+                }
+            }
+            for tag in st.math_vpad_tag_pool.values() {
+                buffer.remove_tag(tag, &start, &end);
+                if let Some(name) = tag.name()
+                    && table.lookup(name.as_str()).is_some()
+                {
+                    table.remove(tag);
+                }
+            }
+        }
         self.inner.view.set(None);
         self.inner.buffer.set(None);
         self.inner.overlay_area.set(None);
@@ -732,8 +857,10 @@ impl LivePreviewController {
         self.inner.live_bullet_spacing.set(None);
         self.inner.live_task_unchecked_spacing.set(None);
         self.inner.live_task_checked_spacing.set(None);
+        self.inner.live_math_fallback.set(None);
         let mut st = self.inner.state.borrow_mut();
         st.runs.clear();
+        st.inline_math.clear();
         st.active_lines = None;
         st.find_exposed = None;
         st.pending_delete = None;
@@ -741,8 +868,12 @@ impl LivePreviewController {
         st.owned_block_ranges.clear();
         st.block_event_cb = None;
         st.list_tag_pool.clear();
+        st.math_w_tag_pool.clear();
+        st.math_vpad_tag_pool.clear();
+        st.dollar_metrics_cache = [None; 7];
         st.prefix_width_cache.clear();
         st.max_cached_prefix_w = 0;
+        st.max_cached_math_w = 0;
         st.last_col_w = 0;
     }
 
@@ -844,6 +975,12 @@ impl LivePreviewController {
             st.known_char_count = buffer.char_count().max(0) as usize;
             if inserted_chars > 0 {
                 shift_runs_for_insert_preserve(&mut st.runs, insert_pos, inserted_chars);
+                let _ = shift_inline_math_for_insert(
+                    &mut st.inline_math,
+                    insert_pos,
+                    inserted_chars,
+                    text,
+                );
             }
             if added_nl > 0
                 && let Some((a0, a1)) = st.active_lines
@@ -901,12 +1038,14 @@ impl LivePreviewController {
             if let Some((del_start, del_end, del_nl)) = st.pending_delete.take() {
                 if total_chars == 0 {
                     st.runs.clear();
+                    st.inline_math.clear();
                     st.active_lines = None;
                     st.find_exposed = None;
                     st.folded_any = false;
                     span = Some((0usize, del_nl, -(del_nl as isize)));
                 } else {
                     shift_applied_runs_for_delete(&mut st.runs, del_start, del_end);
+                    let _ = shift_inline_math_for_delete(&mut st.inline_math, del_start, del_end);
                     let del_line = buffer.iter_at_offset(del_start as i32).line().max(0) as usize;
                     span = Some((del_line, del_line + del_nl, -(del_nl as isize)));
                     if del_nl > 0
@@ -1146,14 +1285,28 @@ impl LivePreviewController {
         if let Some(tag) = inner.live_task_checked_spacing.upgrade() {
             buffer.remove_tag(&tag, &start, &end);
         }
-        let list_tags: Vec<gtk4::TextTag> = inner
-            .state
-            .borrow()
-            .list_tag_pool
-            .values()
-            .cloned()
-            .collect();
+        if let Some(tag) = inner.live_math_fallback.upgrade() {
+            buffer.remove_tag(&tag, &start, &end);
+        }
+        let (list_tags, math_w_tags, math_vpad_tags): (
+            Vec<gtk4::TextTag>,
+            Vec<gtk4::TextTag>,
+            Vec<gtk4::TextTag>,
+        ) = {
+            let st = inner.state.borrow();
+            (
+                st.list_tag_pool.values().cloned().collect(),
+                st.math_w_tag_pool.values().cloned().collect(),
+                st.math_vpad_tag_pool.values().cloned().collect(),
+            )
+        };
         for tag in list_tags {
+            buffer.remove_tag(&tag, &start, &end);
+        }
+        for tag in math_w_tags {
+            buffer.remove_tag(&tag, &start, &end);
+        }
+        for tag in math_vpad_tags {
             buffer.remove_tag(&tag, &start, &end);
         }
     }
@@ -1194,7 +1347,22 @@ impl LivePreviewController {
         if let Some(tag) = inner.live_task_checked_spacing.upgrade() {
             buffer.remove_tag(&tag, &start, &end);
         }
-        if f1 - f0 < LARGE_RANGE_LINE_THRESHOLD {
+        if let Some(tag) = inner.live_math_fallback.upgrade() {
+            buffer.remove_tag(&tag, &start, &end);
+        }
+        let large_range = f1 - f0 >= LARGE_RANGE_LINE_THRESHOLD;
+        {
+            let st = inner.state.borrow();
+            remove_pooled_math_tags_on_range(
+                buffer,
+                &start,
+                &end,
+                large_range,
+                &st.math_w_tag_pool,
+                &st.math_vpad_tag_pool,
+            );
+        }
+        if !large_range {
             for line in f0..=f1 {
                 Self::sync_hang_single_line(inner, buffer, line, true, None);
             }
@@ -1215,6 +1383,7 @@ impl LivePreviewController {
         let bullet_sp = inner.live_bullet_spacing.upgrade();
         let task_un_sp = inner.live_task_unchecked_spacing.upgrade();
         let task_ck_sp = inner.live_task_checked_spacing.upgrade();
+        let math_fb_tag = inner.live_math_fallback.upgrade();
         if let Some(ref tag) = hidden_tag {
             buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
         }
@@ -1230,27 +1399,79 @@ impl LivePreviewController {
         if let Some(ref tag) = task_ck_sp {
             buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
         }
+        if let Some(ref tag) = math_fb_tag {
+            buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
+        }
+        {
+            let st = inner.state.borrow();
+            remove_pooled_math_tags_on_range(
+                buffer,
+                &line_start_iter,
+                &line_end_iter,
+                false,
+                &st.math_w_tag_pool,
+                &st.math_vpad_tag_pool,
+            );
+        }
         if line_text.is_empty() {
             apply_list_tag_to_line(buffer, &line_start_iter, &line_end_iter, None);
             return;
         }
         let line_end = line_start + line_text.chars().count();
+        let view_opt = inner.view.upgrade();
+        let col_w = view_opt
+            .as_ref()
+            .map(current_edit_column_width)
+            .unwrap_or(720);
         let plan = {
-            let st = inner.state.borrow();
-            let line_runs = runs_for_line(&st.runs, line_start, line_end);
-            analyze_line_live_preview(line_start, &line_text, line_runs)
+            let mut st = inner.state.borrow_mut();
+            let LivePreviewState {
+                ref runs,
+                ref inline_math,
+                ref mut math_w_tag_pool,
+                ref mut math_vpad_tag_pool,
+                ref mut dollar_metrics_cache,
+                ref mut max_cached_math_w,
+                ..
+            } = *st;
+            let line_runs = runs_for_line(runs, line_start, line_end);
+            let line_math = inline_math_for_line(inline_math, line_start, line_end);
+            let plan =
+                analyze_line_live_preview_with_math(line_start, &line_text, line_runs, line_math);
+            apply_line_plan_tags(
+                buffer,
+                &line_start_iter,
+                line_start,
+                &plan,
+                hidden_tag.as_ref(),
+                masked_tag.as_ref(),
+                bullet_sp.as_ref(),
+                task_un_sp.as_ref(),
+                task_ck_sp.as_ref(),
+                math_fb_tag.as_ref(),
+            );
+            if !line_math.is_empty()
+                && let Some(ref view) = view_opt
+            {
+                apply_line_math_tags(
+                    view,
+                    buffer,
+                    &line_start_iter,
+                    &line_end_iter,
+                    line_idx,
+                    line_start,
+                    line_end,
+                    col_w,
+                    line_runs,
+                    line_math,
+                    math_w_tag_pool,
+                    math_vpad_tag_pool,
+                    dollar_metrics_cache,
+                    max_cached_math_w,
+                );
+            }
+            plan
         };
-        apply_line_plan_tags(
-            buffer,
-            &line_start_iter,
-            line_start,
-            &plan,
-            hidden_tag.as_ref(),
-            masked_tag.as_ref(),
-            bullet_sp.as_ref(),
-            task_un_sp.as_ref(),
-            task_ck_sp.as_ref(),
-        );
         Self::sync_hang_single_line(inner, buffer, line_idx, false, Some(&plan));
     }
 
@@ -1280,6 +1501,7 @@ impl LivePreviewController {
         let bullet_sp = inner.live_bullet_spacing.upgrade();
         let task_un_sp = inner.live_task_unchecked_spacing.upgrade();
         let task_ck_sp = inner.live_task_checked_spacing.upgrade();
+        let math_fb_tag = inner.live_math_fallback.upgrade();
         let mut st = inner.state.borrow_mut();
         st.last_col_w = col_w;
         let LivePreviewState {
@@ -1287,15 +1509,21 @@ impl LivePreviewController {
             find_exposed,
             font_size,
             ref runs,
+            ref inline_math,
             ref owned_block_ranges,
             ref mut list_tag_pool,
+            ref mut math_w_tag_pool,
+            ref mut math_vpad_tag_pool,
+            ref mut dollar_metrics_cache,
             ref mut prefix_width_cache,
             ref mut max_cached_prefix_w,
+            ref mut max_cached_math_w,
             ..
         } = *st;
         let mut list_stack = seed_list_stack_before_line(buffer, runs, owned_block_ranges, f0);
         let first_char = line_iter.offset().max(0) as usize;
         let mut run_cursor = runs.partition_point(|&(_, e, _)| e <= first_char);
+        let mut math_cursor = inline_math.partition_point(|m| m.char_end <= first_char);
 
         for line_idx in f0..=f1 {
             let line_start = line_iter.offset().max(0) as usize;
@@ -1312,6 +1540,14 @@ impl LivePreviewController {
             while run_end < runs.len() && runs[run_end].0 < line_end {
                 run_end += 1;
             }
+            while math_cursor < inline_math.len() && inline_math[math_cursor].char_end <= line_start
+            {
+                math_cursor += 1;
+            }
+            let mut math_end = math_cursor;
+            while math_end < inline_math.len() && inline_math[math_end].char_start < line_end {
+                math_end += 1;
+            }
 
             let owned = is_line_in_ranges(line_idx, owned_block_ranges);
             let expanded = is_line_expanded(line_idx, active_lines, find_exposed);
@@ -1320,6 +1556,7 @@ impl LivePreviewController {
                 list_stack.reset();
             } else if line_end > line_start {
                 let line_runs = &runs[run_cursor..run_end];
+                let line_math = &inline_math[math_cursor..math_end];
                 let line_text = buffer.text(&line_iter, &line_end_iter, true);
                 let in_protected = line_runs
                     .iter()
@@ -1342,8 +1579,25 @@ impl LivePreviewController {
                     if let Some(ref tag) = task_ck_sp {
                         buffer.remove_tag(tag, &line_iter, &line_end_iter);
                     }
-                    let plan = if run_end > run_cursor || list_info.is_some() {
-                        let p = analyze_line_live_preview(line_start, line_text.as_str(), line_runs);
+                    if let Some(ref tag) = math_fb_tag {
+                        buffer.remove_tag(tag, &line_iter, &line_end_iter);
+                    }
+                    remove_pooled_math_tags_on_range(
+                        buffer,
+                        &line_iter,
+                        &line_end_iter,
+                        false,
+                        math_w_tag_pool,
+                        math_vpad_tag_pool,
+                    );
+                    let plan = if run_end > run_cursor || list_info.is_some() || !line_math.is_empty()
+                    {
+                        let p = analyze_line_live_preview_with_math(
+                            line_start,
+                            line_text.as_str(),
+                            line_runs,
+                            line_math,
+                        );
                         apply_line_plan_tags(
                             buffer,
                             &line_iter,
@@ -1354,7 +1608,28 @@ impl LivePreviewController {
                             bullet_sp.as_ref(),
                             task_un_sp.as_ref(),
                             task_ck_sp.as_ref(),
+                            math_fb_tag.as_ref(),
                         );
+                        if !line_math.is_empty()
+                            && let Some(ref view) = view_opt
+                        {
+                            apply_line_math_tags(
+                                view,
+                                buffer,
+                                &line_iter,
+                                &line_end_iter,
+                                line_idx,
+                                line_start,
+                                line_end,
+                                col_w,
+                                line_runs,
+                                line_math,
+                                math_w_tag_pool,
+                                math_vpad_tag_pool,
+                                dollar_metrics_cache,
+                                max_cached_math_w,
+                            );
+                        }
                         Some(p)
                     } else {
                         None
@@ -1417,27 +1692,62 @@ impl LivePreviewController {
         }
     }
 
+    fn refresh_inline_math_lines(inner: &Rc<LivePreviewInner>, buffer: &gtk4::TextBuffer) {
+        let total_chars = buffer.char_count().max(0) as usize;
+        let total_lines = buffer.line_count().max(1) as usize;
+        let (active, exposed, lines_to_fold) = {
+            let st = inner.state.borrow();
+            let mut lines = Vec::new();
+            for item in &st.inline_math {
+                let l = (buffer
+                    .iter_at_offset(item.char_start.min(total_chars) as i32)
+                    .line()
+                    .max(0) as usize)
+                    .min(total_lines - 1);
+                if lines.last() != Some(&l) {
+                    lines.push(l);
+                }
+            }
+            (st.active_lines, st.find_exposed, lines)
+        };
+        for line in lines_to_fold {
+            if !is_line_expanded(line, active, exposed) {
+                Self::fold_single_line(inner, buffer, line);
+            }
+        }
+    }
+
     fn on_column_width_maybe_changed(inner: &Rc<LivePreviewInner>) {
         let Some(view) = inner.view.upgrade() else {
             return;
         };
         let col_w = current_edit_column_width(&view);
-        let needs_refresh = {
+        let (needs_list_refresh, needs_math_refresh) = {
             let mut st = inner.state.borrow_mut();
             let prev = st.last_col_w;
             if !st.enabled || !st.folded_any || (col_w - prev).abs() < 8 {
-                false
+                (false, false)
             } else {
                 st.last_col_w = col_w;
                 let prev_cap = (f64::from(prev.max(120)) * 0.45).round() as i32;
                 let next_cap = (f64::from(col_w.max(120)) * 0.45).round() as i32;
-                st.max_cached_prefix_w > prev_cap.min(next_cap)
-                    || !st.list_tag_pool.is_empty() && (prev < 420 || col_w < 420)
+                let list_refresh = st.max_cached_prefix_w > prev_cap.min(next_cap)
+                    || !st.list_tag_pool.is_empty() && (prev < 420 || col_w < 420);
+                let prev_math_cap = (prev - 16).max(80);
+                let next_math_cap = (col_w - 16).max(80);
+                let math_refresh = !st.inline_math.is_empty()
+                    && st.max_cached_math_w >= prev_math_cap.min(next_math_cap);
+                (list_refresh, math_refresh)
             }
         };
-        if needs_refresh && let Some(buffer) = inner.buffer.upgrade() {
-            let total_lines = buffer.line_count().max(1) as usize;
-            Self::refresh_hang_all_lines(inner, &buffer, 0, total_lines - 1);
+        if let Some(buffer) = inner.buffer.upgrade() {
+            if needs_list_refresh {
+                let total_lines = buffer.line_count().max(1) as usize;
+                Self::refresh_hang_all_lines(inner, &buffer, 0, total_lines - 1);
+            }
+            if needs_math_refresh {
+                Self::refresh_inline_math_lines(inner, &buffer);
+            }
         }
     }
 
@@ -1977,6 +2287,7 @@ fn apply_line_plan_tags(
     bullet_sp_tag: Option<&gtk4::TextTag>,
     task_un_sp_tag: Option<&gtk4::TextTag>,
     task_ck_sp_tag: Option<&gtk4::TextTag>,
+    math_fallback_tag: Option<&gtk4::TextTag>,
 ) {
     if let Some(tag) = hidden_tag {
         for &(s, e) in &plan.hidden_ranges {
@@ -1991,6 +2302,17 @@ fn apply_line_plan_tags(
     }
     if let Some(tag) = masked_tag {
         for &(s, e) in &plan.masked_ranges {
+            if e > s && s >= line_start {
+                let mut si = *line_start_iter;
+                let _ = si.forward_chars((s - line_start) as i32);
+                let mut ei = si;
+                let _ = ei.forward_chars((e - s) as i32);
+                buffer.apply_tag(tag, &si, &ei);
+            }
+        }
+    }
+    if let Some(tag) = math_fallback_tag {
+        for &(s, e) in &plan.math_fallback_ranges {
             if e > s && s >= line_start {
                 let mut si = *line_start_iter;
                 let _ = si.forward_chars((s - line_start) as i32);
@@ -2030,6 +2352,91 @@ fn apply_line_plan_tags(
             }
             buffer.apply_tag(tag, &si, &ei);
         }
+    }
+}
+
+fn get_cached_dollar_metrics(
+    view: &gtk4::TextView,
+    cache: &mut [Option<(i32, f64, f64)>; 7],
+    heading_level: u8,
+) -> (i32, f64, f64) {
+    let idx = (heading_level as usize).min(6);
+    if let Some(cached) = cache[idx] {
+        return cached;
+    }
+    let measured = measure_dollar_and_baseline(view, idx as u8);
+    cache[idx] = Some(measured);
+    measured
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_line_math_tags(
+    view: &gtk4::TextView,
+    buffer: &gtk4::TextBuffer,
+    line_start_iter: &gtk4::TextIter,
+    line_end_iter: &gtk4::TextIter,
+    line_idx: usize,
+    line_start: usize,
+    line_end: usize,
+    col_w: i32,
+    line_runs: &[(usize, usize, u32)],
+    line_math: &[EditInlineMathItem],
+    math_w_pool: &mut HashMap<i32, gtk4::TextTag>,
+    math_vpad_pool: &mut HashMap<(i32, i32, i32), gtk4::TextTag>,
+    dollar_metrics_cache: &mut [Option<(i32, f64, f64)>; 7],
+    max_cached_math_w: &mut i32,
+) {
+    if line_math.is_empty()
+        || line_runs
+            .iter()
+            .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
+    {
+        return;
+    }
+    let line_heading_level = line_runs
+        .iter()
+        .map(|&(_, _, m)| ((m >> 24) & 0xff) as u8)
+        .find(|&h| (1..=6).contains(&h))
+        .unwrap_or(0);
+
+    for item in line_math {
+        if item.char_start < line_start || item.char_end > line_end || item.char_end <= item.char_start
+        {
+            continue;
+        }
+        let Some(ref math) = item.math else { continue };
+        let lvl = if item.heading_level() > 0 {
+            item.heading_level()
+        } else {
+            line_heading_level
+        };
+        let (dollar_w, _, _) = get_cached_dollar_metrics(view, dollar_metrics_cache, lvl);
+        let slot_w = compute_math_slot_width_px(math, col_w);
+        *max_cached_math_w = (*max_cached_math_w).max(slot_w);
+        let q_px = quantize_math_extra_px(slot_w, dollar_w);
+        if let Some(tag) = get_or_create_math_w_tag(buffer, math_w_pool, q_px) {
+            let mut si = *line_start_iter;
+            let _ = si.forward_chars((item.char_start - line_start) as i32);
+            let mut ei = si;
+            let _ = ei.forward_char();
+            if ei.offset() > si.offset() {
+                buffer.apply_tag(&tag, &si, &ei);
+            }
+        }
+    }
+
+    let (_, unspaced_h, baseline_0) =
+        get_cached_dollar_metrics(view, dollar_metrics_cache, line_heading_level);
+    if let Some(vpad) = compute_math_vpad_params(
+        line_math,
+        unspaced_h,
+        baseline_0,
+        line_heading_level > 0,
+        line_idx == 0,
+    ) && let Some(vtag) = get_or_create_math_vpad_tag(buffer, math_vpad_pool, vpad)
+        && line_end_iter.offset() > line_start_iter.offset()
+    {
+        buffer.apply_tag(&vtag, line_start_iter, line_end_iter);
     }
 }
 
@@ -2216,6 +2623,16 @@ pub fn analyze_line_live_preview(
     line_text: &str,
     line_runs: &[(usize, usize, u32)],
 ) -> LinePreviewPlan {
+    analyze_line_live_preview_with_math(line_start, line_text, line_runs, &[])
+}
+
+/// 带行内公式保护与占位的按行实时预览分析：确保公式内 `*`/`_`/`~`/`=`/`[`/`]` 绝不被行内 Markdown 规则误隐藏。
+pub fn analyze_line_live_preview_with_math(
+    line_start: usize,
+    line_text: &str,
+    line_runs: &[(usize, usize, u32)],
+    line_math: &[EditInlineMathItem],
+) -> LinePreviewPlan {
     let mut plan = LinePreviewPlan::default();
     if line_text.is_empty() {
         return plan;
@@ -2237,7 +2654,7 @@ pub fn analyze_line_live_preview(
             local_runs.push((ls, le, m));
         }
     }
-    if local_runs.is_empty() {
+    if local_runs.is_empty() && line_math.is_empty() {
         // 纯有序列表项可能没有任何内核语义 run（OrderedList => 0），仍需隐藏其前导缩进空白以交由 live_list_* 台阶对齐
         if let Some(parsed) = parse_list_line(line_text)
             && parsed.kind == ListMarkerKind::Ordered
@@ -2655,9 +3072,69 @@ pub fn analyze_line_live_preview(
         }
     }
 
+    // 7. 行内公式语法保护与原子占位（仅接管正文区 `[pos..inline_end)` 内的行内公式）
+    if !line_math.is_empty() {
+        let mut valid_math_abs: Vec<(usize, usize, bool)> = Vec::new();
+        for item in line_math {
+            if item.char_start >= line_start + pos
+                && item.char_end <= line_start + inline_end
+                && item.char_end > item.char_start
+            {
+                valid_math_abs.push((item.char_start, item.char_end, item.math.is_some()));
+            }
+        }
+        if !valid_math_abs.is_empty() {
+            let protect_spans: Vec<(usize, usize)> =
+                valid_math_abs.iter().map(|&(s, e, _)| (s, e)).collect();
+            subtract_ranges(&mut plan.hidden_ranges, &protect_spans);
+            subtract_ranges(&mut plan.masked_ranges, &protect_spans);
+            for (ms, me, is_rendered) in valid_math_abs {
+                if is_rendered {
+                    plan.masked_ranges.push((ms, ms + 1));
+                    if me > ms + 1 {
+                        plan.hidden_ranges.push((ms + 1, me));
+                    }
+                } else {
+                    plan.math_fallback_ranges.push((ms, me));
+                }
+            }
+        }
+    }
+
     normalize_ranges(&mut plan.hidden_ranges);
     normalize_ranges(&mut plan.masked_ranges);
+    normalize_ranges(&mut plan.math_fallback_ranges);
     plan
+}
+
+/// 从 `ranges` 中剔除与 `exclude` 重叠的子区间（用于保护行内公式内部符号不被 Markdown 行内规则误隐藏）。
+fn subtract_ranges(ranges: &mut Vec<(usize, usize)>, exclude: &[(usize, usize)]) {
+    if ranges.is_empty() || exclude.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        let mut cur = s;
+        for &(xs, xe) in exclude {
+            if xe <= cur {
+                continue;
+            }
+            if xs >= e {
+                break;
+            }
+            if xs > cur {
+                out.push((cur, xs));
+            }
+            cur = cur.max(xe);
+            if cur >= e {
+                break;
+            }
+        }
+        if cur < e {
+            out.push((cur, e));
+        }
+    }
+    *ranges = out;
 }
 
 fn find_first_unescaped_pipe(chars: &[(usize, char)], start: usize, end: usize) -> Option<usize> {
@@ -2992,12 +3469,13 @@ pub(crate) mod tests {
                 );
                 assert_eq!(masked_hr, "---");
 
-                // 无序列表（行 13, 14, 15）：仅遮罩单个 - / * / +，保留缩进与空格
+                // 无序列表（行 13, 14, 15）：隐藏嵌套前导空白（交由 live_list_* 块级台阶对齐），仅遮罩单个 - / * / +
                 for (line, expected_sym) in [(13, "-"), (14, "*"), (15, "+")] {
                     let (raw, vis, masked) = line_visible_and_masked_text(&buffer, line);
                     assert_eq!(
-                        vis, raw,
-                        "unordered list line {line} keeps width/indent via live_masked"
+                        vis,
+                        raw.trim_start(),
+                        "unordered list line {line} keeps marker/text visible via live_masked while delegating indent to live_list_*"
                     );
                     assert_eq!(masked, expected_sym);
                 }
