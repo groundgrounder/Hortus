@@ -16,6 +16,9 @@ enum EditingInspection {
         if mode == "composition-search-switch" { return try await compositionDocumentSwitch(workspace: workspace, arguments: arguments, route: .search) }
         if mode == "undo-redo" { return try await undoRedo(workspace: workspace, arguments: arguments) }
         if mode == "undo-matrix" { return try await undoMatrix(workspace: workspace, arguments: arguments) }
+        if mode == "typography-snapshots" {
+            return try await typographySnapshots(workspace: workspace, document: document, arguments: arguments)
+        }
         if document.reading { await workspace.toggleCurrentView() }
         for _ in 0..<500 {
             if DiagramInspection.current(document: workspace.current?.document)?.isReading == false { break }
@@ -1401,6 +1404,57 @@ enum EditingInspection {
         }
         return nil
     }
+    private static func typographySnapshots(workspace: Workspace, document: NoteDocument,
+                                            arguments: [String]) async throws -> [String: Any] {
+        let prefix = "--typography-snapshots-dir="
+        let caretPrefix = "--edit-caret-match="
+        guard let output = arguments.first(where: { $0.hasPrefix(prefix) })?.dropFirst(prefix.count),
+              let caret = arguments.first(where: { $0.hasPrefix(caretPrefix) })?.dropFirst(caretPrefix.count),
+              !output.isEmpty, !caret.isEmpty else { throw CocoaError(.coderValueNotFound) }
+        let directory = URL(fileURLWithPath: String(output), isDirectory: true)
+        let first = try await DiagramInspection.settled(document: document)
+        guard let window = first.window else { throw CocoaError(.coderValueNotFound) }
+        let previousAppearance = NSApp.appearance
+        defer { NSApp.appearance = previousAppearance }
+        var evidence: [[String: Any]] = []
+        for (name, reading, dark, expanded) in [
+            ("reading-light", true, false, false), ("editing-light", false, false, false),
+            ("reading-dark", true, true, false), ("editing-dark", false, true, false),
+            ("editing-expanded-light", false, false, true),
+        ] {
+            NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            if document.reading != reading { await workspace.toggleCurrentView() }
+            try await wait {
+                guard let view = DiagramInspection.current(document: document), view.isReading == reading else { return false }
+                return !view.diagramPending && (reading || view.sourceStyling?.pending == false)
+            }
+            let view = try await DiagramInspection.settled(document: document)
+            guard view.window === window, let scroll = view.enclosingScrollView else { throw CocoaError(.coderValueNotFound) }
+            if !reading {
+                let target = expanded ? (view.string as NSString).range(of: String(caret)).location : view.sourceUTF16Length
+                guard target != NSNotFound else { throw CocoaError(.coderValueNotFound) }
+                window.makeFirstResponder(view)
+                view.setSelectedRange(NSRange(location: target, length: 0))
+            }
+            scroll.contentView.scroll(to: .zero)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            view.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+            try await AppDelegate.snapshot(to: directory.appendingPathComponent(name + ".png").path, window: window)
+            evidence.append([
+                "name": name, "window": window.windowNumber, "window_size": [window.frame.width, window.frame.height],
+                "scale": window.backingScaleFactor, "scroll_y": scroll.contentView.bounds.minY, "font_size": view.bodyFontSize,
+                "reading": reading, "caret": view.selectedRange().location, "utf16": view.sourceUTF16Length,
+                "folded_properties": view.collapsedTypography.contains(where: { $0.properties != nil }),
+                "folded_fences": view.collapsedTypography.filter { $0.hidden.count == 2 }.count,
+                "footnote_markers": view.editingTypography.footnotes.count,
+                "undo_clean": view.undoManager?.canUndo != true,
+            ])
+        }
+        return ["captures": evidence]
+    }
+
     private static func wait(_ predicate: () -> Bool) async throws {
         for _ in 0..<500 {
             if predicate() { return }
