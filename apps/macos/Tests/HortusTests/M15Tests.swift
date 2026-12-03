@@ -698,4 +698,301 @@ struct M15Tests {
 
         await wf.close()
     }
+
+    // MARK: - A2-scroll：长文表格编辑零滚动条闪烁与高度抖动回归
+
+    @Test func longDocumentTableEditingHasZeroScrollAndHeightJitter() async throws {
+        let beforeParagraphs = (1...24).map { idx in
+            "前文第 \(idx) 段：用于在中部表格之前构建足够长的自然正文内容，确保外层滚动视图必须向下滚动超过 200 pt 才能看到编辑目标表格。"
+        }.joined(separator: "\n\n")
+        let middleTable = """
+        | 名称 | 数值 | 备注 |
+        | :--- | ---: | :--- |
+        | Alpha | 10 | 一行说明 |
+        | Beta | 20 | 另一行 |
+        """
+        let afterParagraphs1 = (1...12).map { idx in
+            "后文上段 \(idx)：用于在表格之后保持充足正文，检测局部布局失效是否波及后文高度估算。"
+        }.joined(separator: "\n\n")
+        let downstreamDiagram = """
+        ```mermaid
+        flowchart TD
+            A[表格下游节点] --> B[布局高度保持]
+            B --> C[滚动条稳定]
+            C --> D[无塌缩回弹]
+        ```
+        """
+        let downstreamTable = """
+        | 下游列一 | 下游列二 | 下游列三 |
+        | :--- | :---: | ---: |
+        | 条目 A | 100 | 正常 |
+        | 条目 B | 200 | 正常 |
+        | 条目 C | 300 | 正常 |
+        | 条目 D | 400 | 正常 |
+        """
+        let afterParagraphs2 = (1...20).map { idx in
+            "后文尾段 \(idx)：延续长文档末尾高度，确保整体文档远高于编辑视口，任何表后全量失效都会立刻反映在文档高度与滚动条滑块上。"
+        }.joined(separator: "\n\n")
+
+        let source = """
+        # 长文表格滚动稳定性验证
+
+        \(beforeParagraphs)
+
+        \(middleTable)
+
+        \(afterParagraphs1)
+
+        \(downstreamDiagram)
+
+        \(downstreamTable)
+
+        \(afterParagraphs2)
+        """
+
+        let f = try TableFixture(source, width: 780, height: 520)
+        try await f.ready()
+
+        func settleViewport() {
+            f.window.contentView?.layoutSubtreeIfNeeded()
+            f.scroll.layoutSubtreeIfNeeded()
+            f.view.textLayoutManager?.textViewportLayoutController.layoutViewport()
+            f.view.layoutSubtreeIfNeeded()
+            f.window.displayIfNeeded()
+        }
+
+        func waitViewport(_ predicate: () -> Bool) async throws {
+            for _ in 0..<500 {
+                settleViewport()
+                if predicate() { return }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            Issue.record("等待长文视口状态就绪超时")
+        }
+
+        // 先完整排布并滚动到中部表格（scrollY > 200），使表格居中显示于视口内。
+        f.layoutHost()
+        #expect(f.view.frame.height > f.scroll.contentView.bounds.height * 2.5)
+        let middleMedia = try #require(f.view.mediaViews.first { $0.tableCanvas != nil })
+        let tableLoc = (f.view.string as NSString).range(of: "| 名称").location
+        let tableLineRect = try #require(f.view.characterLineRect(at: tableLoc, ensureLayout: true))
+        let targetScrollY = max(240, tableLineRect.minY - 140)
+        f.scroll.contentView.scroll(to: CGPoint(x: 0, y: targetScrollY))
+        f.scroll.reflectScrolledClipView(f.scroll.contentView)
+        settleViewport()
+        try await Task.sleep(for: .milliseconds(60))
+        settleViewport()
+
+        #expect(f.scroll.contentView.bounds.origin.y > 200)
+        #expect(!middleMedia.isHidden)
+        #expect(!middleMedia.frame.isEmpty)
+
+        // 全生命周期观测 view.frame.height 与 clipView.bounds.origin.y 的每一次变化。
+        @MainActor final class SampleRecorder {
+            var heights: [CGFloat] = []
+            var scrollYs: [CGFloat] = []
+            weak var view: DiagramTextView?
+            weak var clipView: NSClipView?
+            init(view: DiagramTextView, clipView: NSClipView) {
+                self.view = view
+                self.clipView = clipView
+            }
+            func record() {
+                if let view { heights.append(view.frame.height) }
+                if let clipView { scrollYs.append(clipView.bounds.origin.y) }
+            }
+            func reset() {
+                heights.removeAll()
+                scrollYs.removeAll()
+                record()
+            }
+        }
+        f.view.postsFrameChangedNotifications = true
+        let recorder = SampleRecorder(view: f.view, clipView: f.scroll.contentView)
+        let frameToken = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification, object: f.view, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { recorder.record() }
+        }
+        let boundsToken = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: f.scroll.contentView, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { recorder.record() }
+        }
+        defer {
+            NotificationCenter.default.removeObserver(frameToken)
+            NotificationCenter.default.removeObserver(boundsToken)
+        }
+
+        func clickCellViewport(media: MediaView, row: Int, column: Int) {
+            guard let canvas = media.tableCanvas else {
+                Issue.record("缺少 TableCanvas")
+                return
+            }
+            let rect = canvas.cellFrame(row: row, column: column)
+            guard !rect.isEmpty else {
+                Issue.record("单元格几何为空")
+                return
+            }
+            let pointInWindow = canvas.convert(CGPoint(x: rect.midX, y: rect.midY), to: nil)
+            guard let event = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: pointInWindow,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: f.window.windowNumber,
+                context: nil,
+                eventNumber: 10,
+                clickCount: 1,
+                pressure: 1
+            ) else {
+                Issue.record("构造点击事件失败")
+                return
+            }
+            canvas.mouseDown(with: event)
+            settleViewport()
+            recorder.record()
+        }
+
+        // ① 单击进表、单行录入、连续 Tab 切格、等待后台异步刷新完成、再点其他格并 Esc 退出：
+        //    全过程文档 frame.height 波动 <= 1.0 pt 且外层 clipView.bounds.origin.y 漂移 <= 1.0 pt。
+        recorder.reset()
+        let baseHeight1 = f.view.frame.height
+        let baseScrollY1 = f.scroll.contentView.bounds.origin.y
+
+        clickCellViewport(media: middleMedia, row: 1, column: 0)
+        let editor = f.view.tableEditor.cellEditor
+        #expect(f.view.tableEditor.isActive)
+
+        let rendersBeforeSingleLine = f.view.layoutRenderCount
+        editor.string = "Gamma"
+        recorder.record()
+        editor.insertTab(nil)
+        settleViewport()
+        recorder.record()
+        #expect(f.view.tableEditor.session?.activeCell == TableCellCoord(row: 1, column: 1))
+
+        editor.string = "42"
+        recorder.record()
+        editor.insertTab(nil)
+        settleViewport()
+        recorder.record()
+        #expect(f.view.tableEditor.session?.activeCell == TableCellCoord(row: 1, column: 2))
+
+        try await waitViewport { f.view.layoutRenderCount > rendersBeforeSingleLine && !f.view.diagramPending && !f.coordinator.styling.pending }
+        recorder.record()
+
+        clickCellViewport(media: middleMedia, row: 2, column: 0)
+        #expect(f.view.tableEditor.session?.activeCell == TableCellCoord(row: 2, column: 0))
+
+        editor.cancelOperation(nil)
+        settleViewport()
+        try await Task.sleep(for: .milliseconds(80))
+        settleViewport()
+        recorder.record()
+        #expect(!f.view.tableEditor.isActive)
+
+        let minH1 = recorder.heights.min() ?? baseHeight1
+        let maxH1 = recorder.heights.max() ?? baseHeight1
+        let minY1 = recorder.scrollYs.min() ?? baseScrollY1
+        let maxY1 = recorder.scrollYs.max() ?? baseScrollY1
+        #expect(maxH1 - minH1 <= 1.0, "单行编辑全周期文档高度抖动 \(maxH1 - minH1) pt (min=\(minH1), max=\(maxH1), base=\(baseHeight1))")
+        #expect(maxY1 - minY1 <= 1.0, "单行编辑全周期外层滚动漂移 \(maxY1 - minY1) pt (min=\(minY1), max=\(maxY1), base=\(baseScrollY1))")
+
+        // ② 末格 Tab 自动新增空数据行：高度单调平滑增长一次（无先缩后涨或 ±18 pt 空行回弹），滚动不跳飞。
+        clickCellViewport(media: middleMedia, row: 2, column: 2)
+        recorder.reset()
+        let baseHeight2 = f.view.frame.height
+        let baseScrollY2 = f.scroll.contentView.bounds.origin.y
+        let rendersBeforeAddRow = f.view.layoutRenderCount
+
+        editor.insertTab(nil)
+        settleViewport()
+        recorder.record()
+        let optimisticHeightAfterAddRow = f.view.frame.height
+        #expect(f.view.tableEditor.session?.activeCell == TableCellCoord(row: 3, column: 0))
+        #expect(f.view.tableEditor.session?.model.rowCount == 4)
+        #expect(optimisticHeightAfterAddRow > baseHeight2 + 20)
+
+        try await waitViewport { f.view.layoutRenderCount > rendersBeforeAddRow && !f.view.diagramPending && !f.coordinator.styling.pending }
+        recorder.record()
+        let finalHeightAfterAddRow = f.view.frame.height
+
+        let minH2 = recorder.heights.min() ?? baseHeight2
+        let minY2 = recorder.scrollYs.min() ?? baseScrollY2
+        let maxY2 = recorder.scrollYs.max() ?? baseScrollY2
+        #expect(minH2 >= baseHeight2 - 1.0, "末格增行出现高度塌缩：min=\(minH2) < base=\(baseHeight2)")
+        #expect(abs(finalHeightAfterAddRow - optimisticHeightAfterAddRow) <= 1.0,
+                "末格增行后台刷新高度回弹：optimistic=\(optimisticHeightAfterAddRow), final=\(finalHeightAfterAddRow)")
+        // 确认增行后的所有观测点不存在先缩后涨的回弹（峰值后不跌落 > 1.0 pt）。
+        var peakH2 = baseHeight2
+        var maxDropAfterPeak: CGFloat = 0
+        for h in recorder.heights {
+            if h > peakH2 { peakH2 = h }
+            else { maxDropAfterPeak = max(maxDropAfterPeak, peakH2 - h) }
+        }
+        #expect(maxDropAfterPeak <= 1.0, "末格增行存在高度回弹：maxDrop=\(maxDropAfterPeak) pt")
+        #expect(maxY2 - minY2 <= 1.0, "末格增行滚动位置跳动：drift=\(maxY2 - minY2) pt")
+
+        // ③ 多行换行输入导致行高增长时仅局部失效该表段落，不导致下文高度塌缩。
+        recorder.reset()
+        let baseHeight3 = f.view.frame.height
+        let rendersBeforeMultiline = f.view.layoutRenderCount
+
+        editor.insertText("第一行很长的说明文字用于触发多行折行显示效果", replacementRange: editor.selectedRange())
+        editor.insertNewlineIgnoringFieldEditor(nil)
+        editor.insertText("第二行继续补充更多多行说明内容", replacementRange: editor.selectedRange())
+        editor.insertNewlineIgnoringFieldEditor(nil)
+        editor.insertText("第三行末段文字", replacementRange: editor.selectedRange())
+        settleViewport()
+        recorder.record()
+        editor.insertTab(nil)
+        settleViewport()
+        recorder.record()
+        try await waitViewport { f.view.layoutRenderCount > rendersBeforeMultiline && !f.view.diagramPending && !f.coordinator.styling.pending }
+        recorder.record()
+
+        let minH3 = recorder.heights.min() ?? baseHeight3
+        let finalHeight3 = f.view.frame.height
+        #expect(minH3 >= baseHeight3 - 1.0, "多行增高期间发生下文高度塌缩：min=\(minH3) < base=\(baseHeight3)")
+        #expect(finalHeight3 > baseHeight3 + 10, "多行输入后文档高度应增长：before=\(baseHeight3), after=\(finalHeight3)")
+
+        // ④ 悬浮操作条在普通位置及表格贴近视口顶端时均不压字、不裁切。
+        let bar = f.view.tableEditor.actionBar
+        #expect(!bar.isHidden)
+        let headerInHost = f.view.convert(middleMedia.tableCanvas!.cellFrame(row: 0, column: 0), from: middleMedia.tableCanvas!)
+        #expect(bar.frame.maxY <= middleMedia.frame.minY + 0.5)
+        #expect(!bar.frame.intersects(headerInHost))
+        #expect(bar.frame.minY >= f.view.visibleRect.minY)
+
+        // 将表格滚动至紧贴视口顶端（顶部放不下悬浮条），验证自动平滑改停表格底部外沿。
+        f.scroll.contentView.scroll(to: CGPoint(x: 0, y: middleMedia.frame.minY - 6))
+        f.scroll.reflectScrolledClipView(f.scroll.contentView)
+        settleViewport()
+        let headerNearTop = f.view.convert(middleMedia.tableCanvas!.cellFrame(row: 0, column: 0), from: middleMedia.tableCanvas!)
+        let activeCell = try #require(f.view.tableEditor.session?.activeCell)
+        let activeInHost = f.view.convert(middleMedia.tableCanvas!.cellFrame(row: activeCell.row, column: activeCell.column), from: middleMedia.tableCanvas!)
+        #expect(bar.frame.minY >= middleMedia.frame.maxY - 5.0)
+        #expect(!bar.frame.intersects(headerNearTop))
+        #expect(!bar.frame.intersects(activeInHost))
+        #expect(bar.frame.minY >= f.view.visibleRect.minY)
+
+        await f.close()
+
+        // 补充校验：表格紧贴文档顶端（scrollY == 0）时，悬浮操作条同样停靠表底外沿、不压表头且不被顶部裁切。
+        let topSource = "| 首列 | 次列 |\n| --- | --- |\n| 值一 | 值二 |\n\n下方正文段落。\n"
+        let tf = try TableFixture(topSource, width: 720, height: 420)
+        try await tf.ready()
+        let topMedia = try tf.firstTableMedia()
+        let topHeightBefore = tf.view.frame.height
+        try tf.clickCell(media: topMedia, row: 0, column: 0)
+        let topBar = tf.view.tableEditor.actionBar
+        #expect(!topBar.isHidden)
+        #expect(abs(tf.view.frame.height - topHeightBefore) <= 1.0)
+        #expect(topBar.frame.minY >= topMedia.frame.maxY - 5.0)
+        let topHeaderInHost = tf.view.convert(topMedia.tableCanvas!.cellFrame(row: 0, column: 0), from: topMedia.tableCanvas!)
+        #expect(!topBar.frame.intersects(topHeaderInHost))
+        #expect(topBar.frame.minY >= 0)
+        await tf.close()
+    }
 }
