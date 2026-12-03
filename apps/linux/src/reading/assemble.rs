@@ -218,7 +218,12 @@ pub fn assemble_reading_segments(
         source_char_anchors.push((blk_src_u16, blk_char));
 
         let slice = &model.runs[blk.run_start..blk.run_start + blk.run_len];
-        for run in slice {
+        let blk_has_callout = slice.iter().any(|r| (r.mask & 4096) != 0);
+        let mut in_callout_span = false;
+        let mut callout_span_start: Option<usize> = None;
+        let mut callout_span_end: usize = 0;
+
+        for (r_idx, run) in slice.iter().enumerate() {
             let mut r_start = blk_disp_u16 + run.start as usize;
             let mut r_len = run.length as usize;
             if has_props && idx == 0 {
@@ -232,6 +237,34 @@ pub fn assemble_reading_segments(
             let r_char_end = disp_mapper.utf16_to_char(r_start + r_len);
 
             let mut final_mask = run.mask;
+            if blk_has_callout {
+                if (final_mask & 4096) != 0 {
+                    in_callout_span = true;
+                    final_mask |= crate::platform::source_styles::MASK_CALLOUT_BLOCK;
+                    if callout_span_start.is_none() {
+                        callout_span_start = Some(r_char_start);
+                    }
+                    callout_span_end = callout_span_end.max(r_char_end);
+                } else if in_callout_span {
+                    if (final_mask & 64) != 0 {
+                        final_mask |= crate::platform::source_styles::MASK_CALLOUT_BLOCK;
+                        callout_span_end = callout_span_end.max(r_char_end);
+                    } else {
+                        let b0 = disp_mapper.char_to_byte(r_char_start);
+                        let b1 = disp_mapper.char_to_byte(r_char_end);
+                        let is_ws = text.get(b0..b1).is_some_and(|s| s.trim().is_empty());
+                        let more_quote_ahead = slice[r_idx + 1..]
+                            .iter()
+                            .any(|nr| (nr.mask & (64 | 4096)) != 0);
+                        if is_ws && more_quote_ahead {
+                            final_mask |= crate::platform::source_styles::MASK_CALLOUT_BLOCK;
+                            callout_span_end = callout_span_end.max(r_char_end);
+                        } else if !is_ws {
+                            in_callout_span = false;
+                        }
+                    }
+                }
+            }
             let abs_src_u16 = blk_src_u16 + run.source_start;
 
             if final_mask & 32768 != 0
@@ -302,6 +335,25 @@ pub fn assemble_reading_segments(
                     char_start: r_char_start,
                     char_end: r_char_end,
                     mask: final_mask,
+                });
+            }
+        }
+        if let Some(cs) = callout_span_start {
+            let mut ce = callout_span_end;
+            while ce > cs {
+                let b0 = disp_mapper.char_to_byte(ce - 1);
+                let b1 = disp_mapper.char_to_byte(ce);
+                if text.get(b0..b1).is_some_and(|s| s == "\n" || s == "\r") {
+                    ce -= 1;
+                } else {
+                    break;
+                }
+            }
+            if ce > cs {
+                char_runs.push(CharRun {
+                    char_start: cs,
+                    char_end: ce,
+                    mask: crate::platform::source_styles::MASK_CALLOUT_BLOCK,
                 });
             }
         }

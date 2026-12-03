@@ -5,6 +5,10 @@
 use crate::core::{Utf16Mapper, decode_source_styles};
 use gtk4::prelude::*;
 
+/// 内部合成位：标记属于整块 Callout（标题行及所有连续正文行）的字符区间，
+/// 使 `callout_block` 与 `quote_block` 互斥，避免 `accumulative_margin` 双重累加与灰条覆压强调条。
+pub const MASK_CALLOUT_BLOCK: u32 = 1 << 20;
+
 #[allow(dead_code)]
 pub fn apply_mask_tags(
     buffer: &gtk4::TextBuffer,
@@ -34,7 +38,8 @@ pub fn apply_mask_tags(
     if mask & (32 | 65536) != 0 {
         buffer.apply_tag_by_name("codeblock", s, e);
     }
-    if mask & 64 != 0 {
+    let is_callout_block = (mask & (4096 | MASK_CALLOUT_BLOCK)) != 0;
+    if (mask & 64) != 0 && !is_callout_block {
         buffer.apply_tag_by_name("quote_block", s, e);
     }
     if mask & 128 != 0 {
@@ -55,6 +60,8 @@ pub fn apply_mask_tags(
     }
     if mask & 4096 != 0 {
         buffer.apply_tag_by_name("callout", s, e);
+    }
+    if is_callout_block {
         buffer.apply_tag_by_name("callout_block", s, e);
     }
     if mask & 16384 != 0 {
@@ -212,7 +219,18 @@ fn update_mask_tags_delta(
     sync_flag(8, &tags.strike);
     sync_flag(16, &tags.code);
     sync_flag(32 | 65536, &tags.codeblock);
-    sync_flag(64, &tags.quote_block);
+
+    let prev_callout_block = (prev_mask & (4096 | MASK_CALLOUT_BLOCK)) != 0;
+    let next_callout_block = (next_mask & (4096 | MASK_CALLOUT_BLOCK)) != 0;
+    let prev_quote = (prev_mask & 64) != 0 && !prev_callout_block;
+    let next_quote = (next_mask & 64) != 0 && !next_callout_block;
+    if prev_quote != next_quote {
+        if prev_quote {
+            remove_cached(buffer, &tags.quote_block, s, e);
+        } else {
+            apply_cached(buffer, &tags.quote_block, s, e);
+        }
+    }
 
     let prev_link = (prev_mask & 128) != 0 && (prev_mask & (1 << 19)) == 0;
     let next_link = (next_mask & 128) != 0 && (next_mask & (1 << 19)) == 0;
@@ -236,15 +254,11 @@ fn update_mask_tags_delta(
     sync_flag(512 | 8192, &tags.tag);
     sync_flag(1024, &tags.highlight);
     sync_flag(2048, &tags.comment);
-
-    let prev_callout = prev_mask & 4096 != 0;
-    let next_callout = next_mask & 4096 != 0;
-    if prev_callout != next_callout {
-        if prev_callout {
-            remove_cached(buffer, &tags.callout, s, e);
+    sync_flag(4096, &tags.callout);
+    if prev_callout_block != next_callout_block {
+        if prev_callout_block {
             remove_cached(buffer, &tags.callout_block, s, e);
         } else {
-            apply_cached(buffer, &tags.callout, s, e);
             apply_cached(buffer, &tags.callout_block, s, e);
         }
     }
@@ -359,7 +373,8 @@ pub fn apply_mask_tags_cached(
     if mask & (32 | 65536) != 0 {
         apply_cached(buffer, &tags.codeblock, s, e);
     }
-    if mask & 64 != 0 {
+    let is_callout_block = (mask & (4096 | MASK_CALLOUT_BLOCK)) != 0;
+    if (mask & 64) != 0 && !is_callout_block {
         apply_cached(buffer, &tags.quote_block, s, e);
     }
     if mask & 128 != 0 {
@@ -380,6 +395,8 @@ pub fn apply_mask_tags_cached(
     }
     if mask & 4096 != 0 {
         apply_cached(buffer, &tags.callout, s, e);
+    }
+    if is_callout_block {
         apply_cached(buffer, &tags.callout_block, s, e);
     }
     if mask & 16384 != 0 {
@@ -414,7 +431,8 @@ pub fn apply_source_styles_timed(
     packed_runs: &[u8],
 ) -> (u64, u64) {
     let plan_started = std::time::Instant::now();
-    let merged = merge_source_runs(mapper, packed_runs);
+    let mut merged = merge_source_runs(mapper, packed_runs);
+    promote_edit_quote_and_callout_runs(buffer, &mut merged);
     let plan_micros = plan_started.elapsed().as_micros() as u64;
 
     let tag_started = std::time::Instant::now();
@@ -463,6 +481,7 @@ pub fn apply_source_styles_diff_timed(
             push_merged_run(&mut next_runs, s, e, m);
         }
     }
+    promote_edit_quote_and_callout_runs(buffer, &mut next_runs);
     let plan_micros = plan_started.elapsed().as_micros() as u64;
 
     let tag_started = std::time::Instant::now();
@@ -592,6 +611,164 @@ fn merge_source_runs(mapper: &Utf16Mapper, packed_runs: &[u8]) -> Vec<(usize, us
         }
     }
     merged
+}
+
+/// 将编辑态引用块与整块 Callout（标题行及所有连续正文行，含行首 `> ` 与空 `>` 续行）规范到整物理行：
+/// - 整块 Callout 统一附加 `MASK_CALLOUT_BLOCK`，与 `quote_block` 互斥，避免 `accumulative_margin` 双重累加；
+/// - 普通引用块将 `64` 延展至行首 `> `，确保无论活动态还是非活动态 `line_start` 均携带一致的内缩标签；
+/// - 若文档无任何引用/Callout，单次扫描 O(1) 快速退出零分配。
+fn promote_edit_quote_and_callout_runs(
+    buffer: &gtk4::TextBuffer,
+    runs: &mut Vec<(usize, usize, u32)>,
+) {
+    if !runs.iter().any(|&(_, _, m)| (m & (64 | 4096)) != 0) {
+        return;
+    }
+    let total_lines = buffer.line_count().max(1) as usize;
+    let total_chars = buffer.char_count().max(0) as usize;
+    let mut promotions: Vec<(usize, usize, u32)> = Vec::new();
+    let mut run_idx = 0usize;
+    let mut next_unvisited_line = 0usize;
+
+    while run_idx < runs.len() {
+        let (rs, _, rm) = runs[run_idx];
+        if (rm & (64 | 4096)) == 0 {
+            run_idx += 1;
+            continue;
+        }
+        let start_line = (buffer
+            .iter_at_offset(rs.min(total_chars) as i32)
+            .line()
+            .max(0) as usize)
+            .max(next_unvisited_line);
+        if start_line >= total_lines {
+            break;
+        }
+
+        let mut line = start_line;
+        let mut in_callout = false;
+        let mut scan_run = run_idx;
+        while line < total_lines {
+            let Some(ls_it) = buffer.iter_at_line(line as i32) else {
+                break;
+            };
+            let ls = ls_it.offset().max(0) as usize;
+            let mut le_it = ls_it;
+            if !le_it.ends_line() {
+                let _ = le_it.forward_to_line_end();
+            }
+            let le = le_it.offset().max(0) as usize;
+
+            while scan_run < runs.len() && runs[scan_run].1 <= ls {
+                scan_run += 1;
+            }
+            let mut line_mask = 0u32;
+            let mut r = scan_run;
+            while r < runs.len() && runs[r].0 < le {
+                line_mask |= runs[r].2;
+                r += 1;
+            }
+
+            let has_callout = (line_mask & 4096) != 0;
+            let has_quote = (line_mask & 64) != 0;
+            let is_bare_quote = !has_callout
+                && !has_quote
+                && (line_mask & (32 | 65536 | 16384)) == 0
+                && buffer
+                    .text(&ls_it, &le_it, true)
+                    .trim_start_matches(' ')
+                    .starts_with('>');
+            if !has_callout && !has_quote && !is_bare_quote {
+                break;
+            }
+            if has_callout {
+                in_callout = true;
+            }
+            if le > ls {
+                let extra = if in_callout { MASK_CALLOUT_BLOCK } else { 64 };
+                promotions.push((ls, le, extra));
+            }
+            line += 1;
+        }
+
+        next_unvisited_line = line.max(start_line + 1);
+        let next_char_floor = if next_unvisited_line < total_lines {
+            buffer
+                .iter_at_line(next_unvisited_line as i32)
+                .map(|it| it.offset().max(0) as usize)
+                .unwrap_or(total_chars)
+        } else {
+            total_chars
+        };
+        while run_idx < runs.len() && runs[run_idx].1 <= next_char_floor {
+            run_idx += 1;
+        }
+    }
+
+    if promotions.is_empty() {
+        return;
+    }
+
+    let mut out: Vec<(usize, usize, u32)> = Vec::with_capacity(runs.len() + promotions.len() * 2);
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut pos = 0usize;
+
+    while i < runs.len() || j < promotions.len() {
+        while i < runs.len() && runs[i].1 <= pos {
+            i += 1;
+        }
+        while j < promotions.len() && promotions[j].1 <= pos {
+            j += 1;
+        }
+        if i >= runs.len() && j >= promotions.len() {
+            break;
+        }
+        let rs = if i < runs.len() {
+            runs[i].0
+        } else {
+            usize::MAX
+        };
+        let re = if i < runs.len() {
+            runs[i].1
+        } else {
+            usize::MAX
+        };
+        let ps = if j < promotions.len() {
+            promotions[j].0
+        } else {
+            usize::MAX
+        };
+        let pe = if j < promotions.len() {
+            promotions[j].1
+        } else {
+            usize::MAX
+        };
+        if pos < rs && pos < ps {
+            pos = rs.min(ps);
+            continue;
+        }
+        let in_r = i < runs.len() && rs <= pos && pos < re;
+        let in_p = j < promotions.len() && ps <= pos && pos < pe;
+        let mut seg_end = usize::MAX;
+        if in_r {
+            seg_end = seg_end.min(re);
+        } else if i < runs.len() && rs > pos {
+            seg_end = seg_end.min(rs);
+        }
+        if in_p {
+            seg_end = seg_end.min(pe);
+        } else if j < promotions.len() && ps > pos {
+            seg_end = seg_end.min(ps);
+        }
+        if seg_end <= pos || seg_end == usize::MAX {
+            break;
+        }
+        let mask = (if in_r { runs[i].2 } else { 0 }) | (if in_p { promotions[j].2 } else { 0 });
+        push_merged_run(&mut out, pos, seg_end, mask);
+        pos = seg_end;
+    }
+    *runs = out;
 }
 
 #[cfg(test)]

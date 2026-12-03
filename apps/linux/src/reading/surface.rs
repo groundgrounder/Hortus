@@ -5,12 +5,15 @@
 //! 分段块级 Reading View 表面组装：合并连续文本段（随 `HortusReadingViewport` 统一居中列宽）+ 原生块级控件，
 //! 支持原地宽度重排（零销毁重建）、精准跨段滚动锚点与双链坐标命中。
 
+use crate::platform::list_markers::{ListMarkerColors, draw_task_checkbox, draw_unordered_bullet};
+use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
 use crate::platform::style::{
     MaskTagSet, ThemeContext, apply_mask_tags_cached, create_reading_tag_table_for_font,
 };
 use crate::platform::typography::{
-    ListMarkerKind, MonotonicListStack, measure_prefix_width_px, reading_list_below_px,
-    reading_list_layout_metrics, reading_prose_below_px, sync_first_line_no_top_pad,
+    ListMarkerKind, MonotonicListStack, measure_prefix_width_px_with_spacing,
+    reading_bullet_letter_spacing_pango, reading_list_below_px, reading_list_layout_metrics,
+    reading_prose_below_px, reading_task_letter_spacing_pango, sync_first_line_no_top_pad,
     unordered_bullet_for_depth,
 };
 #[cfg(feature = "automation")]
@@ -70,7 +73,9 @@ struct ReadingListLineMeta {
     depth: usize,
     quote_extra: i32,
     marker_text: String,
-    is_task: bool,
+    marker_char_offset: i32,
+    kind: ListMarkerKind,
+    is_reading_symbol: bool,
 }
 
 #[derive(Clone)]
@@ -257,8 +262,22 @@ impl ReadingSurfaceHandle {
 
     pub fn apply_code_theme(&self, ctx: crate::platform::style::ThemeContext) {
         for seg in &self.segments {
-            if let ReadingSegment::CodeBlock { card, .. } = seg {
-                card.apply_theme(ctx);
+            match seg {
+                ReadingSegment::CodeBlock { card, .. } => card.apply_theme(ctx),
+                ReadingSegment::Text(t) => {
+                    t.view.queue_draw();
+                    if let Some(parent) = t.view.parent() {
+                        parent.queue_draw();
+                    }
+                }
+                ReadingSegment::Hr { separator, .. } => {
+                    if ctx.high_contrast {
+                        separator.add_css_class("hortus-reading-hr-hc");
+                    } else {
+                        separator.remove_css_class("hortus-reading-hr-hc");
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -904,6 +923,9 @@ fn mount_assembled_segments(
             } => {
                 let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
                 sep.add_css_class("hortus-reading-hr");
+                if ThemeContext::current().high_contrast {
+                    sep.add_css_class("hortus-reading-hr-hc");
+                }
                 sep.set_hexpand(true);
                 container.append(&sep);
                 segments.push(ReadingSegment::Hr {
@@ -946,7 +968,7 @@ fn prepare_reading_list_metadata(
         }
 
         let in_protected = (combined_mask & (32 | 65536 | 16384)) != 0;
-        let (group, quote_extra) = if (combined_mask & 4096) != 0 {
+        let (group, quote_extra) = if (combined_mask & (4096 | MASK_CALLOUT_BLOCK)) != 0 {
             (2usize, 16i32)
         } else if (combined_mask & 64) != 0 {
             (1usize, 18i32)
@@ -980,7 +1002,9 @@ fn prepare_reading_list_metadata(
                 depth,
                 quote_extra,
                 marker_text,
-                is_task: matches!(parsed.kind, ListMarkerKind::Task { .. }),
+                marker_char_offset: line_char_start + parsed.marker_char_start as i32,
+                kind: parsed.kind,
+                is_reading_symbol: parsed.is_reading_symbol,
             });
         }
 
@@ -1020,7 +1044,9 @@ fn apply_reading_list_layout(
 
     let tag_table = buffer.tag_table();
     let below_px = reading_list_below_px(layout.font_size, layout.embedded);
-    let mut width_cache: HashMap<(String, bool), i32> = HashMap::new();
+    let bullet_spacing = reading_bullet_letter_spacing_pango(layout.font_size, layout.embedded);
+    let task_spacing = reading_task_letter_spacing_pango(layout.font_size, layout.embedded);
+    let mut width_cache: HashMap<(String, u8), i32> = HashMap::new();
     let mut used_tags: HashMap<(i32, i32), gtk4::TextTag> = HashMap::new();
 
     for meta in layout.lines.iter() {
@@ -1038,11 +1064,33 @@ fn apply_reading_list_layout(
             continue;
         }
 
+        let style_key: u8 = if !meta.is_reading_symbol {
+            0
+        } else {
+            match meta.kind {
+                ListMarkerKind::Unordered => 1,
+                ListMarkerKind::Task { .. } => 2,
+                ListMarkerKind::Ordered => 0,
+            }
+        };
         let marker_w = *width_cache
-            .entry((meta.marker_text.clone(), meta.is_task))
+            .entry((meta.marker_text.clone(), style_key))
             .or_insert_with(|| {
-                let semibold = meta.is_task.then_some((0, meta.marker_text.len()));
-                measure_prefix_width_px(text_view, &meta.marker_text, semibold, false)
+                let first_len = meta.marker_text.chars().next().map_or(0, char::len_utf8);
+                let semibold = matches!(meta.kind, ListMarkerKind::Task { .. })
+                    .then_some((0, first_len));
+                let spacing = match style_key {
+                    1 if first_len > 0 && bullet_spacing != 0 => Some((0, first_len, bullet_spacing)),
+                    2 if first_len > 0 && task_spacing != 0 => Some((0, first_len, task_spacing)),
+                    _ => None,
+                };
+                measure_prefix_width_px_with_spacing(
+                    text_view,
+                    &meta.marker_text,
+                    semibold,
+                    spacing,
+                    false,
+                )
             });
 
         let (left_margin, neg_indent) = reading_list_layout_metrics(
@@ -1098,7 +1146,7 @@ fn install_text_segment(
     let has_accent_bars = data
         .runs
         .iter()
-        .any(|(_, _, mask)| (mask & (64 | 4096)) != 0);
+        .any(|(_, _, mask)| (mask & (64 | 4096 | MASK_CALLOUT_BLOCK)) != 0);
     let has_h1 = data
         .runs
         .iter()
@@ -1127,6 +1175,34 @@ fn install_text_segment(
                     &buffer.iter_at_offset(e),
                 );
             }
+        }
+    }
+
+    // 对阅读态无序符号（•/◦/▪）与任务符号（☐/☑）施加透明占位标签，由覆盖层调用共享 Cairo 矢量绘制函数原位绘制
+    let reading_bullet_masked = tag_table.lookup("reading_bullet_masked");
+    let reading_task_masked = tag_table.lookup("reading_task_masked");
+    let total_chars = buffer.char_count();
+    for meta in &list_lines {
+        if !meta.is_reading_symbol {
+            continue;
+        }
+        let s = meta.marker_char_offset;
+        let e = s + 1;
+        if s < 0 || e > total_chars {
+            continue;
+        }
+        match meta.kind {
+            ListMarkerKind::Unordered => {
+                if let Some(ref tag) = reading_bullet_masked {
+                    buffer.apply_tag(tag, &buffer.iter_at_offset(s), &buffer.iter_at_offset(e));
+                }
+            }
+            ListMarkerKind::Task { .. } => {
+                if let Some(ref tag) = reading_task_masked {
+                    buffer.apply_tag(tag, &buffer.iter_at_offset(s), &buffer.iter_at_offset(e));
+                }
+            }
+            ListMarkerKind::Ordered => {}
         }
     }
 
@@ -1203,17 +1279,37 @@ fn install_text_segment(
         }
     }
 
-    let list_layout = if list_lines.is_empty() {
+    let list_lines_rc = Rc::new(list_lines);
+    let has_vector_markers = list_lines_rc.iter().any(|m| {
+        m.is_reading_symbol
+            && matches!(
+                m.kind,
+                ListMarkerKind::Unordered | ListMarkerKind::Task { .. }
+            )
+    });
+    let list_layout = if list_lines_rc.is_empty() {
         None
     } else {
         let state = ReadingListLayoutState {
             font_size: env.font_size,
             embedded,
             last_avail_w: Rc::new(std::cell::Cell::new(0)),
-            lines: Rc::new(list_lines),
+            lines: Rc::clone(&list_lines_rc),
             applied_tags: Rc::new(RefCell::new(Vec::new())),
         };
         apply_reading_list_layout(&text_view, &buffer, &state, env.content_width);
+        // 控件映射至真实窗口并完成 CSS 字号级联后，用真实 Pango 上下文校准列表悬挂缩进（仅持 Weak，零循环引用）
+        {
+            let tv_weak = text_view.downgrade();
+            let buf_weak = buffer.downgrade();
+            let state_map = state.clone();
+            text_view.connect_map(move |_| {
+                if let (Some(tv), Some(buf)) = (tv_weak.upgrade(), buf_weak.upgrade()) {
+                    let w = f64::from(state_map.last_avail_w.get()).max(120.0);
+                    apply_reading_list_layout(&tv, &buf, &state_map, w);
+                }
+            });
+        }
         Some(state)
     };
 
@@ -1263,8 +1359,8 @@ fn install_text_segment(
         link_dispatcher = Some(dispatcher);
     }
 
-    let root_widget: gtk4::Widget = if has_accent_bars || has_h1 {
-        wrap_reading_block_bars(&text_view)
+    let root_widget: gtk4::Widget = if has_accent_bars || has_h1 || has_vector_markers {
+        wrap_reading_block_bars(&text_view, list_lines_rc)
     } else {
         text_view.clone().upcast()
     };
@@ -1282,7 +1378,10 @@ fn install_text_segment(
     (root_widget, seg)
 }
 
-fn wrap_reading_block_bars(text_view: &gtk4::TextView) -> gtk4::Widget {
+fn wrap_reading_block_bars(
+    text_view: &gtk4::TextView,
+    list_lines: Rc<Vec<ReadingListLineMeta>>,
+) -> gtk4::Widget {
     let overlay = gtk4::Overlay::new();
     overlay.set_hexpand(true);
     overlay.set_vexpand(false);
@@ -1363,6 +1462,43 @@ fn wrap_reading_block_bars(text_view: &gtk4::TextView) -> gtk4::Widget {
                     h1_alpha,
                 ),
             );
+        }
+        if !list_lines.is_empty() {
+            let colors = ListMarkerColors::from_theme(theme, &fg);
+            for meta in list_lines.iter() {
+                if !meta.is_reading_symbol {
+                    continue;
+                }
+                let Some(line_iter) = buf.iter_at_line(meta.line_idx) else {
+                    continue;
+                };
+                let rect = tv.iter_location(&line_iter);
+                let (wx, wy) =
+                    tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, rect.x(), rect.y());
+                match meta.kind {
+                    ListMarkerKind::Unordered => {
+                        draw_unordered_bullet(
+                            cr,
+                            f64::from(wx),
+                            f64::from(wy),
+                            f64::from(rect.height()),
+                            meta.depth,
+                            &colors,
+                        );
+                    }
+                    ListMarkerKind::Task { checked } => {
+                        draw_task_checkbox(
+                            cr,
+                            f64::from(wx),
+                            f64::from(wy),
+                            f64::from(rect.height()),
+                            checked,
+                            &colors,
+                        );
+                    }
+                    ListMarkerKind::Ordered => {}
+                }
+            }
         }
     });
 
@@ -1731,22 +1867,58 @@ mod tests {
                     Rc::new(|_, _| {}),
                 );
 
-                // 1. 验证原地替换层级循环符号 • / ◦ / ▪
+                // 1. 验证原地替换层级循环符号 • / ◦ / ▪ 与透明占位标签
                 let plain = surface.plain_text();
                 assert!(plain.contains("• 一级无序列表"), "missing L0 bullet in {plain}");
                 assert!(plain.contains("◦ 二级无序列表"), "missing L1 hollow bullet in {plain}");
                 assert!(plain.contains("▪ 三级无序列表"), "missing L2 square bullet in {plain}");
                 assert!(plain.contains("• 四级循环"), "missing L3 wrapped bullet in {plain}");
+                assert!(plain.contains("☐  任务列表"), "missing unchecked task in {plain}");
+                assert!(plain.contains("☑  已完成任务"), "missing checked task in {plain}");
 
-                // 2. 验证首段 H1 触发 Overlay 包裹（绘制底线 + 竖条）与首行段前距归零
+                // 2. 验证首段 H1 / 列表触发 Overlay 包裹（绘制底线 + 竖条 + 共享矢量符号）与首行段前距归零
                 let first_child = surface.content_box.first_child().unwrap();
                 assert!(
                     first_child.is::<gtk4::Overlay>(),
-                    "reading text segment with H1 must be wrapped in gtk4::Overlay"
+                    "reading text segment with H1/lists must be wrapped in gtk4::Overlay"
                 );
                 let (tv, buf) = surface.text_views().into_iter().next().unwrap();
                 let first_tag = buf.tag_table().lookup("first_line_no_top_pad").unwrap();
                 assert!(buf.start_iter().has_tag(&first_tag));
+                let bullet_masked = buf.tag_table().lookup("reading_bullet_masked").unwrap();
+                let task_masked = buf.tag_table().lookup("reading_task_masked").unwrap();
+                let callout_block_tag = buf.tag_table().lookup("callout_block").unwrap();
+                let quote_block_tag = buf.tag_table().lookup("quote_block").unwrap();
+
+                let raw_check = buf.text(&buf.start_iter(), &buf.end_iter(), true).to_string();
+                let off_of = |needle: &str| -> i32 {
+                    let b = raw_check
+                        .find(needle)
+                        .unwrap_or_else(|| panic!("missing {needle} in {raw_check}"));
+                    raw_check[..b].chars().count() as i32
+                };
+                assert!(buf.iter_at_offset(off_of("• 一级")).has_tag(&bullet_masked));
+                assert!(buf.iter_at_offset(off_of("◦ 二级")).has_tag(&bullet_masked));
+                assert!(buf.iter_at_offset(off_of("▪ 三级")).has_tag(&bullet_masked));
+                assert!(buf.iter_at_offset(off_of("☐  任务")).has_tag(&task_masked));
+                assert!(buf.iter_at_offset(off_of("☑  已完成")).has_tag(&task_masked));
+
+                // Callout 整块（标题行 + 正文行）均挂有 callout_block 且无 quote_block；普通引用仅挂 quote_block
+                let quote_it = buf.iter_at_offset(off_of("引用块正文"));
+                assert!(quote_it.has_tag(&quote_block_tag));
+                assert!(!quote_it.has_tag(&callout_block_tag));
+                let callout_title_it = buf.iter_at_offset(off_of("提示标题"));
+                let callout_body_it = buf.iter_at_offset(off_of("提示块正文"));
+                assert!(
+                    callout_title_it.has_tag(&callout_block_tag)
+                        && !callout_title_it.has_tag(&quote_block_tag),
+                    "reading callout title must carry callout_block without quote_block"
+                );
+                assert!(
+                    callout_body_it.has_tag(&callout_block_tag)
+                        && !callout_body_it.has_tag(&quote_block_tag),
+                    "reading callout body must carry callout_block without quote_block"
+                );
 
                 // 3. 真实 GTK4 布局测量：块级台阶缩进 + 折行第 2 行像素级悬挂对齐（误差 <= 2px）
                 let win = gtk4::Window::builder()
@@ -1819,10 +1991,26 @@ mod tests {
                     "narrow window guard failed: left_margin={applied_left} > {max_narrow}"
                 );
 
+                let weak_root = surface.root.downgrade();
+                let weak_tv = tv.downgrade();
+                win.set_child(None::<&gtk4::Widget>);
                 win.close();
-                while ctx.pending() {
-                    ctx.iteration(false);
+                drop(tv);
+                drop(buf);
+                drop(first_child);
+                drop(surface);
+                drop(win);
+                for _ in 0..10 {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
                 }
+                assert!(
+                    weak_root.upgrade().is_none() && weak_tv.upgrade().is_none(),
+                    "reading surface with vector list marker overlay must drop with zero reference cycles (root_alive={}, tv_alive={})",
+                    weak_root.upgrade().is_some(),
+                    weak_tv.upgrade().is_some()
+                );
             },
         );
     }

@@ -49,29 +49,39 @@ pub fn scale_typography_px(base_px: i32, font_size: f64, embedded: bool) -> i32 
 }
 
 /// 返回 H1–H6 在阅读态 / 编辑态下的字号缩放、字重、紧凑行高与自适应段距。
+/// 双态严格共享同一套字号与字重梯度（H1 1.78×/700 .. H6 0.98×/600），
+/// 编辑态段前后距计入 Markdown 源码自然空行并确保首行 H1 高度 <= font_size * 3.5。
 pub fn heading_metrics(
     level: u8,
     is_reading: bool,
     font_size: f64,
     embedded: bool,
 ) -> HeadingMetrics {
-    let (scale, weight, line_height, base_above, base_below) = if is_reading {
+    let (scale, weight) = match level {
+        1 => (1.78, 700),
+        2 => (1.36, 700),
+        3 => (1.18, 700),
+        4 => (1.08, 600),
+        5 => (1.02, 600),
+        _ => (0.98, 600),
+    };
+    let (line_height, base_above, base_below) = if is_reading {
         match level {
-            1 => (1.78, 700, 1.20, 22, 16),
-            2 => (1.36, 700, 1.26, 26, 9),
-            3 => (1.18, 700, 1.32, 20, 7),
-            4 => (1.08, 600, 1.36, 15, 5),
-            5 => (1.02, 600, 1.40, 12, 4),
-            _ => (0.98, 600, 1.40, 12, 4),
+            1 => (1.20, 22, 16),
+            2 => (1.26, 26, 9),
+            3 => (1.32, 20, 7),
+            4 => (1.36, 15, 5),
+            5 => (1.40, 12, 4),
+            _ => (1.40, 12, 4),
         }
     } else {
         match level {
-            1 => (1.68, 700, 1.14, 18, 9),
-            2 => (1.35, 700, 1.22, 22, 7),
-            3 => (1.18, 700, 1.28, 16, 5),
-            4 => (1.08, 600, 1.34, 12, 3),
-            5 => (1.02, 600, 1.38, 8, 2),
-            _ => (0.98, 600, 1.38, 8, 2),
+            1 => (1.08, 16, 10),
+            2 => (1.24, 16, 6),
+            3 => (1.30, 12, 4),
+            4 => (1.34, 10, 3),
+            5 => (1.38, 8, 2),
+            _ => (1.38, 8, 2),
         }
     };
     HeadingMetrics {
@@ -81,6 +91,36 @@ pub fn heading_metrics(
         above_px: scale_typography_px(base_above, font_size, embedded),
         below_px: scale_typography_px(base_below, font_size, embedded),
     }
+}
+
+/// 统一水平分隔线透明度（高对比 0.42、标准暗/亮 0.20），与 `.hortus-reading-hr` CSS 同源。
+pub fn hr_rule_alpha(theme: crate::platform::style::ThemeContext) -> f32 {
+    if theme.high_contrast { 0.42 } else { 0.20 }
+}
+
+/// 编辑态非活动无序列表前缀 `- ` / `* ` / `+ ` 的字符间距（Pango 单位）：15px 下约 6px（施加于标记及随后的空格），将标记槽扩宽至 ~16–18px 并与阅读态 `• ` 对齐。
+pub fn edit_bullet_letter_spacing_pango(font_size: f64) -> i32 {
+    scale_typography_px(6, font_size, false).max(4) * pango::SCALE
+}
+
+/// 编辑态非活动未勾选任务 `[ ] ` 尾部 `] ` 的字符间距（Pango 单位），消除与 `[x] ` 字符宽差并保持 6–7px 留白。
+pub fn edit_task_unchecked_letter_spacing_pango(font_size: f64) -> i32 {
+    scale_typography_px(3, font_size, false).max(2) * pango::SCALE
+}
+
+/// 编辑态非活动已勾选任务 `[x] ` 尾部 `] ` 的字符间距（Pango 单位），使 `☐` 与 `☑` 槽宽一致。
+pub fn edit_task_checked_letter_spacing_pango(font_size: f64) -> i32 {
+    scale_typography_px(1, font_size, false).max(1) * pango::SCALE
+}
+
+/// 阅读态无序列表占位符号 `•`/`◦`/`▪` 的字符间距（Pango 单位）：阅读态 `• ` 自然槽宽已约 15–16px，保持 0 附加间距。
+pub fn reading_bullet_letter_spacing_pango(_font_size: f64, _embedded: bool) -> i32 {
+    0
+}
+
+/// 阅读态任务列表占位符号 `☐`/`☑` 的字符间距（Pango 单位）：阅读态 `☐  ` 自然槽宽已约 19–20px，保持 0 附加间距。
+pub fn reading_task_letter_spacing_pango(_font_size: f64, _embedded: bool) -> i32 {
+    0
 }
 
 pub fn reading_prose_below_px(font_size: f64, embedded: bool) -> i32 {
@@ -108,7 +148,8 @@ pub fn reading_callout_margins(font_size: f64, embedded: bool) -> (i32, i32, i32
     )
 }
 
-/// 同步更新 `TextTagTable` 的标题与阅读态块级排版参数；编辑态严守 F03 绝不触碰任何左右边距。
+/// 同步更新 `TextTagTable` 的标题、引用/Callout 块级段距与列表标记槽间距；
+/// 编辑态 `quote_block`/`callout_block` 始终保持 `accumulative_margin(true)`，绝不覆盖居中列宽。
 pub fn apply_tag_table_typography(
     table: &gtk4::TextTagTable,
     is_reading: bool,
@@ -125,19 +166,41 @@ pub fn apply_tag_table_typography(
             tag.set_pixels_below_lines(m.below_px);
         }
     }
-    if is_reading {
-        if let Some(tag) = table.lookup("quote_block") {
-            let (left, above, below) = reading_quote_margins(font_size, embedded);
-            tag.set_left_margin(left);
-            tag.set_pixels_above_lines(above);
-            tag.set_pixels_below_lines(below);
+    if let Some(tag) = table.lookup("quote_block") {
+        let (left, above, below) = reading_quote_margins(font_size, embedded);
+        if !is_reading {
+            tag.set_accumulative_margin(true);
         }
-        if let Some(tag) = table.lookup("callout_block") {
-            let (left, right, above, below) = reading_callout_margins(font_size, embedded);
-            tag.set_left_margin(left);
-            tag.set_right_margin(right);
-            tag.set_pixels_above_lines(above);
-            tag.set_pixels_below_lines(below);
+        tag.set_left_margin(left);
+        tag.set_pixels_above_lines(above);
+        tag.set_pixels_below_lines(below);
+    }
+    if let Some(tag) = table.lookup("callout_block") {
+        let (left, right, above, below) = reading_callout_margins(font_size, embedded);
+        if !is_reading {
+            tag.set_accumulative_margin(true);
+        }
+        tag.set_left_margin(left);
+        tag.set_right_margin(right);
+        tag.set_pixels_above_lines(above);
+        tag.set_pixels_below_lines(below);
+    }
+    if is_reading {
+        if let Some(tag) = table.lookup("reading_bullet_masked") {
+            tag.set_letter_spacing(reading_bullet_letter_spacing_pango(font_size, embedded));
+        }
+        if let Some(tag) = table.lookup("reading_task_masked") {
+            tag.set_letter_spacing(reading_task_letter_spacing_pango(font_size, embedded));
+        }
+    } else {
+        if let Some(tag) = table.lookup("live_bullet_spacing") {
+            tag.set_letter_spacing(edit_bullet_letter_spacing_pango(font_size));
+        }
+        if let Some(tag) = table.lookup("live_task_unchecked_spacing") {
+            tag.set_letter_spacing(edit_task_unchecked_letter_spacing_pango(font_size));
+        }
+        if let Some(tag) = table.lookup("live_task_checked_spacing") {
+            tag.set_letter_spacing(edit_task_checked_letter_spacing_pango(font_size));
         }
     }
 }
@@ -216,6 +279,18 @@ pub fn reading_list_layout_metrics(
     (left_margin, -hang)
 }
 
+/// 计算编辑态列表段落自身的累加左缩进（不含 `quote_block`/`callout_block` 已经累加的 `quote_extra`），
+/// 使 `quote_extra + result` 严格等于阅读态 `reading_list_layout_metrics` 的总左缩进且受 45% 窄窗保护。
+pub fn edit_list_extra_left_margin(
+    font_size: f64,
+    avail_w: f64,
+    depth: usize,
+    quote_extra: i32,
+) -> i32 {
+    let (total_left, _) = reading_list_layout_metrics(font_size, avail_w, depth, quote_extra, 0);
+    total_left.saturating_sub(quote_extra.max(0)).max(0)
+}
+
 /// 将编辑态测量得到的可见列表前缀宽度按 2px 步进量化，并施加 `<= 0.45 * col_w` 窄窗保护。
 pub fn quantize_edit_hang_px(raw_px: i32, col_w: i32) -> i32 {
     let max_hang = (f64::from(col_w.max(120)) * 0.45).round() as i32;
@@ -227,11 +302,12 @@ pub fn quantize_edit_hang_px(raw_px: i32, col_w: i32) -> i32 {
     }
 }
 
-/// 使用 `TextView` 的真实 Pango 上下文测量前缀像素宽度（可选继承编辑态 `TabArray` 与任务字重）。
-pub fn measure_prefix_width_px(
+/// 使用 `TextView` 的真实 Pango 上下文测量前缀像素宽度（支持继承编辑态 `TabArray`、任务字重与标记槽 `letter_spacing`）。
+pub fn measure_prefix_width_px_with_spacing(
     view: &gtk4::TextView,
     prefix: &str,
     semibold_byte_span: Option<(usize, usize)>,
+    letter_spacing_span: Option<(usize, usize, i32)>,
     use_view_tabs: bool,
 ) -> i32 {
     if prefix.is_empty() {
@@ -241,15 +317,29 @@ pub fn measure_prefix_width_px(
     if use_view_tabs && let Some(tabs) = view.tabs() {
         layout.set_tabs(Some(&tabs));
     }
+    let mut attrs_opt: Option<pango::AttrList> = None;
     if let Some((start_b, end_b)) = semibold_byte_span
         && end_b > start_b
         && end_b <= prefix.len()
     {
-        let attrs = pango::AttrList::new();
+        let attrs = attrs_opt.get_or_insert_with(pango::AttrList::new);
         let mut weight_attr = pango::AttrInt::new_weight(pango::Weight::Semibold);
         weight_attr.set_start_index(start_b as u32);
         weight_attr.set_end_index(end_b as u32);
         attrs.insert(weight_attr);
+    }
+    if let Some((start_b, end_b, spacing_pango)) = letter_spacing_span
+        && spacing_pango != 0
+        && end_b > start_b
+        && end_b <= prefix.len()
+    {
+        let attrs = attrs_opt.get_or_insert_with(pango::AttrList::new);
+        let mut sp_attr = pango::AttrInt::new_letter_spacing(spacing_pango);
+        sp_attr.set_start_index(start_b as u32);
+        sp_attr.set_end_index(end_b as u32);
+        attrs.insert(sp_attr);
+    }
+    if let Some(attrs) = attrs_opt {
         layout.set_attributes(Some(&attrs));
     }
     let (_, logical) = layout.extents();
@@ -679,9 +769,16 @@ mod tests {
         assert_eq!(r15_emb.below_px, 12);
 
         let e15 = heading_metrics(1, false, 15.0, false);
-        assert!((e15.scale - 1.68).abs() < 1e-6);
-        assert_eq!(e15.above_px, 18);
-        assert_eq!(e15.below_px, 9);
+        assert!((e15.scale - 1.78).abs() < 1e-6);
+        assert_eq!(e15.weight, 700);
+        assert_eq!(e15.above_px, 16);
+        assert_eq!(e15.below_px, 10);
+        for level in 1u8..=6 {
+            let r = heading_metrics(level, true, 15.0, false);
+            let e = heading_metrics(level, false, 15.0, false);
+            assert!((r.scale - e.scale).abs() < 1e-6);
+            assert_eq!(r.weight, e.weight);
+        }
     }
 
     #[test]
@@ -799,6 +896,128 @@ mod tests {
                     }
                 }
                 update_editor_font_size_css(BASE_FONT_SIZE);
+            },
+        );
+    }
+
+    #[test]
+    fn accumulative_margin_verifies_exact_offset_across_window_widths() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "accumulative_margin_verifies_exact_offset_across_window_widths",
+            || {
+                use crate::platform::HortusEditHost;
+                use gtk4::glib;
+
+                let table = gtk4::TextTagTable::new();
+                let list_tag = gtk4::TextTag::builder()
+                    .name("acc_list")
+                    .accumulative_margin(true)
+                    .left_margin(39)
+                    .indent(-16)
+                    .build();
+                let quote_tag = gtk4::TextTag::builder()
+                    .name("acc_quote")
+                    .accumulative_margin(true)
+                    .left_margin(18)
+                    .build();
+                let hidden_tag = gtk4::TextTag::builder()
+                    .name("acc_hidden")
+                    .invisible(true)
+                    .build();
+                table.add(&quote_tag);
+                table.add(&list_tag);
+                table.add(&hidden_tag);
+
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_text("plain\n  - item\n> quote\n>   - quoted item\n");
+                let apply_line = |line: i32, tag: &gtk4::TextTag| {
+                    let s = buffer.iter_at_line(line).unwrap();
+                    let mut e = s;
+                    let _ = e.forward_to_line_end();
+                    buffer.apply_tag(tag, &s, &e);
+                };
+                apply_line(1, &list_tag);
+                // 隐藏第 1 行前导两空格
+                let l1s = buffer.iter_at_line(1).unwrap();
+                let mut l1_dash = l1s;
+                l1_dash.forward_chars(2);
+                buffer.apply_tag(&hidden_tag, &l1s, &l1_dash);
+                apply_line(2, &quote_tag);
+                apply_line(3, &quote_tag);
+                apply_line(3, &list_tag);
+
+                let view = gtk4::TextView::builder()
+                    .buffer(&buffer)
+                    .wrap_mode(gtk4::WrapMode::WordChar)
+                    .hexpand(true)
+                    .vexpand(true)
+                    .build();
+                let scrolled = gtk4::ScrolledWindow::builder()
+                    .hexpand(true)
+                    .vexpand(true)
+                    .child(&view)
+                    .build();
+                let host = HortusEditHost::new();
+                host.set_child(Some(&scrolled));
+                host.set_edit_view(Some(&view));
+                let win = gtk4::Window::builder()
+                    .default_width(1440)
+                    .default_height(600)
+                    .child(&host)
+                    .build();
+                win.present();
+                let ctx = glib::MainContext::default();
+                let pump = |rounds: usize| {
+                    for _ in 0..rounds {
+                        while ctx.pending() {
+                            ctx.iteration(false);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                };
+                pump(25);
+
+                for win_w in [1440i32, 1280, 860] {
+                    win.set_default_size(win_w, 600);
+                    host.sync_margins_for_width(win_w);
+                    win.queue_resize();
+                    pump(25);
+
+                    let lm = view.left_margin();
+                    let plain_x = view.iter_location(&buffer.iter_at_line(0).unwrap()).x();
+                    let list_line_start_x = view.iter_location(&buffer.iter_at_line(1).unwrap()).x();
+                    let mut list_dash_it = buffer.iter_at_line(1).unwrap();
+                    list_dash_it.forward_chars(2);
+                    let list_dash_x = view.iter_location(&list_dash_it).x();
+                    let quote_x = view.iter_location(&buffer.iter_at_line(2).unwrap()).x();
+                    let quoted_list_x = view.iter_location(&buffer.iter_at_line(3).unwrap()).x();
+
+                    eprintln!(
+                        "win_w={win_w} lm={lm} plain_x={plain_x} list_start_x={list_line_start_x} list_dash_x={list_dash_x} quote_x={quote_x} quoted_list_x={quoted_list_x}"
+                    );
+                    assert_eq!(plain_x, lm, "win_w={win_w}: plain line must equal left_margin");
+                    assert_eq!(
+                        list_line_start_x,
+                        lm + 39,
+                        "win_w={win_w}: accumulative list line must equal left_margin + 39"
+                    );
+                    assert_eq!(
+                        quote_x,
+                        lm + 18,
+                        "win_w={win_w}: accumulative quote line must equal left_margin + 18"
+                    );
+                    assert_eq!(
+                        quoted_list_x,
+                        lm + 18 + 39,
+                        "win_w={win_w}: accumulative quote + list must sum both"
+                    );
+                }
+
+                host.clear_timers();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
             },
         );
     }

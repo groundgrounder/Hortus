@@ -4,6 +4,7 @@
 
 pub mod fonts;
 pub mod icons;
+pub mod list_markers;
 pub mod pangocairo;
 pub mod source_styles;
 pub mod style;

@@ -3,16 +3,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! 编辑态实时预览覆盖层绘制：仅遍历 `TextView::visible_rect()` 可视物理行（O(可视行数)），
-//! 绘制引用/Callout 左侧竖条、H1 底部细线、水平分隔线、无序列表圆点与任务复选框。
+//! 绘制列内引用/Callout 左侧 3px 竖条、H1 底部细线、水平分隔线，并调用共享原语绘制三级无序矢量符号与圆角任务复选框。
 
 use crate::editor::live_preview::{
-    PROTECTED_BLOCK_MASK, analyze_line_live_preview, is_line_expanded, is_line_in_ranges,
-    line_has_callout_header, line_is_quote_like, line_text_without_newline, runs_for_line,
+    MASK_CALLOUT, PROTECTED_BLOCK_MASK, analyze_line_live_preview, is_line_expanded,
+    is_line_in_ranges, line_has_callout_header, line_is_quote_like, line_text_without_newline,
+    runs_for_line,
 };
-use crate::platform::style::{ThemeContext, is_dark_color, palette_for_theme_with};
-use crate::platform::typography::{MonotonicListStack, inspect_line_quote_and_indent, parse_list_line};
+use crate::platform::list_markers::{
+    ListMarkerColors, draw_rounded_rect, draw_task_checkbox, draw_unordered_bullet,
+    set_source_rgba, with_alpha,
+};
+use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
+use crate::platform::style::{ThemeContext, palette_for_theme_with};
+use crate::platform::typography::{
+    MonotonicListStack, hr_rule_alpha, inspect_line_quote_and_indent, parse_list_line,
+};
 use gtk4::cairo;
-use gtk4::gdk;
 use gtk4::graphene;
 use gtk4::prelude::*;
 
@@ -69,6 +76,7 @@ pub(crate) fn draw_live_preview_overlay(
     let theme = ThemeContext::current();
     let palette = palette_for_theme_with(theme.is_dark, theme.accent, theme.high_contrast);
     let fg = view.color();
+    let marker_colors = ListMarkerColors::from_theme(theme, &fg);
 
     let quote_bar_color = with_alpha(
         &fg,
@@ -92,42 +100,7 @@ pub(crate) fn draw_live_preview_overlay(
             0.14
         },
     );
-    let hr_color = with_alpha(
-        &fg,
-        if theme.high_contrast {
-            0.46
-        } else if theme.is_dark {
-            0.26
-        } else {
-            0.22
-        },
-    );
-    let bullet_color = with_alpha(
-        &fg,
-        if theme.high_contrast {
-            0.92
-        } else if theme.is_dark {
-            0.72
-        } else {
-            0.66
-        },
-    );
-    let checkbox_border = with_alpha(
-        &fg,
-        if theme.high_contrast {
-            0.84
-        } else if theme.is_dark {
-            0.54
-        } else {
-            0.46
-        },
-    );
-    let checkbox_fill = palette.link;
-    let checkmark_color = if is_dark_color(&checkbox_fill) {
-        gdk::RGBA::new(0.98, 0.99, 1.0, 1.0)
-    } else {
-        gdk::RGBA::new(0.08, 0.10, 0.14, 1.0)
-    };
+    let hr_color = with_alpha(&fg, hr_rule_alpha(theme));
 
     let mut in_callout_block = detect_preceding_callout_block(buffer, runs, first_line);
     let visible_list_depths =
@@ -149,7 +122,10 @@ pub(crate) fn draw_live_preview_overlay(
         let dec = &plan.decoration;
         let expanded = is_line_expanded(line_idx, active_lines, find_exposed);
 
-        if dec.is_callout_header {
+        let has_callout_mask = line_runs
+            .iter()
+            .any(|&(_, _, m)| (m & (MASK_CALLOUT | MASK_CALLOUT_BLOCK)) != 0);
+        if dec.is_callout_header || has_callout_mask {
             in_callout_block = true;
         } else if !dec.is_quote {
             in_callout_block = false;
@@ -161,16 +137,21 @@ pub(crate) fn draw_live_preview_overlay(
         };
         let line_h = f64::from(line_h_buf.max(1));
 
-        // 1. 引用块 / Callout 左侧 3px 竖条（位于正文列左外缘留白处，不遮文字且不动 TextTag::left_margin）
-        if dec.is_quote || dec.is_callout_header {
-            let is_callout = in_callout_block || dec.is_callout_header;
+        // 1. 引用块 / Callout 左侧 3.0px 竖条（统一绘制于正文列内左缘，与阅读态 1:1 对齐）
+        if dec.is_quote || dec.is_callout_header || has_callout_mask {
+            let is_callout = in_callout_block || dec.is_callout_header || has_callout_mask;
             let bar_w = 3.0;
-            let bar_x = (col_left_ax - 12.0).max(clip_x + 4.0);
+            let bar_x = if is_callout {
+                col_left_ax
+            } else {
+                col_left_ax + 2.0
+            };
             let prev_is_same = line_idx > 0
-                && line_is_quote_like(buffer, runs, line_idx - 1)
-                && (!is_callout || !dec.is_callout_header);
-            let next_is_same =
-                line_idx + 1 < total_lines && line_is_quote_like(buffer, runs, line_idx + 1);
+                && !dec.is_callout_header
+                && line_matches_quote_kind(buffer, runs, line_idx - 1, is_callout);
+            let next_is_same = line_idx + 1 < total_lines
+                && !line_has_callout_header(buffer, runs, line_idx + 1)
+                && line_matches_quote_kind(buffer, runs, line_idx + 1, is_callout);
             let top_pad = if prev_is_same { 0.0 } else { 2.0 };
             let bot_pad = if next_is_same { 0.0 } else { 2.0 };
             let bar_y = y_top_ax + top_pad;
@@ -183,7 +164,11 @@ pub(crate) fn draw_live_preview_overlay(
                     &quote_bar_color
                 },
             );
-            rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 1.5);
+            if prev_is_same && next_is_same {
+                cr.rectangle(bar_x, bar_y, bar_w, bar_h);
+            } else {
+                draw_rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 1.5);
+            }
             let _ = cr.fill();
         }
 
@@ -215,7 +200,7 @@ pub(crate) fn draw_live_preview_overlay(
             }
         }
 
-        // 4. 多级无序列表矢量符号：depth % 3 对应 0 实心圆点 • / 1 空心圆环 ◦ / 2 实心小方点 ▪
+        // 4. 多级无序列表矢量符号：调用共享原语绘制（0 实心圆 / 1 空心圆环 / 2 圆角小方块）
         if let Some(bullet_char) = dec.bullet_char {
             let hidden_before: usize = plan
                 .hidden_ranges
@@ -224,54 +209,26 @@ pub(crate) fn draw_live_preview_overlay(
                 .sum();
             let vis_bullet = bullet_char.saturating_sub(hidden_before);
             let b_iter = buffer.iter_at_offset(vis_bullet as i32);
-            let next_iter = buffer.iter_at_offset((vis_bullet + 1) as i32);
             let r_start = view.iter_location(&b_iter);
-            let r_next = view.iter_location(&next_iter);
             if let Some((bx_ax, by_ax)) = buf_to_area(view, area, r_start.x(), r_start.y()) {
-                let glyph_h = f64::from(r_start.height().max(12));
-                let cell_w = if r_next.y() == r_start.y() && r_next.x() > r_start.x() {
-                    f64::from(r_next.x() - r_start.x())
-                } else {
-                    f64::from(r_start.width().max(8))
-                };
-                let cx = bx_ax + cell_w * 0.5;
-                let cy = by_ax + glyph_h * 0.52;
                 let depth = visible_list_depths
                     .get(line_idx.saturating_sub(first_line))
                     .copied()
                     .unwrap_or(0);
-                set_source_rgba(cr, &bullet_color);
-                match depth % 3 {
-                    0 => {
-                        let radius = (glyph_h * 0.145).clamp(2.4, 3.4);
-                        cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
-                        let _ = cr.fill();
-                    }
-                    1 => {
-                        let radius = (glyph_h * 0.15).clamp(2.5, 3.5);
-                        cr.set_line_width((glyph_h * 0.075).clamp(1.25, 1.65));
-                        cr.arc(cx, cy, radius, 0.0, std::f64::consts::TAU);
-                        let _ = cr.stroke();
-                    }
-                    _ => {
-                        let side = (glyph_h * 0.25).clamp(4.4, 6.0);
-                        rounded_rect(
-                            cr,
-                            (cx - side * 0.5).round(),
-                            (cy - side * 0.5).round(),
-                            side,
-                            side,
-                            0.9,
-                        );
-                        let _ = cr.fill();
-                    }
-                }
+                draw_unordered_bullet(
+                    cr,
+                    bx_ax,
+                    by_ax,
+                    f64::from(r_start.height()),
+                    depth,
+                    &marker_colors,
+                );
             }
         }
 
-        // 5. 任务列表圆角复选框（☐ / ☑）
+        // 5. 任务列表圆角复选框（☐ / ☑）：调用共享原语绘制
         if let Some((box_char, checked)) = dec.task_box {
-            // GTK4 TextLayout 在行首存在 invisible(true) 字符（如 `- ` / `> `）时，iter_location 按可见字符位置映射。
+            // GTK4 TextLayout 在行首存在 invisible(true) 字符（前导空白 + `- ` / `> `）时，iter_location 按可见字符位置映射。
             let hidden_before: usize = plan
                 .hidden_ranges
                 .iter()
@@ -281,35 +238,44 @@ pub(crate) fn draw_live_preview_overlay(
             let s_iter = buffer.iter_at_offset(vis_box_char as i32);
             let r_start = view.iter_location(&s_iter);
             if let Some((bx_ax, by_ax)) = buf_to_area(view, area, r_start.x(), r_start.y()) {
-                let glyph_h = f64::from(r_start.height().max(14));
-                let size = (glyph_h * 0.58).clamp(12.0, 14.5);
-                let x = bx_ax.round();
-                let y = (by_ax + (glyph_h - size) * 0.50).round();
-                let radius = (size * 0.24).clamp(2.6, 4.0);
-                if checked {
-                    set_source_rgba(cr, &checkbox_fill);
-                    rounded_rect(cr, x, y, size, size, radius);
-                    let _ = cr.fill();
-
-                    set_source_rgba(cr, &checkmark_color);
-                    cr.set_line_width((size * 0.135).clamp(1.6, 2.2));
-                    cr.set_line_cap(cairo::LineCap::Round);
-                    cr.set_line_join(cairo::LineJoin::Round);
-                    cr.move_to(x + size * 0.24, y + size * 0.52);
-                    cr.line_to(x + size * 0.44, y + size * 0.72);
-                    cr.line_to(x + size * 0.77, y + size * 0.30);
-                    let _ = cr.stroke();
-                } else {
-                    set_source_rgba(cr, &checkbox_border);
-                    cr.set_line_width(1.5);
-                    rounded_rect(cr, x + 0.75, y + 0.75, size - 1.5, size - 1.5, radius);
-                    let _ = cr.stroke();
-                }
+                draw_task_checkbox(
+                    cr,
+                    bx_ax,
+                    by_ax,
+                    f64::from(r_start.height()),
+                    checked,
+                    &marker_colors,
+                );
             }
         }
     }
 
     let _ = cr.restore();
+}
+
+fn line_matches_quote_kind(
+    buffer: &gtk4::TextBuffer,
+    runs: &[(usize, usize, u32)],
+    line_idx: usize,
+    want_callout: bool,
+) -> bool {
+    let Some(start_iter) = buffer.iter_at_line(line_idx as i32) else {
+        return false;
+    };
+    let (line_start, _, line_text) = line_text_without_newline(buffer, &start_iter);
+    if line_text.is_empty() {
+        return false;
+    }
+    let line_end = line_start + line_text.chars().count();
+    let line_runs = runs_for_line(runs, line_start, line_end);
+    let is_callout = line_runs
+        .iter()
+        .any(|&(_, _, m)| (m & (MASK_CALLOUT | MASK_CALLOUT_BLOCK)) != 0);
+    if want_callout {
+        is_callout
+    } else {
+        !is_callout && line_is_quote_like(buffer, runs, line_idx)
+    }
 }
 
 fn detect_preceding_callout_block(
@@ -408,28 +374,4 @@ fn buf_to_area(
     let (wx, wy) = view.buffer_to_window_coords(gtk4::TextWindowType::Widget, bx, by);
     let pt = view.compute_point(area, &graphene::Point::new(wx as f32, wy as f32))?;
     Some((f64::from(pt.x()), f64::from(pt.y())))
-}
-
-fn with_alpha(c: &gdk::RGBA, alpha: f32) -> gdk::RGBA {
-    gdk::RGBA::new(c.red(), c.green(), c.blue(), alpha.clamp(0.0, 1.0))
-}
-
-fn set_source_rgba(cr: &cairo::Context, c: &gdk::RGBA) {
-    cr.set_source_rgba(
-        f64::from(c.red()),
-        f64::from(c.green()),
-        f64::from(c.blue()),
-        f64::from(c.alpha()),
-    );
-}
-
-fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
-    let pi = std::f64::consts::PI;
-    cr.new_sub_path();
-    cr.arc(x + w - r, y + r, r, -pi * 0.5, 0.0);
-    cr.arc(x + w - r, y + h - r, r, 0.0, pi * 0.5);
-    cr.arc(x + r, y + h - r, r, pi * 0.5, pi);
-    cr.arc(x + r, y + r, r, pi, pi * 1.5);
-    cr.close_path();
 }

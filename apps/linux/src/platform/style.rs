@@ -74,7 +74,7 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-note-view {
-    line-height: 1.52;
+    line-height: 1.58;
     background-color: @view_bg_color;
     color: @view_fg_color;
 }
@@ -180,10 +180,10 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-live-block-math-card {
-    border-radius: 10px;
-    border: 1px solid alpha(currentColor, 0.08);
-    background-color: alpha(currentColor, 0.022);
-    padding: 6px 4px;
+    border-radius: 0px;
+    border: none;
+    background-color: transparent;
+    padding: 2px 0px;
 }
 
 .hortus-live-block-image-card {
@@ -268,10 +268,12 @@ const BASE_CSS: &str = r#"
     font-weight: 700;
 }
 
-.hortus-code-card {
+.hortus-code-card,
+.hortus-note-view .hortus-code-card {
     border-radius: 10px;
     border: 1px solid alpha(currentColor, 0.13);
     background-color: alpha(currentColor, 0.058);
+    line-height: 1.25;
 }
 
 .hortus-code-header {
@@ -306,12 +308,22 @@ const BASE_CSS: &str = r#"
     border: 1px solid alpha(currentColor, 0.11);
 }
 
+.hortus-code-tools-floating {
+    margin: 6px 8px 0px 0px;
+    padding: 1px 2px;
+    border-radius: 8px;
+    background-color: alpha(@view_bg_color, 0.86);
+    border: 1px solid alpha(currentColor, 0.11);
+}
+
 .hortus-code-scroll {
     background-color: transparent;
 }
 
 .hortus-code-view,
-.hortus-code-view text {
+.hortus-code-view text,
+.hortus-note-view .hortus-code-view,
+.hortus-note-view .hortus-code-view text {
     font-family: monospace;
     font-size: 0.94em;
     line-height: 1.45;
@@ -329,8 +341,14 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-reading-hr {
-    margin: 8px 0px;
-    opacity: 0.45;
+    min-height: 1px;
+    margin: 10px 0px;
+    background-color: alpha(currentColor, 0.20);
+    opacity: 1.0;
+}
+
+.hortus-reading-hr.hortus-reading-hr-hc {
+    background-color: alpha(currentColor, 0.42);
 }
 
 .hortus-notice {
@@ -613,7 +631,7 @@ fn format_font_css(font_size_px: f64) -> String {
     let code_px = (px * 0.94).max(11.0);
     let table_px = (px * 0.93).max(11.0);
     format!(
-        ".hortus-note-view, .hortus-reading-view, .hortus-embedded-reading-view {{ font-size: {px:.1}px; }}\n.hortus-code-view {{ font-size: {code_px:.1}px; }}\n.hortus-table-wrap {{ font-size: {table_px:.1}px; }}\n"
+        ".hortus-note-view, .hortus-reading-view, .hortus-embedded-reading-view {{ font-size: {px:.1}px; }}\n.hortus-code-view, .hortus-note-view .hortus-code-view {{ font-size: {code_px:.1}px; }}\n.hortus-table-wrap, .hortus-note-view .hortus-table-wrap {{ font-size: {table_px:.1}px; }}\n"
     )
 }
 
@@ -919,14 +937,20 @@ pub fn apply_tag_table_theme_with(
     }
     set_fg("callout", &p.callout_title);
     set_fg("task", &p.task);
-    if let Some(tag) = table.lookup("live_masked") {
-        // Pango 将 alpha == 0 视为未设置（回退为 100% 不透明），必须给非零极小 alpha 且对齐底色 RGB 才能真正隐形占位。
-        let masked_fg = if is_dark {
-            gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 0.002)
-        } else {
-            gdk::RGBA::new(1.0, 1.0, 1.0, 0.002)
-        };
-        tag.set_foreground_rgba(Some(&masked_fg));
+    // Pango 将 alpha == 0 视为未设置（回退为 100% 不透明），必须给非零极小 alpha 且对齐底色 RGB 才能真正隐形占位。
+    let masked_fg = if is_dark {
+        gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 0.002)
+    } else {
+        gdk::RGBA::new(1.0, 1.0, 1.0, 0.002)
+    };
+    for masked_name in [
+        "live_masked",
+        "reading_bullet_masked",
+        "reading_task_masked",
+    ] {
+        if let Some(tag) = table.lookup(masked_name) {
+            tag.set_foreground_rgba(Some(&masked_fg));
+        }
     }
     set_bg("find_match", &p.find_match_bg);
     set_bg("find_current", &p.find_current_bg);
@@ -944,7 +968,10 @@ pub fn create_tag_table_for_mode_with_font(
     embedded: bool,
 ) -> gtk4::TextTagTable {
     use crate::platform::typography::{
-        heading_metrics, reading_callout_margins, reading_quote_margins,
+        edit_bullet_letter_spacing_pango, edit_task_checked_letter_spacing_pango,
+        edit_task_unchecked_letter_spacing_pango, heading_metrics,
+        reading_bullet_letter_spacing_pango, reading_callout_margins, reading_quote_margins,
+        reading_task_letter_spacing_pango,
     };
 
     let table = gtk4::TextTagTable::new();
@@ -964,9 +991,9 @@ pub fn create_tag_table_for_mode_with_font(
             .scale(0.95)
             .build(),
     );
+    let (c_left, c_right, c_above, c_below) = reading_callout_margins(font_size, embedded);
+    let (q_left, q_above, q_below) = reading_quote_margins(font_size, embedded);
     if is_reading {
-        let (c_left, c_right, c_above, c_below) = reading_callout_margins(font_size, embedded);
-        let (q_left, q_above, q_below) = reading_quote_margins(font_size, embedded);
         table.add(
             &gtk4::TextTag::builder()
                 .name("callout_block")
@@ -985,9 +1012,26 @@ pub fn create_tag_table_for_mode_with_font(
                 .build(),
         );
     } else {
-        // 编辑态绝不在 TextTag 上设置绝对 left/right_margin，避免覆盖 TextView 的居中列宽。
-        table.add(&gtk4::TextTag::builder().name("callout_block").build());
-        table.add(&gtk4::TextTag::builder().name("quote_block").build());
+        // 编辑态使用 GTK4 原生 accumulative_margin(true) 在 TextView 居中 side_offset 上累加内缩，绝不覆盖居中列宽（F03）。
+        table.add(
+            &gtk4::TextTag::builder()
+                .name("callout_block")
+                .accumulative_margin(true)
+                .left_margin(c_left)
+                .right_margin(c_right)
+                .pixels_above_lines(c_above)
+                .pixels_below_lines(c_below)
+                .build(),
+        );
+        table.add(
+            &gtk4::TextTag::builder()
+                .name("quote_block")
+                .accumulative_margin(true)
+                .left_margin(q_left)
+                .pixels_above_lines(q_above)
+                .pixels_below_lines(q_below)
+                .build(),
+        );
     }
     table.add(&gtk4::TextTag::builder().name("quote").build());
     table.add(&gtk4::TextTag::builder().name("callout").weight(600).build());
@@ -1070,8 +1114,24 @@ pub fn create_tag_table_for_mode_with_font(
                 .invisible(true)
                 .build(),
         );
+        table.add(
+            &gtk4::TextTag::builder()
+                .name("reading_bullet_masked")
+                .strikethrough(false)
+                .underline(pango::Underline::None)
+                .letter_spacing(reading_bullet_letter_spacing_pango(font_size, embedded))
+                .build(),
+        );
+        table.add(
+            &gtk4::TextTag::builder()
+                .name("reading_task_masked")
+                .strikethrough(false)
+                .underline(pango::Underline::None)
+                .letter_spacing(reading_task_letter_spacing_pango(font_size, embedded))
+                .build(),
+        );
     } else {
-        // 实时预览专用标签：优先级低于 find_match / find_current，严禁设置 left/right_margin（F03）。
+        // 实时预览专用标签：优先级低于 find_match / find_current，严禁设置非累加 left/right_margin（F03）。
         table.add(
             &gtk4::TextTag::builder()
                 .name("live_hidden")
@@ -1084,6 +1144,24 @@ pub fn create_tag_table_for_mode_with_font(
                 .name("live_masked")
                 .strikethrough(false)
                 .underline(pango::Underline::None)
+                .build(),
+        );
+        table.add(
+            &gtk4::TextTag::builder()
+                .name("live_bullet_spacing")
+                .letter_spacing(edit_bullet_letter_spacing_pango(font_size))
+                .build(),
+        );
+        table.add(
+            &gtk4::TextTag::builder()
+                .name("live_task_unchecked_spacing")
+                .letter_spacing(edit_task_unchecked_letter_spacing_pango(font_size))
+                .build(),
+        );
+        table.add(
+            &gtk4::TextTag::builder()
+                .name("live_task_checked_spacing")
+                .letter_spacing(edit_task_checked_letter_spacing_pango(font_size))
                 .build(),
         );
     }
@@ -1239,14 +1317,30 @@ mod tests {
 
             let edit_callout = edit_tbl.lookup("callout_block").unwrap();
             let edit_quote = edit_tbl.lookup("quote_block").unwrap();
-            assert!(!edit_callout.property::<bool>("left-margin-set"));
-            assert!(!edit_callout.property::<bool>("right-margin-set"));
-            assert!(!edit_quote.property::<bool>("left-margin-set"));
-            assert!(!edit_quote.property::<bool>("right-margin-set"));
+            assert!(edit_callout.property::<bool>("left-margin-set"));
+            assert!(edit_callout.property::<bool>("right-margin-set"));
+            assert!(edit_callout.is_accumulative_margin());
+            assert_eq!(edit_callout.left_margin(), 16);
+            assert_eq!(edit_callout.right_margin(), 12);
+            assert!(edit_quote.property::<bool>("left-margin-set"));
+            assert!(edit_quote.is_accumulative_margin());
+            assert_eq!(edit_quote.left_margin(), 18);
             let edit_first = edit_tbl.lookup("first_line_no_top_pad").unwrap();
             assert!(!edit_first.property::<bool>("left-margin-set"));
             assert!(!edit_first.property::<bool>("right-margin-set"));
             assert!(edit_first.priority() > edit_tbl.lookup("h1").unwrap().priority());
+            // 升级 F03 护栏：编辑态全表凡启用 left/right_margin 的标签必须同时 accumulative_margin == true
+            edit_tbl.foreach(|tag| {
+                let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
+                if tag.property::<bool>("left-margin-set")
+                    || tag.property::<bool>("right-margin-set")
+                {
+                    assert!(
+                        tag.is_accumulative_margin(),
+                        "F03 violation: edit tag '{name}' set non-accumulative margin"
+                    );
+                }
+            });
         }
     }
 
