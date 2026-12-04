@@ -1,4 +1,4 @@
-//! 10 大 Mermaid 图型共用的统一视觉设计系统（极简现代技术文档风）。
+//! 13 大 Mermaid 图型共用的统一视觉设计系统（极简现代技术文档风）。
 //!
 //! 所有图型共享同一套画布表面、卡片边界与微浮层次、连线度量、
 //! 6 色协调 OKLCH 点缀色序及浅/深双主题独立对比度调校。
@@ -88,7 +88,7 @@ pub struct BadgeStyle {
     pub text: Color,
 }
 
-/// 跨 10 大图型的单一权威设计令牌。
+/// 跨 13 大图型的单一权威设计令牌。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DiagramTheme {
     pub theme: Theme,
@@ -874,6 +874,33 @@ impl DiagramTheme {
         let text = self.contrast_text(fill);
         (fill, stroke, text)
     }
+
+    /// 用户旅程分值（`0..=5`）对应的语义点缀色：高分翠绿、中分琥珀、低分玫红。
+    pub fn journey_score_accent(score: f64) -> Accent {
+        if score >= 4.0 {
+            Accent::Emerald
+        } else if score >= 2.5 {
+            Accent::Amber
+        } else {
+            Accent::Rose
+        }
+    }
+
+    /// 用户旅程分值对应的主点缀实心色（用于迷你分值条与情绪曲线点）。
+    pub fn journey_score_color(self, score: f64) -> Color {
+        let accent = Self::journey_score_accent(score);
+        let hue = accent.hue();
+        let warm = accent == Accent::Amber;
+        let l = if self.dark {
+            if warm { 0.72 } else { 0.66 }
+        } else if warm {
+            0.66
+        } else {
+            0.54
+        };
+        let c = if self.dark { 0.125 } else { 0.138 };
+        Color::oklch(l, c, hue)
+    }
 }
 
 fn push_bordered_pill(
@@ -934,5 +961,32 @@ pub fn top_rounded_rect_outline(r: Rect, radius: f64) -> Vec<Point> {
     // 底部直角
     points.push(Point { x: x + w, y: y + h });
     points.push(Point { x, y: y + h });
+    points
+}
+
+/// 顶部平直、底部双圆角的多边形轮廓，用于 `xychart-beta` 负值柱体。
+pub fn bottom_rounded_rect_outline(r: Rect, radius: f64) -> Vec<Point> {
+    let (x, y, w, h) = (r.x, r.y, r.width, r.height);
+    let radius = radius.max(0.0).min(w / 2.0).min(h);
+    let mut points = Vec::with_capacity(28);
+    // 顶部直角
+    points.push(Point { x, y });
+    points.push(Point { x: x + w, y });
+    // 右下圆角（0° -> 90°）
+    for step in 0..=12 {
+        let theta = (step as f64 * 7.5).to_radians();
+        points.push(Point {
+            x: x + w - radius + radius * theta.cos(),
+            y: y + h - radius + radius * theta.sin(),
+        });
+    }
+    // 左下圆角（90° -> 180°）
+    for step in 0..=12 {
+        let theta = (90.0 + step as f64 * 7.5).to_radians();
+        points.push(Point {
+            x: x + radius + radius * theta.cos(),
+            y: y + h - radius + radius * theta.sin(),
+        });
+    }
     points
 }

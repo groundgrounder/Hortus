@@ -136,6 +136,9 @@ pub enum Diagram {
     Timeline(crate::TimelineDiagram),
     Quadrant(crate::QuadrantDiagram),
     Gantt(crate::GanttDiagram),
+    GitGraph(crate::GitGraphDiagram),
+    XyChart(crate::XyChartDiagram),
+    Journey(crate::JourneyDiagram),
 }
 
 impl Graph {

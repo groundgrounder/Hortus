@@ -348,6 +348,15 @@ fn parse_diagram_relative(source: &str) -> Result<Diagram, DiagramError> {
     if crate::gantt::is_gantt_diagram(source) {
         return crate::gantt::parse(source).map(Diagram::Gantt);
     }
+    if crate::git_graph::is_git_graph_diagram(source) {
+        return crate::git_graph::parse(source).map(Diagram::GitGraph);
+    }
+    if crate::xy_chart::is_xy_chart_diagram(source) {
+        return crate::xy_chart::parse(source).map(Diagram::XyChart);
+    }
+    if crate::journey::is_journey_diagram(source) {
+        return crate::journey::parse(source).map(Diagram::Journey);
+    }
     if first.split_whitespace().next() == Some("sequenceDiagram") {
         return crate::sequence::parse_sequence(source).map(Diagram::Sequence);
     }
@@ -409,6 +418,9 @@ impl Diagram {
             Self::Timeline(timeline) => timeline.map_ranges(map),
             Self::Quadrant(quadrant) => quadrant.map_ranges(map),
             Self::Gantt(gantt) => gantt.map_ranges(map),
+            Self::GitGraph(git_graph) => git_graph.map_ranges(map),
+            Self::XyChart(xy_chart) => xy_chart.map_ranges(map),
+            Self::Journey(journey) => journey.map_ranges(map),
         }
     }
 }

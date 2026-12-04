@@ -275,11 +275,15 @@ fn render(
         Diagram::Class(_) | Diagram::Er(_) => Err(LayoutError(
             "class and ER diagrams are outside the graph matrix".into(),
         )),
-        Diagram::Pie(_) | Diagram::Timeline(_) | Diagram::Quadrant(_) | Diagram::Gantt(_) => {
-            Err(LayoutError(
-                "pie, timeline, quadrant, and gantt diagrams are outside the graph matrix".into(),
-            ))
-        }
+        Diagram::Pie(_)
+        | Diagram::Timeline(_)
+        | Diagram::Quadrant(_)
+        | Diagram::Gantt(_)
+        | Diagram::GitGraph(_)
+        | Diagram::XyChart(_)
+        | Diagram::Journey(_) => Err(LayoutError(
+            "non-flowchart diagrams are outside the graph matrix".into(),
+        )),
     }
     .map_err(|e| e.to_string())
 }

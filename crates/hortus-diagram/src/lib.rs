@@ -10,11 +10,15 @@ mod font;
 mod gantt;
 mod gantt_layout;
 mod geometry;
+mod git_graph;
+mod git_graph_layout;
 mod graph;
 mod graph_layout;
 mod graph_parser;
 mod graph_router;
 mod graph_state;
+mod journey;
+mod journey_layout;
 mod layout;
 mod parser;
 mod pie;
@@ -37,6 +41,8 @@ mod timeline_layout;
 mod uml;
 mod uml_parser;
 mod wikilink;
+mod xy_chart;
+mod xy_chart_layout;
 
 pub use class::{
     ClassDiagram, ClassMarker, ClassMember, ClassMemberKind, ClassNamespace, ClassNode, ClassNote,
@@ -51,12 +57,18 @@ pub use font::{
 };
 pub use gantt::{GanttDiagram, GanttSection, GanttStatus, GanttTask};
 pub use gantt_layout::layout_gantt;
+pub use git_graph::{
+    GitBranch, GitCommit, GitCommitKind, GitCommitType, GitDirection, GitGraphDiagram,
+};
+pub use git_graph_layout::layout_git_graph;
 pub use graph::{
     Connector, Diagram, Direction, Edge, EdgeLine, Graph, GraphContainer, GraphNode, GraphNodeKind,
     Marker, Shape, Style,
 };
 pub use graph_layout::{GraphMetrics, GraphScene, layout_graph};
 pub use graph_state::{EdgeAnchor, GraphAnchor, GraphViewport, PreviousGraph, ViewportAnchor};
+pub use journey::{JourneyDiagram, JourneySection, JourneyTask};
+pub use journey_layout::layout_journey;
 pub use layout::{LayoutError, LayoutOptions, layout, partition};
 pub use parser::{
     ClassStyle, DiagramError, MermaidBlock, Node, Tree, infer_diagram_header, mermaid_block,
@@ -81,3 +93,7 @@ pub use state_parser::is_state_diagram;
 pub use theme::{Accent, BadgeStyle, CardStyle, DiagramTheme};
 pub use timeline::{TimelineDiagram, TimelineEvent, TimelinePeriod, TimelineSection};
 pub use timeline_layout::layout_timeline;
+pub use xy_chart::{
+    XyChartDiagram, XyPoint, XySeries, XySeriesKind, XyXAxis, XyXAxisKind, XyYAxis,
+};
+pub use xy_chart_layout::layout_xy_chart;

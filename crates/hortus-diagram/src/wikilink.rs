@@ -206,6 +206,15 @@ mod tests {
             crate::Diagram::Gantt(gantt) => {
                 crate::layout_gantt(&gantt, &options, &mut fonts).unwrap()
             }
+            crate::Diagram::GitGraph(git) => {
+                crate::layout_git_graph(&git, &options, &mut fonts).unwrap()
+            }
+            crate::Diagram::XyChart(xy) => {
+                crate::layout_xy_chart(&xy, &options, &mut fonts).unwrap()
+            }
+            crate::Diagram::Journey(journey) => {
+                crate::layout_journey(&journey, &options, &mut fonts).unwrap()
+            }
         }
     }
 

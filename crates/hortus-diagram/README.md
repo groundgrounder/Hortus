@@ -6,7 +6,7 @@
 
 ## 支持图型
 
-支持 10 大主流 Mermaid 图型：
+支持 13 大主流 Mermaid 图型：
 
 - **mindmap / 树形 flowchart**：单根单上级树按正文宽度自动排为经典布局或响应式多栏，支持分支折叠记忆。
 - **一般 flowchart / graph**：支持 `TB`/`TD`/`BT`/`LR`/`RL`、常见节点形状、多种连线（`-->`、`---`、`-.->`、`==>`、`~~~` 隐形排序边）、边标签、顶层 `subgraph`、`classDef` / `style` 样式；嵌套 subgraph 返回 `UnsupportedConstruct`。
@@ -18,8 +18,11 @@
 - **timeline**：支持标题、多 `section`、单行与缩进续写多事件、`<br>` 换行，按可用宽度自适应多列折行或清爽纵向时间轴。
 - **quadrantChart**：支持标题、双端/单端坐标轴标签、1–4 象限名、数据点与尾部修饰符，内置密集点标签防重叠避让。
 - **gantt**：纯标准库日历与时间计算，支持多 `section`、`dateFormat`/`axisFormat`/`tickInterval`/`excludes`/`todayMarker`、`done`/`active`/`crit`/`milestone` 状态、时长与 `after` 依赖推算及循环依赖检测。
+- **gitGraph**：支持 `LR`/`TB`/`BT` 方向与可选标题、默认 `main` 分支、`commit`（`id`/`tag`/`type`）、`branch`（`order`）、`checkout`/`switch`、`merge`、`cherry-pick`，按可用宽度自动在水平泳道与纵向泳道间切换。
+- **xychart-beta / xychart**：支持分类轴与数值范围轴、自动刻度推算、单/多系列 `bar` 与 `line` 组合叠加、负值基线与图例，高密度类目自动双行错落防叠字。
+- **journey**：支持标题、多 `section`、任务评分（`0..=5`）与参与者列表，宽屏提供分阶段卡片与柔和情绪曲线，窄宽自动切换纵向卡片列表配迷你分值条。
 
-暂不支持的图型（如 `sankey-beta`、`gitGraph`）返回 `Unsupported`；语法错误返回带 UTF-8 字节范围的 `Syntax`。
+暂不支持的图型（如 `sankey-beta`、`kanban`）返回 `Unsupported`；语法错误返回带 UTF-8 字节范围的 `Syntax`。
 
 ## Rust API
 
@@ -37,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- 通用多图型入口为 `parse_diagram` / `parse_diagram_at`、`MermaidBlock::parse_diagram`，返回 `Diagram::Tree`、`Graph`、`Sequence`、`State`、`Class`、`Er`、`Pie`、`Timeline`、`Quadrant`、`Gantt`，分别交给 `layout()`、`layout_graph()`、`layout_sequence()`、`layout_state()`、`layout_class()`、`layout_er()`、`layout_pie()`、`layout_timeline()`、`layout_quadrant()`、`layout_gantt()`。
+- 通用多图型入口为 `parse_diagram` / `parse_diagram_at`、`MermaidBlock::parse_diagram`，返回 `Diagram::Tree`、`Graph`、`Sequence`、`State`、`Class`、`Er`、`Pie`、`Timeline`、`Quadrant`、`Gantt`、`GitGraph`、`XyChart`、`Journey`，分别交给 `layout()`、`layout_graph()`、`layout_sequence()`、`layout_state()`、`layout_class()`、`layout_er()`、`layout_pie()`、`layout_timeline()`、`layout_quadrant()`、`layout_gantt()`、`layout_git_graph()`、`layout_xy_chart()`、`layout_journey()`。
 - `LayoutOptions.width` 默认 700 px（含左右各 24 px 内边距），拒绝非有限数值或小于 120 px 的宽度；`previous`、`viewport` 用于编辑时局部保位，不进入解析缓存。
 - `Scene` 包含尺寸、sRGB 图元、文字基线度量、节点命中区域、结构指标；`hit_test` 返回节点 ID、源码字节范围。
 
