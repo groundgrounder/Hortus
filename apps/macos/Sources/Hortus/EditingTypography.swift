@@ -37,23 +37,25 @@ struct EditingTypography: Equatable, Sendable {
                 offset = NSMaxRange(line)
             }
         }
-        let mask = UInt32(65536 | 2048)
+        let mask: SourceStyleMask = [.fencedCode, .comment]
         var commentLines: [Int: [NSRange]] = [:]
         var index = 0
         while index < runs.count {
             let run = runs[index]
-            let kind = run.mask & mask
+            let kind = SourceStyleMask(rawValue: run.mask).intersection(mask)
             index += 1
-            guard kind != 0 else { continue }
+            guard !kind.isEmpty else { continue }
             var end = Int(run.start + run.length)
-            while index < runs.count, runs[index].mask & mask == kind, Int(runs[index].start) == end {
+            while index < runs.count,
+                  SourceStyleMask(rawValue: runs[index].mask).intersection(mask) == kind,
+                  Int(runs[index].start) == end {
                 end += Int(runs[index].length)
                 index += 1
             }
             let range = NSRange(location: Int(run.start), length: end - Int(run.start))
             guard end <= source.length, range.length > 0 else { continue }
             switch kind {
-            case 65536:
+            case .fencedCode:
                 let first = source.lineRange(for: NSRange(location: range.location, length: 0))
                 let last = source.lineRange(for: NSRange(location: end - 1, length: 0))
                 guard NSMaxRange(first) < last.location else { continue }
@@ -68,7 +70,7 @@ struct EditingTypography: Equatable, Sendable {
                 let body = NSRange(location: NSMaxRange(first), length: last.location - NSMaxRange(first))
                 guard !source.substring(with: body).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
                 blocks.append(Block(range: NSUnionRange(first, last), hidden: [first, last], properties: nil))
-            case 2048:
+            case .comment:
                 let comment = Self.commentRange(around: range, in: source)
                 let end = NSMaxRange(comment)
                 var current = source.lineRange(for: NSRange(location: comment.location, length: 0)).location
@@ -103,7 +105,7 @@ struct EditingTypography: Equatable, Sendable {
         for block in reading.blocks {
             for index in block.runRange {
                 let run = reading.run(at: index)
-                guard run.mask & 8192 != 0, run.length <= run.sourceLength else { continue }
+                guard SourceStyleMask(rawValue: run.mask).contains(.footnote), run.length <= run.sourceLength else { continue }
                 let start = Int(block.sourceStart + run.sourceStart)
                 let value = display.substring(with: NSRange(location: Int(block.displayStart + run.start), length: Int(run.length)))
                 footnotes[start] = Footnote(length: Int(run.sourceLength), display: value)

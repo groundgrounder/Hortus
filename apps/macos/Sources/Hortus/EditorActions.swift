@@ -236,7 +236,7 @@ extension DiagramTextView {
         if !isReading, openCollapsedTypography(at: event) { return }
         if !isReading, !compositionActive, event.modifierFlags.contains(.command),
            let position = knowledgeCharacter(at: event), let onCommandLink,
-           (sourceStyling?.mask(at: position) ?? 0) & (1 << 18) != 0 {
+           SourceStyleMask(rawValue: sourceStyling?.mask(at: position) ?? 0).contains(.wiki) {
             onCommandLink(position)
             return
         }

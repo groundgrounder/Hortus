@@ -14,8 +14,6 @@ enum AnchorInspection {
     static var phase = ""
     static var isActive: Bool { handle != nil }
 
-    /// 兼容仍返回非可选位置的旧检查入口。
-    static func sourceValue(_ value: Int) -> Int { value }
     static func sourceValue(_ value: Int?) -> Int { value ?? -1 }
 
     static func beginPhase(_ name: String) {
@@ -907,26 +905,11 @@ enum ReadingInspection {
                                                               previous: nil, viewport: [])
                 let scene = try DiagramScene(wire)
                 return ReferenceScene(ordinal: Int(block.ordinal), width: Double(scene.width),
-                                      height: Double(scene.height), signature: sceneSignature(scene))
+                                      height: Double(scene.height), signature: DiagramInspection.sceneSignature(scene))
             }
         }.value
         return scenes.map { ["ordinal": $0.ordinal, "width": $0.width,
                              "height": $0.height, "signature": $0.signature] }
-    }
-
-    /// 与 DiagramInspection 相同的场景指纹；引用渲染在后台完成，不能调用主线程方法。
-    private nonisolated static func sceneSignature(_ scene: DiagramScene) -> String {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        func mix(_ value: String) {
-            for byte in value.utf8 {
-                hash ^= UInt64(byte)
-                hash &*= 0x0000_0100_0000_01b3
-            }
-        }
-        mix(String(scene.width)); mix(String(scene.height))
-        for primitive in scene.primitives { mix(String(reflecting: primitive)) }
-        for hit in scene.hitRegions { mix(String(reflecting: hit)) }
-        return String(format: "%016llx", hash)
     }
 
     private static func diagramState(_ view: DiagramTextView, phase: String) -> [String: Any] {

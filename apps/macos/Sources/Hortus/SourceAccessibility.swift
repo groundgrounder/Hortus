@@ -8,10 +8,10 @@ extension DiagramTextView: @preconcurrency NSAccessibilityCustomRotorItemSearchD
         guard let storage = textStorage else { return nil }
         var headings: [(NSRange, Int)] = []
         sourceStyling?.overlapping(NSRange(location: 0, length: storage.length)) { run, range in
-            let mask = run.mask
-            guard mask >> 24 > 0, mask & 1 == 0 else { return }
+            let mask = SourceStyleMask(rawValue: run.mask)
+            guard mask.hasHeading, !mask.contains(.marker) else { return }
             let line = storage.mutableString.lineRange(for: range)
-            if headings.last?.0 != line { headings.append((line, Int(mask >> 24))) }
+            if headings.last?.0 != line { headings.append((line, mask.headingLevel)) }
         }
         let forward = parameters.searchDirection == .next
         let current = parameters.currentItem?.targetRange

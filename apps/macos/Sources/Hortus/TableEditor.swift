@@ -45,9 +45,31 @@ struct TableModel: Equatable, Sendable {
     var alignments: [TableColumnAlignment]
     /// 第 0 行为表头行，第 1... 行为数据行；每行单元格数严格等于 `alignments.count`。
     var rows: [[String]]
+    /// 每行超出表头列数的 GFM 尾部原始单元格，与 `rows` 一一对应；编辑可见单元格和序列化时原样保留。
+    var trailingCells: [[String]]
 
     var columnCount: Int { alignments.count }
     var rowCount: Int { rows.count }
+
+    init(
+        prefix: String,
+        lineEnding: String,
+        hasTrailingNewline: Bool,
+        alignments: [TableColumnAlignment],
+        rows: [[String]],
+        trailingCells: [[String]]? = nil
+    ) {
+        self.prefix = prefix
+        self.lineEnding = lineEnding
+        self.hasTrailingNewline = hasTrailingNewline
+        self.alignments = alignments
+        self.rows = rows
+        if let trailingCells, trailingCells.count == rows.count {
+            self.trailingCells = trailingCells
+        } else {
+            self.trailingCells = Array(repeating: [], count: rows.count)
+        }
+    }
 
     /// 复用 Rust `media.rs::source_width` 宽度口径：ASCII 计 1、组合音标计 0、CJK/全角等计 2。
     static func sourceWidth(_ text: String) -> Int {
@@ -272,16 +294,22 @@ struct TableModel: Equatable, Sendable {
             }
         }
 
-        func normalizeRow(_ cells: [String]) -> [String] {
-            if cells.count == columnCount { return cells }
-            if cells.count > columnCount { return Array(cells.prefix(columnCount)) }
-            return cells + Array(repeating: "", count: columnCount - cells.count)
+        func splitRow(_ cells: [String]) -> (visible: [String], trailing: [String]) {
+            if cells.count == columnCount { return (cells, []) }
+            if cells.count > columnCount {
+                return (Array(cells.prefix(columnCount)), Array(cells.dropFirst(columnCount)))
+            }
+            return (cells + Array(repeating: "", count: columnCount - cells.count), [])
         }
 
-        var rows: [[String]] = [normalizeRow(headerCells)]
+        let headerSplit = splitRow(headerCells)
+        var rows: [[String]] = [headerSplit.visible]
+        var trailingCells: [[String]] = [headerSplit.trailing]
         if parsedLines.count > 2 {
             for index in 2..<parsedLines.count {
-                rows.append(normalizeRow(parsedLines[index]))
+                let split = splitRow(parsedLines[index])
+                rows.append(split.visible)
+                trailingCells.append(split.trailing)
             }
         }
 
@@ -290,7 +318,8 @@ struct TableModel: Equatable, Sendable {
             lineEnding: lineEnding,
             hasTrailingNewline: hasTrailingNewline,
             alignments: alignments,
-            rows: rows
+            rows: rows,
+            trailingCells: trailingCells
         )
     }
 
@@ -308,7 +337,7 @@ struct TableModel: Equatable, Sendable {
         var lines: [String] = []
         lines.reserveCapacity(rows.count + 1)
 
-        func formatDataRow(_ row: [String]) -> String {
+        func formatDataRow(_ row: [String], trailing: [String]) -> String {
             var line = prefix
             line.append("|")
             for column in 0..<columnCount {
@@ -317,6 +346,11 @@ struct TableModel: Equatable, Sendable {
                 line.append(" ")
                 line.append(cell)
                 if pad > 0 { line.append(String(repeating: " ", count: pad)) }
+                line.append(" |")
+            }
+            for extra in trailing {
+                line.append(" ")
+                line.append(extra)
                 line.append(" |")
             }
             return line
@@ -337,11 +371,12 @@ struct TableModel: Equatable, Sendable {
             return line
         }
 
-        lines.append(formatDataRow(rows[0]))
+        lines.append(formatDataRow(rows[0], trailing: trailingCells.indices.contains(0) ? trailingCells[0] : []))
         lines.append(formatSeparatorRow())
         if rows.count > 1 {
             for rowIndex in 1..<rows.count {
-                lines.append(formatDataRow(rows[rowIndex]))
+                let trailing = trailingCells.indices.contains(rowIndex) ? trailingCells[rowIndex] : []
+                lines.append(formatDataRow(rows[rowIndex], trailing: trailing))
             }
         }
 
@@ -410,6 +445,7 @@ struct TableModel: Equatable, Sendable {
         guard canInsertRowAbove(row: coord.row) else { return nil }
         var copy = self
         copy.rows.insert(Array(repeating: "", count: columnCount), at: coord.row)
+        copy.trailingCells.insert([], at: coord.row)
         return (copy, TableCellCoord(row: coord.row, column: min(coord.column, columnCount - 1)))
     }
 
@@ -418,6 +454,7 @@ struct TableModel: Equatable, Sendable {
         var copy = self
         let targetRow = coord.row + 1
         copy.rows.insert(Array(repeating: "", count: columnCount), at: targetRow)
+        copy.trailingCells.insert([], at: targetRow)
         let targetCol = focusFirstColumn ? 0 : min(max(0, coord.column), columnCount - 1)
         return (copy, TableCellCoord(row: targetRow, column: targetCol))
     }
@@ -426,6 +463,9 @@ struct TableModel: Equatable, Sendable {
         guard canDeleteRow(row: coord.row) else { return nil }
         var copy = self
         copy.rows.remove(at: coord.row)
+        if copy.trailingCells.indices.contains(coord.row) {
+            copy.trailingCells.remove(at: coord.row)
+        }
         let targetRow = min(coord.row, copy.rows.count - 1)
         let targetCol = min(max(0, coord.column), columnCount - 1)
         return (copy, TableCellCoord(row: targetRow, column: targetCol))
@@ -574,10 +614,25 @@ final class TableCellEditorTextView: NSTextView {
         return ceil(max(used, lineHeight)) + textContainerInset.height * 2
     }
 
-    func finishComposition() {
-        guard hasMarkedText() else { return }
-        unmarkText()
-        inputContext?.discardMarkedText()
+    func finishComposition(discardMarked: Bool = false) {
+        let wasComposing = settingMarked || hasMarkedText()
+        if hasMarkedText() {
+            if discardMarked {
+                let marked = markedRange()
+                if marked.location != NSNotFound, marked.length > 0,
+                   let storage = textStorage,
+                   NSMaxRange(marked) <= storage.length {
+                    storage.replaceCharacters(in: marked, with: "")
+                    setSelectedRange(NSRange(location: min(marked.location, storage.length), length: 0))
+                }
+            }
+            unmarkText()
+            inputContext?.discardMarkedText()
+        }
+        if wasComposing {
+            settingMarked = false
+            onCompositionChange?(false)
+        }
     }
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
@@ -1052,6 +1107,13 @@ final class TableEditorController {
     var isComposing: Bool { isActive && cellEditor.isComposing }
     var activeMediaView: MediaView? { session?.mediaView }
     var activeProjectedRange: NSRange? { session?.mediaRange }
+    /// 当前活动单元格是否存在尚未写回外层文档存储的草稿或组合态输入。
+    var hasUncommittedDraft: Bool {
+        guard let current = session else { return false }
+        if cellEditor.isComposing { return true }
+        let (_, changed) = current.model.updatingCell(at: current.activeCell, rawValue: cellEditor.string)
+        return changed
+    }
 
     init(host: DiagramTextView) {
         self.host = host
@@ -1084,13 +1146,14 @@ final class TableEditorController {
               let index = host.mediaViews.firstIndex(where: { $0 === mediaView }),
               index < host.mediaBlocks.count else { return }
 
-        // 已在同一张表格内编辑时，先提交当前格再切换至目标格。
+        // 已在同一张表格内编辑时，先结束组合再提交当前格，随后切换至目标格。
         if let existing = session, existing.mediaView === mediaView {
             let target = existing.model.clamped(TableCellCoord(row: row, column: column))
             if target == existing.activeCell {
                 ensureCellEditorFocused()
                 return
             }
+            cellEditor.finishComposition(discardMarked: true)
             _ = commitCurrentCell()
             if var updated = session {
                 let clamped = updated.model.clamped(TableCellCoord(row: row, column: column))
@@ -1260,6 +1323,17 @@ final class TableEditorController {
         _ = commitCurrentCell()
     }
 
+    /// 供关闭、退出、切态及外部热刷新前安全落入格内草稿；可选先结束并丢弃未确认 IME 组合输入。
+    @discardableResult
+    func commitDraftBeforePersistence(finishComposition: Bool = true) -> Bool {
+        guard isActive else { return false }
+        if cellEditor.isComposing {
+            guard finishComposition else { return false }
+            cellEditor.finishComposition(discardMarked: true)
+        }
+        return commitCurrentCell()
+    }
+
     private func applyModelChange(
         _ nextModel: TableModel,
         nextFocus: TableCellCoord,
@@ -1352,6 +1426,7 @@ final class TableEditorController {
         if remountEditor {
             mountCellEditor(selectAll: selectAllOnRemount)
         } else {
+            current.mediaView?.syncSizeFromTableCanvas(notifySizeChange: true)
             actionBar.update(model: nextModel, activeCell: current.activeCell)
             repositionActionBar()
         }
@@ -1487,6 +1562,7 @@ final class TableEditorController {
             editRawSource()
             return
         }
+        cellEditor.finishComposition(discardMarked: true)
         _ = commitCurrentCell()
         guard let current = session else { return }
         let coord = current.activeCell
@@ -1536,6 +1612,7 @@ final class TableEditorController {
     }
 
     func editRawSource() {
+        cellEditor.finishComposition(discardMarked: true)
         _ = commitCurrentCell()
         guard let current = session else { return }
         let start = current.mediaRange.location
@@ -1674,6 +1751,7 @@ final class TableEditorController {
                 let wasFocused = host?.window?.firstResponder === cellEditor
                 isTransitioningCell = true
                 cellEditor.suppressResignNotification = true
+                cellEditor.finishComposition(discardMarked: true)
                 mediaView.applyOptimisticTable(model: reparsed, activeCell: current.activeCell)
                 cellEditor.loadContent(reparsed.cellSource(at: current.activeCell), selectAll: false)
                 if let canvas = mediaView.tableCanvas {
@@ -1701,8 +1779,18 @@ final class TableEditorController {
         let wasFocused = host.window?.firstResponder === cellEditor
         current.mediaView = mediaView
         current.mediaRange = mediaRange
-        if let located = TableModel.fullSourceRange(in: storage.string as NSString, mediaRange: mediaRange) {
+        if !cellEditor.isComposing {
+            guard let parsed = TableModel.locateAndParse(in: storage.string as NSString, mediaRange: mediaRange) else {
+                endSession(commit: false, moveCaretTo: nil, restoreFocus: false)
+                return
+            }
+            current.fullRange = parsed.fullRange
+            current.model = parsed.model
+        } else if let located = TableModel.fullSourceRange(in: storage.string as NSString, mediaRange: mediaRange) {
             current.fullRange = located.range
+        } else {
+            endSession(commit: false, moveCaretTo: nil, restoreFocus: false)
+            return
         }
         current.activeCell = current.model.clamped(current.activeCell)
         session = current
@@ -1751,8 +1839,8 @@ final class TableEditorController {
 
     func endSession(commit: Bool, moveCaretTo caret: Int?, restoreFocus: Bool) {
         guard let current = session else { return }
+        cellEditor.finishComposition(discardMarked: true)
         if commit {
-            cellEditor.finishComposition()
             _ = commitCurrentCell()
         }
         let mediaView = session?.mediaView ?? current.mediaView
@@ -1765,7 +1853,7 @@ final class TableEditorController {
         cellEditor.localUndoManager.removeAllActions()
         actionBar.isHidden = true
         mediaView?.tableCanvas?.setActiveEditingCell(nil, minimumRowHeight: nil)
-        mediaView?.syncSizeFromTableCanvas()
+        mediaView?.syncSizeFromTableCanvas(notifySizeChange: true)
         cellEditor.suppressResignNotification = false
         isTransitioningCell = false
 
@@ -1797,7 +1885,7 @@ final class TableEditorController {
         session?.mediaView?.tableCanvas?.setActiveEditingCell(nil, minimumRowHeight: nil)
         session = nil
         cellEditor.suppressResignNotification = true
-        cellEditor.finishComposition()
+        cellEditor.finishComposition(discardMarked: true)
         cellEditor.isHidden = true
         cellEditor.removeFromSuperview()
         cellEditor.localUndoManager.removeAllActions()

@@ -85,6 +85,12 @@ actor EmbedRenderer {
         vaultVersions.removeAll(keepingCapacity: false)
     }
 
+    /// 驱逐指定嵌入键对应的缓存项，供内嵌图片/子文档热刷新时强制重新准备。
+    func invalidate(key: EmbedRequest.ReuseKey) {
+        cache.removeValue(forKey: key)
+        order.removeAll { $0 == key }
+    }
+
     /// 驱逐包含失败媒体（如缺失图片或嵌套嵌入）的缓存项，以便外部补齐附件后重新准备。
     func invalidateFailedMedia() {
         let failed = order.filter { key in
@@ -210,220 +216,16 @@ actor EmbedRenderer {
     }
 }
 
-/// 嵌入卡片中失败图源码回退框的滚动容器：内容未竖向溢出或已在顶/底边界继续滚动时，整场手势透传给外层文档。
+/// 嵌入卡片中失败图源码回退框的滚动容器：复用共享 `AxisLockedScrollView(.vertical)`，
+/// 内容未竖向溢出或已在顶/底边界继续滚动时整场手势透传给外层文档。
 @MainActor
-final class EmbeddedFallbackScrollView: NSScrollView {
-    private enum Route { case undecided, outer, inner }
-    private static let momentumContinuityWindow: TimeInterval = 0.25
-
-    private var activeGesture: Route?
-    private var lastTouchRoute: Route?
-    private var lastTouchEndedTimestamp: TimeInterval?
-    private var activeMomentum: Route?
-    private var lastMomentumTimestamp: TimeInterval?
-    private var pendingEvents: [NSEvent] = []
-
-    private var canScrollVertically: Bool {
-        guard let docHeight = documentView?.bounds.height else { return false }
-        return docHeight > contentView.bounds.height + 0.5
+final class EmbeddedFallbackScrollView: AxisLockedScrollView {
+    init(frame frameRect: NSRect = .zero) {
+        super.init(axis: .vertical, frame: frameRect)
     }
 
-    private func shouldForwardVertically(deltaY: CGFloat) -> Bool {
-        guard canScrollVertically else { return true }
-        guard let docHeight = documentView?.bounds.height else { return true }
-        let originY = contentView.bounds.origin.y
-        let maxY = max(0, docHeight - contentView.bounds.height)
-        let atTopEdge = originY <= 0.5 && deltaY > 0
-        let atBottomEdge = originY >= maxY - 0.5 && deltaY < 0
-        return atTopEdge || atBottomEdge
-    }
-
-    private func isWithinWindow(_ previous: TimeInterval?, now: TimeInterval) -> Bool {
-        guard let previous else { return false }
-        let dt = now - previous
-        return dt >= 0 && dt <= Self.momentumContinuityWindow
-    }
-
-    private func validLastTouchRoute(at timestamp: TimeInterval) -> Route? {
-        guard let route = lastTouchRoute, isWithinWindow(lastTouchEndedTimestamp, now: timestamp) else {
-            return nil
-        }
-        return route
-    }
-
-    private func validActiveMomentum(at timestamp: TimeInterval) -> Route? {
-        guard let route = activeMomentum, isWithinWindow(lastMomentumTimestamp, now: timestamp) else {
-            return nil
-        }
-        return route
-    }
-
-    private func resetAll() {
-        activeGesture = nil
-        lastTouchRoute = nil
-        lastTouchEndedTimestamp = nil
-        activeMomentum = nil
-        lastMomentumTimestamp = nil
-        pendingEvents.removeAll(keepingCapacity: true)
-    }
-
-    private func dispatch(_ event: NSEvent, to route: Route) {
-        switch route {
-        case .outer, .undecided: nextResponder?.scrollWheel(with: event)
-        case .inner: super.scrollWheel(with: event)
-        }
-    }
-
-    private func commitPending(to route: Route, terminal: Bool, timestamp: TimeInterval) {
-        let buffered = pendingEvents
-        pendingEvents.removeAll(keepingCapacity: true)
-        activeGesture = terminal ? nil : route
-        lastTouchRoute = route
-        lastTouchEndedTimestamp = terminal ? timestamp : nil
-        for bufferedEvent in buffered { dispatch(bufferedEvent, to: route) }
-    }
-
-    override func scrollWheel(with event: NSEvent) {
-        if !canScrollVertically {
-            resetAll()
-            nextResponder?.scrollWheel(with: event)
-            return
-        }
-        let phase = event.phase
-        let momentum = event.momentumPhase
-        let dy = event.scrollingDeltaY
-        if phase.isEmpty && momentum.isEmpty {
-            resetAll()
-            dispatch(event, to: shouldForwardVertically(deltaY: dy) ? .outer : .inner)
-            return
-        }
-        if !phase.isEmpty {
-            if phase.contains(.mayBegin) {
-                resetAll()
-                activeGesture = .undecided
-                pendingEvents.append(event)
-                return
-            }
-            if phase.contains(.began) {
-                if activeGesture != .undecided {
-                    resetAll()
-                    activeGesture = .undecided
-                }
-                pendingEvents.append(event)
-                if dy != 0 {
-                    commitPending(
-                        to: shouldForwardVertically(deltaY: dy) ? .outer : .inner,
-                        terminal: false,
-                        timestamp: event.timestamp
-                    )
-                }
-                return
-            }
-            if phase.contains(.ended) || phase.contains(.cancelled) {
-                let isCancelled = phase.contains(.cancelled)
-                switch activeGesture {
-                case .undecided:
-                    if isCancelled || dy == 0 {
-                        resetAll()
-                    } else {
-                        pendingEvents.append(event)
-                        commitPending(
-                            to: shouldForwardVertically(deltaY: dy) ? .outer : .inner,
-                            terminal: true,
-                            timestamp: event.timestamp
-                        )
-                    }
-                case .outer:
-                    activeGesture = nil
-                    if isCancelled {
-                        lastTouchRoute = nil
-                        lastTouchEndedTimestamp = nil
-                    } else {
-                        lastTouchRoute = .outer
-                        lastTouchEndedTimestamp = event.timestamp
-                    }
-                    nextResponder?.scrollWheel(with: event)
-                case .inner:
-                    activeGesture = nil
-                    if isCancelled {
-                        lastTouchRoute = nil
-                        lastTouchEndedTimestamp = nil
-                    } else {
-                        lastTouchRoute = .inner
-                        lastTouchEndedTimestamp = event.timestamp
-                    }
-                    super.scrollWheel(with: event)
-                case nil:
-                    if isCancelled {
-                        let route = validLastTouchRoute(at: event.timestamp) ?? .outer
-                        lastTouchRoute = nil
-                        lastTouchEndedTimestamp = nil
-                        dispatch(event, to: route)
-                    } else if let route = validLastTouchRoute(at: event.timestamp) {
-                        lastTouchEndedTimestamp = event.timestamp
-                        dispatch(event, to: route)
-                    } else {
-                        lastTouchRoute = nil
-                        lastTouchEndedTimestamp = nil
-                        dispatch(event, to: .outer)
-                    }
-                }
-                return
-            }
-            if activeGesture == nil {
-                resetAll()
-                activeGesture = .undecided
-            }
-            switch activeGesture {
-            case .undecided:
-                pendingEvents.append(event)
-                if dy != 0 {
-                    commitPending(
-                        to: shouldForwardVertically(deltaY: dy) ? .outer : .inner,
-                        terminal: false,
-                        timestamp: event.timestamp
-                    )
-                }
-            case .outer: nextResponder?.scrollWheel(with: event)
-            case .inner: super.scrollWheel(with: event)
-            case nil: nextResponder?.scrollWheel(with: event)
-            }
-            return
-        }
-        // 惯性动量阶段：仅在时间窗内承接刚结束于本视图的接触手势；外部竖向惯性滑入一律透传给外层文档。
-        if momentum.contains(.began) {
-            let route = validLastTouchRoute(at: event.timestamp) ?? .outer
-            lastTouchRoute = nil
-            lastTouchEndedTimestamp = nil
-            activeMomentum = route
-            lastMomentumTimestamp = event.timestamp
-            dispatch(event, to: route)
-            return
-        }
-        if momentum.contains(.ended) || momentum.contains(.cancelled) {
-            let route = validActiveMomentum(at: event.timestamp)
-                ?? validLastTouchRoute(at: event.timestamp)
-                ?? .outer
-            activeMomentum = nil
-            lastMomentumTimestamp = nil
-            lastTouchRoute = nil
-            lastTouchEndedTimestamp = nil
-            dispatch(event, to: route)
-            return
-        }
-        let route: Route
-        if let active = validActiveMomentum(at: event.timestamp) {
-            route = active
-        } else {
-            activeMomentum = nil
-            lastMomentumTimestamp = nil
-            lastTouchRoute = nil
-            lastTouchEndedTimestamp = nil
-            route = .outer
-        }
-        activeMomentum = route
-        lastMomentumTimestamp = event.timestamp
-        dispatch(event, to: route)
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
     }
 }
 
@@ -502,12 +304,16 @@ final class EmbeddedNoteView: NSView {
 
     func reload() {
         cancel()
-        load()
+        load(invalidateCache: true)
     }
 
-    private func load() {
+    private func load(invalidateCache: Bool = false) {
+        let reuseKey = request.reuseKey
         task = Task { [weak self] in
             guard let self else { return }
+            if invalidateCache {
+                await EmbedRenderer.shared.invalidate(key: reuseKey)
+            }
             let prepared = await EmbedRenderer.shared.prepare(request)
             guard !Task.isCancelled, let prepared else {
                 if !Task.isCancelled { showMessage(L10n.string("Embedded note could not be read")) }
@@ -527,15 +333,17 @@ final class EmbeddedNoteView: NSView {
         setAccessibilityLabel(cardAccessibilityLabel)
         switch prepared.info.kind {
         case "note":
+            diagram = nil
+            diagramView = nil
             let reading = EmbeddedReadingView(prepared: prepared, request: request)
             reading.onOpenLink = { [weak self] path, heading in self?.onOpenLink?(path, heading) }
             reading.onShowTag = { [weak self] tag in self?.onShowTag?(tag) }
+            reading.onReload = { [weak self] in self?.reload() }
             reading.onSizeChange = { [weak self, weak reading] height in
                 guard let reading else { return }
                 self?.setBody(reading, height: height)
             }
-            body = reading
-            addSubview(reading)
+            setBody(reading, height: 24)
             reading.start()
         case "diagram":
             if let diagram = prepared.diagrams.first, let scene = diagram.prepared {
@@ -555,18 +363,16 @@ final class EmbeddedNoteView: NSView {
                 }
                 self.diagram = diagram
                 diagramView = view
-                body = view
-                addSubview(view)
                 setBody(view, height: scene.scene.height)
                 if abs(scene.scene.width - EmbedRequest.bodyWidth(bounds.width)) > 0.5 {
                     rerenderDiagram()
                 }
             } else {
+                diagram = nil
+                diagramView = nil
                 let fallback = sourceFallback(prepared.info.content,
                                               reason: prepared.diagrams.first?.reason ?? "")
-                body = fallback
-                addSubview(fallback)
-                setBody(fallback, height: min(max(fallback.intrinsicContentSize.height, 44), 420))
+                setBody(fallback.scroll, height: fallback.height)
                 message.isHidden = true
             }
             if let path = prepared.info.resolvedPath { titleButton.toolTip = path }
@@ -620,8 +426,9 @@ final class EmbeddedNoteView: NSView {
         setBody(nil, height: 30)
     }
 
-    private func sourceFallback(_ source: String, reason: String) -> NSScrollView {
-        let scroll = EmbeddedFallbackScrollView()
+    private func sourceFallback(_ source: String, reason: String) -> (scroll: NSScrollView, height: CGFloat) {
+        let bodyWidth = max(120, EmbedRequest.bodyWidth(bounds.width > 1 ? bounds.width : preferredSize.width))
+        let scroll = EmbeddedFallbackScrollView(frame: CGRect(x: 0, y: 0, width: bodyWidth, height: 44))
         scroll.borderType = .noBorder
         scroll.drawsBackground = false
         scroll.contentView.drawsBackground = false
@@ -629,21 +436,44 @@ final class EmbeddedNoteView: NSView {
         scroll.autohidesScrollers = true
         scroll.hasHorizontalScroller = false
         scroll.horizontalScrollElasticity = .none
-        let text = NSTextView()
+        let text = NSTextView(frame: CGRect(x: 0, y: 0, width: bodyWidth, height: 44))
         text.isEditable = false
         text.isSelectable = true
         text.drawsBackground = false
+        text.isHorizontallyResizable = false
+        text.isVerticallyResizable = true
+        text.autoresizingMask = [.width]
+        text.minSize = NSSize(width: 0, height: 0)
+        text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        text.string = reason.isEmpty ? source : L10n.string("Diagram could not be rendered") + "\n" + reason + "\n\n" + source
         text.textContainerInset = NSSize(width: 6, height: 4)
+        if let container = text.textContainer {
+            container.widthTracksTextView = true
+            container.containerSize = NSSize(width: max(40, bodyWidth - text.textContainerInset.width * 2),
+                                             height: .greatestFiniteMagnitude)
+        }
+        text.string = reason.isEmpty ? source : L10n.string("Diagram could not be rendered") + "\n" + reason + "\n\n" + source
+        var computedHeight: CGFloat = 44
+        if let layoutManager = text.layoutManager, let container = text.textContainer {
+            layoutManager.ensureLayout(for: container)
+            let used = layoutManager.usedRect(for: container)
+            computedHeight = ceil(used.height + text.textContainerInset.height * 2 + 4)
+        }
+        let clampedHeight = min(max(computedHeight, 44), 420)
+        text.frame = CGRect(x: 0, y: 0, width: bodyWidth, height: max(clampedHeight, computedHeight))
+        scroll.frame = CGRect(x: 0, y: 0, width: bodyWidth, height: clampedHeight)
         scroll.documentView = text
-        return scroll
+        return (scroll, clampedHeight)
     }
 
     private func setBody(_ view: NSView?, height: CGFloat) {
         if body !== view {
+            (body as? EmbeddedReadingView)?.cancel()
             body?.removeFromSuperview()
             body = view
+            if let view, view.superview !== self {
+                addSubview(view)
+            }
         }
         let bodyHeight = max(24, height)
         message.isHidden = view != nil
@@ -739,6 +569,7 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     var onOpenLink: ((String, String?) -> Void)?
     var onShowTag: ((String) -> Void)?
     var onSizeChange: ((CGFloat) -> Void)?
+    var onReload: (() -> Void)?
     private var width: CGFloat
     private var displayRanges: [NSRange] = []
     private var fallbackBlocks: Set<Int> = []
@@ -849,7 +680,7 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     func cancel() {
         diagramTasks.values.forEach { $0.cancel() }
         diagramTasks.removeAll()
-        for media in textView.mediaViews { media.detach() }
+        textView.tearDownForRemoval()
     }
 
     var hasMissingImageMedia: Bool {
@@ -918,7 +749,7 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     private func installEmbedCard(_ item: NoteMedia, media: MediaView) {
         guard item.prepared.block.imageWiki, item.prepared.reason.hasPrefix("embed."),
               let path = prepared.info.resolvedPath,
-              let offset = sourceUTF16(byte: Int(item.prepared.block.sourceStart)),
+              let offset = MacTextUtilities.utf16Offset(byte: Int(item.prepared.block.sourceStart), in: prepared.info.content),
               let link = prepared.info.links.first(where: {
                   $0.embed && !$0.attachment && !$0.inDiagram
                       && UInt64(offset) >= $0.startUtf16 && UInt64(offset) < $0.startUtf16 + $0.lengthUtf16
@@ -943,15 +774,15 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
         media.installEmbed(card)
     }
 
-    private func sourceUTF16(byte: Int) -> Int? {
-        guard byte >= 0, byte <= prepared.info.content.utf8.count else { return nil }
-        let utf8 = prepared.info.content.utf8
-        guard let end = utf8.index(utf8.startIndex, offsetBy: byte, limitedBy: utf8.endIndex) else { return nil }
-        return String(decoding: utf8[utf8.startIndex..<end], as: UTF8.self).utf16.count
-    }
-
     private func reload() {
-        onSizeChange?(reportedHeight)
+        if let onReload {
+            onReload()
+        } else {
+            installAttachments()
+            textView.needsLayout = true
+            textView.layoutSubtreeIfNeeded()
+            sizeChanged()
+        }
     }
 
     private func sizeChanged() {
@@ -992,15 +823,15 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
 
     private func activate(at position: Int) {
         guard let source = sourcePosition(at: position) else { return }
-        let mask = styling.mask(at: position)
-        if mask & (1 << 18) != 0, let link = prepared.info.links.first(where: {
+        let mask = SourceStyleMask(rawValue: styling.mask(at: position))
+        if mask.contains(.wiki), let link = prepared.info.links.first(where: {
             !$0.inDiagram && !$0.attachment && UInt64(source) >= $0.startUtf16
                 && UInt64(source) < $0.startUtf16 + $0.lengthUtf16
         }), let path = link.resolvedPath {
             onOpenLink?(path, link.heading)
             return
         }
-        if mask & 512 != 0, let tag = prepared.info.tags.first(where: {
+        if mask.contains(.tag), let tag = prepared.info.tags.first(where: {
             UInt64(source) >= $0.startUtf16 && UInt64(source) < $0.startUtf16 + $0.lengthUtf16
         }) {
             onShowTag?(tag.tag)

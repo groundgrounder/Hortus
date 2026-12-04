@@ -25,14 +25,15 @@ enum MacTypography {
 
     /// 标题原生系统字体（保持系统无衬线字体与浅/深配色，不改 apps/apple）。
     static func headingFont(for mask: UInt32, fontSize: Double) -> NSFont? {
-        let heading = Int(mask >> 24)
+        let styleMask = SourceStyleMask(rawValue: mask)
+        let heading = styleMask.headingLevel
         guard heading > 0 else { return nil }
         let size = fontSize * headingScale(level: heading)
-        let code = (mask & 48) != 0
+        let code = styleMask.containsAny(.code)
         let weight: NSFont.Weight
         if code {
             weight = .regular
-        } else if heading <= 2 || (mask & 2) != 0 {
+        } else if heading <= 2 || styleMask.contains(.strong) {
             weight = .bold
         } else {
             weight = .semibold
@@ -40,7 +41,7 @@ enum MacTypography {
         var font = code
             ? NSFont.monospacedSystemFont(ofSize: size, weight: weight)
             : NSFont.systemFont(ofSize: size, weight: weight)
-        if mask & 4 != 0 {
+        if styleMask.contains(.emphasis) {
             font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
         }
         return font
@@ -119,10 +120,11 @@ enum MacTypography {
     }
 
     static func paragraphStyle(for mask: UInt32, fontSize: Double) -> NSMutableParagraphStyle {
-        let heading = Int(mask >> 24)
-        let isCodeBlock = (mask & (32 | 65536)) != 0
-        let isFrontmatter = (mask & 16384) != 0
-        let isRule = (mask & 32768) != 0
+        let styleMask = SourceStyleMask(rawValue: mask)
+        let heading = styleMask.headingLevel
+        let isCodeBlock = styleMask.containsAny(.codeOrFenced)
+        let isFrontmatter = styleMask.contains(.frontmatter)
+        let isRule = styleMask.contains(.rule)
         let paragraph = NSMutableParagraphStyle()
         if heading > 0 {
             paragraph.lineSpacing = headingLineSpacing(level: heading, fontSize: fontSize)
@@ -482,14 +484,15 @@ enum MacTypography {
             paragraphMask |= run.mask
         }
         let isFirstParagraph = range.location == 0
-        let headingLevel = Int(paragraphMask >> 24)
-        let isQuote = (paragraphMask & (64 | 4096)) != 0
+        let styleMask = SourceStyleMask(rawValue: paragraphMask)
+        let headingLevel = styleMask.headingLevel
+        let isQuote = styleMask.containsAny(.quoteOrCallout)
         let quoteLeftIndent = isQuote ? quoteIndent(fontSize: fontSize) : 0
-        if paragraphMask & (32 | 16384 | 4096) == 0,
+        if !styleMask.containsAny([.codeBlock, .frontmatter, .callout]),
            raw.character(at: 0) == 0x2060 || isQuote,
            let documentText, NSMaxRange(range) <= documentText.length {
             let rawLine = documentText.substring(with: range)
-            if rawLine.contains(">"), rawLine.allSatisfy({ $0 == ">" || $0.isWhitespace }) {
+            if MacTextUtilities.isEmptyQuoteLine(rawLine) {
                 let updated = NSMutableAttributedString(attributedString: source)
                 updated.addAttributes([.font: NSFont.systemFont(ofSize: fontSize), .paragraphStyle: NSParagraphStyle.default],
                                       range: NSRange(location: 0, length: updated.length))
@@ -515,7 +518,7 @@ enum MacTypography {
         }
 
         // 代码块、Frontmatter、水平分隔线不套用列表悬挂缩进或引用文字缩进。
-        guard (paragraphMask & (32 | 65536 | 16384 | 32768)) == 0 else {
+        guard !styleMask.containsAny(.blockCodeOrMeta) else {
             return source
         }
 
@@ -853,10 +856,26 @@ final class SourceStyling {
     private(set) var isReading = false
     private var typographyRevision: UInt64?
     private var unresolved: [NSRange] = []
+    private struct CachedFootnoteSpan: Equatable {
+        let length: Int
+        let text: String
+    }
+    private struct CachedFootnoteMapping {
+        let spanIndex: Int
+        let intraOffset: Int
+        let sourceText: String
+        let footnote: EditingTypography.Footnote
+    }
+    private var cachedFootnoteSpans: [CachedFootnoteSpan]?
+    private var cachedFootnoteMappings: [CachedFootnoteMapping] = []
+    #if DEBUG
+    private(set) var readingModelRequestsForFootnotes = 0
+    #endif
 
     func reset() {
         generation += 1; task?.cancel(); task = nil
         typographyRevision = nil; unresolved = []
+        cachedFootnoteSpans = nil; cachedFootnoteMappings = []
         runs = []; revision = .max; force = true; requiresFullInvalidation = true; again = false; pending = false
         openedAt = ProcessInfo.processInfo.systemUptime
         openMilliseconds = 0
@@ -897,32 +916,128 @@ final class SourceStyling {
                        view.sourceUTF16Length > 0 || styles.runs.isEmpty {
                         lastCoreMilliseconds = styles.coreMilliseconds; lastFFIMilliseconds = styles.ffiMilliseconds
                         let applyStart = ProcessInfo.processInfo.systemUptime
-                        view.editingCoordinator?.willApplyStyles()
-                        let invalidated = apply(styles.runs, to: view)
+                        let invalidated: Bool = {
+                            view.editingCoordinator?.willApplyStyles()
+                            defer { view.editingCoordinator?.didApplyStyles(markInitialReady: false) }
+                            return apply(styles.runs, to: view)
+                        }()
                         revision = styles.revision
                         if view.isLivePreviewDocument, typographyRevision != styles.revision {
                             let semanticRuns = runs
+                            let storageText = view.textStorage?.string
                             let beginsWithPropertiesFence = view.textStorage.map {
                                 $0.length >= 4 && $0.mutableString.substring(to: 3) == "---"
                             } ?? false
+                            let hasFootnotes = semanticRuns.contains(where: { SourceStyleMask(rawValue: $0.mask).contains(.footnote) })
                             let needsAnalysis = beginsWithPropertiesFence
-                                || semanticRuns.contains(where: { $0.mask & (65536 | 16384 | 8192 | 2048) != 0 })
-                            let analyzed = needsAnalysis ? try await document.io.perform { session in
-                                guard let text = try session.initial().text else { return EditingTypography() }
-                                let reading = semanticRuns.contains(where: { $0.mask & 8192 != 0 })
-                                    ? try ReadingViewModel(session.readingModelSince(since: .max)) : nil
-                                return EditingTypography(text: text, runs: semanticRuns, reading: reading)
-                            } : EditingTypography()
-                            guard token == generation, !Task.isCancelled else { return }
+                                || hasFootnotes
+                                || semanticRuns.contains(where: { SourceStyleMask(rawValue: $0.mask).containsAny([.fencedCode, .frontmatter, .comment]) })
+                            let analyzed: EditingTypography
+                            if !needsAnalysis {
+                                cachedFootnoteSpans = nil
+                                cachedFootnoteMappings = []
+                                analyzed = EditingTypography()
+                            } else if let localText = storageText,
+                                      (localText as NSString).length == view.sourceUTF16Length,
+                                      !hasFootnotes {
+                                // 热路径：无脚注时直接复用当前 textStorage.string，无需跨文档队列复制全文。
+                                cachedFootnoteSpans = nil
+                                cachedFootnoteMappings = []
+                                analyzed = EditingTypography(text: localText, runs: semanticRuns, reading: nil)
+                            } else if let localText = storageText,
+                                      (localText as NSString).length == view.sourceUTF16Length,
+                                      hasFootnotes,
+                                      let spans = Self.extractFootnoteSpans(runs: semanticRuns, in: localText as NSString),
+                                      let cached = cachedFootnoteSpans,
+                                      cached == spans.map({ CachedFootnoteSpan(length: $0.range.length, text: $0.text) }),
+                                      let remapped = Self.remapCachedFootnotes(cachedFootnoteMappings, spans: spans, in: localText as NSString) {
+                                // 脚注区间内容与顺序未变化时直接按新偏移重映射缓存脚注，跳过 readingModelSince 重建。
+                                var built = EditingTypography(text: localText, runs: semanticRuns, reading: nil)
+                                built.footnotes = remapped
+                                analyzed = built
+                            } else {
+                                // 仅在脚注相关掩码区间真正变化（或本地存储不可用）时向 Rust 请求 readingModelSince。
+                                let localSpans = (hasFootnotes && storageText != nil)
+                                    ? Self.extractFootnoteSpans(runs: semanticRuns, in: storageText! as NSString)
+                                    : nil
+                                let fetched = try await document.io.perform { session -> (String?, ReadingViewModel?) in
+                                    let text: String?
+                                    if let localText = storageText {
+                                        text = localText
+                                    } else {
+                                        text = try session.initial().text
+                                    }
+                                    let reading = hasFootnotes
+                                        ? try ReadingViewModel(session.readingModelSince(since: .max))
+                                        : nil
+                                    return (text, reading)
+                                }
+                                guard token == generation, !Task.isCancelled else { return }
+                                if hasFootnotes {
+                                    #if DEBUG
+                                    readingModelRequestsForFootnotes += 1
+                                    #endif
+                                }
+                                if let text = fetched.0 {
+                                    let built = EditingTypography(text: text, runs: semanticRuns, reading: fetched.1)
+                                    analyzed = built
+                                    if hasFootnotes {
+                                        let textNS = text as NSString
+                                        let spansForCache = localSpans ?? Self.extractFootnoteSpans(runs: semanticRuns, in: textNS)
+                                        if let spansForCache {
+                                            var mappings: [CachedFootnoteMapping] = []
+                                            var allMatched = true
+                                            for (start, footnote) in built.footnotes.sorted(by: { $0.key < $1.key }) {
+                                                let noteRange = NSRange(location: start, length: footnote.length)
+                                                guard start >= 0, NSMaxRange(noteRange) <= textNS.length,
+                                                      let idx = spansForCache.firstIndex(where: {
+                                                          NSIntersectionRange(noteRange, $0.range).length > 0
+                                                      }) else {
+                                                    allMatched = false
+                                                    break
+                                                }
+                                                mappings.append(CachedFootnoteMapping(
+                                                    spanIndex: idx,
+                                                    intraOffset: start - spansForCache[idx].range.location,
+                                                    sourceText: textNS.substring(with: noteRange),
+                                                    footnote: footnote
+                                                ))
+                                            }
+                                            if allMatched {
+                                                cachedFootnoteSpans = spansForCache.map {
+                                                    CachedFootnoteSpan(length: $0.range.length, text: $0.text)
+                                                }
+                                                cachedFootnoteMappings = mappings
+                                            } else {
+                                                cachedFootnoteSpans = nil
+                                                cachedFootnoteMappings = []
+                                            }
+                                        } else {
+                                            cachedFootnoteSpans = nil
+                                            cachedFootnoteMappings = []
+                                        }
+                                    } else {
+                                        cachedFootnoteSpans = nil
+                                        cachedFootnoteMappings = []
+                                    }
+                                } else {
+                                    analyzed = EditingTypography()
+                                }
+                            }
                             if styles.revision == document.revision && !view.compositionActive {
+                                view.editingCoordinator?.willApplyStyles()
+                                defer { view.editingCoordinator?.didApplyStyles(markInitialReady: false) }
                                 view.installEditingTypography(analyzed)
                                 typographyRevision = styles.revision
                             }
                         }
-                        if invalidated {
-                            view.layoutSubtreeIfNeeded()
+                        do {
+                            view.editingCoordinator?.willApplyStyles()
+                            defer { view.editingCoordinator?.didApplyStyles(markInitialReady: true) }
+                            if invalidated {
+                                view.layoutSubtreeIfNeeded()
+                            }
                         }
-                        view.editingCoordinator?.didApplyStyles()
                         if invalidated {
                             view.displayIfNeeded()
                         }
@@ -938,10 +1053,23 @@ final class SourceStyling {
                         }
                     } else if styles.revision != document.revision {
                         again = true
+                    } else {
+                        // styles.revision == document.revision 但空存储遇到非空 runs（reload 尚未写入存储）：
+                        // 标记强制重刷并在短暂让步后重试，杜绝 awaitingInitialStyles 永久等待。
+                        self.force = true
+                        requiresFullInvalidation = true
+                        try await Task.sleep(for: .milliseconds(16))
+                        guard token == generation, !Task.isCancelled else { return }
+                        if view.sourceUTF16Length > 0 || (view.textStorage?.length ?? 0) > 0 {
+                            again = true
+                        } else {
+                            view.editingCoordinator?.markInitialStylesReady()
+                        }
                     }
                 } catch {
+                    guard token == generation, !Task.isCancelled else { return }
                     view.diagramIssue = L10n.string("Diagram analysis failed")
-                    view.editingCoordinator?.didApplyStyles()
+                    view.editingCoordinator?.markInitialStylesReady()
                     return
                 }
                 guard again else { return }
@@ -951,6 +1079,46 @@ final class SourceStyling {
             }
         }
     }
+    private static func remapCachedFootnotes(
+        _ mappings: [CachedFootnoteMapping],
+        spans: [(range: NSRange, text: String)],
+        in source: NSString
+    ) -> [Int: EditingTypography.Footnote]? {
+        var result: [Int: EditingTypography.Footnote] = [:]
+        result.reserveCapacity(mappings.count)
+        for mapping in mappings {
+            guard mapping.spanIndex < spans.count else { return nil }
+            let start = spans[mapping.spanIndex].range.location + mapping.intraOffset
+            let range = NSRange(location: start, length: mapping.footnote.length)
+            guard start >= 0, NSMaxRange(range) <= source.length,
+                  source.substring(with: range) == mapping.sourceText else {
+                return nil
+            }
+            result[start] = mapping.footnote
+        }
+        return result
+    }
+
+    private static func extractFootnoteSpans(runs: [SourceStyleRun], in source: NSString) -> [(range: NSRange, text: String)]? {
+        var result: [(range: NSRange, text: String)] = []
+        var index = 0
+        while index < runs.count {
+            let run = runs[index]
+            index += 1
+            guard SourceStyleMask(rawValue: run.mask).contains(.footnote) else { continue }
+            let start = Int(run.start)
+            var end = start + Int(run.length)
+            while index < runs.count, SourceStyleMask(rawValue: runs[index].mask).contains(.footnote), Int(runs[index].start) == end {
+                end += Int(runs[index].length)
+                index += 1
+            }
+            guard start >= 0, end >= start, end <= source.length else { return nil }
+            let range = NSRange(location: start, length: end - start)
+            result.append((range: range, text: source.substring(with: range)))
+        }
+        return result
+    }
+
     nonisolated static func request(_ io: DocumentIO, since: UInt64, force: Bool) -> Task<StyleBatch, Error> {
         // 在字符通知里立即启动后台分析，与原生编辑事务余下的主线程工作并行。
         let queuedAt = ProcessInfo.processInfo.systemUptime
@@ -1007,7 +1175,7 @@ final class SourceStyling {
     @discardableResult
     func apply(_ patch: [SourceStyleRun], to view: DiagramTextView) -> Bool {
         guard !view.compositionActive, let storage = view.textStorage else { return false }
-        let base = style(view.representedPath.lowercased().hasSuffix(".mmd") ? 32 : 0)
+        let base = style(view.representedPath.lowercased().hasSuffix(".mmd") ? SourceStyleMask.codeBlock.rawValue : 0)
         view.sourceTypingAttributes = base; view.defaultParagraphStyle = base[.paragraphStyle] as? NSParagraphStyle
         view.typingAttributes = base
         if storage.length == 0 { runs = []; return false }
@@ -1143,7 +1311,7 @@ final class SourceStyling {
         let marked = view.compositionActive ? view.markedRange() : NSRange(location: NSNotFound, length: 0)
         // setMarkedText 调用原生实现前，组合范围尚未建立，此时完整保留原生属性。
         if view.compositionActive && marked.location == NSNotFound { return result }
-        let codeMask: UInt32 = view.representedPath.lowercased().hasSuffix(".mmd") ? 32 : 0
+        let codeMask: UInt32 = view.representedPath.lowercased().hasSuffix(".mmd") ? SourceStyleMask.codeBlock.rawValue : 0
         func apply(_ attributes: [NSAttributedString.Key: Any], _ target: NSRange) {
             let blocked = marked.location == NSNotFound ? NSRange(location: 0, length: 0) : NSIntersectionRange(marked, target)
             if blocked.length == 0 { result.setAttributes(attributes, range: NSRange(location: target.location - range.location, length: target.length)) }
@@ -1155,7 +1323,7 @@ final class SourceStyling {
         apply(style(codeMask), range)
         overlapping(range) { run, intersection in
             apply(style(run.mask | codeMask), intersection)
-            guard run.mask & (1 << 18) != 0 else { return }
+            guard SourceStyleMask(rawValue: run.mask).contains(.wiki) else { return }
             var lower = 0, upper = unresolved.count
             while lower < upper {
                 let midpoint = (lower + upper) / 2
@@ -1165,7 +1333,7 @@ final class SourceStyling {
             for index in lower..<unresolved.count {
                 let missing = unresolved[index]
                 if missing.location >= NSMaxRange(intersection) { break }
-                apply(style(run.mask | codeMask | (1 << 19)), NSIntersectionRange(missing, intersection))
+                apply(style(run.mask | codeMask | SourceStyleMask.unresolved.rawValue), NSIntersectionRange(missing, intersection))
             }
         }
         if view.isReading {
@@ -1187,7 +1355,7 @@ final class SourceStyling {
     func style(_ mask: UInt32) -> [NSAttributedString.Key: Any] {
         if let cached = attributes[mask] { return cached }
         var result = SourceStylePalette.attributes(for: mask, fontSize: fontSize, contrast: contrast)
-        if mask & (1 << 20) != 0 {
+        if SourceStyleMask(rawValue: mask).contains(.calloutTitle) {
             result.merge(MacTypography.calloutTitleAttributes(fontSize: fontSize)) { _, title in title }
         }
         if let headingFont = MacTypography.headingFont(for: mask, fontSize: fontSize) {

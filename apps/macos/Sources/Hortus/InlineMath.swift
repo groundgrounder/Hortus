@@ -241,11 +241,15 @@ extension DiagramTextView {
     }
 
     /// 将非活动段落内的行内公式投影为严格等长 UTF-16：首字符 `\u{FFFC}` 挂附件，其余 `L-1` 个 `\u{2060}` 透明隐藏。
-    func projectEditingInlineMath(into source: NSAttributedString, range: NSRange) -> NSAttributedString {
-        let attachments = editingInlineMathAttachments(in: range)
-        guard !attachments.isEmpty, source.length > 0 else { return source }
+    func projectEditingInlineMath(
+        into source: NSAttributedString,
+        range: NSRange,
+        attachments: [InlineMathAttachment]? = nil
+    ) -> NSAttributedString {
+        let resolved = attachments ?? editingInlineMathAttachments(in: range)
+        guard !resolved.isEmpty, source.length > 0 else { return source }
         let projected = NSMutableAttributedString(attributedString: source)
-        for attachment in attachments {
+        for attachment in resolved {
             let r = attachment.item.range
             let localStart = r.location - range.location
             let localLength = r.length
@@ -282,19 +286,20 @@ extension DiagramTextView {
     func selectionPlainText() -> String? {
         guard let storage = textStorage else { return nil }
         let items = (inlineMath.values.map { $0.item } + mathViews.map { $0.item }).sorted { $0.range.location > $1.range.location }
-        let hasLeadingPropertiesPlaceholder = storage.length > 0
-            && (storage.string as NSString).character(at: 0) == 0xE000
-            && (((sourceStyling?.mask(at: 0) ?? 0) & 16384 != 0) || readingCoordinator?.hasPropertiesBlock == true)
         let pieces = selectedRanges.compactMap { value -> String? in
             let range = value.rangeValue
             guard range.length > 0, NSMaxRange(range) <= storage.length else { return nil }
             let result = NSMutableString(string: (storage.string as NSString).substring(with: range))
-            for item in items where NSIntersectionRange(item.range, range).length > 0 {
+            for item in items {
+                // 仅对完整落入选区且存储中确为单字符 `\u{FFFC}` 占位符的公式执行源码还原；
+                // 空公式（如 `$$ $$`）本身已按多字符源码显示，部分选中时直接保留原文子串。
+                guard item.range.length == 1,
+                      item.range.location >= range.location,
+                      NSMaxRange(item.range) <= NSMaxRange(range) else { continue }
                 let local = NSRange(location: item.range.location - range.location, length: item.range.length)
+                guard local.location >= 0, NSMaxRange(local) <= result.length,
+                      result.character(at: local.location) == 0xFFFC else { continue }
                 result.replaceCharacters(in: local, with: item.prepared.block.displaySource)
-            }
-            if hasLeadingPropertiesPlaceholder && range.location == 0 && result.length > 0 && result.character(at: 0) == 0xE000 {
-                result.replaceCharacters(in: NSRange(location: 0, length: 1), with: L10n.string("Properties"))
             }
             return result as String
         }

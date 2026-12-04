@@ -50,15 +50,42 @@ enum FocusMenuState {
     #if DEBUG
     static var inspectionItem: NSMenuItem?
     #endif
+    private static weak var cachedItem: NSMenuItem?
+    private static var syncTask: Task<Void, Never>?
+
+    static func invalidateCache() {
+        cachedItem = nil
+    }
+
     static func setEnabled(_ enabled: Bool) {
+        syncTask?.cancel()
+        syncTask = nil
         guard let item = menuItem(), item.isEnabled != enabled else { return }
         item.isEnabled = enabled
+    }
+
+    static func scheduleSync(_ provider: @escaping @MainActor () -> Bool) {
+        syncTask?.cancel()
+        syncTask = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            guard !Task.isCancelled else { return }
+            syncTask = nil
+            let enabled = provider()
+            guard let item = menuItem(), item.isEnabled != enabled else { return }
+            item.isEnabled = enabled
+        }
     }
 
     private static func menuItem() -> NSMenuItem? {
         #if DEBUG
         if let inspectionItem { return inspectionItem }
         #endif
+        if let cached = cachedItem, cached.menu != nil {
+            let modifiers = cached.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask)
+            if cached.keyEquivalent.lowercased() == "d", modifiers == [.command, .shift] {
+                return cached
+            }
+        }
         func visit(_ menu: NSMenu) -> NSMenuItem? {
             for item in menu.items {
                 let modifiers = item.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask)
@@ -67,7 +94,9 @@ enum FocusMenuState {
             }
             return nil
         }
-        return NSApp.mainMenu.flatMap(visit)
+        let found = NSApp.mainMenu.flatMap(visit)
+        cachedItem = found
+        return found
     }
 }
 
@@ -129,6 +158,8 @@ final class FocusModeView: NSView {
     private(set) var barPinned = false
     private var pointerInHotZone = false
     private var pointerOverBar = false
+    /// 手动点隐藏按钮后暂禁热区唤出，待指针移出热区才重新激活，避免轻移 1 px 即弹回。
+    private var suppressHotZoneUntilExit = false
     private var exportMenuOpen = false
     private var hideTask: Task<Void, Never>?
     private var trackingArea: NSTrackingArea?
@@ -327,6 +358,7 @@ final class FocusModeView: NSView {
     override func mouseExited(with event: NSEvent) {
         pointerOverBar = false
         pointerInHotZone = false
+        suppressHotZoneUntilExit = false
         scheduleAutoHideIfNeeded()
     }
     func updatePointer(at point: CGPoint) {
@@ -334,6 +366,15 @@ final class FocusModeView: NSView {
         let inBar = insideBounds && barVisible && !barContainer.isHidden
             && barContainer.frame.insetBy(dx: -8, dy: -8).contains(point)
         let inHotZone = insideBounds && point.y >= 0 && point.y <= topInset + Self.hotZoneHeight
+        if suppressHotZoneUntilExit {
+            if !inHotZone && !inBar {
+                suppressHotZoneUntilExit = false
+            } else {
+                pointerOverBar = false
+                pointerInHotZone = false
+                return
+            }
+        }
         pointerOverBar = inBar
         pointerInHotZone = inHotZone
         if inBar || inHotZone {
@@ -343,6 +384,7 @@ final class FocusModeView: NSView {
         }
     }
     private func showBar(animated: Bool) {
+        suppressHotZoneUntilExit = false
         hideTask?.cancel()
         hideTask = nil
         barContainer.passThroughHitTest = false
@@ -399,11 +441,14 @@ final class FocusModeView: NSView {
         let percentWidth: CGFloat = 44
         let fitWidth: CGFloat = 38
         let actualWidth: CGFloat = 46
-        exportButton.sizeToFit()
-        let exportWidth = max(62, exportButton.fittingSize.width)
         let iconSize: CGFloat = 24
         let dividerWidth: CGFloat = 1
-        let actionsWidth = dividerWidth + gap + exportWidth + gap + iconSize + 2 + iconSize + 2 + iconSize
+
+        // 先恢复完整标签口径以测量自然宽度，窄宽时再按优先级逐级收敛，确保零负宽、零重叠、零裁切。
+        exportButton.imagePosition = .imageLeading
+        exportButton.sizeToFit()
+        let fullExportWidth = max(62, ceil(exportButton.fittingSize.width))
+        let compactExportWidth: CGFloat = iconSize
 
         if !searchVisible {
             hiddenButton.isHidden = true
@@ -411,57 +456,133 @@ final class FocusModeView: NSView {
         }
         matchLabel.sizeToFit()
         hiddenButton.sizeToFit()
-        let showMatch = searchVisible && !matchLabel.stringValue.isEmpty
-        let showHidden = searchVisible && !hiddenButton.isHidden && !hiddenButton.title.isEmpty
-        let matchWidth: CGFloat = showMatch ? ceil(matchLabel.fittingSize.width) : 0
-        let hiddenWidth: CGFloat = showHidden ? ceil(hiddenButton.fittingSize.width) : 0
+        let wantMatch = searchVisible && !matchLabel.stringValue.isEmpty
+        let wantHidden = searchVisible && !hiddenButton.isHidden && !hiddenButton.title.isEmpty
+        let matchWidth: CGFloat = wantMatch ? ceil(matchLabel.fittingSize.width) : 0
+        let hiddenWidth: CGFloat = wantHidden ? ceil(hiddenButton.fittingSize.width) : 0
 
-        let leftGroupWidth = percentWidth + gap + fitWidth + 4 + actualWidth
-        let maxBarWidth = max(240, bounds.width - 32)
-        var searchWidth: CGFloat = 0
-        if searchVisible {
-            let fixed = padX * 2 + leftGroupWidth + gap + (showMatch ? gap + matchWidth : 0)
-                + (showHidden ? gap + hiddenWidth : 0) + gap + actionsWidth
-            searchWidth = min(210, max(96, maxBarWidth - fixed))
+        let maxBarWidth = max(0, bounds.width - 32)
+        guard maxBarWidth >= 1 else {
+            barContainer.frame = .zero
+            bar.frame = .zero
+            barContainer.layer?.shadowPath = nil
+            return
         }
-        let searchGroupWidth = searchVisible
-            ? (gap + searchWidth + (showMatch ? gap + matchWidth : 0) + (showHidden ? gap + hiddenWidth : 0))
-            : 0
-        let desiredWidth = padX * 2 + leftGroupWidth + searchGroupWidth + gap + actionsWidth
-        let barWidth = min(maxBarWidth, desiredWidth)
-        let barX = floor((bounds.width - barWidth) / 2)
-        barContainer.frame = NSRect(x: max(16, barX), y: top, width: barWidth, height: barH)
+        let innerBudget = max(0, maxBarWidth - padX * 2)
+
+        // 按重要程度逐级收敛次要控件，确保所有可见子控件均严格落于 [padX, barWidth - padX] 且互不重叠。
+        var showPercent = true
+        var showFitActual = true
+        var showDivider = true
+        var exportMode: Int = 2 // 2=full, 1=iconOnly, 0=hidden
+        var showPin = true
+        var showHide = true
+        let showClose = innerBudget >= iconSize
+        var showMatch = wantMatch
+        var showHidden = wantHidden
+        var showSearch = searchVisible
+        let minSearchWidth: CGFloat = 56
+        let maxSearchWidth: CGFloat = 210
+
+        func computeWidths() -> (left: CGFloat, searchFixed: CGFloat, right: CGFloat, exportW: CGFloat) {
+            var left: CGFloat = 0
+            if showPercent { left += percentWidth }
+            if showFitActual {
+                if left > 0 { left += gap }
+                left += fitWidth + 4 + actualWidth
+            }
+            let exportW: CGFloat = exportMode == 2 ? fullExportWidth : (exportMode == 1 ? compactExportWidth : 0)
+            var right: CGFloat = 0
+            if showClose { right += iconSize }
+            if showHide { right += (right > 0 ? 2 : 0) + iconSize }
+            if showPin { right += (right > 0 ? 2 : 0) + iconSize }
+            if exportW > 0 { right += (right > 0 ? gap : 0) + exportW }
+            if showDivider && (left > 0 || showSearch) && right > 0 {
+                right += gap + dividerWidth
+            }
+            var searchFixed: CGFloat = 0
+            if showSearch {
+                if left > 0 { searchFixed += gap }
+                if showMatch { searchFixed += gap + matchWidth }
+                if showHidden { searchFixed += gap + hiddenWidth }
+                if right > 0 { searchFixed += gap }
+            } else if left > 0 && right > 0 {
+                searchFixed = gap
+            }
+            return (left, searchFixed, right, exportW)
+        }
+
+        func requiredMinimum() -> CGFloat {
+            let w = computeWidths()
+            return w.left + w.searchFixed + (showSearch ? minSearchWidth : 0) + w.right
+        }
+
+        // 分级收敛：先收次要提示与装饰，再缩导出按钮，再收缩放按钮，极窄宽只留最核心动作。
+        if requiredMinimum() > innerBudget && showHidden { showHidden = false }
+        if requiredMinimum() > innerBudget && exportMode == 2 { exportMode = 1 }
+        if requiredMinimum() > innerBudget && showPercent { showPercent = false }
+        if requiredMinimum() > innerBudget && showDivider { showDivider = false }
+        if requiredMinimum() > innerBudget && showMatch { showMatch = false }
+        if requiredMinimum() > innerBudget && showFitActual { showFitActual = false }
+        if requiredMinimum() > innerBudget && exportMode == 1 { exportMode = 0 }
+        if requiredMinimum() > innerBudget && showPin { showPin = false }
+        if requiredMinimum() > innerBudget && showHide { showHide = false }
+        if requiredMinimum() > innerBudget && showSearch {
+            let w = computeWidths()
+            if innerBudget - w.left - w.searchFixed - w.right < 32 {
+                showSearch = false
+            }
+        }
+
+        let finalW = computeWidths()
+        let actualSearchWidth: CGFloat
+        if showSearch {
+            let avail = max(0, innerBudget - finalW.left - finalW.searchFixed - finalW.right)
+            actualSearchWidth = min(maxSearchWidth, avail)
+        } else {
+            actualSearchWidth = 0
+        }
+        let desiredWidth = padX * 2 + finalW.left + finalW.searchFixed + actualSearchWidth + finalW.right
+        let barWidth = min(maxBarWidth, max(0, desiredWidth))
+        let barX = max(0, floor((bounds.width - barWidth) / 2))
+        barContainer.frame = NSRect(x: barX, y: top, width: barWidth, height: barH)
         bar.frame = barContainer.bounds
-        bar.layer?.cornerRadius = barH / 2
-        barContainer.layer?.shadowPath = CGPath(
+        let cornerR = min(barH / 2, barWidth / 2)
+        bar.layer?.cornerRadius = cornerR
+        barContainer.layer?.shadowPath = barWidth > 0 ? CGPath(
             roundedRect: barContainer.bounds,
-            cornerWidth: barH / 2,
-            cornerHeight: barH / 2,
+            cornerWidth: cornerR,
+            cornerHeight: cornerR,
             transform: nil
-        )
+        ) : nil
 
         var x = padX
-        percentLabel.frame = NSRect(x: x, y: floor((barH - 16) / 2), width: percentWidth, height: 16)
-        x += percentWidth + gap
-        fitButton.frame = NSRect(x: x, y: floor((barH - 22) / 2), width: fitWidth, height: 22)
-        x += fitWidth + 4
-        actualButton.frame = NSRect(x: x, y: floor((barH - 22) / 2), width: actualWidth, height: 22)
-        x += actualWidth
+        percentLabel.isHidden = !showPercent
+        if showPercent {
+            percentLabel.frame = NSRect(x: x, y: floor((barH - 16) / 2), width: percentWidth, height: 16)
+            x += percentWidth
+        }
+        fitButton.isHidden = !showFitActual
+        actualButton.isHidden = !showFitActual
+        if showFitActual {
+            if x > padX { x += gap }
+            fitButton.frame = NSRect(x: x, y: floor((barH - 22) / 2), width: fitWidth, height: 22)
+            x += fitWidth + 4
+            actualButton.frame = NSRect(x: x, y: floor((barH - 22) / 2), width: actualWidth, height: 22)
+            x += actualWidth
+        }
 
-        if searchVisible {
-            x += gap
-            let rightEdge = barWidth - padX - actionsWidth - gap - (showMatch ? gap + matchWidth : 0)
-                - (showHidden ? gap + hiddenWidth : 0)
-            let actualSearchWidth = max(72, min(searchWidth, rightEdge - x))
+        searchField.isHidden = !showSearch
+        matchLabel.isHidden = !showMatch
+        hiddenButton.isHidden = !showHidden
+        if showSearch {
+            if x > padX { x += gap }
             searchField.frame = NSRect(x: x, y: floor((barH - 24) / 2), width: actualSearchWidth, height: 24)
             x += actualSearchWidth
             if showMatch {
                 x += gap
-                matchLabel.isHidden = false
                 matchLabel.frame = NSRect(x: x, y: floor((barH - 16) / 2), width: matchWidth, height: 16)
                 x += matchWidth
-            } else {
-                matchLabel.isHidden = true
             }
             if showHidden {
                 x += gap
@@ -470,15 +591,36 @@ final class FocusModeView: NSView {
         }
 
         var right = barWidth - padX
-        closeButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
-        right -= iconSize + 2
-        hideButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
-        right -= iconSize + 2
-        pinButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
-        right -= iconSize + gap
-        exportButton.frame = NSRect(x: right - exportWidth, y: floor((barH - 22) / 2), width: exportWidth, height: 22)
-        right -= exportWidth + gap
-        divider.frame = NSRect(x: right - dividerWidth, y: 10, width: dividerWidth, height: barH - 20)
+        closeButton.isHidden = !showClose
+        if showClose {
+            closeButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
+            right -= iconSize
+        }
+        hideButton.isHidden = !showHide
+        if showHide {
+            if showClose { right -= 2 }
+            hideButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
+            right -= iconSize
+        }
+        pinButton.isHidden = !showPin
+        if showPin {
+            if showClose || showHide { right -= 2 }
+            pinButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
+            right -= iconSize
+        }
+        exportButton.isHidden = exportMode == 0
+        if exportMode > 0 {
+            exportButton.imagePosition = exportMode == 2 ? .imageLeading : .imageOnly
+            if showClose || showHide || showPin { right -= gap }
+            exportButton.frame = NSRect(x: right - finalW.exportW, y: floor((barH - 22) / 2), width: finalW.exportW, height: 22)
+            right -= finalW.exportW
+        }
+        let reallyShowDivider = showDivider && (finalW.left > 0 || showSearch) && (showClose || showHide || showPin || exportMode > 0)
+        divider.isHidden = !reallyShowDivider
+        if reallyShowDivider {
+            right -= gap
+            divider.frame = NSRect(x: right - dividerWidth, y: 10, width: dividerWidth, height: barH - 20)
+        }
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -494,6 +636,7 @@ final class FocusModeView: NSView {
             hideTask?.cancel(); hideTask = nil
             revisionTask?.cancel(); revisionTask = nil
             canvas.persistNow()
+            canvas.cancelAllTasks()
         }
         super.viewWillMove(toWindow: newWindow)
     }
@@ -540,6 +683,7 @@ final class FocusModeView: NSView {
         }
         pointerOverBar = false
         pointerInHotZone = false
+        suppressHotZoneUntilExit = true
         hideBar(animated: true)
     }
     private func toggleBar() {
@@ -649,8 +793,17 @@ extension FocusModeView {
     func inspectionPointerExit() {
         pointerOverBar = false
         pointerInHotZone = false
+        suppressHotZoneUntilExit = false
         scheduleAutoHideIfNeeded()
     }
+    var inspectionVisibleBarControlFrames: [NSRect] {
+        [percentLabel, fitButton, actualButton, searchField, matchLabel, hiddenButton,
+         divider, exportButton, pinButton, hideButton, closeButton]
+            .filter { !$0.isHidden }
+            .map(\.frame)
+    }
+    func inspectionOpenSearch() { showSearch() }
+    func inspectionHideManually() { hideBarManually() }
     func inspectionSetBarVisible(_ visible: Bool) {
         if visible {
             showBar(animated: false)
@@ -789,13 +942,21 @@ final class FocusCanvasView: NSView {
             let center = centerScenePoint()
             widthTask = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.window != nil else { return }
                 self.reload(preserve: center)
             }
         }
     }
     private var mmd: Bool { session.note.lowercased().hasSuffix(".mmd") }
     private var viewport: CGRect { bounds }
+
+    func cancelAllTasks() {
+        generation += 1
+        loadTask?.cancel(); loadTask = nil
+        widthTask?.cancel(); widthTask = nil
+        searchTask?.cancel(); searchTask = nil
+        persistTask?.cancel(); persistTask = nil
+    }
 
     /// 文档修订变化后的刷新入口：保留当前缩放和平移中心。
     func reloadPreservingViewport() {
@@ -819,22 +980,25 @@ final class FocusCanvasView: NSView {
         let collapsed = collapsed
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let service = service
+        let core = core
+        let fontGeneration = fontSize.bitPattern
         rustLayoutCalls += 1
         let started = ProcessInfo.processInfo.systemUptime
         loadTask = Task { [weak self] in
             do {
                 let snapshot = try await document.io.perform { try $0.snapshot() }
-                guard !Task.isCancelled, let self, token == generation else { return }
+                guard !Task.isCancelled else { return }
                 var blocks = try await service.blocks(snapshot: snapshot, vault: vault, note: note,
-                                                     core: self.core, documentIdentity: document.diagramIdentity)
+                                                     core: core, documentIdentity: document.diagramIdentity)
+                guard !Task.isCancelled else { return }
                 guard let index = blocks.firstIndex(where: { $0.ordinal == ordinal }) else {
                     throw CocoaError(.coderValueNotFound)
                 }
                 blocks[index].collapsed = collapsed
                 let rendered = await service.render(source: snapshot.text, mmd: mmd, blocks: [blocks[index]],
                                                     width: Double(width), dark: dark,
-                                                    fontGeneration: self.fontSize.bitPattern)
-                guard !Task.isCancelled, self.generation == token else { return }
+                                                    fontGeneration: fontGeneration)
+                guard !Task.isCancelled, let self, self.generation == token, self.window != nil else { return }
                 guard let next = rendered.first?.prepared else {
                     self.prepared = nil
                     self.needsDisplay = true
@@ -844,7 +1008,7 @@ final class FocusCanvasView: NSView {
                 self.layoutMilliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
                 self.apply(next, preserve: preserve, anchorNode: anchorNode)
             } catch {
-                guard !Task.isCancelled, let self, self.generation == token else { return }
+                guard !Task.isCancelled, let self, self.generation == token, self.window != nil else { return }
                 self.prepared = nil
                 self.needsDisplay = true
             }
@@ -942,11 +1106,11 @@ final class FocusCanvasView: NSView {
         minimapRect = CGRect(x: bounds.width - side - 16, y: bounds.height - height - 16, width: side, height: height)
     }
     private func schedulePersist() {
-        guard !persistenceSuspended else { return }
+        guard !persistenceSuspended, window != nil else { return }
         persistTask?.cancel()
         persistTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.window != nil else { return }
             self.onPersist?(self.scale, self.offset)
         }
     }

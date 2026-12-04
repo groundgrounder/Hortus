@@ -203,7 +203,7 @@ enum LivePreviewProjection {
         }
 
         // Frontmatter 正文整行保持原样可见。
-        if masks.contains(where: { ($0 & 16384) != 0 }) {
+        if masks.contains(where: { SourceStyleMask(rawValue: $0).contains(.frontmatter) }) {
             return source
         }
 
@@ -233,13 +233,13 @@ enum LivePreviewProjection {
         // 排除代码围栏/代码块/注释/Frontmatter 以及行内公式源码，不误隐藏其中的符号。
         func isInlineMarker(_ index: Int) -> Bool {
             guard !isSkipped(index) else { return false }
-            let mask = masks[index]
-            return (mask & 1) != 0 && (mask & (32 | 65536 | 2048 | 16384)) == 0
+            let mask = SourceStyleMask(rawValue: masks[index])
+            return mask.contains(.marker) && !mask.containsAny([.codeBlock, .fencedCode, .comment, .frontmatter])
         }
 
-        // 0. 水平分隔线（mask & 32768 != 0）：隐藏源码字符，保留正文行高，由 NoteLayoutFragment 绘制细线。
+        // 0. 水平分隔线（SourceStyleMask.rule）：隐藏源码字符，保留正文行高，由 NoteLayoutFragment 绘制细线。
         var hasRule = false
-        for index in 0..<contentLength where (masks[index] & 32768) != 0 {
+        for index in 0..<contentLength where SourceStyleMask(rawValue: masks[index]).contains(.rule) {
             actions[index] = .hide
             hasRule = true
             changed = true
@@ -270,10 +270,11 @@ enum LivePreviewProjection {
         if !hasRule {
             // 2. Callout 标题行：`> [!type] Title` 或 `> [!type]`
             var calloutHandled = false
-            if cursor < contentLength && (masks[cursor] & (4096 | 1)) == (4096 | 1)
+            let calloutMarker: SourceStyleMask = [.callout, .marker]
+            if cursor < contentLength && SourceStyleMask(rawValue: masks[cursor]).contains(calloutMarker)
                 && chars[cursor] == 0x5B && cursor + 1 < contentLength && chars[cursor + 1] == 0x21 {
                 var end = cursor + 2
-                while end < contentLength && (masks[end] & (4096 | 1)) == (4096 | 1) {
+                while end < contentLength && SourceStyleMask(rawValue: masks[end]).contains(calloutMarker) {
                     let ch = chars[end]
                     end += 1
                     if ch == 0x5D { break } // ']'
@@ -292,7 +293,7 @@ enum LivePreviewProjection {
                     if titleStart < titleEnd {
                         // 有自定义标题：隐藏 `[!type]` 及紧随空白，加粗高亮呈现清洁标题。
                         markHide(cursor..<titleStart)
-                        for index in titleStart..<contentLength where (masks[index] & (2048 | 32 | 65536)) == 0 {
+                        for index in titleStart..<contentLength where !SourceStyleMask(rawValue: masks[index]).containsAny([.comment, .codeBlock, .fencedCode]) {
                             actions[index] = .calloutTitle(nil)
                         }
                         changed = true
@@ -300,13 +301,7 @@ enum LivePreviewProjection {
                     } else {
                         // 无自定义标题：在原 `[!type]` 等长范围内展示首字母大写的清洁类型名。
                         let rawType = String(utf16CodeUnits: Array(chars[(cursor + 2)..<(end - 1)]), count: (end - 1) - (cursor + 2))
-                        let trimmedType = rawType.trimmingCharacters(in: .whitespaces)
-                        let displayTitle: String
-                        if let first = trimmedType.first {
-                            displayTitle = String(first).uppercased() + trimmedType.dropFirst().lowercased()
-                        } else {
-                            displayTitle = ""
-                        }
+                        let displayTitle = MacTextUtilities.formatCalloutTitle(rawType)
                         let units = Array(displayTitle.utf16)
                         let slotLength = end - cursor
                         if !units.isEmpty && units.count <= slotLength {
@@ -332,20 +327,20 @@ enum LivePreviewProjection {
             }
 
             // 3. ATX 标题前缀 `# `..`###### ` 与闭合尾部 ` ##`
-            if !calloutHandled && cursor < contentLength && (masks[cursor] & (0xFF << 24)) != 0 {
+            if !calloutHandled && cursor < contentLength && SourceStyleMask(rawValue: masks[cursor]).hasHeading {
                 var p = cursor
                 while p < contentLength && (chars[p] == 0x20 || chars[p] == 0x09)
-                    && isInlineMarker(p) && (masks[p] & (0xFF << 24)) != 0 {
+                    && isInlineMarker(p) && SourceStyleMask(rawValue: masks[p]).hasHeading {
                     p += 1
                 }
-                if p < contentLength && chars[p] == 0x23 && isInlineMarker(p) && (masks[p] & (0xFF << 24)) != 0 {
+                if p < contentLength && chars[p] == 0x23 && isInlineMarker(p) && SourceStyleMask(rawValue: masks[p]).hasHeading {
                     var q = p
-                    while q < contentLength && chars[q] == 0x23 && isInlineMarker(q) && (masks[q] & (0xFF << 24)) != 0 {
+                    while q < contentLength && chars[q] == 0x23 && isInlineMarker(q) && SourceStyleMask(rawValue: masks[q]).hasHeading {
                         q += 1
                     }
                     let afterHashes = q
                     while q < contentLength && (chars[q] == 0x20 || chars[q] == 0x09)
-                        && isInlineMarker(q) && (masks[q] & (0xFF << 24)) != 0 {
+                        && isInlineMarker(q) && SourceStyleMask(rawValue: masks[q]).hasHeading {
                         q += 1
                     }
                     // 避免误匹配紧跟标签正文的 `#tag`：标题 `#` 后必为空白或行尾。
@@ -357,19 +352,19 @@ enum LivePreviewProjection {
                 // 闭合尾部 ` ##`
                 var tail = contentLength
                 while tail > cursor && (chars[tail - 1] == 0x20 || chars[tail - 1] == 0x09)
-                    && isInlineMarker(tail - 1) && (masks[tail - 1] & (0xFF << 24)) != 0 {
+                    && isInlineMarker(tail - 1) && SourceStyleMask(rawValue: masks[tail - 1]).hasHeading {
                     tail -= 1
                 }
                 let hashEnd = tail
                 while tail > cursor && chars[tail - 1] == 0x23
-                    && isInlineMarker(tail - 1) && (masks[tail - 1] & (0xFF << 24)) != 0 {
+                    && isInlineMarker(tail - 1) && SourceStyleMask(rawValue: masks[tail - 1]).hasHeading {
                     tail -= 1
                 }
                 if tail < hashEnd && tail > cursor
                     && (chars[tail - 1] == 0x20 || chars[tail - 1] == 0x09)
-                    && isInlineMarker(tail - 1) && (masks[tail - 1] & (0xFF << 24)) != 0 {
+                    && isInlineMarker(tail - 1) && SourceStyleMask(rawValue: masks[tail - 1]).hasHeading {
                     while tail > cursor && (chars[tail - 1] == 0x20 || chars[tail - 1] == 0x09)
-                        && isInlineMarker(tail - 1) && (masks[tail - 1] & (0xFF << 24)) != 0 {
+                        && isInlineMarker(tail - 1) && SourceStyleMask(rawValue: masks[tail - 1]).hasHeading {
                         tail -= 1
                     }
                     markHide(tail..<contentLength)
@@ -377,12 +372,12 @@ enum LivePreviewProjection {
             }
 
             // 4. 列表前缀：无序列表 `-`/`*`/`+` -> `•`/`◦`/`▪`，任务复选框 -> `☐`/`☑`，有序列表保留原样。
-            if !calloutHandled && cursor < contentLength && (masks[cursor] & (0xFF << 24)) == 0 {
+            if !calloutHandled && cursor < contentLength && !SourceStyleMask(rawValue: masks[cursor]).hasHeading {
                 var m = cursor
                 while m < contentLength && (chars[m] == 0x20 || chars[m] == 0x09) {
                     m += 1
                 }
-                if m < contentLength && isInlineMarker(m) && (masks[m] & (16 | 256 | 32768)) == 0 {
+                if m < contentLength && isInlineMarker(m) && !SourceStyleMask(rawValue: masks[m]).containsAny([.inlineCode, .image, .rule]) {
                     let ch = chars[m]
                     if ch == 0x2D || ch == 0x2A || ch == 0x2B { // '-', '*', '+'
                         var s = m + 1
@@ -390,7 +385,7 @@ enum LivePreviewProjection {
                             s += 1
                         }
                         if s > m + 1 {
-                            let baseMask = masks[m] & ~UInt32(1)
+                            let baseMask = masks[m] & ~SourceStyleMask.marker.rawValue
                             // 检查紧随其后的任务复选框 `[ ]` / `[x]` / `[X]`
                             if s + 2 < contentLength
                                 && chars[s] == 0x5B // '['
@@ -433,7 +428,7 @@ enum LivePreviewProjection {
                         }
                         if s < contentLength && (chars[s] == 0x2E || chars[s] == 0x29) && isInlineMarker(s) {
                             for index in m...s {
-                                actions[index] = .replace(chars[index], mask: masks[index] & ~UInt32(1))
+                                actions[index] = .replace(chars[index], mask: masks[index] & ~SourceStyleMask.marker.rawValue)
                             }
                             changed = true
                             s += 1
@@ -462,9 +457,9 @@ enum LivePreviewProjection {
         // The Rust reading model supplies numbering and offsets for both references and definitions.
         var index = 0
         while index < contentLength {
-            if masks[index] & 2048 != 0 {
+            if SourceStyleMask(rawValue: masks[index]).contains(.comment) {
                 let start = index
-                while index < contentLength && masks[index] & 2048 != 0 { index += 1 }
+                while index < contentLength && SourceStyleMask(rawValue: masks[index]).contains(.comment) { index += 1 }
                 let comment = EditingTypography.commentRange(around: NSRange(location: start, length: index - start), in: raw)
                 let end = min(contentLength, NSMaxRange(comment))
                 let extraSpace = end < contentLength && comment.location > 0
@@ -475,7 +470,10 @@ enum LivePreviewProjection {
                 let units = Array(footnote.display.utf16)
                 if units.count <= footnote.length {
                     for (offset, unit) in units.enumerated() {
-                        actions[index + offset] = .replace(unit, mask: 8192 | (masks[index] & 64))
+                        actions[index + offset] = .replace(
+                            unit,
+                            mask: SourceStyleMask.footnote.rawValue | (masks[index] & SourceStyleMask.quote.rawValue)
+                        )
                     }
                     markHide((index + units.count)..<(index + footnote.length))
                     changed = true
@@ -503,8 +501,6 @@ enum LivePreviewProjection {
         isInlineMarker: (Int) -> Bool,
         markHide: (Range<Int>) -> Void
     ) {
-        let wikiBits: UInt32 = 128 | (1 << 18)
-
         func forEachSpan(where predicate: (Int) -> Bool, body: (Int, Int) -> Void) {
             var index = start
             while index < end {
@@ -521,10 +517,10 @@ enum LivePreviewProjection {
             }
         }
 
-        // 5.1 双链 [[target]] 与 [[target|alias]]（排除嵌入 ![[...]]，即 mask & 256 == 0）。
+        // 5.1 双链 [[target]] 与 [[target|alias]]（排除嵌入 ![[...]]，即 !contains(.image)）。
         forEachSpan(where: { i in
-            let mask = masks[i]
-            return (mask & wikiBits) == wikiBits && (mask & 256) == 0 && (mask & 1) == 0
+            let mask = SourceStyleMask(rawValue: masks[i])
+            return mask.contains(.wikiLink) && !mask.containsAny([.image, .marker])
         }) { s, e in
             if s >= start + 2 && chars[s - 2] == 0x5B && chars[s - 1] == 0x5B
                 && isInlineMarker(s - 2) && isInlineMarker(s - 1) {
@@ -558,10 +554,10 @@ enum LivePreviewProjection {
             }
         }
 
-        // 5.2 普通链接 [text](url)（排除双链 1<<18 与图片 256）。
+        // 5.2 普通链接 [text](url)（排除双链 .wiki 与图片 .image）。
         forEachSpan(where: { i in
-            let mask = masks[i]
-            return (mask & 128) != 0 && (mask & (1 << 18)) == 0 && (mask & 256) == 0
+            let mask = SourceStyleMask(rawValue: masks[i])
+            return mask.contains(.link) && !mask.containsAny([.wiki, .image])
         }) { s, e in
             if s >= start + 1 && chars[s - 1] == 0x5B && isInlineMarker(s - 1) {
                 markHide((s - 1)..<s)
@@ -590,7 +586,10 @@ enum LivePreviewProjection {
         }
 
         // 5.3 行内代码 `code` / ``code``
-        forEachSpan(where: { (masks[$0] & 16) != 0 && (masks[$0] & (32 | 65536 | 256)) == 0 }) { s, e in
+        forEachSpan(where: {
+            let mask = SourceStyleMask(rawValue: masks[$0])
+            return mask.contains(.inlineCode) && !mask.containsAny([.codeBlock, .fencedCode, .image])
+        }) { s, e in
             var left = s
             while left > start && chars[left - 1] == 0x60 && isInlineMarker(left - 1) {
                 left -= 1
@@ -604,7 +603,10 @@ enum LivePreviewProjection {
         }
 
         // 5.4 高亮 ==text==
-        forEachSpan(where: { (masks[$0] & 1024) != 0 && (masks[$0] & 256) == 0 }) { s, e in
+        forEachSpan(where: {
+            let mask = SourceStyleMask(rawValue: masks[$0])
+            return mask.contains(.highlight) && !mask.contains(.image)
+        }) { s, e in
             if s >= start + 2 && chars[s - 2] == 0x3D && chars[s - 1] == 0x3D
                 && isInlineMarker(s - 2) && isInlineMarker(s - 1) {
                 markHide((s - 2)..<s)
@@ -616,7 +618,10 @@ enum LivePreviewProjection {
         }
 
         // 5.5 删除线 ~~text~~
-        forEachSpan(where: { (masks[$0] & 8) != 0 && (masks[$0] & 256) == 0 }) { s, e in
+        forEachSpan(where: {
+            let mask = SourceStyleMask(rawValue: masks[$0])
+            return mask.contains(.strike) && !mask.contains(.image)
+        }) { s, e in
             if s >= start + 2 && chars[s - 2] == 0x7E && chars[s - 1] == 0x7E
                 && isInlineMarker(s - 2) && isInlineMarker(s - 1) {
                 markHide((s - 2)..<s)
@@ -628,7 +633,10 @@ enum LivePreviewProjection {
         }
 
         // 5.6 加粗 **text** / __text__
-        forEachSpan(where: { (masks[$0] & 2) != 0 && (masks[$0] & 256) == 0 }) { s, e in
+        forEachSpan(where: {
+            let mask = SourceStyleMask(rawValue: masks[$0])
+            return mask.contains(.strong) && !mask.contains(.image)
+        }) { s, e in
             if s >= start + 2 && chars[s - 2] == chars[s - 1]
                 && (chars[s - 2] == 0x2A || chars[s - 2] == 0x5F)
                 && isInlineMarker(s - 2) && isInlineMarker(s - 1) {
@@ -642,7 +650,10 @@ enum LivePreviewProjection {
         }
 
         // 5.7 斜体 *text* / _text_（含同层嵌套如 *_nested_*）
-        forEachSpan(where: { (masks[$0] & 4) != 0 && (masks[$0] & 256) == 0 }) { s, e in
+        forEachSpan(where: {
+            let mask = SourceStyleMask(rawValue: masks[$0])
+            return mask.contains(.emphasis) && !mask.contains(.image)
+        }) { s, e in
             if s >= start + 1 && (chars[s - 1] == 0x2A || chars[s - 1] == 0x5F) && isInlineMarker(s - 1) {
                 markHide((s - 1)..<s)
             }
@@ -652,7 +663,9 @@ enum LivePreviewProjection {
         }
 
         // 嵌套同级强调（例如 *_text_* 内层 `_` 带有 Emphasis | Marker）
-        for index in start..<end where isInlineMarker(index) && (masks[index] & (2 | 4)) != 0 && (masks[index] & 256) == 0 {
+        for index in start..<end where isInlineMarker(index)
+            && SourceStyleMask(rawValue: masks[index]).containsAny([.strong, .emphasis])
+            && !SourceStyleMask(rawValue: masks[index]).contains(.image) {
             if chars[index] == 0x2A || chars[index] == 0x5F {
                 markHide(index..<(index + 1))
             }

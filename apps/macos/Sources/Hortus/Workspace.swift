@@ -120,7 +120,6 @@ final class Workspace {
     @ObservationIgnored private var pendingLinkHeading: (path: String, heading: String)?
     @ObservationIgnored var core: WorkspaceCore?
     @ObservationIgnored private var epoch = UUID()
-    @ObservationIgnored private var openingRequest = UUID()
     @ObservationIgnored private var loads: [String: UUID] = [:]
     @ObservationIgnored private var loadTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var releasing = false
@@ -365,7 +364,6 @@ final class Workspace {
         // 加载占位在打开完成前保留；库关闭与再次打开也不能重叠创建会话。
         for task in loadTasks.values { await task.value }
         epoch = UUID()
-        openingRequest = UUID()
         for tab in tabs { tab.document?.stopForShutdown() }
         await terminals.setRootAndWait(nil)
         changes.reset()
@@ -557,10 +555,22 @@ final class Workspace {
         if selected == path, let document = current?.document {
             revealSearch(document: document, start: start, length: length)
         } else {
+            if let existing = tabs.first(where: { $0.path == path })?.document {
+                existing.sourceAnchor = start
+                existing.sourceSelectionLength = length
+                existing.sourceAnchorViewportOffset = nil
+            }
             openNote(path, savePrevious: savePrevious)
             if let document = tabs.first(where: { $0.path == path })?.document {
-                Task { @MainActor in
+                let expectedEpoch = epoch
+                let expectedContext = context
+                Task { @MainActor [weak self, weak document] in
                     await Task.yield()
+                    guard let self, let document,
+                          self.epoch == expectedEpoch,
+                          self.context === expectedContext,
+                          self.selected == path,
+                          self.current?.document === document else { return }
                     self.revealSearch(document: document, start: start, length: length)
                 }
             }
@@ -588,15 +598,22 @@ final class Workspace {
         let target = entry.target, heading = entry.heading, alias = entry.alias
         let embed = entry.embed, inDiagram = entry.inDiagram, line = entry.line
         let original = Int(entry.startUtf16)
-        Task { @MainActor [weak self] in
-            guard let self, self.context != nil else { return }
+        let expectedContext = context
+        let expectedEpoch = epoch
+        Task { @MainActor [weak self, weak document] in
+            guard let self, let document,
+                  self.epoch == expectedEpoch,
+                  self.context === expectedContext,
+                  self.context != nil else { return }
             let text = (try? await document.io.perform { try $0.snapshot().text }) ?? document.text
+            guard self.epoch == expectedEpoch, self.context === expectedContext else { return }
             var start = original
             var length = Int(entry.lengthUtf16)
             if let handle {
                 let markup = await Task.detached {
                     handle.knowledgeMarkup(path: path, text: text)
                 }.value
+                guard self.epoch == expectedEpoch, self.context === expectedContext else { return }
                 let candidates = markup.links.filter {
                     $0.target == target && $0.heading == heading && $0.alias == alias
                         && $0.embed == embed && $0.inDiagram == inDiagram
@@ -611,6 +628,7 @@ final class Workspace {
                     length = 0
                 }
             }
+            guard self.epoch == expectedEpoch, self.context === expectedContext else { return }
             self.openSearchResult(path: path, start: start, length: length, savePrevious: false)
         }
     }
@@ -797,9 +815,11 @@ final class Workspace {
 
     /// 只有最新正文至少落盘一处后才移除标签；失败时保留标签和可编辑状态。
     private func closeTabWhenPersisted(_ target: String, _ document: NoteDocument, epoch: UUID) {
+        _ = document.commitPendingTableDraft(finishComposition: true)
         Task { [weak self] in
             guard let self, self.epoch == epoch,
                   self.tabs.contains(where: { $0.document === document }) else { return }
+            _ = document.commitPendingTableDraft(finishComposition: true)
             let persistence = await document.prepareToClose()
             // 重命名可能在等待持久化期间改掉路径；关闭请求以文档身份为准。
             guard self.epoch == epoch,
@@ -832,6 +852,7 @@ final class Workspace {
             var unsaved: [(String, NoteDocument)] = []
             for tab in tabs {
                 guard let document = tab.document else { continue }
+                _ = document.commitPendingTableDraft(finishComposition: true)
                 let persistence = await document.prepareToClose()
                 guard self.epoch == requestEpoch,
                       tabs.contains(where: { $0.path == tab.path && $0.document === document })
@@ -1037,41 +1058,59 @@ final class Workspace {
         focusEditor(document)
     }
     func toggleCurrentView() async {
-        guard let document = current?.document, !document.marked else { return }
+        guard let document = current?.document else { return }
+        if !document.reading,
+           let editing = textView.flatMap({ $0.isReading ? nil : $0 }),
+           editing.tableEditor.isActive {
+            _ = document.commitPendingTableDraft(finishComposition: true)
+        }
+        guard !document.marked else { return }
         let entryView = AnchorInspection.isActive ? textView : nil
         if let entryView {
             AnchorInspection.record("toggle_enter", AnchorInspection.snapshot(entryView, document: document))
         }
         if document.reading {
-            document.sourceAnchorViewportOffset = nil
+            let preservedOffset = document.sourceAnchorViewportOffset
             if let view = textView, let coordinator = view.readingCoordinator {
-                let selected = view.selectedRange()
-                let position = selected.length > 0 ? selected.location : coordinator.visibleInsertionPosition()
-                var mapped: Int?
-                var anchorDisplayPosition: Int?
-                if selected.length == 0, coordinator.atDocumentBottom() {
-                    // 无选区且视口在文末：保留 EOF；显式选区仍按选区映射。
-                    mapped = coordinator.sourceLength
-                } else if let position, let source = coordinator.sourcePosition(at: position) {
-                    mapped = source
-                    anchorDisplayPosition = position
-                } else if let fallback = coordinator.visibleInsertionPosition() {
-                    mapped = coordinator.sourcePosition(at: fallback)
-                    anchorDisplayPosition = fallback
-                }
-                if let mapped { document.sourceAnchor = mapped }
-                if selected.length == 0 { document.sourceSelectionLength = 0 }
-                document.sourceAnchorViewportOffset = anchorDisplayPosition.flatMap {
-                    view.viewportOffsetForCharacter(at: $0)
-                }
-                if AnchorInspection.isActive {
-                    var details = AnchorInspection.snapshot(view, document: document)
-                    details["sample_position"] = position ?? NSNotFound
-                    details["selected_location"] = selected.location
-                    details["selected_length"] = selected.length
-                    details["mapped_source"] = mapped ?? NSNotFound
-                    details["at_bottom"] = coordinator.atDocumentBottom()
-                    AnchorInspection.record("toggle_reading_anchor", details)
+                if coordinator.revealPending {
+                    // 阅读表面前一次切态锚点尚未落地：沿用未落地的原锚点与像素偏移，防止快按 ⌘E 丢失偏移。
+                    if let pendingLocation = coordinator.pendingRevealLocation {
+                        document.sourceAnchor = pendingLocation
+                    }
+                    document.sourceAnchorViewportOffset = coordinator.pendingRevealOffset ?? preservedOffset
+                } else {
+                    let selected = view.selectedRange()
+                    let position = selected.length > 0 ? selected.location : coordinator.visibleInsertionPosition()
+                    var mapped: Int?
+                    var anchorDisplayPosition: Int?
+                    if selected.length == 0, coordinator.atDocumentBottom() {
+                        // 无选区且视口在文末：保留 EOF；显式选区仍按选区映射。
+                        mapped = coordinator.sourceLength
+                    } else if let position, let source = coordinator.sourcePosition(at: position) {
+                        mapped = source
+                        anchorDisplayPosition = position
+                    } else if let fallback = coordinator.visibleInsertionPosition() {
+                        mapped = coordinator.sourcePosition(at: fallback)
+                        anchorDisplayPosition = fallback
+                    }
+                    if let mapped {
+                        document.sourceAnchor = mapped
+                        if selected.length == 0 { document.sourceSelectionLength = 0 }
+                        document.sourceAnchorViewportOffset = anchorDisplayPosition.flatMap {
+                            view.viewportOffsetForCharacter(at: $0)
+                        }
+                    } else {
+                        document.sourceAnchorViewportOffset = preservedOffset
+                    }
+                    if AnchorInspection.isActive {
+                        var details = AnchorInspection.snapshot(view, document: document)
+                        details["sample_position"] = position ?? NSNotFound
+                        details["selected_location"] = selected.location
+                        details["selected_length"] = selected.length
+                        details["mapped_source"] = mapped ?? NSNotFound
+                        details["at_bottom"] = coordinator.atDocumentBottom()
+                        AnchorInspection.record("toggle_reading_anchor", details)
+                    }
                 }
             } else if AnchorInspection.isActive {
                 AnchorInspection.record("toggle_reading_unavailable",
@@ -1081,17 +1120,33 @@ final class Workspace {
                 document.initialSourceStyles = SourceStyling.request(document.io, since: .max, force: true)
             }
         } else {
-            document.sourceAnchorViewportOffset = nil
+            let preservedOffset = document.sourceAnchorViewportOffset
             // 只接受真正的编辑表面；过渡中仍挂载的阅读面使用显示坐标，不能写进源码锚点。
             let editing = textView.flatMap { $0.isReading ? nil : $0 }
             if let editing {
-                let selected = editing.selectedRange()
-                if selected.location != NSNotFound, selected.location >= 0,
-                   selected.location <= editing.sourceUTF16Length,
-                   editing.sourceUTF16Length > 0 || document.text.isEmpty {
-                    document.sourceAnchor = selected.location
-                    document.sourceSelectionLength = 0
-                    document.sourceAnchorViewportOffset = editing.viewportOffsetForCharacter(at: selected.location)
+                if editing.tableEditor.isActive {
+                    _ = document.commitPendingTableDraft(finishComposition: true)
+                    if let tableRange = editing.tableEditor.activeProjectedRange,
+                       tableRange.location >= 0, tableRange.location <= editing.sourceUTF16Length {
+                        document.sourceAnchor = tableRange.location
+                        document.sourceSelectionLength = 0
+                        document.sourceAnchorViewportOffset = editing.viewportOffsetForCharacter(at: tableRange.location)
+                    }
+                } else if let coordinator = editing.editingCoordinator, coordinator.hasPendingInitialAnchor {
+                    // 编辑表面初始锚点仍在等待首轮样式/排版落地：沿用未落地的原锚点与像素偏移。
+                    if let pendingLocation = coordinator.pendingInitialAnchorLocation {
+                        document.sourceAnchor = pendingLocation
+                    }
+                    document.sourceAnchorViewportOffset = coordinator.pendingInitialAnchorOffset ?? preservedOffset
+                } else {
+                    let selected = editing.selectedRange()
+                    if selected.location != NSNotFound, selected.location >= 0,
+                       selected.location <= editing.sourceUTF16Length,
+                       editing.sourceUTF16Length > 0 || document.text.isEmpty {
+                        document.sourceAnchor = selected.location
+                        document.sourceSelectionLength = 0
+                        document.sourceAnchorViewportOffset = editing.viewportOffsetForCharacter(at: selected.location)
+                    }
                 }
             }
             if AnchorInspection.isActive {
@@ -1203,14 +1258,26 @@ final class Workspace {
         syncFocusDiagramMenu()
         guard restore, session.document === current?.document else { return }
         let document = session.document
-        Task { @MainActor in
+        let expectedEpoch = epoch
+        let expectedContext = context
+        Task { @MainActor [weak self, weak document] in
             await Task.yield()
-            guard let view = document.mountedTextView else { return }
+            guard let self, let document,
+                  self.epoch == expectedEpoch,
+                  self.context === expectedContext,
+                  self.focusSession == nil,
+                  self.current?.document === document,
+                  let view = document.mountedTextView else { return }
             if let scroll = view.enclosingScrollView {
                 scroll.contentView.scroll(to: session.scroll)
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
-            if !document.reading { view.setSelectedRange(session.selection) }
+            if !document.reading {
+                let limit = view.sourceUTF16Length
+                let loc = min(max(0, session.selection.location), limit)
+                let len = min(max(0, session.selection.length), limit - loc)
+                view.setSelectedRange(NSRange(location: loc, length: len))
+            }
             view.window?.makeFirstResponder(view)
         }
     }
@@ -1227,12 +1294,23 @@ final class Workspace {
     }
 
     private func revealEditing(document: NoteDocument, range: NSRange) {
-        Task { @MainActor in
+        let expectedEpoch = epoch
+        let expectedContext = context
+        Task { @MainActor [weak self, weak document] in
             for _ in 0..<80 {
+                guard let self, let document,
+                      self.epoch == expectedEpoch,
+                      self.context === expectedContext,
+                      self.current?.document === document,
+                      !document.reading else { return }
                 if let view = document.mountedTextView, !view.isReading, view.window != nil {
+                    let limit = view.sourceUTF16Length
+                    let loc = min(max(0, range.location), limit)
+                    let len = min(max(0, range.length), limit - loc)
+                    let clamped = NSRange(location: loc, length: len)
                     view.window?.makeFirstResponder(view)
-                    view.setSelectedRange(range)
-                    view.scrollRangeToVisible(range)
+                    view.setSelectedRange(clamped)
+                    view.scrollRangeToVisible(clamped)
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(10))
@@ -1253,6 +1331,9 @@ final class Workspace {
     /// 退出第一阶段：等待所有文档把最新正文写到笔记或恢复稿。
     /// 只报告未持久化的路径，不停止文档；取消退出后界面仍可继续工作。
     func prepareShutdown(completion: @escaping @Sendable ([String]) -> Void) {
+        for document in tabs.compactMap(\.document) {
+            _ = document.commitPendingTableDraft(finishComposition: true)
+        }
         let documents = tabs.compactMap { tab in tab.document.map { (path: tab.path, io: $0.io, noteWrite: !$0.marked) } }
         guard !documents.isEmpty else { completion([]); return }
         Self.settleDocuments(documents, completion: completion)
@@ -1286,7 +1367,7 @@ final class Workspace {
     /// 退出第二阶段：文档已确认持久化后才做不可逆清理。
     /// 布局与会话用与常规保存相同的完整入口一次写入。
     func beginShutdownCleanup(completion: @escaping @Sendable () -> Void) {
-        epoch = UUID(); openingRequest = UUID()
+        epoch = UUID()
         quickOpenTask?.cancel(); searchTask?.cancel(); searchCancellation?.cancel()
         for document in tabs.compactMap(\.document) { document.stopForShutdown() }
         let group = DispatchGroup()

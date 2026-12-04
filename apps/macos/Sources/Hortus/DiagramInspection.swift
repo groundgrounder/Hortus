@@ -25,7 +25,7 @@ enum DiagramInspection {
         // 显式单窗口检查可能在应用尚未取得 key 状态时开始；多个窗口时不猜测目标。
         return views.count == 1 ? views.first : nil
     }
-    static func sceneSignature(_ scene: DiagramScene) -> String {
+    nonisolated static func sceneSignature(_ scene: DiagramScene) -> String {
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         func mix(_ value: String) {
             for byte in value.utf8 {

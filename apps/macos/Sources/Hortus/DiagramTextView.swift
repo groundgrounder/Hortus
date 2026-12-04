@@ -193,6 +193,8 @@ struct NoteText: NSViewRepresentable {
         private var pendingListRefreshRange: NSRange?
         private var scrollObserver: NSObjectProtocol?
         private var liveScrollObserver: NSObjectProtocol?
+        private var endLiveScrollObserver: NSObjectProtocol?
+        private var userLiveScrolling = false
         private var outlineScrollTask: Task<Void, Never>?
         private struct PendingInitialAnchor {
             let location: Int
@@ -206,13 +208,18 @@ struct NoteText: NSViewRepresentable {
         private var awaitingInitialMedia = false
         private var appliedInitialAnchorOnce = false
         private var applyingInitialAnchor = false
-        private var performingInitialLayout = false
+        private var layoutSuppressionDepth = 0
         private var lastAnchorScrollY: CGFloat?
         private var initialAnchorToken = 0
         var hasPendingInitialAnchor: Bool { pendingInitialAnchor != nil }
+        var pendingInitialAnchorLocation: Int? { pendingInitialAnchor?.location }
+        var pendingInitialAnchorOffset: CGFloat? { pendingInitialAnchor?.viewportOffset }
+        var isSuppressingLayoutScroll: Bool { layoutSuppressionDepth > 0 }
         #if DEBUG
         /// 仅单测观测首屏定位触发次数，确认首轮样式完成前不会对无样式纯正文做无效跳动。
         private(set) var initialAnchorApplyCount = 0
+        var inspectionLayoutSuppressionDepth: Int { layoutSuppressionDepth }
+        var inspectionAwaitingInitialStyles: Bool { awaitingInitialStyles }
         #endif
 
         func detach() {
@@ -225,8 +232,11 @@ struct NoteText: NSViewRepresentable {
             knowledgeTask?.cancel()
             knowledgeKey = nil
             cancelPendingInitialAnchor()
+            layoutSuppressionDepth = 0
+            userLiveScrolling = false
             if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver); self.scrollObserver = nil }
             if let liveScrollObserver { NotificationCenter.default.removeObserver(liveScrollObserver); self.liveScrollObserver = nil }
+            if let endLiveScrollObserver { NotificationCenter.default.removeObserver(endLiveScrollObserver); self.endLiveScrollObserver = nil }
             styling.reset()
             document?.hasPreparedDiagrams = false
             if document?.viewOwner === self {
@@ -344,7 +354,7 @@ struct NoteText: NSViewRepresentable {
                 cancelPendingInitialAnchor()
                 generation += 1; task?.cancel(); blocks = []; preparedMath = []
                 lastWidth = 0; lastFontSize = 0; lastIncreasedContrast = false
-                suppressSelection = true; view.expanded = []; view.clearEditingMath(); view.install([]); suppressSelection = false
+                suppressSelection = true; view.clearAttachedContent(); view.install([]); suppressSelection = false
                 syncPreparedDiagrams()
                 if let document = input.document {
                     loading = true; view.isEditable = false; view.diagramPending = true
@@ -358,7 +368,14 @@ struct NoteText: NSViewRepresentable {
                             guard let self, !Task.isCancelled, token == generation else { return }
                             loading = false
                             reload(text, preserve: false)
-                        } catch { self?.view?.diagramIssue = String(describing: error); self?.view?.diagramPending = false }
+                        } catch {
+                            guard let self, !Task.isCancelled, token == generation else { return }
+                            loading = false
+                            self.view?.isEditable = document.readOnlyReason == nil && document.issue != .recovery
+                                && document.knowledgeRenameLocked == false && self.input?.knowledgeLocked == false
+                            self.view?.diagramIssue = String(describing: error)
+                            self.view?.diagramPending = false
+                        }
                     }
                 } else { reload(input.text, preserve: false) }
             } else {
@@ -378,9 +395,9 @@ struct NoteText: NSViewRepresentable {
             editingEmbeds = []
             cancelPendingInitialAnchor()
             suppress = true; suppressSelection = true
-            view.tableEditor.tearDown()
-            view.expanded = []; view.clearEditingMath(); view.install([]); blocks = []; preparedMath = []
-            view.resetActiveEditingLineRanges()
+            view.clearAttachedContent()
+            view.install([])
+            blocks = []; preparedMath = []
             view.editingTypography = EditingTypography()
             view.collapsedTypography = []
             view.updateProjectionRanges()
@@ -438,11 +455,22 @@ struct NoteText: NSViewRepresentable {
                 self.applyPendingInitialAnchorIfReady()
             }
         }
-        func willApplyStyles() {
-            if pendingInitialAnchor != nil { performingInitialLayout = true }
+        func beginLayoutScrollSuppression() {
+            layoutSuppressionDepth += 1
         }
-        func didApplyStyles() {
-            performingInitialLayout = false
+        func endLayoutScrollSuppression() {
+            layoutSuppressionDepth = max(0, layoutSuppressionDepth - 1)
+        }
+        func willApplyStyles() {
+            beginLayoutScrollSuppression()
+        }
+        func didApplyStyles(markInitialReady: Bool = true) {
+            endLayoutScrollSuppression()
+            if markInitialReady {
+                markInitialStylesReady()
+            }
+        }
+        func markInitialStylesReady() {
             guard pendingInitialAnchor != nil else { return }
             awaitingInitialStyles = false
             applyPendingInitialAnchorIfReady()
@@ -547,6 +575,20 @@ struct NoteText: NSViewRepresentable {
                 clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
                 scroll.reflectScrolledClipView(clip)
             }
+        }
+
+        /// 供单个异步媒体/内嵌卡片高度变化时在编辑态复用可见锚点补偿，保护用户主动滚动并避免与批量布局重复。
+        func captureMediaLayoutAnchor(excluding ranges: [NSRange]) -> (location: Int, offset: CGFloat)? {
+            guard let view, !loading, !userLiveScrolling, !isSuppressingLayoutScroll,
+                  pendingInitialAnchor == nil else { return nil }
+            return captureVisibleAnchor(in: view, excluding: ranges)
+        }
+
+        func restoreMediaLayoutAnchor(_ anchor: (location: Int, offset: CGFloat)) {
+            guard let view, !loading, !userLiveScrolling else { return }
+            beginLayoutScrollSuppression()
+            defer { endLayoutScrollSuppression() }
+            restoreVisibleAnchor(anchor, in: view)
         }
         private struct KnowledgeKey: Equatable {
             let document: ObjectIdentifier
@@ -746,12 +788,22 @@ struct NoteText: NSViewRepresentable {
                 liveScrollObserver = NotificationCenter.default.addObserver(
                     forName: NSScrollView.willStartLiveScrollNotification, object: scroll, queue: .main
                 ) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.userDidInteract() }
+                    MainActor.assumeIsolated {
+                        self?.userLiveScrolling = true
+                        self?.userDidInteract()
+                    }
+                }
+            }
+            if endLiveScrollObserver == nil {
+                endLiveScrollObserver = NotificationCenter.default.addObserver(
+                    forName: NSScrollView.didEndLiveScrollNotification, object: scroll, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.userLiveScrolling = false }
                 }
             }
         }
         private func handleScrollBoundsChanged() {
-            if pendingInitialAnchor != nil, !applyingInitialAnchor, !performingInitialLayout,
+            if pendingInitialAnchor != nil, !applyingInitialAnchor, !isSuppressingLayoutScroll,
                let clip = view?.enclosingScrollView?.contentView {
                 if let lastY = lastAnchorScrollY, abs(clip.bounds.origin.y - lastY) > 1.0 {
                     cancelPendingInitialAnchor()
@@ -788,12 +840,27 @@ struct NoteText: NSViewRepresentable {
         func alignTable() {
             guard let view, let document, view.isEditable, !view.compositionActive else { return }
             let selection = view.selectedRange(), revision = document.revision
-            Task { [weak self, weak view] in
-                guard let patch = try? await document.io.perform({ try $0.alignTable(caret: UInt64(selection.location)) }),
-                      let self, let view, document.revision == revision, view.selectedRange() == selection,
+            let documentID = ObjectIdentifier(document)
+            Task { [weak self, weak view, weak document] in
+                guard let document,
+                      let patch = try? await document.io.perform({ try $0.alignTable(caret: UInt64(selection.location)) }),
+                      let self, let view,
+                      self.document === document,
+                      self.view === view,
+                      document.viewOwner === self,
+                      view.representedDocument == documentID,
+                      view.window != nil,
+                      !self.loading,
+                      view.isEditable,
+                      document.revision == revision,
+                      view.selectedRange() == selection,
                       !view.compositionActive else { return }
+                let storageLength = view.textStorage?.length ?? 0
+                let range = NSRange(location: Int(patch.start), length: Int(patch.length))
+                guard range.location >= 0, range.length >= 0,
+                      NSMaxRange(range) <= min(view.sourceUTF16Length, storageLength) else { return }
                 view.breakUndoCoalescing()
-                view.insertText(patch.replacement, replacementRange: NSRange(location: Int(patch.start), length: Int(patch.length)))
+                view.insertText(patch.replacement, replacementRange: range)
                 view.breakUndoCoalescing()
                 view.undoManager?.setActionName(L10n.string("Align Table Source"))
                 view.setSelectedRange(NSRange(location: min(selection.location, view.sourceUTF16Length), length: 0))
@@ -921,51 +988,52 @@ struct NoteText: NSViewRepresentable {
                     let mathHeightsBefore = view.mathViews.map(\.preferredSize.height)
                     blocks = rendered
                     preparedMath = preparedEditingMath
-                    performingInitialLayout = true
-                    suppressSelection = true
-                    view.install(rendered)
-                    view.installEditingMath(preparedEditingMath, width: width, size: fontSize)
-                    suppressSelection = false
-                    if themeOrContrastChanged {
-                        view.redrawInlineMath()
-                        view.redrawMathViews()
-                    }
-                    syncPreparedDiagrams()
-                    view.applySourceHighlight(caret: view.selectedRange().location)
-                    view.installMedia(mediaItems,
-                        width: width, size: fontSize, vault: input.vault, refresh: { [weak self] in self?.schedule(force: true) })
-                    installEditingEmbeds(in: view)
-                    // 初次打开保持图投影；用户后续移动选择才展开。
-                    if debounce { selectionChanged() }
-                    let activeTableGeometryUnchanged: Bool = {
-                        guard editingTableActive && view.tableEditor.isActive else { return false }
-                        guard view.mediaViews.count == mediaCountBefore,
-                              view.diagramStorage?.diagrams == projectionBefore,
-                              view.blocks.map({ $0.prepared?.scene.height ?? -1 }) == blockHeightsBefore,
-                              view.mathViews.map(\.preferredSize.height) == mathHeightsBefore else {
-                            return false
+                    do {
+                        beginLayoutScrollSuppression()
+                        defer { endLayoutScrollSuppression() }
+                        suppressSelection = true
+                        view.install(rendered)
+                        view.installEditingMath(preparedEditingMath, width: width, size: fontSize)
+                        suppressSelection = false
+                        if themeOrContrastChanged {
+                            view.redrawInlineMath()
+                            view.redrawMathViews()
                         }
-                        return zip(mediaSizesBefore, view.mediaViews.map(\.preferredSize)).allSatisfy { old, new in
-                            abs(old.width - new.width) <= 0.5 && abs(old.height - new.height) <= 0.5
+                        syncPreparedDiagrams()
+                        view.applySourceHighlight(caret: view.selectedRange().location)
+                        view.installMedia(mediaItems,
+                            width: width, size: fontSize, vault: input.vault, refresh: { [weak self] in self?.schedule(force: true) })
+                        installEditingEmbeds(in: view)
+                        // 初次打开保持图投影；用户后续移动选择才展开。
+                        if debounce { selectionChanged() }
+                        let activeTableGeometryUnchanged: Bool = {
+                            guard editingTableActive && view.tableEditor.isActive else { return false }
+                            guard view.mediaViews.count == mediaCountBefore,
+                                  view.diagramStorage?.diagrams == projectionBefore,
+                                  view.blocks.map({ $0.prepared?.scene.height ?? -1 }) == blockHeightsBefore,
+                                  view.mathViews.map(\.preferredSize.height) == mathHeightsBefore else {
+                                return false
+                            }
+                            return zip(mediaSizesBefore, view.mediaViews.map(\.preferredSize)).allSatisfy { old, new in
+                                abs(old.width - new.width) <= 0.5 && abs(old.height - new.height) <= 0.5
+                            }
+                        }()
+                        if !activeTableGeometryUnchanged || view.needsLayout {
+                            view.layoutSubtreeIfNeeded()
                         }
-                    }()
-                    if !activeTableGeometryUnchanged || view.needsLayout {
-                        view.layoutSubtreeIfNeeded()
+                        if pendingInitialAnchor != nil {
+                            awaitingInitialMedia = false
+                            applyPendingInitialAnchorIfReady()
+                        } else if !activeTableGeometryUnchanged, let visibleAnchor, !view.lastInstallRestoredDiagramViewport {
+                            restoreVisibleAnchor(visibleAnchor, in: view)
+                        }
                     }
-                    if pendingInitialAnchor != nil {
-                        awaitingInitialMedia = false
-                        applyPendingInitialAnchorIfReady()
-                    } else if !activeTableGeometryUnchanged, let visibleAnchor, !view.lastInstallRestoredDiagramViewport {
-                        restoreVisibleAnchor(visibleAnchor, in: view)
-                    }
-                    performingInitialLayout = false
                     view.diagramPending = false
                     view.layoutRenderCount += 1
                     DiagramInspection.recordScrollStability(event: "editing_render", view: view)
                     (NSApp.delegate as? AppDelegate)?.inspectWhenReady()
                 } catch {
                     guard !Task.isCancelled, token == generation else { return }
-                    performingInitialLayout = false
                     if pendingInitialAnchor != nil {
                         awaitingInitialMedia = false
                         applyPendingInitialAnchorIfReady()
@@ -1050,12 +1118,13 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         }
         var rect = super.renderingSurfaceBounds
         if reason != nil { rect.size.width = max(rect.width, noticeWidth) }
-        if sourceMask & (32 | 64 | 4096) != 0 {
+        let styleMask = SourceStyleMask(rawValue: sourceMask)
+        if styleMask.containsAny([.codeBlock, .quote, .callout]) {
             // 原生表面默认只覆盖字形；块底色与位于正文列左沿的 3 pt 引用竖条也要纳入绘制范围。
             let leftExtend = min(-12, -layoutFragmentFrame.minX)
             rect = rect.union(CGRect(x: leftExtend, y: 0, width: noticeWidth + 5 - leftExtend, height: layoutFragmentFrame.height))
         }
-        if sourceMask & 32768 != 0 {
+        if styleMask.contains(.rule) {
             // 非活动分隔线源码隐藏后字形宽度为零，水平细线仍须纳入完整绘制表面。
             rect = rect.union(CGRect(x: 0, y: 0, width: noticeWidth, height: layoutFragmentFrame.height))
         }
@@ -1087,15 +1156,16 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
             drawReason(at: point, in: context)
             return
         }
-        if sourceMask & (32 | 64 | 4096) != 0 {
+        let styleMask = SourceStyleMask(rawValue: sourceMask)
+        if styleMask.containsAny([.codeBlock, .quote, .callout]) {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
             let rect = CGRect(x: point.x - 5, y: point.y, width: noticeWidth + 10, height: layoutFragmentFrame.height)
-            if sourceMask & 32 != 0 {
+            if styleMask.contains(.codeBlock) {
                 NSColor.labelColor.withAlphaComponent(enhancedContrast ? 0.10 : 0.045).setFill()
                 rect.fill()
             } else {
-                let isCallout = (sourceMask & 4096) != 0
+                let isCallout = styleMask.contains(.callout)
                 let barX = point.x - layoutFragmentFrame.minX
                 if isCallout {
                     NSColor.controlAccentColor.withAlphaComponent(enhancedContrast ? 0.12 : 0.055).setFill()
@@ -1117,7 +1187,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
             }
             NSGraphicsContext.restoreGraphicsState()
         }
-        if sourceMask & 32768 != 0 {
+        if styleMask.contains(.rule) {
             context.saveGState()
             context.setFillColor(NSColor.separatorColor.cgColor)
             let ruleY = point.y + floor((layoutFragmentFrame.height - 0.5) / 2)
@@ -1208,311 +1278,14 @@ extension NSView {
 }
 
 /// 原生滚动区可能直接接到窗口的命中查询，转给宿主缓存的公式对象；
-/// 仅处理横向滚动：禁用垂直弹性，并按手势完整生命周期锁轴，避免内层 NSScrollView 劫持外层文档垂直滚动。
-final class FormulaScrollView: NSScrollView {
-    private enum GestureRoute {
-        case undecided
-        case outer
-        case inner
-    }
-
-    /// 触控板起手微量偏移阈值：吸收首帧 1–2 pt 的斜向抖动，避免把垂直起手误锁为横向滚动。
-    private static let axisLockThreshold: CGFloat = 2.0
-    /// 接触结束到惯性开始、以及相邻惯性帧之间的连续时间窗（秒）。
-    private static let momentumContinuityWindow: TimeInterval = 0.25
-
-    private var activeGesture: GestureRoute?
-    private var lastTouchRoute: GestureRoute?
-    private var lastTouchEndedTimestamp: TimeInterval?
-    private var activeMomentum: GestureRoute?
-    private var lastMomentumTimestamp: TimeInterval?
-    private var pendingEvents: [NSEvent] = []
-    private var pendingAbsX: CGFloat = 0
-    private var pendingAbsY: CGFloat = 0
-    private var pendingSignedX: CGFloat = 0
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        configureScrollBehavior()
+/// 复用共享 `AxisLockedScrollView(.horizontal)` 仅处理横向滚动，避免与外层文档垂直滚动冲突。
+final class FormulaScrollView: AxisLockedScrollView {
+    init(frame frameRect: NSRect = .zero) {
+        super.init(axis: .horizontal, frame: frameRect)
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
-        configureScrollBehavior()
-    }
-
-    private func configureScrollBehavior() {
-        hasVerticalScroller = false
-        verticalScrollElasticity = .none
-    }
-
-    private var canScrollHorizontally: Bool {
-        guard let documentWidth = documentView?.bounds.width else { return false }
-        return documentWidth > contentView.bounds.width + 0.5
-    }
-
-    private func isAtHorizontalEdge(for deltaX: CGFloat) -> Bool {
-        guard let documentWidth = documentView?.bounds.width else { return true }
-        let visibleWidth = contentView.bounds.width
-        let maxX = max(0, documentWidth - visibleWidth)
-        let originX = contentView.bounds.origin.x
-        let atLeadingEdge = originX <= 0.5 && deltaX > 0
-        let atTrailingEdge = originX >= maxX - 0.5 && deltaX < 0
-        return atLeadingEdge || atTrailingEdge
-    }
-
-    private func isWithinWindow(_ previous: TimeInterval?, now: TimeInterval) -> Bool {
-        guard let previous else { return false }
-        let dt = now - previous
-        return dt >= 0 && dt <= Self.momentumContinuityWindow
-    }
-
-    private func validLastTouchRoute(at timestamp: TimeInterval) -> GestureRoute? {
-        guard let route = lastTouchRoute, isWithinWindow(lastTouchEndedTimestamp, now: timestamp) else {
-            return nil
-        }
-        return route
-    }
-
-    private func validActiveMomentum(at timestamp: TimeInterval) -> GestureRoute? {
-        guard let route = activeMomentum, isWithinWindow(lastMomentumTimestamp, now: timestamp) else {
-            return nil
-        }
-        return route
-    }
-
-    private func clearPending() {
-        pendingEvents.removeAll(keepingCapacity: true)
-        pendingAbsX = 0
-        pendingAbsY = 0
-        pendingSignedX = 0
-    }
-
-    private func resetAllGestureState() {
-        activeGesture = nil
-        lastTouchRoute = nil
-        lastTouchEndedTimestamp = nil
-        activeMomentum = nil
-        lastMomentumTimestamp = nil
-        clearPending()
-    }
-
-    private func dispatch(_ event: NSEvent, to route: GestureRoute) {
-        switch route {
-        case .outer, .undecided:
-            nextResponder?.scrollWheel(with: event)
-        case .inner:
-            super.scrollWheel(with: event)
-        }
-    }
-
-    private func decideRoute(absX: CGFloat, absY: CGFloat, signedX: CGFloat, terminal: Bool) -> GestureRoute? {
-        guard absX > 0 || absY > 0 else { return nil }
-        if !terminal && max(absX, absY) < Self.axisLockThreshold {
-            return nil
-        }
-        if absY >= absX {
-            return .outer
-        }
-        if absY > 0 && isAtHorizontalEdge(for: signedX) {
-            return .outer
-        }
-        return .inner
-    }
-
-    private func resolveUndecidedIfReady(terminal: Bool, timestamp: TimeInterval) {
-        guard let route = decideRoute(absX: pendingAbsX, absY: pendingAbsY, signedX: pendingSignedX, terminal: terminal) else {
-            if terminal {
-                clearPending()
-                activeGesture = nil
-                lastTouchRoute = nil
-                lastTouchEndedTimestamp = nil
-            }
-            return
-        }
-        let buffered = pendingEvents
-        clearPending()
-        activeGesture = terminal ? nil : route
-        lastTouchRoute = route
-        lastTouchEndedTimestamp = terminal ? timestamp : nil
-        for bufferedEvent in buffered {
-            dispatch(bufferedEvent, to: route)
-        }
-    }
-
-    override func scrollWheel(with event: NSEvent) {
-        let phase = event.phase
-        let momentum = event.momentumPhase
-
-        if !canScrollHorizontally {
-            if activeGesture == .inner && (phase.contains(.ended) || phase.contains(.cancelled)) {
-                resetAllGestureState()
-                super.scrollWheel(with: event)
-                return
-            }
-            if validActiveMomentum(at: event.timestamp) == .inner && (momentum.contains(.ended) || momentum.contains(.cancelled)) {
-                resetAllGestureState()
-                super.scrollWheel(with: event)
-                return
-            }
-            resetAllGestureState()
-            nextResponder?.scrollWheel(with: event)
-            return
-        }
-
-        let rawDx = event.scrollingDeltaX
-        let rawDy = event.scrollingDeltaY
-        let isShiftMouseWheelHorizontal = phase.isEmpty && momentum.isEmpty
-            && !event.hasPreciseScrollingDeltas
-            && event.modifierFlags.contains(.shift)
-            && rawDx == 0 && rawDy != 0
-        let signedDx = isShiftMouseWheelHorizontal ? rawDy : rawDx
-        let dx = abs(signedDx)
-        let dy = isShiftMouseWheelHorizontal ? 0 : abs(rawDy)
-
-        // 传统鼠标滚轮或无相位离散事件：按当帧方向与横向边界即时分流。
-        if phase.isEmpty && momentum.isEmpty {
-            resetAllGestureState()
-            if (dx == 0 && dy == 0) || (dy > 0 && dy >= dx) || (dy > 0 && isAtHorizontalEdge(for: signedDx)) {
-                nextResponder?.scrollWheel(with: event)
-            } else {
-                super.scrollWheel(with: event)
-            }
-            return
-        }
-
-        // 触控板/精密设备的接触阶段：整场手势保持同一接收者，确保相位成对送达。
-        if !phase.isEmpty {
-            if phase.contains(.mayBegin) {
-                resetAllGestureState()
-                activeGesture = .undecided
-                pendingEvents.append(event)
-                return
-            }
-            if phase.contains(.began) {
-                if activeGesture != .undecided {
-                    resetAllGestureState()
-                    activeGesture = .undecided
-                }
-                pendingEvents.append(event)
-                pendingAbsX += dx
-                pendingAbsY += dy
-                pendingSignedX += signedDx
-                resolveUndecidedIfReady(terminal: false, timestamp: event.timestamp)
-                return
-            }
-            if phase.contains(.ended) || phase.contains(.cancelled) {
-                let isCancelled = phase.contains(.cancelled)
-                switch activeGesture {
-                case .undecided:
-                    if isCancelled {
-                        resetAllGestureState()
-                    } else {
-                        pendingEvents.append(event)
-                        pendingAbsX += dx
-                        pendingAbsY += dy
-                        pendingSignedX += signedDx
-                        resolveUndecidedIfReady(terminal: true, timestamp: event.timestamp)
-                    }
-                case .outer:
-                    activeGesture = nil
-                    if isCancelled {
-                        lastTouchRoute = nil
-                        lastTouchEndedTimestamp = nil
-                    } else {
-                        lastTouchRoute = .outer
-                        lastTouchEndedTimestamp = event.timestamp
-                    }
-                    nextResponder?.scrollWheel(with: event)
-                case .inner:
-                    activeGesture = nil
-                    if isCancelled {
-                        lastTouchRoute = nil
-                        lastTouchEndedTimestamp = nil
-                    } else {
-                        lastTouchRoute = .inner
-                        lastTouchEndedTimestamp = event.timestamp
-                    }
-                    super.scrollWheel(with: event)
-                case nil:
-                    if isCancelled {
-                        let fallback = validLastTouchRoute(at: event.timestamp) ?? .outer
-                        lastTouchRoute = nil
-                        lastTouchEndedTimestamp = nil
-                        dispatch(event, to: fallback)
-                    } else if let route = validLastTouchRoute(at: event.timestamp) {
-                        lastTouchEndedTimestamp = event.timestamp
-                        dispatch(event, to: route)
-                    } else {
-                        lastTouchRoute = nil
-                        lastTouchEndedTimestamp = nil
-                        dispatch(event, to: .outer)
-                    }
-                }
-                return
-            }
-
-            // .changed / .stationary
-            if activeGesture == nil {
-                resetAllGestureState()
-                activeGesture = .undecided
-            }
-            switch activeGesture {
-            case .undecided:
-                pendingEvents.append(event)
-                pendingAbsX += dx
-                pendingAbsY += dy
-                pendingSignedX += signedDx
-                resolveUndecidedIfReady(terminal: false, timestamp: event.timestamp)
-            case .outer:
-                nextResponder?.scrollWheel(with: event)
-            case .inner:
-                super.scrollWheel(with: event)
-            case nil:
-                nextResponder?.scrollWheel(with: event)
-            }
-            return
-        }
-
-        // 惯性动量阶段：仅在时间窗内承接刚结束的接触手势；外部惯性中途滑入或陈旧状态直接按当帧增量判定。
-        if momentum.contains(.began) {
-            let route: GestureRoute
-            if let inherited = validLastTouchRoute(at: event.timestamp) {
-                route = inherited
-            } else {
-                route = decideRoute(absX: dx, absY: dy, signedX: signedDx, terminal: true) ?? .outer
-            }
-            lastTouchRoute = nil
-            lastTouchEndedTimestamp = nil
-            activeMomentum = route
-            lastMomentumTimestamp = event.timestamp
-            dispatch(event, to: route)
-            return
-        }
-        if momentum.contains(.ended) || momentum.contains(.cancelled) {
-            let route = validActiveMomentum(at: event.timestamp)
-                ?? validLastTouchRoute(at: event.timestamp)
-                ?? .outer
-            activeMomentum = nil
-            lastMomentumTimestamp = nil
-            lastTouchRoute = nil
-            lastTouchEndedTimestamp = nil
-            dispatch(event, to: route)
-            return
-        }
-        let route: GestureRoute
-        if let active = validActiveMomentum(at: event.timestamp) {
-            route = active
-        } else {
-            activeMomentum = nil
-            lastMomentumTimestamp = nil
-            lastTouchRoute = nil
-            lastTouchEndedTimestamp = nil
-            route = decideRoute(absX: dx, absY: dy, signedX: signedDx, terminal: true) ?? .outer
-        }
-        activeMomentum = route
-        lastMomentumTimestamp = event.timestamp
-        dispatch(event, to: route)
     }
 
     override func accessibilityHitTest(_ point: NSPoint) -> Any? {
@@ -1964,9 +1737,7 @@ final class DiagramTextView: NSTextView {
         didSet { onWidthOrThemeChange?() }
     }
     var increasedContrast: Bool {
-        let best = effectiveAppearance.bestMatch(from: [.accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua, .aqua, .darkAqua])
-        return contrastForInspection || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-            || best == .accessibilityHighContrastAqua || best == .accessibilityHighContrastDarkAqua
+        MacTextUtilities.increasedContrast(for: self, override: contrastForInspection)
     }
     @objc private func contrastChanged() { onWidthOrThemeChange?() }
     var sourceUTF16Length = 0
@@ -2504,53 +2275,58 @@ final class DiagramTextView: NSTextView {
         }
         if let storage = textStorage, offset < storage.length, let styling = sourceStyling {
             fragment.sourceMask = styling.mask(at: offset)
-            fragment.headingLevel = Int(fragment.sourceMask >> 24)
+            fragment.headingLevel = SourceStyleMask(rawValue: fragment.sourceMask).headingLevel
             let line = storage.mutableString.lineRange(for: NSRange(location: offset, length: 0))
+            let blockStyleBits: SourceStyleMask = [.codeBlock, .quote, .callout, .rule]
             styling.overlapping(line) { run, _ in
-                fragment.sourceMask |= run.mask & (32 | 64 | 4096 | 32768)
-                let level = Int(run.mask >> 24)
+                fragment.sourceMask |= run.mask & blockStyleBits.rawValue
+                let level = SourceStyleMask(rawValue: run.mask).headingLevel
                 if level > 0 && fragment.headingLevel == 0 { fragment.headingLevel = level }
             }
-            if fragment.sourceMask & 32 != 0 { fragment.headingLevel = 0 }
-            if fragment.sourceMask & (1 | 64 | 32) == 1 {
+            if SourceStyleMask(rawValue: fragment.sourceMask).contains(.codeBlock) { fragment.headingLevel = 0 }
+            let emptyQuoteProbe: SourceStyleMask = [.marker, .quote, .codeBlock]
+            if SourceStyleMask(rawValue: fragment.sourceMask).intersection(emptyQuoteProbe) == .marker {
                 let raw = storage.mutableString.substring(with: line)
-                if raw.contains(">"), raw.allSatisfy({ $0 == ">" || $0.isWhitespace }) { fragment.sourceMask |= 64 }
+                if MacTextUtilities.isEmptyQuoteLine(raw) { fragment.sourceMask |= SourceStyleMask.quote.rawValue }
             }
         }
-        if fragment.sourceMask & (32 | 64 | 4096) != 0, let storage = textStorage, let styling = sourceStyling {
+        if SourceStyleMask(rawValue: fragment.sourceMask).containsAny([.codeBlock, .quote, .callout]),
+           let storage = textStorage, let styling = sourceStyling {
             let line = storage.mutableString.lineRange(for: NSRange(location: offset, length: 0))
-            func adjacentMask(at position: Int) -> UInt32 {
-                guard position >= 0, position < storage.length else { return 0 }
+            let emptyQuoteProbe: SourceStyleMask = [.marker, .quote, .codeBlock]
+            func adjacentMask(at position: Int) -> SourceStyleMask {
+                guard position >= 0, position < storage.length else { return [] }
                 let range = storage.mutableString.lineRange(for: NSRange(location: position, length: 0))
-                var mask: UInt32 = 0
-                styling.overlapping(range) { run, _ in mask |= run.mask }
-                if mask & (1 | 64 | 32) == 1 {
+                var mask = SourceStyleMask()
+                styling.overlapping(range) { run, _ in mask.formUnion(SourceStyleMask(rawValue: run.mask)) }
+                if mask.intersection(emptyQuoteProbe) == .marker {
                     let raw = storage.mutableString.substring(with: range)
-                    if raw.contains(">"), raw.allSatisfy({ $0 == ">" || $0.isWhitespace }) { mask |= 64 }
+                    if MacTextUtilities.isEmptyQuoteLine(raw) { mask.insert(.quote) }
                 }
                 return mask
             }
-            if fragment.sourceMask & 32 != 0 {
+            let fragmentMask = SourceStyleMask(rawValue: fragment.sourceMask)
+            if fragmentMask.contains(.codeBlock) {
                 fragment.blockPadding = MacTypography.codeBlockPadding(fontSize: bodyFontSize)
                 let previous = line.location - 1
                 let next = NSMaxRange(line)
                 fragment.codeBlockHead = typographyBlock?.hidden.contains { NSLocationInRange(previous, $0) } == true
-                    || adjacentMask(at: previous) & 32 == 0
+                    || !adjacentMask(at: previous).contains(.codeBlock)
                 fragment.codeBlockTail = typographyBlock?.hidden.contains { NSLocationInRange(next, $0) } == true
-                    || adjacentMask(at: next) & 32 == 0
+                    || !adjacentMask(at: next).contains(.codeBlock)
             }
-            if fragment.sourceMask & (64 | 4096) != 0 {
+            if fragmentMask.containsAny(.quoteOrCallout) {
                 let end = collapsedEditingMathBlock(at: offset).map { NSMaxRange($0.paragraphRange) } ?? NSMaxRange(line)
-                fragment.quoteHead = adjacentMask(at: line.location - 1) & (64 | 4096) == 0
-                fragment.quoteTail = adjacentMask(at: end) & (64 | 4096) == 0
+                fragment.quoteHead = !adjacentMask(at: line.location - 1).containsAny(.quoteOrCallout)
+                fragment.quoteTail = !adjacentMask(at: end).containsAny(.quoteOrCallout)
                 // Rust 标记整段引用，Callout 语义只附着在标题行。
-                if fragment.sourceMask & 4096 == 0, !fragment.quoteHead {
+                if !fragmentMask.contains(.callout), !fragment.quoteHead {
                     var start = line.location
                     while start > 0 {
                         let prior = start - 1
                         let mask = adjacentMask(at: prior)
-                        if mask & 4096 != 0 { fragment.sourceMask |= 4096; break }
-                        guard mask & 64 != 0 else { break }
+                        if mask.contains(.callout) { fragment.sourceMask |= SourceStyleMask.callout.rawValue; break }
+                        guard mask.contains(.quote) else { break }
                         start = storage.mutableString.lineRange(for: NSRange(location: prior, length: 0)).location
                     }
                 }
@@ -2841,7 +2617,7 @@ final class DiagramTextView: NSTextView {
 
     func clearAttachedContent() {
         tableEditor.tearDown()
-        for view in diagramViews.values { view.detach() }
+        for view in diagramViews.values { view.detach(); view.removeFromSuperview() }
         diagramViews.removeAll(keepingCapacity: true)
         for view in mediaViews { view.detach(); view.removeFromSuperview() }
         mediaViews.removeAll(keepingCapacity: true)
@@ -2947,9 +2723,10 @@ final class DiagramTextView: NSTextView {
                 visibleMath.insert(ObjectIdentifier(math))
                 if let fragment = fragment as? NoteLayoutFragment {
                     let collapsedBlock = self.collapsedEditingMathBlock(at: offset)
+                    let isQuote = SourceStyleMask(rawValue: fragment.sourceMask).containsAny(.quoteOrCallout)
                     let quote = self.isReading
-                        ? (fragment.sourceMask & (64 | 4096) != 0)
-                        : (collapsedBlock?.isQuote ?? (fragment.sourceMask & (64 | 4096) != 0))
+                        ? isQuote
+                        : (collapsedBlock?.isQuote ?? isQuote)
                     if math.containerPrefix != fragment.replacementPrefix || math.quote != quote
                         || math.quoteHead != fragment.quoteHead || math.quoteTail != fragment.quoteTail {
                         math.needsDisplay = true

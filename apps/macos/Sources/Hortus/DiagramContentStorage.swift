@@ -21,7 +21,8 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
             let documentText = storage.string as NSString
             let styled = styling.paragraph(storage.attributedSubstring(from: range), range: range, in: view)
             let useLivePreview = view.shouldUseLivePreview(for: range)
-            let inlineMathRanges = useLivePreview ? view.editingInlineMathRanges(in: range) : []
+            let inlineMathAttachments = useLivePreview ? view.editingInlineMathAttachments(in: range) : []
+            let inlineMathRanges = inlineMathAttachments.map(\.item.range)
             let live = useLivePreview
                 ? LivePreviewProjection.project(
                     styled,
@@ -33,8 +34,8 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
                     footnotes: view.editingTypography.footnotes
                 )
                 : styled
-            let withMath = useLivePreview && !inlineMathRanges.isEmpty
-                ? view.projectEditingInlineMath(into: live, range: range)
+            let withMath = useLivePreview && !inlineMathAttachments.isEmpty
+                ? view.projectEditingInlineMath(into: live, range: range, attachments: inlineMathAttachments)
                 : live
             let laidOut = MacTypography.applyParagraphLayout(
                 to: withMath,

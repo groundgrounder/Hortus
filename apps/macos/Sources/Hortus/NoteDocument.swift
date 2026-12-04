@@ -156,6 +156,15 @@ final class NoteDocument {
             if issue == .saveFailed { scheduleSave(delay: .seconds(2)) }
         } catch { message = "document.save_failed"; issue = .saveFailed; scheduleSave(delay: .seconds(2)) }
     }
+    /// 当前挂载编辑视图的表格格内是否存在未提交草稿或组合态输入。
+    var hasUncommittedTableDraft: Bool {
+        mountedTextView?.tableEditor.hasUncommittedDraft == true
+    }
+    /// 在保存、关闭、切态或外部热刷新前将活动单元格草稿安全提交到文档存储与串行队列。
+    @discardableResult
+    func commitPendingTableDraft(finishComposition: Bool = true) -> Bool {
+        mountedTextView?.tableEditor.commitDraftBeforePersistence(finishComposition: finishComposition) ?? false
+    }
     func refresh() {
         if marked || refreshing { refreshAgain = true; return }
         refreshing = true; refreshAgain = false
@@ -166,7 +175,7 @@ final class NoteDocument {
             switch result {
             case .success(let update):
                 refreshIOMilliseconds = (ProcessInfo.processInfo.systemUptime - refreshStartedAt) * 1000
-                apply(update, external: true)
+                apply(update, external: true, preserveTableDraft: true)
             case .failure:
                 message = "document.save_failed"; issue = .saveFailed
             }
@@ -207,6 +216,7 @@ final class NoteDocument {
     }
     /// 关闭与退出前的持久化。不先置为 closed：返回 `.unsaved` 时文档必须继续自动保存、可编辑。
     func prepareToClose() async -> DocumentPersistence {
+        _ = commitPendingTableDraft(finishComposition: true)
         // 组合输入同样留在恢复稿中，但未提交的组合不写进用户笔记。
         let update = await io.prepareForClose(noteWrite: !marked)
         apply(update)
@@ -224,7 +234,7 @@ final class NoteDocument {
         initialSourceStyles?.cancel(); initialSourceStyles = nil; onClosing?()
         transferredEditor?.dispose(); transferredEditor = nil
     }
-    private func apply(_ update: DocumentUpdate, external: Bool = false) {
+    private func apply(_ update: DocumentUpdate, external: Bool = false, preserveTableDraft: Bool = false) {
         saveMilliseconds = Double(update.saveMicros) / 1000
         persistence = update.persistence
         guard let text = update.text else {
@@ -239,6 +249,17 @@ final class NoteDocument {
         }
         if external || update.copyPath != nil {
             readOnlyReason = update.readOnlyReason
+            // 外部热刷新到达时若表格格内仍有未提交草稿，先将其安全落入会话并重走正常冲突保护，
+            // 绝不静默 tearDown() 丢弃用户输入。
+            if preserveTableDraft && hasUncommittedTableDraft {
+                _ = commitPendingTableDraft(finishComposition: false)
+                if hasUncommittedTableDraft {
+                    refreshAgain = true
+                    return
+                }
+                refresh()
+                return
+            }
             guard update.revision == revision, !marked else { refresh(); return }
             let expected = revision
             let io = io

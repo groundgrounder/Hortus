@@ -292,10 +292,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 显式自检只针对启动窗口；退出提示使用 ApplicationWorkspace.terminationHost。
     var inspectionWorkspace: Workspace? { application?.initial.workspace }
     var inspectionLayout: Layout? { application?.initial.layout }
-    /// SwiftUI 不重建 CommandMenu 的图块状态；菜单可用性跟随当前窗口的库。
-    private func syncFocusDiagramMenu() {
-        guard let workspace = application?.active?.workspace ?? application?.initial.workspace else { return }
-        workspace.syncFocusDiagramMenu()
+    /// SwiftUI 不重建 CommandMenu 的图块状态；菜单可用性跟随当前窗口的库，经防抖与弱引用缓存避免高频主菜单递归遍历。
+    private func scheduleSyncFocusDiagramMenu() {
+        FocusMenuState.scheduleSync { [weak self] in
+            guard let workspace = self?.application?.active?.workspace ?? self?.application?.initial.workspace else {
+                return false
+            }
+            return workspace.canFocusDiagram
+        }
     }
     var ready = false
     private let termination = TerminationGate()
@@ -429,10 +433,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                      NSMenu.didChangeItemNotification] {
             commandAvailabilityObservers.append(NotificationCenter.default.addObserver(
                 forName: name, object: nil, queue: .main
-            ) { [weak self] _ in
+            ) { [weak self] note in
+                let menuChanged = note.name == NSMenu.didChangeItemNotification
                 MainActor.assumeIsolated {
+                    if menuChanged { FocusMenuState.invalidateCache() }
                     UndoMenuState.scheduleRefresh()
-                    self?.syncFocusDiagramMenu()
+                    self?.scheduleSyncFocusDiagramMenu()
                     SendToTerminalMenuState.scheduleRefresh()
                 }
             })

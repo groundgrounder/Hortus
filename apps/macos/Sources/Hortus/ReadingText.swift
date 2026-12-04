@@ -105,6 +105,8 @@ struct ReadingText: NSViewRepresentable {
         private var revealGeneration = 0
         private var pendingAnchor: (id: UInt64, source: Int, offset: Double)?
         var revealPending: Bool { pendingRevealSource != nil }
+        var pendingRevealLocation: Int? { pendingRevealSource }
+        var pendingRevealOffset: CGFloat? { pendingRevealViewportOffset }
         #if DEBUG
         var inspectionSource: String { source }
         var inspectionKnowledge: KnowledgeMarkupInfo? { knowledge }
@@ -596,7 +598,8 @@ struct ReadingText: NSViewRepresentable {
                         let local = Int(run.start)
                         let start = Int(block.displayStart + run.start)
                         let end = start + Int(run.length)
-                        if run.mask & 4096 != 0, run.mask & 2 != 0 {
+                        let runStyle = SourceStyleMask(rawValue: run.mask)
+                        if runStyle.contains([.callout, .strong]) {
                             let prefix = nextNSString.substring(with: NSRange(location: start, length: Int(run.length)))
                             guard prefix.hasSuffix(" ·") else { continue }
                             let lineEnd = NSMaxRange(nextNSString.lineRange(for: NSRange(location: start, length: 0)))
@@ -611,7 +614,7 @@ struct ReadingText: NSViewRepresentable {
                             let titleStart = custom ? title : start
                             if !custom {
                                 let type = String(prefix.dropLast(2))
-                                let formatted = type.prefix(1).uppercased() + type.dropFirst().lowercased()
+                                let formatted = MacTextUtilities.formatCalloutTitle(type)
                                 if formatted.utf16.count == type.utf16.count && formatted != type {
                                     let mutable: NSMutableString
                                     if let existing = mutableDisplayText { mutable = existing }
@@ -675,7 +678,7 @@ struct ReadingText: NSViewRepresentable {
                         var start = Int(run.start)
                         var runLength = Int(run.length)
                         if labelDeltas[index] != 0 {
-                            if start == 0 && run.mask == 16384 {
+                            if start == 0 && run.mask == SourceStyleMask.frontmatter.rawValue {
                                 runLength += labelDeltas[index]
                             } else if start >= 1 {
                                 start += labelDeltas[index]
@@ -688,30 +691,30 @@ struct ReadingText: NSViewRepresentable {
                         }
                         if runLength == 0 { continue }
                         let sourceStart = Int(block.sourceStart + run.sourceStart)
-                        var mask = run.mask
+                        var mask = SourceStyleMask(rawValue: run.mask)
                         if calloutTitles[index]?.contains(where: {
                             Int(run.start) < $0.upperBound && Int(run.start + run.length) > $0.lowerBound
                         }) == true {
-                            mask |= (1 << 20) | 4096
+                            mask.formUnion([.calloutTitle, .callout])
                         }
-                        if mask & (1 << 18) != 0, let index = unresolved.firstIndex(endingAfter: sourceStart),
-                           unresolved[index].contains(sourceStart) { mask |= 1 << 19 }
+                        if mask.contains(.wiki), let index = unresolved.firstIndex(endingAfter: sourceStart),
+                           unresolved[index].contains(sourceStart) { mask.insert(.unresolved) }
                         // An empty quote line projects to a newline whose Rust run has no quote bit.
                         // Recover the container from the mapped source line to keep the rule continuous.
-                        if mask & (32 | 16384 | 64) == 0, run.length == run.sourceLength,
+                        if !mask.containsAny([.codeBlock, .frontmatter, .quote]), run.length == run.sourceLength,
                            sourceStart < sourceText.length,
                            [0x0A, 0x0D].contains(sourceText.character(at: sourceStart)) {
                             let line = sourceText.lineRange(for: NSRange(location: sourceStart, length: 0))
                             let raw = sourceText.substring(with: line)
-                            if raw.contains(">"), raw.allSatisfy({ $0 == ">" || $0.isWhitespace }) {
+                            if MacTextUtilities.isEmptyQuoteLine(raw) {
                                 let newline = min(runLength, NSMaxRange(line) - sourceStart)
-                                runs.append(SourceStyleRun(start: UInt64(offset + start), length: UInt64(newline), mask: mask | 64))
+                                runs.append(SourceStyleRun(start: UInt64(offset + start), length: UInt64(newline), mask: mask.union(.quote).rawValue))
                                 start += newline
                                 runLength -= newline
                             }
                         }
                         if runLength > 0 {
-                            runs.append(SourceStyleRun(start: UInt64(offset + start), length: UInt64(runLength), mask: mask))
+                            runs.append(SourceStyleRun(start: UInt64(offset + start), length: UInt64(runLength), mask: mask.rawValue))
                         }
                     }
                 }
@@ -791,14 +794,6 @@ struct ReadingText: NSViewRepresentable {
             }
         }
         var sourceLength: Int { source.utf16.count }
-        var hasPropertiesBlock: Bool {
-            guard let model, model.text.hasPrefix("\u{e000}"),
-                  let firstBlock = model.blocks.first,
-                  firstBlock.displayStart == 0,
-                  !firstBlock.runRange.isEmpty else { return false }
-            let firstRun = model.run(at: firstBlock.runRange.lowerBound)
-            return firstRun.start == 0 && (firstRun.mask & 16384) != 0
-        }
 
         /// 文末只在滚动视口确实到达底部时才是有效锚点；首次打开时视图高度尚小于内容高度。
         func atDocumentBottom() -> Bool {
@@ -1062,10 +1057,7 @@ struct ReadingText: NSViewRepresentable {
         }
 
         static func utf16Offset(byte: Int, in text: String) -> Int? {
-            guard byte >= 0, byte <= text.utf8.count else { return nil }
-            let utf8 = text.utf8
-            guard let end = utf8.index(utf8.startIndex, offsetBy: byte, limitedBy: utf8.endIndex) else { return nil }
-            return String(decoding: utf8[utf8.startIndex..<end], as: UTF8.self).utf16.count
+            MacTextUtilities.utf16Offset(byte: byte, in: text)
         }
 
         func clickKnowledge(_ event: NSEvent) -> Bool {
@@ -1073,15 +1065,15 @@ struct ReadingText: NSViewRepresentable {
                   model?.revision == input.document.revision,
                   let position = view.knowledgeCharacter(at: event),
                   let source = sourcePosition(at: position) else { return false }
-            let mask = styling.mask(at: position)
-            if mask & (1 << 18) != 0, let link = knowledge.links.first(where: {
+            let mask = SourceStyleMask(rawValue: styling.mask(at: position))
+            if mask.contains(.wiki), let link = knowledge.links.first(where: {
                 !$0.inDiagram && !$0.attachment && UInt64(source) >= $0.startUtf16
                     && UInt64(source) < $0.startUtf16 + $0.lengthUtf16
             }) {
                 input.openLink?(link.target, link.heading)
                 return true
             }
-            if mask & 512 != 0, let tag = knowledge.tags.first(where: {
+            if mask.contains(.tag), let tag = knowledge.tags.first(where: {
                 UInt64(source) >= $0.startUtf16 && UInt64(source) < $0.startUtf16 + $0.lengthUtf16
             }) {
                 input.showTag?(tag.tag)

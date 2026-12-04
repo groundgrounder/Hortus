@@ -122,8 +122,8 @@ final class TableCanvas: NSView {
             for run in cell.runs {
                 let range = NSRange(location: Int(run.start), length: Int(run.length))
                 guard NSMaxRange(range) <= text.length else { continue }
-                var mask = run.mask | header
-                if run.mask & (1 << 18) != 0 {
+                var mask = SourceStyleMask(rawValue: run.mask | header)
+                if SourceStyleMask(rawValue: run.mask).contains(.wiki) {
                     let parsed: (target: String, heading: String?)?
                     if let prevEnd = lastLinkEnd, prevEnd == range.location {
                         parsed = currentParsed
@@ -137,14 +137,14 @@ final class TableCanvas: NSView {
                         let key = Self.linkLookupKey(target: parsed.target, heading: parsed.heading)
                         let resolved = resolvedLookup[key] ?? true
                         let broken = knowledge != nil && !resolved
-                        if broken { mask |= (1 << 19) }
+                        if broken { mask.insert(.unresolved) }
                         linksForCell.append(TableCellLink(range: range, target: parsed.target,
                                                           heading: parsed.heading, broken: broken))
                     }
                 } else {
                     lastLinkEnd = nil
                     currentParsed = nil
-                    if run.mask & 512 != 0 {
+                    if SourceStyleMask(rawValue: run.mask).contains(.tag) {
                         let raw = (cell.text as NSString).substring(with: range)
                         let tag = raw.hasPrefix("#") ? String(raw.dropFirst()) : raw
                         if !tag.isEmpty {
@@ -152,7 +152,7 @@ final class TableCanvas: NSView {
                         }
                     }
                 }
-                text.setAttributes(styling.style(mask), range: range)
+                text.setAttributes(styling.style(mask.rawValue), range: range)
             }
             if index < math.count {
                 for formula in math[index] {
@@ -427,11 +427,7 @@ final class TableCanvas: NSView {
     override func draw(_ dirtyRect: NSRect) {
         // 表头柔和语义底色 + 1 pt 底边线，偶数数据行微弱斑马纹；只画行线不画竖线。
         let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let bestContrast = effectiveAppearance.bestMatch(from: [
-            .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua, .aqua, .darkAqua
-        ])
-        let highContrast = increasedContrast || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-            || bestContrast == .accessibilityHighContrastAqua || bestContrast == .accessibilityHighContrastDarkAqua
+        let highContrast = MacTextUtilities.increasedContrast(for: self, override: increasedContrast)
         var y: CGFloat = 0
         let bodyLines = NSBezierPath()
         bodyLines.lineWidth = TableVisualStyle.bodyDividerWidth
@@ -629,6 +625,8 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     private(set) var renderIncreasedContrast: Bool
     private(set) var renderScrollerStyle: NSScroller.Style
     private(set) var preferredSize: CGSize
+    /// 最近一次已通知外层 TextKit 2 布局片段同步过的尺寸，避免先压制通知再对比时丢失高度变化。
+    private(set) var lastNotifiedSize: CGSize
     var onEdit: (() -> Void)?
     var onSelectTableCell: ((Int, Int, CGPoint) -> Void)? {
         didSet { tableCanvas?.onSelectCell = onSelectTableCell }
@@ -682,6 +680,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
             let height: Double = prepared.reason.hasPrefix("embed.") ? 36 : prepared.reason == "image.remote" ? 84 : 64
             preferredSize = CGSize(width: width, height: height)
         }
+        lastNotifiedSize = preferredSize
         super.init(frame: CGRect(origin: .zero, size: preferredSize))
         if prepared.reason.isEmpty, !block.imagePath.isEmpty { previewItem = NSURL(fileURLWithPath: block.imagePath) }
         if let table {
@@ -762,6 +761,10 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         syncSizeFromTableCanvas(notifySizeChange: notifySizeChange)
     }
 
+    func markCurrentSizeNotified() {
+        lastNotifiedSize = preferredSize
+    }
+
     func syncSizeFromTableCanvas(notifySizeChange: Bool = true) {
         guard let canvas = tableCanvas else { return }
         let tableScrolls = canvas.frame.width > renderWidth + 0.5
@@ -769,6 +772,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         let nextSize = CGSize(width: min(renderWidth, canvas.frame.width), height: canvas.frame.height + scrollbarHeight + 12)
         let savedResponder = window?.firstResponder
         let responderInsideCanvas = (savedResponder as? NSView).map { $0 === canvas || $0.isDescendant(of: canvas) } ?? false
+        let cellEditorResponder = responderInsideCanvas ? (savedResponder as? TableCellEditorTextView) : nil
 
         if tableScrolls {
             if let scroll = tableScroll {
@@ -784,24 +788,20 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
                 scroll.hasVerticalScroller = false
                 scroll.verticalScrollElasticity = .none
                 scroll.autohidesScrollers = true
-                if responderInsideCanvas, let editor = savedResponder as? TableCellEditorTextView {
-                    editor.suppressResignNotification = true
-                }
+                let previousSuppress = cellEditorResponder?.suppressResignNotification ?? false
+                cellEditorResponder?.suppressResignNotification = true
                 canvas.removeFromSuperview()
                 scroll.documentView = canvas
                 tableScroll = scroll
                 addSubview(scroll)
                 if responderInsideCanvas, let responder = savedResponder {
                     window?.makeFirstResponder(responder)
-                    if let editor = responder as? TableCellEditorTextView {
-                        editor.suppressResignNotification = false
-                    }
                 }
+                cellEditorResponder?.suppressResignNotification = previousSuppress
             }
         } else if let scroll = tableScroll {
-            if responderInsideCanvas, let editor = savedResponder as? TableCellEditorTextView {
-                editor.suppressResignNotification = true
-            }
+            let previousSuppress = cellEditorResponder?.suppressResignNotification ?? false
+            cellEditorResponder?.suppressResignNotification = true
             scroll.documentView = nil
             scroll.removeFromSuperview()
             tableScroll = nil
@@ -809,18 +809,18 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
             addSubview(canvas)
             if responderInsideCanvas, let responder = savedResponder {
                 window?.makeFirstResponder(responder)
-                if let editor = responder as? TableCellEditorTextView {
-                    editor.suppressResignNotification = false
-                }
             }
+            cellEditorResponder?.suppressResignNotification = previousSuppress
         } else {
             canvas.frame.origin = .zero
         }
 
-        let sizeChanged = abs(preferredSize.width - nextSize.width) > 0.5 || abs(preferredSize.height - nextSize.height) > 0.5
+        let sizeChanged = abs(lastNotifiedSize.width - nextSize.width) > 0.5
+            || abs(lastNotifiedSize.height - nextSize.height) > 0.5
         preferredSize = nextSize
         frame.size = nextSize
         if notifySizeChange && sizeChanged {
+            lastNotifiedSize = nextSize
             onSizeChange?()
         }
     }
@@ -864,6 +864,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         let height = max(36, card.preferredSize.height)
         guard force || abs(preferredSize.height - height) > 0.5 else { return }
         preferredSize = CGSize(width: preferredSize.width, height: height)
+        lastNotifiedSize = preferredSize
         card.frame = CGRect(origin: .zero, size: preferredSize)
         frame.size = preferredSize
         onSizeChange?()
@@ -899,6 +900,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         let nextHeight = max(36, height)
         guard abs(preferredSize.height - nextHeight) > 0.5 else { return }
         preferredSize = CGSize(width: preferredSize.width, height: nextHeight)
+        lastNotifiedSize = preferredSize
         card.frame = CGRect(origin: .zero, size: preferredSize)
         frame.size = preferredSize
         onSizeChange?()
@@ -1027,8 +1029,8 @@ extension DiagramTextView {
                       prepare: ((NoteMedia, MediaView) -> Void)? = nil) {
         guard !next.isEmpty || !mediaBlocks.isEmpty else { return }
         let oldMediaCount = mediaViews.count
-        let oldSizes = mediaViews.map(\.preferredSize)
-        let oldSizeByView = Dictionary(uniqueKeysWithValues: mediaViews.map { (ObjectIdentifier($0), $0.preferredSize) })
+        let oldSizes = mediaViews.map(\.lastNotifiedSize)
+        let oldSizeByView = Dictionary(uniqueKeysWithValues: mediaViews.map { (ObjectIdentifier($0), $0.lastNotifiedSize) })
         let oldProjection = mediaProjection
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let contrast = increasedContrast
@@ -1047,7 +1049,6 @@ extension DiagramTextView {
                 if let overlap = tableIndices.first(where: { NSIntersectionRange(next[$0].range, activeTableRange).length > 0 }) {
                     return overlap
                 }
-                return tableIndices.min(by: { abs(next[$0].range.location - activeTableRange.location) < abs(next[$1].range.location - activeTableRange.location) })
             }
             return nil
         }()
@@ -1132,6 +1133,7 @@ extension DiagramTextView {
                     let prev = oldSizeByView[ObjectIdentifier(media)] ?? oldSizes[index]
                     if abs(prev.width - media.preferredSize.width) > 0.5
                         || abs(prev.height - media.preferredSize.height) > 0.5 {
+                        media.markCurrentSizeNotified()
                         invalidateMediaLayout(for: media)
                         sizeInvalidated = true
                     }
@@ -1203,11 +1205,25 @@ extension DiagramTextView {
     }
     func invalidateMediaLayout(for media: MediaView? = nil) {
         guard let content = textLayoutManager?.textContentManager else { return }
-        let anchor = (media != nil && isReading && !isEmbedded) ? readingCoordinator?.visibleAnchor() : nil
+        media?.markCurrentSizeNotified()
+        let readingAnchor = (media != nil && isReading && !isEmbedded) ? readingCoordinator?.visibleAnchor() : nil
         let targetRange: NSRange? = media.flatMap { target in
             mediaViews.firstIndex(where: { $0 === target }).flatMap { index in
                 index < mediaBlocks.count ? mediaBlocks[index].range : nil
             }
+        }
+        let editingAnchor: (location: Int, offset: CGFloat)?
+        if let media, !isReading, !isEmbedded, tableEditor.activeMediaView !== media {
+            let excluded: [NSRange]
+            if let targetRange, let storage = textStorage,
+               targetRange.location >= 0, NSMaxRange(targetRange) <= storage.length {
+                excluded = [paragraphRange(targetRange)]
+            } else {
+                excluded = targetRange.map { [$0] } ?? []
+            }
+            editingAnchor = editingCoordinator?.captureMediaLayoutAnchor(excluding: excluded)
+        } else {
+            editingAnchor = nil
         }
         if let targetRange, let storage = textStorage,
            targetRange.location >= 0, NSMaxRange(targetRange) <= storage.length {
@@ -1229,9 +1245,12 @@ extension DiagramTextView {
             textLayoutManager?.invalidateLayout(for: content.documentRange)
         }
         needsLayout = true; needsDisplay = true
-        if let anchor {
+        if let readingAnchor {
             layoutSubtreeIfNeeded()
-            readingCoordinator?.restore(anchor)
+            readingCoordinator?.restore(readingAnchor)
+        } else if let editingAnchor {
+            layoutSubtreeIfNeeded()
+            editingCoordinator?.restoreMediaLayoutAnchor(editingAnchor)
         }
     }
 }
