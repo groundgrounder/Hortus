@@ -22,6 +22,9 @@ fn render_any(source: &str, width: f64, theme: Theme) -> Scene {
         Diagram::Timeline(timeline) => layout_timeline(&timeline, &options, &mut fonts).unwrap(),
         Diagram::Quadrant(quadrant) => layout_quadrant(&quadrant, &options, &mut fonts).unwrap(),
         Diagram::Gantt(gantt) => layout_gantt(&gantt, &options, &mut fonts).unwrap(),
+        Diagram::GitGraph(git) => layout_git_graph(&git, &options, &mut fonts).unwrap(),
+        Diagram::XyChart(xy) => layout_xy_chart(&xy, &options, &mut fonts).unwrap(),
+        Diagram::Journey(journey) => layout_journey(&journey, &options, &mut fonts).unwrap(),
     }
 }
 
@@ -65,7 +68,7 @@ fn assert_unified_canvas(scene: &Scene, expected: &DiagramTheme, kind: &str) {
 }
 
 #[test]
-fn all_ten_diagram_types_share_canvas_and_edge_design_tokens() {
+fn all_thirteen_diagram_types_share_canvas_and_edge_design_tokens() {
     let samples = [
         (
             "tree",
@@ -106,6 +109,18 @@ fn all_ten_diagram_types_share_canvas_and_edge_design_tokens() {
         (
             "gantt",
             "gantt\n  title Schedule\n  dateFormat YYYY-MM-DD\n  section Core\n  Design : done, d1, 2026-03-01, 3d\n  Build : active, b1, after d1, 5d\n  Ship : crit, milestone, after b1, 0d\n",
+        ),
+        (
+            "gitgraph",
+            "gitGraph\n  title Release\n  commit id: \"init\"\n  branch develop\n  commit id: \"feat\" type: HIGHLIGHT\n  checkout main\n  merge develop tag: \"v1.0\"\n",
+        ),
+        (
+            "xychart",
+            "xychart-beta\n  title \"Trend\"\n  x-axis [Q1, Q2, Q3, Q4]\n  y-axis \"Score\" 0 --> 100\n  bar \"Actual\" [40, 62, 78, 92]\n  line \"Target\" [45, 60, 75, 90]\n",
+        ),
+        (
+            "journey",
+            "journey\n  title Onboarding\n  section Start\n    Open App: 5: User\n    First Note: 4: User, Core\n  section Review\n    Inspect Diff: 3: User, Agent\n",
         ),
     ];
 

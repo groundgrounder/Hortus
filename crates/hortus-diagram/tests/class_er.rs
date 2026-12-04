@@ -602,7 +602,7 @@ fn diagram_header_inference_and_kinds() {
         parse_diagram("erDiagram\nA ||--|| B : x").unwrap(),
         Diagram::Er(_)
     ));
-    for source in ["sankey-beta\nA,B,1", "gitGraph\ncommit"] {
+    for source in ["sankey-beta\nA,B,1", "kanban\n  Todo"] {
         assert!(matches!(
             parse_diagram(source),
             Err(DiagramError::Unsupported { .. })

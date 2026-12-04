@@ -211,6 +211,23 @@ struct DiagramTests {
         }
     }
 
+    @Test func tierTwoNewDiagramsRenderNatively() async throws {
+        let service = DiagramService()
+        let cases: [(String, String, Int)] = [
+            ("gitgraph.mmd", "gitGraph\n  title 分支演进\n  commit id: \"init\"\n  branch develop\n  commit id: \"feat\" type: HIGHLIGHT\n  checkout main\n  merge develop tag: \"v1.0\"\n", 5),
+            ("xychart.mmd", "xychart-beta\n  title \"月度趋势\"\n  x-axis [一月, 二月, 三月, 四月]\n  y-axis \"指标\" 0 --> 100\n  bar \"实际\" [35, 62, 78, 94]\n  line \"目标\" [40, 55, 72, 88]\n", 8),
+            ("journey.mmd", "journey\n  title 上手旅程\n  section 发现\n    打开应用: 5: 读者\n    浏览笔记: 4: 读者, 引擎\n  section 协作\n    审阅改动: 3: 读者, Agent\n", 3),
+        ]
+        for (name, source, expectedHits) in cases {
+            let blocks = try await service.blocks(source: source, mmd: true, vault: "test", note: name, core: nil)
+            let result = await service.render(source: source, mmd: true, blocks: blocks, width: 760, dark: false)
+            let prepared = try #require(result[0].prepared, "\(name): \(result[0].reason ?? "No diagnostic")")
+            #expect(result[0].sceneVersion == 2)
+            #expect(result[0].reason == nil)
+            #expect(prepared.scene.hitRegions.count == expectedHits)
+        }
+    }
+
     @Test func sequenceDiagramsRenderNativelyWithSourceRanges() async throws {
         let source = "sequenceDiagram\nparticipant U as 你\nparticipant M as Hortus\nU->>M: 发送当前笔记\nM-->>U: 刷新阅读视图\nNote over U,M: 本地渲染\n"
         let service = DiagramService()
