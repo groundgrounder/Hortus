@@ -120,6 +120,14 @@ pub fn run_command_with_timeout(
     }
 }
 
+pub(crate) fn login_path_command_args(shell_name: &str) -> Option<&'static [&'static str]> {
+    match shell_name {
+        "fish" => Some(&["-lc", "string join : -- $PATH"]),
+        "sh" | "bash" | "zsh" => Some(&["-lc", "printf '%s' \"$PATH\""]),
+        _ => None,
+    }
+}
+
 /// 探测登录 shell PATH（供桌面菜单启动等缺失终端 PATH 的场景使用；非关键路径，1.5s 超时保护）。
 pub fn resolve_login_path() -> Option<String> {
     let shell = user_shell_program();
@@ -127,11 +135,9 @@ pub fn resolve_login_path() -> Option<String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("sh");
-    if !matches!(name, "sh" | "bash" | "zsh" | "fish") {
-        return None;
-    }
+    let args = login_path_command_args(name)?;
     let mut cmd = Command::new(&shell);
-    cmd.args(["-lc", "printf '%s' \"$PATH\""]);
+    cmd.args(args);
     let bytes = run_command_with_timeout(&mut cmd, std::time::Duration::from_millis(1500))?;
     let path = String::from_utf8(bytes).ok()?;
     let trimmed = path.trim().to_string();
@@ -219,16 +225,38 @@ pub fn build_terminal_env_from_vars(
         .collect()
 }
 
-/// 检查子进程是否仍在存活（排除僵尸进程）。
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_proc_stat_alive(stat: &str) -> bool {
+    let Some(close_paren) = stat.rfind(')') else {
+        return false;
+    };
+    let Some(state) = stat[close_paren + 1..]
+        .bytes()
+        .find(|b| !b.is_ascii_whitespace())
+    else {
+        return false;
+    };
+    !matches!(state, b'Z' | b'X' | b'x')
+}
+
+pub(crate) fn should_signal_pgid(pgid: i32, self_pgid: i32) -> bool {
+    pgid > 0 && pgid != self_pgid
+}
+
+/// 检查子进程是否仍在存活（排除僵尸进程，且不调用 waitpid 避免与 VTE4 回收器竞态）。
 pub fn is_pid_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => parse_proc_stat_alive(&stat),
+            Err(_) => false,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     unsafe {
-        // 先尝试非阻塞回收可能已经结束的直接子进程，避免僵尸状态误判存活。
-        let mut status: libc::c_int = 0;
-        let _ = libc::waitpid(pid, &mut status, libc::WNOHANG);
         libc::kill(pid, 0) == 0
     }
     #[cfg(not(unix))]
@@ -237,38 +265,42 @@ pub fn is_pid_alive(pid: i32) -> bool {
     }
 }
 
-/// 向子进程组发 SIGTERM；若 `force_kill` 为真则直接 SIGKILL 并 waitpid 回收。
+#[cfg(unix)]
+fn send_signal_to_target(pid: i32, sig: libc::c_int) {
+    unsafe {
+        let self_pid = libc::getpid();
+        if pid <= 0 || pid == self_pid {
+            return;
+        }
+        let self_pgid = libc::getpgid(0);
+        let pgid = libc::getpgid(pid);
+        if should_signal_pgid(pgid, self_pgid) {
+            let _ = libc::kill(-pgid, sig);
+        }
+        if should_signal_pgid(pid, self_pgid) && pid != pgid {
+            let _ = libc::kill(-pid, sig);
+        }
+        let _ = libc::kill(pid, sig);
+    }
+}
+
+/// 向子进程组发 SIGHUP + SIGTERM（若 `sigkill` 为真则发 SIGKILL），严格避免误伤当前进程组。
 pub fn signal_process_group(pid: i32, sigkill: bool) {
     if pid <= 0 {
         return;
     }
     #[cfg(unix)]
-    unsafe {
-        let sig = if sigkill {
-            libc::SIGKILL
+    {
+        if sigkill {
+            send_signal_to_target(pid, libc::SIGKILL);
         } else {
-            libc::SIGTERM
-        };
-        let pgid = libc::getpgid(pid);
-        if pgid > 0 {
-            let _ = libc::kill(-pgid, sig);
+            send_signal_to_target(pid, libc::SIGHUP);
+            send_signal_to_target(pid, libc::SIGTERM);
         }
-        let _ = libc::kill(-pid, sig);
-        let _ = libc::kill(pid, sig);
-        let mut status: libc::c_int = 0;
-        let _ = libc::waitpid(pid, &mut status, libc::WNOHANG);
     }
 }
 
-/// 同步优雅终止一组进程（关闭窗口/退出应用时使用：先 SIGTERM，短等待后对仍存活者发 SIGKILL 并回收）。
-pub fn terminate_pids_sync(pids: &[i32]) {
-    let active: Vec<i32> = pids.iter().copied().filter(|&p| is_pid_alive(p)).collect();
-    if active.is_empty() {
-        return;
-    }
-    for &pid in &active {
-        signal_process_group(pid, false);
-    }
+fn wait_and_force_kill_pids(active: &[i32]) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(180);
     while std::time::Instant::now() < deadline {
         if active.iter().all(|&pid| !is_pid_alive(pid)) {
@@ -276,7 +308,7 @@ pub fn terminate_pids_sync(pids: &[i32]) {
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
-    for &pid in &active {
+    for &pid in active {
         if is_pid_alive(pid) {
             signal_process_group(pid, true);
         }
@@ -288,6 +320,20 @@ pub fn terminate_pids_sync(pids: &[i32]) {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+/// 非阻塞终止一组终端子进程：主线程先立即发送 SIGHUP+SIGTERM，等待与 SIGKILL 兜底移交后台线程。
+pub fn terminate_pids_async(pids: Vec<i32>) {
+    let active: Vec<i32> = pids.into_iter().filter(|&p| is_pid_alive(p)).collect();
+    if active.is_empty() {
+        return;
+    }
+    for &pid in &active {
+        signal_process_group(pid, false);
+    }
+    let _ = std::thread::Builder::new()
+        .name("hortus-term-reap".into())
+        .spawn(move || wait_and_force_kill_pids(&active));
 }
 
 #[cfg(test)]
@@ -430,5 +476,85 @@ mod tests {
         if Path::new("/bin/sh").exists() {
             assert_eq!(resolve_shell_program(Some(" /bin/sh ")), "/bin/sh");
         }
+    }
+
+    #[test]
+    fn l17b_f30_fish_path_args_pgid_guard_proc_stat_and_nonblocking_reap() {
+        // 1. fish 登录 PATH 必须使用 `string join : -- $PATH` 而非空格分隔的 "$PATH"
+        assert_eq!(
+            login_path_command_args("fish"),
+            Some(&["-lc", "string join : -- $PATH"][..])
+        );
+        assert_eq!(
+            login_path_command_args("bash"),
+            Some(&["-lc", "printf '%s' \"$PATH\""][..])
+        );
+        assert_eq!(login_path_command_args("nushell"), None);
+
+        // 2. 进程组守卫：绝不向自身进程组发信号
+        #[cfg(unix)]
+        {
+            let self_pgid = unsafe { libc::getpgid(0) };
+            assert!(!should_signal_pgid(self_pgid, self_pgid));
+            assert!(!should_signal_pgid(0, self_pgid));
+            assert!(!should_signal_pgid(-1, self_pgid));
+            assert!(should_signal_pgid(self_pgid + 1, self_pgid));
+        }
+
+        // 3. Linux /proc/{pid}/stat 存活解析（含带括号的进程名与僵尸 Z 状态）
+        #[cfg(target_os = "linux")]
+        {
+            assert!(parse_proc_stat_alive("1234 (bash) S 1 1234 1234 0"));
+            assert!(parse_proc_stat_alive("1234 (my (app)) R 1 1234 1234 0"));
+            assert!(!parse_proc_stat_alive("1234 (bash) Z 1 1234 1234 0"));
+            assert!(!parse_proc_stat_alive("1234 (bash) X 1 1234 1234 0"));
+            assert!(!parse_proc_stat_alive("malformed"));
+        }
+
+        // 4. 非阻塞回收：忽略 SIGTERM 的子进程调用 terminate_pids_async 主线程立即返回，且后台完成终止
+        #[cfg(unix)]
+        if Path::new("/bin/sh").exists() {
+            use std::os::unix::process::CommandExt;
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "trap '' TERM; sleep 10"]);
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn().expect("spawn test child");
+            let pid = child.id() as i32;
+            assert!(is_pid_alive(pid));
+
+            let t0 = std::time::Instant::now();
+            terminate_pids_async(vec![pid]);
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(80),
+                "terminate_pids_async 不得阻塞主线程，实测 {:?}",
+                elapsed
+            );
+
+            // 等待后台线程完成 SIGHUP / SIGKILL 清理，再回收直接子进程避免测试留僵尸
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+            let mut exited = false;
+            while std::time::Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            if !exited {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            assert!(exited, "后台回收线程应在超时内终止子进程");
+            assert!(!is_pid_alive(pid));
+        }
+        eprintln!(
+            "PASS [non-skipped]: l17b_f30_fish_path_args_pgid_guard_proc_stat_and_nonblocking_reap"
+        );
     }
 }

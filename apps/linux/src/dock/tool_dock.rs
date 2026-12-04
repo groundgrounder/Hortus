@@ -508,9 +508,10 @@ impl ToolDock {
             if let Some(ref collapse_btn) = rw.collapse_btn {
                 let weak = Rc::downgrade(inner);
                 collapse_btn.connect_clicked(move |_| {
-                    if let Some(this) = weak.upgrade()
-                        && let Some(ref cbs) = this.state.borrow().callbacks
-                    {
+                    let cbs = weak
+                        .upgrade()
+                        .and_then(|this| this.state.borrow().callbacks.clone());
+                    if let Some(ref cbs) = cbs {
                         (cbs.on_region_collapse)(PanelRegion::Bottom);
                     }
                 });
@@ -1134,11 +1135,14 @@ impl ToolDock {
                 {
                     rw.tab_view.set_selected_page(&page);
                 }
-                if reveal && let Some(ref cbs) = inner.state.borrow().callbacks {
-                    (cbs.on_region_reveal)(target_region);
-                }
-                if activate && let Some(ref cbs) = inner.state.borrow().callbacks {
-                    (cbs.on_static_tool_shown)(kind);
+                let cbs = inner.state.borrow().callbacks.clone();
+                if let Some(ref cbs) = cbs {
+                    if reveal {
+                        (cbs.on_region_reveal)(target_region);
+                    }
+                    if activate {
+                        (cbs.on_static_tool_shown)(kind);
+                    }
                 }
                 return;
             }
@@ -1215,7 +1219,8 @@ impl ToolDock {
         if src_region == target_region {
             target_rw.tab_view.set_selected_page(&page);
             Self::sync_strip_selection(inner, target_region);
-            if reveal && let Some(ref cbs) = inner.state.borrow().callbacks {
+            let cbs = inner.state.borrow().callbacks.clone();
+            if reveal && let Some(ref cbs) = cbs {
                 (cbs.on_region_reveal)(target_region);
             }
             return;
@@ -1410,7 +1415,8 @@ impl ToolDock {
             rw.tab_view.set_selected_page(&page);
             Self::sync_strip_selection(&self.inner, region);
         }
-        if let Some(ref cbs) = self.inner.state.borrow().callbacks {
+        let cbs = self.inner.state.borrow().callbacks.clone();
+        if let Some(ref cbs) = cbs {
             (cbs.on_region_reveal)(region);
         }
     }
@@ -2066,5 +2072,57 @@ mod tests {
             assert!(chg.chip.widget().has_css_class("hortus-tool-tab-sidebar"));
         }
         dock.teardown();
+    }
+
+    #[test]
+    fn l17b_f31_tool_dock_callbacks_release_state_borrow_before_invoke() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l17b_f31_tool_dock_callbacks_release_state_borrow_before_invoke",
+            || {
+                let dock = ToolDock::new(dummy_static_widgets());
+                dock.apply_default_layout();
+
+                let reveal_hits = Rc::new(Cell::new(0usize));
+                let shown_hits = Rc::new(Cell::new(0usize));
+                let dock_reenter = dock.clone();
+                let reveal_hits_cb = Rc::clone(&reveal_hits);
+                let shown_hits_cb = Rc::clone(&shown_hits);
+                let dock_reenter2 = dock.clone();
+                dock.set_callbacks(DockCallbacks {
+                    on_request_close_terminal: Rc::new(|_| {}),
+                    on_region_emptied: Rc::new(|_| {}),
+                    on_region_reveal: Rc::new(move |_| {
+                        reveal_hits_cb.set(reveal_hits_cb.get() + 1);
+                        // 回调内同步可变借用 ToolDock state，若外层持 borrow() 将立即 BorrowMutError panic
+                        let _ = dock_reenter.inner.state.borrow_mut();
+                    }),
+                    on_region_collapse: Rc::new(|_| {}),
+                    on_terminal_selected: Rc::new(|_| {}),
+                    on_terminal_moved: Rc::new(|_, _| {}),
+                    on_static_tool_shown: Rc::new(move |_| {
+                        shown_hits_cb.set(shown_hits_cb.get() + 1);
+                        let _ = dock_reenter2.inner.state.borrow_mut();
+                    }),
+                    on_layout_changed: Rc::new(|| {}),
+                });
+
+                // 再次 activate_static_tool + 同区 move_tab + select_terminal_tab 均不得重入 panic
+                dock.activate_static_tool(StaticToolKind::Files);
+                dock.move_tab(DockTabId::Static(StaticToolKind::Files), PanelRegion::Left);
+                let term_w: gtk4::Widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0).upcast();
+                dock.insert_terminal_tab(
+                    99,
+                    PanelRegion::Bottom,
+                    &term_w,
+                    "sh",
+                    "utilities-terminal-symbolic",
+                );
+                dock.select_terminal_tab(99);
+
+                assert!(reveal_hits.get() >= 3);
+                assert!(shown_hits.get() >= 1);
+                dock.teardown();
+            },
+        );
     }
 }

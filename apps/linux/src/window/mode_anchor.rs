@@ -551,16 +551,39 @@ pub(crate) fn restore_reading_anchor_now_or_settle(
     if reading.content_box.height() > 0 && reading.scrolled.vadjustment().upper() > 0.0 {
         reading.scroll_to_anchor(anchor);
     }
+    let Some((tab_id, vault_open_gen)) = ({
+        let st = win.state.borrow();
+        st.tabs.get(rel).map(|t| (t.tab_id, st.vault_open_gen))
+    }) else {
+        return;
+    };
     let expected_token = reading.scroll_token();
     crate::window::outline::schedule_reading_scroll_restore(
         Rc::downgrade(win),
-        rel.to_string(),
+        tab_id,
+        vault_open_gen,
+        reading.surface_id(),
         ReadingScrollTarget::Anchor(anchor),
         expected_token,
         reading.scrolled.vadjustment().upper(),
         0,
         10,
     );
+}
+
+impl Drop for EditAnchorGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(test)]
+impl EditAnchorGuard {
+    pub(crate) fn set_test_settle_source(&self, src: glib::SourceId) {
+        if let Some(old) = self.settle_source.borrow_mut().replace(src) {
+            old.remove();
+        }
+    }
 }
 
 #[cfg(test)]

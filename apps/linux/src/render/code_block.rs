@@ -2141,40 +2141,66 @@ pub fn apply_code_tag_table_theme(table: &gtk4::TextTagTable, ctx: ThemeContext)
     set_bg("find_current", &base.find_current_bg);
 }
 
+/// 超过 128 KiB 的超大代码块自动降级为纯文本着色，防止主线程词法扫描卡顿。
+pub const MAX_CODE_HIGHLIGHT_BYTES: usize = 128 * 1024;
+
 /// 供代码卡片（初始化与编辑态实时词法刷新）共享的零副作用语法着色函数：
 /// 仅增删 `syn_*` 标签，绝不触碰 `find_match`/`find_current` 与缓冲区原生撤销栈。
 pub fn apply_code_syntax_highlighting(buffer: &gtk4::TextBuffer, language: Option<&str>) {
-    const SYN_TAGS: [&str; 8] = [
-        "syn_plain",
-        "syn_keyword",
-        "syn_string",
-        "syn_comment",
-        "syn_number",
-        "syn_type",
-        "syn_function",
-        "syn_attribute",
-    ];
+    apply_code_plain_only(buffer);
+    let max_chars = buffer.char_count();
+    if max_chars <= 0 || (max_chars as usize) > MAX_CODE_HIGHLIGHT_BYTES {
+        return;
+    }
     let full_start = buffer.start_iter();
     let full_end = buffer.end_iter();
-    let table = buffer.tag_table();
-    for name in SYN_TAGS {
-        if let Some(tag) = table.lookup(name) {
-            buffer.remove_tag(&tag, &full_start, &full_end);
-        }
+    let code = buffer.text(&full_start, &full_end, false);
+    if code.len() > MAX_CODE_HIGHLIGHT_BYTES {
+        return;
     }
-    buffer.apply_tag_by_name("syn_plain", &full_start, &full_end);
 
-    let code = buffer.text(&full_start, &full_end, false).to_string();
+    let table = buffer.tag_table();
+    let tags = [
+        table.lookup(SyntaxKind::Keyword.tag_name()),
+        table.lookup(SyntaxKind::String.tag_name()),
+        table.lookup(SyntaxKind::Comment.tag_name()),
+        table.lookup(SyntaxKind::Number.tag_name()),
+        table.lookup(SyntaxKind::Type.tag_name()),
+        table.lookup(SyntaxKind::Function.tag_name()),
+        table.lookup(SyntaxKind::Attribute.tag_name()),
+    ];
+
     let spans = highlight_code(&code, language);
-    let max_chars = buffer.char_count();
+    let mut cursor = buffer.start_iter();
+    let mut cursor_off = 0i32;
     for span in spans {
         let cs = span.char_start.clamp(0, max_chars);
         let ce = span.char_end.clamp(0, max_chars);
-        if cs < ce {
-            let s_it = buffer.iter_at_offset(cs);
-            let e_it = buffer.iter_at_offset(ce);
-            buffer.apply_tag_by_name(span.kind.tag_name(), &s_it, &e_it);
+        if cs >= ce {
+            continue;
         }
+        let tag_idx = match span.kind {
+            SyntaxKind::Keyword => 0,
+            SyntaxKind::String => 1,
+            SyntaxKind::Comment => 2,
+            SyntaxKind::Number => 3,
+            SyntaxKind::Type => 4,
+            SyntaxKind::Function => 5,
+            SyntaxKind::Attribute => 6,
+        };
+        let Some(ref tag) = tags[tag_idx] else {
+            continue;
+        };
+        if cs >= cursor_off {
+            cursor.forward_chars(cs - cursor_off);
+        } else {
+            cursor.set_offset(cs);
+        }
+        let mut e_it = cursor;
+        e_it.forward_chars(ce - cs);
+        buffer.apply_tag(tag, &cursor, &e_it);
+        cursor = e_it;
+        cursor_off = ce;
     }
 }
 
@@ -2332,8 +2358,9 @@ fn attach_double_click_open_source(
 ) {
     let click = gtk4::GestureClick::new();
     click.set_button(1);
-    click.connect_pressed(move |_, n_press, _, _| {
+    click.connect_pressed(move |gesture, n_press, _, _| {
         if n_press == 2 {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
             (on_open_source)(source_byte_start, source_byte_end);
         }
     });
@@ -2457,14 +2484,6 @@ fn build_code_block_card_inner(
                 source_byte_end,
                 Rc::clone(cb),
             );
-            if double_click_body_opens_source {
-                attach_double_click_open_source(
-                    &header,
-                    source_byte_start,
-                    source_byte_end,
-                    Rc::clone(cb),
-                );
-            }
         }
         card.append(&header);
         card.append(&hscroll);
@@ -2713,6 +2732,59 @@ mod tests {
         assert!(
             plain_weak.upgrade().is_none(),
             "Unlabeled CodeBlockCard leaked reference cycle"
+        );
+    }
+
+    #[test]
+    fn l17b_f28_double_click_no_duplicate_header_controller_and_oversized_plain_degrade() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l17b_f28_double_click_no_duplicate_header_controller_and_oversized_plain_degrade",
+            || {
+                let card = build_code_block_card(
+                    "fn demo() -> i32 { 42 }",
+                    Some("rust".into()),
+                    0,
+                    23,
+                    Rc::new(|_, _| {}),
+                );
+                // 阅读态带语言顶栏时 header 不得再重复挂载双击 GestureClick（由 lang_lbl Claimed + card 兜底）
+                let header = card
+                    .widget()
+                    .first_child()
+                    .expect("card with language must have header");
+                let controllers = header.observe_controllers();
+                let mut click_gestures = 0usize;
+                for i in 0..controllers.n_items() {
+                    if controllers
+                        .item(i)
+                        .and_then(|o| o.downcast::<gtk4::GestureClick>().ok())
+                        .is_some()
+                    {
+                        click_gestures += 1;
+                    }
+                }
+                assert_eq!(
+                    click_gestures, 0,
+                    "double_click_body_opens_source=true 时 header 不得重复挂载双击手势"
+                );
+
+                // 超过 128 KiB 的大代码块自动降级为 syn_plain（零 syn_keyword 标签）
+                let big_code = "fn large() -> i32 { 1 }\n".repeat(6000);
+                assert!(big_code.len() > MAX_CODE_HIGHLIGHT_BYTES);
+                let big_card = build_code_block_card(
+                    &big_code,
+                    Some("rust".into()),
+                    0,
+                    big_code.len() as u64,
+                    Rc::new(|_, _| {}),
+                );
+                let tbl = big_card.buffer().tag_table();
+                let kw = tbl.lookup("syn_keyword").expect("syn_keyword");
+                let plain = tbl.lookup("syn_plain").expect("syn_plain");
+                let start = big_card.buffer().start_iter();
+                assert!(start.has_tag(&plain), "超大代码块应保留 syn_plain");
+                assert!(!start.has_tag(&kw), "超大代码块应跳过全量词法高亮避免卡顿");
+            },
         );
     }
 }

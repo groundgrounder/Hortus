@@ -83,6 +83,7 @@ impl WindowInner {
                 edit_seq_before,
                 anchor,
                 result.map_err(|_| ()),
+                false,
                 crate::i18n::Key::ToastLoadedDisk,
                 crate::i18n::Key::ToastLoadDiskFailed,
             );
@@ -161,6 +162,7 @@ impl WindowInner {
                         &session_id,
                         edit_seq_before,
                         EditReloadAnchor::default(),
+                        false,
                         payload,
                     );
                     if applied && restore {
@@ -244,6 +246,7 @@ impl WindowInner {
                 &session_id,
                 edit_seq_before,
                 anchor,
+                false,
                 payload,
             );
         });
@@ -259,6 +262,7 @@ impl WindowInner {
         edit_seq_before: u64,
         anchor: EditReloadAnchor,
         result: Result<Result<AcceptExternalOutcome, String>, ()>,
+        abort_on_inline_draft: bool,
         ok_toast: crate::i18n::Key,
         err_toast: crate::i18n::Key,
     ) {
@@ -296,10 +300,13 @@ impl WindowInner {
                     session_id,
                     edit_seq_before,
                     anchor,
+                    abort_on_inline_draft,
                     *payload,
                 );
                 if applied {
                     self.show_toast(crate::i18n::tr(ok_toast));
+                } else if abort_on_inline_draft && edit_state.borrow().edit_seq != edit_seq_before {
+                    self.refresh_document_tab(&path_now);
                 }
             }
             Ok(Ok(AcceptExternalOutcome::Rejected(update))) => {
@@ -325,6 +332,7 @@ impl WindowInner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_reloaded_tab_payload(
         self: &Rc<Self>,
         tab_id: u64,
@@ -332,10 +340,12 @@ impl WindowInner {
         session_id: &Arc<DocumentSession>,
         edit_seq_before: u64,
         anchor: EditReloadAnchor,
+        abort_on_inline_draft: bool,
         payload: ReloadPayload,
     ) -> bool {
         let Some((
             path,
+            editing,
             buffer,
             edit_state,
             edit_view,
@@ -350,6 +360,7 @@ impl WindowInner {
             .map(|tab| {
                 (
                     tab.path.clone(),
+                    tab.editing,
                     tab.edit_buffer.clone(),
                     tab.edit_state.clone(),
                     tab.edit_view.clone(),
@@ -362,7 +373,14 @@ impl WindowInner {
         else {
             return false;
         };
-        if edit_state.borrow().edit_seq != edit_seq_before {
+        if abort_on_inline_draft && editing && live_preview_blocks.is_inline_editing() {
+            live_preview_blocks.flush_active_inline_editors();
+        }
+        if edit_state.borrow().edit_seq != edit_seq_before
+            || (abort_on_inline_draft
+                && (edit_state.borrow().dirty
+                    || (editing && live_preview_blocks.is_inline_editing())))
+        {
             let locked = edit_state.borrow().is_edit_locked();
             edit_view.set_editable(!locked);
             return false;
@@ -439,6 +457,7 @@ impl WindowInner {
     }
 
     pub fn refresh_document_tab(self: &Rc<Self>, path: &str) {
+        self.flush_inline_editors_for_paths(&[path.to_string()], false);
         let info = {
             let st = self.state.borrow();
             st.tabs.get(path).and_then(|tab| {
@@ -536,12 +555,31 @@ impl WindowInner {
                     win.update_tab_title(&path_now);
                 }
                 _ if external_text.is_some() => {
+                    win.flush_inline_editors_for_paths(std::slice::from_ref(&path_now), false);
+                    let clean_inline = {
+                        let st = win.state.borrow();
+                        st.tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
+                            .and_then(|tab| {
+                                let edit = tab.edit_state.borrow();
+                                (tab.editing
+                                    && tab.live_preview_blocks.is_inline_editing()
+                                    && edit.edit_seq == edit_seq_before
+                                    && !edit.dirty)
+                                    .then(|| tab.live_preview_blocks.clone())
+                            })
+                    };
+                    if let Some(blk) = clean_inline {
+                        blk.commit_and_close_inline_editors(false);
+                    }
                     let accept_prep = {
                         let st = win.state.borrow();
                         st.tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
                             .map(|tab| {
                                 let mut edit = tab.edit_state.borrow_mut();
-                                if edit.edit_seq != edit_seq_before || edit.dirty {
+                                if edit.edit_seq != edit_seq_before
+                                    || edit.dirty
+                                    || (tab.editing && tab.live_preview_blocks.is_inline_editing())
+                                {
                                     return Err(true);
                                 }
                                 if edit.external_accept_inflight || edit.close_inflight {
@@ -587,6 +625,7 @@ impl WindowInner {
                                 edit_seq_before,
                                 anchor,
                                 accepted.map_err(|_| ()),
+                                true,
                                 crate::i18n::Key::ToastExternalRefreshed,
                                 crate::i18n::Key::ToastRefreshFailed,
                             );

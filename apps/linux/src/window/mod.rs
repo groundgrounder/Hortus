@@ -20,4 +20,9 @@ pub mod tab_manager;
 pub mod terminal_agent;
 pub mod vault_lifecycle;
 
+#[cfg(test)]
+mod audit_l17b_lifecycle_tests;
+#[cfg(test)]
+mod audit_l17b_sync_tests;
+
 pub use shell::HortusWindow;

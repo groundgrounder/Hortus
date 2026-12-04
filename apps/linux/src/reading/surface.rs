@@ -12,10 +12,9 @@ use crate::platform::style::{
 };
 use crate::platform::typography::{
     BLOCK_CARD_SPACING_PX, ListMarkerKind, MonotonicListStack, PAGE_BOTTOM_MARGIN_PX,
-    PAGE_TOP_MARGIN_PX, measure_prefix_width_px_with_spacing,
-    reading_bullet_letter_spacing_pango, reading_list_layout_metrics,
-    reading_task_letter_spacing_pango, sync_first_line_no_top_pad, unified_list_above_px,
-    unified_prose_above_px, unordered_bullet_for_depth,
+    PAGE_TOP_MARGIN_PX, measure_prefix_width_px_with_spacing, reading_bullet_letter_spacing_pango,
+    reading_list_layout_metrics, reading_task_letter_spacing_pango, sync_first_line_no_top_pad,
+    unified_list_above_px, unified_prose_above_px, unordered_bullet_for_depth,
 };
 #[cfg(feature = "automation")]
 use crate::reading::assemble::compute_stats;
@@ -185,13 +184,21 @@ impl ReadingSegment {
     }
 }
 
+static NEXT_SURFACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn alloc_surface_id() -> u64 {
+    NEXT_SURFACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub struct ReadingSurfaceHandle {
     pub root: gtk4::Widget,
     pub content_box: gtk4::Box,
     pub scrolled: gtk4::ScrolledWindow,
     pub segments: Vec<ReadingSegment>,
+    surface_id: u64,
     scroll_token: Rc<std::cell::Cell<u64>>,
+    programmatic_scroll: Rc<std::cell::Cell<bool>>,
     #[cfg(feature = "automation")]
     pub stats: NoteReadingStats,
 }
@@ -391,8 +398,18 @@ impl ReadingSurfaceHandle {
         None
     }
 
+    pub fn surface_id(&self) -> u64 {
+        self.surface_id
+    }
+
     pub fn scroll_token(&self) -> u64 {
         self.scroll_token.get()
+    }
+
+    pub fn notify_user_scroll(&self) {
+        if !self.programmatic_scroll.get() {
+            self.bump_scroll_token();
+        }
     }
 
     fn bump_scroll_token(&self) {
@@ -435,16 +452,20 @@ impl ReadingSurfaceHandle {
 
     pub fn scroll_to_anchor(&self, anchor: crate::window::mode_anchor::ModeSwitchAnchor) {
         self.bump_scroll_token();
+        let adj = self.scrolled.vadjustment();
         if anchor.is_top() {
-            self.scrolled.vadjustment().set_value(0.0);
+            self.programmatic_scroll.set(true);
+            adj.set_value(0.0);
+            self.programmatic_scroll.set(false);
             return;
         }
         let Some(doc_y) = self.source_utf16_doc_y(anchor.source_utf16) else {
             return;
         };
-        let adj = self.scrolled.vadjustment();
         let max_y = (adj.upper() - adj.page_size()).max(0.0);
+        self.programmatic_scroll.set(true);
         adj.set_value((doc_y - anchor.viewport_offset_y).clamp(0.0, max_y));
+        self.programmatic_scroll.set(false);
     }
 
     pub fn scroll_to_source_utf16(&self, target_utf16: u64) {
@@ -530,7 +551,9 @@ impl ReadingSurfaceHandle {
         self.bump_scroll_token();
         let adj = self.scrolled.vadjustment();
         let max_y = (adj.upper() - adj.page_size()).max(0.0);
+        self.programmatic_scroll.set(true);
         adj.set_value((max_y * fraction.clamp(0.0, 1.0)).max(0.0));
+        self.programmatic_scroll.set(false);
     }
 
     #[cfg(feature = "automation")]
@@ -831,7 +854,9 @@ pub fn build_reading_surface(
             content_box,
             scrolled,
             segments,
+            surface_id: alloc_surface_id(),
             scroll_token: Rc::new(std::cell::Cell::new(0)),
+            programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
             #[cfg(feature = "automation")]
             stats,
         };
@@ -859,7 +884,9 @@ pub fn build_reading_surface(
         content_box,
         scrolled,
         segments,
+        surface_id: alloc_surface_id(),
         scroll_token: Rc::new(std::cell::Cell::new(0)),
+        programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
         #[cfg(feature = "automation")]
         stats,
     }
@@ -1080,7 +1107,9 @@ fn strip_reading_list_indents<A>(
         let mut combined_mask = 0u32;
         let mut scan = run_cursor;
         while scan < runs.len() && runs[scan].0 < line_ce_i32 {
-            combined_mask |= runs[scan].2;
+            if runs[scan].1 > line_cs_i32 {
+                combined_mask |= runs[scan].2;
+            }
             scan += 1;
         }
 
@@ -1309,10 +1338,12 @@ fn apply_reading_list_layout(
             .entry((meta.marker_text.clone(), style_key))
             .or_insert_with(|| {
                 let first_len = meta.marker_text.chars().next().map_or(0, char::len_utf8);
-                let semibold = matches!(meta.kind, ListMarkerKind::Task { .. })
-                    .then_some((0, first_len));
+                let semibold =
+                    matches!(meta.kind, ListMarkerKind::Task { .. }).then_some((0, first_len));
                 let spacing = match style_key {
-                    1 if first_len > 0 && bullet_spacing != 0 => Some((0, first_len, bullet_spacing)),
+                    1 if first_len > 0 && bullet_spacing != 0 => {
+                        Some((0, first_len, bullet_spacing))
+                    }
                     2 if first_len > 0 && task_spacing != 0 => Some((0, first_len, task_spacing)),
                     _ => None,
                 };
@@ -2107,12 +2138,30 @@ mod tests {
 
                 // 1. 验证原地替换层级循环符号 • / ◦ / ▪ 与透明占位标签
                 let plain = surface.plain_text();
-                assert!(plain.contains("• 一级无序列表"), "missing L0 bullet in {plain}");
-                assert!(plain.contains("◦ 二级无序列表"), "missing L1 hollow bullet in {plain}");
-                assert!(plain.contains("▪ 三级无序列表"), "missing L2 square bullet in {plain}");
-                assert!(plain.contains("• 四级循环"), "missing L3 wrapped bullet in {plain}");
-                assert!(plain.contains("☐  任务列表"), "missing unchecked task in {plain}");
-                assert!(plain.contains("☑  已完成任务"), "missing checked task in {plain}");
+                assert!(
+                    plain.contains("• 一级无序列表"),
+                    "missing L0 bullet in {plain}"
+                );
+                assert!(
+                    plain.contains("◦ 二级无序列表"),
+                    "missing L1 hollow bullet in {plain}"
+                );
+                assert!(
+                    plain.contains("▪ 三级无序列表"),
+                    "missing L2 square bullet in {plain}"
+                );
+                assert!(
+                    plain.contains("• 四级循环"),
+                    "missing L3 wrapped bullet in {plain}"
+                );
+                assert!(
+                    plain.contains("☐  任务列表"),
+                    "missing unchecked task in {plain}"
+                );
+                assert!(
+                    plain.contains("☑  已完成任务"),
+                    "missing checked task in {plain}"
+                );
 
                 // 2. 验证首段 H1 / 列表触发 Overlay 包裹（绘制底线 + 竖条 + 共享矢量符号）与首行段前距归零
                 let first_child = surface.content_box.first_child().unwrap();
@@ -2128,7 +2177,9 @@ mod tests {
                 let callout_block_tag = buf.tag_table().lookup("callout_block").unwrap();
                 let quote_block_tag = buf.tag_table().lookup("quote_block").unwrap();
 
-                let raw_check = buf.text(&buf.start_iter(), &buf.end_iter(), true).to_string();
+                let raw_check = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), true)
+                    .to_string();
                 let off_of = |needle: &str| -> i32 {
                     let b = raw_check
                         .find(needle)
@@ -2139,7 +2190,10 @@ mod tests {
                 assert!(buf.iter_at_offset(off_of("◦ 二级")).has_tag(&bullet_masked));
                 assert!(buf.iter_at_offset(off_of("▪ 三级")).has_tag(&bullet_masked));
                 assert!(buf.iter_at_offset(off_of("☐  任务")).has_tag(&task_masked));
-                assert!(buf.iter_at_offset(off_of("☑  已完成")).has_tag(&task_masked));
+                assert!(
+                    buf.iter_at_offset(off_of("☑  已完成"))
+                        .has_tag(&task_masked)
+                );
 
                 // Callout 整块（标题行 + 正文行）均挂有 callout_block 且无 quote_block；普通引用仅挂 quote_block
                 let quote_it = buf.iter_at_offset(off_of("引用块正文"));
@@ -2176,15 +2230,25 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(12));
                 }
 
-                let full = buf.text(&buf.start_iter(), &buf.end_iter(), true).to_string();
+                let full = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), true)
+                    .to_string();
                 let char_of = |needle: &str| -> i32 {
-                    let b = full.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+                    let b = full
+                        .find(needle)
+                        .unwrap_or_else(|| panic!("missing {needle}"));
                     full[..b].chars().count() as i32
                 };
 
-                let x_l0 = tv.iter_location(&buf.iter_at_offset(char_of("一级无序"))).x();
-                let x_l1 = tv.iter_location(&buf.iter_at_offset(char_of("二级无序"))).x();
-                let x_l2 = tv.iter_location(&buf.iter_at_offset(char_of("三级无序"))).x();
+                let x_l0 = tv
+                    .iter_location(&buf.iter_at_offset(char_of("一级无序")))
+                    .x();
+                let x_l1 = tv
+                    .iter_location(&buf.iter_at_offset(char_of("二级无序")))
+                    .x();
+                let x_l2 = tv
+                    .iter_location(&buf.iter_at_offset(char_of("三级无序")))
+                    .x();
                 assert!(
                     x_l0 < x_l1 && x_l1 < x_l2,
                     "expected stepped list indentation x0({x_l0}) < x1({x_l1}) < x2({x_l2})"
@@ -2203,8 +2267,9 @@ mod tests {
                             break;
                         }
                     }
-                    let line2_x = wrapped_x
-                        .unwrap_or_else(|| panic!("expected '{needle}' list line to wrap onto line 2"));
+                    let line2_x = wrapped_x.unwrap_or_else(|| {
+                        panic!("expected '{needle}' list line to wrap onto line 2")
+                    });
                     assert!(
                         (line2_x - content_rect.x()).abs() <= 2,
                         "reading hanging indent mismatch for '{needle}': line1_x={}, line2_x={line2_x}",
@@ -2362,9 +2427,8 @@ mod tests {
         assert_eq!(text, expected);
 
         let chars: Vec<char> = text.chars().collect();
-        let slice_chars = |s: i32, e: i32| -> String {
-            chars[s as usize..e as usize].iter().collect()
-        };
+        let slice_chars =
+            |s: i32, e: i32| -> String { chars[s as usize..e as usize].iter().collect() };
 
         // 1. runs：完全被剥离的 mask=1 已丢弃；跨缩进边界裁剪与跨行缩短全部精确
         assert!(runs.iter().all(|(_, _, m)| *m != 1));
@@ -2401,9 +2465,18 @@ mod tests {
 
         // 3. link_spans：精确覆盖目标文字且不含任何前导空白
         assert_eq!(link_spans.len(), 3);
-        assert_eq!(slice_chars(link_spans[0].char_start, link_spans[0].char_end), "双链目标");
-        assert_eq!(slice_chars(link_spans[1].char_start, link_spans[1].char_end), "#标签");
-        assert_eq!(slice_chars(link_spans[2].char_start, link_spans[2].char_end), "外链文字");
+        assert_eq!(
+            slice_chars(link_spans[0].char_start, link_spans[0].char_end),
+            "双链目标"
+        );
+        assert_eq!(
+            slice_chars(link_spans[1].char_start, link_spans[1].char_end),
+            "#标签"
+        );
+        assert_eq!(
+            slice_chars(link_spans[2].char_start, link_spans[2].char_end),
+            "外链文字"
+        );
 
         // 4. source_anchors：严格单调不减且末锚点落于新 EOF
         let new_total = chars.len() as i32;
@@ -2438,7 +2511,8 @@ mod tests {
                 let tmp = tempfile::tempdir().unwrap();
                 let vault = tmp.path().join("vault");
                 std::fs::create_dir_all(&vault).unwrap();
-                std::fs::write(vault.join("TargetNote.md"), "# Target\n\n目标笔记正文。\n").unwrap();
+                std::fs::write(vault.join("TargetNote.md"), "# Target\n\n目标笔记正文。\n")
+                    .unwrap();
                 std::fs::write(
                     vault.join("EmbedNote.md"),
                     concat!(
@@ -2578,7 +2652,10 @@ mod tests {
                         );
                     });
                 }
-                assert!(inspected_tags >= 20, "expected >= 20 inspected reading tags");
+                assert!(
+                    inspected_tags >= 20,
+                    "expected >= 20 inspected reading tags"
+                );
 
                 // 挂载至真实 GTK4 窗口以完成 Pango 布局与映射
                 let win = gtk4::Window::builder()
@@ -2619,14 +2696,10 @@ mod tests {
                             let mut bx = 0i32;
                             while bx <= vw + 40 {
                                 if let Some(loc_it) = tv.iter_at_location(bx, by) {
-                                    assert!(
-                                        loc_it.offset() >= 0 && loc_it.offset() <= char_count
-                                    );
+                                    assert!(loc_it.offset() >= 0 && loc_it.offset() <= char_count);
                                 }
                                 if let Some((pos_it, trailing)) = tv.iter_at_position(bx, by) {
-                                    assert!(
-                                        pos_it.offset() >= 0 && pos_it.offset() <= char_count
-                                    );
+                                    assert!(pos_it.offset() >= 0 && pos_it.offset() <= char_count);
                                     assert!(trailing >= 0);
                                 }
                                 scanned_points += 1;
@@ -2641,14 +2714,10 @@ mod tests {
                             let by = last_y + last_h + extra_y;
                             for bx in [0, 80, vw / 2, vw + 20] {
                                 if let Some(loc_it) = tv.iter_at_location(bx, by) {
-                                    assert!(
-                                        loc_it.offset() >= 0 && loc_it.offset() <= char_count
-                                    );
+                                    assert!(loc_it.offset() >= 0 && loc_it.offset() <= char_count);
                                 }
                                 if let Some((pos_it, trailing)) = tv.iter_at_position(bx, by) {
-                                    assert!(
-                                        pos_it.offset() >= 0 && pos_it.offset() <= char_count
-                                    );
+                                    assert!(pos_it.offset() >= 0 && pos_it.offset() <= char_count);
                                     assert!(trailing >= 0);
                                 }
                                 scanned_points += 1;
@@ -2783,8 +2852,12 @@ mod tests {
                         .unwrap_or_else(|| panic!("missing {needle} in {full_slice}"));
                     full_slice[..b].chars().count() as i32
                 };
-                let x_l0 = tv.iter_location(&buf.iter_at_offset(char_of("一级无序"))).x();
-                let x_l1 = tv.iter_location(&buf.iter_at_offset(char_of("二级嵌套"))).x();
+                let x_l0 = tv
+                    .iter_location(&buf.iter_at_offset(char_of("一级无序")))
+                    .x();
+                let x_l1 = tv
+                    .iter_location(&buf.iter_at_offset(char_of("二级嵌套")))
+                    .x();
                 let x_l2 = tv.iter_location(&buf.iter_at_offset(char_of("三级短"))).x();
                 assert!(
                     x_l0 < x_l1 && x_l1 < x_l2,
@@ -2828,6 +2901,45 @@ mod tests {
                     "reading surface leaked after drop"
                 );
             },
+        );
+    }
+
+    #[test]
+    fn l17b_f27_strip_reading_list_indents_no_mask_bleed_after_short_run() {
+        // 模拟 Callout 跨多行父 run（0..36）后紧跟仅覆盖第 0 行的短 MASK_CODEBLOCK(32) run，
+        // 第 1–2 行的嵌套列表绝不得被第 0 行已结束的短 run 污染为 in_protected。
+        let mut text = String::from("code header\n- parent item\n  - child item\n");
+        let total_chars = text.chars().count() as i32;
+        let line0_end = "code header\n".chars().count() as i32;
+        let mut runs = vec![
+            (0, total_chars, MASK_CALLOUT_BLOCK),
+            (0, line0_end, 32u32), // 已在第 0 行结束的保护块短 run
+        ];
+        let mut anchors: Vec<usize> = Vec::new();
+        let mut links: Vec<LinkSpan> = Vec::new();
+        let mut src_anchors: Vec<(u64, i32)> = vec![(0, 0), (12, line0_end)];
+
+        let metas = strip_reading_list_indents(
+            &mut text,
+            &mut runs,
+            &mut anchors,
+            |p| p,
+            &mut links,
+            &mut src_anchors,
+        );
+        assert_eq!(
+            metas.len(),
+            2,
+            "后续列表行不应受前一行已结束的短 MASK_CODEBLOCK run 污染"
+        );
+        assert_eq!(metas[0].depth, 0);
+        assert_eq!(metas[1].depth, 1);
+        assert!(
+            !text.contains("\n  - child item"),
+            "子列表行前导两空格缩进应已被正常剥离: {text:?}"
+        );
+        eprintln!(
+            "PASS [non-skipped]: l17b_f27_strip_reading_list_indents_no_mask_bleed_after_short_run"
         );
     }
 }

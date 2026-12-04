@@ -524,9 +524,10 @@ impl ChangesPanel {
                 let weak = Rc::downgrade(inner);
                 let path = entry.id.clone();
                 view_btn.connect_clicked(move |_| {
-                    if let Some(this) = weak.upgrade()
-                        && let Some(ref cbs) = this.state.borrow().callbacks
-                    {
+                    let cbs = weak
+                        .upgrade()
+                        .and_then(|this| this.state.borrow().callbacks.clone());
+                    if let Some(ref cbs) = cbs {
                         (cbs.on_open_note)(path.clone());
                     }
                 });
@@ -637,7 +638,7 @@ impl ChangesPanel {
     fn rollback_temp_dir(inner: &Rc<ChangesPanelInner>) -> Option<String> {
         let st = inner.state.borrow();
         let vault_root = st.vault_root.as_deref()?;
-        let dir = save_temp_for(&st.temp_dir, vault_root, "");
+        let dir = save_temp_for(&st.temp_dir, vault_root, "").ok()?;
         Some(dir.to_string_lossy().into_owned())
     }
 
@@ -729,9 +730,13 @@ impl ChangesPanel {
     ) {
         match res {
             Ok(()) => {
-                inner.state.borrow_mut().last_error = None;
-                inner.state.borrow_mut().last_rollback_report = Some("reverted".into());
-                if let Some(ref cbs) = inner.state.borrow().callbacks {
+                let cbs = {
+                    let mut st = inner.state.borrow_mut();
+                    st.last_error = None;
+                    st.last_rollback_report = Some("reverted".into());
+                    st.callbacks.clone()
+                };
+                if let Some(ref cbs) = cbs {
                     (cbs.on_toast)(tr(Key::ChangesRestoredToast).into());
                     (cbs.on_rolled_back)(affected);
                 }
@@ -739,13 +744,17 @@ impl ChangesPanel {
             }
             Err(err) => {
                 let code = err.to_string();
-                inner.state.borrow_mut().last_error = Some(code.clone());
+                let cbs = {
+                    let mut st = inner.state.borrow_mut();
+                    st.last_error = Some(code.clone());
+                    st.callbacks.clone()
+                };
                 let msg = if code == "history.review_stale" {
                     tr(Key::ChangesStaleToast).into()
                 } else {
                     fmt1(Key::ChangesRestoreFailed, &code)
                 };
-                if let Some(ref cbs) = inner.state.borrow().callbacks {
+                if let Some(ref cbs) = cbs {
                     (cbs.on_toast)(msg);
                 }
             }
@@ -753,13 +762,13 @@ impl ChangesPanel {
     }
 
     fn prompt_rollback_session(inner: &Rc<ChangesPanelInner>) {
-        let (sid, count, parent) = {
+        let (sid, count, cbs) = {
             let st = inner.state.borrow();
             let sid = st.selected_session_id.clone();
             let count = st.summary.as_ref().map(|s| s.entries.len()).unwrap_or(0);
-            let parent = st.callbacks.as_ref().and_then(|c| (c.parent_window)());
-            (sid, count, parent)
+            (sid, count, st.callbacks.clone())
         };
+        let parent = cbs.as_ref().and_then(|c| (c.parent_window)());
         let (Some(sid), Some(win)) = (sid, parent) else {
             return;
         };
@@ -814,8 +823,12 @@ impl ChangesPanel {
             match res {
                 Ok(report) => Self::handle_session_rollback_report(&this, report),
                 Err(err) => {
-                    this.state.borrow_mut().last_error = Some(err.to_string());
-                    if let Some(ref cbs) = this.state.borrow().callbacks {
+                    let cbs = {
+                        let mut st = this.state.borrow_mut();
+                        st.last_error = Some(err.to_string());
+                        st.callbacks.clone()
+                    };
+                    if let Some(ref cbs) = cbs {
                         (cbs.on_toast)(fmt1(Key::ChangesSessionRestoreFailed, err));
                     }
                 }
@@ -833,13 +846,12 @@ impl ChangesPanel {
             report.skipped_stale.len(),
             report.failed.len(),
         );
-        inner.state.borrow_mut().last_rollback_report = Some(msg.clone());
-        let parent = inner
-            .state
-            .borrow()
-            .callbacks
-            .as_ref()
-            .and_then(|c| (c.parent_window)());
+        let cbs = {
+            let mut st = inner.state.borrow_mut();
+            st.last_rollback_report = Some(msg.clone());
+            st.callbacks.clone()
+        };
+        let parent = cbs.as_ref().and_then(|c| (c.parent_window)());
         if (!report.skipped_stale.is_empty() || !report.failed.is_empty())
             && let Some(win) = parent
         {
@@ -864,7 +876,7 @@ impl ChangesPanel {
             alert.set_default_response(Some("ok"));
             alert.present(Some(&win));
         }
-        if let Some(ref cbs) = inner.state.borrow().callbacks {
+        if let Some(ref cbs) = cbs {
             (cbs.on_toast)(msg);
             if !report.reverted_paths.is_empty() {
                 (cbs.on_rolled_back)(report.reverted_paths);
@@ -874,7 +886,7 @@ impl ChangesPanel {
     }
 
     fn prompt_delete_session(inner: &Rc<ChangesPanelInner>) {
-        let (sid, active, parent) = {
+        let (sid, active, cbs) = {
             let st = inner.state.borrow();
             let sid = st.selected_session_id.clone();
             let active = sid.as_deref().is_some_and(|id| {
@@ -883,15 +895,15 @@ impl ChangesPanel {
                     .find(|s| s.id == id)
                     .is_some_and(|s| matches!(s.state.as_str(), "preparing" | "running"))
             });
-            let parent = st.callbacks.as_ref().and_then(|c| (c.parent_window)());
-            (sid, active, parent)
+            (sid, active, st.callbacks.clone())
         };
         if active {
-            if let Some(ref cbs) = inner.state.borrow().callbacks {
+            if let Some(ref cbs) = cbs {
                 (cbs.on_toast)(tr(Key::ChangesDeleteRunningBlocked).into());
             }
             return;
         }
+        let parent = cbs.as_ref().and_then(|c| (c.parent_window)());
         let (Some(sid), Some(win)) = (sid, parent) else {
             return;
         };
@@ -931,15 +943,23 @@ impl ChangesPanel {
             let Some(this) = weak.upgrade() else { return };
             match res {
                 Ok(()) => {
-                    this.state.borrow_mut().selected_session_id = None;
-                    if let Some(ref cbs) = this.state.borrow().callbacks {
+                    let cbs = {
+                        let mut st = this.state.borrow_mut();
+                        st.selected_session_id = None;
+                        st.callbacks.clone()
+                    };
+                    if let Some(ref cbs) = cbs {
                         (cbs.on_toast)(tr(Key::ChangesDeletedToast).into());
                     }
                     Self::refresh_impl(&this);
                 }
                 Err(err) => {
-                    this.state.borrow_mut().last_error = Some(err.to_string());
-                    if let Some(ref cbs) = this.state.borrow().callbacks {
+                    let cbs = {
+                        let mut st = this.state.borrow_mut();
+                        st.last_error = Some(err.to_string());
+                        st.callbacks.clone()
+                    };
+                    if let Some(ref cbs) = cbs {
                         (cbs.on_toast)(fmt1(Key::ChangesDeleteFailed, err));
                     }
                 }
@@ -1075,5 +1095,46 @@ mod tests {
         assert_eq!(weak.strong_count(), 1);
         drop(panel);
         assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn l17b_f31_changes_panel_callbacks_release_state_borrow_before_invoke() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l17b_f31_changes_panel_callbacks_release_state_borrow_before_invoke",
+            || {
+                let panel = ChangesPanel::new();
+                let hits = Rc::new(std::cell::Cell::new(0usize));
+                let panel_re1 = panel.clone();
+                let panel_re2 = panel.clone();
+                let hits1 = Rc::clone(&hits);
+                let hits2 = Rc::clone(&hits);
+                panel.set_callbacks(ChangesCallbacks {
+                    on_open_note: Rc::new(|_| {}),
+                    on_rolled_back: Rc::new(move |_| {
+                        hits1.set(hits1.get() + 1);
+                        let _ = panel_re1.inner.state.borrow_mut();
+                    }),
+                    on_toast: Rc::new(move |_| {
+                        hits2.set(hits2.get() + 1);
+                        let _ = panel_re2.inner.state.borrow_mut();
+                    }),
+                    parent_window: Rc::new(|| None),
+                });
+
+                ChangesPanel::handle_single_rollback_result(
+                    &panel.inner,
+                    Ok(()),
+                    vec!["note.md".into()],
+                );
+                ChangesPanel::handle_single_rollback_result(
+                    &panel.inner,
+                    Err(hortus_ffi::CoreError::Failure {
+                        kind: "history.review_stale".into(),
+                    }),
+                    Vec::new(),
+                );
+                assert_eq!(hits.get(), 3);
+            },
+        );
     }
 }

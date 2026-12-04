@@ -8,7 +8,7 @@ use crate::core::is_note_file_name;
 use crate::files;
 #[cfg(feature = "automation")]
 use crate::files::operations::count_dir_files;
-use crate::files::operations::short_error;
+use crate::files::operations::{collect_note_relpaths, remap_renamed_prefix, short_error};
 use crate::window::shell::WindowInner;
 use gtk4::gio;
 use gtk4::glib;
@@ -298,59 +298,85 @@ impl WindowInner {
         update_links: bool,
         is_dir: bool,
     ) {
-        let (services, handle, vault_root) = {
+        let (services, handle, vault_root, open_gen) = {
             let st = self.state.borrow();
-            (st.services.clone(), st.vault_handle(), st.vault_root())
+            (
+                st.services.clone(),
+                st.vault_handle(),
+                st.vault_root(),
+                st.vault_open_gen,
+            )
         };
         let (Some(services), Some(handle), Some(vault_root)) = (services, handle, vault_root)
         else {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastOpenFolderFirst));
             return;
         };
+        let trimmed_name = new_name.trim();
+        if trimmed_name.is_empty() {
+            return;
+        }
         let parent = old_path
             .rsplit_once('/')
             .map(|(p, _)| p.to_string())
             .unwrap_or_default();
         let new_path = if parent.is_empty() {
-            new_name.to_string()
+            trimmed_name.to_string()
         } else {
-            format!("{parent}/{new_name}")
+            format!("{parent}/{trimmed_name}")
         };
         if new_path == old_path {
             return;
         }
         let mut affected = self.affected_open_tabs(old_path);
         affected.sort();
-        let sessions: Vec<(String, Arc<hortus_ffi::DocumentSession>, String)> = {
+        self.flush_inline_editors_for_paths(&affected, true);
+        let sessions: Result<Vec<(String, Arc<hortus_ffi::DocumentSession>, String)>, String> = {
             let st = self.state.borrow();
             affected
                 .iter()
                 .filter_map(|p| {
                     st.tabs.get(p).and_then(|tab| {
                         tab.session.as_ref().map(|session| {
-                            let temp = self.save_temp_for(&vault_root, p);
-                            (
-                                p.clone(),
-                                Arc::clone(session),
-                                temp.to_string_lossy().into_owned(),
-                            )
+                            self.save_temp_for(&vault_root, p).map(|temp| {
+                                (
+                                    p.clone(),
+                                    Arc::clone(session),
+                                    temp.to_string_lossy().into_owned(),
+                                )
+                            })
                         })
                     })
                 })
                 .collect()
         };
+        let sessions = match sessions {
+            Ok(list) => list,
+            Err(err) => {
+                self.show_toast(&short_error(
+                    crate::i18n::tr(crate::i18n::Key::ErrRenameFailed),
+                    &err,
+                ));
+                return;
+            }
+        };
+        let temp_bg = match self.save_temp_for(&vault_root, old_path) {
+            Ok(dir) => dir.to_string_lossy().into_owned(),
+            Err(err) => {
+                self.show_toast(&short_error(
+                    crate::i18n::tr(crate::i18n::Key::ErrRenameFailed),
+                    &err,
+                ));
+                return;
+            }
+        };
         self.state.borrow_mut().files_busy = true;
         let weak = Rc::downgrade(self);
         let old_path = old_path.to_string();
-        let name_owned = new_name.to_string();
-        let temp_bg = self
-            .save_temp_for(&vault_root, &old_path)
-            .to_string_lossy()
-            .into_owned();
+        let name_owned = trimmed_name.to_string();
         let core_bg = Arc::clone(&services.core);
         glib::MainContext::default().spawn_local(async move {
             let old_bg = old_path.clone();
-            let new_bg = new_path.clone();
             let name_bg = name_owned;
             let root_bg = vault_root;
             let handle_bg = Arc::clone(&handle);
@@ -426,7 +452,7 @@ impl WindowInner {
                 );
                 let mut moved = Vec::new();
                 for (path, session, _) in &sessions {
-                    let new_rel = remap_renamed_prefix(path, &old_bg, &new_bg);
+                    let new_rel = remap_renamed_prefix(path, &old_bg, &entry.path);
                     let _ = session.relocate(new_rel.clone());
                     moved.push((path.clone(), new_rel));
                 }
@@ -443,6 +469,9 @@ impl WindowInner {
             .await;
             let Some(win) = weak.upgrade() else { return };
             win.state.borrow_mut().files_busy = false;
+            if win.state.borrow().disposing || win.state.borrow().vault_open_gen != open_gen {
+                return;
+            }
             match result {
                 Ok(Ok((
                     entry,
@@ -521,8 +550,9 @@ impl WindowInner {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastFileOpBusy));
             return;
         }
-        let dirty = self
-            .affected_open_tabs(path)
+        let affected = self.affected_open_tabs(path);
+        self.flush_inline_editors_for_paths(&affected, false);
+        let dirty = affected
             .iter()
             .filter(|open| {
                 self.state
@@ -548,9 +578,14 @@ impl WindowInner {
     }
 
     pub fn perform_trash(self: &Rc<Self>, path: &str, is_dir: bool) {
-        let (services, handle, vault_root) = {
+        let (services, handle, vault_root, open_gen) = {
             let st = self.state.borrow();
-            (st.services.clone(), st.vault_handle(), st.vault_root())
+            (
+                st.services.clone(),
+                st.vault_handle(),
+                st.vault_root(),
+                st.vault_open_gen,
+            )
         };
         let (Some(services), Some(handle), Some(vault_root)) = (services, handle, vault_root)
         else {
@@ -558,23 +593,35 @@ impl WindowInner {
             return;
         };
         let affected = self.affected_open_tabs(path);
-        let sessions: Vec<(String, Arc<hortus_ffi::DocumentSession>, String)> = {
+        self.flush_inline_editors_for_paths(&affected, true);
+        let sessions: Result<Vec<(String, Arc<hortus_ffi::DocumentSession>, String)>, String> = {
             let st = self.state.borrow();
             affected
                 .iter()
                 .filter_map(|open| {
                     st.tabs.get(open).and_then(|tab| {
                         tab.session.as_ref().map(|session| {
-                            let temp = self.save_temp_for(&vault_root, open);
-                            (
-                                open.clone(),
-                                Arc::clone(session),
-                                temp.to_string_lossy().into_owned(),
-                            )
+                            self.save_temp_for(&vault_root, open).map(|temp| {
+                                (
+                                    open.clone(),
+                                    Arc::clone(session),
+                                    temp.to_string_lossy().into_owned(),
+                                )
+                            })
                         })
                     })
                 })
                 .collect()
+        };
+        let sessions = match sessions {
+            Ok(list) => list,
+            Err(err) => {
+                self.show_toast(&short_error(
+                    crate::i18n::tr(crate::i18n::Key::ErrTrashFailed),
+                    &err,
+                ));
+                return;
+            }
         };
         self.state.borrow_mut().files_busy = true;
         let weak = Rc::downgrade(self);
@@ -602,6 +649,9 @@ impl WindowInner {
             .await;
             let Some(win) = weak.upgrade() else { return };
             win.state.borrow_mut().files_busy = false;
+            if win.state.borrow().disposing || win.state.borrow().vault_open_gen != open_gen {
+                return;
+            }
             match result {
                 Ok(Ok(absolute)) => {
                     let removed: Vec<String> = win.affected_open_tabs(&path_bg);
@@ -722,48 +772,4 @@ impl WindowInner {
             let _ = self.apply_renamed_tab_mappings(&to_move);
         }
     }
-}
-
-fn remap_renamed_prefix(path: &str, old_prefix: &str, new_prefix: &str) -> String {
-    if path == old_prefix {
-        new_prefix.to_string()
-    } else if let Some(suffix) = path.strip_prefix(&format!("{old_prefix}/")) {
-        format!("{new_prefix}/{suffix}")
-    } else {
-        path.to_string()
-    }
-}
-
-fn collect_note_relpaths(vault_root: &Path, rel_dir: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let start_abs = vault_root.join(rel_dir);
-    let mut stack = vec![(start_abs, rel_dir.to_string())];
-    while let Some((abs, rel)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&abs) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let child_rel = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
-            if ft.is_dir() {
-                stack.push((entry.path(), child_rel));
-            } else if ft.is_file() && is_note_file_name(&name) {
-                out.push(child_rel);
-            }
-        }
-    }
-    out
 }

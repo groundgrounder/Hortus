@@ -281,7 +281,8 @@ pub fn assemble_reading_segments(
                             u16_acc += ch.len_utf16() as u64;
                             ch_acc += 1;
                             if ch == '\n' && r_char_start + ch_acc < r_char_end {
-                                source_char_anchors.push((abs_src_u16 + u16_acc, r_char_start + ch_acc));
+                                source_char_anchors
+                                    .push((abs_src_u16 + u16_acc, r_char_start + ch_acc));
                             }
                         }
                     }
@@ -446,7 +447,7 @@ pub fn assemble_reading_segments(
             let char_pos = disp_mapper.byte_to_char(byte_pos);
             if m.block.block {
                 let math_block = build_display_math_widget(m, env.content_width);
-                let src_start = blk.source_start + m.block.source_start;
+                let src_start = m.block.source_start;
                 block_breaks.push(BlockBreak {
                     char_start: char_pos,
                     char_end: char_pos + 1,
@@ -1309,6 +1310,115 @@ mod tests {
         assert!(
             extracted.iter().all(|b| !b.code.contains("flowchart LR")),
             "mermaid diagram block must not be turned into a code card"
+        );
+    }
+
+    #[test]
+    fn l17b_f19_display_math_uses_absolute_source_start() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l17b_f19_display_math_uses_absolute_source_start",
+            || {
+                let note = "# Preamble Heading\n\nFirst paragraph with enough UTF-16 length to clearly distinguish absolute vs doubled offsets.\n\nSecond paragraph before math.\n\n$$\nx^2 + y^2 = z^2\n$$\n\n## Trailing Section\n\nBody after math.\n";
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("math.md"), note).unwrap();
+
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let vault_root = vault.to_string_lossy().into_owned();
+                let handle = core.open_vault(vault_root.clone()).unwrap();
+                let session = core
+                    .open_document(vault_root.clone(), "math.md".into())
+                    .unwrap();
+                let engine = hortus_ffi::DiagramEngine::new().unwrap();
+                let math_service = Arc::new(crate::render::math::MathRenderService::new());
+
+                let prepared = crate::reading::prepare_reading_note_bg(
+                    &crate::reading::PrepareReadingRequest {
+                        note_path: "math.md".into(),
+                        vault_root: vault_root.clone(),
+                        session,
+                        handle: Some(Arc::clone(&handle)),
+                        core: Arc::clone(&core),
+                        diagram_engine: Arc::clone(&engine),
+                        math_service: Arc::clone(&math_service),
+                        content_width: 720.0,
+                        font_size: 16.0,
+                        dark: false,
+                        main_thread: std::thread::current().id(),
+                    },
+                )
+                .unwrap();
+
+                let env = crate::reading::ReadingEnv {
+                    note_path: "math.md".into(),
+                    shared_note_path: Rc::new(std::cell::RefCell::new("math.md".into())),
+                    vault_root,
+                    handle,
+                    core,
+                    diagram_engine: engine,
+                    math_service,
+                    content_width: 720.0,
+                    font_size: 16.0,
+                    ancestors: vec!["math.md".into()],
+                    depth: 0,
+                    parent_window: None,
+                    scrolled: None,
+                    callbacks: crate::render::embed::EmbedCallbacks {
+                        on_open_note: Rc::new(|_, _| {}),
+                        on_open_external: Rc::new(|_| {}),
+                        on_open_tag: Rc::new(|_| {}),
+                        on_export_diagram: Rc::new(|_, _| {}),
+                        on_open_focus: Rc::new(|_, _| {}),
+                    },
+                    on_open_source: Rc::new(|_, _| {}),
+                    on_open_tag: Rc::new(|_| {}),
+                };
+                let embed_builder = crate::reading::surface::make_embed_body_builder();
+                let assembled = assemble_reading_segments(
+                    &prepared.model,
+                    &prepared.source_text,
+                    prepared.knowledge.as_ref(),
+                    &prepared.diagrams,
+                    &prepared.math,
+                    &prepared.media,
+                    &prepared.embeds,
+                    &env,
+                    Rc::new(|_, _, _| {}),
+                    Rc::new(|_, _| {}),
+                    &embed_builder,
+                );
+
+                let expected_math_u16 =
+                    note[..note.find("$$").unwrap()].encode_utf16().count() as u64;
+                let trailing_h2_u16 = note[..note.find("## Trailing Section").unwrap()]
+                    .encode_utf16()
+                    .count() as u64;
+                let math_seg = assembled
+                    .iter()
+                    .find_map(|s| match s {
+                        AssembledSegment::DisplayMath {
+                            source_start,
+                            source_end,
+                            ..
+                        } => Some((*source_start, *source_end)),
+                        _ => None,
+                    })
+                    .expect("expected DisplayMath segment");
+                assert_eq!(
+                    math_seg.0, expected_math_u16,
+                    "DisplayMath source_start must be document-absolute UTF-16 offset, not doubled"
+                );
+                assert!(
+                    math_seg.1 <= trailing_h2_u16,
+                    "DisplayMath source_end ({}) must precede trailing heading ({trailing_h2_u16})",
+                    math_seg.1
+                );
+            },
         );
     }
 }

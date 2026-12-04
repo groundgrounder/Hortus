@@ -562,6 +562,11 @@ impl WindowInner {
             if win.state.borrow().disposing {
                 return glib::Propagation::Proceed;
             }
+            if let Some(path) = win.path_for_page(page)
+                && win.state.borrow_mut().force_close.remove(&path)
+            {
+                return glib::Propagation::Proceed;
+            }
             win.send_command(WindowCommand::CloseTabPage(page.clone()));
             glib::Propagation::Stop
         });
@@ -664,6 +669,7 @@ impl WindowInner {
             svcs.windows.unregister(id);
         }
         for (_, tab) in tabs {
+            tab.mode_anchor.cancel();
             tab.edit_state.borrow_mut().cancel_timers();
             tab.reading_viewport.clear_timers();
             tab.edit_host.clear_timers();
