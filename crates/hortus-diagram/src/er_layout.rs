@@ -3,7 +3,8 @@
 use crate::er::*;
 use crate::graph_router::route_uml;
 use crate::text::TextLayout;
-use crate::uml::{self, Layer, Palette};
+use crate::theme::{self, DiagramTheme};
+use crate::uml::{self, Layer};
 use crate::{
     Color, Connector, Edge, EdgeLine, FontMetrics, LayoutError, LayoutOptions, Marker, Metrics,
     Point, Primitive, Rect, Scene, Shape,
@@ -13,8 +14,11 @@ use std::time::Instant;
 const ENTITY_SIZE: f64 = 15.0;
 const ATTRIBUTE_SIZE: f64 = 13.2;
 const TYPE_SIZE: f64 = 13.0;
-const ROW_LINE: f64 = 17.5;
+const ROW_LINE: f64 = 18.5;
 const KEY_SIZE: f64 = 12.6;
+const BADGE_HEIGHT: f64 = 17.5;
+const BADGE_PAD_X: f64 = 5.5;
+const BADGE_GAP: f64 = 4.0;
 const MIN_CARD: f64 = 160.0;
 const MAX_CARD: f64 = 320.0;
 const COLUMN_GAP: f64 = 9.0;
@@ -27,7 +31,7 @@ struct Cell {
 struct Layout<'a> {
     diagram: &'a ErDiagram,
     fonts: &'a mut dyn FontMetrics,
-    palette: Palette,
+    theme: DiagramTheme,
     next_path: usize,
 }
 
@@ -68,7 +72,7 @@ impl Layout<'_> {
             .class
             .as_ref()
             .and_then(|name| self.diagram.class_defs.get(name));
-        let (fill, stroke, color) = self.palette.card(style);
+        let card = self.theme.uml_card(style);
         let limit = limit.clamp(72.0, MAX_CARD);
         let text_limit = (limit - 2.0 * uml::CARD_PAD).max(60.0);
         let title = self.text(
@@ -76,32 +80,50 @@ impl Layout<'_> {
             text_limit,
             ENTITY_SIZE,
             600,
-            color,
+            card.text,
             19.0,
         );
-        let keys: Vec<String> = entity
+        // 每个键（PK / FK / UK）独立渲染为带强调色微底与细腻描边的圆角胶囊微徽章。
+        let key_badges: Vec<Vec<(ErKey, TextLayout, f64)>> = entity
             .attributes
             .iter()
             .map(|attribute| {
                 attribute
                     .keys
                     .iter()
-                    .map(|key| key.label())
-                    .collect::<Vec<_>>()
-                    .join(",")
+                    .map(|&key| {
+                        let badge_style = self.theme.er_key_badge(key);
+                        let layout = self.text(
+                            key.label(),
+                            text_limit,
+                            KEY_SIZE,
+                            700,
+                            badge_style.text,
+                            BADGE_HEIGHT,
+                        );
+                        let w = text_width(&layout) + BADGE_PAD_X * 2.0;
+                        (key, layout, w)
+                    })
+                    .collect()
             })
             .collect();
-        let key_layouts = keys
-            .iter()
-            .map(|key| self.text(key, text_limit, KEY_SIZE, 700, self.palette.accent, 14.0))
-            .collect::<Vec<_>>();
-        let key_width = key_layouts.iter().map(text_width).fold(0.0, f64::max).max(
-            if entity.attributes.is_empty() {
+        let row_badge_width = |badges: &[(ErKey, TextLayout, f64)]| -> f64 {
+            if badges.is_empty() {
                 0.0
             } else {
-                26.0
-            },
-        );
+                badges.iter().map(|(_, _, w)| *w).sum::<f64>()
+                    + BADGE_GAP * badges.len().saturating_sub(1) as f64
+            }
+        };
+        let key_width = key_badges
+            .iter()
+            .map(|badges| row_badge_width(badges))
+            .fold(0.0, f64::max)
+            .max(if entity.attributes.is_empty() {
+                0.0
+            } else {
+                28.0
+            });
         let name_natural = entity
             .attributes
             .iter()
@@ -111,7 +133,7 @@ impl Layout<'_> {
                     10_000.0,
                     ATTRIBUTE_SIZE,
                     500,
-                    color,
+                    card.text,
                     ROW_LINE,
                 )
             })
@@ -126,7 +148,7 @@ impl Layout<'_> {
                     10_000.0,
                     TYPE_SIZE,
                     400,
-                    self.palette.muted,
+                    self.theme.text_muted,
                     ROW_LINE,
                 )
             })
@@ -149,7 +171,7 @@ impl Layout<'_> {
                     name_width,
                     ATTRIBUTE_SIZE,
                     500,
-                    color,
+                    card.text,
                     ROW_LINE,
                 )
             })
@@ -163,7 +185,7 @@ impl Layout<'_> {
                     type_limit,
                     TYPE_SIZE,
                     400,
-                    self.palette.muted,
+                    self.theme.text_muted,
                     ROW_LINE,
                 )
             })
@@ -176,71 +198,78 @@ impl Layout<'_> {
         let mut y = 8.0 + title.height.max(20.0) + 8.0;
         let header = y;
         if !entity.attributes.is_empty() {
-            y += 5.0;
+            y += 6.0;
             for height in &row_heights {
-                y += height + 2.0;
+                y += height + 3.0;
             }
             y += 4.0;
         }
         let height = y + 1.0;
+        let card_rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+        };
         let mut layer = Layer {
             width,
             height,
             ..Layer::default()
         };
+        self.theme
+            .push_card_shadow(&mut layer.primitives, card_rect, Shape::Rounded);
         layer.shape(
-            Rect {
-                width,
-                height,
-                ..Rect::default()
-            },
+            card_rect,
             Shape::Rounded,
-            fill,
-            stroke,
-            1.0,
+            card.fill,
+            card.stroke,
+            theme::CARD_STROKE_WIDTH,
         );
+        if !entity.attributes.is_empty() {
+            DiagramTheme::push_card_header_band(
+                &mut layer.primitives,
+                card_rect,
+                header,
+                card.header_fill,
+                card.divider,
+            );
+        }
         layer.text(title, uml::CARD_PAD, 8.0);
         if !entity.attributes.is_empty() {
-            layer.rule(
-                Point { x: 0.0, y: header },
-                Point {
-                    x: width,
-                    y: header,
-                },
-                self.palette.line,
-            );
-            let mut top = header + 5.0;
+            let mut top = header + 6.0;
             let name_x = uml::CARD_PAD + key_width + COLUMN_GAP;
             let type_x = name_x + name_width + COLUMN_GAP;
-            for (index, ((key, key_text), (name, type_layout))) in key_layouts
+            for (index, (badges, (name, type_layout))) in key_badges
                 .iter()
-                .zip(&keys)
                 .zip(name_layouts.iter().zip(&type_layouts))
                 .enumerate()
             {
                 let height = row_heights[index];
-                if !key_text.is_empty() {
-                    let badge_width = text_width(key) + 8.0;
-                    layer.primitives.push(Primitive::RoundedRect {
-                        rect: Rect {
-                            x: uml::CARD_PAD,
-                            y: top + (height - 15.0) / 2.0,
-                            width: badge_width,
-                            height: 15.0,
-                        },
-                        radius: 7.0,
-                        color: Color {
-                            a: 0.14,
-                            ..self.palette.accent
-                        },
-                    });
-                    let mut badge = key.clone();
+                let mut bx = uml::CARD_PAD;
+                for (key, key_layout, badge_w) in badges {
+                    let badge_style = self.theme.er_key_badge(*key);
+                    let badge_y = top + (height - BADGE_HEIGHT) / 2.0;
+                    let badge_rect = Rect {
+                        x: bx,
+                        y: badge_y,
+                        width: *badge_w,
+                        height: BADGE_HEIGHT,
+                    };
+                    DiagramTheme::push_badge(
+                        &mut layer.primitives,
+                        badge_rect,
+                        BADGE_HEIGHT / 2.0,
+                        badge_style,
+                    );
+                    let text_w = text_width(key_layout);
+                    let mut badge = key_layout.clone();
                     crate::text::translate(
                         &mut badge.primitives,
-                        uml::CARD_PAD + 4.0,
-                        top + (height - 15.0) / 2.0 + 0.5,
+                        bx + (*badge_w - text_w) / 2.0,
+                        badge_y,
                     );
                     layer.text(badge, 0.0, 0.0);
+                    bx += *badge_w + BADGE_GAP;
                 }
                 let mut name = name.clone();
                 crate::text::translate(
@@ -256,17 +285,12 @@ impl Layout<'_> {
                     top + (height - type_layout.height) / 2.0,
                 );
                 layer.text(third, 0.0, 0.0);
-                top += height + 2.0;
+                top += height + 3.0;
             }
         }
         Cell {
             layer,
-            rect: Rect {
-                x: 0.0,
-                y: 0.0,
-                width,
-                height,
-            },
+            rect: card_rect,
         }
     }
 
@@ -279,9 +303,9 @@ impl Layout<'_> {
             x: port.x + out.x * along + perp.x * side,
             y: port.y + out.y * along + perp.y * side,
         };
-        let color = self.palette.edge;
+        let color = self.theme.edge;
         let bar = |layer: &mut Layer, at: f64| {
-            layer.segment(point(at, 4.6), point(at, -4.6), color, 1.3);
+            layer.segment(point(at, 4.6), point(at, -4.6), color, theme::EDGE_WIDTH);
         };
         let circle = |layer: &mut Layer, at: f64| {
             let center = point(at, 0.0);
@@ -292,12 +316,12 @@ impl Layout<'_> {
                 width: radius * 2.0,
                 height: radius * 2.0,
             };
-            layer.shape(rect, Shape::Circle, self.palette.background, color, 1.2);
+            layer.shape(rect, Shape::Circle, self.theme.canvas_bg, color, 1.35);
         };
         let foot = |layer: &mut Layer, near: f64, far: f64, spread: f64| {
             let tip = point(far, 0.0);
             for side in [0.0, spread, -spread] {
-                layer.segment(tip, point(near, side), color, 1.2);
+                layer.segment(tip, point(near, side), color, 1.35);
             }
         };
         match cardinality {
@@ -348,11 +372,11 @@ pub fn layout_er(
     if diagram.entities.is_empty() {
         return Err(LayoutError("ER diagram has no entities".into()));
     }
-    let palette = Palette::new(options.theme);
+    let theme = DiagramTheme::new(options.theme);
     let mut layout = Layout {
         diagram,
         fonts,
-        palette,
+        theme,
         next_path: 0,
     };
     let inner = (options.width - 2.0 * uml::SIDE).max(72.0);
@@ -383,7 +407,7 @@ pub fn layout_er(
         options.width - 2.0 * uml::SIDE,
         16.5,
         600,
-        palette.text,
+        theme.text,
         21.0,
     );
     let title_top = if title.height > 0.0 { 18.0 } else { 0.0 };
@@ -395,15 +419,7 @@ pub fn layout_er(
         height,
         ..Layer::default()
     };
-    scene.primitives.push(Primitive::RoundedRect {
-        rect: Rect {
-            width: options.width,
-            height,
-            ..Rect::default()
-        },
-        radius: 14.0,
-        color: palette.background,
-    });
+    theme.push_canvas(&mut scene.primitives, options.width, height);
     let title_x = (options.width - text_width(&title)).max(0.0) / 2.0;
     let title_width = text_width(&title);
     scene.text(title, title_x, title_top);
@@ -456,14 +472,14 @@ pub fn layout_er(
                 uml::EDGE_LABEL_LIMIT,
                 13.4,
                 500,
-                palette.text,
+                theme.edge_label_text,
                 16.5,
             )
         })
         .collect();
     let label_sizes: Vec<_> = labels
         .iter()
-        .map(|text| (text.height > 0.0).then(|| (text_width(text) + 8.0, text.height + 4.0)))
+        .map(|text| (text.height > 0.0).then(|| (text_width(text), text.height + 6.0)))
         .collect();
     let routes = if graph.edges.is_empty() {
         None
@@ -487,7 +503,7 @@ pub fn layout_er(
             layout.next_path += 1;
             edge_layer.primitives.push(Primitive::GraphPath {
                 edge_id,
-                corner_radius: 6.0,
+                corner_radius: theme::EDGE_CORNER_RADIUS,
                 points: points.clone(),
                 source_range: relation.source_range.clone(),
                 label_range: relation.label_range.clone(),
@@ -498,8 +514,8 @@ pub fn layout_er(
                 },
                 start: Marker::None,
                 end: Marker::None,
-                color: palette.edge,
-                width: 1.25,
+                color: theme.edge,
+                width: theme::EDGE_WIDTH,
             });
             if let Some((port, out)) = endpoint(&points, true) {
                 layout.marker(&mut edge_layer, port, out, relation.from_cardinality);
@@ -509,12 +525,14 @@ pub fn layout_er(
             }
             let hit_rect = routes.labels[index].unwrap_or_else(|| uml::path_hit_rect(&points));
             if let Some(rect) = routes.labels[index] {
-                edge_layer.primitives.push(Primitive::LabelBackground {
-                    edge_id,
-                    rect,
-                    color: palette.background,
-                });
-                edge_layer.text(labels[index].clone(), rect.x + 4.0, rect.y + 2.0);
+                theme.push_edge_label_pill(&mut edge_layer.primitives, edge_id, rect);
+                let label_w = text_width(&labels[index]);
+                let label_h = labels[index].height;
+                edge_layer.text(
+                    labels[index].clone(),
+                    rect.x + (rect.width - label_w) / 2.0,
+                    rect.y + (rect.height - label_h) / 2.0,
+                );
             }
             let label = relation
                 .label

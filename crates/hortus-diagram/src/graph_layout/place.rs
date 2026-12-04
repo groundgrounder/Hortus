@@ -400,7 +400,7 @@ pub(super) fn place_branches(
 pub(super) fn build_boxes(
     graph: &Graph,
     fonts: &mut dyn FontMetrics,
-    palette: &Palette,
+    theme: &DiagramTheme,
     container_members: bool,
     rank_count: usize,
     visible_width: f64,
@@ -508,6 +508,7 @@ pub(super) fn build_boxes(
             width = preferred_width;
             height = preferred_height;
         }
+        let (fill, stroke, text_color) = theme.flowchart_node_colors(node.shape, &style);
         boxes.push(BoxedNode {
             rect: Rect {
                 x: 0.0,
@@ -516,22 +517,10 @@ pub(super) fn build_boxes(
                 height,
             },
             shape: node.shape,
-            fill: style
-                .fill
-                .as_deref()
-                .and_then(Color::parse_css)
-                .unwrap_or(palette.shape_fill),
-            stroke: style
-                .stroke
-                .as_deref()
-                .and_then(Color::parse_css)
-                .unwrap_or(palette.shape_stroke),
-            text_color: style
-                .color
-                .as_deref()
-                .and_then(Color::parse_css)
-                .unwrap_or(palette.text_color),
-            stroke_width: style.stroke_width.unwrap_or(1.4),
+            fill,
+            stroke,
+            text_color,
+            stroke_width: style.stroke_width.unwrap_or(theme::CARD_STROKE_WIDTH),
             stroke_dasharray: style.stroke_dasharray.unwrap_or_default(),
             label_lines,
             display_label: display.to_owned(),

@@ -139,43 +139,6 @@ pub(super) fn push_dashed_outline(
     }
 }
 
-/// 容器标题的两个对比色固定为已发布场景中的 sRGB 值。
-/// `Color::oklch` 在常量折叠与运行时 libm 之间会有 1 ULP 差异；固定值保证
-/// 跨编译单元、跨版本输出完全一致。
-const CONTRAST_DARK: Color = Color {
-    r: 0.0936796325404568,
-    g: 0.10485192623011494,
-    b: 0.12288714748829563,
-    a: 1.0,
-};
-const CONTRAST_LIGHT: Color = Color {
-    r: 0.9198636694811972,
-    g: 0.9360736346767901,
-    b: 0.9622160300036441,
-    a: 1.0,
-};
-
-pub(super) fn contrast_text_color(background: Color, fallback: Color) -> Color {
-    if background.a < 0.15 {
-        return fallback;
-    }
-    let linear = |value: f64| {
-        if value <= 0.04045 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let luminance = 0.2126 * linear(background.r)
-        + 0.7152 * linear(background.g)
-        + 0.0722 * linear(background.b);
-    if luminance > 0.42 {
-        CONTRAST_DARK
-    } else {
-        CONTRAST_LIGHT
-    }
-}
-
 pub(super) fn scene_paths(scene: &Scene) -> Vec<Vec<Point>> {
     scene
         .primitives
@@ -359,86 +322,100 @@ pub(crate) fn place_sized_edge_label(
     labels: &[Rect],
     (canvas_width, canvas_height): (f64, f64),
 ) -> Option<Rect> {
-    let mut candidates = Vec::new();
-    for (segment, pair) in paths[index].windows(2).enumerate() {
-        let length = (pair[1].x - pair[0].x).abs() + (pair[1].y - pair[0].y).abs();
-        let horizontal = (pair[0].y - pair[1].y).abs() < 0.001;
-        for fraction in [0.5, 0.35, 0.3, 0.65, 0.7, 0.15, 0.85] {
-            let center = Point {
-                x: pair[0].x + (pair[1].x - pair[0].x) * fraction,
-                y: pair[0].y + (pair[1].y - pair[0].y) * fraction,
-            };
-            // 长标签在密集 LR 图里放不进边线正中；允许垂直/水平让位到相邻空白。
-            let offsets = if horizontal {
-                vec![0.0, 12.0, -12.0, 22.0, -22.0, 32.0, -32.0]
-            } else {
-                let side = width / 2.0 + EDGE_LABEL_PAD_X + EDGE_LABEL_SIDE_CLEARANCE;
-                vec![side, -side]
-            };
-            for offset in offsets {
-                let (dx, dy) = if horizontal {
-                    (0.0, offset)
+    let find_for_pad = |pad_x: f64| -> Option<(f64, bool, Rect)> {
+        let mut candidates = Vec::new();
+        for (segment, pair) in paths[index].windows(2).enumerate() {
+            let length = (pair[1].x - pair[0].x).abs() + (pair[1].y - pair[0].y).abs();
+            let horizontal = (pair[0].y - pair[1].y).abs() < 0.001;
+            for fraction in [0.5, 0.35, 0.3, 0.65, 0.7, 0.15, 0.85] {
+                let center = Point {
+                    x: pair[0].x + (pair[1].x - pair[0].x) * fraction,
+                    y: pair[0].y + (pair[1].y - pair[0].y) * fraction,
+                };
+                // 长标签在密集 LR 图里放不进边线正中；允许垂直/水平让位到相邻空白。
+                let offsets = if horizontal {
+                    vec![0.0, 12.0, -12.0, 22.0, -22.0, 32.0, -32.0]
                 } else {
-                    (offset, 0.0)
+                    let side = width / 2.0 + pad_x + EDGE_LABEL_SIDE_CLEARANCE;
+                    vec![side, -side]
                 };
-                let rect = Rect {
-                    x: center.x + dx - width / 2.0 - EDGE_LABEL_PAD_X,
-                    y: center.y + dy - height / 2.0,
-                    width: width + EDGE_LABEL_PAD_X * 2.0,
-                    height,
-                };
-                if rect.x < 4.0
-                    || rect.x + rect.width > canvas_width - 4.0
-                    || rect.y < 4.0
-                    || rect.y + rect.height > canvas_height - 4.0
-                {
-                    continue;
+                for offset in offsets {
+                    let (dx, dy) = if horizontal {
+                        (0.0, offset)
+                    } else {
+                        (offset, 0.0)
+                    };
+                    let rect = Rect {
+                        x: center.x + dx - width / 2.0 - pad_x,
+                        y: center.y + dy - height / 2.0,
+                        width: width + pad_x * 2.0,
+                        height,
+                    };
+                    if rect.x < 4.0
+                        || rect.x + rect.width > canvas_width - 4.0
+                        || rect.y < 4.0
+                        || rect.y + rect.height > canvas_height - 4.0
+                    {
+                        continue;
+                    }
+                    let margin = Rect {
+                        x: rect.x - 2.0,
+                        y: rect.y - 2.0,
+                        width: rect.width + 4.0,
+                        height: rect.height + 4.0,
+                    };
+                    if nodes.iter().any(|node| rect.intersects(*node))
+                        || labels.iter().any(|label| margin.intersects(*label))
+                    {
+                        continue;
+                    }
+                    if !horizontal && crate::geometry::segment_intersects(pair[0], pair[1], margin)
+                    {
+                        continue;
+                    }
+                    if marker_clearance(
+                        paths[index].last(),
+                        paths[index]
+                            .len()
+                            .checked_sub(2)
+                            .and_then(|i| paths[index].get(i)),
+                    )
+                    .is_some_and(|marker| rect.intersects(marker))
+                    {
+                        continue;
+                    }
+                    if paths.iter().enumerate().any(|(other, path)| {
+                        other != index
+                            && path.windows(2).any(|pair| {
+                                crate::geometry::segment_intersects(pair[0], pair[1], margin)
+                            })
+                    }) {
+                        continue;
+                    }
+                    let on_axis = !horizontal || offset.abs() < 0.001;
+                    candidates.push((
+                        -length
+                            + (fraction - 0.5).abs() * 30.0
+                            + offset.abs() * 1.5
+                            + segment as f64 * 0.01,
+                        on_axis,
+                        rect,
+                    ));
                 }
-                let margin = Rect {
-                    x: rect.x - 2.0,
-                    y: rect.y - 2.0,
-                    width: rect.width + 4.0,
-                    height: rect.height + 4.0,
-                };
-                if nodes.iter().any(|node| rect.intersects(*node))
-                    || labels.iter().any(|label| margin.intersects(*label))
-                {
-                    continue;
-                }
-                if !horizontal && crate::geometry::segment_intersects(pair[0], pair[1], margin) {
-                    continue;
-                }
-                if marker_clearance(
-                    paths[index].last(),
-                    paths[index]
-                        .len()
-                        .checked_sub(2)
-                        .and_then(|i| paths[index].get(i)),
-                )
-                .is_some_and(|marker| rect.intersects(marker))
-                {
-                    continue;
-                }
-                if paths.iter().enumerate().any(|(other, path)| {
-                    other != index
-                        && path.windows(2).any(|pair| {
-                            crate::geometry::segment_intersects(pair[0], pair[1], margin)
-                        })
-                }) {
-                    continue;
-                }
-                candidates.push((
-                    -length
-                        + (fraction - 0.5).abs() * 30.0
-                        + offset.abs() * 1.5
-                        + segment as f64 * 0.01,
-                    rect,
-                ));
             }
         }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        candidates.first().copied()
+    };
+
+    // 优先使用呼吸感 6 px 水平内边距；仅在极窄短边（无法居中容纳宽胶囊）或完全放不下时紧凑回退。
+    match find_for_pad(theme::EDGE_LABEL_PAD_X) {
+        Some((_, true, rect)) => Some(rect),
+        wide => match find_for_pad(theme::EDGE_LABEL_PAD_X_COMPACT) {
+            Some((_, true, compact_rect)) => Some(compact_rect),
+            compact => wide.or(compact).map(|(_, _, rect)| rect),
+        },
     }
-    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-    candidates.first().map(|(_, rect)| *rect)
 }
 
 pub(super) fn marker_clearance(point: Option<&Point>, next: Option<&Point>) -> Option<Rect> {

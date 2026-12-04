@@ -1,4 +1,5 @@
 use crate::text::{RowStyle, Style, row, translate};
+use crate::theme::{self, ACCENT_HUES, DiagramTheme};
 use crate::{Color, FontMetrics, HitRegion, Metrics, Point, Primitive, Rect, Scene, Theme, Tree};
 use std::collections::HashSet;
 use std::fmt;
@@ -7,7 +8,7 @@ use std::time::Instant;
 const COLUMN_GAP: f64 = 32.0;
 const PANEL_GAP: f64 = 24.0;
 const SIDE: f64 = 24.0;
-const HUES: &[f64] = &[255.0, 45.0, 160.0, 320.0, 85.0, 210.0, 10.0, 130.0];
+const BRANCH_BAR_OFFSET: f64 = 10.0;
 
 #[derive(Clone, Debug)]
 pub struct LayoutOptions {
@@ -77,58 +78,6 @@ pub fn partition(heights: &[f64], k: usize) -> Vec<std::ops::Range<usize>> {
     result
 }
 
-struct Palette {
-    text: Color,
-    secondary: Color,
-    muted: Color,
-    rule: Color,
-    background: Color,
-    dark: bool,
-}
-impl Palette {
-    fn new(theme: Theme) -> Self {
-        let dark = theme == Theme::Dark;
-        Self {
-            text: Color::oklch(
-                if dark { 0.91 } else { 0.25 },
-                if dark { 0.008 } else { 0.01 },
-                260.0,
-            ),
-            secondary: Color::oklch(
-                if dark { 0.80 } else { 0.38 },
-                if dark { 0.008 } else { 0.01 },
-                260.0,
-            ),
-            muted: Color::oklch(if dark { 0.66 } else { 0.50 }, 0.01, 260.0),
-            rule: Color::oklch(
-                if dark { 0.32 } else { 0.90 },
-                if dark { 0.01 } else { 0.005 },
-                260.0,
-            ),
-            background: Color::oklch(
-                if dark { 0.215 } else { 0.982 },
-                if dark { 0.01 } else { 0.004 },
-                260.0,
-            ),
-            dark,
-        }
-    }
-    fn title(&self, hue: f64) -> Color {
-        Color::oklch(
-            if self.dark { 0.78 } else { 0.48 },
-            if self.dark { 0.085 } else { 0.1 },
-            hue,
-        )
-    }
-    fn guide(&self, hue: f64) -> Color {
-        Color::oklch(
-            if self.dark { 0.34 } else { 0.89 },
-            if self.dark { 0.03 } else { 0.025 },
-            hue,
-        )
-    }
-}
-
 struct Panel {
     primitives: Vec<Primitive>,
     hits: Vec<HitRegion>,
@@ -138,7 +87,7 @@ struct Panel {
 struct PanelLayout<'a> {
     tree: &'a Tree,
     options: &'a LayoutOptions,
-    palette: &'a Palette,
+    theme: &'a DiagramTheme,
     fonts: &'a mut dyn FontMetrics,
     width: f64,
     hue: f64,
@@ -161,18 +110,20 @@ impl PanelLayout<'_> {
         let head = depth == 0;
         // 极深树仍保留可读文字宽度，正常深度完全按样稿的 17.5px 缩进。
         let x = (depth as f64 * 17.5).min((self.width - 48.0).max(0.0));
+        let text_x = if head { x + BRANCH_BAR_OFFSET } else { x };
         let has_children = !node.children.is_empty();
         let collapsed = has_children && self.options.collapsed.contains(&node.id);
         let link = crate::wikilink::extract(&node.label);
         let display = link
             .as_ref()
             .map_or(node.label.as_str(), |link| link.display.as_str());
+        let accent_title = self.theme.title_for_hue(self.hue);
         let color = if head {
-            self.palette.title(self.hue)
+            accent_title
         } else if has_children {
-            self.palette.text
+            self.theme.text
         } else {
-            self.palette.secondary
+            self.theme.text_secondary
         };
         let mut text = row(
             display,
@@ -190,16 +141,33 @@ impl PanelLayout<'_> {
                     },
                     color,
                 },
-                muted: self.palette.muted,
-                badge_color: self.palette.title(self.hue),
+                muted: self.theme.text_muted,
+                badge_color: accent_title,
                 line_height: if head { 24.0 } else { 23.0 },
                 root: false,
             },
-            self.width - x,
+            (self.width - text_x).max(36.0),
             self.fonts,
         );
         let height = text.height + 6.0;
-        translate(&mut text.primitives, x, y + if head { 0.0 } else { 3.0 });
+        if head {
+            // 一级分支头左侧轻盈强调胶囊，与下方引导竖线同轴对齐。
+            self.panel.primitives.push(Primitive::RoundedRect {
+                rect: Rect {
+                    x: x + 1.25,
+                    y: y + 4.5,
+                    width: 3.0,
+                    height: 15.0,
+                },
+                radius: 1.5,
+                color: accent_title,
+            });
+        }
+        translate(
+            &mut text.primitives,
+            text_x,
+            y + if head { 0.0 } else { 3.0 },
+        );
         self.panel.primitives.extend(text.primitives);
         self.panel.hits.push(HitRegion {
             node_id: node.id.clone(),
@@ -258,8 +226,8 @@ impl PanelLayout<'_> {
                         x: guide_x,
                         y: frame.bottom,
                     },
-                    width: 1.5,
-                    color: self.palette.guide(self.hue),
+                    width: if frame.depth == 0 { 1.75 } else { 1.5 },
+                    color: self.theme.guide_for_hue(self.hue),
                 });
                 frame.bottom += 2.0;
             }
@@ -285,7 +253,7 @@ pub fn layout(
     if tree.nodes.is_empty() || tree.root >= tree.nodes.len() {
         return Err(LayoutError("Tree has no valid root".into()));
     }
-    let palette = Palette::new(options.theme);
+    let theme = DiagramTheme::new(options.theme);
     let inner = options.width - SIDE * 2.0;
     let root = &tree.nodes[tree.root];
     let root_hue = tree
@@ -297,7 +265,7 @@ pub fn layout(
                 .or_else(|| s.fill.as_deref().and_then(Color::parse_css))
         })
         .map(Color::hue);
-    let hues = HUES
+    let hues = ACCENT_HUES
         .iter()
         .copied()
         .filter(|h| {
@@ -307,13 +275,7 @@ pub fn layout(
             })
         })
         .collect::<Vec<_>>();
-    let root_color = root_hue.map_or(palette.text, |h| {
-        Color::oklch(
-            if palette.dark { 0.78 } else { 0.50 },
-            if palette.dark { 0.10 } else { 0.13 },
-            h,
-        )
-    });
+    let root_color = root_hue.map_or(theme.text, |h| theme.title_for_hue(h));
     let root_collapsed = options.collapsed.contains(&root.id) && !root.children.is_empty();
     let root_link = crate::wikilink::extract(&root.label);
     let root_display = root_link
@@ -329,7 +291,7 @@ pub fn layout(
                 weight: 650,
                 color: root_color,
             },
-            muted: palette.muted,
+            muted: theme.text_muted,
             badge_color: root_color,
             line_height: 21.0 * 1.35,
             root: true,
@@ -338,7 +300,48 @@ pub fn layout(
         fonts,
     );
     translate(&mut title.primitives, SIDE, 22.0);
-    let mut primitives = title.primitives;
+    let rule_width = if root_hue.is_some() { 2.0 } else { 1.0 };
+    let rule_y = 22.0 + title.height + 14.0 + rule_width / 2.0;
+    let header_tint = root_hue.map_or(theme.card_header_fill, |h| {
+        Color::oklch(
+            if theme.dark { 0.245 } else { 0.960 },
+            if theme.dark { 0.024 } else { 0.018 },
+            h,
+        )
+    });
+    let rule_color = root_hue.map_or(theme.divider, |h| theme.rule_for_hue(h));
+    let mut primitives = Vec::with_capacity(title.primitives.len() + 64);
+    let band_rect = Rect {
+        x: theme::CANVAS_BORDER_WIDTH,
+        y: theme::CANVAS_BORDER_WIDTH,
+        width: (options.width - theme::CANVAS_BORDER_WIDTH * 2.0).max(0.0),
+        height: (rule_y - theme::CANVAS_BORDER_WIDTH).max(0.0),
+    };
+    primitives.push(Primitive::GraphShape {
+        rect: band_rect,
+        shape: crate::Shape::Subroutine,
+        outline: theme::top_rounded_rect_outline(
+            band_rect,
+            theme::CANVAS_RADIUS - theme::CANVAS_BORDER_WIDTH,
+        ),
+        details: Vec::new(),
+        fill: header_tint,
+        stroke: Color::TRANSPARENT,
+        stroke_width: 0.0,
+    });
+    primitives.push(Primitive::Line {
+        from: Point {
+            x: theme::CANVAS_BORDER_WIDTH,
+            y: rule_y,
+        },
+        to: Point {
+            x: options.width - theme::CANVAS_BORDER_WIDTH,
+            y: rule_y,
+        },
+        width: rule_width,
+        color: rule_color,
+    });
+    primitives.append(&mut title.primitives);
     let mut hits = vec![HitRegion {
         node_id: root.id.clone(),
         label: root_display.to_owned(),
@@ -355,23 +358,6 @@ pub fn layout(
         link_target: root_link.as_ref().map(|link| link.target.clone()),
         link_heading: root_link.as_ref().and_then(|link| link.heading.clone()),
     }];
-    let rule_width = if root_hue.is_some() { 2.0 } else { 1.0 };
-    let rule_y = 22.0 + title.height + 14.0 + rule_width / 2.0;
-    primitives.push(Primitive::Line {
-        from: Point { x: SIDE, y: rule_y },
-        to: Point {
-            x: options.width - SIDE,
-            y: rule_y,
-        },
-        width: rule_width,
-        color: root_hue.map_or(palette.rule, |h| {
-            Color::oklch(
-                if palette.dark { 0.48 } else { 0.76 },
-                if palette.dark { 0.08 } else { 0.09 },
-                h,
-            )
-        }),
-    });
     let start_y = rule_y + rule_width / 2.0 + 22.0;
     let branches = if root_collapsed {
         &[][..]
@@ -391,7 +377,7 @@ pub fn layout(
                 .as_ref()
                 .map(|p| format!("{p}："))
                 .unwrap_or_default();
-            fonts.measure(&format!("{prefix}{title}"), 16.5, 600).width
+            fonts.measure(&format!("{prefix}{title}"), 16.5, 600).width + BRANCH_BAR_OFFSET
         })
         .fold(160.0_f64, f64::max)
         .clamp(160.0, 300.0);
@@ -419,7 +405,7 @@ pub fn layout(
         let mut builder = PanelLayout {
             tree,
             options,
-            palette: &palette,
+            theme: &theme,
             fonts,
             width: column_width,
             hue: hues[i % hues.len()],
@@ -455,19 +441,7 @@ pub fn layout(
         }
     }
     let height = bottom + 26.0;
-    primitives.insert(
-        0,
-        Primitive::RoundedRect {
-            rect: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: options.width,
-                height,
-            },
-            radius: 16.0,
-            color: palette.background,
-        },
-    );
+    theme.prepend_canvas(&mut primitives, options.width, height);
     let min_font_px = primitives
         .iter()
         .filter_map(|p| {

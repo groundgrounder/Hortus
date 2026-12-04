@@ -254,24 +254,7 @@ fn compose_container_scene(
         .iter()
         .filter_map(|id| outer_rects.get(id).copied())
         .collect::<Vec<_>>();
-    let text_color = Color::oklch(
-        if options.theme == Theme::Dark {
-            0.91
-        } else {
-            0.25
-        },
-        0.01,
-        260.0,
-    );
-    let default_stroke = Color::oklch(
-        if options.theme == Theme::Dark {
-            0.66
-        } else {
-            0.43
-        },
-        0.055,
-        250.0,
-    );
+    let theme = DiagramTheme::new(options.theme);
     let mut primitives = outer
         .scene
         .primitives
@@ -280,6 +263,15 @@ fn compose_container_scene(
             !matches!(
                 primitive,
                 Primitive::GraphShape { rect, .. } if container_rects.contains(rect)
+            ) && !matches!(
+                primitive,
+                Primitive::RoundedRect { rect, .. }
+                    if container_rects.iter().any(|c| {
+                        (rect.x - c.x).abs() < 0.01
+                            && (rect.y - (c.y + 1.5)).abs() < 0.01
+                            && (rect.width - c.width).abs() < 0.01
+                            && (rect.height - c.height).abs() < 0.01
+                    })
             )
         })
         .cloned()
@@ -305,25 +297,9 @@ fn compose_container_scene(
         let node = &graph.nodes[container.node_index];
         let rect = outer_rects[&node.id];
         let style = style_for_node(graph, node);
-        let fill = style
-            .fill
-            .as_deref()
-            .and_then(Color::parse_css)
-            .unwrap_or_else(|| Color {
-                a: if options.theme == Theme::Dark {
-                    0.2
-                } else {
-                    0.32
-                },
-                ..default_stroke
-            });
-        let stroke = style
-            .stroke
-            .as_deref()
-            .and_then(Color::parse_css)
-            .unwrap_or(default_stroke);
+        let (fill, stroke, title_color) = theme.flowchart_container_colors(&style);
         let dash = style.stroke_dasharray.clone().unwrap_or_default();
-        let stroke_width = style.stroke_width.unwrap_or(1.4);
+        let stroke_width = style.stroke_width.unwrap_or(theme::CONTAINER_STROKE_WIDTH);
         container_primitives.push(Primitive::GraphShape {
             rect,
             shape: Shape::Container,
@@ -341,15 +317,19 @@ fn compose_container_scene(
             stroke_width,
             &dash,
         );
-        let title_color = style
-            .color
-            .as_deref()
-            .and_then(Color::parse_css)
-            .unwrap_or_else(|| contrast_text_color(fill, text_color));
         let title = &node.label;
         let lines = container_title_lines(title, rect.width - CONTAINER_PAD * 2.0, fonts);
         let title_height = container_title_height(&lines);
-        let mut baseline = rect.y + 15.0;
+        if style.fill.is_none() && contents[container_index].bounds.is_some() {
+            DiagramTheme::push_card_header_band(
+                &mut container_primitives,
+                rect,
+                title_height,
+                theme.container_header_fill,
+                theme.divider,
+            );
+        }
+        let mut baseline = rect.y + 16.5;
         for (_line, measured) in lines {
             let mut x = rect.x + CONTAINER_PAD;
             for run in measured.runs {
@@ -391,7 +371,11 @@ fn compose_container_scene(
             let dx = rect.x + CONTAINER_PAD - bounds.x;
             let dy = rect.y + title_height + CONTAINER_PAD - bounds.y;
             for primitive in &content.scene.primitives {
-                if matches!(primitive, Primitive::RoundedRect { .. }) {
+                if DiagramTheme::is_canvas_primitive(
+                    primitive,
+                    content.scene.width,
+                    content.scene.height,
+                ) {
                     continue;
                 }
                 primitives.push(translated_primitive(primitive, dx, dy));
@@ -411,8 +395,12 @@ fn compose_container_scene(
             min_font = min_font.min(content.scene.metrics.min_font_px);
         }
     }
-    // 容器标题和边界在普通连接线之下，成员内容再覆盖其背景。
-    primitives.splice(1..1, container_primitives);
+    // 容器标题和边界在画布底板之上、普通连接线之下，成员内容再覆盖其背景。
+    let insert_at = primitives
+        .iter()
+        .take_while(|p| DiagramTheme::is_canvas_primitive(p, options.width, outer.scene.height))
+        .count();
+    primitives.splice(insert_at..insert_at, container_primitives);
     hits.extend(container_hits);
     let edges = primitives
         .iter()

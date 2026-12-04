@@ -5,9 +5,10 @@ use crate::graph_layout::{assign_ranks, order_ranks};
 use crate::graph_router::route_state;
 use crate::state::*;
 use crate::text::{Style as TextStyle, TextLayout, plain_wrap, translate};
+use crate::theme::{self, Accent, DiagramTheme};
 use crate::{
     Color, Connector, Direction, Edge, EdgeLine, FontMetrics, Graph, GraphNode, HitRegion,
-    LayoutError, LayoutOptions, Marker, Metrics, Point, Primitive, Rect, Scene, Shape, Theme,
+    LayoutError, LayoutOptions, Marker, Metrics, Point, Primitive, Rect, Scene, Shape,
 };
 use std::ops::Range;
 use std::time::Instant;
@@ -16,35 +17,6 @@ const SIDE: f64 = 26.0;
 const CELL_GAP: f64 = 30.0;
 const TEXT_SIZE: f64 = 13.4;
 const TEXT_LINE: f64 = 18.0;
-
-#[derive(Clone, Copy)]
-struct Palette {
-    dark: bool,
-    background: Color,
-    text: Color,
-    muted: Color,
-    edge: Color,
-    line: Color,
-}
-
-impl Palette {
-    fn new(theme: Theme) -> Self {
-        let dark = theme == Theme::Dark;
-        let tone = |day, night, chroma| Color::oklch(if dark { night } else { day }, chroma, 255.0);
-        Self {
-            dark,
-            background: tone(0.982, 0.215, 0.004),
-            text: tone(0.25, 0.91, 0.012),
-            muted: tone(0.43, 0.76, 0.012),
-            edge: tone(0.49, 0.67, 0.035),
-            line: tone(0.86, 0.42, 0.015),
-        }
-    }
-
-    fn tone(self, day: f64, night: f64, chroma: f64, hue: f64) -> Color {
-        Color::oklch(if self.dark { night } else { day }, chroma, hue)
-    }
-}
 
 #[derive(Default)]
 struct Layer {
@@ -113,7 +85,7 @@ impl Layer {
         self.primitives.push(Primitive::Line {
             from,
             to,
-            width: 1.0,
+            width: theme::DIVIDER_WIDTH,
             color,
         });
     }
@@ -122,7 +94,7 @@ impl Layer {
 struct Layout<'a> {
     diagram: &'a StateDiagram,
     fonts: &'a mut dyn FontMetrics,
-    palette: Palette,
+    theme: DiagramTheme,
     next_path: usize,
 }
 
@@ -205,21 +177,21 @@ impl Layout<'_> {
                 edge.label_range.clone(),
                 EdgeLine::Solid,
                 Marker::Arrow,
-                self.palette.edge,
-                1.4,
+                self.theme.edge,
+                theme::EDGE_WIDTH,
             ),
             PathMark::Dotted(source) => (
                 source,
                 None,
                 EdgeLine::Dotted,
                 Marker::None,
-                self.palette.line,
-                1.1,
+                self.theme.edge_reply,
+                theme::EDGE_WIDTH_SUBTLE,
             ),
         };
         layer.primitives.push(Primitive::GraphPath {
             edge_id,
-            corner_radius: 6.0,
+            corner_radius: theme::EDGE_CORNER_RADIUS,
             points,
             source_range,
             label_range,
@@ -257,7 +229,7 @@ impl Layout<'_> {
                     label_limit,
                     TEXT_SIZE,
                     400,
-                    self.palette.muted,
+                    self.theme.edge_label_text,
                 )
             })
             .collect();
@@ -375,7 +347,7 @@ impl Layout<'_> {
             .sum();
         let label_sizes: Vec<_> = labels
             .iter()
-            .map(|text| (text.height > 0.0).then(|| (text_width(text) + 8.0, text.height + 4.0)))
+            .map(|text| (text.height > 0.0).then(|| (text_width(text), text.height + 6.0)))
             .collect();
         let routes = if graph.edges.is_empty() {
             None
@@ -388,6 +360,7 @@ impl Layout<'_> {
                 &label_sizes,
             )?)
         };
+        let _ = background;
         let mut edge_hits = Layer::default();
         if let Some(routes) = routes {
             for (index, (points, label)) in routes.paths.into_iter().zip(labels).enumerate() {
@@ -395,12 +368,15 @@ impl Layout<'_> {
                 let hit_rect = routes.labels[index].unwrap_or_else(|| path_hit_rect(&points));
                 let edge_id = self.path(layer, points, PathMark::Arrow(transition));
                 if let Some(rect) = routes.labels[index] {
-                    layer.primitives.push(Primitive::LabelBackground {
-                        edge_id,
-                        rect,
-                        color: background,
-                    });
-                    layer.text(label, rect.x + 6.0, rect.y + 2.0);
+                    self.theme
+                        .push_edge_label_pill(&mut layer.primitives, edge_id, rect);
+                    let label_w = text_width(&label);
+                    let label_h = label.height;
+                    layer.text(
+                        label,
+                        rect.x + (rect.width - label_w) / 2.0,
+                        rect.y + (rect.height - label_h) / 2.0,
+                    );
                 }
                 let label = transition
                     .label
@@ -629,11 +605,11 @@ pub fn layout_state(
     if diagram.root.nodes.is_empty() {
         return Err(LayoutError("State diagram has no states".into()));
     }
-    let palette = Palette::new(options.theme);
+    let theme = DiagramTheme::new(options.theme);
     let mut layout = Layout {
         diagram,
         fonts,
-        palette,
+        theme,
         next_path: 0,
     };
     let title = layout.text(
@@ -641,23 +617,15 @@ pub fn layout_state(
         options.width - 2.0 * SIDE,
         16.5,
         600,
-        palette.text,
+        theme.text,
     );
-    let region = layout.prepare_region(&diagram.root, "", options.width, palette.background)?;
+    let region = layout.prepare_region(&diagram.root, "", options.width, theme.canvas_bg)?;
     let title_top = if title.height > 0.0 { 18.0 } else { 0.0 };
     let height = title_top + title.height + region.height;
     let x = (options.width - region.width).max(0.0) / 2.0;
     let title_x = (options.width - text_width(&title)).max(0.0) / 2.0;
     let mut layer = Layer::default();
-    layer.primitives.push(Primitive::RoundedRect {
-        rect: Rect {
-            width: options.width,
-            height,
-            ..Rect::default()
-        },
-        radius: 14.0,
-        color: palette.background,
-    });
+    theme.push_canvas(&mut layer.primitives, options.width, height);
     let horizontal_overflow =
         region.width > options.width + 0.001 || text_width(&title) > options.width;
     let region_top = title_top + title.height;

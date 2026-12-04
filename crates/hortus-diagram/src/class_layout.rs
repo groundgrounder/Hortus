@@ -3,7 +3,8 @@
 use crate::class::*;
 use crate::graph_router::route_uml;
 use crate::text::TextLayout;
-use crate::uml::{self, Layer, Palette};
+use crate::theme::{self, DiagramTheme};
+use crate::uml::{self, Layer};
 use crate::{
     Color, Connector, Edge, EdgeLine, FontMetrics, Graph, HitRegion, LayoutError, LayoutOptions,
     Marker, Metrics, Point, Primitive, Rect, Scene, Shape,
@@ -40,7 +41,7 @@ impl Cell {
 struct Layout<'a> {
     diagram: &'a ClassDiagram,
     fonts: &'a mut dyn FontMetrics,
-    palette: Palette,
+    theme: DiagramTheme,
     next_path: usize,
 }
 
@@ -78,7 +79,7 @@ impl Layout<'_> {
 
     fn card(&mut self, class: &ClassNode, limit: f64) -> (Layer, Rect) {
         let style = self.style(class);
-        let (fill, stroke, color) = self.palette.card(style);
+        let card = self.theme.uml_card(style);
         let limit = limit.clamp(72.0, MAX_CARD);
         let text_limit = (limit - 2.0 * uml::CARD_PAD).max(48.0);
         let stereotype = class
@@ -90,7 +91,7 @@ impl Layout<'_> {
             text_limit,
             STEREOTYPE_SIZE,
             500,
-            self.palette.muted,
+            self.theme.text_muted,
             15.0,
         );
         let name = self.text(
@@ -98,7 +99,7 @@ impl Layout<'_> {
             text_limit,
             NAME_SIZE,
             600,
-            color,
+            card.text,
             19.0,
         );
         let fields = class
@@ -110,7 +111,7 @@ impl Layout<'_> {
                     text_limit,
                     MEMBER_SIZE,
                     400,
-                    color,
+                    card.text,
                     MEMBER_LINE,
                 )
             })
@@ -124,7 +125,7 @@ impl Layout<'_> {
                     text_limit,
                     MEMBER_SIZE,
                     400,
-                    color,
+                    card.text,
                     MEMBER_LINE,
                 )
             })
@@ -150,37 +151,58 @@ impl Layout<'_> {
         };
         let fields_height = section_height(&fields);
         let methods_height = section_height(&methods);
+        let has_members = !fields.is_empty() || !methods.is_empty();
         let height = header + fields_height + methods_height + 1.0;
+        let card_rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+        };
         let mut layer = Layer {
             width,
             height,
             ..Layer::default()
         };
+        self.theme
+            .push_card_shadow(&mut layer.primitives, card_rect, Shape::Rounded);
         layer.shape(
-            Rect {
-                width,
-                height,
-                ..Rect::default()
-            },
+            card_rect,
             Shape::Rounded,
-            fill,
-            stroke,
-            1.0,
+            card.fill,
+            card.stroke,
+            theme::CARD_STROKE_WIDTH,
         );
+        if has_members {
+            DiagramTheme::push_card_header_band(
+                &mut layer.primitives,
+                card_rect,
+                header,
+                card.header_fill,
+                card.divider,
+            );
+        }
         if stereotype_text.height > 0.0 {
             layer.text(stereotype_text, uml::CARD_PAD, 7.0);
         }
         layer.text(name, uml::CARD_PAD, name_top);
         let mut top = header;
+        let mut first_section = true;
         for blocks in [&fields, &methods] {
             if blocks.is_empty() {
                 continue;
             }
-            layer.rule(
-                Point { x: 0.0, y: top },
-                Point { x: width, y: top },
-                self.palette.line,
-            );
+            if !first_section {
+                layer.rule(
+                    Point { x: 0.65, y: top },
+                    Point {
+                        x: width - 0.65,
+                        y: top,
+                    },
+                    card.divider,
+                );
+            }
+            first_section = false;
             top += 6.0;
             for block in blocks {
                 layer.text(block.clone(), uml::CARD_PAD, top);
@@ -188,15 +210,7 @@ impl Layout<'_> {
             }
             top += 4.0;
         }
-        (
-            layer,
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                width,
-                height,
-            },
-        )
+        (layer, card_rect)
     }
 
     fn cell(&mut self, class: &ClassNode, notes: &[(usize, &ClassNote)], limit: f64) -> Cell {
@@ -233,7 +247,7 @@ impl Layout<'_> {
                 note_limit - 2.0 * uml::CARD_PAD,
                 NOTE_SIZE,
                 400,
-                self.palette.text,
+                self.theme.note_text,
                 NOTE_LINE,
             );
             let width = (text_width(&text) + 2.0 * uml::CARD_PAD)
@@ -356,12 +370,14 @@ impl Layout<'_> {
                 ]
             };
             self.dotted(&mut layer, points, note.source_range.clone());
+            self.theme
+                .push_card_shadow(&mut layer.primitives, rect, Shape::Rounded);
             layer.shape(
                 rect,
                 Shape::Rounded,
-                self.palette.tone(0.972, 0.268, 0.03, 84.0),
-                self.palette.tone(0.84, 0.45, 0.04, 84.0),
-                1.0,
+                self.theme.note_fill,
+                self.theme.note_stroke,
+                theme::CARD_STROKE_WIDTH,
             );
             layer.text(text, rect.x + uml::CARD_PAD, rect.y + 8.0);
             layer.hit(
@@ -390,15 +406,15 @@ impl Layout<'_> {
         self.next_path += 1;
         layer.primitives.push(Primitive::GraphPath {
             edge_id,
-            corner_radius: 6.0,
+            corner_radius: theme::EDGE_CORNER_RADIUS,
             points,
             source_range,
             label_range: None,
             line: EdgeLine::Dotted,
             start: Marker::None,
             end: Marker::None,
-            color: self.palette.line,
-            width: 1.0,
+            color: self.theme.edge_reply,
+            width: theme::EDGE_WIDTH_SUBTLE,
         });
         edge_id
     }
@@ -461,8 +477,8 @@ impl Layout<'_> {
             x: port.x + out.x * along + perp.x * side,
             y: port.y + out.y * along + perp.y * side,
         };
-        let color = self.palette.edge;
-        let hollow = Color { a: 0.0, ..color };
+        let color = self.theme.edge;
+        let hollow = Color::TRANSPARENT;
         match marker {
             ClassMarker::None => {}
             ClassMarker::Arrow => layer.polygon(
@@ -475,7 +491,7 @@ impl Layout<'_> {
                 vec![port, point(12.0, 5.4), point(12.0, -5.4)],
                 hollow,
                 color,
-                1.2,
+                theme::EDGE_WIDTH,
             ),
             ClassMarker::DiamondFilled | ClassMarker::DiamondHollow => {
                 let fill = if marker == ClassMarker::DiamondFilled {
@@ -487,7 +503,7 @@ impl Layout<'_> {
                     vec![port, point(7.0, 4.6), point(14.0, 0.0), point(7.0, -4.6)],
                     fill,
                     color,
-                    1.2,
+                    theme::EDGE_WIDTH,
                 );
             }
         }
@@ -507,9 +523,10 @@ impl Layout<'_> {
         if text.is_empty() {
             return;
         }
-        let layout = self.text(text, 120.0, 13.4, 500, self.palette.muted, 16.0);
-        let width = text_width(&layout) + 6.0;
-        let height = layout.height.max(16.0);
+        let layout = self.text(text, 120.0, 13.4, 500, self.theme.text_muted, 16.0);
+        let text_w = text_width(&layout);
+        let width = text_w + 10.0;
+        let height = layout.height.max(16.0) + 4.0;
         let perp = Point {
             x: -out.y,
             y: out.x,
@@ -535,12 +552,13 @@ impl Layout<'_> {
                 !rect.intersects(card) && avoid.is_none_or(|avoid| !rect.intersects(avoid))
             })
             .unwrap_or(fallback);
-        layer.primitives.push(Primitive::LabelBackground {
-            edge_id,
-            rect,
-            color: self.palette.background,
-        });
-        layer.text(layout, rect.x + 3.0, rect.y + 1.0);
+        self.theme
+            .push_edge_label_pill(&mut layer.primitives, edge_id, rect);
+        layer.text(
+            layout,
+            rect.x + (rect.width - text_w) / 2.0,
+            rect.y + (rect.height - 16.0) / 2.0,
+        );
     }
 
     fn global_notes(&mut self, width: f64) -> Layer {
@@ -562,7 +580,7 @@ impl Layout<'_> {
                 width - 2.0 * uml::CARD_PAD,
                 NOTE_SIZE,
                 400,
-                self.palette.text,
+                self.theme.note_text,
                 NOTE_LINE,
             );
             let height = text.height.max(NOTE_LINE) + 16.0;
@@ -572,12 +590,14 @@ impl Layout<'_> {
                 width,
                 height,
             };
+            self.theme
+                .push_card_shadow(&mut layer.primitives, rect, Shape::Rounded);
             layer.shape(
                 rect,
                 Shape::Rounded,
-                self.palette.tone(0.972, 0.268, 0.03, 84.0),
-                self.palette.tone(0.84, 0.45, 0.04, 84.0),
-                1.0,
+                self.theme.note_fill,
+                self.theme.note_stroke,
+                theme::CARD_STROKE_WIDTH,
             );
             layer.text(text, uml::CARD_PAD, y + 8.0);
             y += height + NOTE_GAP;
@@ -652,11 +672,11 @@ pub fn layout_class(
     if diagram.classes.is_empty() {
         return Err(LayoutError("Class diagram has no classes".into()));
     }
-    let palette = Palette::new(options.theme);
+    let theme = DiagramTheme::new(options.theme);
     let mut layout = Layout {
         diagram,
         fonts,
-        palette,
+        theme,
         next_path: 0,
     };
     let inner = (options.width - 2.0 * uml::SIDE).max(72.0);
@@ -772,7 +792,7 @@ pub fn layout_class(
         options.width - 2.0 * uml::SIDE,
         16.5,
         600,
-        palette.text,
+        theme.text,
         21.0,
     );
     let title_top = if title.height > 0.0 { 18.0 } else { 0.0 };
@@ -790,15 +810,7 @@ pub fn layout_class(
         height,
         ..Layer::default()
     };
-    scene.primitives.push(Primitive::RoundedRect {
-        rect: Rect {
-            width: options.width,
-            height,
-            ..Rect::default()
-        },
-        radius: 14.0,
-        color: palette.background,
-    });
+    theme.push_canvas(&mut scene.primitives, options.width, height);
     let title_x = (options.width - text_width(&title)).max(0.0) / 2.0;
     let title_width = text_width(&title);
     scene.text(title, title_x, title_top);
@@ -814,26 +826,33 @@ pub fn layout_class(
             };
             scene.primitives.push(Primitive::GraphShape {
                 rect,
-                shape: Shape::Rounded,
-                outline: crate::shape::outline(Shape::Rounded, rect),
+                shape: Shape::Container,
+                outline: crate::shape::outline(Shape::Container, rect),
                 details: Vec::new(),
-                fill: palette.tone(0.975, 0.252, 0.014, 255.0),
-                stroke: palette.tone(0.9, 0.38, 0.012, 255.0),
-                stroke_width: 1.0,
+                fill: theme.container_fill,
+                stroke: theme.container_stroke,
+                stroke_width: theme::CONTAINER_STROKE_WIDTH,
             });
+            DiagramTheme::push_card_header_band(
+                &mut scene.primitives,
+                rect,
+                NS_TOP,
+                theme.container_header_fill,
+                theme.divider,
+            );
             let text = layout.text(
                 &diagram.namespaces[namespace].id,
                 (block.width - 2.0 * NS_PAD).max(40.0),
                 13.0,
                 600,
-                palette.muted,
+                theme.container_title,
                 16.0,
             );
             let mut title_layer = Layer::default();
             title_layer.text(
                 text,
-                x_offset + offset.x + NS_PAD,
-                content_top + offset.y + 8.0,
+                x_offset + offset.x + NS_PAD + 2.0,
+                content_top + offset.y + 6.0,
             );
             scene.primitives.extend(title_layer.primitives);
             namespace_hits.push(HitRegion {
@@ -887,14 +906,14 @@ pub fn layout_class(
                 uml::EDGE_LABEL_LIMIT,
                 13.4,
                 500,
-                palette.text,
+                theme.edge_label_text,
                 16.5,
             )
         })
         .collect();
     let label_sizes: Vec<_> = labels
         .iter()
-        .map(|text| (text.height > 0.0).then(|| (text_width(text) + 8.0, text.height + 4.0)))
+        .map(|text| (text.height > 0.0).then(|| (text_width(text), text.height + 6.0)))
         .collect();
     let routes = if graph.edges.is_empty() {
         None
@@ -918,15 +937,15 @@ pub fn layout_class(
             layout.next_path += 1;
             edge_layer.primitives.push(Primitive::GraphPath {
                 edge_id,
-                corner_radius: 6.0,
+                corner_radius: theme::EDGE_CORNER_RADIUS,
                 points: points.clone(),
                 source_range: relation.source_range.clone(),
                 label_range: relation.label_range.clone(),
                 line: relation.line,
                 start: Marker::None,
                 end: Marker::None,
-                color: palette.edge,
-                width: 1.25,
+                color: theme.edge,
+                width: theme::EDGE_WIDTH,
             });
             let label_rect = routes.labels[index];
             if let Some((port, out)) = endpoint(&points, true) {
@@ -959,12 +978,14 @@ pub fn layout_class(
             }
             let hit_rect = label_rect.unwrap_or_else(|| uml::path_hit_rect(&points));
             if let Some(rect) = label_rect {
-                edge_layer.primitives.push(Primitive::LabelBackground {
-                    edge_id,
-                    rect,
-                    color: palette.background,
-                });
-                edge_layer.text(labels[index].clone(), rect.x + 4.0, rect.y + 2.0);
+                theme.push_edge_label_pill(&mut edge_layer.primitives, edge_id, rect);
+                let label_w = text_width(&labels[index]);
+                let label_h = labels[index].height;
+                edge_layer.text(
+                    labels[index].clone(),
+                    rect.x + (rect.width - label_w) / 2.0,
+                    rect.y + (rect.height - label_h) / 2.0,
+                );
             }
             let label = relation
                 .label

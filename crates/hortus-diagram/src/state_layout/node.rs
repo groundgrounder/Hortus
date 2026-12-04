@@ -65,34 +65,8 @@ impl Layout<'_> {
             .class
             .as_ref()
             .and_then(|id| self.diagram.class_defs.get(id));
-        let hue = |value: Option<&String>, fallback| {
-            value
-                .and_then(|value| Color::parse_css(value))
-                .map_or(fallback, Color::hue)
-        };
-        let fill_hue = hue(style.and_then(|s| s.fill.as_ref()), 255.0);
-        let stroke_hue = hue(style.and_then(|s| s.stroke.as_ref()), fill_hue);
-        let text_hue = hue(style.and_then(|s| s.color.as_ref()), 255.0);
-        let palette = self.palette;
         let composite = matches!(node.kind, StateKind::Composite(_));
-        let fill = if composite {
-            palette.tone(0.972, 0.248, 0.016, fill_hue)
-        } else if style.and_then(|s| s.fill.as_ref()).is_some() {
-            palette.tone(0.954, 0.30, 0.033, fill_hue)
-        } else {
-            palette.tone(0.998, 0.275, 0.008, fill_hue)
-        };
-        let stroke = if style.and_then(|s| s.stroke.as_ref()).is_some() {
-            palette.tone(0.73, 0.51, 0.07, stroke_hue)
-        } else {
-            palette.tone(0.83, 0.42, 0.016, stroke_hue)
-        };
-        let color = palette.tone(
-            0.25,
-            0.91,
-            if style.is_some() { 0.044 } else { 0.012 },
-            text_hue,
-        );
+        let card = self.theme.state_card(composite, style);
 
         let text_limit =
             (limit.min(if composite { f64::INFINITY } else { 224.0 }) - 2.0 * PAD).max(40.0);
@@ -100,15 +74,15 @@ impl Layout<'_> {
             &crate::wikilink::display(&node.label),
             text_limit,
             15.0,
-            550,
-            color,
+            600,
+            card.text,
         );
         let descriptions = self.text(
             &node.descriptions.join("\n"),
             text_limit,
             TEXT_SIZE,
             400,
-            palette.muted,
+            self.theme.text_muted,
         );
         let mut width = (text_width(&title).max(text_width(&descriptions)) + 2.0 * PAD).max(64.0);
         let title_height = title.height.max(20.0);
@@ -120,7 +94,13 @@ impl Layout<'_> {
             title_height + 20.0
         };
         let children = if let StateKind::Composite(regions) = &node.kind {
-            self.children(regions, key, (limit - 2.0 * PAD).max(72.0), fill, vertical)?
+            self.children(
+                regions,
+                key,
+                (limit - 2.0 * PAD).max(72.0),
+                card.fill,
+                vertical,
+            )?
         } else {
             Layer::default()
         };
@@ -143,31 +123,56 @@ impl Layout<'_> {
         } else {
             Shape::Rounded
         };
-        layer.shape(rect, shape, fill, stroke, 1.0);
+        if !composite {
+            self.theme
+                .push_card_shadow(&mut layer.primitives, rect, shape);
+        }
+        layer.shape(
+            rect,
+            shape,
+            card.fill,
+            card.stroke,
+            if composite {
+                theme::CONTAINER_STROKE_WIDTH
+            } else {
+                theme::CARD_STROKE_WIDTH
+            },
+        );
+        if composite {
+            DiagramTheme::push_card_header_band(
+                &mut layer.primitives,
+                rect,
+                header,
+                card.header_fill,
+                card.divider,
+            );
+        } else if has_descriptions {
+            DiagramTheme::push_card_header_band(
+                &mut layer.primitives,
+                rect,
+                description_top - 5.0,
+                card.header_fill,
+                card.divider,
+            );
+        }
         layer.text(title, PAD, 9.0);
         if has_descriptions {
-            layer.rule(
-                Point {
-                    x: PAD,
-                    y: description_top - 5.0,
-                },
-                Point {
-                    x: width - PAD,
-                    y: description_top - 5.0,
-                },
-                palette.line,
-            );
+            if composite {
+                layer.rule(
+                    Point {
+                        x: PAD,
+                        y: description_top - 5.0,
+                    },
+                    Point {
+                        x: width - PAD,
+                        y: description_top - 5.0,
+                    },
+                    card.divider,
+                );
+            }
             layer.text(descriptions, PAD, description_top);
         }
         if composite {
-            layer.rule(
-                Point { x: 1.0, y: header },
-                Point {
-                    x: width - 1.0,
-                    y: header,
-                },
-                palette.line,
-            );
             let x = (width - children.width) / 2.0;
             layer.append(children, x, header + 3.0);
         }
@@ -192,18 +197,21 @@ impl Layout<'_> {
             height,
             ..Rect::default()
         };
-        let ink = self.palette.tone(0.36, 0.75, 0.026, 255.0);
-        let fill = if matches!(node.kind, StateKind::End | StateKind::Choice) {
-            self.palette.background
-        } else {
-            ink
+        let ink = self.theme.pseudo_ink;
+        let (fill, stroke, stroke_w) = match node.kind {
+            StateKind::End => (self.theme.card_fill, ink, 1.45),
+            StateKind::Choice => {
+                let (choice_fill, choice_stroke) = self.theme.semantic_tint(Accent::Amber);
+                (choice_fill, choice_stroke, theme::CARD_STROKE_WIDTH)
+            }
+            _ => (ink, ink, 1.2),
         };
         let mut layer = Layer {
             width,
             height,
             ..Layer::default()
         };
-        layer.shape(rect, shape, fill, ink, 1.2);
+        layer.shape(rect, shape, fill, stroke, stroke_w);
         if node.kind == StateKind::End {
             // 内圆是实心图元，SVG 与原生场景都保留双圈的填充语义。
             layer.shape(
@@ -259,7 +267,7 @@ impl Layout<'_> {
             for (index, part) in parts.into_iter().enumerate() {
                 if index > 0 {
                     let at = layer.width + REGION_GAP / 2.0;
-                    dashed_rule(&mut layer, at, true, self.palette.line);
+                    dashed_rule(&mut layer, at, true, self.theme.container_stroke);
                     layer.width += REGION_GAP;
                 }
                 let (x, width) = (layer.width, part.width.max(42.0));
@@ -271,7 +279,7 @@ impl Layout<'_> {
             for (index, part) in parts.into_iter().enumerate() {
                 if index > 0 {
                     let at = layer.height + REGION_GAP / 2.0;
-                    dashed_rule(&mut layer, at, false, self.palette.line);
+                    dashed_rule(&mut layer, at, false, self.theme.container_stroke);
                     layer.height += REGION_GAP;
                 }
                 let (y, height) = (layer.height, part.height.max(24.0));
@@ -310,7 +318,7 @@ impl Layout<'_> {
                 note_limit - 2.0 * PAD,
                 TEXT_SIZE,
                 400,
-                self.palette.muted,
+                self.theme.note_text,
             );
             let w = (text_width(&text) + 2.0 * PAD).max(54.0);
             groups[usize::from(note.side == StateNoteSide::Right)].push((index, note, text, w));
@@ -419,12 +427,14 @@ impl Layout<'_> {
                     points,
                     PathMark::Dotted(note.source_range.clone()),
                 );
+                self.theme
+                    .push_card_shadow(&mut layer.primitives, rect, Shape::Rounded);
                 layer.shape(
                     rect,
                     Shape::Rounded,
-                    self.palette.tone(0.968, 0.274, 0.034, 84.0),
-                    self.palette.tone(0.84, 0.45, 0.045, 84.0),
-                    1.0,
+                    self.theme.note_fill,
+                    self.theme.note_stroke,
+                    theme::CARD_STROKE_WIDTH,
                 );
                 layer.text(text, x + PAD, y + 9.0);
                 layer.hit(
@@ -456,8 +466,13 @@ fn dashed_rule(layer: &mut Layer, at: f64, vertical: bool, color: Color) {
         }
     };
     let mut offset = 6.0;
-    while offset + 4.0 < length - 6.0 {
-        layer.rule(point(offset), point(offset + 4.0), color);
-        offset += 9.0;
+    while offset + 5.0 < length - 6.0 {
+        layer.primitives.push(Primitive::Line {
+            from: point(offset),
+            to: point(offset + 5.0),
+            width: 1.15,
+            color,
+        });
+        offset += 10.0;
     }
 }

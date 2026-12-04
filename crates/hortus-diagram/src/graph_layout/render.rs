@@ -19,7 +19,7 @@ pub(super) fn assemble_scene(
     options: &LayoutOptions,
     fonts: &mut dyn FontMetrics,
     started: Instant,
-    palette: &Palette,
+    theme: &DiagramTheme,
     state: LayoutState,
     container_members: bool,
 ) -> Result<GraphScene, LayoutError> {
@@ -34,19 +34,9 @@ pub(super) fn assemble_scene(
         retained_nodes,
         stability_reason,
     } = state;
-    let background = palette.background;
-    let text_color = palette.text_color;
-    let edge_color = palette.edge_color;
-    let mut primitives = vec![Primitive::RoundedRect {
-        rect: Rect {
-            x: 0.0,
-            y: 0.0,
-            width: options.width,
-            height,
-        },
-        radius: 16.0,
-        color: background,
-    }];
+    let edge_color = theme.edge;
+    let mut primitives = Vec::with_capacity(graph.nodes.len() * 4 + graph.edges.len() * 3 + 4);
+    theme.push_canvas(&mut primitives, options.width, height);
     let label_widths = graph
         .edges
         .iter()
@@ -89,7 +79,7 @@ pub(super) fn assemble_scene(
         }
         primitives.push(Primitive::GraphPath {
             edge_id: edge.id,
-            corner_radius: 6.0,
+            corner_radius: theme::EDGE_CORNER_RADIUS,
             points: points.clone(),
             source_range: edge.source_range.clone(),
             label_range: edge.label_range.clone(),
@@ -98,9 +88,9 @@ pub(super) fn assemble_scene(
             end: edge.connector.end,
             color: edge_color,
             width: if edge.connector.line == crate::EdgeLine::Thick {
-                2.2
+                theme::EDGE_WIDTH_THICK
             } else {
-                1.4
+                theme::EDGE_WIDTH
             },
         });
     }
@@ -110,12 +100,8 @@ pub(super) fn assemble_scene(
             let measured = fonts.measure(label, EDGE_LABEL_SIZE, 400);
             let rect =
                 routed.labels[index].ok_or_else(|| LayoutError("Missing edge label".into()))?;
-            primitives.push(Primitive::LabelBackground {
-                edge_id: edge.id,
-                rect,
-                color: background,
-            });
-            let mut x = rect.x + EDGE_LABEL_PAD_X;
+            theme.push_edge_label_pill(&mut primitives, edge.id, rect);
+            let mut x = rect.x + (rect.width - measured.width) / 2.0;
             for run in measured.runs {
                 primitives.push(Primitive::Text(TextSpan {
                     text: run.text,
@@ -127,7 +113,7 @@ pub(super) fn assemble_scene(
                     font_size: EDGE_LABEL_SIZE,
                     font_weight: 400,
                     font_family: run.font_family,
-                    color: text_color,
+                    color: theme.edge_label_text,
                 }));
                 x += run.width;
             }
@@ -137,6 +123,9 @@ pub(super) fn assemble_scene(
     let mut hits = Vec::with_capacity(graph.nodes.len());
     for (node, boxed) in graph.nodes.iter().zip(&boxes) {
         let dashed = !boxed.stroke_dasharray.is_empty();
+        if !dashed && boxed.fill.a >= 0.15 {
+            theme.push_card_shadow(&mut primitives, boxed.rect, boxed.shape);
+        }
         primitives.push(Primitive::GraphShape {
             rect: boxed.rect,
             shape: boxed.shape,

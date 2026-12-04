@@ -1,8 +1,9 @@
 use crate::geometry::segment_intersects;
 use crate::graph::{Direction, Graph, Shape};
+use crate::theme::{self, DiagramTheme};
 use crate::{
     Color, FontInfo, FontMetrics, HitRegion, LayoutError, LayoutOptions, Metrics, Point, Primitive,
-    Rect, Scene, TextSpan, Theme,
+    Rect, Scene, TextSpan,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
@@ -27,9 +28,8 @@ use retain::vertical_bands;
 #[cfg(all(test, target_os = "macos"))]
 use scene::marker_clearance;
 use scene::{
-    container_title_height, container_title_lines, contrast_text_color, count_edge_crossings,
-    count_node_overlaps, push_dashed_outline, scene_content_bounds, scene_paths,
-    translated_primitive, wrap_label,
+    container_title_height, container_title_lines, count_edge_crossings, count_node_overlaps,
+    push_dashed_outline, scene_content_bounds, scene_paths, translated_primitive, wrap_label,
 };
 pub(crate) use scene::{place_edge_label, place_sized_edge_label};
 
@@ -38,7 +38,6 @@ const RANK_GAP_COMPACT: f64 = 28.0;
 const RANK_GAP_DENSE: f64 = 44.0;
 const EDGE_LABEL_SIZE: f64 = 13.6;
 const EDGE_LABEL_HEIGHT: f64 = 22.0;
-const EDGE_LABEL_PAD_X: f64 = 2.0;
 const EDGE_LABEL_SIDE_CLEARANCE: f64 = 7.0;
 const LR_BAND_GAP: f64 = 48.0;
 
@@ -86,27 +85,6 @@ struct BoxedNode {
     display_label: String,
     link_target: Option<String>,
     link_heading: Option<String>,
-}
-
-struct Palette {
-    background: Color,
-    text_color: Color,
-    edge_color: Color,
-    shape_fill: Color,
-    shape_stroke: Color,
-}
-
-impl Palette {
-    fn new(theme: Theme) -> Self {
-        let dark = theme == Theme::Dark;
-        Self {
-            background: Color::oklch(if dark { 0.215 } else { 0.982 }, 0.004, 260.0),
-            text_color: Color::oklch(if dark { 0.91 } else { 0.25 }, 0.01, 260.0),
-            edge_color: Color::oklch(if dark { 0.68 } else { 0.46 }, 0.025, 250.0),
-            shape_fill: Color::oklch(if dark { 0.27 } else { 0.995 }, 0.008, 250.0),
-            shape_stroke: Color::oklch(if dark { 0.66 } else { 0.43 }, 0.055, 250.0),
-        }
-    }
 }
 
 pub fn layout_graph(
@@ -174,14 +152,14 @@ fn layout_graph_with_order(
         return Err(LayoutError("Graph has no nodes".into()));
     }
 
-    let palette = Palette::new(options.theme);
+    let theme = DiagramTheme::new(options.theme);
     let visible_width = options.width - OUTER * 2.0;
     let (mut ranks, rank_count, accepted) = assign_ranks(graph);
 
     let mut boxes = build_boxes(
         graph,
         fonts,
-        &palette,
+        &theme,
         container_members,
         rank_count,
         visible_width,
@@ -236,7 +214,7 @@ fn layout_graph_with_order(
         options,
         fonts,
         started,
-        &palette,
+        &theme,
         LayoutState {
             boxes,
             ranks,

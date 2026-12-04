@@ -7,9 +7,10 @@
 use crate::LayoutError;
 use crate::sequence::{FragmentKind, NoteSide, SequenceDiagram, SequenceRow};
 use crate::text::{Style, plain_wrap, translate};
+use crate::theme::{self, BadgeStyle, DiagramTheme};
 use crate::{
     Color, EdgeLine, FontInfo, FontMetrics, HitRegion, LayoutOptions, Marker, Metrics, Point,
-    Primitive, Rect, Scene, Shape, TextSpan, Theme,
+    Primitive, Rect, Scene, Shape, TextSpan,
 };
 use std::ops::Range;
 use std::time::Instant;
@@ -38,59 +39,11 @@ const NOTE_PAD_Y: f64 = 6.0;
 const NOTE_MAX_W: f64 = 240.0;
 const FRAGMENT_PAD_X: f64 = 12.0;
 const FRAGMENT_INSET: f64 = 8.0;
+const FRAGMENT_BADGE_H: f64 = 20.0;
+const FRAGMENT_BADGE_PAD_X: f64 = 7.0;
+const FRAGMENT_BADGE_RADIUS: f64 = 6.0;
 /// 图主体高于该值时在底部镜像参与者栏，方便长图阅读。
 const MIRROR_MIN_HEIGHT: f64 = 520.0;
-const STROKE: f64 = 1.25;
-const LIFELINE_WIDTH: f64 = 1.5;
-const EDGE_WIDTH: f64 = 1.5;
-
-struct Palette {
-    background: Color,
-    text: Color,
-    secondary: Color,
-    muted: Color,
-    edge: Color,
-    edge_reply: Color,
-    pill_fill: Color,
-    pill_stroke: Color,
-    actor_fill: Color,
-    actor_stroke: Color,
-    lifeline: Color,
-    activation: Color,
-    note_fill: Color,
-    note_stroke: Color,
-    fragment_fill: Color,
-    fragment_stroke: Color,
-    fragment_label: Color,
-}
-
-impl Palette {
-    fn new(theme: Theme) -> Self {
-        let dark = theme == Theme::Dark;
-        Self {
-            background: Color::oklch(if dark { 0.215 } else { 0.982 }, 0.004, 260.0),
-            text: Color::oklch(if dark { 0.91 } else { 0.25 }, 0.01, 260.0),
-            secondary: Color::oklch(if dark { 0.78 } else { 0.40 }, 0.01, 260.0),
-            muted: Color::oklch(if dark { 0.64 } else { 0.52 }, 0.01, 260.0),
-            edge: Color::oklch(if dark { 0.68 } else { 0.46 }, 0.025, 250.0),
-            edge_reply: Color::oklch(if dark { 0.58 } else { 0.55 }, 0.012, 250.0),
-            pill_fill: Color::oklch(if dark { 0.27 } else { 0.995 }, 0.008, 250.0),
-            pill_stroke: Color::oklch(if dark { 0.42 } else { 0.86 }, 0.012, 260.0),
-            actor_fill: Color::oklch(if dark { 0.30 } else { 0.955 }, 0.025, 255.0),
-            actor_stroke: Color::oklch(if dark { 0.56 } else { 0.72 }, 0.08, 255.0),
-            lifeline: Color::oklch(if dark { 0.33 } else { 0.885 }, 0.006, 260.0),
-            activation: Color {
-                a: if dark { 0.32 } else { 0.25 },
-                ..Color::oklch(if dark { 0.66 } else { 0.70 }, 0.09, 255.0)
-            },
-            note_fill: Color::oklch(if dark { 0.27 } else { 0.972 }, 0.02, 85.0),
-            note_stroke: Color::oklch(if dark { 0.42 } else { 0.86 }, 0.035, 85.0),
-            fragment_fill: Color::oklch(if dark { 0.245 } else { 0.968 }, 0.01, 255.0),
-            fragment_stroke: Color::oklch(if dark { 0.36 } else { 0.87 }, 0.012, 260.0),
-            fragment_label: Color::oklch(if dark { 0.72 } else { 0.45 }, 0.03, 255.0),
-        }
-    }
-}
 
 /// 已折行的文字块：原点在 (0, 0)，逐行宽度用于水平居中。
 #[derive(Clone)]
@@ -236,14 +189,14 @@ struct Pill {
 
 fn plan_pills(
     diagram: &SequenceDiagram,
-    palette: &Palette,
+    theme: &DiagramTheme,
     target: Option<f64>,
     fonts: &mut dyn FontMetrics,
 ) -> Vec<Pill> {
     let style = Style {
         size: PARTICIPANT_FONT,
         weight: PARTICIPANT_WEIGHT,
-        color: palette.text,
+        color: theme.text,
     };
     let mut pills = Vec::new();
     for participant in &diagram.participants {
@@ -306,11 +259,18 @@ fn row_cols(row: &SequenceRow) -> Option<Vec<usize>> {
 /// 组合块：水平预走定列范围与标签折行，主走再填纵向坐标。
 #[derive(Clone)]
 struct FrameMeta {
+    kind: FragmentKind,
     fill: Option<Color>,
     x0: f64,
     x1: f64,
+    badge_block: TextBlock,
+    badge_width: f64,
     label: TextBlock,
+    label_below_badge: bool,
+    divider_badge_block: TextBlock,
+    divider_badge_width: f64,
     dividers: Vec<TextBlock>,
+    divider_below_badge: bool,
     source_range: Range<usize>,
     top: f64,
     bottom: f64,
@@ -332,7 +292,7 @@ fn divider_word(kind: FragmentKind) -> &'static str {
 /// 折行块标签与分支分隔标签；返回按起始顺序排列的帧。
 fn plan_frames(
     diagram: &SequenceDiagram,
-    palette: &Palette,
+    theme: &DiagramTheme,
     xs: &[f64],
     pills: &[Pill],
     width: f64,
@@ -406,47 +366,128 @@ fn plan_frames(
                 }
                 x0 = x0.clamp(10.0, width - 70.0);
                 x1 = x1.clamp(x0 + 60.0, width - 10.0);
-                let label_style = Style {
+                let badge_style = theme.fragment_badge(frame.kind);
+                let badge_text_style = Style {
                     size: TEXT_FONT,
-                    weight: 400,
-                    color: palette.fragment_label,
+                    weight: 650,
+                    color: badge_style.text,
                 };
-                let muted = Style {
-                    size: TEXT_FONT,
-                    weight: 500,
-                    color: palette.muted,
-                };
-                let prefix = format!("{} ", frame.kind.word());
-                let label = wrap_text(
-                    &frame.label,
-                    Some((prefix.as_str(), muted)),
-                    label_style,
-                    (x1 - x0) - 20.0,
-                    TEXT_LINE,
+                let badge_block = wrap_text(
+                    frame.kind.word(),
+                    None,
+                    badge_text_style,
+                    f64::INFINITY,
+                    FRAGMENT_BADGE_H,
                     fonts,
                 );
-                let divider_prefix = format!("{} ", divider_word(frame.kind));
+                let badge_width = badge_block.width() + FRAGMENT_BADGE_PAD_X * 2.0;
+                let divider_text_style = Style {
+                    size: TEXT_FONT,
+                    weight: 600,
+                    color: theme.text_muted,
+                };
+                let divider_badge_block = wrap_text(
+                    divider_word(frame.kind),
+                    None,
+                    divider_text_style,
+                    f64::INFINITY,
+                    FRAGMENT_BADGE_H,
+                    fonts,
+                );
+                let divider_badge_width = divider_badge_block.width() + FRAGMENT_BADGE_PAD_X * 2.0;
+                // 单列窄块若放不下“角标 + 条件文字”，先向右舒展至画布内边距，避免文字冲出块边界。
+                let label_single = if frame.label.trim().is_empty() {
+                    0.0
+                } else {
+                    single_width(&frame.label, fonts) + 8.0
+                };
+                let mut wanted_w = badge_width + label_single + 20.0;
+                for div in &frame.dividers {
+                    let div_single = if div.trim().is_empty() {
+                        0.0
+                    } else {
+                        single_width(div, fonts) + 8.0
+                    };
+                    wanted_w = wanted_w.max(divider_badge_width + div_single + 20.0);
+                }
+                if x1 - x0 < wanted_w {
+                    x1 = (x0 + wanted_w).min(width - 10.0);
+                    if x1 - x0 < wanted_w {
+                        x0 = (x1 - wanted_w).max(10.0);
+                    }
+                }
+                let label_style = Style {
+                    size: TEXT_FONT,
+                    weight: 500,
+                    color: theme.container_title,
+                };
+                let beside_label = (x1 - x0) - 24.0 - badge_width;
+                let label_below_badge = !frame.label.trim().is_empty() && beside_label < 48.0;
+                let label_avail = if label_below_badge {
+                    ((x1 - x0) - 20.0).max(36.0)
+                } else {
+                    beside_label.max(36.0)
+                };
+                let label = if frame.label.trim().is_empty() {
+                    TextBlock {
+                        primitives: Vec::new(),
+                        line_widths: Vec::new(),
+                        height: 0.0,
+                    }
+                } else {
+                    wrap_text(
+                        &frame.label,
+                        None,
+                        label_style,
+                        label_avail,
+                        FRAGMENT_BADGE_H,
+                        fonts,
+                    )
+                };
+                let beside_div = (x1 - x0) - 24.0 - divider_badge_width;
+                let divider_below_badge =
+                    frame.dividers.iter().any(|d| !d.trim().is_empty()) && beside_div < 48.0;
+                let divider_avail = if divider_below_badge {
+                    ((x1 - x0) - 20.0).max(36.0)
+                } else {
+                    beside_div.max(36.0)
+                };
                 let dividers = frame
                     .dividers
                     .iter()
                     .map(|text| {
-                        wrap_text(
-                            text,
-                            Some((divider_prefix.as_str(), muted)),
-                            label_style,
-                            (x1 - x0) - 20.0,
-                            TEXT_LINE,
-                            fonts,
-                        )
+                        if text.trim().is_empty() {
+                            TextBlock {
+                                primitives: Vec::new(),
+                                line_widths: Vec::new(),
+                                height: 0.0,
+                            }
+                        } else {
+                            wrap_text(
+                                text,
+                                None,
+                                label_style,
+                                divider_avail,
+                                FRAGMENT_BADGE_H,
+                                fonts,
+                            )
+                        }
                     })
                     .collect::<Vec<_>>();
                 by_start[start] = Some(finished.len());
                 finished.push(FrameMeta {
+                    kind: frame.kind,
                     fill: frame.fill,
                     x0,
                     x1,
+                    badge_block,
+                    badge_width,
                     label,
+                    label_below_badge,
+                    divider_badge_block,
+                    divider_badge_width,
                     dividers,
+                    divider_below_badge,
                     source_range: frame.source_range,
                     top: 0.0,
                     bottom: 0.0,
@@ -497,7 +538,7 @@ fn person_details(cx: f64, cy: f64) -> Vec<Vec<Point>> {
 
 struct Layout<'a> {
     diagram: &'a SequenceDiagram,
-    palette: Palette,
+    theme: DiagramTheme,
     width: f64,
     fonts: &'a mut dyn FontMetrics,
     pills: Vec<Pill>,
@@ -525,14 +566,21 @@ impl Layout<'_> {
         Style {
             size: TEXT_FONT,
             weight: TEXT_WEIGHT,
-            color: self.palette.secondary,
+            color: self.theme.text_secondary,
+        }
+    }
+    fn note_style(&self) -> Style {
+        Style {
+            size: TEXT_FONT,
+            weight: TEXT_WEIGHT,
+            color: self.theme.note_text,
         }
     }
     fn muted_style(&self) -> Style {
         Style {
             size: TEXT_FONT,
             weight: TEXT_WEIGHT,
-            color: self.palette.muted,
+            color: self.theme.text_muted,
         }
     }
 
@@ -552,18 +600,20 @@ impl Layout<'_> {
             let (shape, fill, stroke, details) = if participant.actor {
                 (
                     Shape::Rounded,
-                    self.palette.actor_fill,
-                    self.palette.actor_stroke,
+                    self.theme.actor_fill,
+                    self.theme.actor_icon,
                     person_details(rect.x + 12.0, rect.y + rect.height / 2.0),
                 )
             } else {
                 (
                     Shape::Stadium,
-                    self.palette.pill_fill,
-                    self.palette.pill_stroke,
+                    self.theme.card_fill,
+                    self.theme.card_stroke,
                     Vec::new(),
                 )
             };
+            self.theme
+                .push_card_shadow(&mut self.pills_drawn, rect, shape);
             self.pills_drawn.push(Primitive::GraphShape {
                 rect,
                 shape,
@@ -571,7 +621,7 @@ impl Layout<'_> {
                 details,
                 fill,
                 stroke,
-                stroke_width: STROKE,
+                stroke_width: theme::CARD_STROKE_WIDTH,
             });
             let icon = if participant.actor { ACTOR_ICON } else { 0.0 };
             let center = rect.x + icon + (rect.width - icon) / 2.0;
@@ -628,8 +678,8 @@ impl Layout<'_> {
                 line: EdgeLine::Dotted,
                 start: Marker::None,
                 end: Marker::None,
-                color: self.palette.lifeline,
-                width: LIFELINE_WIDTH,
+                color: self.theme.lifeline,
+                width: theme::LIFELINE_WIDTH,
             });
             self.edge_id += 1;
         }
@@ -655,7 +705,7 @@ impl Layout<'_> {
                 height: (bottom - top).max(12.0),
             },
             radius: 3.0,
-            color: self.palette.activation,
+            color: self.theme.activation_fill,
         });
     }
 
@@ -729,9 +779,9 @@ impl Layout<'_> {
                         y + label.height + 10.0
                     };
                     let color = if message.line == EdgeLine::Dotted {
-                        self.palette.edge_reply
+                        self.theme.edge_reply
                     } else {
-                        self.palette.edge
+                        self.theme.edge
                     };
                     let points = if self_loop {
                         let start = self.xs[message.from] + Self::bar_half(from_depth) + 2.0;
@@ -781,7 +831,11 @@ impl Layout<'_> {
                     };
                     self.arrows.push(Primitive::GraphPath {
                         edge_id: self.edge_id,
-                        corner_radius: if self_loop { 8.0 } else { 0.0 },
+                        corner_radius: if self_loop {
+                            theme::EDGE_CORNER_RADIUS
+                        } else {
+                            0.0
+                        },
                         points: points.clone(),
                         source_range: message.source_range.clone(),
                         label_range: None,
@@ -789,7 +843,7 @@ impl Layout<'_> {
                         start: Marker::None,
                         end: message.marker,
                         color,
-                        width: EDGE_WIDTH,
+                        width: theme::EDGE_WIDTH,
                     });
                     let hit_rect = if self_loop {
                         Rect {
@@ -837,16 +891,16 @@ impl Layout<'_> {
                                 && self.xs[m] < hi - 1.0
                         });
                         if crossing {
-                            self.label_bgs.push(Primitive::LabelBackground {
-                                edge_id: self.edge_id,
-                                rect: Rect {
+                            self.theme.push_edge_label_pill(
+                                &mut self.label_bgs,
+                                self.edge_id,
+                                Rect {
                                     x: center - label.width() / 2.0 - 6.0,
                                     y: label_top - 2.0,
                                     width: label.width() + 12.0,
                                     height: label.height + 4.0,
                                 },
-                                color: self.palette.background,
-                            });
+                            );
                         }
                         emit_block(
                             &mut self.texts,
@@ -962,21 +1016,23 @@ impl Layout<'_> {
                     let label = wrap_text(
                         &text,
                         None,
-                        self.msg_style(),
+                        self.note_style(),
                         box_w - NOTE_PAD_X * 2.0,
                         TEXT_LINE,
                         self.fonts,
                     );
                     let height = label.height + NOTE_PAD_Y * 2.0;
                     let rect = Rect { height, ..rect };
+                    self.theme
+                        .push_card_shadow(&mut self.notes, rect, Shape::Rounded);
                     self.notes.push(Primitive::GraphShape {
                         rect,
                         shape: Shape::Rounded,
                         outline: crate::shape::outline(Shape::Rounded, rect),
                         details: Vec::new(),
-                        fill: self.palette.note_fill,
-                        stroke: self.palette.note_stroke,
-                        stroke_width: 1.1,
+                        fill: self.theme.note_fill,
+                        stroke: self.theme.note_stroke,
+                        stroke_width: theme::CARD_STROKE_WIDTH,
                     });
                     emit_block(
                         &mut self.texts,
@@ -1017,9 +1073,13 @@ impl Layout<'_> {
                     frame_cursor += 1;
                     let meta = &mut self.frames[index];
                     meta.top = y;
-                    meta.label_top = y + 8.0;
-                    let label_h = meta.label.height.max(TEXT_LINE);
-                    y += label_h + 16.0;
+                    meta.label_top = y + 7.0;
+                    let label_h = if meta.label_below_badge {
+                        FRAGMENT_BADGE_H + 3.0 + meta.label.height
+                    } else {
+                        meta.label.height.max(FRAGMENT_BADGE_H)
+                    };
+                    y += label_h + 18.0;
                     open.push((index, 0));
                 }
                 SequenceRow::FragmentDivider { .. } => {
@@ -1027,7 +1087,12 @@ impl Layout<'_> {
                         let frame = *frame;
                         let divider = *at;
                         *at += 1;
-                        let label_h = self.frames[frame].dividers[divider].height.max(TEXT_LINE);
+                        let div_h = self.frames[frame].dividers[divider].height;
+                        let label_h = if self.frames[frame].divider_below_badge && div_h > 0.0 {
+                            FRAGMENT_BADGE_H + 3.0 + div_h
+                        } else {
+                            div_h.max(FRAGMENT_BADGE_H)
+                        };
                         let label_top = y + 2.0;
                         let line_y = y + 2.0 + label_h + 6.0;
                         self.frames[frame].divider_slots[divider] = (label_top, line_y);
@@ -1068,10 +1133,10 @@ pub fn layout_sequence(
     if diagram.participants.is_empty() {
         return Err(LayoutError("Sequence has no participants".into()));
     }
-    let palette = Palette::new(options.theme);
+    let theme = DiagramTheme::new(options.theme);
     let width = options.width;
     let count = diagram.participants.len();
-    let mut pills = plan_pills(diagram, &palette, None, fonts);
+    let mut pills = plan_pills(diagram, &theme, None, fonts);
 
     // 1. 间隙需求：胶囊基础间距 + 消息与自调用回环的单行宽度。
     let base: Vec<f64> = (0..count - 1)
@@ -1183,7 +1248,7 @@ pub fn layout_sequence(
             ((width - SIDE * 2.0 - extra_left - extra_right - GAP_MIN * (count - 1) as f64)
                 / count as f64)
                 .max(56.0);
-        pills = plan_pills(diagram, &palette, Some(target), fonts);
+        pills = plan_pills(diagram, &theme, Some(target), fonts);
         base = (0..count - 1)
             .map(|i| pills[i].width / 2.0 + pills[i + 1].width / 2.0 + GAP_MIN)
             .collect();
@@ -1233,11 +1298,11 @@ pub fn layout_sequence(
     }
 
     // 4. 组合块水平范围与标签折行。
-    let frames = plan_frames(diagram, &palette, &xs, &pills, width, count, fonts);
+    let frames = plan_frames(diagram, &theme, &xs, &pills, width, count, fonts);
 
     let mut layout = Layout {
         diagram,
-        palette,
+        theme,
         width,
         fonts,
         pills,
@@ -1263,7 +1328,7 @@ pub fn layout_sequence(
     let title_style = Style {
         size: TITLE_FONT,
         weight: 650,
-        color: layout.palette.text,
+        color: layout.theme.text,
     };
     let title = diagram
         .title
@@ -1308,7 +1373,12 @@ pub fn layout_sequence(
         rows_bottom + 18.0
     };
 
-    // 7. 组合块绘制：块底在形状之上、生命线之下。
+    // 7. 组合块绘制：块底在形状之上、生命线之下；左上角使用圆角强调色微角标。
+    let divider_chip = BadgeStyle {
+        fill: layout.theme.edge_label_bg,
+        border: layout.theme.container_stroke,
+        text: layout.theme.text_muted,
+    };
     let frames = &layout.frames;
     for meta in frames {
         let rect = Rect {
@@ -1319,24 +1389,56 @@ pub fn layout_sequence(
         };
         let fill = meta
             .fill
-            .map(|fill| Color { a: 0.32, ..fill })
-            .unwrap_or(layout.palette.fragment_fill);
+            .map(|fill| {
+                if layout.theme.dark && fill.relative_luminance() > 0.35 {
+                    Color::oklch(0.245, 0.030, fill.hue()).with_alpha(0.45)
+                } else {
+                    fill.with_alpha(0.28)
+                }
+            })
+            .unwrap_or(layout.theme.container_fill);
         layout.fragment_shapes.push(Primitive::GraphShape {
             rect,
-            shape: Shape::Rounded,
-            outline: crate::shape::outline(Shape::Rounded, rect),
+            shape: Shape::Container,
+            outline: crate::shape::outline(Shape::Container, rect),
             details: Vec::new(),
             fill,
-            stroke: layout.palette.fragment_stroke,
-            stroke_width: 1.1,
+            stroke: layout.theme.container_stroke,
+            stroke_width: theme::CONTAINER_STROKE_WIDTH,
         });
+        let badge_rect = Rect {
+            x: meta.x0 + 8.0,
+            y: meta.label_top,
+            width: meta.badge_width,
+            height: FRAGMENT_BADGE_H,
+        };
+        DiagramTheme::push_badge(
+            &mut layout.fragment_shapes,
+            badge_rect,
+            FRAGMENT_BADGE_RADIUS,
+            layout.theme.fragment_badge(meta.kind),
+        );
         emit_block(
             &mut layout.texts,
-            &meta.label,
-            Anchor::Left(meta.x0 + 10.0),
-            meta.label_top,
-            TEXT_LINE,
+            &meta.badge_block,
+            Anchor::Center(badge_rect.x + badge_rect.width / 2.0),
+            badge_rect.y,
+            FRAGMENT_BADGE_H,
         );
+        if !meta.label.empty() {
+            let (label_x, label_y) = if meta.label_below_badge {
+                (meta.x0 + 10.0, badge_rect.y + FRAGMENT_BADGE_H + 3.0)
+            } else {
+                (badge_rect.x + badge_rect.width + 8.0, meta.label_top)
+            };
+            emit_block(
+                &mut layout.texts,
+                &meta.label,
+                Anchor::Left(label_x),
+                label_y,
+                FRAGMENT_BADGE_H,
+            );
+        }
         for (index, (label_top, line_y)) in meta.divider_slots.iter().enumerate() {
             layout.fragment_lines.push(Primitive::GraphPath {
                 edge_id: layout.edge_id,
@@ -1356,32 +1458,49 @@ pub fn layout_sequence(
                 line: EdgeLine::Dotted,
                 start: Marker::None,
                 end: Marker::None,
-                color: layout.palette.fragment_stroke,
-                width: 1.1,
+                color: layout.theme.container_stroke,
+                width: theme::EDGE_WIDTH_SUBTLE,
             });
             layout.edge_id += 1;
+            let div_badge_rect = Rect {
+                x: meta.x0 + 8.0,
+                y: *label_top,
+                width: meta.divider_badge_width,
+                height: FRAGMENT_BADGE_H,
+            };
+            DiagramTheme::push_badge(
+                &mut layout.fragment_shapes,
+                div_badge_rect,
+                FRAGMENT_BADGE_RADIUS,
+                divider_chip,
+            );
             emit_block(
                 &mut layout.texts,
-                &meta.dividers[index],
-                Anchor::Left(meta.x0 + 10.0),
-                *label_top,
-                TEXT_LINE,
+                &meta.divider_badge_block,
+                Anchor::Center(div_badge_rect.x + div_badge_rect.width / 2.0),
+                div_badge_rect.y,
+                FRAGMENT_BADGE_H,
             );
+            if !meta.dividers[index].empty() {
+                let (div_x, div_y) = if meta.divider_below_badge {
+                    (meta.x0 + 10.0, div_badge_rect.y + FRAGMENT_BADGE_H + 3.0)
+                } else {
+                    (div_badge_rect.x + div_badge_rect.width + 8.0, *label_top)
+                };
+                emit_block(
+                    &mut layout.texts,
+                    &meta.dividers[index],
+                    Anchor::Left(div_x),
+                    div_y,
+                    FRAGMENT_BADGE_H,
+                );
+            }
         }
     }
 
     // 8. 组装：背景 → 组合块 → 胶囊 → 生命线 → 激活条 → 便签 → 消息 → 遮底 → 文字。
     let mut primitives = Vec::with_capacity(layout.texts.len() + 64);
-    primitives.push(Primitive::RoundedRect {
-        rect: Rect {
-            x: 0.0,
-            y: 0.0,
-            width,
-            height,
-        },
-        radius: 16.0,
-        color: layout.palette.background,
-    });
+    layout.theme.push_canvas(&mut primitives, width, height);
     primitives.append(&mut layout.fragment_shapes);
     primitives.append(&mut layout.pills_drawn);
     primitives.append(&mut layout.lifelines);
@@ -1730,14 +1849,13 @@ mod tests {
             .iter()
             .filter_map(|primitive| match primitive {
                 crate::Primitive::GraphShape {
-                    shape: crate::Shape::Rounded,
+                    shape: crate::Shape::Container,
                     rect,
                     ..
                 } => Some(*rect),
                 _ => None,
             })
             .collect();
-        // 组合块按 GraphShape 收集时也包含参与者胶囊以外的便签形状；
         // 本样例只有两个组合块，帧高至少 40 且宽覆盖受影响列。
         assert!(frames.len() >= 2, "{frames:?}");
         let outer = frames[0];
@@ -1759,7 +1877,7 @@ mod tests {
                     && points[0].y == points[1].y
                     && points[0].y > 100.0
                     && *line == crate::EdgeLine::Dotted
-                    && *width == 1.1 =>
+                    && (*width - crate::theme::EDGE_WIDTH_SUBTLE).abs() < 0.001 =>
                 {
                     Some(points[0].y)
                 }

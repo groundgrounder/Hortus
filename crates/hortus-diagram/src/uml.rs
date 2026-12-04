@@ -1,7 +1,7 @@
 //! 类图与 ER 图共用的卡片度量、分层放置和矢量端点。
-use crate::graph::{Edge, Graph, GraphNode, Shape, Style};
+use crate::graph::{Edge, Graph, GraphNode, Shape};
 use crate::text::{Style as TextStyle, TextLayout, plain_wrap, translate};
-use crate::{Color, Direction, FontMetrics, HitRegion, Point, Primitive, Rect, Theme};
+use crate::{Color, Direction, FontMetrics, HitRegion, Point, Primitive, Rect};
 use std::ops::Range;
 
 pub(crate) const SIDE: f64 = 30.0;
@@ -9,59 +9,6 @@ pub(crate) const CELL_GAP: f64 = 34.0;
 pub(crate) const CARD_PAD: f64 = 11.0;
 /// 关系标签与端点基数的可用宽度上限。
 pub(crate) const EDGE_LABEL_LIMIT: f64 = 168.0;
-
-/// 浅色与深色主题的独立调和色板。
-#[derive(Clone, Copy)]
-pub(crate) struct Palette {
-    pub dark: bool,
-    pub background: Color,
-    pub text: Color,
-    pub muted: Color,
-    pub edge: Color,
-    pub line: Color,
-    pub accent: Color,
-}
-
-impl Palette {
-    pub fn new(theme: Theme) -> Self {
-        let dark = theme == Theme::Dark;
-        let tone = |day, night, chroma| Color::oklch(if dark { night } else { day }, chroma, 255.0);
-        Self {
-            dark,
-            background: tone(0.982, 0.215, 0.004),
-            text: tone(0.25, 0.91, 0.012),
-            muted: tone(0.43, 0.76, 0.012),
-            edge: tone(0.47, 0.68, 0.032),
-            line: tone(0.87, 0.42, 0.012),
-            accent: tone(0.58, 0.72, 0.06),
-        }
-    }
-
-    pub fn tone(self, day: f64, night: f64, chroma: f64, hue: f64) -> Color {
-        Color::oklch(if self.dark { night } else { day }, chroma, hue)
-    }
-
-    /// 卡片底色、描边和正文色；`classDef` 只改对应通道，其余保持主题调和。
-    pub fn card(self, style: Option<&Style>) -> (Color, Color, Color) {
-        let hue = |value: Option<&String>, fallback| {
-            value
-                .and_then(|value| Color::parse_css(value))
-                .map_or(fallback, Color::hue)
-        };
-        let fill_hue = hue(style.and_then(|s| s.fill.as_ref()), 255.0);
-        let stroke_hue = hue(style.and_then(|s| s.stroke.as_ref()), fill_hue);
-        let text_hue = hue(style.and_then(|s| s.color.as_ref()), 255.0);
-        let fill = self.tone(0.995, 0.275, 0.008, fill_hue);
-        let stroke = self.tone(0.82, 0.43, 0.018, stroke_hue);
-        let text = self.tone(
-            0.25,
-            0.91,
-            if style.is_some() { 0.04 } else { 0.012 },
-            text_hue,
-        );
-        (fill, stroke, text)
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct Layer {
@@ -164,7 +111,7 @@ impl Layer {
         self.primitives.push(Primitive::Line {
             from,
             to,
-            width: 1.0,
+            width: crate::theme::DIVIDER_WIDTH,
             color,
         });
     }
