@@ -210,7 +210,7 @@ pub fn execute_native_list_return(
         let edit = edit_state.borrow();
         edit.suppress || edit.is_edit_locked()
     };
-    if locked || !view.is_editable() {
+    if locked || !view.is_editable() || !view.has_focus() {
         return false;
     }
     let Some(prefix) = compute_return_list_prefix(buffer) else {
@@ -252,6 +252,33 @@ fn bump_rollback_epoch(edit: &mut EditState) -> (u64, u64) {
     (edit.edit_seq, edit.rollback_gen)
 }
 
+fn restore_pending_deleted_in_action(
+    edit: &mut EditState,
+    session: &DocumentSession,
+    expected_char_off: Option<usize>,
+    reason: &str,
+) {
+    if edit.user_action_depth == 0 || reason.contains("read_only") || reason.contains("readonly") {
+        return;
+    }
+    let Some((del_u16, del_char, del_text)) = edit.pending_deleted_in_action.take() else {
+        return;
+    };
+    if expected_char_off.is_some_and(|off| off != del_char) {
+        return;
+    }
+    if let Ok(restored_rev) = session.replace(del_u16, 0, del_text.clone()) {
+        let restore_mapper = Utf16Mapper::new(&edit.text);
+        if let Some(restore_byte) = restore_mapper.try_char_to_byte(del_char) {
+            let restored_chars = del_text.chars().count();
+            edit.text.insert_str(restore_byte, &del_text);
+            shift_applied_runs_for_insert(&mut edit.last_applied_runs, del_char, restored_chars);
+            edit.revision = restored_rev;
+            edit.edit_seq = edit.edit_seq.wrapping_add(1);
+        }
+    }
+}
+
 /// 将单次 `insert-text` 提交给内核会话：严格校验字符边界并在选区替换半失败时尽力还原删掉片段。
 pub fn commit_insert_to_session(
     edit: &mut EditState,
@@ -277,6 +304,7 @@ pub fn commit_insert_to_session(
         Some((char_off, start_u16 as u64, byte))
     });
     let Some((char_off, start_u16, byte)) = bounds else {
+        restore_pending_deleted_in_action(edit, session, None, "edit.offset_out_of_bounds");
         if edit.user_action_depth > 0 {
             edit.user_action_failed = true;
         }
@@ -303,26 +331,7 @@ pub fn commit_insert_to_session(
         }
         Err(err) => {
             let reason = err.to_string();
-            if edit.user_action_depth > 0
-                && let Some((del_u16, del_char, del_text)) = edit.pending_deleted_in_action.take()
-                && del_char == char_off
-                && !reason.contains("read_only")
-                && !reason.contains("readonly")
-                && let Ok(restored_rev) = session.replace(del_u16, 0, del_text.clone())
-            {
-                let restore_mapper = Utf16Mapper::new(&edit.text);
-                if let Some(restore_byte) = restore_mapper.try_char_to_byte(del_char) {
-                    let restored_chars = del_text.chars().count();
-                    edit.text.insert_str(restore_byte, &del_text);
-                    shift_applied_runs_for_insert(
-                        &mut edit.last_applied_runs,
-                        del_char,
-                        restored_chars,
-                    );
-                    edit.revision = restored_rev;
-                    edit.edit_seq = edit.edit_seq.wrapping_add(1);
-                }
-            }
+            restore_pending_deleted_in_action(edit, session, Some(char_off), &reason);
             if edit.user_action_depth > 0 {
                 edit.user_action_failed = true;
             }
@@ -447,7 +456,7 @@ mod tests {
         ));
         assert_eq!(session.snapshot().unwrap().text, "hello world");
 
-        // 选区替换半失败：delete 成功随后同动作内 insert 失败（如越界），不留半笔脱节状态
+        // 选区替换半失败：delete 成功随后同动作内 insert 失败（如越界），必须恢复被删选区，内容零丢失（F18）
         edit.user_action_depth = 1;
         edit.user_action_failed = false;
         assert!(matches!(
@@ -460,6 +469,13 @@ mod tests {
             EditCommitOutcome::Rollback { .. }
         ));
         assert!(edit.user_action_failed);
+        assert!(edit.pending_deleted_in_action.is_none());
+        assert_eq!(edit.text, "hello world");
+        assert_eq!(
+            session.snapshot().unwrap().text,
+            "hello world",
+            "F18: OOB insert after selection delete must restore deleted slice into DocumentSession"
+        );
 
         // 模拟会话只读拒绝：返回 lock_view = Some(true)，调用方在释放 RefMut 后再改控件
         #[cfg(unix)]
@@ -549,6 +565,20 @@ mod tests {
         buffer.set_enable_undo(true);
         let view = gtk4::TextView::with_buffer(&buffer);
         view.set_editable(true);
+        let child_view = gtk4::TextView::new();
+        let container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        container.append(&view);
+        container.append(&child_view);
+        let win = gtk4::Window::builder()
+            .default_width(320)
+            .default_height(200)
+            .child(&container)
+            .build();
+        win.present();
+        let ctx = glib::MainContext::default();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
 
         let edit_state = Rc::new(RefCell::new(EditState::new("edit.md")));
         {
@@ -609,7 +639,29 @@ mod tests {
         );
         buffer.undo();
 
-        // 2. 原生回车续写与换行处于同一撤销动作，单次 undo 无残留
+        // 2. F04 防御：焦点不在外层 edit_view（如在子编辑器）时严禁截获回车改写外层列表
+        let end = buffer.end_iter();
+        buffer.place_cursor(&end);
+        child_view.grab_focus();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+        assert!(!view.has_focus());
+        assert!(
+            !execute_native_list_return(&view, &buffer, &edit_state),
+            "F04: execute_native_list_return must return false when outer view does not hold focus"
+        );
+        assert_eq!(
+            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+            "- item"
+        );
+
+        // 2b. 聚焦外层 edit_view 时原生回车续写与换行处于同一撤销动作，单次 undo 无残留
+        view.grab_focus();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+        assert!(view.has_focus());
         let end = buffer.end_iter();
         buffer.place_cursor(&end);
         assert!(execute_native_list_return(&view, &buffer, &edit_state));
@@ -651,5 +703,101 @@ mod tests {
             .unwrap();
         let reopened = core.open_document(root, "edit.md".into()).unwrap();
         assert_eq!(reopened.snapshot().unwrap().text, format!("{expected}!"));
+        win.close();
+        while ctx.pending() {
+            ctx.iteration(false);
+        }
+    }
+
+    #[test]
+    fn l17a_f04_execute_native_list_return_requires_outer_view_focus() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l17a_f04_execute_native_list_return_requires_outer_view_focus",
+            || {
+                let buffer = gtk4::TextBuffer::new(None);
+                buffer.set_text("- outer list item");
+                let view = gtk4::TextView::with_buffer(&buffer);
+                view.set_editable(true);
+                let inline_child = gtk4::TextView::new();
+                let container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                container.append(&view);
+                container.append(&inline_child);
+                let win = gtk4::Window::builder()
+                    .default_width(360)
+                    .default_height(200)
+                    .child(&container)
+                    .build();
+                win.present();
+                let ctx = glib::MainContext::default();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                let edit_state = Rc::new(RefCell::new(EditState::new("f04.md")));
+                edit_state.borrow_mut().session_bound = true;
+
+                let end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                inline_child.grab_focus();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                assert!(!view.has_focus());
+                assert!(!execute_native_list_return(&view, &buffer, &edit_state));
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    "- outer list item"
+                );
+
+                view.grab_focus();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                assert!(view.has_focus());
+                assert!(execute_native_list_return(&view, &buffer, &edit_state));
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    "- outer list item\n- "
+                );
+
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn l17a_f18_oob_insert_restores_pending_deleted_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        std::fs::write(vault.join("f18.md"), "alpha beta gamma").unwrap();
+        let core = hortus_ffi::WorkspaceCore::in_directories(
+            tmp.path().join("cfg").to_string_lossy().into_owned(),
+            tmp.path().join("cache").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let session = core
+            .open_document(vault.to_string_lossy().into_owned(), "f18.md".into())
+            .unwrap();
+        let mut edit = EditState::new("f18.md");
+        edit.session_bound = true;
+        edit.text = "alpha beta gamma".into();
+        edit.user_action_depth = 1;
+
+        assert!(matches!(
+            commit_delete_to_session(&mut edit, &session, 6, 10),
+            EditCommitOutcome::Committed
+        ));
+        assert_eq!(session.snapshot().unwrap().text, "alpha  gamma");
+        assert!(matches!(
+            commit_insert_to_session(&mut edit, &session, 999, "delta"),
+            EditCommitOutcome::Rollback { .. }
+        ));
+        assert!(edit.user_action_failed);
+        assert!(edit.pending_deleted_in_action.is_none());
+        assert_eq!(edit.text, "alpha beta gamma");
+        assert_eq!(session.snapshot().unwrap().text, "alpha beta gamma");
     }
 }

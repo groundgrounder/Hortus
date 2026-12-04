@@ -206,6 +206,116 @@ impl Drop for LivePreviewInner {
     }
 }
 
+struct LiveLineTagSet {
+    hidden: Option<gtk4::TextTag>,
+    masked: Option<gtk4::TextTag>,
+    blank: Option<gtk4::TextTag>,
+    bullet_sp: Option<gtk4::TextTag>,
+    task_un_sp: Option<gtk4::TextTag>,
+    task_ck_sp: Option<gtk4::TextTag>,
+    math_fb: Option<gtk4::TextTag>,
+}
+
+impl LiveLineTagSet {
+    fn from_inner(inner: &LivePreviewInner) -> Self {
+        Self {
+            hidden: inner.live_hidden.upgrade(),
+            masked: inner.live_masked.upgrade(),
+            blank: inner.blank_line.upgrade(),
+            bullet_sp: inner.live_bullet_spacing.upgrade(),
+            task_un_sp: inner.live_task_unchecked_spacing.upgrade(),
+            task_ck_sp: inner.live_task_checked_spacing.upgrade(),
+            math_fb: inner.live_math_fallback.upgrade(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clear_range(
+        &self,
+        buffer: &gtk4::TextBuffer,
+        start: &gtk4::TextIter,
+        end_incl_nl: &gtk4::TextIter,
+        clear_blank: bool,
+        large_range: bool,
+        math_w_tag_pool: &HashMap<i32, gtk4::TextTag>,
+        math_vpad_tag_pool: &HashMap<(i32, i32, i32), gtk4::TextTag>,
+    ) {
+        if let Some(ref tag) = self.hidden {
+            buffer.remove_tag(tag, start, end_incl_nl);
+        }
+        if let Some(ref tag) = self.masked {
+            buffer.remove_tag(tag, start, end_incl_nl);
+        }
+        if clear_blank
+            && let Some(ref tag) = self.blank
+        {
+            buffer.remove_tag(tag, start, end_incl_nl);
+        }
+        if let Some(ref tag) = self.bullet_sp {
+            buffer.remove_tag(tag, start, end_incl_nl);
+        }
+        if let Some(ref tag) = self.task_un_sp {
+            buffer.remove_tag(tag, start, end_incl_nl);
+        }
+        if let Some(ref tag) = self.task_ck_sp {
+            buffer.remove_tag(tag, start, end_incl_nl);
+        }
+        if let Some(ref tag) = self.math_fb {
+            buffer.remove_tag(tag, start, end_incl_nl);
+        }
+        remove_pooled_math_tags_on_range(
+            buffer,
+            start,
+            end_incl_nl,
+            large_range,
+            math_w_tag_pool,
+            math_vpad_tag_pool,
+        );
+    }
+}
+
+fn shift_line_range_for_insert(
+    range: &mut Option<(usize, usize)>,
+    edited_line: usize,
+    added_nl: usize,
+) {
+    if added_nl == 0 {
+        return;
+    }
+    if let Some((a0, a1)) = *range {
+        if edited_line < a0 {
+            *range = Some((a0 + added_nl, a1 + added_nl));
+        } else if edited_line <= a1 {
+            *range = Some((a0, a1 + added_nl));
+        }
+    }
+}
+
+fn shift_line_range_for_delete(
+    range: &mut Option<(usize, usize)>,
+    del_line: usize,
+    del_nl: usize,
+    max_line: usize,
+) {
+    if del_nl == 0 {
+        return;
+    }
+    if let Some((a0, a1)) = *range {
+        if del_line < a0 {
+            let new_a0 = a0.saturating_sub(del_nl).max(del_line).min(max_line);
+            let new_a1 = a1
+                .saturating_sub(del_nl)
+                .max(del_line)
+                .min(max_line)
+                .max(new_a0);
+            *range = Some((new_a0, new_a1));
+        } else if del_line <= a1 {
+            let new_a1 = a1.saturating_sub(del_nl).max(a0).min(max_line);
+            *range = Some((a0.min(max_line), new_a1));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct LivePreviewController {
     inner: Rc<LivePreviewInner>,
@@ -1002,15 +1112,8 @@ impl LivePreviewController {
                     text,
                 );
             }
-            if added_nl > 0
-                && let Some((a0, a1)) = st.active_lines
-            {
-                if edited_line < a0 {
-                    st.active_lines = Some((a0 + added_nl, a1 + added_nl));
-                } else if edited_line <= a1 {
-                    st.active_lines = Some((a0, a1 + added_nl));
-                }
-            }
+            shift_line_range_for_insert(&mut st.active_lines, edited_line, added_nl);
+            shift_line_range_for_insert(&mut st.find_exposed, edited_line, added_nl);
             let non_active_edit =
                 st.enabled && !is_line_expanded(edited_line, st.active_lines, st.find_exposed);
             (st.enabled, non_active_edit)
@@ -1068,18 +1171,10 @@ impl LivePreviewController {
                     let _ = shift_inline_math_for_delete(&mut st.inline_math, del_start, del_end);
                     let del_line = buffer.iter_at_offset(del_start as i32).line().max(0) as usize;
                     span = Some((del_line, del_line + del_nl, -(del_nl as isize)));
-                    if del_nl > 0
-                        && let Some((a0, a1)) = st.active_lines
-                    {
+                    if del_nl > 0 {
                         let max_line = buffer.line_count().max(1) as usize - 1;
-                        if del_line < a0 {
-                            let new_a0 = a0.saturating_sub(del_nl).min(max_line);
-                            let new_a1 = a1.saturating_sub(del_nl).min(max_line).max(new_a0);
-                            st.active_lines = Some((new_a0, new_a1));
-                        } else if del_line <= a1 {
-                            let new_a1 = a1.saturating_sub(del_nl).max(a0).min(max_line);
-                            st.active_lines = Some((a0.min(max_line), new_a1));
-                        }
+                        shift_line_range_for_delete(&mut st.active_lines, del_line, del_nl, max_line);
+                        shift_line_range_for_delete(&mut st.find_exposed, del_line, del_nl, max_line);
                     }
                 }
             }
@@ -1359,34 +1454,15 @@ impl LivePreviewController {
         if !end_incl_nl.is_end() && end_incl_nl.char() == '\n' {
             let _ = end_incl_nl.forward_char();
         }
-        if let Some(tag) = inner.live_hidden.upgrade() {
-            buffer.remove_tag(&tag, &start, &end);
-        }
-        if let Some(tag) = inner.live_masked.upgrade() {
-            buffer.remove_tag(&tag, &start, &end);
-        }
-        if let Some(tag) = inner.blank_line.upgrade() {
-            buffer.remove_tag(&tag, &start, &end_incl_nl);
-        }
-        if let Some(tag) = inner.live_bullet_spacing.upgrade() {
-            buffer.remove_tag(&tag, &start, &end);
-        }
-        if let Some(tag) = inner.live_task_unchecked_spacing.upgrade() {
-            buffer.remove_tag(&tag, &start, &end);
-        }
-        if let Some(tag) = inner.live_task_checked_spacing.upgrade() {
-            buffer.remove_tag(&tag, &start, &end);
-        }
-        if let Some(tag) = inner.live_math_fallback.upgrade() {
-            buffer.remove_tag(&tag, &start, &end);
-        }
+        let tags = LiveLineTagSet::from_inner(inner);
         let large_range = f1 - f0 >= LARGE_RANGE_LINE_THRESHOLD;
         {
             let st = inner.state.borrow();
-            remove_pooled_math_tags_on_range(
+            tags.clear_range(
                 buffer,
                 &start,
-                &end,
+                &end_incl_nl,
+                true,
                 large_range,
                 &st.math_w_tag_pool,
                 &st.math_vpad_tag_pool,
@@ -1412,42 +1488,16 @@ impl LivePreviewController {
         if !line_end_incl_nl.is_end() && line_end_incl_nl.char() == '\n' {
             let _ = line_end_incl_nl.forward_char();
         }
-        let hidden_tag = inner.live_hidden.upgrade();
-        let masked_tag = inner.live_masked.upgrade();
-        let blank_tag = inner.blank_line.upgrade();
+        let tags = LiveLineTagSet::from_inner(inner);
         let codeblock_tag = inner.codeblock_tag.upgrade();
         let frontmatter_tag = inner.frontmatter_tag.upgrade();
-        let bullet_sp = inner.live_bullet_spacing.upgrade();
-        let task_un_sp = inner.live_task_unchecked_spacing.upgrade();
-        let task_ck_sp = inner.live_task_checked_spacing.upgrade();
-        let math_fb_tag = inner.live_math_fallback.upgrade();
-        if let Some(ref tag) = hidden_tag {
-            buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
-        }
-        if let Some(ref tag) = masked_tag {
-            buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
-        }
-        if let Some(ref tag) = blank_tag {
-            buffer.remove_tag(tag, &line_start_iter, &line_end_incl_nl);
-        }
-        if let Some(ref tag) = bullet_sp {
-            buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
-        }
-        if let Some(ref tag) = task_un_sp {
-            buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
-        }
-        if let Some(ref tag) = task_ck_sp {
-            buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
-        }
-        if let Some(ref tag) = math_fb_tag {
-            buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
-        }
         {
             let st = inner.state.borrow();
-            remove_pooled_math_tags_on_range(
+            tags.clear_range(
                 buffer,
                 &line_start_iter,
-                &line_end_iter,
+                &line_end_incl_nl,
+                true,
                 false,
                 &st.math_w_tag_pool,
                 &st.math_vpad_tag_pool,
@@ -1455,7 +1505,7 @@ impl LivePreviewController {
         }
         if line_text.trim().is_empty() {
             apply_list_tag_to_line(buffer, &line_start_iter, &line_end_iter, None);
-            if let Some(ref btag) = blank_tag
+            if let Some(ref btag) = tags.blank
                 && line_end_incl_nl.offset() > line_start_iter.offset()
             {
                 let end_nl_off = line_end_incl_nl.offset().max(0) as usize;
@@ -1501,12 +1551,12 @@ impl LivePreviewController {
                 &line_start_iter,
                 line_start,
                 &plan,
-                hidden_tag.as_ref(),
-                masked_tag.as_ref(),
-                bullet_sp.as_ref(),
-                task_un_sp.as_ref(),
-                task_ck_sp.as_ref(),
-                math_fb_tag.as_ref(),
+                tags.hidden.as_ref(),
+                tags.masked.as_ref(),
+                tags.bullet_sp.as_ref(),
+                tags.task_un_sp.as_ref(),
+                tags.task_ck_sp.as_ref(),
+                tags.math_fb.as_ref(),
             );
             if !line_math.is_empty()
                 && let Some(ref view) = view_opt
@@ -1554,15 +1604,9 @@ impl LivePreviewController {
             .as_ref()
             .map(current_edit_column_width)
             .unwrap_or(720);
-        let hidden_tag = inner.live_hidden.upgrade();
-        let masked_tag = inner.live_masked.upgrade();
-        let blank_tag = inner.blank_line.upgrade();
+        let tags = LiveLineTagSet::from_inner(inner);
         let codeblock_tag = inner.codeblock_tag.upgrade();
         let frontmatter_tag = inner.frontmatter_tag.upgrade();
-        let bullet_sp = inner.live_bullet_spacing.upgrade();
-        let task_un_sp = inner.live_task_unchecked_spacing.upgrade();
-        let task_ck_sp = inner.live_task_checked_spacing.upgrade();
-        let math_fb_tag = inner.live_math_fallback.upgrade();
         let mut st = inner.state.borrow_mut();
         st.last_col_w = col_w;
         let LivePreviewState {
@@ -1624,7 +1668,7 @@ impl LivePreviewController {
 
             if owned {
                 list_stack.reset();
-                if let Some(ref btag) = blank_tag {
+                if let Some(ref btag) = tags.blank {
                     buffer.remove_tag(btag, &line_iter, &line_end_incl_nl);
                 }
             } else if line_end > line_start {
@@ -1643,46 +1687,38 @@ impl LivePreviewController {
                 if line_text.trim().is_empty() {
                     let _ = list_stack.feed_line(line_text.as_str(), in_protected, None);
                     apply_list_tag_to_line(buffer, &line_iter, &line_end_iter, None);
-                    if let Some(ref btag) = blank_tag {
-                        if !expanded && !in_protected && line_end_nl_off > line_start {
-                            buffer.apply_tag(btag, &line_iter, &line_end_incl_nl);
-                        } else {
-                            buffer.remove_tag(btag, &line_iter, &line_end_incl_nl);
-                        }
+                    tags.clear_range(
+                        buffer,
+                        &line_iter,
+                        &line_end_incl_nl,
+                        true,
+                        false,
+                        math_w_tag_pool,
+                        math_vpad_tag_pool,
+                    );
+                    if let Some(ref btag) = tags.blank
+                        && !expanded
+                        && !in_protected
+                        && line_end_nl_off > line_start
+                    {
+                        buffer.apply_tag(btag, &line_iter, &line_end_incl_nl);
                     }
                     if line_idx < f1 && !line_iter.forward_line() {
                         break;
                     }
                     continue;
                 }
-                if let Some(ref btag) = blank_tag {
+                if let Some(ref btag) = tags.blank {
                     buffer.remove_tag(btag, &line_iter, &line_end_incl_nl);
                 }
                 let list_info = list_stack.feed_line(line_text.as_str(), in_protected, None);
 
                 if !expanded {
-                    if let Some(ref tag) = hidden_tag {
-                        buffer.remove_tag(tag, &line_iter, &line_end_iter);
-                    }
-                    if let Some(ref tag) = masked_tag {
-                        buffer.remove_tag(tag, &line_iter, &line_end_iter);
-                    }
-                    if let Some(ref tag) = bullet_sp {
-                        buffer.remove_tag(tag, &line_iter, &line_end_iter);
-                    }
-                    if let Some(ref tag) = task_un_sp {
-                        buffer.remove_tag(tag, &line_iter, &line_end_iter);
-                    }
-                    if let Some(ref tag) = task_ck_sp {
-                        buffer.remove_tag(tag, &line_iter, &line_end_iter);
-                    }
-                    if let Some(ref tag) = math_fb_tag {
-                        buffer.remove_tag(tag, &line_iter, &line_end_iter);
-                    }
-                    remove_pooled_math_tags_on_range(
+                    tags.clear_range(
                         buffer,
                         &line_iter,
-                        &line_end_iter,
+                        &line_end_incl_nl,
+                        false,
                         false,
                         math_w_tag_pool,
                         math_vpad_tag_pool,
@@ -1700,12 +1736,12 @@ impl LivePreviewController {
                             &line_iter,
                             line_start,
                             &p,
-                            hidden_tag.as_ref(),
-                            masked_tag.as_ref(),
-                            bullet_sp.as_ref(),
-                            task_un_sp.as_ref(),
-                            task_ck_sp.as_ref(),
-                            math_fb_tag.as_ref(),
+                            tags.hidden.as_ref(),
+                            tags.masked.as_ref(),
+                            tags.bullet_sp.as_ref(),
+                            tags.task_un_sp.as_ref(),
+                            tags.task_ck_sp.as_ref(),
+                            tags.math_fb.as_ref(),
                         );
                         if !line_math.is_empty()
                             && let Some(ref view) = view_opt
@@ -1790,12 +1826,21 @@ impl LivePreviewController {
                         .is_some_and(|t| line_iter.has_tag(t));
                 let _ = list_stack.feed_line("", in_protected, None);
                 apply_list_tag_to_line(buffer, &line_iter, &line_end_iter, None);
-                if let Some(ref btag) = blank_tag {
-                    if !expanded && !in_protected && line_end_nl_off > line_start {
-                        buffer.apply_tag(btag, &line_iter, &line_end_incl_nl);
-                    } else {
-                        buffer.remove_tag(btag, &line_iter, &line_end_incl_nl);
-                    }
+                tags.clear_range(
+                    buffer,
+                    &line_iter,
+                    &line_end_incl_nl,
+                    true,
+                    false,
+                    math_w_tag_pool,
+                    math_vpad_tag_pool,
+                );
+                if let Some(ref btag) = tags.blank
+                    && !expanded
+                    && !in_protected
+                    && line_end_nl_off > line_start
+                {
+                    buffer.apply_tag(btag, &line_iter, &line_end_incl_nl);
                 }
             }
 
@@ -4863,6 +4908,203 @@ pub(crate) mod tests {
 
                 ctrl.teardown();
                 host.clear_timers();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn l17a_f05_undo_newline_inside_folded_link_never_retains_live_hidden() {
+        run_on_gtk_test_thread(
+            "l17a_f05_undo_newline_inside_folded_link_never_retains_live_hidden",
+            || {
+                let doc = "首行\n[doc](https://ab)\n";
+                let runs = kernel_runs_for_markdown("UndoLinkNl.md", doc);
+                let table = create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_enable_undo(false);
+                buffer.set_text(doc);
+                buffer.set_enable_undo(true);
+                let view = gtk4::TextView::with_buffer(&buffer);
+                let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+                let overlay = gtk4::Overlay::new();
+                overlay.set_child(Some(&scrolled));
+                let area = gtk4::DrawingArea::new();
+                overlay.add_overlay(&area);
+
+                let ctrl = LivePreviewController::new();
+                ctrl.bind(&view, &buffer, &area, &scrolled);
+                ctrl.set_runs(&runs);
+                let line1_start = buffer.iter_at_line(1).unwrap();
+                buffer.place_cursor(&line1_start);
+                ctrl.set_enabled(true);
+
+                // 在活动行 [doc](https://ab) 的 'a' 与 'b' 之间插入 '\n' 再删除 '\n'
+                let pos_between_ab = doc.chars().take_while(|_| true).count() - 3;
+                assert_eq!(
+                    buffer.text(
+                        &buffer.iter_at_offset(pos_between_ab as i32 - 1),
+                        &buffer.iter_at_offset(pos_between_ab as i32 + 1),
+                        true
+                    ),
+                    "ab"
+                );
+                let mut ins_it = buffer.iter_at_offset(pos_between_ab as i32);
+                buffer.begin_user_action();
+                buffer.insert(&mut ins_it, "\n");
+                buffer.end_user_action();
+                let mut del_s = buffer.iter_at_offset(pos_between_ab as i32);
+                let mut del_e = buffer.iter_at_offset(pos_between_ab as i32 + 1);
+                buffer.begin_user_action();
+                buffer.delete(&mut del_s, &mut del_e);
+                buffer.end_user_action();
+
+                // 光标移回第 0 行使第 1 行折叠（live_hidden 覆盖 ](https://ab)）
+                let start0 = buffer.start_iter();
+                buffer.place_cursor(&start0);
+                let hidden_tag = table.lookup("live_hidden").unwrap();
+                assert!(
+                    buffer.iter_at_offset(pos_between_ab as i32).has_tag(&hidden_tag),
+                    "folded URL char must carry live_hidden before undo"
+                );
+
+                // 按 Ctrl+Z 还原折叠链接内的 '\n'：全缓冲零 '\n' 可残留 live_hidden
+                buffer.undo();
+                let assert_no_hidden_nl = |stage: &str| {
+                    let mut it = buffer.start_iter();
+                    while !it.is_end() {
+                        if it.char() == '\n' {
+                            assert!(
+                                !it.has_tag(&hidden_tag),
+                                "F05 ({stage}): newline at offset {} must never carry live_hidden",
+                                it.offset()
+                            );
+                        }
+                        if !it.forward_char() {
+                            break;
+                        }
+                    }
+                };
+                assert_no_hidden_nl("immediately_after_undo");
+
+                // 光标移回首行并重排后仍零 '\n' 挂 live_hidden
+                buffer.place_cursor(&buffer.start_iter());
+                assert_no_hidden_nl("after_refold");
+                let l1 = buffer.iter_at_line(1).unwrap();
+                buffer.place_cursor(&l1);
+                assert_no_hidden_nl("after_unfold");
+
+                ctrl.teardown();
+            },
+        );
+    }
+
+    #[test]
+    fn l17a_f26_find_exposed_shifts_on_newline_and_quote_task_hit_test() {
+        run_on_gtk_test_thread(
+            "l17a_f26_find_exposed_shifts_on_newline_and_quote_task_hit_test",
+            || {
+                let doc = "第一行\n普通行\n> [!note] 提示\n> - [ ] 引用内任务项\n**加粗目标**\n";
+                let runs = kernel_runs_for_markdown("F26Test.md", doc);
+                let table = create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_text(doc);
+                let view = gtk4::TextView::builder()
+                    .buffer(&buffer)
+                    .wrap_mode(gtk4::WrapMode::WordChar)
+                    .hexpand(true)
+                    .vexpand(true)
+                    .build();
+                let scrolled = gtk4::ScrolledWindow::builder()
+                    .hexpand(true)
+                    .vexpand(true)
+                    .child(&view)
+                    .build();
+                let overlay = gtk4::Overlay::new();
+                overlay.set_child(Some(&scrolled));
+                let area = gtk4::DrawingArea::new();
+                area.set_can_target(false);
+                overlay.add_overlay(&area);
+
+                let ctrl = LivePreviewController::new();
+                ctrl.bind(&view, &buffer, &area, &scrolled);
+                ctrl.set_runs(&runs);
+                buffer.place_cursor(&buffer.start_iter());
+                ctrl.set_enabled(true);
+
+                let win = gtk4::Window::builder()
+                    .default_width(640)
+                    .default_height(320)
+                    .child(&overlay)
+                    .build();
+                win.present();
+                let ctx = glib::MainContext::default();
+                for _ in 0..30 {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+
+                // 1. F26(2)：Callout / 引用块内的任务复选框点击命中检测有效
+                let task_line_it = buffer.iter_at_line(3).unwrap();
+                let (ty, th) = view.line_yrange(&task_line_it);
+                let (_, wy) = view.buffer_to_window_coords(
+                    gtk4::TextWindowType::Widget,
+                    0,
+                    ty + th / 2,
+                );
+                let mut hit = None;
+                for x in (0..180).step_by(2) {
+                    if let Some(pos) = ctrl.hit_test_task_checkbox(f64::from(x), f64::from(wy)) {
+                        hit = Some(pos);
+                        break;
+                    }
+                }
+                assert!(
+                    hit.is_some(),
+                    "F26: hit_test_task_checkbox must hit task checkbox inside blockquote/callout"
+                );
+
+                // 2. F26(1)：查找展开第 4 行（**加粗目标**）后在第 0 行插入 2 个换行，关闭查找必须重新折叠平移后的第 6 行
+                let bold_off = doc[..doc.find("**加粗目标**").unwrap()].chars().count();
+                let reveal_cb = ctrl.reveal_match_callback();
+                let hidden_tag = table.lookup("live_hidden").unwrap();
+                assert!(
+                    buffer.iter_at_line(4).unwrap().has_tag(&hidden_tag),
+                    "line 4 should start folded"
+                );
+                reveal_cb(Some((bold_off, bold_off + 6)));
+                assert!(
+                    !buffer.iter_at_line(4).unwrap().has_tag(&hidden_tag),
+                    "line 4 should unfold when exposed by FindBar"
+                );
+                let mut head = buffer.start_iter();
+                buffer.insert(&mut head, "\n\n");
+                // 原第 4 行已下移至第 6 行；关闭查找应复折第 6 行而非卡死展开态
+                reveal_cb(None);
+                assert!(
+                    buffer.iter_at_line(6).unwrap().has_tag(&hidden_tag),
+                    "F26: shifted find_exposed line 6 must refold when FindBar closes"
+                );
+
+                // 再测试删除前导换行同样平移 find_exposed
+                let shifted_off = buffer.iter_at_line(6).unwrap().offset() as usize;
+                reveal_cb(Some((shifted_off, shifted_off + 6)));
+                assert!(!buffer.iter_at_line(6).unwrap().has_tag(&hidden_tag));
+                let mut del_s = buffer.start_iter();
+                let mut del_e = buffer.iter_at_offset(2);
+                buffer.delete(&mut del_s, &mut del_e);
+                reveal_cb(None);
+                assert!(
+                    buffer.iter_at_line(4).unwrap().has_tag(&hidden_tag),
+                    "F26: find_exposed shifted up after newline delete must refold cleanly"
+                );
+
+                ctrl.teardown();
                 win.close();
                 while ctx.pending() {
                     ctx.iteration(false);

@@ -138,6 +138,7 @@ pub fn merge_save_update(
     }
     edit.last_save_micros = update.save_micros;
     edit.saves += 1;
+    edit.refresh_gen = edit.refresh_gen.wrapping_add(1);
     if update.issue == DocumentIssue::None {
         edit.last_saved_at = Some(Instant::now());
         if saved_stamp.is_some() {
@@ -168,20 +169,24 @@ pub fn merge_refresh_update(
     edit_seq_before: u64,
     current_stamp: Option<DiskStamp>,
 ) -> RefreshDecision {
-    if edit.refresh_gen != refresh_gen {
+    if edit.refresh_gen != refresh_gen || edit.save_inflight {
         return RefreshDecision::Ignore;
     }
     if edit.edit_seq != edit_seq_before {
         let external_signal = update.issue != DocumentIssue::None
             || update.text.is_some()
             || update.read_only_reason != edit.read_only_reason;
-        return if external_signal && !edit.save_inflight {
+        return if external_signal {
             RefreshDecision::Reschedule
         } else {
             RefreshDecision::Ignore
         };
     }
-    if dirty_before && !edit.dirty && update.issue == DocumentIssue::Conflict {
+    if (dirty_before
+        && !edit.dirty
+        && (update.dirty || update.issue == DocumentIssue::Conflict))
+        || (update.text.is_none() && update.revision < edit.revision)
+    {
         return RefreshDecision::Ignore;
     }
     edit.read_only_reason = update.read_only_reason.clone();
@@ -924,5 +929,105 @@ mod tests {
         while ctx.pending() {
             ctx.iteration(false);
         }
+    }
+
+    #[test]
+    fn l17a_f17_save_and_refresh_concurrent_race_ignored() {
+        let stamp_old = Some(DiskStamp {
+            len: 10,
+            modified_nanos: 100,
+            ctime_nanos: 100,
+            ino: 1,
+            mode: 0o644,
+        });
+        let stamp_new = Some(DiskStamp {
+            len: 12,
+            modified_nanos: 200,
+            ctime_nanos: 200,
+            ino: 1,
+            mode: 0o644,
+        });
+
+        let mut edit = EditState::new("race.md");
+        edit.session_bound = true;
+        edit.dirty = true;
+        edit.edit_seq = 5;
+        edit.revision = 5;
+        edit.disk_stamp = stamp_old;
+        let gen_before_save = edit.refresh_gen;
+
+        // 1. 并发保存先完成：推进 refresh_gen、清 dirty、更新 revision 与 disk_stamp
+        let save_upd = DocumentUpdate {
+            dirty: false,
+            revision: 6,
+            issue: DocumentIssue::None,
+            message: String::new(),
+            read_only_reason: None,
+            copy_path: None,
+            text: None,
+            persistence: DocumentPersistence::Persisted,
+            save_micros: 42,
+        };
+        assert!(merge_save_update(&mut edit, &save_upd, 5, stamp_new));
+        assert!(!edit.dirty);
+        assert_eq!(edit.revision, 6);
+        assert_eq!(edit.disk_stamp, stamp_new);
+        assert_eq!(edit.refresh_gen, gen_before_save.wrapping_add(1));
+
+        // 迟到的旧刷新回包（携带旧 refresh_gen）必须被忽略
+        let stale_refresh = DocumentUpdate {
+            dirty: true,
+            revision: 5,
+            issue: DocumentIssue::None,
+            message: String::new(),
+            read_only_reason: None,
+            copy_path: None,
+            text: None,
+            persistence: DocumentPersistence::Unsaved,
+            save_micros: 0,
+        };
+        assert_eq!(
+            merge_refresh_update(&mut edit, &stale_refresh, true, gen_before_save, 5, stamp_old),
+            RefreshDecision::Ignore
+        );
+        assert!(!edit.dirty);
+        assert_eq!(edit.revision, 6);
+        assert_eq!(edit.disk_stamp, stamp_new);
+
+        // 2. 即使 refresh_gen 一致，只要 save_inflight 为真也必须忽略刷新回包
+        let cur_gen = edit.refresh_gen;
+        edit.save_inflight = true;
+        assert_eq!(
+            merge_refresh_update(&mut edit, &stale_refresh, false, cur_gen, 5, stamp_old),
+            RefreshDecision::Ignore
+        );
+        edit.save_inflight = false;
+
+        // 3. dirty_before && !edit.dirty && update.dirty 即使 refresh_gen 一致也必须忽略
+        assert_eq!(
+            merge_refresh_update(&mut edit, &stale_refresh, true, cur_gen, 5, stamp_old),
+            RefreshDecision::Ignore
+        );
+        assert!(!edit.dirty);
+        assert_eq!(edit.revision, 6);
+
+        // 4. update.text.is_none() && update.revision < edit.revision 必须忽略，防止倒退 revision
+        let older_clean = DocumentUpdate {
+            dirty: false,
+            revision: 5,
+            issue: DocumentIssue::None,
+            message: String::new(),
+            read_only_reason: None,
+            copy_path: None,
+            text: None,
+            persistence: DocumentPersistence::Persisted,
+            save_micros: 0,
+        };
+        assert_eq!(
+            merge_refresh_update(&mut edit, &older_clean, false, cur_gen, 5, stamp_old),
+            RefreshDecision::Ignore
+        );
+        assert_eq!(edit.revision, 6);
+        assert_eq!(edit.disk_stamp, stamp_new);
     }
 }

@@ -226,8 +226,19 @@ pub fn task_toggle_at(text: &str, caret_char: usize) -> Option<(usize, usize, St
     }
 
     let line = &text[line_start_byte..line_end_byte];
-    let indent = line.len() - line.trim_start().len();
-    let rest = &line[indent..];
+    // 跳过前导空白与嵌套 `>` 引用前缀（兼容引用块与 Callout 内的任务复选框）。
+    let mut prefix_bytes = 0usize;
+    loop {
+        let rest_ws = &line[prefix_bytes..];
+        let ws = rest_ws.len() - rest_ws.trim_start().len();
+        prefix_bytes += ws;
+        if line[prefix_bytes..].starts_with('>') {
+            prefix_bytes += 1;
+        } else {
+            break;
+        }
+    }
+    let rest = &line[prefix_bytes..];
     // 仅识别行首标记（兼容 - / * / +），避免误改正文中的字面量。
     let bullet = rest.as_bytes().first().copied()?;
     if !matches!(bullet, b'-' | b'*' | b'+') {
@@ -253,7 +264,7 @@ pub fn task_toggle_at(text: &str, caret_char: usize) -> Option<(usize, usize, St
     } else {
         return None;
     };
-    let start = line_start_char + line[..indent].chars().count();
+    let start = line_start_char + line[..prefix_bytes].chars().count();
     let end = start + 1 + spaces + box_len;
     let replacement = format!(
         "{}{}{}{}",
@@ -406,6 +417,40 @@ mod tests {
         assert_eq!(
             normalize_line_endings("a\r\nb\r\n😀\rc\r\n"),
             "a\nb\n😀\nc\n"
+        );
+    }
+
+    #[test]
+    fn l17a_f26_task_toggle_supports_blockquote_and_callout_prefixes() {
+        let doc = "> [!todo] Callout\n> - [ ] 一级引用任务\n> > * [x] 嵌套引用任务\n  > + [ ] 缩进引用任务\n";
+        let l1 = doc.find("一级引用任务").unwrap();
+        let l1_char = doc[..l1].chars().count();
+        assert_eq!(
+            task_toggle_at(doc, l1_char),
+            Some((20, 26, "- [x] ".into()))
+        );
+        assert_eq!(
+            task_checkbox_char_toggle_at(doc, l1_char),
+            Some((23, 24, "x"))
+        );
+
+        let l2 = doc.find("嵌套引用任务").unwrap();
+        let l2_char = doc[..l2].chars().count();
+        let (s2, e2, rep2) = task_toggle_at(doc, l2_char).unwrap();
+        assert_eq!(rep2, "* [ ] ");
+        let toggled_l2: String = doc
+            .chars()
+            .take(s2)
+            .chain(rep2.chars())
+            .chain(doc.chars().skip(e2))
+            .collect();
+        assert!(toggled_l2.contains("> > * [ ] 嵌套引用任务"));
+
+        let l3 = doc.find("缩进引用任务").unwrap();
+        let l3_char = doc[..l3].chars().count();
+        assert_eq!(
+            task_toggle_at(doc, l3_char).map(|(_, _, r)| r),
+            Some("+ [x] ".into())
         );
     }
 }
