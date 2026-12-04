@@ -527,6 +527,7 @@ impl WindowInner {
         } else {
             paths.to_vec()
         };
+        self.flush_inline_editors_for_paths(&targets, false);
         let mut to_close = Vec::new();
         let mut to_refresh = Vec::new();
         {
@@ -540,6 +541,7 @@ impl WindowInner {
                     to_refresh.push(rel);
                 } else if close_clean_missing
                     && !tab.edit_state.borrow().dirty
+                    && !(tab.editing && tab.live_preview_blocks.is_inline_editing())
                     && tab.session.as_ref().is_some_and(|s| {
                         s.persistence() == hortus_ffi::DocumentPersistence::Persisted
                     })

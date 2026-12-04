@@ -179,11 +179,11 @@ impl WindowInner {
         notice.set_reveal_child(true);
     }
 
-    pub fn save_temp_for(&self, vault_root: &str, rel: &str) -> PathBuf {
+    pub fn save_temp_for(&self, vault_root: &str, rel: &str) -> Result<PathBuf, String> {
         resolve_save_temp_for(&self.state.borrow().temp_dir, vault_root, rel)
     }
 
-    pub fn save_temp_info(&self, vault_root: &str, rel: &str) -> (PathBuf, bool) {
+    pub fn save_temp_info(&self, vault_root: &str, rel: &str) -> Result<(PathBuf, bool), String> {
         resolve_save_temp(&self.state.borrow().temp_dir, vault_root, rel)
     }
 
@@ -222,7 +222,19 @@ impl WindowInner {
                 vault_root,
             )
         };
-        let (save_temp, same_volume) = self.save_temp_info(&vault_root, path);
+        let (save_temp, same_volume) = match self.save_temp_info(&vault_root, path) {
+            Ok(info) => info,
+            Err(reason) => {
+                let update = session.failed_save(reason);
+                {
+                    let mut edit = edit_state.borrow_mut();
+                    apply_session_update_to_edit(&mut edit, &update);
+                }
+                self.update_tab_notice(path);
+                self.update_tab_title(path);
+                return;
+            }
+        };
         let (saved_text, saved_seq) = {
             let mut edit = edit_state.borrow_mut();
             if edit.save_inflight {
@@ -371,7 +383,7 @@ impl WindowInner {
         }
     }
 
-    fn path_for_page(&self, page: &adw::TabPage) -> Option<String> {
+    pub(super) fn path_for_page(&self, page: &adw::TabPage) -> Option<String> {
         self.state
             .borrow()
             .tabs
@@ -415,25 +427,29 @@ impl WindowInner {
         if let Some(blk) = active_inline_blocks {
             blk.commit_and_close_inline_editors(false);
         }
-        let (tab_id, vault_open_gen, session, edit_state, edit_view, tab_vault_root) = {
+        let tab_info = {
             let st = self.state.borrow();
-            let Some(tab) = st.tabs.get(&path) else {
-                self.tab_view.close_page_finish(&page, true);
-                return;
-            };
-            let root = if !tab.vault_root.is_empty() {
-                tab.vault_root.clone()
-            } else {
-                st.vault_root().unwrap_or_default()
-            };
-            (
-                tab.tab_id,
-                st.vault_open_gen,
-                tab.session.clone(),
-                tab.edit_state.clone(),
-                tab.edit_view.clone(),
-                root,
-            )
+            st.tabs.get(&path).map(|tab| {
+                let root = if !tab.vault_root.is_empty() {
+                    tab.vault_root.clone()
+                } else {
+                    st.vault_root().unwrap_or_default()
+                };
+                (
+                    tab.tab_id,
+                    st.vault_open_gen,
+                    tab.session.clone(),
+                    tab.edit_state.clone(),
+                    tab.edit_view.clone(),
+                    root,
+                )
+            })
+        };
+        let Some((tab_id, vault_open_gen, session, edit_state, edit_view, tab_vault_root)) =
+            tab_info
+        else {
+            self.tab_view.close_page_finish(&page, true);
+            return;
         };
         let needs_protection = session
             .as_ref()
@@ -470,15 +486,20 @@ impl WindowInner {
                 win.state.borrow().vault_root().unwrap_or_default()
             };
             let temp = if vault_root.is_empty() {
-                std::env::temp_dir()
+                Ok(std::env::temp_dir())
             } else {
                 win.save_temp_for(&vault_root, &path_bg)
             };
-            let temp = temp.to_string_lossy().into_owned();
-            let fallback = Arc::clone(&session);
-            let update = gio::spawn_blocking(move || session.prepare_close(temp, true))
-                .await
-                .unwrap_or_else(|_| fallback.failed_save("document.save_failed".into()));
+            let update = match temp {
+                Ok(dir) => {
+                    let temp = dir.to_string_lossy().into_owned();
+                    let fallback = Arc::clone(&session);
+                    gio::spawn_blocking(move || session.prepare_close(temp, true))
+                        .await
+                        .unwrap_or_else(|_| fallback.failed_save("document.save_failed".into()))
+                }
+                Err(reason) => session.failed_save(reason),
+            };
             let Some(win) = weak.upgrade() else { return };
             let Some((path_now, view_now)) = win
                 .state

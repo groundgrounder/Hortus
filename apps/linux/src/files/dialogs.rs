@@ -245,7 +245,7 @@ pub fn prompt_rename(
             ) else {
                 return;
             };
-            let name = entry.text().to_string();
+            let name = entry.text().trim().to_string();
             let new_path = if parent.is_empty() {
                 name.clone()
             } else {
@@ -253,7 +253,7 @@ pub fn prompt_rename(
             };
             generation.set(generation.get() + 1);
             let my_generation = generation.get();
-            if name.trim().is_empty() {
+            if name.is_empty() {
                 preview.set_label(tr(Key::ErrNameEmpty));
                 return;
             }
@@ -332,8 +332,8 @@ pub fn prompt_rename(
             ) else {
                 return;
             };
-            let name = entry_done.text().to_string();
-            if name.trim().is_empty() || name == current_name {
+            let name = entry_done.text().trim().to_string();
+            if name.is_empty() || name == current_name {
                 return;
             }
             confirm_btn.set_sensitive(false);

@@ -241,7 +241,7 @@ impl WindowState {
             layout_save_source: None,
             #[cfg(feature = "automation")]
             automation_triggered: false,
-            temp_dir: crate::files::operations::prepare_edit_temp_dir(),
+            temp_dir: crate::files::operations::default_edit_temp_candidate(),
             last_toast: None,
             files_busy: false,
             pending_file_changes: Vec::new(),

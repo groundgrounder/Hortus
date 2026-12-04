@@ -97,6 +97,9 @@ impl WindowInner {
                 let (Some(view), Some(buf)) = (weak_view.upgrade(), weak_buf.upgrade()) else {
                     return glib::Propagation::Proceed;
                 };
+                if !view.has_focus() {
+                    return glib::Propagation::Proceed;
+                }
                 let preedit_active = edit_key.borrow().preedit_active;
                 if !should_continue_list_on_key(
                     keyval,
@@ -538,20 +541,26 @@ impl WindowInner {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastNoNoteOpen));
             return;
         };
-        let (editing, find, edit_view, edit_buffer, reading) = {
+        let (editing, find, edit_view, edit_buffer, reading, active_inline_blocks) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(&path) else {
                 return;
             };
+            let blk = (tab.editing && tab.live_preview_blocks.is_inline_editing())
+                .then(|| tab.live_preview_blocks.clone());
             (
                 tab.editing,
                 tab.find.clone(),
                 tab.edit_view.clone(),
                 tab.edit_buffer.clone(),
                 tab.reading.clone(),
+                blk,
             )
         };
         if editing {
+            if let Some(blk) = active_inline_blocks {
+                blk.commit_and_close_inline_editors(false);
+            }
             let can_edit = edit_view.is_editable();
             find.bind(&edit_view, &edit_buffer, can_edit);
             find.open(replace && can_edit);
