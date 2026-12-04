@@ -5,7 +5,7 @@
 //! L16 编辑态原生代码块卡片原位编辑与实时词法高亮全套专项非跳过单测（覆盖 A2 ①–⑥）。
 
 use crate::core::Utf16Mapper;
-use crate::editor::code_block_editor::FencedCodeModel;
+use crate::editor::code_block_editor::{CodeBlockKeyAction, FencedCodeModel};
 use crate::editor::findbar::FindBar;
 use crate::editor::live_preview::{LivePreviewController, tests::run_on_gtk_test_thread};
 use crate::editor::live_preview_blocks::{
@@ -1082,6 +1082,260 @@ fn code_block_editor_06_long_doc_scroll_stability_and_gtk4_safety_invariants() {
                     "CodeBlockCard[{idx}] leaked reference cycle after teardown"
                 );
             }
+        },
+    );
+}
+
+#[test]
+fn l17a_f06_code_redo_external_discard_reset_and_idle_sync_undo_consistent() {
+    run_on_gtk_test_thread(
+        "l17a_f06_code_redo_external_discard_reset_and_idle_sync_undo_consistent",
+        || {
+            let doc = "# 代码 F06\n\n```rust\nlet v = 0;\n```\n\n尾段。\n";
+            let h = CodeBlockHarness::new("f06-code.md", doc, true);
+
+            // 1. 外层可 redo 与不可 redo 两种情况下，存在本地草稿按 RedoExternal 均必须保留编辑态与草稿
+            let mut head = h.buffer.start_iter();
+            h.buffer.begin_user_action();
+            h.buffer.insert(&mut head, "P");
+            h.buffer.end_user_action();
+            h.buffer.undo();
+            assert!(h.buffer.can_redo());
+
+            assert!(h.blocks.activate_code_block_by_index(0, Some(0)));
+            let tv = h.blocks.active_code_text_view().unwrap();
+            tv.buffer().insert_at_cursor("// unsaved_draft\n");
+            assert!(h.blocks.dispatch_code_key_for_test(CodeBlockKeyAction::RedoExternal));
+            pump_gtk(20);
+            assert!(h.blocks.is_code_editing(), "F06: RedoExternal must not close code editor with draft");
+            assert!(tv.buffer().text(&tv.buffer().start_iter(), &tv.buffer().end_iter(), true).contains("// unsaved_draft\n"));
+
+            // 2. close_code_editor_inner(..., false, ...) 丢弃本地改动时必须把卡片文本复位回 synced_body
+            h.blocks.discard_active_code_editor_for_test();
+            pump_gtk(20);
+            assert!(!h.blocks.is_code_editing());
+            assert_eq!(
+                h.blocks.code_editors()[0].current_code(),
+                "let v = 0;",
+                "F06: discarding local code draft must reset card buffer back to synced_body"
+            );
+            assert_eq!(h.full_text(), doc);
+
+            // 3. code_idle_sync 后本地 Ctrl+Z 退回再按 Esc：必须通过撤销外层步数回退，不把旧文重复压入外层撤销栈
+            let h2 = CodeBlockHarness::new("f06-code-idle-esc.md", doc, true);
+            assert!(!h2.buffer.can_undo());
+            assert!(h2.blocks.activate_code_block_by_index(0, Some(0)));
+            let tv2 = h2.blocks.active_code_text_view().unwrap();
+            tv2.buffer().begin_user_action();
+            tv2.buffer().insert_at_cursor("// idle_synced\n");
+            tv2.buffer().end_user_action();
+            pump_gtk_ms(1350);
+            assert!(h2.full_text().contains("// idle_synced\n"));
+            assert!(h2.buffer.can_undo());
+
+            // 本地撤销退回原正文，再按 Esc 退出
+            assert!(tv2.buffer().can_undo());
+            tv2.buffer().undo();
+            assert_eq!(h2.blocks.active_code_editor().unwrap().current_code(), "let v = 0;");
+            assert!(h2.blocks.dispatch_code_key_for_test(CodeBlockKeyAction::Escape));
+            pump_gtk(30);
+            assert_eq!(h2.full_text(), doc);
+            assert!(
+                !h2.buffer.can_undo(),
+                "F06: Esc after local undo of code_idle_sync must undo outer step rather than pushing duplicate edit"
+            );
+
+            // 4. code_idle_sync 后本地 Ctrl+Z 退回再按 UndoExternal：对齐外层后直接撤销进入代码块前的上一步
+            let h3 = CodeBlockHarness::new("f06-code-idle-undoext.md", doc, true);
+            let mut top = h3.buffer.start_iter();
+            h3.buffer.begin_user_action();
+            h3.buffer.insert(&mut top, "PREFIX ");
+            h3.buffer.end_user_action();
+            assert!(h3.full_text().starts_with("PREFIX "));
+            h3.refresh_blocks(true);
+
+            assert!(h3.blocks.activate_code_block_by_index(0, Some(0)));
+            let tv3 = h3.blocks.active_code_text_view().unwrap();
+            tv3.buffer().begin_user_action();
+            tv3.buffer().insert_at_cursor("// synced_step\n");
+            tv3.buffer().end_user_action();
+            pump_gtk_ms(1350);
+            assert!(h3.full_text().contains("// synced_step\n"));
+
+            // 第 1 次本地 Ctrl+Z 退回卡内改动
+            tv3.buffer().undo();
+            assert!(!tv3.buffer().can_undo());
+            // 第 2 次 Ctrl+Z 走 UndoExternal：应直接撤销进入前的 "PREFIX " 一步，不丢步不滞留
+            assert!(h3.blocks.dispatch_code_key_for_test(CodeBlockKeyAction::UndoExternal));
+            pump_gtk(30);
+            assert_eq!(
+                h3.full_text(),
+                doc,
+                "F06: UndoExternal after local undo of idle-synced code must cleanly undo prior outer step"
+            );
+
+            h.teardown_all();
+            h2.teardown_all();
+            h3.teardown_all();
+        },
+    );
+}
+
+#[test]
+fn l17a_f12_code_ime_preedit_end_reschedules_idle_sync() {
+    run_on_gtk_test_thread("l17a_f12_code_ime_preedit_end_reschedules_idle_sync", || {
+        let doc = "# 代码 IME 重调度\n\n```rust\nlet x = 1;\n```\n";
+        let h = CodeBlockHarness::new("f12-code-ime.md", doc, true);
+        assert!(h.blocks.activate_code_block_by_index(0, Some(0)));
+        let ed = h.blocks.active_code_editor().unwrap();
+        let tv = h.blocks.active_code_text_view().unwrap();
+
+        // 在 preedit 活动期间修改代码并跨过 1.2s 空闲定时器：应被跳过并记录待同步标记
+        ed.set_preedit_active_for_test(true);
+        tv.buffer().insert_at_cursor("// ime_pending\n");
+        pump_gtk_ms(1350);
+        assert!(
+            !h.full_text().contains("// ime_pending\n"),
+            "F12: code idle sync must skip while IME preedit is active"
+        );
+
+        // preedit 归空后立即补挂空闲同步并在 1.2s 后自动写回外层缓冲且保持原位编辑态
+        ed.set_preedit_active_for_test(false);
+        pump_gtk_ms(1350);
+        assert!(
+            h.full_text().contains("// ime_pending\n"),
+            "F12: ending code IME preedit must reschedule idle sync and flush pending draft"
+        );
+        assert!(
+            h.session.snapshot().unwrap().text.contains("// ime_pending\n"),
+            "F12: rescheduled code idle sync must reach DocumentSession"
+        );
+        assert!(h.blocks.is_code_editing());
+
+        // 若文本未变更，IME 取消不应产生多余外层写入
+        let rev_before = h.session.snapshot().unwrap().revision;
+        ed.set_preedit_active_for_test(true);
+        ed.set_preedit_active_for_test(false);
+        pump_gtk_ms(1350);
+        assert_eq!(h.session.snapshot().unwrap().revision, rev_before);
+
+        h.teardown_all();
+    });
+}
+
+#[test]
+fn l17a_f13_discarding_unrelated_block_preserves_active_focus_and_ime() {
+    run_on_gtk_test_thread(
+        "l17a_f13_discarding_unrelated_block_preserves_active_focus_and_ime",
+        || {
+            let h = CodeBlockHarness::new("f13-multi-card.md", SAMPLE_CODE_DOC, true);
+            assert_eq!(h.blocks.code_editors().len(), 2);
+
+            // 在第 0 张代码卡内激活原位编辑，定位光标并置 IME 预编辑态
+            assert!(h.blocks.activate_code_block_by_index(0, Some(7)));
+            pump_gtk(30);
+            let tv0 = h.blocks.active_code_text_view().unwrap();
+            let ed0 = h.blocks.active_code_editor().unwrap();
+            assert!(tv0.has_focus(), "active code editor must have focus before theme switch");
+            ed0.set_preedit_active_for_test(true);
+            let parent_before = tv0.ancestor(gtk4::TextView::static_type());
+            assert!(parent_before.is_some());
+
+            // 1. 切换深/浅主题刷新：第 1 张无关代码卡 fingerprint 变化被淘汰重建，
+            //    严禁卸载共享 GtkTextViewChild 导致第 0 张活动卡失焦或中断 IME！
+            h.refresh_blocks(false);
+            pump_gtk_ms(80);
+
+            assert!(
+                h.blocks.is_code_editing(),
+                "F13: discarding unrelated card on theme switch must not exit active code editor"
+            );
+            assert!(
+                tv0.parent().is_some() && tv0.is_ancestor(&h.view),
+                "F13: active code TextView must remain mounted inside edit_view"
+            );
+            assert!(
+                tv0.has_focus(),
+                "F13: active code TextView must retain keyboard focus across unrelated block discard"
+            );
+            assert_eq!(
+                tv0.buffer().iter_at_mark(&tv0.buffer().get_insert()).offset(),
+                7,
+                "F13: cursor offset inside active code editor must stay unchanged"
+            );
+            assert!(
+                ed0.is_preedit_active(),
+                "F13: IME preedit state must remain intact across unrelated block discard"
+            );
+
+            // 2. 删除后续无关代码块后再次刷新：活动卡仍保持完整焦点、光标与 IME
+            let full = h.full_text();
+            let py_pos = full.find("~~~python").unwrap();
+            let del_char = full[..py_pos].chars().count() as i32;
+            let mut s = h.buffer.iter_at_offset(del_char);
+            let mut e = h.buffer.end_iter();
+            h.buffer.delete(&mut s, &mut e);
+            pump_gtk(30);
+            h.refresh_blocks(false);
+            pump_gtk_ms(80);
+
+            assert!(h.blocks.is_code_editing());
+            assert!(tv0.has_focus(), "F13: deleting unrelated trailing block must preserve active focus");
+            assert_eq!(tv0.buffer().iter_at_mark(&tv0.buffer().get_insert()).offset(), 7);
+            assert!(ed0.is_preedit_active());
+
+            h.teardown_all();
+        },
+    );
+}
+
+#[test]
+fn l17a_f14_clearing_code_body_stays_in_inline_editing_across_idle_sync() {
+    run_on_gtk_test_thread(
+        "l17a_f14_clearing_code_body_stays_in_inline_editing_across_idle_sync",
+        || {
+            let doc = "# 空围栏回归\n\n```rust\nlet x = 1;\n```\n\n尾段。\n";
+            let h = CodeBlockHarness::new("f14-empty-fence.md", doc, true);
+            assert!(h.blocks.activate_code_block_by_index(0, Some(0)));
+            let tv = h.blocks.active_code_text_view().unwrap();
+
+            // 1. 清空正文并保持焦点跨过 1.2s 空闲写回与后台重新准备
+            tv.buffer().set_text("");
+            pump_gtk_ms(1350);
+            assert!(
+                h.full_text().contains("```rust\n```"),
+                "idle sync should write empty fenced block while preserving fences"
+            );
+            h.refresh_blocks(true);
+            pump_gtk_ms(60);
+
+            assert!(
+                h.blocks.is_code_editing(),
+                "F14: clearing code body and refreshing after idle sync must NOT exit inline editing"
+            );
+            assert!(tv.is_editable() && tv.has_focus());
+
+            // 继续键入新代码并提交，确保写回正确
+            tv.buffer().insert_at_cursor("let recovered = 99;");
+            assert!(h.blocks.dispatch_code_key_for_test(CodeBlockKeyAction::Escape));
+            pump_gtk(30);
+            assert!(h.full_text().contains("```rust\nlet recovered = 99;\n```"));
+
+            // 2. 删除围栏本身（源码模式）仍必须正常卸载卡片、不保留幽灵块
+            h.refresh_blocks(true);
+            assert_eq!(h.blocks.code_editors().len(), 1);
+            let mut s = h.buffer.iter_at_line(2).unwrap();
+            let mut e = h.buffer.iter_at_line(5).unwrap();
+            h.buffer.delete(&mut s, &mut e);
+            pump_gtk(30);
+            h.refresh_blocks(true);
+            assert_eq!(
+                h.blocks.code_editors().len(),
+                0,
+                "F14: deleting fences themselves must cleanly unmount the code block card"
+            );
+
+            h.teardown_all();
         },
     );
 }

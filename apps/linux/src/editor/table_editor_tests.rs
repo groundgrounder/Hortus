@@ -947,3 +947,263 @@ fn table_editor_07_gtk4_safety_invariants_and_zero_ref_cycles_after_teardown() {
         );
     });
 }
+
+#[test]
+fn l17a_f01_table_external_edit_deactivate_no_reentrant_panic() {
+    run_on_gtk_test_thread(
+        "l17a_f01_table_external_edit_deactivate_no_reentrant_panic",
+        || {
+            let h = TableHarness::new("f01-table-reentry.md", SAMPLE_TABLE_DOC, false);
+            assert!(h.blocks.activate_table_cell_by_table_index(0, 1, 0));
+            pump_gtk(30);
+            let tv = h.blocks.active_table_card().unwrap().active_text_view().unwrap();
+            assert!(tv.has_focus(), "table cell editor should hold focus before external edit");
+
+            // 外层缓冲直接改写表格所在行（模拟 FindBar Replace / 外部写入触发 on_buffer_lines_edited）
+            let tbl_snap = h.blocks.debug_snapshots()[0].clone();
+            let mut s = h.buffer.iter_at_line(tbl_snap.first_line as i32).unwrap();
+            let mut e = s;
+            let _ = e.forward_to_line_end();
+            h.buffer.begin_user_action();
+            h.buffer.delete(&mut s, &mut e);
+            h.buffer.insert(&mut s, "| 改写表头 | 说明 | 数值 |");
+            h.buffer.end_user_action();
+            pump_gtk(40);
+
+            assert!(
+                h.blocks.active_table_cell().is_none(),
+                "F01: external edit touching table must cleanly exit cell session without BorrowMutError"
+            );
+            assert!(!h.blocks.debug_snapshots()[0].folded);
+            assert!(h.buffer_text().contains("| 改写表头 | 说明 | 数值 |"));
+
+            h.teardown_all();
+        },
+    );
+}
+
+#[test]
+fn l17a_f02_table_context_menu_replace_teardown_and_discard_no_panic() {
+    run_on_gtk_test_thread(
+        "l17a_f02_table_context_menu_replace_teardown_and_discard_no_panic",
+        || {
+            // 1. 右键菜单可见时再次右键替换另一单元格，随后在菜单可见时直接 teardown()
+            let h = TableHarness::new("f02-ctx-menu.md", SAMPLE_TABLE_DOC, false);
+            let pop1 = h
+                .blocks
+                .open_table_context_menu_for_test(0, 1, 0)
+                .expect("first context menu popover");
+            pump_gtk(30);
+            assert!(pop1.is_visible());
+
+            let pop2 = h
+                .blocks
+                .open_table_context_menu_for_test(0, 1, 1)
+                .expect("second context menu popover replacing first");
+            pump_gtk(30);
+            assert!(!pop1.is_visible());
+            assert!(pop2.is_visible());
+            assert_eq!(h.blocks.active_table_cell(), Some((1, 1)));
+
+            // 菜单仍可见时直接 teardown()：严禁 BorrowMutError panic 或残留 parent
+            h.teardown_all();
+            pump_gtk(30);
+            assert!(!pop2.is_visible());
+            assert!(pop2.parent().is_none());
+
+            // 2. 右键菜单可见时外层编辑触及表格（on_buffer_lines_edited）：同样安全卸载零 panic
+            let h2 = TableHarness::new("f02-ctx-edit.md", SAMPLE_TABLE_DOC, false);
+            let pop3 = h2
+                .blocks
+                .open_table_context_menu_for_test(0, 1, 0)
+                .expect("third context menu popover");
+            pump_gtk(30);
+            assert!(pop3.is_visible());
+            let tbl_line = h2.blocks.debug_snapshots()[0].first_line;
+            let mut it = h2.buffer.iter_at_line(tbl_line as i32).unwrap();
+            h2.buffer.insert(&mut it, " ");
+            pump_gtk(30);
+            assert!(!pop3.is_visible());
+            assert!(pop3.parent().is_none());
+            assert!(h2.blocks.active_table_cell().is_none());
+
+            h2.teardown_all();
+        },
+    );
+}
+
+#[test]
+fn l17a_f06_table_redo_external_preserves_draft() {
+    run_on_gtk_test_thread("l17a_f06_table_redo_external_preserves_draft", || {
+        let h = TableHarness::new("f06-table-redo.md", SAMPLE_TABLE_DOC, false);
+
+        // 先构造外层存在可 redo 步，随后进入表格单元格输入未提交草稿
+        let mut head = h.buffer.start_iter();
+        h.buffer.begin_user_action();
+        h.buffer.insert(&mut head, "X");
+        h.buffer.end_user_action();
+        h.buffer.undo();
+        assert!(h.buffer.can_redo());
+
+        assert!(h.blocks.activate_table_cell_by_table_index(0, 1, 0));
+        pump_gtk(20);
+        h.set_active_cell_text("未提交草稿");
+        assert!(h.blocks.dispatch_table_key_for_test(TableCellKeyAction::RedoExternal));
+        pump_gtk(20);
+        assert_eq!(
+            h.blocks.active_table_cell(),
+            Some((1, 0)),
+            "F06: RedoExternal with uncommitted table draft must keep editing active"
+        );
+        assert_eq!(
+            h.blocks.active_table_card().unwrap().current_draft(),
+            Some((1, 0, "未提交草稿".to_string())),
+            "F06: RedoExternal must preserve uncommitted cell draft"
+        );
+
+        // 提交后再测试外层 !can_redo() 时按 RedoExternal 同样保留编辑态
+        assert!(h.blocks.dispatch_table_key_for_test(TableCellKeyAction::TabForward));
+        pump_gtk(20);
+        assert!(!h.buffer.can_redo());
+        assert!(h.blocks.dispatch_table_key_for_test(TableCellKeyAction::RedoExternal));
+        pump_gtk(20);
+        assert_eq!(
+            h.blocks.active_table_cell(),
+            Some((1, 1)),
+            "F06: RedoExternal when outer !can_redo() must keep cell editing active"
+        );
+
+        h.teardown_all();
+    });
+}
+
+#[test]
+fn l17a_f09_irregular_extra_columns_lossless_edit_and_single_step_undo_redo() {
+    // 1. 纯模型校验：超额列自动扩充对齐、保留管道转义与 CRLF
+    let crlf_irregular = "| A | B |\r\n| --- | ---: |\r\n| 1 | 2 | extra1 | extra2 \\| pipe |\r\n| 3 | 4 |\r\n";
+    let mut model = TableEditorModel::parse(crlf_irregular).expect("must parse irregular GFM table");
+    assert_eq!(model.col_count(), 4);
+    assert_eq!(
+        model.alignments,
+        vec![
+            TableAlign::Left,
+            TableAlign::Right,
+            TableAlign::Left,
+            TableAlign::Left
+        ]
+    );
+    assert_eq!(model.cell(1, 2), "extra1");
+    assert_eq!(model.cell(1, 3), "extra2 \\| pipe");
+    assert!(model.set_cell(2, 0, "30"));
+    let serialized = model.serialize();
+    assert!(serialized.contains("\r\n"));
+    assert!(serialized.contains("extra1"));
+    assert!(serialized.contains("extra2 \\| pipe"));
+    assert!(serialized.contains("30"));
+    let reparsed = TableEditorModel::parse(&serialized).unwrap();
+    assert_eq!(reparsed.col_count(), 4);
+    assert_eq!(reparsed.cell(1, 2), "extra1");
+    assert_eq!(reparsed.cell(1, 3), "extra2 \\| pipe");
+    assert_eq!(reparsed.cell(2, 0), "30");
+
+    // 2. GTK4 端到端往返：超列编辑写回 + 单步 Ctrl+Z / Ctrl+Shift+Z 无损还原（A4）
+    run_on_gtk_test_thread(
+        "l17a_f09_irregular_extra_columns_lossless_edit_and_single_step_undo_redo",
+        || {
+            let doc = "# 超列表格\n\n| A | B |\n| --- | --- |\n| 1 | 2 | extra1 | extra2 \\| pipe |\n| 3 | 4 |\n\n尾段。\n";
+            let h = TableHarness::new("f09-irregular.md", doc, false);
+            assert!(h.blocks.activate_table_cell_by_table_index(0, 1, 0));
+            pump_gtk(30);
+            let card = h.blocks.active_table_card().unwrap();
+            assert_eq!(
+                card.row_col_counts().1,
+                4,
+                "F09: irregular table must expand editor card grid to max_cols=4"
+            );
+
+            h.set_active_cell_text("10");
+            assert!(h.blocks.dispatch_table_key_for_test(TableCellKeyAction::Escape));
+            pump_gtk(30);
+
+            let after_edit = h.buffer_text();
+            assert!(after_edit.contains("10"));
+            assert!(after_edit.contains("extra1"));
+            assert!(after_edit.contains("extra2 \\| pipe"));
+            assert_eq!(h.session.snapshot().unwrap().text, after_edit);
+
+            // 单步撤销回到精确原始不规则表格
+            assert!(h.buffer.can_undo());
+            h.buffer.undo();
+            pump_gtk(30);
+            assert_eq!(h.buffer_text(), doc);
+            assert_eq!(h.session.snapshot().unwrap().text, doc);
+
+            // 单步重做恢复无损 4 列表格
+            assert!(h.buffer.can_redo());
+            h.buffer.redo();
+            pump_gtk(30);
+            assert_eq!(h.buffer_text(), after_edit);
+            assert_eq!(h.session.snapshot().unwrap().text, after_edit);
+
+            h.teardown_all();
+        },
+    );
+}
+
+#[test]
+fn l17a_f12_table_idle_sync_and_ime_preedit_reschedule() {
+    run_on_gtk_test_thread("l17a_f12_table_idle_sync_and_ime_preedit_reschedule", || {
+        let h = TableHarness::new("f12-table-idle.md", SAMPLE_TABLE_DOC, false);
+        assert!(h.blocks.activate_table_cell_by_table_index(0, 1, 0));
+        pump_gtk(20);
+
+        // 1. 纯键入保持焦点不动：1.2s 空闲同步自动写回外层缓冲与 DocumentSession 且保留焦点
+        let tv = h.blocks.active_table_card().unwrap().active_text_view().unwrap();
+        tv.buffer().set_text("自动同步表格内容");
+        assert!(
+            !h.buffer_text().contains("自动同步表格内容"),
+            "idle sync should be debounced before 1.2s"
+        );
+        pump_gtk_ms(1350);
+        assert!(
+            h.buffer_text().contains("自动同步表格内容"),
+            "F12: table pure typing must sync to outer edit_buffer after 1.2s idle"
+        );
+        assert!(
+            h.session.snapshot().unwrap().text.contains("自动同步表格内容"),
+            "F12: table idle sync must dirty DocumentSession for autosave/checkpoint"
+        );
+        assert_eq!(
+            h.blocks.active_table_cell(),
+            Some((1, 0)),
+            "F12: idle sync must keep inline table editing active"
+        );
+        assert!(
+            h.blocks
+                .active_table_card()
+                .unwrap()
+                .active_text_view()
+                .unwrap()
+                .has_focus(),
+            "F12: idle sync must preserve focus inside active cell"
+        );
+
+        // 2. IME 组合态跳过空闲同步后，preedit 结束必须立即补挂重调度并成功写回
+        let card = h.blocks.active_table_card().unwrap();
+        card.set_preedit_active_for_test(true);
+        tv.buffer().set_text("中文组合态待同步");
+        pump_gtk_ms(1350);
+        assert!(
+            !h.buffer_text().contains("中文组合态待同步"),
+            "F12: idle sync must skip while IME preedit is active"
+        );
+        card.set_preedit_active_for_test(false);
+        pump_gtk_ms(1350);
+        assert!(
+            h.buffer_text().contains("中文组合态待同步"),
+            "F12: ending IME preedit must reschedule idle sync and flush draft"
+        );
+
+        h.teardown_all();
+    });
+}

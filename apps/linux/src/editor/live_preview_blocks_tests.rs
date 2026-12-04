@@ -1988,3 +1988,66 @@ fn live_preview_blocks_13_reading_vs_editing_quantitative_typography_parity() {
         },
     );
 }
+
+#[test]
+fn l17a_f05_multiline_insert_on_folded_block_last_line_clears_pad_tag() {
+    run_on_gtk_test_thread(
+        "l17a_f05_multiline_insert_on_folded_block_last_line_clears_pad_tag",
+        || {
+            let md = "# 标题\n\n```rust\nlet a = 1;\n```\n\n尾段。\n";
+            let h = TestBlockHarness::new("f05-last-line-multiline.md", md, false);
+            // 光标在第 0 行使代码块处于折叠态，末行挂有 live_block_pad_<px>
+            h.place_cursor_on_line(0);
+            let snaps = h.blocks.debug_snapshots();
+            assert_eq!(snaps.len(), 1);
+            assert!(snaps[0].folded);
+            let last_line = snaps[0].last_line;
+
+            // 在折叠块末行插入包含 **粗体** 的多行文本（line_delta = 2 > 0）
+            let mut ins = h.buffer.iter_at_line(last_line as i32).unwrap();
+            if !ins.ends_line() {
+                let _ = ins.forward_to_line_end();
+            }
+            h.buffer
+                .insert(&mut ins, "\n**第一新行粗体**\n**第二新行粗体**");
+            pump_gtk(40);
+
+            // 断言全缓冲无任何行同时携带 live_hidden 与 pixels_below_lines >= 2，且零 '\n' 携带 live_hidden
+            let hidden = h.buffer.tag_table().lookup("live_hidden").unwrap();
+            let line_count = h.buffer.line_count().max(1);
+            for line_idx in 0..line_count {
+                let mut it = h.buffer.iter_at_line(line_idx).unwrap();
+                let mut has_hidden = false;
+                let mut has_pad = false;
+                loop {
+                    if it.char() == '\n' {
+                        assert!(
+                            !it.has_tag(&hidden),
+                            "F05: newline on line {line_idx} must never carry live_hidden"
+                        );
+                    }
+                    if it.has_tag(&hidden) {
+                        has_hidden = true;
+                    }
+                    for tag in it.tags() {
+                        let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
+                        if name.starts_with("live_block_pad_")
+                            || (tag.is_pixels_below_lines_set() && tag.pixels_below_lines() >= 2)
+                        {
+                            has_pad = true;
+                        }
+                    }
+                    if it.ends_line() || !it.forward_char() {
+                        break;
+                    }
+                }
+                assert!(
+                    !(has_hidden && has_pad),
+                    "F05 violation: line {line_idx} carries both live_hidden and pixels_below_lines >= 2 / live_block_pad_*"
+                );
+            }
+
+            h.teardown_all();
+        },
+    );
+}
