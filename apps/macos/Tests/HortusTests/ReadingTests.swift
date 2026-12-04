@@ -540,7 +540,7 @@ struct ReadingTests {
     }
 
     @Test func diagramHeightFallbackAndContinuousQuoteBars() async throws {
-        let source = "> Line one\n> Line two\n> Line three\n\n> [!note] Title\n> Line two\n> Line three\n\n" + EditingTests.source + "\n\n~~~mermaid\nsankey-beta\nA,B,1\n~~~\n"
+        let source = "> Line one\n> Line two\n> Line three\n\n> [!note] Title\n> Line two\n> Line three\n\n" + EditingTests.source + "\n\n~~~mermaid\npacket-beta\n  0-15: \"Port\"\n~~~\n"
         let f = try Fixture(source); try await f.start()
         #expect(f.view.diagramStorage?.diagrams.isEmpty == true)
         #expect(f.view.diagramViews.count == 1)
@@ -559,7 +559,7 @@ struct ReadingTests {
         #expect(quotes.map(\.quoteHead) == [true, false, false, true, false, false])
         #expect(quotes.map(\.quoteTail) == [false, false, true, false, false, true])
         #expect(diagrams == 1 && failures == 1)
-        #expect(f.view.string.contains("sankey-beta"))
+        #expect(f.view.string.contains("packet-beta"))
         await f.close()
     }
 

@@ -132,8 +132,8 @@ fn headers_directives_comments_and_legacy_tree_contract() {
     }
 
     assert!(matches!(
-        parse_diagram("sankey-beta\nA,B,1\n"),
-        Err(DiagramError::Unsupported { ref diagram_type }) if diagram_type == "sankey-beta"
+        parse_diagram("packet-beta\n  0-15: \"Port\"\n"),
+        Err(DiagramError::Unsupported { ref diagram_type }) if diagram_type == "packet-beta"
     ));
 }
 

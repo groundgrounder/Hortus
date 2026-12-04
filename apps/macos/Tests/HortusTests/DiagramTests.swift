@@ -184,7 +184,7 @@ struct DiagramTests {
 
     @Test func unsupportedAndMalformedDiagramsKeepSource() async throws {
         let service = DiagramService()
-        for (source, reason) in [("sankey-beta\nA,B,1", L10n.string("Unsupported %@ diagram; showing source", "sankey-beta")),
+        for (source, reason) in [("packet-beta\n  0-15: \"Port\"", L10n.string("Unsupported %@ diagram; showing source", "packet-beta")),
                                  ("flowchart TB\nA --> B\nB ??? C", L10n.string("Syntax error on line %d; showing source", 3))] {
             let blocks = try await service.blocks(source: source, mmd: true, vault: "test", note: "x.mmd", core: nil)
             let result = await service.render(source: source, mmd: true, blocks: blocks, width: 700, dark: false)
@@ -217,6 +217,40 @@ struct DiagramTests {
             ("gitgraph.mmd", "gitGraph\n  title 分支演进\n  commit id: \"init\"\n  branch develop\n  commit id: \"feat\" type: HIGHLIGHT\n  checkout main\n  merge develop tag: \"v1.0\"\n", 5),
             ("xychart.mmd", "xychart-beta\n  title \"月度趋势\"\n  x-axis [一月, 二月, 三月, 四月]\n  y-axis \"指标\" 0 --> 100\n  bar \"实际\" [35, 62, 78, 94]\n  line \"目标\" [40, 55, 72, 88]\n", 8),
             ("journey.mmd", "journey\n  title 上手旅程\n  section 发现\n    打开应用: 5: 读者\n    浏览笔记: 4: 读者, 引擎\n  section 协作\n    审阅改动: 3: 读者, Agent\n", 3),
+        ]
+        for (name, source, expectedHits) in cases {
+            let blocks = try await service.blocks(source: source, mmd: true, vault: "test", note: name, core: nil)
+            let result = await service.render(source: source, mmd: true, blocks: blocks, width: 760, dark: false)
+            let prepared = try #require(result[0].prepared, "\(name): \(result[0].reason ?? "No diagnostic")")
+            #expect(result[0].sceneVersion == 2)
+            #expect(result[0].reason == nil)
+            #expect(prepared.scene.hitRegions.count == expectedHits)
+        }
+    }
+
+    @Test func tierThreeNewDiagramsRenderNatively() async throws {
+        let service = DiagramService()
+        let cases: [(String, String, Int)] = [
+            (
+                "kanban.mmd",
+                "kanban\n  title 迭代看板\n  todo[待办]\n    t1[解析器设计]@{ assigned: '林然', ticket: 'H-401', priority: 'High' }\n  doing[进行中]\n    t2[布局调优]@{ assigned: '陈序', ticket: 'H-402', priority: 'Normal' }\n  done[已完成]\n    t3[视觉核验]@{ priority: 'Low' }\n",
+                6
+            ),
+            (
+                "radar.mmd",
+                "radar-beta\n  title 引擎能力对比\n  axis p[\"性能\"], a[\"美观\"], r[\"稳定\"], s[\"启动\"], m[\"内存\"]\n  curve c1[\"当前\"]{92, 88, 95, 90, 86}\n  curve c2[\"基线\"]{78, 72, 84, 80, 74}\n  min 0\n  max 100\n",
+                7
+            ),
+            (
+                "sankey.mmd",
+                "sankey-beta\n  title 流量分配\n  \"搜索,直达\",落地页,60\n  推荐,落地页,40\n  落地页,转化,55\n  落地页,留存,45\n",
+                5
+            ),
+            (
+                "treemap.mmd",
+                "treemap-beta\n  title 资源占比\n  \"内核\"\n    \"解析\": 25\n    \"布局\": 35\n  \"客户端\"\n    \"桌面\": 25\n    \"移动\": 15\n",
+                6
+            ),
         ]
         for (name, source, expectedHits) in cases {
             let blocks = try await service.blocks(source: source, mmd: true, vault: "test", note: name, core: nil)

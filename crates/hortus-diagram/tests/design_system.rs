@@ -25,6 +25,10 @@ fn render_any(source: &str, width: f64, theme: Theme) -> Scene {
         Diagram::GitGraph(git) => layout_git_graph(&git, &options, &mut fonts).unwrap(),
         Diagram::XyChart(xy) => layout_xy_chart(&xy, &options, &mut fonts).unwrap(),
         Diagram::Journey(journey) => layout_journey(&journey, &options, &mut fonts).unwrap(),
+        Diagram::Kanban(kanban) => layout_kanban(&kanban, &options, &mut fonts).unwrap(),
+        Diagram::Radar(radar) => layout_radar(&radar, &options, &mut fonts).unwrap(),
+        Diagram::Sankey(sankey) => layout_sankey(&sankey, &options, &mut fonts).unwrap(),
+        Diagram::Treemap(treemap) => layout_treemap(&treemap, &options, &mut fonts).unwrap(),
     }
 }
 
@@ -68,7 +72,7 @@ fn assert_unified_canvas(scene: &Scene, expected: &DiagramTheme, kind: &str) {
 }
 
 #[test]
-fn all_thirteen_diagram_types_share_canvas_and_edge_design_tokens() {
+fn all_seventeen_diagram_types_share_canvas_and_edge_design_tokens() {
     let samples = [
         (
             "tree",
@@ -121,6 +125,22 @@ fn all_thirteen_diagram_types_share_canvas_and_edge_design_tokens() {
         (
             "journey",
             "journey\n  title Onboarding\n  section Start\n    Open App: 5: User\n    First Note: 4: User, Core\n  section Review\n    Inspect Diff: 3: User, Agent\n",
+        ),
+        (
+            "kanban",
+            "kanban\n  title Sprint\n  todo[Todo]\n    t1[Spec]@{ assigned: 'Alice', ticket: 'H-1', priority: 'High' }\n  done[Done]\n    t2[Ship]@{ priority: 'Normal' }\n",
+        ),
+        (
+            "radar",
+            "radar-beta\n  title Scores\n  axis a[\"Speed\"], b[\"Quality\"], c[\"UX\"], d[\"Scale\"]\n  curve s1[\"Now\"]{90, 85, 88, 82}\n  min 0\n  max 100\n",
+        ),
+        (
+            "sankey",
+            "sankey-beta\n  title Flow\n  Solar,Grid,40\n  Wind,Grid,30\n  Grid,Homes,45\n  Grid,Industry,25\n",
+        ),
+        (
+            "treemap",
+            "treemap-beta\n  title Budget\n  \"Core\"\n    \"Parser\": 30\n    \"Layout\": 40\n  \"UI\"\n    \"Desktop\": 30\n",
         ),
     ];
 

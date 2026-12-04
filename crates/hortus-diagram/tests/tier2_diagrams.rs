@@ -130,7 +130,10 @@ fn headers_directives_comments_and_legacy_tree_contract() {
         );
     }
 
-    for unsupported in ["sankey-beta\nA,B,1\n", "kanban\n  Todo\n"] {
+    for unsupported in [
+        "packet-beta\n  0-15: \"Port\"\n",
+        "C4Context\n  Person(u, \"User\")\n",
+    ] {
         assert!(matches!(
             parse_diagram(unsupported),
             Err(DiagramError::Unsupported { .. })
