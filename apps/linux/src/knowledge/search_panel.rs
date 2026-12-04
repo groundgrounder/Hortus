@@ -22,6 +22,7 @@ struct SearchState {
     handle: Option<Arc<VaultHandle>>,
     generation: u64,
     cancellation: Option<Arc<SearchCancellation>>,
+    debounce_source: Option<glib::SourceId>,
     queries: u32,
     cancellations: u32,
     stale_dropped: u32,
@@ -113,7 +114,30 @@ impl SearchPanel {
     }
 
     pub fn set_handle(&self, handle: Arc<VaultHandle>) {
-        self.inner.state.borrow_mut().handle = Some(handle);
+        let has_query = {
+            let mut st = self.inner.state.borrow_mut();
+            if let Some(src) = st.debounce_source.take() {
+                src.remove();
+            }
+            if let Some(old) = st.cancellation.take() {
+                old.cancel();
+                st.cancellations += 1;
+            }
+            st.generation = st.generation.wrapping_add(1);
+            st.handle = Some(handle);
+            st.pending = false;
+            st.dirty = false;
+            st.group_buttons.clear();
+            st.groups = 0;
+            st.matches = 0;
+            st.last_query.clear();
+            !self.inner.entry.text().trim().is_empty()
+        };
+        clear_box(&self.inner.list);
+        self.inner.status.set_label(tr(Key::SearchPrompt));
+        if has_query {
+            self.rerun_now();
+        }
     }
 
     pub fn set_on_open(&self, callback: OpenNoteCallback) {
@@ -201,6 +225,9 @@ impl SearchPanel {
             if st.handle.is_none() {
                 return;
             }
+            if let Some(src) = st.debounce_source.take() {
+                src.remove();
+            }
             if let Some(old) = st.cancellation.take() {
                 old.cancel();
                 st.cancellations += 1;
@@ -235,9 +262,14 @@ impl SearchPanel {
         if immediate {
             Self::run_backend_search(weak, generation, query);
         } else {
-            glib::timeout_add_local_once(Duration::from_millis(180), move || {
+            let weak_src = weak.clone();
+            let src = glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                if let Some(this) = weak_src.upgrade() {
+                    this.state.borrow_mut().debounce_source = None;
+                }
                 Self::run_backend_search(weak, generation, query);
             });
+            inner.state.borrow_mut().debounce_source = Some(src);
         }
     }
 
@@ -372,5 +404,60 @@ mod tests {
         assert_eq!(weak.strong_count(), 1);
         drop(panel);
         assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn l17b_f25_search_panel_set_handle_invalidates_stale_vault_queries() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l17b_f25_search_panel_set_handle_invalidates_stale_vault_queries",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault_a = tmp.path().join("vault-a");
+                let vault_b = tmp.path().join("vault-b");
+                std::fs::create_dir_all(&vault_a).unwrap();
+                std::fs::create_dir_all(&vault_b).unwrap();
+                std::fs::write(vault_a.join("shared.md"), "# A\n\nalpha_only_needle\n").unwrap();
+                std::fs::write(vault_b.join("shared.md"), "# B\n\nbeta_only_needle\n").unwrap();
+
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle_a = core
+                    .open_vault(vault_a.to_string_lossy().into_owned())
+                    .unwrap();
+                let handle_b = core
+                    .open_vault(vault_b.to_string_lossy().into_owned())
+                    .unwrap();
+                handle_a.update_search_index(vec!["shared.md".into()], vec![]);
+                handle_b.update_search_index(vec!["shared.md".into()], vec![]);
+
+                let panel = SearchPanel::new();
+                panel.set_handle(handle_a);
+                let gen_before = panel.inner.state.borrow().generation;
+                SearchPanel::schedule_query(&panel.inner, "alpha_only_needle".into(), true);
+                assert!(panel.inner.state.borrow().generation > gen_before);
+
+                // 在 A 库后台搜索回包前立刻切换到 B 库，旧代次必须失效并被丢弃
+                panel.set_handle(handle_b);
+                let ctx = glib::MainContext::default();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while std::time::Instant::now() < deadline {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+
+                let st = panel.inner.state.borrow();
+                assert_eq!(st.groups, 0, "A 库延迟搜索结果不得回填到 B 库面板");
+                assert_eq!(st.matches, 0);
+                assert!(
+                    st.stale_dropped >= 1 || st.cancellations >= 1,
+                    "应记录过期丢弃或取消"
+                );
+            },
+        );
     }
 }

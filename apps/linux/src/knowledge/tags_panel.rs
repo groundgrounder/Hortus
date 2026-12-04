@@ -112,7 +112,24 @@ impl TagsPanel {
     }
 
     pub fn set_handle(&self, handle: Arc<VaultHandle>) {
-        self.inner.state.borrow_mut().handle = Some(handle);
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.tags_gen = st.tags_gen.wrapping_add(1);
+            st.notes_gen = st.notes_gen.wrapping_add(1);
+            st.handle = Some(handle);
+            st.tags.clear();
+            st.selected = None;
+            st.selected_notes.clear();
+            st.selected_notes_for = None;
+            st.loading_tags = false;
+            st.loading_notes = false;
+            st.dirty = false;
+            st.tag_buttons.clear();
+            st.note_buttons.clear();
+            st.visible_tags = 0;
+            st.visible_notes = 0;
+        }
+        clear_box(&self.inner.list);
         self.refresh();
     }
 
@@ -459,5 +476,67 @@ mod tests {
         assert_eq!(weak.strong_count(), 1);
         drop(panel);
         assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn l17b_f25_tags_panel_set_handle_invalidates_stale_tag_notes() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l17b_f25_tags_panel_set_handle_invalidates_stale_tag_notes",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault_a = tmp.path().join("vault-a");
+                let vault_b = tmp.path().join("vault-b");
+                std::fs::create_dir_all(&vault_a).unwrap();
+                std::fs::create_dir_all(&vault_b).unwrap();
+                std::fs::write(vault_a.join("a_note.md"), "# A\n\n#sharedtag\n").unwrap();
+                std::fs::write(vault_b.join("b_note.md"), "# B\n\n#othertag\n").unwrap();
+
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle_a = core
+                    .open_vault(vault_a.to_string_lossy().into_owned())
+                    .unwrap();
+                let handle_b = core
+                    .open_vault(vault_b.to_string_lossy().into_owned())
+                    .unwrap();
+                handle_a.update_search_index(vec!["a_note.md".into()], vec![]);
+                handle_b.update_search_index(vec!["b_note.md".into()], vec![]);
+
+                let panel = TagsPanel::new();
+                panel.set_handle(handle_a);
+                panel.select_tag("#sharedtag");
+                let notes_gen_a = panel.inner.state.borrow().notes_gen;
+
+                // 立刻切换到 B 库，旧标签详情 notes_gen 必须同步失效且旧选中状态清空
+                panel.set_handle(handle_b);
+                let notes_gen_b = panel.inner.state.borrow().notes_gen;
+                assert!(
+                    notes_gen_b > notes_gen_a,
+                    "换库必须递增 notes_gen 使旧标签详情查询失效"
+                );
+                let ctx = glib::MainContext::default();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                while std::time::Instant::now() < deadline {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+
+                let st = panel.inner.state.borrow();
+                assert!(st.selected.is_none());
+                assert!(
+                    st.selected_notes.is_empty(),
+                    "A 库标签笔记列表不得回填到 B 库面板"
+                );
+                assert!(
+                    st.tags.iter().all(|t| t.tag != "sharedtag"),
+                    "B 库面板只应包含 B 库标签"
+                );
+            },
+        );
     }
 }

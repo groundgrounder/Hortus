@@ -8,7 +8,8 @@
 
 use crate::core::PanelRegion;
 use crate::terminal::process::{
-    build_terminal_env, is_pid_alive, signal_process_group, terminate_pids_sync, user_shell_program,
+    build_terminal_env, is_pid_alive, signal_process_group, terminate_pids_async,
+    user_shell_program,
 };
 use crate::terminal::sanitize::{sanitize_selection_for_terminal, shell_quote_relative_path};
 use crate::terminal::theme::{TerminalPalette, apply_vte_theme};
@@ -462,7 +463,7 @@ impl TerminalHost {
                 }
             }
         }
-        terminate_pids_sync(&pids);
+        terminate_pids_async(pids);
     }
 
     pub fn teardown(&self) {
