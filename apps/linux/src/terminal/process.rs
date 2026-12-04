@@ -548,8 +548,8 @@ mod tests {
             }
             if !exited {
                 let _ = child.kill();
-                let _ = child.wait();
             }
+            let _ = child.wait();
             assert!(exited, "后台回收线程应在超时内终止子进程");
             assert!(!is_pid_alive(pid));
         }

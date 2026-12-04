@@ -2114,8 +2114,8 @@ mod tests {
                     99,
                     PanelRegion::Bottom,
                     &term_w,
-                    "sh".into(),
-                    "utilities-terminal-symbolic".into(),
+                    "sh",
+                    "utilities-terminal-symbolic",
                 );
                 dock.select_terminal_tab(99);
 
