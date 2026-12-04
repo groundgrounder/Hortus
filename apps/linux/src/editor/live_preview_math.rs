@@ -11,13 +11,17 @@
 use crate::core::Utf16Mapper;
 use crate::platform::typography::{BASE_FONT_SIZE, heading_metrics};
 use crate::reading::prepare::PreparedReadingNote;
-use crate::render::math::{MathRenderService, PreparedMath, PreparedMathBlock, draw_prepared_math};
+#[cfg(test)]
+use crate::render::math::MathRenderService;
+use crate::render::math::{PreparedMath, PreparedMathBlock, draw_prepared_math};
 use crate::core::is_mmd_path;
 use gtk4::cairo;
 use gtk4::gdk;
 use gtk4::pango;
 use gtk4::prelude::*;
-use hortus_ffi::{DocumentSession, MathBlock};
+#[cfg(test)]
+use hortus_ffi::DocumentSession;
+use hortus_ffi::MathBlock;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -162,7 +166,7 @@ pub fn extract_edit_inline_math_from_reading(
 }
 
 /// 后台工作线程专用入口：独立准备编辑态行内公式（无 `$` 或 `.mmd` 立即返回空）。
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn prepare_edit_inline_math_bg(
     session: &DocumentSession,
     math_service: &MathRenderService,
@@ -199,18 +203,16 @@ pub fn prepare_edit_inline_math_bg(
 }
 
 /// 插入文本后即时平移缓存行内公式字符范围，并移除与本次插入相交（或在边界插入 `$`）的公式条目。
-/// 返回被失效条目的原始起始偏移列表，便于调用方在必要时局部重刷所在行。
 pub fn shift_inline_math_for_insert(
     items: &mut Vec<EditInlineMathItem>,
     insert_pos: usize,
     inserted_chars: usize,
     inserted_text: &str,
-) -> Vec<usize> {
+) {
     if items.is_empty() || inserted_chars == 0 {
-        return Vec::new();
+        return;
     }
     let touches_dollar = inserted_text.contains('$');
-    let mut invalidated = Vec::new();
     let mut out = Vec::with_capacity(items.len());
     for mut item in items.drain(..) {
         if item.char_end < insert_pos || (item.char_end == insert_pos && !touches_dollar) {
@@ -220,12 +222,9 @@ pub fn shift_inline_math_for_insert(
             item.char_start += inserted_chars;
             item.char_end += inserted_chars;
             out.push(item);
-        } else {
-            invalidated.push(item.char_start);
         }
     }
     *items = out;
-    invalidated
 }
 
 /// 删除 `[del_start, del_end)` 后即时平移缓存行内公式字符范围，并移除任何与删除区间相交的公式条目。
@@ -233,12 +232,11 @@ pub fn shift_inline_math_for_delete(
     items: &mut Vec<EditInlineMathItem>,
     del_start: usize,
     del_end: usize,
-) -> Vec<usize> {
+) {
     let del_len = del_end.saturating_sub(del_start);
     if items.is_empty() || del_len == 0 {
-        return Vec::new();
+        return;
     }
-    let mut invalidated = Vec::new();
     let mut out = Vec::with_capacity(items.len());
     for mut item in items.drain(..) {
         if item.char_end <= del_start {
@@ -247,12 +245,9 @@ pub fn shift_inline_math_for_delete(
             item.char_start -= del_len;
             item.char_end -= del_len;
             out.push(item);
-        } else {
-            invalidated.push(del_start);
         }
     }
     *items = out;
-    invalidated
 }
 
 /// 在已排序的 `items` 上用二分查找返回与当前物理行 `[line_start, line_end)` 相交的全部行内公式。
@@ -315,7 +310,7 @@ pub fn diff_inline_math_char_span(
 pub fn measure_dollar_and_baseline(view: &gtk4::TextView, heading_level: u8) -> (i32, f64, f64) {
     let layout = view.create_pango_layout(Some("$"));
     if (1..=6).contains(&heading_level) {
-        let m = heading_metrics(heading_level, false, BASE_FONT_SIZE, false);
+        let m = heading_metrics(heading_level, BASE_FONT_SIZE, false);
         let attrs = pango::AttrList::new();
         attrs.insert(pango::AttrFloat::new_scale(m.scale));
         let weight = if m.weight >= 700 {

@@ -78,7 +78,6 @@ fn reading_surface_code_block_cards_support_find_plain_text_and_zero_cycles() {
                 font_size: 15.0,
                 content_width: 720.0,
                 ancestors: vec!["CodeSurface.md".into()],
-                depth: 0,
                 parent_window: None,
                 scrolled: None,
                 callbacks: EmbedCallbacks {
@@ -245,7 +244,6 @@ fn reading_surface_multilevel_lists_hanging_indent_h1_overlay_and_narrow_clamp()
                 font_size: 15.0,
                 content_width: 480.0,
                 ancestors: vec!["TypoRead.md".into()],
-                depth: 0,
                 parent_window: None,
                 scrolled: None,
                 callbacks: EmbedCallbacks {
@@ -727,7 +725,6 @@ fn reading_surface_nested_lists_zero_invisible_and_hit_test_safety() {
                 font_size: 15.0,
                 content_width: 480.0,
                 ancestors: vec!["NestedRead.md".into()],
-                depth: 0,
                 parent_window: None,
                 scrolled: None,
                 callbacks: EmbedCallbacks {

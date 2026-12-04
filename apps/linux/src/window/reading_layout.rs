@@ -177,7 +177,6 @@ impl WindowInner {
             font_size,
             content_width: self.reading_content_width_for(is_mmd_path(note_path)),
             ancestors: vec![note_path.to_string()],
-            depth: 0,
             parent_window: Some(self.window.clone().upcast()),
             scrolled,
             callbacks,

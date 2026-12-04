@@ -2406,7 +2406,6 @@ impl LivePreviewBlocksController {
                     heading: heading.clone(),
                     alias: alias.clone(),
                     ancestors: vec![note_path.clone()],
-                    depth: 0,
                     width: f64::from(col_w),
                     font_size: *font_size,
                     dark: *dark,

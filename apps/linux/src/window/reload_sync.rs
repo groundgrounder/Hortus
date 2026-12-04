@@ -197,61 +197,6 @@ impl WindowInner {
         });
     }
 
-    #[allow(dead_code)]
-    pub fn reload_tab_from_session(self: &Rc<Self>, path: &str, preserve_scroll: bool) {
-        let info = {
-            let st = self.state.borrow();
-            st.tabs.get(path).and_then(|tab| {
-                let session = tab.session.clone()?;
-                let root = if !tab.vault_root.is_empty() {
-                    tab.vault_root.clone()
-                } else {
-                    st.vault_root().unwrap_or_default()
-                };
-                let anchor = capture_edit_reload_anchor(
-                    preserve_scroll,
-                    tab.reading.as_ref().map(|r| &r.scrolled),
-                    tab.editing,
-                    &tab.edit_scrolled,
-                    &tab.edit_buffer,
-                );
-                Some((
-                    tab.tab_id,
-                    st.vault_open_gen,
-                    session,
-                    tab.edit_state.borrow().edit_seq,
-                    anchor,
-                    root,
-                ))
-            })
-        };
-        let Some((tab_id, vault_open_gen, session, edit_seq_before, anchor, vault_root)) = info
-        else {
-            return;
-        };
-        let weak = Rc::downgrade(self);
-        let path_bg = path.to_string();
-        let session_id = Arc::clone(&session);
-        glib::MainContext::default().spawn_local(async move {
-            let result = gio::spawn_blocking(move || {
-                fetch_consistent_reload_payload(&session, &vault_root, &path_bg)
-            })
-            .await;
-            let (Some(win), Ok(Ok(payload))) = (weak.upgrade(), result) else {
-                return;
-            };
-            let _ = win.apply_reloaded_tab_payload(
-                tab_id,
-                vault_open_gen,
-                &session_id,
-                edit_seq_before,
-                anchor,
-                false,
-                payload,
-            );
-        });
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn finish_external_accept(
         self: &Rc<Self>,

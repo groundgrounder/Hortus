@@ -14,9 +14,9 @@ use crate::platform::style::{
 };
 use crate::platform::typography::{
     BLOCK_CARD_SPACING_PX, ListMarkerKind, MonotonicListStack, PAGE_BOTTOM_MARGIN_PX,
-    PAGE_TOP_MARGIN_PX, measure_prefix_width_px_with_spacing, reading_bullet_letter_spacing_pango,
-    reading_list_layout_metrics, reading_task_letter_spacing_pango, sync_first_line_no_top_pad,
-    unified_list_above_px, unified_prose_above_px, unordered_bullet_for_depth,
+    PAGE_TOP_MARGIN_PX, measure_prefix_width_px_with_spacing, reading_list_layout_metrics,
+    sync_first_line_no_top_pad, unified_list_above_px, unified_prose_above_px,
+    unordered_bullet_for_depth,
 };
 #[cfg(feature = "automation")]
 use crate::reading::assemble::compute_stats;
@@ -61,7 +61,6 @@ pub struct ReadingEnv {
     pub font_size: f64,
     pub content_width: f64,
     pub ancestors: Vec<String>,
-    pub depth: u32,
     pub parent_window: Option<gtk4::Window>,
     pub scrolled: Option<gtk4::ScrolledWindow>,
     pub callbacks: EmbedCallbacks,
@@ -355,9 +354,10 @@ impl ReadingSurfaceHandle {
             let ReadingSegment::Text(t) = seg else {
                 continue;
             };
+            // F41：保留 TextChildAnchor（U+FFFC）1 字符占位，防止行内公式导致后续双链偏移漂移。
             let text = t
                 .buffer
-                .text(&t.buffer.start_iter(), &t.buffer.end_iter(), false)
+                .slice(&t.buffer.start_iter(), &t.buffer.end_iter(), true)
                 .to_string();
             let Some(byte) = text.find(label) else {
                 continue;
@@ -780,7 +780,6 @@ pub fn make_embed_body_builder() -> EmbedBodyBuilder {
             font_size: req.font_size,
             content_width: EmbedRequest::content_width(req.width),
             ancestors: next_ancestors,
-            depth: req.depth + 1,
             parent_window: None,
             scrolled: None,
             callbacks: callbacks.clone(),
@@ -944,13 +943,28 @@ pub fn build_embedded_note_body(
     let mut nested_diagrams = Vec::new();
     let mut code_cards = Vec::new();
     let mut text_views = Vec::new();
+    let mut list_relayouts: Vec<Rc<dyn Fn(f64)>> = Vec::new();
     let mut hr_separators = Vec::new();
     let mut nested_embeds = Vec::new();
     for seg in segments {
         match seg {
             ReadingSegment::Diagram { card, .. } => nested_diagrams.push(card),
             ReadingSegment::CodeBlock { card, .. } => code_cards.push(card),
-            ReadingSegment::Text(t) => text_views.push((t.view, t.buffer)),
+            ReadingSegment::Text(t) => {
+                if let Some(layout) = t.list_layout {
+                    let tv_weak = t.view.downgrade();
+                    let buf_weak = t.buffer.downgrade();
+                    list_relayouts.push(Rc::new(move |w: f64| {
+                        let rounded_w = w.round().max(120.0) as i32;
+                        if (rounded_w - layout.last_avail_w.get()).abs() >= 4
+                            && let (Some(tv), Some(buf)) = (tv_weak.upgrade(), buf_weak.upgrade())
+                        {
+                            apply_reading_list_layout(&tv, &buf, &layout, w);
+                        }
+                    }));
+                }
+                text_views.push((t.view, t.buffer));
+            }
             ReadingSegment::Hr { separator, .. } => hr_separators.push(separator),
             ReadingSegment::Embed { embed, .. } => nested_embeds.push(embed),
             _ => {}
@@ -962,6 +976,7 @@ pub fn build_embedded_note_body(
         diagrams: nested_diagrams,
         code_cards,
         text_views,
+        list_relayouts,
         hr_separators,
         nested_embeds,
     }
@@ -1307,9 +1322,7 @@ fn apply_reading_list_layout(
 
     let tag_table = buffer.tag_table();
     let list_above_base = unified_list_above_px(layout.font_size, layout.embedded);
-    let bullet_spacing = reading_bullet_letter_spacing_pango(layout.font_size, layout.embedded);
-    let task_spacing = reading_task_letter_spacing_pango(layout.font_size, layout.embedded);
-    let mut width_cache: HashMap<(String, u8), i32> = HashMap::new();
+    let mut width_cache: HashMap<(String, bool), i32> = HashMap::new();
     let mut used_tags: HashMap<(i32, i32, i32), gtk4::TextTag> = HashMap::new();
 
     for meta in layout.lines.iter() {
@@ -1327,33 +1340,17 @@ fn apply_reading_list_layout(
             continue;
         }
 
-        let style_key: u8 = if !meta.is_reading_symbol {
-            0
-        } else {
-            match meta.kind {
-                ListMarkerKind::Unordered => 1,
-                ListMarkerKind::Task { .. } => 2,
-                ListMarkerKind::Ordered => 0,
-            }
-        };
+        let is_task = matches!(meta.kind, ListMarkerKind::Task { .. });
         let marker_w = *width_cache
-            .entry((meta.marker_text.clone(), style_key))
+            .entry((meta.marker_text.clone(), is_task))
             .or_insert_with(|| {
                 let first_len = meta.marker_text.chars().next().map_or(0, char::len_utf8);
-                let semibold =
-                    matches!(meta.kind, ListMarkerKind::Task { .. }).then_some((0, first_len));
-                let spacing = match style_key {
-                    1 if first_len > 0 && bullet_spacing != 0 => {
-                        Some((0, first_len, bullet_spacing))
-                    }
-                    2 if first_len > 0 && task_spacing != 0 => Some((0, first_len, task_spacing)),
-                    _ => None,
-                };
+                let semibold = is_task.then_some((0, first_len));
                 measure_prefix_width_px_with_spacing(
                     text_view,
                     &meta.marker_text,
                     semibold,
-                    spacing,
+                    None,
                     false,
                 )
             });

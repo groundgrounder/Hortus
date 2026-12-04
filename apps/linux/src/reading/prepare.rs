@@ -119,7 +119,7 @@ impl DecodedReadingModel {
                         read_u64_le(b_data, base + 56)? != 0,
                     )
                 };
-            if rs + rl > r_cnt {
+            if rs.checked_add(rl).is_none_or(|e| e > r_cnt) {
                 return Err(crate::i18n::tr(crate::i18n::Key::ModelCorrupt).into());
             }
             blocks.push(DecodedBlock {
@@ -409,7 +409,6 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
                         heading: link.heading.clone(),
                         alias: link.alias.clone(),
                         ancestors: vec![req.note_path.clone()],
-                        depth: 0,
                         width: req.content_width.max(240.0),
                         font_size: req.font_size,
                         dark: req.dark,

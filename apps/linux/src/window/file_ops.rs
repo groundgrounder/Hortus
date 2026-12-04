@@ -443,7 +443,7 @@ impl WindowInner {
                         .collect();
                     (added, removed)
                 };
-                handle_bg.update_search_index(added_index.clone(), removed_index.clone());
+                handle_bg.update_search_index(added_index, removed_index);
                 let _ = core_bg.rename_diagram_state(
                     root_bg,
                     old_bg.clone(),
@@ -456,15 +456,7 @@ impl WindowInner {
                     let _ = session.relocate(new_rel.clone());
                     moved.push((path.clone(), new_rel));
                 }
-                Ok::<_, String>((
-                    entry,
-                    rewrites,
-                    updated_notes,
-                    moved,
-                    added_index,
-                    removed_index,
-                    link_error,
-                ))
+                Ok::<_, String>((entry, rewrites, updated_notes, moved, link_error))
             })
             .await;
             let Some(win) = weak.upgrade() else { return };
@@ -473,19 +465,8 @@ impl WindowInner {
                 return;
             }
             match result {
-                Ok(Ok((
-                    entry,
-                    rewrites,
-                    updated_notes,
-                    moved,
-                    added_index,
-                    removed_index,
-                    link_error,
-                ))) => {
+                Ok(Ok((entry, rewrites, updated_notes, moved, link_error))) => {
                     let moved_tabs = win.apply_renamed_tab_mappings(&moved);
-                    if let Some(h) = win.state.borrow().vault_handle() {
-                        h.update_search_index(added_index, removed_index);
-                    }
                     win.state.borrow_mut().last_file_op = Some(serde_json::json!({
                         "op": "rename",
                         "old": old_path,
@@ -631,6 +612,7 @@ impl WindowInner {
         glib::MainContext::default().spawn_local(async move {
             let handle_job = Arc::clone(&handle_bg);
             let path_job = path_bg.clone();
+            let root_job = vault_root.clone();
             let result = gio::spawn_blocking(move || {
                 for (open, session, temp) in &sessions {
                     let update = session.prepare_close(temp.clone(), true);
@@ -638,12 +620,24 @@ impl WindowInner {
                         return Err(format!("trash.unsaved:{open}"));
                     }
                 }
+                // F40：移入回收站前收集目标路径下全部笔记（含未打开笔记与整目录），删成后一次性清索引。
+                let removed_index = if is_dir {
+                    collect_note_relpaths(Path::new(&root_job), &path_job)
+                } else {
+                    is_note_file_name(&path_job)
+                        .then(|| path_job.clone())
+                        .into_iter()
+                        .collect()
+                };
                 let absolute = handle_job
                     .resolve_trash_target(path_job)
                     .map_err(|e| e.to_string())?;
                 let file = gio::File::for_path(Path::new(&absolute));
                 file.trash(gio::Cancellable::NONE)
                     .map_err(|e| e.to_string())?;
+                if !removed_index.is_empty() {
+                    handle_job.update_search_index(Vec::new(), removed_index);
+                }
                 Ok::<_, String>(absolute)
             })
             .await;
@@ -664,7 +658,6 @@ impl WindowInner {
                     for open in &removed {
                         win.close_tab_by_path(open);
                     }
-                    handle_bg.update_search_index(Vec::new(), removed.clone());
                     let _ = core_bg.remove_diagram_state(vault_root, path_bg.clone(), is_dir);
                     #[cfg(feature = "automation")]
                     {

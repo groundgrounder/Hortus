@@ -31,7 +31,6 @@ pub struct EmbedRequest {
     pub heading: Option<String>,
     pub alias: Option<String>,
     pub ancestors: Vec<String>,
-    pub depth: u32,
     pub width: f64,
     pub font_size: f64,
     pub dark: bool,
@@ -62,6 +61,7 @@ pub struct EmbedBodyResult {
     pub diagrams: Vec<DiagramCard>,
     pub code_cards: Vec<CodeBlockCard>,
     pub text_views: Vec<(gtk4::TextView, gtk4::TextBuffer)>,
+    pub list_relayouts: Vec<Rc<dyn Fn(f64)>>,
     pub hr_separators: Vec<gtk4::Separator>,
     pub nested_embeds: Vec<EmbedCard>,
 }
@@ -71,6 +71,7 @@ struct EmbedInnerRefs {
     diagrams: Vec<DiagramCard>,
     code_cards: Vec<CodeBlockCard>,
     text_views: Vec<(gtk4::TextView, gtk4::TextBuffer)>,
+    list_relayouts: Vec<Rc<dyn Fn(f64)>>,
     hr_separators: Vec<gtk4::Separator>,
     nested_embeds: Vec<EmbedCard>,
 }
@@ -110,6 +111,9 @@ impl EmbedCard {
     pub fn relayout_to_width(&self, avail_w: f64) {
         let body_w = EmbedRequest::content_width(avail_w);
         let refs = self.refs.borrow();
+        for relayout_list in &refs.list_relayouts {
+            relayout_list(body_w);
+        }
         for card in &refs.diagrams {
             card.relayout_to_width(body_w);
         }
@@ -122,7 +126,12 @@ impl EmbedCard {
     pub fn apply_theme(&self, ctx: ThemeContext) {
         let refs = self.refs.borrow();
         for (view, buf) in &refs.text_views {
-            crate::platform::style::apply_tag_table_theme(&buf.tag_table(), ctx.is_dark);
+            crate::platform::style::apply_tag_table_theme_with(
+                &buf.tag_table(),
+                ctx.is_dark,
+                ctx.accent,
+                ctx.high_contrast,
+            );
             view.queue_draw();
             if let Some(parent) = view.parent() {
                 parent.queue_draw();
@@ -501,6 +510,7 @@ fn populate_embed_card(
             refs.diagrams.extend(body.diagrams);
             refs.code_cards.extend(body.code_cards);
             refs.text_views.extend(body.text_views);
+            refs.list_relayouts.extend(body.list_relayouts);
             refs.hr_separators.extend(body.hr_separators);
             refs.nested_embeds.extend(body.nested_embeds);
         }

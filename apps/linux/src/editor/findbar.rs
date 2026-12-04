@@ -727,12 +727,16 @@ impl FindBar {
         let end_all = buffer.end_iter();
         buffer.remove_tag_by_name("find_match", &start_all, &end_all);
         buffer.remove_tag_by_name("find_current", &start_all, &end_all);
+        // F41：合并为最小覆盖区间 `[first_start, last_end]` 的单次 delete+insert，
+        // 将大文档全量替换由 O(M*N) 降为 O(N)，并保持 DocumentSession 同步与单步撤销语义不变。
+        let (span_start, span_end, replaced_span) =
+            build_batch_replaced_span(&text, &ranges, &replacement);
         buffer.begin_user_action();
-        for (start, end) in ranges.iter().rev() {
-            let mut s = buffer.iter_at_offset(*start as i32);
-            let mut e = buffer.iter_at_offset(*end as i32);
-            buffer.delete(&mut s, &mut e);
-            buffer.insert(&mut s, &replacement);
+        let mut s = buffer.iter_at_offset(span_start as i32);
+        let mut e = buffer.iter_at_offset(span_end as i32);
+        buffer.delete(&mut s, &mut e);
+        if !replaced_span.is_empty() {
+            buffer.insert(&mut s, &replaced_span);
         }
         buffer.end_user_action();
         inner.state.borrow_mut().replaced += ranges.len() as u32;
@@ -924,6 +928,53 @@ impl FindBar {
                 .set_label(&format!("{}/{}", current + 1, matches.len()));
         }
     }
+}
+
+/// 将有序不重叠字符命中区间 `ranges` 合并为最小覆盖区间 `[span_start, span_end]` 及其替换后文本，
+/// 单次线性扫描 O(N) 完成，供 `Replace All` 以一次 `delete + insert` 原子写入。
+fn build_batch_replaced_span(
+    text: &str,
+    ranges: &[(usize, usize)],
+    replacement: &str,
+) -> (usize, usize, String) {
+    let Some(&(span_start, _)) = ranges.first() else {
+        return (0, 0, String::new());
+    };
+    let span_end = ranges.last().map_or(span_start, |&(_, e)| e);
+    let mut out = String::with_capacity(
+        text.len()
+            .saturating_add(replacement.len().saturating_mul(ranges.len())),
+    );
+    let mut range_idx = 0usize;
+    let mut copy_from_byte: Option<usize> = None;
+
+    for (char_idx, (byte_idx, _)) in text.char_indices().enumerate() {
+        if char_idx >= span_end {
+            if let Some(start_b) = copy_from_byte.take() {
+                out.push_str(&text[start_b..byte_idx]);
+            }
+            return (span_start, span_end, out);
+        }
+        if char_idx >= span_start {
+            while range_idx < ranges.len() && char_idx >= ranges[range_idx].1 {
+                range_idx += 1;
+            }
+            if range_idx < ranges.len() && char_idx >= ranges[range_idx].0 {
+                if let Some(start_b) = copy_from_byte.take() {
+                    out.push_str(&text[start_b..byte_idx]);
+                }
+                if char_idx == ranges[range_idx].0 {
+                    out.push_str(replacement);
+                }
+            } else if copy_from_byte.is_none() {
+                copy_from_byte = Some(byte_idx);
+            }
+        }
+    }
+    if let Some(start_b) = copy_from_byte.take() {
+        out.push_str(&text[start_b..]);
+    }
+    (span_start, span_end, out)
 }
 
 #[cfg(test)]

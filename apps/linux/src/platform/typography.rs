@@ -56,12 +56,7 @@ pub fn scale_typography_px(base_px: i32, font_size: f64, embedded: bool) -> i32 
 /// 返回 H1–H6 在阅读态 / 编辑态下的字号缩放、字重、紧凑行高与自适应段距。
 /// 双态严格共享同一套纵向数学口径（统一 `pixels_above_lines` 主导 + `pixels_below_lines(0)`，
 /// 既保证阅读态与编辑态像素级对齐，又严守编辑态零 `pixels_below_lines >= 2` 防 GTK4 `GNOME/gtk#8346` 护栏）。
-pub fn heading_metrics(
-    level: u8,
-    _is_reading: bool,
-    font_size: f64,
-    embedded: bool,
-) -> HeadingMetrics {
+pub fn heading_metrics(level: u8, font_size: f64, embedded: bool) -> HeadingMetrics {
     let (scale, weight, line_height, base_above) = match level {
         1 => (1.78, 700, 1.32, 18),
         2 => (1.36, 700, 1.32, 20),
@@ -99,16 +94,6 @@ pub fn edit_task_checked_letter_spacing_pango(font_size: f64) -> i32 {
     scale_typography_px(1, font_size, false).max(1) * pango::SCALE
 }
 
-/// 阅读态无序列表占位符号 `•`/`◦`/`▪` 的字符间距（Pango 单位）：阅读态 `• ` 自然槽宽已约 15–16px，保持 0 附加间距。
-pub fn reading_bullet_letter_spacing_pango(_font_size: f64, _embedded: bool) -> i32 {
-    0
-}
-
-/// 阅读态任务列表占位符号 `☐`/`☑` 的字符间距（Pango 单位）：阅读态 `☐  ` 自然槽宽已约 19–20px，保持 0 附加间距。
-pub fn reading_task_letter_spacing_pango(_font_size: f64, _embedded: bool) -> i32 {
-    0
-}
-
 pub fn unified_prose_above_px(font_size: f64, embedded: bool) -> i32 {
     scale_typography_px(4, font_size, embedded)
 }
@@ -139,7 +124,7 @@ pub fn apply_tag_table_typography(
 ) {
     for level in 1u8..=6 {
         if let Some(tag) = table.lookup(&format!("h{level}")) {
-            let m = heading_metrics(level, is_reading, font_size, embedded);
+            let m = heading_metrics(level, font_size, embedded);
             tag.set_scale(m.scale);
             tag.set_weight(m.weight);
             tag.set_line_height(m.line_height);
@@ -174,14 +159,7 @@ pub fn apply_tag_table_typography(
         tag.set_pixels_above_lines(above);
         tag.set_pixels_below_lines(below);
     }
-    if is_reading {
-        if let Some(tag) = table.lookup("reading_bullet_masked") {
-            tag.set_letter_spacing(reading_bullet_letter_spacing_pango(font_size, embedded));
-        }
-        if let Some(tag) = table.lookup("reading_task_masked") {
-            tag.set_letter_spacing(reading_task_letter_spacing_pango(font_size, embedded));
-        }
-    } else {
+    if !is_reading {
         if let Some(tag) = table.lookup("live_bullet_spacing") {
             tag.set_letter_spacing(edit_bullet_letter_spacing_pango(font_size));
         }
@@ -738,30 +716,23 @@ mod tests {
 
     #[test]
     fn heading_metrics_scale_with_font_size_and_embedded_factor() {
-        let r15 = heading_metrics(1, true, 15.0, false);
+        let r15 = heading_metrics(1, 15.0, false);
         assert!((r15.scale - 1.78).abs() < 1e-6);
         assert_eq!(r15.weight, 700);
         assert_eq!(r15.above_px, 18);
         assert_eq!(r15.below_px, 0);
 
-        let r20 = heading_metrics(1, true, 20.0, false);
+        let r20 = heading_metrics(1, 20.0, false);
         assert!(r20.above_px > r15.above_px);
         assert_eq!(r20.below_px, 0);
 
-        let r15_emb = heading_metrics(1, true, 15.0, true);
+        let r15_emb = heading_metrics(1, 15.0, true);
         assert_eq!(r15_emb.above_px, 14);
         assert_eq!(r15_emb.below_px, 0);
 
-        let e15 = heading_metrics(1, false, 15.0, false);
-        assert_eq!(r15, e15);
         for level in 1u8..=6 {
-            let r = heading_metrics(level, true, 15.0, false);
-            let e = heading_metrics(level, false, 15.0, false);
-            assert_eq!(
-                r, e,
-                "H{level} metrics must be identical in reading and editing"
-            );
-            assert_eq!(e.below_px, 0);
+            let m = heading_metrics(level, 15.0, false);
+            assert_eq!(m.below_px, 0);
         }
     }
 

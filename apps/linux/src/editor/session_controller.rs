@@ -55,8 +55,6 @@ pub struct EditState {
     pub last_saved_at: Option<Instant>,
     pub last_saved_stamp: Option<DiskStamp>,
     pub refreshes: u32,
-    #[allow(dead_code)]
-    pub deferred_refreshes: u32,
     pub poll_refreshes: u32,
     pub last_refresh_issue: Option<DocumentIssue>,
     pub disk_stamp: Option<DiskStamp>,
@@ -111,7 +109,6 @@ impl EditState {
             last_saved_at: None,
             last_saved_stamp: None,
             refreshes: 0,
-            deferred_refreshes: 0,
             poll_refreshes: 0,
             last_refresh_issue: None,
             disk_stamp: None,

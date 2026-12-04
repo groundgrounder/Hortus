@@ -498,7 +498,6 @@ pub fn assemble_reading_segments(
                     heading: link.heading.clone(),
                     alias: link.alias.clone(),
                     ancestors: env.ancestors.clone(),
-                    depth: env.depth,
                     width: env.content_width,
                     font_size: env.font_size,
                     dark: adw::StyleManager::default().is_dark(),
@@ -554,7 +553,7 @@ pub fn assemble_reading_segments(
                 char_start: char_pos,
                 char_end: char_pos + 1,
                 source_start: item.block.source_start,
-                source_end: item.block.source_start + 1,
+                source_end: item.block.source_start + item.block.source_length.max(1),
                 kind: BlockBreakKind::Image(img),
             });
         }
@@ -1342,7 +1341,6 @@ mod tests {
                     content_width: 720.0,
                     font_size: 16.0,
                     ancestors: vec!["math.md".into()],
-                    depth: 0,
                     parent_window: None,
                     scrolled: None,
                     callbacks: crate::render::embed::EmbedCallbacks {

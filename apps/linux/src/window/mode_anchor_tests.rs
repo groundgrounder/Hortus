@@ -116,7 +116,6 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                 font_size: 15.0,
                 content_width: col_w,
                 ancestors: vec!["long.md".into()],
-                depth: 0,
                 parent_window: None,
                 scrolled: Some(read_scrolled.clone()),
                 callbacks: EmbedCallbacks {

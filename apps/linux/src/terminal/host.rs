@@ -87,11 +87,20 @@ struct HostState {
     tabs: HashMap<u64, TerminalTab>,
     last_active_id: Option<u64>,
     callbacks: Option<TerminalHostCallbacks>,
+    theme_resync_source: Option<glib::SourceId>,
     disposing: bool,
 }
 
 struct TerminalHostInner {
     state: RefCell<HostState>,
+}
+
+impl Drop for TerminalHostInner {
+    fn drop(&mut self) {
+        if let Some(src) = self.state.borrow_mut().theme_resync_source.take() {
+            src.remove();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -145,14 +154,29 @@ impl TerminalHost {
 
     pub fn apply_theme(&self) {
         Self::sync_all_tabs_theme(&self.inner);
+        let mut st = self.inner.state.borrow_mut();
+        if st.disposing {
+            return;
+        }
+        if let Some(old) = st.theme_resync_source.take() {
+            old.remove();
+        }
         let weak = Rc::downgrade(&self.inner);
-        glib::timeout_add_local_once(Duration::from_millis(60), move || {
-            if let Some(this) = weak.upgrade()
-                && !this.state.borrow().disposing
-            {
-                Self::sync_all_tabs_theme(&this);
-            }
-        });
+        st.theme_resync_source = Some(glib::timeout_add_local_once(
+            Duration::from_millis(60),
+            move || {
+                if let Some(this) = weak.upgrade() {
+                    let disposing = {
+                        let mut st = this.state.borrow_mut();
+                        st.theme_resync_source = None;
+                        st.disposing
+                    };
+                    if !disposing {
+                        Self::sync_all_tabs_theme(&this);
+                    }
+                }
+            },
+        ));
     }
 
     fn sync_all_tabs_theme(inner: &Rc<TerminalHostInner>) {
@@ -467,7 +491,13 @@ impl TerminalHost {
     }
 
     pub fn teardown(&self) {
-        self.inner.state.borrow_mut().disposing = true;
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.disposing = true;
+            if let Some(src) = st.theme_resync_source.take() {
+                src.remove();
+            }
+        }
         self.close_all_tabs();
         self.inner.state.borrow_mut().callbacks = None;
     }

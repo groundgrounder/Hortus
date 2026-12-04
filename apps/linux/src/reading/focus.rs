@@ -501,10 +501,19 @@ impl FocusController {
         }
         inner.drawing.add_controller(click);
 
+        let cursor_pos = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
         let motion = gtk4::EventControllerMotion::new();
         {
+            let cp = cursor_pos.clone();
+            motion.connect_enter(move |_, x, y| {
+                cp.set((x, y));
+            });
+        }
+        {
             let weak = Rc::downgrade(inner);
+            let cp = cursor_pos.clone();
             motion.connect_motion(move |_, x, y| {
+                cp.set((x, y));
                 let Some(inner) = weak.upgrade() else { return };
                 let mut redraw = false;
                 let mut pointer = false;
@@ -536,13 +545,6 @@ impl FocusController {
         inner.drawing.add_controller(motion);
 
         let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
-        let cursor_pos = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
-        {
-            let cp = cursor_pos.clone();
-            let motion2 = gtk4::EventControllerMotion::new();
-            motion2.connect_motion(move |_, x, y| cp.set((x, y)));
-            inner.drawing.add_controller(motion2);
-        }
         {
             let weak = Rc::downgrade(inner);
             let cp = cursor_pos.clone();
@@ -1316,6 +1318,9 @@ impl FocusController {
             Duration::from_millis(180),
             move || {
                 if let Some(inner) = weak.upgrade() {
+                    if let Some(st) = inner.session.borrow_mut().as_mut() {
+                        st.persist_source = None;
+                    }
                     Self::persist_now_bg(&inner);
                 }
             },

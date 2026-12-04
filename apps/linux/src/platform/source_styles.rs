@@ -9,69 +9,6 @@ use gtk4::prelude::*;
 /// 使 `callout_block` 与 `quote_block` 互斥，避免 `accumulative_margin` 双重累加与灰条覆压强调条。
 pub const MASK_CALLOUT_BLOCK: u32 = 1 << 20;
 
-#[allow(dead_code)]
-pub fn apply_mask_tags(
-    buffer: &gtk4::TextBuffer,
-    s: &gtk4::TextIter,
-    e: &gtk4::TextIter,
-    mask: u32,
-) {
-    let heading = (mask >> 24) & 0xff;
-    if (1..=6).contains(&heading) {
-        buffer.apply_tag_by_name(&format!("h{heading}"), s, e);
-    }
-    if mask & 1 != 0 {
-        buffer.apply_tag_by_name("marker", s, e);
-    }
-    if mask & 2 != 0 {
-        buffer.apply_tag_by_name("strong", s, e);
-    }
-    if mask & 4 != 0 {
-        buffer.apply_tag_by_name("emphasis", s, e);
-    }
-    if mask & 8 != 0 {
-        buffer.apply_tag_by_name("strike", s, e);
-    }
-    if mask & 16 != 0 {
-        buffer.apply_tag_by_name("code", s, e);
-    }
-    if mask & (32 | 65536) != 0 {
-        buffer.apply_tag_by_name("codeblock", s, e);
-    }
-    let is_callout_block = (mask & (4096 | MASK_CALLOUT_BLOCK)) != 0;
-    if (mask & 64) != 0 && !is_callout_block {
-        buffer.apply_tag_by_name("quote_block", s, e);
-    }
-    if mask & 128 != 0 {
-        if mask & (1 << 19) != 0 {
-            buffer.apply_tag_by_name("unresolved_link", s, e);
-        } else {
-            buffer.apply_tag_by_name("link", s, e);
-        }
-    }
-    if mask & (512 | 8192) != 0 {
-        buffer.apply_tag_by_name("tag", s, e);
-    }
-    if mask & 1024 != 0 {
-        buffer.apply_tag_by_name("highlight", s, e);
-    }
-    if mask & 2048 != 0 {
-        buffer.apply_tag_by_name("comment", s, e);
-    }
-    if mask & 4096 != 0 {
-        buffer.apply_tag_by_name("callout", s, e);
-    }
-    if is_callout_block {
-        buffer.apply_tag_by_name("callout_block", s, e);
-    }
-    if mask & 16384 != 0 {
-        buffer.apply_tag_by_name("frontmatter", s, e);
-    }
-    if mask & 131072 != 0 {
-        buffer.apply_tag_by_name("task", s, e);
-    }
-}
-
 /// 预解析的标签集合：避免大文档逐段样式应用时反复按名称查表。
 pub struct MaskTagSet {
     heading: [Option<gtk4::TextTag>; 7],

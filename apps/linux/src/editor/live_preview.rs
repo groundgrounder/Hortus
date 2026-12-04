@@ -959,6 +959,14 @@ impl LivePreviewController {
             let end = buffer.end_iter();
             let table = buffer.tag_table();
             let st = self.inner.state.borrow();
+            for tag in st.list_tag_pool.values() {
+                buffer.remove_tag(tag, &start, &end);
+                if let Some(name) = tag.name()
+                    && table.lookup(name.as_str()).is_some()
+                {
+                    table.remove(tag);
+                }
+            }
             for tag in st.math_w_tag_pool.values() {
                 buffer.remove_tag(tag, &start, &end);
                 if let Some(name) = tag.name()
@@ -1105,7 +1113,7 @@ impl LivePreviewController {
             st.known_char_count = buffer.char_count().max(0) as usize;
             if inserted_chars > 0 {
                 shift_runs_for_insert_preserve(&mut st.runs, insert_pos, inserted_chars);
-                let _ = shift_inline_math_for_insert(
+                shift_inline_math_for_insert(
                     &mut st.inline_math,
                     insert_pos,
                     inserted_chars,
@@ -1168,7 +1176,7 @@ impl LivePreviewController {
                     span = Some((0usize, del_nl, -(del_nl as isize)));
                 } else {
                     shift_applied_runs_for_delete(&mut st.runs, del_start, del_end);
-                    let _ = shift_inline_math_for_delete(&mut st.inline_math, del_start, del_end);
+                    shift_inline_math_for_delete(&mut st.inline_math, del_start, del_end);
                     let del_line = buffer.iter_at_offset(del_start as i32).line().max(0) as usize;
                     span = Some((del_line, del_line + del_nl, -(del_nl as isize)));
                     if del_nl > 0 {
@@ -4611,7 +4619,6 @@ pub(crate) mod tests {
                     font_size: 15.0,
                     content_width: 720.0,
                     ancestors: vec!["Parity.md".into()],
-                    depth: 0,
                     parent_window: None,
                     scrolled: None,
                     callbacks: EmbedCallbacks {

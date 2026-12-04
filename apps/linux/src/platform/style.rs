@@ -1091,8 +1091,7 @@ pub fn create_tag_table_for_mode_with_font(
     use crate::platform::typography::{
         BLANK_LINE_SCALE, edit_bullet_letter_spacing_pango,
         edit_task_checked_letter_spacing_pango, edit_task_unchecked_letter_spacing_pango,
-        frontmatter_below_px, heading_metrics, reading_bullet_letter_spacing_pango,
-        reading_callout_margins, reading_quote_margins, reading_task_letter_spacing_pango,
+        frontmatter_below_px, heading_metrics, reading_callout_margins, reading_quote_margins,
     };
 
     let table = gtk4::TextTagTable::new();
@@ -1165,7 +1164,7 @@ pub fn create_tag_table_for_mode_with_font(
     table.add(&gtk4::TextTag::builder().name("callout").weight(600).build());
 
     for level in 1u8..=6 {
-        let m = heading_metrics(level, is_reading, font_size, embedded);
+        let m = heading_metrics(level, font_size, embedded);
         let tag = gtk4::TextTag::builder()
             .name(format!("h{level}"))
             .scale(m.scale)
@@ -1241,7 +1240,6 @@ pub fn create_tag_table_for_mode_with_font(
                 .name("reading_bullet_masked")
                 .strikethrough(false)
                 .underline(pango::Underline::None)
-                .letter_spacing(reading_bullet_letter_spacing_pango(font_size, embedded))
                 .build(),
         );
         table.add(
@@ -1249,7 +1247,6 @@ pub fn create_tag_table_for_mode_with_font(
                 .name("reading_task_masked")
                 .strikethrough(false)
                 .underline(pango::Underline::None)
-                .letter_spacing(reading_task_letter_spacing_pango(font_size, embedded))
                 .build(),
         );
     } else {

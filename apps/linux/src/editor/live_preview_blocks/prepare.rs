@@ -484,7 +484,6 @@ pub fn prepare_edit_blocks_bg(
                     heading: link.heading.clone(),
                     alias: link.alias.clone(),
                     ancestors: vec![req.note_path.clone()],
-                    depth: 0,
                     width: req.content_width.max(240.0),
                     font_size: req.font_size,
                     dark: req.dark,

@@ -26,9 +26,40 @@ struct CompletionState {
     items: Vec<LinkCompletionInfo>,
     selected: usize,
     accepted: u32,
-    last_inserted: Option<String>,
-    last_query: String,
     debounce_source: Option<glib::SourceId>,
+}
+
+#[derive(Default)]
+struct CompletionHandlers {
+    buffer_handlers: Vec<(glib::WeakRef<gtk4::TextBuffer>, glib::SignalHandlerId)>,
+    view_handlers: Vec<(glib::WeakRef<gtk4::TextView>, glib::SignalHandlerId)>,
+    focus_ctrl: Option<(glib::WeakRef<gtk4::TextView>, gtk4::EventControllerFocus)>,
+    key_ctrl: Option<(glib::WeakRef<gtk4::TextView>, gtk4::EventControllerKey)>,
+}
+
+impl CompletionHandlers {
+    fn disconnect_all(&mut self) {
+        for (weak, id) in self.buffer_handlers.drain(..) {
+            if let Some(buf) = weak.upgrade() {
+                buf.disconnect(id);
+            }
+        }
+        for (weak, id) in self.view_handlers.drain(..) {
+            if let Some(view) = weak.upgrade() {
+                view.disconnect(id);
+            }
+        }
+        if let Some((weak, ctrl)) = self.focus_ctrl.take()
+            && let Some(view) = weak.upgrade()
+        {
+            view.remove_controller(&ctrl);
+        }
+        if let Some((weak, ctrl)) = self.key_ctrl.take()
+            && let Some(view) = weak.upgrade()
+        {
+            view.remove_controller(&ctrl);
+        }
+    }
 }
 
 #[cfg(feature = "automation")]
@@ -42,6 +73,7 @@ struct CompletionInner {
     panel: gtk4::Box,
     list: gtk4::ListBox,
     state: RefCell<CompletionState>,
+    handlers: RefCell<CompletionHandlers>,
     view: glib::WeakRef<gtk4::TextView>,
     overlay: glib::WeakRef<gtk4::Overlay>,
     preedit_active: Cell<bool>,
@@ -50,6 +82,12 @@ struct CompletionInner {
 
 impl Drop for CompletionInner {
     fn drop(&mut self) {
+        self.handlers.borrow_mut().disconnect_all();
+        if let Some(overlay) = self.overlay.upgrade()
+            && self.panel.parent().is_some()
+        {
+            overlay.remove_overlay(&self.panel);
+        }
         if let Some(src) = self.state.borrow_mut().debounce_source.take() {
             src.remove();
         }
@@ -84,22 +122,48 @@ impl LinkCompletion {
         header.set_margin_start(10);
         let list = gtk4::ListBox::new();
         list.set_selection_mode(gtk4::SelectionMode::Single);
+        list.set_activate_on_single_click(true);
         list.set_focusable(false);
         panel.append(&header);
         panel.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         panel.append(&list);
 
-        Self {
-            inner: Rc::new(CompletionInner {
-                panel,
-                list,
-                state: RefCell::new(CompletionState::default()),
-                view: glib::WeakRef::new(),
-                overlay: glib::WeakRef::new(),
-                preedit_active: Cell::new(false),
-                queries: Cell::new(0),
-            }),
+        let inner = Rc::new(CompletionInner {
+            panel,
+            list,
+            state: RefCell::new(CompletionState::default()),
+            handlers: RefCell::new(CompletionHandlers::default()),
+            view: glib::WeakRef::new(),
+            overlay: glib::WeakRef::new(),
+            preedit_active: Cell::new(false),
+            queries: Cell::new(0),
+        });
+        {
+            let weak = Rc::downgrade(&inner);
+            inner.list.connect_row_activated(move |_, row| {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let idx = row.index();
+                if idx < 0 {
+                    return;
+                }
+                let idx = idx as usize;
+                let valid = {
+                    let mut st = inner.state.borrow_mut();
+                    if idx < st.items.len() {
+                        st.selected = idx;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if valid {
+                    Self::accept_impl(&inner);
+                }
+            });
         }
+        Self { inner }
     }
 
     pub fn set_handle(&self, handle: Arc<VaultHandle>) {
@@ -116,6 +180,12 @@ impl LinkCompletion {
 
     pub fn teardown(&self) {
         Self::hide_inner(&self.inner);
+        self.inner.handlers.borrow_mut().disconnect_all();
+        if let Some(overlay) = self.inner.overlay.upgrade()
+            && self.inner.panel.parent().is_some()
+        {
+            overlay.remove_overlay(&self.inner.panel);
+        }
         self.inner.view.set(None);
         self.inner.overlay.set(None);
         if let Some(src) = self.inner.state.borrow_mut().debounce_source.take() {
@@ -164,35 +234,46 @@ impl LinkCompletion {
 
     /// 绑定编辑视图：仅捕获 `Weak<CompletionInner>`，避免关闭标签页后循环泄漏。
     pub fn bind(&self, view: &gtk4::TextView, buffer: &gtk4::TextBuffer, overlay: &gtk4::Overlay) {
+        self.inner.handlers.borrow_mut().disconnect_all();
+        if let Some(prev_ov) = self.inner.overlay.upgrade()
+            && self.inner.panel.parent().is_some()
+        {
+            prev_ov.remove_overlay(&self.inner.panel);
+        }
         self.inner.view.set(Some(view));
         self.inner.overlay.set(Some(overlay));
         overlay.add_overlay(&self.inner.panel);
 
+        let mut handlers = self.inner.handlers.borrow_mut();
+
         {
             let weak = Rc::downgrade(&self.inner);
-            buffer.connect_changed(move |buf| {
+            let id = buffer.connect_changed(move |buf| {
                 if let Some(inner) = weak.upgrade() {
                     Self::refresh_for_cursor(&inner, buf);
                 }
             });
+            handlers.buffer_handlers.push((buffer.downgrade(), id));
         }
 
         {
             let weak = Rc::downgrade(&self.inner);
-            buffer.connect_cursor_position_notify(move |buf| {
+            let id = buffer.connect_cursor_position_notify(move |buf| {
                 if let Some(inner) = weak.upgrade() {
                     Self::validate_or_hide_on_cursor_move(&inner, buf);
                 }
             });
+            handlers.buffer_handlers.push((buffer.downgrade(), id));
         }
 
         {
             let weak = Rc::downgrade(&self.inner);
-            view.connect_preedit_changed(move |_, preedit| {
+            let id = view.connect_preedit_changed(move |_, preedit| {
                 if let Some(inner) = weak.upgrade() {
                     inner.preedit_active.set(!preedit.is_empty());
                 }
             });
+            handlers.view_handlers.push((view.downgrade(), id));
         }
 
         {
@@ -203,7 +284,8 @@ impl LinkCompletion {
                     Self::hide_inner(&inner);
                 }
             });
-            view.add_controller(focus);
+            view.add_controller(focus.clone());
+            handlers.focus_ctrl = Some((view.downgrade(), focus));
         }
 
         let key = gtk4::EventControllerKey::new();
@@ -253,7 +335,8 @@ impl LinkCompletion {
                 }
             });
         }
-        view.add_controller(key);
+        view.add_controller(key.clone());
+        handlers.key_ctrl = Some((view.downgrade(), key));
     }
 
     fn hide_inner(inner: &Rc<CompletionInner>) {
@@ -367,7 +450,6 @@ impl LinkCompletion {
             st.link_start = Some(link_start_u16);
             st.expected_cursor_char = Some(cursor_char);
             st.is_embed = embed;
-            st.last_query = query.clone();
             st.generation
         };
         inner.queries.set(inner.queries.get() + 1);
@@ -546,7 +628,6 @@ impl LinkCompletion {
         {
             let mut st = inner.state.borrow_mut();
             st.accepted += 1;
-            st.last_inserted = Some(insert);
         }
         let cursor = buffer.iter_at_offset((start_char + insert_len) as i32);
         buffer.place_cursor(&cursor);

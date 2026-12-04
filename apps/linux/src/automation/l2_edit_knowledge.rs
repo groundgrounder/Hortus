@@ -701,7 +701,6 @@ async fn run_edit_knowledge_checks(win: &Rc<WindowInner>) -> serde_json::Value {
             "issue_after": format!("{:?}", missing_facts.issue),
             "dirty_after": missing_facts.dirty,
             "refreshes": missing_facts.refreshes,
-            "deferred_refreshes": missing_facts.deferred_refreshes,
             "last_refresh_issue": format!("{:?}", missing_facts.last_refresh_issue),
             "poll_refreshes": missing_facts.poll_refreshes,
         }),

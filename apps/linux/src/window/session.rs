@@ -185,10 +185,7 @@ impl WindowInner {
         if self.options.has_automation_mode() {
             return;
         }
-        let (services, my_id) = {
-            let st = self.state.borrow();
-            (st.services.clone(), st.window_reg_id)
-        };
+        let services = self.state.borrow().services.clone();
         let Some(services) = services else {
             return;
         };
@@ -204,7 +201,6 @@ impl WindowInner {
         } else {
             all
         };
-        let _ = my_id;
         write_session_entries_to_core(&services.core, &others);
     }
 }
