@@ -184,12 +184,30 @@ struct DiagramTests {
 
     @Test func unsupportedAndMalformedDiagramsKeepSource() async throws {
         let service = DiagramService()
-        for (source, reason) in [("gantt\ntitle 计划", L10n.string("Unsupported %@ diagram; showing source", "gantt")),
+        for (source, reason) in [("sankey-beta\nA,B,1", L10n.string("Unsupported %@ diagram; showing source", "sankey-beta")),
                                  ("flowchart TB\nA --> B\nB ??? C", L10n.string("Syntax error on line %d; showing source", 3))] {
             let blocks = try await service.blocks(source: source, mmd: true, vault: "test", note: "x.mmd", core: nil)
             let result = await service.render(source: source, mmd: true, blocks: blocks, width: 700, dark: false)
             #expect(result[0].prepared == nil)
             #expect(result[0].reason == reason)
+        }
+    }
+
+    @Test func tierOneNewDiagramsRenderNatively() async throws {
+        let service = DiagramService()
+        let cases: [(String, String, Int)] = [
+            ("pie.mmd", "pie showData\n  title 占比\n  \"研发\" : 45\n  \"设计\" : 35\n  \"运营\" : 20\n", 3),
+            ("timeline.mmd", "timeline\n  title 演进\n  2025 : 启动 : 原型\n  2026 : 发布\n", 5),
+            ("quadrant.mmd", "quadrantChart\n  title 矩阵\n  x-axis 低 --> 高\n  y-axis 慢 --> 快\n  A: [0.7, 0.8]\n  B: [0.3, 0.4]\n", 2),
+            ("gantt.mmd", "gantt\n  title 排期\n  dateFormat YYYY-MM-DD\n  设计 : done, d1, 2026-03-01, 3d\n  实现 : active, after d1, 5d\n", 2),
+        ]
+        for (name, source, expectedHits) in cases {
+            let blocks = try await service.blocks(source: source, mmd: true, vault: "test", note: name, core: nil)
+            let result = await service.render(source: source, mmd: true, blocks: blocks, width: 700, dark: false)
+            let prepared = try #require(result[0].prepared, "\(name): \(result[0].reason ?? "No diagnostic")")
+            #expect(result[0].sceneVersion == 2)
+            #expect(result[0].reason == nil)
+            #expect(prepared.scene.hitRegions.count == expectedHits)
         }
     }
 

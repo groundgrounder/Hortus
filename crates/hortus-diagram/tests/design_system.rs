@@ -18,6 +18,10 @@ fn render_any(source: &str, width: f64, theme: Theme) -> Scene {
         Diagram::State(state) => layout_state(&state, &options, &mut fonts).unwrap(),
         Diagram::Class(class) => layout_class(&class, &options, &mut fonts).unwrap(),
         Diagram::Er(er) => layout_er(&er, &options, &mut fonts).unwrap(),
+        Diagram::Pie(pie) => layout_pie(&pie, &options, &mut fonts).unwrap(),
+        Diagram::Timeline(timeline) => layout_timeline(&timeline, &options, &mut fonts).unwrap(),
+        Diagram::Quadrant(quadrant) => layout_quadrant(&quadrant, &options, &mut fonts).unwrap(),
+        Diagram::Gantt(gantt) => layout_gantt(&gantt, &options, &mut fonts).unwrap(),
     }
 }
 
@@ -61,7 +65,7 @@ fn assert_unified_canvas(scene: &Scene, expected: &DiagramTheme, kind: &str) {
 }
 
 #[test]
-fn all_six_diagram_types_share_canvas_and_edge_design_tokens() {
+fn all_ten_diagram_types_share_canvas_and_edge_design_tokens() {
     let samples = [
         (
             "tree",
@@ -86,6 +90,22 @@ fn all_six_diagram_types_share_canvas_and_edge_design_tokens() {
         (
             "er",
             "erDiagram\n  USER {\n    bigint id PK\n    varchar email UK\n  }\n  POST {\n    bigint id PK\n    bigint user_id FK\n  }\n  USER ||--o{ POST : writes\n",
+        ),
+        (
+            "pie",
+            "pie showData\n  title Share\n  \"Alpha\" : 45\n  \"Beta\" : 35\n  \"Gamma\" : 20\n",
+        ),
+        (
+            "timeline",
+            "timeline\n  title Roadmap\n  section Phase 1\n    Q1 : Spec : Prototype\n    Q2 : Beta\n",
+        ),
+        (
+            "quadrant",
+            "quadrantChart\n  title Matrix\n  x-axis Low --> High\n  y-axis Slow --> Fast\n  quadrant-1 Expand\n  quadrant-2 Focus\n  quadrant-3 Defer\n  quadrant-4 Maintain\n  Item A: [0.7, 0.8]\n  Item B: [0.3, 0.4]\n",
+        ),
+        (
+            "gantt",
+            "gantt\n  title Schedule\n  dateFormat YYYY-MM-DD\n  section Core\n  Design : done, d1, 2026-03-01, 3d\n  Build : active, b1, after d1, 5d\n  Ship : crit, milestone, after b1, 0d\n",
         ),
     ];
 

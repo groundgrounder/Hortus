@@ -1,7 +1,8 @@
 use hortus_diagram::{
     ClassMarker, ClassMemberKind, ClassVisibility, DeterministicMetrics, Diagram, DiagramError,
     Direction, EdgeLine, ErCardinality, ErKey, LayoutOptions, Point, Primitive, Scene, Theme,
-    layout_class, layout_er, mermaid_block, mermaid_blocks, parse_diagram, parse_diagram_at,
+    layout_class, layout_er, layout_gantt, layout_pie, layout_quadrant, layout_timeline,
+    mermaid_block, mermaid_blocks, parse_diagram, parse_diagram_at,
 };
 use std::collections::HashSet;
 
@@ -35,6 +36,16 @@ fn scene(source: &str, width: f64, theme: Theme) -> Scene {
             layout_class(&diagram, &options, &mut DeterministicMetrics).unwrap()
         }
         Diagram::Er(diagram) => layout_er(&diagram, &options, &mut DeterministicMetrics).unwrap(),
+        Diagram::Pie(diagram) => layout_pie(&diagram, &options, &mut DeterministicMetrics).unwrap(),
+        Diagram::Timeline(diagram) => {
+            layout_timeline(&diagram, &options, &mut DeterministicMetrics).unwrap()
+        }
+        Diagram::Quadrant(diagram) => {
+            layout_quadrant(&diagram, &options, &mut DeterministicMetrics).unwrap()
+        }
+        Diagram::Gantt(diagram) => {
+            layout_gantt(&diagram, &options, &mut DeterministicMetrics).unwrap()
+        }
         other => panic!("unexpected diagram {other:?}"),
     }
 }
@@ -591,7 +602,7 @@ fn diagram_header_inference_and_kinds() {
         parse_diagram("erDiagram\nA ||--|| B : x").unwrap(),
         Diagram::Er(_)
     ));
-    for source in ["gantt\ntitle x", "pie\n\"A\": 1"] {
+    for source in ["sankey-beta\nA,B,1", "gitGraph\ncommit"] {
         assert!(matches!(
             parse_diagram(source),
             Err(DiagramError::Unsupported { .. })
