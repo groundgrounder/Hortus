@@ -42,6 +42,29 @@ struct LivePreviewTests {
         return fragment.layoutFragmentFrame.height
     }
 
+    private func sendClick(
+        to view: DiagramTextView,
+        in window: NSWindow,
+        at point: CGPoint,
+        modifiers: NSEvent.ModifierFlags = [],
+        timestamp: TimeInterval = 0,
+        eventNumber: Int = 1
+    ) throws {
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: point, modifierFlags: modifiers, timestamp: timestamp,
+            windowNumber: window.windowNumber, context: nil, eventNumber: eventNumber, clickCount: 1, pressure: 1
+        ))
+        // 若 mouseDown 未命中自定义拦截而落入 NSTextView.mouseDown 模态追踪，预先入队配对的 mouseUp 防止无头测试死等。
+        if let up = NSEvent.mouseEvent(
+            with: .leftMouseUp, location: point, modifierFlags: modifiers, timestamp: timestamp + 0.01,
+            windowNumber: window.windowNumber, context: nil, eventNumber: eventNumber, clickCount: 1, pressure: 0
+        ) {
+            NSApp.postEvent(up, atStart: false)
+        }
+        view.mouseDown(with: down)
+        _ = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true)
+    }
+
     // MARK: - A1：按行实时预览投影与白名单完整度
 
     @Test func whitelistProjectionHidesAndTransformsInactiveLinesWhileKeepingLengthsEqual() async throws {
@@ -288,13 +311,9 @@ struct LivePreviewTests {
         // 点击第二行非活动复选框 `☐`（位于行首 `-` 处）。
         let task1Line = ns.range(of: "- [ ] 非活动任务一")
         let box1Rect = f.view.firstRect(forCharacterRange: NSRange(location: task1Line.location, length: 1), actualRange: nil)
-        #expect(!box1Rect.isEmpty)
+        try #require(!box1Rect.isEmpty)
         let point1 = f.window.convertPoint(fromScreen: CGPoint(x: box1Rect.midX, y: box1Rect.midY))
-        let click1 = try #require(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: point1, modifierFlags: [], timestamp: 0,
-            windowNumber: f.window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
-        ))
-        f.view.mouseDown(with: click1)
+        try sendClick(to: f.view, in: f.window, at: point1, timestamp: 0, eventNumber: 1)
         f.layoutHost()
 
         #expect(f.view.string.contains("- [x] 非活动任务一"))
@@ -302,11 +321,10 @@ struct LivePreviewTests {
         #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "非活动任务一")) == "☑ 非活动任务一")
 
         // 再次点击切回 `[ ]`。
-        let click1Again = try #require(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: point1, modifierFlags: [], timestamp: 0.1,
-            windowNumber: f.window.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 1
-        ))
-        f.view.mouseDown(with: click1Again)
+        let box1AgainRect = f.view.firstRect(forCharacterRange: NSRange(location: task1Line.location, length: 1), actualRange: nil)
+        try #require(!box1AgainRect.isEmpty)
+        let point1Again = f.window.convertPoint(fromScreen: CGPoint(x: box1AgainRect.midX, y: box1AgainRect.midY))
+        try sendClick(to: f.view, in: f.window, at: point1Again, timestamp: 0.1, eventNumber: 2)
         f.layoutHost()
         #expect(f.view.string.contains("- [ ] 非活动任务一"))
         #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "非活动任务一")) == "☐ 非活动任务一")
@@ -314,12 +332,9 @@ struct LivePreviewTests {
         // 点击第三行带缩进的 `* [x]` 复选框。
         let task2Marker = (f.view.string as NSString).range(of: "* [x]")
         let box2Rect = f.view.firstRect(forCharacterRange: NSRange(location: task2Marker.location, length: 1), actualRange: nil)
+        try #require(!box2Rect.isEmpty)
         let point2 = f.window.convertPoint(fromScreen: CGPoint(x: box2Rect.midX, y: box2Rect.midY))
-        let click2 = try #require(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: point2, modifierFlags: [], timestamp: 0.2,
-            windowNumber: f.window.windowNumber, context: nil, eventNumber: 3, clickCount: 1, pressure: 1
-        ))
-        f.view.mouseDown(with: click2)
+        try sendClick(to: f.view, in: f.window, at: point2, timestamp: 0.2, eventNumber: 3)
         f.layoutHost()
         #expect(f.view.string.contains("  * [ ] 缩进已完成任务"))
         #expect(visibleText(try paragraphAttributedString(in: f.view, forLineContaining: "缩进已完成任务")) == "  ☐ 缩进已完成任务")
@@ -533,13 +548,9 @@ struct LivePreviewTests {
         f.view.onCommandLink = { clickedPosition = $0 }
         let aliasChar = ns.range(of: "友")
         let aliasRect = f.view.firstRect(forCharacterRange: aliasChar, actualRange: nil)
-        #expect(!aliasRect.isEmpty)
+        try #require(!aliasRect.isEmpty)
         let winPt = f.window.convertPoint(fromScreen: CGPoint(x: aliasRect.midX, y: aliasRect.midY))
-        let cmdClick = try #require(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: winPt, modifierFlags: [.command], timestamp: 0,
-            windowNumber: f.window.windowNumber, context: nil, eventNumber: 20, clickCount: 1, pressure: 1
-        ))
-        f.view.mouseDown(with: cmdClick)
+        try sendClick(to: f.view, in: f.window, at: winPt, modifiers: [.command], timestamp: 0, eventNumber: 20)
         let hit = try #require(clickedPosition)
         let wikiRange = ns.range(of: "长目标笔记|友好别名")
         #expect(NSLocationInRange(hit, wikiRange))

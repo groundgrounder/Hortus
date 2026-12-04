@@ -1378,6 +1378,22 @@ final class DiagramTextView: NSTextView {
             let rect = firstRect(forCharacterRange: NSRange(location: position, length: 1), actualRange: nil)
             if rect.insetBy(dx: 0, dy: -1).contains(screenPoint) { return position }
         }
+        // 非活动实时预览行存在零宽占位符（如 [[目标|别名]] 的隐藏前缀），insertion 可能落于零宽段首，沿本行向两侧跳过零宽字符兜底命中。
+        guard sourceUTF16Length > 0 else { return nil }
+        let clamped = min(max(0, insertion), sourceUTF16Length - 1)
+        let lineRange = (string as NSString).lineRange(for: NSRange(location: clamped, length: 0))
+        guard shouldUseLivePreview(for: lineRange) else { return nil }
+        let lineEnd = min(NSMaxRange(lineRange), sourceUTF16Length)
+        let forwardLimit = min(lineEnd, clamped + 128)
+        for position in clamped..<forwardLimit {
+            let rect = firstRect(forCharacterRange: NSRange(location: position, length: 1), actualRange: nil)
+            if !rect.isEmpty, rect.insetBy(dx: 0, dy: -1).contains(screenPoint) { return position }
+        }
+        let backwardLimit = max(lineRange.location, clamped - 128)
+        for position in stride(from: clamped - 1, through: backwardLimit, by: -1) where position >= 0 {
+            let rect = firstRect(forCharacterRange: NSRange(location: position, length: 1), actualRange: nil)
+            if !rect.isEmpty, rect.insetBy(dx: 0, dy: -1).contains(screenPoint) { return position }
+        }
         return nil
     }
 

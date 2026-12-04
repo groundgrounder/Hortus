@@ -5,6 +5,29 @@ import Testing
 
 @Suite(.serialized) @MainActor
 struct M13Tests {
+    private func sendClick(
+        to view: DiagramTextView,
+        in window: NSWindow,
+        at point: CGPoint,
+        modifiers: NSEvent.ModifierFlags = [],
+        timestamp: TimeInterval = 0,
+        eventNumber: Int = 1
+    ) throws {
+        let down = try #require(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: point, modifierFlags: modifiers, timestamp: timestamp,
+            windowNumber: window.windowNumber, context: nil, eventNumber: eventNumber, clickCount: 1, pressure: 1
+        ))
+        // 若 mouseDown 未命中自定义拦截而落入 NSTextView.mouseDown 模态追踪，预先入队配对的 mouseUp 防止无头测试死等。
+        if let up = NSEvent.mouseEvent(
+            with: .leftMouseUp, location: point, modifierFlags: modifiers, timestamp: timestamp + 0.01,
+            windowNumber: window.windowNumber, context: nil, eventNumber: eventNumber, clickCount: 1, pressure: 0
+        ) {
+            NSApp.postEvent(up, atStart: false)
+        }
+        view.mouseDown(with: down)
+        _ = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true)
+    }
+
     // MARK: - A1：只读→编辑锚点精准保位
 
     private static let longRichDocument: String = {
@@ -777,14 +800,12 @@ struct M13Tests {
 
         // 启用 firstLineHeadIndent 后，编辑态非活动行复选框点击仍精确命中并切换。
         let taskRange = ns.range(of: "- [ ] 非活动任务复选框点击回归校验")
+        editing.view.scrollRangeToVisible(taskRange)
+        editing.layoutHost()
         let boxRect = editing.view.firstRect(forCharacterRange: NSRange(location: taskRange.location, length: 1), actualRange: nil)
-        #expect(!boxRect.isEmpty)
+        try #require(!boxRect.isEmpty)
         let boxWindowPoint = editing.window.convertPoint(fromScreen: CGPoint(x: boxRect.midX, y: boxRect.midY))
-        let boxClick = try #require(NSEvent.mouseEvent(
-            with: .leftMouseDown, location: boxWindowPoint, modifierFlags: [], timestamp: 0,
-            windowNumber: editing.window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
-        ))
-        editing.view.mouseDown(with: boxClick)
+        try sendClick(to: editing.view, in: editing.window, at: boxWindowPoint, timestamp: 0, eventNumber: 1)
         editing.layoutHost()
         #expect(editing.view.string.contains("- [x] 非活动任务复选框点击回归校验"))
         await editing.close()
@@ -1261,14 +1282,12 @@ struct M13Tests {
             let cur = f.view.string as NSString
             let taskLoc = cur.range(of: markerNeedle).location
             try #require(taskLoc != NSNotFound)
+            f.view.scrollRangeToVisible(NSRange(location: taskLoc, length: 1))
+            f.layoutHost()
             let boxRect = f.view.firstRect(forCharacterRange: NSRange(location: taskLoc, length: 1), actualRange: nil)
-            #expect(!boxRect.isEmpty)
+            try #require(!boxRect.isEmpty)
             let winPt = f.window.convertPoint(fromScreen: CGPoint(x: boxRect.midX, y: boxRect.midY))
-            let click = try #require(NSEvent.mouseEvent(
-                with: .leftMouseDown, location: winPt, modifierFlags: [], timestamp: 0,
-                windowNumber: f.window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
-            ))
-            f.view.mouseDown(with: click)
+            try sendClick(to: f.view, in: f.window, at: winPt, timestamp: 0, eventNumber: 1)
             f.layoutHost()
             #expect(f.view.string.contains(expectedAfter))
         }
