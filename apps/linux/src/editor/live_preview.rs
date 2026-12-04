@@ -24,7 +24,7 @@ use crate::platform::typography::{
     edit_list_extra_left_margin, edit_task_checked_letter_spacing_pango,
     edit_task_unchecked_letter_spacing_pango, inspect_line_quote_and_indent,
     measure_prefix_width_px_with_spacing, parse_list_line, quantize_edit_hang_px,
-    reading_list_below_px, sync_first_line_no_top_pad,
+    sync_first_line_no_top_pad, unified_list_above_px, unified_prose_above_px,
 };
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -185,6 +185,9 @@ struct LivePreviewInner {
     overlay_area: glib::WeakRef<gtk4::DrawingArea>,
     live_hidden: glib::WeakRef<gtk4::TextTag>,
     live_masked: glib::WeakRef<gtk4::TextTag>,
+    blank_line: glib::WeakRef<gtk4::TextTag>,
+    codeblock_tag: glib::WeakRef<gtk4::TextTag>,
+    frontmatter_tag: glib::WeakRef<gtk4::TextTag>,
     live_bullet_spacing: glib::WeakRef<gtk4::TextTag>,
     live_task_unchecked_spacing: glib::WeakRef<gtk4::TextTag>,
     live_task_checked_spacing: glib::WeakRef<gtk4::TextTag>,
@@ -223,6 +226,9 @@ impl LivePreviewController {
                 overlay_area: glib::WeakRef::new(),
                 live_hidden: glib::WeakRef::new(),
                 live_masked: glib::WeakRef::new(),
+                blank_line: glib::WeakRef::new(),
+                codeblock_tag: glib::WeakRef::new(),
+                frontmatter_tag: glib::WeakRef::new(),
                 live_bullet_spacing: glib::WeakRef::new(),
                 live_task_unchecked_spacing: glib::WeakRef::new(),
                 live_task_checked_spacing: glib::WeakRef::new(),
@@ -253,6 +259,15 @@ impl LivePreviewController {
         self.inner
             .live_masked
             .set(table.lookup("live_masked").as_ref());
+        self.inner
+            .blank_line
+            .set(table.lookup("blank_line").as_ref());
+        self.inner
+            .codeblock_tag
+            .set(table.lookup("codeblock").as_ref());
+        self.inner
+            .frontmatter_tag
+            .set(table.lookup("frontmatter").as_ref());
         self.inner
             .live_bullet_spacing
             .set(table.lookup("live_bullet_spacing").as_ref());
@@ -661,6 +676,8 @@ impl LivePreviewController {
         };
         if let Some(view) = self.inner.view.upgrade() {
             apply_edit_tab_stops(&view, font_size);
+            view.set_pixels_above_lines(unified_prose_above_px(font_size, false));
+            view.set_pixels_below_lines(0);
         }
         if let Some(buffer) = self.inner.buffer.upgrade() {
             apply_tag_table_typography(&buffer.tag_table(), false, font_size, false);
@@ -854,6 +871,9 @@ impl LivePreviewController {
         self.inner.overlay_area.set(None);
         self.inner.live_hidden.set(None);
         self.inner.live_masked.set(None);
+        self.inner.blank_line.set(None);
+        self.inner.codeblock_tag.set(None);
+        self.inner.frontmatter_tag.set(None);
         self.inner.live_bullet_spacing.set(None);
         self.inner.live_task_unchecked_spacing.set(None);
         self.inner.live_task_checked_spacing.set(None);
@@ -1276,6 +1296,9 @@ impl LivePreviewController {
         if let Some(tag) = inner.live_masked.upgrade() {
             buffer.remove_tag(&tag, &start, &end);
         }
+        if let Some(tag) = inner.blank_line.upgrade() {
+            buffer.remove_tag(&tag, &start, &end);
+        }
         if let Some(tag) = inner.live_bullet_spacing.upgrade() {
             buffer.remove_tag(&tag, &start, &end);
         }
@@ -1332,11 +1355,18 @@ impl LivePreviewController {
         if !end.ends_line() {
             let _ = end.forward_to_line_end();
         }
+        let mut end_incl_nl = end;
+        if !end_incl_nl.is_end() && end_incl_nl.char() == '\n' {
+            let _ = end_incl_nl.forward_char();
+        }
         if let Some(tag) = inner.live_hidden.upgrade() {
             buffer.remove_tag(&tag, &start, &end);
         }
         if let Some(tag) = inner.live_masked.upgrade() {
             buffer.remove_tag(&tag, &start, &end);
+        }
+        if let Some(tag) = inner.blank_line.upgrade() {
+            buffer.remove_tag(&tag, &start, &end_incl_nl);
         }
         if let Some(tag) = inner.live_bullet_spacing.upgrade() {
             buffer.remove_tag(&tag, &start, &end);
@@ -1378,8 +1408,15 @@ impl LivePreviewController {
         };
         let (line_start, line_end_iter, line_text) =
             line_text_without_newline(buffer, &line_start_iter);
+        let mut line_end_incl_nl = line_end_iter;
+        if !line_end_incl_nl.is_end() && line_end_incl_nl.char() == '\n' {
+            let _ = line_end_incl_nl.forward_char();
+        }
         let hidden_tag = inner.live_hidden.upgrade();
         let masked_tag = inner.live_masked.upgrade();
+        let blank_tag = inner.blank_line.upgrade();
+        let codeblock_tag = inner.codeblock_tag.upgrade();
+        let frontmatter_tag = inner.frontmatter_tag.upgrade();
         let bullet_sp = inner.live_bullet_spacing.upgrade();
         let task_un_sp = inner.live_task_unchecked_spacing.upgrade();
         let task_ck_sp = inner.live_task_checked_spacing.upgrade();
@@ -1389,6 +1426,9 @@ impl LivePreviewController {
         }
         if let Some(ref tag) = masked_tag {
             buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
+        }
+        if let Some(ref tag) = blank_tag {
+            buffer.remove_tag(tag, &line_start_iter, &line_end_incl_nl);
         }
         if let Some(ref tag) = bullet_sp {
             buffer.remove_tag(tag, &line_start_iter, &line_end_iter);
@@ -1413,8 +1453,26 @@ impl LivePreviewController {
                 &st.math_vpad_tag_pool,
             );
         }
-        if line_text.is_empty() {
+        if line_text.trim().is_empty() {
             apply_list_tag_to_line(buffer, &line_start_iter, &line_end_iter, None);
+            if let Some(ref btag) = blank_tag
+                && line_end_incl_nl.offset() > line_start_iter.offset()
+            {
+                let end_nl_off = line_end_incl_nl.offset().max(0) as usize;
+                let st = inner.state.borrow();
+                let in_protected = runs_for_line(&st.runs, line_start, end_nl_off)
+                    .iter()
+                    .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
+                    || codeblock_tag
+                        .as_ref()
+                        .is_some_and(|t| line_start_iter.has_tag(t))
+                    || frontmatter_tag
+                        .as_ref()
+                        .is_some_and(|t| line_start_iter.has_tag(t));
+                if !in_protected {
+                    buffer.apply_tag(btag, &line_start_iter, &line_end_incl_nl);
+                }
+            }
             return;
         }
         let line_end = line_start + line_text.chars().count();
@@ -1498,6 +1556,9 @@ impl LivePreviewController {
             .unwrap_or(720);
         let hidden_tag = inner.live_hidden.upgrade();
         let masked_tag = inner.live_masked.upgrade();
+        let blank_tag = inner.blank_line.upgrade();
+        let codeblock_tag = inner.codeblock_tag.upgrade();
+        let frontmatter_tag = inner.frontmatter_tag.upgrade();
         let bullet_sp = inner.live_bullet_spacing.upgrade();
         let task_un_sp = inner.live_task_unchecked_spacing.upgrade();
         let task_ck_sp = inner.live_task_checked_spacing.upgrade();
@@ -1532,6 +1593,11 @@ impl LivePreviewController {
                 let _ = line_end_iter.forward_to_line_end();
             }
             let line_end = line_end_iter.offset().max(0) as usize;
+            let mut line_end_incl_nl = line_end_iter;
+            if !line_end_incl_nl.is_end() && line_end_incl_nl.char() == '\n' {
+                let _ = line_end_incl_nl.forward_char();
+            }
+            let line_end_nl_off = line_end_incl_nl.offset().max(0) as usize;
 
             while run_cursor < runs.len() && runs[run_cursor].1 <= line_start {
                 run_cursor += 1;
@@ -1539,6 +1605,10 @@ impl LivePreviewController {
             let mut run_end = run_cursor;
             while run_end < runs.len() && runs[run_end].0 < line_end {
                 run_end += 1;
+            }
+            let mut run_end_nl = run_end;
+            while run_end_nl < runs.len() && runs[run_end_nl].0 < line_end_nl_off {
+                run_end_nl += 1;
             }
             while math_cursor < inline_math.len() && inline_math[math_cursor].char_end <= line_start
             {
@@ -1554,13 +1624,40 @@ impl LivePreviewController {
 
             if owned {
                 list_stack.reset();
+                if let Some(ref btag) = blank_tag {
+                    buffer.remove_tag(btag, &line_iter, &line_end_incl_nl);
+                }
             } else if line_end > line_start {
                 let line_runs = &runs[run_cursor..run_end];
                 let line_math = &inline_math[math_cursor..math_end];
                 let line_text = buffer.text(&line_iter, &line_end_iter, true);
-                let in_protected = line_runs
+                let in_protected = runs[run_cursor..run_end_nl]
                     .iter()
-                    .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0);
+                    .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
+                    || codeblock_tag
+                        .as_ref()
+                        .is_some_and(|t| line_iter.has_tag(t))
+                    || frontmatter_tag
+                        .as_ref()
+                        .is_some_and(|t| line_iter.has_tag(t));
+                if line_text.trim().is_empty() {
+                    let _ = list_stack.feed_line(line_text.as_str(), in_protected, None);
+                    apply_list_tag_to_line(buffer, &line_iter, &line_end_iter, None);
+                    if let Some(ref btag) = blank_tag {
+                        if !expanded && !in_protected && line_end_nl_off > line_start {
+                            buffer.apply_tag(btag, &line_iter, &line_end_incl_nl);
+                        } else {
+                            buffer.remove_tag(btag, &line_iter, &line_end_incl_nl);
+                        }
+                    }
+                    if line_idx < f1 && !line_iter.forward_line() {
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(ref btag) = blank_tag {
+                    buffer.remove_tag(btag, &line_iter, &line_end_incl_nl);
+                }
                 let list_info = list_stack.feed_line(line_text.as_str(), in_protected, None);
 
                 if !expanded {
@@ -1682,8 +1779,24 @@ impl LivePreviewController {
                     apply_list_tag_to_line(buffer, &line_iter, &line_end_iter, list_tag.as_ref());
                 }
             } else {
-                let _ = list_stack.feed_line("", false, None);
+                let in_protected = runs[run_cursor..run_end_nl]
+                    .iter()
+                    .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
+                    || codeblock_tag
+                        .as_ref()
+                        .is_some_and(|t| line_iter.has_tag(t))
+                    || frontmatter_tag
+                        .as_ref()
+                        .is_some_and(|t| line_iter.has_tag(t));
+                let _ = list_stack.feed_line("", in_protected, None);
                 apply_list_tag_to_line(buffer, &line_iter, &line_end_iter, None);
+                if let Some(ref btag) = blank_tag {
+                    if !expanded && !in_protected && line_end_nl_off > line_start {
+                        buffer.apply_tag(btag, &line_iter, &line_end_incl_nl);
+                    } else {
+                        buffer.remove_tag(btag, &line_iter, &line_end_incl_nl);
+                    }
+                }
             }
 
             if line_idx < f1 && !line_iter.forward_line() {
@@ -2114,7 +2227,7 @@ fn compute_edit_list_tag_params(
     let above_px = if line_start == 0 {
         0
     } else {
-        reading_list_below_px(font_size, false)
+        unified_list_above_px(font_size, false)
     };
     let is_task = matches!(parsed.kind, ListMarkerKind::Task { .. });
 
@@ -4451,7 +4564,8 @@ pub(crate) mod tests {
                     .wrap_mode(gtk4::WrapMode::WordChar)
                     .left_margin(40)
                     .right_margin(40)
-                    .pixels_below_lines(3)
+                    .pixels_above_lines(4)
+                    .pixels_below_lines(0)
                     .pixels_inside_wrap(2)
                     .hexpand(true)
                     .vexpand(true)

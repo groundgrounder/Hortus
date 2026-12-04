@@ -71,6 +71,7 @@ pub struct OpenNoteTab {
     pub completion: LinkCompletion,
     pub live_preview: LivePreviewController,
     pub live_preview_blocks: LivePreviewBlocksController,
+    pub mode_anchor: Rc<crate::window::mode_anchor::EditAnchorGuard>,
     pub edit_state: Rc<RefCell<EditState>>,
 }
 

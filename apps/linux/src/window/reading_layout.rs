@@ -8,13 +8,16 @@ use crate::core::Utf16Mapper;
 use crate::knowledge::clear_box;
 use crate::platform::{READING_COLUMN_MAX_WIDTH, effective_reading_column_width};
 use crate::reading::{
-    PrepareReadingRequest, ReadingEnv, ReadingSurfaceHandle, build_reading_surface,
-    prepare_reading_note_bg,
+    PrepareReadingRequest, ReadingEnv, build_reading_surface, prepare_reading_note_bg,
 };
 use crate::render::embed::EmbedCallbacks;
 use crate::render::math::MathRenderService;
 use crate::window::commands::WindowCommand;
-use crate::window::outline::{launch_edit_scroll_sync, schedule_reading_scroll_restore};
+use crate::window::mode_anchor::{
+    ModeSwitchAnchor, capture_edit_anchor, capture_reading_anchor, launch_edit_anchor_sync,
+    restore_reading_anchor_now_or_settle,
+};
+use crate::window::outline::schedule_reading_scroll_restore;
 use crate::window::shell::WindowInner;
 use gtk4::gio;
 use gtk4::glib;
@@ -32,7 +35,7 @@ pub fn is_mmd_path(path: &str) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub enum ReadingScrollTarget {
     Fraction(f64),
-    SourceUtf16(u64),
+    Anchor(ModeSwitchAnchor),
 }
 
 impl WindowInner {
@@ -585,11 +588,11 @@ impl WindowInner {
                 return;
             };
             let u16_off = Utf16Mapper::new(&tab.text).byte_to_utf16(byte_start as usize) as u64;
+            tab.mode_anchor.cancel();
             tab.editing = true;
             tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
             Some((
                 tab.edit_view.clone(),
-                tab.edit_scrolled.clone(),
                 tab.edit_buffer.clone(),
                 u16_off,
                 tab.edit_scroll_gen,
@@ -601,7 +604,6 @@ impl WindowInner {
         };
         if let Some((
             ev,
-            edit_scrolled,
             edit_buffer,
             u16_off,
             scroll_gen,
@@ -628,14 +630,16 @@ impl WindowInner {
                 find.recompute_if_open();
             }
             self.sync_active_tab_ui();
-            launch_edit_scroll_sync(
+            launch_edit_anchor_sync(
                 self,
                 note_path,
-                &edit_buffer,
-                &edit_scrolled,
-                u16_off,
+                ModeSwitchAnchor {
+                    source_utf16: u16_off,
+                    viewport_offset_y: 12.0,
+                },
                 scroll_gen,
-                10,
+                true,
+                12,
             );
             ev.grab_focus();
             self.persist_window_session();
@@ -655,10 +659,9 @@ impl WindowInner {
         let (
             new_editing,
             needs_reading_refresh,
-            anchor_u16,
+            anchor,
             scroll_gen,
             edit_view,
-            edit_scrolled,
             edit_buffer,
             content_stack,
             edit_host,
@@ -670,50 +673,38 @@ impl WindowInner {
             let Some(tab) = st.tabs.get_mut(&path) else {
                 return;
             };
-            let (target_u16, needs_refresh) = if !tab.editing {
-                let u16_off = tab
+            let (target_anchor, needs_refresh) = if !tab.editing {
+                let anchor = tab
                     .reading
                     .as_ref()
-                    .map(ReadingSurfaceHandle::current_source_utf16)
-                    .unwrap_or(0);
-                (u16_off, false)
+                    .map(capture_reading_anchor)
+                    .unwrap_or(ModeSwitchAnchor::TOP);
+                (anchor, false)
             } else {
-                let scroll_val = tab.edit_scrolled.vadjustment().value();
+                tab.mode_anchor.cancel();
                 let edit = tab.edit_state.borrow();
-                let u16_off = if scroll_val <= 1.0 {
-                    0
-                } else {
-                    let by = if tab.edit_view.height() > 0 {
-                        tab.edit_view
-                            .window_to_buffer_coords(gtk4::TextWindowType::Widget, 0, 4)
-                            .1
-                    } else {
-                        (scroll_val - f64::from(tab.edit_view.top_margin())).max(0.0) as i32
-                    };
-                    let (iter, _) = tab.edit_view.line_at_y(by.max(0));
-                    let char_off = iter.offset().max(0) as usize;
-                    edit.text
-                        .chars()
-                        .take(char_off)
-                        .map(|c| c.len_utf16() as u64)
-                        .sum()
-                };
+                let anchor = capture_edit_anchor(
+                    &tab.edit_view,
+                    &tab.edit_buffer,
+                    &tab.edit_scrolled,
+                    &tab.live_preview_blocks,
+                    &edit.text,
+                );
                 let edit_text = edit.text.clone();
                 let edit_rev = edit.revision;
                 drop(edit);
                 tab.text = edit_text;
                 let dirty_rev = edit_rev != tab.reading_revision || !tab.reading_loaded;
-                (u16_off, dirty_rev)
+                (anchor, dirty_rev)
             };
             tab.editing = !tab.editing;
             tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
             (
                 tab.editing,
                 needs_refresh,
-                target_u16,
+                target_anchor,
                 tab.edit_scroll_gen,
                 tab.edit_view.clone(),
-                tab.edit_scrolled.clone(),
                 tab.edit_buffer.clone(),
                 tab.content_stack.clone(),
                 tab.edit_host.clone(),
@@ -750,24 +741,16 @@ impl WindowInner {
         self.sync_active_tab_ui();
         if !new_editing {
             if needs_reading_refresh {
-                self.refresh_reading_tab(&path, Some(ReadingScrollTarget::SourceUtf16(anchor_u16)));
+                self.refresh_reading_tab(&path, Some(ReadingScrollTarget::Anchor(anchor)));
             } else {
                 self.check_active_tab_width_alignment();
                 if let Some(surface) = reading {
                     surface.content_box.queue_resize();
+                    restore_reading_anchor_now_or_settle(self, &path, &surface, anchor);
                 }
-                self.scroll_to_utf16_offset(&path, anchor_u16);
             }
         } else {
-            launch_edit_scroll_sync(
-                self,
-                &path,
-                &edit_buffer,
-                &edit_scrolled,
-                anchor_u16,
-                scroll_gen,
-                10,
-            );
+            launch_edit_anchor_sync(self, &path, anchor, scroll_gen, false, 14);
             edit_view.grab_focus();
         }
         self.sync_active_outline_highlight();

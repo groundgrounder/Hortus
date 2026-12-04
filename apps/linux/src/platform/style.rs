@@ -183,12 +183,38 @@ const BASE_CSS: &str = r#"
     border-radius: 0px;
     border: none;
     background-color: transparent;
-    padding: 2px 0px;
+    padding: 0px;
 }
 
 .hortus-live-block-image-card {
     border-radius: 10px;
-    padding: 2px 0px;
+    padding: 0px;
+}
+
+.hortus-frontmatter-bar {
+    background-color: transparent;
+    padding: 0px;
+}
+
+.hortus-frontmatter-label {
+    font-family: monospace;
+    font-size: 0.92em;
+    line-height: 1.58;
+    opacity: 0.80;
+}
+
+.hortus-frontmatter-edit-btn {
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0px 2px;
+    margin: 0px;
+    border-radius: 6px;
+    opacity: 0.62;
+    transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.hortus-frontmatter-edit-btn:hover {
+    opacity: 1.0;
 }
 
 .hortus-live-block-edit-btn {
@@ -351,8 +377,16 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-focus-bar {
-    padding: 6px 10px;
-    background-color: @headerbar_bg_color;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background-color: alpha(@popover_bg_color, 0.92);
+    border: 1px solid alpha(currentColor, 0.14);
+    box-shadow: 0 4px 16px alpha(black, 0.20), 0 1px 4px alpha(black, 0.10);
+}
+
+.hortus-focus-bar togglebutton:checked {
+    background-color: alpha(@accent_bg_color, 0.18);
+    color: @accent_color;
 }
 
 .hortus-reading-hr {
@@ -995,10 +1029,10 @@ pub fn create_tag_table_for_mode_with_font(
     embedded: bool,
 ) -> gtk4::TextTagTable {
     use crate::platform::typography::{
-        edit_bullet_letter_spacing_pango, edit_task_checked_letter_spacing_pango,
-        edit_task_unchecked_letter_spacing_pango, heading_metrics,
-        reading_bullet_letter_spacing_pango, reading_callout_margins, reading_quote_margins,
-        reading_task_letter_spacing_pango,
+        BLANK_LINE_SCALE, edit_bullet_letter_spacing_pango,
+        edit_task_checked_letter_spacing_pango, edit_task_unchecked_letter_spacing_pango,
+        frontmatter_below_px, heading_metrics, reading_bullet_letter_spacing_pango,
+        reading_callout_margins, reading_quote_margins, reading_task_letter_spacing_pango,
     };
 
     let table = gtk4::TextTagTable::new();
@@ -1009,6 +1043,12 @@ pub fn create_tag_table_for_mode_with_font(
             .name("frontmatter")
             .family("monospace")
             .scale(0.92)
+            .pixels_above_lines(0)
+            .pixels_below_lines(if is_reading {
+                frontmatter_below_px(font_size, embedded)
+            } else {
+                0
+            })
             .build(),
     );
     table.add(
@@ -1047,8 +1087,8 @@ pub fn create_tag_table_for_mode_with_font(
                 .accumulative_margin(true)
                 .left_margin(c_left)
                 .right_margin(c_right)
-                .pixels_above_lines(c_above + c_below / 2)
-                .pixels_below_lines(0)
+                .pixels_above_lines(c_above)
+                .pixels_below_lines(c_below)
                 .build(),
         );
         table.add(
@@ -1056,8 +1096,8 @@ pub fn create_tag_table_for_mode_with_font(
                 .name("quote_block")
                 .accumulative_margin(true)
                 .left_margin(q_left)
-                .pixels_above_lines(q_above + q_below / 2)
-                .pixels_below_lines(0)
+                .pixels_above_lines(q_above)
+                .pixels_below_lines(q_below)
                 .build(),
         );
     }
@@ -1108,7 +1148,7 @@ pub fn create_tag_table_for_mode_with_font(
     table.add(
         &gtk4::TextTag::builder()
             .name("blank_line")
-            .scale(if is_reading { 0.26 } else { 0.38 })
+            .scale(BLANK_LINE_SCALE)
             .pixels_above_lines(0)
             .pixels_below_lines(0)
             .build(),
@@ -1337,12 +1377,12 @@ mod tests {
             assert!(read_callout.property::<bool>("left-margin-set"));
             assert_eq!(read_callout.left_margin(), 16);
             assert_eq!(read_callout.right_margin(), 12);
-            assert_eq!(read_callout.pixels_above_lines(), 4);
-            assert_eq!(read_callout.pixels_below_lines(), 5);
+            assert_eq!(read_callout.pixels_above_lines(), 8);
+            assert_eq!(read_callout.pixels_below_lines(), 0);
             assert!(read_quote.property::<bool>("left-margin-set"));
             assert_eq!(read_quote.left_margin(), 18);
-            assert_eq!(read_quote.pixels_above_lines(), 4);
-            assert_eq!(read_quote.pixels_below_lines(), 6);
+            assert_eq!(read_quote.pixels_above_lines(), 8);
+            assert_eq!(read_quote.pixels_below_lines(), 0);
 
             let edit_callout = edit_tbl.lookup("callout_block").unwrap();
             let edit_quote = edit_tbl.lookup("quote_block").unwrap();
@@ -1351,9 +1391,13 @@ mod tests {
             assert!(edit_callout.is_accumulative_margin());
             assert_eq!(edit_callout.left_margin(), 16);
             assert_eq!(edit_callout.right_margin(), 12);
+            assert_eq!(edit_callout.pixels_above_lines(), 8);
+            assert_eq!(edit_callout.pixels_below_lines(), 0);
             assert!(edit_quote.property::<bool>("left-margin-set"));
             assert!(edit_quote.is_accumulative_margin());
             assert_eq!(edit_quote.left_margin(), 18);
+            assert_eq!(edit_quote.pixels_above_lines(), 8);
+            assert_eq!(edit_quote.pixels_below_lines(), 0);
             let edit_first = edit_tbl.lookup("first_line_no_top_pad").unwrap();
             assert!(!edit_first.property::<bool>("left-margin-set"));
             assert!(!edit_first.property::<bool>("right-margin-set"));

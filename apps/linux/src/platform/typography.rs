@@ -10,6 +10,11 @@ use gtk4::prelude::*;
 
 pub const BASE_FONT_SIZE: f64 = 15.0;
 pub const EDIT_TAB_STOP_COUNT: i32 = 16;
+pub const PAGE_TOP_MARGIN_PX: i32 = 24;
+pub const PAGE_BOTTOM_MARGIN_PX: i32 = 48;
+pub const BLOCK_CARD_SPACING_PX: i32 = 12;
+pub const BLANK_LINE_SCALE: f64 = 0.32;
+pub const FRONTMATTER_BELOW_BASE_PX: i32 = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeadingMetrics {
@@ -49,49 +54,28 @@ pub fn scale_typography_px(base_px: i32, font_size: f64, embedded: bool) -> i32 
 }
 
 /// 返回 H1–H6 在阅读态 / 编辑态下的字号缩放、字重、紧凑行高与自适应段距。
-/// 双态严格共享同一套字号与字重梯度（H1 1.78×/700 .. H6 0.98×/600），
-/// 编辑态段前后距计入 Markdown 源码自然空行并确保首行 H1 高度 <= font_size * 3.5。
+/// 双态严格共享同一套纵向数学口径（统一 `pixels_above_lines` 主导 + `pixels_below_lines(0)`，
+/// 既保证阅读态与编辑态像素级对齐，又严守编辑态零 `pixels_below_lines >= 2` 防 GTK4 `GNOME/gtk#8346` 护栏）。
 pub fn heading_metrics(
     level: u8,
-    is_reading: bool,
+    _is_reading: bool,
     font_size: f64,
     embedded: bool,
 ) -> HeadingMetrics {
-    let (scale, weight) = match level {
-        1 => (1.78, 700),
-        2 => (1.36, 700),
-        3 => (1.18, 700),
-        4 => (1.08, 600),
-        5 => (1.02, 600),
-        _ => (0.98, 600),
-    };
-    let (line_height, base_above, base_below) = if is_reading {
-        match level {
-            1 => (1.20, 22, 16),
-            2 => (1.26, 26, 9),
-            3 => (1.32, 20, 7),
-            4 => (1.36, 15, 5),
-            5 => (1.40, 12, 4),
-            _ => (1.40, 12, 4),
-        }
-    } else {
-        // 编辑态严禁设置 pixels_below_lines >= 2（规避 GTK4 4.22 在 bottom_margin 命中含 live_hidden 标题行触发 GNOME/gtk#8346 闪退），
-        // 统一以紧凑 line_height + pixels_above_lines 保持阅读/编辑一致的标题视觉高度与 H1 底线位置。
-        match level {
-            1 => (1.24, 16, 0),
-            2 => (1.34, 16, 0),
-            3 => (1.36, 12, 0),
-            4 => (1.38, 10, 0),
-            5 => (1.40, 8, 0),
-            _ => (1.40, 8, 0),
-        }
+    let (scale, weight, line_height, base_above) = match level {
+        1 => (1.78, 700, 1.32, 18),
+        2 => (1.36, 700, 1.32, 20),
+        3 => (1.18, 700, 1.34, 15),
+        4 => (1.08, 600, 1.36, 11),
+        5 => (1.02, 600, 1.40, 9),
+        _ => (0.98, 600, 1.40, 9),
     };
     HeadingMetrics {
         scale,
         weight,
         line_height,
         above_px: scale_typography_px(base_above, font_size, embedded),
-        below_px: scale_typography_px(base_below, font_size, embedded),
+        below_px: 0,
     }
 }
 
@@ -125,29 +109,24 @@ pub fn reading_task_letter_spacing_pango(_font_size: f64, _embedded: bool) -> i3
     0
 }
 
-pub fn reading_prose_below_px(font_size: f64, embedded: bool) -> i32 {
-    scale_typography_px(10, font_size, embedded)
+pub fn unified_prose_above_px(font_size: f64, embedded: bool) -> i32 {
+    scale_typography_px(4, font_size, embedded)
 }
 
-pub fn reading_list_below_px(font_size: f64, embedded: bool) -> i32 {
+pub fn unified_list_above_px(font_size: f64, embedded: bool) -> i32 {
     scale_typography_px(5, font_size, embedded)
 }
 
+pub fn frontmatter_below_px(font_size: f64, embedded: bool) -> i32 {
+    scale_typography_px(FRONTMATTER_BELOW_BASE_PX, font_size, embedded)
+}
+
 pub fn reading_quote_margins(font_size: f64, embedded: bool) -> (i32, i32, i32) {
-    (
-        18,
-        scale_typography_px(4, font_size, embedded),
-        scale_typography_px(6, font_size, embedded),
-    )
+    (18, scale_typography_px(8, font_size, embedded), 0)
 }
 
 pub fn reading_callout_margins(font_size: f64, embedded: bool) -> (i32, i32, i32, i32) {
-    (
-        16,
-        12,
-        scale_typography_px(4, font_size, embedded),
-        scale_typography_px(5, font_size, embedded),
-    )
+    (16, 12, scale_typography_px(8, font_size, embedded), 0)
 }
 
 /// 同步更新 `TextTagTable` 的标题、引用/Callout 块级段距与列表标记槽间距；
@@ -168,33 +147,32 @@ pub fn apply_tag_table_typography(
             tag.set_pixels_below_lines(m.below_px);
         }
     }
+    if let Some(tag) = table.lookup("frontmatter") {
+        tag.set_pixels_above_lines(0);
+        tag.set_pixels_below_lines(if is_reading {
+            frontmatter_below_px(font_size, embedded)
+        } else {
+            0
+        });
+    }
     if let Some(tag) = table.lookup("quote_block") {
         let (left, above, below) = reading_quote_margins(font_size, embedded);
         if !is_reading {
             tag.set_accumulative_margin(true);
-            tag.set_left_margin(left);
-            tag.set_pixels_above_lines(above + below / 2);
-            tag.set_pixels_below_lines(0);
-        } else {
-            tag.set_left_margin(left);
-            tag.set_pixels_above_lines(above);
-            tag.set_pixels_below_lines(below);
         }
+        tag.set_left_margin(left);
+        tag.set_pixels_above_lines(above);
+        tag.set_pixels_below_lines(below);
     }
     if let Some(tag) = table.lookup("callout_block") {
         let (left, right, above, below) = reading_callout_margins(font_size, embedded);
         if !is_reading {
             tag.set_accumulative_margin(true);
-            tag.set_left_margin(left);
-            tag.set_right_margin(right);
-            tag.set_pixels_above_lines(above + below / 2);
-            tag.set_pixels_below_lines(0);
-        } else {
-            tag.set_left_margin(left);
-            tag.set_right_margin(right);
-            tag.set_pixels_above_lines(above);
-            tag.set_pixels_below_lines(below);
         }
+        tag.set_left_margin(left);
+        tag.set_right_margin(right);
+        tag.set_pixels_above_lines(above);
+        tag.set_pixels_below_lines(below);
     }
     if is_reading {
         if let Some(tag) = table.lookup("reading_bullet_masked") {
@@ -419,9 +397,7 @@ pub fn parse_list_line(line: &str) -> Option<ParsedListLine> {
     }
     let chars: Vec<(usize, char)> = line.char_indices().collect();
     let len = chars.len();
-    let byte_of = |ci: usize| -> usize {
-        if ci < len { chars[ci].0 } else { line.len() }
-    };
+    let byte_of = |ci: usize| -> usize { if ci < len { chars[ci].0 } else { line.len() } };
 
     // 1. 跳过可选的引用前缀 `> `（支持多层 `> > `）
     let mut pos = 0usize;
@@ -517,10 +493,7 @@ pub fn parse_list_line(line: &str) -> Option<ParsedListLine> {
     }
 
     // 3c. Markdown 源码无序列表 `- ` / `* ` / `+ ` 及任务列表 `- [ ] ` / `- [x] `
-    if matches!(first, '-' | '*' | '+')
-        && pos + 1 < len
-        && matches!(chars[pos + 1].1, ' ' | '\t')
-    {
+    if matches!(first, '-' | '*' | '+') && pos + 1 < len && matches!(chars[pos + 1].1, ' ' | '\t') {
         if is_horizontal_rule_after_marker(first, &line[byte_of(pos + 1)..]) {
             return None;
         }
@@ -768,27 +741,26 @@ mod tests {
         let r15 = heading_metrics(1, true, 15.0, false);
         assert!((r15.scale - 1.78).abs() < 1e-6);
         assert_eq!(r15.weight, 700);
-        assert_eq!(r15.above_px, 22);
-        assert_eq!(r15.below_px, 16);
+        assert_eq!(r15.above_px, 18);
+        assert_eq!(r15.below_px, 0);
 
         let r20 = heading_metrics(1, true, 20.0, false);
         assert!(r20.above_px > r15.above_px);
-        assert!(r20.below_px > r15.below_px);
+        assert_eq!(r20.below_px, 0);
 
         let r15_emb = heading_metrics(1, true, 15.0, true);
-        assert_eq!(r15_emb.above_px, 17);
-        assert_eq!(r15_emb.below_px, 12);
+        assert_eq!(r15_emb.above_px, 14);
+        assert_eq!(r15_emb.below_px, 0);
 
         let e15 = heading_metrics(1, false, 15.0, false);
-        assert!((e15.scale - 1.78).abs() < 1e-6);
-        assert_eq!(e15.weight, 700);
-        assert_eq!(e15.above_px, 16);
-        assert_eq!(e15.below_px, 0);
+        assert_eq!(r15, e15);
         for level in 1u8..=6 {
             let r = heading_metrics(level, true, 15.0, false);
             let e = heading_metrics(level, false, 15.0, false);
-            assert!((r.scale - e.scale).abs() < 1e-6);
-            assert_eq!(r.weight, e.weight);
+            assert_eq!(
+                r, e,
+                "H{level} metrics must be identical in reading and editing"
+            );
             assert_eq!(e.below_px, 0);
         }
     }
@@ -814,8 +786,8 @@ mod tests {
             "heading_spacing_scales_and_first_line_zero_top_pad_keeps_edit_h1_height_within_budget",
             || {
                 use crate::platform::style::{
-                    create_edit_tag_table_for_font, create_reading_tag_table_for_font,
-                    install_css, update_editor_font_size_css,
+                    create_edit_tag_table_for_font, create_reading_tag_table_for_font, install_css,
+                    update_editor_font_size_css,
                 };
                 use gtk4::glib;
 
@@ -832,7 +804,8 @@ mod tests {
                     let t20 = read_20.lookup(&name).unwrap();
                     let temb = read_15_emb.lookup(&name).unwrap();
                     assert!(t20.pixels_above_lines() > t15.pixels_above_lines());
-                    assert!(t20.pixels_below_lines() > t15.pixels_below_lines());
+                    assert_eq!(t15.pixels_below_lines(), 0);
+                    assert_eq!(t20.pixels_below_lines(), 0);
                     assert!(temb.pixels_above_lines() < t15.pixels_above_lines());
                 }
 
@@ -997,7 +970,8 @@ mod tests {
 
                     let lm = view.left_margin();
                     let plain_x = view.iter_location(&buffer.iter_at_line(0).unwrap()).x();
-                    let list_line_start_x = view.iter_location(&buffer.iter_at_line(1).unwrap()).x();
+                    let list_line_start_x =
+                        view.iter_location(&buffer.iter_at_line(1).unwrap()).x();
                     let mut list_dash_it = buffer.iter_at_line(1).unwrap();
                     list_dash_it.forward_chars(2);
                     let list_dash_x = view.iter_location(&list_dash_it).x();
@@ -1007,7 +981,10 @@ mod tests {
                     eprintln!(
                         "win_w={win_w} lm={lm} plain_x={plain_x} list_start_x={list_line_start_x} list_dash_x={list_dash_x} quote_x={quote_x} quoted_list_x={quoted_list_x}"
                     );
-                    assert_eq!(plain_x, lm, "win_w={win_w}: plain line must equal left_margin");
+                    assert_eq!(
+                        plain_x, lm,
+                        "win_w={win_w}: plain line must equal left_margin"
+                    );
                     assert_eq!(
                         list_line_start_x,
                         lm + 39,

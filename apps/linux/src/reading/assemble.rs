@@ -267,6 +267,27 @@ pub fn assemble_reading_segments(
             }
             let abs_src_u16 = blk_src_u16 + run.source_start;
 
+            if r_char_end > r_char_start && run.source_length > 0 {
+                source_char_anchors.push((abs_src_u16, r_char_start));
+                if run.length == run.source_length {
+                    let b0 = disp_mapper.char_to_byte(r_char_start);
+                    let b1 = disp_mapper.char_to_byte(r_char_end);
+                    if let Some(slice_str) = text.get(b0..b1)
+                        && slice_str.contains('\n')
+                    {
+                        let mut u16_acc = 0u64;
+                        let mut ch_acc = 0usize;
+                        for ch in slice_str.chars() {
+                            u16_acc += ch.len_utf16() as u64;
+                            ch_acc += 1;
+                            if ch == '\n' && r_char_start + ch_acc < r_char_end {
+                                source_char_anchors.push((abs_src_u16 + u16_acc, r_char_start + ch_acc));
+                            }
+                        }
+                    }
+                }
+            }
+
             if final_mask & 32768 != 0
                 && let Some(zw_byte) =
                     find_char_near_utf16(text, &disp_mapper, r_start, r_len, '\u{200b}')
@@ -568,6 +589,7 @@ pub fn assemble_reading_segments(
     inline_anchors.dedup_by_key(|a| a.0);
     link_spans.sort_by_key(|l| l.char_start);
     source_char_anchors.sort_by_key(|a| (a.1, a.0));
+    source_char_anchors.dedup_by_key(|a| a.1);
 
     split_into_segments(
         text,

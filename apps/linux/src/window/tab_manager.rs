@@ -137,11 +137,14 @@ impl WindowInner {
             .wrap_mode(gtk4::WrapMode::WordChar)
             .left_margin(initial_side_offset)
             .right_margin(initial_side_offset)
-            .top_margin(24)
-            .bottom_margin(48)
-            // 使用 pixels_above_lines(3) + pixels_below_lines(0)（首行由 first_line_no_top_pad 归零），
-            // 保持行间 3px 视觉节律同时规避 GTK4 4.22 在 bottom_margin 命中含 invisible 字符行触发 GNOME/gtk#8346 闪退。
-            .pixels_above_lines(3)
+            .top_margin(crate::platform::typography::PAGE_TOP_MARGIN_PX)
+            .bottom_margin(crate::platform::typography::PAGE_BOTTOM_MARGIN_PX)
+            // 与阅读态共用统一 pixels_above_lines + pixels_below_lines(0)（首行由 first_line_no_top_pad 归零），
+            // 双态行距段距像素级一致，同时规避 GTK4 4.22 在 bottom_margin 命中含 invisible 字符行触发 GNOME/gtk#8346 闪退。
+            .pixels_above_lines(crate::platform::typography::unified_prose_above_px(
+                initial_font_size,
+                false,
+            ))
             .pixels_below_lines(0)
             .pixels_inside_wrap(2)
             .vexpand(true)
@@ -186,6 +189,8 @@ impl WindowInner {
         let live_preview_blocks = LivePreviewBlocksController::new();
         live_preview_blocks.bind(&edit_view, &edit_buffer, &edit_scrolled, &live_preview);
         live_preview_blocks.bind_host(&edit_host);
+        let mode_anchor = crate::window::mode_anchor::EditAnchorGuard::new();
+        mode_anchor.bind_user_detectors(&edit_view, &edit_scrolled, &live_preview_blocks);
         content_stack.add_named(&edit_overlay, Some("edit"));
         content_stack.set_visible_child_name("reading");
 
@@ -271,6 +276,7 @@ impl WindowInner {
                     completion,
                     live_preview,
                     live_preview_blocks,
+                    mode_anchor,
                     edit_state: Rc::new(RefCell::new(EditState::new(relpath))),
                 },
             );
@@ -604,13 +610,13 @@ impl WindowInner {
             stack.set_visible_child_name("edit");
             self.sync_active_tab_ui();
             if pending_heading.is_none() && pending_scroll.is_none() {
-                crate::window::outline::launch_edit_scroll_sync(
+                let _ = (&edit_buffer, &edit_scrolled);
+                crate::window::mode_anchor::launch_edit_anchor_sync(
                     self,
                     rel,
-                    &edit_buffer,
-                    &edit_scrolled,
-                    0,
+                    crate::window::mode_anchor::ModeSwitchAnchor::TOP,
                     scroll_gen,
+                    true,
                     8,
                 );
             }
@@ -664,6 +670,7 @@ impl WindowInner {
         }
         if let Some(tab) = removed {
             tab.edit_state.borrow_mut().cancel_timers();
+            tab.mode_anchor.cancel();
             tab.reading_viewport.clear_timers();
             tab.edit_host.clear_timers();
             tab.find.teardown();

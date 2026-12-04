@@ -48,9 +48,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
-const BLOCK_TOP_GAP: i32 = 4;
-const BLOCK_BOTTOM_GAP: i32 = 10;
-const PAD_STEP_PX: i32 = 4;
+const PAD_STEP_PX: i32 = 2;
 const MAX_PAD_TAG_POOL: usize = 64;
 const MAX_BLOCK_PAD_PX: i32 = 16_384;
 const WIDTH_BUCKET_PX: i32 = 16;
@@ -59,6 +57,7 @@ const RESIZE_REFRESH_DEBOUNCE_MS: u64 = 180;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EditBlockKind {
+    Frontmatter,
     Mermaid,
     DisplayMath,
     Image,
@@ -69,6 +68,9 @@ pub enum EditBlockKind {
 
 #[derive(Clone)]
 pub enum PreparedEditBlockData {
+    Frontmatter {
+        summary: String,
+    },
     Mermaid {
         diagram: RenderedDiagram,
         source_text: Arc<str>,
@@ -124,6 +126,7 @@ pub struct PreparedEditBlocksPayload {
     pub revision: u64,
     pub dark: bool,
     pub high_contrast: bool,
+    pub font_size: f64,
     pub width_bucket: i32,
     pub content_width: f64,
     pub blocks: Vec<PreparedEditBlock>,
@@ -222,10 +225,10 @@ mod slot_imp {
                 gtk4::Orientation::Horizontal => (w, w, -1, -1),
                 _ => {
                     let Some(child) = self.child.borrow().clone() else {
-                        return (24, 24, -1, -1);
+                        return (20, 20, -1, -1);
                     };
                     let (min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, w);
-                    let full_h = nat_h.max(min_h).max(24);
+                    let full_h = nat_h.max(min_h).max(20);
                     self.full_height.set(full_h);
                     let max_vh = self.max_viewport_height.get();
                     let clamped_nat = if max_vh > 0 {
@@ -234,9 +237,9 @@ mod slot_imp {
                         full_h
                     };
                     let clamped_min = if max_vh > 0 {
-                        min_h.max(24).min(max_vh).max(1)
+                        min_h.max(20).min(max_vh).max(1)
                     } else {
-                        min_h.max(24)
+                        min_h.max(20)
                     };
                     (clamped_min.min(clamped_nat), clamped_nat, -1, -1)
                 }
@@ -335,10 +338,10 @@ impl LiveBlockSlot {
     pub fn measure_full_height(&self, col_w: i32) -> i32 {
         let w = col_w.max(MIN_COLUMN_WIDTH_PX);
         let Some(child) = self.imp().child.borrow().clone() else {
-            return 24;
+            return 20;
         };
         let (min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, w);
-        let full_h = nat_h.max(min_h).max(24);
+        let full_h = nat_h.max(min_h).max(20);
         self.imp().full_height.set(full_h);
         full_h
     }
@@ -486,6 +489,7 @@ pub fn prepare_edit_blocks_bg(
             revision: rev,
             dark: req.dark,
             high_contrast: req.high_contrast,
+            font_size: req.font_size,
             width_bucket,
             content_width: req.content_width,
             blocks: Vec::new(),
@@ -719,6 +723,7 @@ pub fn prepare_edit_blocks_bg(
         revision: wire.revision,
         dark: req.dark,
         high_contrast: req.high_contrast,
+        font_size: req.font_size,
         width_bucket,
         content_width: req.content_width,
         blocks,
@@ -746,6 +751,7 @@ pub fn extract_edit_blocks_from_reading(
             revision: prepared.revision,
             dark: theme.is_dark,
             high_contrast: theme.high_contrast,
+            font_size,
             width_bucket,
             content_width,
             blocks: Vec::new(),
@@ -838,6 +844,7 @@ pub fn extract_edit_blocks_from_reading(
         revision: prepared.revision,
         dark: theme.is_dark,
         high_contrast: theme.high_contrast,
+        font_size,
         width_bucket,
         content_width,
         blocks,
@@ -973,6 +980,43 @@ fn extract_fenced_code_blocks_for_edit(
     out
 }
 
+/// 提取文档第 0 行起合法闭合的 YAML Frontmatter（`---\n...\n---` / `...`），
+/// 生成与阅读态 `reading.rs` + `assemble.rs` 完全一致的单行紧凑属性摘要。
+fn extract_frontmatter_for_edit(
+    source_text: &str,
+    mapper: &Utf16Mapper,
+) -> Option<(usize, usize, usize, usize, usize, String)> {
+    if !(source_text.starts_with("---\n") || source_text.starts_with("---\r\n")) {
+        return None;
+    }
+    let first_nl = source_text.find('\n')?;
+    let mut byte_pos = first_nl + 1;
+    let mut fields: Vec<&str> = Vec::new();
+    let mut closing: Option<(usize, usize)> = None;
+
+    for (line_idx, raw_line) in (1usize..).zip(source_text[byte_pos..].split_inclusive('\n')) {
+        let trimmed_end = raw_line.trim_end_matches(['\r', '\n']);
+        if matches!(trimmed_end.trim(), "---" | "...") {
+            closing = Some((line_idx, byte_pos + trimmed_end.len()));
+            break;
+        }
+        let field = trimmed_end.trim();
+        if !field.is_empty() {
+            fields.push(field);
+        }
+        byte_pos += raw_line.len();
+    }
+
+    let (last_line, end_byte) = closing?;
+    let prop_label = crate::i18n::tr(crate::i18n::Key::ReadingPropertiesLabel);
+    let summary = if fields.is_empty() {
+        prop_label.to_string()
+    } else {
+        format!("{prop_label}  {}", fields.join("  ·  "))
+    };
+    Some((0, last_line, 0, mapper.byte_to_char(end_byte), end_byte, summary))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_prepared_edit_blocks(
     source_text: &str,
@@ -1004,6 +1048,30 @@ fn collect_prepared_edit_blocks(
     let font_bytes = font_size.to_bits().to_le_bytes();
     let accent_bytes: Vec<u8> = accent_bits.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut blocks = Vec::new();
+
+    if let Some((first_line, last_line, source_start_char, source_end_char, end_byte, summary)) =
+        extract_frontmatter_for_edit(source_text, &mapper)
+    {
+        let snippet = source_text.get(0..end_byte).unwrap_or("");
+        let fp = hash_bytes(
+            7,
+            &[
+                snippet.as_bytes(),
+                summary.as_bytes(),
+                &[u8::from(dark), u8::from(high_contrast)],
+                &font_bytes,
+            ],
+        );
+        blocks.push(PreparedEditBlock {
+            kind: EditBlockKind::Frontmatter,
+            first_line,
+            last_line,
+            source_start_char,
+            source_end_char,
+            fingerprint: fp,
+            data: PreparedEditBlockData::Frontmatter { summary },
+        });
+    }
 
     for (u16_start, u16_len, diag) in diagrams {
         let Some(span) = utf16_span_to_block_info(source_text, &mapper, u16_start, u16_len) else {
@@ -1253,13 +1321,13 @@ struct ManagedBlock {
     edit_button: gtk4::Button,
 }
 
-#[derive(Default)]
 struct BlocksState {
     enabled: bool,
     preedit_active: bool,
     active_lines: Option<(usize, usize)>,
     find_exposed: Option<(usize, usize)>,
     applied_revision: Option<u64>,
+    font_size: f64,
     last_width_bucket: i32,
     last_col_w: i32,
     viewport_w: i32,
@@ -1271,6 +1339,30 @@ struct BlocksState {
     host_callbacks: LiveBlockHostCallbacks,
     reposition_source: Option<glib::SourceId>,
     width_refresh_source: Option<glib::SourceId>,
+}
+
+impl Default for BlocksState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preedit_active: false,
+            active_lines: None,
+            find_exposed: None,
+            applied_revision: None,
+            font_size: crate::platform::typography::BASE_FONT_SIZE,
+            last_width_bucket: 0,
+            last_col_w: 0,
+            viewport_w: 0,
+            viewport_h: 0,
+            next_block_id: 0,
+            blocks: Vec::new(),
+            collapsed_line_tag: None,
+            pad_tags: HashMap::new(),
+            host_callbacks: LiveBlockHostCallbacks::default(),
+            reposition_source: None,
+            width_refresh_source: None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1301,6 +1393,7 @@ struct LivePreviewBlocksInner {
     live_masked: glib::WeakRef<gtk4::TextTag>,
     set_owned_ranges_cb: RefCell<Option<OwnedRangesCallback>>,
     queue_overlay_draw_cb: RefCell<Option<Rc<dyn Fn()>>>,
+    on_repositioned_cb: RefCell<Option<Rc<dyn Fn()>>>,
     state: RefCell<BlocksState>,
     handlers: RefCell<BlocksHandlers>,
     repositioning: Cell<bool>,
@@ -1309,6 +1402,7 @@ struct LivePreviewBlocksInner {
 impl Drop for LivePreviewBlocksInner {
     fn drop(&mut self) {
         self.handlers.borrow_mut().disconnect_all();
+        *self.on_repositioned_cb.borrow_mut() = None;
         let mut st = self.state.borrow_mut();
         if let Some(src) = st.reposition_source.take() {
             src.remove();
@@ -1371,6 +1465,7 @@ impl LivePreviewBlocksController {
                 live_masked: glib::WeakRef::new(),
                 set_owned_ranges_cb: RefCell::new(None),
                 queue_overlay_draw_cb: RefCell::new(None),
+                on_repositioned_cb: RefCell::new(None),
                 state: RefCell::new(BlocksState::default()),
                 handlers: RefCell::new(BlocksHandlers::default()),
                 repositioning: Cell::new(false),
@@ -1503,6 +1598,7 @@ impl LivePreviewBlocksController {
         let mut old_blocks = {
             let mut st = self.inner.state.borrow_mut();
             st.applied_revision = Some(payload.revision);
+            st.font_size = payload.font_size;
             st.last_width_bucket = payload.width_bucket;
             st.last_col_w = col_w;
             std::mem::take(&mut st.blocks)
@@ -1662,6 +1758,27 @@ impl LivePreviewBlocksController {
 
     pub fn schedule_reposition(&self) {
         Self::schedule_reposition_inner(&self.inner);
+    }
+
+    pub fn set_on_repositioned(&self, cb: Option<Rc<dyn Fn()>>) {
+        *self.inner.on_repositioned_cb.borrow_mut() = cb;
+    }
+
+    pub fn has_pending_reposition(&self) -> bool {
+        self.inner.state.borrow().reposition_source.is_some()
+    }
+
+    /// 查询指定行是否位于任意已知块级范围（或已折叠块）内，返回 `(first_line, last_line)`。
+    pub fn block_range_at_line(&self, line: usize, folded_only: bool) -> Option<(usize, usize)> {
+        self.inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .find(|b| {
+                (!folded_only || b.folded) && line >= b.first_line && line <= b.last_line
+            })
+            .map(|b| (b.first_line, b.last_line))
     }
 
     /// 主题 / 强调色 / 高对比度变化时，原地刷新已挂载编辑态代码块卡片与嵌入卡片配色。
@@ -1851,6 +1968,7 @@ impl LivePreviewBlocksController {
         Self::notify_owned_ranges(&self.inner, Vec::new());
         *self.inner.set_owned_ranges_cb.borrow_mut() = None;
         *self.inner.queue_overlay_draw_cb.borrow_mut() = None;
+        *self.inner.on_repositioned_cb.borrow_mut() = None;
         self.inner.view.set(None);
         self.inner.buffer.set(None);
         self.inner.live_hidden.set(None);
@@ -2090,10 +2208,12 @@ impl LivePreviewBlocksController {
         let vis = view.visible_rect();
         let mut active_pad_values: HashSet<i32> = HashSet::new();
 
-        // 第 1 阶段：按列宽测量每个折叠块的真实完整自然高度，并施加量化后的 live_block_pad_<px>
-        let mut measured_heights: Vec<(usize, i32)> = Vec::new();
+        // 第 1 阶段：按列宽测量每个折叠块的真实完整自然高度，并按相邻空行实测高度精确标定上下留白与 live_block_pad_<px>
+        let blank_tag = buffer.tag_table().lookup("blank_line");
+        let mut measured_heights: Vec<(usize, i32, i32)> = Vec::new();
         let (max_vw, max_vh) = {
             let mut st = inner.state.borrow_mut();
+            let font_size = st.font_size;
             let vw = if st.viewport_w > 0 {
                 st.viewport_w
             } else {
@@ -2109,10 +2229,16 @@ impl LivePreviewBlocksController {
             let effective_w = if max_vw > 0 { col_w.min(max_vw) } else { col_w };
             st.last_col_w = effective_w;
 
+            let mut prev_block_end_and_bot: Option<(usize, i32)> = None;
+            let desired_card_gap = crate::platform::typography::BLOCK_CARD_SPACING_PX;
+            let desired_fm_below =
+                crate::platform::typography::frontmatter_below_px(font_size, false);
+
             for idx in 0..st.blocks.len() {
                 if !st.blocks[idx].folded {
                     continue;
                 }
+                let kind = st.blocks[idx].kind;
                 let first_line = st.blocks[idx].first_line;
                 let last_line = st.blocks[idx].last_line;
                 if first_line >= total_lines || last_line >= total_lines {
@@ -2134,10 +2260,62 @@ impl LivePreviewBlocksController {
                         let total_with_pad = (y1 + h1 - y0).max(h0).max(0);
                         (total_with_pad - old_pad).max(0)
                     }
-                    _ => 22,
+                    _ => 20,
                 };
-                let extra_below =
-                    (block_h + BLOCK_TOP_GAP + BLOCK_BOTTOM_GAP - occupied_h).max(0);
+
+                let (top_gap, bottom_gap) = if kind == EditBlockKind::Frontmatter {
+                    let bot = if last_line + 1 >= total_lines {
+                        0
+                    } else if let Some(h_blank) = measure_blank_line_height(
+                        &view,
+                        &buffer,
+                        blank_tag.as_ref(),
+                        last_line + 1,
+                    ) {
+                        (desired_fm_below - h_blank).max(0)
+                    } else {
+                        desired_fm_below
+                    };
+                    (0, bot)
+                } else {
+                    let top = if first_line == 0 {
+                        0
+                    } else if let Some(h_blank) = measure_blank_line_height(
+                        &view,
+                        &buffer,
+                        blank_tag.as_ref(),
+                        first_line - 1,
+                    ) {
+                        if let Some((prev_last, prev_bot)) = prev_block_end_and_bot
+                            && prev_last + 2 == first_line
+                        {
+                            (desired_card_gap - prev_bot - h_blank).max(0)
+                        } else {
+                            (desired_card_gap - h_blank).max(0)
+                        }
+                    } else if let Some((prev_last, prev_bot)) = prev_block_end_and_bot
+                        && prev_last + 1 == first_line
+                    {
+                        (desired_card_gap - prev_bot).max(0)
+                    } else {
+                        desired_card_gap
+                    };
+                    let bot = if last_line + 1 >= total_lines {
+                        0
+                    } else if let Some(h_blank) = measure_blank_line_height(
+                        &view,
+                        &buffer,
+                        blank_tag.as_ref(),
+                        last_line + 1,
+                    ) {
+                        (desired_card_gap - h_blank).max(0)
+                    } else {
+                        desired_card_gap
+                    };
+                    (top, bot)
+                };
+
+                let extra_below = (block_h + top_gap + bottom_gap - occupied_h).max(0);
                 let pad_px = quantize_pad_px(extra_below);
                 active_pad_values.insert(pad_px);
 
@@ -2153,8 +2331,10 @@ impl LivePreviewBlocksController {
                     apply_or_remove_tag_on_lines(&buffer, &new_tag, last_line, last_line, true);
                     st.blocks[idx].applied_pad_px = Some(pad_px);
                 }
+                let actual_bot = (occupied_h + pad_px - top_gap - block_h).max(bottom_gap);
+                prev_block_end_and_bot = Some((last_line, actual_bot));
                 st.blocks[idx].last_size = (effective_w, block_h);
-                measured_heights.push((idx, block_h));
+                measured_heights.push((idx, block_h, top_gap));
             }
             prune_unused_pad_tags(&buffer, &mut st.pad_tags, &active_pad_values);
             (max_vw, max_vh)
@@ -2164,7 +2344,7 @@ impl LivePreviewBlocksController {
         // 第 2 阶段：所有前置块的垂直占位已写入，再统一查询最新缓冲坐标并 add_overlay / move_overlay
         {
             let mut st = inner.state.borrow_mut();
-            for (idx, block_h) in measured_heights {
+            for (idx, block_h, top_gap) in measured_heights {
                 let Some(blk) = st.blocks.get_mut(idx) else {
                     continue;
                 };
@@ -2176,7 +2356,7 @@ impl LivePreviewBlocksController {
                 };
                 let (anchor_y, _) = view.line_yrange(&anchor_iter);
                 let xpos = col_x;
-                let block_top = (anchor_y + BLOCK_TOP_GAP).max(0);
+                let block_top = (anchor_y + top_gap).max(0);
                 blk.block_top = block_top;
 
                 // 超高块（如高度超过视口的巨型树图）按当前可视窗口切片定位，确保 GtkTextViewChild 高度不超视口
@@ -2202,6 +2382,10 @@ impl LivePreviewBlocksController {
 
         inner.repositioning.set(false);
         Self::queue_overlay_draw(inner);
+        let on_repositioned = inner.on_repositioned_cb.borrow().clone();
+        if let Some(cb) = on_repositioned {
+            cb();
+        }
     }
 
     fn on_host_pre_allocate(inner: &Rc<LivePreviewBlocksInner>, width: i32, height: i32) -> bool {
@@ -2420,6 +2604,32 @@ impl LivePreviewBlocksController {
         }
 
         match &item.data {
+            PreparedEditBlockData::Frontmatter { summary } => {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                row.add_css_class("hortus-frontmatter-bar");
+                row.add_css_class("hortus-reading-view");
+                row.set_hexpand(true);
+                row.set_halign(gtk4::Align::Fill);
+                row.set_valign(gtk4::Align::Center);
+
+                let label = gtk4::Label::new(Some(summary));
+                label.add_css_class("hortus-frontmatter-label");
+                label.set_xalign(0.0);
+                label.set_hexpand(true);
+                label.set_single_line_mode(true);
+                label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                label.set_tooltip_text(Some(summary));
+
+                edit_btn.remove_css_class("circular");
+                edit_btn.add_css_class("hortus-frontmatter-edit-btn");
+                edit_btn.set_valign(gtk4::Align::Center);
+
+                row.append(&label);
+                row.append(&edit_btn);
+                attach_single_click_to_edit(&row, Rc::downgrade(inner), block_id);
+                let slot = LiveBlockSlot::new(col_w, &row);
+                (slot, None, None, None, edit_btn)
+            }
             PreparedEditBlockData::Mermaid {
                 diagram,
                 source_text,
@@ -2539,21 +2749,17 @@ impl LivePreviewBlocksController {
                     host_cbs.on_open_link.clone(),
                     host_cbs.on_open_uri.clone(),
                 );
-                let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
                 frame.add_css_class("hortus-live-block-frame");
                 frame.set_hexpand(true);
                 frame.set_halign(gtk4::Align::Fill);
-                // 表格编辑按钮置于表框右上方独立工具行，避免与右对齐表头文字重叠
-                edit_btn.add_css_class("hortus-live-block-edit-btn");
-                let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-                bar.set_halign(gtk4::Align::End);
-                bar.append(&edit_btn);
-                frame.append(&bar);
                 frame.append(block.widget());
-                // 单击表格空白区（未命中单元格链接）或双击表格任意单元格均可展开源码
+                // 单击表格空白区（未命中单元格链接）或双击表格任意单元格均可展开源码；
+                // 编辑铅笔以轻量悬浮方式叠放于右上角，避免在表格上方新增额外占位行破坏双态纵向对齐。
                 attach_single_click_to_edit(&frame, Rc::downgrade(inner), block_id);
                 attach_double_click_to_edit(&frame, Rc::downgrade(inner), block_id, &edit_btn);
-                let slot = LiveBlockSlot::new(col_w, &frame);
+                let overlay = wrap_with_floating_edit_button(&frame, &edit_btn);
+                let slot = LiveBlockSlot::new(col_w, &overlay);
                 (slot, None, None, None, edit_btn)
             }
             PreparedEditBlockData::CodeBlock { code, language } => {
@@ -2797,6 +3003,29 @@ impl LivePreviewBlocksController {
             cb();
         }
     }
+}
+
+fn measure_blank_line_height(
+    view: &gtk4::TextView,
+    buffer: &gtk4::TextBuffer,
+    blank_tag: Option<&gtk4::TextTag>,
+    line_idx: usize,
+) -> Option<i32> {
+    let it = buffer.iter_at_line(line_idx as i32)?;
+    let mut end = it;
+    if !end.ends_line() {
+        let _ = end.forward_to_line_end();
+    }
+    let text = buffer.text(&it, &end, true);
+    if !text.trim().is_empty() {
+        return None;
+    }
+    let has_blank = blank_tag.is_some_and(|t| it.has_tag(t));
+    if !has_blank && end.offset() == it.offset() && end.is_end() {
+        return None;
+    }
+    let (_, h) = view.line_yrange(&it);
+    Some(h.max(0))
 }
 
 fn wrap_with_floating_edit_button(

@@ -156,7 +156,25 @@ fn check_pango_font_size(edit_view: &gtk4::TextView, configured_px: f64) -> Resu
     }
     let buf = edit_view.buffer();
     let start = buf.start_iter();
-    let (_, line_h) = edit_view.line_yrange(&start);
+    let collapsed_tag = buf.tag_table().lookup("live_block_collapsed_line");
+    let line_h = if let Some(ref ctag) = collapsed_tag
+        && start.has_tag(ctag)
+    {
+        // 首行属于非激活折叠块（如 YAML Frontmatter）：按整个折叠块占高度量首块高度。
+        let (y0, mut h_total) = edit_view.line_yrange(&start);
+        let mut line = 1;
+        while let Some(it) = buf.iter_at_line(line) {
+            if !it.has_tag(ctag) {
+                break;
+            }
+            let (ly, lh) = edit_view.line_yrange(&it);
+            h_total = (ly + lh - y0).max(h_total);
+            line += 1;
+        }
+        h_total
+    } else {
+        edit_view.line_yrange(&start).1
+    };
     if line_h <= 0 || line_h > (configured_px * 3.5).round() as i32 {
         return Err(format!(
             "edit_view 首行高度异常：line_h={line_h}px (font={configured_px:.1}px)"

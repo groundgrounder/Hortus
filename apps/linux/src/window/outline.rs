@@ -247,9 +247,21 @@ impl WindowInner {
             edit_scrolled.vadjustment().set_value(0.0);
             return;
         }
-        let mut iter = edit_buffer.iter_at_offset(char_off as i32);
+        let iter = edit_buffer.iter_at_offset(char_off as i32);
         edit_buffer.place_cursor(&iter);
-        edit_view.scroll_to_iter(&mut iter, 0.15, false, 0.0, 0.12);
+        if edit_view.is_mapped() && edit_view.width() > 0 {
+            let doc_y = crate::window::mode_anchor::edit_char_doc_y(
+                &edit_view,
+                &edit_buffer,
+                char_off,
+            );
+            let adj = edit_scrolled.vadjustment();
+            let max_y = (adj.upper() - adj.page_size()).max(0.0);
+            adj.set_value((doc_y - 12.0).clamp(0.0, max_y));
+        } else {
+            let mut it = iter;
+            edit_view.scroll_to_iter(&mut it, 0.0, true, 0.0, 0.0);
+        }
     }
 
     pub fn open_focus_mode(self: &Rc<Self>, note_path: &str, ordinal: u32) {
@@ -383,138 +395,6 @@ impl WindowInner {
     }
 }
 
-pub(crate) fn launch_edit_scroll_sync(
-    win: &Rc<WindowInner>,
-    rel: &str,
-    edit_buffer: &gtk4::TextBuffer,
-    edit_scrolled: &gtk4::ScrolledWindow,
-    anchor_u16: u64,
-    scroll_gen: u64,
-    attempts_left: u8,
-) {
-    let (tab_id, vault_open_gen, text) = {
-        let st = win.state.borrow();
-        let Some(tab) = st.tabs.get(rel) else {
-            return;
-        };
-        (
-            tab.tab_id,
-            st.vault_open_gen,
-            tab.edit_state.borrow().text.clone(),
-        )
-    };
-    if anchor_u16 == 0 {
-        let start_iter = edit_buffer.start_iter();
-        edit_buffer.place_cursor(&start_iter);
-        edit_scrolled.vadjustment().set_value(0.0);
-    } else {
-        let byte_off =
-            crate::core::text::Utf16Mapper::new(&text).utf16_to_byte(anchor_u16 as usize);
-        let char_off = text[..byte_off.min(text.len())].chars().count() as i32;
-        let iter = edit_buffer.iter_at_offset(char_off);
-        edit_buffer.place_cursor(&iter);
-    }
-    let expected_cursor = edit_buffer.cursor_position();
-    let initial_scroll = edit_scrolled.vadjustment().value();
-    schedule_edit_scroll_sync(
-        Rc::downgrade(win),
-        tab_id,
-        vault_open_gen,
-        anchor_u16,
-        scroll_gen,
-        expected_cursor,
-        initial_scroll,
-        attempts_left,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn schedule_edit_scroll_sync(
-    weak_win: std::rc::Weak<WindowInner>,
-    tab_id: u64,
-    vault_open_gen: u64,
-    anchor_u16: u64,
-    expected_gen: u64,
-    expected_cursor: i32,
-    initial_scroll: f64,
-    attempts_left: u8,
-) {
-    glib::idle_add_local_once(move || {
-        let Some(win) = weak_win.upgrade() else {
-            return;
-        };
-        let info = {
-            let st = win.state.borrow();
-            st.tab_by_identity(tab_id, vault_open_gen, None).map(|tab| {
-                (
-                    tab.path.clone(),
-                    tab.editing,
-                    tab.edit_scroll_gen,
-                    tab.edit_view.is_mapped(),
-                    tab.edit_view.width(),
-                    tab.edit_host.width(),
-                    tab.edit_host.clone(),
-                    tab.edit_scrolled.clone(),
-                    tab.edit_buffer.clone(),
-                )
-            })
-        };
-        let Some((
-            rel,
-            editing,
-            cur_gen,
-            mapped,
-            view_w,
-            host_w,
-            edit_host,
-            edit_scrolled,
-            edit_buffer,
-        )) = info
-        else {
-            return;
-        };
-        if !editing || cur_gen != expected_gen {
-            return;
-        }
-        // 若调用方/用户已在切入编辑态后显式移动光标或滚动位置，则不再回写旧锚点。
-        if edit_buffer.cursor_position() != expected_cursor
-            || (edit_scrolled.vadjustment().value() - initial_scroll).abs() > 2.0
-        {
-            return;
-        }
-        if !mapped || view_w <= 0 || host_w <= 0 {
-            if attempts_left > 0 {
-                let retry = move || {
-                    schedule_edit_scroll_sync(
-                        weak_win,
-                        tab_id,
-                        vault_open_gen,
-                        anchor_u16,
-                        expected_gen,
-                        expected_cursor,
-                        initial_scroll,
-                        attempts_left - 1,
-                    );
-                };
-                if attempts_left > 6 {
-                    glib::idle_add_local_once(retry);
-                } else {
-                    glib::timeout_add_local_once(Duration::from_millis(16), retry);
-                }
-            }
-            return;
-        }
-        edit_host.sync_margins_for_width(host_w);
-        if anchor_u16 == 0 {
-            let start_iter = edit_buffer.start_iter();
-            edit_buffer.place_cursor(&start_iter);
-            edit_scrolled.vadjustment().set_value(0.0);
-        } else {
-            win.scroll_to_utf16_offset(&rel, anchor_u16);
-        }
-    });
-}
-
 pub(crate) fn schedule_reading_scroll_restore(
     weak_win: std::rc::Weak<WindowInner>,
     rel: String,
@@ -564,7 +444,7 @@ pub(crate) fn schedule_reading_scroll_restore(
         }
         match target {
             ReadingScrollTarget::Fraction(fraction) => reading.scroll_fraction(fraction),
-            ReadingScrollTarget::SourceUtf16(u16_off) => reading.scroll_to_source_utf16(u16_off),
+            ReadingScrollTarget::Anchor(anchor) => reading.scroll_to_anchor(anchor),
         }
     });
 }

@@ -11,10 +11,11 @@ use crate::platform::style::{
     MaskTagSet, ThemeContext, apply_mask_tags_cached, create_reading_tag_table_for_font,
 };
 use crate::platform::typography::{
-    ListMarkerKind, MonotonicListStack, measure_prefix_width_px_with_spacing,
-    reading_bullet_letter_spacing_pango, reading_list_below_px, reading_list_layout_metrics,
-    reading_prose_below_px, reading_task_letter_spacing_pango, sync_first_line_no_top_pad,
-    unordered_bullet_for_depth,
+    BLOCK_CARD_SPACING_PX, ListMarkerKind, MonotonicListStack, PAGE_BOTTOM_MARGIN_PX,
+    PAGE_TOP_MARGIN_PX, measure_prefix_width_px_with_spacing,
+    reading_bullet_letter_spacing_pango, reading_list_layout_metrics,
+    reading_task_letter_spacing_pango, sync_first_line_no_top_pad, unified_list_above_px,
+    unified_prose_above_px, unordered_bullet_for_depth,
 };
 #[cfg(feature = "automation")]
 use crate::reading::assemble::compute_stats;
@@ -35,6 +36,7 @@ use crate::render::math::{MathRenderService, PreparedMathBlock};
 use crate::render::math_widgets::DisplayMathBlock;
 use crate::render::media::{ImageBlock, PreparedMedia, TableBlock};
 use gtk4::gio;
+#[cfg(any(test, feature = "automation"))]
 use gtk4::graphene;
 use gtk4::pango;
 use gtk4::prelude::*;
@@ -82,6 +84,7 @@ struct ReadingListLineMeta {
 struct ReadingListLayoutState {
     font_size: f64,
     embedded: bool,
+    is_first_segment: bool,
     last_avail_w: Rc<std::cell::Cell<i32>>,
     lines: Rc<Vec<ReadingListLineMeta>>,
     applied_tags: Rc<RefCell<Vec<gtk4::TextTag>>>,
@@ -397,82 +400,130 @@ impl ReadingSurfaceHandle {
             .set(self.scroll_token.get().wrapping_add(1));
     }
 
-    pub fn scroll_to_source_utf16(&self, target_utf16: u64) {
-        self.bump_scroll_token();
-        if target_utf16 == 0 {
-            self.scrolled.vadjustment().set_value(0.0);
-            return;
-        }
+    pub fn source_utf16_doc_y(&self, target_utf16: u64) -> Option<f64> {
         if self.segments.is_empty() {
-            return;
+            return None;
         }
         let seg = self
             .segments
             .iter()
             .find(|s| target_utf16 <= s.source_end())
-            .or_else(|| self.segments.last())
-            .unwrap();
-
+            .or_else(|| self.segments.last())?;
+        let margin_top = f64::from(self.content_box.margin_top());
         let target_y = match seg {
             ReadingSegment::Text(t) => {
                 let char_off = map_source_utf16_to_reading_char(&t.source_anchors, target_utf16);
                 let iter = t
                     .buffer
                     .iter_at_offset(char_off.clamp(0, t.buffer.char_count()));
-                let rect = t.view.iter_location(&iter);
-                let (wx, wy) = t.view.buffer_to_window_coords(
-                    gtk4::TextWindowType::Widget,
-                    rect.x(),
-                    rect.y(),
-                );
-                t.view
-                    .compute_point(
-                        &self.content_box,
-                        &graphene::Point::new(wx as f32, wy as f32),
-                    )
-                    .map(|pt| f64::from(pt.y()))
-                    .unwrap_or(0.0)
+                let (line_by, _) = t.view.line_yrange(&iter);
+                let seg_y = t
+                    .view
+                    .compute_bounds(&self.content_box)
+                    .map(|b| f64::from(b.y()))
+                    .unwrap_or(0.0);
+                seg_y + f64::from(line_by)
             }
             other => other
                 .widget()
-                .compute_point(&self.content_box, &graphene::Point::new(0.0, 0.0))
-                .map(|pt| f64::from(pt.y()))
+                .compute_bounds(&self.content_box)
+                .map(|b| f64::from(b.y()))
                 .unwrap_or(0.0),
         };
+        Some(margin_top + target_y)
+    }
 
+    pub fn scroll_to_anchor(&self, anchor: crate::window::mode_anchor::ModeSwitchAnchor) {
+        self.bump_scroll_token();
+        if anchor.is_top() {
+            self.scrolled.vadjustment().set_value(0.0);
+            return;
+        }
+        let Some(doc_y) = self.source_utf16_doc_y(anchor.source_utf16) else {
+            return;
+        };
         let adj = self.scrolled.vadjustment();
         let max_y = (adj.upper() - adj.page_size()).max(0.0);
-        adj.set_value((target_y - 12.0).max(0.0).min(max_y));
+        adj.set_value((doc_y - anchor.viewport_offset_y).clamp(0.0, max_y));
+    }
+
+    pub fn scroll_to_source_utf16(&self, target_utf16: u64) {
+        let anchor = if target_utf16 == 0 {
+            crate::window::mode_anchor::ModeSwitchAnchor::TOP
+        } else {
+            crate::window::mode_anchor::ModeSwitchAnchor {
+                source_utf16: target_utf16,
+                viewport_offset_y: 12.0,
+            }
+        };
+        self.scroll_to_anchor(anchor);
+    }
+
+    pub fn capture_anchor(&self) -> crate::window::mode_anchor::ModeSwitchAnchor {
+        let scroll_val = self.scrolled.vadjustment().value();
+        if scroll_val <= 1.0 {
+            return crate::window::mode_anchor::ModeSwitchAnchor::TOP;
+        }
+        let margin_top = f64::from(self.content_box.margin_top());
+        let viewport_h = self.scrolled.vadjustment().page_size().max(240.0);
+        for seg in &self.segments {
+            let w = seg.widget();
+            let Some(bounds) = w.compute_bounds(&self.content_box) else {
+                continue;
+            };
+            let seg_doc_top = margin_top + f64::from(bounds.y());
+            let seg_doc_bottom = seg_doc_top + f64::from(bounds.height());
+            if seg_doc_bottom <= scroll_val + 1.0 {
+                continue;
+            }
+            return match seg {
+                ReadingSegment::Text(t) => {
+                    let local_y = (scroll_val - seg_doc_top).max(0.0);
+                    let (_, by) = t.view.window_to_buffer_coords(
+                        gtk4::TextWindowType::Widget,
+                        0,
+                        local_y as i32,
+                    );
+                    let (iter, _) = t.view.line_at_y(by.max(0));
+                    let (src_u16, anchor_ch) =
+                        resolve_reading_anchor_pair(&t.source_anchors, iter.offset());
+                    let anchor_it = t
+                        .buffer
+                        .iter_at_offset(anchor_ch.clamp(0, t.buffer.char_count()));
+                    let (anchor_by, _) = t.view.line_yrange(&anchor_it);
+                    let offset_y = seg_doc_top + f64::from(anchor_by) - scroll_val;
+                    if offset_y < -viewport_h * 0.5
+                        && let Some((next_src, next_ch)) =
+                            next_reading_anchor_pair(&t.source_anchors, anchor_ch)
+                    {
+                        let next_it = t
+                            .buffer
+                            .iter_at_offset(next_ch.clamp(0, t.buffer.char_count()));
+                        let (next_by, _) = t.view.line_yrange(&next_it);
+                        let next_off = seg_doc_top + f64::from(next_by) - scroll_val;
+                        if next_off <= viewport_h * 0.75 {
+                            return crate::window::mode_anchor::ModeSwitchAnchor {
+                                source_utf16: next_src,
+                                viewport_offset_y: next_off,
+                            };
+                        }
+                    }
+                    crate::window::mode_anchor::ModeSwitchAnchor {
+                        source_utf16: src_u16,
+                        viewport_offset_y: offset_y,
+                    }
+                }
+                _ => crate::window::mode_anchor::ModeSwitchAnchor {
+                    source_utf16: seg.source_start(),
+                    viewport_offset_y: seg_doc_top - scroll_val,
+                },
+            };
+        }
+        crate::window::mode_anchor::ModeSwitchAnchor::TOP
     }
 
     pub fn current_source_utf16(&self) -> u64 {
-        let scroll_val = self.scrolled.vadjustment().value();
-        if scroll_val <= 1.0 {
-            return 0;
-        }
-        let top_y = (scroll_val - f64::from(self.content_box.margin_top()) + 4.0).max(0.0);
-        for seg in &self.segments {
-            let w = seg.widget();
-            if let Some(bounds) = w.compute_bounds(&self.content_box) {
-                let bottom = f64::from(bounds.y() + bounds.height());
-                if bottom >= top_y {
-                    return match seg {
-                        ReadingSegment::Text(t) => {
-                            let local_y = (top_y - f64::from(bounds.y())).max(0.0);
-                            let (_, by) = t.view.window_to_buffer_coords(
-                                gtk4::TextWindowType::Widget,
-                                0,
-                                local_y as i32,
-                            );
-                            let (iter, _) = t.view.line_at_y(by.max(0));
-                            map_reading_char_to_source_utf16(&t.source_anchors, iter.offset())
-                        }
-                        _ => seg.source_start(),
-                    };
-                }
-            }
-        }
-        0
+        self.capture_anchor().source_utf16
     }
 
     pub fn scroll_fraction(&self, fraction: f64) {
@@ -600,6 +651,35 @@ impl ReadingSurfaceHandle {
             .collect()
     }
 
+    #[cfg(test)]
+    pub fn debug_block_card_rects(&self) -> Vec<(&'static str, i32, i32)> {
+        let top_pad = self.content_box.margin_top();
+        self.segments
+            .iter()
+            .filter_map(|seg| {
+                let (kind, w): (&'static str, gtk4::Widget) = match seg {
+                    ReadingSegment::DisplayMath { math, .. } => {
+                        ("DisplayMath", math.widget().clone())
+                    }
+                    ReadingSegment::Table { table, .. } => ("Table", table.widget().clone()),
+                    ReadingSegment::CodeBlock { card, .. } => ("CodeBlock", card.widget().clone()),
+                    ReadingSegment::Embed { embed, .. } => ("Embed", embed.widget().clone()),
+                    ReadingSegment::Diagram { card, .. } => ("Diagram", card.widget().clone()),
+                    ReadingSegment::Image { image, .. } => ("Image", image.widget().clone()),
+                    _ => return None,
+                };
+                let bounds = w
+                    .compute_bounds(&self.content_box)
+                    .unwrap_or_else(|| graphene::Rect::new(0.0, 0.0, 0.0, w.height() as f32));
+                Some((
+                    kind,
+                    top_pad + bounds.y().round() as i32,
+                    bounds.height().round() as i32,
+                ))
+            })
+            .collect()
+    }
+
     #[cfg(feature = "automation")]
     pub fn text_segment_scrolled_offsets(&self) -> Vec<f64> {
         self.segments
@@ -621,22 +701,37 @@ fn map_source_utf16_to_reading_char(anchors: &[(u64, i32)], target: u64) -> i32 
     }
     let idx = anchors.partition_point(|(src, _)| *src < target);
     if idx < anchors.len() {
-        anchors[idx].1
+        if anchors[idx].0 == target || idx == 0 {
+            anchors[idx].1
+        } else {
+            let prev = anchors[idx - 1];
+            let next = anchors[idx];
+            if target.saturating_sub(prev.0) <= next.0.saturating_sub(target) {
+                prev.1
+            } else {
+                next.1
+            }
+        }
     } else {
         anchors.last().map(|(_, c)| *c).unwrap_or(0)
     }
 }
 
-fn map_reading_char_to_source_utf16(anchors: &[(u64, i32)], char_off: i32) -> u64 {
+fn resolve_reading_anchor_pair(anchors: &[(u64, i32)], char_off: i32) -> (u64, i32) {
     if anchors.is_empty() {
-        return 0;
+        return (0, 0);
     }
-    let idx = anchors.partition_point(|(_, c)| *c < char_off);
-    if idx < anchors.len() {
-        anchors[idx].0
+    let idx = anchors.partition_point(|(_, c)| *c <= char_off);
+    if idx > 0 {
+        anchors[idx - 1]
     } else {
-        anchors.last().map(|(s, _)| *s).unwrap_or(0)
+        anchors[0]
     }
+}
+
+fn next_reading_anchor_pair(anchors: &[(u64, i32)], after_char: i32) -> Option<(u64, i32)> {
+    let idx = anchors.partition_point(|(_, c)| *c <= after_char);
+    anchors.get(idx).copied()
 }
 
 pub fn make_embed_body_builder() -> EmbedBodyBuilder {
@@ -690,10 +785,10 @@ pub fn build_reading_surface(
             .build()
     });
 
-    let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    let content_box = gtk4::Box::new(gtk4::Orientation::Vertical, BLOCK_CARD_SPACING_PX);
     content_box.add_css_class("hortus-reading-box");
-    content_box.set_margin_top(26);
-    content_box.set_margin_bottom(52);
+    content_box.set_margin_top(PAGE_TOP_MARGIN_PX);
+    content_box.set_margin_bottom(PAGE_BOTTOM_MARGIN_PX);
     content_box.set_hexpand(true);
     content_box.set_vexpand(true);
 
@@ -1180,11 +1275,11 @@ fn apply_reading_list_layout(
     }
 
     let tag_table = buffer.tag_table();
-    let below_px = reading_list_below_px(layout.font_size, layout.embedded);
+    let list_above_base = unified_list_above_px(layout.font_size, layout.embedded);
     let bullet_spacing = reading_bullet_letter_spacing_pango(layout.font_size, layout.embedded);
     let task_spacing = reading_task_letter_spacing_pango(layout.font_size, layout.embedded);
     let mut width_cache: HashMap<(String, u8), i32> = HashMap::new();
-    let mut used_tags: HashMap<(i32, i32), gtk4::TextTag> = HashMap::new();
+    let mut used_tags: HashMap<(i32, i32, i32), gtk4::TextTag> = HashMap::new();
 
     for meta in layout.lines.iter() {
         let Some(line_start) = buffer.iter_at_line(meta.line_idx) else {
@@ -1238,11 +1333,16 @@ fn apply_reading_list_layout(
             marker_w,
         );
 
+        let above_px = if layout.is_first_segment && meta.line_idx == 0 {
+            0
+        } else {
+            list_above_base
+        };
         let tag = used_tags
-            .entry((left_margin, neg_indent))
+            .entry((left_margin, neg_indent, above_px))
             .or_insert_with(|| {
                 let name = format!(
-                    "reading_list_m{left_margin}_i{}_b{below_px}",
+                    "reading_list_m{left_margin}_i{}_a{above_px}",
                     (-neg_indent).max(0)
                 );
                 if let Some(existing) = tag_table.lookup(&name) {
@@ -1252,7 +1352,8 @@ fn apply_reading_list_layout(
                         .name(&name)
                         .left_margin(left_margin)
                         .indent(neg_indent)
-                        .pixels_below_lines(below_px)
+                        .pixels_above_lines(above_px)
+                        .pixels_below_lines(0)
                         .build();
                     tag_table.add(&created);
                     created
@@ -1364,8 +1465,8 @@ fn install_text_segment(
         .right_margin(if embedded { 4 } else { 0 })
         .top_margin(if embedded { 2 } else { 0 })
         .bottom_margin(if embedded { 2 } else { 0 })
-        .pixels_above_lines(0)
-        .pixels_below_lines(reading_prose_below_px(env.font_size, embedded))
+        .pixels_above_lines(unified_prose_above_px(env.font_size, embedded))
+        .pixels_below_lines(0)
         .pixels_inside_wrap(2)
         .vexpand(false)
         .hexpand(true)
@@ -1421,6 +1522,7 @@ fn install_text_segment(
         let state = ReadingListLayoutState {
             font_size: env.font_size,
             embedded,
+            is_first_segment,
             last_avail_w: Rc::new(std::cell::Cell::new(0)),
             lines: Rc::clone(&list_lines_rc),
             applied_tags: Rc::new(RefCell::new(Vec::new())),
@@ -1672,7 +1774,7 @@ fn draw_reading_h1_rules(
         }
         let (by1, bh1) = tv.line_yrange(&last_line_iter);
         let (_, wy1) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, by1 + bh1);
-        let rule_y = (f64::from(wy1) - 5.5).floor() + 0.5;
+        let rule_y = (f64::from(wy1) - 1.5).floor() + 0.5;
         cr.move_to(x0, rule_y);
         cr.line_to(x1, rule_y);
         let _ = cr.stroke();
