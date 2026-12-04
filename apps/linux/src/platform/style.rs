@@ -1138,12 +1138,6 @@ pub fn create_tag_table_for_mode_with_font(
     if is_reading {
         table.add(
             &gtk4::TextTag::builder()
-                .name("reading_list_indent_hidden")
-                .invisible(true)
-                .build(),
-        );
-        table.add(
-            &gtk4::TextTag::builder()
                 .name("reading_bullet_masked")
                 .strikethrough(false)
                 .underline(pango::Underline::None)

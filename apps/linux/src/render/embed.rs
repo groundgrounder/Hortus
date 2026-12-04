@@ -154,6 +154,19 @@ impl EmbedCard {
             .collect()
     }
 
+    #[cfg(test)]
+    pub fn embedded_text_views(&self) -> Vec<(gtk4::TextView, gtk4::TextBuffer)> {
+        let refs = self.refs.borrow();
+        let mut out = refs.text_views.clone();
+        for card in &refs.code_cards {
+            out.push((card.text_view().clone(), card.buffer().clone()));
+        }
+        for nested in &refs.nested_embeds {
+            out.extend(nested.embedded_text_views());
+        }
+        out
+    }
+
     #[cfg(feature = "automation")]
     pub fn is_relayout_pending(&self) -> bool {
         let refs = self.refs.borrow();

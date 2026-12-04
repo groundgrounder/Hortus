@@ -952,30 +952,39 @@ fn mount_assembled_segments(
     segments
 }
 
-fn prepare_reading_list_metadata(
-    text: &mut str,
-    runs: &[(i32, i32, u32)],
-) -> (Vec<(i32, i32)>, Vec<ReadingListLineMeta>) {
-    let mut hidden_indent_ranges: Vec<(i32, i32)> = Vec::new();
+/// 识别阅读态列表行、直接剥离嵌套列表前导缩进字符区间（取代 `invisible(true)` 以根治 GTK4 4.22 `GNOME/gtk#8346`），
+/// 并以单一 O(N) 前缀表同步重映射 `runs`、`inline_anchors`、`link_spans`、`source_anchors` 与 `marker_char_offset`。
+fn strip_reading_list_indents<A>(
+    text: &mut String,
+    runs: &mut Vec<(i32, i32, u32)>,
+    inline_anchors: &mut Vec<A>,
+    mut anchor_pos: impl FnMut(&mut A) -> &mut usize,
+    link_spans: &mut Vec<LinkSpan>,
+    source_anchors: &mut [(u64, i32)],
+) -> Vec<ReadingListLineMeta> {
+    let mut stripped_char_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut stripped_byte_ranges: Vec<(usize, usize)> = Vec::new();
     let mut list_lines: Vec<ReadingListLineMeta> = Vec::new();
-    let mut bullet_replacements: Vec<(usize, char)> = Vec::new();
+    let mut bullet_replacements: Vec<(usize, usize, char)> = Vec::new();
 
     let mut stack = MonotonicListStack::new();
     let mut run_cursor = 0usize;
-    let mut line_char_start = 0i32;
+    let mut line_char_start = 0usize;
     let mut line_byte_start = 0usize;
 
     for (line_idx, raw_line) in text.split_inclusive('\n').enumerate() {
         let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
-        let line_chars = raw_line.chars().count() as i32;
+        let line_chars = raw_line.chars().count();
         let line_char_end = line_char_start + line_chars;
+        let line_cs_i32 = line_char_start as i32;
+        let line_ce_i32 = line_char_end as i32;
 
-        while run_cursor < runs.len() && runs[run_cursor].1 <= line_char_start {
+        while run_cursor < runs.len() && runs[run_cursor].1 <= line_cs_i32 {
             run_cursor += 1;
         }
         let mut combined_mask = 0u32;
         let mut scan = run_cursor;
-        while scan < runs.len() && runs[scan].0 < line_char_end {
+        while scan < runs.len() && runs[scan].0 < line_ce_i32 {
             combined_mask |= runs[scan].2;
             scan += 1;
         }
@@ -991,23 +1000,38 @@ fn prepare_reading_list_metadata(
 
         if let Some((parsed, depth)) = stack.feed_line(line_no_nl, in_protected, Some(group)) {
             if parsed.indent_char_end > parsed.indent_char_start {
-                hidden_indent_ranges.push((
-                    line_char_start + parsed.indent_char_start as i32,
-                    line_char_start + parsed.indent_char_end as i32,
-                ));
+                let indent_byte_start = line_no_nl
+                    .char_indices()
+                    .nth(parsed.indent_char_start)
+                    .map_or(line_no_nl.len(), |(b, _)| b);
+                let indent_byte_end = parsed.marker_byte_start;
+                if indent_byte_end > indent_byte_start {
+                    stripped_char_ranges.push((
+                        line_char_start + parsed.indent_char_start,
+                        line_char_start + parsed.indent_char_end,
+                    ));
+                    stripped_byte_ranges.push((
+                        line_byte_start + indent_byte_start,
+                        line_byte_start + indent_byte_end,
+                    ));
+                }
             }
             let mut marker_text =
                 line_no_nl[parsed.marker_byte_start..parsed.content_byte_start].to_string();
             if parsed.kind == ListMarkerKind::Unordered && parsed.is_reading_symbol {
                 let sym = unordered_bullet_for_depth(depth);
-                if depth > 0 {
-                    bullet_replacements.push((line_byte_start + parsed.marker_byte_start, sym));
-                    if let Some(first_ch) = marker_text.chars().next() {
-                        let mut updated = String::with_capacity(marker_text.len());
-                        updated.push(sym);
-                        updated.push_str(&marker_text[first_ch.len_utf8()..]);
-                        marker_text = updated;
-                    }
+                if depth > 0
+                    && let Some(first_ch) = marker_text.chars().next()
+                {
+                    bullet_replacements.push((
+                        line_byte_start + parsed.marker_byte_start,
+                        first_ch.len_utf8(),
+                        sym,
+                    ));
+                    let mut updated = String::with_capacity(marker_text.len());
+                    updated.push(sym);
+                    updated.push_str(&marker_text[first_ch.len_utf8()..]);
+                    marker_text = updated;
                 }
             }
             list_lines.push(ReadingListLineMeta {
@@ -1015,7 +1039,7 @@ fn prepare_reading_list_metadata(
                 depth,
                 quote_extra,
                 marker_text,
-                marker_char_offset: line_char_start + parsed.marker_char_start as i32,
+                marker_char_offset: (line_char_start + parsed.marker_char_start) as i32,
                 kind: parsed.kind,
                 is_reading_symbol: parsed.is_reading_symbol,
             });
@@ -1025,19 +1049,119 @@ fn prepare_reading_list_metadata(
         line_byte_start += raw_line.len();
     }
 
-    if !bullet_replacements.is_empty() {
-        // 安全原地替换：'•'/'◦'/'▪' 均为精确 3 字节 UTF-8、单标量、单 UTF-16，不改变任何偏移。
-        let bytes = unsafe { text.as_bytes_mut() };
-        for (byte_pos, sym) in bullet_replacements {
-            let mut encoded = [0u8; 4];
-            let s = sym.encode_utf8(&mut encoded);
-            if s.len() == 3 && byte_pos + 3 <= bytes.len() {
-                bytes[byte_pos..byte_pos + 3].copy_from_slice(s.as_bytes());
+    if !stripped_byte_ranges.is_empty() || !bullet_replacements.is_empty() {
+        let mut new_text = String::with_capacity(text.len());
+        let mut byte_cursor = 0usize;
+        let mut strip_idx = 0usize;
+        let mut repl_idx = 0usize;
+        while strip_idx < stripped_byte_ranges.len() || repl_idx < bullet_replacements.len() {
+            let next_strip = stripped_byte_ranges.get(strip_idx).map(|&(s, _)| s);
+            let next_repl = bullet_replacements.get(repl_idx).map(|&(s, _, _)| s);
+            match (next_strip, next_repl) {
+                (Some(ss), Some(rs)) if ss <= rs => {
+                    let (s, e) = stripped_byte_ranges[strip_idx];
+                    if s > byte_cursor {
+                        new_text.push_str(&text[byte_cursor..s]);
+                    }
+                    byte_cursor = e.max(byte_cursor);
+                    strip_idx += 1;
+                }
+                (Some(_), None) => {
+                    let (s, e) = stripped_byte_ranges[strip_idx];
+                    if s > byte_cursor {
+                        new_text.push_str(&text[byte_cursor..s]);
+                    }
+                    byte_cursor = e.max(byte_cursor);
+                    strip_idx += 1;
+                }
+                (_, Some(_)) => {
+                    let (s, old_len, sym) = bullet_replacements[repl_idx];
+                    if s > byte_cursor {
+                        new_text.push_str(&text[byte_cursor..s]);
+                    }
+                    new_text.push(sym);
+                    byte_cursor = (s + old_len).max(byte_cursor);
+                    repl_idx += 1;
+                }
+                (None, None) => break,
             }
+        }
+        if byte_cursor < text.len() {
+            new_text.push_str(&text[byte_cursor..]);
+        }
+        *text = new_text;
+    }
+
+    if !stripped_char_ranges.is_empty() {
+        let old_char_len = line_char_start;
+        let mut old_to_new = Vec::with_capacity(old_char_len + 1);
+        let mut cursor = 0usize;
+        let mut new_pos = 0i32;
+        for &(rem_s, rem_e) in &stripped_char_ranges {
+            let s = rem_s.clamp(cursor, old_char_len);
+            let e = rem_e.clamp(s, old_char_len);
+            while cursor < s {
+                old_to_new.push(new_pos);
+                new_pos += 1;
+                cursor += 1;
+            }
+            while cursor < e {
+                old_to_new.push(new_pos);
+                cursor += 1;
+            }
+        }
+        while cursor <= old_char_len {
+            old_to_new.push(new_pos);
+            new_pos += 1;
+            cursor += 1;
+        }
+
+        let map_char = |off: i32| -> i32 {
+            let idx = (off.max(0) as usize).min(old_char_len);
+            old_to_new[idx]
+        };
+
+        runs.retain_mut(|(cs, ce, _)| {
+            let ns = map_char(*cs);
+            let ne = map_char(*ce);
+            *cs = ns;
+            *ce = ne;
+            ns < ne
+        });
+
+        inline_anchors.retain_mut(|anchor| {
+            let pos = anchor_pos(anchor);
+            if *pos >= old_char_len {
+                return false;
+            }
+            let ns = old_to_new[*pos];
+            let ne = old_to_new[*pos + 1];
+            if ns < ne {
+                *pos = ns as usize;
+                true
+            } else {
+                false
+            }
+        });
+
+        link_spans.retain_mut(|span| {
+            let ns = map_char(span.char_start);
+            let ne = map_char(span.char_end);
+            span.char_start = ns;
+            span.char_end = ne;
+            ns < ne
+        });
+
+        for (_, ch) in source_anchors.iter_mut() {
+            *ch = map_char(*ch);
+        }
+
+        for meta in list_lines.iter_mut() {
+            meta.marker_char_offset = map_char(meta.marker_char_offset);
         }
     }
 
-    (hidden_indent_ranges, list_lines)
+    list_lines
 }
 
 fn apply_reading_list_layout(
@@ -1149,8 +1273,14 @@ fn install_text_segment(
 ) -> (gtk4::Widget, TextSegment) {
     let tag_table = create_reading_tag_table_for_font(env.font_size, embedded);
     let tag_set = MaskTagSet::new(&tag_table);
-    let (hidden_indent_ranges, list_lines) =
-        prepare_reading_list_metadata(&mut data.text, &data.runs);
+    let list_lines = strip_reading_list_indents(
+        &mut data.text,
+        &mut data.runs,
+        &mut data.inline_anchors,
+        |anchor| &mut anchor.local_char_pos,
+        &mut data.link_spans,
+        &mut data.source_anchors,
+    );
 
     let buffer = gtk4::TextBuffer::new(Some(&tag_table));
     buffer.set_text(&data.text);
@@ -1173,21 +1303,6 @@ fn install_text_segment(
                 &buffer.iter_at_offset(ce),
                 mask,
             );
-        }
-    }
-
-    if let Some(indent_hidden) = tag_table.lookup("reading_list_indent_hidden") {
-        let total = buffer.char_count();
-        for (cs, ce) in hidden_indent_ranges {
-            let s = cs.clamp(0, total);
-            let e = ce.clamp(0, total);
-            if e > s {
-                buffer.apply_tag(
-                    &indent_hidden,
-                    &buffer.iter_at_offset(s),
-                    &buffer.iter_at_offset(e),
-                );
-            }
         }
     }
 
@@ -1478,14 +1593,16 @@ fn wrap_reading_block_bars(
         }
         if !list_lines.is_empty() {
             let colors = ListMarkerColors::from_theme(theme, &fg);
+            let total_chars = buf.char_count();
             for meta in list_lines.iter() {
-                if !meta.is_reading_symbol {
+                if !meta.is_reading_symbol
+                    || meta.marker_char_offset < 0
+                    || meta.marker_char_offset >= total_chars
+                {
                     continue;
                 }
-                let Some(line_iter) = buf.iter_at_line(meta.line_idx) else {
-                    continue;
-                };
-                let rect = tv.iter_location(&line_iter);
+                let marker_iter = buf.iter_at_offset(meta.marker_char_offset);
+                let rect = tv.iter_location(&marker_iter);
                 let (wx, wy) =
                     tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, rect.x(), rect.y());
                 match meta.kind {
@@ -1632,163 +1749,169 @@ mod tests {
 
     #[test]
     fn reading_surface_code_block_cards_support_find_plain_text_and_zero_cycles() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let vault = tmp.path().join("vault");
-        std::fs::create_dir_all(&vault).unwrap();
-        let note = concat!(
-            "# Code Reading\n\n",
-            "Prose mentions FINDME_TOKEN before code.\n\n",
-            "```python\n",
-            "def FINDME_TOKEN(limit: int) -> int:\n",
-            "    return limit + 1\n",
-            "```\n\n",
-            "```\n",
-            "echo plain_block\n",
-            "```\n\n",
-            "```mermaid\n",
-            "flowchart LR\n",
-            "  A --> B\n",
-            "```\n"
-        );
-        std::fs::write(vault.join("CodeSurface.md"), note).unwrap();
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "reading_surface_code_block_cards_support_find_plain_text_and_zero_cycles",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                let note = concat!(
+                    "# Code Reading\n\n",
+                    "Prose mentions FINDME_TOKEN before code.\n\n",
+                    "```python\n",
+                    "def FINDME_TOKEN(limit: int) -> int:\n",
+                    "    return limit + 1\n",
+                    "```\n\n",
+                    "```\n",
+                    "echo plain_block\n",
+                    "```\n\n",
+                    "```mermaid\n",
+                    "flowchart LR\n",
+                    "  A --> B\n",
+                    "```\n"
+                );
+                std::fs::write(vault.join("CodeSurface.md"), note).unwrap();
 
-        let core = WorkspaceCore::in_directories(
-            tmp.path().join("cfg").to_string_lossy().into_owned(),
-            tmp.path().join("cache").to_string_lossy().into_owned(),
-        )
-        .unwrap();
-        let handle = core
-            .open_vault(vault.to_string_lossy().into_owned())
-            .unwrap();
-        let session = core
-            .open_document(
-                vault.to_string_lossy().into_owned(),
-                "CodeSurface.md".into(),
-            )
-            .unwrap();
-        let diagram_engine = DiagramEngine::new().unwrap();
-        let math_service = Arc::new(MathRenderService::new());
+                let core = WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle = core
+                    .open_vault(vault.to_string_lossy().into_owned())
+                    .unwrap();
+                let session = core
+                    .open_document(
+                        vault.to_string_lossy().into_owned(),
+                        "CodeSurface.md".into(),
+                    )
+                    .unwrap();
+                let diagram_engine = DiagramEngine::new().unwrap();
+                let math_service = Arc::new(MathRenderService::new());
 
-        let prepared = prepare_reading_note_bg(&PrepareReadingRequest {
-            note_path: "CodeSurface.md".into(),
-            vault_root: vault.to_string_lossy().into_owned(),
-            session,
-            core: Arc::clone(&core),
-            handle: Some(Arc::clone(&handle)),
-            diagram_engine: Arc::clone(&diagram_engine),
-            math_service: Arc::clone(&math_service),
-            content_width: 720.0,
-            font_size: 15.0,
-            dark: true,
-            main_thread: std::thread::current().id(),
-        })
-        .unwrap();
+                let prepared = prepare_reading_note_bg(&PrepareReadingRequest {
+                    note_path: "CodeSurface.md".into(),
+                    vault_root: vault.to_string_lossy().into_owned(),
+                    session,
+                    core: Arc::clone(&core),
+                    handle: Some(Arc::clone(&handle)),
+                    diagram_engine: Arc::clone(&diagram_engine),
+                    math_service: Arc::clone(&math_service),
+                    content_width: 720.0,
+                    font_size: 15.0,
+                    dark: true,
+                    main_thread: std::thread::current().id(),
+                })
+                .unwrap();
 
-        let env = ReadingEnv {
-            note_path: "CodeSurface.md".into(),
-            shared_note_path: Rc::new(RefCell::new("CodeSurface.md".into())),
-            vault_root: vault.to_string_lossy().into_owned(),
-            core,
-            handle,
-            diagram_engine,
-            math_service,
-            font_size: 15.0,
-            content_width: 720.0,
-            ancestors: vec!["CodeSurface.md".into()],
-            depth: 0,
-            parent_window: None,
-            scrolled: None,
-            callbacks: EmbedCallbacks {
-                on_open_note: Rc::new(|_, _| {}),
-                on_open_external: Rc::new(|_| {}),
-                on_open_tag: Rc::new(|_| {}),
-                on_export_diagram: Rc::new(|_, _| {}),
-                on_open_focus: Rc::new(|_, _| {}),
+                let env = ReadingEnv {
+                    note_path: "CodeSurface.md".into(),
+                    shared_note_path: Rc::new(RefCell::new("CodeSurface.md".into())),
+                    vault_root: vault.to_string_lossy().into_owned(),
+                    core,
+                    handle,
+                    diagram_engine,
+                    math_service,
+                    font_size: 15.0,
+                    content_width: 720.0,
+                    ancestors: vec!["CodeSurface.md".into()],
+                    depth: 0,
+                    parent_window: None,
+                    scrolled: None,
+                    callbacks: EmbedCallbacks {
+                        on_open_note: Rc::new(|_, _| {}),
+                        on_open_external: Rc::new(|_| {}),
+                        on_open_tag: Rc::new(|_| {}),
+                        on_export_diagram: Rc::new(|_, _| {}),
+                        on_open_focus: Rc::new(|_, _| {}),
+                    },
+                    on_open_source: Rc::new(|_, _| {}),
+                    on_open_tag: Rc::new(|_| {}),
+                };
+
+                let surface = build_reading_surface(
+                    &prepared,
+                    &env,
+                    Rc::new(|_, _, _| {}),
+                    Rc::new(|_, _| {}),
+                );
+
+                let code_cards: Vec<&CodeBlockCard> = surface
+                    .segments
+                    .iter()
+                    .filter_map(|seg| match seg {
+                        ReadingSegment::CodeBlock { card, .. } => Some(card),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(code_cards.len(), 2);
+                assert_eq!(code_cards[0].language(), Some("python"));
+                assert_eq!(code_cards[1].language(), None);
+
+                let text_views = surface.text_views();
+                assert!(
+                    text_views.len() >= 3,
+                    "text_views() must include prose and both code block views, got {}",
+                    text_views.len()
+                );
+                let plain = surface.plain_text();
+                assert!(plain.contains("def FINDME_TOKEN(limit: int) -> int:"));
+                assert!(plain.contains("echo plain_block"));
+
+                // FindBar 跨正文与代码块双向高亮
+                let find = FindBar::new();
+                find.bind_reading(&surface);
+                find.open(false);
+                find.set_query("FINDME_TOKEN");
+                let code_buf = code_cards[0].buffer();
+                let find_match = code_buf.tag_table().lookup("find_match").unwrap();
+                let find_cur = code_buf.tag_table().lookup("find_current").unwrap();
+                let mut it = code_buf.start_iter();
+                let mut found_highlight = false;
+                while !it.is_end() {
+                    if it.has_tag(&find_match) || it.has_tag(&find_cur) {
+                        found_highlight = true;
+                        break;
+                    }
+                    if !it.forward_to_tag_toggle(None::<&gtk4::TextTag>) {
+                        break;
+                    }
+                }
+                assert!(
+                    found_highlight,
+                    "FindBar must highlight matches inside reading-mode code block cards"
+                );
+
+                // 实时切换亮色/暗色主题
+                surface.apply_code_theme(ThemeContext {
+                    is_dark: false,
+                    high_contrast: false,
+                    accent: DEFAULT_ACCENT_RGBA,
+                });
+                surface.apply_code_theme(ThemeContext {
+                    is_dark: true,
+                    high_contrast: true,
+                    accent: DEFAULT_ACCENT_RGBA,
+                });
+
+                let weak_card0 = code_cards[0].widget().downgrade();
+                let weak_card1 = code_cards[1].widget().downgrade();
+                find.teardown();
+                drop(find);
+                drop(surface);
+                let ctx = glib::MainContext::default();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                assert!(
+                    weak_card0.upgrade().is_none(),
+                    "CodeBlockCard[0] leaked after ReadingSurfaceHandle drop"
+                );
+                assert!(
+                    weak_card1.upgrade().is_none(),
+                    "CodeBlockCard[1] leaked after ReadingSurfaceHandle drop"
+                );
             },
-            on_open_source: Rc::new(|_, _| {}),
-            on_open_tag: Rc::new(|_| {}),
-        };
-
-        let surface =
-            build_reading_surface(&prepared, &env, Rc::new(|_, _, _| {}), Rc::new(|_, _| {}));
-
-        let code_cards: Vec<&CodeBlockCard> = surface
-            .segments
-            .iter()
-            .filter_map(|seg| match seg {
-                ReadingSegment::CodeBlock { card, .. } => Some(card),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(code_cards.len(), 2);
-        assert_eq!(code_cards[0].language(), Some("python"));
-        assert_eq!(code_cards[1].language(), None);
-
-        let text_views = surface.text_views();
-        assert!(
-            text_views.len() >= 3,
-            "text_views() must include prose and both code block views, got {}",
-            text_views.len()
-        );
-        let plain = surface.plain_text();
-        assert!(plain.contains("def FINDME_TOKEN(limit: int) -> int:"));
-        assert!(plain.contains("echo plain_block"));
-
-        // FindBar 跨正文与代码块双向高亮
-        let find = FindBar::new();
-        find.bind_reading(&surface);
-        find.open(false);
-        find.set_query("FINDME_TOKEN");
-        let code_buf = code_cards[0].buffer();
-        let find_match = code_buf.tag_table().lookup("find_match").unwrap();
-        let find_cur = code_buf.tag_table().lookup("find_current").unwrap();
-        let mut it = code_buf.start_iter();
-        let mut found_highlight = false;
-        while !it.is_end() {
-            if it.has_tag(&find_match) || it.has_tag(&find_cur) {
-                found_highlight = true;
-                break;
-            }
-            if !it.forward_to_tag_toggle(None::<&gtk4::TextTag>) {
-                break;
-            }
-        }
-        assert!(
-            found_highlight,
-            "FindBar must highlight matches inside reading-mode code block cards"
-        );
-
-        // 实时切换亮色/暗色主题
-        surface.apply_code_theme(ThemeContext {
-            is_dark: false,
-            high_contrast: false,
-            accent: DEFAULT_ACCENT_RGBA,
-        });
-        surface.apply_code_theme(ThemeContext {
-            is_dark: true,
-            high_contrast: true,
-            accent: DEFAULT_ACCENT_RGBA,
-        });
-
-        let weak_card0 = code_cards[0].widget().downgrade();
-        let weak_card1 = code_cards[1].widget().downgrade();
-        find.teardown();
-        drop(find);
-        drop(surface);
-        let ctx = glib::MainContext::default();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        assert!(
-            weak_card0.upgrade().is_none(),
-            "CodeBlockCard[0] leaked after ReadingSurfaceHandle drop"
-        );
-        assert!(
-            weak_card1.upgrade().is_none(),
-            "CodeBlockCard[1] leaked after ReadingSurfaceHandle drop"
         );
     }
 
@@ -2023,6 +2146,584 @@ mod tests {
                     "reading surface with vector list marker overlay must drop with zero reference cycles (root_alive={}, tv_alive={})",
                     weak_root.upgrade().is_some(),
                     weak_tv.upgrade().is_some()
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn strip_reading_list_indents_remaps_all_offsets_precisely() {
+        let mut text = concat!(
+            "标题中文😀\n",
+            "\n",
+            "• 一级中文项\n",
+            "  • 二级嵌套中文含 \u{fffc} 与双链目标 和 #标签 以及 \u{fffc} 结尾\n",
+            "    • 三级中文项含外链文字\n",
+            "\t\t• 四级制表符缩进项\n",
+            "  ☐  嵌套任务含 \u{fffc} 公式\n",
+            ">   • 保留引用前缀后缩进项\n",
+            "  • 代码块内受保护不剥离\n",
+        )
+        .to_string();
+
+        let char_pos_of = |s: &str, needle: &str| -> usize {
+            let b = s.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+            s[..b].chars().count()
+        };
+        let char_range_of = |s: &str, needle: &str| -> (i32, i32) {
+            let start = char_pos_of(s, needle);
+            let len = needle.chars().count();
+            (start as i32, (start + len) as i32)
+        };
+
+        let l2_indent_start = char_pos_of(&text, "  • 二级");
+        let l3_indent_start = char_pos_of(&text, "    • 三级");
+        let protected_range = char_range_of(&text, "  • 代码块内受保护不剥离");
+        let quote_line_range = char_range_of(&text, ">   • 保留引用前缀后缩进项");
+        let wiki_range = char_range_of(&text, "双链目标");
+        let tag_range = char_range_of(&text, "#标签");
+        let ext_range = char_range_of(&text, "外链文字");
+
+        // 覆盖：完全在缩进内（应丢弃）、起点在缩进内（左裁剪）、终点在缩进内（右裁剪）、跨多行嵌套缩进、受保护代码行
+        let mut runs: Vec<(i32, i32, u32)> = vec![
+            (l2_indent_start as i32, (l2_indent_start + 2) as i32, 1),
+            (
+                (l2_indent_start + 1) as i32,
+                (l2_indent_start + 8) as i32,
+                2,
+            ),
+            (0, (l3_indent_start + 2) as i32, 4),
+            (quote_line_range.0, quote_line_range.1, 64),
+            (protected_range.0, protected_range.1, 32),
+        ];
+
+        // 收集原始文本中全部 3 个行内公式占位符 '\u{fffc}' 的字符偏移
+        let mut inline_positions: Vec<usize> = text
+            .chars()
+            .enumerate()
+            .filter_map(|(i, c)| (c == '\u{fffc}').then_some(i))
+            .collect();
+        assert_eq!(inline_positions.len(), 3);
+
+        let mut link_spans = vec![
+            LinkSpan {
+                char_start: wiki_range.0,
+                char_end: wiki_range.1,
+                action: LinkAction::Wiki {
+                    target: "TargetNote".into(),
+                    heading: None,
+                    resolved_path: Some("TargetNote.md".into()),
+                },
+            },
+            LinkSpan {
+                char_start: tag_range.0,
+                char_end: tag_range.1,
+                action: LinkAction::Tag("标签".into()),
+            },
+            LinkSpan {
+                char_start: ext_range.0,
+                char_end: ext_range.1,
+                action: LinkAction::ExternalUrl("https://example.invalid".into()),
+            },
+        ];
+
+        let total_old_chars = text.chars().count() as i32;
+        let mut source_anchors = vec![
+            (0u64, 0i32),
+            (10, l2_indent_start as i32),
+            (25, (l2_indent_start + 1) as i32),
+            (40, l3_indent_start as i32),
+            (70, protected_range.0),
+            (100, total_old_chars),
+        ];
+
+        let list_lines = strip_reading_list_indents(
+            &mut text,
+            &mut runs,
+            &mut inline_positions,
+            |p| p,
+            &mut link_spans,
+            &mut source_anchors,
+        );
+
+        let expected = concat!(
+            "标题中文😀\n",
+            "\n",
+            "• 一级中文项\n",
+            "◦ 二级嵌套中文含 \u{fffc} 与双链目标 和 #标签 以及 \u{fffc} 结尾\n",
+            "▪ 三级中文项含外链文字\n",
+            "• 四级制表符缩进项\n",
+            "☐  嵌套任务含 \u{fffc} 公式\n",
+            "> • 保留引用前缀后缩进项\n",
+            "  • 代码块内受保护不剥离\n",
+        );
+        assert_eq!(text, expected);
+
+        let chars: Vec<char> = text.chars().collect();
+        let slice_chars = |s: i32, e: i32| -> String {
+            chars[s as usize..e as usize].iter().collect()
+        };
+
+        // 1. runs：完全被剥离的 mask=1 已丢弃；跨缩进边界裁剪与跨行缩短全部精确
+        assert!(runs.iter().all(|(_, _, m)| *m != 1));
+        let run2 = runs.iter().find(|(_, _, m)| *m == 2).unwrap();
+        assert_eq!(slice_chars(run2.0, run2.1), "◦ 二级嵌套");
+        let run4 = runs.iter().find(|(_, _, m)| *m == 4).unwrap();
+        assert_eq!(
+            slice_chars(run4.0, run4.1),
+            "标题中文😀\n\n• 一级中文项\n◦ 二级嵌套中文含 \u{fffc} 与双链目标 和 #标签 以及 \u{fffc} 结尾\n"
+        );
+        let run_quote = runs.iter().find(|(_, _, m)| *m == 64).unwrap();
+        assert_eq!(
+            slice_chars(run_quote.0, run_quote.1),
+            "> • 保留引用前缀后缩进项"
+        );
+        let run_prot = runs.iter().find(|(_, _, m)| *m == 32).unwrap();
+        assert_eq!(
+            slice_chars(run_prot.0, run_prot.1),
+            "  • 代码块内受保护不剥离"
+        );
+
+        // 2. inline_anchors：3 处公式占位符均精确指向 '\u{fffc}'
+        assert_eq!(inline_positions.len(), 3);
+        for &pos in &inline_positions {
+            assert_eq!(chars[pos], '\u{fffc}', "inline anchor offset {pos} drifted");
+        }
+        assert_eq!(
+            inline_positions,
+            text.chars()
+                .enumerate()
+                .filter_map(|(i, c)| (c == '\u{fffc}').then_some(i))
+                .collect::<Vec<_>>()
+        );
+
+        // 3. link_spans：精确覆盖目标文字且不含任何前导空白
+        assert_eq!(link_spans.len(), 3);
+        assert_eq!(slice_chars(link_spans[0].char_start, link_spans[0].char_end), "双链目标");
+        assert_eq!(slice_chars(link_spans[1].char_start, link_spans[1].char_end), "#标签");
+        assert_eq!(slice_chars(link_spans[2].char_start, link_spans[2].char_end), "外链文字");
+
+        // 4. source_anchors：严格单调不减且末锚点落于新 EOF
+        let new_total = chars.len() as i32;
+        assert_eq!(source_anchors.last().unwrap().1, new_total);
+        for w in source_anchors.windows(2) {
+            assert!(w[0].0 <= w[1].0 && w[0].1 <= w[1].1);
+        }
+        assert_eq!(chars[source_anchors[1].1 as usize], '◦');
+        assert_eq!(chars[source_anchors[2].1 as usize], '◦');
+        assert_eq!(chars[source_anchors[3].1 as usize], '▪');
+
+        // 5. list_lines：6 条非受保护列表行 marker_char_offset 精确落位各自符号，受保护代码行未入列
+        assert_eq!(list_lines.len(), 6);
+        let expected_markers = ['•', '◦', '▪', '•', '☐', '•'];
+        for (meta, expected_sym) in list_lines.iter().zip(expected_markers) {
+            assert_eq!(
+                chars[meta.marker_char_offset as usize], expected_sym,
+                "marker_char_offset {} mismatch on line {}",
+                meta.marker_char_offset, meta.line_idx
+            );
+        }
+    }
+
+    #[test]
+    fn reading_surface_nested_lists_zero_invisible_and_hit_test_safety() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "reading_surface_nested_lists_zero_invisible_and_hit_test_safety",
+            || {
+                crate::platform::style::install_css();
+                crate::platform::style::update_editor_font_size_css(15.0);
+
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("TargetNote.md"), "# Target\n\n目标笔记正文。\n").unwrap();
+                std::fs::write(
+                    vault.join("EmbedNote.md"),
+                    concat!(
+                        "- 嵌入一级列表\n",
+                        "  - 嵌入二级多字节中文列表含 [[TargetNote|嵌入双链]] 与公式 $a^2 + b^2 = c^2$\n",
+                        "    - 嵌入三级短\n",
+                    ),
+                )
+                .unwrap();
+
+                let note = concat!(
+                    "# 阅读态嵌套列表安全与重映射回归\n\n",
+                    "- 一级无序列表超长折行验证内容：用于确认多字节中文与英文混合长文本超过阅读列宽自动换行到第二行时悬挂对齐仍然精确。\n",
+                    "  - 二级嵌套列表含多字节中文、[[TargetNote|中文双链]]、[外部链接](https://example.invalid/doc)、#知识标签 与行内公式 $E = mc^2$ 用于测试底距命中与偏移重映射\n",
+                    "    - 三级短\n",
+                    "      - 四级循环实心点含多字节中文与公式 $\\frac{\\alpha + \\beta}{\\gamma}$ 与 [[TargetNote]]\n",
+                    "  - [ ] 嵌套未完成任务列表含中文与外链 [示例链接](https://example.invalid/task) 及公式 $x_1 + x_2$\n",
+                    "  - [x] 嵌套已完成短\n",
+                    "1. 一级有序列表\n",
+                    "   1. 二级有序嵌套含多字节中文与 [[TargetNote|有序双链]] 与公式 $\\sum_{i=1}^n i$\n",
+                    "      1. 三级短\n\n",
+                    "> 引用内列表：\n",
+                    "> - 引用一级列表\n",
+                    ">   - 引用二级长多字节中文列表含 [[TargetNote|引用双链]] 与公式 $\\pi r^2$\n",
+                    ">     - 引用三级短\n\n",
+                    "> [!note] 提示块内列表\n",
+                    "> - 提示一级列表\n",
+                    ">   - 提示二级长多字节中文列表含 [提示链接](https://example.invalid/callout) 与 #提示标签\n",
+                    ">     - 提示三级短\n\n",
+                    "![[EmbedNote]]\n",
+                );
+                std::fs::write(vault.join("NestedRead.md"), note).unwrap();
+
+                let core = WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle = core
+                    .open_vault(vault.to_string_lossy().into_owned())
+                    .unwrap();
+                handle.update_search_index(
+                    vec![
+                        "TargetNote.md".into(),
+                        "EmbedNote.md".into(),
+                        "NestedRead.md".into(),
+                    ],
+                    vec![],
+                );
+                let session = core
+                    .open_document(vault.to_string_lossy().into_owned(), "NestedRead.md".into())
+                    .unwrap();
+                let diagram_engine = DiagramEngine::new().unwrap();
+                let math_service = Arc::new(MathRenderService::new());
+
+                let req = PrepareReadingRequest {
+                    note_path: "NestedRead.md".into(),
+                    vault_root: vault.to_string_lossy().into_owned(),
+                    session,
+                    core: Arc::clone(&core),
+                    handle: Some(Arc::clone(&handle)),
+                    diagram_engine: Arc::clone(&diagram_engine),
+                    math_service: Arc::clone(&math_service),
+                    content_width: 480.0,
+                    font_size: 15.0,
+                    dark: false,
+                    main_thread: std::thread::current().id(),
+                };
+                let prepared = std::thread::spawn(move || prepare_reading_note_bg(&req))
+                    .join()
+                    .unwrap()
+                    .unwrap();
+
+                let env = ReadingEnv {
+                    note_path: "NestedRead.md".into(),
+                    shared_note_path: Rc::new(RefCell::new("NestedRead.md".into())),
+                    vault_root: vault.to_string_lossy().into_owned(),
+                    core,
+                    handle,
+                    diagram_engine,
+                    math_service,
+                    font_size: 15.0,
+                    content_width: 480.0,
+                    ancestors: vec!["NestedRead.md".into()],
+                    depth: 0,
+                    parent_window: None,
+                    scrolled: None,
+                    callbacks: EmbedCallbacks {
+                        on_open_note: Rc::new(|_, _| {}),
+                        on_open_external: Rc::new(|_| {}),
+                        on_open_tag: Rc::new(|_| {}),
+                        on_export_diagram: Rc::new(|_, _| {}),
+                        on_open_focus: Rc::new(|_, _| {}),
+                    },
+                    on_open_source: Rc::new(|_, _| {}),
+                    on_open_tag: Rc::new(|_| {}),
+                };
+
+                let surface = build_reading_surface(
+                    &prepared,
+                    &env,
+                    Rc::new(|_, _, _| {}),
+                    Rc::new(|_, _| {}),
+                );
+
+                // 收集全部阅读文本视图（含 EmbedCard 内嵌文本视图）
+                let mut all_views: Vec<(gtk4::TextView, gtk4::TextBuffer)> = surface.text_views();
+                let mut embed_view_count = 0usize;
+                let mut weak_embeds = Vec::new();
+                for seg in &surface.segments {
+                    if let ReadingSegment::Embed { embed, .. } = seg {
+                        weak_embeds.push(embed.widget().downgrade());
+                        let evs = embed.embedded_text_views();
+                        embed_view_count += evs.len();
+                        all_views.extend(evs);
+                    }
+                }
+                assert!(
+                    embed_view_count >= 1,
+                    "expected embedded note TextView inside EmbedCard, got {embed_view_count}"
+                );
+
+                // 1. 静态不变量断言：全部阅读分段（含 EmbedCard）TextTagTable 零 invisible(true) 且无 reading_list_indent_hidden
+                let mut inspected_tags = 0usize;
+                for (_, buf) in &all_views {
+                    let table = buf.tag_table();
+                    assert!(
+                        table.lookup("reading_list_indent_hidden").is_none(),
+                        "reading TextTagTable must not define reading_list_indent_hidden"
+                    );
+                    table.foreach(|tag| {
+                        inspected_tags += 1;
+                        let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
+                        assert!(
+                            !tag.is_invisible(),
+                            "reading tag '{name}' must never set invisible(true)"
+                        );
+                    });
+                }
+                assert!(inspected_tags >= 20, "expected >= 20 inspected reading tags");
+
+                // 挂载至真实 GTK4 窗口以完成 Pango 布局与映射
+                let win = gtk4::Window::builder()
+                    .default_width(500)
+                    .default_height(820)
+                    .child(&surface.root)
+                    .build();
+                win.present();
+                let ctx = glib::MainContext::default();
+                for _ in 0..40 {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    if all_views
+                        .first()
+                        .is_some_and(|(tv, _)| tv.is_mapped() && tv.width() >= 400)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(12));
+                }
+
+                // 2. 坐标命中网格扫描断言：对全部阅读文本分段逐行（含底距边沿 y_top + line_h - 1、行尾右侧及末行下方 120px 空白区）
+                let mut scanned_points = 0usize;
+                for (tv, buf) in &all_views {
+                    let line_count = buf.line_count();
+                    let char_count = buf.char_count();
+                    let vw = tv.width().max(480);
+                    for line in 0..line_count {
+                        let line_it = buf.iter_at_line(line).unwrap();
+                        let (y_top, line_h) = tv.line_yrange(&line_it);
+                        let y_samples = [
+                            y_top,
+                            y_top + (line_h / 2).max(1),
+                            y_top + line_h.saturating_sub(1),
+                        ];
+                        for by in y_samples {
+                            let mut bx = 0i32;
+                            while bx <= vw + 40 {
+                                if let Some(loc_it) = tv.iter_at_location(bx, by) {
+                                    assert!(
+                                        loc_it.offset() >= 0 && loc_it.offset() <= char_count
+                                    );
+                                }
+                                if let Some((pos_it, trailing)) = tv.iter_at_position(bx, by) {
+                                    assert!(
+                                        pos_it.offset() >= 0 && pos_it.offset() <= char_count
+                                    );
+                                    assert!(trailing >= 0);
+                                }
+                                scanned_points += 1;
+                                bx += 16;
+                            }
+                        }
+                    }
+                    if line_count > 0 {
+                        let last_it = buf.iter_at_line(line_count - 1).unwrap();
+                        let (last_y, last_h) = tv.line_yrange(&last_it);
+                        for extra_y in [0, 20, 120] {
+                            let by = last_y + last_h + extra_y;
+                            for bx in [0, 80, vw / 2, vw + 20] {
+                                if let Some(loc_it) = tv.iter_at_location(bx, by) {
+                                    assert!(
+                                        loc_it.offset() >= 0 && loc_it.offset() <= char_count
+                                    );
+                                }
+                                if let Some((pos_it, trailing)) = tv.iter_at_position(bx, by) {
+                                    assert!(
+                                        pos_it.offset() >= 0 && pos_it.offset() <= char_count
+                                    );
+                                    assert!(trailing >= 0);
+                                }
+                                scanned_points += 1;
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    scanned_points > 1000,
+                    "expected > 1000 hit-test grid points, got {scanned_points}"
+                );
+                eprintln!(
+                    "reading_surface_nested_lists_zero_invisible_and_hit_test_safety: inspected_tags={inspected_tags}, views={}, scanned_points={scanned_points}: 0 crash",
+                    all_views.len()
+                );
+
+                // 3. 偏移重映射精确性断言（主文本分段）
+                let main_seg = surface
+                    .segments
+                    .iter()
+                    .find_map(|s| match s {
+                        ReadingSegment::Text(t) => Some(t),
+                        _ => None,
+                    })
+                    .expect("expected main reading TextSegment");
+                let buf = &main_seg.buffer;
+                let tv = &main_seg.view;
+                // 注意：GtkTextBuffer::text 会跳过 ChildAnchor，只有 slice 与 iter_at_offset 保持精确 1:1 字符偏移对齐
+                let full_slice = buf
+                    .slice(&buf.start_iter(), &buf.end_iter(), true)
+                    .to_string();
+
+                // 3a. LinkSpan 精确覆盖链接文字本身（不含前导空白、无错位）
+                let mut matched_link_texts: Vec<String> = Vec::new();
+                for span in main_seg.link_spans.iter() {
+                    assert!(
+                        span.char_start >= 0
+                            && span.char_start < span.char_end
+                            && span.char_end <= buf.char_count(),
+                        "invalid LinkSpan range {}..{} (char_count={})",
+                        span.char_start,
+                        span.char_end,
+                        buf.char_count()
+                    );
+                    let covered = buf
+                        .text(
+                            &buf.iter_at_offset(span.char_start),
+                            &buf.iter_at_offset(span.char_end),
+                            true,
+                        )
+                        .to_string();
+                    assert!(
+                        !covered.starts_with(char::is_whitespace)
+                            && !covered.ends_with(char::is_whitespace),
+                        "LinkSpan must cover exact link text without leading/trailing whitespace: '{covered}'"
+                    );
+                    matched_link_texts.push(covered);
+                }
+                for expected_link in [
+                    "中文双链",
+                    "外部链接",
+                    "知识标签",
+                    "TargetNote",
+                    "示例链接",
+                    "有序双链",
+                    "引用双链",
+                    "提示链接",
+                    "提示标签",
+                ] {
+                    assert!(
+                        matched_link_texts.iter().any(|s| s == expected_link),
+                        "expected exact LinkSpan for '{expected_link}', got {matched_link_texts:?}"
+                    );
+                }
+
+                // 3b. 行内公式 InlineAnchor 位于正确字符位且 Widget 已挂载
+                let mut anchor_offsets: Vec<i32> = Vec::new();
+                let mut scan_it = buf.start_iter();
+                loop {
+                    if let Some(anchor) = scan_it.child_anchor() {
+                        assert_eq!(
+                            anchor.widgets().len(),
+                            1,
+                            "inline math anchor at offset {} must have 1 mounted widget",
+                            scan_it.offset()
+                        );
+                        anchor_offsets.push(scan_it.offset());
+                    }
+                    if !scan_it.forward_char() {
+                        break;
+                    }
+                }
+                assert!(
+                    anchor_offsets.len() >= 5,
+                    "expected >= 5 mounted inline math anchors inside nested lists, got {}",
+                    anchor_offsets.len()
+                );
+                // 核验二级嵌套列表内公式锚点紧邻预期上下文：“与行内公式 \u{fffc} 用于测试”
+                let ctx_prefix = "与行内公式 ";
+                let ctx_b = full_slice
+                    .find(ctx_prefix)
+                    .expect("missing nested list inline math context");
+                let expected_anchor_off =
+                    full_slice[..ctx_b + ctx_prefix.len()].chars().count() as i32;
+                assert!(
+                    anchor_offsets.contains(&expected_anchor_off),
+                    "nested list inline math anchor drifted: expected offset {expected_anchor_off}, got {anchor_offsets:?}"
+                );
+
+                // 3c. source_anchors 单调合法
+                assert!(!main_seg.source_anchors.is_empty());
+                for &(src, ch) in &main_seg.source_anchors {
+                    assert!(
+                        ch >= 0 && ch <= buf.char_count(),
+                        "source_anchor ({src}, {ch}) out of bounds (char_count={})",
+                        buf.char_count()
+                    );
+                }
+                for w in main_seg.source_anchors.windows(2) {
+                    assert!(
+                        w[0].0 <= w[1].0 && w[0].1 <= w[1].1,
+                        "source_anchors not monotonic: {:?} -> {:?}",
+                        w[0],
+                        w[1]
+                    );
+                }
+
+                // 3d. 多级台阶缩进（x_l0 < x_l1 < x_l2）与折行悬挂对齐（<= 2px）无回归
+                let char_of = |needle: &str| -> i32 {
+                    let b = full_slice
+                        .find(needle)
+                        .unwrap_or_else(|| panic!("missing {needle} in {full_slice}"));
+                    full_slice[..b].chars().count() as i32
+                };
+                let x_l0 = tv.iter_location(&buf.iter_at_offset(char_of("一级无序"))).x();
+                let x_l1 = tv.iter_location(&buf.iter_at_offset(char_of("二级嵌套"))).x();
+                let x_l2 = tv.iter_location(&buf.iter_at_offset(char_of("三级短"))).x();
+                assert!(
+                    x_l0 < x_l1 && x_l1 < x_l2,
+                    "expected stepped list indentation x0({x_l0}) < x1({x_l1}) < x2({x_l2})"
+                );
+                let l0_it = buf.iter_at_offset(char_of("一级无序"));
+                let l0_rect = tv.iter_location(&l0_it);
+                let mut wrap_scan = l0_it;
+                let mut wrapped_x = None;
+                while !wrap_scan.ends_line() && wrap_scan.forward_char() {
+                    let r = tv.iter_location(&wrap_scan);
+                    if r.y() > l0_rect.y() + 4 {
+                        wrapped_x = Some(r.x());
+                        break;
+                    }
+                }
+                let line2_x = wrapped_x.expect("expected L0 long item to wrap onto line 2");
+                assert!(
+                    (line2_x - l0_rect.x()).abs() <= 2,
+                    "reading hanging indent regression: line1_x={}, line2_x={line2_x}",
+                    l0_rect.x()
+                );
+
+                // 4. 销毁后零循环引用
+                let weak_root = surface.root.downgrade();
+                let weak_tv = tv.downgrade();
+                win.set_child(None::<&gtk4::Widget>);
+                win.close();
+                drop(all_views);
+                drop(surface);
+                drop(win);
+                for _ in 0..10 {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                }
+                assert!(
+                    weak_root.upgrade().is_none()
+                        && weak_tv.upgrade().is_none()
+                        && weak_embeds.iter().all(|w| w.upgrade().is_none()),
+                    "reading surface leaked after drop"
                 );
             },
         );
