@@ -12,6 +12,7 @@ use crate::reading::{
 };
 use crate::render::embed::EmbedCallbacks;
 use crate::render::math::MathRenderService;
+use crate::core::is_mmd_path;
 use crate::window::commands::WindowCommand;
 use crate::window::mode_anchor::{
     ModeSwitchAnchor, capture_edit_anchor, capture_reading_anchor, launch_edit_anchor_sync,
@@ -28,9 +29,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub fn is_mmd_path(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".mmd")
-}
+pub type DiagramCollapseHandler = Rc<dyn Fn(u32, Vec<String>, hortus_ffi::SceneData)>;
+pub type DiagramSceneHandler = Rc<dyn Fn(u32, hortus_ffi::SceneData)>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum ReadingScrollTarget {
@@ -39,6 +39,55 @@ pub enum ReadingScrollTarget {
 }
 
 impl WindowInner {
+    /// 统一构造阅读态与编辑态块级图表共享的状态回写回调，
+    /// 并将 `WorkspaceCore::remember_diagram` 异步下沉至 `gio::spawn_blocking`，消除主线程同步写库。
+    pub fn make_diagram_state_callbacks(
+        self: &Rc<Self>,
+        shared_path: &Rc<RefCell<String>>,
+        vault_root: String,
+        core: Arc<WorkspaceCore>,
+    ) -> (DiagramCollapseHandler, DiagramSceneHandler) {
+        let weak_collapse = Rc::downgrade(self);
+        let path_collapse = Rc::clone(shared_path);
+        let on_collapse: DiagramCollapseHandler = Rc::new(move |ordinal, collapsed, new_scene| {
+            let rel_now = path_collapse.borrow().clone();
+            let core_bg = Arc::clone(&core);
+            let vault_bg = vault_root.clone();
+            let rel_bg = rel_now.clone();
+            let collapsed_bg = collapsed.clone();
+            gio::spawn_blocking(move || {
+                let _ = core_bg.remember_diagram(vault_bg, rel_bg, ordinal, collapsed_bg);
+            });
+            if let Some(win) = weak_collapse.upgrade()
+                && let Some(tab) = win.state.borrow_mut().tabs.get_mut(&rel_now)
+                && let Some(item) = tab
+                    .prepared_diagrams
+                    .iter_mut()
+                    .find(|d| d.ordinal == ordinal)
+            {
+                item.collapsed = collapsed;
+                item.previous = new_scene.previous.clone();
+                item.scene = Some(new_scene);
+            }
+        });
+        let weak_scene = Rc::downgrade(self);
+        let path_scene = Rc::clone(shared_path);
+        let on_scene_updated: DiagramSceneHandler = Rc::new(move |ordinal, new_scene| {
+            let rel_now = path_scene.borrow().clone();
+            if let Some(win) = weak_scene.upgrade()
+                && let Some(tab) = win.state.borrow_mut().tabs.get_mut(&rel_now)
+                && let Some(item) = tab
+                    .prepared_diagrams
+                    .iter_mut()
+                    .find(|d| d.ordinal == ordinal)
+            {
+                item.previous = new_scene.previous.clone();
+                item.scene = Some(new_scene);
+            }
+        });
+        (on_collapse, on_scene_updated)
+    }
+
     pub fn make_reading_env(
         self: &Rc<Self>,
         note_path: &str,
@@ -327,48 +376,16 @@ impl WindowInner {
                     Arc::clone(&services.diagram_engine),
                     Arc::clone(&services.math_service),
                 );
-                let weak_c = Rc::downgrade(&win);
-                let path_c = Rc::clone(&shared_path);
-                let vault_c = vault_root;
-                let core_c = Arc::clone(&services.core);
-                let weak_scene = Rc::downgrade(&win);
-                let path_scene = Rc::clone(&shared_path);
+                let (on_collapse, on_scene_updated) = win.make_diagram_state_callbacks(
+                    &shared_path,
+                    vault_root,
+                    Arc::clone(&services.core),
+                );
                 let surface = build_reading_surface(
                     &prepared,
                     &env,
-                    Rc::new(move |ordinal, collapsed, new_scene| {
-                        let rel_cur = path_c.borrow().clone();
-                        let _ = core_c.remember_diagram(
-                            vault_c.clone(),
-                            rel_cur.clone(),
-                            ordinal,
-                            collapsed.clone(),
-                        );
-                        if let Some(win_c) = weak_c.upgrade()
-                            && let Some(tab) = win_c.state.borrow_mut().tabs.get_mut(&rel_cur)
-                            && let Some(d) = tab
-                                .prepared_diagrams
-                                .iter_mut()
-                                .find(|d| d.ordinal == ordinal)
-                        {
-                            d.collapsed = collapsed;
-                            d.previous = new_scene.previous.clone();
-                            d.scene = Some(new_scene);
-                        }
-                    }),
-                    Rc::new(move |ordinal, new_scene| {
-                        let rel_cur = path_scene.borrow().clone();
-                        if let Some(win_s) = weak_scene.upgrade()
-                            && let Some(tab) = win_s.state.borrow_mut().tabs.get_mut(&rel_cur)
-                            && let Some(d) = tab
-                                .prepared_diagrams
-                                .iter_mut()
-                                .find(|d| d.ordinal == ordinal)
-                        {
-                            d.previous = new_scene.previous.clone();
-                            d.scene = Some(new_scene);
-                        }
-                    }),
+                    on_collapse,
+                    on_scene_updated,
                 );
                 let Some((rel_latest, reading_slot)) = win
                     .state

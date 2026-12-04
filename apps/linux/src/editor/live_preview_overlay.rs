@@ -14,11 +14,13 @@ use crate::editor::live_preview_math::{
     EditInlineMathItem, draw_inline_math_in_slot, inline_math_for_line, measure_dollar_and_baseline,
 };
 use crate::platform::list_markers::{
-    ListMarkerColors, draw_rounded_rect, draw_task_checkbox, draw_unordered_bullet,
-    set_source_rgba, with_alpha,
+    BLOCK_LEFT_BAR_RADIUS_PX, BLOCK_LEFT_BAR_VERTICAL_PAD_PX, BLOCK_LEFT_BAR_WIDTH_PX,
+    CALLOUT_LEFT_BAR_OFFSET_X, ListMarkerColors, QUOTE_LEFT_BAR_OFFSET_X, callout_bar_color,
+    draw_rounded_rect, draw_task_checkbox, draw_unordered_bullet, quote_bar_color, set_source_rgba,
+    with_alpha,
 };
 use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
-use crate::platform::style::{ThemeContext, palette_for_theme_with};
+use crate::platform::style::ThemeContext;
 use crate::platform::typography::hr_rule_alpha;
 use gtk4::cairo;
 use gtk4::graphene;
@@ -75,22 +77,11 @@ pub(crate) fn draw_live_preview_overlay(
         .min(clip_x + clip_w - 4.0);
 
     let theme = ThemeContext::current();
-    let palette = palette_for_theme_with(theme.is_dark, theme.accent, theme.high_contrast);
     let fg = view.color();
     let marker_colors = ListMarkerColors::from_theme(theme, &fg);
 
-    let quote_bar_color = with_alpha(
-        &fg,
-        if theme.high_contrast {
-            0.52
-        } else if theme.is_dark {
-            0.30
-        } else {
-            0.24
-        },
-    );
-    let callout_bar_color =
-        with_alpha(&palette.link, if theme.high_contrast { 0.96 } else { 0.84 });
+    let quote_color = quote_bar_color(theme, &fg);
+    let callout_color = callout_bar_color(theme);
     let h1_rule_color = with_alpha(
         &fg,
         if theme.high_contrast {
@@ -144,34 +135,43 @@ pub(crate) fn draw_live_preview_overlay(
         // 1. 引用块 / Callout 左侧 3.0px 竖条（统一绘制于正文列内左缘，与阅读态 1:1 对齐）
         if dec.is_quote || dec.is_callout_header || has_callout_mask {
             let is_callout = in_callout_block || dec.is_callout_header || has_callout_mask;
-            let bar_w = 3.0;
-            let bar_x = if is_callout {
-                col_left_ax
-            } else {
-                col_left_ax + 2.0
-            };
+            let bar_w = BLOCK_LEFT_BAR_WIDTH_PX;
+            let bar_x = col_left_ax
+                + if is_callout {
+                    CALLOUT_LEFT_BAR_OFFSET_X
+                } else {
+                    QUOTE_LEFT_BAR_OFFSET_X
+                };
             let prev_is_same = line_idx > 0
                 && !dec.is_callout_header
                 && line_matches_quote_kind(buffer, runs, line_idx - 1, is_callout);
             let next_is_same = line_idx + 1 < total_lines
                 && !line_has_callout_header(buffer, runs, line_idx + 1)
                 && line_matches_quote_kind(buffer, runs, line_idx + 1, is_callout);
-            let top_pad = if prev_is_same { 0.0 } else { 2.0 };
-            let bot_pad = if next_is_same { 0.0 } else { 2.0 };
+            let top_pad = if prev_is_same {
+                0.0
+            } else {
+                BLOCK_LEFT_BAR_VERTICAL_PAD_PX
+            };
+            let bot_pad = if next_is_same {
+                0.0
+            } else {
+                BLOCK_LEFT_BAR_VERTICAL_PAD_PX
+            };
             let bar_y = y_top_ax + top_pad;
             let bar_h = (line_h - top_pad - bot_pad).max(4.0);
             set_source_rgba(
                 cr,
                 if is_callout {
-                    &callout_bar_color
+                    &callout_color
                 } else {
-                    &quote_bar_color
+                    &quote_color
                 },
             );
             if prev_is_same && next_is_same {
                 cr.rectangle(bar_x, bar_y, bar_w, bar_h);
             } else {
-                draw_rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, 1.5);
+                draw_rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, BLOCK_LEFT_BAR_RADIUS_PX);
             }
             let _ = cr.fill();
         }

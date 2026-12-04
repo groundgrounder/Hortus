@@ -190,6 +190,10 @@ pub fn sort_tree_entries(entries: &mut [TreeEntryItem]) {
     });
 }
 
+pub fn is_mmd_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".mmd")
+}
+
 pub fn is_note_file_name(name: &str) -> bool {
     std::path::Path::new(name)
         .extension()

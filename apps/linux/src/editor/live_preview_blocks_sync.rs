@@ -11,8 +11,8 @@ use crate::editor::live_preview_blocks::{
 };
 use crate::platform::style::ThemeContext;
 use crate::reading::{PreparedReadingNote, ReadingEnv};
+use crate::core::is_mmd_path;
 use crate::window::commands::WindowCommand;
-use crate::window::reading_layout::is_mmd_path;
 use crate::window::shell::WindowInner;
 use gtk4::gio;
 use gtk4::glib;
@@ -30,13 +30,8 @@ pub fn make_live_block_host_callbacks(
     vault_root: &str,
     core: &Arc<WorkspaceCore>,
 ) -> LiveBlockHostCallbacks {
-    let weak_collapse = Rc::downgrade(win);
-    let path_collapse = Rc::clone(shared_path);
-    let vault_collapse = vault_root.to_string();
-    let core_collapse = Arc::clone(core);
-
-    let weak_scene = Rc::downgrade(win);
-    let path_scene = Rc::clone(shared_path);
+    let (on_diagram_collapse, on_diagram_scene_updated) =
+        win.make_diagram_state_callbacks(shared_path, vault_root.to_string(), Arc::clone(core));
 
     let weak_link = Rc::downgrade(win);
     let path_link = Rc::clone(shared_path);
@@ -57,39 +52,8 @@ pub fn make_live_block_host_callbacks(
 
     LiveBlockHostCallbacks {
         parent_window: Some(parent_win.downgrade()),
-        on_diagram_collapse: Some(Rc::new(move |ordinal, collapsed, new_scene| {
-            let rel_now = path_collapse.borrow().clone();
-            let _ = core_collapse.remember_diagram(
-                vault_collapse.clone(),
-                rel_now.clone(),
-                ordinal,
-                collapsed.clone(),
-            );
-            if let Some(w) = weak_collapse.upgrade()
-                && let Some(tab) = w.state.borrow_mut().tabs.get_mut(&rel_now)
-                && let Some(item) = tab
-                    .prepared_diagrams
-                    .iter_mut()
-                    .find(|d| d.ordinal == ordinal)
-            {
-                item.collapsed = collapsed;
-                item.previous = new_scene.previous.clone();
-                item.scene = Some(new_scene);
-            }
-        })),
-        on_diagram_scene_updated: Some(Rc::new(move |ordinal, new_scene| {
-            let rel_now = path_scene.borrow().clone();
-            if let Some(w) = weak_scene.upgrade()
-                && let Some(tab) = w.state.borrow_mut().tabs.get_mut(&rel_now)
-                && let Some(item) = tab
-                    .prepared_diagrams
-                    .iter_mut()
-                    .find(|d| d.ordinal == ordinal)
-            {
-                item.previous = new_scene.previous.clone();
-                item.scene = Some(new_scene);
-            }
-        })),
+        on_diagram_collapse: Some(on_diagram_collapse),
+        on_diagram_scene_updated: Some(on_diagram_scene_updated),
         on_open_link: Some(Rc::new(move |target, heading| {
             if let Some(w) = weak_link.upgrade() {
                 let src = path_link.borrow().clone();

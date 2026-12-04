@@ -5,8 +5,8 @@
 //! 内联 Mermaid 图表卡片控件（弱引用回调解环，支持折叠、双链、专注模式与导出）。
 
 use crate::render::diagram::{
-    DiagramExportKind, DiagramExportMeta, DiagramHighlight, RenderedDiagram, draw_scene, hit_test,
-    render_block_with_engine,
+    DiagramExportKind, DiagramExportMeta, DiagramHighlight, RenderedDiagram, build_export_popover,
+    draw_scene, hit_test, render_block_with_engine,
 };
 use gtk4::gio;
 use gtk4::glib;
@@ -42,6 +42,7 @@ struct DiagramCardState {
     last_width: Cell<f64>,
     rerender_gen: Cell<u64>,
     pending_relayouts: Cell<u32>,
+    pending_collapse_persist: Cell<bool>,
     drawing: gtk4::DrawingArea,
     engine: Arc<DiagramEngine>,
     callbacks: DiagramCallbacks,
@@ -155,10 +156,109 @@ impl DiagramCard {
                     .set_content_height(new_scene.height.ceil().max(48.0) as i32);
                 *st.scene.borrow_mut() = new_scene.clone();
                 st.drawing.queue_draw();
-                (st.callbacks.on_scene_updated)(ordinal, new_scene);
+                if st.pending_collapse_persist.replace(false) {
+                    let collapsed_now = st.collapsed.borrow().clone();
+                    (st.callbacks.on_collapse_changed)(ordinal, collapsed_now, new_scene);
+                } else {
+                    (st.callbacks.on_scene_updated)(ordinal, new_scene);
+                }
             }
         });
     }
+
+    #[cfg(test)]
+    pub fn toggle_collapse_node_for_test(&self, node_id: &str) -> bool {
+        let Some(ref st) = self.state else {
+            return false;
+        };
+        trigger_collapse_toggle(st, node_id);
+        true
+    }
+
+    #[cfg(test)]
+    pub fn last_width_for_test(&self) -> f64 {
+        self.state.as_ref().map_or(0.0, |st| st.last_width.get())
+    }
+
+    #[cfg(test)]
+    pub fn scene_width_for_test(&self) -> f64 {
+        self.state
+            .as_ref()
+            .map_or(0.0, |st| st.scene.borrow().width)
+    }
+
+    #[cfg(test)]
+    pub fn drawing_content_width_for_test(&self) -> i32 {
+        self.state
+            .as_ref()
+            .map_or(0, |st| st.drawing.content_width())
+    }
+}
+
+fn trigger_collapse_toggle(st: &Rc<DiagramCardState>, node_id: &str) {
+    let next_collapsed = {
+        let mut list = st.collapsed.borrow_mut();
+        if let Some(pos) = list.iter().position(|id| id == node_id) {
+            list.remove(pos);
+        } else {
+            list.push(node_id.to_string());
+            list.sort();
+        }
+        list.clone()
+    };
+    st.pending_collapse_persist.set(true);
+    let token = st.rerender_gen.get().wrapping_add(1);
+    st.rerender_gen.set(token);
+    let prev = st.previous.borrow().clone();
+    // F36：直接采用 `last_width.max(240.0)`，避免取 `drawing.width()` 将窄窗缩放锁死在旧宽画布上。
+    let cur_width = st.last_width.get().max(240.0);
+    let dark = adw::StyleManager::default().is_dark();
+    let engine_bg = Arc::clone(&st.engine);
+    let src_bg = st.source.clone();
+    let note_bg = st.note_path.clone();
+    let mmd = st.mmd;
+    let ordinal = st.ordinal;
+    let collapsed_bg = next_collapsed.clone();
+    let weak_done = Rc::downgrade(st);
+
+    glib::MainContext::default().spawn_local(async move {
+        let rendered = gio::spawn_blocking(move || {
+            render_block_with_engine(
+                &engine_bg,
+                &src_bg,
+                mmd,
+                cur_width,
+                &collapsed_bg,
+                DiagramIdentity {
+                    document: note_bg,
+                    block: ordinal,
+                    revision: 1,
+                    dark,
+                    font_generation: 0,
+                    request_generation: token,
+                },
+                prev,
+            )
+        })
+        .await;
+        let Some(st) = weak_done.upgrade() else {
+            return;
+        };
+        if st.rerender_gen.get() != token {
+            return;
+        }
+        if let Ok(Ok(new_scene)) = rendered {
+            *st.previous.borrow_mut() = new_scene.previous.clone();
+            st.drawing
+                .set_content_width(new_scene.width.ceil().max(120.0) as i32);
+            st.drawing
+                .set_content_height(new_scene.height.ceil().max(48.0) as i32);
+            *st.scene.borrow_mut() = new_scene.clone();
+            st.drawing.queue_draw();
+            st.pending_collapse_persist.set(false);
+            (st.callbacks.on_collapse_changed)(ordinal, next_collapsed, new_scene);
+        }
+    });
 }
 
 /// 构造内联 Mermaid 图表控件（支持节点折叠、双链跳转、专注模式、SVG/PNG/PDF 导出及降级源码卡片）。
@@ -219,6 +319,7 @@ pub fn build_diagram_card(
         last_width: Cell::new(diagram_render_width(content_width)),
         rerender_gen: Cell::new(0),
         pending_relayouts: Cell::new(0),
+        pending_collapse_persist: Cell::new(false),
         drawing: drawing.clone(),
         engine,
         callbacks,
@@ -324,70 +425,7 @@ pub fn build_diagram_card(
             };
             let Some(hit) = hit else { return };
             if hit.can_collapse {
-                let next_collapsed = {
-                    let mut list = st.collapsed.borrow_mut();
-                    if let Some(pos) = list.iter().position(|id| id == &hit.node_id) {
-                        list.remove(pos);
-                    } else {
-                        list.push(hit.node_id.clone());
-                        list.sort();
-                    }
-                    list.clone()
-                };
-                let token = st.rerender_gen.get().wrapping_add(1);
-                st.rerender_gen.set(token);
-                let prev = st.previous.borrow().clone();
-                let cur_width = st
-                    .last_width
-                    .get()
-                    .max(f64::from(st.drawing.width()))
-                    .max(240.0);
-                let dark = adw::StyleManager::default().is_dark();
-                let engine_bg = Arc::clone(&st.engine);
-                let src_bg = st.source.clone();
-                let note_bg = st.note_path.clone();
-                let mmd = st.mmd;
-                let ordinal = st.ordinal;
-                let collapsed_bg = next_collapsed.clone();
-                let weak_done = Rc::downgrade(&st);
-
-                glib::MainContext::default().spawn_local(async move {
-                    let rendered = gio::spawn_blocking(move || {
-                        render_block_with_engine(
-                            &engine_bg,
-                            &src_bg,
-                            mmd,
-                            cur_width,
-                            &collapsed_bg,
-                            DiagramIdentity {
-                                document: note_bg,
-                                block: ordinal,
-                                revision: 1,
-                                dark,
-                                font_generation: 0,
-                                request_generation: token,
-                            },
-                            prev,
-                        )
-                    })
-                    .await;
-                    let Some(st) = weak_done.upgrade() else {
-                        return;
-                    };
-                    if st.rerender_gen.get() != token {
-                        return;
-                    }
-                    if let Ok(Ok(new_scene)) = rendered {
-                        *st.previous.borrow_mut() = new_scene.previous.clone();
-                        st.drawing
-                            .set_content_width(new_scene.width.ceil().max(120.0) as i32);
-                        st.drawing
-                            .set_content_height(new_scene.height.ceil().max(48.0) as i32);
-                        *st.scene.borrow_mut() = new_scene.clone();
-                        st.drawing.queue_draw();
-                        (st.callbacks.on_collapse_changed)(ordinal, next_collapsed, new_scene);
-                    }
-                });
+                trigger_collapse_toggle(&st, &hit.node_id);
             } else if let Some(target) = hit.link_target {
                 (st.callbacks.on_open_link)(target, hit.link_heading);
             } else if hit.source_end > hit.source_start {
@@ -420,34 +458,9 @@ pub fn build_diagram_card(
         });
     }
 
-    let export_popover = gtk4::Popover::new();
-    let export_list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    export_list.set_margin_top(4);
-    export_list.set_margin_bottom(4);
-    export_list.set_margin_start(4);
-    export_list.set_margin_end(4);
-    for (label, kind) in [
-        (
-            crate::i18n::tr(crate::i18n::Key::ExportMenuSvg),
-            DiagramExportKind::Svg,
-        ),
-        (
-            crate::i18n::tr(crate::i18n::Key::ExportMenuPng),
-            DiagramExportKind::Png,
-        ),
-        (
-            crate::i18n::tr(crate::i18n::Key::ExportMenuPdf),
-            DiagramExportKind::Pdf,
-        ),
-    ] {
-        let btn = gtk4::Button::with_label(label);
-        btn.add_css_class("flat");
+    let export_popover = {
         let weak = Rc::downgrade(&state);
-        let pop_weak = export_popover.downgrade();
-        btn.connect_clicked(move |_| {
-            if let Some(pop) = pop_weak.upgrade() {
-                pop.popdown();
-            }
+        build_export_popover(move |kind| {
             let Some(st) = weak.upgrade() else { return };
             let meta = DiagramExportMeta {
                 note_path: st.note_path.clone(),
@@ -455,10 +468,8 @@ pub fn build_diagram_card(
                 scene: st.scene.borrow().clone(),
             };
             (st.callbacks.on_export)(kind, meta);
-        });
-        export_list.append(&btn);
-    }
-    export_popover.set_child(Some(&export_list));
+        })
+    };
 
     let export_btn = gtk4::MenuButton::builder()
         .icon_name("document-save-symbolic")
@@ -532,4 +543,144 @@ fn build_diagram_fallback_card(
     tv.add_css_class("hortus-fallback-code");
     card.append(&tv);
     card.upcast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn l18_f36_diagram_card_collapse_persists_across_relayout_and_shrinks_width() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l18_f36_diagram_card_collapse_persists_across_relayout_and_shrinks_width",
+            || {
+                let engine = DiagramEngine::new().expect("diagram engine");
+                let source_str = concat!(
+                    "mindmap\n",
+                    "  root((Architecture))\n",
+                    "    BranchA\n",
+                    "      LeafA1\n",
+                    "      LeafA2\n",
+                    "    BranchB\n",
+                    "      LeafB1\n",
+                    "      LeafB2\n",
+                    "    BranchC\n",
+                    "      LeafC1\n",
+                    "      LeafC2\n",
+                );
+                let source: Arc<str> = Arc::from(source_str);
+                let initial_scene = render_block_with_engine(
+                    &engine,
+                    source_str,
+                    true,
+                    diagram_render_width(760.0),
+                    &[],
+                    DiagramIdentity {
+                        document: "f36.mmd".into(),
+                        block: 1,
+                        revision: 1,
+                        dark: false,
+                        font_generation: 0,
+                        request_generation: 1,
+                    },
+                    None,
+                )
+                .expect("render initial mindmap");
+                let collapsible_id = initial_scene
+                    .hit_regions
+                    .iter()
+                    .find(|h| h.can_collapse)
+                    .map(|h| h.node_id.clone())
+                    .expect("mindmap should expose at least one collapsible node");
+
+                let collapsed_log: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+                let scene_updates: Rc<Cell<u32>> = Rc::new(Cell::new(0));
+                let callbacks = DiagramCallbacks {
+                    on_collapse_changed: {
+                        let log = Rc::clone(&collapsed_log);
+                        Rc::new(move |_ord, collapsed, _scene| {
+                            log.borrow_mut().push(collapsed);
+                        })
+                    },
+                    on_scene_updated: {
+                        let cnt = Rc::clone(&scene_updates);
+                        Rc::new(move |_ord, _scene| {
+                            cnt.set(cnt.get() + 1);
+                        })
+                    },
+                    on_open_link: Rc::new(|_, _| {}),
+                    on_open_source: Rc::new(|_, _| {}),
+                    on_focus: Rc::new(|_| {}),
+                    on_export: Rc::new(|_, _| {}),
+                };
+
+                let card = build_diagram_card(
+                    "f36.mmd".into(),
+                    source,
+                    true,
+                    RenderedDiagram {
+                        ordinal: 1,
+                        source_start: 0,
+                        source_end: source_str.len() as u64,
+                        previous: initial_scene.previous.clone(),
+                        scene: Some(initial_scene),
+                        failure: None,
+                        collapsed: Vec::new(),
+                    },
+                    engine,
+                    callbacks,
+                    760.0,
+                );
+
+                // 1. 折叠异步重绘期间立即触发 relayout_to_width，rerender_gen 被递增覆写后仍必须持久化折叠态
+                assert!(card.toggle_collapse_node_for_test(&collapsible_id));
+                card.relayout_to_width(340.0);
+
+                let ctx = glib::MainContext::default();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while collapsed_log.borrow().is_empty() && Instant::now() < deadline {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(
+                    collapsed_log.borrow().last().cloned(),
+                    Some(vec![collapsible_id.clone()]),
+                    "on_collapse_changed must still fire when relayout_to_width supersedes collapse rerender"
+                );
+                assert!(
+                    (card.last_width_for_test() - diagram_render_width(340.0)).abs() < 0.5,
+                    "last_width must shrink to target narrow width"
+                );
+
+                // 2. 窄窗状态下再次点击折叠/展开：cur_width 使用 last_width.max(240.0)，不再被旧宽画布锁死
+                let wide_content_w = card.drawing_content_width_for_test();
+                // 模拟旧宽 drawing_content_width 残留或先扩再缩场景：缩到 260px 后再展开
+                card.relayout_to_width(260.0);
+                let deadline2 = Instant::now() + Duration::from_secs(5);
+                let prev_updates = scene_updates.get();
+                while scene_updates.get() == prev_updates && Instant::now() < deadline2 {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let prev_collapses = collapsed_log.borrow().len();
+                assert!(card.toggle_collapse_node_for_test(&collapsible_id));
+                let deadline3 = Instant::now() + Duration::from_secs(5);
+                while collapsed_log.borrow().len() == prev_collapses && Instant::now() < deadline3 {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(
+                    collapsed_log.borrow().last().cloned(),
+                    Some(Vec::new()),
+                    "second collapse toggle should expand back to empty collapsed list"
+                );
+                assert!(
+                    card.scene_width_for_test() <= 320.0 && wide_content_w > 0,
+                    "narrow collapse rerender must stay bounded to narrow last_width, got {}",
+                    card.scene_width_for_test()
+                );
+            },
+        );
+    }
 }

@@ -68,8 +68,38 @@ pub fn set_source_rgba(cr: &cairo::Context, c: &gdk::RGBA) {
     );
 }
 
+pub const BLOCK_LEFT_BAR_WIDTH_PX: f64 = 3.0;
+pub const QUOTE_LEFT_BAR_OFFSET_X: f64 = 2.0;
+pub const CALLOUT_LEFT_BAR_OFFSET_X: f64 = 0.0;
+pub const BLOCK_LEFT_BAR_VERTICAL_PAD_PX: f64 = 2.0;
+pub const BLOCK_LEFT_BAR_RADIUS_PX: f64 = 1.5;
+
+/// 引用块左侧 3px 竖条共享配色（阅读态与编辑态统一口径）。
+pub fn quote_bar_color(theme: ThemeContext, fg: &gdk::RGBA) -> gdk::RGBA {
+    with_alpha(
+        fg,
+        if theme.high_contrast {
+            0.52
+        } else if theme.is_dark {
+            0.30
+        } else {
+            0.24
+        },
+    )
+}
+
+/// Callout 左侧 3px 竖条共享配色：统一使用对比度修正后的 `palette.link`。
+pub fn callout_bar_color(theme: ThemeContext) -> gdk::RGBA {
+    let palette = palette_for_theme_with(theme.is_dark, theme.accent, theme.high_contrast);
+    with_alpha(&palette.link, if theme.high_contrast { 0.96 } else { 0.84 })
+}
+
 pub fn draw_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    if r <= 0.01 {
+        cr.rectangle(x, y, w, h);
+        return;
+    }
     let pi = std::f64::consts::PI;
     cr.new_sub_path();
     cr.arc(x + w - r, y + r, r, -pi * 0.5, 0.0);

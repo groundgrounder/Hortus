@@ -19,7 +19,7 @@ use crate::platform::{
 };
 use crate::reading::{PrepareReadingRequest, build_reading_surface, prepare_reading_note_bg};
 use crate::window::commands::WindowCommand;
-use crate::window::reading_layout::is_mmd_path;
+use crate::core::is_mmd_path;
 use crate::window::shell::WindowInner;
 use crate::window::state::{OpenNoteTab, allocate_tab_id};
 use gtk4::gio;
@@ -475,50 +475,12 @@ impl WindowInner {
         );
         env.content_width = content_width;
         let shared_path = Rc::clone(&env.shared_note_path);
-        let weak_collapse = Rc::downgrade(self);
-        let path_collapse = Rc::clone(&shared_path);
-        let vault_collapse = vault_root;
-        let core_collapse = Arc::clone(&services.core);
-        let weak_scene = Rc::downgrade(self);
-        let path_scene = Rc::clone(&shared_path);
-
-        let surface = build_reading_surface(
-            &prepared,
-            &env,
-            Rc::new(move |ordinal, collapsed, new_scene| {
-                let rel_now = path_collapse.borrow().clone();
-                let _ = core_collapse.remember_diagram(
-                    vault_collapse.clone(),
-                    rel_now.clone(),
-                    ordinal,
-                    collapsed.clone(),
-                );
-                if let Some(win) = weak_collapse.upgrade()
-                    && let Some(tab) = win.state.borrow_mut().tabs.get_mut(&rel_now)
-                    && let Some(item) = tab
-                        .prepared_diagrams
-                        .iter_mut()
-                        .find(|d| d.ordinal == ordinal)
-                {
-                    item.collapsed = collapsed;
-                    item.previous = new_scene.previous.clone();
-                    item.scene = Some(new_scene);
-                }
-            }),
-            Rc::new(move |ordinal, new_scene| {
-                let rel_now = path_scene.borrow().clone();
-                if let Some(win) = weak_scene.upgrade()
-                    && let Some(tab) = win.state.borrow_mut().tabs.get_mut(&rel_now)
-                    && let Some(item) = tab
-                        .prepared_diagrams
-                        .iter_mut()
-                        .find(|d| d.ordinal == ordinal)
-                {
-                    item.previous = new_scene.previous.clone();
-                    item.scene = Some(new_scene);
-                }
-            }),
+        let (on_collapse, on_scene_updated) = self.make_diagram_state_callbacks(
+            &shared_path,
+            vault_root,
+            Arc::clone(&services.core),
         );
+        let surface = build_reading_surface(&prepared, &env, on_collapse, on_scene_updated);
 
         let revision = prepared.revision;
         let (edit_view, edit_buffer, edit_state, reading_slot, live_preview, live_preview_blocks) = {

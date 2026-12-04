@@ -18,7 +18,7 @@ use crate::render::diagram_card::diagram_render_width;
 use crate::render::embed::{EmbedRequest, PreparedEmbed, prepare_embed_bg};
 use crate::render::math::{MathRenderService, PreparedMathBlock};
 use crate::render::media::{PreparedMedia, prepare_media_blocks_bg};
-use crate::window::reading_layout::is_mmd_path;
+use crate::core::is_mmd_path;
 use gtk4::gdk;
 use hortus_ffi::{
     DiagramEngine, DiagramIdentity, DocumentSession, ResolvedLinkInfo, VaultHandle, WorkspaceCore,

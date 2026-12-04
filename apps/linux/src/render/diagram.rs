@@ -5,10 +5,12 @@
 //! Mermaid 图表的 Cairo + PangoCairo 原生矢量绘制、交互命中与 SVG/PNG/PDF 导出。
 
 use crate::platform::pangocairo;
+use crate::platform::list_markers::draw_rounded_rect;
 use gtk4::cairo;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::pango;
+use gtk4::prelude::*;
 use hortus_ffi::{
     DiagramEngine, DiagramFailure, DiagramIdentity, DiagramPrevious, SceneColor, SceneData,
     SceneHit, ScenePoint, ScenePrimitive, SceneRect, SceneText, scene_svg,
@@ -103,7 +105,7 @@ pub fn draw_scene(
                 color,
             } => {
                 set_color(cr, color);
-                rounded_rect_path(cr, rect.x, rect.y, rect.width, rect.height, *radius);
+                draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, *radius);
                 let _ = cr.fill();
             }
             ScenePrimitive::Line {
@@ -138,10 +140,10 @@ pub fn draw_scene(
                 } else {
                     if outline.is_empty() && (shape == "Rectangle" || shape == "Rounded") {
                         let radius = (rect.height / 2.0).min(10.0);
-                        rounded_rect_path(cr, rect.x, rect.y, rect.width, rect.height, radius);
+                        draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, radius);
                     } else if outline.is_empty() && shape == "Stadium" {
                         let radius = rect.width.min(rect.height) / 2.0;
-                        rounded_rect_path(cr, rect.x, rect.y, rect.width, rect.height, radius);
+                        draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, radius);
                     } else if !outline.is_empty() {
                         polygon_path(cr, outline, true);
                     }
@@ -168,7 +170,7 @@ pub fn draw_scene(
             }
             ScenePrimitive::LabelBackground { rect, color, .. } => {
                 set_color(cr, color);
-                rounded_rect_path(cr, rect.x, rect.y, rect.width, rect.height, 4.0);
+                draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 4.0);
                 let _ = cr.fill();
             }
             ScenePrimitive::GraphPath {
@@ -205,7 +207,7 @@ pub fn draw_scene(
 
     if let Some(hl) = highlight {
         set_color(cr, &hl.fill);
-        rounded_rect_path(cr, hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height, 7.0);
+        draw_rounded_rect(cr, hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height, 7.0);
         let _ = cr.fill_preserve();
         set_color(cr, &hl.border);
         cr.set_line_width(hl.border_width);
@@ -262,32 +264,43 @@ fn set_color(cr: &cairo::Context, color: &SceneColor) {
     cr.set_source_rgba(color.r, color.g, color.b, color.a);
 }
 
-fn rounded_rect_path(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
-    if r <= 0.01 {
-        cr.rectangle(x, y, w, h);
-        return;
+/// 构造 Mermaid SVG / PNG / PDF 导出菜单弹出层，供内联图表卡片与专注模式顶栏共享。
+pub fn build_export_popover(on_export: impl Fn(DiagramExportKind) + 'static) -> gtk4::Popover {
+    let popover = gtk4::Popover::new();
+    let list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    list.set_margin_top(4);
+    list.set_margin_bottom(4);
+    list.set_margin_start(4);
+    list.set_margin_end(4);
+    let on_export: std::rc::Rc<dyn Fn(DiagramExportKind)> = std::rc::Rc::new(on_export);
+    for (label, kind) in [
+        (
+            crate::i18n::tr(crate::i18n::Key::ExportMenuSvg),
+            DiagramExportKind::Svg,
+        ),
+        (
+            crate::i18n::tr(crate::i18n::Key::ExportMenuPng),
+            DiagramExportKind::Png,
+        ),
+        (
+            crate::i18n::tr(crate::i18n::Key::ExportMenuPdf),
+            DiagramExportKind::Pdf,
+        ),
+    ] {
+        let btn = gtk4::Button::with_label(label);
+        btn.add_css_class("flat");
+        let pop_weak = popover.downgrade();
+        let cb = std::rc::Rc::clone(&on_export);
+        btn.connect_clicked(move |_| {
+            if let Some(pop) = pop_weak.upgrade() {
+                pop.popdown();
+            }
+            cb(kind);
+        });
+        list.append(&btn);
     }
-    let right = x + w;
-    let bottom = y + h;
-    cr.new_sub_path();
-    cr.arc(right - r, y + r, r, -std::f64::consts::FRAC_PI_2, 0.0);
-    cr.arc(right - r, bottom - r, r, 0.0, std::f64::consts::FRAC_PI_2);
-    cr.arc(
-        x + r,
-        bottom - r,
-        r,
-        std::f64::consts::FRAC_PI_2,
-        std::f64::consts::PI,
-    );
-    cr.arc(
-        x + r,
-        y + r,
-        r,
-        std::f64::consts::PI,
-        3.0 * std::f64::consts::FRAC_PI_2,
-    );
-    cr.close_path();
+    popover.set_child(Some(&list));
+    popover
 }
 
 fn polygon_path(cr: &cairo::Context, points: &[ScenePoint], closed: bool) {

@@ -227,7 +227,7 @@ pub struct PrepareReadingRequest {
 
 /// 在后台线程准备整篇笔记的 Reading 数据：解码模型、渲染 Mermaid、排版公式、清洗/解码图片及解析嵌入。
 pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedReadingNote, String> {
-    let is_mmd = req.note_path.to_ascii_lowercase().ends_with(".mmd");
+    let is_mmd = crate::core::is_mmd_path(&req.note_path);
     let mut consistent = None;
     for _ in 0..3 {
         let wire = req

@@ -12,7 +12,7 @@ use crate::core::Utf16Mapper;
 use crate::platform::typography::{BASE_FONT_SIZE, heading_metrics};
 use crate::reading::prepare::PreparedReadingNote;
 use crate::render::math::{MathRenderService, PreparedMath, PreparedMathBlock, draw_prepared_math};
-use crate::window::reading_layout::is_mmd_path;
+use crate::core::is_mmd_path;
 use gtk4::cairo;
 use gtk4::gdk;
 use gtk4::pango;

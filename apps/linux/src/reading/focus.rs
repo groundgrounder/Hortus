@@ -5,8 +5,8 @@
 //! Mermaid 图表专注查看模式：Weak 解环（C-07 修复）与后台持久化（`gio::spawn_blocking`）。
 
 use crate::render::diagram::{
-    DiagramExportKind, DiagramExportMeta, DiagramHighlight, draw_scene, hit_test,
-    render_block_with_engine,
+    DiagramExportKind, DiagramExportMeta, DiagramHighlight, build_export_popover, draw_scene,
+    hit_test, render_block_with_engine,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -191,17 +191,8 @@ impl FocusController {
         divider.set_margin_start(2);
         divider.set_margin_end(2);
 
-        let export_popover = gtk4::Popover::new();
-        let export_menu = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-        export_menu.set_margin_top(4);
-        export_menu.set_margin_bottom(4);
-        export_menu.set_margin_start(4);
-        export_menu.set_margin_end(4);
-        export_popover.set_child(Some(&export_menu));
-
         let export_btn = gtk4::MenuButton::builder()
             .label(crate::i18n::tr(crate::i18n::Key::FocusExportBtn))
-            .popover(&export_popover)
             .build();
         export_btn.add_css_class("flat");
 
@@ -257,21 +248,29 @@ impl FocusController {
         root.add_overlay(&bar_revealer);
         root.set_measure_overlay(&bar_revealer, false);
 
-        let inner = Rc::new(FocusInner {
-            root,
-            drawing,
-            bar_revealer,
-            bar,
-            pin_btn,
-            export_popover,
-            percent_label,
-            bar_state: RefCell::new(FocusBarState::default()),
-            open_gen_counter: Cell::new(0),
-            session: RefCell::new(None),
+        let inner = Rc::new_cyclic(|weak| {
+            let weak_export = weak.clone();
+            let export_popover = build_export_popover(move |kind| {
+                if let Some(inner) = weak_export.upgrade() {
+                    Self::trigger_export(&inner, kind);
+                }
+            });
+            export_btn.set_popover(Some(&export_popover));
+            FocusInner {
+                root,
+                drawing,
+                bar_revealer,
+                bar,
+                pin_btn,
+                export_popover,
+                percent_label,
+                bar_state: RefCell::new(FocusBarState::default()),
+                open_gen_counter: Cell::new(0),
+                session: RefCell::new(None),
+            }
         });
         Self::bind_controllers(
             &inner,
-            &export_menu,
             &zoom_in_btn,
             &zoom_out_btn,
             &fit_btn,
@@ -281,45 +280,14 @@ impl FocusController {
         Self { inner }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn bind_controllers(
         inner: &Rc<FocusInner>,
-        export_menu: &gtk4::Box,
         zoom_in_btn: &gtk4::Button,
         zoom_out_btn: &gtk4::Button,
         fit_btn: &gtk4::Button,
         actual_btn: &gtk4::Button,
         close_btn: &gtk4::Button,
     ) {
-        let export_popover = &inner.export_popover;
-        for (label, kind) in [
-            (
-                crate::i18n::tr(crate::i18n::Key::ExportMenuSvg),
-                DiagramExportKind::Svg,
-            ),
-            (
-                crate::i18n::tr(crate::i18n::Key::ExportMenuPng),
-                DiagramExportKind::Png,
-            ),
-            (
-                crate::i18n::tr(crate::i18n::Key::ExportMenuPdf),
-                DiagramExportKind::Pdf,
-            ),
-        ] {
-            let item_btn = gtk4::Button::with_label(label);
-            item_btn.add_css_class("flat");
-            let weak = Rc::downgrade(inner);
-            let pop_weak = export_popover.downgrade();
-            item_btn.connect_clicked(move |_| {
-                if let Some(pop) = pop_weak.upgrade() {
-                    pop.popdown();
-                }
-                if let Some(inner) = weak.upgrade() {
-                    Self::trigger_export(&inner, kind);
-                }
-            });
-            export_menu.append(&item_btn);
-        }
 
         {
             let weak = Rc::downgrade(inner);

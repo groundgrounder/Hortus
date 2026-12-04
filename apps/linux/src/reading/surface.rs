@@ -5,7 +5,9 @@
 //! 分段块级 Reading View 表面组装：合并连续文本段（随 `HortusReadingViewport` 统一居中列宽）+ 原生块级控件，
 //! 支持原地宽度重排（零销毁重建）、精准跨段滚动锚点与双链坐标命中。
 
-use crate::platform::list_markers::{ListMarkerColors, draw_task_checkbox, draw_unordered_bullet};
+use crate::platform::list_markers::{
+    self, ListMarkerColors, draw_task_checkbox, draw_unordered_bullet,
+};
 use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
 use crate::platform::style::{
     MaskTagSet, ThemeContext, apply_mask_tags_cached, create_reading_tag_table_for_font,
@@ -1660,47 +1662,30 @@ fn wrap_reading_block_bars(
         let buf = tv.buffer();
         let table = buf.tag_table();
         let theme = ThemeContext::current();
-        let accent = theme.accent;
         let fg = tv.color();
 
         if let Some(tag) = table.lookup("quote_block") {
-            let quote_alpha = if theme.high_contrast {
-                0.52
-            } else if theme.is_dark {
-                0.30
-            } else {
-                0.24
-            };
+            let color = list_markers::quote_bar_color(theme, &fg);
             draw_tag_left_bars(
                 cr,
                 &tv,
                 &buf,
                 &tag,
-                2.0,
-                3.0,
-                (
-                    f64::from(fg.red()),
-                    f64::from(fg.green()),
-                    f64::from(fg.blue()),
-                    quote_alpha,
-                ),
+                list_markers::QUOTE_LEFT_BAR_OFFSET_X,
+                list_markers::BLOCK_LEFT_BAR_WIDTH_PX,
+                &color,
             );
         }
         if let Some(tag) = table.lookup("callout_block") {
-            let callout_alpha = if theme.high_contrast { 0.96 } else { 0.84 };
+            let color = list_markers::callout_bar_color(theme);
             draw_tag_left_bars(
                 cr,
                 &tv,
                 &buf,
                 &tag,
-                0.0,
-                3.0,
-                (
-                    f64::from(accent.red()),
-                    f64::from(accent.green()),
-                    f64::from(accent.blue()),
-                    callout_alpha,
-                ),
+                list_markers::CALLOUT_LEFT_BAR_OFFSET_X,
+                list_markers::BLOCK_LEFT_BAR_WIDTH_PX,
+                &color,
             );
         }
         if let Some(tag) = table.lookup("h1") {
@@ -1820,10 +1805,10 @@ fn draw_tag_left_bars(
     tag: &gtk4::TextTag,
     x: f64,
     width: f64,
-    rgba: (f64, f64, f64, f64),
+    rgba: &gtk4::gdk::RGBA,
 ) {
     let mut iter = buf.start_iter();
-    cr.set_source_rgba(rgba.0, rgba.1, rgba.2, rgba.3);
+    list_markers::set_source_rgba(cr, rgba);
     while !iter.is_end() {
         if !iter.has_tag(tag) {
             if !iter.forward_to_tag_toggle(Some(tag)) {
@@ -1846,27 +1831,11 @@ fn draw_tag_left_bars(
         let (by1, bh1) = tv.line_yrange(&last_line_iter);
         let (_, wy0) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, by0);
         let (_, wy1) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, by1 + bh1);
-        let y = f64::from(wy0) + 2.0;
-        let h = f64::from(wy1 - wy0 - 4).max(4.0);
-        let r = (width * 0.5).min(h * 0.5);
-        cr.new_sub_path();
-        cr.arc(
-            x + r,
-            y + r,
-            r,
-            std::f64::consts::PI,
-            1.5 * std::f64::consts::PI,
-        );
-        cr.arc(x + width - r, y + r, r, 1.5 * std::f64::consts::PI, 0.0);
-        cr.arc(x + width - r, y + h - r, r, 0.0, 0.5 * std::f64::consts::PI);
-        cr.arc(
-            x + r,
-            y + h - r,
-            r,
-            0.5 * std::f64::consts::PI,
-            std::f64::consts::PI,
-        );
-        cr.close_path();
+        let pad = list_markers::BLOCK_LEFT_BAR_VERTICAL_PAD_PX;
+        let y = f64::from(wy0) + pad;
+        let h = (f64::from(wy1 - wy0) - pad * 2.0).max(4.0);
+        let r = list_markers::BLOCK_LEFT_BAR_RADIUS_PX.min(width * 0.5);
+        list_markers::draw_rounded_rect(cr, x, y, width, h, r);
         let _ = cr.fill();
         iter = span_end;
     }

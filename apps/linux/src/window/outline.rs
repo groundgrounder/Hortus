@@ -280,7 +280,7 @@ impl WindowInner {
                     st.services.clone(),
                     st.vault_root(),
                     tab.text.clone(),
-                    note_path.to_ascii_lowercase().ends_with(".mmd"),
+                    crate::core::is_mmd_path(note_path),
                     diag,
                 )
             })

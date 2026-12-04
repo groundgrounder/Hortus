@@ -4,9 +4,9 @@
 
 //! 内置 `hortus` CLI 路径解析与标准 MCP JSON 配置生成。
 
-use crate::terminal::process::discover_hortus_cli_dir;
+use crate::terminal::process::{discover_hortus_cli_dir, is_executable_file};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const DEFAULT_VAULT_PLACEHOLDER: &str = "/path/to/folder";
 
@@ -24,7 +24,7 @@ pub fn resolve_hortus_cli_command_with(
 ) -> String {
     if let Some(dir) = cli_dir {
         let candidate = dir.join("hortus");
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return candidate.to_string_lossy().into_owned();
         }
     }
@@ -40,24 +40,6 @@ pub fn resolve_hortus_cli_command_with(
         }
     }
     "hortus".to_string()
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 /// 生成与 macOS `M10-2` 一致的标准 MCP JSON 配置。
