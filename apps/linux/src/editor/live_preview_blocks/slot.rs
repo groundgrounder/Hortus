@@ -1,0 +1,236 @@
+// Hortus - Linux GTK4 + libadwaita 原生界面
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! 编辑态块级卡片的精确锁宽容器 `LiveBlockSlot` 及其垂直滚轮透传。
+
+use super::MIN_COLUMN_WIDTH_PX;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+/// 精确锁定覆盖控件宽度的轻量容器：
+/// 避免 `GtkTextView::add_overlay` 按子控件自然宽分配导致窄块不居中或宽表越出右边界。
+mod slot_imp {
+    use super::*;
+
+    pub struct LiveBlockSlot {
+        pub child: RefCell<Option<gtk4::Widget>>,
+        pub target_width: Cell<i32>,
+        pub max_viewport_width: Cell<i32>,
+        pub max_viewport_height: Cell<i32>,
+        pub full_height: Cell<i32>,
+        pub child_y_offset: Cell<i32>,
+        pub on_height_changed: RefCell<Option<Rc<dyn Fn()>>>,
+    }
+
+    impl Default for LiveBlockSlot {
+        fn default() -> Self {
+            Self {
+                child: RefCell::new(None),
+                target_width: Cell::new(640),
+                max_viewport_width: Cell::new(0),
+                max_viewport_height: Cell::new(0),
+                full_height: Cell::new(24),
+                child_y_offset: Cell::new(0),
+                on_height_changed: RefCell::new(None),
+            }
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for LiveBlockSlot {
+        const NAME: &'static str = "HortusLiveBlockSlot";
+        type Type = super::LiveBlockSlot;
+        type ParentType = gtk4::Widget;
+    }
+
+    impl ObjectImpl for LiveBlockSlot {
+        fn dispose(&self) {
+            *self.on_height_changed.borrow_mut() = None;
+            if let Some(child) = self.child.borrow_mut().take() {
+                child.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for LiveBlockSlot {
+        fn request_mode(&self) -> gtk4::SizeRequestMode {
+            gtk4::SizeRequestMode::ConstantSize
+        }
+
+        fn measure(&self, orientation: gtk4::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            let Some(child) = self.child.borrow().clone() else {
+                return (0, 0, -1, -1);
+            };
+            let max_vw = self.max_viewport_width.get();
+            let raw_w = self.target_width.get().max(MIN_COLUMN_WIDTH_PX);
+            let w = if max_vw > 0 {
+                raw_w.min(max_vw).max(1)
+            } else {
+                raw_w
+            };
+            match orientation {
+                gtk4::Orientation::Horizontal => (w, w, -1, -1),
+                _ => {
+                    let (min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, w);
+                    let full_h = nat_h.max(min_h).max(20);
+                    self.full_height.set(full_h);
+                    let max_vh = self.max_viewport_height.get();
+                    let clamped_nat = if max_vh > 0 {
+                        full_h.min(max_vh).max(1)
+                    } else {
+                        full_h
+                    };
+                    let clamped_min = if max_vh > 0 {
+                        min_h.max(20).min(max_vh).max(1)
+                    } else {
+                        min_h.max(20)
+                    };
+                    (clamped_min.min(clamped_nat), clamped_nat, -1, -1)
+                }
+            }
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            if let Some(child) = self.child.borrow().clone() {
+                let _ = child.measure(gtk4::Orientation::Horizontal, -1);
+                let (min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, width);
+                let full_h = nat_h.max(min_h).max(height);
+                let prev_h = self.full_height.replace(full_h);
+                if prev_h != full_h
+                    && let Some(cb) = self.on_height_changed.borrow().as_ref()
+                {
+                    cb();
+                }
+                let y_off = if full_h > height {
+                    self.child_y_offset.get().clamp(-(full_h - height), 0)
+                } else {
+                    0
+                };
+                let transform = (y_off != 0).then(|| {
+                    gtk4::gsk::Transform::new()
+                        .translate(&gtk4::graphene::Point::new(0.0, y_off as f32))
+                });
+                child.allocate(width, full_h, baseline, transform);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct LiveBlockSlot(ObjectSubclass<slot_imp::LiveBlockSlot>)
+        @extends gtk4::Widget,
+        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
+}
+
+impl LiveBlockSlot {
+    pub fn new(target_width: i32, child: &impl IsA<gtk4::Widget>) -> Self {
+        let obj: Self = glib::Object::new();
+        obj.set_overflow(gtk4::Overflow::Hidden);
+        obj.imp()
+            .target_width
+            .set(target_width.max(MIN_COLUMN_WIDTH_PX));
+        let w: gtk4::Widget = child.clone().upcast();
+        w.set_parent(&obj);
+        *obj.imp().child.borrow_mut() = Some(w);
+        install_slot_scroll_passthrough(&obj);
+        obj
+    }
+
+    /// 卸下当前子控件并隐藏壳体（用于复用 `GtkTextViewChild` 内已挂载槽位，严禁销毁共享覆盖祖先）。
+    pub fn clear_child(&self) {
+        let imp = self.imp();
+        *imp.on_height_changed.borrow_mut() = None;
+        if let Some(old) = imp.child.borrow_mut().take() {
+            old.unparent();
+        }
+        imp.child_y_offset.set(0);
+        imp.full_height.set(0);
+        self.set_visible(false);
+    }
+
+    /// 复用已挂载的空槽位承载新块子控件。
+    pub fn replace_child(&self, target_width: i32, child: &impl IsA<gtk4::Widget>) {
+        let imp = self.imp();
+        if let Some(old) = imp.child.borrow_mut().take() {
+            old.unparent();
+        }
+        imp.target_width.set(target_width.max(MIN_COLUMN_WIDTH_PX));
+        imp.child_y_offset.set(0);
+        let w: gtk4::Widget = child.clone().upcast();
+        w.set_parent(self);
+        *imp.child.borrow_mut() = Some(w);
+        self.queue_resize();
+    }
+
+    pub fn set_target_width(&self, width: i32) -> bool {
+        let clamped = width.max(MIN_COLUMN_WIDTH_PX);
+        if self.imp().target_width.get() != clamped {
+            self.imp().target_width.set(clamped);
+            self.queue_resize();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 同步视口上限与目标列宽；任意值变化时主动失效 GTK 尺寸缓存，确保 `GtkTextViewChild` 立即重测不告警。
+    pub fn set_viewport_bounds(&self, col_w: i32, max_vw: i32, max_vh: i32) -> bool {
+        let imp = self.imp();
+        let next_w = col_w.max(1);
+        let next_vw = max_vw.max(0);
+        let next_vh = max_vh.max(0);
+        if imp.target_width.get() != next_w
+            || imp.max_viewport_width.get() != next_vw
+            || imp.max_viewport_height.get() != next_vh
+        {
+            imp.target_width.set(next_w);
+            imp.max_viewport_width.set(next_vw);
+            imp.max_viewport_height.set(next_vh);
+            self.queue_resize();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_child_y_offset(&self, offset: i32) {
+        let clamped = offset.min(0);
+        if self.imp().child_y_offset.get() != clamped {
+            self.imp().child_y_offset.set(clamped);
+            self.queue_allocate();
+        }
+    }
+
+    pub fn set_on_height_changed(&self, cb: Option<Rc<dyn Fn()>>) {
+        *self.imp().on_height_changed.borrow_mut() = cb;
+    }
+
+    pub fn measure_full_height(&self, col_w: i32) -> i32 {
+        let w = col_w.max(MIN_COLUMN_WIDTH_PX);
+        let Some(child) = self.imp().child.borrow().clone() else {
+            return 20;
+        };
+        let (min_h, nat_h, _, _) = child.measure(gtk4::Orientation::Vertical, w);
+        let full_h = nat_h.max(min_h).max(20);
+        self.imp().full_height.set(full_h);
+        full_h
+    }
+}
+
+/// 兜底将无内层滚动容器的块卡片（图片、错误降级卡片等）上的垂直滚轮平滑透传给外层 `edit_scrolled`。
+fn install_slot_scroll_passthrough(slot: &LiveBlockSlot) {
+    let ctrl = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+    ctrl.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+    let weak_slot = slot.downgrade();
+    ctrl.connect_scroll(move |controller, dx, dy| {
+        let Some(slot) = weak_slot.upgrade() else {
+            return glib::Propagation::Proceed;
+        };
+        crate::platform::viewport::forward_vertical_scroll_to_ancestor(&slot, controller, dx, dy)
+    });
+    slot.add_controller(ctrl);
+}

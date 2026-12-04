@@ -299,9 +299,7 @@ impl FindBar {
         self.inner.state.borrow_mut().on_reveal_match = Some(Rc::new(cb));
     }
 
-    /// 设置查找/替换前同步冲刷钩子（用于在进入查询、单个替换或全部替换前先提交原位编辑草稿；
-    /// 供后续窗口层在 `tab_manager.rs` 接线，默认无回调不破坏既有调用方）。
-    #[allow(dead_code)]
+    /// 设置查找/替换前同步冲刷钩子（用于在进入查询、单个替换或全部替换前先提交并收起原位编辑草稿）。
     pub fn set_on_before_mutate(&self, cb: Option<Rc<dyn Fn()>>) {
         self.inner.state.borrow_mut().on_before_mutate = cb;
     }
@@ -456,7 +454,8 @@ impl FindBar {
             };
             inner.state.borrow_mut().debounce_source = None;
             if inner.bar.is_search_mode() {
-                Self::recompute(&inner, keep_current, scroll);
+                // 被动缓冲变动仅刷新匹配高亮，禁止强行打断正在进行空闲写回的原位编辑器。
+                Self::recompute_inner(&inner, None, keep_current, scroll, false);
             }
         });
         inner.state.borrow_mut().debounce_source = Some(src);
@@ -503,14 +502,14 @@ impl FindBar {
     /// 重载后查找条打开时按当前新缓冲重新计算匹配并刷新高亮，但不抢走当前视口滚动位置。
     pub fn refresh_highlights(&self) {
         if self.inner.bar.is_search_mode() {
-            Self::recompute(&self.inner, true, false);
+            Self::recompute_inner(&self.inner, None, true, false, false);
         }
     }
 
     /// 表面重建或模式切换后若查找条仍处于打开状态，重算高亮但不抢走滚动锚点。
     pub fn recompute_if_open(&self) {
         if self.inner.bar.is_search_mode() {
-            Self::recompute(&self.inner, true, false);
+            Self::recompute_inner(&self.inner, None, true, false, false);
         }
     }
 
@@ -741,7 +740,7 @@ impl FindBar {
     }
 
     fn recompute(inner: &Rc<FindBarInner>, keep_current: bool, scroll: bool) {
-        Self::recompute_with_selection(inner, None, keep_current, scroll);
+        Self::recompute_inner(inner, None, keep_current, scroll, true);
     }
 
     fn recompute_with_selection(
@@ -750,7 +749,19 @@ impl FindBar {
         keep_current: bool,
         scroll: bool,
     ) {
-        Self::invoke_on_before_mutate(inner);
+        Self::recompute_inner(inner, advance_after, keep_current, scroll, true);
+    }
+
+    fn recompute_inner(
+        inner: &Rc<FindBarInner>,
+        advance_after: Option<(usize, usize)>,
+        keep_current: bool,
+        scroll: bool,
+        flush_before: bool,
+    ) {
+        if flush_before {
+            Self::invoke_on_before_mutate(inner);
+        }
         let (buffers, query, keep) = {
             let st = inner.state.borrow();
             let buffers: Vec<(usize, gtk4::TextBuffer)> = st

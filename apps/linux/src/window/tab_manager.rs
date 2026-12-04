@@ -248,6 +248,7 @@ impl WindowInner {
 
         let find = FindBar::new();
         find.set_on_reveal_match(live_preview.reveal_match_callback());
+        find.set_on_before_mutate(Some(live_preview_blocks.before_find_mutate_callback()));
         let page_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         page_wrap.append(&notice);
         page_wrap.append(find.root());
