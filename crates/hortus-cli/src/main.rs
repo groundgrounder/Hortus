@@ -3,8 +3,8 @@ mod mermaid_check;
 mod query;
 
 use hortus_diagram::{
-    Diagram, LayoutOptions, SystemFonts, Theme, layout, layout_class, layout_er, layout_graph,
-    layout_sequence, layout_state,
+    Diagram, LayoutOptions, SystemFonts, Theme, layout, layout_class, layout_er, layout_gantt,
+    layout_graph, layout_pie, layout_quadrant, layout_sequence, layout_state, layout_timeline,
 };
 use hortus_vault::note::Format;
 use std::collections::HashSet;
@@ -383,6 +383,10 @@ fn run(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Diagram::State(state) => layout_state(&state, &args.options, &mut fonts)?,
         Diagram::Class(class) => layout_class(&class, &args.options, &mut fonts)?,
         Diagram::Er(er) => layout_er(&er, &args.options, &mut fonts)?,
+        Diagram::Pie(pie) => layout_pie(&pie, &args.options, &mut fonts)?,
+        Diagram::Timeline(timeline) => layout_timeline(&timeline, &args.options, &mut fonts)?,
+        Diagram::Quadrant(quadrant) => layout_quadrant(&quadrant, &args.options, &mut fonts)?,
+        Diagram::Gantt(gantt) => layout_gantt(&gantt, &args.options, &mut fonts)?,
     };
     std::fs::write(out, scene.to_svg())?;
     if let Some(path) = metrics_path {

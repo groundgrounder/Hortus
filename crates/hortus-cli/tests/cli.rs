@@ -88,7 +88,7 @@ fn render_selects_block_theme_width_and_collapsed_nodes() {
 fn errors_have_nonzero_exit_codes_and_do_not_write_output() {
     let sandbox = Sandbox::new();
     for (source, diagnostic) in [
-        ("gantt\ntitle 计划", "Unsupported"),
+        ("sankey-beta\nA,B,1", "Unsupported"),
         (
             "flowchart TB\nsubgraph G\nsubgraph H\nA --> B\nend\nend",
             "Unsupported",

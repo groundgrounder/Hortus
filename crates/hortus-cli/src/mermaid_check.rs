@@ -127,6 +127,10 @@ fn diagram_type(diagram: &Diagram) -> &'static str {
         Diagram::State(_) => "state",
         Diagram::Class(_) => "class",
         Diagram::Er(_) => "er",
+        Diagram::Pie(_) => "pie",
+        Diagram::Timeline(_) => "timeline",
+        Diagram::Quadrant(_) => "quadrant",
+        Diagram::Gantt(_) => "gantt",
     }
 }
 
@@ -138,6 +142,10 @@ fn infer_type(source: &str) -> String {
         Some("mindmap") => "tree".into(),
         Some("flowchart" | "graph") => "flowchart".into(),
         Some("sequenceDiagram") => "sequence".into(),
+        Some("pie") => "pie".into(),
+        Some("timeline") => "timeline".into(),
+        Some("quadrantChart") => "quadrant".into(),
+        Some("gantt") => "gantt".into(),
         Some(other) => other.to_owned(),
         None => "unknown".into(),
     }

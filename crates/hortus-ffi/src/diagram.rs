@@ -1,7 +1,8 @@
 //! 长期存活的字体与单篇笔记解析缓存；调用方须在后台初始化及排版。
 use hortus_diagram::{
     Diagram, DiagramError, FontMetrics, LayoutOptions, Scene, SystemFonts, layout, layout_class,
-    layout_er, layout_graph, layout_sequence, layout_state, mermaid_blocks, parse_diagram_at,
+    layout_er, layout_gantt, layout_graph, layout_pie, layout_quadrant, layout_sequence,
+    layout_state, layout_timeline, mermaid_blocks, parse_diagram_at,
 };
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -355,6 +356,16 @@ impl DiagramEngine {
             Diagram::Er(diagram) => {
                 layout_er(diagram, &options, &mut state.fonts).map(|scene| (scene, None, None))
             }
+            Diagram::Pie(diagram) => {
+                layout_pie(diagram, &options, &mut state.fonts).map(|scene| (scene, None, None))
+            }
+            Diagram::Timeline(diagram) => layout_timeline(diagram, &options, &mut state.fonts)
+                .map(|scene| (scene, None, None)),
+            Diagram::Quadrant(diagram) => layout_quadrant(diagram, &options, &mut state.fonts)
+                .map(|scene| (scene, None, None)),
+            Diagram::Gantt(diagram) => {
+                layout_gantt(diagram, &options, &mut state.fonts).map(|scene| (scene, None, None))
+            }
         }
         .map_err(|error| DiagramFailure::Engine { kind: error.0 })?;
         Ok((scene, previous, metrics))
@@ -430,7 +441,7 @@ mod tests {
             engine.render(source.into(), true, 1, 700.0, false, collapsed)
         };
         assert!(matches!(
-            render("gantt\ntitle 计划", vec![]),
+            render("sankey-beta\nA,B,1", vec![]),
             Err(DiagramFailure::Unsupported { .. })
         ));
         let graph = render("flowchart TB\nB & C --> D", vec![]).unwrap();
@@ -840,6 +851,30 @@ mod graph_wire_tests {
                 true,
                 vec![],
             ),
+            (
+                "pie",
+                "pie showData\n  title Share\n  \"Alpha\" : 60\n  \"Beta\" : 40\n",
+                false,
+                vec![],
+            ),
+            (
+                "timeline",
+                "timeline\n  title Roadmap\n  section P1\n    2025 : Spec : Build\n    2026 : Launch\n",
+                true,
+                vec![],
+            ),
+            (
+                "quadrant",
+                "quadrantChart\n  title Matrix\n  x-axis Low --> High\n  y-axis Slow --> Fast\n  quadrant-1 Go\n  A: [0.7, 0.8]\n  B: [0.2, 0.3]\n",
+                false,
+                vec![],
+            ),
+            (
+                "gantt",
+                "gantt\n  title Plan\n  dateFormat YYYY-MM-DD\n  section Core\n  Design : done, d1, 2026-03-01, 3d\n  Ship : crit, milestone, after d1, 0d\n",
+                true,
+                vec![],
+            ),
         ];
         for (name, source, dark, collapsed) in cases {
             let identity = crate::DiagramIdentity {
@@ -860,6 +895,9 @@ mod graph_wire_tests {
                     vec![],
                 )
                 .unwrap();
+            let mut wire = Vec::new();
+            <crate::SceneData as uniffi::Lower<crate::UniFfiTag>>::write(data.clone(), &mut wire);
+            assert_eq!(data.wire_bytes as usize, wire.len(), "{name}: wire_bytes");
             let from_scene = crate::scene_svg(data).unwrap();
             let direct = engine
                 .render_svg((*source).into(), true, 1, 700.0, *dark, collapsed.clone())
@@ -872,6 +910,59 @@ mod graph_wire_tests {
                 from_scene, direct,
                 "{name}: scene_svg must match Scene::to_svg() byte-for-byte"
             );
+        }
+    }
+
+    #[test]
+    fn tier1_diagrams_render_svg_matches_scene_to_svg_byte_for_byte() {
+        let engine = DiagramEngine::new().unwrap();
+        let cases = [
+            (
+                "pie",
+                "pie showData\n  title 分布\n  \"研发\" : 55\n  \"设计\" : 45\n",
+            ),
+            (
+                "timeline",
+                "timeline\n  title 演进\n  section 一期\n    2025 : 启动 : 验证\n",
+            ),
+            (
+                "quadrant",
+                "quadrantChart\n  title 矩阵\n  x-axis 低 --> 高\n  y-axis 慢 --> 快\n  甲: [0.3, 0.7]\n  乙: [0.8, 0.4]\n",
+            ),
+            (
+                "gantt",
+                "gantt\n  title 排期\n  dateFormat YYYY-MM-DD\n  任务A : done, a1, 2026-03-01, 4d\n  任务B : active, after a1, 5d\n",
+            ),
+        ];
+        for (kind, source) in cases {
+            for dark in [false, true] {
+                let ffi_svg = engine
+                    .render_svg(source.into(), true, 1, 760.0, dark, vec![])
+                    .unwrap();
+                let options = LayoutOptions {
+                    width: 760.0,
+                    theme: if dark {
+                        hortus_diagram::Theme::Dark
+                    } else {
+                        hortus_diagram::Theme::Light
+                    },
+                    ..LayoutOptions::default()
+                };
+                let mut fonts = SystemFonts::new().unwrap();
+                let scene = match hortus_diagram::parse_diagram(source).unwrap() {
+                    Diagram::Pie(d) => layout_pie(&d, &options, &mut fonts).unwrap(),
+                    Diagram::Timeline(d) => layout_timeline(&d, &options, &mut fonts).unwrap(),
+                    Diagram::Quadrant(d) => layout_quadrant(&d, &options, &mut fonts).unwrap(),
+                    Diagram::Gantt(d) => layout_gantt(&d, &options, &mut fonts).unwrap(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(scene.metrics.diagram_kind, kind);
+                assert_eq!(
+                    ffi_svg,
+                    scene.to_svg(),
+                    "{kind} (dark={dark}) render_svg must match Scene::to_svg() byte-for-byte"
+                );
+            }
         }
     }
 }

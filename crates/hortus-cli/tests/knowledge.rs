@@ -327,13 +327,34 @@ fn mermaid_check_reports_types_errors_and_block_selection() {
 
     write(
         &vault.join("unsupported.md"),
-        "```mermaid\ngantt\ntitle 计划\n```\n",
+        "```mermaid\nsankey-beta\nA,B,1\n```\n",
     );
     let unsupported = run(&vault, &["mermaid", "check", "unsupported.md"], &[]);
     assert!(!unsupported.status.success());
     let report: Value = serde_json::from_slice(&unsupported.stdout).unwrap();
     assert_eq!(report["valid"], false);
     assert_eq!(report["blocks"][0]["error_kind"], "unsupported");
+
+    write(
+        &vault.join("tier1.md"),
+        concat!(
+            "```mermaid\npie\n  \"A\" : 60\n  \"B\" : 40\n```\n\n",
+            "```mermaid\ntimeline\n  2025 : Start\n```\n\n",
+            "```mermaid\nquadrantChart\n  Item: [0.5, 0.5]\n```\n\n",
+            "```mermaid\ngantt\n  dateFormat YYYY-MM-DD\n  Task : 2026-03-01, 2d\n```\n",
+        ),
+    );
+    let tier1 = run(&vault, &["mermaid", "check", "tier1.md"], &[]);
+    assert!(tier1.status.success());
+    let report: Value = serde_json::from_slice(&tier1.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    let types: Vec<&str> = report["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["diagram_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["pie", "timeline", "quadrant", "gantt"]);
 
     write(
         &vault.join("unclosed.md"),
