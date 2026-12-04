@@ -357,6 +357,18 @@ fn parse_diagram_relative(source: &str) -> Result<Diagram, DiagramError> {
     if crate::journey::is_journey_diagram(source) {
         return crate::journey::parse(source).map(Diagram::Journey);
     }
+    if crate::kanban::is_kanban_diagram(source) {
+        return crate::kanban::parse(source).map(Diagram::Kanban);
+    }
+    if crate::radar::is_radar_diagram(source) {
+        return crate::radar::parse(source).map(Diagram::Radar);
+    }
+    if crate::sankey::is_sankey_diagram(source) {
+        return crate::sankey::parse(source).map(Diagram::Sankey);
+    }
+    if crate::treemap::is_treemap_diagram(source) {
+        return crate::treemap::parse(source).map(Diagram::Treemap);
+    }
     if first.split_whitespace().next() == Some("sequenceDiagram") {
         return crate::sequence::parse_sequence(source).map(Diagram::Sequence);
     }
@@ -421,6 +433,10 @@ impl Diagram {
             Self::GitGraph(git_graph) => git_graph.map_ranges(map),
             Self::XyChart(xy_chart) => xy_chart.map_ranges(map),
             Self::Journey(journey) => journey.map_ranges(map),
+            Self::Kanban(kanban) => kanban.map_ranges(map),
+            Self::Radar(radar) => radar.map_ranges(map),
+            Self::Sankey(sankey) => sankey.map_ranges(map),
+            Self::Treemap(treemap) => treemap.map_ranges(map),
         }
     }
 }

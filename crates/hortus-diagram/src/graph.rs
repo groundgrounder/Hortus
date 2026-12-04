@@ -139,6 +139,10 @@ pub enum Diagram {
     GitGraph(crate::GitGraphDiagram),
     XyChart(crate::XyChartDiagram),
     Journey(crate::JourneyDiagram),
+    Kanban(crate::KanbanDiagram),
+    Radar(crate::RadarDiagram),
+    Sankey(crate::SankeyDiagram),
+    Treemap(crate::TreemapDiagram),
 }
 
 impl Graph {

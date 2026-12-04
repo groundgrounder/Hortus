@@ -215,6 +215,18 @@ mod tests {
             crate::Diagram::Journey(journey) => {
                 crate::layout_journey(&journey, &options, &mut fonts).unwrap()
             }
+            crate::Diagram::Kanban(kanban) => {
+                crate::layout_kanban(&kanban, &options, &mut fonts).unwrap()
+            }
+            crate::Diagram::Radar(radar) => {
+                crate::layout_radar(&radar, &options, &mut fonts).unwrap()
+            }
+            crate::Diagram::Sankey(sankey) => {
+                crate::layout_sankey(&sankey, &options, &mut fonts).unwrap()
+            }
+            crate::Diagram::Treemap(treemap) => {
+                crate::layout_treemap(&treemap, &options, &mut fonts).unwrap()
+            }
         }
     }
 

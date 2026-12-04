@@ -281,7 +281,11 @@ fn render(
         | Diagram::Gantt(_)
         | Diagram::GitGraph(_)
         | Diagram::XyChart(_)
-        | Diagram::Journey(_) => Err(LayoutError(
+        | Diagram::Journey(_)
+        | Diagram::Kanban(_)
+        | Diagram::Radar(_)
+        | Diagram::Sankey(_)
+        | Diagram::Treemap(_) => Err(LayoutError(
             "non-flowchart diagrams are outside the graph matrix".into(),
         )),
     }

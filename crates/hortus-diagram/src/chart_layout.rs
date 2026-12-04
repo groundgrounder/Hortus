@@ -292,6 +292,46 @@ pub(crate) fn push_section_header(
     height
 }
 
+/// 统一格式化图表数值：极大/极小值使用紧凑科学计数法，整数不带多余小数点。
+pub(crate) fn format_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "0".into();
+    }
+    let abs = value.abs();
+    if abs >= 1e12 || (abs > 0.0 && abs < 1e-4) {
+        return format!("{value:.2e}");
+    }
+    if (value - value.round()).abs() < 1e-6 {
+        format!("{}", value.round() as i64)
+    } else {
+        let s = format!("{value:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+/// 统一格式化百分比（保留整数或 1 位小数）。
+pub(crate) fn format_percent(pct: f64) -> String {
+    if !pct.is_finite() {
+        return "0%".into();
+    }
+    if (pct - pct.round()).abs() < 0.05 {
+        format!("{}%", pct.round() as i64)
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+/// 统一收集已放置文字的外接框并判断候选文字框是否与既有文字重叠。
+pub(crate) fn text_box_overlaps(existing: &[Rect], candidate: Rect, pad: f64) -> bool {
+    let expanded = Rect {
+        x: candidate.x - pad,
+        y: candidate.y - pad,
+        width: candidate.width + pad * 2.0,
+        height: candidate.height + pad * 2.0,
+    };
+    existing.iter().any(|r| r.intersects(expanded))
+}
+
 /// Count intersections in O(n log n), including when every region overlaps.
 /// Sweep x and use two prefix-count trees for the active vertical intervals.
 pub(crate) fn count_overlaps(hits: &[HitRegion]) -> usize {

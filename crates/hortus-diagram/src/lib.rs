@@ -20,12 +20,18 @@ mod graph_router;
 mod graph_state;
 mod journey;
 mod journey_layout;
+mod kanban;
+mod kanban_layout;
 mod layout;
 mod parser;
 mod pie;
 mod pie_layout;
 mod quadrant;
 mod quadrant_layout;
+mod radar;
+mod radar_layout;
+mod sankey;
+mod sankey_layout;
 mod scene;
 mod sequence;
 mod sequence_layout;
@@ -39,6 +45,8 @@ mod text;
 pub mod theme;
 mod timeline;
 mod timeline_layout;
+mod treemap;
+mod treemap_layout;
 mod uml;
 mod uml_parser;
 mod wikilink;
@@ -70,6 +78,8 @@ pub use graph_layout::{GraphMetrics, GraphScene, layout_graph};
 pub use graph_state::{EdgeAnchor, GraphAnchor, GraphViewport, PreviousGraph, ViewportAnchor};
 pub use journey::{JourneyDiagram, JourneySection, JourneyTask};
 pub use journey_layout::layout_journey;
+pub use kanban::{KanbanCard, KanbanColumn, KanbanDiagram, KanbanPriority};
+pub use kanban_layout::layout_kanban;
 pub use layout::{LayoutError, LayoutOptions, layout, partition};
 pub use parser::{
     ClassStyle, DiagramError, MermaidBlock, Node, Tree, infer_diagram_header, mermaid_block,
@@ -79,6 +89,10 @@ pub use pie::{PieDiagram, PieSlice};
 pub use pie_layout::layout_pie;
 pub use quadrant::{QuadrantDiagram, QuadrantPoint};
 pub use quadrant_layout::layout_quadrant;
+pub use radar::{RadarAxis, RadarCurve, RadarDiagram, RadarGraticule};
+pub use radar_layout::layout_radar;
+pub use sankey::{SankeyDiagram, SankeyLink, SankeyNode};
+pub use sankey_layout::layout_sankey;
 pub use scene::{HitRegion, Metrics, Point, Primitive, Rect, Scene, TextSpan, Theme};
 pub use sequence::{
     FragmentKind, NoteSide, SequenceDiagram, SequenceMessage, SequenceNote, SequenceParticipant,
@@ -94,6 +108,8 @@ pub use state_parser::is_state_diagram;
 pub use theme::{Accent, BadgeStyle, CardStyle, DiagramTheme};
 pub use timeline::{TimelineDiagram, TimelineEvent, TimelinePeriod, TimelineSection};
 pub use timeline_layout::layout_timeline;
+pub use treemap::{TreemapDiagram, TreemapNode, TreemapNodeKind};
+pub use treemap_layout::layout_treemap;
 pub use xy_chart::{
     XyChartDiagram, XyPoint, XySeries, XySeriesKind, XyXAxis, XyXAxisKind, XyYAxis,
 };

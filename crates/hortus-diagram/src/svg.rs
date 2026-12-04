@@ -90,6 +90,10 @@ impl Scene {
             "gitgraph" => "Mermaid git graph",
             "xychart" => "Mermaid XY chart",
             "journey" => "Mermaid user journey",
+            "kanban" => "Mermaid kanban board",
+            "radar" => "Mermaid radar chart",
+            "sankey" => "Mermaid sankey diagram",
+            "treemap" => "Mermaid treemap",
             _ => "Mermaid diagram",
         };
         let mut output = format!(

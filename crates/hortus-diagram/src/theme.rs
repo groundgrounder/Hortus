@@ -1,4 +1,4 @@
-//! 13 大 Mermaid 图型共用的统一视觉设计系统（极简现代技术文档风）。
+//! 17 大 Mermaid 图型共用的统一视觉设计系统（极简现代技术文档风）。
 //!
 //! 所有图型共享同一套画布表面、卡片边界与微浮层次、连线度量、
 //! 6 色协调 OKLCH 点缀色序及浅/深双主题独立对比度调校。
@@ -88,7 +88,7 @@ pub struct BadgeStyle {
     pub text: Color,
 }
 
-/// 跨 13 大图型的单一权威设计令牌。
+/// 跨 17 大图型的单一权威设计令牌。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DiagramTheme {
     pub theme: Theme,
@@ -894,6 +894,57 @@ impl DiagramTheme {
         };
         let c = if self.dark { 0.125 } else { 0.138 };
         Color::oklch(l, c, hue)
+    }
+
+    /// 中性微徽章配色（用于看板 Low/Very Low 优先级、ticket 胶囊等）。
+    pub fn neutral_badge(self) -> BadgeStyle {
+        BadgeStyle {
+            fill: self.container_header_fill,
+            border: self.container_stroke,
+            text: self.text_secondary,
+        }
+    }
+
+    /// 柔和色系分组容器配色（用于看板列表头带、矩形树图分组容器等）：返回 `(fill, header_fill, stroke)`。
+    pub fn accent_container(self, accent: Accent) -> (Color, Color, Color) {
+        let hue = accent.hue();
+        let fill = Color::oklch(
+            if self.dark { 0.236 } else { 0.962 },
+            if self.dark { 0.020 } else { 0.015 },
+            hue,
+        );
+        let header_fill = Color::oklch(
+            if self.dark { 0.278 } else { 0.936 },
+            if self.dark { 0.032 } else { 0.026 },
+            hue,
+        );
+        let stroke = Color::oklch(
+            if self.dark { 0.44 } else { 0.80 },
+            if self.dark { 0.062 } else { 0.056 },
+            hue,
+        );
+        (fill, header_fill, stroke)
+    }
+
+    /// 矩形树图叶子块同色系低饱和配色（按同组序号微调明度，保证正文高对比度）：返回 `(fill, stroke)`。
+    pub fn treemap_leaf_colors(self, accent: Accent, index: usize) -> (Color, Color) {
+        let hue = accent.hue();
+        let step = (index % 4) as f64;
+        let fill = Color::oklch(
+            if self.dark {
+                0.285 + step * 0.015
+            } else {
+                0.928 - step * 0.012
+            },
+            if self.dark { 0.044 } else { 0.036 },
+            hue,
+        );
+        let stroke = Color::oklch(
+            if self.dark { 0.45 } else { 0.775 },
+            if self.dark { 0.062 } else { 0.056 },
+            hue,
+        );
+        (fill, stroke)
     }
 }
 

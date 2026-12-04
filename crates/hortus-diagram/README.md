@@ -6,7 +6,7 @@
 
 ## 支持图型
 
-支持 13 大主流 Mermaid 图型：
+支持 17 大主流 Mermaid 图型：
 
 - **mindmap / 树形 flowchart**：单根单上级树按正文宽度自动排为经典布局或响应式多栏，支持分支折叠记忆。
 - **一般 flowchart / graph**：支持 `TB`/`TD`/`BT`/`LR`/`RL`、常见节点形状、多种连线（`-->`、`---`、`-.->`、`==>`、`~~~` 隐形排序边）、边标签、顶层 `subgraph`、`classDef` / `style` 样式；嵌套 subgraph 返回 `UnsupportedConstruct`。
@@ -21,8 +21,12 @@
 - **gitGraph**：支持 `LR`/`TB`/`BT` 方向与可选标题、默认 `main` 分支、`commit`（`id`/`tag`/`type`）、`branch`（`order`）、`checkout`/`switch`、`merge`、`cherry-pick`，按可用宽度自动在水平泳道与纵向泳道间切换。
 - **xychart-beta / xychart**：支持分类轴与数值范围轴、自动刻度推算、单/多系列 `bar` 与 `line` 组合叠加、负值基线与图例，高密度类目自动双行错落防叠字。
 - **journey**：支持标题、多 `section`、任务评分（`0..=5`）与参与者列表，宽屏提供分阶段卡片与柔和情绪曲线，窄宽自动切换纵向卡片列表配迷你分值条。
+- **kanban**：支持标题、按缩进解析列与列内任务卡及 `assigned`/`ticket`/`priority` 元数据微徽章，宽屏均衡多列横排，窄宽自动折行与纵向堆叠。
+- **radar-beta / radar**：支持标题、单/多行 `axis`、位置与键值映射 `curve`、`min`/`max`/`ticks`/`showLegend`/`graticule`（多边形或圆形网格），多系列半透明叠加并防维度标签重叠。
+- **sankey-beta / sankey**：支持标题与 RFC-4180 CSV 流向边（含双引号与转义双引号）、迭代拓扑分层与环检测，绘制按总流量比例定高的节点竖条与三次贝塞尔顺滑流带。
+- **treemap-beta / treemap**：支持标题与缩进嵌套分组/叶子树，采用 Squarified Treemap 近正方形切分与同色系低饱和叶子块，按块面积自适应展示名称与数值占比。
 
-暂不支持的图型（如 `sankey-beta`、`kanban`）返回 `Unsupported`；语法错误返回带 UTF-8 字节范围的 `Syntax`。
+暂不支持的图型（如 `packet-beta`、`C4Context`）返回 `Unsupported`；语法错误返回带 UTF-8 字节范围的 `Syntax`。
 
 ## Rust API
 
@@ -40,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- 通用多图型入口为 `parse_diagram` / `parse_diagram_at`、`MermaidBlock::parse_diagram`，返回 `Diagram::Tree`、`Graph`、`Sequence`、`State`、`Class`、`Er`、`Pie`、`Timeline`、`Quadrant`、`Gantt`、`GitGraph`、`XyChart`、`Journey`，分别交给 `layout()`、`layout_graph()`、`layout_sequence()`、`layout_state()`、`layout_class()`、`layout_er()`、`layout_pie()`、`layout_timeline()`、`layout_quadrant()`、`layout_gantt()`、`layout_git_graph()`、`layout_xy_chart()`、`layout_journey()`。
+- 通用多图型入口为 `parse_diagram` / `parse_diagram_at`、`MermaidBlock::parse_diagram`，返回 `Diagram::Tree`、`Graph`、`Sequence`、`State`、`Class`、`Er`、`Pie`、`Timeline`、`Quadrant`、`Gantt`、`GitGraph`、`XyChart`、`Journey`、`Kanban`、`Radar`、`Sankey`、`Treemap`，分别交给 `layout()`、`layout_graph()`、`layout_sequence()`、`layout_state()`、`layout_class()`、`layout_er()`、`layout_pie()`、`layout_timeline()`、`layout_quadrant()`、`layout_gantt()`、`layout_git_graph()`、`layout_xy_chart()`、`layout_journey()`、`layout_kanban()`、`layout_radar()`、`layout_sankey()`、`layout_treemap()`。
 - `LayoutOptions.width` 默认 700 px（含左右各 24 px 内边距），拒绝非有限数值或小于 120 px 的宽度；`previous`、`viewport` 用于编辑时局部保位，不进入解析缓存。
 - `Scene` 包含尺寸、sRGB 图元、文字基线度量、节点命中区域、结构指标；`hit_test` 返回节点 ID、源码字节范围。
 
