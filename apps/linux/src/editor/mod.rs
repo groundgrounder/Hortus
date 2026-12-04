@@ -13,6 +13,10 @@ pub mod live_preview_math;
 pub mod live_preview_overlay;
 pub mod save_sync;
 pub mod session_controller;
+pub mod table_editor;
+pub mod table_editor_model;
+#[cfg(test)]
+mod table_editor_tests;
 
 pub use completion::LinkCompletion;
 pub use findbar::FindBar;

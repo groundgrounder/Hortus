@@ -656,6 +656,16 @@ impl WindowInner {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastNoNoteOpen));
             return;
         };
+        let active_table_blocks = {
+            let st = self.state.borrow();
+            st.tabs
+                .get(&path)
+                .filter(|t| t.editing && t.live_preview_blocks.is_table_editing())
+                .map(|t| t.live_preview_blocks.clone())
+        };
+        if let Some(blk) = active_table_blocks {
+            blk.commit_and_close_table_editor(false);
+        }
         let (
             new_editing,
             needs_reading_refresh,

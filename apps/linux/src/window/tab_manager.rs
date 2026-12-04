@@ -189,6 +189,7 @@ impl WindowInner {
         let live_preview_blocks = LivePreviewBlocksController::new();
         live_preview_blocks.bind(&edit_view, &edit_buffer, &edit_scrolled, &live_preview);
         live_preview_blocks.bind_host(&edit_host);
+        live_preview_blocks.bind_overlay(&edit_overlay);
         let mode_anchor = crate::window::mode_anchor::EditAnchorGuard::new();
         mode_anchor.bind_user_detectors(&edit_view, &edit_scrolled, &live_preview_blocks);
         content_stack.add_named(&edit_overlay, Some("edit"));
@@ -700,6 +701,20 @@ impl WindowInner {
 
     pub fn sync_active_tab_ui(self: &Rc<Self>) {
         let active_path = self.active_tab_path();
+        let inactive_blocks: Vec<LivePreviewBlocksController> = self
+            .state
+            .borrow()
+            .tabs
+            .values()
+            .filter(|t| {
+                active_path.as_deref() != Some(t.path.as_str())
+                    && t.live_preview_blocks.is_table_editing()
+            })
+            .map(|t| t.live_preview_blocks.clone())
+            .collect();
+        for blk in inactive_blocks {
+            blk.commit_and_close_table_editor(false);
+        }
         let Some(path) = active_path else {
             self.edit_badge.set_visible(false);
             self.render_outline_empty(crate::i18n::tr(crate::i18n::Key::NoNoteOpen));
