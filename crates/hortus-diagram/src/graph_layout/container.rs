@@ -84,6 +84,7 @@ pub(super) fn layout_container_graph(
             })
             .collect();
         let inner_graph = Graph {
+            title: None,
             direction: container.direction,
             warnings: graph.warnings.clone(),
             nodes,
@@ -201,6 +202,7 @@ pub(super) fn layout_container_graph(
         })
         .collect();
     let outer_graph = Graph {
+        title: None,
         direction: graph.direction,
         warnings: graph.warnings.clone(),
         nodes: outer_nodes,

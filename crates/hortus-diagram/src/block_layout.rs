@@ -123,7 +123,7 @@ pub fn layout_block(
     let node_overlaps = count_overlaps(&hit_regions);
     let branch_hues: Vec<f64> = Accent::ALL.iter().map(|a| a.hue()).collect();
 
-    Ok(Scene {
+    let mut scene = Scene {
         width,
         height,
         primitives,
@@ -144,7 +144,15 @@ pub fn layout_block(
             branch_hues,
             diagram_kind: "block".into(),
         },
-    })
+    };
+    crate::chart_layout::apply_scene_title(
+        &mut scene,
+        None,
+        diagram.title.as_deref(),
+        theme,
+        fonts,
+    );
+    Ok(scene)
 }
 
 fn auto_columns(items: &[BlockItem]) -> usize {

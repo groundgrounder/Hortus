@@ -56,6 +56,7 @@ pub struct Node {
 
 #[derive(Clone, Debug)]
 pub struct Tree {
+    pub title: Option<String>,
     pub nodes: Vec<Node>,
     pub root: usize,
     pub class_defs: HashMap<String, ClassStyle>,
@@ -300,7 +301,10 @@ pub fn parse_diagram_at(source: &str, offset: usize) -> Result<Diagram, DiagramE
 /// 返回值是第一条有效语句的首个空白分隔词，例如 `flowchart`、
 /// `sequenceDiagram` 或 `stateDiagram-v2`；全篇只有注释或指令时为 `None`。
 pub fn infer_diagram_header(source: &str) -> Option<&str> {
-    let mut rest = source;
+    let mut rest = match crate::frontmatter::strip_frontmatter(source) {
+        Ok(fm) => fm.body,
+        Err(_) => return None,
+    };
     loop {
         rest = rest.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';');
         if rest.is_empty() {
@@ -324,6 +328,170 @@ pub fn infer_diagram_header(source: &str) -> Option<&str> {
 }
 
 fn parse_diagram_relative(source: &str) -> Result<Diagram, DiagramError> {
+    let fm = crate::frontmatter::strip_frontmatter(source)?;
+    let offset = fm.body_offset;
+    let shift = |range: Range<usize>| range.start + offset..range.end + offset;
+    let parsed = parse_diagram_body(fm.body);
+    let mut diagram = match parsed {
+        Ok(mut diagram) => {
+            if offset > 0 {
+                diagram.map_ranges(shift);
+            }
+            diagram
+        }
+        Err(error) => {
+            return Err(if offset > 0 {
+                error.map_ranges(shift)
+            } else {
+                error
+            });
+        }
+    };
+    if let Some(title) = fm.title {
+        apply_frontmatter_title(&mut diagram, title, fm.title_range);
+    }
+    Ok(diagram)
+}
+
+fn apply_frontmatter_title(
+    diagram: &mut Diagram,
+    title: String,
+    title_range: Option<Range<usize>>,
+) {
+    match diagram {
+        Diagram::Tree(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+            }
+        }
+        Diagram::Graph(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+            }
+        }
+        Diagram::Sequence(d) => {
+            if d.title.is_none() {
+                d.title = Some(crate::SequenceText {
+                    text: title,
+                    range: title_range.unwrap_or(0..0),
+                });
+            }
+        }
+        Diagram::State(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+            }
+        }
+        Diagram::Class(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+            }
+        }
+        Diagram::Er(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+            }
+        }
+        Diagram::Pie(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Timeline(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Quadrant(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Gantt(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::GitGraph(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::XyChart(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Journey(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Kanban(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Radar(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Sankey(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Treemap(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Packet(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Block(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Requirement(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::Architecture(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+        Diagram::C4(d) => {
+            if d.title.is_none() {
+                d.title = Some(title);
+                d.title_range = title_range;
+            }
+        }
+    }
+}
+
+fn parse_diagram_body(source: &str) -> Result<Diagram, DiagramError> {
     let first = crate::syntax::first_statement(source, TREE_STATEMENTS)
         .map(|(_, statement)| statement)
         .unwrap_or("");
@@ -388,7 +556,7 @@ fn parse_diagram_relative(source: &str) -> Result<Diagram, DiagramError> {
         return crate::sequence::parse_sequence(source).map(Diagram::Sequence);
     }
     if first.split_whitespace().next() == Some("mindmap") {
-        return parse_relative(source).map(Diagram::Tree);
+        return parse_tree_body(source).map(Diagram::Tree);
     }
     // 先用宽松探测确定是否只是普通树，避免树解析、探测、严格解析各扫一遍。
     // 探测成功但不像普通树时，严格解析是唯一的错误来源；探测失败则回到
@@ -396,7 +564,7 @@ fn parse_diagram_relative(source: &str) -> Result<Diagram, DiagramError> {
     match crate::graph_parser::tree_probe(source) {
         Ok(graph) => {
             if ordinary_tree(&graph) {
-                match parse_relative(source) {
+                match parse_tree_body(source) {
                     Ok(tree) => Ok(Diagram::Tree(tree)),
                     Err(_) => crate::graph_parser::parse(source).map(Diagram::Graph),
                 }
@@ -404,7 +572,7 @@ fn parse_diagram_relative(source: &str) -> Result<Diagram, DiagramError> {
                 crate::graph_parser::parse(source).map(Diagram::Graph)
             }
         }
-        Err(_) => match parse_relative(source) {
+        Err(_) => match parse_tree_body(source) {
             Ok(tree) => Ok(Diagram::Tree(tree)),
             Err(_) => crate::graph_parser::parse(source).map(Diagram::Graph),
         },
@@ -462,6 +630,31 @@ impl Diagram {
 }
 
 fn parse_relative(source: &str) -> Result<Tree, DiagramError> {
+    let fm = crate::frontmatter::strip_frontmatter(source)?;
+    let offset = fm.body_offset;
+    let shift = |range: Range<usize>| range.start + offset..range.end + offset;
+    let mut tree = match parse_tree_body(fm.body) {
+        Ok(mut tree) => {
+            if offset > 0 {
+                tree.map_ranges(shift);
+            }
+            tree
+        }
+        Err(error) => {
+            return Err(if offset > 0 {
+                error.map_ranges(shift)
+            } else {
+                error
+            });
+        }
+    };
+    if tree.title.is_none() {
+        tree.title = fm.title;
+    }
+    Ok(tree)
+}
+
+fn parse_tree_body(source: &str) -> Result<Tree, DiagramError> {
     let statements = statements(source);
     let Some((header_at, header)) = statements.first().copied() else {
         return Err(syntax(0..0, "missing_type"));
@@ -616,6 +809,7 @@ impl Builder {
             return Err(DiagramError::NotATree { multi_parent });
         }
         Ok(Tree {
+            title: None,
             nodes: self.nodes,
             root,
             class_defs: self.classes,

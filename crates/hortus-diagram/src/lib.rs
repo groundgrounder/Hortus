@@ -14,6 +14,7 @@ mod er;
 mod er_layout;
 mod er_parser;
 mod font;
+mod frontmatter;
 mod gantt;
 mod gantt_layout;
 mod geometry;

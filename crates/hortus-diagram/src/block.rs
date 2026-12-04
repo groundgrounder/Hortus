@@ -57,6 +57,8 @@ pub struct BlockEdge {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlockDiagram {
+    pub title: Option<String>,
+    pub title_range: Option<Range<usize>>,
     pub columns: Option<usize>,
     pub items: Vec<BlockItem>,
     pub edges: Vec<BlockEdge>,
@@ -66,6 +68,7 @@ pub struct BlockDiagram {
 impl BlockDiagram {
     pub(crate) fn map_ranges(&mut self, map: impl Fn(Range<usize>) -> Range<usize> + Copy) {
         self.source_range = map(self.source_range.clone());
+        self.title_range = self.title_range.take().map(map);
         map_items(&mut self.items, map);
         for edge in &mut self.edges {
             edge.source_range = map(edge.source_range.clone());
@@ -233,6 +236,8 @@ pub(crate) fn parse(source: &str) -> Result<BlockDiagram, DiagramError> {
     }
 
     Ok(BlockDiagram {
+        title: None,
+        title_range: None,
         columns: root_columns,
         items: root_items,
         edges,

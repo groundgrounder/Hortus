@@ -240,6 +240,7 @@ impl Builder {
             *occurrence += 1;
         }
         Graph {
+            title: None,
             direction: self.direction,
             warnings: self.warnings,
             nodes: self.nodes,

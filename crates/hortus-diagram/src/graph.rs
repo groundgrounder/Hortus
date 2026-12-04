@@ -114,6 +114,7 @@ pub struct GraphContainer {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Graph {
+    pub title: Option<String>,
     pub direction: Direction,
     pub warnings: Vec<(Range<usize>, String)>,
     pub nodes: Vec<GraphNode>,

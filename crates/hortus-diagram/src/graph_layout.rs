@@ -92,7 +92,19 @@ pub fn layout_graph(
     options: &LayoutOptions,
     fonts: &mut dyn FontMetrics,
 ) -> Result<GraphScene, LayoutError> {
-    layout_graph_with_context(graph, options, fonts, false)
+    let mut result = layout_graph_with_context(graph, options, fonts, false)?;
+    if graph.title.is_some() {
+        let theme = DiagramTheme::new(options.theme);
+        crate::chart_layout::apply_scene_title(
+            &mut result.scene,
+            Some(&mut result.previous),
+            graph.title.as_deref(),
+            theme,
+            fonts,
+        );
+        result.metrics.horizontal_overflow = result.scene.metrics.horizontal_overflow;
+    }
+    Ok(result)
 }
 
 fn layout_graph_with_context(

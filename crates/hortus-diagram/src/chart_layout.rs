@@ -830,6 +830,119 @@ impl PrefixCounts {
     }
 }
 
+/// 在已有场景顶部统一渲染 16px 加粗居中标题，下移原内容图元、命中区与 `PreviousGraph` 锚点并重建画布底板。
+///
+/// 当 `title` 为 `None` 或仅含空白时零改动返回，确保无标题场景坐标与图元逐字节不变。
+pub(crate) fn apply_scene_title(
+    scene: &mut crate::Scene,
+    previous: Option<&mut crate::PreviousGraph>,
+    title: Option<&str>,
+    theme: DiagramTheme,
+    fonts: &mut dyn FontMetrics,
+) {
+    let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) else {
+        return;
+    };
+    let width = scene.width;
+    let old_height = scene.height;
+    let side = if width < 220.0 { 10.0 } else { 24.0 };
+    let inner_w = (width - side * 2.0).max(40.0);
+    let title_size = 16.0;
+    let title_line_h = 22.0;
+    let title_top = if width < 220.0 { 14.0 } else { 20.0 };
+    let title_layout = wrap_multiline(
+        title,
+        Style {
+            size: title_size,
+            weight: 600,
+            color: theme.text,
+        },
+        inner_w,
+        title_line_h,
+        fonts,
+    );
+    if title_layout.primitives.is_empty() {
+        return;
+    }
+    let shift_y = title_layout.height + if width < 220.0 { 10.0 } else { 14.0 };
+
+    // 移除旧画布底板，平移全部内容图元、命中区与前帧锚点。
+    let canvas_count = scene
+        .primitives
+        .iter()
+        .take_while(|p| DiagramTheme::is_canvas_primitive(p, width, old_height))
+        .count();
+    scene.primitives.drain(..canvas_count);
+    for primitive in &mut scene.primitives {
+        translate_primitive_y(primitive, shift_y);
+    }
+    for hit in &mut scene.hit_regions {
+        hit.rect.y += shift_y;
+    }
+    if let Some(prev) = previous {
+        for node in &mut prev.nodes {
+            node.rect.y += shift_y;
+        }
+        for edge in &mut prev.edges {
+            for pt in &mut edge.points {
+                pt.y += shift_y;
+            }
+        }
+    }
+
+    let new_height = old_height + shift_y;
+    let mut header_prims = Vec::with_capacity(title_layout.primitives.len() + 2);
+    theme.push_canvas(&mut header_prims, width, new_height);
+    push_centered_multiline(
+        &mut header_prims,
+        title_layout.primitives,
+        side,
+        title_top,
+        inner_w,
+    );
+    scene.primitives.splice(0..0, header_prims);
+    scene.height = new_height;
+    scene.metrics.diagram_height = new_height;
+    scene.metrics.min_font_px = scene.metrics.min_font_px.min(title_size);
+    scene.metrics.horizontal_overflow |= primitives_overflow_x(&scene.primitives, width);
+}
+
+fn translate_primitive_y(primitive: &mut Primitive, dy: f64) {
+    match primitive {
+        Primitive::RoundedRect { rect, .. } | Primitive::LabelBackground { rect, .. } => {
+            rect.y += dy;
+        }
+        Primitive::Line { from, to, .. } => {
+            from.y += dy;
+            to.y += dy;
+        }
+        Primitive::GraphPath { points, .. } => {
+            for pt in points {
+                pt.y += dy;
+            }
+        }
+        Primitive::GraphShape {
+            rect,
+            outline,
+            details,
+            ..
+        } => {
+            rect.y += dy;
+            for pt in outline {
+                pt.y += dy;
+            }
+            for seg in details {
+                for pt in seg {
+                    pt.y += dy;
+                }
+            }
+        }
+        Primitive::Text(span) => {
+            span.baseline.y += dy;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

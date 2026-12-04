@@ -490,7 +490,7 @@ pub fn layout(
         active.push(index);
     }
     let fonts_used = fonts.used_fonts().into_iter().filter(|f| primitives.iter().any(|p| matches!(p, Primitive::Text(t) if t.font_family == f.family && (t.font_weight == f.weight || f.family == "Deterministic")))).collect();
-    Ok(Scene {
+    let mut scene = Scene {
         width: options.width,
         height,
         primitives,
@@ -507,5 +507,7 @@ pub fn layout(
             branch_hues: (0..branches.len()).map(|i| hues[i % hues.len()]).collect(),
             diagram_kind: "tree".into(),
         },
-    })
+    };
+    crate::chart_layout::apply_scene_title(&mut scene, None, tree.title.as_deref(), theme, fonts);
+    Ok(scene)
 }
