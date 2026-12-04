@@ -194,6 +194,7 @@ impl TestBlockHarness {
         let blocks = LivePreviewBlocksController::new();
         blocks.bind(&view, &buffer, &scrolled, &live_preview);
         blocks.bind_host(&host);
+        blocks.bind_overlay(&overlay);
 
         let find = FindBar::new();
         find.set_on_reveal_match(live_preview.reveal_match_callback());

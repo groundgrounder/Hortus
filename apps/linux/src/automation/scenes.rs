@@ -308,6 +308,71 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                 );
             }
         }
+        "l15-table-editing" | "l15-table-updated" => {
+            win.left_split.set_show_sidebar(false);
+            win.right_split.set_show_sidebar(false);
+            let editing = win
+                .state
+                .borrow()
+                .tabs
+                .get(&win.active_tab_path().unwrap_or_default())
+                .is_some_and(|tab| tab.editing);
+            if !editing {
+                win.switch_edit_mode();
+            }
+            if let Some(path) = win.active_tab_path()
+                && let Some((buffer, view, blocks)) = win.state.borrow().tabs.get(&path).map(|t| {
+                    (
+                        t.edit_buffer.clone(),
+                        t.edit_view.clone(),
+                        t.live_preview_blocks.clone(),
+                    )
+                })
+            {
+                let start = buffer.start_iter();
+                buffer.place_cursor(&start);
+                view.grab_focus();
+                blocks.reposition_now();
+                let is_updated = scene == "l15-table-updated";
+                let blocks_delayed = blocks.clone();
+                let weak_win = Rc::downgrade(win);
+                let path_owned = path.clone();
+                gtk4::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(240),
+                    move || {
+                        blocks_delayed.reposition_now();
+                        let _ = blocks_delayed.activate_table_cell_by_table_index(0, 1, 1);
+                        if is_updated {
+                            blocks_delayed.trigger_table_action(
+                                crate::editor::table_editor_model::TableAction::InsertRowBelow,
+                            );
+                            let set_cell = |r: usize, c: usize, txt: &str| {
+                                let _ = blocks_delayed.activate_table_cell_by_table_index(0, r, c);
+                                if let Some(tv) = blocks_delayed.active_table_text_view() {
+                                    tv.buffer().set_text(txt);
+                                }
+                            };
+                            set_cell(2, 0, "**增量行**");
+                            set_cell(2, 1, "行内公式 $E = mc^2$ 与 `rust`");
+                            set_cell(2, 2, "320");
+                            blocks_delayed.trigger_table_action(
+                                crate::editor::table_editor_model::TableAction::Align(
+                                    crate::editor::table_editor_model::TableAlign::Center,
+                                ),
+                            );
+                            blocks_delayed.commit_and_close_table_editor(true);
+                            if let Some(w) = weak_win.upgrade() {
+                                crate::editor::live_preview_blocks_sync::refresh_edit_blocks_now(
+                                    &w,
+                                    &path_owned,
+                                );
+                            }
+                        }
+                        blocks_delayed.reposition_now();
+                    },
+                );
+            }
+        }
         _ => {}
     }
 }
