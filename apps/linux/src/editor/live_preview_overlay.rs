@@ -8,7 +8,7 @@
 use crate::editor::live_preview::{
     MASK_CALLOUT, PROTECTED_BLOCK_MASK, analyze_line_live_preview_with_math, is_line_expanded,
     is_line_in_ranges, line_has_callout_header, line_is_quote_like, line_text_without_newline,
-    runs_for_line,
+    runs_for_line, seed_list_stack_before_line,
 };
 use crate::editor::live_preview_math::{
     EditInlineMathItem, draw_inline_math_in_slot, inline_math_for_line, measure_dollar_and_baseline,
@@ -19,15 +19,12 @@ use crate::platform::list_markers::{
 };
 use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
 use crate::platform::style::{ThemeContext, palette_for_theme_with};
-use crate::platform::typography::{
-    MonotonicListStack, hr_rule_alpha, inspect_line_quote_and_indent, parse_list_line,
-};
+use crate::platform::typography::hr_rule_alpha;
 use gtk4::cairo;
 use gtk4::graphene;
 use gtk4::prelude::*;
 
 const MAX_CALLOUT_LOOKBACK_LINES: usize = 64;
-const MAX_LIST_LOOKBACK_LINES: usize = 192;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_live_preview_overlay(
@@ -359,7 +356,8 @@ fn detect_preceding_callout_block(
     false
 }
 
-/// 有界向上回溯连续列表块并运行共享单调缩进栈，计算可视区间 `[first_line..=last_line]` 每行列表嵌套层级。
+/// 复用 `live_preview::seed_list_stack_before_line`（含 `indent_cols == 0` 早停优化）回溯连续列表块，
+/// 计算可视区间 `[first_line..=last_line]` 每行列表嵌套层级。
 fn compute_visible_list_depths(
     buffer: &gtk4::TextBuffer,
     runs: &[(usize, usize, u32)],
@@ -369,39 +367,8 @@ fn compute_visible_list_depths(
 ) -> Vec<usize> {
     let visible_len = last_line.saturating_sub(first_line) + 1;
     let mut depths = vec![0usize; visible_len];
-    let min_lookback = first_line.saturating_sub(MAX_LIST_LOOKBACK_LINES);
-    let mut start_line = first_line;
-    while start_line > min_lookback {
-        let prev = start_line - 1;
-        if is_line_in_ranges(prev, owned_block_ranges) {
-            break;
-        }
-        let Some(it) = buffer.iter_at_line(prev as i32) else {
-            break;
-        };
-        let (ls, _, txt) = line_text_without_newline(buffer, &it);
-        let le = ls + txt.chars().count();
-        let line_runs = runs_for_line(runs, ls, le);
-        if line_runs
-            .iter()
-            .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
-        {
-            break;
-        }
-        if parse_list_line(&txt).is_some() {
-            start_line = prev;
-            continue;
-        }
-        let (_, indent_cols, is_blank) = inspect_line_quote_and_indent(&txt);
-        if is_blank || indent_cols > 0 {
-            start_line = prev;
-            continue;
-        }
-        break;
-    }
-
-    let mut stack = MonotonicListStack::new();
-    for line_idx in start_line..=last_line {
+    let mut stack = seed_list_stack_before_line(buffer, runs, owned_block_ranges, first_line);
+    for line_idx in first_line..=last_line {
         let owned = is_line_in_ranges(line_idx, owned_block_ranges);
         if owned {
             stack.reset();
@@ -415,9 +382,7 @@ fn compute_visible_list_depths(
         let in_protected = runs_for_line(runs, ls, le)
             .iter()
             .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0);
-        if let Some((_, depth)) = stack.feed_line(&txt, in_protected, None)
-            && line_idx >= first_line
-        {
+        if let Some((_, depth)) = stack.feed_line(&txt, in_protected, None) {
             depths[line_idx - first_line] = depth;
         }
     }

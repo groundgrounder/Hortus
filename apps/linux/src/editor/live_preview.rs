@@ -1505,24 +1505,22 @@ impl LivePreviewController {
         }
         if line_text.trim().is_empty() {
             apply_list_tag_to_line(buffer, &line_start_iter, &line_end_iter, None);
-            if let Some(ref btag) = tags.blank
-                && line_end_incl_nl.offset() > line_start_iter.offset()
-            {
-                let end_nl_off = line_end_incl_nl.offset().max(0) as usize;
-                let st = inner.state.borrow();
-                let in_protected = runs_for_line(&st.runs, line_start, end_nl_off)
-                    .iter()
-                    .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
-                    || codeblock_tag
-                        .as_ref()
-                        .is_some_and(|t| line_start_iter.has_tag(t))
-                    || frontmatter_tag
-                        .as_ref()
-                        .is_some_and(|t| line_start_iter.has_tag(t));
-                if !in_protected {
-                    buffer.apply_tag(btag, &line_start_iter, &line_end_incl_nl);
-                }
-            }
+            let end_nl_off = line_end_incl_nl.offset().max(0) as usize;
+            let st = inner.state.borrow();
+            let in_protected = is_line_in_protected_block(
+                runs_for_line(&st.runs, line_start, end_nl_off),
+                &line_start_iter,
+                codeblock_tag.as_ref(),
+                frontmatter_tag.as_ref(),
+            );
+            apply_blank_line_tag_if_needed(
+                buffer,
+                tags.blank.as_ref(),
+                &line_start_iter,
+                &line_end_incl_nl,
+                false,
+                in_protected,
+            );
             return;
         }
         let line_end = line_start + line_text.chars().count();
@@ -1675,15 +1673,12 @@ impl LivePreviewController {
                 let line_runs = &runs[run_cursor..run_end];
                 let line_math = &inline_math[math_cursor..math_end];
                 let line_text = buffer.text(&line_iter, &line_end_iter, true);
-                let in_protected = runs[run_cursor..run_end_nl]
-                    .iter()
-                    .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
-                    || codeblock_tag
-                        .as_ref()
-                        .is_some_and(|t| line_iter.has_tag(t))
-                    || frontmatter_tag
-                        .as_ref()
-                        .is_some_and(|t| line_iter.has_tag(t));
+                let in_protected = is_line_in_protected_block(
+                    &runs[run_cursor..run_end_nl],
+                    &line_iter,
+                    codeblock_tag.as_ref(),
+                    frontmatter_tag.as_ref(),
+                );
                 if line_text.trim().is_empty() {
                     let _ = list_stack.feed_line(line_text.as_str(), in_protected, None);
                     apply_list_tag_to_line(buffer, &line_iter, &line_end_iter, None);
@@ -1696,13 +1691,14 @@ impl LivePreviewController {
                         math_w_tag_pool,
                         math_vpad_tag_pool,
                     );
-                    if let Some(ref btag) = tags.blank
-                        && !expanded
-                        && !in_protected
-                        && line_end_nl_off > line_start
-                    {
-                        buffer.apply_tag(btag, &line_iter, &line_end_incl_nl);
-                    }
+                    apply_blank_line_tag_if_needed(
+                        buffer,
+                        tags.blank.as_ref(),
+                        &line_iter,
+                        &line_end_incl_nl,
+                        expanded,
+                        in_protected,
+                    );
                     if line_idx < f1 && !line_iter.forward_line() {
                         break;
                     }
@@ -1713,7 +1709,7 @@ impl LivePreviewController {
                 }
                 let list_info = list_stack.feed_line(line_text.as_str(), in_protected, None);
 
-                if !expanded {
+                let plan = if !expanded {
                     tags.clear_range(
                         buffer,
                         &line_iter,
@@ -1723,8 +1719,7 @@ impl LivePreviewController {
                         math_w_tag_pool,
                         math_vpad_tag_pool,
                     );
-                    let plan = if run_end > run_cursor || list_info.is_some() || !line_math.is_empty()
-                    {
+                    if run_end > run_cursor || list_info.is_some() || !line_math.is_empty() {
                         let p = analyze_line_live_preview_with_math(
                             line_start,
                             line_text.as_str(),
@@ -1766,64 +1761,36 @@ impl LivePreviewController {
                         Some(p)
                     } else {
                         None
-                    };
-                    if let Some(ref view) = view_opt {
-                        let list_params = list_info.and_then(|(parsed, depth)| {
-                            compute_edit_list_tag_params(
-                                view,
-                                font_size,
-                                col_w,
-                                line_start,
-                                line_text.as_str(),
-                                &parsed,
-                                depth,
-                                line_runs,
-                                false,
-                                plan.as_ref(),
-                                prefix_width_cache,
-                                max_cached_prefix_w,
-                            )
-                        });
-                        let list_tag = list_params
-                            .and_then(|p| get_or_create_list_tag(buffer, list_tag_pool, p));
-                        apply_list_tag_to_line(
-                            buffer,
-                            &line_iter,
-                            &line_end_iter,
-                            list_tag.as_ref(),
-                        );
                     }
-                } else if let Some(ref view) = view_opt {
-                    let list_params = list_info.and_then(|(parsed, depth)| {
-                        compute_edit_list_tag_params(
-                            view,
-                            font_size,
-                            col_w,
-                            line_start,
-                            line_text.as_str(),
-                            &parsed,
-                            depth,
-                            line_runs,
-                            true,
-                            None,
-                            prefix_width_cache,
-                            max_cached_prefix_w,
-                        )
-                    });
-                    let list_tag =
-                        list_params.and_then(|p| get_or_create_list_tag(buffer, list_tag_pool, p));
-                    apply_list_tag_to_line(buffer, &line_iter, &line_end_iter, list_tag.as_ref());
+                } else {
+                    None
+                };
+                if let Some(ref view) = view_opt {
+                    apply_edit_list_hang_tag(
+                        view,
+                        buffer,
+                        &line_iter,
+                        &line_end_iter,
+                        font_size,
+                        col_w,
+                        line_start,
+                        line_text.as_str(),
+                        list_info,
+                        line_runs,
+                        expanded,
+                        plan.as_ref(),
+                        list_tag_pool,
+                        prefix_width_cache,
+                        max_cached_prefix_w,
+                    );
                 }
             } else {
-                let in_protected = runs[run_cursor..run_end_nl]
-                    .iter()
-                    .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
-                    || codeblock_tag
-                        .as_ref()
-                        .is_some_and(|t| line_iter.has_tag(t))
-                    || frontmatter_tag
-                        .as_ref()
-                        .is_some_and(|t| line_iter.has_tag(t));
+                let in_protected = is_line_in_protected_block(
+                    &runs[run_cursor..run_end_nl],
+                    &line_iter,
+                    codeblock_tag.as_ref(),
+                    frontmatter_tag.as_ref(),
+                );
                 let _ = list_stack.feed_line("", in_protected, None);
                 apply_list_tag_to_line(buffer, &line_iter, &line_end_iter, None);
                 tags.clear_range(
@@ -1835,13 +1802,14 @@ impl LivePreviewController {
                     math_w_tag_pool,
                     math_vpad_tag_pool,
                 );
-                if let Some(ref btag) = tags.blank
-                    && !expanded
-                    && !in_protected
-                    && line_end_nl_off > line_start
-                {
-                    buffer.apply_tag(btag, &line_iter, &line_end_incl_nl);
-                }
+                apply_blank_line_tag_if_needed(
+                    buffer,
+                    tags.blank.as_ref(),
+                    &line_iter,
+                    &line_end_incl_nl,
+                    expanded,
+                    in_protected,
+                );
             }
 
             if line_idx < f1 && !line_iter.forward_line() {
@@ -1978,25 +1946,23 @@ impl LivePreviewController {
                 } else {
                     None
                 };
-                let list_params = list_info.and_then(|(parsed, depth)| {
-                    compute_edit_list_tag_params(
-                        &view,
-                        font_size,
-                        col_w,
-                        line_start,
-                        line_text.as_str(),
-                        &parsed,
-                        depth,
-                        line_runs,
-                        expanded,
-                        plan.as_ref(),
-                        prefix_width_cache,
-                        max_cached_prefix_w,
-                    )
-                });
-                let list_tag =
-                    list_params.and_then(|p| get_or_create_list_tag(buffer, list_tag_pool, p));
-                apply_list_tag_to_line(buffer, &line_iter, &line_end_iter, list_tag.as_ref());
+                apply_edit_list_hang_tag(
+                    &view,
+                    buffer,
+                    &line_iter,
+                    &line_end_iter,
+                    font_size,
+                    col_w,
+                    line_start,
+                    line_text.as_str(),
+                    list_info,
+                    line_runs,
+                    expanded,
+                    plan.as_ref(),
+                    list_tag_pool,
+                    prefix_width_cache,
+                    max_cached_prefix_w,
+                );
             } else {
                 let _ = list_stack.feed_line("", false, None);
                 apply_list_tag_to_line(buffer, &line_iter, &line_end_iter, None);
@@ -2084,7 +2050,7 @@ impl LivePreviewController {
         } else {
             parse_list_line(&line_text)
         };
-        let list_params = parsed_opt.and_then(|parsed| {
+        let list_info = parsed_opt.map(|parsed| {
             let depth = compute_edit_list_depth_at_line(
                 buffer,
                 runs,
@@ -2092,36 +2058,106 @@ impl LivePreviewController {
                 line_idx,
                 &parsed,
             );
-            let owned_plan;
-            let plan_ref = if expanded {
-                None
-            } else if let Some(hint) = plan_hint {
-                Some(hint)
-            } else {
-                owned_plan = analyze_line_live_preview(line_start, &line_text, line_runs);
-                Some(&owned_plan)
-            };
-            compute_edit_list_tag_params(
-                &view,
-                font_size,
-                col_w,
-                line_start,
-                &line_text,
-                &parsed,
-                depth,
-                line_runs,
-                expanded,
-                plan_ref,
-                prefix_width_cache,
-                max_cached_prefix_w,
-            )
+            (parsed, depth)
         });
-        let list_tag = list_params.and_then(|p| get_or_create_list_tag(buffer, list_tag_pool, p));
-        apply_list_tag_to_line(buffer, &line_start_iter, &line_end_iter, list_tag.as_ref());
+        let owned_plan;
+        let plan_ref = if expanded || list_info.is_none() {
+            None
+        } else if let Some(hint) = plan_hint {
+            Some(hint)
+        } else {
+            owned_plan = analyze_line_live_preview(line_start, &line_text, line_runs);
+            Some(&owned_plan)
+        };
+        apply_edit_list_hang_tag(
+            &view,
+            buffer,
+            &line_start_iter,
+            &line_end_iter,
+            font_size,
+            col_w,
+            line_start,
+            &line_text,
+            list_info,
+            line_runs,
+            expanded,
+            plan_ref,
+            list_tag_pool,
+            prefix_width_cache,
+            max_cached_prefix_w,
+        );
     }
 }
 
-fn seed_list_stack_before_line(
+fn is_line_in_protected_block(
+    line_runs: &[(usize, usize, u32)],
+    line_iter: &gtk4::TextIter,
+    codeblock_tag: Option<&gtk4::TextTag>,
+    frontmatter_tag: Option<&gtk4::TextTag>,
+) -> bool {
+    line_runs
+        .iter()
+        .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
+        || codeblock_tag.is_some_and(|t| line_iter.has_tag(t))
+        || frontmatter_tag.is_some_and(|t| line_iter.has_tag(t))
+}
+
+fn apply_blank_line_tag_if_needed(
+    buffer: &gtk4::TextBuffer,
+    blank_tag: Option<&gtk4::TextTag>,
+    line_start_iter: &gtk4::TextIter,
+    line_end_incl_nl: &gtk4::TextIter,
+    expanded: bool,
+    in_protected: bool,
+) {
+    if let Some(btag) = blank_tag
+        && !expanded
+        && !in_protected
+        && line_end_incl_nl.offset() > line_start_iter.offset()
+    {
+        buffer.apply_tag(btag, line_start_iter, line_end_incl_nl);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_edit_list_hang_tag(
+    view: &gtk4::TextView,
+    buffer: &gtk4::TextBuffer,
+    line_start_iter: &gtk4::TextIter,
+    line_end_iter: &gtk4::TextIter,
+    font_size: f64,
+    col_w: i32,
+    line_start: usize,
+    line_text: &str,
+    list_info: Option<(ParsedListLine, usize)>,
+    line_runs: &[(usize, usize, u32)],
+    expanded: bool,
+    plan: Option<&LinePreviewPlan>,
+    list_tag_pool: &mut HashMap<(i32, i32, i32), gtk4::TextTag>,
+    prefix_width_cache: &mut PrefixWidthCache,
+    max_cached_prefix_w: &mut i32,
+) {
+    let list_params = list_info.and_then(|(parsed, depth)| {
+        compute_edit_list_tag_params(
+            view,
+            font_size,
+            col_w,
+            line_start,
+            line_text,
+            &parsed,
+            depth,
+            line_runs,
+            expanded,
+            plan,
+            prefix_width_cache,
+            max_cached_prefix_w,
+        )
+    });
+    let list_tag = list_params.and_then(|p| get_or_create_list_tag(buffer, list_tag_pool, p));
+    apply_list_tag_to_line(buffer, line_start_iter, line_end_iter, list_tag.as_ref());
+}
+
+pub(crate) fn seed_list_stack_before_line(
     buffer: &gtk4::TextBuffer,
     runs: &[(usize, usize, u32)],
     owned_block_ranges: &[(usize, usize)],
