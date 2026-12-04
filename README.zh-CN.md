@@ -16,8 +16,8 @@ Hortus 是一款跨平台原生 Markdown 知识库应用，面向阅读、AI Age
 | 打开笔记 | 直接进编辑器 | 默认进居中阅读视图；`⌘E` / `Ctrl+E` 切编辑 |
 | 运行 Agent | 外开终端或装插件 | 库根目录内置终端、多配置档启动、内置 `hortus` CLI |
 | 改动兜底 | 手动 Git 提交 | 启动前自动全库快照；支持按块、单文件、整场回滚 |
-| 大幅 Mermaid 图 | 整体缩成小字或横滚 | Rust 统一排版 6 大图型，各端正文字号原生绘制 |
-| 运行占用 | 自带浏览器内核 | 四端原生界面共享一套 Rust 内核；macOS 占 22.1 MiB、单进程 |
+| 大幅 Mermaid 图 | 整体缩成小字或横滚 | 22 类原生 Mermaid 图型，文字清晰可读 |
+| 运行占用 | 自带浏览器内核 | 四端原生界面共享一套 Rust 内核，零 WebView |
 | 笔记目录 | 混入应用状态配置 | 只放用户文件；设置集中存于 `~/.config/hortus` |
 
 ## 阅读视图
@@ -50,15 +50,16 @@ Hortus 是一款跨平台原生 Markdown 知识库应用，面向阅读、AI Age
   <img alt="Hortus 原生渲染 Mermaid 流程图，展示正交折线、菱形判断、边标签" src="docs/images/flowchart-light.png" width="800">
 </picture>
 
-- 6 大主流图型在 Rust 内核统一解析排版，各端原生矢量绘制，零 WebView：
-  - **思维导图 / 树形流程图**：超宽时排成均衡多栏并维持正文字号，点击分支可折叠并持久记住。
-  - **一般流程图**：正交圆角走线，支持分支、汇合、回路、长链、多根、节点形状、边标签、`classDef`、顶层子图、`~~~` 隐形排序边。
-  - **时序图（`sequenceDiagram`）**：角色对象、控制块、便签、激活条、长图底部镜像表头。
-  - **状态图（`stateDiagram-v2` / `stateDiagram`）**：起止状态、复合状态、并发区域、fork/join、choice、便签、双向或自环转换。
-  - **类图（`classDiagram`）**：三段式 UML 卡片、泛型、构造型、可见性标记、`namespace` 分组、8 类关系及基数。
-  - **实体关系图（`erDiagram`）**：三列属性、`PK`/`FK`/`UK` 徽标、完整 Crow's Foot 鸦脚基数、自关联。
-- 暂不支持的图型（如 `gantt`、`pie`）保持显示源码。
-- 点击节点内 `[[双链]]` 直接跳转；`⌘` 点击定位源码不重排；专注模式（`⇧⌘D`）提供 25%–400% 矢量缩放、平移、小地图、节点搜索。
+Hortus 用 Rust 为 22 类原生 Mermaid 图型排版，四端与命令行共用同一套布局。
+
+- **基础图型**包括 `mindmap`、`flowchart`、`sequenceDiagram`、`stateDiagram`、`classDiagram` 和 `erDiagram`。
+- **数据图**包括 `pie`、`quadrantChart`、`xychart-beta`、`radar-beta`、`sankey-beta`、`treemap-beta` 和 `packet-beta`。
+- **计划图**包括 `timeline`、`gantt`、`gitGraph`、`journey` 和 `kanban`。
+- **系统图**包括 `block-beta`、`requirementDiagram`、`architecture-beta` 和 C4 系列（`C4Context`、`C4Container`、`C4Component`、`C4Dynamic`、`C4Deployment`）。
+
+思维导图与树形流程图按正文字号分栏，并记住分支的折叠状态。流程图支持最多八层嵌套 `subgraph`、跨子图边界连线，以及 Mermaid v11 的 `@{ shape, label }` 节点形状语法。全部 22 类图型都支持 YAML Frontmatter（`title` 和 `config`）。遇到 `zenuml` 等暂未支持的图型时显示源码。
+
+- 点击节点内的 `[[双链]]` 可跳转，按住 `⌘` 点击可定位源码。专注模式（macOS 上为 `⇧⌘D`）支持 25%–400% 矢量缩放、平移、小地图和节点搜索，macOS 与 Linux 上的悬浮工具栏会自动隐藏。
 - 任意图表均可从已排版场景直出 **SVG**、**2× PNG**、**矢量 PDF**。
 
 ## 内置终端
@@ -102,16 +103,20 @@ Hortus 是一款跨平台原生 Markdown 知识库应用，面向阅读、AI Age
 
 ## 原生编辑
 
-- 按 `⌘E` / `Ctrl+E` 进入样式化源码编辑，支持块级实时预览、`[[` 双链补全、列表续写。
+- 在 macOS 和 Linux 上按 `⌘E` / `Ctrl+E` 进入实时预览（Live Preview）编辑。编辑哪一行，就展开哪一行的 Markdown 源码。行内与块级公式、图片、Mermaid 图卡和笔记嵌入原位呈现，YAML Frontmatter 收为一行。
+- 表格可直接在单元格内编辑。Linux 上可点击代码块原位编辑。
+- 阅读与编辑使用相同排版，切换时保留当前屏幕位置。编辑时也支持 `[[` 双链补全与列表续写。
 - 重命名单篇笔记或整个文件夹自动批量更新库内双链；原子保存完整保留文件元数据。
 - 设置窗口双向读写 `~/.config/hortus/config.toml`，完整保留手动注释。
 
 ## 四端原生
 
-- **macOS**：AppKit / SwiftUI 多窗口工作区，支持自由停靠工具标签，支持简中、英文并跟随系统深浅外观。
-- **Linux**：GTK4 / libadwaita / VTE4 原生桌面工作区，支持自由停靠标签、Portal 文件对话框、`fcitx5` 输入法。
-- **Android**：Jetpack Compose 原生应用，直接打开外部同步工具维护的本地目录，支持阅读、编辑、内嵌、知识图谱、6 大 Mermaid 图型，零 `INTERNET` 权限。
-- **iOS / iPadOS**：SwiftUI 原生应用，复用 Apple Core Text / Core Graphics 渲染层，支持本地阅读、编辑、内嵌、公式、6 大 Mermaid 图型、SVG 导出。
+四端原生应用支持相同的 22 类 Mermaid 图型。
+
+- **macOS** 用 AppKit 和 SwiftUI 提供多窗口工作区，支持工具标签停靠、实时预览和表格格内编辑。界面跟随系统外观，支持简体中文与英文。
+- **Linux** 用 GTK4、libadwaita 和 VTE4 提供桌面工作区，支持标签停靠、Portal 文件对话框和 `fcitx5` 输入法。实时预览支持表格与代码块原位编辑。
+- **Android** 用 Jetpack Compose 打开本地同步文件夹，支持阅读、编辑、内嵌和知识导航。应用零 `INTERNET` 权限。
+- **iOS / iPadOS** 用 SwiftUI、Core Text 和 Core Graphics 提供本地阅读、编辑、内嵌、LaTeX 公式和直接导出 SVG。
 
 ## 实测数据
 
@@ -140,9 +145,9 @@ Hortus 是一款跨平台原生 Markdown 知识库应用，面向阅读、AI Age
 
 ### macOS
 
-需要 **macOS 26.0 或更高版本、Apple 芯片 Mac**。1.0.0 采用 ad-hoc 签名。
+需要 **macOS 26.0 或更高版本、Apple 芯片 Mac**。DMG 采用 ad-hoc 签名。
 
-1. 从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.0.0-arm64.dmg`，拖入“应用程序”。
+1. 从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.1.0-arm64.dmg`，拖入“应用程序”。
 2. 首次打开任选以下方式放行：
 
 **系统设置：** 被系统拦截后点 **完成**，打开 **系统设置 → 隐私安全**，点 **仍要打开**。
@@ -154,7 +159,7 @@ xattr -dr com.apple.quarantine /Applications/Hortus.app
 open /Applications/Hortus.app
 ```
 
-内置终端访问“文稿”等受保护目录时系统会弹出授权提示；应用更新后按需在系统设置重新授权即可。独立 CLI 包为 `hortus-cli-1.0.0-arm64.tar.gz`。
+内置终端访问“文稿”等受保护目录时系统会弹出授权提示；应用更新后按需在系统设置重新授权即可。独立 CLI 包为 `hortus-cli-1.1.0-arm64.tar.gz`。
 
 ### Linux
 
@@ -162,26 +167,26 @@ open /Applications/Hortus.app
 
 - **Nix flake：** `nix profile add github:groundgrounder/Hortus`
 - **从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载安装包：**
-  - Debian / Ubuntu：`hortus-linux_1.0.0_amd64.deb`
-  - Fedora / RHEL：`hortus-linux-1.0.0-1.x86_64.rpm`
-  - 桌面端便携包：`hortus-linux-1.0.0-x86_64-linux.tar.gz`
-  - 独立 CLI 包：`hortus-cli-1.0.0-x86_64-linux.tar.gz`
+  - Debian / Ubuntu — `hortus-linux_1.1.0_amd64.deb`
+  - Fedora / RHEL — `hortus-linux-1.1.0-1.x86_64.rpm`
+  - 桌面端便携包 — `hortus-linux-1.1.0-x86_64-linux.tar.gz`
+  - 独立 CLI 包 — `hortus-cli-1.1.0-x86_64-linux.tar.gz`
 
 ### Android
 
-从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.0.0-android-arm64.apk`（Android 10+ / API 29+，`arm64-v8a`）。授权目录访问后即可打开本地笔记库，应用零 `INTERNET` 权限。
+从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.1.0-android-arm64.apk`（Android 10+ / API 29+，`arm64-v8a`）。授权目录访问后即可打开本地笔记库，应用零 `INTERNET` 权限。
 
 ### iOS
 
-从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.0.0-ios-unsigned.ipa`（iOS / iPadOS 18.0+，`arm64`），通过 AltStore、SideStore 或 Sideloadly 用个人 Apple ID 签名安装。
+从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.1.0-ios-arm64-unsigned.ipa`（iOS / iPadOS 18.0+，`arm64`），通过 AltStore、SideStore 或 Sideloadly 用个人 Apple ID 签名安装。
 
 ## 架构
 
-共享 Rust 工作区（`crates/`）负责目录监听、文件管理、Markdown 语义、内嵌、知识图谱、6 大 Mermaid 图型排版、RaTeX 公式、全文搜索、会话快照、配置管理、离线只读 CLI / MCP 服务。四大原生端（`apps/macos/`、`apps/linux/`、`apps/android/`、`apps/ios/`）直接基于各自系统框架绘制，零 WebView。下图由 Hortus 1.0.0 自己用 `hortus mermaid render` 生成。
+共享 Rust 工作区（`crates/`）负责目录监听、文件管理、Markdown、内嵌、链接与标签索引、22 类 Mermaid 图型排版、RaTeX 公式、全文搜索、会话快照、配置与离线 CLI 和 MCP 查询。四个原生应用（`apps/macos/`、`apps/linux/`、`apps/android/`、`apps/ios/`）直接用各自的系统框架绘制，零 WebView。下图由 Hortus 用 `hortus mermaid render` 生成。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-zh-dark.png">
-  <img alt="Hortus 1.0.0 架构：共享 Rust 内核支撑四大原生客户端" src="docs/images/architecture-zh-light.png" width="700">
+  <img alt="Hortus 的四个原生应用共享同一套 Rust 内核" src="docs/images/architecture-zh-light.png" width="700">
 </picture>
 
 <details>
@@ -189,7 +194,7 @@ open /Applications/Hortus.app
 
 ```mermaid
 flowchart TD
-  app[Hortus 1.0.0]
+  app[Hortus]
   core[Rust 内核]
   clients[四大原生端]
   app --> core
@@ -197,7 +202,7 @@ flowchart TD
   vault[笔记库：扫描、监听、文件管理、原子保存]
   doc[文档：Markdown 语义、完整内嵌]
   links[知识图谱：双链、反链、标签、重命名改链]
-  diagram[图引擎：6 大 Mermaid 图型、图内双链、导出]
+  diagram[图引擎：22 类 Mermaid 图型、图内双链、SVG/PNG/PDF 导出]
   math[公式：基于 RaTeX 的原生 LaTeX]
   search[全文搜索、快速打开]
   history[会话历史：快照、diff、回滚]

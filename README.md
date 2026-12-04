@@ -16,8 +16,8 @@ Most note apps focus on typing. When AI agents draft or reorganize your notes, m
 | Opening a note | Opens in an editor | Opens in a centered reading view; `⌘E` / `Ctrl+E` enters editing |
 | Running an agent | External window or plugin | Built-in terminal tabs at the vault root, multi-profile launch, bundled `hortus` CLI |
 | Safety net | Manual Git commits | Automatic full-vault snapshot before launch; review diffs, roll back by hunk, file, or session |
-| Large Mermaid diagrams | Shrunk down or scrolled sideways | Six native diagram types laid out in Rust, drawn natively at readable body size |
-| Runtime footprint | Bundled browser engine | Native UIs on one Rust core; 22.1 MiB installed on macOS, 1 native process |
+| Large Mermaid diagrams | Shrunk down or scrolled sideways | 22 native Mermaid diagram types at readable text sizes |
+| Runtime footprint | Bundled browser engine | Native interfaces share one Rust core and use no WebView |
 | Notes folder | Mixed with app state | Holds only your files; settings live in `~/.config/hortus` |
 
 ## Reading view
@@ -50,15 +50,16 @@ Most note apps focus on typing. When AI agents draft or reorganize your notes, m
   <img alt="Hortus native Mermaid flowchart rendering with orthogonal edge routing, diamond decisions, edge labels" src="docs/images/flowchart-light.png" width="800">
 </picture>
 
-- Six diagram types parse in Rust, lay out identically across all platforms, draw natively with zero WebView:
-  - **Mindmap / tree flowchart:** responsive balanced columns at body text size with persisted branch folding.
-  - **General flowchart:** orthogonal routing for branches, merges, loops, long chains, multi-root graphs, node shapes, edge labels, `classDef` styles, top-level subgraphs, `~~~` ordering links.
-  - **Sequence (`sequenceDiagram`):** participants, control blocks, notes, activations, mirrored bottom headers on tall diagrams.
-  - **State (`stateDiagram-v2` / `stateDiagram`):** start/end states, composite states, concurrent regions, fork/join, choice, notes, bidirectional or self-loop transitions.
-  - **Class (`classDiagram`):** three-section UML cards, generics, stereotypes, visibility markers, `namespace` containers, all 8 relation types with cardinalities.
-  - **Entity-relationship (`erDiagram`):** typed three-column attributes with `PK`/`FK`/`UK` badges, full Crow's Foot cardinalities, self-relations.
-- Unsupported diagram types (such as `gantt` or `pie`) remain visible as source.
-- Click `[[wikilinks]]` inside diagram nodes to jump directly; `⌘-click` locates source without relayout; Focus Mode (`⇧⌘D`) gives 25%–400% vector zoom, pan, minimap, node search.
+Hortus lays out 22 native Mermaid diagram types in Rust, with the same layout across all four apps and the CLI.
+
+- **Core diagrams** include `mindmap`, `flowchart`, `sequenceDiagram`, `stateDiagram`, `classDiagram`, and `erDiagram`.
+- **Data diagrams** include `pie`, `quadrantChart`, `xychart-beta`, `radar-beta`, `sankey-beta`, `treemap-beta`, and `packet-beta`.
+- **Planning diagrams** include `timeline`, `gantt`, `gitGraph`, `journey`, and `kanban`.
+- **System diagrams** include `block-beta`, `requirementDiagram`, `architecture-beta`, and the C4 family (`C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`).
+
+Mindmaps and tree-shaped flowcharts wrap into columns at body text size and remember folded branches. Flowcharts support up to eight levels of nested `subgraph` blocks, links across their boundaries, and Mermaid v11 node shapes via `@{ shape, label }`. All 22 types accept YAML frontmatter (`title` and `config`). Unsupported types such as `zenuml` remain visible as source.
+
+- Click `[[wikilinks]]` in diagram nodes to follow them or `⌘-click` to locate the source. Focus Mode (`⇧⌘D` on macOS) offers 25%–400% vector zoom, pan, a minimap, and node search. Its floating toolbar auto-hides on macOS and Linux.
 - Export any laid-out diagram directly to **SVG**, **2× PNG**, or **vector PDF**.
 
 ## Built-in terminal
@@ -102,16 +103,20 @@ Connect any MCP-compatible agent over stdio:
 
 ## Native editing
 
-- Switch to styled source editing with `⌘E` / `Ctrl+E`, including inline block previews, `[[` wikilink completion, list continuation.
+- On macOS and Linux, press `⌘E` / `Ctrl+E` to edit with Live Preview. Markdown source expands on the line you edit. Inline and display formulas, images, Mermaid cards, and embeds render in place, and YAML frontmatter fits on one line.
+- Edit directly in native table cells. On Linux, click a code block to edit it in place.
+- Reading and editing share the same typography and keep your place on screen when you switch modes. Editing also supports `[[` wikilink completion and list continuation.
 - Rename single notes or folders with vault-wide link updates; atomic saving preserves file metadata.
 - Settings sync two-way with `~/.config/hortus/config.toml` while keeping your comments intact.
 
 ## Platforms
 
-- **macOS:** AppKit / SwiftUI multi-window workspace with dockable tool tabs, following system appearance in English or Simplified Chinese.
-- **Linux:** Native GTK4 / libadwaita / VTE4 workspace with dockable tabs, portal file dialogs, `fcitx5` input support.
-- **Android:** Native Jetpack Compose app opening local synced folders for reading, editing, embeds, knowledge navigation, all six Mermaid types, zero `INTERNET` permission.
-- **iOS / iPadOS:** Native SwiftUI app sharing the Apple Core Text / Core Graphics layer for local reading, editing, embeds, LaTeX math, all six Mermaid types, direct SVG export.
+All four native apps support the same 22 Mermaid diagram types.
+
+- **macOS** uses AppKit and SwiftUI for a multi-window workspace with dockable tool tabs, Live Preview, and editable table cells. It follows system appearance and supports English and Simplified Chinese.
+- **Linux** uses GTK4, libadwaita, and VTE4 with dockable tabs, portal file dialogs, and `fcitx5` input. Live Preview includes in-place editing for tables and code blocks.
+- **Android** uses Jetpack Compose to open local synced folders for reading, editing, embeds, and knowledge navigation. It requests no `INTERNET` permission.
+- **iOS / iPadOS** uses SwiftUI with Core Text and Core Graphics for local reading, editing, embeds, LaTeX math, and direct SVG export.
 
 ## Performance
 
@@ -140,9 +145,9 @@ Measured on the original [CC0 demo vault](fixtures/demo-vault/README.md); each n
 
 ### macOS
 
-Requires **macOS 26.0 or later on Apple Silicon**. Release 1.0.0 uses ad-hoc signing.
+Requires **macOS 26.0 or later on Apple Silicon**. The DMG is signed ad hoc.
 
-1. Download `Hortus-1.0.0-arm64.dmg` from [Releases](https://github.com/groundgrounder/Hortus/releases), then drag Hortus into Applications.
+1. Download `Hortus-1.1.0-arm64.dmg` from [Releases](https://github.com/groundgrounder/Hortus/releases), then drag Hortus into Applications.
 2. Approve the first launch using either method:
 
 **System Settings:** After the blocked attempt, click **Done**, open **System Settings → Privacy & Security**, click **Open Anyway**.
@@ -154,7 +159,7 @@ xattr -dr com.apple.quarantine /Applications/Hortus.app
 open /Applications/Hortus.app
 ```
 
-When a terminal session opens protected folders such as Documents, macOS prompts once for folder permission; after an update, re-approve in **Privacy & Security → Files & Folders** if needed. Standalone CLI downloads as `hortus-cli-1.0.0-arm64.tar.gz`.
+When a terminal session opens protected folders such as Documents, macOS prompts once for folder permission; after an update, re-approve in **Privacy & Security → Files & Folders** if needed. Standalone CLI downloads as `hortus-cli-1.1.0-arm64.tar.gz`.
 
 ### Linux
 
@@ -162,26 +167,26 @@ Requires **GTK4 ≥ 4.16**, **libadwaita ≥ 1.6**, **VTE4 ≥ 0.76** on `x86_64
 
 - **Nix flake:** `nix profile add github:groundgrounder/Hortus`
 - **Packages from [Releases](https://github.com/groundgrounder/Hortus/releases):**
-  - Debian / Ubuntu: `hortus-linux_1.0.0_amd64.deb`
-  - Fedora / RHEL: `hortus-linux-1.0.0-1.x86_64.rpm`
-  - Portable desktop tarball: `hortus-linux-1.0.0-x86_64-linux.tar.gz`
-  - Standalone CLI tarball: `hortus-cli-1.0.0-x86_64-linux.tar.gz`
+  - Debian / Ubuntu — `hortus-linux_1.1.0_amd64.deb`
+  - Fedora / RHEL — `hortus-linux-1.1.0-1.x86_64.rpm`
+  - Portable desktop tarball — `hortus-linux-1.1.0-x86_64-linux.tar.gz`
+  - Standalone CLI tarball — `hortus-cli-1.1.0-x86_64-linux.tar.gz`
 
 ### Android
 
-Download `Hortus-1.0.0-android-arm64.apk` from [Releases](https://github.com/groundgrounder/Hortus/releases) on Android 10+ (`arm64-v8a`, API 29+). Grant folder access to open a local vault synced via your external sync tool; the APK requests zero `INTERNET` permission.
+Download `Hortus-1.1.0-android-arm64.apk` from [Releases](https://github.com/groundgrounder/Hortus/releases) on Android 10+ (`arm64-v8a`, API 29+). Grant folder access to open a local vault synced via your external sync tool; the APK requests zero `INTERNET` permission.
 
 ### iOS
 
-Download `Hortus-1.0.0-ios-unsigned.ipa` from [Releases](https://github.com/groundgrounder/Hortus/releases) (iOS / iPadOS 18.0+, `arm64`). Sign with your own Apple ID via AltStore, SideStore, or Sideloadly.
+Download `Hortus-1.1.0-ios-arm64-unsigned.ipa` from [Releases](https://github.com/groundgrounder/Hortus/releases) (iOS / iPadOS 18.0+, `arm64`). Sign with your own Apple ID via AltStore, SideStore, or Sideloadly.
 
 ## Architecture
 
-One Rust workspace (`crates/`) owns vault watching, file operations, Markdown semantics, embeds, link/tag indexing, native Mermaid layout, RaTeX math, full-text search, snapshots, configuration, offline CLI / MCP queries. Four native apps (`apps/macos/`, `apps/linux/`, `apps/android/`, `apps/ios/`) draw directly on system toolkits with zero WebView. The diagram below was laid out by Hortus 1.0.0 itself via `hortus mermaid render`.
+One Rust workspace (`crates/`) handles vault watching, file operations, Markdown, embeds, link and tag indexing, layout for 22 Mermaid diagram types, RaTeX math, full-text search, snapshots, configuration, and offline CLI and MCP queries. Four native apps (`apps/macos/`, `apps/linux/`, `apps/android/`, `apps/ios/`) draw directly with system toolkits and use no WebView. Hortus rendered the diagram below with `hortus mermaid render`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.png">
-  <img alt="Hortus 1.0.0 architecture: one shared Rust core feeding four native apps" src="docs/images/architecture-light.png" width="700">
+  <img alt="One shared Rust core feeds four native Hortus apps" src="docs/images/architecture-light.png" width="700">
 </picture>
 
 <details>
@@ -189,7 +194,7 @@ One Rust workspace (`crates/`) owns vault watching, file operations, Markdown se
 
 ```mermaid
 flowchart TD
-  app[Hortus 1.0.0]
+  app[Hortus]
   core[Rust core]
   clients[Native apps]
   app --> core
@@ -197,7 +202,7 @@ flowchart TD
   vault[Vault: scan, watch, file ops, atomic save]
   doc[Documents: Markdown semantics, embeds]
   links[Links: wikilinks, backlinks, tags, rename]
-  diagram[Diagrams: 6 Mermaid types, links, SVG/PNG/PDF]
+  diagram[Diagrams: 22 Mermaid types, links, SVG/PNG/PDF]
   math[Math: native LaTeX via RaTeX]
   search[Search, Quick Open]
   history[History: snapshots, diff, rollback]
