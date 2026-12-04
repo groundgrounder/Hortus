@@ -6,7 +6,7 @@
 
 ## 支持图型
 
-支持 17 大主流 Mermaid 图型：
+支持 22 大主流 Mermaid 图型：
 
 - **mindmap / 树形 flowchart**：单根单上级树按正文宽度自动排为经典布局或响应式多栏，支持分支折叠记忆。
 - **一般 flowchart / graph**：支持 `TB`/`TD`/`BT`/`LR`/`RL`、常见节点形状、多种连线（`-->`、`---`、`-.->`、`==>`、`~~~` 隐形排序边）、边标签、顶层 `subgraph`、`classDef` / `style` 样式；嵌套 subgraph 返回 `UnsupportedConstruct`。
@@ -25,8 +25,13 @@
 - **radar-beta / radar**：支持标题、单/多行 `axis`、位置与键值映射 `curve`、`min`/`max`/`ticks`/`showLegend`/`graticule`（多边形或圆形网格），多系列半透明叠加并防维度标签重叠。
 - **sankey-beta / sankey**：支持标题与 RFC-4180 CSV 流向边（含双引号与转义双引号）、迭代拓扑分层与环检测，绘制按总流量比例定高的节点竖条与三次贝塞尔顺滑流带。
 - **treemap-beta / treemap**：支持标题与缩进嵌套分组/叶子树，采用 Squarified Treemap 近正方形切分与同色系低饱和叶子块，按块面积自适应展示名称与数值占比。
+- **packet-beta / packet**：支持标题、显式位段、单比特与 `+bits` 增量位宽，以经典 32-bit/行位段网格配合自适应刻度标尺呈现，窄宽自动收缩至 16-bit/8-bit/行。
+- **block-beta / block**：支持 `columns` 网格列数、多种语义形状、跨列 `:span`、`space` 占位、嵌套 `block ... end` 分组与块间带标签连线，窄宽自动折列。
+- **requirementDiagram**：支持 6 类需求块与 `element` 块、语义风险徽章及 7 类需求追踪关系，采用分层卡片与正交圆角胶囊连线。
+- **architecture-beta / architecture**：支持嵌套 `group`、`service`、`junction`、纯矢量几何图标与 `L`/`R`/`T`/`B` 四向端口连线，窄宽自动纵向堆叠分组。
+- **C4Context 族**：统一支持 `C4Context`、`C4Container`、`C4Component`、`C4Dynamic`、`C4Deployment`，覆盖人物/系统/容器/组件与外部灰色区分、边界虚线容器、`[tech]` 胶囊与关系连线。
 
-暂不支持的图型（如 `packet-beta`、`C4Context`）返回 `Unsupported`；语法错误返回带 UTF-8 字节范围的 `Syntax`。
+暂不支持的图型（如 `zenuml`）返回 `Unsupported`；语法错误返回带 UTF-8 字节范围的 `Syntax`。
 
 ## Rust API
 
@@ -44,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- 通用多图型入口为 `parse_diagram` / `parse_diagram_at`、`MermaidBlock::parse_diagram`，返回 `Diagram::Tree`、`Graph`、`Sequence`、`State`、`Class`、`Er`、`Pie`、`Timeline`、`Quadrant`、`Gantt`、`GitGraph`、`XyChart`、`Journey`、`Kanban`、`Radar`、`Sankey`、`Treemap`，分别交给 `layout()`、`layout_graph()`、`layout_sequence()`、`layout_state()`、`layout_class()`、`layout_er()`、`layout_pie()`、`layout_timeline()`、`layout_quadrant()`、`layout_gantt()`、`layout_git_graph()`、`layout_xy_chart()`、`layout_journey()`、`layout_kanban()`、`layout_radar()`、`layout_sankey()`、`layout_treemap()`。
+- 通用多图型入口为 `parse_diagram` / `parse_diagram_at`、`MermaidBlock::parse_diagram`，返回 `Diagram::Tree`、`Graph`、`Sequence`、`State`、`Class`、`Er`、`Pie`、`Timeline`、`Quadrant`、`Gantt`、`GitGraph`、`XyChart`、`Journey`、`Kanban`、`Radar`、`Sankey`、`Treemap`、`Packet`、`Block`、`Requirement`、`Architecture`、`C4`，分别交给 `layout()`、`layout_graph()`、`layout_sequence()`、`layout_state()`、`layout_class()`、`layout_er()`、`layout_pie()`、`layout_timeline()`、`layout_quadrant()`、`layout_gantt()`、`layout_git_graph()`、`layout_xy_chart()`、`layout_journey()`、`layout_kanban()`、`layout_radar()`、`layout_sankey()`、`layout_treemap()`、`layout_packet()`、`layout_block()`、`layout_requirement()`、`layout_architecture()`、`layout_c4()`。
 - `LayoutOptions.width` 默认 700 px（含左右各 24 px 内边距），拒绝非有限数值或小于 120 px 的宽度；`previous`、`viewport` 用于编辑时局部保位，不进入解析缓存。
 - `Scene` 包含尺寸、sRGB 图元、文字基线度量、节点命中区域、结构指标；`hit_test` 返回节点 ID、源码字节范围。
 

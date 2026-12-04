@@ -94,6 +94,11 @@ impl Scene {
             "radar" => "Mermaid radar chart",
             "sankey" => "Mermaid sankey diagram",
             "treemap" => "Mermaid treemap",
+            "packet" => "Mermaid packet diagram",
+            "block" => "Mermaid block diagram",
+            "requirement" => "Mermaid requirement diagram",
+            "architecture" => "Mermaid architecture diagram",
+            "c4" => "Mermaid C4 diagram",
             _ => "Mermaid diagram",
         };
         let mut output = format!(

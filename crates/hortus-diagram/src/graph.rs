@@ -143,6 +143,11 @@ pub enum Diagram {
     Radar(crate::RadarDiagram),
     Sankey(crate::SankeyDiagram),
     Treemap(crate::TreemapDiagram),
+    Packet(crate::PacketDiagram),
+    Block(crate::BlockDiagram),
+    Requirement(crate::RequirementDiagram),
+    Architecture(crate::ArchitectureDiagram),
+    C4(crate::C4Diagram),
 }
 
 impl Graph {

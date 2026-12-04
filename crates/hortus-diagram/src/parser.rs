@@ -369,6 +369,21 @@ fn parse_diagram_relative(source: &str) -> Result<Diagram, DiagramError> {
     if crate::treemap::is_treemap_diagram(source) {
         return crate::treemap::parse(source).map(Diagram::Treemap);
     }
+    if crate::packet::is_packet_diagram(source) {
+        return crate::packet::parse(source).map(Diagram::Packet);
+    }
+    if crate::block::is_block_diagram(source) {
+        return crate::block::parse(source).map(Diagram::Block);
+    }
+    if crate::requirement::is_requirement_diagram(source) {
+        return crate::requirement::parse(source).map(Diagram::Requirement);
+    }
+    if crate::architecture::is_architecture_diagram(source) {
+        return crate::architecture::parse(source).map(Diagram::Architecture);
+    }
+    if crate::c4::is_c4_diagram(source) {
+        return crate::c4::parse(source).map(Diagram::C4);
+    }
     if first.split_whitespace().next() == Some("sequenceDiagram") {
         return crate::sequence::parse_sequence(source).map(Diagram::Sequence);
     }
@@ -437,6 +452,11 @@ impl Diagram {
             Self::Radar(radar) => radar.map_ranges(map),
             Self::Sankey(sankey) => sankey.map_ranges(map),
             Self::Treemap(treemap) => treemap.map_ranges(map),
+            Self::Packet(packet) => packet.map_ranges(map),
+            Self::Block(block) => block.map_ranges(map),
+            Self::Requirement(requirement) => requirement.map_ranges(map),
+            Self::Architecture(architecture) => architecture.map_ranges(map),
+            Self::C4(c4) => c4.map_ranges(map),
         }
     }
 }

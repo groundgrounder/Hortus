@@ -1,4 +1,10 @@
 //! 树形 Mermaid 的解析、字体度量、响应式排版和平台无关场景。
+mod architecture;
+mod architecture_layout;
+mod block;
+mod block_layout;
+mod c4;
+mod c4_layout;
 mod chart_layout;
 mod class;
 mod class_layout;
@@ -23,6 +29,8 @@ mod journey_layout;
 mod kanban;
 mod kanban_layout;
 mod layout;
+mod packet;
+mod packet_layout;
 mod parser;
 mod pie;
 mod pie_layout;
@@ -30,6 +38,8 @@ mod quadrant;
 mod quadrant_layout;
 mod radar;
 mod radar_layout;
+mod requirement;
+mod requirement_layout;
 mod sankey;
 mod sankey_layout;
 mod scene;
@@ -53,6 +63,18 @@ mod wikilink;
 mod xy_chart;
 mod xy_chart_layout;
 
+pub use architecture::{
+    ArchitectureArrow, ArchitectureDiagram, ArchitectureEdge, ArchitectureGroup, ArchitectureIcon,
+    ArchitectureJunction, ArchitecturePort, ArchitectureService,
+};
+pub use architecture_layout::layout_architecture;
+pub use block::{BlockDiagram, BlockEdge, BlockGroup, BlockItem, BlockNode};
+pub use block_layout::layout_block;
+pub use c4::{
+    C4Boundary, C4BoundaryKind, C4Diagram, C4DiagramKind, C4Element, C4ElementKind, C4RelDirection,
+    C4Relation,
+};
+pub use c4_layout::layout_c4;
 pub use class::{
     ClassDiagram, ClassMarker, ClassMember, ClassMemberKind, ClassNamespace, ClassNode, ClassNote,
     ClassRelation, ClassVisibility,
@@ -81,6 +103,8 @@ pub use journey_layout::layout_journey;
 pub use kanban::{KanbanCard, KanbanColumn, KanbanDiagram, KanbanPriority};
 pub use kanban_layout::layout_kanban;
 pub use layout::{LayoutError, LayoutOptions, layout, partition};
+pub use packet::{PacketDiagram, PacketField};
+pub use packet_layout::layout_packet;
 pub use parser::{
     ClassStyle, DiagramError, MermaidBlock, Node, Tree, infer_diagram_header, mermaid_block,
     mermaid_blocks, parse, parse_at, parse_diagram, parse_diagram_at,
@@ -91,6 +115,11 @@ pub use quadrant::{QuadrantDiagram, QuadrantPoint};
 pub use quadrant_layout::layout_quadrant;
 pub use radar::{RadarAxis, RadarCurve, RadarDiagram, RadarGraticule};
 pub use radar_layout::layout_radar;
+pub use requirement::{
+    RequirementDiagram, RequirementElement, RequirementItem, RequirementKind, RequirementRelKind,
+    RequirementRelation, RequirementRisk, RequirementVerifyMethod,
+};
+pub use requirement_layout::layout_requirement;
 pub use sankey::{SankeyDiagram, SankeyLink, SankeyNode};
 pub use sankey_layout::layout_sankey;
 pub use scene::{HitRegion, Metrics, Point, Primitive, Rect, Scene, TextSpan, Theme};

@@ -285,7 +285,12 @@ fn render(
         | Diagram::Kanban(_)
         | Diagram::Radar(_)
         | Diagram::Sankey(_)
-        | Diagram::Treemap(_) => Err(LayoutError(
+        | Diagram::Treemap(_)
+        | Diagram::Packet(_)
+        | Diagram::Block(_)
+        | Diagram::Requirement(_)
+        | Diagram::Architecture(_)
+        | Diagram::C4(_) => Err(LayoutError(
             "non-flowchart diagrams are outside the graph matrix".into(),
         )),
     }

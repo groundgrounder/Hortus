@@ -2,8 +2,11 @@
 
 use crate::font::Measurement;
 use crate::text::{Style, TextLayout, plain_wrap, translate};
-use crate::{Color, FontMetrics, HitRegion, Point, Primitive, Rect, TextSpan};
+use crate::theme::DiagramTheme;
+use crate::{Color, FontMetrics, HitRegion, Point, Primitive, Rect, Shape, TextSpan};
+use std::collections::HashSet;
 use std::f64::consts::TAU;
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(crate) fn circle_outline(cx: f64, cy: f64, r: f64, steps: usize) -> Vec<Point> {
@@ -330,6 +333,436 @@ pub(crate) fn text_box_overlaps(existing: &[Rect], candidate: Rect, pad: f64) ->
         height: candidate.height + pad * 2.0,
     };
     existing.iter().any(|r| r.intersects(expanded))
+}
+
+/// 生成同图唯一的 `HitRegion.node_id`。
+pub(crate) fn unique_hit_id(used: &mut HashSet<String>, base: &str) -> String {
+    if used.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let mut seq = 2usize;
+    loop {
+        let candidate = format!("{base}#{seq}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        seq += 1;
+    }
+}
+
+/// 构造支持 `[[wikilink]]` 剥离的统一 `HitRegion`。
+pub(crate) fn make_hit_region(
+    node_id: String,
+    raw_label: &str,
+    rect: Rect,
+    source_range: Range<usize>,
+) -> HitRegion {
+    let (label, link_target, link_heading) = match crate::wikilink::extract(raw_label) {
+        Some(link) => (link.display, Some(link.target), link.heading),
+        None => (raw_label.to_owned(), None, None),
+    };
+    HitRegion {
+        label,
+        prefix: None,
+        node_id,
+        rect,
+        can_collapse: false,
+        collapsed: false,
+        source_range,
+        link_target,
+        link_heading,
+    }
+}
+
+/// 记录新加入图元中全部文字的外接框，供后续边标签与刻度避让。
+pub(crate) fn record_text_boxes(primitives: &[Primitive], start_idx: usize, boxes: &mut Vec<Rect>) {
+    for p in &primitives[start_idx..] {
+        if let Primitive::Text(span) = p
+            && span.width > 0.0
+        {
+            let top = span.baseline.y - span.font_size * 0.80;
+            let bottom = span.baseline.y + span.font_size * 0.22;
+            boxes.push(Rect {
+                x: span.baseline.x,
+                y: top,
+                width: span.width,
+                height: (bottom - top).max(1.0),
+            });
+        }
+    }
+}
+
+/// 在画布安全边界内放置带圆角胶囊底板的边标签，并自动避让已有文字与卡片障碍。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_clamped_edge_label(
+    primitives: &mut Vec<Primitive>,
+    placed_texts: &mut Vec<Rect>,
+    obstacles: &[Rect],
+    edge_id: usize,
+    text: &str,
+    anchor: Point,
+    canvas_w: f64,
+    canvas_h: f64,
+    pad: f64,
+    theme: DiagramTheme,
+    fonts: &mut dyn FontMetrics,
+    min_font_px: &mut f64,
+) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let font_size = 10.6;
+    let max_text_w = (canvas_w - pad * 2.0 - 16.0).max(24.0);
+    let measured = fit_text(text, font_size, 500, max_text_w, fonts);
+    if measured.width <= 0.0 {
+        return;
+    }
+    let pill_w = (measured.width + 12.0).min((canvas_w - pad * 2.0).max(20.0));
+    let pill_h = 19.0;
+    let clamp_rect = |cx: f64, cy: f64| Rect {
+        x: (cx - pill_w / 2.0).clamp(pad, (canvas_w - pad - pill_w).max(pad)),
+        y: (cy - pill_h / 2.0).clamp(pad, (canvas_h - pad - pill_h).max(pad)),
+        width: pill_w,
+        height: pill_h,
+    };
+
+    let offsets: [(f64, f64); 11] = [
+        (0.0, 0.0),
+        (0.0, -22.0),
+        (0.0, 22.0),
+        (28.0, 0.0),
+        (-28.0, 0.0),
+        (0.0, -42.0),
+        (0.0, 42.0),
+        (56.0, -20.0),
+        (-56.0, -20.0),
+        (56.0, 20.0),
+        (-56.0, 20.0),
+    ];
+
+    let mut chosen: Option<Rect> = None;
+    for (dx, dy) in offsets {
+        let candidate = clamp_rect(anchor.x + dx, anchor.y + dy);
+        if !text_box_overlaps(placed_texts, candidate, 2.0)
+            && !obstacles.iter().any(|o| o.intersects(candidate))
+        {
+            chosen = Some(candidate);
+            break;
+        }
+    }
+    if chosen.is_none() {
+        for (dx, dy) in offsets {
+            let candidate = clamp_rect(anchor.x + dx, anchor.y + dy);
+            if !text_box_overlaps(placed_texts, candidate, 1.5) {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+    }
+    let Some(pill) = chosen else {
+        return;
+    };
+
+    theme.push_edge_label_pill(primitives, edge_id, pill);
+    let baseline_y = pill.y + pill.height * 0.5 + font_size * 0.34;
+    let start_idx = primitives.len();
+    push_centered_runs(
+        primitives,
+        measured,
+        pill.x + pill.width / 2.0,
+        baseline_y,
+        Style {
+            size: font_size,
+            weight: 500,
+            color: theme.edge_label_text,
+        },
+    );
+    record_text_boxes(primitives, start_idx, placed_texts);
+    placed_texts.push(pill);
+    *min_font_px = (*min_font_px).min(font_size);
+}
+
+/// 纯基础几何图元绘制统一极简矢量小图标（严格落在 `rect` 内，零外部图标资源）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VectorIcon {
+    Cloud,
+    Server,
+    Database,
+    Disk,
+    Internet,
+    Person,
+    Queue,
+    Cube,
+}
+
+pub(crate) fn push_vector_icon(
+    primitives: &mut Vec<Primitive>,
+    icon: VectorIcon,
+    rect: Rect,
+    stroke: Color,
+    fill: Color,
+) {
+    if rect.width < 8.0 || rect.height < 8.0 {
+        return;
+    }
+    let (x, y, w, h) = (rect.x, rect.y, rect.width, rect.height);
+    let sw = 1.25;
+    match icon {
+        VectorIcon::Cloud => {
+            let outline = vec![
+                Point {
+                    x: x + w * 0.22,
+                    y: y + h * 0.80,
+                },
+                Point {
+                    x: x + w * 0.10,
+                    y: y + h * 0.72,
+                },
+                Point {
+                    x: x + w * 0.08,
+                    y: y + h * 0.56,
+                },
+                Point {
+                    x: x + w * 0.18,
+                    y: y + h * 0.44,
+                },
+                Point {
+                    x: x + w * 0.28,
+                    y: y + h * 0.26,
+                },
+                Point {
+                    x: x + w * 0.48,
+                    y: y + h * 0.20,
+                },
+                Point {
+                    x: x + w * 0.66,
+                    y: y + h * 0.28,
+                },
+                Point {
+                    x: x + w * 0.74,
+                    y: y + h * 0.42,
+                },
+                Point {
+                    x: x + w * 0.88,
+                    y: y + h * 0.48,
+                },
+                Point {
+                    x: x + w * 0.92,
+                    y: y + h * 0.64,
+                },
+                Point {
+                    x: x + w * 0.82,
+                    y: y + h * 0.80,
+                },
+            ];
+            let bounds = bounding_rect(&outline);
+            primitives.push(Primitive::GraphShape {
+                rect: bounds,
+                shape: Shape::Subroutine,
+                outline,
+                details: Vec::new(),
+                fill,
+                stroke,
+                stroke_width: sw,
+            });
+        }
+        VectorIcon::Server => {
+            let bar_h = (h * 0.36).max(3.0);
+            let r = (bar_h / 2.0).min(2.5);
+            for top_y in [y + h * 0.10, y + h * 0.54] {
+                let bar = Rect {
+                    x: x + w * 0.08,
+                    y: top_y,
+                    width: w * 0.84,
+                    height: bar_h,
+                };
+                primitives.push(Primitive::GraphShape {
+                    rect: bar,
+                    shape: Shape::Rounded,
+                    outline: crate::shape::outline(Shape::Rounded, bar),
+                    details: Vec::new(),
+                    fill,
+                    stroke,
+                    stroke_width: sw,
+                });
+                let dot_r = (bar_h * 0.18).clamp(0.8, 1.6);
+                let dot = Rect {
+                    x: bar.x + bar.width - dot_r * 2.0 - 3.0,
+                    y: bar.y + (bar.height - dot_r * 2.0) / 2.0,
+                    width: dot_r * 2.0,
+                    height: dot_r * 2.0,
+                };
+                primitives.push(Primitive::RoundedRect {
+                    rect: dot,
+                    radius: dot_r.min(dot.width / 2.0).min(dot.height / 2.0),
+                    color: stroke,
+                });
+                let _ = r;
+            }
+        }
+        VectorIcon::Database => {
+            let db = Rect {
+                x: x + w * 0.14,
+                y: y + h * 0.08,
+                width: w * 0.72,
+                height: h * 0.84,
+            };
+            let outline = crate::shape::outline(Shape::Cylinder, db);
+            let details = crate::shape::details(Shape::Cylinder, db);
+            primitives.push(Primitive::GraphShape {
+                rect: bounding_rect(&outline),
+                shape: Shape::Cylinder,
+                outline,
+                details,
+                fill,
+                stroke,
+                stroke_width: sw,
+            });
+        }
+        VectorIcon::Disk => {
+            let box_r = Rect {
+                x: x + w * 0.12,
+                y: y + h * 0.10,
+                width: w * 0.76,
+                height: h * 0.80,
+            };
+            let outline = crate::shape::outline(Shape::Rounded, box_r);
+            let inner = circle_outline(
+                box_r.x + box_r.width / 2.0,
+                box_r.y + box_r.height * 0.44,
+                (box_r.width.min(box_r.height) * 0.24).max(2.0),
+                20,
+            );
+            let mut ring = inner;
+            if let Some(&first) = ring.first() {
+                ring.push(first);
+            }
+            primitives.push(Primitive::GraphShape {
+                rect: bounding_rect(&outline),
+                shape: Shape::Rounded,
+                outline,
+                details: vec![ring],
+                fill,
+                stroke,
+                stroke_width: sw,
+            });
+        }
+        VectorIcon::Internet => {
+            let r = (w.min(h) * 0.42).max(3.0);
+            let cx = x + w / 2.0;
+            let cy = y + h / 2.0;
+            let outline = circle_outline(cx, cy, r, 24);
+            let equator = vec![Point { x: cx - r, y: cy }, Point { x: cx + r, y: cy }];
+            let meridian: Vec<Point> = (0..=24)
+                .map(|i| {
+                    let a = TAU * (i as f64 / 24.0);
+                    Point {
+                        x: cx + r * 0.48 * a.cos(),
+                        y: cy + r * a.sin(),
+                    }
+                })
+                .collect();
+            primitives.push(Primitive::GraphShape {
+                rect: bounding_rect(&outline),
+                shape: Shape::Subroutine,
+                outline,
+                details: vec![equator, meridian],
+                fill,
+                stroke,
+                stroke_width: sw,
+            });
+        }
+        VectorIcon::Person => {
+            let cx = x + w / 2.0;
+            let head_r = (w.min(h) * 0.22).max(2.0);
+            let head_cy = y + h * 0.30;
+            let head = circle_outline(cx, head_cy, head_r, 20);
+            primitives.push(Primitive::GraphShape {
+                rect: bounding_rect(&head),
+                shape: Shape::Subroutine,
+                outline: head,
+                details: Vec::new(),
+                fill,
+                stroke,
+                stroke_width: sw,
+            });
+            let body_w = w * 0.72;
+            let body_h = h * 0.34;
+            let body = Rect {
+                x: cx - body_w / 2.0,
+                y: y + h * 0.56,
+                width: body_w,
+                height: body_h,
+            };
+            let body_outline =
+                crate::theme::top_rounded_rect_outline(body, (body_w / 2.0).min(body_h));
+            primitives.push(Primitive::GraphShape {
+                rect: bounding_rect(&body_outline),
+                shape: Shape::Subroutine,
+                outline: body_outline,
+                details: Vec::new(),
+                fill,
+                stroke,
+                stroke_width: sw,
+            });
+        }
+        VectorIcon::Queue => {
+            let q = Rect {
+                x: x + w * 0.08,
+                y: y + h * 0.24,
+                width: w * 0.84,
+                height: h * 0.52,
+            };
+            let outline = crate::shape::outline(Shape::Stadium, q);
+            let d1 = vec![
+                Point {
+                    x: q.x + q.width * 0.38,
+                    y: q.y + 1.5,
+                },
+                Point {
+                    x: q.x + q.width * 0.38,
+                    y: q.y + q.height - 1.5,
+                },
+            ];
+            let d2 = vec![
+                Point {
+                    x: q.x + q.width * 0.64,
+                    y: q.y + 1.5,
+                },
+                Point {
+                    x: q.x + q.width * 0.64,
+                    y: q.y + q.height - 1.5,
+                },
+            ];
+            primitives.push(Primitive::GraphShape {
+                rect: bounding_rect(&outline),
+                shape: Shape::Subroutine,
+                outline,
+                details: vec![d1, d2],
+                fill,
+                stroke,
+                stroke_width: sw,
+            });
+        }
+        VectorIcon::Cube => {
+            let box_r = Rect {
+                x: x + w * 0.12,
+                y: y + h * 0.12,
+                width: w * 0.76,
+                height: h * 0.76,
+            };
+            let outline = crate::shape::outline(Shape::Hexagon, box_r);
+            primitives.push(Primitive::GraphShape {
+                rect: bounding_rect(&outline),
+                shape: Shape::Hexagon,
+                outline,
+                details: Vec::new(),
+                fill,
+                stroke,
+                stroke_width: sw,
+            });
+        }
+    }
 }
 
 /// Count intersections in O(n log n), including when every region overlaps.

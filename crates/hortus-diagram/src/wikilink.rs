@@ -227,6 +227,19 @@ mod tests {
             crate::Diagram::Treemap(treemap) => {
                 crate::layout_treemap(&treemap, &options, &mut fonts).unwrap()
             }
+            crate::Diagram::Packet(packet) => {
+                crate::layout_packet(&packet, &options, &mut fonts).unwrap()
+            }
+            crate::Diagram::Block(block) => {
+                crate::layout_block(&block, &options, &mut fonts).unwrap()
+            }
+            crate::Diagram::Requirement(requirement) => {
+                crate::layout_requirement(&requirement, &options, &mut fonts).unwrap()
+            }
+            crate::Diagram::Architecture(architecture) => {
+                crate::layout_architecture(&architecture, &options, &mut fonts).unwrap()
+            }
+            crate::Diagram::C4(c4) => crate::layout_c4(&c4, &options, &mut fonts).unwrap(),
         }
     }
 

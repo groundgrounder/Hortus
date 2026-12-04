@@ -1,4 +1,4 @@
-//! 17 大 Mermaid 图型共用的统一视觉设计系统（极简现代技术文档风）。
+//! 22 大 Mermaid 图型共用的统一视觉设计系统（极简现代技术文档风）。
 //!
 //! 所有图型共享同一套画布表面、卡片边界与微浮层次、连线度量、
 //! 6 色协调 OKLCH 点缀色序及浅/深双主题独立对比度调校。
@@ -88,7 +88,7 @@ pub struct BadgeStyle {
     pub text: Color,
 }
 
-/// 跨 17 大图型的单一权威设计令牌。
+/// 跨 22 大图型的单一权威设计令牌。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DiagramTheme {
     pub theme: Theme,
@@ -945,6 +945,41 @@ impl DiagramTheme {
             hue,
         );
         (fill, stroke)
+    }
+
+    /// 协调点缀色卡片样式（用于需求卡片、C4 内部系统/容器/组件卡等）：返回标准 `CardStyle`。
+    pub fn accent_card(self, accent: Accent) -> CardStyle {
+        let hue = accent.hue();
+        CardStyle {
+            fill: self.card_fill,
+            header_fill: Color::oklch(
+                if self.dark { 0.292 } else { 0.946 },
+                if self.dark { 0.036 } else { 0.028 },
+                hue,
+            ),
+            stroke: Color::oklch(
+                if self.dark { 0.46 } else { 0.77 },
+                if self.dark { 0.066 } else { 0.060 },
+                hue,
+            ),
+            text: self.text,
+            divider: Color::oklch(
+                if self.dark { 0.37 } else { 0.865 },
+                if self.dark { 0.036 } else { 0.030 },
+                hue,
+            ),
+        }
+    }
+
+    /// 克制中性灰阶卡片样式（用于 C4 外部系统 `*_Ext` 与通用中性卡）。
+    pub fn neutral_card(self) -> CardStyle {
+        CardStyle {
+            fill: self.container_fill,
+            header_fill: self.container_header_fill,
+            stroke: self.container_stroke,
+            text: self.text,
+            divider: self.divider,
+        }
     }
 }
 
