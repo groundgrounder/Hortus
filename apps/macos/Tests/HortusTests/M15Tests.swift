@@ -787,7 +787,7 @@ struct M15Tests {
         #expect(!middleMedia.isHidden)
         #expect(!middleMedia.frame.isEmpty)
 
-        // 全生命周期观测 view.frame.height 与 clipView.bounds.origin.y 的每一次变化。
+        // 持续记录 view.frame.height 与 clipView.bounds.origin.y 的每次变动。
         @MainActor final class SampleRecorder {
             var heights: [CGFloat] = []
             var scrollYs: [CGFloat] = []
