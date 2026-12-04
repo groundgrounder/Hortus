@@ -88,7 +88,7 @@ fn render_selects_block_theme_width_and_collapsed_nodes() {
 fn errors_have_nonzero_exit_codes_and_do_not_write_output() {
     let sandbox = Sandbox::new();
     for (source, diagnostic) in [
-        ("packet-beta\n  0-15: \"Port\"", "Unsupported"),
+        ("zenuml\n  A->B: hi", "Unsupported"),
         (
             "flowchart TB\nsubgraph G\nsubgraph H\nA --> B\nend\nend",
             "Unsupported",
@@ -594,6 +594,87 @@ fn tier3_diagrams_render_with_svg_metrics_and_scene() {
         );
         let svg = std::fs::read_to_string(sandbox.0.join(&svg_name)).unwrap();
         assert!(svg.contains(&format!("aria-label=\"{aria}\"")), "{kind}");
+        let metrics: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(sandbox.0.join(&metrics_name)).unwrap()).unwrap();
+        assert_eq!(metrics["diagram_kind"], kind);
+        assert_eq!(metrics["horizontal_overflow"], false);
+        assert_eq!(metrics["node_overlaps"], 0);
+        let scene: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(sandbox.0.join(&scene_name)).unwrap()).unwrap();
+        assert_eq!(
+            scene["hit_regions"].as_array().unwrap().len(),
+            expected_hits
+        );
+    }
+}
+
+#[test]
+fn tier4_diagrams_render_with_svg_metrics_and_scene() {
+    let sandbox = Sandbox::new();
+    let cases = [
+        (
+            "packet",
+            "Mermaid packet diagram",
+            "packet-beta\n  title TCP 头\n  0-15: \"源端口\"\n  16-31: \"目标端口\"\n  +32: \"序列号\"\n",
+            3usize,
+        ),
+        (
+            "block",
+            "Mermaid block diagram",
+            "block-beta\n  columns 3\n  a[\"客户端\"] b[\"网关\"] c[(\"主库\")]\n  a --> b\n  b -- \"读写\" --> c\n",
+            3usize,
+        ),
+        (
+            "requirement",
+            "Mermaid requirement diagram",
+            "requirementDiagram\n  requirement r1 {\n    id: R-1\n    text: \"低延迟\"\n    risk: High\n    verifymethod: Test\n  }\n  element e1 {\n    type: \"引擎\"\n    docref: \"spec.md\"\n  }\n  e1 - satisfies -> r1\n",
+            2usize,
+        ),
+        (
+            "architecture",
+            "Mermaid architecture diagram",
+            "architecture-beta\n  group vpc(cloud)[云端]\n  service api(server)[网关] in vpc\n  service db(database)[数据库] in vpc\n  api:R --> L:db\n",
+            3usize,
+        ),
+        (
+            "c4",
+            "Mermaid C4 diagram",
+            "C4Container\n  title 系统容器图\n  Person(u, \"用户\", \"阅读笔记\")\n  System_Boundary(sb, \"Hortus\") {\n    Container(app, \"桌面端\", \"Native\", \"本地渲染\")\n    ContainerDb(store, \"库目录\", \"Markdown\", \"纯文本\")\n  }\n  Rel(u, app, \"使用\")\n  Rel(app, store, \"读写\", \"FS\")\n",
+            4usize,
+        ),
+    ];
+
+    for (kind, aria, source, expected_hits) in cases {
+        let md = format!("{kind}.md");
+        let svg_name = format!("{kind}.svg");
+        let metrics_name = format!("{kind}.metrics.json");
+        let scene_name = format!("{kind}.scene.json");
+        std::fs::write(sandbox.0.join(&md), format!("```mermaid\n{source}```\n")).unwrap();
+        let result = sandbox.invoke(&[
+            "mermaid",
+            "render",
+            &md,
+            "--width",
+            "760",
+            "--theme",
+            "light",
+            "--out",
+            &svg_name,
+            "--metrics",
+            &metrics_name,
+            "--scene",
+            &scene_name,
+        ]);
+        assert!(
+            result.status.success(),
+            "{kind}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let svg = std::fs::read_to_string(sandbox.0.join(&svg_name)).unwrap();
+        assert!(
+            svg.contains(&format!("aria-label=\"{aria}\"")),
+            "{kind}: {svg}"
+        );
         let metrics: serde_json::Value =
             serde_json::from_slice(&std::fs::read(sandbox.0.join(&metrics_name)).unwrap()).unwrap();
         assert_eq!(metrics["diagram_kind"], kind);

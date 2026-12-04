@@ -184,7 +184,7 @@ struct DiagramTests {
 
     @Test func unsupportedAndMalformedDiagramsKeepSource() async throws {
         let service = DiagramService()
-        for (source, reason) in [("packet-beta\n  0-15: \"Port\"", L10n.string("Unsupported %@ diagram; showing source", "packet-beta")),
+        for (source, reason) in [("zenuml\n  A->B: hi", L10n.string("Unsupported %@ diagram; showing source", "zenuml")),
                                  ("flowchart TB\nA --> B\nB ??? C", L10n.string("Syntax error on line %d; showing source", 3))] {
             let blocks = try await service.blocks(source: source, mmd: true, vault: "test", note: "x.mmd", core: nil)
             let result = await service.render(source: source, mmd: true, blocks: blocks, width: 700, dark: false)
@@ -250,6 +250,45 @@ struct DiagramTests {
                 "treemap.mmd",
                 "treemap-beta\n  title 资源占比\n  \"内核\"\n    \"解析\": 25\n    \"布局\": 35\n  \"客户端\"\n    \"桌面\": 25\n    \"移动\": 15\n",
                 6
+            ),
+        ]
+        for (name, source, expectedHits) in cases {
+            let blocks = try await service.blocks(source: source, mmd: true, vault: "test", note: name, core: nil)
+            let result = await service.render(source: source, mmd: true, blocks: blocks, width: 760, dark: false)
+            let prepared = try #require(result[0].prepared, "\(name): \(result[0].reason ?? "No diagnostic")")
+            #expect(result[0].sceneVersion == 2)
+            #expect(result[0].reason == nil)
+            #expect(prepared.scene.hitRegions.count == expectedHits)
+        }
+    }
+
+    @Test func tierFourNewDiagramsRenderNatively() async throws {
+        let service = DiagramService()
+        let cases: [(String, String, Int)] = [
+            (
+                "packet.mmd",
+                "packet-beta\n  title TCP 报文头\n  0-15: \"源端口\"\n  16-31: \"目标端口\"\n  +32: \"序列号\"\n",
+                3
+            ),
+            (
+                "block.mmd",
+                "block-beta\n  columns 3\n  a[\"客户端\"] b[\"网关\"] c[(\"主库\")]\n  a --> b\n  b -- \"读写\" --> c\n",
+                3
+            ),
+            (
+                "requirement.mmd",
+                "requirementDiagram\n  requirement req_perf {\n    id: R-1\n    text: \"首屏 16ms 内响应\"\n    risk: High\n    verifymethod: Test\n  }\n  element render_core {\n    type: \"Core Engine\"\n    docref: \"docs/perf.md\"\n  }\n  render_core - satisfies -> req_perf\n",
+                2
+            ),
+            (
+                "architecture.mmd",
+                "architecture-beta\n  group vpc(cloud)[生产集群]\n  service api(server)[网关服务] in vpc\n  service db(database)[关系库] in vpc\n  api:R --> L:db\n",
+                3
+            ),
+            (
+                "c4.mmd",
+                "C4Container\n  title 笔记系统容器图\n  Person(u, \"作者\", \"日常写作与审阅\")\n  System_Boundary(sb, \"Hortus\") {\n    Container(app, \"桌面端\", \"Swift / GTK\", \"原生渲染\")\n    ContainerDb(store, \"库目录\", \"Markdown\", \"本地纯文本\")\n  }\n  Rel(u, app, \"使用\")\n  Rel(app, store, \"读写\", \"FS\")\n",
+                4
             ),
         ]
         for (name, source, expectedHits) in cases {

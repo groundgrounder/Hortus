@@ -602,10 +602,7 @@ fn diagram_header_inference_and_kinds() {
         parse_diagram("erDiagram\nA ||--|| B : x").unwrap(),
         Diagram::Er(_)
     ));
-    for source in [
-        "packet-beta\n  0-15: \"Port\"",
-        "C4Context\n  Person(u, \"User\")",
-    ] {
+    for source in ["zenuml\n  A->B: hi", "unknownDiagram\n  A -> B"] {
         assert!(matches!(
             parse_diagram(source),
             Err(DiagramError::Unsupported { .. })

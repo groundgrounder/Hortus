@@ -130,10 +130,7 @@ fn headers_directives_comments_and_legacy_tree_contract() {
         );
     }
 
-    for unsupported in [
-        "packet-beta\n  0-15: \"Port\"\n",
-        "C4Context\n  Person(u, \"User\")\n",
-    ] {
+    for unsupported in ["zenuml\n  A->B: hi\n", "unknownDiagram\n  A -> B\n"] {
         assert!(matches!(
             parse_diagram(unsupported),
             Err(DiagramError::Unsupported { .. })

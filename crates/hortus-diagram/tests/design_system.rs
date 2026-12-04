@@ -29,6 +29,11 @@ fn render_any(source: &str, width: f64, theme: Theme) -> Scene {
         Diagram::Radar(radar) => layout_radar(&radar, &options, &mut fonts).unwrap(),
         Diagram::Sankey(sankey) => layout_sankey(&sankey, &options, &mut fonts).unwrap(),
         Diagram::Treemap(treemap) => layout_treemap(&treemap, &options, &mut fonts).unwrap(),
+        Diagram::Packet(packet) => layout_packet(&packet, &options, &mut fonts).unwrap(),
+        Diagram::Block(block) => layout_block(&block, &options, &mut fonts).unwrap(),
+        Diagram::Requirement(req) => layout_requirement(&req, &options, &mut fonts).unwrap(),
+        Diagram::Architecture(arch) => layout_architecture(&arch, &options, &mut fonts).unwrap(),
+        Diagram::C4(c4) => layout_c4(&c4, &options, &mut fonts).unwrap(),
     }
 }
 
@@ -72,7 +77,7 @@ fn assert_unified_canvas(scene: &Scene, expected: &DiagramTheme, kind: &str) {
 }
 
 #[test]
-fn all_seventeen_diagram_types_share_canvas_and_edge_design_tokens() {
+fn all_twenty_two_diagram_types_share_canvas_and_edge_design_tokens() {
     let samples = [
         (
             "tree",
@@ -141,6 +146,26 @@ fn all_seventeen_diagram_types_share_canvas_and_edge_design_tokens() {
         (
             "treemap",
             "treemap-beta\n  title Budget\n  \"Core\"\n    \"Parser\": 30\n    \"Layout\": 40\n  \"UI\"\n    \"Desktop\": 30\n",
+        ),
+        (
+            "packet",
+            "packet-beta\n  title TCP Header\n  0-15: \"Source Port\"\n  16-31: \"Dest Port\"\n  +32: \"Sequence\"\n",
+        ),
+        (
+            "block",
+            "block-beta\n  columns 3\n  a[\"Client\"] b[\"Gateway\"] c[(\"DB\")]\n  a --> b\n  b -- \"SQL\" --> c\n",
+        ),
+        (
+            "requirement",
+            "requirementDiagram\n  requirement req1 {\n    id: R-1\n    text: \"Fast render\"\n    risk: High\n    verifymethod: Test\n  }\n  element el1 {\n    type: \"Engine\"\n    docref: \"spec.md\"\n  }\n  el1 - satisfies -> req1\n",
+        ),
+        (
+            "architecture",
+            "architecture-beta\n  group vpc(cloud)[Cloud]\n  service api(server)[API] in vpc\n  service db(database)[DB] in vpc\n  api:R --> L:db\n",
+        ),
+        (
+            "c4",
+            "C4Container\n  title System\n  Person(u, \"User\", \"Reads notes\")\n  System_Boundary(sb, \"App\") {\n    Container(ui, \"Desktop\", \"Native\", \"Renders UI\")\n    ContainerDb(store, \"Vault\", \"Markdown\", \"Local files\")\n  }\n  Rel(u, ui, \"Uses\")\n  Rel(ui, store, \"Reads\", \"FS\")\n",
         ),
     ];
 
