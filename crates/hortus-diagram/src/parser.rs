@@ -581,6 +581,8 @@ fn parse_diagram_body(source: &str) -> Result<Diagram, DiagramError> {
 
 fn ordinary_tree(graph: &crate::Graph) -> bool {
     graph.direction == crate::Direction::TopToBottom
+        && graph.containers.is_empty()
+        && !graph.uses_v11_syntax
         && graph
             .nodes
             .iter()

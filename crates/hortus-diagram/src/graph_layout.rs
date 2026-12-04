@@ -54,9 +54,9 @@ const OUTER: f64 = 30.0;
 
 pub(super) fn outer_margin(width: f64) -> f64 {
     if width < 220.0 {
-        6.0
+        12.0
     } else if width < 320.0 {
-        14.0
+        16.0
     } else {
         OUTER
     }

@@ -264,14 +264,23 @@ impl DiagramTheme {
         (fill, stroke)
     }
 
-    /// Flowchart 默认语义节点配色：起止胶囊/圆用淡蓝、判断菱形/六边形用淡琥珀、数据库圆柱用淡青绿。
+    /// Flowchart 默认语义节点配色：起止胶囊/圆/云用淡蓝、判断菱形/六边形用淡琥珀、
+    /// 数据库圆柱用淡青绿、文档/切角卡用淡靛紫、梯形/手动输入用淡翠绿、延迟用淡玫红、
+    /// 注释用便签暖底、纯文字无底无框。
     pub fn flowchart_semantic_node(self, shape: Shape) -> (Color, Color) {
         match shape {
-            Shape::Stadium | Shape::Circle | Shape::DoubleCircle => {
+            Shape::Stadium | Shape::Circle | Shape::DoubleCircle | Shape::Cloud => {
                 self.semantic_tint(Accent::Blue)
             }
             Shape::Diamond | Shape::Hexagon => self.semantic_tint(Accent::Amber),
             Shape::Cylinder => self.semantic_tint(Accent::Teal),
+            Shape::Document | Shape::NotchedRectangle => self.semantic_tint(Accent::Indigo),
+            Shape::Trapezoid | Shape::TrapezoidReverse | Shape::ManualInput => {
+                self.semantic_tint(Accent::Emerald)
+            }
+            Shape::Delay => self.semantic_tint(Accent::Rose),
+            Shape::Comment => (self.note_fill, self.note_stroke),
+            Shape::Text => (Color::TRANSPARENT, Color::TRANSPARENT),
             _ => (self.card_fill, self.card_stroke),
         }
     }

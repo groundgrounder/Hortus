@@ -126,15 +126,47 @@ pub(super) fn assemble_scene(
         if !dashed && boxed.fill.a >= 0.15 {
             theme.push_card_shadow(&mut primitives, boxed.rect, boxed.shape);
         }
+        let is_comment = boxed.shape == Shape::Comment;
+        let is_borderless_text = boxed.shape == Shape::Text && boxed.stroke.a < 0.01;
+        let shape_details = if is_comment {
+            Vec::new()
+        } else {
+            crate::shape::details(boxed.shape, boxed.rect)
+        };
+        let effective_stroke = if is_comment || is_borderless_text {
+            Color::TRANSPARENT
+        } else if dashed {
+            boxed.fill
+        } else {
+            boxed.stroke
+        };
+        let effective_stroke_width = if is_comment || is_borderless_text {
+            0.0
+        } else {
+            boxed.stroke_width
+        };
         primitives.push(Primitive::GraphShape {
             rect: boxed.rect,
-            shape: boxed.shape,
+            shape: boxed.shape.wire_shape(),
             outline: crate::shape::outline(boxed.shape, boxed.rect),
-            details: crate::shape::details(boxed.shape, boxed.rect),
+            details: shape_details,
             fill: boxed.fill,
-            stroke: if dashed { boxed.fill } else { boxed.stroke },
-            stroke_width: boxed.stroke_width,
+            stroke: effective_stroke,
+            stroke_width: effective_stroke_width,
         });
+        if is_comment {
+            // 注释节点采用无外框轻底 + 左侧强调花括号折线（以 Line 输出保证全平台一致渲染）。
+            for seg in crate::shape::details(Shape::Comment, boxed.rect) {
+                for pair in seg.windows(2) {
+                    primitives.push(Primitive::Line {
+                        from: pair[0],
+                        to: pair[1],
+                        width: 1.75,
+                        color: boxed.stroke,
+                    });
+                }
+            }
+        }
         // The container compositor supplies the final outline.
         if node.kind != crate::GraphNodeKind::Container {
             push_dashed_outline(
@@ -151,11 +183,23 @@ pub(super) fn assemble_scene(
             .iter()
             .map(|(_, _, _, size)| size + 5.0)
             .sum::<f64>();
-        let mut baseline = boxed.rect.y + (boxed.rect.height - line_height) / 2.0 + 13.0;
+        let y_nudge = match boxed.shape {
+            Shape::Document => -3.0,
+            Shape::ManualInput => 3.5,
+            _ => 0.0,
+        };
+        let x_nudge = match boxed.shape {
+            Shape::Comment => 3.5,
+            _ => 0.0,
+        };
+        let mut baseline = boxed.rect.y + (boxed.rect.height - line_height) / 2.0 + 13.0 + y_nudge;
         for (line, line_width, _, size) in &boxed.label_lines {
             let weight = if *size < 15.0 { 400 } else { 500 };
             let measured = fonts.measure(line, *size, weight);
-            let mut x = boxed.rect.x + (boxed.rect.width - line_width) / 2.0;
+            let mut x = (boxed.rect.x + (boxed.rect.width - line_width) / 2.0 + x_nudge).clamp(
+                boxed.rect.x + 2.0,
+                (boxed.rect.x + boxed.rect.width - line_width).max(boxed.rect.x + 2.0),
+            );
             for run in measured.runs {
                 primitives.push(Primitive::Text(TextSpan {
                     text: run.text,

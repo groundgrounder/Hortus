@@ -90,7 +90,7 @@ fn errors_have_nonzero_exit_codes_and_do_not_write_output() {
     for (source, diagnostic) in [
         ("zenuml\n  A->B: hi", "Unsupported"),
         (
-            "flowchart TB\nsubgraph G\nsubgraph H\nA --> B\nend\nend",
+            "flowchart LR\nA --> B\nlinkStyle 0 stroke:#f00",
             "Unsupported",
         ),
         ("flowchart TB\nA[unclosed", "Syntax"),
@@ -742,4 +742,68 @@ fn standalone_mermaid_check_and_render_share_block_selection_and_errors() {
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains("MissingBlock: requested=2"));
     }
+}
+
+#[test]
+fn nested_subgraphs_v11_shapes_and_frontmatter_pass_check_and_render() {
+    let sandbox = Sandbox::new();
+    let source = concat!(
+        "---\n",
+        "title: 数据处理管线\n",
+        "config:\n",
+        "  theme: neutral\n",
+        "---\n",
+        "flowchart LR\n",
+        "  subgraph input[输入阶段]\n",
+        "    direction TB\n",
+        "    A@{ shape: doc, label: \"规范文档\" } --> B@{ shape: cloud, label: \"云端清洗\" }\n",
+        "    subgraph validation[校验]\n",
+        "      V[/类型检查\\] --> W[\\数值检查/]\n",
+        "    end\n",
+        "    B --> V\n",
+        "  end\n",
+        "  subgraph output[输出阶段]\n",
+        "    C@{ shape: delay, label: \"缓冲\" } --> D@{ shape: notch-rect, label: \"归档\" }\n",
+        "  end\n",
+        "  input --> output\n",
+        "  B -.-> D\n",
+    );
+    std::fs::write(sandbox.0.join("pipeline.mmd"), source).unwrap();
+
+    let checked = sandbox.invoke(&["mermaid", "check", "pipeline.mmd"]);
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    assert_eq!(report["blocks"][0]["diagram_type"], "flowchart");
+
+    let rendered = sandbox.invoke(&[
+        "mermaid",
+        "render",
+        "pipeline.mmd",
+        "--width",
+        "760",
+        "--out",
+        "pipeline.svg",
+        "--metrics",
+        "pipeline.json",
+    ]);
+    assert!(
+        rendered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rendered.stderr)
+    );
+    let svg = std::fs::read_to_string(sandbox.0.join("pipeline.svg")).unwrap();
+    assert!(svg.contains("<svg"));
+    assert!(svg.contains("数据处理管线"));
+    assert!(svg.contains("规范文档"));
+    assert!(svg.contains("归档"));
+    let metrics: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sandbox.0.join("pipeline.json")).unwrap())
+            .unwrap();
+    assert_eq!(metrics["horizontal_overflow"], false);
+    assert_eq!(metrics["node_overlaps"], 0);
 }

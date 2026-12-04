@@ -110,6 +110,7 @@ struct Builder {
     inline_styles: HashMap<String, Style>,
     containers: Vec<GraphContainer>,
     owner: Option<usize>,
+    uses_v11_syntax: bool,
 }
 
 #[derive(Clone)]
@@ -260,6 +261,7 @@ impl Builder {
                 && seen.iter().all(|seen| *seen)
                 && parents.iter().all(|parents| parents.len() <= 1),
             containers: self.containers,
+            uses_v11_syntax: self.uses_v11_syntax,
         };
         if !graph.containers.is_empty() {
             let lcas: Vec<Option<usize>> = graph
@@ -671,7 +673,12 @@ fn parse_node(
     let id_end = *cursor;
     let id = &text[start..id_end];
     skip_space(text, cursor);
-    let (shape, label) = parse_shape(text, cursor, at)?;
+    let (shape, label) = if text[*cursor..].starts_with("@{") {
+        builder.uses_v11_syntax = true;
+        parse_v11_node(text, cursor, at, id, start..id_end)?
+    } else {
+        parse_shape(text, cursor, at)?
+    };
     let class = parse_inline_class(text, cursor);
     let end = text[..*cursor].trim_end().len();
     let index = builder.node(
@@ -693,6 +700,53 @@ fn parse_shape(
     cursor: &mut usize,
     at: usize,
 ) -> Result<(Shape, ParsedLabel), DiagramError> {
+    // 平行四边形与梯形共用 `[/`、`[\` 前缀，需按最早匹配的闭合符区分。
+    if text[*cursor..].starts_with("[/") {
+        let body = *cursor + 2;
+        let para = scan_shape_body(text, body, "/]");
+        let trap = scan_shape_body(text, body, "\\]");
+        let (end, close_len, shape) = match (para, trap) {
+            (Some(p), Some(t)) if t < p => (t, 2, Shape::Trapezoid),
+            (Some(p), _) => (p, 2, Shape::Parallelogram),
+            (None, Some(t)) => (t, 2, Shape::Trapezoid),
+            (None, None) => {
+                return Err(syntax(
+                    at + *cursor..at + text.len(),
+                    "node_shape_or_quote_unclosed",
+                ));
+            }
+        };
+        let raw = &text[body..end];
+        let trimmed = raw.trim();
+        let left = raw.len() - raw.trim_start().len();
+        let label_start = body + left;
+        let label_end = label_start + trimmed.len();
+        *cursor = end + close_len;
+        return Ok((shape, Some((unquote(trimmed), label_start..label_end))));
+    }
+    if text[*cursor..].starts_with("[\\") {
+        let body = *cursor + 2;
+        let para = scan_shape_body(text, body, "\\]");
+        let trap = scan_shape_body(text, body, "/]");
+        let (end, close_len, shape) = match (para, trap) {
+            (Some(p), Some(t)) if t < p => (t, 2, Shape::TrapezoidReverse),
+            (Some(p), _) => (p, 2, Shape::ParallelogramReverse),
+            (None, Some(t)) => (t, 2, Shape::TrapezoidReverse),
+            (None, None) => {
+                return Err(syntax(
+                    at + *cursor..at + text.len(),
+                    "node_shape_or_quote_unclosed",
+                ));
+            }
+        };
+        let raw = &text[body..end];
+        let trimmed = raw.trim();
+        let left = raw.len() - raw.trim_start().len();
+        let label_start = body + left;
+        let label_end = label_start + trimmed.len();
+        *cursor = end + close_len;
+        return Ok((shape, Some((unquote(trimmed), label_start..label_end))));
+    }
     let forms = [
         ("(((", ")))", Shape::DoubleCircle),
         ("((", "))", Shape::Circle),
@@ -700,8 +754,6 @@ fn parse_shape(
         ("[[", "]]", Shape::Subroutine),
         ("[(", ")]", Shape::Cylinder),
         ("{{", "}}", Shape::Hexagon),
-        ("[/", "/]", Shape::Parallelogram),
-        ("[\\", "\\]", Shape::ParallelogramReverse),
         ("(", ")", Shape::Rounded),
         ("{", "}", Shape::Diamond),
         (">", "]", Shape::Asymmetric),
@@ -727,6 +779,271 @@ fn parse_shape(
     let label_end = label_start + trimmed.len();
     *cursor = end + close.len();
     Ok((*shape, Some((unquote(trimmed), label_start..label_end))))
+}
+
+/// 解析 Mermaid v11 `id@{ shape: ..., label: ... }` 节点元数据块。
+fn parse_v11_node(
+    text: &str,
+    cursor: &mut usize,
+    at: usize,
+    id: &str,
+    id_range: Range<usize>,
+) -> Result<(Shape, ParsedLabel), DiagramError> {
+    let open = *cursor;
+    let body_start = open + 2;
+    let mut double_quoted = false;
+    let mut single_quoted = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut close = None;
+
+    for (rel, ch) in text[body_start..].char_indices() {
+        let idx = body_start + rel;
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if double_quoted {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                double_quoted = false;
+            }
+            continue;
+        }
+        if single_quoted {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                single_quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => double_quoted = true,
+            '\'' => single_quoted = true,
+            '{' | '[' | '(' => depth += 1,
+            '}' if depth == 0 => {
+                close = Some(idx);
+                break;
+            }
+            '}' | ']' | ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    let Some(end) = close else {
+        return Err(syntax(
+            at + open..at + text.len(),
+            "node_shape_or_quote_unclosed",
+        ));
+    };
+
+    let mut shape = Shape::Rectangle;
+    let mut label: Option<(String, Range<usize>)> = None;
+
+    // 在引号外按逗号或换行切分 `key: value` 条目，兼容末尾逗号与多行缩进。
+    let mut entries: Vec<(usize, usize)> = Vec::new();
+    let mut seg_start = body_start;
+    let mut dq = false;
+    let mut sq = false;
+    let mut esc = false;
+    let mut nested = 0usize;
+    for (rel, ch) in text[body_start..end].char_indices() {
+        let idx = body_start + rel;
+        if esc {
+            esc = false;
+            continue;
+        }
+        if dq {
+            if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                dq = false;
+            }
+            continue;
+        }
+        if sq {
+            if ch == '\\' {
+                esc = true;
+            } else if ch == '\'' {
+                sq = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => dq = true,
+            '\'' => sq = true,
+            '{' | '[' | '(' => nested += 1,
+            '}' | ']' | ')' => nested = nested.saturating_sub(1),
+            ',' | '\n' if nested == 0 => {
+                entries.push((seg_start, idx));
+                seg_start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    entries.push((seg_start, end));
+
+    for (raw_start, raw_end) in entries {
+        let slice = &text[raw_start..raw_end];
+        let trimmed = slice.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let trim_start = raw_start + (slice.len() - slice.trim_start().len());
+        let trim_end = trim_start + trimmed.len();
+        let Some(colon_rel) = trimmed.find(':') else {
+            return Err(syntax(
+                at + trim_start..at + trim_end,
+                "v11_invalid_property",
+            ));
+        };
+        let key = trimmed[..colon_rel].trim();
+        if key.is_empty() || !key.chars().all(is_id_char) {
+            return Err(syntax(
+                at + trim_start..at + trim_end,
+                "v11_invalid_property",
+            ));
+        }
+        let raw_val = &trimmed[colon_rel + 1..];
+        let val_trimmed = raw_val.trim();
+        if val_trimmed.is_empty() {
+            return Err(syntax(
+                at + trim_start..at + trim_end,
+                "v11_invalid_property",
+            ));
+        }
+        let val_start = trim_start + colon_rel + 1 + (raw_val.len() - raw_val.trim_start().len());
+        let val_end = val_start + val_trimmed.len();
+        let value = parse_v11_value(val_trimmed, at + val_start..at + val_end)?;
+
+        match key.to_ascii_lowercase().as_str() {
+            "shape" => shape = resolve_v11_shape(&value),
+            "label" => label = Some((value, val_start..val_end)),
+            _ => {
+                // 其他官方可选元数据键（form / pos / dir / constraint 等）平滑忽略。
+            }
+        }
+    }
+
+    *cursor = end + 1;
+    let resolved_label = label.unwrap_or_else(|| (id.to_owned(), id_range));
+    Ok((shape, Some(resolved_label)))
+}
+
+fn parse_v11_value(raw: &str, range: Range<usize>) -> Result<String, DiagramError> {
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut escaped = false;
+        let mut closed = None;
+        for (i, ch) in rest.char_indices() {
+            if escaped {
+                match ch {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push_str("<br/>"),
+                    other => out.push(other),
+                }
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                closed = Some(i);
+                break;
+            }
+            out.push(ch);
+        }
+        let Some(end) = closed else {
+            return Err(syntax(range, "node_shape_or_quote_unclosed"));
+        };
+        if !rest[end + 1..].trim().is_empty() {
+            return Err(syntax(range, "v11_invalid_property"));
+        }
+        return Ok(crate::syntax::unescape(&out));
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices().peekable();
+        let mut closed = None;
+        while let Some((i, ch)) = chars.next() {
+            if ch == '\\'
+                && let Some((_, next)) = chars.next()
+            {
+                match next {
+                    '\'' => out.push('\''),
+                    '\\' => out.push('\\'),
+                    'n' => out.push_str("<br/>"),
+                    other => out.push(other),
+                }
+                continue;
+            }
+            if ch == '\'' {
+                if let Some(&(_, '\'')) = chars.peek() {
+                    chars.next();
+                    out.push('\'');
+                    continue;
+                }
+                closed = Some(i);
+                break;
+            }
+            out.push(ch);
+        }
+        let Some(end) = closed else {
+            return Err(syntax(range, "node_shape_or_quote_unclosed"));
+        };
+        if !rest[end + 1..].trim().is_empty() {
+            return Err(syntax(range, "v11_invalid_property"));
+        }
+        return Ok(crate::syntax::unescape(&out));
+    }
+    Ok(crate::syntax::unescape(raw))
+}
+
+fn resolve_v11_shape(name: &str) -> Shape {
+    let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
+    match normalized.as_str() {
+        // 既有 12 类形状别名
+        "rect" | "proc" | "process" | "rectangle" => Shape::Rectangle,
+        "rounded" | "event" | "round" => Shape::Rounded,
+        "stadium" | "terminal" | "pill" => Shape::Stadium,
+        "subproc" | "subprocess" | "fr-rect" | "subroutine" | "framed-rectangle" => {
+            Shape::Subroutine
+        }
+        "cyl" | "cylinder" | "db" | "database" => Shape::Cylinder,
+        "diam" | "diamond" | "decision" | "question" => Shape::Diamond,
+        "hex" | "hexagon" | "prepare" => Shape::Hexagon,
+        "circ" | "circle" | "sm-circ" | "start" | "small-circle" => Shape::Circle,
+        "dbl-circ" | "double-circle" | "fr-circ" | "stop" | "framed-circle" => Shape::DoubleCircle,
+        "lean-r" | "in-out" | "lean-right" | "parallelogram" => Shape::Parallelogram,
+        "lean-l" | "out-in" | "lean-left" | "inv-parallelogram" => Shape::ParallelogramReverse,
+        "odd" | "flag" | "asymmetric" => Shape::Asymmetric,
+        // 新增 9 类纯矢量 v11 形状
+        "trap-b" | "priority" | "trapezoid" | "trapezoid-bottom" => Shape::Trapezoid,
+        "trap-t" | "manual" | "inv-trapezoid" | "trapezoid-top" => Shape::TrapezoidReverse,
+        "doc" | "document" | "docs" | "documents" | "lined-doc" | "lined-document" | "tag-doc"
+        | "tagged-document" => Shape::Document,
+        "cloud" => Shape::Cloud,
+        "delay" | "half-rounded-rectangle" => Shape::Delay,
+        "notch-rect" | "card" | "notched-rectangle" => Shape::NotchedRectangle,
+        "sl-rect" | "manual-input" | "sloped-rectangle" => Shape::ManualInput,
+        "brace" | "comment" | "brace-l" | "brace-r" | "braces" | "curly-brace" => Shape::Comment,
+        "text" => Shape::Text,
+        // 其余 v11 罕见别名平滑映射至视觉最接近的已支持形状
+        "tri" | "extract" | "flip-tri" | "merge" | "hourglass" | "collate" => Shape::Diamond,
+        "h-cyl" | "das" | "disk" | "lin-cyl" | "bow-rect" | "stored-data" => Shape::Cylinder,
+        "bolt" | "com-link" | "lightning-bolt" => Shape::Hexagon,
+        "fork" | "join" | "junction" | "f-circ" | "cross-circ" | "summary" => Shape::Circle,
+        "lin-rect" | "div-rect" | "win-pane" | "internal-storage" | "tag-rect"
+        | "tagged-rectangle" => Shape::Subroutine,
+        "notch-pent" | "loop-limit" => Shape::NotchedRectangle,
+        "curv-trap" | "display" => Shape::Delay,
+        _ => Shape::Rectangle,
+    }
 }
 
 fn parse_connector(

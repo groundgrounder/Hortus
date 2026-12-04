@@ -17,7 +17,7 @@ struct DiagramTests {
             let manager = FileManager.default
             var files = try manager.contentsOfDirectory(at: root.appendingPathComponent("fixtures/mermaid/mindmap"), includingPropertiesForKeys: nil)
             files += try manager.contentsOfDirectory(at: root.appendingPathComponent("fixtures/mermaid/flowchart"), includingPropertiesForKeys: nil)
-                .filter { !["unsupported.mmd", "subgraphs.mmd", "class-styles.mmd"].contains($0.lastPathComponent) }
+                .filter { !["unsupported.mmd", "class-styles.mmd"].contains($0.lastPathComponent) }
             let vault = root.appendingPathComponent("fixtures/vault-sample")
             let enumerator = manager.enumerator(at: vault, includingPropertiesForKeys: nil)!
             while let file = enumerator.nextObject() as? URL { if ["md", "markdown", "mmd"].contains(file.pathExtension) { files.append(file) } }
@@ -641,6 +641,49 @@ struct DiagramTests {
         #expect(offsets.range(start: byte, end: byte + 1) == nil)
         #expect(offsets.range(start: 2, end: 1) == nil)
         #expect(offsets.range(start: UInt64.max, end: UInt64.max) == nil)
+    }
+
+    @Test func nestedSubgraphsV11ShapesAndFrontmatterRenderNatively() async throws {
+        let source = """
+        ---
+        title: 原生渲染综合验证
+        config:
+          theme: neutral
+        ---
+        flowchart LR
+          subgraph input[输入阶段]
+            direction TB
+            A@{ shape: doc, label: "规范" } --> B@{ shape: cloud, label: "清洗" }
+            subgraph validation[校验]
+              V[/类型检查\\] --> W[\\数值检查/]
+            end
+            B --> V
+          end
+          subgraph output[输出阶段]
+            C@{ shape: delay, label: "缓冲" } --> D@{ shape: notch-rect, label: "归档" }
+          end
+          input --> output
+          B -.-> D
+        """
+        let engine = try DiagramEngine()
+        for dark in [false, true] {
+            let sceneData = try engine.render(source: source, mmd: true, block: 1, width: 760, dark: dark, collapsed: [])
+            let diagramScene = try DiagramScene(sceneData)
+            let prepared = PreparedScene(scene: diagramScene)
+            #expect(prepared.scene.width == 760)
+            #expect(prepared.scene.height > 100)
+            #expect(prepared.lines.map(\.0.text).joined().contains("原生渲染综合验证"))
+            // 校验内层容器命中优先于外层容器（零改动 SceneRenderer.topHit 契约）。
+            let innerHit = try #require(prepared.scene.hitRegions.first { $0.nodeId == "validation" })
+            let outerHit = try #require(prepared.scene.hitRegions.first { $0.nodeId == "input" })
+            #expect(outerHit.rect.cgRect.contains(innerHit.rect.cgRect))
+            let probe = CGPoint(x: innerHit.rect.x + 8, y: innerHit.rect.y + 8)
+            #expect(prepared.topHit(at: probe)?.nodeId == "validation")
+            // 校验 screen-consistent scene_svg 导出逐字节一致。
+            let exported = try sceneSvg(scene: sceneData)
+            let direct = try engine.renderSvg(source: source, mmd: true, block: 1, width: 760, dark: dark, collapsed: [])
+            #expect(exported == direct)
+        }
     }
 
     private func wait(_ view: DiagramTextView) async throws {

@@ -864,15 +864,26 @@ pub(crate) fn apply_scene_title(
     if title_layout.primitives.is_empty() {
         return;
     }
-    let shift_y = title_layout.height + if width < 220.0 { 10.0 } else { 14.0 };
-
-    // 移除旧画布底板，平移全部内容图元、命中区与前帧锚点。
+    // 移除旧画布底板，计算原内容顶部最小 y，确保标题下方始终保有清晰留白（兼容 Mindmap 顶置色带）。
     let canvas_count = scene
         .primitives
         .iter()
         .take_while(|p| DiagramTheme::is_canvas_primitive(p, width, old_height))
         .count();
     scene.primitives.drain(..canvas_count);
+    let content_min_y = scene
+        .primitives
+        .iter()
+        .map(primitive_min_y)
+        .fold(f64::INFINITY, f64::min);
+    let gap = if width < 220.0 { 10.0 } else { 14.0 };
+    let min_content_top = title_top + title_layout.height + gap;
+    let base_shift = title_layout.height + gap;
+    let shift_y = if content_min_y.is_finite() {
+        (min_content_top - content_min_y).max(base_shift)
+    } else {
+        base_shift
+    };
     for primitive in &mut scene.primitives {
         translate_primitive_y(primitive, shift_y);
     }
@@ -905,6 +916,19 @@ pub(crate) fn apply_scene_title(
     scene.metrics.diagram_height = new_height;
     scene.metrics.min_font_px = scene.metrics.min_font_px.min(title_size);
     scene.metrics.horizontal_overflow |= primitives_overflow_x(&scene.primitives, width);
+}
+
+fn primitive_min_y(primitive: &Primitive) -> f64 {
+    match primitive {
+        Primitive::RoundedRect { rect, .. }
+        | Primitive::LabelBackground { rect, .. }
+        | Primitive::GraphShape { rect, .. } => rect.y,
+        Primitive::Line { from, to, .. } => from.y.min(to.y),
+        Primitive::GraphPath { points, .. } => {
+            points.iter().map(|pt| pt.y).fold(f64::INFINITY, f64::min)
+        }
+        Primitive::Text(span) => span.baseline.y - span.font_size,
+    }
 }
 
 fn translate_primitive_y(primitive: &mut Primitive, dy: f64) {

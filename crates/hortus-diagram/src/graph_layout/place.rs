@@ -469,16 +469,47 @@ pub(super) fn build_boxes(
         let min_w = if narrow { 36.0 } else { 64.0 };
         let h_pad = if narrow { 12.0 } else { 24.0 };
         let mut width = (content_width + h_pad).max(min_w);
-        let mut height = (content_height + 16.0).max(40.0);
-        if matches!(node.shape, Shape::Diamond) {
-            width = (width * 1.45).min(visible_width.max(min_w));
-            height *= 1.45;
-        }
-        if matches!(
-            node.shape,
-            Shape::Hexagon | Shape::Asymmetric | Shape::Parallelogram | Shape::ParallelogramReverse
-        ) {
-            width += if narrow { 10.0 } else { 20.0 };
+        let mut height = if node.shape == Shape::Text {
+            (content_height + 10.0).max(28.0)
+        } else {
+            (content_height + 16.0).max(40.0)
+        };
+        match node.shape {
+            Shape::Diamond => {
+                width = (width * 1.45).min(visible_width.max(min_w));
+                height *= 1.45;
+            }
+            Shape::Hexagon
+            | Shape::Asymmetric
+            | Shape::Parallelogram
+            | Shape::ParallelogramReverse => {
+                width += if narrow { 10.0 } else { 20.0 };
+            }
+            Shape::Trapezoid | Shape::TrapezoidReverse => {
+                width += if narrow { 12.0 } else { 24.0 };
+            }
+            Shape::Document => {
+                width += if narrow { 4.0 } else { 8.0 };
+                height += if narrow { 8.0 } else { 14.0 };
+            }
+            Shape::Cloud => {
+                width += if narrow { 16.0 } else { 36.0 };
+                height += if narrow { 14.0 } else { 24.0 };
+            }
+            Shape::Delay => {
+                width += if narrow { 10.0 } else { 20.0 };
+            }
+            Shape::NotchedRectangle => {
+                width += if narrow { 10.0 } else { 18.0 };
+            }
+            Shape::ManualInput => {
+                width += if narrow { 6.0 } else { 10.0 };
+                height += if narrow { 8.0 } else { 14.0 };
+            }
+            Shape::Comment => {
+                width += if narrow { 10.0 } else { 18.0 };
+            }
+            _ => {}
         }
         if narrow {
             width = width.min(visible_width.max(min_w));

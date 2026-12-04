@@ -374,16 +374,39 @@ fn visual_and_accessibility_directives_do_not_change_the_scene() {
 }
 
 #[test]
-fn nested_subgraphs_remain_unsupported_and_unknown_syntax_keeps_byte_ranges() {
+fn nested_subgraphs_layout_and_unsupported_constructs_keep_byte_ranges() {
     let source = include_str!("../../../fixtures/mermaid/flowchart/subgraphs.mmd");
-    let error = parse_diagram(source).unwrap_err();
-    let DiagramError::UnsupportedConstruct { range, kind } = error else {
-        panic!("nested subgraph must remain unsupported")
+    let Diagram::Graph(graph) = parse_diagram(source).unwrap() else {
+        panic!("subgraphs.mmd must parse as Graph")
     };
-    assert_eq!(kind, "subgraph");
-    assert_eq!(&source[range.clone()], "subgraph validation[校验]");
-    assert!(source.is_char_boundary(range.start));
-    assert!(source.is_char_boundary(range.end));
+    assert_eq!(graph.containers.len(), 3);
+    assert_eq!(graph.ordinary_node_count(), 6);
+    assert_eq!(graph.visible_edge_count(), 6);
+    let rendered = layout_graph(
+        &graph,
+        &LayoutOptions {
+            width: 700.0,
+            ..LayoutOptions::default()
+        },
+        &mut DeterministicMetrics,
+    )
+    .unwrap();
+    assert!(!rendered.metrics.horizontal_overflow);
+    assert_eq!(rendered.metrics.node_overlaps, 0);
+    assert_eq!(rendered.scene.hit_regions.len(), 9);
+
+    let unsupported_source = "flowchart LR\nA[起点] --> B[终点]\nlinkStyle 0 stroke:#f00";
+    let error = parse_diagram(unsupported_source).unwrap_err();
+    let DiagramError::UnsupportedConstruct { range, kind } = error else {
+        panic!("linkStyle must remain unsupported in general graph")
+    };
+    assert_eq!(kind, "linkStyle");
+    assert_eq!(
+        &unsupported_source[range.clone()],
+        "linkStyle 0 stroke:#f00"
+    );
+    assert!(unsupported_source.is_char_boundary(range.start));
+    assert!(unsupported_source.is_char_boundary(range.end));
 
     let source = "flowchart TB\nA --> B\n未知 语法 extra";
     let error = parse(source).unwrap_err();

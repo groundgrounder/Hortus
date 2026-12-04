@@ -1263,4 +1263,44 @@ mod graph_wire_tests {
             }
         }
     }
+
+    #[test]
+    fn nested_subgraphs_v11_shapes_and_frontmatter_roundtrip_scene_svg() {
+        let engine = DiagramEngine::new().unwrap();
+        let source = concat!(
+            "---\n",
+            "title: 综合能力校验\n",
+            "config:\n",
+            "  theme: neutral\n",
+            "---\n",
+            "flowchart LR\n",
+            "  subgraph outer[外层]\n",
+            "    direction TB\n",
+            "    A@{ shape: doc, label: \"文档\" } --> B@{ shape: cloud, label: \"云端\" }\n",
+            "    subgraph inner[内层]\n",
+            "      C@{ shape: delay, label: \"等待\" } --> D@{ shape: notch-rect, label: \"卡片\" }\n",
+            "    end\n",
+            "    B --> C\n",
+            "  end\n",
+            "  E@{ shape: brace, label: \"批注\" }\n",
+            "  F@{ shape: text, label: \"纯文本\" }\n",
+            "  B -.-> E\n",
+            "  D --> F\n",
+        );
+        for dark in [false, true] {
+            let data = engine
+                .render(source.into(), true, 1, 760.0, dark, vec![])
+                .unwrap();
+            assert_eq!(data.schema_version, 2);
+            let from_scene = crate::scene_svg(data).unwrap();
+            let direct_svg = engine
+                .render_svg(source.into(), true, 1, 760.0, dark, vec![])
+                .unwrap();
+            assert_eq!(
+                from_scene, direct_svg,
+                "dark={dark}: scene_svg must match render_svg byte-for-byte"
+            );
+            assert!(direct_svg.contains("综合能力校验"));
+        }
+    }
 }

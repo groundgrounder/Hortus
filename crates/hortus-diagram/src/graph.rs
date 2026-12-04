@@ -30,6 +30,36 @@ pub enum Shape {
     Asymmetric,
     Parallelogram,
     ParallelogramReverse,
+    Trapezoid,
+    TrapezoidReverse,
+    Document,
+    Cloud,
+    Delay,
+    NotchedRectangle,
+    ManualInput,
+    Comment,
+    Text,
+}
+
+impl Shape {
+    /// 跨 FFI `ScenePrimitive::GraphShape` 线协议兼容形状名：
+    /// 既有 13 类原样透传；v11 新增 9 类附带完整自定义矢量 `outline`/`details`，
+    /// 并以 `Shape::Subroutine` 标识，确保零改 `crates/hortus-ffi/src/scene.rs`
+    /// 与 FFI schema v2 下 `scene_svg` 逐字节一致且绝不误用 `Shape::Container`。
+    pub(crate) fn wire_shape(self) -> Self {
+        match self {
+            Self::Trapezoid
+            | Self::TrapezoidReverse
+            | Self::Document
+            | Self::Cloud
+            | Self::Delay
+            | Self::NotchedRectangle
+            | Self::ManualInput
+            | Self::Comment
+            | Self::Text => Self::Subroutine,
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -124,6 +154,7 @@ pub struct Graph {
     pub inline_styles: HashMap<String, Style>,
     pub forest: bool,
     pub containers: Vec<GraphContainer>,
+    pub(crate) uses_v11_syntax: bool,
 }
 
 #[derive(Clone, Debug)]

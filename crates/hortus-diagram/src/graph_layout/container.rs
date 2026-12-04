@@ -187,6 +187,7 @@ pub(super) fn layout_container_graph(
             inline_styles: graph.inline_styles.clone(),
             forest: graph.forest,
             containers: Vec::new(),
+            uses_v11_syntax: false,
         };
         let inner = if inner_graph.nodes.is_empty() {
             ContainerContent {
@@ -293,6 +294,7 @@ pub(super) fn layout_container_graph(
         inline_styles: graph.inline_styles.clone(),
         forest: graph.forest,
         containers: Vec::new(),
+        uses_v11_syntax: false,
     };
     let outer = layout_graph_inner(
         &outer_graph,
@@ -413,12 +415,15 @@ fn compose_container_scene(
         let title = &node.label;
         let lines = container_title_lines(title, (rect.width - pad * 2.0).max(20.0), fonts);
         let title_height = container_title_height(&lines);
-        container_title_rects.push(Rect {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: title_height,
-        });
+        let title_text_w = lines.iter().map(|(_, m)| m.width).fold(0.0_f64, f64::max);
+        if title_text_w > 0.0 {
+            container_title_rects.push(Rect {
+                x: (rect.x + pad - 2.0).max(rect.x),
+                y: rect.y,
+                width: (title_text_w + 8.0).min(rect.width),
+                height: title_height,
+            });
+        }
         if style.fill.is_none() && contents[container_index].bounds.is_some() {
             DiagramTheme::push_card_header_band(
                 &mut container_primitives,

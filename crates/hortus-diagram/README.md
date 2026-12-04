@@ -9,7 +9,7 @@
 支持 22 大主流 Mermaid 图型：
 
 - **mindmap / 树形 flowchart**：单根单上级树按正文宽度自动排为经典布局或响应式多栏，支持分支折叠记忆。
-- **一般 flowchart / graph**：支持 `TB`/`TD`/`BT`/`LR`/`RL`、常见节点形状、多种连线（`-->`、`---`、`-.->`、`==>`、`~~~` 隐形排序边）、边标签、顶层 `subgraph`、`classDef` / `style` 样式；嵌套 subgraph 返回 `UnsupportedConstruct`。
+- **一般 flowchart / graph**：支持 `TB`/`TD`/`BT`/`LR`/`RL`、传统与 Mermaid v11 `@{ shape, label }` 扩展节点形状（含梯形 `[/...\]`/`[\.../]`、`doc`/`cloud`/`delay`/`notch-rect`/`sl-rect`/`brace`/`text` 等 21 类纯矢量节点）、多种连线（`-->`、`---`、`-.->`、`==>`、`~~~` 隐形排序边）、边标签、最多 8 层嵌套 `subgraph`（支持容器独立 `direction`、无 ID 引号/空格标题与跨容器边界正交连线）、`classDef` / `style` 样式。
 - **sequenceDiagram**：支持角色对象、控制块、便签、激活条、长图底部镜像表头。
 - **stateDiagram / stateDiagram-v2**：支持起止伪状态、复合状态、并发区域、fork/join、choice、便签、双向或自环转换。
 - **classDiagram / classDiagram-v2**：支持三段式 UML 卡片、泛型、构造型、可见性标记、`namespace`、8 类关系及端点基数、便签。
@@ -30,6 +30,8 @@
 - **requirementDiagram**：支持 6 类需求块与 `element` 块、语义风险徽章及 7 类需求追踪关系，采用分层卡片与正交圆角胶囊连线。
 - **architecture-beta / architecture**：支持嵌套 `group`、`service`、`junction`、纯矢量几何图标与 `L`/`R`/`T`/`B` 四向端口连线，窄宽自动纵向堆叠分组。
 - **C4Context 族**：统一支持 `C4Context`、`C4Container`、`C4Component`、`C4Dynamic`、`C4Deployment`，覆盖人物/系统/容器/组件与外部灰色区分、边界虚线容器、`[tech]` 胶囊与关系连线。
+
+全部 22 类图型统一支持文件开头的 YAML Frontmatter（`---\ntitle: ...\nconfig: ...\n---`），自动剥离配置头、保持精确 UTF-8 源码偏移并在正文未指定标题时于画布顶部渲染居中标题。
 
 暂不支持的图型（如 `zenuml`）返回 `Unsupported`；语法错误返回带 UTF-8 字节范围的 `Syntax`。
 
