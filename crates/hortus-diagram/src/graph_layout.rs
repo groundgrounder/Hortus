@@ -10,6 +10,7 @@ use std::time::Instant;
 
 mod column;
 mod container;
+mod cross_route;
 mod place;
 mod rank;
 mod render;
@@ -29,7 +30,7 @@ use retain::vertical_bands;
 use scene::marker_clearance;
 use scene::{
     container_title_height, container_title_lines, count_edge_crossings, count_node_overlaps,
-    push_dashed_outline, scene_content_bounds, scene_paths, translated_primitive, wrap_label,
+    push_dashed_outline, scene_content_bounds, translated_primitive, wrap_label,
 };
 pub(crate) use scene::{place_edge_label, place_sized_edge_label};
 
@@ -50,6 +51,26 @@ fn rank_gap(graph: &Graph) -> f64 {
     }
 }
 const OUTER: f64 = 30.0;
+
+pub(super) fn outer_margin(width: f64) -> f64 {
+    if width < 220.0 {
+        6.0
+    } else if width < 320.0 {
+        14.0
+    } else {
+        OUTER
+    }
+}
+
+pub(super) fn container_pad(width: f64) -> f64 {
+    if width < 220.0 {
+        4.0
+    } else if width < 320.0 {
+        8.0
+    } else {
+        CONTAINER_PAD
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct GraphMetrics {
@@ -113,10 +134,27 @@ fn layout_graph_with_context(
     fonts: &mut dyn FontMetrics,
     container_members: bool,
 ) -> Result<GraphScene, LayoutError> {
+    layout_graph_inner(graph, options, fonts, container_members, None)
+}
+
+pub(super) fn layout_graph_inner(
+    graph: &Graph,
+    options: &LayoutOptions,
+    fonts: &mut dyn FontMetrics,
+    container_members: bool,
+    visible_width_override: Option<f64>,
+) -> Result<GraphScene, LayoutError> {
     if !graph.containers.is_empty() {
         return layout_container_graph(graph, options, fonts);
     }
-    let initial = layout_graph_with_order(graph, options, fonts, None, container_members)?;
+    let initial = layout_graph_with_order(
+        graph,
+        options,
+        fonts,
+        None,
+        container_members,
+        visible_width_override,
+    )?;
     if graph.nodes.len() > 16 || initial.metrics.edge_crossings == 0 {
         return Ok(initial);
     }
@@ -133,9 +171,14 @@ fn layout_graph_with_context(
         for permutation in permutations {
             let mut order = base.clone();
             order[rank] = permutation;
-            if let Ok(candidate) =
-                layout_graph_with_order(graph, options, fonts, Some(&order), container_members)
-                && candidate.metrics.edge_crossings < best.metrics.edge_crossings
+            if let Ok(candidate) = layout_graph_with_order(
+                graph,
+                options,
+                fonts,
+                Some(&order),
+                container_members,
+                visible_width_override,
+            ) && candidate.metrics.edge_crossings < best.metrics.edge_crossings
             {
                 best = candidate;
             }
@@ -153,6 +196,7 @@ fn layout_graph_with_order(
     fonts: &mut dyn FontMetrics,
     order_override: Option<&[Vec<usize>]>,
     container_members: bool,
+    visible_width_override: Option<f64>,
 ) -> Result<GraphScene, LayoutError> {
     let started = Instant::now();
     if !options.width.is_finite() || options.width < 120.0 {
@@ -165,7 +209,8 @@ fn layout_graph_with_order(
     }
 
     let theme = DiagramTheme::new(options.theme);
-    let visible_width = options.width - OUTER * 2.0;
+    let outer = outer_margin(options.width);
+    let visible_width = visible_width_override.unwrap_or(options.width - outer * 2.0);
     let (mut ranks, rank_count, accepted) = assign_ranks(graph);
 
     let mut boxes = build_boxes(
@@ -188,20 +233,22 @@ fn layout_graph_with_order(
         &accepted,
         &mut boxes,
         visible_width,
+        outer,
         container_members,
     );
     let mut column_paths = None;
     let mut column_stability = None;
     // 近树分列对初排和 previous 使用同一几何契约：位置只由结构和可用宽度决定，
     // 改宽是整图平移，同内容保持旧坐标，加边只影响新增分支。
-    if let Some((positions, column_height, column_groups, paths, retained, reason)) =
-        column_tree_layout(
-            graph,
-            &boxes,
-            &ranks,
-            visible_width,
-            options.previous.as_ref(),
-        )
+    if visible_width >= 240.0
+        && let Some((positions, column_height, column_groups, paths, retained, reason)) =
+            column_tree_layout(
+                graph,
+                &boxes,
+                &ranks,
+                visible_width,
+                options.previous.as_ref(),
+            )
     {
         for (node, (x, y)) in boxes.iter_mut().zip(positions) {
             node.rect.x = x;
@@ -218,7 +265,7 @@ fn layout_graph_with_order(
     height = height.max(
         boxes
             .iter()
-            .map(|node| node.rect.y + node.rect.height + OUTER)
+            .map(|node| node.rect.y + node.rect.height + outer)
             .fold(0.0, f64::max),
     );
     assemble_scene(

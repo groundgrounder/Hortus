@@ -11,6 +11,9 @@ use crate::syntax::{
 use std::collections::HashMap;
 use std::ops::Range;
 
+/// Flowchart 嵌套 `subgraph` 安全深度上限，防止极端输入栈溢出。
+const MAX_SUBGRAPH_DEPTH: usize = 8;
+
 pub(crate) fn parse(source: &str) -> Result<Graph, DiagramError> {
     parse_mode(source, false)
 }
@@ -48,21 +51,26 @@ fn parse_mode(source: &str, tree_probe: bool) -> Result<Graph, DiagramError> {
         tree_probe,
         ..Builder::default()
     };
-    let mut open_container = None;
+    let mut open_stack: Vec<usize> = Vec::new();
     for (at, statement) in statements.into_iter().skip(1) {
         if starts_word(statement, "subgraph") {
-            builder.owner = None;
-            if open_container.is_some() {
-                return Err(unsupported(at..at + statement.len(), "subgraph"));
+            if open_stack.len() >= MAX_SUBGRAPH_DEPTH {
+                return Err(unsupported(
+                    at..at + statement.len(),
+                    "subgraph_nesting_limit",
+                ));
             }
-            open_container = Some(parse_subgraph(statement, at, &mut builder)?);
+            let parent = open_stack.last().copied();
+            builder.owner = parent;
+            let container = parse_subgraph(statement, at, parent, &mut builder)?;
+            open_stack.push(container);
         } else if statement == "end" {
-            let Some(container) = open_container.take() else {
+            let Some(container) = open_stack.pop() else {
                 return Err(unsupported(at..at + statement.len(), "subgraph"));
             };
             finish_subgraph(container, at + statement.len(), &mut builder);
         } else if starts_word(statement, "direction") {
-            let Some(container) = open_container else {
+            let Some(&container) = open_stack.last() else {
                 return Err(syntax(
                     at..at + statement.len(),
                     "direction_outside_subgraph",
@@ -77,11 +85,12 @@ fn parse_mode(source: &str, tree_probe: bool) -> Result<Graph, DiagramError> {
                 _ => return Err(syntax(at..at + statement.len(), "invalid_direction")),
             };
         } else {
-            builder.owner = open_container;
-            parse_statement(statement, at, open_container, &mut builder)?;
+            let current = open_stack.last().copied();
+            builder.owner = current;
+            parse_statement(statement, at, current, &mut builder)?;
         }
     }
-    if let Some(container) = open_container {
+    if let Some(container) = open_stack.pop() {
         let range = builder.containers[container].source_range.clone();
         return Err(unsupported(range, "subgraph"));
     }
@@ -239,7 +248,7 @@ impl Builder {
             edge.id = hash as usize;
             *occurrence += 1;
         }
-        Graph {
+        let mut graph = Graph {
             title: None,
             direction: self.direction,
             warnings: self.warnings,
@@ -251,52 +260,181 @@ impl Builder {
                 && seen.iter().all(|seen| *seen)
                 && parents.iter().all(|parents| parents.len() <= 1),
             containers: self.containers,
+        };
+        if !graph.containers.is_empty() {
+            let lcas: Vec<Option<usize>> = graph
+                .edges
+                .iter()
+                .map(|edge| graph.lca_container(edge.from, edge.to))
+                .collect();
+            for (edge, lca) in graph.edges.iter_mut().zip(lcas) {
+                edge.container = lca;
+            }
         }
+        graph
     }
 }
 
-fn parse_subgraph(text: &str, at: usize, builder: &mut Builder) -> Result<usize, DiagramError> {
+fn auto_subgraph_id(title: &str, builder: &Builder) -> String {
+    let mut slug = String::new();
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            if slug.len() >= 20 {
+                break;
+            }
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !slug.ends_with('_') {
+            slug.push('_');
+        }
+    }
+    let slug = slug.trim_matches('_');
+    let base = if slug.is_empty() {
+        format!("subgraph_{}", builder.containers.len() + 1)
+    } else {
+        format!("subgraph_{}_{}", builder.containers.len() + 1, slug)
+    };
+    if !builder.ids.contains_key(&base) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !builder.ids.contains_key(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn strip_trailing_inline_class(text: &str) -> (&str, Option<String>) {
+    let trimmed = text.trim_end();
+    if let Some(pos) = trimmed.rfind(":::") {
+        let class_part = &trimmed[pos + 3..];
+        if !class_part.is_empty() && class_part.chars().all(is_id_char) {
+            let before = trimmed[..pos].trim_end();
+            if !before.is_empty() {
+                return (before, Some(class_part.to_owned()));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
+fn parse_subgraph(
+    text: &str,
+    at: usize,
+    parent: Option<usize>,
+    builder: &mut Builder,
+) -> Result<usize, DiagramError> {
     let rest = word_tail(text, "subgraph")
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| syntax(at..at + text.len(), "subgraph_missing_id"))?;
     let rest_at = at + text.len() - rest.len();
-    let mut cursor = 0;
-    while let Some(ch) = rest[cursor..].chars().next() {
-        if !is_id_char(ch) {
-            break;
+
+    let (id, id_range, title, title_range, class) = if let Some(quoted) = rest.strip_prefix('"') {
+        // 无显式 ID 的引号标题：`subgraph "带空格标题"`
+        let mut escaped = false;
+        let mut close = None;
+        for (i, ch) in quoted.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                close = Some(1 + i);
+                break;
+            }
         }
-        cursor += ch.len_utf8();
-    }
-    if cursor == 0 {
-        return Err(syntax(at..at + text.len(), "subgraph_missing_id"));
-    }
-    let id = &rest[..cursor];
-    let id_range = rest_at..rest_at + cursor;
-    skip_space(rest, &mut cursor);
-    let (title, title_range) = if cursor < rest.len() {
-        let (shape, label) = parse_shape(rest, &mut cursor, rest_at)?;
-        if shape != Shape::Rectangle {
+        let close = close.ok_or_else(|| {
+            syntax(
+                rest_at..rest_at + rest.len(),
+                "node_shape_or_quote_unclosed",
+            )
+        })?;
+        let mut cursor = close + 1;
+        let title_range = rest_at..rest_at + cursor;
+        let title = unquote(&rest[..cursor]);
+        let class = parse_inline_class(rest, &mut cursor);
+        if !rest[cursor..].trim().is_empty() {
+            return Err(syntax(
+                rest_at + cursor..rest_at + rest.len(),
+                "subgraph_trailing_tokens",
+            ));
+        }
+        let id = auto_subgraph_id(&title, builder);
+        (id, title_range.clone(), title, title_range, class)
+    } else {
+        let mut cursor = 0;
+        while let Some(ch) = rest[cursor..].chars().next() {
+            if !is_id_char(ch) {
+                break;
+            }
+            cursor += ch.len_utf8();
+        }
+        if cursor == 0 {
+            return Err(syntax(at..at + text.len(), "subgraph_missing_id"));
+        }
+        let id_len = cursor;
+        skip_space(rest, &mut cursor);
+        let tail = &rest[cursor..];
+        if tail.is_empty() || tail.starts_with(":::") {
+            // 裸 `subgraph id`（可选 `:::class`）
+            let id = rest[..id_len].to_owned();
+            let id_range = rest_at..rest_at + id_len;
+            let class = parse_inline_class(rest, &mut cursor);
+            if !rest[cursor..].trim().is_empty() {
+                return Err(syntax(
+                    rest_at + cursor..rest_at + rest.len(),
+                    "subgraph_trailing_tokens",
+                ));
+            }
+            (id.clone(), id_range.clone(), id, id_range, class)
+        } else if tail.starts_with('[') {
+            // `subgraph id[Title]` / `subgraph id["Title"]`
+            let id = rest[..id_len].to_owned();
+            let id_range = rest_at..rest_at + id_len;
+            let (shape, label) = parse_shape(rest, &mut cursor, rest_at)?;
+            if shape != Shape::Rectangle {
+                return Err(syntax(
+                    rest_at + cursor..rest_at + rest.len(),
+                    "subgraph_title_shape",
+                ));
+            }
+            let (title, title_range) = label.map_or_else(
+                || (id.clone(), id_range.clone()),
+                |(title, range)| (title, rest_at + range.start..rest_at + range.end),
+            );
+            let class = parse_inline_class(rest, &mut cursor);
+            if !rest[cursor..].trim().is_empty() {
+                return Err(syntax(
+                    rest_at + cursor..rest_at + rest.len(),
+                    "subgraph_trailing_tokens",
+                ));
+            }
+            (id, id_range, title, title_range, class)
+        } else if cursor == id_len
+            && tail
+                .chars()
+                .next()
+                .is_some_and(|ch| matches!(ch, '(' | '{' | '>'))
+        {
             return Err(syntax(
                 rest_at + cursor..rest_at + rest.len(),
                 "subgraph_title_shape",
             ));
+        } else {
+            // 无显式 ID 的空格标题：`subgraph 带空格标题`（支持末尾 `:::class`）
+            let (title_slice, class) = strip_trailing_inline_class(rest);
+            let title = unquote(title_slice);
+            let title_range = rest_at..rest_at + title_slice.len();
+            let id = auto_subgraph_id(&title, builder);
+            (id, title_range.clone(), title, title_range, class)
         }
-        label.map_or_else(
-            || (id.to_string(), id_range.clone()),
-            |(title, range)| (title, rest_at + range.start..rest_at + range.end),
-        )
-    } else {
-        (id.to_string(), id_range.clone())
     };
-    let class = parse_inline_class(rest, &mut cursor);
-    if !rest[cursor..].trim().is_empty() {
-        return Err(syntax(
-            rest_at + cursor..rest_at + rest.len(),
-            "subgraph_trailing_tokens",
-        ));
-    }
-    let existing = builder.ids.get(id).copied();
+
+    let existing = builder.ids.get(&id).copied();
     let index = builder.node(
-        id,
+        &id,
         id_range.clone(),
         Shape::Rectangle,
         Some((title.clone(), title_range.clone())),
@@ -310,13 +448,20 @@ fn parse_subgraph(text: &str, at: usize, builder: &mut Builder) -> Result<usize,
         return Err(syntax(id_range.clone(), "subgraph_duplicate_id"));
     }
     builder.nodes[index].kind = GraphNodeKind::Container;
-    builder.nodes[index].owner = None;
+    builder.nodes[index].owner = parent;
     builder.nodes[index].source_range = at..at + text.len();
     builder.defined[index] = true;
+    if let Some(parent_idx) = parent
+        && !builder.containers[parent_idx].members.contains(&index)
+    {
+        builder.containers[parent_idx].members.push(index);
+    }
+    let inherited_direction = parent.map_or(builder.direction, |p| builder.containers[p].direction);
     let container = builder.containers.len();
     builder.containers.push(GraphContainer {
         node_index: index,
-        direction: builder.direction,
+        parent,
+        direction: inherited_direction,
         members: Vec::new(),
         id_range,
         title_range,

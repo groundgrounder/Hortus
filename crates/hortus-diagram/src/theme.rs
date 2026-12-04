@@ -322,23 +322,61 @@ impl DiagramTheme {
 
     /// Flowchart Subgraph 容器配色（支持 `style`/`classDef` 覆盖并保证标题可读）。
     pub fn flowchart_container_colors(self, style: &Style) -> (Color, Color, Color) {
+        self.flowchart_container_colors_at_depth(style, 0)
+    }
+
+    /// 按嵌套深度微调 Flowchart Subgraph 表面填充与描边对比度（深度 0 与原单层配色逐字节一致）。
+    pub fn flowchart_container_colors_at_depth(
+        self,
+        style: &Style,
+        depth: usize,
+    ) -> (Color, Color, Color) {
         let raw_fill = style.fill.as_deref().and_then(Color::parse_css);
         let raw_stroke = style.stroke.as_deref().and_then(Color::parse_css);
         let raw_text = style.color.as_deref().and_then(Color::parse_css);
+
+        let default_fill = if depth == 0 {
+            self.container_fill
+        } else {
+            let step = (depth.min(6)) as f64;
+            if self.dark {
+                Color::oklch(
+                    (0.222 + step * 0.024).min(0.35),
+                    0.011 + step * 0.002,
+                    260.0,
+                )
+            } else {
+                Color::oklch(
+                    (0.958 - step * 0.022).max(0.865),
+                    0.010 + step * 0.002,
+                    255.0,
+                )
+            }
+        };
+        let default_stroke = if depth == 0 {
+            self.container_stroke
+        } else {
+            let step = (depth.min(6)) as f64;
+            if self.dark {
+                Color::oklch((0.355 + step * 0.036).min(0.56), 0.018, 260.0)
+            } else {
+                Color::oklch((0.832 - step * 0.038).max(0.64), 0.018, 255.0)
+            }
+        };
 
         let fill = match raw_fill {
             Some(c) if self.dark && c.a >= 0.15 && c.relative_luminance() > 0.35 => {
                 Color::oklch(0.235, 0.026, c.hue()).with_alpha(c.a)
             }
             Some(c) => c,
-            None => self.container_fill,
+            None => default_fill,
         };
         let stroke = match raw_stroke {
             Some(c) if self.dark && c.a >= 0.15 && c.relative_luminance() < 0.18 => {
                 Color::oklch(0.54, 0.075, c.hue()).with_alpha(c.a)
             }
             Some(c) => c,
-            None => self.container_stroke,
+            None => default_stroke,
         };
         let title = match raw_text {
             Some(c) if !self.dark => c,
@@ -362,6 +400,27 @@ impl DiagramTheme {
             }
         };
         (fill, stroke, title)
+    }
+
+    /// 按嵌套深度微调 Flowchart Subgraph 表头带填充色（深度 0 与 `container_header_fill` 一致）。
+    pub fn container_header_fill_at_depth(self, depth: usize) -> Color {
+        if depth == 0 {
+            return self.container_header_fill;
+        }
+        let step = (depth.min(6)) as f64;
+        if self.dark {
+            Color::oklch(
+                (0.258 + step * 0.026).min(0.39),
+                0.016 + step * 0.002,
+                260.0,
+            )
+        } else {
+            Color::oklch(
+                (0.935 - step * 0.024).max(0.835),
+                0.015 + step * 0.002,
+                255.0,
+            )
+        }
     }
 
     /// Class / ER 实体卡片视觉样式（统一表头着色带与 `classDef` 主题调和）。

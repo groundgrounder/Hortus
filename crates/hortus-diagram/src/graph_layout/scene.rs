@@ -139,17 +139,6 @@ pub(super) fn push_dashed_outline(
     }
 }
 
-pub(super) fn scene_paths(scene: &Scene) -> Vec<Vec<Point>> {
-    scene
-        .primitives
-        .iter()
-        .filter_map(|primitive| match primitive {
-            Primitive::GraphPath { points, .. } => Some(points.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
 pub(super) fn translated_primitive(primitive: &Primitive, dx: f64, dy: f64) -> Primitive {
     match primitive {
         Primitive::RoundedRect {

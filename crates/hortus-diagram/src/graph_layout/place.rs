@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn place_nodes(
     graph: &Graph,
     order: &[Vec<usize>],
@@ -9,11 +10,12 @@ pub(super) fn place_nodes(
     accepted: &[bool],
     boxes: &mut [BoxedNode],
     available: f64,
+    outer: f64,
     container_members: bool,
 ) -> (f64, Vec<usize>) {
     let mut groups = vec![0; boxes.len()];
     if container_members && graph.direction == Direction::LeftToRight {
-        return place_lr_container_nodes(graph, order, ranks, accepted, boxes, available);
+        return place_lr_container_nodes(graph, order, ranks, accepted, boxes, available, outer);
     }
     if matches!(
         graph.direction,
@@ -40,10 +42,10 @@ pub(super) fn place_nodes(
             }
             k += 1;
         };
-        let mut y = OUTER;
+        let mut y = outer;
         for (group, range) in ranges.into_iter().enumerate() {
             let total = weights[range.clone()].iter().sum::<f64>() - 32.0;
-            let mut x = OUTER + (available - total).max(0.0) / 2.0;
+            let mut x = outer + (available - total).max(0.0) / 2.0;
             let indices: Vec<_> = if graph.direction == Direction::RightToLeft {
                 range.rev().collect()
             } else {
@@ -64,9 +66,11 @@ pub(super) fn place_nodes(
             }
             y = bottom + 48.0;
         }
-        return (y - 48.0 + OUTER, groups);
+        return (y - 48.0 + outer, groups);
     }
-    if let Some((height, bands)) = place_branches(graph, ranks, boxes, available) {
+    if available >= 240.0
+        && let Some((height, bands)) = place_branches(graph, ranks, boxes, available)
+    {
         return (height, bands);
     }
     let mut rows = Vec::<Vec<usize>>::new();
@@ -89,7 +93,7 @@ pub(super) fn place_nodes(
     if graph.direction == Direction::BottomToTop {
         rows.reverse();
     }
-    let mut y = OUTER;
+    let mut y = outer;
     for (group, row) in rows.iter().enumerate() {
         let height = row
             .iter()
@@ -97,7 +101,7 @@ pub(super) fn place_nodes(
             .fold(0.0, f64::max);
         let total = row.iter().map(|node| boxes[*node].rect.width).sum::<f64>()
             + NODE_GAP * row.len().saturating_sub(1) as f64;
-        let mut x = OUTER + (available - total).max(0.0) / 2.0;
+        let mut x = outer + (available - total).max(0.0) / 2.0;
         for node in row {
             boxes[*node].rect.x = x;
             boxes[*node].rect.y = y + (height - boxes[*node].rect.height) / 2.0;
@@ -113,13 +117,13 @@ pub(super) fn place_nodes(
         }
         let from = boxes[edge.from].rect;
         let to = boxes[edge.to].rect;
-        let dx = from.x + from.width / 2.0 - (OUTER + available / 2.0);
-        if dx < 0.0 && to.x + to.width - dx < OUTER + available {
+        let dx = from.x + from.width / 2.0 - (outer + available / 2.0);
+        if dx < 0.0 && to.x + to.width - dx < outer + available {
             let moved = boxes
                 .iter()
                 .map(|boxed| {
                     boxed.rect.width < from.width * 1.2
-                        && (boxed.rect.x + boxed.rect.width / 2.0 - (OUTER + available / 2.0)).abs()
+                        && (boxed.rect.x + boxed.rect.width / 2.0 - (outer + available / 2.0)).abs()
                             < 1.0
                 })
                 .collect::<Vec<_>>();
@@ -131,7 +135,7 @@ pub(super) fn place_nodes(
                     x: boxed.rect.x + dx,
                     ..boxed.rect
                 };
-                candidate.x >= OUTER
+                candidate.x >= outer
                     && boxes.iter().enumerate().all(|(j, other)| {
                         i == j
                             || moved[j]
@@ -153,7 +157,7 @@ pub(super) fn place_nodes(
             }
         }
     }
-    (y - rank_gap(graph) + OUTER, groups)
+    (y - rank_gap(graph) + outer, groups)
 }
 
 /// 顶层 LR 容器的成员按宽度选择最少连续 band；所有 band 共用同一列起点。
@@ -164,10 +168,11 @@ fn place_lr_container_nodes(
     accepted: &[bool],
     boxes: &mut [BoxedNode],
     available: f64,
+    outer: f64,
 ) -> (f64, Vec<usize>) {
     let mut groups = vec![0; boxes.len()];
     if order.is_empty() {
-        return (OUTER * 2.0, groups);
+        return (outer * 2.0, groups);
     }
     let widths = order
         .iter()
@@ -197,8 +202,8 @@ fn place_lr_container_nodes(
         band_count += 1;
     };
     let widest = ranges.iter().map(&band_width).fold(0.0, f64::max);
-    let origin = OUTER + (available - widest).max(0.0) / 2.0;
-    let mut top = OUTER;
+    let origin = outer + (available - widest).max(0.0) / 2.0;
+    let mut top = outer;
     for (band, range) in ranges.into_iter().enumerate() {
         let mut x = origin;
         for rank in range.clone() {
@@ -250,7 +255,7 @@ fn place_lr_container_nodes(
             .fold(top, f64::max)
             + LR_BAND_GAP;
     }
-    (top - LR_BAND_GAP + OUTER, groups)
+    (top - LR_BAND_GAP + outer, groups)
 }
 
 pub(super) fn place_branches(
@@ -417,8 +422,10 @@ pub(super) fn build_boxes(
             graph.direction,
             Direction::LeftToRight | Direction::RightToLeft
         );
-        let limit = if horizontal && container_members && graph.direction == Direction::LeftToRight
-        {
+        let narrow = visible_width < 240.0;
+        let limit = if narrow {
+            196.0_f64.min((visible_width - 16.0).max(24.0))
+        } else if horizontal && container_members && graph.direction == Direction::LeftToRight {
             let columns = rank_count.max(1) as f64;
             (((visible_width - NODE_GAP * (columns - 1.0)) / columns) - 24.0).max(48.0)
         } else if horizontal {
@@ -433,7 +440,7 @@ pub(super) fn build_boxes(
                 continue;
             }
             // 短拉丁单词保留完整宽度；长链仍按实际框宽决定每带节点数。
-            let word_width = if horizontal {
+            let word_width = if horizontal && !narrow {
                 body.split(|c: char| !c.is_ascii_alphanumeric())
                     .map(|word| fonts.measure(word, size, weight).width.min(196.0))
                     .fold(limit, f64::max)
@@ -459,20 +466,29 @@ pub(super) fn build_boxes(
             .iter()
             .map(|(_, _, _, size)| size + 5.0)
             .sum::<f64>();
-        let mut width = (content_width + 24.0).max(64.0);
+        let min_w = if narrow { 36.0 } else { 64.0 };
+        let h_pad = if narrow { 12.0 } else { 24.0 };
+        let mut width = (content_width + h_pad).max(min_w);
         let mut height = (content_height + 16.0).max(40.0);
         if matches!(node.shape, Shape::Diamond) {
-            width = (width * 1.45).min(visible_width);
+            width = (width * 1.45).min(visible_width.max(min_w));
             height *= 1.45;
         }
         if matches!(
             node.shape,
             Shape::Hexagon | Shape::Asymmetric | Shape::Parallelogram | Shape::ParallelogramReverse
         ) {
-            width += 20.0;
+            width += if narrow { 10.0 } else { 20.0 };
+        }
+        if narrow {
+            width = width.min(visible_width.max(min_w));
         }
         let (mut width, mut height) = if matches!(node.shape, Shape::Circle | Shape::DoubleCircle) {
-            let diameter = width.max(height);
+            let diameter = if narrow {
+                width.max(height).min(visible_width.max(min_w))
+            } else {
+                width.max(height)
+            };
             (diameter, diameter)
         } else {
             (width, height)
@@ -501,9 +517,12 @@ pub(super) fn build_boxes(
                 style.stroke_dasharray = inline.stroke_dasharray.clone();
             }
         }
-        let preferred_size = node
-            .preferred_size
-            .map(|(width, height)| (width.clamp(64.0, visible_width.max(64.0)), height.max(40.0)));
+        let preferred_size = node.preferred_size.map(|(width, height)| {
+            (
+                width.clamp(min_w, visible_width.max(min_w)),
+                height.max(36.0),
+            )
+        });
         if let Some((preferred_width, preferred_height)) = preferred_size {
             width = preferred_width;
             height = preferred_height;

@@ -1,6 +1,8 @@
-//! 顶层 subgraph 容器的内部布局与场景合成。
+//! 嵌套 subgraph 容器的自底向上递归布局、层次合成与跨容器边界连线路由。
 
+use super::cross_route::{CrossRouteInput, route_cross_boundary_edge};
 use super::*;
+use std::collections::HashSet;
 
 pub(super) struct ContainerContent {
     scene: Scene,
@@ -34,6 +36,83 @@ pub(super) fn style_for_node(graph: &Graph, node: &crate::GraphNode) -> crate::S
     style
 }
 
+fn is_cross_boundary_edge(graph: &Graph, edge: &crate::Edge) -> bool {
+    graph.nodes[edge.from].owner != edge.container || graph.nodes[edge.to].owner != edge.container
+}
+
+fn collect_scope_edges(
+    graph: &Graph,
+    scope: Option<usize>,
+    local_index: &HashMap<usize, usize>,
+) -> Vec<crate::Edge> {
+    let mut edges = Vec::new();
+    let mut pairs: HashSet<(usize, usize)> = HashSet::new();
+    for edge in &graph.edges {
+        if edge.container != scope || is_cross_boundary_edge(graph, edge) {
+            continue;
+        }
+        if let (Some(&from), Some(&to)) = (local_index.get(&edge.from), local_index.get(&edge.to)) {
+            let mut local = edge.clone();
+            local.from = from;
+            local.to = to;
+            local.container = None;
+            pairs.insert((from, to));
+            edges.push(local);
+        }
+    }
+    // 为归属当前作用域的跨边界边注入不可见排序边，保证源/目标子容器相对分层与排序合理。
+    let mut synthetic_id = 0x7fff_0000usize;
+    for edge in &graph.edges {
+        if edge.container != scope || !is_cross_boundary_edge(graph, edge) {
+            continue;
+        }
+        let Some(mf_global) = graph.direct_child_in_scope(edge.from, scope) else {
+            continue;
+        };
+        let Some(mt_global) = graph.direct_child_in_scope(edge.to, scope) else {
+            continue;
+        };
+        let (Some(&from), Some(&to)) = (local_index.get(&mf_global), local_index.get(&mt_global))
+        else {
+            continue;
+        };
+        if from == to || pairs.contains(&(from, to)) || pairs.contains(&(to, from)) {
+            continue;
+        }
+        pairs.insert((from, to));
+        synthetic_id += 1;
+        edges.push(crate::Edge {
+            id: synthetic_id,
+            from,
+            to,
+            source_range: edge.source_range.clone(),
+            connector_range: edge.connector_range.clone(),
+            label: None,
+            label_range: None,
+            connector: crate::Connector::default(),
+            visible: false,
+            container: None,
+        });
+    }
+    edges
+}
+
+fn is_placeholder_primitive(primitive: &Primitive, container_rects: &[Rect]) -> bool {
+    matches!(
+        primitive,
+        Primitive::GraphShape { rect, .. } if container_rects.contains(rect)
+    ) || matches!(
+        primitive,
+        Primitive::RoundedRect { rect, .. }
+            if container_rects.iter().any(|c| {
+                (rect.x - c.x).abs() < 0.01
+                    && (rect.y - (c.y + 1.5)).abs() < 0.01
+                    && (rect.width - c.width).abs() < 0.01
+                    && (rect.height - c.height).abs() < 0.01
+            })
+    )
+}
+
 pub(super) fn layout_container_graph(
     graph: &Graph,
     options: &LayoutOptions,
@@ -44,45 +123,60 @@ pub(super) fn layout_container_graph(
             "Width must be a finite value of at least 120px".into(),
         ));
     }
-    let available = options.width - OUTER * 2.0;
-    let inner_width = (available - CONTAINER_PAD * 2.0).max(120.0);
-    let mut contents = Vec::with_capacity(graph.containers.len());
+    let outer_pad = outer_margin(options.width);
+    let pad = container_pad(options.width);
+    let available = (options.width - outer_pad * 2.0).max(40.0);
+
+    // 按嵌套深度自底向上（叶容器优先）逐层排布容器内容。
+    let depths: Vec<usize> = (0..graph.containers.len())
+        .map(|i| graph.container_depth(i))
+        .collect();
+    let mut bottom_up: Vec<usize> = (0..graph.containers.len()).collect();
+    bottom_up.sort_by(|&a, &b| depths[b].cmp(&depths[a]).then(a.cmp(&b)));
+
+    let mut contents: Vec<Option<ContainerContent>> =
+        (0..graph.containers.len()).map(|_| None).collect();
     let mut sizes = HashMap::<usize, (f64, f64)>::new();
-    for (container_index, container) in graph.containers.iter().enumerate() {
-        let members = container
+
+    for container_index in bottom_up {
+        let container = &graph.containers[container_index];
+        let depth = depths[container_index];
+        let max_container_w = (available - (depth as f64) * pad * 2.0).max(40.0);
+        let inner_avail = (max_container_w - pad * 2.0).max(36.0);
+        let child_layout_w = if options.width >= 320.0 {
+            inner_avail.max(120.0)
+        } else {
+            (inner_avail + outer_margin(options.width) * 2.0).max(120.0)
+        };
+        let visible_override = (options.width < 320.0).then_some(inner_avail);
+
+        // 直接成员包含直接普通节点与直接子容器节点（子容器按递归排出的尺寸占位）。
+        let members: Vec<usize> = container
             .members
             .iter()
             .copied()
-            .filter(|node| {
-                graph.nodes[*node].kind == crate::GraphNodeKind::Node
-                    && graph.nodes[*node].owner == Some(container_index)
-            })
-            .collect::<Vec<_>>();
-        let mut index = HashMap::new();
-        for (local, global) in members.iter().enumerate() {
-            index.insert(*global, local);
-        }
-        let nodes = members
+            .filter(|&node_idx| graph.nodes[node_idx].owner == Some(container_index))
+            .collect();
+        let local_index: HashMap<usize, usize> = members
             .iter()
-            .map(|node| {
-                let mut node = graph.nodes[*node].clone();
+            .enumerate()
+            .map(|(local, &global)| (global, local))
+            .collect();
+        let nodes: Vec<crate::GraphNode> = members
+            .iter()
+            .map(|&global| {
+                let mut node = graph.nodes[global].clone();
                 node.owner = None;
-                node.preferred_size = None;
+                if node.kind == crate::GraphNodeKind::Container {
+                    node.label.clear();
+                    node.preferred_size = sizes.get(&global).copied();
+                } else {
+                    node.preferred_size = None;
+                }
                 node
             })
-            .collect::<Vec<_>>();
-        let edges = graph
-            .edges
-            .iter()
-            .filter(|edge| edge.container == Some(container_index))
-            .filter_map(|edge| {
-                let mut edge = edge.clone();
-                edge.from = *index.get(&edge.from)?;
-                edge.to = *index.get(&edge.to)?;
-                edge.container = None;
-                Some(edge)
-            })
             .collect();
+        let edges = collect_scope_edges(graph, Some(container_index), &local_index);
         let inner_graph = Graph {
             title: None,
             direction: container.direction,
@@ -97,13 +191,13 @@ pub(super) fn layout_container_graph(
         let inner = if inner_graph.nodes.is_empty() {
             ContainerContent {
                 scene: Scene {
-                    width: inner_width,
-                    height: CONTAINER_TITLE_GAP + CONTAINER_PAD * 2.0,
+                    width: child_layout_w,
+                    height: CONTAINER_TITLE_GAP + pad * 2.0,
                     primitives: Vec::new(),
                     hit_regions: Vec::new(),
                     metrics: Metrics {
                         columns: 1,
-                        diagram_height: CONTAINER_TITLE_GAP + CONTAINER_PAD * 2.0,
+                        diagram_height: CONTAINER_TITLE_GAP + pad * 2.0,
                         min_font_px: 15.0,
                         horizontal_overflow: false,
                         node_overlaps: 0,
@@ -117,15 +211,16 @@ pub(super) fn layout_container_graph(
                 bounds: None,
             }
         } else {
-            let result = layout_graph_with_context(
+            let result = layout_graph_inner(
                 &inner_graph,
                 &LayoutOptions {
-                    width: inner_width,
+                    width: child_layout_w,
                     theme: options.theme,
                     ..LayoutOptions::default()
                 },
                 fonts,
                 true,
+                visible_override,
             )?;
             ContainerContent {
                 bounds: scene_content_bounds(&result.scene),
@@ -136,71 +231,58 @@ pub(super) fn layout_container_graph(
         let title_width = fonts
             .measure(title, EDGE_LABEL_SIZE, 600)
             .width
-            .min(available - CONTAINER_PAD * 2.0);
+            .min((max_container_w - pad * 2.0).max(20.0));
         let content_width = inner.bounds.map_or(0.0, |bounds| bounds.width);
         let content_height = inner.bounds.map_or(0.0, |bounds| bounds.height);
-        let width = (title_width + CONTAINER_PAD * 2.0 + 16.0)
-            .max(content_width + CONTAINER_PAD * 2.0)
-            .max(180.0)
-            .min(available);
+        let min_container_w = 180.0_f64.min(max_container_w);
+        let width = (title_width + pad * 2.0 + 16.0)
+            .max(content_width + pad * 2.0)
+            .max(min_container_w)
+            .min(max_container_w);
         let title_height = container_title_height(&container_title_lines(
             title,
-            width - CONTAINER_PAD * 2.0,
+            (width - pad * 2.0).max(20.0),
             fonts,
         ));
         let height = if inner.bounds.is_some() {
-            title_height + CONTAINER_PAD + content_height + CONTAINER_PAD
+            title_height + pad + content_height + pad
         } else {
-            title_height + CONTAINER_PAD
+            title_height + pad
         };
         sizes.insert(container.node_index, (width, height));
-        contents.push(inner);
+        contents[container_index] = Some(inner);
     }
 
-    let outer_indices = graph
+    let contents: Vec<ContainerContent> = contents
+        .into_iter()
+        .map(|item| item.expect("every container laid out"))
+        .collect();
+
+    // 根图作用域仅包含顶层普通节点与顶层容器节点（owner.is_none()）。
+    let outer_indices: Vec<usize> = graph
         .nodes
         .iter()
         .enumerate()
-        .filter(|(_, node)| node.kind == crate::GraphNodeKind::Container || node.owner.is_none())
+        .filter(|(_, node)| node.owner.is_none())
         .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    let outer_index = outer_indices
+        .collect();
+    let outer_index: HashMap<usize, usize> = outer_indices
         .iter()
         .enumerate()
-        .map(|(outer, global)| (*global, outer))
-        .collect::<HashMap<_, _>>();
-    let outer_nodes = outer_indices
+        .map(|(outer, &global)| (global, outer))
+        .collect();
+    let outer_nodes: Vec<crate::GraphNode> = outer_indices
         .iter()
-        .map(|index| {
-            let mut node = graph.nodes[*index].clone();
+        .map(|&index| {
+            let mut node = graph.nodes[index].clone();
             if node.kind == crate::GraphNodeKind::Container {
                 node.label.clear();
-                node.preferred_size = sizes.get(index).copied();
+                node.preferred_size = sizes.get(&index).copied();
             }
             node
         })
-        .collect::<Vec<_>>();
-    if graph
-        .edges
-        .iter()
-        .filter(|edge| edge.container.is_none())
-        .any(|edge| !outer_index.contains_key(&edge.from) || !outer_index.contains_key(&edge.to))
-    {
-        return Err(LayoutError(
-            "Edges crossing a subgraph boundary are not supported".into(),
-        ));
-    }
-    let outer_edges = graph
-        .edges
-        .iter()
-        .filter(|edge| edge.container.is_none())
-        .filter_map(|edge| {
-            let mut edge = edge.clone();
-            edge.from = *outer_index.get(&edge.from)?;
-            edge.to = *outer_index.get(&edge.to)?;
-            Some(edge)
-        })
         .collect();
+    let outer_edges = collect_scope_edges(graph, None, &outer_index);
     let outer_graph = Graph {
         title: None,
         direction: graph.direction,
@@ -212,7 +294,7 @@ pub(super) fn layout_container_graph(
         forest: graph.forest,
         containers: Vec::new(),
     };
-    let outer = layout_graph_with_context(
+    let outer = layout_graph_inner(
         &outer_graph,
         &LayoutOptions {
             width: options.width,
@@ -222,84 +304,93 @@ pub(super) fn layout_container_graph(
         },
         fonts,
         false,
+        None,
     )?;
-    let outer_rects = outer
-        .scene
-        .hit_regions
-        .iter()
-        .map(|hit| (hit.node_id.clone(), hit.rect))
-        .collect::<HashMap<_, _>>();
+
     Ok(compose_container_scene(
-        graph,
-        options,
-        fonts,
-        contents,
-        outer,
-        outer_rects,
+        graph, options, fonts, contents, outer, &depths, pad,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compose_container_scene(
     graph: &Graph,
     options: &LayoutOptions,
     fonts: &mut dyn FontMetrics,
     contents: Vec<ContainerContent>,
     outer: GraphScene,
-    outer_rects: HashMap<String, Rect>,
+    depths: &[usize],
+    pad: f64,
 ) -> GraphScene {
-    let container_ids = graph
+    let theme = DiagramTheme::new(options.theme);
+    let node_by_id: HashMap<&str, usize> = graph
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| (node.id.as_str(), idx))
+        .collect();
+
+    // 全局节点（普通节点 + 容器节点）的最终坐标映射。
+    let mut global_rects: HashMap<usize, Rect> = HashMap::new();
+    for hit in &outer.scene.hit_regions {
+        if let Some(&global_idx) = node_by_id.get(hit.node_id.as_str()) {
+            global_rects.insert(global_idx, hit.rect);
+        }
+    }
+
+    let top_container_ids: HashSet<&str> = graph
         .containers
         .iter()
-        .map(|container| graph.nodes[container.node_index].id.clone())
-        .collect::<Vec<_>>();
-    let container_rects = container_ids
+        .filter(|c| c.parent.is_none())
+        .map(|c| graph.nodes[c.node_index].id.as_str())
+        .collect();
+    let top_container_rects: Vec<Rect> = graph
+        .containers
         .iter()
-        .filter_map(|id| outer_rects.get(id).copied())
-        .collect::<Vec<_>>();
-    let theme = DiagramTheme::new(options.theme);
-    let mut primitives = outer
+        .filter(|c| c.parent.is_none())
+        .filter_map(|c| global_rects.get(&c.node_index).copied())
+        .collect();
+
+    let mut primitives: Vec<Primitive> = outer
         .scene
         .primitives
         .iter()
-        .filter(|primitive| {
-            !matches!(
-                primitive,
-                Primitive::GraphShape { rect, .. } if container_rects.contains(rect)
-            ) && !matches!(
-                primitive,
-                Primitive::RoundedRect { rect, .. }
-                    if container_rects.iter().any(|c| {
-                        (rect.x - c.x).abs() < 0.01
-                            && (rect.y - (c.y + 1.5)).abs() < 0.01
-                            && (rect.width - c.width).abs() < 0.01
-                            && (rect.height - c.height).abs() < 0.01
-                    })
-            )
-        })
+        .filter(|primitive| !is_placeholder_primitive(primitive, &top_container_rects))
         .cloned()
-        .collect::<Vec<_>>();
-    let mut hits = outer
+        .collect();
+    let mut hits: Vec<HitRegion> = outer
         .scene
         .hit_regions
         .iter()
-        .filter(|hit| !container_ids.contains(&hit.node_id))
+        .filter(|hit| !top_container_ids.contains(hit.node_id.as_str()))
         .cloned()
-        .collect::<Vec<_>>();
-    let mut previous_nodes = outer
+        .collect();
+    let mut previous_nodes: Vec<crate::GraphAnchor> = outer
         .previous
         .nodes
         .iter()
-        .filter(|node| !container_ids.contains(&node.node_id))
+        .filter(|node| !top_container_ids.contains(node.node_id.as_str()))
         .cloned()
-        .collect::<Vec<_>>();
+        .collect();
+
+    // 按嵌套深度自顶向下（外层先绘、内层后绘）合成容器与直接成员。
+    let mut top_down: Vec<usize> = (0..graph.containers.len()).collect();
+    top_down.sort_by(|&a, &b| depths[a].cmp(&depths[b]).then(a.cmp(&b)));
+
     let mut container_primitives = Vec::new();
-    let mut container_hits = Vec::new();
+    let mut container_hits: Vec<(usize, HitRegion)> = Vec::new();
+    let mut container_title_rects: Vec<Rect> = Vec::new();
     let mut min_font = outer.scene.metrics.min_font_px;
-    for (container_index, container) in graph.containers.iter().enumerate() {
+
+    for container_index in top_down {
+        let container = &graph.containers[container_index];
+        let depth = depths[container_index];
         let node = &graph.nodes[container.node_index];
-        let rect = outer_rects[&node.id];
+        let Some(&rect) = global_rects.get(&container.node_index) else {
+            continue;
+        };
         let style = style_for_node(graph, node);
-        let (fill, stroke, title_color) = theme.flowchart_container_colors(&style);
+        let (fill, stroke, title_color) = theme.flowchart_container_colors_at_depth(&style, depth);
         let dash = style.stroke_dasharray.clone().unwrap_or_default();
         let stroke_width = style.stroke_width.unwrap_or(theme::CONTAINER_STROKE_WIDTH);
         container_primitives.push(Primitive::GraphShape {
@@ -320,20 +411,26 @@ fn compose_container_scene(
             &dash,
         );
         let title = &node.label;
-        let lines = container_title_lines(title, rect.width - CONTAINER_PAD * 2.0, fonts);
+        let lines = container_title_lines(title, (rect.width - pad * 2.0).max(20.0), fonts);
         let title_height = container_title_height(&lines);
+        container_title_rects.push(Rect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: title_height,
+        });
         if style.fill.is_none() && contents[container_index].bounds.is_some() {
             DiagramTheme::push_card_header_band(
                 &mut container_primitives,
                 rect,
                 title_height,
-                theme.container_header_fill,
+                theme.container_header_fill_at_depth(depth),
                 theme.divider,
             );
         }
         let mut baseline = rect.y + 16.5;
         for (_line, measured) in lines {
-            let mut x = rect.x + CONTAINER_PAD;
+            let mut x = rect.x + pad;
             for run in measured.runs {
                 container_primitives.push(Primitive::Text(TextSpan {
                     text: run.text,
@@ -348,44 +445,86 @@ fn compose_container_scene(
             }
             baseline += 18.0;
         }
-        container_hits.push(HitRegion {
-            label: node.label.clone(),
-            prefix: None,
-            node_id: node.id.clone(),
-            rect,
-            can_collapse: false,
-            collapsed: false,
-            source_range: container.source_range.clone(),
-            link_target: None,
-            link_heading: None,
-        });
-        let anchor = outer
+        container_hits.push((
+            depth,
+            HitRegion {
+                label: node.label.clone(),
+                prefix: None,
+                node_id: node.id.clone(),
+                rect,
+                can_collapse: false,
+                collapsed: false,
+                source_range: container.source_range.clone(),
+                link_target: None,
+                link_heading: None,
+            },
+        ));
+        if let Some(anchor) = outer
             .previous
             .nodes
             .iter()
             .find(|anchor| anchor.node_id == node.id)
-            .cloned();
-        if let Some(anchor) = anchor {
+            .cloned()
+        {
             previous_nodes.push(anchor);
+        } else {
+            previous_nodes.push(crate::GraphAnchor {
+                node_id: node.id.clone(),
+                rect,
+                rank: 0,
+                group: container_index + 1,
+            });
         }
+
         let content = &contents[container_index];
         if let Some(bounds) = content.bounds {
-            let dx = rect.x + CONTAINER_PAD - bounds.x;
-            let dy = rect.y + title_height + CONTAINER_PAD - bounds.y;
+            let mut dx = rect.x + pad - bounds.x;
+            let dy = rect.y + title_height + pad - bounds.y;
+            if bounds.x + dx + bounds.width > options.width - 1.0 {
+                dx = (options.width - 1.0 - bounds.width - bounds.x).max(rect.x + 1.0 - bounds.x);
+            }
+
+            // 识别当前容器的直接子容器占位符，将它们记录为全局坐标并在复制图元时剔除占位框。
+            let child_container_ids: HashSet<&str> = graph
+                .containers
+                .iter()
+                .filter(|c| c.parent == Some(container_index))
+                .map(|c| graph.nodes[c.node_index].id.as_str())
+                .collect();
+            let mut child_placeholder_rects: Vec<Rect> = Vec::new();
+            for hit in &content.scene.hit_regions {
+                if child_container_ids.contains(hit.node_id.as_str()) {
+                    child_placeholder_rects.push(hit.rect);
+                    if let Some(&child_global) = node_by_id.get(hit.node_id.as_str()) {
+                        let mut translated = hit.rect;
+                        translated.x += dx;
+                        translated.y += dy;
+                        global_rects.insert(child_global, translated);
+                    }
+                }
+            }
+
             for primitive in &content.scene.primitives {
                 if DiagramTheme::is_canvas_primitive(
                     primitive,
                     content.scene.width,
                     content.scene.height,
-                ) {
+                ) || is_placeholder_primitive(primitive, &child_placeholder_rects)
+                {
                     continue;
                 }
                 primitives.push(translated_primitive(primitive, dx, dy));
             }
             for hit in &content.scene.hit_regions {
+                if child_container_ids.contains(hit.node_id.as_str()) {
+                    continue;
+                }
                 let mut hit = hit.clone();
                 hit.rect.x += dx;
                 hit.rect.y += dy;
+                if let Some(&global_idx) = node_by_id.get(hit.node_id.as_str()) {
+                    global_rects.insert(global_idx, hit.rect);
+                }
                 hits.push(hit.clone());
                 previous_nodes.push(crate::GraphAnchor {
                     node_id: hit.node_id,
@@ -397,13 +536,193 @@ fn compose_container_scene(
             min_font = min_font.min(content.scene.metrics.min_font_px);
         }
     }
-    // 容器标题和边界在画布底板之上、普通连接线之下，成员内容再覆盖其背景。
+
+    // 容器底板与标题位于画布底板之上、成员图元与跨边界连线之下（外层容器先绘、内层容器后绘）。
     let insert_at = primitives
         .iter()
         .take_while(|p| DiagramTheme::is_canvas_primitive(p, options.width, outer.scene.height))
         .count();
     primitives.splice(insert_at..insert_at, container_primitives);
-    hits.extend(container_hits);
+
+    // 跨容器边界连线在全部容器合成至最终全局坐标后统一正交路由。
+    let cross_edges: Vec<&crate::Edge> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.visible && is_cross_boundary_edge(graph, edge))
+        .collect();
+    if !cross_edges.is_empty() {
+        let mut existing_paths: Vec<Vec<Point>> = primitives
+            .iter()
+            .filter_map(|p| match p {
+                Primitive::GraphPath { points, .. } => Some(points.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut existing_labels: Vec<Rect> = primitives
+            .iter()
+            .filter_map(|p| match p {
+                Primitive::LabelBackground { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        let all_ordinary_rects: Vec<Rect> = graph
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.kind == crate::GraphNodeKind::Node)
+            .filter_map(|(i, _)| global_rects.get(&i).copied())
+            .collect();
+        let all_container_bounds: Vec<Rect> = graph
+            .containers
+            .iter()
+            .filter_map(|c| global_rects.get(&c.node_index).copied())
+            .collect();
+        let mut used_ports: HashMap<(usize, u8), usize> = HashMap::new();
+        let mut cross_edge_paths: Vec<(&crate::Edge, Vec<Point>)> = Vec::new();
+
+        for edge in cross_edges {
+            let (Some(&from_rect), Some(&to_rect)) =
+                (global_rects.get(&edge.from), global_rects.get(&edge.to))
+            else {
+                continue;
+            };
+            let mut allowed_containers: HashSet<usize> = graph
+                .node_ancestors(edge.from)
+                .into_iter()
+                .chain(graph.node_ancestors(edge.to))
+                .collect();
+            if let Some(c) = graph.container_at(edge.from) {
+                allowed_containers.insert(c);
+            }
+            if let Some(c) = graph.container_at(edge.to) {
+                allowed_containers.insert(c);
+            }
+
+            let mut hard_obstacles: Vec<Rect> = Vec::new();
+            for (idx, node) in graph.nodes.iter().enumerate() {
+                if idx == edge.from || idx == edge.to {
+                    continue;
+                }
+                if node.kind == crate::GraphNodeKind::Node
+                    && let Some(&r) = global_rects.get(&idx)
+                {
+                    hard_obstacles.push(r);
+                }
+            }
+            for (c_idx, container) in graph.containers.iter().enumerate() {
+                if !allowed_containers.contains(&c_idx)
+                    && let Some(&r) = global_rects.get(&container.node_index)
+                {
+                    hard_obstacles.push(r);
+                }
+            }
+
+            let mut soft_obstacles = container_title_rects.clone();
+            soft_obstacles.extend(existing_labels.iter().copied());
+
+            let points = route_cross_boundary_edge(
+                &CrossRouteInput {
+                    from_id: edge.from,
+                    from_rect,
+                    from_shape: graph.nodes[edge.from].shape,
+                    to_id: edge.to,
+                    to_rect,
+                    to_shape: graph.nodes[edge.to].shape,
+                    hard_obstacles: &hard_obstacles,
+                    soft_obstacles: &soft_obstacles,
+                    container_bounds: &all_container_bounds,
+                    existing_paths: &existing_paths,
+                    canvas_width: options.width,
+                    canvas_height: outer.scene.height,
+                },
+                &mut used_ports,
+            );
+            existing_paths.push(points.clone());
+            cross_edge_paths.push((edge, points));
+        }
+
+        // 先绘制全部跨边界连线，再放置避让标签胶囊。
+        let base_path_count = existing_paths.len() - cross_edge_paths.len();
+        for (edge, points) in &cross_edge_paths {
+            primitives.push(Primitive::GraphPath {
+                edge_id: edge.id,
+                corner_radius: theme::EDGE_CORNER_RADIUS,
+                points: points.clone(),
+                source_range: edge.source_range.clone(),
+                label_range: edge.label_range.clone(),
+                line: edge.connector.line,
+                start: edge.connector.start,
+                end: edge.connector.end,
+                color: theme.edge,
+                width: if edge.connector.line == crate::EdgeLine::Thick {
+                    theme::EDGE_WIDTH_THICK
+                } else {
+                    theme::EDGE_WIDTH
+                },
+            });
+        }
+        let mut label_obstacles = all_ordinary_rects;
+        label_obstacles.extend(container_title_rects.iter().copied());
+        for (offset, (edge, points)) in cross_edge_paths.iter().enumerate() {
+            let Some(label) = &edge.label else {
+                continue;
+            };
+            let label = label.trim_end();
+            if label.is_empty() {
+                continue;
+            }
+            let measured = fonts.measure(label, EDGE_LABEL_SIZE, 400);
+            let path_idx = base_path_count + offset;
+            let rect = place_sized_edge_label(
+                path_idx,
+                (measured.width, EDGE_LABEL_HEIGHT),
+                &existing_paths,
+                &label_obstacles,
+                &existing_labels,
+                (options.width, outer.scene.height),
+            )
+            .unwrap_or_else(|| {
+                let mid = points[points.len() / 2];
+                let w = (measured.width + theme::EDGE_LABEL_PAD_X_COMPACT * 2.0)
+                    .min((options.width - 8.0).max(20.0));
+                Rect {
+                    x: (mid.x - w / 2.0).clamp(4.0, (options.width - 4.0 - w).max(4.0)),
+                    y: (mid.y - EDGE_LABEL_HEIGHT / 2.0)
+                        .clamp(4.0, (outer.scene.height - 4.0 - EDGE_LABEL_HEIGHT).max(4.0)),
+                    width: w,
+                    height: EDGE_LABEL_HEIGHT,
+                }
+            });
+            theme.push_edge_label_pill(&mut primitives, edge.id, rect);
+            let mut x = rect.x + (rect.width - measured.width).max(0.0) / 2.0;
+            for run in measured.runs {
+                if x + run.width > options.width - 2.0 {
+                    break;
+                }
+                primitives.push(Primitive::Text(TextSpan {
+                    text: run.text,
+                    baseline: Point {
+                        x,
+                        y: rect.y + EDGE_LABEL_HEIGHT * 0.7,
+                    },
+                    width: run.width,
+                    font_size: EDGE_LABEL_SIZE,
+                    font_weight: 400,
+                    font_family: run.font_family,
+                    color: theme.edge_label_text,
+                }));
+                x += run.width;
+            }
+            existing_labels.push(rect);
+            min_font = min_font.min(EDGE_LABEL_SIZE);
+        }
+    }
+
+    // 关键命中契约（适配 Apple SceneRenderer.topHit 与 Scene::hit_test）：
+    // 普通节点排在最前，容器命中区按深度降序排列（内层容器必须排在外层容器之前）。
+    container_hits.sort_by_key(|item| std::cmp::Reverse(item.0));
+    hits.extend(container_hits.into_iter().map(|(_, hit)| hit));
+
     let edges = primitives
         .iter()
         .filter_map(|primitive| match primitive {
@@ -433,11 +752,14 @@ fn compose_container_scene(
             .iter()
             .map(|content| content.scene.metrics.node_overlaps)
             .sum::<usize>();
-    let edge_crossings = outer.metrics.edge_crossings
-        + contents
-            .iter()
-            .map(|content| count_edge_crossings(&scene_paths(&content.scene)))
-            .sum::<usize>();
+    let all_paths: Vec<Vec<Point>> = primitives
+        .iter()
+        .filter_map(|p| match p {
+            Primitive::GraphPath { points, .. } => Some(points.clone()),
+            _ => None,
+        })
+        .collect();
+    let edge_crossings = count_edge_crossings(&all_paths);
     let ranks = outer.metrics.ranks.max(
         contents
             .iter()

@@ -105,6 +105,7 @@ pub struct Edge {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphContainer {
     pub node_index: usize,
+    pub parent: Option<usize>,
     pub direction: Direction,
     pub members: Vec<usize>,
     pub id_range: Range<usize>,
@@ -156,6 +157,75 @@ impl Graph {
         self.containers
             .iter()
             .position(|container| container.node_index == node_index)
+    }
+
+    /// 返回容器的嵌套深度（顶层容器为 0，每深入一层加 1）。
+    pub fn container_depth(&self, container_index: usize) -> usize {
+        let mut depth = 0usize;
+        let mut current = self.containers.get(container_index).and_then(|c| c.parent);
+        let limit = self.containers.len();
+        while let Some(parent) = current {
+            depth += 1;
+            if depth > limit {
+                break;
+            }
+            current = self.containers.get(parent).and_then(|c| c.parent);
+        }
+        depth
+    }
+
+    /// 返回从最外层到 `container_index` 本身的祖先容器索引链。
+    pub fn container_ancestors(&self, container_index: usize) -> Vec<usize> {
+        let mut chain = Vec::new();
+        let mut current = Some(container_index);
+        let limit = self.containers.len() + 1;
+        while let Some(idx) = current {
+            if chain.len() >= limit || chain.contains(&idx) {
+                break;
+            }
+            chain.push(idx);
+            current = self.containers.get(idx).and_then(|c| c.parent);
+        }
+        chain.reverse();
+        chain
+    }
+
+    /// 返回节点所属容器链（从最外层到直接 `owner`）；顶层节点返回空切片。
+    pub fn node_ancestors(&self, node_index: usize) -> Vec<usize> {
+        self.nodes
+            .get(node_index)
+            .and_then(|node| node.owner)
+            .map_or_else(Vec::new, |owner| self.container_ancestors(owner))
+    }
+
+    /// 计算两节点所属容器链的最低公共祖先（LCA）；无共同容器时为 `None`。
+    pub fn lca_container(&self, a: usize, b: usize) -> Option<usize> {
+        let chain_a = self.node_ancestors(a);
+        let chain_b = self.node_ancestors(b);
+        let mut lca = None;
+        for (ca, cb) in chain_a.iter().zip(&chain_b) {
+            if ca == cb {
+                lca = Some(*ca);
+            } else {
+                break;
+            }
+        }
+        lca
+    }
+
+    /// 将任意深层节点投影到 `scope` 层的直接子元素（普通节点自身或其所属直接子容器节点）。
+    pub fn direct_child_in_scope(&self, node_index: usize, scope: Option<usize>) -> Option<usize> {
+        let mut current = node_index;
+        let limit = self.containers.len() + 2;
+        for _ in 0..limit {
+            let node = self.nodes.get(current)?;
+            if node.owner == scope {
+                return Some(current);
+            }
+            let owner = node.owner?;
+            current = self.containers.get(owner)?.node_index;
+        }
+        None
     }
 
     pub fn ordinary_node_count(&self) -> usize {
