@@ -3,7 +3,10 @@
 use crate::DiagramError;
 use crate::parser::syntax;
 use crate::syntax::unquote;
-use crate::uml_parser::{Line, lines, outside_quotes, quoted, statement};
+use crate::uml_parser::{
+    Line, is_acc_directive, lines, outside_quotes, quoted, statement, strip_keyword,
+    subslice_offset,
+};
 use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -268,7 +271,7 @@ fn parse_point_modifiers(tail: &str) -> (Option<f64>, Option<String>) {
     if tail.is_empty() {
         return (radius, color);
     }
-    for item in tail.split(',') {
+    for item in crate::syntax::split_style_items(tail) {
         let item = item.trim();
         let Some((key, value)) = item.split_once(':') else {
             continue;
@@ -296,30 +299,4 @@ fn parse_point_modifiers(tail: &str) -> (Option<f64>, Option<String>) {
 fn non_empty_unquote(raw: &str) -> Option<String> {
     let text = unquote(raw);
     (!text.trim().is_empty()).then_some(text)
-}
-
-fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
-    let rest = text.strip_prefix(keyword)?;
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-fn is_acc_directive(text: &str, in_acc_descr: &mut bool) -> bool {
-    if text.starts_with("accTitle:") || text.starts_with("accTitle ") {
-        return true;
-    }
-    if text.starts_with("accDescr:") || text.starts_with("accDescr ") || text == "accDescr{" {
-        if text.contains('{') && !text.contains('}') {
-            *in_acc_descr = true;
-        }
-        return true;
-    }
-    false
-}
-
-fn subslice_offset(source: &str, child: &str) -> usize {
-    child.as_ptr() as usize - source.as_ptr() as usize
 }

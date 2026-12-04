@@ -238,19 +238,25 @@ public enum SceneRenderer {
         }
     }
 
+    private static func safeRoundedRect(_ rect: CGRect, radius: Double) -> CGPath {
+        guard rect.size.width > 0, rect.size.height > 0,
+              rect.width.isFinite, rect.height.isFinite else { return CGMutablePath() }
+        let r = max(0, min(radius.isNaN ? 0 : radius, rect.width / 2, rect.height / 2))
+        return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+    }
+
     /// CGPath 与裁剪包络在后台准备；窗口绘制只提交不可变几何。
     public static func prepare(_ primitive: ScenePrimitive) -> DiagramDrawing? {
         switch primitive {
         case let .roundedRect(rect, radius, _):
-            return DiagramDrawing(bounds: rect.cgRect, paths: [CGPath(roundedRect: rect.cgRect, cornerWidth: radius, cornerHeight: radius, transform: nil)])
+            return DiagramDrawing(bounds: rect.cgRect, paths: [safeRoundedRect(rect.cgRect, radius: radius)])
         case let .graphShape(rect, shape, outline, details, _, _, width):
             let body: CGPath
             if outline.isEmpty && (shape == "Rectangle" || shape == "Rounded") {
-                let radius = min(10.0, rect.height / 2)
-                body = CGPath(roundedRect: rect.cgRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                body = safeRoundedRect(rect.cgRect, radius: 10)
             } else if outline.isEmpty && shape == "Stadium" {
                 let radius = min(rect.width, rect.height) / 2
-                body = CGPath(roundedRect: rect.cgRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+                body = safeRoundedRect(rect.cgRect, radius: radius)
             } else {
                 body = path(outline, closed: true)
             }
@@ -292,8 +298,11 @@ public enum SceneRenderer {
                 context.setLineWidth(width)
                 context.setLineDash(phase: 0, lengths: [])
                 context.addPath(drawing.paths[0])
-                context.drawPath(using: .fillStroke)
-                for detail in drawing.paths.dropFirst() { context.addPath(detail); context.strokePath() }
+                let drawsStroke = width > 0 && stroke.a > 0
+                context.drawPath(using: drawsStroke ? .fillStroke : .fill)
+                if drawsStroke {
+                    for detail in drawing.paths.dropFirst() { context.addPath(detail); context.strokePath() }
+                }
             case let .labelBackground(_, rect, color):
                 guard rect.cgRect.intersects(clip) else { continue }
                 context.setFillColor(color.cgColor)
@@ -319,8 +328,7 @@ public enum SceneRenderer {
         if let currentMatch, currentMatch.rect.intersects(clip) {
             context.setStrokeColor(currentMatch.border)
             context.setLineWidth(2)
-            context.addPath(CGPath(roundedRect: currentMatch.rect.insetBy(dx: -1, dy: -1),
-                                   cornerWidth: 7, cornerHeight: 7, transform: nil))
+            context.addPath(safeRoundedRect(currentMatch.rect.insetBy(dx: -1, dy: -1), radius: 7))
             context.strokePath()
         }
         guard includeText else { context.restoreGState(); return }
@@ -337,7 +345,7 @@ public enum SceneRenderer {
     }
 
     private static func paint(_ highlight: Highlight, in context: CGContext) {
-        let path = CGPath(roundedRect: highlight.rect, cornerWidth: 7, cornerHeight: 7, transform: nil)
+        let path = safeRoundedRect(highlight.rect, radius: 7)
         context.setFillColor(highlight.color)
         context.addPath(path)
         context.fillPath()

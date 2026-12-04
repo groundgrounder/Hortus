@@ -13,7 +13,7 @@ pub fn outline(shape: Shape, r: Rect) -> Vec<Point> {
             let radius = if shape == Shape::Stadium {
                 h.min(w) / 2.0
             } else {
-                10.0_f64.min(h / 2.0)
+                10.0_f64.min(h / 2.0).min(w / 2.0)
             };
             let mut points = Vec::new();
             for (cx, cy, angle) in [

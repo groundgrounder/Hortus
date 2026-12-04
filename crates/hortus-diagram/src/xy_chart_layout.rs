@@ -1,12 +1,15 @@
 //! Mermaid `xychart-beta` 柱状图与折线图布局引擎（共享 `DiagramTheme` 极简技术文档风格）。
 
-use crate::pie_layout::{bounding_rect, circle_outline, count_overlaps, primitives_overflow_x};
-use crate::text::{Style, plain_wrap, translate};
+use crate::chart_layout::{
+    bounding_rect, circle_outline, count_overlaps, fit_text, max_text_width, primitives_overflow_x,
+    push_centered_multiline, push_runs, wrap_multiline,
+};
+use crate::text::{Style, translate};
 use crate::theme::{DiagramTheme, bottom_rounded_rect_outline, top_rounded_rect_outline};
-use crate::xy_chart::{XyChartDiagram, XySeriesKind, XyXAxisKind};
+use crate::xy_chart::{MAX_AXIS_MAGNITUDE, XyChartDiagram, XySeriesKind, XyXAxisKind};
 use crate::{
     Color, EdgeLine, FontMetrics, HitRegion, LayoutError, LayoutOptions, Marker, Metrics, Point,
-    Primitive, Rect, Scene, Shape, TextSpan,
+    Primitive, Rect, Scene, Shape,
 };
 use std::time::Instant;
 
@@ -34,6 +37,30 @@ pub fn layout_xy_chart(
     }
     if diagram.series.is_empty() || diagram.series[0].points.is_empty() {
         return Err(LayoutError("XY chart has no data points".into()));
+    }
+
+    let supported = |value: f64| value.is_finite() && value.abs() <= MAX_AXIS_MAGNITUDE;
+    let valid_range = |min, max| supported(min) && supported(max) && min < max;
+    let n_points = diagram.series[0].points.len();
+    if diagram.series.iter().any(|series| {
+        series.points.len() != n_points || series.points.iter().any(|point| !supported(point.value))
+    }) || diagram
+        .y_axis
+        .as_ref()
+        .and_then(|axis| axis.range)
+        .is_some_and(|(min, max)| !valid_range(min, max))
+        || diagram
+            .x_axis
+            .as_ref()
+            .is_some_and(|axis| match &axis.kind {
+                XyXAxisKind::Numeric { min, max } => !valid_range(*min, *max),
+                XyXAxisKind::Categorical(labels) => labels.len() != n_points,
+                _ => false,
+            })
+    {
+        return Err(LayoutError(
+            "XY chart data or axis range is out of bounds".into(),
+        ));
     }
 
     let theme = DiagramTheme::new(options.theme);
@@ -88,7 +115,10 @@ pub fn layout_xy_chart(
     let y_ticks = compute_y_ticks(data_min, data_max, explicit_y, has_bars);
     let y_min = *y_ticks.first().unwrap_or(&0.0);
     let y_max = *y_ticks.last().unwrap_or(&1.0);
-    let y_span = (y_max - y_min).max(1e-9);
+    let y_span = y_max - y_min;
+    if !y_span.is_finite() || y_span <= 0.0 || y_ticks.iter().any(|v| !v.is_finite()) {
+        return Err(LayoutError("XY chart has no usable Y axis range".into()));
+    }
 
     let y_tick_labels: Vec<String> = y_ticks.iter().map(|&v| format_tick(v)).collect();
     let max_y_tick_w = y_tick_labels
@@ -122,7 +152,7 @@ pub fn layout_xy_chart(
 
     let plot_left = SIDE + max_y_tick_w + 10.0;
     let plot_right = width - SIDE - 6.0;
-    let plot_w = (plot_right - plot_left).max(80.0);
+    let plot_w = plot_right - plot_left;
     let plot_top = y + 12.0; // 给最高柱顶数值留出干净净空
     let plot_h = (plot_w * 0.43).clamp(185.0, 265.0);
     let plot_bottom = plot_top + plot_h;
@@ -157,7 +187,7 @@ pub fn layout_xy_chart(
             color: grid_color,
         });
 
-        let m = fonts.measure(label, TICK_SIZE, 500);
+        let m = fit_text(label, TICK_SIZE, 500, plot_left - SIDE - 8.0, fonts);
         let tx = (plot_left - 8.0 - m.width).max(SIDE);
         push_runs(
             &mut primitives,
@@ -171,7 +201,6 @@ pub fn layout_xy_chart(
     }
 
     // 5. 计算 X 槽位与数据点位置
-    let n_points = diagram.series[0].points.len();
     let slot_w = plot_w / n_points as f64;
     let slot_centers: Vec<f64> = (0..n_points)
         .map(|i| plot_left + (i as f64 + 0.5) * slot_w)
@@ -216,17 +245,21 @@ pub fn layout_xy_chart(
 
     if !bar_indices.is_empty() {
         let n_bars = bar_indices.len();
-        let group_w = (slot_w * 0.66)
-            .min(if n_bars == 1 { 46.0 } else { 78.0 })
-            .max(10.0);
-        let bar_gap = if n_bars > 1 { 3.5 } else { 0.0 };
-        let bar_w = ((group_w - bar_gap * (n_bars - 1) as f64) / n_bars as f64).max(4.0);
+        let group_w = (slot_w * 0.66).min(if n_bars == 1 { 46.0 } else { 78.0 });
+        let gaps = (n_bars - 1) as f64;
+        let bar_gap = if n_bars > 1 {
+            3.5_f64.min(group_w * 0.33 / gaps)
+        } else {
+            0.0
+        };
+        let bar_w = (group_w - bar_gap * gaps) / n_bars as f64;
+        let total_bar_width = bar_w * n_bars as f64 + bar_gap * gaps;
         let single_bar_series = n_bars == 1;
 
         for (bar_ord, &s_idx) in bar_indices.iter().enumerate() {
             let series = &diagram.series[s_idx];
             let fill = theme.chart_series_color(s_idx);
-            let group_offset = -group_w / 2.0 + bar_ord as f64 * (bar_w + bar_gap);
+            let group_offset = -total_bar_width / 2.0 + bar_ord as f64 * (bar_w + bar_gap);
 
             for (p_idx, pt) in series.points.iter().enumerate() {
                 let x = slot_centers[p_idx] + group_offset;
@@ -303,7 +336,7 @@ pub fn layout_xy_chart(
                     let overlaps = placed_val_boxes
                         .iter()
                         .any(|b| rects_collide_with_pad(*b, vbox, 3.0, 2.0));
-                    if inside_y && !overlaps {
+                    if inside_y && !overlaps && vx + m.width <= plot_right {
                         push_runs(
                             &mut primitives,
                             m.runs,
@@ -364,16 +397,17 @@ pub fn layout_xy_chart(
                 stroke_width: 0.0,
             });
 
-            let hit_r = 7.0;
+            let hit_r = 7.0_f64;
+            let hit_radius_x = hit_r.min(slot_w / 2.0);
             line_hits.push(HitRegion {
                 node_id: format!("xy-line-{s_idx}-{p_idx}"),
                 label: format!("{}: {}", series_names[s_idx], format_tick(pt.value)),
                 prefix: None,
                 source_range: pt.source_range.clone(),
                 rect: Rect {
-                    x: coord.x - hit_r,
+                    x: coord.x - hit_radius_x,
                     y: coord.y - hit_r,
-                    width: hit_r * 2.0,
+                    width: hit_radius_x * 2.0,
                     height: hit_r * 2.0,
                 },
                 can_collapse: false,
@@ -523,7 +557,10 @@ fn render_legend(
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new()];
     let mut row_w = 0.0_f64;
     for (idx, name) in names.iter().enumerate() {
-        let tw = fonts.measure(name, LEGEND_SIZE, 500).width;
+        let tw = fonts
+            .measure(name, LEGEND_SIZE, 500)
+            .width
+            .min(avail_w - swatch_w - 6.0);
         let item_w = swatch_w + 6.0 + tw;
         if !rows.last().unwrap().is_empty() && row_w + gap_x + item_w > avail_w {
             rows.push(Vec::new());
@@ -579,7 +616,13 @@ fn render_legend(
                     });
                 }
             }
-            let m = fonts.measure(&names[idx], LEGEND_SIZE, 500);
+            let m = fit_text(
+                &names[idx],
+                LEGEND_SIZE,
+                500,
+                avail_w - swatch_w - 6.0,
+                fonts,
+            );
             push_runs(
                 primitives,
                 m.runs,
@@ -619,17 +662,18 @@ fn compute_y_ticks(
     has_bars: bool,
 ) -> Vec<f64> {
     if let Some((min, max)) = explicit {
-        let span = (max - min).max(1e-9);
+        let span = max - min;
         // 若可按 4..=6 个干净步长整分则用整分刻度，否则 4 等分
         let step = nice_step(span / 4.5);
         let steps = (span / step).round();
         if (steps - span / step).abs() < 1e-6 && (3.0..=7.0).contains(&steps) {
             let n = steps as usize;
-            return (0..=n).map(|i| min + i as f64 * step).collect();
+            return (0..n).map(|i| min + i as f64 * step).chain([max]).collect();
         }
         let n = 4usize;
-        return (0..=n)
+        return (0..n)
             .map(|i| min + span * (i as f64 / n as f64))
+            .chain([max])
             .collect();
     }
 
@@ -789,7 +833,9 @@ fn render_x_labels(
     }
 
     // 尝试策略 2：双行错落排布（偶数行 0，奇数行 1），适合 8 类目在 760/520 px 场景
-    let stag_max_w = (slot_w * 1.82).clamp(48.0, 118.0);
+    let stag_max_w = (slot_w * 1.82)
+        .clamp(48.0, 118.0)
+        .min(max_x_bound - min_x_bound);
     let mut row0 = Vec::new();
     let mut row1 = Vec::new();
     let mut row0_h = X_LABEL_LINE_H;
@@ -870,7 +916,9 @@ fn render_x_labels(
     let label_top = plot_bottom + 9.0;
     let mut max_h = X_LABEL_LINE_H;
     let mut last_right = f64::NEG_INFINITY;
-    let stride_max_w = (slot_w * stride as f64 - 6.0).max(40.0);
+    let stride_max_w = (slot_w * stride as f64 - 6.0)
+        .max(40.0)
+        .min(max_x_bound - min_x_bound);
     for (i, label) in labels.iter().enumerate() {
         if i % stride != 0 && i + 1 != n {
             continue;
@@ -959,15 +1007,15 @@ fn resolve_hit_overlaps(bar_hits: &mut [HitRegion], line_hits: &mut [HitRegion])
     for i in 0..bar_hits.len() {
         for j in (i + 1)..bar_hits.len() {
             if bar_hits[i].rect.intersects(bar_hits[j].rect) {
-                let mid_x =
-                    (bar_hits[i].rect.x + bar_hits[i].rect.width + bar_hits[j].rect.x) / 2.0;
-                if bar_hits[i].rect.x <= bar_hits[j].rect.x {
-                    bar_hits[i].rect.width = (mid_x - 0.25 - bar_hits[i].rect.x).max(1.0);
-                    let new_x = mid_x + 0.25;
-                    let right = bar_hits[j].rect.x + bar_hits[j].rect.width;
-                    bar_hits[j].rect.x = new_x;
-                    bar_hits[j].rect.width = (right - new_x).max(1.0);
-                }
+                let (before, after) = bar_hits.split_at_mut(j);
+                let a = &mut before[i].rect;
+                let b = &mut after[0].rect;
+                let (left, right) = if a.x <= b.x { (a, b) } else { (b, a) };
+                let right_end = right.x + right.width;
+                let middle = ((left.x + left.width + right.x) / 2.0).min(right_end);
+                left.width = middle - left.x;
+                right.x = middle;
+                right.width = right_end - middle;
             }
         }
     }
@@ -984,123 +1032,13 @@ fn format_tick(value: f64) -> String {
     if value.abs() < 1e-9 {
         return "0".into();
     }
+    if value.abs() >= 1e15 {
+        return format!("{value:.2e}");
+    }
     if (value - value.round()).abs() < 1e-6 {
         format!("{}", value.round() as i64)
     } else {
         let s = format!("{value:.2}");
         s.trim_end_matches('0').trim_end_matches('.').to_owned()
-    }
-}
-
-struct WrappedBlock {
-    primitives: Vec<Primitive>,
-    height: f64,
-}
-
-fn wrap_multiline(
-    text: &str,
-    style: Style,
-    max_width: f64,
-    line_height: f64,
-    fonts: &mut dyn FontMetrics,
-) -> WrappedBlock {
-    let mut primitives = Vec::new();
-    let mut y = 0.0;
-    for part in text.split('\n') {
-        let mut sub = plain_wrap(&[(part.trim(), style)], max_width, line_height, fonts);
-        translate(&mut sub.primitives, 0.0, y);
-        primitives.extend(sub.primitives);
-        y += sub.height.max(line_height);
-    }
-    WrappedBlock {
-        primitives,
-        height: y,
-    }
-}
-
-fn max_text_width(primitives: &[Primitive]) -> f64 {
-    let mut lines: Vec<(f64, f64, f64)> = Vec::new();
-    for p in primitives {
-        if let Primitive::Text(span) = p {
-            if let Some(entry) = lines
-                .iter_mut()
-                .find(|(y, _, _)| (*y - span.baseline.y).abs() < 0.01)
-            {
-                entry.1 = entry.1.min(span.baseline.x);
-                entry.2 = entry.2.max(span.baseline.x + span.width);
-            } else {
-                lines.push((
-                    span.baseline.y,
-                    span.baseline.x,
-                    span.baseline.x + span.width,
-                ));
-            }
-        }
-    }
-    lines
-        .into_iter()
-        .map(|(_, lo, hi)| (hi - lo).max(0.0))
-        .fold(0.0_f64, f64::max)
-}
-
-fn push_centered_multiline(
-    target: &mut Vec<Primitive>,
-    primitives: Vec<Primitive>,
-    box_x: f64,
-    box_y: f64,
-    box_w: f64,
-) {
-    let mut lines: Vec<(f64, Vec<TextSpan>)> = Vec::new();
-    for p in primitives {
-        if let Primitive::Text(span) = p {
-            if let Some((_, group)) = lines
-                .iter_mut()
-                .find(|(y, _)| (*y - span.baseline.y).abs() < 0.01)
-            {
-                group.push(span);
-            } else {
-                lines.push((span.baseline.y, vec![span]));
-            }
-        }
-    }
-    for (_, group) in lines {
-        let min_x = group
-            .iter()
-            .map(|s| s.baseline.x)
-            .fold(f64::INFINITY, f64::min);
-        let max_x = group
-            .iter()
-            .map(|s| s.baseline.x + s.width)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let line_w = (max_x - min_x).max(0.0);
-        let dx = box_x + ((box_w - line_w) / 2.0).max(0.0) - min_x;
-        for mut span in group {
-            span.baseline.x += dx;
-            span.baseline.y += box_y;
-            target.push(Primitive::Text(span));
-        }
-    }
-}
-
-fn push_runs(
-    primitives: &mut Vec<Primitive>,
-    runs: Vec<crate::MeasuredRun>,
-    mut x: f64,
-    baseline_y: f64,
-    size: f64,
-    weight: u16,
-    color: Color,
-) {
-    for run in runs {
-        primitives.push(Primitive::Text(TextSpan {
-            text: run.text,
-            baseline: Point { x, y: baseline_y },
-            width: run.width,
-            font_size: size,
-            font_weight: weight,
-            font_family: run.font_family,
-            color,
-        }));
-        x += run.width;
     }
 }

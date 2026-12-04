@@ -1,4 +1,5 @@
 //! 树形 Mermaid 的解析、字体度量、响应式排版和平台无关场景。
+mod chart_layout;
 mod class;
 mod class_layout;
 mod class_parser;

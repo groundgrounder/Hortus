@@ -2,12 +2,13 @@
 
 use crate::DiagramError;
 use crate::parser::syntax;
-use crate::uml_parser::{Line, lines, statement};
-use std::collections::{HashMap, HashSet};
+use crate::uml_parser::{Line, is_acc_directive, lines, statement, strip_keyword, subslice_offset};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 const MINUTES_PER_HOUR: i64 = 60;
 const MINUTES_PER_DAY: i64 = 24 * 60;
+const MAX_DURATION_MINUTES: i64 = 365_000 * MINUTES_PER_DAY;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GanttStatus {
@@ -71,7 +72,7 @@ pub(crate) fn is_gantt_diagram(source: &str) -> bool {
 #[derive(Default)]
 struct Excludes {
     weekdays: HashSet<u8>,
-    dates: HashSet<i64>,
+    dates: BTreeSet<i64>,
 }
 
 impl Excludes {
@@ -79,27 +80,38 @@ impl Excludes {
         self.weekdays.is_empty() && self.dates.is_empty()
     }
 
-    fn is_excluded_day(&self, day: i64) -> bool {
-        let wd = weekday_from_days(day);
-        self.weekdays.contains(&wd) || self.dates.contains(&day)
+    fn add_working_days(&self, start_minute: i64, days: i64) -> Option<i64> {
+        if self.is_empty() || days <= 0 {
+            return start_minute.checked_add(days.checked_mul(MINUTES_PER_DAY)?);
+        }
+        let start_day = start_minute.div_euclid(MINUTES_PER_DAY);
+        let time_of_day = start_minute.rem_euclid(MINUTES_PER_DAY);
+        let mut end_day = self.advance_weekdays(start_day, days)?;
+        for &excluded in self.dates.range(start_day..) {
+            if excluded >= end_day {
+                break;
+            }
+            if !self.weekdays.contains(&weekday_from_days(excluded)) {
+                end_day = self.advance_weekdays(end_day, 1)?;
+            }
+        }
+        end_day
+            .checked_mul(MINUTES_PER_DAY)?
+            .checked_add(time_of_day)
     }
 
-    fn add_working_days(&self, start_minute: i64, days: i64) -> i64 {
-        if self.is_empty() || days <= 0 {
-            return start_minute + days * MINUTES_PER_DAY;
-        }
-        let mut day = start_minute.div_euclid(MINUTES_PER_DAY);
-        let time_of_day = start_minute.rem_euclid(MINUTES_PER_DAY);
-        let mut remaining = days;
-        let mut guard = 0;
-        while remaining > 0 && guard < 10_000 {
-            if !self.is_excluded_day(day) {
+    fn advance_weekdays(&self, start: i64, count: i64) -> Option<i64> {
+        let days_per_week = 7 - self.weekdays.len() as i64;
+        let weeks = (count - 1).checked_div(days_per_week)?;
+        let mut remaining = (count - 1) % days_per_week + 1;
+        let mut day = start.checked_add(weeks.checked_mul(7)?)?;
+        while remaining > 0 {
+            if !self.weekdays.contains(&weekday_from_days(day)) {
                 remaining -= 1;
             }
-            day += 1;
-            guard += 1;
+            day = day.checked_add(1)?;
         }
-        day * MINUTES_PER_DAY + time_of_day
+        Some(day)
     }
 }
 
@@ -441,38 +453,27 @@ fn parse_duration(token: &str) -> Option<EndSpec> {
         return None;
     }
     let unit = token.as_bytes()[token.len() - 1].to_ascii_lowercase();
+    let minutes_per_unit = match unit {
+        b'd' => MINUTES_PER_DAY,
+        b'w' => 7 * MINUTES_PER_DAY,
+        b'h' => MINUTES_PER_HOUR,
+        b'm' => 1,
+        _ => return None,
+    };
     let num_str = &token[..token.len() - 1];
-    if num_str.starts_with('-') || num_str.starts_with('+') {
+    if num_str.starts_with(['-', '+']) {
         return None;
     }
     let value: f64 = num_str.parse().ok()?;
-    if !value.is_finite() || value < 0.0 {
+    let minutes = value * minutes_per_unit as f64;
+    if !minutes.is_finite() || !(0.0..=MAX_DURATION_MINUTES as f64).contains(&minutes) {
         return None;
     }
-    match unit {
-        b'd' => {
-            if (value - value.round()).abs() < 1e-9 {
-                Some(EndSpec::DurationDays(value.round() as i64))
-            } else {
-                Some(EndSpec::DurationMinutes(
-                    (value * MINUTES_PER_DAY as f64).round() as i64,
-                ))
-            }
-        }
-        b'w' => {
-            if (value - value.round()).abs() < 1e-9 {
-                Some(EndSpec::DurationDays(value.round() as i64 * 7))
-            } else {
-                Some(EndSpec::DurationMinutes(
-                    (value * 7.0 * MINUTES_PER_DAY as f64).round() as i64,
-                ))
-            }
-        }
-        b'h' => Some(EndSpec::DurationMinutes(
-            (value * MINUTES_PER_HOUR as f64).round() as i64,
-        )),
-        b'm' => Some(EndSpec::DurationMinutes(value.round() as i64)),
-        _ => None,
+    if matches!(unit, b'd' | b'w') && (value - value.round()).abs() < 1e-9 {
+        let days = (value.round() as i64).checked_mul(minutes_per_unit / MINUTES_PER_DAY)?;
+        Some(EndSpec::DurationDays(days))
+    } else {
+        Some(EndSpec::DurationMinutes(minutes.round() as i64))
     }
 }
 
@@ -514,80 +515,56 @@ fn resolve_tasks(
         }
     }
 
-    // 拓扑 DFS 检测循环依赖并求值起止时间。
-    let mut state = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = done
-    let mut resolved: Vec<Option<(i64, i64)>> = vec![None; n];
-
-    fn visit(
-        idx: usize,
-        raw_tasks: &[RawTask],
-        deps: &[Vec<usize>],
-        excludes: &Excludes,
-        inclusive_end_dates: bool,
-        state: &mut [u8],
-        resolved: &mut [Option<(i64, i64)>],
-    ) -> Result<(i64, i64), DiagramError> {
-        if let Some(pair) = resolved[idx] {
-            return Ok(pair);
+    let mut dependents = vec![Vec::new(); n];
+    let mut pending = vec![0; n];
+    let mut ready = VecDeque::new();
+    for (idx, dependencies) in deps.iter().enumerate() {
+        pending[idx] = dependencies.len();
+        if dependencies.is_empty() {
+            ready.push_back(idx);
         }
-        if state[idx] == 1 {
-            return Err(syntax(
-                raw_tasks[idx].source_range.clone(),
-                "cyclic_gantt_dependency",
-            ));
+        for &dep in dependencies {
+            dependents[dep].push(idx);
         }
-        state[idx] = 1;
-        let task = &raw_tasks[idx];
-        let start = match &task.start {
-            StartSpec::Absolute(ts) => *ts,
-            StartSpec::After(_) | StartSpec::ChainPrevious => {
-                let mut latest = i64::MIN;
-                for &dep in &deps[idx] {
-                    let (_, dep_end) = visit(
-                        dep,
-                        raw_tasks,
-                        deps,
-                        excludes,
-                        inclusive_end_dates,
-                        state,
-                        resolved,
-                    )?;
-                    latest = latest.max(dep_end);
-                }
-                latest
-            }
-        };
-        let end = match task.end {
-            EndSpec::Zero => start,
-            EndSpec::Absolute(ts) => {
-                let adjusted = if inclusive_end_dates && ts.rem_euclid(MINUTES_PER_DAY) == 0 {
-                    ts + MINUTES_PER_DAY
-                } else {
-                    ts
-                };
-                if adjusted < start {
-                    return Err(syntax(task.source_range.clone(), "gantt_end_before_start"));
-                }
-                adjusted
-            }
-            EndSpec::DurationDays(days) => excludes.add_working_days(start, days),
-            EndSpec::DurationMinutes(mins) => start + mins,
-        };
-        state[idx] = 2;
-        resolved[idx] = Some((start, end));
-        Ok((start, end))
     }
 
-    for idx in 0..n {
-        visit(
-            idx,
-            &raw_tasks,
-            &deps,
-            excludes,
-            inclusive_end_dates,
-            &mut state,
-            &mut resolved,
-        )?;
+    let mut resolved: Vec<Option<(i64, i64)>> = vec![None; n];
+    while let Some(idx) = ready.pop_front() {
+        let task = &raw_tasks[idx];
+        let start = match task.start {
+            StartSpec::Absolute(ts) => ts,
+            StartSpec::After(_) | StartSpec::ChainPrevious => deps[idx]
+                .iter()
+                .map(|&dep| resolved[dep].expect("dependency resolved before task").1)
+                .max()
+                .expect("relative start has a dependency"),
+        };
+        let end = match task.end {
+            EndSpec::Zero => Some(start),
+            EndSpec::Absolute(ts) if inclusive_end_dates && ts.rem_euclid(MINUTES_PER_DAY) == 0 => {
+                ts.checked_add(MINUTES_PER_DAY)
+            }
+            EndSpec::Absolute(ts) => Some(ts),
+            EndSpec::DurationDays(days) => excludes.add_working_days(start, days),
+            EndSpec::DurationMinutes(mins) => start.checked_add(mins),
+        }
+        .ok_or_else(|| syntax(task.source_range.clone(), "invalid_gantt_end_date"))?;
+        if end < start {
+            return Err(syntax(task.source_range.clone(), "gantt_end_before_start"));
+        }
+        resolved[idx] = Some((start, end));
+        for &dependent in &dependents[idx] {
+            pending[dependent] -= 1;
+            if pending[dependent] == 0 {
+                ready.push_back(dependent);
+            }
+        }
+    }
+    if let Some(idx) = resolved.iter().position(Option::is_none) {
+        return Err(syntax(
+            raw_tasks[idx].source_range.clone(),
+            "cyclic_gantt_dependency",
+        ));
     }
 
     Ok(raw_tasks
@@ -678,21 +655,21 @@ pub(crate) fn parse_timestamp(token: &str, date_format: &str) -> Option<i64> {
         if let Some((date_part, time_part)) = token.split_once([' ', 'T']) {
             let day = parse_date_part(date_part, fmt)?;
             let mins = parse_hh_mm(time_part.trim())?;
-            return Some(day * MINUTES_PER_DAY + mins);
+            return day.checked_mul(MINUTES_PER_DAY)?.checked_add(mins);
         }
         // 也允许仅提供日期部分（视为当日 00:00）。
         let day = parse_date_part(token, fmt)?;
-        return Some(day * MINUTES_PER_DAY);
+        return day.checked_mul(MINUTES_PER_DAY);
     }
 
     if let Some((date_part, time_part)) = token.split_once([' ', 'T']) {
         let day = parse_date_part(date_part, fmt)?;
         let mins = parse_hh_mm(time_part.trim())?;
-        return Some(day * MINUTES_PER_DAY + mins);
+        return day.checked_mul(MINUTES_PER_DAY)?.checked_add(mins);
     }
 
     let day = parse_date_part(token, fmt)?;
-    Some(day * MINUTES_PER_DAY)
+    day.checked_mul(MINUTES_PER_DAY)
 }
 
 fn parse_date_part(token: &str, date_format: &str) -> Option<i64> {
@@ -730,7 +707,11 @@ fn parse_date_part(token: &str, date_format: &str) -> Option<i64> {
             parts[2].parse::<u32>().ok()?,
         )
     };
-    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+    if !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+    {
         return None;
     }
     Some(days_from_civil(year, month, day))
@@ -865,32 +846,6 @@ fn short_month(month: u32) -> &'static str {
         12 => "Dec",
         _ => "",
     }
-}
-
-fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
-    let rest = text.strip_prefix(keyword)?;
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-fn is_acc_directive(text: &str, in_acc_descr: &mut bool) -> bool {
-    if text.starts_with("accTitle:") || text.starts_with("accTitle ") {
-        return true;
-    }
-    if text.starts_with("accDescr:") || text.starts_with("accDescr ") || text == "accDescr{" {
-        if text.contains('{') && !text.contains('}') {
-            *in_acc_descr = true;
-        }
-        return true;
-    }
-    false
-}
-
-fn subslice_offset(source: &str, child: &str) -> usize {
-    child.as_ptr() as usize - source.as_ptr() as usize
 }
 
 #[cfg(test)]

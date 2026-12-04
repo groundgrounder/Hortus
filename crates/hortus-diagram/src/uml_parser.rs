@@ -231,3 +231,25 @@ pub(crate) fn assignments(value: &str) -> Option<(Vec<String>, String)> {
         .collect::<Option<Vec<_>>>()?;
     Some((ids, class.to_owned()))
 }
+
+pub(crate) fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(keyword)?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_acc_directive(text: &str, in_acc_descr: &mut bool) -> bool {
+    if text.starts_with("accTitle:") || text.starts_with("accTitle ") {
+        return true;
+    }
+    if text.starts_with("accDescr:") || text.starts_with("accDescr ") || text == "accDescr{" {
+        if text.contains('{') && !text.contains('}') {
+            *in_acc_descr = true;
+        }
+        return true;
+    }
+    false
+}

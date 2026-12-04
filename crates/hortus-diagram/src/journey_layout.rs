@@ -1,12 +1,16 @@
 //! Mermaid `journey`（用户旅程图）响应式布局引擎（共享 `DiagramTheme` 极简技术文档风格）。
 
+use crate::chart_layout::{
+    balanced_rows, bounding_rect, circle_outline, count_overlaps, fit_text, primitives_overflow_x,
+    push_centered_multiline, push_centered_runs, push_runs, push_section_header, wrap_multiline,
+};
 use crate::journey::{JourneyDiagram, JourneyTask};
-use crate::pie_layout::{bounding_rect, circle_outline, count_overlaps, primitives_overflow_x};
-use crate::text::{Style, plain_wrap, translate};
+use crate::text::{Style, translate};
+use crate::theme::push_bordered_pill;
 use crate::theme::{Accent, CARD_RADIUS, CARD_STROKE_WIDTH, DiagramTheme};
 use crate::{
     Color, EdgeLine, FontMetrics, HitRegion, LayoutError, LayoutOptions, Marker, Metrics, Point,
-    Primitive, Rect, Scene, Shape, TextSpan,
+    Primitive, Rect, Scene, Shape,
 };
 use std::collections::HashMap;
 use std::time::Instant;
@@ -194,7 +198,10 @@ fn render_actor_legend(
     let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new()];
     let mut row_w = 0.0_f64;
     for (idx, actor) in actors.iter().enumerate() {
-        let tw = fonts.measure(actor, LEGEND_SIZE, 500).width;
+        let tw = fonts
+            .measure(actor, LEGEND_SIZE, 500)
+            .width
+            .min(avail_w - dot_r * 2.0 - 6.0);
         let item_w = dot_r * 2.0 + 6.0 + tw;
         if !rows.last().unwrap().is_empty() && row_w + gap_x + item_w > avail_w {
             rows.push(Vec::new());
@@ -226,7 +233,7 @@ fn render_actor_legend(
                 stroke: Color::TRANSPARENT,
                 stroke_width: 0.0,
             });
-            let m = fonts.measure(name, LEGEND_SIZE, 500);
+            let m = fit_text(name, LEGEND_SIZE, 500, avail_w - dot_r * 2.0 - 6.0, fonts);
             push_runs(
                 primitives,
                 m.runs,
@@ -299,7 +306,7 @@ fn render_panoramic(
                 width: sw,
                 height: max_header_h,
             };
-            push_bordered_rect(primitives, rect, 8.0, fill, stroke, 1.0);
+            push_bordered_pill(primitives, rect, 8.0, fill, stroke, 1.0);
             if let Some(w) = wrapped {
                 let ty = y + (max_header_h - w.height) / 2.0;
                 push_centered_multiline(
@@ -405,6 +412,7 @@ fn render_panoramic(
     let total_right = cx - SECTION_GAP;
     render_emotion_band(
         &mood_points,
+        &diagram.source_range,
         left_x,
         total_right,
         y + card_h,
@@ -440,52 +448,25 @@ fn render_section_rows(
 
         // Section 着色标头（强调色竖条 + 标题 + 细延伸线，与 timeline 统一语言）
         if let Some(sec_title) = &section.title {
-            let accent_ink = theme.accent_ink(accent);
-            let title_avail = (inner_w - 16.0).max(48.0);
-            let sec_layout = wrap_multiline(
+            let sec_h = push_section_header(
+                primitives,
                 sec_title,
                 Style {
                     size: SECTION_SIZE,
                     weight: 600,
-                    color: accent_ink,
+                    color: theme.accent_ink(accent),
                 },
-                title_avail,
-                SECTION_LINE_H,
+                Rect {
+                    x: left_x,
+                    y,
+                    width: inner_w,
+                    height: SECTION_LINE_H,
+                },
+                16.0,
+                12.0,
+                theme.divider,
                 fonts,
             );
-            let sec_h = sec_layout.height.max(SECTION_LINE_H);
-            let text_w = max_text_width(&sec_layout.primitives);
-
-            primitives.push(Primitive::RoundedRect {
-                rect: Rect {
-                    x: left_x,
-                    y: y + 2.0,
-                    width: 3.5,
-                    height: (sec_h - 4.0).max(10.0),
-                },
-                radius: 1.75,
-                color: accent_ink,
-            });
-            let mut sec_prims = sec_layout.primitives;
-            translate(&mut sec_prims, left_x + 11.0, y);
-            primitives.extend(sec_prims);
-
-            let rule_start = left_x + 11.0 + text_w + 12.0;
-            if rule_start + 16.0 < left_x + inner_w {
-                let rule_y = y + sec_h / 2.0;
-                primitives.push(Primitive::Line {
-                    from: Point {
-                        x: rule_start,
-                        y: rule_y,
-                    },
-                    to: Point {
-                        x: left_x + inner_w,
-                        y: rule_y,
-                    },
-                    width: 1.0,
-                    color: theme.divider,
-                });
-            }
             *min_font_px = min_font_px.min(SECTION_SIZE);
             y += sec_h + 12.0;
         }
@@ -494,9 +475,16 @@ fn render_section_rows(
         let max_per_row = ((inner_w + CARD_GAP) / (155.0 + CARD_GAP))
             .floor()
             .clamp(2.0, 4.0) as usize;
-        let row_slices = balanced_chunks(&section.tasks, max_per_row);
+        let mut tasks = section.tasks.as_slice();
+        let row_slices = balanced_rows(tasks.len(), max_per_row)
+            .into_iter()
+            .map(|count| {
+                let (row, rest) = tasks.split_at(count);
+                tasks = rest;
+                row
+            });
 
-        for (r_idx, chunk) in row_slices.into_iter().enumerate() {
+        for (r_idx, chunk) in row_slices.enumerate() {
             if r_idx > 0 {
                 y += 14.0;
             }
@@ -582,6 +570,7 @@ fn render_section_rows(
             let band_top = y + card_h + 12.0;
             render_emotion_band(
                 &mood_points,
+                &diagram.source_range,
                 left_x,
                 left_x + inner_w,
                 y + card_h,
@@ -617,7 +606,7 @@ fn render_wide_task_card(
 
     // 卡片底影 + 柔和白/暗卡片边框
     theme.push_card_shadow(primitives, rect, Shape::Rounded);
-    push_bordered_rect(
+    push_bordered_pill(
         primitives,
         rect,
         CARD_RADIUS,
@@ -662,15 +651,16 @@ fn render_wide_task_card(
         height: badge_h,
     };
     DiagramTheme::push_badge(primitives, badge_rect, 6.0, score_badge);
-    push_single_line_centered(
+    push_centered_runs(
         primitives,
-        &score_text,
+        fonts.measure(&score_text, SCORE_SIZE, 600),
         badge_rect.x + badge_rect.width / 2.0,
         badge_rect.y + badge_rect.height * 0.72,
-        SCORE_SIZE,
-        600,
-        score_badge.text,
-        fonts,
+        Style {
+            size: SCORE_SIZE,
+            weight: 600,
+            color: score_badge.text,
+        },
     );
 
     // 迷你分值条（若右侧空间充裕）
@@ -702,7 +692,7 @@ fn render_wide_task_card(
                     width: fill_w,
                     height: bar_h,
                 },
-                radius: bar_h / 2.0,
+                radius: (bar_h / 2.0).min(fill_w / 2.0),
                 color: score_color,
             });
         }
@@ -760,8 +750,10 @@ fn render_wide_task_card(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_emotion_band(
     points: &[(f64, f64)],
+    source_range: &std::ops::Range<usize>,
     left_x: f64,
     right_x: f64,
     cards_bottom: f64,
@@ -822,7 +814,7 @@ fn render_emotion_band(
             edge_id: 0,
             corner_radius: 10.0,
             points: curve_pts.clone(),
-            source_range: 0..0,
+            source_range: source_range.clone(),
             label_range: None,
             line: EdgeLine::Solid,
             start: Marker::None,
@@ -873,8 +865,13 @@ fn render_vertical(
     task_counter: &mut usize,
 ) -> f64 {
     let mut y = top_y;
-    let right_col_w = (inner_w * 0.28).clamp(84.0, 118.0);
-    let left_col_w = (inner_w - right_col_w - 34.0).max(110.0);
+    let stacked = inner_w < 228.0;
+    let right_col_w = (inner_w * 0.28).clamp(84.0, 118.0).min(inner_w - 26.0);
+    let left_col_w = if stacked {
+        inner_w - 28.0
+    } else {
+        inner_w - right_col_w - 34.0
+    };
 
     for (sec_idx, section) in diagram.sections.iter().enumerate() {
         if sec_idx > 0 {
@@ -883,51 +880,25 @@ fn render_vertical(
         let accent = Accent::ALL[sec_idx % Accent::ALL.len()];
 
         if let Some(sec_title) = &section.title {
-            let accent_ink = theme.accent_ink(accent);
-            let sec_layout = wrap_multiline(
+            let sec_h = push_section_header(
+                primitives,
                 sec_title,
                 Style {
                     size: SECTION_SIZE,
                     weight: 600,
-                    color: accent_ink,
+                    color: theme.accent_ink(accent),
                 },
-                (inner_w - 16.0).max(48.0),
-                SECTION_LINE_H,
+                Rect {
+                    x: left_x,
+                    y,
+                    width: inner_w,
+                    height: SECTION_LINE_H,
+                },
+                16.0,
+                10.0,
+                theme.divider,
                 fonts,
             );
-            let sec_h = sec_layout.height.max(SECTION_LINE_H);
-            let text_w = max_text_width(&sec_layout.primitives);
-
-            primitives.push(Primitive::RoundedRect {
-                rect: Rect {
-                    x: left_x,
-                    y: y + 2.0,
-                    width: 3.5,
-                    height: (sec_h - 4.0).max(10.0),
-                },
-                radius: 1.75,
-                color: accent_ink,
-            });
-            let mut sec_prims = sec_layout.primitives;
-            translate(&mut sec_prims, left_x + 11.0, y);
-            primitives.extend(sec_prims);
-
-            let rule_start = left_x + 11.0 + text_w + 10.0;
-            if rule_start + 16.0 < left_x + inner_w {
-                let rule_y = y + sec_h / 2.0;
-                primitives.push(Primitive::Line {
-                    from: Point {
-                        x: rule_start,
-                        y: rule_y,
-                    },
-                    to: Point {
-                        x: left_x + inner_w,
-                        y: rule_y,
-                    },
-                    width: 1.0,
-                    color: theme.divider,
-                });
-            }
             *min_font_px = min_font_px.min(SECTION_SIZE);
             y += sec_h + 10.0;
         }
@@ -955,7 +926,12 @@ fn render_vertical(
             let actor_h = if task.actors.is_empty() { 0.0 } else { 18.0 };
             let left_h = wrapped.height + if actor_h > 0.0 { 8.0 + actor_h } else { 0.0 };
             let right_h = 19.0 + 8.0 + 6.0;
-            let card_h = (left_h.max(right_h) + 20.0).max(56.0);
+            let content_h = if stacked {
+                left_h + 8.0 + right_h
+            } else {
+                left_h.max(right_h)
+            };
+            let card_h = (content_h + 20.0).max(56.0);
 
             let card_rect = Rect {
                 x: left_x,
@@ -964,7 +940,7 @@ fn render_vertical(
                 height: card_h,
             };
             theme.push_card_shadow(primitives, card_rect, Shape::Rounded);
-            push_bordered_rect(
+            push_bordered_pill(
                 primitives,
                 card_rect,
                 CARD_RADIUS,
@@ -986,7 +962,12 @@ fn render_vertical(
             });
 
             // 左侧任务名与参与者圆点
-            let text_top = card_rect.y + (card_rect.height - left_h) / 2.0;
+            let text_top = card_rect.y
+                + if stacked {
+                    10.0
+                } else {
+                    (card_rect.height - left_h) / 2.0
+                };
             let mut text_prims = wrapped.primitives;
             translate(&mut text_prims, card_rect.x + 14.0, text_top);
             primitives.extend(text_prims);
@@ -1019,7 +1000,11 @@ fn render_vertical(
 
             // 右侧分值微徽章 + 直观迷你分值条
             let right_x = card_rect.x + card_rect.width - 12.0 - right_col_w;
-            let right_top = card_rect.y + (card_rect.height - right_h) / 2.0;
+            let right_top = if stacked {
+                text_top + left_h + 8.0
+            } else {
+                card_rect.y + (card_rect.height - right_h) / 2.0
+            };
 
             let score_text = format!("{}/5", format_score(task.score));
             let badge_w =
@@ -1031,15 +1016,16 @@ fn render_vertical(
                 height: 19.0,
             };
             DiagramTheme::push_badge(primitives, badge_rect, 6.0, score_badge);
-            push_single_line_centered(
+            push_centered_runs(
                 primitives,
-                &score_text,
+                fonts.measure(&score_text, SCORE_SIZE, 600),
                 badge_rect.x + badge_rect.width / 2.0,
                 badge_rect.y + badge_rect.height * 0.72,
-                SCORE_SIZE,
-                600,
-                score_badge.text,
-                fonts,
+                Style {
+                    size: SCORE_SIZE,
+                    weight: 600,
+                    color: score_badge.text,
+                },
             );
 
             let bar_y = right_top + 19.0 + 8.0;
@@ -1064,7 +1050,7 @@ fn render_vertical(
                         width: fill_w,
                         height: bar_h,
                     },
-                    radius: bar_h / 2.0,
+                    radius: (bar_h / 2.0).min(fill_w / 2.0),
                     color: score_color,
                 });
             }
@@ -1090,192 +1076,11 @@ fn render_vertical(
     y
 }
 
-fn balanced_chunks<T>(items: &[T], max_per_row: usize) -> Vec<&[T]> {
-    let n = items.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let rows = n.div_ceil(max_per_row.max(1));
-    let base = n / rows;
-    let rem = n % rows;
-    let mut out = Vec::with_capacity(rows);
-    let mut start = 0;
-    for r in 0..rows {
-        let len = base + usize::from(r < rem);
-        out.push(&items[start..start + len]);
-        start += len;
-    }
-    out
-}
-
 fn format_score(score: f64) -> String {
     if (score - score.round()).abs() < 1e-6 {
         format!("{}", score.round() as i64)
     } else {
         let s = format!("{score:.1}");
         s.trim_end_matches('0').trim_end_matches('.').to_owned()
-    }
-}
-
-fn push_bordered_rect(
-    primitives: &mut Vec<Primitive>,
-    rect: Rect,
-    radius: f64,
-    fill: Color,
-    stroke: Color,
-    stroke_width: f64,
-) {
-    let radius = radius.max(0.0).min(rect.width / 2.0).min(rect.height / 2.0);
-    primitives.push(Primitive::RoundedRect {
-        rect,
-        radius,
-        color: stroke,
-    });
-    if rect.width > stroke_width * 2.0 && rect.height > stroke_width * 2.0 {
-        let inner_w = rect.width - stroke_width * 2.0;
-        let inner_h = rect.height - stroke_width * 2.0;
-        let inner_r = (radius - stroke_width)
-            .max(0.0)
-            .min(inner_w / 2.0)
-            .min(inner_h / 2.0);
-        primitives.push(Primitive::RoundedRect {
-            rect: Rect {
-                x: rect.x + stroke_width,
-                y: rect.y + stroke_width,
-                width: inner_w,
-                height: inner_h,
-            },
-            radius: inner_r,
-            color: fill,
-        });
-    }
-}
-
-struct WrappedBlock {
-    primitives: Vec<Primitive>,
-    height: f64,
-}
-
-fn wrap_multiline(
-    text: &str,
-    style: Style,
-    max_width: f64,
-    line_height: f64,
-    fonts: &mut dyn FontMetrics,
-) -> WrappedBlock {
-    let mut primitives = Vec::new();
-    let mut y = 0.0;
-    for part in text.split('\n') {
-        let mut sub = plain_wrap(&[(part.trim(), style)], max_width, line_height, fonts);
-        translate(&mut sub.primitives, 0.0, y);
-        primitives.extend(sub.primitives);
-        y += sub.height.max(line_height);
-    }
-    WrappedBlock {
-        primitives,
-        height: y,
-    }
-}
-
-fn max_text_width(primitives: &[Primitive]) -> f64 {
-    let mut lines: Vec<(f64, f64, f64)> = Vec::new();
-    for p in primitives {
-        if let Primitive::Text(span) = p {
-            if let Some(entry) = lines
-                .iter_mut()
-                .find(|(y, _, _)| (*y - span.baseline.y).abs() < 0.01)
-            {
-                entry.1 = entry.1.min(span.baseline.x);
-                entry.2 = entry.2.max(span.baseline.x + span.width);
-            } else {
-                lines.push((
-                    span.baseline.y,
-                    span.baseline.x,
-                    span.baseline.x + span.width,
-                ));
-            }
-        }
-    }
-    lines
-        .into_iter()
-        .map(|(_, lo, hi)| (hi - lo).max(0.0))
-        .fold(0.0_f64, f64::max)
-}
-
-fn push_centered_multiline(
-    target: &mut Vec<Primitive>,
-    primitives: Vec<Primitive>,
-    box_x: f64,
-    box_y: f64,
-    box_w: f64,
-) {
-    let mut lines: Vec<(f64, Vec<TextSpan>)> = Vec::new();
-    for p in primitives {
-        if let Primitive::Text(span) = p {
-            if let Some((_, group)) = lines
-                .iter_mut()
-                .find(|(y, _)| (*y - span.baseline.y).abs() < 0.01)
-            {
-                group.push(span);
-            } else {
-                lines.push((span.baseline.y, vec![span]));
-            }
-        }
-    }
-    for (_, group) in lines {
-        let min_x = group
-            .iter()
-            .map(|s| s.baseline.x)
-            .fold(f64::INFINITY, f64::min);
-        let max_x = group
-            .iter()
-            .map(|s| s.baseline.x + s.width)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let line_w = (max_x - min_x).max(0.0);
-        let dx = box_x + ((box_w - line_w) / 2.0).max(0.0) - min_x;
-        for mut span in group {
-            span.baseline.x += dx;
-            span.baseline.y += box_y;
-            target.push(Primitive::Text(span));
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_single_line_centered(
-    primitives: &mut Vec<Primitive>,
-    text: &str,
-    center_x: f64,
-    baseline_y: f64,
-    size: f64,
-    weight: u16,
-    color: Color,
-    fonts: &mut dyn FontMetrics,
-) {
-    let m = fonts.measure(text, size, weight);
-    let start_x = center_x - m.width / 2.0;
-    push_runs(primitives, m.runs, start_x, baseline_y, size, weight, color);
-}
-
-fn push_runs(
-    primitives: &mut Vec<Primitive>,
-    runs: Vec<crate::MeasuredRun>,
-    mut x: f64,
-    baseline_y: f64,
-    size: f64,
-    weight: u16,
-    color: Color,
-) {
-    for run in runs {
-        primitives.push(Primitive::Text(TextSpan {
-            text: run.text,
-            baseline: Point { x, y: baseline_y },
-            width: run.width,
-            font_size: size,
-            font_weight: weight,
-            font_family: run.font_family,
-            color,
-        }));
-        x += run.width;
     }
 }

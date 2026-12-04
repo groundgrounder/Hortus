@@ -2,7 +2,7 @@
 
 use crate::DiagramError;
 use crate::parser::syntax;
-use crate::uml_parser::{Line, lines, statement};
+use crate::uml_parser::{Line, is_acc_directive, lines, statement, strip_keyword, subslice_offset};
 use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,30 +286,4 @@ pub(crate) fn normalize_breaks(raw: &str) -> String {
     }
     out.push_str(&raw[cursor..]);
     out.trim().to_owned()
-}
-
-fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
-    let rest = text.strip_prefix(keyword)?;
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-fn is_acc_directive(text: &str, in_acc_descr: &mut bool) -> bool {
-    if text.starts_with("accTitle:") || text.starts_with("accTitle ") {
-        return true;
-    }
-    if text.starts_with("accDescr:") || text.starts_with("accDescr ") || text == "accDescr{" {
-        if text.contains('{') && !text.contains('}') {
-            *in_acc_descr = true;
-        }
-        return true;
-    }
-    false
-}
-
-fn subslice_offset(source: &str, child: &str) -> usize {
-    child.as_ptr() as usize - source.as_ptr() as usize
 }

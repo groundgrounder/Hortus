@@ -902,7 +902,7 @@ fn render_full_inner(
                     });
                     if let Some((_, marker)) = marker {
                         let value = if *kind == Kind::OrderedList {
-                            text[marker.clone()].to_owned()
+                            text[marker.clone()].trim_start().to_owned()
                         } else {
                             "• ".into()
                         };

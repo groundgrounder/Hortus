@@ -2,8 +2,13 @@
 
 use crate::DiagramError;
 use crate::parser::syntax;
-use crate::uml_parser::{Line, lines, outside_quotes, statement};
+use crate::syntax::unescape;
+use crate::uml_parser::{
+    Line, is_acc_directive, lines, outside_quotes, statement, strip_keyword, subslice_offset,
+};
 use std::ops::Range;
+
+pub(crate) const MAX_AXIS_MAGNITUDE: f64 = 1e150;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum XyXAxisKind {
@@ -275,7 +280,7 @@ fn parse_title_and_range(
     let max: f64 = right
         .parse()
         .map_err(|_| line.error("invalid_axis_range_max"))?;
-    if !max.is_finite() {
+    if max.abs() > MAX_AXIS_MAGNITUDE || !max.is_finite() {
         return Err(line.error("invalid_axis_range_max"));
     }
 
@@ -287,7 +292,7 @@ fn parse_title_and_range(
     let min: f64 = min_str
         .parse()
         .map_err(|_| line.error("invalid_axis_range_min"))?;
-    if !min.is_finite() || min >= max {
+    if min.abs() > MAX_AXIS_MAGNITUDE || !min.is_finite() || min >= max {
         return Err(line.error("invalid_axis_range_order"));
     }
     let title = if title_part.is_empty() {
@@ -375,6 +380,9 @@ fn parse_series(
         if !value.is_finite() {
             return Err(line.error("non_finite_series_value"));
         }
+        if value.abs() > MAX_AXIS_MAGNITUDE {
+            return Err(line.error("series_value_out_of_range"));
+        }
         let offset = subslice_offset(source, trimmed);
         points.push(XyPoint {
             value,
@@ -410,38 +418,4 @@ fn unquote_text(raw: &str, line: Line<'_>) -> Result<String, DiagramError> {
         return Ok(inner.trim().to_owned());
     }
     Ok(trimmed.to_owned())
-}
-
-fn unescape(raw: &str) -> String {
-    raw.replace("\\\"", "\"")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-}
-
-fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
-    let rest = text.strip_prefix(keyword)?;
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-fn is_acc_directive(text: &str, in_acc_descr: &mut bool) -> bool {
-    if text.starts_with("accTitle:") || text.starts_with("accTitle ") {
-        return true;
-    }
-    if text.starts_with("accDescr:") || text.starts_with("accDescr ") || text == "accDescr{" {
-        if text.contains('{') && !text.contains('}') {
-            *in_acc_descr = true;
-        }
-        return true;
-    }
-    false
-}
-
-fn subslice_offset(source: &str, child: &str) -> usize {
-    child.as_ptr() as usize - source.as_ptr() as usize
 }

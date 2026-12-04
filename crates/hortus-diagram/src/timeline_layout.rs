@@ -1,12 +1,15 @@
 //! Mermaid `timeline` 响应式时间线布局引擎（共享 `DiagramTheme` 极简技术文档风格）。
 
-use crate::pie_layout::{bounding_rect, circle_outline, count_overlaps, primitives_overflow_x};
-use crate::text::{Style, plain_wrap, translate};
+use crate::chart_layout::{
+    balanced_rows, bounding_rect, circle_outline, count_overlaps, max_text_width,
+    primitives_overflow_x, push_centered_multiline, push_section_header, wrap_multiline,
+};
+use crate::text::{Style, TextLayout, translate};
 use crate::theme::{Accent, CARD_RADIUS, CARD_STROKE_WIDTH, DiagramTheme};
 use crate::timeline::{TimelineDiagram, TimelinePeriod, TimelineSection};
 use crate::{
     Color, FontMetrics, HitRegion, LayoutError, LayoutOptions, Metrics, Point, Primitive, Rect,
-    Scene, Shape, TextSpan,
+    Scene, Shape,
 };
 use std::time::Instant;
 
@@ -79,52 +82,25 @@ pub fn layout_timeline(
 
         // Section 标题带（强调色竖条 + 标题 + 轻细延伸线）
         if let Some(sec_title) = &section.title {
-            let accent_ink = theme.accent_ink(accent);
-            let title_avail = (inner_w - 14.0).max(48.0);
-            let sec_layout = wrap_multiline(
+            let sec_h = push_section_header(
+                &mut primitives,
                 sec_title,
                 Style {
                     size: SECTION_SIZE,
                     weight: 600,
-                    color: accent_ink,
+                    color: theme.accent_ink(accent),
                 },
-                title_avail,
-                SECTION_LINE_H,
+                Rect {
+                    x: SIDE,
+                    y,
+                    width: inner_w,
+                    height: SECTION_LINE_H,
+                },
+                14.0,
+                12.0,
+                theme.divider,
                 fonts,
             );
-            let sec_h = sec_layout.height.max(SECTION_LINE_H);
-            let text_w = max_text_width(&sec_layout.primitives);
-
-            primitives.push(Primitive::RoundedRect {
-                rect: Rect {
-                    x: SIDE,
-                    y: y + 2.0,
-                    width: 3.5,
-                    height: (sec_h - 4.0).max(10.0),
-                },
-                radius: 1.75,
-                color: accent_ink,
-            });
-            let mut sec_prims = sec_layout.primitives;
-            translate(&mut sec_prims, SIDE + 11.0, y);
-            primitives.extend(sec_prims);
-
-            let rule_start = SIDE + 11.0 + text_w + 12.0;
-            if rule_start + 16.0 < SIDE + inner_w {
-                let rule_y = y + sec_h / 2.0;
-                primitives.push(Primitive::Line {
-                    from: Point {
-                        x: rule_start,
-                        y: rule_y,
-                    },
-                    to: Point {
-                        x: SIDE + inner_w,
-                        y: rule_y,
-                    },
-                    width: 1.0,
-                    color: theme.divider,
-                });
-            }
             min_font_px = min_font_px.min(SECTION_SIZE);
             y += sec_h + 14.0;
         }
@@ -229,7 +205,7 @@ fn render_horizontal_section(
         let text_avail = (col_w - pad_x * 2.0).max(40.0);
 
         // 预测量同行所有时期卡片高度以对齐顶排
-        let period_layouts: Vec<WrappedBlock> = slice
+        let period_layouts: Vec<TextLayout> = slice
             .iter()
             .map(|p| {
                 wrap_multiline(
@@ -435,7 +411,7 @@ fn render_vertical_section(
 ) -> f64 {
     let rail_x = left_x + 10.0;
     let content_x = left_x + 28.0;
-    let content_w = (inner_w - 28.0).max(80.0);
+    let content_w = inner_w - 28.0;
 
     let (tint_fill, tint_stroke) = theme.semantic_tint(accent);
     let accent_ink = theme.accent_ink(accent);
@@ -450,14 +426,9 @@ fn render_vertical_section(
         p_idx: usize,
         period: &'a TimelinePeriod,
         p_rect: Rect,
-        p_layout: WrappedBlock,
+        p_layout: TextLayout,
         dot_y: f64,
-        events: Vec<(
-            usize,
-            &'a crate::timeline::TimelineEvent,
-            Rect,
-            WrappedBlock,
-        )>,
+        events: Vec<(usize, &'a crate::timeline::TimelineEvent, Rect, TextLayout)>,
     }
     let mut placed = Vec::with_capacity(section.periods.len());
 
@@ -467,7 +438,7 @@ fn render_vertical_section(
         }
         let p_pad_x = 12.0;
         let p_pad_y = 7.0;
-        let p_text_avail = (content_w - p_pad_x * 2.0).max(48.0);
+        let p_text_avail = content_w - p_pad_x * 2.0;
         let p_layout = wrap_multiline(
             &period.label,
             Style {
@@ -480,7 +451,8 @@ fn render_vertical_section(
             fonts,
         );
         let p_h = p_layout.height.max(PERIOD_LINE_H) + p_pad_y * 2.0;
-        let p_w = (max_text_width(&p_layout.primitives) + p_pad_x * 2.0).clamp(72.0, content_w);
+        let p_w = (max_text_width(&p_layout.primitives) + p_pad_x * 2.0)
+            .clamp(72.0_f64.min(content_w), content_w);
         let p_rect = Rect {
             x: content_x,
             y,
@@ -494,7 +466,7 @@ fn render_vertical_section(
         let mut evs = Vec::with_capacity(period.events.len());
         let ev_pad_x = 12.0;
         let ev_pad_y = 8.0;
-        let ev_avail = (content_w - ev_pad_x * 2.0).max(48.0);
+        let ev_avail = content_w - ev_pad_x * 2.0;
         for (e_idx, event) in period.events.iter().enumerate() {
             let ev_layout = wrap_multiline(
                 &event.text,
@@ -647,99 +619,4 @@ fn push_milestone_dot(
         stroke: halo,
         stroke_width: 2.2,
     });
-}
-
-fn balanced_rows(total: usize, max_cols: usize) -> Vec<usize> {
-    if total == 0 {
-        return Vec::new();
-    }
-    let num_rows = total.div_ceil(max_cols.max(1));
-    let base = total / num_rows;
-    let extra = total % num_rows;
-    (0..num_rows)
-        .map(|i| base + usize::from(i < extra))
-        .collect()
-}
-
-struct WrappedBlock {
-    primitives: Vec<Primitive>,
-    height: f64,
-}
-
-fn wrap_multiline(
-    text: &str,
-    style: Style,
-    available: f64,
-    line_height: f64,
-    fonts: &mut dyn FontMetrics,
-) -> WrappedBlock {
-    let mut primitives = Vec::new();
-    let mut y = 0.0;
-    for part in text.split('\n') {
-        let mut laid = plain_wrap(&[(part, style)], available, line_height, fonts);
-        translate(&mut laid.primitives, 0.0, y);
-        primitives.extend(laid.primitives);
-        y += laid.height;
-    }
-    WrappedBlock {
-        primitives,
-        height: y,
-    }
-}
-
-fn max_text_width(primitives: &[Primitive]) -> f64 {
-    let mut lines: Vec<(f64, f64)> = Vec::new();
-    for p in primitives {
-        if let Primitive::Text(span) = p {
-            let right = span.baseline.x + span.width;
-            if let Some((_, max_r)) = lines
-                .iter_mut()
-                .find(|(y, _)| (*y - span.baseline.y).abs() < 0.01)
-            {
-                *max_r = max_r.max(right);
-            } else {
-                lines.push((span.baseline.y, right));
-            }
-        }
-    }
-    lines.into_iter().map(|(_, r)| r).fold(0.0_f64, f64::max)
-}
-
-fn push_centered_multiline(
-    target: &mut Vec<Primitive>,
-    primitives: Vec<Primitive>,
-    box_x: f64,
-    box_y: f64,
-    box_w: f64,
-) {
-    let mut lines: Vec<(f64, Vec<TextSpan>)> = Vec::new();
-    for p in primitives {
-        if let Primitive::Text(span) = p {
-            if let Some((_, group)) = lines
-                .iter_mut()
-                .find(|(y, _)| (*y - span.baseline.y).abs() < 0.01)
-            {
-                group.push(span);
-            } else {
-                lines.push((span.baseline.y, vec![span]));
-            }
-        }
-    }
-    for (_, group) in lines {
-        let min_x = group
-            .iter()
-            .map(|s| s.baseline.x)
-            .fold(f64::INFINITY, f64::min);
-        let max_x = group
-            .iter()
-            .map(|s| s.baseline.x + s.width)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let line_w = (max_x - min_x).max(0.0);
-        let dx = box_x + ((box_w - line_w) / 2.0).max(0.0) - min_x;
-        for mut span in group {
-            span.baseline.x += dx;
-            span.baseline.y += box_y;
-            target.push(Primitive::Text(span));
-        }
-    }
 }

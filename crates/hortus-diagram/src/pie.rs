@@ -2,7 +2,10 @@
 
 use crate::DiagramError;
 use crate::parser::syntax;
-use crate::uml_parser::{Line, lines, quoted, statement};
+use crate::syntax::unescape;
+use crate::uml_parser::{
+    Line, is_acc_directive, lines, quoted, statement, strip_keyword, subslice_offset,
+};
 use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -136,7 +139,7 @@ fn parse_slice(line: Line<'_>) -> Result<PieSlice, DiagramError> {
     let Some((label_inner, _)) = quoted(line.text, &mut cursor) else {
         return Err(line.error("invalid_pie_slice"));
     };
-    let label = unescape_label(&line.text[label_inner]);
+    let label = unescape(&line.text[label_inner]).trim().to_owned();
     if label.trim().is_empty() {
         return Err(line.error("empty_pie_label"));
     }
@@ -159,40 +162,4 @@ fn parse_slice(line: Line<'_>) -> Result<PieSlice, DiagramError> {
         value,
         source_range: line.range(),
     })
-}
-
-fn unescape_label(raw: &str) -> String {
-    raw.replace("\\\"", "\"")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .trim()
-        .to_owned()
-}
-
-fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
-    let rest = text.strip_prefix(keyword)?;
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-fn is_acc_directive(text: &str, in_acc_descr: &mut bool) -> bool {
-    if text.starts_with("accTitle:") || text.starts_with("accTitle ") {
-        return true;
-    }
-    if text.starts_with("accDescr:") || text.starts_with("accDescr ") || text == "accDescr{" {
-        if text.contains('{') && !text.contains('}') {
-            *in_acc_descr = true;
-        }
-        return true;
-    }
-    false
-}
-
-fn subslice_offset(source: &str, child: &str) -> usize {
-    child.as_ptr() as usize - source.as_ptr() as usize
 }

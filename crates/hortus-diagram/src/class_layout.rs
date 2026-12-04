@@ -478,7 +478,7 @@ impl Layout<'_> {
             y: port.y + out.y * along + perp.y * side,
         };
         let color = self.theme.edge;
-        let hollow = Color::TRANSPARENT;
+        let hollow = self.theme.canvas_bg;
         match marker {
             ClassMarker::None => {}
             ClassMarker::Arrow => layer.polygon(
@@ -554,11 +554,8 @@ impl Layout<'_> {
             .unwrap_or(fallback);
         self.theme
             .push_edge_label_pill(&mut layer.primitives, edge_id, rect);
-        layer.text(
-            layout,
-            rect.x + (rect.width - text_w) / 2.0,
-            rect.y + (rect.height - 16.0) / 2.0,
-        );
+        let y = rect.y + (rect.height - layout.height) / 2.0;
+        layer.text(layout, rect.x + (rect.width - text_w) / 2.0, y);
     }
 
     fn global_notes(&mut self, width: f64) -> Layer {

@@ -306,8 +306,8 @@ fn compose_container_scene(
             outline: crate::shape::outline(Shape::Container, rect),
             details: Vec::new(),
             fill,
-            stroke: if dash.is_empty() { stroke } else { fill },
-            stroke_width,
+            stroke,
+            stroke_width: if dash.is_empty() { stroke_width } else { 0.0 },
         });
         push_dashed_outline(
             &mut container_primitives,
@@ -482,5 +482,59 @@ fn compose_container_scene(
             nodes: previous_nodes,
             edges,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Color, DeterministicMetrics, Direction, Theme};
+
+    #[test]
+    fn dashed_subgraph_emits_only_its_composed_outline() {
+        let source = "flowchart LR\nsubgraph A[Area]\nB[Child]\nend\nA --> C[Outside]\nstyle A stroke:#4d2b86,stroke-width:2px,stroke-dasharray:4 2";
+        let crate::Diagram::Graph(graph) = crate::parse_diagram(source).unwrap() else {
+            panic!("expected a flowchart");
+        };
+        assert_eq!(graph.direction, Direction::LeftToRight);
+        let options = LayoutOptions {
+            width: 700.0,
+            theme: Theme::Light,
+            ..LayoutOptions::default()
+        };
+        let result = crate::layout_graph(&graph, &options, &mut DeterministicMetrics).unwrap();
+        let rect = result
+            .scene
+            .hit_regions
+            .iter()
+            .find(|hit| hit.node_id == "A")
+            .unwrap()
+            .rect;
+        let color = Color::parse_css("#4d2b86").unwrap();
+        let mut expected = Vec::new();
+        push_dashed_outline(
+            &mut expected,
+            Shape::Container,
+            rect,
+            color,
+            2.0,
+            &[4.0, 2.0],
+        );
+        let actual: Vec<_> = result
+            .scene
+            .primitives
+            .iter()
+            .filter_map(|primitive| match primitive {
+                Primitive::Line { color: stroke, .. } if *stroke == color => {
+                    Some(primitive.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(actual, expected);
+        assert!(result.scene.primitives.iter().any(|primitive| matches!(primitive,
+            Primitive::GraphShape { shape: Shape::Container, rect: bounds, stroke_width, .. } if *bounds == rect && *stroke_width == 0.0
+        )));
     }
 }

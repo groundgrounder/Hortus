@@ -1,12 +1,15 @@
 //! Mermaid `quadrantChart` 四象限图布局引擎（共享 `DiagramTheme` 极简技术文档风格）。
 
-use crate::pie_layout::{bounding_rect, circle_outline, count_overlaps, primitives_overflow_x};
+use crate::chart_layout::{
+    Align, bounding_rect, circle_outline, count_overlaps, max_text_width, primitives_overflow_x,
+    push_aligned_text,
+};
 use crate::quadrant::QuadrantDiagram;
 use crate::text::{Style, plain_wrap, translate};
 use crate::theme::{CARD_RADIUS, DiagramTheme};
 use crate::{
     Color, EdgeLine, FontMetrics, HitRegion, LayoutError, LayoutOptions, Marker, Metrics, Point,
-    Primitive, Rect, Scene, Shape, TextSpan,
+    Primitive, Rect, Scene, Shape,
 };
 use std::time::Instant;
 
@@ -72,7 +75,7 @@ pub fn layout_quadrant(
 
     // 计算左侧 Y 轴标注区宽度
     let has_y_axis = diagram.y_axis_top.is_some() || diagram.y_axis_bottom.is_some();
-    let max_y_label_w = (inner_w * 0.20).clamp(56.0, 96.0);
+    let max_y_label_w = (inner_w * 0.20).clamp(56.0, 96.0).min(inner_w * 0.30);
     let y_top_layout = diagram.y_axis_top.as_deref().map(|t| {
         plain_wrap(
             &[(
@@ -105,15 +108,16 @@ pub fn layout_quadrant(
     });
     let y_text_w = y_top_layout
         .as_ref()
-        .map_or(0.0, |l| max_line_width(&l.primitives))
+        .map_or(0.0, |l| max_text_width(&l.primitives))
         .max(
             y_bot_layout
                 .as_ref()
-                .map_or(0.0, |l| max_line_width(&l.primitives)),
+                .map_or(0.0, |l| max_text_width(&l.primitives)),
         );
-    let y_gutter = if has_y_axis { y_text_w + 22.0 } else { 0.0 };
+    let y_gap = (inner_w * 0.12).clamp(12.0, 22.0);
+    let y_gutter = if has_y_axis { y_text_w + y_gap } else { 0.0 };
 
-    let plot_max_w = (inner_w - y_gutter).clamp(180.0, 640.0);
+    let plot_max_w = (inner_w - y_gutter).min(640.0);
     let total_block_w = y_gutter + plot_max_w;
     let block_x = SIDE + ((inner_w - total_block_w) / 2.0).max(0.0);
     let plot_x = block_x + y_gutter;
@@ -232,8 +236,8 @@ pub fn layout_quadrant(
 
     // 2. 四角柔和象限名（并登记为标签避让障碍）
     let mut obstacles: Vec<Rect> = Vec::new();
-    let q_pad = 10.0;
-    let q_avail_w = (half_w - q_pad * 2.0).max(40.0);
+    let q_pad = 10.0_f64.min(half_w * 0.12);
+    let q_avail_w = half_w - q_pad * 2.0;
     for (q_idx, q_rect, corner) in quad_rects {
         if let Some(q_label) = &diagram.quadrants[q_idx] {
             let layout = plain_wrap(
@@ -249,7 +253,7 @@ pub fn layout_quadrant(
                 QUAD_LABEL_LINE_H,
                 fonts,
             );
-            let lw = max_line_width(&layout.primitives);
+            let lw = max_text_width(&layout.primitives);
             let lh = layout.height;
             let (tx, ty, align) = match corner {
                 Corner::TopLeft => (q_rect.x + q_pad, q_rect.y + q_pad, Align::Left),
@@ -372,7 +376,7 @@ pub fn layout_quadrant(
         let mut x_label_h = 0.0_f64;
         match (&diagram.x_axis_left, &diagram.x_axis_right) {
             (Some(left), Some(right)) => {
-                let half_avail = (plot.width * 0.46).max(60.0);
+                let half_avail = plot.width * 0.46;
                 let l_layout = plain_wrap(
                     &[(
                         left.as_str(),
@@ -449,9 +453,9 @@ pub fn layout_quadrant(
     }
 
     // 5. 计算全部数据点坐标，先将所有圆点登记为标签避让障碍
-    let inset = 18.0;
-    let usable_w = (inner_plot.width - 2.0 * inset).max(20.0);
-    let usable_h = (inner_plot.height - 2.0 * inset).max(20.0);
+    let inset = 18.0_f64.min(inner_plot.width * 0.35);
+    let usable_w = inner_plot.width - 2.0 * inset;
+    let usable_h = inner_plot.height - 2.0 * inset;
 
     let default_radius = (plot.width / 72.0).clamp(4.8, 6.2);
     struct PlacedPoint {
@@ -492,13 +496,16 @@ pub fn layout_quadrant(
     }
 
     // 6. 防重叠避让放置点标签（多点相邻如 7 点效率矩阵时自动上下左右及径向避让，零重叠、零出界）
-    let label_max_w = (plot.width * 0.34).clamp(76.0, 140.0);
     let label_bounds = Rect {
         x: inner_plot.x + 5.0,
         y: inner_plot.y + 5.0,
         width: (inner_plot.width - 10.0).max(20.0),
         height: (inner_plot.height - 10.0).max(20.0),
     };
+
+    let label_max_w = (plot.width * 0.34)
+        .clamp(76.0, 140.0)
+        .min(label_bounds.width - 10.0);
 
     let mut label_prims: Vec<Primitive> = Vec::new();
     let mut leader_prims: Vec<Primitive> = Vec::new();
@@ -519,7 +526,7 @@ pub fn layout_quadrant(
             POINT_LABEL_LINE_H,
             fonts,
         );
-        let tw = max_line_width(&laid.primitives);
+        let tw = max_text_width(&laid.primitives);
         let th = laid.height;
         let pill_pad_x = 5.0;
         let pill_pad_y = 2.0;
@@ -679,8 +686,9 @@ fn place_point_label(
     }
 
     // 极端密集兜底：在绘图区内网格扫描寻找最近零碰撞空位
-    let step_x = (box_w * 0.35).clamp(10.0, 24.0);
-    let step_y = (box_h * 0.5).clamp(8.0, 18.0);
+    let density = (obstacles.len() as f64 / 24.0).sqrt().max(1.0);
+    let step_x = (box_w * 0.35).clamp(10.0, 24.0) * density;
+    let step_y = (box_h * 0.5).clamp(8.0, 18.0) * density;
     let mut best = candidates.first().map(|(_, r)| *r).unwrap_or(Rect {
         x: bounds.x,
         y: bounds.y,
@@ -699,6 +707,9 @@ fn place_point_label(
                 height: box_h,
             };
             let s = score_candidate(rect, center, plot_mid, obstacles, 5.0);
+            if obstacles.len() > 24 && s < 1_000_000.0 {
+                return rect;
+            }
             if s < best_score {
                 best_score = s;
                 best = rect;
@@ -728,6 +739,9 @@ fn score_candidate(
     let rx = rect.x + rect.width / 2.0;
     let ry = rect.y + rect.height / 2.0;
     let dist = (rx - center.x).hypot(ry - center.y);
+    if overlap_area > 0.0 {
+        return 1_000_000.0 + overlap_area * 100.0 + dist;
+    }
     // 轻微偏好保持在与圆点同一象限、不横跨中轴线
     let cross_x = (rect.x < plot_mid.x && rect.x + rect.width > plot_mid.x) as u8 as f64 * 12.0;
     let cross_y = (rect.y < plot_mid.y && rect.y + rect.height > plot_mid.y) as u8 as f64 * 12.0;
@@ -749,11 +763,7 @@ fn score_candidate(
             leader_cross += 140.0;
         }
     }
-    if overlap_area > 0.0 {
-        1_000_000.0 + overlap_area * 100.0 + dist
-    } else {
-        dist + ring_penalty * 8.0 + cross_x + cross_y + same_quad_penalty + leader_cross
-    }
+    dist + ring_penalty * 8.0 + cross_x + cross_y + same_quad_penalty + leader_cross
 }
 
 fn segment_intersects_rect(a: Point, b: Point, r: Rect) -> bool {
@@ -847,73 +857,4 @@ fn single_corner_rounded_rect(r: Rect, radius: f64, corner: Corner) -> Vec<Point
         }
     }
     pts
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Align {
-    Left,
-    Center,
-    Right,
-}
-
-fn max_line_width(primitives: &[Primitive]) -> f64 {
-    let mut lines: Vec<(f64, f64)> = Vec::new();
-    for p in primitives {
-        if let Primitive::Text(span) = p {
-            let right = span.baseline.x + span.width;
-            if let Some((_, max_r)) = lines
-                .iter_mut()
-                .find(|(y, _)| (*y - span.baseline.y).abs() < 0.01)
-            {
-                *max_r = max_r.max(right);
-            } else {
-                lines.push((span.baseline.y, right));
-            }
-        }
-    }
-    lines.into_iter().map(|(_, r)| r).fold(0.0_f64, f64::max)
-}
-
-fn push_aligned_text(
-    target: &mut Vec<Primitive>,
-    primitives: Vec<Primitive>,
-    box_x: f64,
-    box_y: f64,
-    box_w: f64,
-    align: Align,
-) {
-    let mut lines: Vec<(f64, Vec<TextSpan>)> = Vec::new();
-    for p in primitives {
-        if let Primitive::Text(span) = p {
-            if let Some((_, group)) = lines
-                .iter_mut()
-                .find(|(y, _)| (*y - span.baseline.y).abs() < 0.01)
-            {
-                group.push(span);
-            } else {
-                lines.push((span.baseline.y, vec![span]));
-            }
-        }
-    }
-    for (_, group) in lines {
-        let min_x = group
-            .iter()
-            .map(|s| s.baseline.x)
-            .fold(f64::INFINITY, f64::min);
-        let max_x = group
-            .iter()
-            .map(|s| s.baseline.x + s.width)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let line_w = (max_x - min_x).max(0.0);
-        let dx = match align {
-            Align::Left => box_x - min_x,
-            Align::Center => box_x + ((box_w - line_w) / 2.0).max(0.0) - min_x,
-            Align::Right => box_x + (box_w - line_w).max(0.0) - min_x,
-        };
-        for mut span in group {
-            span.baseline.x += dx;
-            span.baseline.y += box_y;
-            target.push(Primitive::Text(span));
-        }
-    }
 }

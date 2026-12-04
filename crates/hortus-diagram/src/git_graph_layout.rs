@@ -1,12 +1,15 @@
 //! Mermaid `gitGraph` 响应式分支合并图布局引擎（共享 `DiagramTheme` 极简技术文档风格）。
 
+use crate::chart_layout::{
+    bounding_rect, circle_outline, count_overlaps, fit_text, max_text_width, primitives_overflow_x,
+    push_centered_multiline, push_centered_runs, push_runs, wrap_multiline,
+};
 use crate::git_graph::{GitCommit, GitCommitKind, GitCommitType, GitDirection, GitGraphDiagram};
-use crate::pie_layout::{bounding_rect, circle_outline, count_overlaps, primitives_overflow_x};
-use crate::text::{Style, plain_wrap, translate};
+use crate::text::{Style, translate};
 use crate::theme::{Accent, BadgeStyle, DiagramTheme};
 use crate::{
     Color, EdgeLine, FontMetrics, HitRegion, LayoutError, LayoutOptions, Marker, Metrics, Point,
-    Primitive, Rect, Scene, Shape, TextSpan,
+    Primitive, Rect, Scene, Shape,
 };
 use std::time::Instant;
 
@@ -640,15 +643,16 @@ fn render_horizontal(
                 });
             }
             DiagramTheme::push_badge(primitives, tag.rect, 6.0, tag_style);
-            push_single_line_centered(
+            push_centered_runs(
                 primitives,
-                &tag.text,
+                fit_text(&tag.text, TAG_SIZE, 600, tag.rect.width - 8.0, fonts),
                 tag.rect.x + tag.rect.width / 2.0,
                 tag.rect.y + tag.rect.height * 0.72,
-                TAG_SIZE,
-                600,
-                tag_style.text,
-                fonts,
+                Style {
+                    size: TAG_SIZE,
+                    weight: 600,
+                    color: tag_style.text,
+                },
             );
         }
 
@@ -702,18 +706,25 @@ fn render_vertical(
     } else {
         ((n_lanes as f64 - 1.0) * 34.0 + 36.0).min((inner_w * 0.44).max(110.0))
     };
-    let lane_left = SIDE + 16.0;
+    let lane_left = SIDE + 16.0_f64.min(inner_w * 0.14);
+    let right = width - SIDE;
+    let min_info_w = 110.0_f64.min(inner_w * 0.45);
+    let info_gap = 32.0_f64.min(inner_w * 0.30);
+    let max_lane_span = (right - min_info_w - lane_left - info_gap).max(0.0);
     let lane_step = if n_lanes > 1 {
-        ((lane_zone_w - 32.0) / (n_lanes - 1) as f64).max(24.0)
+        let gaps = (n_lanes - 1) as f64;
+        ((lane_zone_w - 32.0) / gaps)
+            .max(24.0)
+            .min(max_lane_span / gaps)
     } else {
         0.0
     };
     let lane_x: Vec<f64> = (0..n_lanes)
         .map(|l| lane_left + l as f64 * lane_step)
         .collect();
-    let lanes_right = lane_x.last().copied().unwrap_or(lane_left) + 16.0;
-    let info_left = (lanes_right + 16.0).min(width - SIDE - 110.0);
-    let info_w = (width - SIDE - info_left).max(100.0);
+    let lanes_right = lane_x.last().copied().unwrap_or(lane_left);
+    let info_left = (lanes_right + info_gap).min(right - min_info_w);
+    let info_w = right - info_left;
 
     // 顶部横向排列的分支图例胶囊（自动换行，零碰撞）
     let mut pill_rects: Vec<(usize, Rect, BadgeStyle, String)> = Vec::with_capacity(n_lanes);
@@ -756,7 +767,7 @@ fn render_vertical(
             stroke: Color::TRANSPARENT,
             stroke_width: 0.0,
         });
-        let m = fonts.measure(&name, BRANCH_SIZE, 600);
+        let m = fit_text(&name, BRANCH_SIZE, 600, rect.width - 22.0, fonts);
         push_runs(
             primitives,
             m.runs,
@@ -977,6 +988,7 @@ fn render_vertical(
             let cp_color = branch_stroke_color(theme, src_lane);
             let points = if src_lane == lane {
                 let arch_x = (from.x - 14.0).max(SIDE + 2.0);
+                let dy = if to.y >= from.y { 6.0 } else { -6.0 };
                 vec![
                     Point {
                         x: from.x - COMMIT_R,
@@ -984,11 +996,11 @@ fn render_vertical(
                     },
                     Point {
                         x: arch_x,
-                        y: from.y + 6.0,
+                        y: from.y + dy,
                     },
                     Point {
                         x: arch_x,
-                        y: to.y - 6.0,
+                        y: to.y - dy,
                     },
                     Point {
                         x: to.x - COMMIT_R - 2.0,
@@ -1104,15 +1116,16 @@ fn render_vertical(
                     height: 19.0,
                 };
                 DiagramTheme::push_badge(primitives, tag_rect, 6.0, tag_style);
-                push_single_line_centered(
+                push_centered_runs(
                     primitives,
-                    &tag_text,
+                    fit_text(&tag_text, TAG_SIZE, 600, tag_rect.width - 8.0, fonts),
                     tag_rect.x + tag_rect.width / 2.0,
                     tag_rect.y + tag_rect.height * 0.72,
-                    TAG_SIZE,
-                    600,
-                    tag_style.text,
-                    fonts,
+                    Style {
+                        size: TAG_SIZE,
+                        weight: 600,
+                        color: tag_style.text,
+                    },
                 );
             }
             (Some((mut prims, _, id_h)), Some((tag_text, tag_w))) => {
@@ -1127,15 +1140,16 @@ fn render_vertical(
                     height: 19.0,
                 };
                 DiagramTheme::push_badge(primitives, tag_rect, 6.0, tag_style);
-                push_single_line_centered(
+                push_centered_runs(
                     primitives,
-                    &tag_text,
+                    fit_text(&tag_text, TAG_SIZE, 600, tag_rect.width - 8.0, fonts),
                     tag_rect.x + tag_rect.width / 2.0,
                     tag_rect.y + tag_rect.height * 0.72,
-                    TAG_SIZE,
-                    600,
-                    tag_style.text,
-                    fonts,
+                    Style {
+                        size: TAG_SIZE,
+                        weight: 600,
+                        color: tag_style.text,
+                    },
                 );
             }
             (Some((mut prims, _, id_h)), None) => {
@@ -1150,15 +1164,16 @@ fn render_vertical(
                     height: 19.0,
                 };
                 DiagramTheme::push_badge(primitives, tag_rect, 6.0, tag_style);
-                push_single_line_centered(
+                push_centered_runs(
                     primitives,
-                    &tag_text,
+                    fit_text(&tag_text, TAG_SIZE, 600, tag_rect.width - 8.0, fonts),
                     tag_rect.x + tag_rect.width / 2.0,
                     tag_rect.y + tag_rect.height * 0.72,
-                    TAG_SIZE,
-                    600,
-                    tag_style.text,
-                    fonts,
+                    Style {
+                        size: TAG_SIZE,
+                        weight: 600,
+                        color: tag_style.text,
+                    },
                 );
             }
             (None, None) => {}
@@ -1287,134 +1302,5 @@ fn push_commit_node(
                 stroke_width: 2.0,
             });
         }
-    }
-}
-
-struct WrappedBlock {
-    primitives: Vec<Primitive>,
-    height: f64,
-}
-
-fn wrap_multiline(
-    text: &str,
-    style: Style,
-    max_width: f64,
-    line_height: f64,
-    fonts: &mut dyn FontMetrics,
-) -> WrappedBlock {
-    let mut primitives = Vec::new();
-    let mut y = 0.0;
-    for part in text.split('\n') {
-        let mut sub = plain_wrap(&[(part.trim(), style)], max_width, line_height, fonts);
-        translate(&mut sub.primitives, 0.0, y);
-        primitives.extend(sub.primitives);
-        y += sub.height.max(line_height);
-    }
-    WrappedBlock {
-        primitives,
-        height: y,
-    }
-}
-
-fn max_text_width(primitives: &[Primitive]) -> f64 {
-    let mut lines: Vec<(f64, f64, f64)> = Vec::new();
-    for p in primitives {
-        if let Primitive::Text(span) = p {
-            if let Some(entry) = lines
-                .iter_mut()
-                .find(|(y, _, _)| (*y - span.baseline.y).abs() < 0.01)
-            {
-                entry.1 = entry.1.min(span.baseline.x);
-                entry.2 = entry.2.max(span.baseline.x + span.width);
-            } else {
-                lines.push((
-                    span.baseline.y,
-                    span.baseline.x,
-                    span.baseline.x + span.width,
-                ));
-            }
-        }
-    }
-    lines
-        .into_iter()
-        .map(|(_, lo, hi)| (hi - lo).max(0.0))
-        .fold(0.0_f64, f64::max)
-}
-
-fn push_centered_multiline(
-    target: &mut Vec<Primitive>,
-    primitives: Vec<Primitive>,
-    box_x: f64,
-    box_y: f64,
-    box_w: f64,
-) {
-    let mut lines: Vec<(f64, Vec<TextSpan>)> = Vec::new();
-    for p in primitives {
-        if let Primitive::Text(span) = p {
-            if let Some((_, group)) = lines
-                .iter_mut()
-                .find(|(y, _)| (*y - span.baseline.y).abs() < 0.01)
-            {
-                group.push(span);
-            } else {
-                lines.push((span.baseline.y, vec![span]));
-            }
-        }
-    }
-    for (_, group) in lines {
-        let min_x = group
-            .iter()
-            .map(|s| s.baseline.x)
-            .fold(f64::INFINITY, f64::min);
-        let max_x = group
-            .iter()
-            .map(|s| s.baseline.x + s.width)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let line_w = (max_x - min_x).max(0.0);
-        let dx = box_x + ((box_w - line_w) / 2.0).max(0.0) - min_x;
-        for mut span in group {
-            span.baseline.x += dx;
-            span.baseline.y += box_y;
-            target.push(Primitive::Text(span));
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_single_line_centered(
-    primitives: &mut Vec<Primitive>,
-    text: &str,
-    center_x: f64,
-    baseline_y: f64,
-    size: f64,
-    weight: u16,
-    color: Color,
-    fonts: &mut dyn FontMetrics,
-) {
-    let m = fonts.measure(text, size, weight);
-    let start_x = center_x - m.width / 2.0;
-    push_runs(primitives, m.runs, start_x, baseline_y, size, weight, color);
-}
-
-fn push_runs(
-    primitives: &mut Vec<Primitive>,
-    runs: Vec<crate::MeasuredRun>,
-    mut x: f64,
-    baseline_y: f64,
-    size: f64,
-    weight: u16,
-    color: Color,
-) {
-    for run in runs {
-        primitives.push(Primitive::Text(TextSpan {
-            text: run.text,
-            baseline: Point { x, y: baseline_y },
-            width: run.width,
-            font_size: size,
-            font_weight: weight,
-            font_family: run.font_family,
-            color,
-        }));
-        x += run.width;
     }
 }

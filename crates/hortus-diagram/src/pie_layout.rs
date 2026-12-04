@@ -1,11 +1,15 @@
 //! Mermaid `pie` 现代环形图布局引擎（共享 `DiagramTheme` 极简技术文档风格）。
 
+use crate::chart_layout::{
+    bounding_rect, circle_outline, count_overlaps, primitives_overflow_x, push_centered_multiline,
+    push_centered_runs, push_runs,
+};
 use crate::pie::PieDiagram;
-use crate::text::{Style, plain_wrap, translate};
+use crate::text::{Style, TextLayout, plain_wrap, translate};
 use crate::theme::DiagramTheme;
 use crate::{
     Color, FontMetrics, HitRegion, LayoutError, LayoutOptions, Metrics, Point, Primitive, Rect,
-    Scene, Shape, TextSpan,
+    Scene, Shape,
 };
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::time::Instant;
@@ -62,7 +66,7 @@ pub fn layout_pie(
             fonts,
         );
         let title_h = layout.height;
-        push_centered_text(&mut primitives, layout.primitives, SIDE, cursor_y, inner_w);
+        push_centered_multiline(&mut primitives, layout.primitives, SIDE, cursor_y, inner_w);
         min_font_px = min_font_px.min(TITLE_SIZE);
         cursor_y += title_h + 18.0;
     }
@@ -110,7 +114,9 @@ pub fn layout_pie(
             cx, cy, outer_r, inner_r, legend_x, legend_w, legend_top, body_h,
         )
     } else {
-        let outer_r = ((inner_w * 0.56) / 2.0).clamp(58.0, 96.0);
+        let outer_r = ((inner_w * 0.56) / 2.0)
+            .clamp(58.0, 96.0)
+            .min(inner_w / 2.0);
         let inner_r = outer_r * 0.50;
         let donut_d = outer_r * 2.0;
         let cx = width / 2.0;
@@ -230,15 +236,17 @@ pub fn layout_pie(
         let total_size = 15.0;
         let m_tot = fonts.measure(&total_str, total_size, 650);
         if m_tot.width <= inner_r * 1.65 {
-            push_single_line_centered(
+            let baseline = cy + (m_tot.ascent - m_tot.descent) / 2.0;
+            push_centered_runs(
                 &mut primitives,
-                &total_str,
+                m_tot,
                 cx,
-                cy + (m_tot.ascent - m_tot.descent) / 2.0,
-                total_size,
-                650,
-                theme.text,
-                fonts,
+                baseline,
+                Style {
+                    size: total_size,
+                    weight: 650,
+                    color: theme.text,
+                },
             );
             min_font_px = min_font_px.min(total_size);
         }
@@ -247,15 +255,17 @@ pub fn layout_pie(
     // 绘制扇区百分比文字
     for (center, text, color) in slice_labels {
         let m = fonts.measure(&text, SLICE_PCT_SIZE, 600);
-        push_single_line_centered(
+        let baseline = center.y + (m.ascent - m.descent) / 2.0;
+        push_centered_runs(
             &mut primitives,
-            &text,
+            m,
             center.x,
-            center.y + (m.ascent - m.descent) / 2.0,
-            SLICE_PCT_SIZE,
-            600,
-            color,
-            fonts,
+            baseline,
+            Style {
+                size: SLICE_PCT_SIZE,
+                weight: 600,
+                color,
+            },
         );
         min_font_px = min_font_px.min(SLICE_PCT_SIZE);
     }
@@ -263,29 +273,32 @@ pub fn layout_pie(
     // 4. 绘制结构化图例并记录每项 HitRegion
     let swatch_size = 11.0;
     let swatch_gap = 10.0;
-    let value_gap = 12.0;
     let row_pad_x = 10.0;
     let row_pad_y = 6.0;
     let row_gap = 6.0;
-    let label_avail =
-        (legend_w - row_pad_x * 2.0 - swatch_size - swatch_gap - max_val_w - value_gap).max(56.0);
+    let (label_avail, stacked) = legend_label_width(legend_w, max_val_w);
 
     let mut row_y = legend_top;
     for (idx, slice) in diagram.slices.iter().enumerate() {
-        let label_layout = plain_wrap(
-            &[(
-                slice.label.as_str(),
-                Style {
-                    size: LEGEND_LABEL_SIZE,
-                    weight: 500,
-                    color: theme.text,
-                },
-            )],
+        let label_layout = legend_text(
+            &slice.label,
             label_avail,
-            LEGEND_LINE_H,
+            LEGEND_LABEL_SIZE,
+            theme.text,
             fonts,
         );
-        let row_h = label_layout.height.max(LEGEND_LINE_H) + row_pad_y * 2.0;
+        let value_layout = stacked.then(|| {
+            legend_text(
+                &value_strings[idx],
+                label_avail,
+                LEGEND_VALUE_SIZE,
+                theme.text_secondary,
+                fonts,
+            )
+        });
+        let label_height = label_layout.height.max(LEGEND_LINE_H);
+        let row_h =
+            label_height + value_layout.as_ref().map_or(0.0, |v| v.height) + row_pad_y * 2.0;
         let row_rect = Rect {
             x: legend_x,
             y: row_y,
@@ -333,20 +346,27 @@ pub fn layout_pie(
         min_font_px = min_font_px.min(LEGEND_LABEL_SIZE);
 
         // 右对齐数值与百分比
-        let val_str = &value_strings[idx];
-        let val_m = fonts.measure(val_str, LEGEND_VALUE_SIZE, 500);
-        let val_x = (legend_x + legend_w - row_pad_x - val_m.width).max(legend_x + row_pad_x);
-        let val_baseline_y =
-            row_y + row_pad_y + (LEGEND_LINE_H + val_m.ascent - val_m.descent) / 2.0;
-        push_runs(
-            &mut primitives,
-            val_m.runs,
-            val_x,
-            val_baseline_y,
-            LEGEND_VALUE_SIZE,
-            500,
-            theme.text_secondary,
-        );
+        if let Some(mut value) = value_layout {
+            translate(
+                &mut value.primitives,
+                legend_x + row_pad_x + swatch_size + swatch_gap,
+                row_y + row_pad_y + label_height,
+            );
+            primitives.extend(value.primitives);
+        } else {
+            let val_m = fonts.measure(&value_strings[idx], LEGEND_VALUE_SIZE, 500);
+            let val_x = legend_x + legend_w - row_pad_x - val_m.width;
+            let baseline = row_y + row_pad_y + (LEGEND_LINE_H + val_m.ascent - val_m.descent) / 2.0;
+            push_runs(
+                &mut primitives,
+                val_m.runs,
+                val_x,
+                baseline,
+                LEGEND_VALUE_SIZE,
+                500,
+                theme.text_secondary,
+            );
+        }
         min_font_px = min_font_px.min(LEGEND_VALUE_SIZE);
 
         hit_regions.push(HitRegion {
@@ -391,36 +411,71 @@ pub fn layout_pie(
     })
 }
 
+fn legend_label_width(legend_width: f64, max_value_width: f64) -> (f64, bool) {
+    let content_width = legend_width - 20.0 - 11.0 - 10.0;
+    let inline = content_width - max_value_width - 12.0;
+    if inline >= 56.0 {
+        (inline, false)
+    } else {
+        (content_width, true)
+    }
+}
+
+fn legend_text(
+    label: &str,
+    width: f64,
+    size: f64,
+    color: Color,
+    fonts: &mut dyn FontMetrics,
+) -> TextLayout {
+    plain_wrap(
+        &[(
+            label,
+            Style {
+                size,
+                weight: 500,
+                color,
+            },
+        )],
+        width,
+        LEGEND_LINE_H,
+        fonts,
+    )
+}
+
 fn measure_legend_height(
     diagram: &PieDiagram,
-    _value_strings: &[String],
+    value_strings: &[String],
     max_val_w: f64,
     legend_w: f64,
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
 ) -> f64 {
-    let label_avail = (legend_w - 20.0 - 11.0 - 10.0 - max_val_w - 12.0).max(56.0);
-    let mut h = 0.0;
-    for (idx, slice) in diagram.slices.iter().enumerate() {
-        let layout = plain_wrap(
-            &[(
-                slice.label.as_str(),
-                Style {
-                    size: LEGEND_LABEL_SIZE,
-                    weight: 500,
-                    color: theme.text,
-                },
-            )],
-            label_avail,
-            LEGEND_LINE_H,
+    let (label_width, stacked) = legend_label_width(legend_w, max_val_w);
+    let mut height = 6.0 * diagram.slices.len().saturating_sub(1) as f64;
+    for (slice, value) in diagram.slices.iter().zip(value_strings) {
+        height += legend_text(
+            &slice.label,
+            label_width,
+            LEGEND_LABEL_SIZE,
+            theme.text,
             fonts,
-        );
-        if idx > 0 {
-            h += 6.0;
+        )
+        .height
+        .max(LEGEND_LINE_H)
+            + 12.0;
+        if stacked {
+            height += legend_text(
+                value,
+                label_width,
+                LEGEND_VALUE_SIZE,
+                theme.text_secondary,
+                fonts,
+            )
+            .height;
         }
-        h += layout.height.max(LEGEND_LINE_H) + 12.0;
     }
-    h
+    height
 }
 
 /// 生成环形扇区闭合多边形（外弧正向 + 内弧反向，步长 ≤ 2° 确保圆弧顺滑）。
@@ -453,121 +508,10 @@ fn annular_sector_outline(
     pts
 }
 
-pub(crate) fn circle_outline(cx: f64, cy: f64, r: f64, steps: usize) -> Vec<Point> {
-    let steps = steps.max(16);
-    (0..steps)
-        .map(|i| {
-            let a = TAU * (i as f64 / steps as f64);
-            Point {
-                x: cx + r * a.cos(),
-                y: cy + r * a.sin(),
-            }
-        })
-        .collect()
-}
-
-pub(crate) fn bounding_rect(points: &[Point]) -> Rect {
-    let Some(first) = points.first() else {
-        return Rect::default();
-    };
-    let mut min_x = first.x;
-    let mut max_x = first.x;
-    let mut min_y = first.y;
-    let mut max_y = first.y;
-    for p in points.iter().skip(1) {
-        min_x = min_x.min(p.x);
-        max_x = max_x.max(p.x);
-        min_y = min_y.min(p.y);
-        max_y = max_y.max(p.y);
-    }
-    Rect {
-        x: min_x,
-        y: min_y,
-        width: (max_x - min_x).max(0.0),
-        height: (max_y - min_y).max(0.0),
-    }
-}
-
-fn push_centered_text(
-    target: &mut Vec<Primitive>,
-    primitives: Vec<Primitive>,
-    box_x: f64,
-    box_y: f64,
-    box_w: f64,
-) {
-    // 按 baseline.y 分组并逐行居中
-    let mut lines: Vec<(f64, Vec<TextSpan>)> = Vec::new();
-    for p in primitives {
-        if let Primitive::Text(span) = p {
-            if let Some((_, group)) = lines
-                .iter_mut()
-                .find(|(y, _)| (*y - span.baseline.y).abs() < 0.01)
-            {
-                group.push(span);
-            } else {
-                lines.push((span.baseline.y, vec![span]));
-            }
-        }
-    }
-    for (_, group) in lines {
-        let min_x = group
-            .iter()
-            .map(|s| s.baseline.x)
-            .fold(f64::INFINITY, f64::min);
-        let max_x = group
-            .iter()
-            .map(|s| s.baseline.x + s.width)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let line_w = (max_x - min_x).max(0.0);
-        let dx = box_x + ((box_w - line_w) / 2.0).max(0.0) - min_x;
-        for mut span in group {
-            span.baseline.x += dx;
-            span.baseline.y += box_y;
-            target.push(Primitive::Text(span));
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_single_line_centered(
-    primitives: &mut Vec<Primitive>,
-    text: &str,
-    center_x: f64,
-    baseline_y: f64,
-    size: f64,
-    weight: u16,
-    color: Color,
-    fonts: &mut dyn FontMetrics,
-) {
-    let m = fonts.measure(text, size, weight);
-    let start_x = center_x - m.width / 2.0;
-    push_runs(primitives, m.runs, start_x, baseline_y, size, weight, color);
-}
-
-fn push_runs(
-    primitives: &mut Vec<Primitive>,
-    runs: Vec<crate::MeasuredRun>,
-    mut x: f64,
-    baseline_y: f64,
-    size: f64,
-    weight: u16,
-    color: Color,
-) {
-    for run in runs {
-        primitives.push(Primitive::Text(TextSpan {
-            text: run.text,
-            baseline: Point { x, y: baseline_y },
-            width: run.width,
-            font_size: size,
-            font_weight: weight,
-            font_family: run.font_family,
-            color,
-        }));
-        x += run.width;
-    }
-}
-
 fn format_number(value: f64) -> String {
+    if value.abs() >= 1e15 {
+        return format!("{value:.2e}");
+    }
     if (value - value.round()).abs() < 1e-6 {
         format!("{}", value.round() as i64)
     } else {
@@ -582,39 +526,4 @@ fn format_percent(pct: f64) -> String {
     } else {
         format!("{pct:.1}%")
     }
-}
-
-pub(crate) fn primitives_overflow_x(primitives: &[Primitive], width: f64) -> bool {
-    let eps = 0.5;
-    primitives.iter().any(|p| match p {
-        Primitive::RoundedRect { rect, .. } | Primitive::LabelBackground { rect, .. } => {
-            rect.x < -eps || rect.x + rect.width > width + eps
-        }
-        Primitive::Line { from, to, .. } => {
-            from.x < -eps || from.x > width + eps || to.x < -eps || to.x > width + eps
-        }
-        Primitive::GraphPath { points, .. } => {
-            points.iter().any(|pt| pt.x < -eps || pt.x > width + eps)
-        }
-        Primitive::GraphShape { rect, outline, .. } => {
-            rect.x < -eps
-                || rect.x + rect.width > width + eps
-                || outline.iter().any(|pt| pt.x < -eps || pt.x > width + eps)
-        }
-        Primitive::Text(span) => {
-            span.baseline.x < -eps || span.baseline.x + span.width > width + eps
-        }
-    })
-}
-
-pub(crate) fn count_overlaps(hits: &[HitRegion]) -> usize {
-    let mut overlaps = 0;
-    for i in 0..hits.len() {
-        for j in (i + 1)..hits.len() {
-            if hits[i].rect.intersects(hits[j].rect) {
-                overlaps += 1;
-            }
-        }
-    }
-    overlaps
 }

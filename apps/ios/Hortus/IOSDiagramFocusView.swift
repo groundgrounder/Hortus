@@ -338,7 +338,7 @@ private struct FocusCanvasRepresentable: UIViewRepresentable {
                 x: (Double(point.x) - parent.offset.width) / max(0.01, parent.scale),
                 y: (Double(point.y) - parent.offset.height) / max(0.01, parent.scale)
             )
-            if let hit = parent.prepared.scene.hitRegions.last(where: { $0.rect.cgRect.contains(scenePoint) }) {
+            if let hit = parent.prepared.topHit(at: scenePoint) {
                 if let target = hit.linkTarget, !target.isEmpty {
                     parent.onOpenLink(target, hit.linkHeading)
                     return

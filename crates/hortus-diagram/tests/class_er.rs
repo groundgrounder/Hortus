@@ -617,6 +617,7 @@ fn arrow_markers_are_vector_primitives_with_expected_orientation() {
         700.0,
         Theme::Light,
     );
+    let canvas = hortus_diagram::DiagramTheme::new(Theme::Light).canvas_bg;
     let mut triangles = 0;
     let mut filled = 0;
     let mut hollow = 0;
@@ -624,10 +625,10 @@ fn arrow_markers_are_vector_primitives_with_expected_orientation() {
     for primitive in &scene.primitives {
         if let Primitive::GraphShape { outline, fill, .. } = primitive {
             match outline.len() {
-                3 if fill.a > 0.0 => arrows += 1,
-                3 => triangles += 1,
-                4 if fill.a > 0.0 => filled += 1,
-                4 => hollow += 1,
+                3 if *fill == canvas => triangles += 1,
+                3 => arrows += 1,
+                4 if *fill == canvas => hollow += 1,
+                4 => filled += 1,
                 _ => {}
             }
         }
@@ -720,4 +721,36 @@ fn forward_referenced_class_joins_its_declared_namespace() {
         y: foo.y + foo.height
     }));
     assert_class_endpoints(&scene, "class-Foo", "class-Bar");
+}
+
+#[test]
+fn class_multiline_cardinality_is_centered_in_its_pill() {
+    let scene = scene(
+        "classDiagram\nA \"first second third fourth fifth\" --> B",
+        700.0,
+        Theme::Light,
+    );
+    let pill = scene
+        .primitives
+        .iter()
+        .find_map(|primitive| match primitive {
+            Primitive::LabelBackground { rect, .. } => Some(rect),
+            _ => None,
+        })
+        .unwrap();
+    let baselines: Vec<_> = scene
+        .primitives
+        .iter()
+        .filter_map(|primitive| match primitive {
+            Primitive::Text(span) if span.font_size == 13.4 => Some(span.baseline.y),
+            _ => None,
+        })
+        .collect();
+    assert!(baselines.len() >= 2);
+    let centered_top = pill.y + 2.0;
+    let first_baseline = centered_top + (16.0 + 13.4 * 0.6) / 2.0;
+    assert!(
+        (baselines[0] - first_baseline).abs() < 0.01,
+        "{pill:?} {baselines:?}"
+    );
 }

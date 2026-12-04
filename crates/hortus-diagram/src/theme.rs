@@ -115,7 +115,6 @@ pub struct DiagramTheme {
     pub lifeline: Color,
     pub activation_fill: Color,
     pub actor_fill: Color,
-    pub actor_stroke: Color,
     pub actor_icon: Color,
     pub note_fill: Color,
     pub note_stroke: Color,
@@ -189,11 +188,6 @@ impl DiagramTheme {
             actor_fill: Color::oklch(
                 if dark { 0.268 } else { 0.962 },
                 if dark { 0.028 } else { 0.020 },
-                blue,
-            ),
-            actor_stroke: Color::oklch(
-                if dark { 0.54 } else { 0.72 },
-                if dark { 0.085 } else { 0.075 },
                 blue,
             ),
             actor_icon: Color::oklch(
@@ -903,7 +897,7 @@ impl DiagramTheme {
     }
 }
 
-fn push_bordered_pill(
+pub(crate) fn push_bordered_pill(
     primitives: &mut Vec<Primitive>,
     rect: Rect,
     radius: f64,

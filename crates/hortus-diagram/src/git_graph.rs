@@ -2,7 +2,10 @@
 
 use crate::DiagramError;
 use crate::parser::syntax;
-use crate::uml_parser::{Line, lines, quoted, skip_space, statement};
+use crate::syntax::unescape;
+use crate::uml_parser::{
+    Line, is_acc_directive, lines, quoted, skip_space, statement, strip_keyword, subslice_offset,
+};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -171,13 +174,7 @@ pub(crate) fn parse(source: &str) -> Result<GitGraphDiagram, DiagramError> {
             if attrs.parent.is_some() {
                 return Err(line.error("unexpected_parent_on_commit"));
             }
-            let (id, explicit_id) = match attrs.id {
-                Some(explicit) => (explicit, true),
-                None => {
-                    auto_seq += 1;
-                    (format!("c{auto_seq}"), false)
-                }
-            };
+            let (id, explicit_id) = commit_id(attrs.id, "c", &mut auto_seq, &commit_by_id, line)?;
             let parent = branch_heads[current_branch];
             let parents = parent.into_iter().collect();
             let idx = commits.len();
@@ -248,13 +245,7 @@ pub(crate) fn parse(source: &str) -> Result<GitGraphDiagram, DiagramError> {
             if attrs.parent.is_some() {
                 return Err(line.error("unexpected_parent_on_merge"));
             }
-            let (id, explicit_id) = match attrs.id {
-                Some(explicit) => (explicit, true),
-                None => {
-                    auto_seq += 1;
-                    (format!("m{auto_seq}"), false)
-                }
-            };
+            let (id, explicit_id) = commit_id(attrs.id, "m", &mut auto_seq, &commit_by_id, line)?;
             let mut parents = Vec::with_capacity(2);
             if let Some(cur_head) = branch_heads[current_branch] {
                 parents.push(cur_head);
@@ -293,14 +284,19 @@ pub(crate) fn parse(source: &str) -> Result<GitGraphDiagram, DiagramError> {
             {
                 return Err(line.error("unknown_cherry_pick_parent"));
             }
-            auto_seq += 1;
-            let id = format!("cp-{target_id}-{auto_seq}");
+            let (id, explicit_id) = commit_id(
+                None,
+                &format!("cp-{target_id}-"),
+                &mut auto_seq,
+                &commit_by_id,
+                line,
+            )?;
             let parents = branch_heads[current_branch].into_iter().collect();
             let idx = commits.len();
             commit_by_id.insert(id.clone(), idx);
             commits.push(GitCommit {
                 id,
-                explicit_id: false,
+                explicit_id,
                 tag: attrs.tag,
                 commit_type: attrs.commit_type.unwrap_or_default(),
                 kind: GitCommitKind::CherryPick,
@@ -529,6 +525,28 @@ fn read_name_token(text: &str, cursor: &mut usize) -> Option<String> {
     Some(text[start..*cursor].to_owned())
 }
 
+fn commit_id(
+    explicit: Option<String>,
+    prefix: &str,
+    auto_seq: &mut usize,
+    existing: &HashMap<String, usize>,
+    line: Line<'_>,
+) -> Result<(String, bool), DiagramError> {
+    if let Some(id) = explicit {
+        if existing.contains_key(&id) {
+            return Err(line.error("duplicate_commit_id"));
+        }
+        return Ok((id, true));
+    }
+    loop {
+        *auto_seq += 1;
+        let id = format!("{prefix}{auto_seq}");
+        if !existing.contains_key(&id) {
+            return Ok((id, false));
+        }
+    }
+}
+
 fn strip_git_header(text: &str) -> Option<&str> {
     if let Some(rest) = text.strip_prefix("gitGraph:") {
         return Some(rest);
@@ -560,15 +578,6 @@ fn parse_direction_prefix<'a>(text: &'a str, dir: &mut GitDirection) -> Option<&
     None
 }
 
-fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
-    let rest = text.strip_prefix(keyword)?;
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
 fn unquote_title(raw: &str) -> String {
     if raw.len() >= 2
         && ((raw.starts_with('"') && raw.ends_with('"'))
@@ -578,29 +587,4 @@ fn unquote_title(raw: &str) -> String {
     } else {
         raw.trim().to_owned()
     }
-}
-
-fn unescape(raw: &str) -> String {
-    raw.replace("\\\"", "\"")
-        .replace("&quot;", "\"")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-}
-
-fn is_acc_directive(text: &str, in_acc_descr: &mut bool) -> bool {
-    if text.starts_with("accTitle:") || text.starts_with("accTitle ") {
-        return true;
-    }
-    if text.starts_with("accDescr:") || text.starts_with("accDescr ") || text == "accDescr{" {
-        if text.contains('{') && !text.contains('}') {
-            *in_acc_descr = true;
-        }
-        return true;
-    }
-    false
-}
-
-fn subslice_offset(source: &str, child: &str) -> usize {
-    child.as_ptr() as usize - source.as_ptr() as usize
 }

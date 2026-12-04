@@ -96,6 +96,10 @@ pub(crate) fn unquote(text: &str) -> String {
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(text);
+    unescape(text)
+}
+
+pub(crate) fn unescape(text: &str) -> String {
     text.replace("\\\"", "\"")
         .replace("&quot;", "\"")
         .replace("&amp;", "&")

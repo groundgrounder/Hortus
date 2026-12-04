@@ -416,7 +416,7 @@ private final class InlineDiagramUIView: UIView {
             attachment.onFocus(attachment.diagram.ordinal)
             return
         }
-        if let hit = prepared.scene.hitRegions.last(where: { $0.rect.cgRect.contains(point) }) {
+        if let hit = prepared.topHit(at: point) {
             if let target = hit.linkTarget, !target.isEmpty {
                 attachment.onOpenLink(target, hit.linkHeading)
                 return
@@ -1107,7 +1107,7 @@ private final class EmbedDiagramCanvasUIView: UIView {
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
         let point = recognizer.location(in: self)
         guard let prepared = diagram.prepared else { return }
-        guard let hit = prepared.scene.hitRegions.last(where: { $0.rect.cgRect.contains(point) }) else {
+        guard let hit = prepared.topHit(at: point) else {
             if let path = info.resolvedPath {
                 onOpenLink(path, info.heading)
             }

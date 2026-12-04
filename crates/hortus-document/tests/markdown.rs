@@ -326,3 +326,18 @@ fn tab_nested_lists_mark_only_real_markers_without_consuming_tabs_or_newlines() 
         .collect();
     assert_eq!(crlf_markers, vec!["- ", "- ", "- "]);
 }
+
+#[test]
+fn ordered_list_markers_include_one_to_three_leading_spaces() {
+    for indent in [" ", "  ", "   "] {
+        let source = format!("{indent}1. alpha\n{indent}2. beta\n");
+        let spans = markdown::analyze(&source);
+        let items: Vec<_> = spans
+            .iter()
+            .filter(|span| span.kind == Kind::OrderedList)
+            .map(|span| source[span.bytes.clone()].trim_end())
+            .collect();
+        assert_eq!(items, ["alpha", "beta"]);
+        assert!(!spans.iter().any(|span| span.kind == Kind::UnorderedList));
+    }
+}

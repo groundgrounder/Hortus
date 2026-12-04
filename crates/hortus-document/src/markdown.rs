@@ -433,21 +433,14 @@ fn analyze_into(
                 let item_start = r.start + item_offset;
                 let item_source = &source[item_offset..];
                 let indent = item_source.bytes().take_while(|b| *b == b' ').count();
-                let leading =
-                    if matches!(item_source.as_bytes().get(indent), Some(b'-' | b'+' | b'*')) {
-                        indent
-                    } else {
-                        0
-                    };
-                let n = item_source
-                    .bytes()
-                    .take_while(|b| b.is_ascii_digit())
-                    .count();
-                let marker = if n > 0 && matches!(item_source.as_bytes().get(n), Some(b'.' | b')'))
-                {
-                    n + 1
+                let marker_source = &item_source[indent..];
+                let digits = marker_source.bytes().take_while(u8::is_ascii_digit).count();
+                let ordered =
+                    digits > 0 && matches!(marker_source.as_bytes().get(digits), Some(b'.' | b')'));
+                let marker = if ordered {
+                    indent + digits + 1
                 } else {
-                    (leading + 1).min(item_source.len())
+                    (indent + 1).min(item_source.len())
                 };
                 let prefix = marker
                     + item_source[marker..]
@@ -456,7 +449,7 @@ fn analyze_into(
                         .count();
                 push(
                     spans,
-                    if n > 0 {
+                    if ordered {
                         Kind::OrderedList
                     } else {
                         Kind::UnorderedList

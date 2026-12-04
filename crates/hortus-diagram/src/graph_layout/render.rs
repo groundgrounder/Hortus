@@ -135,14 +135,17 @@ pub(super) fn assemble_scene(
             stroke: if dashed { boxed.fill } else { boxed.stroke },
             stroke_width: boxed.stroke_width,
         });
-        push_dashed_outline(
-            &mut primitives,
-            boxed.shape,
-            boxed.rect,
-            boxed.stroke,
-            boxed.stroke_width,
-            &boxed.stroke_dasharray,
-        );
+        // The container compositor supplies the final outline.
+        if node.kind != crate::GraphNodeKind::Container {
+            push_dashed_outline(
+                &mut primitives,
+                boxed.shape,
+                boxed.rect,
+                boxed.stroke,
+                boxed.stroke_width,
+                &boxed.stroke_dasharray,
+            );
+        }
         let line_height = boxed
             .label_lines
             .iter()

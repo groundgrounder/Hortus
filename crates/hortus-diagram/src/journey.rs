@@ -2,7 +2,7 @@
 
 use crate::DiagramError;
 use crate::parser::syntax;
-use crate::uml_parser::{Line, lines, statement};
+use crate::uml_parser::{Line, is_acc_directive, lines, statement, strip_keyword, subslice_offset};
 use std::ops::Range;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,7 +164,10 @@ fn parse_task(line: Line<'_>) -> Result<JourneyTask, DiagramError> {
     } else {
         // 优先匹配 `<任务名>: <评分>: <参与者列表>`；若倒数第二段非数值，尝试 `<含冒号任务名>: <评分>`
         let cand_score = parts[parts.len() - 2].trim();
-        if cand_score.parse::<f64>().is_ok() {
+        if cand_score
+            .parse::<f64>()
+            .is_ok_and(|v| (0.0..=5.0).contains(&v))
+        {
             let name = parts[..parts.len() - 2].join(":").trim().to_owned();
             (name, cand_score, parts[parts.len() - 1].trim())
         } else {
@@ -207,30 +210,4 @@ fn parse_task(line: Line<'_>) -> Result<JourneyTask, DiagramError> {
         actors: task_actors,
         source_range: line.range(),
     })
-}
-
-fn strip_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
-    let rest = text.strip_prefix(keyword)?;
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-fn is_acc_directive(text: &str, in_acc_descr: &mut bool) -> bool {
-    if text.starts_with("accTitle:") || text.starts_with("accTitle ") {
-        return true;
-    }
-    if text.starts_with("accDescr:") || text.starts_with("accDescr ") || text == "accDescr{" {
-        if text.contains('{') && !text.contains('}') {
-            *in_acc_descr = true;
-        }
-        return true;
-    }
-    false
-}
-
-fn subslice_offset(source: &str, child: &str) -> usize {
-    child.as_ptr() as usize - source.as_ptr() as usize
 }

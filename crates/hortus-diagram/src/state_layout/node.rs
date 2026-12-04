@@ -94,13 +94,7 @@ impl Layout<'_> {
             title_height + 20.0
         };
         let children = if let StateKind::Composite(regions) = &node.kind {
-            self.children(
-                regions,
-                key,
-                (limit - 2.0 * PAD).max(72.0),
-                card.fill,
-                vertical,
-            )?
+            self.children(regions, key, (limit - 2.0 * PAD).max(72.0), vertical)?
         } else {
             Layer::default()
         };
@@ -240,7 +234,6 @@ impl Layout<'_> {
         regions: &[StateRegion],
         key: &str,
         limit: f64,
-        background: Color,
         vertical: bool,
     ) -> Result<Layer, LayoutError> {
         let across = vertical && (limit + REGION_GAP) / regions.len().max(1) as f64 >= 180.0;
@@ -253,12 +246,7 @@ impl Layout<'_> {
             .iter()
             .enumerate()
             .map(|(index, region)| {
-                self.prepare_region(
-                    region,
-                    &format!("{key}/region-{index}/"),
-                    child_limit,
-                    background,
-                )
+                self.prepare_region(region, &format!("{key}/region-{index}/"), child_limit)
             })
             .collect::<Result<_, _>>()?;
         let mut layer = Layer::default();

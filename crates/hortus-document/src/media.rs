@@ -547,6 +547,11 @@ pub fn align_table(text: &str, caret: usize) -> Option<Patch> {
                     }
                     replacement.push_str(" |");
                 }
+                for cell in cells.iter().skip(widths.len()) {
+                    replacement.push(' ');
+                    replacement.push_str(cell);
+                    replacement.push_str(" |");
+                }
             }
             if original.ends_with('\n') {
                 replacement.push_str(ending);

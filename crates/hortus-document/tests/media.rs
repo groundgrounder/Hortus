@@ -288,3 +288,15 @@ fn table_cells_parse_only_inline_markdown() {
         );
     }
 }
+
+#[test]
+fn aligning_a_table_preserves_surplus_source_cells() {
+    let source = "| a | b |\r\n|---|--:|\r\n| 中文 | z | 🐝 尾\\|部 | | fourth |\r\n";
+    let caret = source.find("中文").unwrap();
+    let patch = align_table(source, caret).unwrap();
+    assert_eq!(
+        patch.replacement,
+        "| a    | b   |\r\n| ---- | --: |\r\n| 中文 | z   | 🐝 尾\\|部 |  | fourth |\r\n"
+    );
+    assert!(align_table(&patch.replacement, caret).is_none());
+}

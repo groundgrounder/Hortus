@@ -209,7 +209,6 @@ impl Layout<'_> {
         region: &StateRegion,
         prefix: &str,
         width: f64,
-        background: Color,
     ) -> Result<Layer, LayoutError> {
         if region.nodes.is_empty() {
             return Ok(Layer::default());
@@ -306,7 +305,7 @@ impl Layout<'_> {
             })
             .collect();
         self.emit_region(
-            &mut layer, cells, positions, graph, &accepted, labels, region, prefix, background,
+            &mut layer, cells, positions, graph, &accepted, labels, region, prefix,
         )?;
         Ok(layer)
     }
@@ -322,7 +321,6 @@ impl Layout<'_> {
         labels: Vec<TextLayout>,
         region: &StateRegion,
         prefix: &str,
-        background: Color,
     ) -> Result<(), LayoutError> {
         let mut obstacles: Vec<_> = cells
             .iter()
@@ -360,7 +358,6 @@ impl Layout<'_> {
                 &label_sizes,
             )?)
         };
-        let _ = background;
         let mut edge_hits = Layer::default();
         if let Some(routes) = routes {
             for (index, (points, label)) in routes.paths.into_iter().zip(labels).enumerate() {
@@ -619,7 +616,7 @@ pub fn layout_state(
         600,
         theme.text,
     );
-    let region = layout.prepare_region(&diagram.root, "", options.width, theme.canvas_bg)?;
+    let region = layout.prepare_region(&diagram.root, "", options.width)?;
     let title_top = if title.height > 0.0 { 18.0 } else { 0.0 };
     let height = title_top + title.height + region.height;
     let x = (options.width - region.width).max(0.0) / 2.0;

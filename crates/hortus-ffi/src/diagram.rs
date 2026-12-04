@@ -40,6 +40,7 @@ pub enum DiagramFailure {
         kind: String,
     },
 }
+
 impl fmt::Display for DiagramFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -288,22 +289,14 @@ impl DiagramEngine {
                 },
                 DiagramError::UnsupportedConstruct { range, kind } => {
                     DiagramFailure::UnsupportedConstruct {
-                        line: state.source[..range.start]
-                            .bytes()
-                            .filter(|b| *b == b'\n')
-                            .count() as u32
-                            + 1,
+                        line: source_line(&state.source, range.start),
                         start: range.start as u64,
                         end: range.end as u64,
                         kind: kind.clone(),
                     }
                 }
                 DiagramError::Syntax { range, kind } => DiagramFailure::Syntax {
-                    line: state.source[..range.start]
-                        .bytes()
-                        .filter(|b| *b == b'\n')
-                        .count() as u32
-                        + 1,
+                    line: source_line(&state.source, range.start),
                     kind: kind.clone(),
                 },
                 DiagramError::MissingBlock { .. } => DiagramFailure::Engine {
@@ -379,9 +372,26 @@ impl DiagramEngine {
     }
 }
 
+fn source_line(source: &str, start: usize) -> u32 {
+    source.as_bytes()[..start.min(source.len())]
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count() as u32
+        + 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagram_error_line_uses_clamped_byte_offsets() {
+        let source = "前言\n任务\n";
+        assert_eq!(source_line(source, 1), 1);
+        assert_eq!(source_line(source, 8), 2);
+        assert_eq!(source_line(source, usize::MAX), 3);
+    }
+
     #[test]
     fn block_ranges_cover_fences_and_exclude_other_languages() {
         let source = "中文😀\r\n```rust\n```mermaid\n```\n~~~mermaid\r\nmindmap\n  Root\n~~~\n```mermaid\nflowchart TB\nA --> B";
