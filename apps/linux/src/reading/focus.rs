@@ -288,7 +288,6 @@ impl FocusController {
         actual_btn: &gtk4::Button,
         close_btn: &gtk4::Button,
     ) {
-
         {
             let weak = Rc::downgrade(inner);
             zoom_in_btn.connect_clicked(move |_| {

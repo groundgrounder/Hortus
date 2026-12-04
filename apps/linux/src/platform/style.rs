@@ -1089,9 +1089,9 @@ pub fn create_tag_table_for_mode_with_font(
     embedded: bool,
 ) -> gtk4::TextTagTable {
     use crate::platform::typography::{
-        BLANK_LINE_SCALE, edit_bullet_letter_spacing_pango,
-        edit_task_checked_letter_spacing_pango, edit_task_unchecked_letter_spacing_pango,
-        frontmatter_below_px, heading_metrics, reading_callout_margins, reading_quote_margins,
+        BLANK_LINE_SCALE, edit_bullet_letter_spacing_pango, edit_task_checked_letter_spacing_pango,
+        edit_task_unchecked_letter_spacing_pango, frontmatter_below_px, heading_metrics,
+        reading_callout_margins, reading_quote_margins,
     };
 
     let table = gtk4::TextTagTable::new();

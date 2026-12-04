@@ -9,12 +9,12 @@
 //! - 覆盖层按真实 Pango 基线对齐并调用 `draw_prepared_math` 绘制矢量公式，超宽安全裁剪。
 
 use crate::core::Utf16Mapper;
+use crate::core::is_mmd_path;
 use crate::platform::typography::{BASE_FONT_SIZE, heading_metrics};
 use crate::reading::prepare::PreparedReadingNote;
 #[cfg(test)]
 use crate::render::math::MathRenderService;
 use crate::render::math::{PreparedMath, PreparedMathBlock, draw_prepared_math};
-use crate::core::is_mmd_path;
 use gtk4::cairo;
 use gtk4::gdk;
 use gtk4::pango;
@@ -341,11 +341,7 @@ pub fn compute_math_slot_width_px(math: &PreparedMath, col_w: i32) -> i32 {
 /// 扣除单字符 `'$'` 字形宽后按 2px 步进量化需要施加给 `letter_spacing` 的额外像素宽度。
 pub fn quantize_math_extra_px(slot_w: i32, dollar_w: i32) -> i32 {
     let extra = (slot_w - dollar_w).max(0);
-    if extra == 0 {
-        0
-    } else {
-        ((extra + 1) / 2) * 2
-    }
+    if extra == 0 { 0 } else { ((extra + 1) / 2) * 2 }
 }
 
 /// 获取或创建池化的 `live_math_w_<px>` 宽度占位标签（上限 96 条；仅设 `letter_spacing`，严格零 `left/right_margin`）。
@@ -479,9 +475,7 @@ pub fn get_or_create_math_vpad_tag(
         existing
     } else {
         // 严守 F03 与 GNOME/gtk#8346 防护：绝不设置 left_margin / right_margin，且显式 pixels_below_lines(0)
-        let mut builder = gtk4::TextTag::builder()
-            .name(&name)
-            .pixels_below_lines(0);
+        let mut builder = gtk4::TextTag::builder().name(&name).pixels_below_lines(0);
         if above > 0 {
             builder = builder.pixels_above_lines(above);
         }
@@ -552,7 +546,12 @@ pub fn remove_pooled_math_tags_on_range(
 }
 
 /// 基于 Pango 标准 CSS 半行距模型，计算某视觉行在覆盖层坐标系下的文本基线 Y 坐标。
-pub fn compute_line_baseline_y(loc_top_ax: f64, loc_h: f64, unspaced_h: f64, baseline_0: f64) -> f64 {
+pub fn compute_line_baseline_y(
+    loc_top_ax: f64,
+    loc_h: f64,
+    unspaced_h: f64,
+    baseline_0: f64,
+) -> f64 {
     let top_leading = ((loc_h - unspaced_h) * 0.5).max(0.0);
     loc_top_ax + top_leading + baseline_0
 }
@@ -840,12 +839,19 @@ mod tests {
                         );
                     }
                 }
-                assert!(rendered_count >= 7, "expected >=7 rendered formulas, got {rendered_count}");
-                assert_eq!(fallback_count, 1, "expected exactly 1 syntax-error fallback formula");
+                assert!(
+                    rendered_count >= 7,
+                    "expected >=7 rendered formulas, got {rendered_count}"
+                );
+                assert_eq!(
+                    fallback_count, 1,
+                    "expected exactly 1 syntax-error fallback formula"
+                );
 
                 // 验证同行混排 $$x^2 + y^2 = r^2$$ 确实在行内公式管线渲染
                 assert!(
-                    snap.iter().any(|(_, _, l, ok)| l.contains("x^2 + y^2") && *ok),
+                    snap.iter()
+                        .any(|(_, _, l, ok)| l.contains("x^2 + y^2") && *ok),
                     "inline-mixed $$x^2 + y^2 = r^2$$ must render via inline math pipeline"
                 );
 
@@ -863,11 +869,13 @@ mod tests {
                 // 验证单行多个行内公式 + 前导隐藏 **加粗** 的真实 GTK4 cursor_locations 精确落在占位槽位且单调不重叠
                 let line1_items: Vec<_> = snap
                     .iter()
-                    .filter(|&&(cs, _, _, ok)| {
-                        ok && h.buffer.iter_at_offset(cs as i32).line() == 1
-                    })
+                    .filter(|&&(cs, _, _, ok)| ok && h.buffer.iter_at_offset(cs as i32).line() == 1)
                     .collect();
-                assert_eq!(line1_items.len(), 2, "line 1 should have 2 rendered formulas");
+                assert_eq!(
+                    line1_items.len(),
+                    2,
+                    "line 1 should have 2 rendered formulas"
+                );
                 let (r1_start, _) = h
                     .view
                     .cursor_locations(Some(&h.buffer.iter_at_offset(line1_items[0].0 as i32)));
@@ -1107,7 +1115,10 @@ mod tests {
                     .buffer
                     .text(&h.buffer.start_iter(), &h.buffer.end_iter(), true)
                     .to_string();
-                assert_eq!(restored, doc, "native undo must restore exact original text");
+                assert_eq!(
+                    restored, doc,
+                    "native undo must restore exact original text"
+                );
                 assert!(h.buffer.can_redo());
                 h.buffer.redo();
                 pump_gtk(20);
@@ -1118,14 +1129,14 @@ mod tests {
                 );
 
                 // 验证无 `$` 时 prepare_edit_inline_math_bg 快速返回空
-                let _ = h.session.replace(0, doc.encode_utf16().count() as u64, "无公式纯文本\n".into());
-                let (_, empty_items) = prepare_edit_inline_math_bg(
-                    &h.session,
-                    &h.math_service,
-                    15.0,
-                    &h.note_rel,
-                )
-                .unwrap();
+                let _ = h.session.replace(
+                    0,
+                    doc.encode_utf16().count() as u64,
+                    "无公式纯文本\n".into(),
+                );
+                let (_, empty_items) =
+                    prepare_edit_inline_math_bg(&h.session, &h.math_service, 15.0, &h.note_rel)
+                        .unwrap();
                 assert!(empty_items.is_empty());
 
                 h.teardown();
@@ -1252,12 +1263,14 @@ mod tests {
                         while bx <= vw + 40 {
                             if let Some(loc_it) = h.view.iter_at_location(bx, by) {
                                 assert!(
-                                    loc_it.offset() >= 0 && loc_it.offset() <= h.buffer.char_count()
+                                    loc_it.offset() >= 0
+                                        && loc_it.offset() <= h.buffer.char_count()
                                 );
                             }
                             if let Some((pos_it, trailing)) = h.view.iter_at_position(bx, by) {
                                 assert!(
-                                    pos_it.offset() >= 0 && pos_it.offset() <= h.buffer.char_count()
+                                    pos_it.offset() >= 0
+                                        && pos_it.offset() <= h.buffer.char_count()
                                 );
                                 assert!(trailing >= 0);
                             }

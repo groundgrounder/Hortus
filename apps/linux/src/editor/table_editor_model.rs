@@ -261,7 +261,10 @@ impl TableEditorModel {
     }
 
     pub fn alignment(&self, col: usize) -> TableAlign {
-        self.alignments.get(col).copied().unwrap_or(TableAlign::Left)
+        self.alignments
+            .get(col)
+            .copied()
+            .unwrap_or(TableAlign::Left)
     }
 
     /// 更新单元格源码（自动执行安全转义）；返回是否有实质变化。

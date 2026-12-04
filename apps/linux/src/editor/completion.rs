@@ -1011,10 +1011,8 @@ mod tests {
                 let handle = core
                     .open_vault(vault.to_string_lossy().into_owned())
                     .unwrap();
-                handle.update_search_index(
-                    vec!["AlphaNote.md".into(), "BetaNote.md".into()],
-                    vec![],
-                );
+                handle
+                    .update_search_index(vec!["AlphaNote.md".into(), "BetaNote.md".into()], vec![]);
 
                 let win = gtk4::Window::builder()
                     .default_width(480)

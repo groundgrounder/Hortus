@@ -167,6 +167,7 @@ final class FocusModeView: NSView {
     private var documentRevision: UInt64
     private var documentRefreshToken: Int
     private var revisionTask: Task<Void, Never>?
+    private var fullExportWidth: CGFloat = 62
 
     init(session: DiagramFocusSession, core: WorkspaceCore?, fontSize: Double,
          onExit: @escaping () -> Void, onJump: @escaping (NSRange) -> Void,
@@ -241,6 +242,7 @@ final class FocusModeView: NSView {
         exportButton.target = self
         exportButton.action = #selector(showExportMenu(_:))
         exportButton.isEnabled = false
+        fullExportWidth = max(62, ceil(exportButton.fittingSize.width))
         pinButton.bezelStyle = .inline
         pinButton.isBordered = false
         pinButton.target = self
@@ -433,7 +435,14 @@ final class FocusModeView: NSView {
     }
     override func layout() {
         super.layout()
-        canvas.frame = bounds
+        func applyHidden(_ view: NSView, _ hidden: Bool) {
+            if view.isHidden != hidden { view.isHidden = hidden }
+        }
+        func applyFrame(_ view: NSView, _ rect: NSRect) {
+            if view.frame != rect { view.frame = rect }
+        }
+
+        applyFrame(canvas, bounds)
         let top = topInset + Self.barTopGap
         let barH = Self.barHeight
         let padX: CGFloat = 12
@@ -444,27 +453,18 @@ final class FocusModeView: NSView {
         let iconSize: CGFloat = 24
         let dividerWidth: CGFloat = 1
 
-        // 先恢复完整标签口径以测量自然宽度，窄宽时再按优先级逐级收敛，确保零负宽、零重叠、零裁切。
-        exportButton.imagePosition = .imageLeading
-        exportButton.sizeToFit()
-        let fullExportWidth = max(62, ceil(exportButton.fittingSize.width))
+        // 复用初始化时测得的完整导出按钮宽度，避免在 layout() 内反复切换 imagePosition 或调用 sizeToFit 触发重入。
+        let fullExportWidth = self.fullExportWidth
         let compactExportWidth: CGFloat = iconSize
-
-        if !searchVisible {
-            hiddenButton.isHidden = true
-            matchLabel.isHidden = true
-        }
-        matchLabel.sizeToFit()
-        hiddenButton.sizeToFit()
         let wantMatch = searchVisible && !matchLabel.stringValue.isEmpty
-        let wantHidden = searchVisible && !hiddenButton.isHidden && !hiddenButton.title.isEmpty
+        let wantHidden = searchVisible && !hiddenButton.title.isEmpty
         let matchWidth: CGFloat = wantMatch ? ceil(matchLabel.fittingSize.width) : 0
         let hiddenWidth: CGFloat = wantHidden ? ceil(hiddenButton.fittingSize.width) : 0
 
         let maxBarWidth = max(0, bounds.width - 32)
         guard maxBarWidth >= 1 else {
-            barContainer.frame = .zero
-            bar.frame = .zero
+            applyFrame(barContainer, .zero)
+            applyFrame(bar, .zero)
             barContainer.layer?.shadowPath = nil
             return
         }
@@ -545,8 +545,8 @@ final class FocusModeView: NSView {
         let desiredWidth = padX * 2 + finalW.left + finalW.searchFixed + actualSearchWidth + finalW.right
         let barWidth = min(maxBarWidth, max(0, desiredWidth))
         let barX = max(0, floor((bounds.width - barWidth) / 2))
-        barContainer.frame = NSRect(x: barX, y: top, width: barWidth, height: barH)
-        bar.frame = barContainer.bounds
+        applyFrame(barContainer, NSRect(x: barX, y: top, width: barWidth, height: barH))
+        applyFrame(bar, barContainer.bounds)
         let cornerR = min(barH / 2, barWidth / 2)
         bar.layer?.cornerRadius = cornerR
         barContainer.layer?.shadowPath = barWidth > 0 ? CGPath(
@@ -557,69 +557,72 @@ final class FocusModeView: NSView {
         ) : nil
 
         var x = padX
-        percentLabel.isHidden = !showPercent
+        applyHidden(percentLabel, !showPercent)
         if showPercent {
-            percentLabel.frame = NSRect(x: x, y: floor((barH - 16) / 2), width: percentWidth, height: 16)
+            applyFrame(percentLabel, NSRect(x: x, y: floor((barH - 16) / 2), width: percentWidth, height: 16))
             x += percentWidth
         }
-        fitButton.isHidden = !showFitActual
-        actualButton.isHidden = !showFitActual
+        applyHidden(fitButton, !showFitActual)
+        applyHidden(actualButton, !showFitActual)
         if showFitActual {
             if x > padX { x += gap }
-            fitButton.frame = NSRect(x: x, y: floor((barH - 22) / 2), width: fitWidth, height: 22)
+            applyFrame(fitButton, NSRect(x: x, y: floor((barH - 22) / 2), width: fitWidth, height: 22))
             x += fitWidth + 4
-            actualButton.frame = NSRect(x: x, y: floor((barH - 22) / 2), width: actualWidth, height: 22)
+            applyFrame(actualButton, NSRect(x: x, y: floor((barH - 22) / 2), width: actualWidth, height: 22))
             x += actualWidth
         }
 
-        searchField.isHidden = !showSearch
-        matchLabel.isHidden = !showMatch
-        hiddenButton.isHidden = !showHidden
+        applyHidden(searchField, !showSearch)
+        applyHidden(matchLabel, !showMatch)
+        applyHidden(hiddenButton, !showHidden)
         if showSearch {
             if x > padX { x += gap }
-            searchField.frame = NSRect(x: x, y: floor((barH - 24) / 2), width: actualSearchWidth, height: 24)
+            applyFrame(searchField, NSRect(x: x, y: floor((barH - 24) / 2), width: actualSearchWidth, height: 24))
             x += actualSearchWidth
             if showMatch {
                 x += gap
-                matchLabel.frame = NSRect(x: x, y: floor((barH - 16) / 2), width: matchWidth, height: 16)
+                applyFrame(matchLabel, NSRect(x: x, y: floor((barH - 16) / 2), width: matchWidth, height: 16))
                 x += matchWidth
             }
             if showHidden {
                 x += gap
-                hiddenButton.frame = NSRect(x: x, y: floor((barH - 20) / 2), width: hiddenWidth, height: 20)
+                applyFrame(hiddenButton, NSRect(x: x, y: floor((barH - 20) / 2), width: hiddenWidth, height: 20))
             }
         }
 
         var right = barWidth - padX
-        closeButton.isHidden = !showClose
+        applyHidden(closeButton, !showClose)
         if showClose {
-            closeButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
+            applyFrame(closeButton, NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize))
             right -= iconSize
         }
-        hideButton.isHidden = !showHide
+        applyHidden(hideButton, !showHide)
         if showHide {
             if showClose { right -= 2 }
-            hideButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
+            applyFrame(hideButton, NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize))
             right -= iconSize
         }
-        pinButton.isHidden = !showPin
+        applyHidden(pinButton, !showPin)
         if showPin {
             if showClose || showHide { right -= 2 }
-            pinButton.frame = NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize)
+            applyFrame(pinButton, NSRect(x: right - iconSize, y: floor((barH - iconSize) / 2), width: iconSize, height: iconSize))
             right -= iconSize
         }
-        exportButton.isHidden = exportMode == 0
+        applyHidden(exportButton, exportMode == 0)
         if exportMode > 0 {
-            exportButton.imagePosition = exportMode == 2 ? .imageLeading : .imageOnly
+            let desiredPosition: NSControl.ImagePosition = exportMode == 2 ? .imageLeading : .imageOnly
+            if exportButton.imagePosition != desiredPosition {
+                exportButton.imagePosition = desiredPosition
+            }
             if showClose || showHide || showPin { right -= gap }
-            exportButton.frame = NSRect(x: right - finalW.exportW, y: floor((barH - 22) / 2), width: finalW.exportW, height: 22)
+            applyFrame(exportButton, NSRect(x: right - finalW.exportW, y: floor((barH - 22) / 2), width: finalW.exportW, height: 22))
             right -= finalW.exportW
         }
         let reallyShowDivider = showDivider && (finalW.left > 0 || showSearch) && (showClose || showHide || showPin || exportMode > 0)
-        divider.isHidden = !reallyShowDivider
+        applyHidden(divider, !reallyShowDivider)
         if reallyShowDivider {
             right -= gap
-            divider.frame = NSRect(x: right - dividerWidth, y: 10, width: dividerWidth, height: barH - 20)
+            applyFrame(divider, NSRect(x: right - dividerWidth, y: 10, width: dividerWidth, height: barH - 20))
         }
     }
     override func viewDidMoveToWindow() {

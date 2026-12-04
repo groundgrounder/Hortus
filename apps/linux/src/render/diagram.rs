@@ -4,8 +4,8 @@
 
 //! Mermaid 图表的 Cairo + PangoCairo 原生矢量绘制、交互命中与 SVG/PNG/PDF 导出。
 
-use crate::platform::pangocairo;
 use crate::platform::list_markers::draw_rounded_rect;
+use crate::platform::pangocairo;
 use gtk4::cairo;
 use gtk4::gio;
 use gtk4::glib;

@@ -27,7 +27,6 @@ const CODE_CARD_DARK_TINT_ALPHA: f32 = 0.058;
 const CODE_CARD_LIGHT_TINT_ALPHA: f32 = 0.058;
 const COPY_FEEDBACK_MS: u64 = 1600;
 
-
 pub use crate::render::code_syntax::{SyntaxKind, extract_fence_language, highlight_code};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,7 +150,6 @@ pub fn format_contrast_report(ctx: ThemeContext) -> String {
         contrast_ratio(&p.comment, &p.card_bg),
     )
 }
-
 
 fn create_code_tag_table(ctx: ThemeContext) -> gtk4::TextTagTable {
     let table = gtk4::TextTagTable::new();

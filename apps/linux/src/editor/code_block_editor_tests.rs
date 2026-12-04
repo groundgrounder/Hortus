@@ -128,7 +128,9 @@ impl CodeBlockHarness {
                 if text.is_empty() {
                     return;
                 }
-                let full = buf.text(&buf.start_iter(), &buf.end_iter(), true).to_string();
+                let full = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), true)
+                    .to_string();
                 let mapper = Utf16Mapper::new(&full);
                 let u16_pos = mapper.char_to_utf16(loc.offset().max(0) as usize) as u64;
                 let _ = sess_ins.replace(u16_pos, 0, text.to_string());
@@ -142,7 +144,9 @@ impl CodeBlockHarness {
                 if e <= s {
                     return;
                 }
-                let full = buf.text(&buf.start_iter(), &buf.end_iter(), true).to_string();
+                let full = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), true)
+                    .to_string();
                 let mapper = Utf16Mapper::new(&full);
                 let u16_s = mapper.char_to_utf16(s) as u64;
                 let u16_e = mapper.char_to_utf16(e) as u64;
@@ -300,7 +304,12 @@ fn code_block_editor_01_model_lossless_roundtrip_and_fence_collision_expansion()
             Some("ts"),
         ),
         ("```\necho plain\n```", '`', 3, None),
-        ("  ```python\n  def f():\n      return 1\n  ```", '`', 3, Some("python")),
+        (
+            "  ```python\n  def f():\n      return 1\n  ```",
+            '`',
+            3,
+            Some("python"),
+        ),
         ("   ~~~~bash\necho hi\n   ~~~~", '~', 4, Some("bash")),
     ];
     for (raw, expected_char, expected_len, expected_lang) in cases {
@@ -560,10 +569,7 @@ fn code_block_editor_02_single_click_cursor_placement_live_highlight_and_keyboar
             );
             pump_gtk(20);
             assert!(!h.blocks.is_code_editing());
-            let outer_line_above = h
-                .buffer
-                .iter_at_mark(&h.buffer.get_insert())
-                .line() as usize;
+            let outer_line_above = h.buffer.iter_at_mark(&h.buffer.get_insert()).line() as usize;
             assert_eq!(outer_line_above, block0_first - 1);
 
             let end_off = buf0.char_count();
@@ -575,10 +581,7 @@ fn code_block_editor_02_single_click_cursor_placement_live_highlight_and_keyboar
             );
             pump_gtk(20);
             assert!(!h.blocks.is_code_editing());
-            let outer_line_below = h
-                .buffer
-                .iter_at_mark(&h.buffer.get_insert())
-                .line() as usize;
+            let outer_line_below = h.buffer.iter_at_mark(&h.buffer.get_insert()).line() as usize;
             assert_eq!(outer_line_below, block0_last + 1);
 
             // 6. 点击卡片外部提交并收起
@@ -624,7 +627,10 @@ fn code_block_editor_03_continuous_typing_bg_refresh_reuse_and_ime_preedit_guard
             }
             h.refresh_blocks(true);
 
-            assert!(h.blocks.is_code_editing(), "bg refresh must keep code editing active");
+            assert!(
+                h.blocks.is_code_editing(),
+                "bg refresh must keep code editing active"
+            );
             let active_tv_after = h.blocks.active_code_text_view().expect("active tv after");
             assert_eq!(
                 active_tv_after.as_ptr() as usize,
@@ -639,7 +645,10 @@ fn code_block_editor_03_continuous_typing_bg_refresh_reuse_and_ime_preedit_guard
                     false,
                 )
                 .to_string();
-            assert_eq!(draft_after, draft_expected, "uncommitted draft must survive bg refresh");
+            assert_eq!(
+                draft_after, draft_expected,
+                "uncommitted draft must survive bg refresh"
+            );
             assert_eq!(
                 active_tv_after
                     .buffer()
@@ -666,7 +675,10 @@ fn code_block_editor_03_continuous_typing_bg_refresh_reuse_and_ime_preedit_guard
                     glib::Propagation::Proceed,
                     "IME preedit must pass through {key:?}"
                 );
-                assert!(h.blocks.is_code_editing(), "IME key must not exit code editor");
+                assert!(
+                    h.blocks.is_code_editing(),
+                    "IME key must not exit code editor"
+                );
             }
             assert_eq!(ed.current_code(), draft_expected);
 
@@ -818,7 +830,11 @@ fn code_block_editor_04_single_step_native_undo_redo_clean_exit_and_flush_save()
             );
             assert!(h.full_text().contains("// ctrl-s-flush\n"));
             assert!(
-                h.session.snapshot().unwrap().text.contains("// ctrl-s-flush\n"),
+                h.session
+                    .snapshot()
+                    .unwrap()
+                    .text
+                    .contains("// ctrl-s-flush\n"),
                 "flushed edits must be synchronized to DocumentSession for saving"
             );
 
@@ -1075,7 +1091,11 @@ fn code_block_editor_06_long_doc_scroll_stability_and_gtk4_safety_invariants() {
             h.teardown_all();
             drop(h);
             pump_gtk(60);
-            assert_eq!(probe.strong_count(), 0, "LivePreviewBlocksController leaked");
+            assert_eq!(
+                probe.strong_count(),
+                0,
+                "LivePreviewBlocksController leaked"
+            );
             for (idx, w) in card_weaks.iter().enumerate() {
                 assert!(
                     w.upgrade().is_none(),
@@ -1105,10 +1125,20 @@ fn l17a_f06_code_redo_external_discard_reset_and_idle_sync_undo_consistent() {
             assert!(h.blocks.activate_code_block_by_index(0, Some(0)));
             let tv = h.blocks.active_code_text_view().unwrap();
             tv.buffer().insert_at_cursor("// unsaved_draft\n");
-            assert!(h.blocks.dispatch_code_key_for_test(CodeBlockKeyAction::RedoExternal));
+            assert!(
+                h.blocks
+                    .dispatch_code_key_for_test(CodeBlockKeyAction::RedoExternal)
+            );
             pump_gtk(20);
-            assert!(h.blocks.is_code_editing(), "F06: RedoExternal must not close code editor with draft");
-            assert!(tv.buffer().text(&tv.buffer().start_iter(), &tv.buffer().end_iter(), true).contains("// unsaved_draft\n"));
+            assert!(
+                h.blocks.is_code_editing(),
+                "F06: RedoExternal must not close code editor with draft"
+            );
+            assert!(
+                tv.buffer()
+                    .text(&tv.buffer().start_iter(), &tv.buffer().end_iter(), true)
+                    .contains("// unsaved_draft\n")
+            );
 
             // 2. close_code_editor_inner(..., false, ...) 丢弃本地改动时必须把卡片文本复位回 synced_body
             h.blocks.discard_active_code_editor_for_test();
@@ -1136,8 +1166,14 @@ fn l17a_f06_code_redo_external_discard_reset_and_idle_sync_undo_consistent() {
             // 本地撤销退回原正文，再按 Esc 退出
             assert!(tv2.buffer().can_undo());
             tv2.buffer().undo();
-            assert_eq!(h2.blocks.active_code_editor().unwrap().current_code(), "let v = 0;");
-            assert!(h2.blocks.dispatch_code_key_for_test(CodeBlockKeyAction::Escape));
+            assert_eq!(
+                h2.blocks.active_code_editor().unwrap().current_code(),
+                "let v = 0;"
+            );
+            assert!(
+                h2.blocks
+                    .dispatch_code_key_for_test(CodeBlockKeyAction::Escape)
+            );
             pump_gtk(30);
             assert_eq!(h2.full_text(), doc);
             assert!(
@@ -1166,7 +1202,10 @@ fn l17a_f06_code_redo_external_discard_reset_and_idle_sync_undo_consistent() {
             tv3.buffer().undo();
             assert!(!tv3.buffer().can_undo());
             // 第 2 次 Ctrl+Z 走 UndoExternal：应直接撤销进入前的 "PREFIX " 一步，不丢步不滞留
-            assert!(h3.blocks.dispatch_code_key_for_test(CodeBlockKeyAction::UndoExternal));
+            assert!(
+                h3.blocks
+                    .dispatch_code_key_for_test(CodeBlockKeyAction::UndoExternal)
+            );
             pump_gtk(30);
             assert_eq!(
                 h3.full_text(),
@@ -1183,44 +1222,51 @@ fn l17a_f06_code_redo_external_discard_reset_and_idle_sync_undo_consistent() {
 
 #[test]
 fn l17a_f12_code_ime_preedit_end_reschedules_idle_sync() {
-    run_on_gtk_test_thread("l17a_f12_code_ime_preedit_end_reschedules_idle_sync", || {
-        let doc = "# 代码 IME 重调度\n\n```rust\nlet x = 1;\n```\n";
-        let h = CodeBlockHarness::new("f12-code-ime.md", doc, true);
-        assert!(h.blocks.activate_code_block_by_index(0, Some(0)));
-        let ed = h.blocks.active_code_editor().unwrap();
-        let tv = h.blocks.active_code_text_view().unwrap();
+    run_on_gtk_test_thread(
+        "l17a_f12_code_ime_preedit_end_reschedules_idle_sync",
+        || {
+            let doc = "# 代码 IME 重调度\n\n```rust\nlet x = 1;\n```\n";
+            let h = CodeBlockHarness::new("f12-code-ime.md", doc, true);
+            assert!(h.blocks.activate_code_block_by_index(0, Some(0)));
+            let ed = h.blocks.active_code_editor().unwrap();
+            let tv = h.blocks.active_code_text_view().unwrap();
 
-        // 在 preedit 活动期间修改代码并跨过 1.2s 空闲定时器：应被跳过并记录待同步标记
-        ed.set_preedit_active_for_test(true);
-        tv.buffer().insert_at_cursor("// ime_pending\n");
-        pump_gtk_ms(1350);
-        assert!(
-            !h.full_text().contains("// ime_pending\n"),
-            "F12: code idle sync must skip while IME preedit is active"
-        );
+            // 在 preedit 活动期间修改代码并跨过 1.2s 空闲定时器：应被跳过并记录待同步标记
+            ed.set_preedit_active_for_test(true);
+            tv.buffer().insert_at_cursor("// ime_pending\n");
+            pump_gtk_ms(1350);
+            assert!(
+                !h.full_text().contains("// ime_pending\n"),
+                "F12: code idle sync must skip while IME preedit is active"
+            );
 
-        // preedit 归空后立即补挂空闲同步并在 1.2s 后自动写回外层缓冲且保持原位编辑态
-        ed.set_preedit_active_for_test(false);
-        pump_gtk_ms(1350);
-        assert!(
-            h.full_text().contains("// ime_pending\n"),
-            "F12: ending code IME preedit must reschedule idle sync and flush pending draft"
-        );
-        assert!(
-            h.session.snapshot().unwrap().text.contains("// ime_pending\n"),
-            "F12: rescheduled code idle sync must reach DocumentSession"
-        );
-        assert!(h.blocks.is_code_editing());
+            // preedit 归空后立即补挂空闲同步并在 1.2s 后自动写回外层缓冲且保持原位编辑态
+            ed.set_preedit_active_for_test(false);
+            pump_gtk_ms(1350);
+            assert!(
+                h.full_text().contains("// ime_pending\n"),
+                "F12: ending code IME preedit must reschedule idle sync and flush pending draft"
+            );
+            assert!(
+                h.session
+                    .snapshot()
+                    .unwrap()
+                    .text
+                    .contains("// ime_pending\n"),
+                "F12: rescheduled code idle sync must reach DocumentSession"
+            );
+            assert!(h.blocks.is_code_editing());
 
-        // 若文本未变更，IME 取消不应产生多余外层写入
-        let rev_before = h.session.snapshot().unwrap().revision;
-        ed.set_preedit_active_for_test(true);
-        ed.set_preedit_active_for_test(false);
-        pump_gtk_ms(1350);
-        assert_eq!(h.session.snapshot().unwrap().revision, rev_before);
+            // 若文本未变更，IME 取消不应产生多余外层写入
+            let rev_before = h.session.snapshot().unwrap().revision;
+            ed.set_preedit_active_for_test(true);
+            ed.set_preedit_active_for_test(false);
+            pump_gtk_ms(1350);
+            assert_eq!(h.session.snapshot().unwrap().revision, rev_before);
 
-        h.teardown_all();
-    });
+            h.teardown_all();
+        },
+    );
 }
 
 #[test]
@@ -1236,7 +1282,10 @@ fn l17a_f13_discarding_unrelated_block_preserves_active_focus_and_ime() {
             pump_gtk(30);
             let tv0 = h.blocks.active_code_text_view().unwrap();
             let ed0 = h.blocks.active_code_editor().unwrap();
-            assert!(tv0.has_focus(), "active code editor must have focus before theme switch");
+            assert!(
+                tv0.has_focus(),
+                "active code editor must have focus before theme switch"
+            );
             ed0.set_preedit_active_for_test(true);
             let parent_before = tv0.ancestor(gtk4::TextView::static_type());
             assert!(parent_before.is_some());
@@ -1259,7 +1308,9 @@ fn l17a_f13_discarding_unrelated_block_preserves_active_focus_and_ime() {
                 "F13: active code TextView must retain keyboard focus across unrelated block discard"
             );
             assert_eq!(
-                tv0.buffer().iter_at_mark(&tv0.buffer().get_insert()).offset(),
+                tv0.buffer()
+                    .iter_at_mark(&tv0.buffer().get_insert())
+                    .offset(),
                 7,
                 "F13: cursor offset inside active code editor must stay unchanged"
             );
@@ -1280,8 +1331,16 @@ fn l17a_f13_discarding_unrelated_block_preserves_active_focus_and_ime() {
             pump_gtk_ms(80);
 
             assert!(h.blocks.is_code_editing());
-            assert!(tv0.has_focus(), "F13: deleting unrelated trailing block must preserve active focus");
-            assert_eq!(tv0.buffer().iter_at_mark(&tv0.buffer().get_insert()).offset(), 7);
+            assert!(
+                tv0.has_focus(),
+                "F13: deleting unrelated trailing block must preserve active focus"
+            );
+            assert_eq!(
+                tv0.buffer()
+                    .iter_at_mark(&tv0.buffer().get_insert())
+                    .offset(),
+                7
+            );
             assert!(ed0.is_preedit_active());
 
             h.teardown_all();
@@ -1317,7 +1376,10 @@ fn l17a_f14_clearing_code_body_stays_in_inline_editing_across_idle_sync() {
 
             // 继续键入新代码并提交，确保写回正确
             tv.buffer().insert_at_cursor("let recovered = 99;");
-            assert!(h.blocks.dispatch_code_key_for_test(CodeBlockKeyAction::Escape));
+            assert!(
+                h.blocks
+                    .dispatch_code_key_for_test(CodeBlockKeyAction::Escape)
+            );
             pump_gtk(30);
             assert!(h.full_text().contains("```rust\nlet recovered = 99;\n```"));
 

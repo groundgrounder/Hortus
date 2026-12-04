@@ -594,7 +594,8 @@ mod tests {
                     .map(|h| h.node_id.clone())
                     .expect("mindmap should expose at least one collapsible node");
 
-                let collapsed_log: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+                let collapsed_log: Rc<RefCell<Vec<Vec<String>>>> =
+                    Rc::new(RefCell::new(Vec::new()));
                 let scene_updates: Rc<Cell<u32>> = Rc::new(Cell::new(0));
                 let callbacks = DiagramCallbacks {
                     on_collapse_changed: {

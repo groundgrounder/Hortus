@@ -5,13 +5,13 @@
 //! 窗口层与 `LivePreviewBlocksController` 的异步刷新与弱引用回调桥接。
 //! 拆出独立模块以保持 `window/*.rs` 简洁可读且均 <= 800 行。
 
+use crate::core::is_mmd_path;
 use crate::editor::live_preview_blocks::{
     LiveBlockHostCallbacks, PrepareEditBlocksRequest, PreparedEditBlocksPayload, accent_rgba_bits,
     extract_edit_blocks_from_reading, prepare_edit_blocks_bg,
 };
 use crate::platform::style::ThemeContext;
 use crate::reading::{PreparedReadingNote, ReadingEnv};
-use crate::core::is_mmd_path;
 use crate::window::commands::WindowCommand;
 use crate::window::shell::WindowInner;
 use gtk4::gio;
@@ -227,7 +227,19 @@ pub fn refresh_edit_blocks_now(win: &Rc<WindowInner>, path: &str) {
         services
             .zip(tab_info)
             .map(|(svcs, (tid, vgen, sess, es, lp, bc, root, fw, req_gen))| {
-                (tid, vgen, sess, es, lp, bc, root, vault_handle, svcs, fw, req_gen)
+                (
+                    tid,
+                    vgen,
+                    sess,
+                    es,
+                    lp,
+                    bc,
+                    root,
+                    vault_handle,
+                    svcs,
+                    fw,
+                    req_gen,
+                )
             })
     })
     else {

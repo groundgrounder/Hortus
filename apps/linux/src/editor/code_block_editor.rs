@@ -90,7 +90,13 @@ impl FencedCodeModel {
             {
                 (true, c_indent, c_len, c_trail, &lines[1..lines.len() - 1])
             } else {
-                (false, String::new(), opening_fence_len, String::new(), &lines[1..])
+                (
+                    false,
+                    String::new(),
+                    opening_fence_len,
+                    String::new(),
+                    &lines[1..],
+                )
             };
 
         let opening_indent = open_line[..indent_len].to_string();
@@ -305,19 +311,19 @@ pub fn apply_code_tab_indent(buffer: &gtk4::TextBuffer) {
 
 /// 卡内 `Shift+Tab` 反缩进：移除当前行或选中各行行首最多 4 个空格或 1 个 `\t`。
 pub fn apply_code_shift_tab_outdent(buffer: &gtk4::TextBuffer) {
-    let (start_line, end_line, had_selection) = if let Some((start, end)) = buffer.selection_bounds()
-    {
-        let s = start.line();
-        let mut e = end.line();
-        if e > s && end.starts_line() {
-            e -= 1;
-        }
-        (s, e, true)
-    } else {
-        let cur = buffer.iter_at_mark(&buffer.get_insert());
-        let line = cur.line();
-        (line, line, false)
-    };
+    let (start_line, end_line, had_selection) =
+        if let Some((start, end)) = buffer.selection_bounds() {
+            let s = start.line();
+            let mut e = end.line();
+            if e > s && end.starts_line() {
+                e -= 1;
+            }
+            (s, e, true)
+        } else {
+            let cur = buffer.iter_at_mark(&buffer.get_insert());
+            let line = cur.line();
+            (line, line, false)
+        };
 
     let mut removals: Vec<(i32, i32)> = Vec::new();
     for line in start_line..=end_line {
@@ -733,9 +739,7 @@ impl InlineCodeBlockEditor {
         }
         self.inner.pending_rehighlight.set(false);
         let buf = self.inner.card.buffer();
-        let text_bytes = buf
-            .text(&buf.start_iter(), &buf.end_iter(), false)
-            .len();
+        let text_bytes = buf.text(&buf.start_iter(), &buf.end_iter(), false).len();
         if text_bytes > SLOW_DEBOUNCE_MAX_BYTES {
             apply_code_plain_only(buf);
         } else {
@@ -743,16 +747,11 @@ impl InlineCodeBlockEditor {
         }
     }
 
-    fn schedule_rehighlight_inner(
-        inner: &Rc<InlineCodeBlockEditorInner>,
-        buf: &gtk4::TextBuffer,
-    ) {
+    fn schedule_rehighlight_inner(inner: &Rc<InlineCodeBlockEditorInner>, buf: &gtk4::TextBuffer) {
         if let Some(src) = inner.rehighlight_source.borrow_mut().take() {
             src.remove();
         }
-        let byte_len = buf
-            .text(&buf.start_iter(), &buf.end_iter(), false)
-            .len();
+        let byte_len = buf.text(&buf.start_iter(), &buf.end_iter(), false).len();
         if byte_len <= INSTANT_HIGHLIGHT_MAX_BYTES {
             inner.pending_rehighlight.set(false);
             apply_code_syntax_highlighting(buf, inner.card.language());
@@ -818,11 +817,7 @@ impl InlineCodeBlockEditor {
             let is_z = matches!(keyval, gdk::Key::z | gdk::Key::Z);
             let is_y = matches!(keyval, gdk::Key::y | gdk::Key::Y);
             if is_z && !shift && !buf.can_undo() {
-                if let Some(cb) = inner
-                    .callbacks
-                    .borrow()
-                    .as_ref()
-                    .map(|c| c.on_key.clone())
+                if let Some(cb) = inner.callbacks.borrow().as_ref().map(|c| c.on_key.clone())
                     && cb(inner.block_id, CodeBlockKeyAction::UndoExternal)
                 {
                     return glib::Propagation::Stop;
@@ -830,11 +825,7 @@ impl InlineCodeBlockEditor {
                 return glib::Propagation::Proceed;
             }
             if ((is_z && shift) || (is_y && !shift)) && !buf.can_redo() {
-                if let Some(cb) = inner
-                    .callbacks
-                    .borrow()
-                    .as_ref()
-                    .map(|c| c.on_key.clone())
+                if let Some(cb) = inner.callbacks.borrow().as_ref().map(|c| c.on_key.clone())
                     && cb(inner.block_id, CodeBlockKeyAction::RedoExternal)
                 {
                     return glib::Propagation::Stop;
@@ -863,11 +854,7 @@ impl InlineCodeBlockEditor {
             return glib::Propagation::Stop;
         }
         if keyval == gdk::Key::Escape && !ctrl && !alt && !super_or_meta {
-            if let Some(cb) = inner
-                .callbacks
-                .borrow()
-                .as_ref()
-                .map(|c| c.on_key.clone())
+            if let Some(cb) = inner.callbacks.borrow().as_ref().map(|c| c.on_key.clone())
                 && cb(inner.block_id, CodeBlockKeyAction::Escape)
             {
                 return glib::Propagation::Stop;
@@ -878,11 +865,7 @@ impl InlineCodeBlockEditor {
             if !buf.has_selection() {
                 let cur = buf.iter_at_mark(&buf.get_insert());
                 if cur.line() == 0
-                    && let Some(cb) = inner
-                        .callbacks
-                        .borrow()
-                        .as_ref()
-                        .map(|c| c.on_key.clone())
+                    && let Some(cb) = inner.callbacks.borrow().as_ref().map(|c| c.on_key.clone())
                     && cb(inner.block_id, CodeBlockKeyAction::UpEdge)
                 {
                     return glib::Propagation::Stop;
@@ -894,11 +877,7 @@ impl InlineCodeBlockEditor {
             if !buf.has_selection() {
                 let cur = buf.iter_at_mark(&buf.get_insert());
                 if cur.line() + 1 >= buf.line_count()
-                    && let Some(cb) = inner
-                        .callbacks
-                        .borrow()
-                        .as_ref()
-                        .map(|c| c.on_key.clone())
+                    && let Some(cb) = inner.callbacks.borrow().as_ref().map(|c| c.on_key.clone())
                     && cb(inner.block_id, CodeBlockKeyAction::DownEdge)
                 {
                     return glib::Propagation::Stop;

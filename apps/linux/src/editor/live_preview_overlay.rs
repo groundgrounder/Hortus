@@ -113,7 +113,8 @@ pub(crate) fn draw_live_preview_overlay(
         let line_end = line_start + line_text.chars().count();
         let line_runs = runs_for_line(runs, line_start, line_end);
         let line_math = inline_math_for_line(inline_math, line_start, line_end);
-        let plan = analyze_line_live_preview_with_math(line_start, &line_text, line_runs, line_math);
+        let plan =
+            analyze_line_live_preview_with_math(line_start, &line_text, line_runs, line_math);
         let dec = &plan.decoration;
         let expanded = is_line_expanded(line_idx, active_lines, find_exposed);
 

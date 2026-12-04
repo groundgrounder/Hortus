@@ -816,7 +816,7 @@ impl PrefixCounts {
             self.0[i] = self.0[i]
                 .checked_add_signed(delta)
                 .expect("active interval count");
-            i += i & i.wrapping_neg();
+            i += 1usize << i.trailing_zeros();
         }
     }
 

@@ -5,6 +5,7 @@
 //! 阅读表面重排、真宽度校正、双链解析及阅读/编辑模式切换。
 
 use crate::core::Utf16Mapper;
+use crate::core::is_mmd_path;
 use crate::knowledge::clear_box;
 use crate::platform::{READING_COLUMN_MAX_WIDTH, effective_reading_column_width};
 use crate::reading::{
@@ -12,7 +13,6 @@ use crate::reading::{
 };
 use crate::render::embed::EmbedCallbacks;
 use crate::render::math::MathRenderService;
-use crate::core::is_mmd_path;
 use crate::window::commands::WindowCommand;
 use crate::window::mode_anchor::{
     ModeSwitchAnchor, capture_edit_anchor, capture_reading_anchor, launch_edit_anchor_sync,
@@ -380,12 +380,7 @@ impl WindowInner {
                     vault_root,
                     Arc::clone(&services.core),
                 );
-                let surface = build_reading_surface(
-                    &prepared,
-                    &env,
-                    on_collapse,
-                    on_scene_updated,
-                );
+                let surface = build_reading_surface(&prepared, &env, on_collapse, on_scene_updated);
                 let Some((rel_latest, reading_slot)) = win
                     .state
                     .borrow()

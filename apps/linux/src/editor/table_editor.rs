@@ -140,12 +140,7 @@ impl EditableTableCard {
         overlay.set_child(Some(&frame));
         overlay.add_overlay(edit_btn);
 
-        let col_widths: Vec<f64> = media
-            .block
-            .columns
-            .iter()
-            .map(|&w| w.max(40.0))
-            .collect();
+        let col_widths: Vec<f64> = media.block.columns.iter().map(|&w| w.max(40.0)).collect();
         let alignments: Vec<TableAlign> = media
             .block
             .alignments
@@ -722,11 +717,7 @@ impl EditableTableCard {
 
     /// 后台 `PreparedMedia` 到达时原地同步非活动单元格（富文本加粗、行内代码、RaTeX 行内公式与双链），
     /// 严禁触碰当前活动格的 `TextView`、未提交草稿文本、光标位置或 IME 组合态！
-    pub fn sync_prepared_media(
-        &self,
-        media: &PreparedMedia,
-        active_cell: Option<(usize, usize)>,
-    ) {
+    pub fn sync_prepared_media(&self, media: &PreparedMedia, active_cell: Option<(usize, usize)>) {
         let block = &media.block;
         let media_rows = usize::try_from(block.rows).unwrap_or(0);
         let media_cols = block.columns.len();
@@ -781,7 +772,8 @@ impl EditableTableCard {
                 if active_cell == Some((r, c)) {
                     // 活动格绝不重建，仅同步对齐方式，完好保留草稿文本、光标与 IME preedit
                     if let Some(ed) = self.inner.active_editor.borrow().as_ref() {
-                        ed.text_view.set_justification(align_to_justification(align));
+                        ed.text_view
+                            .set_justification(align_to_justification(align));
                     }
                     continue;
                 }
@@ -1021,11 +1013,7 @@ fn build_cell_frame(row: usize, total_rows: usize, is_header: bool, frame_w: i32
     frame
 }
 
-fn build_optimistic_plain_cell(
-    text: &str,
-    align: TableAlign,
-    is_header: bool,
-) -> gtk4::Widget {
+fn build_optimistic_plain_cell(text: &str, align: TableAlign, is_header: bool) -> gtk4::Widget {
     let display = text.replace("<br>", "\n").replace("\\|", "|");
     let lbl = gtk4::Label::new(Some(&display));
     lbl.set_wrap(true);
@@ -1122,19 +1110,37 @@ impl TableFloatingActionBar {
             btn
         };
 
-        let btn_row_above =
-            make_icon_btn(TableIconKind::RowAbove, Key::TableInsertRowAbove, TableAction::InsertRowAbove);
-        let btn_row_below =
-            make_icon_btn(TableIconKind::RowBelow, Key::TableInsertRowBelow, TableAction::InsertRowBelow);
-        let btn_row_delete =
-            make_icon_btn(TableIconKind::RowDelete, Key::TableDeleteRow, TableAction::DeleteRow);
+        let btn_row_above = make_icon_btn(
+            TableIconKind::RowAbove,
+            Key::TableInsertRowAbove,
+            TableAction::InsertRowAbove,
+        );
+        let btn_row_below = make_icon_btn(
+            TableIconKind::RowBelow,
+            Key::TableInsertRowBelow,
+            TableAction::InsertRowBelow,
+        );
+        let btn_row_delete = make_icon_btn(
+            TableIconKind::RowDelete,
+            Key::TableDeleteRow,
+            TableAction::DeleteRow,
+        );
 
-        let btn_col_left =
-            make_icon_btn(TableIconKind::ColLeft, Key::TableInsertColLeft, TableAction::InsertColLeft);
-        let btn_col_right =
-            make_icon_btn(TableIconKind::ColRight, Key::TableInsertColRight, TableAction::InsertColRight);
-        let btn_col_delete =
-            make_icon_btn(TableIconKind::ColDelete, Key::TableDeleteCol, TableAction::DeleteCol);
+        let btn_col_left = make_icon_btn(
+            TableIconKind::ColLeft,
+            Key::TableInsertColLeft,
+            TableAction::InsertColLeft,
+        );
+        let btn_col_right = make_icon_btn(
+            TableIconKind::ColRight,
+            Key::TableInsertColRight,
+            TableAction::InsertColRight,
+        );
+        let btn_col_delete = make_icon_btn(
+            TableIconKind::ColDelete,
+            Key::TableDeleteCol,
+            TableAction::DeleteCol,
+        );
 
         let suppress_align_signal = Rc::new(Cell::new(false));
         let make_align_toggle = |kind: TableIconKind, tooltip: Key, align: TableAlign| {
@@ -1163,15 +1169,21 @@ impl TableFloatingActionBar {
             btn
         };
 
-        let btn_align_left =
-            make_align_toggle(TableIconKind::AlignLeft, Key::TableAlignLeft, TableAlign::Left);
+        let btn_align_left = make_align_toggle(
+            TableIconKind::AlignLeft,
+            Key::TableAlignLeft,
+            TableAlign::Left,
+        );
         let btn_align_center = make_align_toggle(
             TableIconKind::AlignCenter,
             Key::TableAlignCenter,
             TableAlign::Center,
         );
-        let btn_align_right =
-            make_align_toggle(TableIconKind::AlignRight, Key::TableAlignRight, TableAlign::Right);
+        let btn_align_right = make_align_toggle(
+            TableIconKind::AlignRight,
+            Key::TableAlignRight,
+            TableAlign::Right,
+        );
 
         let btn_edit_source = gtk4::Button::builder()
             .icon_name("document-edit-symbolic")
@@ -1237,14 +1249,12 @@ impl TableFloatingActionBar {
             .set_sensitive(model.can_insert_row_above(row));
         self.btn_row_below
             .set_sensitive(model.can_insert_row_below(row));
-        self.btn_row_delete
-            .set_sensitive(model.can_delete_row(row));
+        self.btn_row_delete.set_sensitive(model.can_delete_row(row));
         self.btn_col_left
             .set_sensitive(model.can_insert_col_left(col));
         self.btn_col_right
             .set_sensitive(model.can_insert_col_right(col));
-        self.btn_col_delete
-            .set_sensitive(model.can_delete_col(col));
+        self.btn_col_delete.set_sensitive(model.can_delete_col(col));
 
         let align = model.alignment(col);
         self.suppress_align_signal.set(true);

@@ -54,7 +54,38 @@ build_rust_ffi() {
     cargo build --release --locked --offline --target "$target" -p hortus-ffi
 }
 
+generate_swift_bindings() {
+  local cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+  local rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+  local remap=""
+  remap+=" --remap-path-prefix=${ROOT}=."
+  remap+=" --remap-path-prefix=${cargo_home}=/cargo"
+  remap+=" --remap-path-prefix=${rustup_home}=/rustup"
+  remap+=" --remap-path-prefix=${HOME}=/home"
+  local host_ext="dylib"
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    host_ext="so"
+  fi
+  # 与 build-macos.sh 一致：在 macOS 27 上关闭 release strip 规避 LINKEDIT 对齐问题，
+  # 并从纯净工作树生成 apps/apple/Generated/{HortusCore,HortusFFI} 供 SwiftPM / Xcode 解析。
+  CARGO_PROFILE_RELEASE_STRIP=none \
+  RUSTFLAGS="${RUSTFLAGS:-}${remap}" \
+    cargo build --release --locked --offline -p hortus-ffi --lib
+  CARGO_PROFILE_RELEASE_STRIP=none \
+  RUSTFLAGS="${RUSTFLAGS:-}${remap}" \
+    cargo run --release --locked --offline -p hortus-ffi --features bindgen --bin hortus-bindgen -- generate \
+      --library "target/release/libhortus_ffi.${host_ext}" \
+      --language swift \
+      --config crates/hortus-ffi/uniffi.toml \
+      --out-dir apps/apple/Generated/bindings
+  mkdir -p apps/apple/Generated/HortusCore apps/apple/Generated/HortusFFI
+  cp apps/apple/Generated/bindings/HortusCore.swift apps/apple/Generated/HortusCore/
+  cp apps/apple/Generated/bindings/HortusFFI.h apps/apple/Generated/HortusFFI/
+  cp apps/apple/Generated/bindings/HortusFFI.modulemap apps/apple/Generated/HortusFFI/module.modulemap
+}
+
 build_simulator() {
+  generate_swift_bindings
   build_rust_ffi aarch64-apple-ios-sim
   xcodebuild build \
     -project apps/ios/Hortus.xcodeproj \
@@ -76,6 +107,7 @@ build_simulator() {
 }
 
 build_ipa() {
+  generate_swift_bindings
   build_rust_ffi aarch64-apple-ios
   local build_num
   build_num="$(git rev-list --count HEAD 2>/dev/null || echo 1)"

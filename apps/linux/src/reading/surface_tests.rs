@@ -91,12 +91,8 @@ fn reading_surface_code_block_cards_support_find_plain_text_and_zero_cycles() {
                 on_open_tag: Rc::new(|_| {}),
             };
 
-            let surface = build_reading_surface(
-                &prepared,
-                &env,
-                Rc::new(|_, _, _| {}),
-                Rc::new(|_, _| {}),
-            );
+            let surface =
+                build_reading_surface(&prepared, &env, Rc::new(|_, _, _| {}), Rc::new(|_, _| {}));
 
             let code_cards: Vec<&CodeBlockCard> = surface
                 .segments
@@ -257,12 +253,8 @@ fn reading_surface_multilevel_lists_hanging_indent_h1_overlay_and_narrow_clamp()
                 on_open_tag: Rc::new(|_| {}),
             };
 
-            let surface = build_reading_surface(
-                &prepared,
-                &env,
-                Rc::new(|_, _, _| {}),
-                Rc::new(|_, _| {}),
-            );
+            let surface =
+                build_reading_surface(&prepared, &env, Rc::new(|_, _, _| {}), Rc::new(|_, _| {}));
 
             // 1. 验证原地替换层级循环符号 • / ◦ / ▪ 与透明占位标签
             let plain = surface.plain_text();
@@ -395,9 +387,8 @@ fn reading_surface_multilevel_lists_hanging_indent_h1_overlay_and_narrow_clamp()
                         break;
                     }
                 }
-                let line2_x = wrapped_x.unwrap_or_else(|| {
-                    panic!("expected '{needle}' list line to wrap onto line 2")
-                });
+                let line2_x = wrapped_x
+                    .unwrap_or_else(|| panic!("expected '{needle}' list line to wrap onto line 2"));
                 assert!(
                     (line2_x - content_rect.x()).abs() <= 2,
                     "reading hanging indent mismatch for '{needle}': line1_x={}, line2_x={line2_x}",
@@ -555,8 +546,7 @@ fn strip_reading_list_indents_remaps_all_offsets_precisely() {
     assert_eq!(text, expected);
 
     let chars: Vec<char> = text.chars().collect();
-    let slice_chars =
-        |s: i32, e: i32| -> String { chars[s as usize..e as usize].iter().collect() };
+    let slice_chars = |s: i32, e: i32| -> String { chars[s as usize..e as usize].iter().collect() };
 
     // 1. runs：完全被剥离的 mask=1 已丢弃；跨缩进边界裁剪与跨行缩短全部精确
     assert!(runs.iter().all(|(_, _, m)| *m != 1));
@@ -639,8 +629,7 @@ fn reading_surface_nested_lists_zero_invisible_and_hit_test_safety() {
             let tmp = tempfile::tempdir().unwrap();
             let vault = tmp.path().join("vault");
             std::fs::create_dir_all(&vault).unwrap();
-            std::fs::write(vault.join("TargetNote.md"), "# Target\n\n目标笔记正文。\n")
-                .unwrap();
+            std::fs::write(vault.join("TargetNote.md"), "# Target\n\n目标笔记正文。\n").unwrap();
             std::fs::write(
                 vault.join("EmbedNote.md"),
                 concat!(
@@ -738,12 +727,8 @@ fn reading_surface_nested_lists_zero_invisible_and_hit_test_safety() {
                 on_open_tag: Rc::new(|_| {}),
             };
 
-            let surface = build_reading_surface(
-                &prepared,
-                &env,
-                Rc::new(|_, _, _| {}),
-                Rc::new(|_, _| {}),
-            );
+            let surface =
+                build_reading_surface(&prepared, &env, Rc::new(|_, _, _| {}), Rc::new(|_, _| {}));
 
             // 收集全部阅读文本视图（含 EmbedCard 内嵌文本视图）
             let mut all_views: Vec<(gtk4::TextView, gtk4::TextBuffer)> = surface.text_views();
@@ -947,8 +932,7 @@ fn reading_surface_nested_lists_zero_invisible_and_hit_test_safety() {
             let ctx_b = full_slice
                 .find(ctx_prefix)
                 .expect("missing nested list inline math context");
-            let expected_anchor_off =
-                full_slice[..ctx_b + ctx_prefix.len()].chars().count() as i32;
+            let expected_anchor_off = full_slice[..ctx_b + ctx_prefix.len()].chars().count() as i32;
             assert!(
                 anchor_offsets.contains(&expected_anchor_off),
                 "nested list inline math anchor drifted: expected offset {expected_anchor_off}, got {anchor_offsets:?}"
@@ -1149,12 +1133,8 @@ fn l18_f41_embed_card_propagates_accent_hc_theme_and_list_relayout() {
                 on_open_tag: Rc::new(|_| {}),
             };
 
-            let surface = build_reading_surface(
-                &prepared,
-                &env,
-                Rc::new(|_, _, _| {}),
-                Rc::new(|_, _| {}),
-            );
+            let surface =
+                build_reading_surface(&prepared, &env, Rc::new(|_, _, _| {}), Rc::new(|_, _| {}));
             let embed = surface
                 .segments
                 .iter()

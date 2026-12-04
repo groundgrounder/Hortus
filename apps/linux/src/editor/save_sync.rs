@@ -182,9 +182,7 @@ pub fn merge_refresh_update(
             RefreshDecision::Ignore
         };
     }
-    if (dirty_before
-        && !edit.dirty
-        && (update.dirty || update.issue == DocumentIssue::Conflict))
+    if (dirty_before && !edit.dirty && (update.dirty || update.issue == DocumentIssue::Conflict))
         || (update.text.is_none() && update.revision < edit.revision)
     {
         return RefreshDecision::Ignore;
@@ -987,7 +985,14 @@ mod tests {
             save_micros: 0,
         };
         assert_eq!(
-            merge_refresh_update(&mut edit, &stale_refresh, true, gen_before_save, 5, stamp_old),
+            merge_refresh_update(
+                &mut edit,
+                &stale_refresh,
+                true,
+                gen_before_save,
+                5,
+                stamp_old
+            ),
             RefreshDecision::Ignore
         );
         assert!(!edit.dirty);

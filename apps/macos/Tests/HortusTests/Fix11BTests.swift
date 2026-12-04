@@ -662,14 +662,22 @@ struct Fix11BTests {
         )
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 360), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentView = modeView
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 360))
+        window.contentView = container
+        container.addSubview(modeView)
+        modeView.frame = container.bounds
+        modeView.autoresizingMask = [.width, .height]
 
         // 1) 在多种窄宽（含打开搜索框）下校验所有可见控件均无负宽、无越界、两两零重叠。
         for width in [CGFloat(220), 260, 320, 420, 640] {
             for openSearch in [false, true] {
                 window.setContentSize(NSSize(width: width, height: 360))
                 modeView.frame = NSRect(x: 0, y: 0, width: width, height: 360)
-                if openSearch { modeView.inspectionOpenSearch() }
+                if openSearch {
+                    modeView.inspectionOpenSearch()
+                } else {
+                    modeView.inspectionCloseSearch()
+                }
                 modeView.needsLayout = true
                 modeView.layoutSubtreeIfNeeded()
 

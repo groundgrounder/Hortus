@@ -1969,4 +1969,3 @@ fn highlight_css(code: &str) -> Vec<SyntaxSpan> {
     }
     spans
 }
-

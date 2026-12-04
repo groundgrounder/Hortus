@@ -164,7 +164,9 @@ impl TestBlockHarness {
             .right_margin(64)
             .top_margin(crate::platform::typography::PAGE_TOP_MARGIN_PX)
             .bottom_margin(crate::platform::typography::PAGE_BOTTOM_MARGIN_PX)
-            .pixels_above_lines(crate::platform::typography::unified_prose_above_px(15.0, false))
+            .pixels_above_lines(crate::platform::typography::unified_prose_above_px(
+                15.0, false,
+            ))
             .pixels_below_lines(0)
             .pixels_inside_wrap(2)
             .vexpand(true)
@@ -611,11 +613,7 @@ title: 豁免与嵌入边界
             );
             // 光标位于第 0 行时 Frontmatter 展开露出完整源码，同行混排图片（6）与同行混排嵌入（8）不得被任何块接管
             assert!(!snaps[0].folded && !snaps[0].mounted);
-            assert!(
-                snaps
-                    .iter()
-                    .all(|s| s.first_line != 6 && s.first_line != 8)
-            );
+            assert!(snaps.iter().all(|s| s.first_line != 6 && s.first_line != 8));
             for fm_line in 0..=2 {
                 let s = h_mix.buffer.iter_at_line(fm_line).unwrap();
                 let mut e = s;
@@ -908,7 +906,10 @@ fn live_preview_blocks_09_fenced_code_block_cards_lifecycle_theme_and_exemptions
                 accent: DEFAULT_ACCENT_RGBA,
             });
             let dark_kw = kw_tag.foreground_rgba().unwrap();
-            assert_ne!(light_kw, dark_kw, "apply_theme must update code card colors");
+            assert_ne!(
+                light_kw, dark_kw,
+                "apply_theme must update code card colors"
+            );
 
             // 原生撤销栈完整保留
             h.buffer.begin_user_action();
@@ -925,7 +926,12 @@ fn live_preview_blocks_09_fenced_code_block_cards_lifecycle_theme_and_exemptions
             assert!(!after_btn[0].folded && !after_btn[0].mounted);
             assert!(after_btn[1].folded && after_btn[2].folded && after_btn[3].folded);
             h.place_cursor_on_line(0);
-            assert!(h.blocks.debug_snapshots().iter().all(|s| s.folded && s.mounted));
+            assert!(
+                h.blocks
+                    .debug_snapshots()
+                    .iter()
+                    .all(|s| s.folded && s.mounted)
+            );
 
             // 2. FindBar 命中代码块内 token 立即展开，关闭后复折
             h.find.bind(&h.view, &h.buffer, true);
@@ -942,13 +948,23 @@ fn live_preview_blocks_09_fenced_code_block_cards_lifecycle_theme_and_exemptions
             let s1 = h.buffer.end_iter();
             h.buffer.select_range(&s0, &s1);
             pump_gtk(40);
-            assert!(h.blocks.debug_snapshots().iter().all(|s| !s.folded && !s.mounted));
+            assert!(
+                h.blocks
+                    .debug_snapshots()
+                    .iter()
+                    .all(|s| !s.folded && !s.mounted)
+            );
             assert_eq!(
                 h.buffer.text(&s0, &s1, false).as_str(),
                 h.buffer.text(&s0, &s1, true).as_str()
             );
             h.place_cursor_on_line(0);
-            assert!(h.blocks.debug_snapshots().iter().all(|s| s.folded && s.mounted));
+            assert!(
+                h.blocks
+                    .debug_snapshots()
+                    .iter()
+                    .all(|s| s.folded && s.mounted)
+            );
             assert!(h.buffer.can_undo());
 
             // 4. teardown + drop 零循环引用（控制器 + 所有 CodeBlockCard）
@@ -1155,7 +1171,10 @@ fn live_preview_blocks_10_standalone_embed_cards_lifecycle_theme_resize_and_zero
             let l6s = buffer.iter_at_line(6).unwrap();
             let mut l6e = l6s;
             let _ = l6e.forward_to_line_end();
-            assert_eq!(buffer.text(&l6s, &l6e, false).as_str(), "前文 ![[EmbeddedNote]] 后文");
+            assert_eq!(
+                buffer.text(&l6s, &l6e, false).as_str(),
+                "前文 ![[EmbeddedNote]] 后文"
+            );
 
             // 2. 验证内嵌卡片 CSS 类与主题切换刷新
             let embeds = blocks.embed_cards();
@@ -1191,7 +1210,12 @@ fn live_preview_blocks_10_standalone_embed_cards_lifecycle_theme_resize_and_zero
             assert!(blocks.debug_snapshots()[2].folded && blocks.debug_snapshots()[3].folded);
             buffer.place_cursor(&buffer.iter_at_line(buffer.line_count() - 2).unwrap());
             pump_gtk(40);
-            assert!(blocks.debug_snapshots().iter().all(|s| s.folded && s.mounted));
+            assert!(
+                blocks
+                    .debug_snapshots()
+                    .iter()
+                    .all(|s| s.folded && s.mounted)
+            );
 
             find.bind(&view, &buffer, true);
             find.open(false);
@@ -1206,11 +1230,21 @@ fn live_preview_blocks_10_standalone_embed_cards_lifecycle_theme_resize_and_zero
             let s1 = buffer.end_iter();
             buffer.select_range(&s0, &s1);
             pump_gtk(40);
-            assert!(blocks.debug_snapshots().iter().all(|s| !s.folded && !s.mounted));
+            assert!(
+                blocks
+                    .debug_snapshots()
+                    .iter()
+                    .all(|s| !s.folded && !s.mounted)
+            );
             assert_eq!(buffer.text(&s0, &s1, false).as_str(), md);
             buffer.place_cursor(&buffer.iter_at_line(buffer.line_count() - 2).unwrap());
             pump_gtk(40);
-            assert!(blocks.debug_snapshots().iter().all(|s| s.folded && s.mounted));
+            assert!(
+                blocks
+                    .debug_snapshots()
+                    .iter()
+                    .all(|s| s.folded && s.mounted)
+            );
 
             // 4. 窗口缩放重排传播（含 .mmd 嵌入图表）与边界不重叠验证
             for width in [1160i32, 700, 1360] {
@@ -1479,15 +1513,24 @@ fn live_preview_blocks_11_multiline_fold_no_invisible_newline_and_click_hit_test
                 "expanded code block must expose 100% raw text"
             );
             // 跨折叠块选区安全（选区横跨整个超长代码块与图表）
-            let sel_start = h.buffer.iter_at_line(code_first.saturating_sub(1) as i32).unwrap();
-            let sel_end = h.buffer.iter_at_line((snaps[1].last_line + 1) as i32).unwrap();
+            let sel_start = h
+                .buffer
+                .iter_at_line(code_first.saturating_sub(1) as i32)
+                .unwrap();
+            let sel_end = h
+                .buffer
+                .iter_at_line((snaps[1].last_line + 1) as i32)
+                .unwrap();
             h.buffer.select_range(&sel_start, &sel_end);
             pump_gtk(40);
             assert!(!h.blocks.debug_snapshots()[0].folded);
             assert!(!h.blocks.debug_snapshots()[1].folded);
             h.place_cursor_on_line(0);
             assert!(
-                h.blocks.debug_snapshots().iter().all(|s| s.folded && s.mounted),
+                h.blocks
+                    .debug_snapshots()
+                    .iter()
+                    .all(|s| s.folded && s.mounted),
                 "moving cursor back to line 0 must refold all 5 blocks"
             );
 
@@ -1603,11 +1646,9 @@ fn live_preview_blocks_12_frontmatter_collapse_expand_edit_undo_findbar_and_zero
             assert!(edited_text.contains("status: published"));
             // 编辑触及块内源码后标记为脏并保持展开，后台重新准备更新摘要后移出光标即自动复折
             assert!(h.blocks.debug_snapshots()[0].dirty);
-            let _ = h.session.replace(
-                0,
-                md.encode_utf16().count() as u64,
-                edited_text.clone(),
-            );
+            let _ = h
+                .session
+                .replace(0, md.encode_utf16().count() as u64, edited_text.clone());
             h.place_cursor_on_line(7);
             h.prepare_and_apply_bg(false);
             assert!(h.blocks.debug_snapshots()[0].folded);
@@ -1774,12 +1815,8 @@ fn live_preview_blocks_13_reading_vs_editing_quantitative_typography_parity() {
                 on_open_source: Rc::new(|_, _| {}),
                 on_open_tag: Rc::new(|_| {}),
             };
-            let surface = build_reading_surface(
-                &prepared,
-                &env,
-                Rc::new(|_, _, _| {}),
-                Rc::new(|_, _| {}),
-            );
+            let surface =
+                build_reading_surface(&prepared, &env, Rc::new(|_, _, _| {}), Rc::new(|_, _| {}));
             let read_vp = HortusReadingViewport::new();
             read_vp.set_max_content_width(Some(READING_COLUMN_MAX_WIDTH));
             read_vp.set_child(Some(&surface.root));
@@ -1790,8 +1827,7 @@ fn live_preview_blocks_13_reading_vs_editing_quantitative_typography_parity() {
                 .child(&read_scrolled)
                 .build();
             read_win.present();
-            let settle_deadline =
-                std::time::Instant::now() + std::time::Duration::from_millis(320);
+            let settle_deadline = std::time::Instant::now() + std::time::Duration::from_millis(320);
             let ctx = glib::MainContext::default();
             while std::time::Instant::now() < settle_deadline {
                 while ctx.iteration(false) {}
@@ -1806,10 +1842,11 @@ fn live_preview_blocks_13_reading_vs_editing_quantitative_typography_parity() {
             let read_top_pad = surface.content_box.margin_top();
             let find_reading_line = |needle: &str| -> (i32, i32) {
                 for (tv, buf) in surface.text_views() {
-                    if let Some((it, _)) =
-                        buf.start_iter()
-                            .forward_search(needle, gtk4::TextSearchFlags::empty(), None)
-                    {
+                    if let Some((it, _)) = buf.start_iter().forward_search(
+                        needle,
+                        gtk4::TextSearchFlags::empty(),
+                        None,
+                    ) {
                         let (ly, lh) = tv.line_yrange(&it);
                         let origin = tv
                             .compute_point(

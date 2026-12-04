@@ -6,6 +6,7 @@
 
 use super::{MAX_BLOCK_PAD_PX, MIN_COLUMN_WIDTH_PX, PAD_STEP_PX, WIDTH_BUCKET_PX};
 use crate::core::Utf16Mapper;
+use crate::core::is_mmd_path;
 use crate::editor::code_block_editor::FencedCodeModel;
 use crate::editor::live_preview_math::{
     EditInlineMathItem, collect_edit_inline_math, extract_edit_inline_math_from_reading,
@@ -18,7 +19,6 @@ use crate::render::diagram_card::diagram_render_width;
 use crate::render::embed::{EmbedRequest, PreparedEmbed, prepare_embed_bg};
 use crate::render::math::{MathRenderService, PreparedMathBlock};
 use crate::render::media::{PreparedMedia, prepare_media_blocks_bg};
-use crate::core::is_mmd_path;
 use gtk4::gdk;
 use hortus_ffi::{
     DiagramEngine, DiagramIdentity, DocumentSession, ResolvedLinkInfo, VaultHandle, WorkspaceCore,

@@ -5,6 +5,7 @@
 //! 标签页创建、后台首屏加载、页面关闭销毁与活跃标签界面同步。
 
 use crate::core::Utf16Mapper;
+use crate::core::is_mmd_path;
 use crate::core::model::HeadingItem;
 use crate::editor::live_preview_blocks_sync::{
     extract_edit_preview_from_reading, make_live_block_host_callbacks,
@@ -19,7 +20,6 @@ use crate::platform::{
 };
 use crate::reading::{PrepareReadingRequest, build_reading_surface, prepare_reading_note_bg};
 use crate::window::commands::WindowCommand;
-use crate::core::is_mmd_path;
 use crate::window::shell::WindowInner;
 use crate::window::state::{OpenNoteTab, allocate_tab_id};
 use gtk4::gio;
@@ -475,11 +475,8 @@ impl WindowInner {
         );
         env.content_width = content_width;
         let shared_path = Rc::clone(&env.shared_note_path);
-        let (on_collapse, on_scene_updated) = self.make_diagram_state_callbacks(
-            &shared_path,
-            vault_root,
-            Arc::clone(&services.core),
-        );
+        let (on_collapse, on_scene_updated) =
+            self.make_diagram_state_callbacks(&shared_path, vault_root, Arc::clone(&services.core));
         let surface = build_reading_surface(&prepared, &env, on_collapse, on_scene_updated);
 
         let revision = prepared.revision;

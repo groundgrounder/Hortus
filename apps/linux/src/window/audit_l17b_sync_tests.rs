@@ -491,9 +491,9 @@ fn l18_f15_findbar_open_replace_and_replace_all_flush_table_and_code_drafts() {
                     blocks.activate_code_block_by_index(0, None)
                 }));
                 let tv_code2 = blocks.active_code_text_view().expect("code tv 2");
-                tv_code2
-                    .buffer()
-                    .set_text("let a = DRAFT_CODE_TOK;\nlet b = DRAFT_CODE_TOK;\nlet c = DRAFT_CODE_TOK;");
+                tv_code2.buffer().set_text(
+                    "let a = DRAFT_CODE_TOK;\nlet b = DRAFT_CODE_TOK;\nlet c = DRAFT_CODE_TOK;",
+                );
                 find.set_replacement("REPLACED_CODE_OK");
                 find.replace_all();
                 assert!(
@@ -557,9 +557,8 @@ fn l18_f40_perform_trash_removes_unopened_note_and_directory_from_search_index()
 
             TestWindowHarness::run_with_vault(&vault, |h| {
                 let handle = h.win.inner.state.borrow().vault_handle().unwrap();
-                let search_hits = |q: &str| {
-                    handle.search(q.into(), 10, hortus_ffi::SearchCancellation::new())
-                };
+                let search_hits =
+                    |q: &str| handle.search(q.into(), 10, hortus_ffi::SearchCancellation::new());
                 assert!(
                     !search_hits("L18_TRASH_SOLO_TOKEN").is_empty(),
                     "删除前未打开笔记应位于搜索索引中"

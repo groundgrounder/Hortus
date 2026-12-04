@@ -180,7 +180,10 @@ impl EmbedCard {
     pub fn is_relayout_pending(&self) -> bool {
         let refs = self.refs.borrow();
         refs.diagrams.iter().any(DiagramCard::is_relayout_pending)
-            || refs.nested_embeds.iter().any(EmbedCard::is_relayout_pending)
+            || refs
+                .nested_embeds
+                .iter()
+                .any(EmbedCard::is_relayout_pending)
     }
 }
 

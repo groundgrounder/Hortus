@@ -1838,7 +1838,6 @@ fn draw_tag_left_bars(
     }
 }
 
-
 #[cfg(test)]
 #[path = "surface_tests.rs"]
 mod tests;
