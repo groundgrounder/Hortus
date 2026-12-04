@@ -619,6 +619,15 @@ pub enum Key {
     CodeCopyTooltip,
     CodeCopiedTooltip,
     LiveBlockEditSourceTooltip,
+    TableInsertRowAbove,
+    TableInsertRowBelow,
+    TableDeleteRow,
+    TableInsertColLeft,
+    TableInsertColRight,
+    TableDeleteCol,
+    TableAlignLeft,
+    TableAlignCenter,
+    TableAlignRight,
 }
 
 fn pair(key: Key) -> (&'static str, &'static str) {
@@ -1336,6 +1345,15 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::CodeCopyTooltip => ("Copy code", "复制代码"),
         Key::CodeCopiedTooltip => ("Copied", "已复制"),
         Key::LiveBlockEditSourceTooltip => ("Edit source", "编辑源码"),
+        Key::TableInsertRowAbove => ("Insert Row Above", "在上方插入行"),
+        Key::TableInsertRowBelow => ("Insert Row Below", "在下方插入行"),
+        Key::TableDeleteRow => ("Delete Row", "删除当前行"),
+        Key::TableInsertColLeft => ("Insert Column Left", "在左边插入列"),
+        Key::TableInsertColRight => ("Insert Column Right", "在右边插入列"),
+        Key::TableDeleteCol => ("Delete Column", "删除当前列"),
+        Key::TableAlignLeft => ("Align Left", "左对齐"),
+        Key::TableAlignCenter => ("Align Center", "居中对齐"),
+        Key::TableAlignRight => ("Align Right", "右对齐"),
     }
 }
 
@@ -1789,6 +1807,15 @@ mod tests {
         Key::CodeCopyTooltip,
         Key::CodeCopiedTooltip,
         Key::LiveBlockEditSourceTooltip,
+        Key::TableInsertRowAbove,
+        Key::TableInsertRowBelow,
+        Key::TableDeleteRow,
+        Key::TableInsertColLeft,
+        Key::TableInsertColRight,
+        Key::TableDeleteCol,
+        Key::TableAlignLeft,
+        Key::TableAlignCenter,
+        Key::TableAlignRight,
     ];
 
     #[test]

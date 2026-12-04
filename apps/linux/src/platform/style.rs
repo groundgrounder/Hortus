@@ -309,6 +309,60 @@ const BASE_CSS: &str = r#"
     font-weight: 700;
 }
 
+.hortus-table-cell-editing {
+    box-shadow: inset 0 0 0 1.5px alpha(@accent_color, 0.88);
+    background-color: alpha(@accent_bg_color, 0.06);
+}
+
+.hortus-table-cell-editor,
+.hortus-table-cell-editor text,
+.hortus-note-view .hortus-table-cell-editor,
+.hortus-note-view .hortus-table-cell-editor text {
+    background-color: transparent;
+    color: @view_fg_color;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    padding: 0px;
+    margin: 0px;
+    line-height: 1.28;
+}
+
+.hortus-table-action-bar {
+    background-color: alpha(@popover_bg_color, 0.96);
+    border: 1px solid alpha(currentColor, 0.14);
+    border-radius: 10px;
+    padding: 3px 5px;
+    box-shadow: 0 4px 14px alpha(black, 0.16), 0 1px 3px alpha(black, 0.08);
+}
+
+.hortus-table-action-bar button,
+.hortus-table-action-bar togglebutton {
+    min-width: 26px;
+    min-height: 26px;
+    padding: 2px 5px;
+    border-radius: 6px;
+}
+
+.hortus-table-action-bar togglebutton:checked {
+    background-color: alpha(@accent_bg_color, 0.18);
+    color: @accent_color;
+}
+
+.hortus-table-action-bar separator {
+    margin: 4px 2px;
+    background-color: alpha(currentColor, 0.12);
+}
+
+.hortus-table-context-menu {
+    padding: 4px;
+}
+
+.hortus-table-context-menu button {
+    padding: 5px 10px;
+    border-radius: 6px;
+}
+
 .hortus-code-card,
 .hortus-note-view .hortus-code-card {
     border-radius: 10px;

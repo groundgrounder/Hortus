@@ -527,7 +527,7 @@ impl TableBlock {
 }
 
 /// 判断表格单元格是否包含双链或 Markdown 链接。
-fn cell_has_links(cell: &LocalTableCell) -> bool {
+pub(crate) fn cell_has_links(cell: &LocalTableCell) -> bool {
     !cell.source.is_empty() && (cell.source.contains("[[") || cell.source.contains("]("))
 }
 
@@ -536,6 +536,164 @@ pub(crate) fn is_plain_table_cell(cell: &LocalTableCell, cell_math: &[PreparedMa
     cell.runs.iter().all(|r| r.length == 0 || r.mask == 0)
         && cell_math.is_empty()
         && !cell_has_links(cell)
+}
+
+/// 构造单个表格单元格的内容控件（供阅读态 `build_table_widget` 与编辑态可视化表格共用，确保双态排版 1:1 一致）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_table_cell_content_widget(
+    cell: &LocalTableCell,
+    cell_math_list: &[PreparedMathBlock],
+    col_w: f64,
+    align: u8,
+    is_header: bool,
+    selectable_plain: bool,
+    require_ctrl_for_links: bool,
+    on_open_link: Option<LinkOpenCallback>,
+    on_open_uri: Option<LinkOpenUriCallback>,
+    shared_table_cache: &mut Option<(gtk4::TextTagTable, crate::platform::style::MaskTagSet)>,
+) -> gtk4::Widget {
+    let is_plain = is_plain_table_cell(cell, cell_math_list);
+    if is_plain {
+        let lbl = gtk4::Label::new(Some(&cell.text));
+        lbl.set_wrap(true);
+        lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        lbl.set_selectable(selectable_plain);
+        lbl.set_hexpand(true);
+        lbl.set_xalign(match align {
+            1 => 0.5,
+            2 => 1.0,
+            _ => 0.0,
+        });
+        lbl.set_justify(match align {
+            1 => gtk4::Justification::Center,
+            2 => gtk4::Justification::Right,
+            _ => gtk4::Justification::Left,
+        });
+        lbl.set_margin_start(10);
+        lbl.set_margin_end(10);
+        lbl.set_margin_top(8);
+        lbl.set_margin_bottom(8);
+        if selectable_plain {
+            lbl.set_size_request(col_w.round() as i32, -1);
+        }
+        lbl.add_css_class("hortus-table-cell-text");
+        if is_header {
+            lbl.add_css_class("hortus-table-header");
+        }
+        return lbl.upcast();
+    }
+
+    let (table, tag_set) = shared_table_cache.get_or_insert_with(|| {
+        let tbl = crate::platform::style::create_reading_tag_table();
+        let set = crate::platform::style::MaskTagSet::new(&tbl);
+        (tbl, set)
+    });
+    let buf = gtk4::TextBuffer::new(Some(table));
+    buf.set_text(&cell.text);
+    let cell_mapper = Utf16Mapper::new(&cell.text);
+
+    if is_header {
+        let s = buf.start_iter();
+        let e = buf.end_iter();
+        buf.apply_tag_by_name("strong", &s, &e);
+    }
+    for run in &cell.runs {
+        if run.length == 0 || run.mask == 0 {
+            continue;
+        }
+        let cs = cell_mapper.utf16_to_char(run.start as usize);
+        let ce = cell_mapper.utf16_to_char((run.start + run.length) as usize);
+        if cs < ce {
+            crate::platform::style::apply_mask_tags_cached(
+                &buf,
+                tag_set,
+                &buf.iter_at_offset(cs as i32),
+                &buf.iter_at_offset(ce as i32),
+                run.mask,
+            );
+        }
+    }
+
+    let tv = gtk4::TextView::builder()
+        .buffer(&buf)
+        .editable(false)
+        .cursor_visible(false)
+        .can_focus(selectable_plain)
+        .wrap_mode(gtk4::WrapMode::WordChar)
+        .justification(match align {
+            1 => gtk4::Justification::Center,
+            2 => gtk4::Justification::Right,
+            _ => gtk4::Justification::Left,
+        })
+        .left_margin(10)
+        .right_margin(10)
+        .top_margin(8)
+        .bottom_margin(8)
+        .build();
+    tv.add_css_class("hortus-table-cell-text");
+    if is_header {
+        tv.add_css_class("hortus-table-header");
+    }
+    // 保证最小高度 >= 30px 且大于上下边距之和（16px）；阅读态补足左右内边距 20px，编辑态由外层 cell frame 统一承担列宽下限以杜绝 GTK4 测高告警
+    let req_w = if selectable_plain {
+        (col_w + 20.0).round() as i32
+    } else {
+        -1
+    };
+    tv.set_size_request(req_w, 32);
+
+    for math_item in cell_math_list {
+        let cs = cell_mapper.utf16_to_char(math_item.block.display_start as usize);
+        let ce = cell_mapper.utf16_to_char(
+            (math_item.block.display_start + math_item.block.display_length) as usize,
+        );
+        let b0 = cell_mapper.char_to_byte(cs);
+        if cell
+            .text
+            .get(b0..)
+            .is_some_and(|s| s.starts_with('\u{fffc}'))
+            && ce > cs
+        {
+            let mut s_it = buf.iter_at_offset(cs as i32);
+            let mut e_it = buf.iter_at_offset(ce as i32);
+            buf.delete(&mut s_it, &mut e_it);
+            let anchor = buf.create_child_anchor(&mut s_it);
+            let w: gtk4::Widget = if math_item.math.is_some() {
+                build_inline_math_widget(math_item)
+            } else {
+                let badge = gtk4::Label::new(Some(math_item.block.display_source.trim()));
+                badge.add_css_class("hortus-math-inline-fallback");
+                badge.add_css_class("monospace");
+                badge.set_valign(gtk4::Align::Baseline);
+                badge.set_ellipsize(pango::EllipsizeMode::End);
+                badge.set_max_width_chars(14);
+                badge.set_tooltip_text(Some(
+                    math_item
+                        .failure
+                        .as_deref()
+                        .unwrap_or(crate::i18n::tr(crate::i18n::Key::MathSyntaxInvalid)),
+                ));
+                badge.upcast()
+            };
+            tv.add_child_at_anchor(&w, &anchor);
+        }
+    }
+
+    if cell_has_links(cell) {
+        attach_simple_cell_links(
+            &tv,
+            &cell.text,
+            &cell_mapper,
+            &cell.runs,
+            &cell.source,
+            require_ctrl_for_links,
+            on_open_link,
+            on_open_uri,
+        );
+    }
+
+    tv.set_hexpand(true);
+    tv.upcast()
 }
 
 /// 使用内核计算列宽、对齐方式、行内样式及单元格内公式构造原生 `GtkGrid` 表格。
@@ -574,7 +732,6 @@ pub fn build_table_widget(
                 .get(cell_idx)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let is_plain = is_plain_table_cell(cell, cell_math_list);
 
             let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
             frame.add_css_class(if is_header {
@@ -590,140 +747,19 @@ pub fn build_table_widget(
             }
             frame.set_hexpand(true);
 
-            if is_plain {
-                let lbl = gtk4::Label::new(Some(&cell.text));
-                lbl.set_wrap(true);
-                lbl.set_wrap_mode(pango::WrapMode::WordChar);
-                lbl.set_selectable(true);
-                lbl.set_hexpand(true);
-                lbl.set_xalign(match align {
-                    1 => 0.5,
-                    2 => 1.0,
-                    _ => 0.0,
-                });
-                lbl.set_justify(match align {
-                    1 => gtk4::Justification::Center,
-                    2 => gtk4::Justification::Right,
-                    _ => gtk4::Justification::Left,
-                });
-                lbl.set_margin_start(10);
-                lbl.set_margin_end(10);
-                lbl.set_margin_top(8);
-                lbl.set_margin_bottom(8);
-                lbl.set_size_request(col_w.round() as i32, -1);
-                lbl.add_css_class("hortus-table-cell-text");
-                if is_header {
-                    lbl.add_css_class("hortus-table-header");
-                }
-                frame.append(&lbl);
-                grid.attach(&frame, c as i32, r as i32, 1, 1);
-                continue;
-            }
-
-            let (table, tag_set) = shared_table_cache.get_or_insert_with(|| {
-                let tbl = crate::platform::style::create_reading_tag_table();
-                let set = crate::platform::style::MaskTagSet::new(&tbl);
-                (tbl, set)
-            });
-            let buf = gtk4::TextBuffer::new(Some(table));
-            buf.set_text(&cell.text);
-            let cell_mapper = Utf16Mapper::new(&cell.text);
-
-            if is_header {
-                let s = buf.start_iter();
-                let e = buf.end_iter();
-                buf.apply_tag_by_name("strong", &s, &e);
-            }
-            for run in &cell.runs {
-                if run.length == 0 || run.mask == 0 {
-                    continue;
-                }
-                let cs = cell_mapper.utf16_to_char(run.start as usize);
-                let ce = cell_mapper.utf16_to_char((run.start + run.length) as usize);
-                if cs < ce {
-                    crate::platform::style::apply_mask_tags_cached(
-                        &buf,
-                        tag_set,
-                        &buf.iter_at_offset(cs as i32),
-                        &buf.iter_at_offset(ce as i32),
-                        run.mask,
-                    );
-                }
-            }
-
-            let tv = gtk4::TextView::builder()
-                .buffer(&buf)
-                .editable(false)
-                .cursor_visible(false)
-                .wrap_mode(gtk4::WrapMode::WordChar)
-                .justification(match align {
-                    1 => gtk4::Justification::Center,
-                    2 => gtk4::Justification::Right,
-                    _ => gtk4::Justification::Left,
-                })
-                .left_margin(10)
-                .right_margin(10)
-                .top_margin(8)
-                .bottom_margin(8)
-                .build();
-            tv.add_css_class("hortus-table-cell-text");
-            if is_header {
-                tv.add_css_class("hortus-table-header");
-            }
-            // 保证最小高度 >= 30px 且大于上下边距之和（16px），并补足左右内边距 20px 以免文本区比内核列宽偏窄
-            tv.set_size_request((col_w + 20.0).round() as i32, 32);
-
-            for math_item in cell_math_list {
-                let cs = cell_mapper.utf16_to_char(math_item.block.display_start as usize);
-                let ce = cell_mapper.utf16_to_char(
-                    (math_item.block.display_start + math_item.block.display_length) as usize,
-                );
-                let b0 = cell_mapper.char_to_byte(cs);
-                if cell
-                    .text
-                    .get(b0..)
-                    .is_some_and(|s| s.starts_with('\u{fffc}'))
-                    && ce > cs
-                {
-                    let mut s_it = buf.iter_at_offset(cs as i32);
-                    let mut e_it = buf.iter_at_offset(ce as i32);
-                    buf.delete(&mut s_it, &mut e_it);
-                    let anchor = buf.create_child_anchor(&mut s_it);
-                    let w: gtk4::Widget = if math_item.math.is_some() {
-                        build_inline_math_widget(math_item)
-                    } else {
-                        let badge = gtk4::Label::new(Some(math_item.block.display_source.trim()));
-                        badge.add_css_class("hortus-math-inline-fallback");
-                        badge.add_css_class("monospace");
-                        badge.set_valign(gtk4::Align::Baseline);
-                        badge.set_ellipsize(pango::EllipsizeMode::End);
-                        badge.set_max_width_chars(14);
-                        badge.set_tooltip_text(Some(
-                            math_item
-                                .failure
-                                .as_deref()
-                                .unwrap_or(crate::i18n::tr(crate::i18n::Key::MathSyntaxInvalid)),
-                        ));
-                        badge.upcast()
-                    };
-                    tv.add_child_at_anchor(&w, &anchor);
-                }
-            }
-
-            if cell_has_links(cell) {
-                attach_simple_cell_links(
-                    &tv,
-                    &cell.text,
-                    &cell_mapper,
-                    &cell.runs,
-                    &cell.source,
-                    on_open_link.clone(),
-                    on_open_uri.clone(),
-                );
-            }
-
-            tv.set_hexpand(true);
-            frame.append(&tv);
+            let content = build_table_cell_content_widget(
+                cell,
+                cell_math_list,
+                col_w,
+                align,
+                is_header,
+                true,
+                false,
+                on_open_link.clone(),
+                on_open_uri.clone(),
+                &mut shared_table_cache,
+            );
+            frame.append(&content);
             grid.attach(&frame, c as i32, r as i32, 1, 1);
         }
     }
@@ -751,12 +787,14 @@ enum CellLinkAction {
     Uri(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_simple_cell_links(
     tv: &gtk4::TextView,
     text: &str,
     mapper: &Utf16Mapper,
     runs: &[LocalMediaRun],
     source: &str,
+    require_ctrl: bool,
     on_open_link: Option<LinkOpenCallback>,
     on_open_uri: Option<LinkOpenUriCallback>,
 ) {
@@ -801,6 +839,13 @@ fn attach_simple_cell_links(
     click.set_button(1);
     let tv_weak = tv.downgrade();
     click.connect_pressed(move |gesture, _, x, y| {
+        if require_ctrl
+            && !gesture
+                .current_event_state()
+                .contains(gdk::ModifierType::CONTROL_MASK)
+        {
+            return;
+        }
         let Some(tv) = tv_weak.upgrade() else { return };
         let (bx, by) = tv.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
         let Some(iter) = tv.iter_at_location(bx, by) else {
