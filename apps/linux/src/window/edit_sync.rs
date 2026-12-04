@@ -630,15 +630,15 @@ impl WindowInner {
         let Some(path) = self.active_tab_path() else {
             return;
         };
-        let active_table_blocks = {
+        let active_inline_blocks = {
             let st = self.state.borrow();
             st.tabs
                 .get(&path)
-                .filter(|t| t.editing && t.live_preview_blocks.is_table_editing())
+                .filter(|t| t.editing && t.live_preview_blocks.is_inline_editing())
                 .map(|t| t.live_preview_blocks.clone())
         };
-        if let Some(blk) = active_table_blocks {
-            blk.commit_and_close_table_editor(true);
+        if let Some(blk) = active_inline_blocks {
+            blk.commit_and_close_inline_editors(true);
         }
         let (editing, buffer, session, text) = {
             let st = self.state.borrow();

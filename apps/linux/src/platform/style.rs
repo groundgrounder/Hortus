@@ -371,6 +371,12 @@ const BASE_CSS: &str = r#"
     line-height: 1.25;
 }
 
+.hortus-code-card-editing,
+.hortus-note-view .hortus-code-card-editing {
+    border-color: alpha(@accent_color, 0.72);
+    box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.55);
+}
+
 .hortus-code-header {
     padding: 4px 8px 4px 14px;
     border-bottom: 1px solid alpha(currentColor, 0.08);

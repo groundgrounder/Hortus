@@ -9,6 +9,9 @@
 //! - 全程仅持弱引用，`teardown()` 彻底卸载全部覆盖控件、清理占位标签与定时器，保证零引用循环。
 
 use crate::core::Utf16Mapper;
+use crate::editor::code_block_editor::{
+    CodeBlockKeyAction, CodeCardCallbacks, FencedCodeModel, InlineCodeBlockEditor,
+};
 use crate::editor::live_preview::{LivePreviewBlockEvent, LivePreviewController};
 use crate::editor::live_preview_math::{
     EditInlineMathItem, collect_edit_inline_math, extract_edit_inline_math_from_reading,
@@ -21,7 +24,9 @@ use crate::editor::table_editor_model::{TableAction, TableEditorModel};
 use crate::platform::style::ThemeContext;
 use crate::reading::prepare::{DecodedReadingModel, PreparedReadingNote};
 use crate::reading::surface::make_embed_body_builder;
-use crate::render::code_block::{CodeBlockCard, build_code_block_card, extract_fence_language};
+use crate::render::code_block::{
+    CodeBlockCard, build_editable_code_block_card, extract_fence_language,
+};
 use crate::render::diagram::{
     DiagramExportKind, DiagramExportMeta, RenderedDiagram, format_diagram_failure,
     render_block_with_engine,
@@ -59,6 +64,7 @@ const MAX_BLOCK_PAD_PX: i32 = 16_384;
 const WIDTH_BUCKET_PX: i32 = 16;
 const MIN_COLUMN_WIDTH_PX: i32 = 160;
 const RESIZE_REFRESH_DEBOUNCE_MS: u64 = 180;
+const CODE_IDLE_SYNC_DEBOUNCE_MS: u64 = 1200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EditBlockKind {
@@ -1321,6 +1327,7 @@ struct ManagedBlock {
     slot: LiveBlockSlot,
     diagram_card: Option<DiagramCard>,
     code_card: Option<CodeBlockCard>,
+    code_editor: Option<InlineCodeBlockEditor>,
     embed_card: Option<EmbedCard>,
     table_card: Option<EditableTableCard>,
     #[cfg(test)]
@@ -1336,6 +1343,14 @@ struct ActiveTableSession {
     active_col: usize,
     context_menu_open: bool,
     model_dirty: bool,
+}
+
+struct ActiveCodeSession {
+    block_id: u64,
+    first_line: usize,
+    last_line: usize,
+    model: FencedCodeModel,
+    synced_body: String,
 }
 
 struct BlocksState {
@@ -1362,6 +1377,10 @@ struct BlocksState {
     active_context_menu: Option<glib::WeakRef<gtk4::Popover>>,
     table_focus_out_source: Option<glib::SourceId>,
     table_scroll_pin_source: Option<glib::SourceId>,
+    code_session: Option<ActiveCodeSession>,
+    writing_code_block_id: Option<u64>,
+    code_focus_out_source: Option<glib::SourceId>,
+    code_idle_sync_source: Option<glib::SourceId>,
 }
 
 impl Default for BlocksState {
@@ -1390,6 +1409,10 @@ impl Default for BlocksState {
             active_context_menu: None,
             table_focus_out_source: None,
             table_scroll_pin_source: None,
+            code_session: None,
+            writing_code_block_id: None,
+            code_focus_out_source: None,
+            code_idle_sync_source: None,
         }
     }
 }
@@ -1460,6 +1483,12 @@ impl Drop for LivePreviewBlocksInner {
         if let Some(src) = st.table_scroll_pin_source.take() {
             src.remove();
         }
+        if let Some(src) = st.code_focus_out_source.take() {
+            src.remove();
+        }
+        if let Some(src) = st.code_idle_sync_source.take() {
+            src.remove();
+        }
         if let Some(pop_w) = st.active_context_menu.take()
             && let Some(pop) = pop_w.upgrade()
         {
@@ -1473,9 +1502,14 @@ impl Drop for LivePreviewBlocksInner {
             ov.remove_overlay(bar.widget());
         }
         st.table_session = None;
+        st.code_session = None;
+        st.writing_code_block_id = None;
         for blk in &mut st.blocks {
             if let Some(ref card) = blk.table_card {
                 card.teardown();
+            }
+            if let Some(ref ed) = blk.code_editor {
+                ed.teardown();
             }
         }
         if let Some(view) = self.view.upgrade() {
@@ -1522,6 +1556,16 @@ pub struct BlockDebugSnapshot {
     pub pos: Option<(i32, i32)>,
     pub size: (i32, i32),
 }
+
+type BuiltManagedBlock = (
+    LiveBlockSlot,
+    Option<DiagramCard>,
+    Option<CodeBlockCard>,
+    Option<InlineCodeBlockEditor>,
+    Option<EmbedCard>,
+    Option<EditableTableCard>,
+    gtk4::Button,
+);
 
 impl LivePreviewBlocksController {
     pub fn new() -> Self {
@@ -1594,7 +1638,7 @@ impl LivePreviewBlocksController {
 
         let mut handlers = self.inner.handlers.borrow_mut();
 
-        // 点击编辑区正文（表格外部）时立即提交并平滑收起可视化格内编辑器与悬浮条
+        // 点击编辑区正文（活动表格或活动代码块外部）时立即提交并平滑收起原位编辑器
         {
             let click = gtk4::GestureClick::new();
             click.set_button(0);
@@ -1605,24 +1649,38 @@ impl LivePreviewBlocksController {
                 let (Some(inner), Some(view)) = (weak.upgrade(), weak_view.upgrade()) else {
                     return;
                 };
-                let active_card = {
+                let (active_table_card, active_code_editor) = {
                     let st = inner.state.borrow();
-                    let Some(sess) = st.table_session.as_ref() else {
-                        return;
-                    };
-                    st.blocks
-                        .iter()
-                        .find(|b| b.id == sess.block_id)
-                        .and_then(|b| b.table_card.clone())
+                    let table_card = st.table_session.as_ref().and_then(|sess| {
+                        st.blocks
+                            .iter()
+                            .find(|b| b.id == sess.block_id)
+                            .and_then(|b| b.table_card.clone())
+                    });
+                    let code_editor = st.code_session.as_ref().and_then(|sess| {
+                        st.blocks
+                            .iter()
+                            .find(|b| b.id == sess.block_id)
+                            .and_then(|b| b.code_editor.clone())
+                    });
+                    (table_card, code_editor)
                 };
-                if let Some(picked) = view.pick(x, y, gtk4::PickFlags::DEFAULT)
-                    && active_card
-                        .as_ref()
-                        .is_some_and(|card| card.contains_widget(&picked))
-                {
+                if active_table_card.is_none() && active_code_editor.is_none() {
                     return;
                 }
-                Self::close_table_editor_inner(&inner, true, false);
+                let picked = view.pick(x, y, gtk4::PickFlags::DEFAULT);
+                if let Some(ref card) = active_table_card {
+                    let inside = picked.as_ref().is_some_and(|w| card.contains_widget(w));
+                    if !inside {
+                        Self::close_table_editor_inner(&inner, true, false);
+                    }
+                }
+                if let Some(ref ed) = active_code_editor {
+                    let inside = picked.as_ref().is_some_and(|w| ed.contains_widget(w));
+                    if !inside {
+                        Self::close_code_editor_inner(&inner, true, false);
+                    }
+                }
             });
             view.add_controller(click.clone());
             handlers.outside_click = Some((view.downgrade(), click));
@@ -1737,13 +1795,56 @@ impl LivePreviewBlocksController {
         self.inner.state.borrow_mut().table_action_bar = Some(bar);
     }
 
-    /// 提交并退出当前活动的可视化表格格内编辑（供切换模式、切标签、对齐表格等路径调用）。
+    /// 提交并退出当前活动的可视化表格格内编辑（供测试与自动化路径调用）。
+    #[cfg(any(test, feature = "automation"))]
     pub fn commit_and_close_table_editor(&self, return_focus_to_edit_view: bool) {
         Self::close_table_editor_inner(&self.inner, true, return_focus_to_edit_view);
     }
 
+    #[cfg(any(test, feature = "automation"))]
     pub fn is_table_editing(&self) -> bool {
         self.inner.state.borrow().table_session.is_some()
+    }
+
+    /// 提交并退出当前活动的代码块原位编辑（供测试与自动化路径调用）。
+    #[cfg(any(test, feature = "automation"))]
+    pub fn commit_and_close_code_editor(&self, return_focus_to_edit_view: bool) {
+        Self::close_code_editor_inner(&self.inner, true, return_focus_to_edit_view);
+    }
+
+    #[cfg(any(test, feature = "automation"))]
+    pub fn is_code_editing(&self) -> bool {
+        self.inner.state.borrow().code_session.is_some()
+    }
+
+    /// 是否存在任意活动块级原位编辑器（表格或代码块）。
+    pub fn is_inline_editing(&self) -> bool {
+        let st = self.inner.state.borrow();
+        st.table_session.is_some() || st.code_session.is_some()
+    }
+
+    /// 统一提交并退出所有活动块级原位编辑器（用于切标签、切阅读态、外部对齐等生命周期节点）。
+    pub fn commit_and_close_inline_editors(&self, return_focus_to_edit_view: bool) {
+        Self::close_table_editor_inner(&self.inner, true, return_focus_to_edit_view);
+        Self::close_code_editor_inner(&self.inner, true, return_focus_to_edit_view);
+    }
+
+    /// 静默将当前活动原位编辑器的未写回修改同步至 `edit_buffer`，严禁踢走卡内焦点或丢失光标位置
+    /// （用于 `Ctrl+S` 保存、自动保存或关闭标签前刷盘）。
+    pub fn flush_active_inline_editors(&self) -> bool {
+        let mut flushed = false;
+        if self.inner.state.borrow().table_session.is_some() {
+            let _ = Self::sync_draft_into_model(&self.inner, false);
+            if Self::writeback_active_table_if_changed(&self.inner) {
+                flushed = true;
+            }
+        }
+        if self.inner.state.borrow().code_session.is_some()
+            && Self::writeback_active_code_if_changed(&self.inner)
+        {
+            flushed = true;
+        }
+        flushed
     }
 
     /// 绑定编辑宿主前置分配钩子，确保窗口缩窄/变矮时覆盖层尺寸在布局阶段同步受限于视口，杜绝 GTK 分配告警。
@@ -1773,15 +1874,26 @@ impl LivePreviewBlocksController {
             .upgrade()
             .map(|s| s.vadjustment().value());
 
-        // 记录活动表格编辑会话信息：后台刷新期间严禁销毁活动表格或抢走格内焦点
-        let active_table_info = {
+        // 记录活动表格与活动代码块编辑会话信息：后台刷新期间严禁销毁活动控件或抢走焦点
+        let (active_table_info, active_code_info) = {
             let st = self.inner.state.borrow();
-            st.table_session
+            let tbl = st.table_session.as_ref().map(|s| {
+                (
+                    s.block_id,
+                    s.first_line,
+                    s.last_line,
+                    s.active_row,
+                    s.active_col,
+                )
+            });
+            let code = st
+                .code_session
                 .as_ref()
-                .map(|s| (s.block_id, s.first_line, s.last_line, s.active_row, s.active_col))
+                .map(|s| (s.block_id, s.first_line, s.last_line));
+            (tbl, code)
         };
 
-        // 取出旧块池，按 (kind, fingerprint) 或活动表格会话原地复用控件，避免闪烁与焦点丢失
+        // 取出旧块池，按 (kind, fingerprint) 或活动编辑会话原地复用控件，避免闪烁与焦点丢失
         let mut old_blocks = {
             let mut st = self.inner.state.borrow_mut();
             st.applied_revision = Some(payload.revision);
@@ -1796,7 +1908,10 @@ impl LivePreviewBlocksController {
         let active_old_idx = active_table_info.and_then(|(bid, _, _, _, _)| {
             old_blocks.iter().position(|b| b.id == bid)
         });
+        let active_code_old_idx =
+            active_code_info.and_then(|(bid, _, _)| old_blocks.iter().position(|b| b.id == bid));
         let mut active_table_matched = false;
+        let mut active_code_matched = false;
 
         for item in payload.blocks {
             if item.first_line >= total_lines || item.last_line >= total_lines {
@@ -1850,6 +1965,47 @@ impl LivePreviewBlocksController {
                 continue;
             }
 
+            // 1b. 若命中正在原位编辑的活动代码块：严格原地复用 CodeBlockCard 与内部 TextView，
+            //     严禁销毁控件、严禁覆盖未提交草稿或抢走焦点/中断 IME！
+            if let (Some(c_idx), Some((active_bid, sess_first, sess_last))) =
+                (active_code_old_idx, active_code_info)
+                && !used_old[c_idx]
+                && item.kind == EditBlockKind::CodeBlock
+                && (item.first_line == sess_first
+                    || (item.first_line <= sess_last && item.last_line >= sess_first))
+            {
+                used_old[c_idx] = true;
+                active_code_matched = true;
+                let blk = &mut old_blocks[c_idx];
+                let range_changed =
+                    blk.first_line != item.first_line || blk.last_line != item.last_line;
+                if range_changed && blk.folded {
+                    Self::clear_block_tags_on_range(
+                        &self.inner,
+                        &buffer,
+                        blk.first_line,
+                        blk.last_line,
+                        blk.applied_pad_px,
+                    );
+                    blk.folded = false;
+                    blk.applied_pad_px = None;
+                }
+                blk.first_line = item.first_line;
+                blk.last_line = item.last_line;
+                blk.source_start_char = item.source_start_char;
+                blk.source_end_char = item.source_end_char;
+                blk.fingerprint = item.fingerprint;
+                blk.dirty = false;
+                blk.slot.set_target_width(col_w);
+                if let Some(ref mut sess) = self.inner.state.borrow_mut().code_session
+                    && sess.block_id == active_bid
+                {
+                    sess.first_line = item.first_line;
+                    sess.last_line = item.last_line;
+                }
+                continue;
+            }
+
             // 2. 其他未变化块：按 (kind, fingerprint) 原地复用；若行号未变，保留既有折叠/占位标签避免无谓布局失效与滚动抖动
             let reused_idx = old_blocks
                 .iter()
@@ -1892,7 +2048,7 @@ impl LivePreviewBlocksController {
                 st.next_block_id = st.next_block_id.wrapping_add(1);
                 st.next_block_id
             };
-            let (slot, diagram_card, code_card, embed_card, table_card, _edit_button) =
+            let (slot, diagram_card, code_card, code_editor, embed_card, table_card, _edit_button) =
                 Self::build_managed_block_widget(&self.inner, block_id, &item, col_w, &host_cbs);
             {
                 let weak = Rc::downgrade(&self.inner);
@@ -1920,6 +2076,7 @@ impl LivePreviewBlocksController {
                 slot,
                 diagram_card,
                 code_card,
+                code_editor,
                 embed_card,
                 table_card,
                 #[cfg(test)]
@@ -1927,13 +2084,23 @@ impl LivePreviewBlocksController {
             });
         }
 
-        // 若活动表格因外部改动不再存在，优雅收起其编辑会话与悬浮条
+        // 若活动表格或代码块因外部改动不再存在，优雅收起其编辑会话
         if active_table_info.is_some() && !active_table_matched {
             let mut st = self.inner.state.borrow_mut();
             st.table_session = None;
             if let Some(ref bar) = st.table_action_bar {
                 bar.set_visible(false);
             }
+        }
+        if active_code_info.is_some() && !active_code_matched {
+            let mut st = self.inner.state.borrow_mut();
+            if let Some(src) = st.code_focus_out_source.take() {
+                src.remove();
+            }
+            if let Some(src) = st.code_idle_sync_source.take() {
+                src.remove();
+            }
+            st.code_session = None;
         }
 
         // 将复用的旧块合入 next_blocks；若存在被淘汰的已挂载旧块，整组重建 overlay 容器以彻底释放旧控件
@@ -1955,6 +2122,9 @@ impl LivePreviewBlocksController {
                 if let Some(ref card) = old.table_card {
                     card.teardown();
                 }
+                if let Some(ref ed) = old.code_editor {
+                    ed.teardown();
+                }
                 if old.mounted {
                     discarded_mounted = true;
                 }
@@ -1975,16 +2145,19 @@ impl LivePreviewBlocksController {
         Self::reconcile_visibility_inner(&self.inner, false);
         Self::schedule_reposition_inner(&self.inner);
 
-        if active_table_matched
+        if (active_table_matched || active_code_matched)
             && let Some(scroll_y) = saved_vscroll
         {
             Self::pin_outer_scroll(&self.inner, scroll_y);
-            Self::queue_floating_bar_reposition(&self.inner);
+            if active_table_matched {
+                Self::queue_floating_bar_reposition(&self.inner);
+            }
         }
     }
 
     pub fn clear_blocks(&self) {
         Self::close_table_editor_inner(&self.inner, false, false);
+        Self::close_code_editor_inner(&self.inner, false, false);
         let Some(buffer) = self.inner.buffer.upgrade() else {
             return;
         };
@@ -2000,6 +2173,9 @@ impl LivePreviewBlocksController {
             for blk in blocks.iter_mut() {
                 if let Some(ref card) = blk.table_card {
                     card.teardown();
+                }
+                if let Some(ref ed) = blk.code_editor {
+                    ed.teardown();
                 }
                 if blk.folded {
                     Self::clear_block_tags_on_range_with_tags(
@@ -2190,6 +2366,12 @@ impl LivePreviewBlocksController {
             if let Some(src) = st.table_scroll_pin_source.take() {
                 src.remove();
             }
+            if let Some(src) = st.code_focus_out_source.take() {
+                src.remove();
+            }
+            if let Some(src) = st.code_idle_sync_source.take() {
+                src.remove();
+            }
             if let Some(pop_w) = st.active_context_menu.take()
                 && let Some(pop) = pop_w.upgrade()
             {
@@ -2206,6 +2388,8 @@ impl LivePreviewBlocksController {
             }
             st.table_session = None;
             st.writing_table_block_id = None;
+            st.code_session = None;
+            st.writing_code_block_id = None;
             if let Some(ref buf) = buffer {
                 let start = buf.start_iter();
                 let end = buf.end_iter();
@@ -2243,6 +2427,9 @@ impl LivePreviewBlocksController {
             for blk in &mut st.blocks {
                 if let Some(ref card) = blk.table_card {
                     card.teardown();
+                }
+                if let Some(ref ed) = blk.code_editor {
+                    ed.teardown();
                 }
             }
             if let Some(ref v) = view {
@@ -2329,22 +2516,25 @@ impl LivePreviewBlocksController {
         let max_line = buffer.line_count().max(1) as usize - 1;
         let mut changed_any = false;
         let mut owned = Vec::new();
-        let mut table_self_write = false;
+        let mut inline_self_write = false;
         let mut external_touched_active_table = false;
+        let mut external_touched_active_code = false;
         {
             let mut st = inner.state.borrow_mut();
-            let writing_id = st.writing_table_block_id;
+            let writing_table_id = st.writing_table_block_id;
+            let writing_code_id = st.writing_code_block_id;
             let active_table_id = st.table_session.as_ref().map(|s| s.block_id);
+            let active_code_id = st.code_session.as_ref().map(|s| s.block_id);
             let collapsed_tag = st.collapsed_line_tag.clone();
             let pad_tags = st.pad_tags.clone();
             for blk in &mut st.blocks {
-                if writing_id == Some(blk.id) {
-                    // 当前可视化格内编辑器的原子写回：严禁标脏、严禁隐藏 slot 或闪回原始管道源码！
+                if writing_table_id == Some(blk.id) || writing_code_id == Some(blk.id) {
+                    // 当前原位编辑器（表格/代码块）的原子写回：严禁标脏、严禁隐藏 slot 或闪回原始源码！
                     let new_last = ((blk.last_line as isize) + line_delta)
                         .max(blk.first_line as isize)
                         .min(max_line as isize) as usize;
                     blk.last_line = new_last;
-                    table_self_write = true;
+                    inline_self_write = true;
                     changed_any = true;
                 } else if edit_last < blk.first_line {
                     // 严格位于块之前：仅平移行号，保留已渲染控件不闪烁
@@ -2360,6 +2550,12 @@ impl LivePreviewBlocksController {
                         if let Some(ref card) = blk.table_card {
                             card.deactivate_cell(None);
                             card.set_floating_pencil_visible(true);
+                        }
+                    }
+                    if active_code_id == Some(blk.id) {
+                        external_touched_active_code = true;
+                        if let Some(ref ed) = blk.code_editor {
+                            ed.deactivate();
                         }
                     }
                     // 编辑触及该块源码：标记为脏并立刻展开，等待后台重新准备
@@ -2405,6 +2601,25 @@ impl LivePreviewBlocksController {
                 sess.first_line = f;
                 sess.last_line = l;
             }
+            if external_touched_active_code {
+                if let Some(src) = st.code_focus_out_source.take() {
+                    src.remove();
+                }
+                if let Some(src) = st.code_idle_sync_source.take() {
+                    src.remove();
+                }
+                st.code_session = None;
+            } else if let Some(sess_bid) = st.code_session.as_ref().map(|s| s.block_id)
+                && let Some((f, l)) = st
+                    .blocks
+                    .iter()
+                    .find(|b| b.id == sess_bid)
+                    .map(|b| (b.first_line, b.last_line))
+                && let Some(ref mut sess) = st.code_session
+            {
+                sess.first_line = f;
+                sess.last_line = l;
+            }
             if owned.is_empty()
                 && let Some(ref v) = view
             {
@@ -2414,7 +2629,7 @@ impl LivePreviewBlocksController {
         if changed_any {
             owned.sort_by_key(|&(a, _)| a);
             Self::notify_owned_ranges(inner, owned);
-            if !table_self_write {
+            if !inline_self_write {
                 Self::schedule_reposition_inner(inner);
             }
         }
@@ -2425,20 +2640,36 @@ impl LivePreviewBlocksController {
             return;
         };
 
-        // 若 FindBar 命中或停用实时预览触及当前正在格内编辑的表格，先提交并优雅退出表格编辑再展开源码
-        let must_close_active_table = {
+        // 若 FindBar 命中、外层选区覆盖或停用实时预览触及当前活动原位编辑器，先提交并优雅退出再展开源码
+        let (must_close_active_table, must_close_active_code) = {
             let st = inner.state.borrow();
-            st.table_session.as_ref().is_some_and(|sess| {
-                let total_lines = buffer.line_count().max(1) as usize;
+            let total_lines = buffer.line_count().max(1) as usize;
+            let has_outer_sel = buffer.has_selection();
+            let tbl = st.table_session.as_ref().is_some_and(|sess| {
                 let in_bounds = sess.first_line < total_lines && sess.last_line < total_lines;
                 let overlaps_exposed = st
                     .find_exposed
                     .is_some_and(|(f0, f1)| f0 <= sess.last_line && f1 >= sess.first_line);
                 !st.enabled || !in_bounds || overlaps_exposed
-            })
+            });
+            let code = st.code_session.as_ref().is_some_and(|sess| {
+                let in_bounds = sess.first_line < total_lines && sess.last_line < total_lines;
+                let overlaps_exposed = st
+                    .find_exposed
+                    .is_some_and(|(f0, f1)| f0 <= sess.last_line && f1 >= sess.first_line);
+                let outer_sel_overlaps = has_outer_sel
+                    && st
+                        .active_lines
+                        .is_some_and(|(a0, a1)| a0 <= sess.last_line && a1 >= sess.first_line);
+                !st.enabled || !in_bounds || overlaps_exposed || outer_sel_overlaps
+            });
+            (tbl, code)
         };
         if must_close_active_table {
             Self::close_table_editor_inner(inner, true, false);
+        }
+        if must_close_active_code {
+            Self::close_code_editor_inner(inner, true, false);
         }
 
         let hidden = inner.live_hidden.upgrade();
@@ -2457,6 +2688,7 @@ impl LivePreviewBlocksController {
             let active = st.active_lines;
             let exposed = st.find_exposed;
             let active_table_id = st.table_session.as_ref().map(|s| s.block_id);
+            let active_code_id = st.code_session.as_ref().map(|s| s.block_id);
             let collapsed_tag = get_or_create_collapsed_line_tag(&buffer, &mut st.collapsed_line_tag);
             let pad_tags_snapshot = st.pad_tags.clone();
 
@@ -2467,17 +2699,18 @@ impl LivePreviewBlocksController {
                 let overlaps_exposed =
                     exposed.is_some_and(|(f0, f1)| f0 <= blk.last_line && f1 >= blk.first_line);
 
-                let should_be_folded = if active_table_id == Some(blk.id) {
-                    enabled && in_bounds && !overlaps_exposed
-                } else if !enabled || !in_bounds || blk.dirty || overlaps_active || overlaps_exposed
-                {
-                    false
-                } else if preedit {
-                    // fcitx5 组合输入期间绝不新触发折叠（已折叠块保持原状，避免跳动）
-                    blk.folded
-                } else {
-                    true
-                };
+                let should_be_folded =
+                    if active_table_id == Some(blk.id) || active_code_id == Some(blk.id) {
+                        enabled && in_bounds && !overlaps_exposed
+                    } else if !enabled || !in_bounds || blk.dirty || overlaps_active || overlaps_exposed
+                    {
+                        false
+                    } else if preedit {
+                        // fcitx5 组合输入期间绝不新触发折叠（已折叠块保持原状，避免跳动）
+                        blk.folded
+                    } else {
+                        true
+                    };
 
                 if !should_be_folded {
                     if blk.folded || force_reapply_tags {
@@ -2917,6 +3150,9 @@ impl LivePreviewBlocksController {
         if inner.state.borrow().table_session.is_some() {
             Self::close_table_editor_inner(inner, true, false);
         }
+        if inner.state.borrow().code_session.is_some() {
+            Self::close_code_editor_inner(inner, true, false);
+        }
         let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade()) else {
             return;
         };
@@ -2954,14 +3190,7 @@ impl LivePreviewBlocksController {
         item: &PreparedEditBlock,
         col_w: i32,
         host_cbs: &LiveBlockHostCallbacks,
-    ) -> (
-        LiveBlockSlot,
-        Option<DiagramCard>,
-        Option<CodeBlockCard>,
-        Option<EmbedCard>,
-        Option<EditableTableCard>,
-        gtk4::Button,
-    ) {
+    ) -> BuiltManagedBlock {
         let edit_btn = gtk4::Button::builder()
             .icon_name("document-edit-symbolic")
             .tooltip_text(crate::i18n::tr(
@@ -3004,7 +3233,7 @@ impl LivePreviewBlocksController {
                 row.append(&edit_btn);
                 attach_single_click_to_edit(&row, Rc::downgrade(inner), block_id);
                 let slot = LiveBlockSlot::new(col_w, &row);
-                (slot, None, None, None, None, edit_btn)
+                (slot, None, None, None, None, None, edit_btn)
             }
             PreparedEditBlockData::Mermaid {
                 diagram,
@@ -3086,7 +3315,7 @@ impl LivePreviewBlocksController {
                 );
                 root_widget.add_css_class("hortus-live-block-frame");
                 let slot = LiveBlockSlot::new(col_w, &root_widget);
-                (slot, Some(card), None, None, None, edit_btn)
+                (slot, Some(card), None, None, None, None, edit_btn)
             }
             PreparedEditBlockData::DisplayMath { math } => {
                 let block = build_display_math_widget(math, f64::from(col_w));
@@ -3099,7 +3328,7 @@ impl LivePreviewBlocksController {
                 attach_single_click_to_edit(&frame, Rc::downgrade(inner), block_id);
                 let overlay = wrap_with_floating_edit_button(&frame, &edit_btn);
                 let slot = LiveBlockSlot::new(col_w, &overlay);
-                (slot, None, None, None, None, edit_btn)
+                (slot, None, None, None, None, None, edit_btn)
             }
             PreparedEditBlockData::Image { media } => {
                 let parent_win = host_cbs
@@ -3116,7 +3345,7 @@ impl LivePreviewBlocksController {
                 attach_single_click_to_edit(&frame, Rc::downgrade(inner), block_id);
                 let overlay = wrap_with_floating_edit_button(&frame, &edit_btn);
                 let slot = LiveBlockSlot::new(col_w, &overlay);
-                (slot, None, None, None, None, edit_btn)
+                (slot, None, None, None, None, None, edit_btn)
             }
             PreparedEditBlockData::Table { media } => {
                 let weak_can = Rc::downgrade(inner);
@@ -3156,16 +3385,14 @@ impl LivePreviewBlocksController {
                 };
                 let card = EditableTableCard::new(block_id, media, col_w, &edit_btn, callbacks);
                 let slot = LiveBlockSlot::new(col_w, card.widget());
-                (slot, None, None, None, Some(card), edit_btn)
+                (slot, None, None, None, None, Some(card), edit_btn)
             }
             PreparedEditBlockData::CodeBlock { code, language } => {
                 let weak_src = Rc::downgrade(inner);
-                let card = build_code_block_card(
+                let card = build_editable_code_block_card(
                     code,
                     language.clone(),
-                    0,
-                    0,
-                    Rc::new(move |_, _| {
+                    Rc::new(move || {
                         if let Some(inner) = weak_src.upgrade() {
                             Self::enter_block_source_inner(&inner, block_id, None);
                         }
@@ -3173,11 +3400,44 @@ impl LivePreviewBlocksController {
                 );
                 edit_btn.remove_css_class("circular");
                 card.prepend_action_button(&edit_btn);
-                // 双击代码卡片任意非按钮区域立即展开源码（保留单击/复制按钮交互）
-                attach_double_click_to_edit(card.widget(), Rc::downgrade(inner), block_id, &edit_btn);
                 card.widget().add_css_class("hortus-live-block-frame");
+
+                let weak_can = Rc::downgrade(inner);
+                let weak_act = Rc::downgrade(inner);
+                let weak_key = Rc::downgrade(inner);
+                let weak_focus = Rc::downgrade(inner);
+                let weak_chg = Rc::downgrade(inner);
+                let callbacks = CodeCardCallbacks {
+                    can_edit: Rc::new(move || {
+                        weak_can
+                            .upgrade()
+                            .and_then(|i| i.view.upgrade())
+                            .is_some_and(|v| v.is_editable())
+                    }),
+                    on_activate: Rc::new(move |bid, char_off| {
+                        if let Some(i) = weak_act.upgrade() {
+                            Self::enter_code_block(&i, bid, char_off);
+                        }
+                    }),
+                    on_key: Rc::new(move |bid, act| {
+                        weak_key
+                            .upgrade()
+                            .is_some_and(|i| Self::handle_code_block_key(&i, bid, act))
+                    }),
+                    on_focus_out: Rc::new(move |bid| {
+                        if let Some(i) = weak_focus.upgrade() {
+                            Self::handle_code_block_focus_out(&i, bid);
+                        }
+                    }),
+                    on_content_changed: Rc::new(move |bid, lines_changed| {
+                        if let Some(i) = weak_chg.upgrade() {
+                            Self::handle_code_block_content_changed(&i, bid, lines_changed);
+                        }
+                    }),
+                };
+                let editor = InlineCodeBlockEditor::attach(block_id, card.clone(), callbacks);
                 let slot = LiveBlockSlot::new(col_w, card.widget());
-                (slot, None, Some(card), None, None, edit_btn)
+                (slot, None, Some(card), Some(editor), None, None, edit_btn)
             }
             PreparedEditBlockData::Embed {
                 target,
@@ -3253,7 +3513,7 @@ impl LivePreviewBlocksController {
                 attach_double_click_to_edit(card.widget(), Rc::downgrade(inner), block_id, &edit_btn);
                 card.widget().add_css_class("hortus-live-block-frame");
                 let slot = LiveBlockSlot::new(col_w, card.widget());
-                (slot, None, None, Some(card), None, edit_btn)
+                (slot, None, None, None, Some(card), None, edit_btn)
             }
         }
     }
@@ -3492,6 +3752,9 @@ impl LivePreviewBlocksController {
         };
         if !view.is_editable() {
             return;
+        }
+        if inner.state.borrow().code_session.is_some() {
+            Self::close_code_editor_inner(inner, true, false);
         }
         let saved_vscroll = inner
             .scrolled
@@ -4091,6 +4354,9 @@ impl LivePreviewBlocksController {
         if !view.is_editable() {
             return;
         }
+        if inner.state.borrow().code_session.is_some() {
+            Self::close_code_editor_inner(inner, true, false);
+        }
         let saved_vscroll = inner
             .scrolled
             .upgrade()
@@ -4381,6 +4647,520 @@ impl LivePreviewBlocksController {
             .active_context_menu
             .as_ref()
             .and_then(glib::WeakRef::upgrade)
+    }
+
+    fn enter_code_block(
+        inner: &Rc<LivePreviewBlocksInner>,
+        block_id: u64,
+        cursor_char_offset: Option<i32>,
+    ) {
+        let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade()) else {
+            return;
+        };
+        if !view.is_editable() {
+            return;
+        }
+        let saved_vscroll = inner
+            .scrolled
+            .upgrade()
+            .map(|s| s.vadjustment().value());
+
+        if inner.state.borrow().table_session.is_some() {
+            Self::close_table_editor_inner(inner, true, false);
+        }
+        let existing_bid = inner
+            .state
+            .borrow()
+            .code_session
+            .as_ref()
+            .map(|s| s.block_id);
+        if let Some(prev_bid) = existing_bid {
+            if prev_bid == block_id {
+                let editor = inner
+                    .state
+                    .borrow()
+                    .blocks
+                    .iter()
+                    .find(|b| b.id == block_id)
+                    .and_then(|b| b.code_editor.clone());
+                if let Some(ed) = editor {
+                    ed.activate(cursor_char_offset);
+                    if let Some(y) = saved_vscroll {
+                        Self::pin_outer_scroll(inner, y);
+                    }
+                }
+                return;
+            }
+            Self::close_code_editor_inner(inner, true, false);
+        }
+
+        let target = {
+            let st = inner.state.borrow();
+            st.blocks
+                .iter()
+                .find(|b| b.id == block_id && b.kind == EditBlockKind::CodeBlock)
+                .and_then(|b| {
+                    b.code_editor
+                        .clone()
+                        .map(|ed| (b.first_line, b.last_line, ed))
+                })
+        };
+        let Some((first_line, last_line, editor)) = target else {
+            return;
+        };
+        let Some((_, _, raw_slice)) = Self::read_buffer_line_slice(&buffer, first_line, last_line)
+        else {
+            return;
+        };
+        let Some(model) = FencedCodeModel::parse(&raw_slice) else {
+            return;
+        };
+        let synced_body = editor.current_code();
+
+        {
+            let mut st = inner.state.borrow_mut();
+            if let Some(src) = st.code_focus_out_source.take() {
+                src.remove();
+            }
+            if let Some(src) = st.code_idle_sync_source.take() {
+                src.remove();
+            }
+            st.code_session = Some(ActiveCodeSession {
+                block_id,
+                first_line,
+                last_line,
+                model,
+                synced_body,
+            });
+        }
+        editor.activate(cursor_char_offset);
+        if let Some(y) = saved_vscroll {
+            Self::pin_outer_scroll(inner, y);
+        }
+    }
+
+    fn writeback_active_code_if_changed(inner: &Rc<LivePreviewBlocksInner>) -> bool {
+        let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade()) else {
+            return false;
+        };
+        if !view.is_editable() {
+            return false;
+        }
+        let draft_info = {
+            let st = inner.state.borrow();
+            let Some(sess) = st.code_session.as_ref() else {
+                return false;
+            };
+            let Some(ed) = st
+                .blocks
+                .iter()
+                .find(|b| b.id == sess.block_id)
+                .and_then(|b| b.code_editor.clone())
+            else {
+                return false;
+            };
+            let current = ed.current_code();
+            if current == sess.synced_body {
+                return false;
+            }
+            (sess.block_id, sess.first_line, sess.last_line, current)
+        };
+        let (block_id, first_line, last_line, new_body) = draft_info;
+
+        let serialized = {
+            let mut st = inner.state.borrow_mut();
+            let Some(sess) = st.code_session.as_mut() else {
+                return false;
+            };
+            if sess.block_id != block_id {
+                return false;
+            }
+            let _ = sess.model.set_body(&new_body);
+            sess.model.serialize()
+        };
+        if serialized.is_empty() {
+            return false;
+        }
+        let Some((_, _, old_slice)) =
+            Self::read_buffer_line_slice(&buffer, first_line, last_line)
+        else {
+            return false;
+        };
+        if serialized == old_slice {
+            if let Some(ref mut sess) = inner.state.borrow_mut().code_session
+                && sess.block_id == block_id
+            {
+                sess.synced_body = new_body;
+            }
+            return false;
+        }
+
+        let saved_vscroll = inner
+            .scrolled
+            .upgrade()
+            .map(|s| s.vadjustment().value());
+        let old_line_count = last_line - first_line + 1;
+        let new_line_count = serialized.bytes().filter(|&b| b == b'\n').count() + 1;
+        let line_count_changed = new_line_count != old_line_count;
+
+        let old_pad_px = {
+            let mut st = inner.state.borrow_mut();
+            st.writing_code_block_id = Some(block_id);
+            let old_pad = st
+                .blocks
+                .iter()
+                .find(|b| b.id == block_id)
+                .and_then(|b| b.applied_pad_px);
+            if line_count_changed
+                && let Some(px) = old_pad
+                && let Some(tag) = st.pad_tags.get(&px).cloned()
+            {
+                apply_or_remove_tag_on_lines(&buffer, &tag, first_line, last_line, false);
+                if let Some(blk) = st.blocks.iter_mut().find(|b| b.id == block_id) {
+                    blk.applied_pad_px = None;
+                }
+            }
+            old_pad
+        };
+
+        seal_gtk_undo_group(&buffer);
+        let Some((mut range_start, mut range_end, _)) =
+            Self::read_buffer_line_slice(&buffer, first_line, last_line)
+        else {
+            inner.state.borrow_mut().writing_code_block_id = None;
+            return false;
+        };
+        buffer.begin_user_action();
+        buffer.delete(&mut range_start, &mut range_end);
+        buffer.insert(&mut range_start, &serialized);
+        buffer.end_user_action();
+
+        let new_last_line = first_line + new_line_count - 1;
+        let hidden = inner.live_hidden.upgrade();
+        let masked = inner.live_masked.upgrade();
+        let mut need_reposition = line_count_changed;
+        {
+            let mut st = inner.state.borrow_mut();
+            st.writing_code_block_id = None;
+            if let Some(ref mut sess) = st.code_session
+                && sess.block_id == block_id
+            {
+                sess.last_line = new_last_line;
+                sess.synced_body = new_body;
+            }
+            let collapsed_tag =
+                get_or_create_collapsed_line_tag(&buffer, &mut st.collapsed_line_tag);
+            Self::apply_fold_tags_on_range(
+                &buffer,
+                hidden.as_ref(),
+                masked.as_ref(),
+                &collapsed_tag,
+                first_line,
+                new_last_line,
+            );
+            if !line_count_changed
+                && let Some(px) = old_pad_px
+                && let Some(pad_tag) = st.pad_tags.get(&px).cloned()
+            {
+                apply_or_remove_tag_on_lines(
+                    &buffer,
+                    &pad_tag,
+                    new_last_line,
+                    new_last_line,
+                    true,
+                );
+            }
+            let col_w = st.last_col_w.max(MIN_COLUMN_WIDTH_PX);
+            if let Some(blk) = st.blocks.iter_mut().find(|b| b.id == block_id) {
+                blk.last_line = new_last_line;
+                blk.folded = true;
+                let measured_h = blk.slot.measure_full_height(col_w);
+                if (measured_h - blk.last_size.1).abs() > 1 {
+                    need_reposition = true;
+                }
+            }
+        }
+
+        if need_reposition {
+            Self::reposition_all_inner(inner);
+        }
+        if let Some(y) = saved_vscroll {
+            Self::pin_outer_scroll(inner, y);
+        }
+        true
+    }
+
+    fn close_code_editor_inner(
+        inner: &Rc<LivePreviewBlocksInner>,
+        commit_draft: bool,
+        return_focus_to_edit_view: bool,
+    ) {
+        if inner.state.borrow().code_session.is_none() {
+            return;
+        }
+        let saved_vscroll = inner
+            .scrolled
+            .upgrade()
+            .map(|s| s.vadjustment().value());
+
+        if commit_draft {
+            Self::writeback_active_code_if_changed(inner);
+        }
+
+        let editor = {
+            let mut st = inner.state.borrow_mut();
+            if let Some(src) = st.code_focus_out_source.take() {
+                src.remove();
+            }
+            if let Some(src) = st.code_idle_sync_source.take() {
+                src.remove();
+            }
+            let sess = st.code_session.take();
+            sess.and_then(|s| {
+                st.blocks
+                    .iter()
+                    .find(|b| b.id == s.block_id)
+                    .and_then(|b| b.code_editor.clone())
+            })
+        };
+
+        if let Some(ed) = editor {
+            ed.deactivate();
+        }
+
+        if return_focus_to_edit_view
+            && let Some(view) = inner.view.upgrade()
+        {
+            view.grab_focus();
+            if let Some(y) = saved_vscroll {
+                Self::pin_outer_scroll(inner, y);
+            }
+        }
+    }
+
+    fn handle_code_block_key(
+        inner: &Rc<LivePreviewBlocksInner>,
+        block_id: u64,
+        action: CodeBlockKeyAction,
+    ) -> bool {
+        match action {
+            CodeBlockKeyAction::Escape => {
+                Self::close_code_editor_inner(inner, true, true);
+                true
+            }
+            CodeBlockKeyAction::UndoExternal => {
+                Self::close_code_editor_inner(inner, false, true);
+                if let Some(buffer) = inner.buffer.upgrade()
+                    && buffer.can_undo()
+                {
+                    buffer.undo();
+                }
+                true
+            }
+            CodeBlockKeyAction::RedoExternal => {
+                Self::close_code_editor_inner(inner, false, true);
+                if let Some(buffer) = inner.buffer.upgrade()
+                    && buffer.can_redo()
+                {
+                    buffer.redo();
+                }
+                true
+            }
+            CodeBlockKeyAction::UpEdge => {
+                let (first_line, last_line) = {
+                    let st = inner.state.borrow();
+                    let Some(sess) = st.code_session.as_ref() else {
+                        return false;
+                    };
+                    if sess.block_id != block_id {
+                        return false;
+                    }
+                    (sess.first_line, sess.last_line)
+                };
+                if first_line == 0 {
+                    return false;
+                }
+                Self::writeback_active_code_if_changed(inner);
+                let final_last = inner
+                    .state
+                    .borrow()
+                    .code_session
+                    .as_ref()
+                    .map_or(last_line, |s| s.last_line);
+                Self::close_code_editor_inner(inner, false, false);
+                Self::place_cursor_outside_table(inner, true, first_line, final_last);
+                true
+            }
+            CodeBlockKeyAction::DownEdge => {
+                let (first_line, last_line) = {
+                    let st = inner.state.borrow();
+                    let Some(sess) = st.code_session.as_ref() else {
+                        return false;
+                    };
+                    if sess.block_id != block_id {
+                        return false;
+                    }
+                    (sess.first_line, sess.last_line)
+                };
+                Self::writeback_active_code_if_changed(inner);
+                let final_last = inner
+                    .state
+                    .borrow()
+                    .code_session
+                    .as_ref()
+                    .map_or(last_line, |s| s.last_line);
+                let total_lines = inner
+                    .buffer
+                    .upgrade()
+                    .map_or(0, |b| b.line_count().max(1) as usize);
+                if final_last + 1 >= total_lines {
+                    return false;
+                }
+                Self::close_code_editor_inner(inner, false, false);
+                Self::place_cursor_outside_table(inner, false, first_line, final_last);
+                true
+            }
+        }
+    }
+
+    fn handle_code_block_focus_out(inner: &Rc<LivePreviewBlocksInner>, block_id: u64) {
+        let mut st = inner.state.borrow_mut();
+        if let Some(old) = st.code_focus_out_source.take() {
+            old.remove();
+        }
+        let weak = Rc::downgrade(inner);
+        let src = glib::idle_add_local_once(move || {
+            let Some(inner) = weak.upgrade() else { return };
+            let should_close = {
+                let mut st = inner.state.borrow_mut();
+                st.code_focus_out_source = None;
+                let Some(sess) = st.code_session.as_ref() else {
+                    return;
+                };
+                if sess.block_id != block_id {
+                    return;
+                }
+                let editor = st
+                    .blocks
+                    .iter()
+                    .find(|b| b.id == block_id)
+                    .and_then(|b| b.code_editor.clone());
+                let focus_widget = inner
+                    .view
+                    .upgrade()
+                    .and_then(|v| v.root())
+                    .and_then(|r| r.focus());
+                let inside_card = focus_widget
+                    .as_ref()
+                    .is_some_and(|w| editor.as_ref().is_some_and(|e| e.contains_widget(w)));
+                !inside_card
+            };
+            if should_close {
+                Self::close_code_editor_inner(&inner, true, false);
+            }
+        });
+        st.code_focus_out_source = Some(src);
+    }
+
+    fn handle_code_block_content_changed(
+        inner: &Rc<LivePreviewBlocksInner>,
+        block_id: u64,
+        line_count_changed: bool,
+    ) {
+        if line_count_changed {
+            Self::schedule_reposition_inner(inner);
+        }
+        Self::schedule_code_idle_sync(inner, block_id);
+    }
+
+    fn schedule_code_idle_sync(inner: &Rc<LivePreviewBlocksInner>, block_id: u64) {
+        let mut st = inner.state.borrow_mut();
+        if let Some(old) = st.code_idle_sync_source.take() {
+            old.remove();
+        }
+        let weak = Rc::downgrade(inner);
+        let src = glib::timeout_add_local_once(
+            Duration::from_millis(CODE_IDLE_SYNC_DEBOUNCE_MS),
+            move || {
+                let Some(inner) = weak.upgrade() else { return };
+                let can_flush = {
+                    let mut st = inner.state.borrow_mut();
+                    st.code_idle_sync_source = None;
+                    let Some(sess) = st.code_session.as_ref() else {
+                        return;
+                    };
+                    if sess.block_id != block_id {
+                        return;
+                    }
+                    let preedit = st
+                        .blocks
+                        .iter()
+                        .find(|b| b.id == block_id)
+                        .and_then(|b| b.code_editor.as_ref())
+                        .is_some_and(InlineCodeBlockEditor::is_preedit_active);
+                    !preedit
+                };
+                if can_flush {
+                    Self::writeback_active_code_if_changed(&inner);
+                }
+            },
+        );
+        st.code_idle_sync_source = Some(src);
+    }
+
+    /// 供自动化场景与测试直接按代码块索引原位激活代码卡片编辑。
+    #[cfg(any(test, feature = "automation"))]
+    pub fn activate_code_block_by_index(
+        &self,
+        code_index: usize,
+        cursor_char_offset: Option<i32>,
+    ) -> bool {
+        let block_id = self
+            .inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .filter(|b| b.kind == EditBlockKind::CodeBlock)
+            .nth(code_index)
+            .map(|b| b.id);
+        let Some(bid) = block_id else {
+            return false;
+        };
+        Self::enter_code_block(&self.inner, bid, cursor_char_offset);
+        self.is_code_editing()
+    }
+
+    #[cfg(any(test, feature = "automation"))]
+    pub fn active_code_text_view(&self) -> Option<gtk4::TextView> {
+        let st = self.inner.state.borrow();
+        let sess = st.code_session.as_ref()?;
+        st.blocks
+            .iter()
+            .find(|b| b.id == sess.block_id)
+            .and_then(|b| b.code_card.as_ref())
+            .map(|c| c.text_view().clone())
+    }
+
+    #[cfg(test)]
+    pub fn code_editors(&self) -> Vec<InlineCodeBlockEditor> {
+        self.inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .filter_map(|b| b.code_editor.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn active_code_editor(&self) -> Option<InlineCodeBlockEditor> {
+        let st = self.inner.state.borrow();
+        let sess = st.code_session.as_ref()?;
+        st.blocks
+            .iter()
+            .find(|b| b.id == sess.block_id)
+            .and_then(|b| b.code_editor.clone())
     }
 }
 

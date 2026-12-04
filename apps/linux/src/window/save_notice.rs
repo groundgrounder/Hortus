@@ -188,6 +188,16 @@ impl WindowInner {
     }
 
     pub fn request_save(self: &Rc<Self>, path: &str, choice: SaveChoice, announce: bool) {
+        let active_inline_blocks = {
+            let st = self.state.borrow();
+            st.tabs
+                .get(path)
+                .filter(|t| t.editing && t.live_preview_blocks.is_inline_editing())
+                .map(|t| t.live_preview_blocks.clone())
+        };
+        if let Some(blk) = active_inline_blocks {
+            blk.flush_active_inline_editors();
+        }
         let (tab_id, vault_open_gen, session, edit_state, vault_root) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
@@ -394,6 +404,16 @@ impl WindowInner {
         if self.state.borrow_mut().force_close.remove(&path) {
             self.tab_view.close_page_finish(&page, true);
             return;
+        }
+        let active_inline_blocks = {
+            let st = self.state.borrow();
+            st.tabs
+                .get(&path)
+                .filter(|t| t.editing && t.live_preview_blocks.is_inline_editing())
+                .map(|t| t.live_preview_blocks.clone())
+        };
+        if let Some(blk) = active_inline_blocks {
+            blk.commit_and_close_inline_editors(false);
         }
         let (tab_id, vault_open_gen, session, edit_state, edit_view, tab_vault_root) = {
             let st = self.state.borrow();

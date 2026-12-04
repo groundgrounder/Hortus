@@ -2141,6 +2141,66 @@ pub fn apply_code_tag_table_theme(table: &gtk4::TextTagTable, ctx: ThemeContext)
     set_bg("find_current", &base.find_current_bg);
 }
 
+/// 供代码卡片（初始化与编辑态实时词法刷新）共享的零副作用语法着色函数：
+/// 仅增删 `syn_*` 标签，绝不触碰 `find_match`/`find_current` 与缓冲区原生撤销栈。
+pub fn apply_code_syntax_highlighting(buffer: &gtk4::TextBuffer, language: Option<&str>) {
+    const SYN_TAGS: [&str; 8] = [
+        "syn_plain",
+        "syn_keyword",
+        "syn_string",
+        "syn_comment",
+        "syn_number",
+        "syn_type",
+        "syn_function",
+        "syn_attribute",
+    ];
+    let full_start = buffer.start_iter();
+    let full_end = buffer.end_iter();
+    let table = buffer.tag_table();
+    for name in SYN_TAGS {
+        if let Some(tag) = table.lookup(name) {
+            buffer.remove_tag(&tag, &full_start, &full_end);
+        }
+    }
+    buffer.apply_tag_by_name("syn_plain", &full_start, &full_end);
+
+    let code = buffer.text(&full_start, &full_end, false).to_string();
+    let spans = highlight_code(&code, language);
+    let max_chars = buffer.char_count();
+    for span in spans {
+        let cs = span.char_start.clamp(0, max_chars);
+        let ce = span.char_end.clamp(0, max_chars);
+        if cs < ce {
+            let s_it = buffer.iter_at_offset(cs);
+            let e_it = buffer.iter_at_offset(ce);
+            buffer.apply_tag_by_name(span.kind.tag_name(), &s_it, &e_it);
+        }
+    }
+}
+
+/// 仅清空语法高亮标签并应用基础正文色（用于超大代码块防卡顿降级路径）。
+pub fn apply_code_plain_only(buffer: &gtk4::TextBuffer) {
+    const SYN_TAGS: [&str; 8] = [
+        "syn_plain",
+        "syn_keyword",
+        "syn_string",
+        "syn_comment",
+        "syn_number",
+        "syn_type",
+        "syn_function",
+        "syn_attribute",
+    ];
+    let full_start = buffer.start_iter();
+    let full_end = buffer.end_iter();
+    let table = buffer.tag_table();
+    for name in SYN_TAGS {
+        if let Some(tag) = table.lookup(name) {
+            buffer.remove_tag(&tag, &full_start, &full_end);
+        }
+    }
+    buffer.apply_tag_by_name("syn_plain", &full_start, &full_end);
+}
+
 /// 阅读态与编辑态共享原生代码块卡片句柄：保留只读 `GtkTextView` 交互、`FindBar` 查找、编辑按钮挂载与主题实时刷新。
 #[derive(Clone)]
 pub struct CodeBlockCard {
@@ -2152,7 +2212,6 @@ pub struct CodeBlockCard {
     has_header: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     hscroll: gtk4::ScrolledWindow,
-    #[cfg_attr(not(test), allow(dead_code))]
     language: Option<String>,
 }
 
@@ -2169,10 +2228,8 @@ impl CodeBlockCard {
         &self.buffer
     }
 
-    pub fn code_text(&self) -> String {
-        self.buffer
-            .text(&self.buffer.start_iter(), &self.buffer.end_iter(), false)
-            .to_string()
+    pub fn tools_box(&self) -> &gtk4::Box {
+        &self.tools_box
     }
 
     #[cfg(test)]
@@ -2180,9 +2237,23 @@ impl CodeBlockCard {
         &self.hscroll
     }
 
-    #[cfg(test)]
     pub fn language(&self) -> Option<&str> {
         self.language.as_deref()
+    }
+
+    pub fn contains_widget(&self, widget: &gtk4::Widget) -> bool {
+        widget == &self.root || widget.is_ancestor(&self.root)
+    }
+
+    pub fn code_text(&self) -> String {
+        self.buffer
+            .text(&self.buffer.start_iter(), &self.buffer.end_iter(), false)
+            .to_string()
+    }
+
+    /// 原地重刷全部词法高亮标签（不干扰缓冲区原生撤销栈）。
+    pub fn rehighlight(&self) {
+        apply_code_syntax_highlighting(&self.buffer, self.language.as_deref());
     }
 
     /// 在右上角工具区（有语言顶栏时位于复制按钮左侧，无顶栏时置于轻量悬浮胶囊内）前置附加动作按钮（如编辑态“编辑源码”铅笔钮）。
@@ -2269,7 +2340,7 @@ fn attach_double_click_open_source(
     target.add_controller(click);
 }
 
-/// 构造阅读态独立原生代码块卡片。
+/// 构造阅读态独立原生代码块卡片（只读，双击卡片任意非按钮区进入编辑源码）。
 pub fn build_code_block_card(
     code: &str,
     language: Option<String>,
@@ -2277,26 +2348,48 @@ pub fn build_code_block_card(
     source_byte_end: u64,
     on_open_source: Rc<dyn Fn(u64, u64)>,
 ) -> CodeBlockCard {
+    build_code_block_card_inner(
+        code,
+        language,
+        source_byte_start,
+        source_byte_end,
+        Some(on_open_source),
+        true,
+    )
+}
+
+/// 构造编辑态原位可编辑代码块卡片：保留完全一致的视觉外壳、顶栏与语法高亮，
+/// 仅在顶栏语言区支持双击展开原始围栏 Markdown，代码正文区保留双击选词与单击原位编辑。
+pub fn build_editable_code_block_card(
+    code: &str,
+    language: Option<String>,
+    on_open_source: Rc<dyn Fn()>,
+) -> CodeBlockCard {
+    build_code_block_card_inner(
+        code,
+        language,
+        0,
+        0,
+        Some(Rc::new(move |_, _| on_open_source())),
+        false,
+    )
+}
+
+fn build_code_block_card_inner(
+    code: &str,
+    language: Option<String>,
+    source_byte_start: u64,
+    source_byte_end: u64,
+    on_open_source: Option<Rc<dyn Fn(u64, u64)>>,
+    double_click_body_opens_source: bool,
+) -> CodeBlockCard {
     let ctx = ThemeContext::current();
     let table = create_code_tag_table(ctx);
     let buffer = gtk4::TextBuffer::new(Some(&table));
+    buffer.set_enable_undo(false);
     buffer.set_text(code);
-
-    let full_start = buffer.start_iter();
-    let full_end = buffer.end_iter();
-    buffer.apply_tag_by_name("syn_plain", &full_start, &full_end);
-
-    let spans = highlight_code(code, language.as_deref());
-    let max_chars = buffer.char_count();
-    for span in spans {
-        let cs = span.char_start.clamp(0, max_chars);
-        let ce = span.char_end.clamp(0, max_chars);
-        if cs < ce {
-            let s_it = buffer.iter_at_offset(cs);
-            let e_it = buffer.iter_at_offset(ce);
-            buffer.apply_tag_by_name(span.kind.tag_name(), &s_it, &e_it);
-        }
-    }
+    apply_code_syntax_highlighting(&buffer, language.as_deref());
+    buffer.set_enable_undo(true);
 
     let has_header = language.as_deref().is_some_and(|l| !l.trim().is_empty());
     let text_view = gtk4::TextView::builder()
@@ -2357,12 +2450,22 @@ pub fn build_code_block_card(
         tools_box.append(&copy_btn);
         header.append(&lang_lbl);
         header.append(&tools_box);
-        attach_double_click_open_source(
-            &header,
-            source_byte_start,
-            source_byte_end,
-            Rc::clone(&on_open_source),
-        );
+        if let Some(ref cb) = on_open_source {
+            attach_double_click_open_source(
+                &lang_lbl,
+                source_byte_start,
+                source_byte_end,
+                Rc::clone(cb),
+            );
+            if double_click_body_opens_source {
+                attach_double_click_open_source(
+                    &header,
+                    source_byte_start,
+                    source_byte_end,
+                    Rc::clone(cb),
+                );
+            }
+        }
         card.append(&header);
         card.append(&hscroll);
     } else {
@@ -2380,7 +2483,9 @@ pub fn build_code_block_card(
         card.append(&overlay);
     }
 
-    attach_double_click_open_source(&card, source_byte_start, source_byte_end, on_open_source);
+    if double_click_body_opens_source && let Some(cb) = on_open_source {
+        attach_double_click_open_source(&card, source_byte_start, source_byte_end, cb);
+    }
 
     CodeBlockCard {
         root: card.upcast(),

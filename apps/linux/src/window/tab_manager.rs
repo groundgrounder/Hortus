@@ -708,12 +708,12 @@ impl WindowInner {
             .values()
             .filter(|t| {
                 active_path.as_deref() != Some(t.path.as_str())
-                    && t.live_preview_blocks.is_table_editing()
+                    && t.live_preview_blocks.is_inline_editing()
             })
             .map(|t| t.live_preview_blocks.clone())
             .collect();
         for blk in inactive_blocks {
-            blk.commit_and_close_table_editor(false);
+            blk.commit_and_close_inline_editors(false);
         }
         let Some(path) = active_path else {
             self.edit_badge.set_visible(false);
