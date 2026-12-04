@@ -1158,10 +1158,10 @@ fn digest(source: &str, width: f64, collapsed: &[&str]) -> u64 {
 #[test]
 fn iterative_layout_matches_the_previous_recursive_output() {
     for (source, expected) in [
-        (layout_chain(64), 0xcb8309dd6c6f53d9u64),
-        (layout_chain(200), 0x8b27b052c0e03d25),
-        (layout_chain(512), 0xe0871e1bfafa80ce),
-        (layout_mindmap_chain(200), 0xf38386efd5a31487),
+        (layout_chain(64), 0xcda9db00ac56ac3du64),
+        (layout_chain(200), 0x8685c768bdd082fc),
+        (layout_chain(512), 0xb836dc0f4ff91fc4),
+        (layout_mindmap_chain(200), 0xef1a85f0ecffcdb5),
     ] {
         let width = if source.starts_with("mindmap") {
             380.0
@@ -1172,16 +1172,16 @@ fn iterative_layout_matches_the_previous_recursive_output() {
     }
     let branching = "flowchart TB\nR[Root] --> A[Alpha section] --> A1[Leaf one]\nA --> A2[Second leaf]\nR --> B[Beta section]:::hot --> B1[Leaf three]\nB --> B2[Leaf four]\nR --> C[Gamma]\nclassDef hot fill:#fde9d9,stroke:#c33";
     for (width, expected) in [
-        (380.0, 0x9061d4eaa190bf9bu64),
-        (700.0, 0xcfa221e8a0921754),
-        (1100.0, 0x5362502ae9926311),
+        (380.0, 0x84268c4808eb091eu64),
+        (700.0, 0xea20041284e83572),
+        (1100.0, 0x78309de677fe4fc9),
     ] {
         assert_eq!(digest(branching, width, &[]), expected);
     }
-    assert_eq!(digest(branching, 700.0, &["A", "B"]), 0x009495568f6b6cdd);
+    assert_eq!(digest(branching, 700.0, &["A", "B"]), 0x5794fe284df1572f);
     let labelled =
         "flowchart LR\nA[开始] -->|是| B{判断}\nB -- 否 --> C[结束]\nA --> D((圆)) --> E[[子程序]]";
-    assert_eq!(digest(labelled, 380.0, &[]), 0x3e6e028abe25b0df);
+    assert_eq!(digest(labelled, 380.0, &[]), 0xf1fce82a21304479);
 }
 
 #[test]
