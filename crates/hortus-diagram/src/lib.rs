@@ -25,6 +25,7 @@ mod state_parser;
 mod svg;
 mod syntax;
 mod text;
+pub mod theme;
 mod uml;
 mod uml_parser;
 mod wikilink;
@@ -63,3 +64,4 @@ pub use state::{
 };
 pub use state_layout::layout_state;
 pub use state_parser::is_state_diagram;
+pub use theme::{Accent, BadgeStyle, CardStyle, DiagramTheme};
