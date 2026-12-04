@@ -610,7 +610,7 @@ impl LivePreviewBlocksController {
         st.table_session.is_some() || st.code_session.is_some()
     }
 
-    /// 统一提交并退出所有活动块级原位编辑器（用于切标签、切阅读态、外部对齐等生命周期节点）。
+    /// 统一提交并退出所有活动块级原位编辑器（用于切标签、切阅读态、外部对齐等切换时机）。
     pub fn commit_and_close_inline_editors(&self, return_focus_to_edit_view: bool) {
         Self::close_table_editor_inner(&self.inner, true, return_focus_to_edit_view);
         Self::close_code_editor_inner(&self.inner, true, return_focus_to_edit_view);

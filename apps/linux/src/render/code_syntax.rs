@@ -1398,7 +1398,7 @@ fn consume_rust_tick(s: &mut Scanner<'_>) -> Option<SyntaxKind> {
                 s.bump();
                 Some(SyntaxKind::String)
             } else if is_ident_start(c) {
-                // 生命周期 `'a` / `'static`
+                // Rust lifetime 标注 `'a` / `'static`
                 s.bump();
                 while let Some(ch) = s.peek() {
                     if is_ident_continue(ch) {

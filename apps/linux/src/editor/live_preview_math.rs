@@ -165,7 +165,7 @@ pub fn extract_edit_inline_math_from_reading(
     collect_edit_inline_math(&prepared.source_text, &prepared.math)
 }
 
-/// 后台工作线程专用入口：独立准备编辑态行内公式（无 `$` 或 `.mmd` 立即返回空）。
+/// 后台异步入口：单独构建编辑态行内公式（不含 `$` 或为 `.mmd` 时直接返回空列表）。
 #[cfg(test)]
 pub fn prepare_edit_inline_math_bg(
     session: &DocumentSession,
