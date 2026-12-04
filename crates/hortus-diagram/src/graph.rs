@@ -132,6 +132,10 @@ pub enum Diagram {
     State(crate::StateDiagram),
     Class(crate::ClassDiagram),
     Er(crate::ErDiagram),
+    Pie(crate::PieDiagram),
+    Timeline(crate::TimelineDiagram),
+    Quadrant(crate::QuadrantDiagram),
+    Gantt(crate::GanttDiagram),
 }
 
 impl Graph {

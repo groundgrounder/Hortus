@@ -83,6 +83,10 @@ impl Scene {
             "state" => "Mermaid state diagram",
             "class" => "Mermaid class diagram",
             "er" => "Mermaid entity-relationship diagram",
+            "pie" => "Mermaid pie chart",
+            "timeline" => "Mermaid timeline",
+            "quadrant" => "Mermaid quadrant chart",
+            "gantt" => "Mermaid gantt chart",
             _ => "Mermaid diagram",
         };
         let mut output = format!(

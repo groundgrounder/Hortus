@@ -1,4 +1,4 @@
-//! 6 大 Mermaid 图型共用的统一视觉设计系统（极简现代技术文档风）。
+//! 10 大 Mermaid 图型共用的统一视觉设计系统（极简现代技术文档风）。
 //!
 //! 所有图型共享同一套画布表面、卡片边界与微浮层次、连线度量、
 //! 6 色协调 OKLCH 点缀色序及浅/深双主题独立对比度调校。
@@ -88,7 +88,7 @@ pub struct BadgeStyle {
     pub text: Color,
 }
 
-/// 跨 6 大图型的单一权威设计令牌。
+/// 跨 10 大图型的单一权威设计令牌。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DiagramTheme {
     pub theme: Theme,
@@ -724,6 +724,155 @@ impl DiagramTheme {
     pub fn push_badge(primitives: &mut Vec<Primitive>, rect: Rect, radius: f64, style: BadgeStyle) {
         let radius = radius.min(rect.width / 2.0).min(rect.height / 2.0);
         push_bordered_pill(primitives, rect, radius, style.fill, style.border, 0.8);
+    }
+
+    /// 图表系列协调强调色（用于 `pie` 扇区、`quadrantChart` 数据点等）。
+    /// 前 6 项直接取 `ACCENT_HUES`，超出 6 项平滑步进色相与明度，避免撞色。
+    pub fn chart_series_color(self, index: usize) -> Color {
+        let base_idx = index % ACCENT_HUES.len();
+        let cycle = index / ACCENT_HUES.len();
+        let base_hue = ACCENT_HUES[base_idx];
+        let hue = (base_hue + (cycle as f64) * 23.0).rem_euclid(360.0);
+        let warm = (hue - 66.0).abs().min(360.0 - (hue - 66.0).abs()) < 26.0;
+        let base_l: f64 = if self.dark {
+            if warm { 0.72 } else { 0.66 }
+        } else if warm {
+            0.68
+        } else {
+            0.54
+        };
+        let step_l = match cycle % 3 {
+            0 => 0.0,
+            1 => {
+                if self.dark {
+                    -0.09
+                } else {
+                    0.09
+                }
+            }
+            _ => {
+                if self.dark {
+                    0.08
+                } else {
+                    -0.08
+                }
+            }
+        };
+        let l = (base_l + step_l).clamp(0.45, 0.79);
+        let c = if self.dark { 0.118 } else { 0.128 };
+        Color::oklch(l, c, hue)
+    }
+
+    /// 四象限极克制低饱和微底色：0=Q1(右上淡翠绿)、1=Q2(左上淡蓝)、2=Q3(左下淡中性灰)、3=Q4(右下淡琥珀)。
+    pub fn quadrant_fill(self, quadrant_index: usize) -> Color {
+        match quadrant_index {
+            0 => Color::oklch(
+                if self.dark { 0.228 } else { 0.968 },
+                if self.dark { 0.022 } else { 0.016 },
+                Accent::Emerald.hue(),
+            ),
+            1 => Color::oklch(
+                if self.dark { 0.230 } else { 0.968 },
+                if self.dark { 0.024 } else { 0.018 },
+                Accent::Blue.hue(),
+            ),
+            2 => Color::oklch(
+                if self.dark { 0.214 } else { 0.966 },
+                if self.dark { 0.008 } else { 0.005 },
+                255.0,
+            ),
+            _ => Color::oklch(
+                if self.dark { 0.232 } else { 0.972 },
+                if self.dark { 0.022 } else { 0.018 },
+                Accent::Amber.hue(),
+            ),
+        }
+    }
+
+    /// 甘特图任务条配色（返回 `(fill, stroke, text)`），清晰区分 `crit` / `active` / `done` / `default`。
+    pub fn gantt_bar_colors(
+        self,
+        accent: Accent,
+        active: bool,
+        done: bool,
+        crit: bool,
+    ) -> (Color, Color, Color) {
+        let (fill, stroke) = if crit && done {
+            (
+                Color::oklch(
+                    if self.dark { 0.34 } else { 0.84 },
+                    if self.dark { 0.058 } else { 0.055 },
+                    Accent::Rose.hue(),
+                ),
+                Color::oklch(
+                    if self.dark { 0.50 } else { 0.68 },
+                    0.08,
+                    Accent::Rose.hue(),
+                ),
+            )
+        } else if crit {
+            (
+                Color::oklch(
+                    if self.dark { 0.61 } else { 0.54 },
+                    if self.dark { 0.145 } else { 0.165 },
+                    Accent::Rose.hue(),
+                ),
+                Color::oklch(
+                    if self.dark { 0.72 } else { 0.45 },
+                    if self.dark { 0.14 } else { 0.16 },
+                    Accent::Rose.hue(),
+                ),
+            )
+        } else if active {
+            (
+                Color::oklch(
+                    if self.dark { 0.63 } else { 0.56 },
+                    if self.dark { 0.135 } else { 0.145 },
+                    Accent::Blue.hue(),
+                ),
+                Color::oklch(
+                    if self.dark { 0.74 } else { 0.47 },
+                    if self.dark { 0.13 } else { 0.14 },
+                    Accent::Blue.hue(),
+                ),
+            )
+        } else if done {
+            (
+                Color::oklch(
+                    if self.dark { 0.32 } else { 0.875 },
+                    if self.dark { 0.014 } else { 0.012 },
+                    255.0,
+                ),
+                Color::oklch(
+                    if self.dark { 0.44 } else { 0.76 },
+                    if self.dark { 0.018 } else { 0.016 },
+                    255.0,
+                ),
+            )
+        } else {
+            let hue = accent.hue();
+            let warm = accent == Accent::Amber;
+            (
+                Color::oklch(
+                    if self.dark {
+                        if warm { 0.69 } else { 0.62 }
+                    } else if warm {
+                        0.68
+                    } else {
+                        0.60
+                    },
+                    if self.dark { 0.105 } else { 0.115 },
+                    hue,
+                ),
+                Color::oklch(
+                    if self.dark { 0.74 } else { 0.51 },
+                    if self.dark { 0.105 } else { 0.115 },
+                    hue,
+                ),
+            )
+        };
+        let text = self.contrast_text(fill);
+        (fill, stroke, text)
     }
 }
 

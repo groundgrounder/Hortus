@@ -196,6 +196,16 @@ mod tests {
                 crate::layout_class(&class, &options, &mut fonts).unwrap()
             }
             crate::Diagram::Er(er) => crate::layout_er(&er, &options, &mut fonts).unwrap(),
+            crate::Diagram::Pie(pie) => crate::layout_pie(&pie, &options, &mut fonts).unwrap(),
+            crate::Diagram::Timeline(timeline) => {
+                crate::layout_timeline(&timeline, &options, &mut fonts).unwrap()
+            }
+            crate::Diagram::Quadrant(quadrant) => {
+                crate::layout_quadrant(&quadrant, &options, &mut fonts).unwrap()
+            }
+            crate::Diagram::Gantt(gantt) => {
+                crate::layout_gantt(&gantt, &options, &mut fonts).unwrap()
+            }
         }
     }
 

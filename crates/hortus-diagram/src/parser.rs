@@ -336,6 +336,18 @@ fn parse_diagram_relative(source: &str) -> Result<Diagram, DiagramError> {
     if crate::state_parser::is_state_diagram(source) {
         return crate::state_parser::parse(source).map(Diagram::State);
     }
+    if crate::pie::is_pie_diagram(source) {
+        return crate::pie::parse(source).map(Diagram::Pie);
+    }
+    if crate::timeline::is_timeline_diagram(source) {
+        return crate::timeline::parse(source).map(Diagram::Timeline);
+    }
+    if crate::quadrant::is_quadrant_diagram(source) {
+        return crate::quadrant::parse(source).map(Diagram::Quadrant);
+    }
+    if crate::gantt::is_gantt_diagram(source) {
+        return crate::gantt::parse(source).map(Diagram::Gantt);
+    }
     if first.split_whitespace().next() == Some("sequenceDiagram") {
         return crate::sequence::parse_sequence(source).map(Diagram::Sequence);
     }
@@ -393,6 +405,10 @@ impl Diagram {
             Self::State(state) => state.map_ranges(map),
             Self::Class(class) => class.map_ranges(map),
             Self::Er(er) => er.map_ranges(map),
+            Self::Pie(pie) => pie.map_ranges(map),
+            Self::Timeline(timeline) => timeline.map_ranges(map),
+            Self::Quadrant(quadrant) => quadrant.map_ranges(map),
+            Self::Gantt(gantt) => gantt.map_ranges(map),
         }
     }
 }

@@ -7,6 +7,8 @@ mod er;
 mod er_layout;
 mod er_parser;
 mod font;
+mod gantt;
+mod gantt_layout;
 mod geometry;
 mod graph;
 mod graph_layout;
@@ -15,6 +17,10 @@ mod graph_router;
 mod graph_state;
 mod layout;
 mod parser;
+mod pie;
+mod pie_layout;
+mod quadrant;
+mod quadrant_layout;
 mod scene;
 mod sequence;
 mod sequence_layout;
@@ -26,6 +32,8 @@ mod svg;
 mod syntax;
 mod text;
 pub mod theme;
+mod timeline;
+mod timeline_layout;
 mod uml;
 mod uml_parser;
 mod wikilink;
@@ -41,6 +49,8 @@ pub use er_layout::layout_er;
 pub use font::{
     DeterministicMetrics, FontInfo, FontMetrics, MeasuredRun, Measurement, SystemFonts,
 };
+pub use gantt::{GanttDiagram, GanttSection, GanttStatus, GanttTask};
+pub use gantt_layout::layout_gantt;
 pub use graph::{
     Connector, Diagram, Direction, Edge, EdgeLine, Graph, GraphContainer, GraphNode, GraphNodeKind,
     Marker, Shape, Style,
@@ -52,6 +62,10 @@ pub use parser::{
     ClassStyle, DiagramError, MermaidBlock, Node, Tree, infer_diagram_header, mermaid_block,
     mermaid_blocks, parse, parse_at, parse_diagram, parse_diagram_at,
 };
+pub use pie::{PieDiagram, PieSlice};
+pub use pie_layout::layout_pie;
+pub use quadrant::{QuadrantDiagram, QuadrantPoint};
+pub use quadrant_layout::layout_quadrant;
 pub use scene::{HitRegion, Metrics, Point, Primitive, Rect, Scene, TextSpan, Theme};
 pub use sequence::{
     FragmentKind, NoteSide, SequenceDiagram, SequenceMessage, SequenceNote, SequenceParticipant,
@@ -65,3 +79,5 @@ pub use state::{
 pub use state_layout::layout_state;
 pub use state_parser::is_state_diagram;
 pub use theme::{Accent, BadgeStyle, CardStyle, DiagramTheme};
+pub use timeline::{TimelineDiagram, TimelineEvent, TimelinePeriod, TimelineSection};
+pub use timeline_layout::layout_timeline;

@@ -6,7 +6,7 @@
 
 ## 支持图型
 
-支持 6 大主流 Mermaid 图型：
+支持 10 大主流 Mermaid 图型：
 
 - **mindmap / 树形 flowchart**：单根单上级树按正文宽度自动排为经典布局或响应式多栏，支持分支折叠记忆。
 - **一般 flowchart / graph**：支持 `TB`/`TD`/`BT`/`LR`/`RL`、常见节点形状、多种连线（`-->`、`---`、`-.->`、`==>`、`~~~` 隐形排序边）、边标签、顶层 `subgraph`、`classDef` / `style` 样式；嵌套 subgraph 返回 `UnsupportedConstruct`。
@@ -14,8 +14,12 @@
 - **stateDiagram / stateDiagram-v2**：支持起止伪状态、复合状态、并发区域、fork/join、choice、便签、双向或自环转换。
 - **classDiagram / classDiagram-v2**：支持三段式 UML 卡片、泛型、构造型、可见性标记、`namespace`、8 类关系及端点基数、便签。
 - **erDiagram**：支持实体别名、三列属性、`PK`/`FK`/`UK` 徽标、全部 Crow's Foot 基数、实虚线关系、自关联。
+- **pie**：支持 `showData`、标题、中英文引号标签与整数/小数数值，渲染现代环形图与自适应右/底图例。
+- **timeline**：支持标题、多 `section`、单行与缩进续写多事件、`<br>` 换行，按可用宽度自适应多列折行或清爽纵向时间轴。
+- **quadrantChart**：支持标题、双端/单端坐标轴标签、1–4 象限名、数据点与尾部修饰符，内置密集点标签防重叠避让。
+- **gantt**：纯标准库日历与时间计算，支持多 `section`、`dateFormat`/`axisFormat`/`tickInterval`/`excludes`/`todayMarker`、`done`/`active`/`crit`/`milestone` 状态、时长与 `after` 依赖推算及循环依赖检测。
 
-暂不支持的图型（如 `gantt`、`pie`）返回 `Unsupported`；语法错误返回带 UTF-8 字节范围的 `Syntax`。
+暂不支持的图型（如 `sankey-beta`、`gitGraph`）返回 `Unsupported`；语法错误返回带 UTF-8 字节范围的 `Syntax`。
 
 ## Rust API
 
@@ -33,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- 通用多图型入口为 `parse_diagram` / `parse_diagram_at`、`MermaidBlock::parse_diagram`，返回 `Diagram::Tree`、`Graph`、`Sequence`、`State`、`Class`、`Er`，分别交给 `layout()`、`layout_graph()`、`layout_sequence()`、`layout_state()`、`layout_class()`、`layout_er()`。
+- 通用多图型入口为 `parse_diagram` / `parse_diagram_at`、`MermaidBlock::parse_diagram`，返回 `Diagram::Tree`、`Graph`、`Sequence`、`State`、`Class`、`Er`、`Pie`、`Timeline`、`Quadrant`、`Gantt`，分别交给 `layout()`、`layout_graph()`、`layout_sequence()`、`layout_state()`、`layout_class()`、`layout_er()`、`layout_pie()`、`layout_timeline()`、`layout_quadrant()`、`layout_gantt()`。
 - `LayoutOptions.width` 默认 700 px（含左右各 24 px 内边距），拒绝非有限数值或小于 120 px 的宽度；`previous`、`viewport` 用于编辑时局部保位，不进入解析缓存。
 - `Scene` 包含尺寸、sRGB 图元、文字基线度量、节点命中区域、结构指标；`hit_test` 返回节点 ID、源码字节范围。
 
