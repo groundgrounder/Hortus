@@ -134,6 +134,10 @@ fn diagram_type(diagram: &Diagram) -> &'static str {
         Diagram::GitGraph(_) => "gitgraph",
         Diagram::XyChart(_) => "xychart",
         Diagram::Journey(_) => "journey",
+        Diagram::Kanban(_) => "kanban",
+        Diagram::Radar(_) => "radar",
+        Diagram::Sankey(_) => "sankey",
+        Diagram::Treemap(_) => "treemap",
     }
 }
 
@@ -152,6 +156,10 @@ fn infer_type(source: &str) -> String {
         Some("gitGraph" | "gitGraph:") => "gitgraph".into(),
         Some("xychart-beta" | "xychart") => "xychart".into(),
         Some("journey") => "journey".into(),
+        Some("kanban") => "kanban".into(),
+        Some("radar-beta" | "radar") => "radar".into(),
+        Some("sankey-beta" | "sankey") => "sankey".into(),
+        Some("treemap-beta" | "treemap") => "treemap".into(),
         Some(other) => other.to_owned(),
         None => "unknown".into(),
     }

@@ -327,7 +327,7 @@ fn mermaid_check_reports_types_errors_and_block_selection() {
 
     write(
         &vault.join("unsupported.md"),
-        "```mermaid\nsankey-beta\nA,B,1\n```\n",
+        "```mermaid\npacket-beta\n  0-15: \"Port\"\n```\n",
     );
     let unsupported = run(&vault, &["mermaid", "check", "unsupported.md"], &[]);
     assert!(!unsupported.status.success());
@@ -375,6 +375,27 @@ fn mermaid_check_reports_types_errors_and_block_selection() {
         .map(|b| b["diagram_type"].as_str().unwrap())
         .collect();
     assert_eq!(types, ["gitgraph", "xychart", "journey"]);
+
+    write(
+        &vault.join("tier3.md"),
+        concat!(
+            "```mermaid\nkanban\n  todo[Todo]\n    t1[Task]@{ priority: 'High' }\n```\n\n",
+            "```mermaid\nradar-beta\n  axis a, b, c\n  curve s1{1, 2, 3}\n```\n\n",
+            "```mermaid\nsankey-beta\n  A,B,10\n```\n\n",
+            "```mermaid\ntreemap-beta\n  \"Root\"\n    \"Leaf\": 10\n```\n",
+        ),
+    );
+    let tier3 = run(&vault, &["mermaid", "check", "tier3.md"], &[]);
+    assert!(tier3.status.success());
+    let report: Value = serde_json::from_slice(&tier3.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    let types: Vec<&str> = report["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["diagram_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["kanban", "radar", "sankey", "treemap"]);
 
     write(
         &vault.join("unclosed.md"),

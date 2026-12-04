@@ -88,7 +88,7 @@ fn render_selects_block_theme_width_and_collapsed_nodes() {
 fn errors_have_nonzero_exit_codes_and_do_not_write_output() {
     let sandbox = Sandbox::new();
     for (source, diagnostic) in [
-        ("sankey-beta\nA,B,1", "Unsupported"),
+        ("packet-beta\n  0-15: \"Port\"", "Unsupported"),
         (
             "flowchart TB\nsubgraph G\nsubgraph H\nA --> B\nend\nend",
             "Unsupported",
@@ -474,6 +474,112 @@ fn tier2_diagrams_render_with_svg_metrics_and_scene() {
             "760",
             "--theme",
             "light",
+            "--out",
+            &svg_name,
+            "--metrics",
+            &metrics_name,
+            "--scene",
+            &scene_name,
+        ]);
+        assert!(
+            result.status.success(),
+            "{kind}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let svg = std::fs::read_to_string(sandbox.0.join(&svg_name)).unwrap();
+        assert!(svg.contains(&format!("aria-label=\"{aria}\"")), "{kind}");
+        let metrics: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(sandbox.0.join(&metrics_name)).unwrap()).unwrap();
+        assert_eq!(metrics["diagram_kind"], kind);
+        assert_eq!(metrics["horizontal_overflow"], false);
+        assert_eq!(metrics["node_overlaps"], 0);
+        let scene: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(sandbox.0.join(&scene_name)).unwrap()).unwrap();
+        assert_eq!(
+            scene["hit_regions"].as_array().unwrap().len(),
+            expected_hits
+        );
+    }
+}
+
+#[test]
+fn tier3_diagrams_render_with_svg_metrics_and_scene() {
+    let sandbox = Sandbox::new();
+    let cases = [
+        (
+            "kanban",
+            "Mermaid kanban board",
+            concat!(
+                "kanban\n",
+                "  title 迭代看板\n",
+                "  todo[待办]\n",
+                "    t1[需求梳理]@{ assigned: '林然', ticket: 'H-401', priority: 'High' }\n",
+                "  doing[进行中]\n",
+                "    t2[引擎实现]@{ assigned: '陈序', ticket: 'H-402', priority: 'Normal' }\n",
+                "  done[已完成]\n",
+                "    t3[基准核验]@{ priority: 'Low' }\n",
+            ),
+            6usize,
+        ),
+        (
+            "radar",
+            "Mermaid radar chart",
+            concat!(
+                "radar-beta\n",
+                "  title 能力评估\n",
+                "  axis p[\"性能\"], a[\"美观\"], r[\"稳定\"], s[\"启动\"], m[\"内存\"]\n",
+                "  curve c1[\"当前\"]{92, 88, 95, 90, 85}\n",
+                "  curve c2[\"基线\"]{76, 70, 82, 78, 72}\n",
+                "  min 0\n",
+                "  max 100\n",
+            ),
+            7usize,
+        ),
+        (
+            "sankey",
+            "Mermaid sankey diagram",
+            concat!(
+                "sankey-beta\n",
+                "  title 流量分配\n",
+                "  \"搜索,直达\",落地页,60\n",
+                "  推荐,落地页,40\n",
+                "  落地页,转化,55\n",
+                "  落地页,留存,45\n",
+            ),
+            5usize,
+        ),
+        (
+            "treemap",
+            "Mermaid treemap",
+            concat!(
+                "treemap-beta\n",
+                "  title 资源占比\n",
+                "  \"内核\"\n",
+                "    \"解析\": 25\n",
+                "    \"布局\": 35\n",
+                "  \"客户端\"\n",
+                "    \"桌面\": 25\n",
+                "    \"移动\": 15\n",
+            ),
+            6usize,
+        ),
+    ];
+    for (kind, aria, source, expected_hits) in cases {
+        let note_name = format!("{kind}.md");
+        let svg_name = format!("{kind}.svg");
+        let metrics_name = format!("{kind}-metrics.json");
+        let scene_name = format!("{kind}-scene.json");
+        std::fs::write(
+            sandbox.0.join(&note_name),
+            format!("```mermaid\n{source}```\n"),
+        )
+        .unwrap();
+        let result = sandbox.invoke(&[
+            "mermaid",
+            "render",
+            &note_name,
+            "--width",
+            "760",
             "--out",
             &svg_name,
             "--metrics",

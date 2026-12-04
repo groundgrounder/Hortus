@@ -1,9 +1,9 @@
 //! 长期存活的字体与单篇笔记解析缓存；调用方须在后台初始化及排版。
 use hortus_diagram::{
     Diagram, DiagramError, FontMetrics, LayoutOptions, Scene, SystemFonts, layout, layout_class,
-    layout_er, layout_gantt, layout_git_graph, layout_graph, layout_journey, layout_pie,
-    layout_quadrant, layout_sequence, layout_state, layout_timeline, layout_xy_chart,
-    mermaid_blocks, parse_diagram_at,
+    layout_er, layout_gantt, layout_git_graph, layout_graph, layout_journey, layout_kanban,
+    layout_pie, layout_quadrant, layout_radar, layout_sankey, layout_sequence, layout_state,
+    layout_timeline, layout_treemap, layout_xy_chart, mermaid_blocks, parse_diagram_at,
 };
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -366,6 +366,14 @@ impl DiagramEngine {
                     .map(|scene| (scene, None, None)),
                 Diagram::Journey(diagram) => layout_journey(diagram, &options, &mut state.fonts)
                     .map(|scene| (scene, None, None)),
+                Diagram::Kanban(diagram) => layout_kanban(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::Radar(diagram) => layout_radar(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::Sankey(diagram) => layout_sankey(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::Treemap(diagram) => layout_treemap(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
             }
             .map_err(|error| DiagramFailure::Engine { kind: error.0 })?;
         Ok((scene, previous, metrics))
@@ -458,7 +466,7 @@ mod tests {
             engine.render(source.into(), true, 1, 700.0, false, collapsed)
         };
         assert!(matches!(
-            render("sankey-beta\nA,B,1", vec![]),
+            render("packet-beta\n  0-15: \"Port\"", vec![]),
             Err(DiagramFailure::Unsupported { .. })
         ));
         let graph = render("flowchart TB\nB & C --> D", vec![]).unwrap();
@@ -1037,6 +1045,93 @@ mod graph_wire_tests {
                     Diagram::GitGraph(d) => layout_git_graph(&d, &options, &mut fonts).unwrap(),
                     Diagram::XyChart(d) => layout_xy_chart(&d, &options, &mut fonts).unwrap(),
                     Diagram::Journey(d) => layout_journey(&d, &options, &mut fonts).unwrap(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(scene.metrics.diagram_kind, kind);
+                assert_eq!(
+                    ffi_svg,
+                    scene.to_svg(),
+                    "{kind} (dark={dark}) render_svg must match Scene::to_svg() byte-for-byte"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tier3_diagrams_render_svg_matches_scene_to_svg_byte_for_byte() {
+        let engine = DiagramEngine::new().unwrap();
+        let cases = [
+            (
+                "kanban",
+                concat!(
+                    "kanban\n",
+                    "  title 迭代看板\n",
+                    "  todo[待办]\n",
+                    "    t1[解析器设计]@{ assigned: '林然', ticket: 'H-301', priority: 'High' }\n",
+                    "  doing[进行中]\n",
+                    "    t2[布局调优]@{ assigned: '陈序', ticket: 'H-302', priority: 'Normal' }\n",
+                    "  done[已完成]\n",
+                    "    t3[视觉基准]@{ priority: 'Low' }\n",
+                ),
+            ),
+            (
+                "radar",
+                concat!(
+                    "radar-beta\n",
+                    "  title 引擎能力对比\n",
+                    "  axis p[\"性能\"], a[\"美观\"], r[\"稳定性\"], s[\"启动速度\"], m[\"内存占用\"]\n",
+                    "  curve c1[\"当前版本\"]{92, 88, 95, 90, 86}\n",
+                    "  curve c2[\"上一版本\"]{78, 72, 84, 80, 74}\n",
+                    "  min 0\n",
+                    "  max 100\n",
+                    "  ticks 5\n",
+                ),
+            ),
+            (
+                "sankey",
+                concat!(
+                    "sankey-beta\n",
+                    "  title 能源流向分配\n",
+                    "  \"风电,光伏\",区域电网,45\n",
+                    "  水电,区域电网,35\n",
+                    "  区域电网,工业用电,50\n",
+                    "  区域电网,居民用电,30\n",
+                ),
+            ),
+            (
+                "treemap",
+                concat!(
+                    "treemap-beta\n",
+                    "  title 研发预算结构\n",
+                    "  \"核心引擎\"\n",
+                    "    \"解析层\": 30\n",
+                    "    \"布局层\": 45\n",
+                    "  \"跨端呈现\"\n",
+                    "    \"桌面端\": 35\n",
+                    "    \"移动端\": 20\n",
+                ),
+            ),
+        ];
+        for (kind, source) in cases {
+            for dark in [false, true] {
+                let ffi_svg = engine
+                    .render_svg(source.into(), true, 1, 760.0, dark, vec![])
+                    .unwrap();
+                let options = LayoutOptions {
+                    width: 760.0,
+                    theme: if dark {
+                        hortus_diagram::Theme::Dark
+                    } else {
+                        hortus_diagram::Theme::Light
+                    },
+                    ..LayoutOptions::default()
+                };
+                let mut fonts = SystemFonts::new().unwrap();
+                let scene = match hortus_diagram::parse_diagram(source).unwrap() {
+                    Diagram::Kanban(d) => layout_kanban(&d, &options, &mut fonts).unwrap(),
+                    Diagram::Radar(d) => layout_radar(&d, &options, &mut fonts).unwrap(),
+                    Diagram::Sankey(d) => layout_sankey(&d, &options, &mut fonts).unwrap(),
+                    Diagram::Treemap(d) => layout_treemap(&d, &options, &mut fonts).unwrap(),
                     _ => unreachable!(),
                 };
                 assert_eq!(scene.metrics.diagram_kind, kind);
