@@ -1,8 +1,9 @@
 //! 长期存活的字体与单篇笔记解析缓存；调用方须在后台初始化及排版。
 use hortus_diagram::{
     Diagram, DiagramError, FontMetrics, LayoutOptions, Scene, SystemFonts, layout, layout_class,
-    layout_er, layout_gantt, layout_graph, layout_pie, layout_quadrant, layout_sequence,
-    layout_state, layout_timeline, mermaid_blocks, parse_diagram_at,
+    layout_er, layout_gantt, layout_git_graph, layout_graph, layout_journey, layout_pie,
+    layout_quadrant, layout_sequence, layout_state, layout_timeline, layout_xy_chart,
+    mermaid_blocks, parse_diagram_at,
 };
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -332,42 +333,48 @@ impl DiagramEngine {
                     .collect(),
             }),
         };
-        let (scene, previous, metrics) = match &diagram {
-            Diagram::Tree(tree) => {
-                layout(tree, &options, &mut state.fonts).map(|scene| (scene, None, None))
+        let (scene, previous, metrics) =
+            match &diagram {
+                Diagram::Tree(tree) => {
+                    layout(tree, &options, &mut state.fonts).map(|scene| (scene, None, None))
+                }
+                Diagram::Graph(graph) => {
+                    layout_graph(graph, &options, &mut state.fonts).map(|result| {
+                        (
+                            result.scene,
+                            Some(result.previous.into()),
+                            Some(result.metrics.into()),
+                        )
+                    })
+                }
+                Diagram::Sequence(sequence) => {
+                    layout_sequence(sequence, &options, &mut state.fonts)
+                        .map(|scene| (scene, None, None))
+                }
+                Diagram::State(diagram) => layout_state(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::Class(diagram) => layout_class(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::Er(diagram) => {
+                    layout_er(diagram, &options, &mut state.fonts).map(|scene| (scene, None, None))
+                }
+                Diagram::Pie(diagram) => {
+                    layout_pie(diagram, &options, &mut state.fonts).map(|scene| (scene, None, None))
+                }
+                Diagram::Timeline(diagram) => layout_timeline(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::Quadrant(diagram) => layout_quadrant(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::Gantt(diagram) => layout_gantt(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::GitGraph(diagram) => layout_git_graph(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::XyChart(diagram) => layout_xy_chart(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::Journey(diagram) => layout_journey(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
             }
-            Diagram::Graph(graph) => {
-                layout_graph(graph, &options, &mut state.fonts).map(|result| {
-                    (
-                        result.scene,
-                        Some(result.previous.into()),
-                        Some(result.metrics.into()),
-                    )
-                })
-            }
-            Diagram::Sequence(sequence) => layout_sequence(sequence, &options, &mut state.fonts)
-                .map(|scene| (scene, None, None)),
-            Diagram::State(diagram) => {
-                layout_state(diagram, &options, &mut state.fonts).map(|scene| (scene, None, None))
-            }
-            Diagram::Class(diagram) => {
-                layout_class(diagram, &options, &mut state.fonts).map(|scene| (scene, None, None))
-            }
-            Diagram::Er(diagram) => {
-                layout_er(diagram, &options, &mut state.fonts).map(|scene| (scene, None, None))
-            }
-            Diagram::Pie(diagram) => {
-                layout_pie(diagram, &options, &mut state.fonts).map(|scene| (scene, None, None))
-            }
-            Diagram::Timeline(diagram) => layout_timeline(diagram, &options, &mut state.fonts)
-                .map(|scene| (scene, None, None)),
-            Diagram::Quadrant(diagram) => layout_quadrant(diagram, &options, &mut state.fonts)
-                .map(|scene| (scene, None, None)),
-            Diagram::Gantt(diagram) => {
-                layout_gantt(diagram, &options, &mut state.fonts).map(|scene| (scene, None, None))
-            }
-        }
-        .map_err(|error| DiagramFailure::Engine { kind: error.0 })?;
+            .map_err(|error| DiagramFailure::Engine { kind: error.0 })?;
         Ok((scene, previous, metrics))
     }
 }
@@ -875,6 +882,24 @@ mod graph_wire_tests {
                 true,
                 vec![],
             ),
+            (
+                "gitgraph",
+                "gitGraph\n  commit id: \"init\"\n  branch dev\n  commit id: \"feat\"\n  checkout main\n  merge dev tag: \"v1.0\"\n",
+                false,
+                vec![],
+            ),
+            (
+                "xychart",
+                "xychart-beta\n  title \"Monthly\"\n  x-axis [Jan, Feb, Mar]\n  y-axis \"Count\" 0 --> 100\n  bar [30, 60, 85]\n  line [25, 55, 90]\n",
+                true,
+                vec![],
+            ),
+            (
+                "journey",
+                "journey\n  title Day\n  section Morning\n    Coffee: 5: Me\n    Commute: 2: Me\n",
+                false,
+                vec![],
+            ),
         ];
         for (name, source, dark, collapsed) in cases {
             let identity = crate::DiagramIdentity {
@@ -954,6 +979,54 @@ mod graph_wire_tests {
                     Diagram::Timeline(d) => layout_timeline(&d, &options, &mut fonts).unwrap(),
                     Diagram::Quadrant(d) => layout_quadrant(&d, &options, &mut fonts).unwrap(),
                     Diagram::Gantt(d) => layout_gantt(&d, &options, &mut fonts).unwrap(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(scene.metrics.diagram_kind, kind);
+                assert_eq!(
+                    ffi_svg,
+                    scene.to_svg(),
+                    "{kind} (dark={dark}) render_svg must match Scene::to_svg() byte-for-byte"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tier2_diagrams_render_svg_matches_scene_to_svg_byte_for_byte() {
+        let engine = DiagramEngine::new().unwrap();
+        let cases = [
+            (
+                "gitgraph",
+                "gitGraph\n  title 分支演进\n  commit id: \"初始化\"\n  branch develop\n  commit id: \"功能开发\" type: HIGHLIGHT\n  checkout main\n  merge develop tag: \"v1.0\"\n",
+            ),
+            (
+                "xychart",
+                "xychart-beta\n  title \"季度趋势\"\n  x-axis [一月, 二月, 三月, 四月]\n  y-axis \"指标\" 0 --> 100\n  bar \"销量\" [32, 58, 74, 91]\n  line \"目标\" [30, 50, 70, 88]\n",
+            ),
+            (
+                "journey",
+                "journey\n  title 新用户上手旅程\n  section 发现\n    浏览主页: 5: 访客\n    创建账户: 3: 访客, 系统\n  section 体验\n    完成首篇笔记: 4: 用户\n",
+            ),
+        ];
+        for (kind, source) in cases {
+            for dark in [false, true] {
+                let ffi_svg = engine
+                    .render_svg(source.into(), true, 1, 760.0, dark, vec![])
+                    .unwrap();
+                let options = LayoutOptions {
+                    width: 760.0,
+                    theme: if dark {
+                        hortus_diagram::Theme::Dark
+                    } else {
+                        hortus_diagram::Theme::Light
+                    },
+                    ..LayoutOptions::default()
+                };
+                let mut fonts = SystemFonts::new().unwrap();
+                let scene = match hortus_diagram::parse_diagram(source).unwrap() {
+                    Diagram::GitGraph(d) => layout_git_graph(&d, &options, &mut fonts).unwrap(),
+                    Diagram::XyChart(d) => layout_xy_chart(&d, &options, &mut fonts).unwrap(),
+                    Diagram::Journey(d) => layout_journey(&d, &options, &mut fonts).unwrap(),
                     _ => unreachable!(),
                 };
                 assert_eq!(scene.metrics.diagram_kind, kind);

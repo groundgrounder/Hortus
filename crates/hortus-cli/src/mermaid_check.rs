@@ -131,6 +131,9 @@ fn diagram_type(diagram: &Diagram) -> &'static str {
         Diagram::Timeline(_) => "timeline",
         Diagram::Quadrant(_) => "quadrant",
         Diagram::Gantt(_) => "gantt",
+        Diagram::GitGraph(_) => "gitgraph",
+        Diagram::XyChart(_) => "xychart",
+        Diagram::Journey(_) => "journey",
     }
 }
 
@@ -146,6 +149,9 @@ fn infer_type(source: &str) -> String {
         Some("timeline") => "timeline".into(),
         Some("quadrantChart") => "quadrant".into(),
         Some("gantt") => "gantt".into(),
+        Some("gitGraph" | "gitGraph:") => "gitgraph".into(),
+        Some("xychart-beta" | "xychart") => "xychart".into(),
+        Some("journey") => "journey".into(),
         Some(other) => other.to_owned(),
         None => "unknown".into(),
     }

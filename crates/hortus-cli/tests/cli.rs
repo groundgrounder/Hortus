@@ -438,6 +438,71 @@ fn er_diagrams_render_with_svg_metrics_and_scene() {
 }
 
 #[test]
+fn tier2_diagrams_render_with_svg_metrics_and_scene() {
+    let sandbox = Sandbox::new();
+    let cases = [
+        (
+            "gitgraph",
+            "Mermaid git graph",
+            "gitGraph\n  commit id: \"init\"\n  branch dev\n  commit id: \"feat\"\n  checkout main\n  merge dev tag: \"v1.0\"\n",
+            5usize,
+        ),
+        (
+            "xychart",
+            "Mermaid XY chart",
+            "xychart-beta\n  title \"Trend\"\n  x-axis [Q1, Q2, Q3]\n  bar [20, 50, 80]\n  line [25, 45, 75]\n",
+            6usize,
+        ),
+        (
+            "journey",
+            "Mermaid user journey",
+            "journey\n  title Flow\n  section Step\n    Open: 5: User\n    Edit: 3: User\n",
+            2usize,
+        ),
+    ];
+    for (kind, aria, source, expected_hits) in cases {
+        let note = format!("{kind}.mmd");
+        let svg_name = format!("{kind}.svg");
+        let metrics_name = format!("{kind}-metrics.json");
+        let scene_name = format!("{kind}-scene.json");
+        std::fs::write(sandbox.0.join(&note), source).unwrap();
+        let result = sandbox.invoke(&[
+            "mermaid",
+            "render",
+            &note,
+            "--width",
+            "760",
+            "--theme",
+            "light",
+            "--out",
+            &svg_name,
+            "--metrics",
+            &metrics_name,
+            "--scene",
+            &scene_name,
+        ]);
+        assert!(
+            result.status.success(),
+            "{kind}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let svg = std::fs::read_to_string(sandbox.0.join(&svg_name)).unwrap();
+        assert!(svg.contains(&format!("aria-label=\"{aria}\"")), "{kind}");
+        let metrics: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(sandbox.0.join(&metrics_name)).unwrap()).unwrap();
+        assert_eq!(metrics["diagram_kind"], kind);
+        assert_eq!(metrics["horizontal_overflow"], false);
+        assert_eq!(metrics["node_overlaps"], 0);
+        let scene: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(sandbox.0.join(&scene_name)).unwrap()).unwrap();
+        assert_eq!(
+            scene["hit_regions"].as_array().unwrap().len(),
+            expected_hits
+        );
+    }
+}
+
+#[test]
 fn standalone_mermaid_check_and_render_share_block_selection_and_errors() {
     let sandbox = Sandbox::new();
     for (file, text, valid) in [

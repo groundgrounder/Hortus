@@ -4,7 +4,8 @@ mod query;
 
 use hortus_diagram::{
     Diagram, LayoutOptions, SystemFonts, Theme, layout, layout_class, layout_er, layout_gantt,
-    layout_graph, layout_pie, layout_quadrant, layout_sequence, layout_state, layout_timeline,
+    layout_git_graph, layout_graph, layout_journey, layout_pie, layout_quadrant, layout_sequence,
+    layout_state, layout_timeline, layout_xy_chart,
 };
 use hortus_vault::note::Format;
 use std::collections::HashSet;
@@ -387,6 +388,9 @@ fn run(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Diagram::Timeline(timeline) => layout_timeline(&timeline, &args.options, &mut fonts)?,
         Diagram::Quadrant(quadrant) => layout_quadrant(&quadrant, &args.options, &mut fonts)?,
         Diagram::Gantt(gantt) => layout_gantt(&gantt, &args.options, &mut fonts)?,
+        Diagram::GitGraph(git) => layout_git_graph(&git, &args.options, &mut fonts)?,
+        Diagram::XyChart(xy) => layout_xy_chart(&xy, &args.options, &mut fonts)?,
+        Diagram::Journey(journey) => layout_journey(&journey, &args.options, &mut fonts)?,
     };
     std::fs::write(out, scene.to_svg())?;
     if let Some(path) = metrics_path {

@@ -357,6 +357,26 @@ fn mermaid_check_reports_types_errors_and_block_selection() {
     assert_eq!(types, ["pie", "timeline", "quadrant", "gantt"]);
 
     write(
+        &vault.join("tier2.md"),
+        concat!(
+            "```mermaid\ngitGraph\n  commit id: \"init\"\n  branch dev\n  commit id: \"feat\"\n```\n\n",
+            "```mermaid\nxychart-beta\n  x-axis [A, B, C]\n  bar [10, 20, 30]\n```\n\n",
+            "```mermaid\njourney\n  title Demo\n  section S1\n    Task: 5: User\n```\n",
+        ),
+    );
+    let tier2 = run(&vault, &["mermaid", "check", "tier2.md"], &[]);
+    assert!(tier2.status.success());
+    let report: Value = serde_json::from_slice(&tier2.stdout).unwrap();
+    assert_eq!(report["valid"], true);
+    let types: Vec<&str> = report["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["diagram_type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["gitgraph", "xychart", "journey"]);
+
+    write(
         &vault.join("unclosed.md"),
         "```mermaid\nflowchart TB\nA --> B\n",
     );
