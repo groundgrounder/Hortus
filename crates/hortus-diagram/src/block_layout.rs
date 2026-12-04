@@ -577,7 +577,7 @@ fn render_edges(
             };
             (pts, anchor)
         } else if r2.y + r2.height + 2.0 < r1.y {
-            // 自下而上
+            // 底部连向顶部
             let p1 = Point { x: c1.x, y: r1.y };
             let p2 = Point {
                 x: c2.x,
