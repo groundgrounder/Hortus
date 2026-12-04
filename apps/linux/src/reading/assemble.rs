@@ -11,7 +11,8 @@ use crate::reading::prepare::NoteReadingStats;
 use crate::reading::prepare::PreparedReadingNote;
 use crate::reading::prepare::{DecodedBlock, DecodedReadingModel, DecodedRun};
 use crate::reading::surface::ReadingEnv;
-use crate::render::code_block::{CodeBlockCard, build_code_block_card, extract_fence_language};
+use crate::render::code_block::{CodeBlockCard, build_code_block_card};
+use crate::render::code_syntax::{extract_fence_language, find_opening_fence_line};
 use crate::render::diagram::{DiagramExportKind, DiagramExportMeta, RenderedDiagram};
 use crate::render::diagram_card::{DiagramCallbacks, DiagramCard, build_diagram_card};
 use crate::render::embed::{
@@ -1010,30 +1011,6 @@ struct ExtractedCodeBlock {
     source_byte_end: u64,
     code: String,
     language: Option<String>,
-}
-
-fn find_opening_fence_line(
-    source_text: &str,
-    blk_b0: usize,
-    body_b0: usize,
-) -> Option<(usize, &str)> {
-    let prefix = source_text.get(blk_b0..body_b0)?;
-    let mut end = prefix.len();
-    for _ in 0..4 {
-        let trimmed = prefix[..end].trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            return None;
-        }
-        let line_start = trimmed.rfind('\n').map_or(0, |i| i + 1);
-        let line = &trimmed[line_start..];
-        let stripped = line.trim_start_matches([' ', '\t', '>']).trim_end();
-        if stripped.is_empty() {
-            end = line_start;
-            continue;
-        }
-        return Some((blk_b0 + line_start, line));
-    }
-    None
 }
 
 fn extract_code_block_spans(

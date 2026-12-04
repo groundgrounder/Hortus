@@ -12,7 +12,7 @@ use crate::editor::live_preview_math::{
 };
 use crate::platform::style::ThemeContext;
 use crate::reading::prepare::{DecodedReadingModel, PreparedReadingNote};
-use crate::render::code_block::extract_fence_language;
+use crate::render::code_syntax::{extract_fence_language, find_opening_fence_line};
 use crate::render::diagram::{RenderedDiagram, format_diagram_failure, render_block_with_engine};
 use crate::render::diagram_card::diagram_render_width;
 use crate::render::embed::{EmbedRequest, PreparedEmbed, prepare_embed_bg};
@@ -640,30 +640,6 @@ pub fn extract_edit_blocks_from_reading(
     )
 }
 
-fn find_opening_fence_line_edit(
-    source_text: &str,
-    blk_b0: usize,
-    body_b0: usize,
-) -> Option<(usize, &str)> {
-    let prefix = source_text.get(blk_b0..body_b0)?;
-    let mut end = prefix.len();
-    for _ in 0..4 {
-        let trimmed = prefix[..end].trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            return None;
-        }
-        let line_start = trimmed.rfind('\n').map_or(0, |i| i + 1);
-        let line = &trimmed[line_start..];
-        let stripped = line.trim_start_matches([' ', '\t', '>']).trim_end();
-        if stripped.is_empty() {
-            end = line_start;
-            continue;
-        }
-        return Some((blk_b0 + line_start, line));
-    }
-    None
-}
-
 /// 从已解码的阅读模型提取全部非 Mermaid 顶级围栏代码块（支持 ```` ``` ```` / `~~~` 及无语言围栏），
 /// 保持与阅读态 `CodeBlockCard` 100% 同源解析。
 fn extract_fenced_code_blocks_for_edit(
@@ -709,7 +685,7 @@ fn extract_fenced_code_blocks_for_edit(
             let body_src_b0 = src_mapper.utf16_to_byte(body_src_u16 as usize);
             let body_end_u16 = (blk_src_u16 + src_e_rel).min(blk_src_end_u16);
             let Some((fence_b0, fence_line)) =
-                find_opening_fence_line_edit(source_text, blk_src_b0, body_src_b0)
+                find_opening_fence_line(source_text, blk_src_b0, body_src_b0)
             else {
                 return;
             };
