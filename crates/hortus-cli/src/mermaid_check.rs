@@ -138,6 +138,11 @@ fn diagram_type(diagram: &Diagram) -> &'static str {
         Diagram::Radar(_) => "radar",
         Diagram::Sankey(_) => "sankey",
         Diagram::Treemap(_) => "treemap",
+        Diagram::Packet(_) => "packet",
+        Diagram::Block(_) => "block",
+        Diagram::Requirement(_) => "requirement",
+        Diagram::Architecture(_) => "architecture",
+        Diagram::C4(_) => "c4",
     }
 }
 
@@ -160,6 +165,13 @@ fn infer_type(source: &str) -> String {
         Some("radar-beta" | "radar") => "radar".into(),
         Some("sankey-beta" | "sankey") => "sankey".into(),
         Some("treemap-beta" | "treemap") => "treemap".into(),
+        Some("packet-beta" | "packet") => "packet".into(),
+        Some("block-beta" | "block") => "block".into(),
+        Some("requirementDiagram") => "requirement".into(),
+        Some("architecture-beta" | "architecture") => "architecture".into(),
+        Some("C4Context" | "C4Container" | "C4Component" | "C4Dynamic" | "C4Deployment") => {
+            "c4".into()
+        }
         Some(other) => other.to_owned(),
         None => "unknown".into(),
     }

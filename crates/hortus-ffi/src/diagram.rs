@@ -1,9 +1,11 @@
 //! 长期存活的字体与单篇笔记解析缓存；调用方须在后台初始化及排版。
 use hortus_diagram::{
-    Diagram, DiagramError, FontMetrics, LayoutOptions, Scene, SystemFonts, layout, layout_class,
-    layout_er, layout_gantt, layout_git_graph, layout_graph, layout_journey, layout_kanban,
-    layout_pie, layout_quadrant, layout_radar, layout_sankey, layout_sequence, layout_state,
-    layout_timeline, layout_treemap, layout_xy_chart, mermaid_blocks, parse_diagram_at,
+    Diagram, DiagramError, FontMetrics, LayoutOptions, Scene, SystemFonts, layout,
+    layout_architecture, layout_block, layout_c4, layout_class, layout_er, layout_gantt,
+    layout_git_graph, layout_graph, layout_journey, layout_kanban, layout_packet, layout_pie,
+    layout_quadrant, layout_radar, layout_requirement, layout_sankey, layout_sequence,
+    layout_state, layout_timeline, layout_treemap, layout_xy_chart, mermaid_blocks,
+    parse_diagram_at,
 };
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -374,6 +376,21 @@ impl DiagramEngine {
                     .map(|scene| (scene, None, None)),
                 Diagram::Treemap(diagram) => layout_treemap(diagram, &options, &mut state.fonts)
                     .map(|scene| (scene, None, None)),
+                Diagram::Packet(diagram) => layout_packet(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::Block(diagram) => layout_block(diagram, &options, &mut state.fonts)
+                    .map(|scene| (scene, None, None)),
+                Diagram::Requirement(diagram) => {
+                    layout_requirement(diagram, &options, &mut state.fonts)
+                        .map(|scene| (scene, None, None))
+                }
+                Diagram::Architecture(diagram) => {
+                    layout_architecture(diagram, &options, &mut state.fonts)
+                        .map(|scene| (scene, None, None))
+                }
+                Diagram::C4(diagram) => {
+                    layout_c4(diagram, &options, &mut state.fonts).map(|scene| (scene, None, None))
+                }
             }
             .map_err(|error| DiagramFailure::Engine { kind: error.0 })?;
         Ok((scene, previous, metrics))
@@ -466,7 +483,7 @@ mod tests {
             engine.render(source.into(), true, 1, 700.0, false, collapsed)
         };
         assert!(matches!(
-            render("packet-beta\n  0-15: \"Port\"", vec![]),
+            render("zenuml\n  A->B: hi", vec![]),
             Err(DiagramFailure::Unsupported { .. })
         ));
         let graph = render("flowchart TB\nB & C --> D", vec![]).unwrap();
@@ -1132,6 +1149,109 @@ mod graph_wire_tests {
                     Diagram::Radar(d) => layout_radar(&d, &options, &mut fonts).unwrap(),
                     Diagram::Sankey(d) => layout_sankey(&d, &options, &mut fonts).unwrap(),
                     Diagram::Treemap(d) => layout_treemap(&d, &options, &mut fonts).unwrap(),
+                    _ => unreachable!(),
+                };
+                assert_eq!(scene.metrics.diagram_kind, kind);
+                assert_eq!(
+                    ffi_svg,
+                    scene.to_svg(),
+                    "{kind} (dark={dark}) render_svg must match Scene::to_svg() byte-for-byte"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tier4_diagrams_render_svg_matches_scene_to_svg_byte_for_byte() {
+        let engine = DiagramEngine::new().unwrap();
+        let cases = [
+            (
+                "packet",
+                concat!(
+                    "packet-beta\n",
+                    "  title TCP 报文头\n",
+                    "  0-15: \"源端口\"\n",
+                    "  16-31: \"目标端口\"\n",
+                    "  +32: \"序列号\"\n",
+                ),
+            ),
+            (
+                "block",
+                concat!(
+                    "block-beta\n",
+                    "  columns 3\n",
+                    "  a[\"客户端\"] b[\"网关\"] c[(\"主库\")]\n",
+                    "  a --> b\n",
+                    "  b -- \"读写\" --> c\n",
+                ),
+            ),
+            (
+                "requirement",
+                concat!(
+                    "requirementDiagram\n",
+                    "  requirement r1 {\n",
+                    "    id: REQ-1\n",
+                    "    text: \"低延迟渲染\"\n",
+                    "    risk: High\n",
+                    "    verifymethod: Test\n",
+                    "  }\n",
+                    "  element e1 {\n",
+                    "    type: \"Engine\"\n",
+                    "    docref: \"docs/arch.md\"\n",
+                    "  }\n",
+                    "  e1 - satisfies -> r1\n",
+                ),
+            ),
+            (
+                "architecture",
+                concat!(
+                    "architecture-beta\n",
+                    "  group cloud_g(cloud)[云端服务]\n",
+                    "  service api(server)[网关] in cloud_g\n",
+                    "  service db(database)[存储] in cloud_g\n",
+                    "  api:R --> L:db\n",
+                ),
+            ),
+            (
+                "c4",
+                concat!(
+                    "C4Container\n",
+                    "  title 系统容器图\n",
+                    "  Person(user, \"用户\", \"阅读与编辑笔记\")\n",
+                    "  System_Boundary(b1, \"Hortus\") {\n",
+                    "    Container(app, \"桌面端\", \"Swift / GTK\", \"原生渲染\")\n",
+                    "    ContainerDb(fs, \"笔记目录\", \"Markdown\", \"本地纯文本\")\n",
+                    "  }\n",
+                    "  Rel(user, app, \"使用\")\n",
+                    "  Rel(app, fs, \"读写\", \"FS\")\n",
+                ),
+            ),
+        ];
+        for (kind, source) in cases {
+            for dark in [false, true] {
+                let ffi_svg = engine
+                    .render_svg(source.into(), true, 1, 760.0, dark, vec![])
+                    .unwrap();
+                let options = LayoutOptions {
+                    width: 760.0,
+                    theme: if dark {
+                        hortus_diagram::Theme::Dark
+                    } else {
+                        hortus_diagram::Theme::Light
+                    },
+                    ..LayoutOptions::default()
+                };
+                let mut fonts = SystemFonts::new().unwrap();
+                let scene = match hortus_diagram::parse_diagram(source).unwrap() {
+                    Diagram::Packet(d) => layout_packet(&d, &options, &mut fonts).unwrap(),
+                    Diagram::Block(d) => layout_block(&d, &options, &mut fonts).unwrap(),
+                    Diagram::Requirement(d) => {
+                        layout_requirement(&d, &options, &mut fonts).unwrap()
+                    }
+                    Diagram::Architecture(d) => {
+                        layout_architecture(&d, &options, &mut fonts).unwrap()
+                    }
+                    Diagram::C4(d) => layout_c4(&d, &options, &mut fonts).unwrap(),
                     _ => unreachable!(),
                 };
                 assert_eq!(scene.metrics.diagram_kind, kind);

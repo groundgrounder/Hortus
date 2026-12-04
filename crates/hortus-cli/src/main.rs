@@ -3,10 +3,11 @@ mod mermaid_check;
 mod query;
 
 use hortus_diagram::{
-    Diagram, LayoutOptions, SystemFonts, Theme, layout, layout_class, layout_er, layout_gantt,
-    layout_git_graph, layout_graph, layout_journey, layout_kanban, layout_pie, layout_quadrant,
-    layout_radar, layout_sankey, layout_sequence, layout_state, layout_timeline, layout_treemap,
-    layout_xy_chart,
+    Diagram, LayoutOptions, SystemFonts, Theme, layout, layout_architecture, layout_block,
+    layout_c4, layout_class, layout_er, layout_gantt, layout_git_graph, layout_graph,
+    layout_journey, layout_kanban, layout_packet, layout_pie, layout_quadrant, layout_radar,
+    layout_requirement, layout_sankey, layout_sequence, layout_state, layout_timeline,
+    layout_treemap, layout_xy_chart,
 };
 use hortus_vault::note::Format;
 use std::collections::HashSet;
@@ -396,6 +397,11 @@ fn run(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         Diagram::Radar(radar) => layout_radar(&radar, &args.options, &mut fonts)?,
         Diagram::Sankey(sankey) => layout_sankey(&sankey, &args.options, &mut fonts)?,
         Diagram::Treemap(treemap) => layout_treemap(&treemap, &args.options, &mut fonts)?,
+        Diagram::Packet(packet) => layout_packet(&packet, &args.options, &mut fonts)?,
+        Diagram::Block(block) => layout_block(&block, &args.options, &mut fonts)?,
+        Diagram::Requirement(req) => layout_requirement(&req, &args.options, &mut fonts)?,
+        Diagram::Architecture(arch) => layout_architecture(&arch, &args.options, &mut fonts)?,
+        Diagram::C4(c4) => layout_c4(&c4, &args.options, &mut fonts)?,
     };
     std::fs::write(out, scene.to_svg())?;
     if let Some(path) = metrics_path {
