@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 import zlib
 
@@ -208,7 +209,11 @@ def audit_elf_and_prefix(gui_bin: Path, cli_bin: Path) -> dict[str, object]:
             summary_txt = s.text or ""
             check("GTK4" not in summary_txt, f"metainfo.xml summary 不应暴露底层框架名: {summary_txt!r}")
         rel_el = root_xml.find("./releases/release")
-        check(rel_el is not None and rel_el.attrib.get("version") == "1.0.0", "metainfo.xml 缺少 1.0.0 release")
+        version = tomllib.loads((ROOT / "apps/linux/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+        check(
+            rel_el is not None and rel_el.attrib.get("version") == version,
+            f"metainfo.xml 最新 release 版本应为 {version}",
+        )
 
         web_in_prefix = [
             str(p) for p in prefix_root.rglob("*") if p.is_file() and p.suffix.casefold() in (".html", ".js")

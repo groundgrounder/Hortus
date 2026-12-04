@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-unknown-linux-gnu"
@@ -237,9 +238,10 @@ def rust_std() -> dict:
 
 
 def agpl_application_license() -> dict:
+    version = tomllib.loads((ROOT / "apps/linux/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
     return {
         "name": "Hortus Linux application (hortus-gtk)",
-        "version": "1.0.0",
+        "version": version,
         "license": "AGPL-3.0-only",
         "expression": "AGPL-3.0-only",
         "source": "https://github.com/groundgrounder/Hortus",

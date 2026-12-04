@@ -2318,7 +2318,7 @@ font licensing follows OFL as described in KaTeX's documentation and
 upstream repository.
 
 ==============================================================================
-Hortus Linux application (hortus-gtk) 1.0.0 — AGPL-3.0-only
+Hortus Linux application (hortus-gtk) 1.1.0 — AGPL-3.0-only
   Source: https://github.com/groundgrounder/Hortus
 
 GNU AFFERO GENERAL PUBLIC LICENSE
