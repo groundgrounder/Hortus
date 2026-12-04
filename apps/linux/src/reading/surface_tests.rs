@@ -1069,3 +1069,147 @@ fn l17b_f27_strip_reading_list_indents_no_mask_bleed_after_short_run() {
         "PASS [non-skipped]: l17b_f27_strip_reading_list_indents_no_mask_bleed_after_short_run"
     );
 }
+
+#[test]
+fn l18_f41_embed_card_propagates_accent_hc_theme_and_list_relayout() {
+    crate::editor::live_preview::tests::run_on_gtk_test_thread(
+        "l18_f41_embed_card_propagates_accent_hc_theme_and_list_relayout",
+        || {
+            let tmp = tempfile::tempdir().unwrap();
+            let vault = tmp.path().join("vault");
+            std::fs::create_dir_all(&vault).unwrap();
+            std::fs::write(
+                vault.join("Child.md"),
+                concat!(
+                    "# Child Note\n\n",
+                    "Visit [[Host]] link.\n\n",
+                    "- Top item\n",
+                    "  - Nested item 1\n",
+                    "    - Nested item 2\n",
+                    "      - Nested item 3\n",
+                ),
+            )
+            .unwrap();
+            std::fs::write(vault.join("Host.md"), "# Host\n\n![[Child]]\n").unwrap();
+
+            let core = WorkspaceCore::in_directories(
+                tmp.path().join("cfg").to_string_lossy().into_owned(),
+                tmp.path().join("cache").to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            let handle = core
+                .open_vault(vault.to_string_lossy().into_owned())
+                .unwrap();
+            handle.update_search_index(vec!["Child.md".into(), "Host.md".into()], vec![]);
+            let session = core
+                .open_document(vault.to_string_lossy().into_owned(), "Host.md".into())
+                .unwrap();
+            let diagram_engine = DiagramEngine::new().unwrap();
+            let math_service = Arc::new(MathRenderService::new());
+
+            let req = PrepareReadingRequest {
+                note_path: "Host.md".into(),
+                vault_root: vault.to_string_lossy().into_owned(),
+                session,
+                core: Arc::clone(&core),
+                handle: Some(Arc::clone(&handle)),
+                diagram_engine: Arc::clone(&diagram_engine),
+                math_service: Arc::clone(&math_service),
+                content_width: 720.0,
+                font_size: 15.0,
+                dark: false,
+                main_thread: std::thread::current().id(),
+            };
+            let prepared = std::thread::spawn(move || prepare_reading_note_bg(&req))
+                .join()
+                .unwrap()
+                .unwrap();
+
+            let env = ReadingEnv {
+                note_path: "Host.md".into(),
+                shared_note_path: Rc::new(RefCell::new("Host.md".into())),
+                vault_root: vault.to_string_lossy().into_owned(),
+                core,
+                handle,
+                diagram_engine,
+                math_service,
+                font_size: 15.0,
+                content_width: 720.0,
+                ancestors: vec!["Host.md".into()],
+                parent_window: None,
+                scrolled: None,
+                callbacks: EmbedCallbacks {
+                    on_open_note: Rc::new(|_, _| {}),
+                    on_open_external: Rc::new(|_| {}),
+                    on_open_tag: Rc::new(|_| {}),
+                    on_export_diagram: Rc::new(|_, _| {}),
+                    on_open_focus: Rc::new(|_, _| {}),
+                },
+                on_open_source: Rc::new(|_, _| {}),
+                on_open_tag: Rc::new(|_| {}),
+            };
+
+            let surface = build_reading_surface(
+                &prepared,
+                &env,
+                Rc::new(|_, _, _| {}),
+                Rc::new(|_, _| {}),
+            );
+            let embed = surface
+                .segments
+                .iter()
+                .find_map(|seg| match seg {
+                    ReadingSegment::Embed { embed, .. } => Some(embed.clone()),
+                    _ => None,
+                })
+                .expect("Host.md should render an EmbedCard for ![[Child]]");
+
+            // 1. EmbedCard::apply_theme 完整透传 accent + high_contrast
+            let custom_accent = gtk4::gdk::RGBA::new(0.85, 0.20, 0.45, 1.0);
+            let hc_ctx = ThemeContext {
+                is_dark: true,
+                accent: custom_accent,
+                high_contrast: true,
+            };
+            let expected_link =
+                crate::platform::style::palette_for_theme_with(true, custom_accent, true).link;
+            embed.apply_theme(hc_ctx);
+            let embedded_bufs = embed.embedded_text_buffers();
+            assert!(!embedded_bufs.is_empty());
+            let link_tag = embedded_bufs[0]
+                .tag_table()
+                .lookup("link")
+                .expect("embedded buffer must have link tag");
+            let actual_link = link_tag.foreground_rgba().expect("link rgba");
+            assert!(
+                (actual_link.red() - expected_link.red()).abs() < 1e-3
+                    && (actual_link.green() - expected_link.green()).abs() < 1e-3
+                    && (actual_link.blue() - expected_link.blue()).abs() < 1e-3,
+                "F41：EmbedCard::apply_theme 必须完整透传 accent/high_contrast，actual={actual_link:?}, expected={expected_link:?}"
+            );
+
+            // 2. EmbedCard::relayout_to_width 同步传播至嵌入文本分段列表缩进
+            let max_left_margin = |buf: &gtk4::TextBuffer| -> i32 {
+                let mut max_m = 0;
+                for line in 0..buf.line_count() {
+                    if let Some(it) = buf.iter_at_line(line) {
+                        for tag in it.tags() {
+                            max_m = max_m.max(tag.left_margin());
+                        }
+                    }
+                }
+                max_m
+            };
+            let wide_margin = max_left_margin(&embedded_bufs[0]);
+            embed.relayout_to_width(200.0);
+            let narrow_margin = max_left_margin(&embedded_bufs[0]);
+            assert!(
+                wide_margin > 0 && narrow_margin < wide_margin,
+                "F41：EmbedCard::relayout_to_width 必须收缩嵌套列表缩进：wide={wide_margin}, narrow={narrow_margin}"
+            );
+            eprintln!(
+                "PASS [non-skipped]: l18_f41_embed_card_propagates_accent_hc_theme_and_list_relayout (wide={wide_margin}px -> narrow={narrow_margin}px)"
+            );
+        },
+    );
+}

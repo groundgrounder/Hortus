@@ -1332,7 +1332,7 @@ pub fn create_edit_tag_table() -> gtk4::TextTagTable {
     create_edit_tag_table_for_font(crate::platform::typography::BASE_FONT_SIZE)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn create_tag_table() -> gtk4::TextTagTable {
     create_reading_tag_table()
 }

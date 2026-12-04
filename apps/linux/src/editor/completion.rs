@@ -991,4 +991,117 @@ mod tests {
             ctx.iteration(false);
         }
     }
+
+    #[test]
+    fn l18_f39_link_completion_mouse_row_activated_and_teardown_cleanup() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l18_f39_link_completion_mouse_row_activated_and_teardown_cleanup",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("AlphaNote.md"), "# Alpha\n").unwrap();
+                std::fs::write(vault.join("BetaNote.md"), "# Beta\n").unwrap();
+
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle = core
+                    .open_vault(vault.to_string_lossy().into_owned())
+                    .unwrap();
+                handle.update_search_index(
+                    vec!["AlphaNote.md".into(), "BetaNote.md".into()],
+                    vec![],
+                );
+
+                let win = gtk4::Window::builder()
+                    .default_width(480)
+                    .default_height(240)
+                    .build();
+                let overlay = gtk4::Overlay::new();
+                let buffer = gtk4::TextBuffer::new(None);
+                let view = gtk4::TextView::with_buffer(&buffer);
+                view.set_editable(true);
+                overlay.set_child(Some(&view));
+                win.set_child(Some(&overlay));
+                win.present();
+                view.grab_focus();
+
+                let ctx = glib::MainContext::default();
+                let ready_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < ready_deadline {
+                    if view.is_mapped() && view.has_focus() {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+
+                let completion = LinkCompletion::new();
+                completion.set_handle(handle);
+                completion.bind(&view, &buffer, &overlay);
+
+                buffer.set_text("See [[Note");
+                let end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
+
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    if completion.is_popup_visible() && completion.item_count() >= 2 {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(completion.is_popup_visible());
+                assert!(completion.item_count() >= 2);
+                let second_target = completion.inner.state.borrow().items[1]
+                    .insert_target
+                    .clone();
+
+                // 模拟鼠标点击第 2 行补全项：发出 ListBox row-activated 信号
+                let row1 = completion
+                    .inner
+                    .list
+                    .row_at_index(1)
+                    .expect("second completion row");
+                row1.activate();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+
+                let text_after = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert_eq!(
+                    text_after,
+                    format!("See [[{second_target}]]"),
+                    "F39：鼠标点击补全列表行必须选中并插入对应双链目标"
+                );
+                assert!(!completion.is_popup_visible());
+
+                // F41(7)：teardown 必须摘除 overlay 子控件并断开控制器，零循环泄漏
+                let weak = Rc::downgrade(&completion.inner);
+                assert!(completion.inner.panel.parent().is_some());
+                completion.teardown();
+                assert!(
+                    completion.inner.panel.parent().is_none(),
+                    "F41：LinkCompletion::teardown 必须从 Overlay 移除补全面板"
+                );
+                drop(completion);
+                assert_eq!(weak.strong_count(), 0);
+
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                eprintln!(
+                    "PASS [non-skipped]: l18_f39_link_completion_mouse_row_activated_and_teardown_cleanup"
+                );
+            },
+        );
+    }
 }

@@ -397,3 +397,219 @@ fn l17b_f31_teardown_and_edit_anchor_guard_drop_cancel_timer() {
         },
     );
 }
+
+#[test]
+fn l18_f15_findbar_open_replace_and_replace_all_flush_table_and_code_drafts() {
+    run_on_gtk_test_thread(
+        "l18_f15_findbar_open_replace_and_replace_all_flush_table_and_code_drafts",
+        || {
+            let tmp = tempfile::tempdir().unwrap();
+            let vault = tmp.path().join("vault");
+            std::fs::create_dir_all(&vault).unwrap();
+            let note = concat!(
+                "# F15 FindBar Inline Flush\n\n",
+                "| ColA | ColB |\n",
+                "| --- | --- |\n",
+                "| cell_init | b1 |\n\n",
+                "```rust\n",
+                "let code_init = 1;\n",
+                "```\n\n",
+                "tail paragraph\n",
+            );
+            std::fs::write(vault.join("f15.md"), note).unwrap();
+
+            TestWindowHarness::run_with_vault(&vault, |h| {
+                h.open_note_in_edit_mode("f15.md");
+                let (find, blocks, edit_buf) = {
+                    let st = h.win.inner.state.borrow();
+                    let tab = st.tabs.get("f15.md").unwrap();
+                    (
+                        tab.find.clone(),
+                        tab.live_preview_blocks.clone(),
+                        tab.edit_buffer.clone(),
+                    )
+                };
+                assert!(
+                    pump_until(4000, || blocks.debug_snapshots().len() >= 2),
+                    "表格与代码块卡片应已挂载"
+                );
+
+                // 1. FindBar 已打开 -> 进入表格原位编辑并输入草稿 -> 直接 Replace 同步冲刷并参与替换
+                h.win.inner.find_open(true);
+                assert!(blocks.activate_table_cell_by_table_index(0, 1, 0));
+                assert!(blocks.is_table_editing());
+                let tv_tbl = blocks.active_table_text_view().expect("table cell tv");
+                tv_tbl.buffer().set_text("DRAFT_TBL_TOK");
+                find.set_query("DRAFT_TBL_TOK");
+                // set_query 已同步冲刷草稿，但再测试一次直接编辑后不调 set_query 直接触发 Replace：
+                assert!(
+                    edit_buf
+                        .text(&edit_buf.start_iter(), &edit_buf.end_iter(), true)
+                        .contains("DRAFT_TBL_TOK"),
+                    "打开查询前应已同步冲刷表格草稿"
+                );
+
+                // 重新进入表格修改为新草稿，直接设置 replacement 并调用 replace_current
+                assert!(pump_until(3000, || !blocks.debug_snapshots().is_empty()));
+                assert!(blocks.activate_table_cell_by_table_index(0, 1, 0));
+                let tv_tbl2 = blocks.active_table_text_view().expect("table cell tv 2");
+                tv_tbl2.buffer().set_text("DRAFT_TBL_TOK");
+                find.set_replacement("REPLACED_TBL_OK");
+                find.replace_current();
+                assert!(
+                    !blocks.is_inline_editing(),
+                    "Replace 触发 on_before_mutate 后原位表格编辑应已收起"
+                );
+                let after_tbl = edit_buf
+                    .text(&edit_buf.start_iter(), &edit_buf.end_iter(), true)
+                    .to_string();
+                assert!(
+                    after_tbl.contains("REPLACED_TBL_OK") && !after_tbl.contains("DRAFT_TBL_TOK"),
+                    "表格草稿必须被同步冲刷并参与 Replace: {after_tbl}"
+                );
+
+                // 2. FindBar 保持打开 -> 进入代码块原位编辑写入双份草稿 -> 直接 Replace All 同步冲刷并全量替换
+                assert!(
+                    pump_until(4000, || blocks.activate_code_block_by_index(0, None)),
+                    "应可进入代码块原位编辑"
+                );
+                assert!(blocks.is_code_editing());
+                let tv_code = blocks.active_code_text_view().expect("code tv");
+                tv_code
+                    .buffer()
+                    .set_text("let a = DRAFT_CODE_TOK;\nlet b = DRAFT_CODE_TOK;");
+                // 直接修改查询与替换文本并调用 replace_all，不经失焦 idle
+                find.set_query("DRAFT_CODE_TOK");
+                assert!(
+                    edit_buf
+                        .text(&edit_buf.start_iter(), &edit_buf.end_iter(), true)
+                        .matches("DRAFT_CODE_TOK")
+                        .count()
+                        == 2
+                );
+                assert!(pump_until(4000, || {
+                    blocks.activate_code_block_by_index(0, None)
+                }));
+                let tv_code2 = blocks.active_code_text_view().expect("code tv 2");
+                tv_code2
+                    .buffer()
+                    .set_text("let a = DRAFT_CODE_TOK;\nlet b = DRAFT_CODE_TOK;\nlet c = DRAFT_CODE_TOK;");
+                find.set_replacement("REPLACED_CODE_OK");
+                find.replace_all();
+                assert!(
+                    !blocks.is_inline_editing(),
+                    "Replace All 触发 on_before_mutate 后代码块原位编辑应已收起"
+                );
+                let after_code = edit_buf
+                    .text(&edit_buf.start_iter(), &edit_buf.end_iter(), true)
+                    .to_string();
+                assert_eq!(
+                    after_code.matches("REPLACED_CODE_OK").count(),
+                    3,
+                    "代码块 3 处最新草稿必须全部冲刷并参与 Replace All: {after_code}"
+                );
+                assert!(!after_code.contains("DRAFT_CODE_TOK"));
+
+                // 3. 校验 FindBar 接线后 teardown 零强引用环
+                let weak_blocks = blocks.downgrade_probe();
+                drop(find);
+                drop(blocks);
+                drop(edit_buf);
+                h.cleanup();
+                assert_eq!(
+                    weak_blocks.strong_count(),
+                    0,
+                    "FindBar on_before_mutate 接线严禁引入强引用环"
+                );
+                eprintln!(
+                    "PASS [non-skipped]: l18_f15_findbar_open_replace_and_replace_all_flush_table_and_code_drafts"
+                );
+            });
+        },
+    );
+}
+
+#[test]
+fn l18_f40_perform_trash_removes_unopened_note_and_directory_from_search_index() {
+    run_on_gtk_test_thread(
+        "l18_f40_perform_trash_removes_unopened_note_and_directory_from_search_index",
+        || {
+            let tmp = tempfile::tempdir().unwrap();
+            let vault = tmp.path().join("vault");
+            let folder = vault.join("trash_dir");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(vault.join("keep.md"), "# Keep\n\nL18_KEEP_TOKEN\n").unwrap();
+            std::fs::write(
+                vault.join("unopened_solo.md"),
+                "# Solo\n\nL18_TRASH_SOLO_TOKEN\n",
+            )
+            .unwrap();
+            std::fs::write(folder.join("a.md"), "# A\n\nL18_TRASH_DIR_TOKEN_A\n").unwrap();
+            std::fs::write(folder.join("b.md"), "# B\n\nL18_TRASH_DIR_TOKEN_B\n").unwrap();
+
+            let xdg_data = tmp.path().join("xdg-data");
+            std::fs::create_dir_all(&xdg_data).unwrap();
+            // 指向临时 XDG_DATA_HOME，避免污染宿主回收站（仅单线程测试下设置）
+            let prev_xdg = std::env::var_os("XDG_DATA_HOME");
+            unsafe {
+                std::env::set_var("XDG_DATA_HOME", &xdg_data);
+            }
+
+            TestWindowHarness::run_with_vault(&vault, |h| {
+                let handle = h.win.inner.state.borrow().vault_handle().unwrap();
+                let search_hits = |q: &str| {
+                    handle.search(q.into(), 10, hortus_ffi::SearchCancellation::new())
+                };
+                assert!(
+                    !search_hits("L18_TRASH_SOLO_TOKEN").is_empty(),
+                    "删除前未打开笔记应位于搜索索引中"
+                );
+                assert!(
+                    !search_hits("L18_TRASH_DIR_TOKEN_A").is_empty(),
+                    "删除前目录内笔记 A 应位于搜索索引中"
+                );
+                assert!(
+                    !search_hits("L18_TRASH_DIR_TOKEN_B").is_empty(),
+                    "删除前目录内笔记 B 应位于搜索索引中"
+                );
+
+                // 1. 删除未打开的单篇笔记 -> 搜索索引立刻清除
+                h.win.inner.perform_trash("unopened_solo.md", false);
+                assert!(
+                    pump_until(4000, || !h.win.inner.state.borrow().files_busy),
+                    "单文件移入回收站应完成"
+                );
+                assert!(
+                    search_hits("L18_TRASH_SOLO_TOKEN").is_empty(),
+                    "F40：移入回收站的未打开笔记必须从搜索索引移除"
+                );
+
+                // 2. 删除含多篇未打开笔记的整目录 -> 搜索索引全部清除
+                h.win.inner.perform_trash("trash_dir", true);
+                assert!(
+                    pump_until(4000, || !h.win.inner.state.borrow().files_busy),
+                    "目录移入回收站应完成"
+                );
+                assert!(
+                    search_hits("L18_TRASH_DIR_TOKEN_A").is_empty()
+                        && search_hits("L18_TRASH_DIR_TOKEN_B").is_empty(),
+                    "F40：移入回收站的整目录内全部笔记必须从搜索索引移除"
+                );
+                assert!(
+                    !search_hits("L18_KEEP_TOKEN").is_empty(),
+                    "未删除笔记应保留在搜索索引中"
+                );
+
+                h.cleanup();
+                eprintln!(
+                    "PASS [non-skipped]: l18_f40_perform_trash_removes_unopened_note_and_directory_from_search_index"
+                );
+            });
+
+            match prev_xdg {
+                Some(v) => unsafe { std::env::set_var("XDG_DATA_HOME", v) },
+                None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+            }
+        },
+    );
+}

@@ -1329,4 +1329,93 @@ mod tests {
             },
         );
     }
+
+    #[test]
+    fn l18_f41_replace_all_batch_single_mutation_and_undo() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l18_f41_replace_all_batch_single_mutation_and_undo",
+            || {
+                let table = crate::platform::style::create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_enable_undo(true);
+                let mut original = String::with_capacity(64 * 1024);
+                original.push_str("前缀保留\n");
+                for i in 0..1500 {
+                    original.push_str(&format!("第{i}行 needle_tok 中间内容\n"));
+                }
+                original.push_str("尾部保留");
+                buffer.set_text(&original);
+
+                let view = gtk4::TextView::with_buffer(&buffer);
+                view.set_editable(true);
+
+                let delete_calls = Rc::new(Cell::new(0u32));
+                let insert_calls = Rc::new(Cell::new(0u32));
+                {
+                    let dc = Rc::clone(&delete_calls);
+                    buffer.connect_delete_range(move |_, _, _| {
+                        dc.set(dc.get() + 1);
+                    });
+                    let ic = Rc::clone(&insert_calls);
+                    buffer.connect_insert_text(move |_, _, _| {
+                        ic.set(ic.get() + 1);
+                    });
+                }
+
+                let find = FindBar::new();
+                find.bind(&view, &buffer, true);
+                find.open(true);
+                find.set_query("needle_tok");
+                find.set_replacement("REPLACED_TOK");
+
+                let started = std::time::Instant::now();
+                find.replace_all();
+                let elapsed = started.elapsed();
+
+                assert_eq!(
+                    delete_calls.get(),
+                    1,
+                    "F41：Replace All 应合并为单次 delete_range 信号而非逐命中 M 次"
+                );
+                assert_eq!(
+                    insert_calls.get(),
+                    1,
+                    "F41：Replace All 应合并为单次 insert_text 信号而非逐命中 M 次"
+                );
+                let replaced = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert_eq!(replaced.matches("REPLACED_TOK").count(), 1500);
+                assert!(!replaced.contains("needle_tok"));
+                assert!(replaced.starts_with("前缀保留\n"));
+                assert!(replaced.ends_with("尾部保留"));
+                assert!(
+                    elapsed < Duration::from_secs(2),
+                    "1500 次批量替换耗时不应退化: {elapsed:?}"
+                );
+
+                // 单步原生 Undo/Redo 必须完整还原/重放全部 1500 处替换
+                assert!(buffer.can_undo());
+                buffer.undo();
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    original,
+                    "单步 Undo 必须完整还原 Replace All"
+                );
+                assert!(buffer.can_redo());
+                buffer.redo();
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    replaced,
+                    "单步 Redo 必须完整重放 Replace All"
+                );
+
+                find.teardown();
+                eprintln!(
+                    "PASS [non-skipped]: l18_f41_replace_all_batch_single_mutation_and_undo (1500 matches in {:?})",
+                    elapsed
+                );
+            },
+        );
+    }
 }

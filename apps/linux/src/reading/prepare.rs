@@ -207,7 +207,7 @@ pub struct PreparedReadingNote {
     pub media: Vec<PreparedMedia>,
     pub knowledge: Option<KnowledgeMarkupInfo>,
     pub embeds: HashMap<usize, PreparedEmbed>,
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "automation"), allow(dead_code))]
     pub prepared_off_main_thread: bool,
 }
 
@@ -584,5 +584,46 @@ mod tests {
             prep.headings.first().map(|h| h.title.as_str()),
             Some("Updated")
         );
+    }
+
+    #[test]
+    fn l18_f41_decode_rejects_usize_overflow_run_range() {
+        // 构造 v3 块表头（version=3, count=1）+ 1 条 64 字节块记录，其 rs=u64::MAX-2、rl=10 会触发加法溢出
+        let mut blocks_bytes = Vec::with_capacity(8 + 64);
+        blocks_bytes.extend_from_slice(&3u32.to_le_bytes());
+        blocks_bytes.extend_from_slice(&1u32.to_le_bytes());
+        blocks_bytes.extend_from_slice(&1u64.to_le_bytes()); // id
+        blocks_bytes.extend_from_slice(&0u64.to_le_bytes()); // source_start
+        blocks_bytes.extend_from_slice(&4u64.to_le_bytes()); // source_length
+        blocks_bytes.extend_from_slice(&0u64.to_le_bytes()); // display_start
+        blocks_bytes.extend_from_slice(&4u64.to_le_bytes()); // display_length
+        blocks_bytes.extend_from_slice(&(u64::MAX - 2).to_le_bytes()); // rs
+        blocks_bytes.extend_from_slice(&10u64.to_le_bytes()); // rl
+        blocks_bytes.extend_from_slice(&0u64.to_le_bytes()); // flags
+
+        let mut runs_bytes = Vec::with_capacity(8);
+        runs_bytes.extend_from_slice(&3u32.to_le_bytes());
+        runs_bytes.extend_from_slice(&0u32.to_le_bytes());
+
+        let wire = ReadingModel {
+            revision: 1,
+            rebuilt: 1,
+            text: "test".into(),
+            packed_blocks: blocks_bytes,
+            packed_runs: runs_bytes,
+            delta_index: u64::MAX,
+            block_id: 0,
+            source_start: 0,
+            source_length: 0,
+            display_start: 0,
+            display_length: 0,
+            diagram: false,
+        };
+        let decoded = DecodedReadingModel::decode(&wire);
+        assert!(
+            decoded.is_err(),
+            "F41：畸形块 run 范围 rs+rl 溢出时必须返回 Err 而非 panic 或绕过上界检查"
+        );
+        eprintln!("PASS [non-skipped]: l18_f41_decode_rejects_usize_overflow_run_range");
     }
 }

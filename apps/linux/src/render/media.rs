@@ -208,9 +208,9 @@ pub struct PreparedMedia {
     pub image_width: f64,
     pub reason: String,
     pub cell_math: Vec<Vec<PreparedMathBlock>>,
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "automation"), allow(dead_code))]
     pub sanitized_svg_external_refs: usize,
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "automation"), allow(dead_code))]
     pub sanitized_svg_scripts: usize,
 }
 

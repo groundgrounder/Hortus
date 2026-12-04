@@ -5155,4 +5155,60 @@ pub(crate) mod tests {
             },
         );
     }
+
+    #[test]
+    fn l18_f41_live_preview_teardown_clears_list_tag_pool() {
+        run_on_gtk_test_thread("l18_f41_live_preview_teardown_clears_list_tag_pool", || {
+            let table = crate::platform::style::create_edit_tag_table();
+            let buffer = gtk4::TextBuffer::new(Some(&table));
+            buffer.set_text("- parent\n  - child\n    - leaf\nplain tail\n");
+            let view = gtk4::TextView::with_buffer(&buffer);
+            let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+            let overlay_area = gtk4::DrawingArea::new();
+            let win = gtk4::Window::new();
+            win.set_child(Some(&scrolled));
+            win.present();
+
+            let ctrl = LivePreviewController::new();
+            ctrl.bind(&view, &buffer, &overlay_area, &scrolled);
+            let tail = buffer.iter_at_line(3).unwrap();
+            buffer.place_cursor(&tail);
+            ctrl.set_runs(&[]);
+            ctrl.set_enabled(true);
+
+            let pooled_names: Vec<String> = ctrl
+                .inner
+                .state
+                .borrow()
+                .list_tag_pool
+                .values()
+                .filter_map(|t| t.name().map(|n| n.to_string()))
+                .collect();
+            assert!(
+                !pooled_names.is_empty(),
+                "folded nested list should populate list_tag_pool"
+            );
+            for name in &pooled_names {
+                assert!(table.lookup(name).is_some());
+            }
+
+            ctrl.teardown();
+            assert!(ctrl.inner.state.borrow().list_tag_pool.is_empty());
+            for name in &pooled_names {
+                assert!(
+                    table.lookup(name).is_none(),
+                    "F41：LivePreviewController::teardown 必须清理 list_tag_pool 中的标签 {name}"
+                );
+            }
+
+            win.close();
+            let ctx = glib::MainContext::default();
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            eprintln!(
+                "PASS [non-skipped]: l18_f41_live_preview_teardown_clears_list_tag_pool"
+            );
+        });
+    }
 }
