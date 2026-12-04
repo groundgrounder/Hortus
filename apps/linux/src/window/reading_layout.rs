@@ -201,7 +201,7 @@ impl WindowInner {
         self.terminal_host.apply_theme();
         let theme_ctx = crate::platform::style::ThemeContext::current();
         let dark = theme_ctx.is_dark;
-        let paths: Vec<String> = {
+        let targets: Vec<(String, Option<ReadingScrollTarget>)> = {
             #[cfg(feature = "automation")]
             let st = self.state.borrow_mut();
             #[cfg(not(feature = "automation"))]
@@ -223,10 +223,22 @@ impl WindowInner {
                     }
                 }
             }
-            st.tabs.keys().cloned().collect()
+            st.tabs
+                .iter()
+                .map(|(p, tab)| {
+                    let restore = if !tab.editing {
+                        tab.reading
+                            .as_ref()
+                            .map(|r| ReadingScrollTarget::Anchor(r.capture_anchor()))
+                    } else {
+                        None
+                    };
+                    (p.clone(), restore)
+                })
+                .collect()
         };
-        for p in paths {
-            self.refresh_reading_tab(&p, None);
+        for (p, target) in targets {
+            self.refresh_reading_tab(&p, target);
         }
         self.focus.refresh_theme();
     }
@@ -409,7 +421,8 @@ impl WindowInner {
                     )
                 };
                 if edit_rev_matches {
-                    live_preview.set_inline_math(std::mem::take(&mut edit_blocks_payload.inline_math));
+                    live_preview
+                        .set_inline_math(std::mem::take(&mut edit_blocks_payload.inline_math));
                     live_blocks.apply_prepared_blocks(edit_blocks_payload);
                 }
                 drop(old);
@@ -420,11 +433,13 @@ impl WindowInner {
                 if !editing_now && win.active_tab_path().as_deref() == Some(rel_latest.as_str()) {
                     win.render_outline(&rel_latest, &updated_headings);
                 }
-                if let Some(target) = restore_scroll {
+                if !editing_now && let Some(target) = restore_scroll {
                     let expected_token = surface.scroll_token();
                     schedule_reading_scroll_restore(
                         Rc::downgrade(&win),
-                        rel_latest,
+                        tab_id,
+                        vault_open_gen,
+                        surface.surface_id(),
                         target,
                         expected_token,
                         0.0,
@@ -602,16 +617,8 @@ impl WindowInner {
                 tab.find.clone(),
             ))
         };
-        if let Some((
-            ev,
-            edit_buffer,
-            u16_off,
-            scroll_gen,
-            content_stack,
-            edit_host,
-            vp_w,
-            find,
-        )) = mapper_u16
+        if let Some((ev, edit_buffer, u16_off, scroll_gen, content_stack, edit_host, vp_w, find)) =
+            mapper_u16
         {
             let sync_w = if edit_host.width() > 0 {
                 edit_host.width()

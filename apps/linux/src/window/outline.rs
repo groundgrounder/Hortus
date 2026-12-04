@@ -250,11 +250,8 @@ impl WindowInner {
         let iter = edit_buffer.iter_at_offset(char_off as i32);
         edit_buffer.place_cursor(&iter);
         if edit_view.is_mapped() && edit_view.width() > 0 {
-            let doc_y = crate::window::mode_anchor::edit_char_doc_y(
-                &edit_view,
-                &edit_buffer,
-                char_off,
-            );
+            let doc_y =
+                crate::window::mode_anchor::edit_char_doc_y(&edit_view, &edit_buffer, char_off);
             let adj = edit_scrolled.vadjustment();
             let max_y = (adj.upper() - adj.page_size()).max(0.0);
             adj.set_value((doc_y - 12.0).clamp(0.0, max_y));
@@ -395,9 +392,12 @@ impl WindowInner {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_reading_scroll_restore(
     weak_win: std::rc::Weak<WindowInner>,
-    rel: String,
+    tab_id: u64,
+    vault_open_gen: u64,
+    surface_id: u64,
     target: ReadingScrollTarget,
     expected_token: u64,
     last_upper: f64,
@@ -408,16 +408,16 @@ pub(crate) fn schedule_reading_scroll_restore(
         let Some(win) = weak_win.upgrade() else {
             return;
         };
-        let reading = win
-            .state
-            .borrow()
-            .tabs
-            .get(&rel)
-            .and_then(|tab| tab.reading.clone());
+        let reading = {
+            let st = win.state.borrow();
+            st.tab_by_identity(tab_id, vault_open_gen, None)
+                .filter(|tab| !tab.editing)
+                .and_then(|tab| tab.reading.clone())
+        };
         let Some(reading) = reading else {
             return;
         };
-        if reading.scroll_token() != expected_token {
+        if reading.surface_id() != surface_id || reading.scroll_token() != expected_token {
             return;
         }
         let adj = reading.scrolled.vadjustment();
@@ -432,7 +432,9 @@ pub(crate) fn schedule_reading_scroll_restore(
             glib::timeout_add_local_once(Duration::from_millis(24), move || {
                 schedule_reading_scroll_restore(
                     weak_win,
-                    rel,
+                    tab_id,
+                    vault_open_gen,
+                    surface_id,
                     target,
                     expected_token,
                     cur_upper,

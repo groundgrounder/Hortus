@@ -155,6 +155,8 @@ impl FocusController {
 
         let title_label = gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::FocusTitle)));
         title_label.add_css_class("heading");
+        title_label.set_ellipsize(pango::EllipsizeMode::End);
+        title_label.set_max_width_chars(16);
         title_label.set_margin_start(6);
         title_label.set_margin_end(2);
 
@@ -217,14 +219,28 @@ impl FocusController {
         close_btn.add_css_class("flat");
         close_btn.add_css_class("circular");
 
-        bar.append(&title_label);
-        bar.append(&percent_label);
-        bar.append(&zoom_out_btn);
-        bar.append(&zoom_in_btn);
-        bar.append(&fit_btn);
-        bar.append(&actual_btn);
-        bar.append(&divider);
-        bar.append(&export_btn);
+        let controls_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        controls_box.append(&title_label);
+        controls_box.append(&percent_label);
+        controls_box.append(&zoom_out_btn);
+        controls_box.append(&zoom_in_btn);
+        controls_box.append(&fit_btn);
+        controls_box.append(&actual_btn);
+        controls_box.append(&divider);
+        controls_box.append(&export_btn);
+
+        let controls_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .propagate_natural_width(true)
+            .propagate_natural_height(true)
+            .min_content_width(0)
+            .hexpand(false)
+            .child(&controls_box)
+            .build();
+        controls_scroll.set_has_frame(false);
+
+        bar.append(&controls_scroll);
         bar.append(&pin_btn);
         bar.append(&close_btn);
 
@@ -803,12 +819,23 @@ impl FocusController {
                 st.collapsed.clone(),
                 st.previous.clone(),
                 Arc::clone(&st.engine),
+                st.open_gen,
                 st.rerender_gen,
                 st.scene.width.max(700.0),
             )
         };
-        let (note_path, ordinal, source, mmd, collapsed, previous, engine, gen_token, render_w) =
-            params;
+        let (
+            note_path,
+            ordinal,
+            source,
+            mmd,
+            collapsed,
+            previous,
+            engine,
+            open_gen,
+            gen_token,
+            render_w,
+        ) = params;
         let dark = adw::StyleManager::default().is_dark();
         let weak = Rc::downgrade(&self.inner);
         glib::MainContext::default().spawn_local(async move {
@@ -836,6 +863,7 @@ impl FocusController {
                 let updated = {
                     let mut guard = inner.session.borrow_mut();
                     if let Some(st) = guard.as_mut()
+                        && st.open_gen == open_gen
                         && st.rerender_gen == gen_token
                     {
                         st.previous = new_scene.previous.clone();
@@ -1080,9 +1108,22 @@ impl FocusController {
         }
     }
 
+    fn effective_viewport_size(inner: &Rc<FocusInner>) -> (f64, f64) {
+        let vw = if inner.drawing.width() > 10 {
+            f64::from(inner.drawing.width())
+        } else {
+            640.0
+        };
+        let vh = if inner.drawing.height() > 10 {
+            f64::from(inner.drawing.height())
+        } else {
+            420.0
+        };
+        (vw, vh)
+    }
+
     fn fit_to_view_inner(inner: &Rc<FocusInner>) {
-        let vw = f64::from(inner.drawing.width()).max(640.0);
-        let vh = f64::from(inner.drawing.height()).max(420.0);
+        let (vw, vh) = Self::effective_viewport_size(inner);
         {
             let mut guard = inner.session.borrow_mut();
             if let Some(st) = guard.as_mut() {
@@ -1099,8 +1140,7 @@ impl FocusController {
     }
 
     fn actual_size_inner(inner: &Rc<FocusInner>) {
-        let vw = f64::from(inner.drawing.width()).max(640.0);
-        let vh = f64::from(inner.drawing.height()).max(420.0);
+        let (vw, vh) = Self::effective_viewport_size(inner);
         {
             let mut guard = inner.session.borrow_mut();
             if let Some(st) = guard.as_mut() {
@@ -1116,8 +1156,7 @@ impl FocusController {
     }
 
     fn zoom_factor_inner(inner: &Rc<FocusInner>, factor: f64) {
-        let vw = f64::from(inner.drawing.width()).max(640.0);
-        let vh = f64::from(inner.drawing.height()).max(420.0);
+        let (vw, vh) = Self::effective_viewport_size(inner);
         Self::set_scale_around(inner, factor, vw / 2.0, vh / 2.0);
     }
 
@@ -1176,6 +1215,7 @@ impl FocusController {
                 collapsed: Vec<String>,
                 previous: Option<DiagramPrevious>,
                 engine: Arc<DiagramEngine>,
+                open_gen: u64,
                 gen_token: u64,
                 render_w: f64,
             },
@@ -1210,6 +1250,7 @@ impl FocusController {
                     collapsed: st.collapsed.clone(),
                     previous: st.previous.clone(),
                     engine: Arc::clone(&st.engine),
+                    open_gen: st.open_gen,
                     gen_token: st.rerender_gen,
                     render_w: st.scene.width.max(700.0),
                 })
@@ -1241,6 +1282,7 @@ impl FocusController {
                 collapsed,
                 previous,
                 engine,
+                open_gen,
                 gen_token,
                 render_w,
             }) => {
@@ -1274,6 +1316,7 @@ impl FocusController {
                         let cb_opt = {
                             let mut guard = inner.session.borrow_mut();
                             if let Some(st) = guard.as_mut()
+                                && st.open_gen == open_gen
                                 && st.rerender_gen == gen_token
                             {
                                 st.previous = new_scene.previous.clone();
@@ -1582,6 +1625,163 @@ mod tests {
                 drop(focus);
                 pump_gtk_ms(60);
                 assert_eq!(weak.strong_count(), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn l17b_f23_cross_session_rerender_guard_narrow_bar_and_small_viewport_zoom() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l17b_f23_cross_session_rerender_guard_narrow_bar_and_small_viewport_zoom",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let core = WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let engine = DiagramEngine::new().unwrap();
+                let scene_a = render_block_with_engine(
+                    &engine,
+                    "flowchart LR\n  A1[Alpha] --> A2[Beta]",
+                    true,
+                    700.0,
+                    &[],
+                    DiagramIdentity {
+                        document: "a.md".into(),
+                        block: 1,
+                        revision: 1,
+                        dark: false,
+                        font_generation: 0,
+                        request_generation: 1,
+                    },
+                    None,
+                )
+                .unwrap();
+                let scene_b = render_block_with_engine(
+                    &engine,
+                    "flowchart TD\n  B1[One] --> B2[Two]\n  B2 --> B3[Three]\n  B3 --> B4[Four]",
+                    true,
+                    700.0,
+                    &[],
+                    DiagramIdentity {
+                        document: "b.md".into(),
+                        block: 1,
+                        revision: 1,
+                        dark: false,
+                        font_generation: 0,
+                        request_generation: 1,
+                    },
+                    None,
+                )
+                .unwrap();
+                let scene_b_w = scene_b.width;
+                let scene_b_h = scene_b.height;
+
+                let focus = FocusController::new();
+                let win = gtk4::Window::builder()
+                    .default_width(420)
+                    .default_height(320)
+                    .child(focus.root())
+                    .build();
+                win.present();
+                pump_gtk_ms(80);
+
+                // 1. 跨会话交错重绘保护：会话 A 发起 refresh_theme (open_gen=1, rerender_gen=1)，
+                //    立刻切到会话 B 并也触发一次 refresh_theme (open_gen=2, rerender_gen=1)，
+                //    最终场景必须归属 B，绝不被 A 覆写。
+                let make_cbs = || FocusCallbacks {
+                    on_open_link: Rc::new(|_, _| {}),
+                    on_export: Rc::new(|_, _| {}),
+                    on_collapse_changed: Rc::new(|_, _, _| {}),
+                    on_exit: Rc::new(|| {}),
+                };
+                focus.open(
+                    FocusRequest {
+                        vault_root: tmp.path().to_string_lossy().into_owned(),
+                        note_path: "a.md".into(),
+                        ordinal: 1,
+                        source: "flowchart LR\n  A1[Alpha] --> A2[Beta]".into(),
+                        mmd: true,
+                        collapsed: Vec::new(),
+                        scene: scene_a,
+                        core: Arc::clone(&core),
+                        engine: Arc::clone(&engine),
+                    },
+                    make_cbs(),
+                );
+                focus.refresh_theme();
+
+                focus.open(
+                    FocusRequest {
+                        vault_root: tmp.path().to_string_lossy().into_owned(),
+                        note_path: "b.md".into(),
+                        ordinal: 1,
+                        source: "flowchart TD\n  B1[One] --> B2[Two]\n  B2 --> B3[Three]\n  B3 --> B4[Four]".into(),
+                        mmd: true,
+                        collapsed: Vec::new(),
+                        scene: scene_b,
+                        core: Arc::clone(&core),
+                        engine: Arc::clone(&engine),
+                    },
+                    make_cbs(),
+                );
+                focus.refresh_theme();
+                pump_gtk_ms(180);
+                {
+                    let guard = focus.inner.session.borrow();
+                    let st = guard.as_ref().expect("session B active");
+                    assert_eq!(st.note_path, "b.md");
+                    assert!(
+                        (st.scene.width - scene_b_w).abs() < 40.0
+                            && (st.scene.height - scene_b_h).abs() < 40.0,
+                        "会话 B 场景不得被延迟返回的会话 A 覆写"
+                    );
+                }
+
+                // 2. 窄窗 (< 560px) 底部/顶部悬浮栏最小宽可控，pin_btn 与 close_btn 始终在可视区内
+                let (bar_min_w, _, _, _) =
+                    focus.inner.bar.measure(gtk4::Orientation::Horizontal, -1);
+                assert!(
+                    bar_min_w <= 360,
+                    "窄窗下悬浮栏最小宽应远低于 560px，实测 {bar_min_w}"
+                );
+                FocusController::set_bar_shown(&focus.inner, true);
+                pump_gtk_ms(60);
+                let root_w = f64::from(focus.inner.root.width());
+                let close_widget = focus
+                    .inner
+                    .bar
+                    .last_child()
+                    .expect("close button is last child of bar");
+                if let Some(bounds) = close_widget.compute_bounds(&focus.inner.root) {
+                    assert!(
+                        f64::from(bounds.x()) >= 0.0
+                            && f64::from(bounds.x() + bounds.width()) <= root_w + 1.0,
+                        "420px 窄窗下关闭按钮必须完全在视口内: x={}, w={}, root_w={root_w}",
+                        bounds.x(),
+                        bounds.width()
+                    );
+                }
+
+                // 3. 小于 640x420 的真实画布缩放应以真实画布中心锚定，不再强夹 640x420
+                let real_w = f64::from(focus.inner.drawing.width());
+                if real_w > 10.0 && real_w < 500.0 {
+                    FocusController::actual_size_inner(&focus.inner);
+                    let guard = focus.inner.session.borrow();
+                    let st = guard.as_ref().unwrap();
+                    let expected_ox = (real_w - st.scene.width) / 2.0;
+                    assert!(
+                        (st.offset_x - expected_ox).abs() <= 1.0,
+                        "小窗 100% 缩放应按真实宽 {real_w} 居中: got {} expected {expected_ox}",
+                        st.offset_x
+                    );
+                }
+
+                focus.close();
+                focus.teardown();
+                win.close();
+                pump_gtk_ms(40);
             },
         );
     }

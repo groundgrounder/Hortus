@@ -13,9 +13,7 @@ use crate::editor::{
     EditState, FindBar, LinkCompletion, LivePreviewBlocksController, LivePreviewController,
 };
 use crate::knowledge::clear_box;
-use crate::platform::style::{
-    apply_source_styles_diff_timed, create_edit_tag_table_for_font,
-};
+use crate::platform::style::{apply_source_styles_diff_timed, create_edit_tag_table_for_font};
 use crate::platform::{
     HortusEditHost, HortusReadingViewport, READING_COLUMN_MAX_WIDTH, effective_reading_column_width,
 };
@@ -109,16 +107,52 @@ impl WindowInner {
         {
             let weak = Rc::downgrade(self);
             let shared_scroll = Rc::clone(&shared_path);
+            let last_upper = Rc::new(std::cell::Cell::new(0.0_f64));
+            let last_upper_chg = Rc::clone(&last_upper);
             reading_scrolled
                 .vadjustment()
-                .connect_value_changed(move |_| {
-                    if let Some(win) = weak.upgrade()
-                        && win.state.try_borrow().is_ok_and(|st| !st.disposing)
-                        && win.active_tab_path().as_deref() == Some(shared_scroll.borrow().as_str())
+                .connect_value_changed(move |adj| {
+                    let cur_upper = adj.upper();
+                    let prev_upper = last_upper_chg.get();
+                    last_upper_chg.set(cur_upper);
+                    let upper_shrank = prev_upper > 0.0 && cur_upper + 0.5 < prev_upper;
+                    let Some(win) = weak.upgrade() else { return };
+                    let Ok(st) = win.state.try_borrow() else {
+                        return;
+                    };
+                    if st.disposing {
+                        return;
+                    }
+                    let rel = shared_scroll.borrow().clone();
+                    if !upper_shrank
+                        && let Some(reading) = st.tabs.get(&rel).and_then(|t| t.reading.as_ref())
                     {
+                        reading.notify_user_scroll();
+                    }
+                    drop(st);
+                    if win.active_tab_path().as_deref() == Some(rel.as_str()) {
                         win.schedule_outline_highlight_sync();
                     }
                 });
+            let scroll_ctrl =
+                gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+            scroll_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let weak_s = Rc::downgrade(self);
+            let shared_s = Rc::clone(&shared_path);
+            scroll_ctrl.connect_scroll(move |_, _, _| {
+                if let Some(win) = weak_s.upgrade()
+                    && let Ok(st) = win.state.try_borrow()
+                    && !st.disposing
+                    && let Some(reading) = st
+                        .tabs
+                        .get(shared_s.borrow().as_str())
+                        .and_then(|t| t.reading.as_ref())
+                {
+                    reading.notify_user_scroll();
+                }
+                glib::Propagation::Proceed
+            });
+            reading_scrolled.add_controller(scroll_ctrl);
         }
         content_stack.add_named(&reading_scrolled, Some("reading"));
 
