@@ -373,6 +373,70 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                 );
             }
         }
+        "l16-code-editing" | "l16-code-updated" => {
+            win.left_split.set_show_sidebar(false);
+            win.right_split.set_show_sidebar(false);
+            let editing = win
+                .state
+                .borrow()
+                .tabs
+                .get(&win.active_tab_path().unwrap_or_default())
+                .is_some_and(|tab| tab.editing);
+            if !editing {
+                win.switch_edit_mode();
+            }
+            if let Some(path) = win.active_tab_path()
+                && let Some((buffer, view, blocks)) = win.state.borrow().tabs.get(&path).map(|t| {
+                    (
+                        t.edit_buffer.clone(),
+                        t.edit_view.clone(),
+                        t.live_preview_blocks.clone(),
+                    )
+                })
+            {
+                let start = buffer.start_iter();
+                buffer.place_cursor(&start);
+                view.grab_focus();
+                blocks.reposition_now();
+                let is_updated = scene == "l16-code-updated";
+                let blocks_delayed = blocks.clone();
+                let weak_win = Rc::downgrade(win);
+                let path_owned = path.clone();
+                gtk4::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(240),
+                    move || {
+                        blocks_delayed.reposition_now();
+                        let _ = blocks_delayed.activate_code_block_by_index(0, Some(0));
+                        if let Some(tv) = blocks_delayed.active_code_text_view() {
+                            let buf = tv.buffer();
+                            let full_code = buf
+                                .text(&buf.start_iter(), &buf.end_iter(), false)
+                                .to_string();
+                            let insert_off = full_code
+                                .rfind("\n    total")
+                                .or_else(|| full_code.rfind("\n}"))
+                                .map(|b| full_code[..b].chars().count() as i32)
+                                .unwrap_or_else(|| buf.char_count());
+                            let it = buf.iter_at_offset(insert_off);
+                            buf.place_cursor(&it);
+                            buf.insert_at_cursor(
+                                "\n    let status = \"ready\"; // 实时词法高亮\n    println!(\"{status}: {total}\");",
+                            );
+                        }
+                        if is_updated {
+                            blocks_delayed.commit_and_close_code_editor(true);
+                            if let Some(w) = weak_win.upgrade() {
+                                crate::editor::live_preview_blocks_sync::refresh_edit_blocks_now(
+                                    &w,
+                                    &path_owned,
+                                );
+                            }
+                        }
+                        blocks_delayed.reposition_now();
+                    },
+                );
+            }
+        }
         _ => {}
     }
 }
