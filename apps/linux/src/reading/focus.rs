@@ -23,6 +23,8 @@ use std::time::Duration;
 
 const MIN_SCALE: f64 = 0.25;
 const MAX_SCALE: f64 = 4.0;
+const TOP_HOT_ZONE_PX: f64 = 64.0;
+const AUTO_HIDE_DELAY_MS: u64 = 1200;
 
 #[cfg(feature = "automation")]
 #[derive(Clone, Debug, serde::Serialize)]
@@ -81,16 +83,34 @@ struct FocusState {
     user_interacted: bool,
 }
 
+#[derive(Default)]
+struct FocusBarState {
+    shown: bool,
+    pinned: bool,
+    pointer_in_hot_zone: bool,
+    pointer_over_bar: bool,
+    export_open: bool,
+    auto_hide_source: Option<glib::SourceId>,
+}
+
 struct FocusInner {
-    root: gtk4::Box,
+    root: gtk4::Overlay,
     drawing: gtk4::DrawingArea,
+    bar_revealer: gtk4::Revealer,
+    bar: gtk4::Box,
+    pin_btn: gtk4::ToggleButton,
+    export_popover: gtk4::Popover,
     percent_label: gtk4::Label,
+    bar_state: RefCell<FocusBarState>,
     open_gen_counter: Cell<u64>,
     session: RefCell<Option<FocusState>>,
 }
 
 impl Drop for FocusInner {
     fn drop(&mut self) {
+        if let Some(src) = self.bar_state.borrow_mut().auto_hide_source.take() {
+            src.remove();
+        }
         if let Some(mut st) = self.session.borrow_mut().take()
             && let Some(src) = st.persist_source.take()
         {
@@ -113,19 +133,30 @@ impl Default for FocusController {
 
 impl FocusController {
     pub fn new() -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let root = gtk4::Overlay::new();
         root.add_css_class("hortus-focus-overlay");
         root.set_hexpand(true);
         root.set_vexpand(true);
         root.set_visible(false);
         root.set_can_focus(true);
 
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let drawing = gtk4::DrawingArea::new();
+        drawing.set_hexpand(true);
+        drawing.set_vexpand(true);
+        drawing.set_focusable(true);
+        root.set_child(Some(&drawing));
+
+        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         bar.add_css_class("hortus-focus-bar");
+        bar.set_margin_top(12);
+        bar.set_margin_start(16);
+        bar.set_margin_end(16);
+        bar.set_margin_bottom(16);
 
         let title_label = gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::FocusTitle)));
         title_label.add_css_class("heading");
         title_label.set_margin_start(6);
+        title_label.set_margin_end(2);
 
         let percent_label = gtk4::Label::new(Some("100%"));
         percent_label.add_css_class("numeric");
@@ -152,8 +183,11 @@ impl FocusController {
         actual_btn.set_tooltip_text(Some(crate::i18n::tr(crate::i18n::Key::FocusActualTooltip)));
         actual_btn.add_css_class("flat");
 
-        let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
+        let divider = gtk4::Separator::new(gtk4::Orientation::Vertical);
+        divider.set_margin_top(4);
+        divider.set_margin_bottom(4);
+        divider.set_margin_start(2);
+        divider.set_margin_end(2);
 
         let export_popover = gtk4::Popover::new();
         let export_menu = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
@@ -169,6 +203,13 @@ impl FocusController {
             .build();
         export_btn.add_css_class("flat");
 
+        let pin_btn = gtk4::ToggleButton::builder()
+            .icon_name("view-pin-symbolic")
+            .tooltip_text(crate::i18n::tr(crate::i18n::Key::FocusPinBarTooltip))
+            .build();
+        pin_btn.add_css_class("flat");
+        pin_btn.add_css_class("circular");
+
         let close_btn = gtk4::Button::builder()
             .icon_name("window-close-symbolic")
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::FocusExitTooltip))
@@ -182,29 +223,38 @@ impl FocusController {
         bar.append(&zoom_in_btn);
         bar.append(&fit_btn);
         bar.append(&actual_btn);
-        bar.append(&spacer);
+        bar.append(&divider);
         bar.append(&export_btn);
+        bar.append(&pin_btn);
         bar.append(&close_btn);
 
-        let drawing = gtk4::DrawingArea::new();
-        drawing.set_hexpand(true);
-        drawing.set_vexpand(true);
-        drawing.set_focusable(true);
+        let bar_revealer = gtk4::Revealer::new();
+        bar_revealer.set_transition_type(gtk4::RevealerTransitionType::Crossfade);
+        bar_revealer.set_transition_duration(180);
+        bar_revealer.set_halign(gtk4::Align::Center);
+        bar_revealer.set_valign(gtk4::Align::Start);
+        bar_revealer.set_child(Some(&bar));
+        bar_revealer.set_reveal_child(false);
+        bar_revealer.set_can_target(false);
+        bar.set_can_target(false);
 
-        root.append(&bar);
-        root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
-        root.append(&drawing);
+        root.add_overlay(&bar_revealer);
+        root.set_measure_overlay(&bar_revealer, false);
 
         let inner = Rc::new(FocusInner {
             root,
             drawing,
+            bar_revealer,
+            bar,
+            pin_btn,
+            export_popover,
             percent_label,
+            bar_state: RefCell::new(FocusBarState::default()),
             open_gen_counter: Cell::new(0),
             session: RefCell::new(None),
         });
         Self::bind_controllers(
             &inner,
-            &export_popover,
             &export_menu,
             &zoom_in_btn,
             &zoom_out_btn,
@@ -218,7 +268,6 @@ impl FocusController {
     #[allow(clippy::too_many_arguments)]
     fn bind_controllers(
         inner: &Rc<FocusInner>,
-        export_popover: &gtk4::Popover,
         export_menu: &gtk4::Box,
         zoom_in_btn: &gtk4::Button,
         zoom_out_btn: &gtk4::Button,
@@ -226,6 +275,7 @@ impl FocusController {
         actual_btn: &gtk4::Button,
         close_btn: &gtk4::Button,
     ) {
+        let export_popover = &inner.export_popover;
         for (label, kind) in [
             (
                 crate::i18n::tr(crate::i18n::Key::ExportMenuSvg),
@@ -294,6 +344,61 @@ impl FocusController {
                     Self::close_inner(&inner);
                 }
             });
+        }
+        {
+            let weak = Rc::downgrade(inner);
+            inner.pin_btn.connect_toggled(move |btn| {
+                if let Some(inner) = weak.upgrade() {
+                    Self::handle_pin_toggled(&inner, btn.is_active());
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(inner);
+            inner.export_popover.connect_visible_notify(move |pop| {
+                if let Some(inner) = weak.upgrade() {
+                    Self::handle_export_popover_visible(&inner, pop.is_visible());
+                }
+            });
+        }
+        {
+            let root_motion = gtk4::EventControllerMotion::new();
+            root_motion.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let weak_enter = Rc::downgrade(inner);
+            root_motion.connect_enter(move |_, _, y| {
+                if let Some(inner) = weak_enter.upgrade() {
+                    Self::handle_root_pointer_motion(&inner, y);
+                }
+            });
+            let weak_move = Rc::downgrade(inner);
+            root_motion.connect_motion(move |_, _, y| {
+                if let Some(inner) = weak_move.upgrade() {
+                    Self::handle_root_pointer_motion(&inner, y);
+                }
+            });
+            let weak_leave = Rc::downgrade(inner);
+            root_motion.connect_leave(move |_| {
+                if let Some(inner) = weak_leave.upgrade() {
+                    Self::handle_root_pointer_leave(&inner);
+                }
+            });
+            inner.root.add_controller(root_motion);
+        }
+        {
+            let bar_motion = gtk4::EventControllerMotion::new();
+            let weak_enter = Rc::downgrade(inner);
+            bar_motion.connect_enter(move |_, _, _| {
+                if let Some(inner) = weak_enter.upgrade() {
+                    Self::handle_bar_hover_changed(&inner, true);
+                }
+            });
+            let weak_leave = Rc::downgrade(inner);
+            bar_motion.connect_leave(move |_| {
+                if let Some(inner) = weak_leave.upgrade() {
+                    Self::handle_bar_hover_changed(&inner, false);
+                }
+            });
+            inner.bar.add_controller(bar_motion);
         }
 
         {
@@ -547,7 +652,7 @@ impl FocusController {
         }
     }
 
-    pub fn root(&self) -> &gtk4::Box {
+    pub fn root(&self) -> &gtk4::Overlay {
         &self.inner.root
     }
 
@@ -612,6 +717,17 @@ impl FocusController {
 
         Self::update_percent_label(&self.inner);
         self.inner.root.set_visible(true);
+        {
+            let mut bs = self.inner.bar_state.borrow_mut();
+            if let Some(old) = bs.auto_hide_source.take() {
+                old.remove();
+            }
+            bs.pointer_in_hot_zone = false;
+            bs.pointer_over_bar = false;
+            bs.export_open = false;
+        }
+        Self::set_bar_shown(&self.inner, true);
+        Self::schedule_auto_hide(&self.inner, AUTO_HIDE_DELAY_MS);
         self.inner.drawing.queue_draw();
         self.inner.drawing.grab_focus();
 
@@ -741,6 +857,7 @@ impl FocusController {
     }
 
     pub fn teardown(&self) {
+        Self::reset_bar_on_close(&self.inner);
         if let Some(mut st) = self.inner.session.borrow_mut().take()
             && let Some(src) = st.persist_source.take()
         {
@@ -800,6 +917,7 @@ impl FocusController {
 
     fn close_inner(inner: &Rc<FocusInner>) {
         Self::persist_now_bg(inner);
+        Self::reset_bar_on_close(inner);
         let exit_cb = {
             let mut guard = inner.session.borrow_mut();
             if let Some(mut st) = guard.take() {
@@ -814,6 +932,151 @@ impl FocusController {
         inner.root.set_visible(false);
         if let Some(cb) = exit_cb {
             (cb)();
+        }
+    }
+
+    fn can_auto_hide(bs: &FocusBarState) -> bool {
+        !bs.pinned && !bs.pointer_in_hot_zone && !bs.pointer_over_bar && !bs.export_open
+    }
+
+    fn cancel_auto_hide(inner: &Rc<FocusInner>) {
+        if let Some(src) = inner.bar_state.borrow_mut().auto_hide_source.take() {
+            src.remove();
+        }
+    }
+
+    fn reset_bar_on_close(inner: &Rc<FocusInner>) {
+        Self::cancel_auto_hide(inner);
+        inner.export_popover.popdown();
+        {
+            let mut bs = inner.bar_state.borrow_mut();
+            bs.pointer_in_hot_zone = false;
+            bs.pointer_over_bar = false;
+            bs.export_open = false;
+        }
+        Self::set_bar_shown(inner, false);
+    }
+
+    fn set_bar_shown(inner: &Rc<FocusInner>, shown: bool) {
+        {
+            let mut bs = inner.bar_state.borrow_mut();
+            bs.shown = shown;
+            if !shown && let Some(src) = bs.auto_hide_source.take() {
+                src.remove();
+            }
+        }
+        if shown {
+            inner.bar_revealer.set_can_target(true);
+            inner.bar.set_can_target(true);
+            inner.bar_revealer.set_reveal_child(true);
+        } else {
+            inner.bar_revealer.set_reveal_child(false);
+            inner.bar_revealer.set_can_target(false);
+            inner.bar.set_can_target(false);
+        }
+    }
+
+    fn schedule_auto_hide(inner: &Rc<FocusInner>, delay_ms: u64) {
+        let should_schedule = {
+            let mut bs = inner.bar_state.borrow_mut();
+            if let Some(old) = bs.auto_hide_source.take() {
+                old.remove();
+            }
+            bs.shown && Self::can_auto_hide(&bs)
+        };
+        if !should_schedule {
+            return;
+        }
+        let weak = Rc::downgrade(inner);
+        let src = glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+            let Some(inner) = weak.upgrade() else { return };
+            let should_hide = {
+                let mut bs = inner.bar_state.borrow_mut();
+                bs.auto_hide_source = None;
+                Self::can_auto_hide(&bs)
+            };
+            if should_hide {
+                Self::set_bar_shown(&inner, false);
+            }
+        });
+        inner.bar_state.borrow_mut().auto_hide_source = Some(src);
+    }
+
+    fn handle_root_pointer_motion(inner: &Rc<FocusInner>, y: f64) {
+        if !inner.root.is_visible() {
+            return;
+        }
+        let in_zone = y <= TOP_HOT_ZONE_PX;
+        let prev = {
+            let mut bs = inner.bar_state.borrow_mut();
+            let prev = bs.pointer_in_hot_zone;
+            bs.pointer_in_hot_zone = in_zone;
+            prev
+        };
+        if in_zone {
+            Self::cancel_auto_hide(inner);
+            if !inner.bar_state.borrow().shown {
+                Self::set_bar_shown(inner, true);
+            }
+        } else if prev {
+            Self::schedule_auto_hide(inner, AUTO_HIDE_DELAY_MS);
+        }
+    }
+
+    fn handle_root_pointer_leave(inner: &Rc<FocusInner>) {
+        {
+            let mut bs = inner.bar_state.borrow_mut();
+            bs.pointer_in_hot_zone = false;
+        }
+        Self::schedule_auto_hide(inner, AUTO_HIDE_DELAY_MS);
+    }
+
+    fn handle_bar_hover_changed(inner: &Rc<FocusInner>, hovering: bool) {
+        {
+            let mut bs = inner.bar_state.borrow_mut();
+            bs.pointer_over_bar = hovering;
+        }
+        if hovering {
+            Self::cancel_auto_hide(inner);
+            if !inner.bar_state.borrow().shown {
+                Self::set_bar_shown(inner, true);
+            }
+        } else {
+            Self::schedule_auto_hide(inner, AUTO_HIDE_DELAY_MS);
+        }
+    }
+
+    fn handle_export_popover_visible(inner: &Rc<FocusInner>, visible: bool) {
+        {
+            let mut bs = inner.bar_state.borrow_mut();
+            bs.export_open = visible;
+        }
+        if visible {
+            Self::cancel_auto_hide(inner);
+            if !inner.bar_state.borrow().shown {
+                Self::set_bar_shown(inner, true);
+            }
+        } else {
+            Self::schedule_auto_hide(inner, AUTO_HIDE_DELAY_MS);
+        }
+    }
+
+    fn handle_pin_toggled(inner: &Rc<FocusInner>, pinned: bool) {
+        {
+            let mut bs = inner.bar_state.borrow_mut();
+            bs.pinned = pinned;
+        }
+        let tip = if pinned {
+            crate::i18n::tr(crate::i18n::Key::FocusUnpinBarTooltip)
+        } else {
+            crate::i18n::tr(crate::i18n::Key::FocusPinBarTooltip)
+        };
+        inner.pin_btn.set_tooltip_text(Some(tip));
+        if pinned {
+            Self::cancel_auto_hide(inner);
+            Self::set_bar_shown(inner, true);
+        } else {
+            Self::schedule_auto_hide(inner, AUTO_HIDE_DELAY_MS);
         }
     }
 
@@ -1130,17 +1393,196 @@ fn compute_fit(scene: &SceneData, vw: f64, vh: f64) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::live_preview::tests::run_on_gtk_test_thread;
+
+    fn pump_gtk_ms(ms: u64) {
+        let ctx = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < deadline {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        for _ in 0..20 {
+            if !ctx.iteration(false) {
+                break;
+            }
+        }
+    }
+
+    fn make_dummy_focus_request(tmp: &tempfile::TempDir) -> FocusRequest {
+        let core = WorkspaceCore::in_directories(
+            tmp.path().join("cfg").to_string_lossy().into_owned(),
+            tmp.path().join("cache").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        let engine = DiagramEngine::new().unwrap();
+        let source = "flowchart LR\n  A[Start] --> B[End]\n";
+        let scene = render_block_with_engine(
+            &engine,
+            source,
+            true,
+            600.0,
+            &[],
+            DiagramIdentity {
+                document: "demo.mmd".into(),
+                block: 1,
+                revision: 1,
+                dark: false,
+                font_generation: 0,
+                request_generation: 1,
+            },
+            None,
+        )
+        .unwrap();
+        FocusRequest {
+            vault_root: tmp.path().to_string_lossy().into_owned(),
+            note_path: "demo.mmd".into(),
+            ordinal: 1,
+            source: source.into(),
+            mmd: true,
+            collapsed: Vec::new(),
+            scene,
+            core,
+            engine,
+        }
+    }
+
+    fn dummy_callbacks() -> FocusCallbacks {
+        FocusCallbacks {
+            on_collapse_changed: Rc::new(|_, _, _| {}),
+            on_open_link: Rc::new(|_, _| {}),
+            on_export: Rc::new(|_, _| {}),
+            on_exit: Rc::new(|| {}),
+        }
+    }
 
     #[test]
     fn focus_controller_drops_without_reference_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let focus = FocusController::new();
-        let weak = Rc::downgrade(&focus.inner);
-        assert_eq!(weak.strong_count(), 1);
-        focus.teardown();
-        drop(focus);
-        assert_eq!(weak.strong_count(), 0);
+        run_on_gtk_test_thread("focus_controller_drops_without_reference_cycle", || {
+            let focus = FocusController::new();
+            let weak = Rc::downgrade(&focus.inner);
+            assert_eq!(weak.strong_count(), 1);
+            focus.teardown();
+            drop(focus);
+            assert_eq!(weak.strong_count(), 0);
+        });
+    }
+
+    #[test]
+    fn focus_01_fullscreen_canvas_floating_pill_hot_zone_autohide_passthrough_and_pin() {
+        run_on_gtk_test_thread(
+            "focus_01_fullscreen_canvas_floating_pill_hot_zone_autohide_passthrough_and_pin",
+            || {
+                crate::platform::style::install_css();
+                let tmp = tempfile::tempdir().unwrap();
+                let focus = FocusController::new();
+                let win = gtk4::Window::builder()
+                    .default_width(1000)
+                    .default_height(700)
+                    .child(focus.root())
+                    .build();
+                win.present();
+                pump_gtk_ms(80);
+
+                focus.open(make_dummy_focus_request(&tmp), dummy_callbacks());
+                pump_gtk_ms(80);
+
+                // 1. 全屏画布：DrawingArea 100% 占满 Focus Overlay，不给顶部条保留独立实体带
+                assert!(focus.is_open());
+                let root_w = focus.root().width();
+                let root_h = focus.root().height();
+                assert!(
+                    root_w >= 900 && root_h >= 600,
+                    "unexpected root size {root_w}x{root_h}"
+                );
+                assert_eq!(
+                    focus.inner.drawing.width(),
+                    root_w,
+                    "canvas width must fill 100% of focus overlay"
+                );
+                assert_eq!(
+                    focus.inner.drawing.height(),
+                    root_h,
+                    "canvas height must fill 100% of focus overlay"
+                );
+                assert!(focus.inner.bar.has_css_class("hortus-focus-bar"));
+                assert!(
+                    focus.inner.bar_revealer.reveals_child(),
+                    "floating bar should briefly reveal on open"
+                );
+                assert!(focus.inner.bar_revealer.can_target());
+
+                // 2. 1.2s 自动隐藏后隐藏态不拦截命中，顶部热区点击/拖拽 100% 穿透至画布
+                pump_gtk_ms(AUTO_HIDE_DELAY_MS + 220);
+                assert!(
+                    !focus.inner.bar_revealer.reveals_child(),
+                    "floating bar must auto-hide after {AUTO_HIDE_DELAY_MS}ms when unpinned"
+                );
+                assert!(
+                    !focus.inner.bar_revealer.can_target(),
+                    "hidden floating bar revealer must disable targeting for passthrough"
+                );
+                let picked =
+                    focus
+                        .root()
+                        .pick(f64::from(root_w) / 2.0, 24.0, gtk4::PickFlags::DEFAULT);
+                assert_eq!(
+                    picked.as_ref(),
+                    Some(focus.inner.drawing.upcast_ref::<gtk4::Widget>()),
+                    "pointer at top center must pass through directly to canvas when bar hidden"
+                );
+
+                // 3. 指针进入顶部热区（y <= 64px）立即显示控制栏
+                FocusController::handle_root_pointer_motion(&focus.inner, 20.0);
+                pump_gtk_ms(60);
+                assert!(
+                    focus.inner.bar_revealer.reveals_child(),
+                    "entering top hot zone must reveal floating bar"
+                );
+                assert!(focus.inner.bar_revealer.can_target());
+
+                // 4. 固定按钮（pin）开启后离开热区仍保持常驻，tooltip 同步切换
+                focus.inner.pin_btn.set_active(true);
+                assert_eq!(
+                    focus.inner.pin_btn.tooltip_text().as_deref(),
+                    Some(crate::i18n::tr(crate::i18n::Key::FocusUnpinBarTooltip))
+                );
+                FocusController::handle_root_pointer_motion(&focus.inner, 320.0);
+                pump_gtk_ms(AUTO_HIDE_DELAY_MS + 150);
+                assert!(
+                    focus.inner.bar_revealer.reveals_child(),
+                    "pinned floating bar must stay visible when pointer leaves hot zone"
+                );
+
+                // 5. 取消固定并打开导出菜单期间抑制自动隐藏，关闭菜单后恢复自动隐藏
+                focus.inner.pin_btn.set_active(false);
+                assert_eq!(
+                    focus.inner.pin_btn.tooltip_text().as_deref(),
+                    Some(crate::i18n::tr(crate::i18n::Key::FocusPinBarTooltip))
+                );
+                FocusController::handle_export_popover_visible(&focus.inner, true);
+                pump_gtk_ms(AUTO_HIDE_DELAY_MS + 150);
+                assert!(
+                    focus.inner.bar_revealer.reveals_child(),
+                    "open export popover must inhibit auto-hide"
+                );
+                FocusController::handle_export_popover_visible(&focus.inner, false);
+                pump_gtk_ms(AUTO_HIDE_DELAY_MS + 220);
+                assert!(
+                    !focus.inner.bar_revealer.reveals_child(),
+                    "closing export popover must allow auto-hide"
+                );
+
+                // 6. 关闭与卸载后零循环引用
+                let weak = Rc::downgrade(&focus.inner);
+                focus.close();
+                focus.teardown();
+                win.close();
+                drop(win);
+                drop(focus);
+                pump_gtk_ms(60);
+                assert_eq!(weak.strong_count(), 0);
+            },
+        );
     }
 }
