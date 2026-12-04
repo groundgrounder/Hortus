@@ -42,6 +42,8 @@ type CellClickedCb = Rc<dyn Fn(u64, usize, usize)>;
 type CellRightClickedCb = Rc<dyn Fn(u64, usize, usize, gtk4::Widget, f64, f64)>;
 type CellKeyCb = Rc<dyn Fn(u64, usize, usize, TableCellKeyAction) -> bool>;
 type CellFocusOutCb = Rc<dyn Fn(u64, usize, usize)>;
+type CellChangedCb = Rc<dyn Fn(u64, usize, usize)>;
+type CellPreeditEndedCb = Rc<dyn Fn(u64, usize, usize)>;
 type CanEditCb = Rc<dyn Fn() -> bool>;
 
 #[derive(Clone)]
@@ -51,6 +53,8 @@ pub struct TableCardCallbacks {
     pub on_cell_right_clicked: CellRightClickedCb,
     pub on_cell_key: CellKeyCb,
     pub on_cell_focus_out: CellFocusOutCb,
+    pub on_cell_changed: CellChangedCb,
+    pub on_cell_preedit_ended: CellPreeditEndedCb,
     pub on_open_link: Option<LinkOpenCallback>,
     pub on_open_uri: Option<LinkOpenUriCallback>,
 }
@@ -66,7 +70,6 @@ struct ActiveCellEditor {
     col: usize,
     text_view: gtk4::TextView,
     buffer: gtk4::TextBuffer,
-    #[cfg_attr(not(test), allow(dead_code))]
     preedit_active: Rc<Cell<bool>>,
 }
 
@@ -260,7 +263,6 @@ impl EditableTableCard {
         Some((ed.row, ed.col, text))
     }
 
-    #[cfg(test)]
     pub fn is_preedit_active(&self) -> bool {
         self.inner
             .active_editor
@@ -271,8 +273,22 @@ impl EditableTableCard {
 
     #[cfg(test)]
     pub fn set_preedit_active_for_test(&self, active: bool) {
-        if let Some(ed) = self.inner.active_editor.borrow().as_ref() {
-            ed.preedit_active.set(active);
+        let ended = {
+            let active_ed = self.inner.active_editor.borrow();
+            active_ed.as_ref().and_then(|ed| {
+                let was_active = ed.preedit_active.replace(active);
+                (was_active && !active).then_some((ed.row, ed.col))
+            })
+        };
+        if let Some((row, col)) = ended
+            && let Some(cb) = self
+                .inner
+                .callbacks
+                .borrow()
+                .as_ref()
+                .map(|c| c.on_cell_preedit_ended.clone())
+        {
+            cb(self.inner.block_id, row, col);
         }
     }
 
@@ -339,8 +355,56 @@ impl EditableTableCard {
         let preedit_active = Rc::new(Cell::new(false));
         {
             let pre_flag = Rc::clone(&preedit_active);
+            let weak_inner = Rc::downgrade(&self.inner);
             tv.connect_preedit_changed(move |_, preedit| {
-                pre_flag.set(!preedit.is_empty());
+                let was_active = pre_flag.replace(!preedit.is_empty());
+                if was_active && preedit.is_empty() {
+                    let Some(inner) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    let matches_active = inner
+                        .active_editor
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|ed| ed.row == row && ed.col == col);
+                    if !matches_active {
+                        return;
+                    }
+                    let cb = inner
+                        .callbacks
+                        .borrow()
+                        .as_ref()
+                        .map(|c| c.on_cell_preedit_ended.clone());
+                    if let Some(cb) = cb {
+                        cb(inner.block_id, row, col);
+                    }
+                }
+            });
+        }
+
+        // 格内键入监听：用于调度空闲自动写回外层缓冲（不关浮层、不抢焦点）
+        {
+            let weak_inner = Rc::downgrade(&self.inner);
+            buffer.connect_changed(move |_| {
+                let Some(inner) = weak_inner.upgrade() else {
+                    return;
+                };
+                let matches_active = inner
+                    .active_editor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ed| ed.row == row && ed.col == col);
+                if !matches_active {
+                    return;
+                }
+                let cb = inner
+                    .callbacks
+                    .borrow()
+                    .as_ref()
+                    .map(|c| c.on_cell_changed.clone());
+                if let Some(cb) = cb {
+                    cb(inner.block_id, row, col);
+                }
             });
         }
 
@@ -468,6 +532,14 @@ impl EditableTableCard {
                 let Some(inner) = weak_inner.upgrade() else {
                     return;
                 };
+                let matches_active = inner
+                    .active_editor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ed| ed.row == row && ed.col == col);
+                if !matches_active {
+                    return;
+                }
                 let cb = inner
                     .callbacks
                     .borrow()
@@ -1416,7 +1488,9 @@ pub fn show_table_context_menu(
         on_closed();
         let weak_unparent = weak_pop.clone();
         glib::idle_add_local_once(move || {
-            if let Some(p) = weak_unparent.upgrade() {
+            if let Some(p) = weak_unparent.upgrade()
+                && p.parent().is_some()
+            {
                 p.unparent();
             }
         });

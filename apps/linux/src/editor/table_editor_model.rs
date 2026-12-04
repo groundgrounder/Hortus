@@ -202,28 +202,37 @@ impl TableEditorModel {
         if delim_cells.is_empty() {
             return None;
         }
-        let alignments: Vec<TableAlign> = delim_cells
+        let mut alignments: Vec<TableAlign> = delim_cells
             .iter()
             .map(|c| parse_delimiter_cell(c))
             .collect::<Option<Vec<_>>>()?;
-        let col_count = alignments.len();
-        if col_count == 0 {
+        if alignments.is_empty() {
             return None;
         }
 
-        let normalize_row = |line: &str| -> Vec<String> {
-            let cols = source_columns(line);
-            let mut row = Vec::with_capacity(col_count);
-            for c in 0..col_count {
+        let header_cols = source_columns(stripped[0]);
+        let body_cols: Vec<Vec<&str>> = stripped[2..]
+            .iter()
+            .map(|line| source_columns(line))
+            .collect();
+        let max_cols = alignments
+            .len()
+            .max(header_cols.len())
+            .max(body_cols.iter().map(Vec::len).max().unwrap_or(0));
+        alignments.resize(max_cols, TableAlign::Left);
+
+        let normalize_cols = |cols: &[&str]| -> Vec<String> {
+            let mut row = Vec::with_capacity(max_cols);
+            for c in 0..max_cols {
                 row.push(cols.get(c).copied().unwrap_or("").to_string());
             }
             row
         };
 
         let mut rows = Vec::with_capacity(lines.len().saturating_sub(1));
-        rows.push(normalize_row(stripped[0]));
-        for line in &stripped[2..] {
-            rows.push(normalize_row(line));
+        rows.push(normalize_cols(&header_cols));
+        for cols in &body_cols {
+            rows.push(normalize_cols(cols));
         }
 
         Some(Self {

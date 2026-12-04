@@ -9,10 +9,8 @@
 //!   `Tab`/`Shift+Tab`/`Return` 自动缩进、首末行方向键穿出、中文 IME `preedit` 保护与 `Ctrl+Z`/`Ctrl+Shift+Z` 协同；
 //! - 全程仅持弱引用，`teardown()` 彻底断开信号、移除控制器与防抖定时器，确保零引用循环。
 
-#[cfg(test)]
-use crate::render::code_block::extract_fence_language;
 use crate::render::code_block::{
-    CodeBlockCard, apply_code_plain_only, apply_code_syntax_highlighting,
+    CodeBlockCard, apply_code_plain_only, apply_code_syntax_highlighting, extract_fence_language,
 };
 use gtk4::gdk;
 use gtk4::glib;
@@ -144,14 +142,16 @@ impl FencedCodeModel {
         self.opening_fence_len
     }
 
-    #[cfg(test)]
+    pub fn has_closing_fence(&self) -> bool {
+        self.has_closing_fence
+    }
+
     pub fn language(&self) -> Option<String> {
         let fence: String = std::iter::repeat_n(self.fence_char, self.opening_fence_len).collect();
         let open_line = format!("{}{}{}", self.opening_indent, fence, self.info_string);
         extract_fence_language(&open_line)
     }
 
-    #[cfg(test)]
     pub fn body(&self) -> &str {
         &self.body
     }
@@ -428,6 +428,7 @@ type CodeActivateCb = Rc<dyn Fn(u64, Option<i32>)>;
 type CodeKeyCb = Rc<dyn Fn(u64, CodeBlockKeyAction) -> bool>;
 type CodeFocusOutCb = Rc<dyn Fn(u64)>;
 type CodeChangedCb = Rc<dyn Fn(u64, bool)>;
+type CodePreeditEndedCb = Rc<dyn Fn(u64)>;
 
 #[derive(Clone)]
 pub struct CodeCardCallbacks {
@@ -436,6 +437,7 @@ pub struct CodeCardCallbacks {
     pub on_key: CodeKeyCb,
     pub on_focus_out: CodeFocusOutCb,
     pub on_content_changed: CodeChangedCb,
+    pub on_preedit_ended: CodePreeditEndedCb,
 }
 
 struct InlineCodeBlockEditorInner {
@@ -538,12 +540,22 @@ impl InlineCodeBlockEditor {
                 .push((tv.upcast_ref::<gtk4::Widget>().downgrade(), click.upcast()));
         }
 
-        // 2. IME preedit-changed 监听（中文/CJK 选词期间严禁拦截组合键）
+        // 2. IME preedit-changed 监听（中文/CJK 选词期间严禁拦截组合键；组合态归空时通知宿主补挂空闲同步）
         {
             let weak_inner = Rc::downgrade(&inner);
             let id = tv.connect_preedit_changed(move |_, preedit| {
                 if let Some(inner) = weak_inner.upgrade() {
-                    inner.preedit_active.set(!preedit.is_empty());
+                    let was_active = inner.preedit_active.replace(!preedit.is_empty());
+                    if was_active && preedit.is_empty() && inner.editing.get() {
+                        let on_end = inner
+                            .callbacks
+                            .borrow()
+                            .as_ref()
+                            .map(|c| c.on_preedit_ended.clone());
+                        if let Some(cb) = on_end {
+                            cb(inner.block_id);
+                        }
+                    }
                 }
             });
             *inner.preedit_changed_id.borrow_mut() = Some(id);
@@ -634,7 +646,18 @@ impl InlineCodeBlockEditor {
 
     #[cfg(test)]
     pub fn set_preedit_active_for_test(&self, active: bool) {
-        self.inner.preedit_active.set(active);
+        let was_active = self.inner.preedit_active.replace(active);
+        if was_active && !active && self.inner.editing.get() {
+            let on_end = self
+                .inner
+                .callbacks
+                .borrow()
+                .as_ref()
+                .map(|c| c.on_preedit_ended.clone());
+            if let Some(cb) = on_end {
+                cb(self.inner.block_id);
+            }
+        }
     }
 
     pub fn contains_widget(&self, widget: &gtk4::Widget) -> bool {
@@ -689,6 +712,19 @@ impl InlineCodeBlockEditor {
             .card
             .widget()
             .remove_css_class("hortus-code-card-editing");
+    }
+
+    /// 在丢弃本地未提交改动时将卡片缓冲复位回已同步正文并立即重刷高亮，消除卡片显示与底层源码分裂。
+    pub fn reset_code_and_rehighlight(&self, text: &str) {
+        let was_editing = self.inner.editing.replace(false);
+        let buf = self.inner.card.buffer();
+        let undo_enabled = buf.enables_undo();
+        buf.set_enable_undo(false);
+        buf.set_text(text);
+        buf.set_enable_undo(undo_enabled);
+        self.inner.last_line_count.set(buf.line_count());
+        self.rehighlight_now();
+        self.inner.editing.set(was_editing);
     }
 
     pub fn rehighlight_now(&self) {
