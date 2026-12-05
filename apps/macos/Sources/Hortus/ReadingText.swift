@@ -733,6 +733,59 @@ struct ReadingText: NSViewRepresentable {
                 }
             }
             styling.installReading(runs, size: input.fontSize)
+            let readingCodeBlocks: [CodeBlockDescriptor] = {
+                guard !input.path.lowercased().hasSuffix(".mmd") else { return [] }
+                var found: [CodeBlockDescriptor] = []
+                for (index, block) in next.blocks.enumerated() where !block.diagram && !fallback[index] {
+                    let blockDisplayStart = nextRanges[index].location
+                    let blockDisplayLen = nextRanges[index].length
+                    guard blockDisplayLen > 0 else { continue }
+                    var runIdx = block.runRange.lowerBound
+                    while runIdx < block.runRange.upperBound {
+                        let firstRun = next.run(at: runIdx)
+                        guard SourceStyleMask(rawValue: firstRun.mask).contains(.codeBlock) else {
+                            runIdx += 1
+                            continue
+                        }
+                        var groupEnd = runIdx + 1
+                        while groupEnd < block.runRange.upperBound,
+                              SourceStyleMask(rawValue: next.run(at: groupEnd).mask).contains(.codeBlock) {
+                            groupEnd += 1
+                        }
+                        runIdx = groupEnd
+                        let lastRun = next.run(at: groupEnd - 1)
+                        let rawStart = Int(firstRun.start)
+                        let rawEnd = Int(lastRun.start + lastRun.length)
+                        let removedBeforeStart = nextOmittedOffsets[index]?.filter { $0 < rawStart }.count ?? 0
+                        let removedBeforeEnd = nextOmittedOffsets[index]?.filter { $0 < rawEnd }.count ?? 0
+                        let dispLocalStart = rawStart - removedBeforeStart + (rawStart > 0 ? labelDeltas[index] : 0)
+                        let dispLocalEnd = rawEnd - removedBeforeEnd + (rawEnd > 0 ? labelDeltas[index] : 0)
+                        guard dispLocalEnd > dispLocalStart else { continue }
+                        let dispRange = NSRange(location: blockDisplayStart + dispLocalStart,
+                                                length: dispLocalEnd - dispLocalStart)
+                        let runSourceStart = Int(block.sourceStart + firstRun.sourceStart)
+                        let openLine = CodeSyntaxHighlighter.findOpeningFenceLine(
+                            in: sourceText,
+                            blockStart: Int(block.sourceStart),
+                            bodyStart: runSourceStart
+                        )
+                        let openInfo = openLine.flatMap { CodeSyntaxHighlighter.parseOpeningFence(line: $0.line) }
+                        found.append(CodeBlockDescriptor(
+                            range: dispRange,
+                            openingLine: NSRange(location: dispRange.location, length: 0),
+                            closingLine: NSRange(location: NSMaxRange(dispRange), length: 0),
+                            bodyRange: dispRange,
+                            language: openInfo?.language,
+                            fenceChar: openInfo?.fenceChar ?? 0,
+                            fenceCount: openInfo?.fenceCount ?? 0,
+                            isFenced: openInfo != nil,
+                            isTopLevel: openInfo?.isTopLevel ?? false
+                        ))
+                    }
+                }
+                return found.sorted { $0.bodyRange.location < $1.bodyRange.location }
+            }()
+            styling.installReadingCodeBlocks(readingCodeBlocks)
             let indices = Dictionary(uniqueKeysWithValues: next.blocks.enumerated().map { ($0.element.id, $0.offset) })
             let formulas = math.compactMap { item -> NoteMath? in
                 guard let index = indices[item.block.blockId] else { return nil }

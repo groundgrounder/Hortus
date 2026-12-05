@@ -69,6 +69,7 @@ struct NoteText: NSViewRepresentable {
     let service: DiagramService
     let core: WorkspaceCore?
     var document: NoteDocument? = nil
+    var sourceMode: Bool = false
     let remember: (UInt32, [String]) -> Void
     var onFocus: ((UInt32) -> Void)? = nil
     var refreshToken: Int = 0
@@ -270,6 +271,12 @@ struct NoteText: NSViewRepresentable {
             input.document?.viewOwner = self
             guard let view else { return }
             view.representedPath = input.path
+            let effectiveSourceMode = input.sourceMode && !input.path.lowercased().hasSuffix(".mmd")
+            if changed {
+                view.sourceMode = effectiveSourceMode
+            } else if view.sourceMode != effectiveSourceMode {
+                view.setSourceMode(effectiveSourceMode)
+            }
             if pathChanged && !changed { view.updateTypographyProjection(invalidate: true) }
             view.bodyFontSize = input.fontSize
             view.updateColumnInset()
@@ -420,7 +427,7 @@ struct NoteText: NSViewRepresentable {
                 let length = min(max(0, document.sourceSelectionLength), max(0, view.sourceUTF16Length - location))
                 pendingInitialAnchor = PendingInitialAnchor(location: location, length: length, viewportOffset: preservedOffset)
                 awaitingInitialStyles = view.sourceUTF16Length > 0
-                awaitingInitialMedia = true
+                awaitingInitialMedia = !view.sourceMode
                 appliedInitialAnchorOnce = false
                 lastAnchorScrollY = nil
                 initialAnchorToken += 1
@@ -485,6 +492,55 @@ struct NoteText: NSViewRepresentable {
             appliedInitialAnchorOnce = false
             lastAnchorScrollY = nil
             initialAnchorToken += 1
+        }
+
+        func enterSourceModeCleanup() {
+            generation += 1
+            task?.cancel()
+            task = nil
+            blocks = []
+            preparedMath = []
+            lastWidth = 0
+            lastFontSize = 0
+            lastIncreasedContrast = false
+            knowledgeTask?.cancel()
+            knowledgeKey = nil
+            appliedKnowledgeKey = nil
+            editingEmbeds = []
+            cancelPendingInitialAnchor()
+            styling.invalidateTypography()
+            document?.hasPreparedDiagrams = false
+            view?.diagramPending = false
+        }
+
+        func exitSourceModeRefresh(caret: NSRange, viewportOffset: CGFloat?) {
+            generation += 1
+            task?.cancel()
+            task = nil
+            blocks = []
+            preparedMath = []
+            lastWidth = 0
+            lastFontSize = 0
+            lastIncreasedContrast = false
+            knowledgeTask?.cancel()
+            knowledgeKey = nil
+            appliedKnowledgeKey = nil
+            editingEmbeds = []
+            styling.invalidateTypography()
+            if let view, viewportOffset != nil {
+                let location = min(max(0, caret.location), view.sourceUTF16Length)
+                let length = min(max(0, caret.length), max(0, view.sourceUTF16Length - location))
+                pendingInitialAnchor = PendingInitialAnchor(location: location, length: length, viewportOffset: viewportOffset)
+                awaitingInitialStyles = view.sourceUTF16Length > 0
+                awaitingInitialMedia = !view.sourceMode
+                appliedInitialAnchorOnce = false
+                lastAnchorScrollY = nil
+                initialAnchorToken += 1
+            } else {
+                cancelPendingInitialAnchor()
+            }
+            scheduleStyles(force: true)
+            schedule(force: true)
         }
         private func applyPendingInitialAnchorIfReady() {
             guard let anchor = pendingInitialAnchor, let view, !loading, !view.compositionActive,
@@ -602,7 +658,7 @@ struct NoteText: NSViewRepresentable {
         private var editingEmbeds: [ResolvedLinkInfo] = []
         private var appliedKnowledgeKey: KnowledgeKey?
 
-        private func scheduleStyles(force: Bool = false) {
+        func scheduleStyles(force: Bool = false) {
             guard !loading, let view, let input else { return }
             styling.schedule(view: view, document: document, size: input.fontSize, force: force)
             updateUnresolvedLinks(input, in: view)
@@ -888,6 +944,13 @@ struct NoteText: NSViewRepresentable {
         }
         func schedule(force: Bool = false, debounce: Bool = false) {
             guard let input, let view, !loading, !view.compositionActive else { return }
+            if view.sourceMode {
+                generation += 1
+                task?.cancel()
+                task = nil
+                view.diagramPending = false
+                return
+            }
             let width = view.layoutContentWidth
             guard view.hasSettledContentWidth else { return }
             let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
@@ -972,7 +1035,7 @@ struct NoteText: NSViewRepresentable {
                     }
                     let rendered = await input.service.render(source: source, mmd: isMmd,
                                                                blocks: loaded, width: width, dark: dark, requestGeneration: UInt64(token), fontGeneration: fontSize.bitPattern)
-                    guard !Task.isCancelled, generation == token, !view.compositionActive, expected == document?.revision else { return }
+                    guard !Task.isCancelled, generation == token, !view.compositionActive, !view.sourceMode, expected == document?.revision else { return }
                     let mediaItems = media.map { NoteMedia(range: NSRange(location: Int($0.block.sourceStart), length: Int($0.block.sourceLength)), prepared: $0) }
                     let blockMathRanges = view.independentBlockMathParagraphRanges(for: preparedEditingMath)
                     let replacingRanges = rendered.map(\.range) + mediaItems.map(\.range) + blockMathRanges
@@ -1086,6 +1149,10 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     var quoteTail = true
     var codeBlockHead = false
     var codeBlockTail = false
+    var codeBlockCardStyle = false
+    var codeBlockLanguage: String?
+    var codeBlockHeaderHeight: CGFloat = 0
+    var codeBlockIsDark = false
     var blockPadding: CGFloat = 0
     var propertiesLine: NSAttributedString?
     var enhancedContrast = false
@@ -1122,7 +1189,8 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         if styleMask.containsAny([.codeBlock, .quote, .callout]) {
             // 原生表面默认只覆盖字形；块底色与位于正文列左沿的 3 pt 引用竖条也要纳入绘制范围。
             let leftExtend = min(-12, -layoutFragmentFrame.minX)
-            rect = rect.union(CGRect(x: leftExtend, y: 0, width: noticeWidth + 5 - leftExtend, height: layoutFragmentFrame.height))
+            let rightPad: CGFloat = (styleMask.contains(.codeBlock) && codeBlockCardStyle) ? 12 : 5
+            rect = rect.union(CGRect(x: leftExtend, y: 0, width: noticeWidth + rightPad - leftExtend, height: layoutFragmentFrame.height))
         }
         if styleMask.contains(.rule) {
             // 非活动分隔线源码隐藏后字形宽度为零，水平细线仍须纳入完整绘制表面。
@@ -1137,7 +1205,9 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         return rect
     }
     override var topMargin: CGFloat {
-        super.topMargin + (reason == nil ? 0 : 24) + (codeBlockHead ? blockPadding : 0)
+        super.topMargin
+            + (reason == nil ? 0 : 24)
+            + (codeBlockHead ? (codeBlockCardStyle ? codeBlockHeaderHeight + blockPadding : blockPadding) : 0)
     }
 
     override var bottomMargin: CGFloat {
@@ -1162,8 +1232,12 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
             NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
             let rect = CGRect(x: point.x - 5, y: point.y, width: noticeWidth + 10, height: layoutFragmentFrame.height)
             if styleMask.contains(.codeBlock) {
-                NSColor.labelColor.withAlphaComponent(enhancedContrast ? 0.10 : 0.045).setFill()
-                rect.fill()
+                if codeBlockCardStyle {
+                    drawCodeBlockCard(at: point)
+                } else {
+                    NSColor.labelColor.withAlphaComponent(enhancedContrast ? 0.10 : 0.045).setFill()
+                    rect.fill()
+                }
             } else {
                 let isCallout = styleMask.contains(.callout)
                 let barX = point.x - layoutFragmentFrame.minX
@@ -1206,6 +1280,117 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         }
         drawReason(at: point, in: context)
     }
+    private func drawCodeBlockCard(at point: CGPoint) {
+        let cardRect = CGRect(x: point.x - 10, y: point.y, width: noticeWidth + 20, height: layoutFragmentFrame.height)
+        let r: CGFloat = min(8, cardRect.width / 2, cardRect.height / 2)
+        let topR: CGFloat = codeBlockHead ? r : 0
+        let botR: CGFloat = codeBlockTail ? r : 0
+
+        let fillPath = Self.cardPath(rect: cardRect, topRadius: topR, bottomRadius: botR)
+        CodeSyntaxPalette.cardBackgroundColor(dark: codeBlockIsDark, increasedContrast: enhancedContrast).setFill()
+        fillPath.fill()
+
+        let strokeRect = CGRect(
+            x: cardRect.minX + 0.25,
+            y: cardRect.minY + (codeBlockHead ? 0.25 : 0),
+            width: max(0, cardRect.width - 0.5),
+            height: max(0, cardRect.height - (codeBlockHead ? 0.25 : 0) - (codeBlockTail ? 0.25 : 0))
+        )
+        let borderColor = CodeSyntaxPalette.cardBorderColor(dark: codeBlockIsDark, increasedContrast: enhancedContrast)
+        borderColor.setStroke()
+
+        if codeBlockHead && codeBlockTail {
+            let strokePath = Self.cardPath(rect: strokeRect, topRadius: max(0, topR - 0.25), bottomRadius: max(0, botR - 0.25))
+            strokePath.lineWidth = 0.5
+            strokePath.stroke()
+        } else {
+            let edge = NSBezierPath()
+            edge.lineWidth = 0.5
+            if codeBlockHead {
+                let cr = max(0, topR - 0.25)
+                edge.move(to: CGPoint(x: strokeRect.minX, y: strokeRect.maxY))
+                edge.line(to: CGPoint(x: strokeRect.minX, y: strokeRect.minY + cr))
+                edge.appendArc(from: CGPoint(x: strokeRect.minX, y: strokeRect.minY),
+                               to: CGPoint(x: strokeRect.minX + cr, y: strokeRect.minY), radius: cr)
+                edge.line(to: CGPoint(x: strokeRect.maxX - cr, y: strokeRect.minY))
+                edge.appendArc(from: CGPoint(x: strokeRect.maxX, y: strokeRect.minY),
+                               to: CGPoint(x: strokeRect.maxX, y: strokeRect.minY + cr), radius: cr)
+                edge.line(to: CGPoint(x: strokeRect.maxX, y: strokeRect.maxY))
+            } else if codeBlockTail {
+                let cr = max(0, botR - 0.25)
+                edge.move(to: CGPoint(x: strokeRect.minX, y: strokeRect.minY))
+                edge.line(to: CGPoint(x: strokeRect.minX, y: strokeRect.maxY - cr))
+                edge.appendArc(from: CGPoint(x: strokeRect.minX, y: strokeRect.maxY),
+                               to: CGPoint(x: strokeRect.minX + cr, y: strokeRect.maxY), radius: cr)
+                edge.line(to: CGPoint(x: strokeRect.maxX - cr, y: strokeRect.maxY))
+                edge.appendArc(from: CGPoint(x: strokeRect.maxX, y: strokeRect.maxY),
+                               to: CGPoint(x: strokeRect.maxX, y: strokeRect.maxY - cr), radius: cr)
+                edge.line(to: CGPoint(x: strokeRect.maxX, y: strokeRect.minY))
+            } else {
+                edge.move(to: CGPoint(x: strokeRect.minX, y: strokeRect.minY))
+                edge.line(to: CGPoint(x: strokeRect.minX, y: strokeRect.maxY))
+                edge.move(to: CGPoint(x: strokeRect.maxX, y: strokeRect.minY))
+                edge.line(to: CGPoint(x: strokeRect.maxX, y: strokeRect.maxY))
+            }
+            edge.stroke()
+        }
+
+        if codeBlockHead, codeBlockHeaderHeight > 0 {
+            let sepY = floor(cardRect.minY + codeBlockHeaderHeight) + 0.25
+            CodeSyntaxPalette.cardHeaderSeparatorColor(dark: codeBlockIsDark, increasedContrast: enhancedContrast).setStroke()
+            let sep = NSBezierPath()
+            sep.lineWidth = 0.5
+            sep.move(to: CGPoint(x: cardRect.minX + 0.5, y: sepY))
+            sep.line(to: CGPoint(x: cardRect.maxX - 0.5, y: sepY))
+            sep.stroke()
+
+            if let label = codeBlockLanguage, !label.isEmpty {
+                let fontSize = max(10, floor(codeBlockHeaderHeight * 0.42))
+                let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .medium)
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    .foregroundColor: NSColor.secondaryLabelColor,
+                ]
+                let textHeight = ceil(font.ascender - font.descender + font.leading)
+                let textY = cardRect.minY + floor((codeBlockHeaderHeight - textHeight) / 2)
+                (label as NSString).draw(
+                    in: CGRect(x: cardRect.minX + 12, y: textY, width: max(0, cardRect.width - 52), height: textHeight),
+                    withAttributes: attrs
+                )
+            }
+        }
+    }
+
+    private static func cardPath(rect: CGRect, topRadius: CGFloat, bottomRadius: CGFloat) -> NSBezierPath {
+        if topRadius == 0 && bottomRadius == 0 {
+            return NSBezierPath(rect: rect)
+        }
+        let path = NSBezierPath()
+        path.move(to: CGPoint(x: rect.minX + topRadius, y: rect.minY))
+        path.line(to: CGPoint(x: rect.maxX - topRadius, y: rect.minY))
+        if topRadius > 0 {
+            path.appendArc(from: CGPoint(x: rect.maxX, y: rect.minY),
+                           to: CGPoint(x: rect.maxX, y: rect.minY + topRadius), radius: topRadius)
+        }
+        path.line(to: CGPoint(x: rect.maxX, y: rect.maxY - bottomRadius))
+        if bottomRadius > 0 {
+            path.appendArc(from: CGPoint(x: rect.maxX, y: rect.maxY),
+                           to: CGPoint(x: rect.maxX - bottomRadius, y: rect.maxY), radius: bottomRadius)
+        }
+        path.line(to: CGPoint(x: rect.minX + bottomRadius, y: rect.maxY))
+        if bottomRadius > 0 {
+            path.appendArc(from: CGPoint(x: rect.minX, y: rect.maxY),
+                           to: CGPoint(x: rect.minX, y: rect.maxY - bottomRadius), radius: bottomRadius)
+        }
+        path.line(to: CGPoint(x: rect.minX, y: rect.minY + topRadius))
+        if topRadius > 0 {
+            path.appendArc(from: CGPoint(x: rect.minX, y: rect.minY),
+                           to: CGPoint(x: rect.minX + topRadius, y: rect.minY), radius: topRadius)
+        }
+        path.close()
+        return path
+    }
+
     private func drawReason(at point: CGPoint, in context: CGContext) {
         if let reason {
             NSGraphicsContext.saveGraphicsState()
@@ -1795,9 +1980,109 @@ final class DiagramTextView: NSTextView {
     private var updatingActiveLines = false
     private var settingMarked = false
     var compositionActive: Bool { settingMarked || hasMarkedText() }
+    var sourceMode = false
+    var codeCopyButtons: [Int: CodeBlockCopyButton] = [:]
+    var pendingExpandedCodeBlock: (oldRange: NSRange, newBlock: EditingTypography.Block)?
 
     var isLivePreviewDocument: Bool {
-        !isReading && !representedPath.lowercased().hasSuffix(".mmd")
+        !isReading && !sourceMode && !representedPath.lowercased().hasSuffix(".mmd")
+    }
+
+    func setSourceMode(_ enabled: Bool) {
+        guard !isReading, !representedPath.lowercased().hasSuffix(".mmd"), sourceMode != enabled else { return }
+        if enabled {
+            if tableEditor.isActive {
+                _ = tableEditor.commitDraftBeforePersistence(finishComposition: true)
+                let cellSourceLoc: Int
+                if let storage = textStorage {
+                    cellSourceLoc = tableEditor.activeCellSourceLocation(in: storage.string as NSString)
+                        ?? tableEditor.activeProjectedRange?.location ?? 0
+                } else {
+                    cellSourceLoc = tableEditor.activeProjectedRange?.location ?? 0
+                }
+                tableEditor.endSession(commit: false, moveCaretTo: cellSourceLoc, restoreFocus: true)
+                window?.makeFirstResponder(self)
+            }
+            let savedSelection = selectedRange()
+            let savedOffset = viewportOffsetForCharacter(at: savedSelection.location)
+            sourceMode = true
+            editingCoordinator?.enterSourceModeCleanup()
+            clearVisualOverlaysForSourceMode()
+            invalidateAllDisplayParagraphs()
+            let loc = min(max(0, savedSelection.location), sourceUTF16Length)
+            let len = min(max(0, savedSelection.length), max(0, sourceUTF16Length - loc))
+            revealCharacter(at: loc, length: len, alignTop: false, viewportOffset: savedOffset)
+            if sourceStyling?.runs.isEmpty == true {
+                editingCoordinator?.scheduleStyles(force: true)
+            }
+        } else {
+            let savedSelection = selectedRange()
+            let savedOffset = viewportOffsetForCharacter(at: savedSelection.location)
+            sourceMode = false
+            clearVisualOverlaysForSourceMode()
+            updateActiveEditingLineRanges(invalidate: false)
+            invalidateAllDisplayParagraphs()
+            let loc = min(max(0, savedSelection.location), sourceUTF16Length)
+            let len = min(max(0, savedSelection.length), max(0, sourceUTF16Length - loc))
+            revealCharacter(at: loc, length: len, alignTop: false, viewportOffset: savedOffset)
+            editingCoordinator?.exitSourceModeRefresh(
+                caret: NSRange(location: loc, length: len),
+                viewportOffset: savedOffset
+            )
+        }
+    }
+
+    private func clearVisualOverlaysForSourceMode() {
+        for view in diagramViews.values { view.detach(); view.removeFromSuperview() }
+        diagramViews.removeAll(keepingCapacity: true)
+        for view in mediaViews { view.detach(); view.removeFromSuperview() }
+        mediaViews.removeAll(keepingCapacity: true)
+        mediaBlocks.removeAll(keepingCapacity: true)
+        mediaProjection.removeAll(keepingCapacity: true)
+        for view in mathViews { view.removeFromSuperview() }
+        mathViews = []
+        editingMathBlocks = []
+        expandedMath = []
+        for view in inlineMathViews { view.removeFromSuperview() }
+        inlineMathViews = []
+        inlineMath.removeAll(keepingCapacity: true)
+        sortedInlineMathLocations = []
+        inlineMathInvalidation = nil
+        mathParagraphs.removeAll(keepingCapacity: true)
+        clearFormulaTooltips()
+        clearCodeCopyButtons()
+        blocks = []
+        expanded = []
+        installedExpanded = []
+        editingTypography = EditingTypography()
+        collapsedTypography = []
+        resetActiveEditingLineRanges()
+        diagramStorage?.diagrams = []
+        diagramStorage?.inlineMedia = []
+        sourceStyling?.updateUnresolved([], in: self)
+    }
+
+    private func invalidateAllDisplayParagraphs() {
+        guard let storage = textStorage, storage.length > 0, let diagramStorage else {
+            needsLayout = true
+            needsDisplay = true
+            return
+        }
+        diagramStorage.performEditingTransaction {
+            storage.edited(.editedAttributes, range: NSRange(location: 0, length: storage.length), changeInLength: 0)
+        }
+        textLayoutManager?.invalidateLayout(for: diagramStorage.documentRange)
+        needsLayout = true
+        needsDisplay = true
+        layoutSubtreeIfNeeded()
+    }
+
+    func clearCodeCopyButtons() {
+        for button in codeCopyButtons.values {
+            button.cancelFeedback()
+            button.removeFromSuperview()
+        }
+        codeCopyButtons.removeAll(keepingCapacity: false)
     }
 
     func resetActiveEditingLineRanges() {
@@ -1914,8 +2199,149 @@ final class DiagramTextView: NSTextView {
         if !hasMarkedText() { onCompositionState?(false); onCommit?() }
         UndoMenuState.scheduleRefresh()
     }
+    override func deleteBackward(_ sender: Any?) {
+        if shouldBlockCodeFenceBoundaryDelete(backward: true) { return }
+        super.deleteBackward(sender)
+        invalidateEnclosingCodeBlockSyntaxIfNeeded()
+    }
+
+    override func deleteBackwardByDecomposingPreviousCharacter(_ sender: Any?) {
+        if shouldBlockCodeFenceBoundaryDelete(backward: true) { return }
+        super.deleteBackwardByDecomposingPreviousCharacter(sender)
+        invalidateEnclosingCodeBlockSyntaxIfNeeded()
+    }
+
+    override func deleteWordBackward(_ sender: Any?) {
+        if shouldBlockCodeFenceBoundaryDelete(backward: true) { return }
+        super.deleteWordBackward(sender)
+        invalidateEnclosingCodeBlockSyntaxIfNeeded()
+    }
+
+    override func deleteForward(_ sender: Any?) {
+        if shouldBlockCodeFenceBoundaryDelete(backward: false) { return }
+        super.deleteForward(sender)
+        invalidateEnclosingCodeBlockSyntaxIfNeeded()
+    }
+
+    override func deleteWordForward(_ sender: Any?) {
+        if shouldBlockCodeFenceBoundaryDelete(backward: false) { return }
+        super.deleteWordForward(sender)
+        invalidateEnclosingCodeBlockSyntaxIfNeeded()
+    }
+
+    private func shouldBlockCodeFenceBoundaryDelete(backward: Bool) -> Bool {
+        guard !isReading, isLivePreviewDocument, !compositionActive, let storage = textStorage else { return false }
+        let selection = selectedRange()
+        guard selection.length == 0 else { return false }
+        let text = storage.string as NSString
+        for block in collapsedTypography {
+            guard let code = block.codeBlock else { continue }
+            if backward {
+                if selection.location == code.bodyRange.location { return true }
+            } else {
+                let bodyEnd = codeBodyEndOffset(for: code, in: text)
+                if selection.location == bodyEnd || selection.location == code.closingLine.location {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func invalidateEnclosingCodeBlockSyntaxIfNeeded() {
+        guard !isReading, !compositionActive, let storage = textStorage, storage.length > 0,
+              let diagramStorage, let code = enclosingCodeBlockBody(for: selectedRange()) else { return }
+        let clamped = NSIntersectionRange(code.bodyRange, NSRange(location: 0, length: storage.length))
+        guard clamped.length > 0 else { return }
+        diagramStorage.performEditingTransaction {
+            storage.edited(.editedAttributes, range: clamped, changeInLength: 0)
+        }
+        needsDisplay = true
+    }
+
+    private func tryExpandCodeFenceOnInsert(plain: String, replacementRange: NSRange) -> Bool {
+        guard !isReading, isLivePreviewDocument, isEditable, !compositionActive, !hasMarkedText(),
+              let storage = textStorage else { return false }
+        let targetRange = replacementRange.location != NSNotFound ? replacementRange : selectedRange()
+        guard targetRange.location >= 0, NSMaxRange(targetRange) <= storage.length else { return false }
+        guard let block = collapsedTypography.first(where: { item in
+            guard let code = item.codeBlock else { return false }
+            return targetRange.location >= code.bodyRange.location && NSMaxRange(targetRange) <= code.closingLine.location
+        }), let code = block.codeBlock else { return false }
+
+        // 快路径：仅当插入文本包含当前围栏字符（` 或 ~）时才检查碰撞。
+        guard plain.utf16.contains(code.fenceChar) else { return false }
+        let fullText = storage.string as NSString
+        guard NSMaxRange(code.range) <= fullText.length else { return false }
+
+        let oldBody = fullText.substring(with: code.bodyRange)
+        let localReplace = NSRange(location: targetRange.location - code.bodyRange.location, length: targetRange.length)
+        guard localReplace.location >= 0, NSMaxRange(localReplace) <= (oldBody as NSString).length else { return false }
+        let newBody = (oldBody as NSString).replacingCharacters(in: localReplace, with: plain)
+        let maxInnerRun = CodeSyntaxHighlighter.maxBodyFenceRun(in: newBody, fenceChar: code.fenceChar)
+        guard maxInnerRun >= code.fenceCount else { return false }
+
+        let targetFenceCount = maxInnerRun + 1
+        let addCount = targetFenceCount - code.fenceCount
+        guard addCount > 0, let scalar = UnicodeScalar(code.fenceChar) else { return false }
+        let extra = String(repeating: Character(scalar), count: addCount)
+
+        let oldOpen = fullText.substring(with: code.openingLine)
+        let oldClose = fullText.substring(with: code.closingLine)
+        let openIndentLen = oldOpen.prefix { $0 == " " }.count
+        let closeIndentLen = oldClose.prefix { $0 == " " }.count
+        let newOpen = String(oldOpen.prefix(openIndentLen)) + extra + String(oldOpen.dropFirst(openIndentLen))
+        let newClose = String(oldClose.prefix(closeIndentLen)) + extra + String(oldClose.dropFirst(closeIndentLen))
+        let expandedFullText = newOpen + newBody + newClose
+
+        let newOpenRange = NSRange(location: code.openingLine.location, length: (newOpen as NSString).length)
+        let newBodyRange = NSRange(location: NSMaxRange(newOpenRange), length: (newBody as NSString).length)
+        let newCloseRange = NSRange(location: NSMaxRange(newBodyRange), length: (newClose as NSString).length)
+        let newFullRange = NSUnionRange(newOpenRange, newCloseRange)
+        let updatedCode = CodeBlockDescriptor(
+            range: newFullRange,
+            openingLine: newOpenRange,
+            closingLine: newCloseRange,
+            bodyRange: newBodyRange,
+            language: code.language,
+            fenceChar: code.fenceChar,
+            fenceCount: targetFenceCount,
+            isFenced: true,
+            isTopLevel: true
+        )
+        let updatedBlock = EditingTypography.Block(
+            range: newFullRange,
+            hidden: [newOpenRange, newCloseRange],
+            properties: nil,
+            codeBlock: updatedCode
+        )
+
+        let newCaret = targetRange.location + addCount + (plain as NSString).length
+        pendingExpandedCodeBlock = (oldRange: code.range, newBlock: updatedBlock)
+        breakUndoCoalescing()
+        super.insertText(expandedFullText, replacementRange: code.range)
+        breakUndoCoalescing()
+        pendingExpandedCodeBlock = nil
+
+        sourceStyling?.replaceCodeBlock(matching: code.range, with: updatedCode)
+        let clampedCaret = min(max(0, newCaret), sourceUTF16Length)
+        setSelectedRange(NSRange(location: clampedCaret, length: 0))
+        invalidateEnclosingCodeBlockSyntaxIfNeeded()
+        if !hasMarkedText() { onCompositionState?(false); onCommit?() }
+        UndoMenuState.scheduleRefresh()
+        return true
+    }
+
     override func insertText(_ string: Any, replacementRange: NSRange) {
-        super.insertText((string as? NSAttributedString)?.string ?? string, replacementRange: replacementRange)
+        let plain = (string as? NSAttributedString)?.string ?? (string as? String)
+        if let plain, tryExpandCodeFenceOnInsert(plain: plain, replacementRange: replacementRange) {
+            return
+        }
+        super.insertText(plain ?? string, replacementRange: replacementRange)
+        if let plain,
+           plain.unicodeScalars.contains(where: { $0 == "/" || $0 == "*" || $0 == "\"" || $0 == "'" || $0 == "`" || $0 == "<" || $0 == "-" }) {
+            invalidateEnclosingCodeBlockSyntaxIfNeeded()
+        }
         if !hasMarkedText() { onCompositionState?(false); onCommit?() }
         UndoMenuState.scheduleRefresh()
     }
@@ -2246,6 +2672,10 @@ final class DiagramTextView: NSTextView {
         fragment.propertiesLine = nil
         fragment.codeBlockHead = false
         fragment.codeBlockTail = false
+        fragment.codeBlockCardStyle = false
+        fragment.codeBlockLanguage = nil
+        fragment.codeBlockHeaderHeight = 0
+        fragment.codeBlockIsDark = false
         fragment.blockPadding = 0
         fragment.quoteHead = true
         fragment.quoteTail = true
@@ -2323,13 +2753,32 @@ final class DiagramTextView: NSTextView {
             }
             let fragmentMask = SourceStyleMask(rawValue: fragment.sourceMask)
             if fragmentMask.contains(.codeBlock) {
-                fragment.blockPadding = MacTypography.codeBlockPadding(fontSize: bodyFontSize)
+                let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                fragment.codeBlockIsDark = dark
                 let previous = line.location - 1
                 let next = NSMaxRange(line)
-                fragment.codeBlockHead = typographyBlock?.hidden.contains { NSLocationInRange(previous, $0) } == true
-                    || !adjacentMask(at: previous).contains(.codeBlock)
-                fragment.codeBlockTail = typographyBlock?.hidden.contains { NSLocationInRange(next, $0) } == true
-                    || !adjacentMask(at: next).contains(.codeBlock)
+                let codeDescriptor: CodeBlockDescriptor?
+                if isReading {
+                    codeDescriptor = styling.codeBlock(containing: offset)
+                } else if isLivePreviewDocument {
+                    codeDescriptor = typographyBlock?.codeBlock
+                } else {
+                    codeDescriptor = nil
+                }
+                if let codeDescriptor, codeDescriptor.isFenced && (isReading || codeDescriptor.isTopLevel) {
+                    fragment.codeBlockCardStyle = true
+                    fragment.codeBlockLanguage = codeDescriptor.language
+                    fragment.codeBlockHeaderHeight = MacTypography.codeBlockHeaderHeight(fontSize: bodyFontSize)
+                    fragment.blockPadding = MacTypography.codeBlockCardPadding(fontSize: bodyFontSize)
+                    fragment.codeBlockHead = line.location == codeDescriptor.bodyRange.location
+                    fragment.codeBlockTail = NSMaxRange(line) >= NSMaxRange(codeDescriptor.bodyRange)
+                } else {
+                    fragment.blockPadding = MacTypography.codeBlockPadding(fontSize: bodyFontSize)
+                    fragment.codeBlockHead = typographyBlock?.hidden.contains { NSLocationInRange(previous, $0) } == true
+                        || !adjacentMask(at: previous).contains(.codeBlock)
+                    fragment.codeBlockTail = typographyBlock?.hidden.contains { NSLocationInRange(next, $0) } == true
+                        || !adjacentMask(at: next).contains(.codeBlock)
+                }
             }
             if fragmentMask.containsAny(.quoteOrCallout) {
                 let end = collapsedEditingMathBlock(at: offset).map { NSMaxRange($0.paragraphRange) } ?? NSMaxRange(line)
@@ -2650,6 +3099,7 @@ final class DiagramTextView: NSTextView {
         inlineMathInvalidation = nil
         clearFormulaAccessibility()
         clearFormulaTooltips()
+        clearCodeCopyButtons()
         blocks = []
         expanded = []
         installedExpanded = []
@@ -2695,6 +3145,7 @@ final class DiagramTextView: NSTextView {
         var visibleDiagrams = Set<UInt32>()
         var visibleMedia = Set<ObjectIdentifier>()
         var visibleMath = Set<ObjectIdentifier>()
+        var visibleCodeCopyOffsets = Set<Int>()
         let oldInlineViews = inlineMathViews
         let retainedInline = Dictionary(oldInlineViews.map { (ObjectIdentifier($0.attachment), $0) }, uniquingKeysWith: { first, _ in first })
         var mounted = Set<ObjectIdentifier>()
@@ -2704,7 +3155,50 @@ final class DiagramTextView: NSTextView {
         // 由原生视口控制器排版可见内容，不为放置叠加视图强制排完整篇笔记。
         enumerateVisibleFragments { fragment in
             let offset = content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
-            if let fragment = fragment as? NoteLayoutFragment { self.configure(fragment, at: offset) }
+            if let fragment = fragment as? NoteLayoutFragment {
+                self.configure(fragment, at: offset)
+                if fragment.codeBlockCardStyle && fragment.codeBlockHead && !self.sourceMode {
+                    let descriptor: CodeBlockDescriptor?
+                    if self.isReading {
+                        descriptor = self.sourceStyling?.codeBlock(containing: offset)
+                    } else {
+                        descriptor = self.collapsedTypographyBlock(at: offset)?.codeBlock
+                    }
+                    if let descriptor {
+                        let key = descriptor.bodyRange.location
+                        visibleCodeCopyOffsets.insert(key)
+                        let button: CodeBlockCopyButton
+                        if let existing = self.codeCopyButtons[key] {
+                            button = existing
+                        } else {
+                            let created = CodeBlockCopyButton()
+                            self.codeCopyButtons[key] = created
+                            button = created
+                        }
+                        let bodyRange = descriptor.bodyRange
+                        button.onCopy = { [weak self] in
+                            guard let self, let storage = self.textStorage,
+                                  bodyRange.location >= 0, NSMaxRange(bodyRange) <= storage.length else { return }
+                            let raw = (storage.string as NSString).substring(with: bodyRange)
+                            let pure = CodeSyntaxHighlighter.copyableBody(from: raw)
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(pure, forType: .string)
+                        }
+                        let fragOrigin = fragment.layoutFragmentFrame.origin
+                        let cardRight = self.textContainerInset.width + fragOrigin.x + self.layoutContentWidth + 10
+                        let headerTop = self.textContainerInset.height + fragOrigin.y
+                        let btnSize = CGSize(width: 24, height: 20)
+                        button.frame = CGRect(
+                            x: floor(cardRight - btnSize.width - 8),
+                            y: floor(headerTop + (fragment.codeBlockHeaderHeight - btnSize.height) / 2),
+                            width: btnSize.width,
+                            height: btnSize.height
+                        )
+                        if button.superview !== self { self.addSubview(button) }
+                        button.isHidden = false
+                    }
+                }
+            }
             if let paragraph = fragment.textElement as? NSTextParagraph {
                 paragraph.attributedString.enumerateAttribute(.attachment,
                     in: NSRange(location: 0, length: paragraph.attributedString.length)) { value, range, _ in
@@ -2796,6 +3290,9 @@ final class DiagramTextView: NSTextView {
         for (ordinal, view) in diagramViews where !visibleDiagrams.contains(ordinal) { view.isHidden = true }
         for media in mediaViews where !visibleMedia.contains(ObjectIdentifier(media)) { media.isHidden = true }
         for math in mathViews where !visibleMath.contains(ObjectIdentifier(math)) { math.isHidden = true }
+        for key in Array(codeCopyButtons.keys) where !visibleCodeCopyOffsets.contains(key) {
+            codeCopyButtons.removeValue(forKey: key)?.removeFromSuperview()
+        }
         oldInlineViews.filter { old in !inlineMathViews.contains { $0 === old } }.forEach { $0.removeFromSuperview() }
         if !isReading && tableEditor.isActive {
             tableEditor.repositionActionBar()

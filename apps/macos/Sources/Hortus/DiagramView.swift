@@ -22,14 +22,6 @@ final class DiagramView: NSView {
         addSubview(button)
         return button
     }()
-    private lazy var editButton: NSButton = {
-        let button = NSButton(title: L10n.string("Edit Source"), target: self, action: #selector(editSource))
-        button.bezelStyle = .inline
-        button.font = .systemFont(ofSize: 12)
-        button.isHidden = true
-        addSubview(button)
-        return button
-    }()
     private var nodes: [DiagramAccessibilityNode] = []
     private var edges: [DiagramAccessibilityEdge] = []
     override var isFlipped: Bool { true }
@@ -111,26 +103,20 @@ final class DiagramView: NSView {
         if let hover { removeTrackingArea(hover) }
         let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
         addTrackingArea(area); hover = area
-        let editWidth: CGFloat = 76
         let focusWidth: CGFloat = 62
-        editButton.frame = NSRect(x: max(0, bounds.width - (onFocus == nil ? editWidth + 10 : editWidth + focusWidth + 18)),
-                                  y: 8, width: editWidth, height: 24)
         focusButton.frame = NSRect(x: max(0, bounds.width - focusWidth - 10), y: 8, width: focusWidth, height: 24)
     }
-    /// 只有编辑视图里、笔记可写时才给"编辑源码"：阅读视图和只读笔记里点了也没法改
+    /// 编辑态且笔记可写时允许双击空白区展开图块源码。
     var canEditSource: Bool {
         guard onEditSource != nil, let host = superview as? DiagramTextView else { return false }
         return !host.isReading && host.isEditable
     }
     override func mouseEntered(with event: NSEvent) {
-        editButton.isHidden = !canEditSource
         focusButton.isHidden = onFocus == nil
     }
     override func mouseExited(with event: NSEvent) {
-        editButton.isHidden = true
         focusButton.isHidden = true
     }
-    @objc private func editSource() { onEditSource?() }
     @objc private func enterFocus() { onFocus?() }
     @objc private func jumpFromMenu(_ item: NSMenuItem) {
         guard let value = item.representedObject as? NSValue else { return }
@@ -284,7 +270,13 @@ final class DiagramView: NSView {
             onOpenLink?(target, hit.linkHeading)
             return
         }
-        if let range = sourceRange(at: point) { onSourceRange?(range) }
+        if let range = sourceRange(at: point) {
+            onSourceRange?(range)
+            return
+        }
+        if event.clickCount == 2, canEditSource {
+            onEditSource?()
+        }
     }
 }
 

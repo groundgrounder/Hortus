@@ -25,6 +25,7 @@ final class EditorActions {
         return (line, range, match)
     }
     func newline(in view: DiagramTextView) -> Bool {
+        if codeBlockNewline(in: view) { return true }
         let selection = view.selectedRange()
         guard selection.length == 0, let (line, range, match) = item(in: view, at: selection.location),
               selection.location == range.location + line.length else { return false }
@@ -44,7 +45,92 @@ final class EditorActions {
         }
         return true
     }
+
+    private func codeBlockNewline(in view: DiagramTextView) -> Bool {
+        guard !view.compositionActive, view.isEditable, let storage = view.textStorage else { return false }
+        let selection = view.selectedRange()
+        guard let code = view.enclosingCodeBlockBody(for: selection) else { return false }
+        let source = storage.string as NSString
+        guard selection.location >= code.bodyRange.location,
+              NSMaxRange(selection) <= code.closingLine.location,
+              NSMaxRange(selection) <= source.length else { return false }
+        let lineRange = source.lineRange(for: NSRange(location: selection.location, length: 0))
+        let lineStart = max(lineRange.location, code.bodyRange.location)
+        let scanLimit = min(selection.location, NSMaxRange(lineRange))
+        var indentEnd = lineStart
+        while indentEnd < scanLimit {
+            let unit = source.character(at: indentEnd)
+            if unit == 0x20 || unit == 0x09 { indentEnd += 1 } else { break }
+        }
+        let indent = indentEnd > lineStart
+            ? source.substring(with: NSRange(location: lineStart, length: indentEnd - lineStart))
+            : ""
+        replace(view, range: selection, text: "\n" + indent)
+        return true
+    }
+
+    private func codeBlockIndent(in view: DiagramTextView, backwards: Bool) -> Bool {
+        guard !view.compositionActive, view.isEditable, let storage = view.textStorage else { return false }
+        let selection = view.selectedRange()
+        guard let code = view.enclosingCodeBlockBody(for: selection) else { return false }
+        let source = storage.string as NSString
+        guard selection.location >= code.bodyRange.location,
+              NSMaxRange(selection) <= code.closingLine.location,
+              NSMaxRange(selection) <= source.length else { return false }
+
+        // 单光标 Tab 直接插入 4 空格；多行选区 Tab 与所有 Shift+Tab 按行批量缩进/反缩进。
+        if !backwards {
+            let isMultiline = selection.length > 0
+                && source.substring(with: selection).contains("\n")
+            if !isMultiline {
+                replace(view, range: selection, text: "    ")
+                return true
+            }
+        }
+
+        var range = source.lineRange(for: selection)
+        if selection.length > 0, NSMaxRange(selection) < NSMaxRange(range),
+           NSMaxRange(selection) > range.location, source.character(at: NSMaxRange(selection) - 1) == 0x0A {
+            range = source.lineRange(for: NSRange(location: selection.location, length: selection.length - 1))
+        }
+        // 严格收窄到代码正文范围内，绝不触碰开/闭围栏行。
+        let clampedStart = max(range.location, code.bodyRange.location)
+        let clampedEnd = min(NSMaxRange(range), code.closingLine.location)
+        guard clampedEnd >= clampedStart else { return true }
+        range = NSRange(location: clampedStart, length: clampedEnd - clampedStart)
+
+        let original = source.substring(with: range)
+        let origLines = original.components(separatedBy: "\n")
+        var lines = origLines
+        let skipTrailingEmpty = lines.count > 1 && lines.last?.isEmpty == true
+        for i in lines.indices where !(skipTrailingEmpty && i == lines.count - 1) {
+            if backwards {
+                if lines[i].hasPrefix("\t") {
+                    lines[i].removeFirst()
+                } else {
+                    let count = min(4, lines[i].prefix(while: { $0 == " " }).count)
+                    lines[i].removeFirst(count)
+                }
+            } else {
+                lines[i] = "    " + lines[i]
+            }
+        }
+        let replacement = lines.joined(separator: "\n")
+        guard replacement != original else { return true }
+        replace(view, range: range, text: replacement)
+        if selection.length == 0 {
+            let firstDelta = (lines[0] as NSString).length - (origLines[0] as NSString).length
+            view.setSelectedRange(NSRange(location: max(range.location, selection.location + firstDelta), length: 0))
+        } else {
+            let repLen = (replacement as NSString).length
+            let finalLen = skipTrailingEmpty ? max(0, repLen - 1) : repLen
+            view.setSelectedRange(NSRange(location: range.location, length: finalLen))
+        }
+        return true
+    }
+
     func indent(in view: DiagramTextView, backwards: Bool) -> Bool {
+        if codeBlockIndent(in: view, backwards: backwards) { return true }
         let selection = view.selectedRange()
         guard item(in: view, at: selection.location) != nil, let storage = view.textStorage else { return false }
         let source = storage.string as NSString

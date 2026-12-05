@@ -19,6 +19,9 @@ enum EditingInspection {
         if mode == "typography-snapshots" {
             return try await typographySnapshots(workspace: workspace, document: document, arguments: arguments)
         }
+        if mode == "codeblock-source-snapshots" {
+            return try await codeBlockSourceSnapshots(workspace: workspace, document: document, arguments: arguments)
+        }
         if document.reading { await workspace.toggleCurrentView() }
         for _ in 0..<500 {
             if DiagramInspection.current(document: workspace.current?.document)?.isReading == false { break }
@@ -1449,6 +1452,69 @@ enum EditingInspection {
                 "folded_properties": view.collapsedTypography.contains(where: { $0.properties != nil }),
                 "folded_fences": view.collapsedTypography.filter { $0.hidden.count == 2 }.count,
                 "footnote_markers": view.editingTypography.footnotes.count,
+                "undo_clean": view.undoManager?.canUndo != true,
+            ])
+        }
+        return ["captures": evidence]
+    }
+
+    private static func codeBlockSourceSnapshots(workspace: Workspace, document: NoteDocument,
+                                                 arguments: [String]) async throws -> [String: Any] {
+        let prefix = "--typography-snapshots-dir="
+        let caretPrefix = "--edit-caret-match="
+        guard let output = arguments.first(where: { $0.hasPrefix(prefix) })?.dropFirst(prefix.count),
+              let caret = arguments.first(where: { $0.hasPrefix(caretPrefix) })?.dropFirst(caretPrefix.count),
+              !output.isEmpty, !caret.isEmpty else { throw CocoaError(.coderValueNotFound) }
+        let directory = URL(fileURLWithPath: String(output), isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let first = try await DiagramInspection.settled(document: document)
+        guard let window = first.window else { throw CocoaError(.coderValueNotFound) }
+        window.setContentSize(NSSize(width: 1180, height: 840))
+        window.layoutIfNeeded()
+        let previousAppearance = NSApp.appearance
+        defer { NSApp.appearance = previousAppearance }
+        var evidence: [[String: Any]] = []
+        let shots: [(String, Bool, Bool, Bool)] = [
+            ("editing-codeblock-light", false, false, false),
+            ("editing-codeblock-dark", false, true, false),
+            ("reading-codeblock-light", true, false, false),
+            ("source-mode-light", false, false, true),
+        ]
+        for (name, reading, dark, sourceMode) in shots {
+            NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            if document.reading != reading { await workspace.toggleCurrentView() }
+            try await wait {
+                guard let view = DiagramInspection.current(document: document), view.isReading == reading else { return false }
+                return !view.diagramPending && (reading || view.sourceStyling?.pending == false)
+            }
+            if !reading && document.sourceMode != sourceMode {
+                await workspace.toggleCurrentSourceMode()
+                try await wait {
+                    guard let view = DiagramInspection.current(document: document), !view.isReading else { return false }
+                    return view.sourceMode == sourceMode && !view.diagramPending && view.sourceStyling?.pending == false
+                }
+            }
+            let view = try await DiagramInspection.settled(document: document)
+            guard view.window === window, let scroll = view.enclosingScrollView else { throw CocoaError(.coderValueNotFound) }
+            if !reading {
+                let target = (view.string as NSString).range(of: String(caret)).location
+                guard target != NSNotFound else { throw CocoaError(.coderValueNotFound) }
+                window.makeFirstResponder(view)
+                view.setSelectedRange(NSRange(location: target, length: 0))
+            }
+            scroll.contentView.scroll(to: .zero)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            view.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(250))
+            try await AppDelegate.snapshot(to: directory.appendingPathComponent(name + ".png").path, window: window)
+            evidence.append([
+                "name": name, "window": window.windowNumber, "window_size": [window.frame.width, window.frame.height],
+                "scale": window.backingScaleFactor, "scroll_y": scroll.contentView.bounds.minY, "font_size": view.bodyFontSize,
+                "reading": reading, "source_mode": view.sourceMode, "caret": view.selectedRange().location,
+                "utf16": view.sourceUTF16Length,
+                "folded_fences": view.collapsedTypography.filter(\.isFencedCode).count,
+                "copy_buttons": view.codeCopyButtons.count,
                 "undo_clean": view.undoManager?.canUndo != true,
             ])
         }

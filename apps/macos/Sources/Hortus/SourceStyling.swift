@@ -86,6 +86,14 @@ enum MacTypography {
         (5 * fontSize / 15).rounded()
     }
 
+    static func codeBlockHeaderHeight(fontSize: Double) -> CGFloat {
+        (26 * fontSize / 15).rounded()
+    }
+
+    static func codeBlockCardPadding(fontSize: Double) -> CGFloat {
+        (8 * fontSize / 15).rounded()
+    }
+
     static func propertiesLineHeight(fontSize: Double) -> CGFloat {
         let font = NSFont.systemFont(ofSize: fontSize)
         return ceil(font.ascender - font.descender + font.leading) + codeBlockPadding(fontSize: fontSize)
@@ -850,6 +858,8 @@ final class SourceStyling {
     private var requestedRevision: UInt64 = .max
     private var openedAt = 0.0
     private(set) var runs: [SourceStyleRun] = []
+    private(set) var codeBlocks: [CodeBlockDescriptor] = []
+    private let syntaxCache = CodeSyntaxCache()
     private var attributes: [UInt32: [NSAttributedString.Key: Any]] = [:]
     private var fontSize = 0.0
     private var contrast = false
@@ -876,11 +886,103 @@ final class SourceStyling {
         generation += 1; task?.cancel(); task = nil
         typographyRevision = nil; unresolved = []
         cachedFootnoteSpans = nil; cachedFootnoteMappings = []
-        runs = []; revision = .max; force = true; requiresFullInvalidation = true; again = false; pending = false
+        runs = []; codeBlocks = []; syntaxCache.clear()
+        revision = .max; force = true; requiresFullInvalidation = true; again = false; pending = false
         openedAt = ProcessInfo.processInfo.systemUptime
         openMilliseconds = 0
         openDisplayedAt = 0
         openPhases = [:]
+    }
+
+    func invalidateTypography() {
+        typographyRevision = nil
+        requiresFullInvalidation = true
+        force = true
+    }
+
+    func installReadingCodeBlocks(_ blocks: [CodeBlockDescriptor]) {
+        codeBlocks = blocks
+    }
+
+    func codeBlock(containing offset: Int) -> CodeBlockDescriptor? {
+        var lower = 0, upper = codeBlocks.count
+        while lower < upper {
+            let mid = (lower + upper) / 2
+            if NSMaxRange(codeBlocks[mid].bodyRange) <= offset { lower = mid + 1 }
+            else { upper = mid }
+        }
+        guard lower < codeBlocks.count, NSLocationInRange(offset, codeBlocks[lower].bodyRange) else { return nil }
+        return codeBlocks[lower]
+    }
+
+    func codeBlock(overlapping range: NSRange) -> CodeBlockDescriptor? {
+        guard range.length > 0, !codeBlocks.isEmpty else { return nil }
+        var lower = 0, upper = codeBlocks.count
+        while lower < upper {
+            let mid = (lower + upper) / 2
+            if NSMaxRange(codeBlocks[mid].bodyRange) <= range.location { lower = mid + 1 }
+            else { upper = mid }
+        }
+        guard lower < codeBlocks.count, NSIntersectionRange(range, codeBlocks[lower].bodyRange).length > 0 else { return nil }
+        return codeBlocks[lower]
+    }
+
+    func replaceCodeBlock(matching oldRange: NSRange, with updated: CodeBlockDescriptor) {
+        if let idx = codeBlocks.firstIndex(where: { $0.range == oldRange }) {
+            codeBlocks[idx] = updated
+        } else {
+            codeBlocks.append(updated)
+            codeBlocks.sort { $0.bodyRange.location < $1.bodyRange.location }
+        }
+    }
+
+    func rebuildEditingCodeBlocks(in source: NSString) {
+        var result: [CodeBlockDescriptor] = []
+        var index = 0
+        while index < runs.count {
+            let run = runs[index]
+            let isFenced = SourceStyleMask(rawValue: run.mask).contains(.fencedCode)
+            index += 1
+            guard isFenced else { continue }
+            var end = Int(run.start + run.length)
+            while index < runs.count,
+                  SourceStyleMask(rawValue: runs[index].mask).contains(.fencedCode),
+                  Int(runs[index].start) == end {
+                end += Int(runs[index].length)
+                index += 1
+            }
+            let start = Int(run.start)
+            guard start >= 0, end > start, end <= source.length else { continue }
+            let first = source.lineRange(for: NSRange(location: start, length: 0))
+            let last = source.lineRange(for: NSRange(location: end - 1, length: 0))
+            let openingRaw = source.substring(with: first)
+            guard let openInfo = CodeSyntaxHighlighter.parseOpeningFence(line: openingRaw) else { continue }
+            if openInfo.language?.lowercased() == "mermaid" { continue }
+            let bodyStart = NSMaxRange(first)
+            guard bodyStart <= source.length else { continue }
+            let closingRaw = source.substring(with: last)
+            let closeInfo = last.location >= bodyStart
+                ? CodeSyntaxHighlighter.parseClosingFence(line: closingRaw, fenceChar: openInfo.fenceChar, minCount: openInfo.fenceCount)
+                : nil
+            let bodyEnd = closeInfo != nil ? last.location : NSMaxRange(last)
+            guard bodyEnd > bodyStart else { continue }
+            let closingRange = closeInfo != nil ? last : NSRange(location: bodyEnd, length: 0)
+            let fullRange = closeInfo != nil ? NSUnionRange(first, last) : NSRange(location: first.location, length: bodyEnd - first.location)
+            let topLevel = openInfo.isTopLevel && (closeInfo?.isTopLevel == true)
+            result.append(CodeBlockDescriptor(
+                range: fullRange,
+                openingLine: first,
+                closingLine: closingRange,
+                bodyRange: NSRange(location: bodyStart, length: bodyEnd - bodyStart),
+                language: openInfo.language,
+                fenceChar: openInfo.fenceChar,
+                fenceCount: openInfo.fenceCount,
+                isFenced: true,
+                isTopLevel: topLevel
+            ))
+        }
+        result.sort { $0.bodyRange.location < $1.bodyRange.location }
+        codeBlocks = result
     }
     func schedule(view: DiagramTextView, document: NoteDocument?, size: Double, force: Bool = false) {
         guard let document, !view.compositionActive else { return }
@@ -1162,6 +1264,43 @@ final class SourceStyling {
             }
             return range.location >= NSMaxRange(item) ? item : nil
         }
+        codeBlocks = codeBlocks.compactMap { block in
+            if NSMaxRange(range) <= block.range.location {
+                return CodeBlockDescriptor(
+                    range: NSRange(location: block.range.location + delta, length: block.range.length),
+                    openingLine: NSRange(location: block.openingLine.location + delta, length: block.openingLine.length),
+                    closingLine: NSRange(location: block.closingLine.location + delta, length: block.closingLine.length),
+                    bodyRange: NSRange(location: block.bodyRange.location + delta, length: block.bodyRange.length),
+                    language: block.language,
+                    fenceChar: block.fenceChar,
+                    fenceCount: block.fenceCount,
+                    isFenced: block.isFenced,
+                    isTopLevel: block.isTopLevel
+                )
+            }
+            if range.location >= NSMaxRange(block.range) { return block }
+            if block.isFenced,
+               range.location >= block.bodyRange.location,
+               NSMaxRange(range) <= block.closingLine.location {
+                let newBodyLen = max(0, block.bodyRange.length + delta)
+                guard newBodyLen > 0 else { return nil }
+                let newBody = NSRange(location: block.bodyRange.location, length: newBodyLen)
+                let newClosing = NSRange(location: block.closingLine.location + delta, length: block.closingLine.length)
+                let newFull = NSRange(location: block.range.location, length: max(0, block.range.length + delta))
+                return CodeBlockDescriptor(
+                    range: newFull,
+                    openingLine: block.openingLine,
+                    closingLine: newClosing,
+                    bodyRange: newBody,
+                    language: block.language,
+                    fenceChar: block.fenceChar,
+                    fenceCount: block.fenceCount,
+                    isFenced: block.isFenced,
+                    isTopLevel: block.isTopLevel
+                )
+            }
+            return nil
+        }
         let end = NSMaxRange(range)
         for index in firstRun(endingAfter: UInt64(range.location))..<runs.count {
             var run = runs[index]
@@ -1203,6 +1342,13 @@ final class SourceStyling {
                 replacement.append(SourceStyleRun(start: upper, length: old.start + old.length - upper, mask: old.mask))
             }
             runs.replaceSubrange(a..<b, with: replacement)
+        }
+        if !view.isReading && !view.representedPath.lowercased().hasSuffix(".mmd") {
+            let mayHaveFenced = !codeBlocks.isEmpty
+                || patch.contains(where: { SourceStyleMask(rawValue: $0.mask).contains(.fencedCode) })
+            if mayHaveFenced {
+                rebuildEditingCodeBlocks(in: storage.string as NSString)
+            }
         }
         // 原始存储只保留统一的正文属性；语义样式在等长的显示段落中生成。
         // 变更通知仅使受影响段落失效，不把样式写进文本或撤销记录。
@@ -1334,6 +1480,50 @@ final class SourceStyling {
                 let missing = unresolved[index]
                 if missing.location >= NSMaxRange(intersection) { break }
                 apply(style(run.mask | codeMask | SourceStyleMask.unresolved.rawValue), NSIntersectionRange(missing, intersection))
+            }
+        }
+        if !view.representedPath.lowercased().hasSuffix(".mmd"),
+           let block = codeBlock(overlapping: range),
+           let fullText = view.textStorage?.string as NSString?,
+           NSMaxRange(block.bodyRange) <= fullText.length {
+            let overlap = NSIntersectionRange(range, block.bodyRange)
+            if overlap.length > 0 {
+                let body = fullText.substring(with: block.bodyRange)
+                let spans = syntaxCache.spans(for: body, language: block.language)
+                if !spans.isEmpty {
+                    let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                    let hc = view.increasedContrast
+                    let localStart = overlap.location - block.bodyRange.location
+                    let localEnd = localStart + overlap.length
+                    var low = 0, high = spans.count
+                    while low < high {
+                        let mid = (low + high) / 2
+                        if NSMaxRange(spans[mid].range) <= localStart { low = mid + 1 } else { high = mid }
+                    }
+                    var idx = low
+                    while idx < spans.count && spans[idx].range.location < localEnd {
+                        let span = spans[idx]
+                        idx += 1
+                        let docSpan = NSRange(location: block.bodyRange.location + span.range.location, length: span.range.length)
+                        let target = NSIntersectionRange(docSpan, overlap)
+                        guard target.length > 0 else { continue }
+                        let color = CodeSyntaxPalette.color(for: span.kind, dark: dark, increasedContrast: hc)
+                        let blocked = marked.location == NSNotFound ? NSRange(location: 0, length: 0) : NSIntersectionRange(marked, target)
+                        if blocked.length == 0 {
+                            result.addAttribute(.foregroundColor, value: color,
+                                                range: NSRange(location: target.location - range.location, length: target.length))
+                        } else {
+                            if target.location < blocked.location {
+                                result.addAttribute(.foregroundColor, value: color,
+                                                    range: NSRange(location: target.location - range.location, length: blocked.location - target.location))
+                            }
+                            if NSMaxRange(target) > NSMaxRange(blocked) {
+                                result.addAttribute(.foregroundColor, value: color,
+                                                    range: NSRange(location: NSMaxRange(blocked) - range.location, length: NSMaxRange(target) - NSMaxRange(blocked)))
+                            }
+                        }
+                    }
+                }
             }
         }
         if view.isReading {

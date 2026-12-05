@@ -34,7 +34,6 @@ enum TableAction: String, CaseIterable, Sendable {
     case alignLeft
     case alignCenter
     case alignRight
-    case editSource
 }
 
 /// 纯原生 GFM 表格数据模型：与 Rust `crates/hortus-document/src/media.rs` 保持同口径解析、宽度计算与对齐写回。
@@ -755,6 +754,10 @@ final class TableCellEditorTextView: NSTextView {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if !isComposing {
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if mods == .command, event.charactersIgnoringModifiers == "/" {
+                // 不吞掉 ⌘/ 源码模式快捷键，交由主菜单等效键处理。
+                return false
+            }
             if mods == [.shift, .option, .command],
                event.charactersIgnoringModifiers?.lowercased() == "t" {
                 onRequestAlignTable?()
@@ -948,11 +951,10 @@ final class TableActionBar: NSVisualEffectView {
             (.alignLeft, NSImage(systemSymbolName: "text.alignleft", accessibilityDescription: L10n.string("Align Left")), nil, L10n.string("Align Left")),
             (.alignCenter, NSImage(systemSymbolName: "text.aligncenter", accessibilityDescription: L10n.string("Align Center")), nil, L10n.string("Align Center")),
             (.alignRight, NSImage(systemSymbolName: "text.alignright", accessibilityDescription: L10n.string("Align Right")), nil, L10n.string("Align Right")),
-            (.editSource, nil, L10n.string("Source"), L10n.string("Edit Source")),
         ]
 
         let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
-        let separatorAfter: Set<TableAction> = [.deleteRow, .deleteColumn, .alignRight]
+        let separatorAfter: Set<TableAction> = [.deleteRow, .deleteColumn]
 
         var x: CGFloat = 4
         let height: CGFloat = 22
@@ -1009,7 +1011,6 @@ final class TableActionBar: NSVisualEffectView {
         buttons[.alignLeft]?.isSelectedState = alignment == .left
         buttons[.alignCenter]?.isSelectedState = alignment == .center
         buttons[.alignRight]?.isSelectedState = alignment == .right
-        buttons[.editSource]?.isEnabled = true
         buttons.values.forEach { $0.needsDisplay = true }
     }
 
@@ -1558,10 +1559,6 @@ final class TableEditorController {
 
     func performAction(_ action: TableAction) {
         guard isActive else { return }
-        if action == .editSource {
-            editRawSource()
-            return
-        }
         cellEditor.finishComposition(discardMarked: true)
         _ = commitCurrentCell()
         guard let current = session else { return }
@@ -1606,17 +1603,48 @@ final class TableEditorController {
             if res.changed {
                 _ = applyModelChange(res.model, nextFocus: coord, actionName: L10n.string("Align Right"), remountEditor: true)
             }
-        case .editSource:
-            editRawSource()
         }
     }
 
-    func editRawSource() {
-        cellEditor.finishComposition(discardMarked: true)
-        _ = commitCurrentCell()
-        guard let current = session else { return }
-        let start = current.mediaRange.location
-        endSession(commit: false, moveCaretTo: start, restoreFocus: true)
+    /// 定位当前活动单元格在已提交表格 Markdown 源码中的精确 UTF-16 起点，供切入源码模式精准落位光标。
+    func activeCellSourceLocation(in text: NSString) -> Int? {
+        guard let current = session else { return nil }
+        let fullEnd = min(NSMaxRange(current.fullRange), text.length)
+        guard current.fullRange.location >= 0, current.fullRange.location < fullEnd else {
+            return min(max(0, current.mediaRange.location), text.length)
+        }
+        let targetLineIndex = current.activeCell.row == 0 ? 0 : current.activeCell.row + 1
+        var lineIndex = 0
+        var offset = current.fullRange.location
+        var lineRange = text.lineRange(for: NSRange(location: offset, length: 0))
+        while lineIndex < targetLineIndex && NSMaxRange(lineRange) < fullEnd {
+            offset = NSMaxRange(lineRange)
+            lineRange = text.lineRange(for: NSRange(location: offset, length: 0))
+            lineIndex += 1
+        }
+        let clampedEnd = min(NSMaxRange(lineRange), fullEnd)
+        let prefixLen = (current.model.prefix as NSString).length
+        var pos = min(lineRange.location + prefixLen, clampedEnd)
+        var pipesSeen = 0
+        let targetPipe = current.activeCell.column + 1
+        var escaped = false
+        while pos < clampedEnd {
+            let unit = text.character(at: pos)
+            if unit == 0x0A || unit == 0x0D { break }
+            if unit == 0x7C && !escaped { // '|'
+                pipesSeen += 1
+                if pipesSeen == targetPipe {
+                    var cellPos = pos + 1
+                    if cellPos < clampedEnd && text.character(at: cellPos) == 0x20 {
+                        cellPos += 1
+                    }
+                    return min(cellPos, text.length)
+                }
+            }
+            escaped = (unit == 0x5C) && !escaped
+            pos += 1
+        }
+        return min(max(0, current.mediaRange.location), text.length)
     }
 
     func makeContextMenu(for mediaView: MediaView, row: Int, column: Int) -> NSMenu? {
@@ -1684,27 +1712,12 @@ final class TableEditorController {
             makeItem(L10n.string("Align Left"), action: .alignLeft, checked: alignment == .left),
             makeItem(L10n.string("Align Center"), action: .alignCenter, checked: alignment == .center),
             makeItem(L10n.string("Align Right"), action: .alignRight, checked: alignment == .right),
-            .separator(),
-            makeItem(L10n.string("Edit Source"), action: .editSource),
         ]
     }
 
     @objc private func handleContextMenuItem(_ sender: NSMenuItem) {
         guard let payload = sender.representedObject as? MenuTargetPayload,
               let mediaView = payload.mediaView else { return }
-        if payload.action == .editSource {
-            if let current = session, current.mediaView === mediaView {
-                editRawSource()
-            } else if let host,
-                      let index = host.mediaViews.firstIndex(where: { $0 === mediaView }),
-                      index < host.mediaBlocks.count {
-                if session != nil { endSession(commit: true, moveCaretTo: nil, restoreFocus: false) }
-                host.window?.makeFirstResponder(host)
-                host.setSelectedRange(NSRange(location: host.mediaBlocks[index].range.location, length: 0))
-                host.editingCoordinator?.mediaSelectionChanged()
-            }
-            return
-        }
         beginEditing(mediaView: mediaView, row: payload.coord.row, column: payload.coord.column)
         performAction(payload.action)
     }

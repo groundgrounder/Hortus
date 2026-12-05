@@ -6,6 +6,16 @@ struct EditingTypography: Equatable, Sendable {
         let range: NSRange
         let hidden: [NSRange]
         let properties: String?
+        let codeBlock: CodeBlockDescriptor?
+
+        nonisolated init(range: NSRange, hidden: [NSRange], properties: String?, codeBlock: CodeBlockDescriptor? = nil) {
+            self.range = range
+            self.hidden = hidden
+            self.properties = properties
+            self.codeBlock = codeBlock
+        }
+
+        nonisolated var isFencedCode: Bool { codeBlock != nil }
     }
 
     var blocks: [Block] = []
@@ -59,17 +69,30 @@ struct EditingTypography: Equatable, Sendable {
                 let first = source.lineRange(for: NSRange(location: range.location, length: 0))
                 let last = source.lineRange(for: NSRange(location: end - 1, length: 0))
                 guard NSMaxRange(first) < last.location else { continue }
-                let opening = source.substring(with: NSRange(location: range.location, length: NSMaxRange(first) - range.location))
-                guard let fence = opening.first, fence == "`" || fence == "~" else { continue }
-                let count = opening.prefix { $0 == fence }.count
-                if opening.dropFirst(count).split(whereSeparator: \.isWhitespace).first == "mermaid" { continue }
-                let tail = source.substring(with: last).trimmingCharacters(in: .whitespacesAndNewlines)
-                // For container blocks the quote/list prefix can precede the closing fence.
-                let closing = tail.drop(while: { $0 == ">" || $0 == " " || $0 == "\t" })
-                guard closing.count >= count, closing.allSatisfy({ $0 == fence }) else { continue }
+                let opening = source.substring(with: first)
+                guard let openInfo = CodeSyntaxHighlighter.parseOpeningFence(line: opening),
+                      openInfo.isTopLevel else { continue }
+                if openInfo.language?.lowercased() == "mermaid" { continue }
+                let closingLine = source.substring(with: last)
+                guard let closeInfo = CodeSyntaxHighlighter.parseClosingFence(
+                    line: closingLine,
+                    fenceChar: openInfo.fenceChar,
+                    minCount: openInfo.fenceCount
+                ), closeInfo.isTopLevel else { continue }
                 let body = NSRange(location: NSMaxRange(first), length: last.location - NSMaxRange(first))
-                guard !source.substring(with: body).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                blocks.append(Block(range: NSUnionRange(first, last), hidden: [first, last], properties: nil))
+                let fullRange = NSUnionRange(first, last)
+                let descriptor = CodeBlockDescriptor(
+                    range: fullRange,
+                    openingLine: first,
+                    closingLine: last,
+                    bodyRange: body,
+                    language: openInfo.language,
+                    fenceChar: openInfo.fenceChar,
+                    fenceCount: openInfo.fenceCount,
+                    isFenced: true,
+                    isTopLevel: true
+                )
+                blocks.append(Block(range: fullRange, hidden: [first, last], properties: nil, codeBlock: descriptor))
             case .comment:
                 let comment = Self.commentRange(around: range, in: source)
                 let end = NSMaxRange(comment)
@@ -161,6 +184,17 @@ extension DiagramTextView {
             if blocks.contains(where: { $0.prepared != nil && NSIntersectionRange($0.range, block.range).length > 0 }) {
                 return false
             }
+            if block.isFencedCode {
+                // 非源码模式下，光标/选区位于代码正文内部始终保持围栏折叠，仅当选区触及开/闭围栏行时才显露。
+                return !selections.contains { selection in
+                    block.hidden.contains { fenceLine in
+                        if selection.length > 0 { return NSIntersectionRange(selection, fenceLine).length > 0 }
+                        if NSLocationInRange(selection.location, fenceLine) { return true }
+                        return selection.location == storage.length && NSMaxRange(fenceLine) == storage.length
+                            && last != 0x0A && last != 0x0D
+                    }
+                }
+            }
             return !selections.contains { selection in
                 if selection.length > 0 { return NSIntersectionRange(selection, block.range).length > 0 }
                 if NSLocationInRange(selection.location, block.range) { return true }
@@ -205,6 +239,56 @@ extension DiagramTextView {
             return edited.location >= NSMaxRange(range) ? range : nil
         }
         func shiftBlock(_ block: EditingTypography.Block) -> EditingTypography.Block? {
+            if let replacement = pendingExpandedCodeBlock, block.range == replacement.oldRange {
+                return replacement.newBlock
+            }
+            if let code = block.codeBlock {
+                if NSMaxRange(edited) <= block.range.location {
+                    let shiftedCode = CodeBlockDescriptor(
+                        range: NSRange(location: code.range.location + delta, length: code.range.length),
+                        openingLine: NSRange(location: code.openingLine.location + delta, length: code.openingLine.length),
+                        closingLine: NSRange(location: code.closingLine.location + delta, length: code.closingLine.length),
+                        bodyRange: NSRange(location: code.bodyRange.location + delta, length: code.bodyRange.length),
+                        language: code.language,
+                        fenceChar: code.fenceChar,
+                        fenceCount: code.fenceCount,
+                        isFenced: code.isFenced,
+                        isTopLevel: code.isTopLevel
+                    )
+                    return EditingTypography.Block(
+                        range: shiftedCode.range,
+                        hidden: [shiftedCode.openingLine, shiftedCode.closingLine],
+                        properties: nil,
+                        codeBlock: shiftedCode
+                    )
+                }
+                if edited.location >= NSMaxRange(block.range) { return block }
+                if edited.location >= code.bodyRange.location && NSMaxRange(edited) <= code.closingLine.location {
+                    let newBodyLen = max(0, code.bodyRange.length + delta)
+                    guard newBodyLen > 0 else { return nil }
+                    let newBody = NSRange(location: code.bodyRange.location, length: newBodyLen)
+                    let newClosing = NSRange(location: code.closingLine.location + delta, length: code.closingLine.length)
+                    let newFull = NSUnionRange(code.openingLine, newClosing)
+                    let shiftedCode = CodeBlockDescriptor(
+                        range: newFull,
+                        openingLine: code.openingLine,
+                        closingLine: newClosing,
+                        bodyRange: newBody,
+                        language: code.language,
+                        fenceChar: code.fenceChar,
+                        fenceCount: code.fenceCount,
+                        isFenced: code.isFenced,
+                        isTopLevel: code.isTopLevel
+                    )
+                    return EditingTypography.Block(
+                        range: newFull,
+                        hidden: [code.openingLine, newClosing],
+                        properties: nil,
+                        codeBlock: shiftedCode
+                    )
+                }
+                return nil
+            }
             guard let range = shift(block.range) else { return nil }
             return EditingTypography.Block(range: range, hidden: block.hidden.compactMap(shift), properties: block.properties)
         }
@@ -215,22 +299,69 @@ extension DiagramTextView {
         })
     }
 
+    func codeBodyEndOffset(for code: CodeBlockDescriptor, in text: NSString) -> Int {
+        var end = code.closingLine.location
+        if end > code.bodyRange.location && end <= text.length && text.character(at: end - 1) == 0x0A {
+            end -= 1
+            if end > code.bodyRange.location && text.character(at: end - 1) == 0x0D {
+                end -= 1
+            }
+        }
+        return max(code.bodyRange.location, end)
+    }
+
+    func enclosingCodeBlockBody(for selection: NSRange) -> CodeBlockDescriptor? {
+        guard !isReading, !representedPath.lowercased().hasSuffix(".mmd"),
+              let storage = textStorage, storage.length > 0 else { return nil }
+        let candidates = collapsedTypography.compactMap(\.codeBlock) + (sourceStyling?.codeBlocks ?? [])
+        for code in candidates where code.isFenced && code.bodyRange.length > 0 {
+            if selection.length == 0 {
+                if selection.location >= code.bodyRange.location && selection.location < code.closingLine.location {
+                    return code
+                }
+            } else if selection.location >= code.bodyRange.location && NSMaxRange(selection) <= code.closingLine.location {
+                return code
+            }
+        }
+        return nil
+    }
+
     func openCollapsedTypography(at event: NSEvent) -> Bool {
         guard !compositionActive, !collapsedTypography.isEmpty, event.clickCount == 1,
               event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty else { return false }
         let point = convert(event.locationInWindow, from: nil)
         let local = CGPoint(x: point.x - textContainerInset.width, y: point.y - textContainerInset.height)
-        guard local.x >= 0, local.x <= layoutContentWidth,
+        guard local.x >= -10, local.x <= layoutContentWidth + 10,
               let manager = textLayoutManager, let content = manager.textContentManager else { return false }
         let hit = manager.textLayoutFragment(for: local) ?? manager.textLayoutFragment(for: CGPoint(x: 5, y: local.y))
         if let hit, let location = hit.textElement?.elementRange?.location {
             let offset = content.offset(from: content.documentRange.location, to: location)
-            if let block = collapsedTypographyBlock(at: offset), block.properties != nil || block.hidden.count == 2 {
-                let insertion = characterIndexForInsertion(at: point)
-                let target = block.properties != nil || !NSLocationInRange(insertion, block.range) ? offset : insertion
-                window?.makeFirstResponder(self)
-                setSelectedRange(NSRange(location: target, length: 0))
-                return true
+            if let block = collapsedTypographyBlock(at: offset) {
+                if block.properties != nil {
+                    window?.makeFirstResponder(self)
+                    setSelectedRange(NSRange(location: offset, length: 0))
+                    return true
+                }
+                if let code = block.codeBlock, let storage = textStorage {
+                    let insertion = characterIndexForInsertion(at: point)
+                    let inHeaderStrip = (hit as? NoteLayoutFragment).map { frag in
+                        frag.codeBlockCardStyle && frag.codeBlockHead
+                            && local.y < frag.layoutFragmentFrame.minY + frag.codeBlockHeaderHeight + frag.blockPadding
+                    } ?? false
+                    if inHeaderStrip || NSLocationInRange(insertion, code.openingLine) {
+                        window?.makeFirstResponder(self)
+                        setSelectedRange(NSRange(location: code.bodyRange.location, length: 0))
+                        return true
+                    }
+                    if NSLocationInRange(insertion, code.closingLine) {
+                        let bodyEnd = codeBodyEndOffset(for: code, in: storage.string as NSString)
+                        window?.makeFirstResponder(self)
+                        setSelectedRange(NSRange(location: bodyEnd, length: 0))
+                        return true
+                    }
+                    // 光标落点已在代码正文内，交由原生 mouseDown 保留双击选词、三击选行与拖选。
+                    return false
+                }
             }
         }
         // The properties fragment has no visible glyphs in the native text element.
@@ -243,19 +374,109 @@ extension DiagramTextView {
         return false
     }
 
-    // Native vertical movement skips zero-height elements. Select the adjoining source paragraph
-    // when the next visual line would skip a folded properties or closing fence.
+    private func isCaretOnParagraphEdgeVisualLine(first: Bool) -> Bool {
+        guard let manager = textLayoutManager, let content = manager.textContentManager,
+              let storage = textStorage, storage.length > 0 else { return true }
+        let caret = min(max(0, selectedRange().location), storage.length)
+        let probe = caret == storage.length && storage.length > 0 ? storage.length - 1 : caret
+        guard let loc = content.location(content.documentRange.location, offsetBy: probe),
+              let fragment = manager.textLayoutFragment(for: loc) else { return true }
+        let lines = fragment.textLineFragments
+        guard lines.count > 1 else { return true }
+        let fragStart = content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
+        let localOffset = max(0, caret - fragStart)
+        let targetLine = first ? lines.first! : lines.last!
+        let r = targetLine.characterRange
+        return localOffset >= r.location && localOffset <= NSMaxRange(r)
+    }
+
+    /// 非源码模式下上下键平滑进出折叠代码块、可视化表格、Frontmatter 与注释块。
     func enterHiddenTypographyLine(up: Bool) -> Bool {
-        guard !compositionActive, !collapsedTypography.isEmpty, selectedRange().length == 0,
+        guard !compositionActive, isLivePreviewDocument, selectedRange().length == 0,
               let storage = textStorage, storage.length > 0 else { return false }
+        guard isCaretOnParagraphEdgeVisualLine(first: up) else { return false }
+        let text = storage.mutableString
         let caret = selectedRange().location
-        let line = caret == storage.length && [0x0A, 0x0D].contains(storage.mutableString.character(at: storage.length - 1))
+        let line = caret == storage.length && [0x0A, 0x0D].contains(text.character(at: storage.length - 1))
             ? NSRange(location: caret, length: 0)
-            : storage.mutableString.lineRange(for: NSRange(location: caret, length: 0))
-        guard let hidden = collapsedTypography.lazy.flatMap(\.hidden).first(where: {
+            : text.lineRange(for: NSRange(location: caret, length: 0))
+
+        // 1. 折叠围栏代码块：越过隐藏开/闭围栏行平滑进出正文首/末行，不展开围栏、不卡死。
+        for block in collapsedTypography {
+            guard let code = block.codeBlock else { continue }
+            if !up {
+                // 上方相邻行按 ↓ -> 进入代码正文首行
+                if NSMaxRange(line) == code.openingLine.location {
+                    let target = code.bodyRange.location
+                    setSelectedRange(NSRange(location: target, length: 0))
+                    scrollRangeToVisible(NSRange(location: target, length: 0))
+                    return true
+                }
+                // 代码正文末行按 ↓ -> 越过隐藏闭围栏落到下方相邻行
+                if NSMaxRange(line) == code.closingLine.location {
+                    let afterClosing = NSMaxRange(code.closingLine)
+                    let target: Int
+                    if afterClosing < storage.length {
+                        target = afterClosing
+                    } else if afterClosing == storage.length,
+                              storage.length > 0,
+                              [0x0A, 0x0D].contains(text.character(at: storage.length - 1)) {
+                        target = storage.length
+                    } else {
+                        target = codeBodyEndOffset(for: code, in: text)
+                    }
+                    setSelectedRange(NSRange(location: target, length: 0))
+                    scrollRangeToVisible(NSRange(location: target, length: 0))
+                    return true
+                }
+            } else {
+                // 代码正文首行按 ↑ -> 越过隐藏开围栏落到上方相邻行
+                if line.location == code.bodyRange.location {
+                    let target: Int
+                    if code.openingLine.location > 0 {
+                        target = text.lineRange(for: NSRange(location: code.openingLine.location - 1, length: 0)).location
+                    } else {
+                        target = code.bodyRange.location
+                    }
+                    setSelectedRange(NSRange(location: target, length: 0))
+                    scrollRangeToVisible(NSRange(location: target, length: 0))
+                    return true
+                }
+                // 下方相邻行按 ↑ -> 进入代码正文末行
+                if line.location == NSMaxRange(code.closingLine) {
+                    let lastBodyAnchor = max(code.bodyRange.location, code.closingLine.location - 1)
+                    let target = text.lineRange(for: NSRange(location: lastBodyAnchor, length: 0)).location
+                    setSelectedRange(NSRange(location: target, length: 0))
+                    scrollRangeToVisible(NSRange(location: target, length: 0))
+                    return true
+                }
+            }
+        }
+
+        // 2. 可视化表格：上方相邻行按 ↓ 激活 (0, 0)；下方相邻行按 ↑ 激活末行首格 (lastRow, 0)。
+        if isEditable {
+            for (index, item) in mediaBlocks.enumerated()
+            where !item.prepared.block.columns.isEmpty && index < mediaViews.count && mediaProjection.contains(item.range) {
+                guard NSMaxRange(item.range) <= storage.length else { continue }
+                let para = text.paragraphRange(for: item.range)
+                if !up && NSMaxRange(line) == para.location {
+                    tableEditor.beginEditing(mediaView: mediaViews[index], row: 0, column: 0)
+                    return true
+                }
+                if up && line.location == NSMaxRange(para) {
+                    let lastRow = max(0, Int(item.prepared.block.rows) - 1)
+                    tableEditor.beginEditing(mediaView: mediaViews[index], row: lastRow, column: 0)
+                    return true
+                }
+            }
+        }
+
+        // 3. Frontmatter / 注释折叠行仍按既有规则展开进入。
+        guard !collapsedTypography.isEmpty else { return false }
+        guard let hidden = collapsedTypography.lazy.filter({ !$0.isFencedCode }).flatMap(\.hidden).first(where: {
             up ? NSMaxRange($0) == line.location : $0.location == NSMaxRange(line)
         }) else { return false }
-        let target = up ? storage.mutableString.lineRange(for: NSRange(location: NSMaxRange(hidden) - 1, length: 0)).location
+        let target = up ? text.lineRange(for: NSRange(location: NSMaxRange(hidden) - 1, length: 0)).location
             : hidden.location
         setSelectedRange(NSRange(location: target, length: 0))
         scrollRangeToVisible(NSRange(location: target, length: 0))
