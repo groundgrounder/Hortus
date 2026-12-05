@@ -67,7 +67,8 @@ struct StyledSourceTests {
             steps += 1
             if view.selectedRange() == before { view.moveToBeginningOfDocument(nil) }
         }
-        #expect(geometryByProjection.count >= 4)
+        // 围栏代码块支持原地编辑，上下方向键穿行时保持围栏折叠；Frontmatter 与注释块仍按需展开。
+        #expect(geometryByProjection.count >= 3)
         #expect(positions() == original)
         #expect(f.coordinator.styling.applications == applications)
         #expect(!f.document.dirty)

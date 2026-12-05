@@ -330,8 +330,10 @@ struct EditingTests {
         #expect(fixture.view.expanded == [block.ordinal])
         fixture.view.setSelectedRange(NSRange(location: fixture.view.sourceUTF16Length, length: 0))
         #expect(fixture.view.expanded.isEmpty)
-        // "编辑源码"只在编辑视图、笔记可写时出现
+        // M17：DiagramView 不再包含悬停 Edit Source 按钮，保留 Focus 按钮与编辑态双击空白区展开源码。
         let diagram = try #require(fixture.view.diagramViews[block.ordinal])
+        let diagramButtons = diagram.subviews.compactMap { $0 as? NSButton }
+        #expect(diagramButtons.allSatisfy { $0.title != L10n.string("Edit Source") })
         #expect(diagram.canEditSource)
         fixture.view.isEditable = false
         #expect(!diagram.canEditSource)

@@ -581,19 +581,22 @@ struct M15Tests {
         try await f.ready()
         let media = try f.firstTableMedia()
 
-        // 1. 点击悬浮条「源码」退出可视化编辑并展开原始管道符源码。
+        // 1. 表格悬浮条不再含冗余 Edit Source；切入类 Typora 源码模式退出可视化编辑并展开原始管道符源码。
         try f.clickCell(media: media, row: 1, column: 0)
         #expect(f.view.tableEditor.isActive)
-        let sourceBtn = try #require(f.view.tableEditor.actionBar.button(for: .editSource))
-        NSApp.sendAction(sourceBtn.action!, to: sourceBtn.target, from: sourceBtn)
+        #expect(f.view.tableEditor.actionBar.subviews.compactMap { $0 as? NSButton }.allSatisfy {
+            $0.title != L10n.string("Source") && $0.toolTip != L10n.string("Edit Source")
+        })
+        f.view.setSourceMode(true)
         f.layoutHost()
         #expect(!f.view.tableEditor.isActive)
         #expect(f.view.mediaProjection.isEmpty)
         #expect(f.window.firstResponder === f.view)
 
-        // 移出表格恢复可视化投影。
+        // 退出源码模式并移出表格恢复可视化投影。
         f.view.setSelectedRange(NSRange(location: 0, length: 0))
-        f.coordinator.mediaSelectionChanged()
+        f.view.setSourceMode(false)
+        try await f.ready()
         f.layoutHost()
         #expect(f.view.mediaProjection.count == 1)
 

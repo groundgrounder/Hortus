@@ -172,15 +172,18 @@ struct M16Tests {
         #expect(f.view.collapsedTypography.allSatisfy { $0.properties == nil })
         try select("Parking", in: f.view)
         f.layoutHost()
-        try click(f, at: code)
-        #expect(f.view.collapsedTypography.allSatisfy { $0.properties != nil })
-        #expect(try paragraph(f.view, at: fence).string == "~~~swift\n")
+        // M17 新契约：非源码模式下进入代码正文不退回裸露围栏源码，上下方向键越过隐藏围栏平滑进出。
+        f.view.setSelectedRange(NSRange(location: code, length: 0))
+        f.layoutHost()
+        #expect(f.view.collapsedTypography.count == 2)
+        #expect(try fragment(f.view, at: fence).replacement == .zero)
         try select("Parking", in: f.view)
         f.view.setSelectedRange(NSRange(location: fence - 1, length: 0))
         f.view.moveDown(nil)
-        #expect(f.view.selectedRange().location == fence)
+        #expect(f.view.selectedRange().location == code)
+        #expect(try fragment(f.view, at: fence).replacement == .zero)
         f.view.moveDown(nil)
-        #expect(f.view.selectedRange().location >= code)
+        #expect(f.view.selectedRange().location > code)
         #expect(f.view.string == source)
         #expect(f.view.textStorage?.length == source.utf16.count)
         #expect(f.view.undoManager?.canUndo == false)
@@ -219,7 +222,12 @@ struct M16Tests {
             f.layoutHost()
             let range = (source as NSString).range(of: needle)
             #expect(f.view.selectedRange() == range)
-            #expect(f.view.collapsedTypographyBlock(at: range.location) == nil)
+            if needle == "fenceNeedle" {
+                // 代码正文命中留在原位高亮，不展开隐藏开/闭围栏行。
+                #expect(f.view.collapsedTypographyBlock(at: range.location) != nil)
+            } else {
+                #expect(f.view.collapsedTypographyBlock(at: range.location) == nil)
+            }
         }
         #expect(f.view.string == source)
         #expect(f.view.undoManager?.canUndo == false)

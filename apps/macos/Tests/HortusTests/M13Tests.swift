@@ -17,15 +17,7 @@ struct M13Tests {
             with: .leftMouseDown, location: point, modifierFlags: modifiers, timestamp: timestamp,
             windowNumber: window.windowNumber, context: nil, eventNumber: eventNumber, clickCount: 1, pressure: 1
         ))
-        // 若 mouseDown 未命中自定义拦截而落入 NSTextView.mouseDown 模态追踪，预先入队配对的 mouseUp 防止无头测试死等。
-        if let up = NSEvent.mouseEvent(
-            with: .leftMouseUp, location: point, modifierFlags: modifiers, timestamp: timestamp + 0.01,
-            windowNumber: window.windowNumber, context: nil, eventNumber: eventNumber, clickCount: 1, pressure: 0
-        ) {
-            NSApp.postEvent(up, atStart: false)
-        }
         view.mouseDown(with: down)
-        _ = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true)
     }
 
     // MARK: - A1：只读→编辑锚点精准保位
