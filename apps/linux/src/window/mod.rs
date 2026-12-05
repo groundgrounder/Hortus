@@ -28,5 +28,11 @@ mod audit_l17b_lifecycle_tests;
 mod audit_l17b_sync_tests;
 #[cfg(test)]
 mod l19a_source_mode_tests;
+#[cfg(test)]
+mod l19b_media_embed_tests;
+#[cfg(test)]
+mod l19b_reading_dblclick_tests;
+#[cfg(test)]
+mod l19b_zero_jump_tests;
 
 pub use shell::HortusWindow;

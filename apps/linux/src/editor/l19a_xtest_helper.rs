@@ -338,6 +338,29 @@ impl XTestClient {
         pump(40);
     }
 
+    pub(crate) fn right_click_at(&mut self, x: i16, y: i16, pump: impl Fn(u64)) {
+        self.move_pointer(x, y);
+        pump(20);
+        self.button_press(3);
+        pump(15);
+        self.button_release(3);
+        pump(50);
+    }
+
+    pub(crate) fn ctrl_click_at(&mut self, x: i16, y: i16, pump: impl Fn(u64)) {
+        let ctrl_kc = map_keyval_to_keycode(gdk::Key::Control_L);
+        self.move_pointer(x, y);
+        pump(20);
+        self.key_press(ctrl_kc);
+        pump(15);
+        self.button_press(1);
+        pump(15);
+        self.button_release(1);
+        pump(15);
+        self.key_release(ctrl_kc);
+        pump(40);
+    }
+
     pub(crate) fn double_click_at(&mut self, x: i16, y: i16, pump: impl Fn(u64)) {
         self.move_pointer(x, y);
         pump(20);
