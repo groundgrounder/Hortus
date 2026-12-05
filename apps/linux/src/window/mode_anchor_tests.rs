@@ -125,7 +125,7 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                     on_export_diagram: Rc::new(|_, _| {}),
                     on_open_focus: Rc::new(|_, _| {}),
                 },
-                on_open_source: Rc::new(|_, _| {}),
+                on_double_click: None,
                 on_open_tag: Rc::new(|_| {}),
             };
             let surface =
@@ -238,6 +238,7 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                     generation: 1,
                     anchor: r_anchor,
                     anchor_char_off: anchor_char,
+                    measure: EditAnchorMeasure::LineTop,
                     expected_cursor: buffer.cursor_position(),
                     last_applied_scroll: None,
                     last_applied_upper: None,
@@ -307,6 +308,7 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                     viewport_offset_y: 20.0,
                 },
                 anchor_char_off: mid_char,
+                measure: EditAnchorMeasure::LineTop,
                 expected_cursor: buffer.cursor_position(),
                 last_applied_scroll: None,
                 last_applied_upper: None,

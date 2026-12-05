@@ -4,7 +4,6 @@
 
 //! 阅读表面重排、真宽度校正、双链解析及阅读/编辑模式切换。
 
-use crate::core::Utf16Mapper;
 use crate::core::is_mmd_path;
 use crate::knowledge::clear_box;
 use crate::platform::{READING_COLUMN_MAX_WIDTH, effective_reading_column_width};
@@ -110,7 +109,7 @@ impl WindowInner {
         let weak_tag = Rc::downgrade(self);
         let weak_exp = Rc::downgrade(self);
         let weak_focus = Rc::downgrade(self);
-        let weak_src = Rc::downgrade(self);
+        let weak_dbl = Rc::downgrade(self);
         let weak_tag2 = Rc::downgrade(self);
 
         let callbacks = EmbedCallbacks {
@@ -152,7 +151,6 @@ impl WindowInner {
             }),
         };
 
-        let shared_src = Rc::clone(&shared_path);
         let scrolled = self
             .state
             .borrow()
@@ -180,15 +178,14 @@ impl WindowInner {
             parent_window: Some(self.window.clone().upcast()),
             scrolled,
             callbacks,
-            on_open_source: Rc::new(move |byte_start, _| {
-                if let Some(win) = weak_src.upgrade() {
-                    let p = shared_src.borrow().clone();
-                    win.send_command(WindowCommand::SwitchToSourceAtByte {
-                        note_path: p,
-                        byte_start,
-                    });
-                }
-            }),
+            on_double_click: Some(Rc::new(move |req| {
+                let weak = weak_dbl.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(win) = weak.upgrade() {
+                        win.send_command(WindowCommand::ReadingDoubleClick(req));
+                    }
+                });
+            })),
             on_open_tag: Rc::new(move |tag| {
                 if let Some(win) = weak_tag2.upgrade() {
                     win.send_command(WindowCommand::OpenTagFromReading(tag));
@@ -604,63 +601,6 @@ impl WindowInner {
         if let Some(display) = gtk4::gdk::Display::default() {
             display.clipboard().set_text(&text);
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastCopiedPlainText));
-        }
-    }
-
-    pub fn switch_to_source_at_byte(self: &Rc<Self>, note_path: &str, byte_start: u64) {
-        let mapper_u16 = {
-            let mut st = self.state.borrow_mut();
-            let Some(tab) = st.tabs.get_mut(note_path) else {
-                return;
-            };
-            let u16_off = Utf16Mapper::new(&tab.text).byte_to_utf16(byte_start as usize) as u64;
-            tab.mode_anchor.cancel();
-            tab.editing = true;
-            tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
-            Some((
-                tab.edit_view.clone(),
-                tab.edit_buffer.clone(),
-                u16_off,
-                tab.edit_scroll_gen,
-                tab.content_stack.clone(),
-                tab.edit_host.clone(),
-                tab.reading_viewport.width(),
-                tab.find.clone(),
-            ))
-        };
-        if let Some((ev, edit_buffer, u16_off, scroll_gen, content_stack, edit_host, vp_w, find)) =
-            mapper_u16
-        {
-            let sync_w = if edit_host.width() > 0 {
-                edit_host.width()
-            } else if vp_w > 0 {
-                vp_w
-            } else {
-                self.reading_viewport_width_hint()
-            };
-            edit_host.sync_margins_for_width(sync_w);
-            content_stack.set_visible_child_name("edit");
-            if let Some(tab) = self.state.borrow().tabs.get(note_path) {
-                tab.live_preview_blocks.schedule_reposition();
-            }
-            if find.is_open() || find.has_targets() {
-                find.bind(&ev, &edit_buffer, ev.is_editable());
-                find.recompute_if_open();
-            }
-            self.sync_active_tab_ui();
-            launch_edit_anchor_sync(
-                self,
-                note_path,
-                ModeSwitchAnchor {
-                    source_utf16: u16_off,
-                    viewport_offset_y: 12.0,
-                },
-                scroll_gen,
-                true,
-                12,
-            );
-            ev.grab_focus();
-            self.persist_window_session();
         }
     }
 

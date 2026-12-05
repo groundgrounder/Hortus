@@ -5,6 +5,7 @@
 //! 分段块级 Reading View 表面组装：合并连续文本段（随 `HortusReadingViewport` 统一居中列宽）+ 原生块级控件，
 //! 支持原地宽度重排（零销毁重建）、精准跨段滚动锚点与双链坐标命中。
 
+use crate::core::Utf16Mapper;
 use crate::platform::list_markers::{
     self, ListMarkerColors, draw_task_checkbox, draw_unordered_bullet,
 };
@@ -21,8 +22,8 @@ use crate::platform::typography::{
 #[cfg(feature = "automation")]
 use crate::reading::assemble::compute_stats;
 use crate::reading::assemble::{
-    AssembledSegment, LinkAction, LinkSpan, TextSegmentData, assemble_reading_segments,
-    convert_embed_to_model, make_diagram_callbacks,
+    AssembledSegment, DisplaySourceSpan, DisplaySpanKind, InlineAnchor, LinkAction, LinkSpan,
+    TextSegmentData, assemble_reading_segments, convert_embed_to_model, make_diagram_callbacks,
 };
 #[cfg(feature = "automation")]
 use crate::reading::prepare::NoteReadingStats;
@@ -31,13 +32,17 @@ use crate::render::code_block::CodeBlockCard;
 use crate::render::diagram::RenderedDiagram;
 use crate::render::diagram_card::{DiagramCard, build_diagram_card};
 use crate::render::embed::{
-    EmbedBodyBuilder, EmbedBodyResult, EmbedCallbacks, EmbedCard, EmbedRequest, PreparedEmbed,
+    EmbedBodyBuilder, EmbedBodyResult, EmbedCallbacks, EmbedCard, EmbedInteractiveCheck,
+    EmbedRequest, PreparedEmbed,
 };
 use crate::render::math::{MathRenderService, PreparedMathBlock};
 use crate::render::math_widgets::DisplayMathBlock;
 use crate::render::media::{ImageBlock, PreparedMedia, TableBlock};
+use crate::window::reading_dblclick::{
+    ReadingDoubleClickRequest, ReadingDoubleClickTarget, map_display_char_to_source_byte,
+};
+use gtk4::gdk;
 use gtk4::gio;
-#[cfg(any(test, feature = "automation"))]
 use gtk4::graphene;
 use gtk4::pango;
 use gtk4::prelude::*;
@@ -64,9 +69,74 @@ pub struct ReadingEnv {
     pub parent_window: Option<gtk4::Window>,
     pub scrolled: Option<gtk4::ScrolledWindow>,
     pub callbacks: EmbedCallbacks,
-    pub on_open_source: Rc<dyn Fn(u64, u64)>,
+    /// 非嵌入阅读表面全元素双击路由回调（嵌入子表面固定为 `None` 以防误用子笔记字节偏移）。
+    pub on_double_click: Option<Rc<dyn Fn(ReadingDoubleClickRequest)>>,
     /// 阅读视图内点击 `#标签` 时切到标签面板并筛选。
     pub on_open_tag: Rc<dyn Fn(String)>,
+}
+
+#[derive(Clone)]
+struct ReadingDoubleClickCtx {
+    shared_note_path: Rc<RefCell<String>>,
+    reading_revision: u64,
+    surface_id: u64,
+    scrolled: gtk4::ScrolledWindow,
+    on_double_click: Rc<dyn Fn(ReadingDoubleClickRequest)>,
+}
+
+impl ReadingDoubleClickCtx {
+    fn emit(
+        &self,
+        source_byte_start: u64,
+        source_byte_end: u64,
+        viewport_offset_y: f64,
+        target: ReadingDoubleClickTarget,
+    ) {
+        let note_path = self.shared_note_path.borrow().clone();
+        (self.on_double_click)(ReadingDoubleClickRequest {
+            note_path,
+            reading_revision: self.reading_revision,
+            surface_id: self.surface_id,
+            source_byte_start,
+            source_byte_end,
+            viewport_offset_y,
+            target,
+        });
+    }
+
+    fn measure_viewport_y(&self, widget: &gtk4::Widget, x: f64, y: f64) -> f64 {
+        widget
+            .compute_point(&self.scrolled, &graphene::Point::new(x as f32, y as f32))
+            .map_or(0.0, |pt| f64::from(pt.y()))
+    }
+
+    fn measure_source_block_viewport_y(&self, widget: &gtk4::Widget, click_y: f64) -> f64 {
+        let top_y = self.measure_viewport_y(widget, 0.0, 0.0);
+        if top_y >= 0.0 {
+            top_y
+        } else {
+            let page_h = self.scrolled.vadjustment().page_size().max(240.0);
+            self.measure_viewport_y(widget, 0.0, click_y)
+                .clamp(16.0, (page_h - 48.0).max(16.0))
+        }
+    }
+}
+
+fn has_no_dblclick_modifiers(gesture: &gtk4::GestureClick) -> bool {
+    !gesture.current_event_state().intersects(
+        gdk::ModifierType::CONTROL_MASK
+            | gdk::ModifierType::ALT_MASK
+            | gdk::ModifierType::SHIFT_MASK
+            | gdk::ModifierType::SUPER_MASK
+            | gdk::ModifierType::META_MASK,
+    )
+}
+
+fn is_chrome_widget(widget: &gtk4::Widget) -> bool {
+    widget.ancestor(gtk4::Button::static_type()).is_some()
+        || widget.ancestor(gtk4::MenuButton::static_type()).is_some()
+        || widget.ancestor(gtk4::Popover::static_type()).is_some()
+        || widget.ancestor(gtk4::Scrollbar::static_type()).is_some()
 }
 
 #[derive(Clone)]
@@ -138,6 +208,7 @@ pub enum ReadingSegment {
         source_end: u64,
     },
     Hr {
+        root: gtk4::Box,
         separator: gtk4::Separator,
         source_start: u64,
         source_end: u64,
@@ -154,7 +225,7 @@ impl ReadingSegment {
             Self::DisplayMath { math, .. } => math.widget(),
             Self::Embed { embed, .. } => embed.widget(),
             Self::CodeBlock { card, .. } => card.widget(),
-            Self::Hr { separator, .. } => separator.upcast_ref(),
+            Self::Hr { root, .. } => root.upcast_ref(),
         }
     }
 
@@ -783,7 +854,7 @@ pub fn make_embed_body_builder() -> EmbedBodyBuilder {
             parent_window: None,
             scrolled: None,
             callbacks: callbacks.clone(),
-            on_open_source: Rc::new(|_, _| {}),
+            on_double_click: None,
             on_open_tag: callbacks.on_open_tag.clone(),
         };
         build_embedded_note_body(&env, info, media, math, diagrams)
@@ -816,6 +887,18 @@ pub fn build_reading_surface(
     content_box.set_hexpand(true);
     content_box.set_vexpand(true);
 
+    let surface_id = alloc_surface_id();
+    let dblclick_ctx = env
+        .on_double_click
+        .as_ref()
+        .map(|cb| ReadingDoubleClickCtx {
+            shared_note_path: Rc::clone(&env.shared_note_path),
+            reading_revision: prepared.revision,
+            surface_id,
+            scrolled: scrolled.clone(),
+            on_double_click: Rc::clone(cb),
+        });
+
     if prepared.is_mmd {
         let diag = prepared
             .diagrams
@@ -844,6 +927,14 @@ pub fn build_reading_surface(
             ),
             env.content_width,
         );
+        if let Some(ref ctx) = dblclick_ctx {
+            attach_reading_diagram_double_click(
+                &card,
+                0,
+                prepared.source_text.len() as u64,
+                ctx.clone(),
+            );
+        }
         content_box.append(card.widget());
         let segments = vec![ReadingSegment::Diagram {
             card,
@@ -855,7 +946,7 @@ pub fn build_reading_surface(
             content_box,
             scrolled,
             segments,
-            surface_id: alloc_surface_id(),
+            surface_id,
             scroll_token: Rc::new(std::cell::Cell::new(0)),
             programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
             #[cfg(feature = "automation")]
@@ -878,14 +969,15 @@ pub fn build_reading_surface(
         &embed_builder,
     );
 
-    let segments = mount_assembled_segments(&content_box, assembled, env, false);
+    let segments =
+        mount_assembled_segments(&content_box, assembled, env, false, dblclick_ctx.as_ref());
 
     ReadingSurfaceHandle {
         root: content_box.clone().upcast(),
         content_box,
         scrolled,
         segments,
-        surface_id: alloc_surface_id(),
+        surface_id,
         scroll_token: Rc::new(std::cell::Cell::new(0)),
         programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
         #[cfg(feature = "automation")]
@@ -939,18 +1031,40 @@ pub fn build_embedded_note_body(
     body_box.set_hexpand(true);
     body_box.set_halign(gtk4::Align::Fill);
 
-    let segments = mount_assembled_segments(&body_box, assembled, env, true);
+    let segments = mount_assembled_segments(&body_box, assembled, env, true, None);
     let mut nested_diagrams = Vec::new();
     let mut code_cards = Vec::new();
     let mut text_views = Vec::new();
     let mut list_relayouts: Vec<Rc<dyn Fn(f64)>> = Vec::new();
     let mut hr_separators = Vec::new();
     let mut nested_embeds = Vec::new();
+    let mut link_hit_checks: Vec<EmbedInteractiveCheck> = Vec::new();
     for seg in segments {
         match seg {
             ReadingSegment::Diagram { card, .. } => nested_diagrams.push(card),
             ReadingSegment::CodeBlock { card, .. } => code_cards.push(card),
             ReadingSegment::Text(t) => {
+                if !t.link_spans.is_empty() {
+                    let tv_weak = t.view.downgrade();
+                    let spans_cb = Rc::clone(&t.link_spans);
+                    link_hit_checks.push(Rc::new(move |root: &gtk4::Widget, x: f64, y: f64| {
+                        let Some(tv) = tv_weak.upgrade() else {
+                            return false;
+                        };
+                        let Some(pt) =
+                            root.compute_point(&tv, &graphene::Point::new(x as f32, y as f32))
+                        else {
+                            return false;
+                        };
+                        let tx = f64::from(pt.x());
+                        let ty = f64::from(pt.y());
+                        tx >= 0.0
+                            && ty >= 0.0
+                            && tx <= f64::from(tv.width())
+                            && ty <= f64::from(tv.height())
+                            && is_point_over_text_link(&tv, &spans_cb, tx, ty)
+                    }));
+                }
                 if let Some(layout) = t.list_layout {
                     let tv_weak = t.view.downgrade();
                     let buf_weak = t.buffer.downgrade();
@@ -964,6 +1078,30 @@ pub fn build_embedded_note_body(
                     }));
                 }
                 text_views.push((t.view, t.buffer));
+            }
+            ReadingSegment::Table { table, .. } => {
+                for cell in table.cells() {
+                    if cell.link_ranges.is_some() {
+                        let cell_cb = cell.clone();
+                        link_hit_checks.push(Rc::new(
+                            move |root: &gtk4::Widget, x: f64, y: f64| {
+                                let Some(pt) = root.compute_point(
+                                    &cell_cb.frame,
+                                    &graphene::Point::new(x as f32, y as f32),
+                                ) else {
+                                    return false;
+                                };
+                                let cx = f64::from(pt.x());
+                                let cy = f64::from(pt.y());
+                                cx >= 0.0
+                                    && cy >= 0.0
+                                    && cx <= f64::from(cell_cb.frame.width())
+                                    && cy <= f64::from(cell_cb.frame.height())
+                                    && cell_cb.is_point_over_link(cx, cy)
+                            },
+                        ));
+                    }
+                }
             }
             ReadingSegment::Hr { separator, .. } => hr_separators.push(separator),
             ReadingSegment::Embed { embed, .. } => nested_embeds.push(embed),
@@ -979,6 +1117,7 @@ pub fn build_embedded_note_body(
         list_relayouts,
         hr_separators,
         nested_embeds,
+        link_hit_checks,
     }
 }
 
@@ -987,13 +1126,14 @@ fn mount_assembled_segments(
     assembled: Vec<AssembledSegment>,
     env: &ReadingEnv,
     embedded: bool,
+    dblclick_ctx: Option<&ReadingDoubleClickCtx>,
 ) -> Vec<ReadingSegment> {
     let mut segments = Vec::with_capacity(assembled.len());
     for (seg_idx, item) in assembled.into_iter().enumerate() {
         match item {
             AssembledSegment::Text(data) => {
                 let (widget_to_append, seg) =
-                    install_text_segment(data, env, embedded, seg_idx == 0);
+                    install_text_segment(data, env, embedded, seg_idx == 0, dblclick_ctx);
                 container.append(&widget_to_append);
                 segments.push(ReadingSegment::Text(seg));
             }
@@ -1001,7 +1141,17 @@ fn mount_assembled_segments(
                 card,
                 source_start,
                 source_end,
+                source_byte_start,
+                source_byte_end,
             } => {
+                if !embedded && let Some(ctx) = dblclick_ctx {
+                    attach_reading_diagram_double_click(
+                        &card,
+                        source_byte_start,
+                        source_byte_end,
+                        ctx.clone(),
+                    );
+                }
                 container.append(card.widget());
                 segments.push(ReadingSegment::Diagram {
                     card,
@@ -1013,7 +1163,17 @@ fn mount_assembled_segments(
                 table,
                 source_start,
                 source_end,
+                source_byte_start,
+                source_byte_end,
             } => {
+                if !embedded && let Some(ctx) = dblclick_ctx {
+                    attach_reading_table_double_click(
+                        &table,
+                        source_byte_start,
+                        source_byte_end,
+                        ctx.clone(),
+                    );
+                }
                 container.append(table.widget());
                 segments.push(ReadingSegment::Table {
                     table,
@@ -1025,7 +1185,17 @@ fn mount_assembled_segments(
                 image,
                 source_start,
                 source_end,
+                source_byte_start,
+                source_byte_end,
             } => {
+                if !embedded && let Some(ctx) = dblclick_ctx {
+                    attach_reading_source_block_double_click(
+                        image.widget(),
+                        source_byte_start,
+                        source_byte_end,
+                        ctx.clone(),
+                    );
+                }
                 container.append(image.widget());
                 segments.push(ReadingSegment::Image {
                     image,
@@ -1037,7 +1207,17 @@ fn mount_assembled_segments(
                 math,
                 source_start,
                 source_end,
+                source_byte_start,
+                source_byte_end,
             } => {
+                if !embedded && let Some(ctx) = dblclick_ctx {
+                    attach_reading_source_block_double_click(
+                        math.widget(),
+                        source_byte_start,
+                        source_byte_end,
+                        ctx.clone(),
+                    );
+                }
                 container.append(math.widget());
                 segments.push(ReadingSegment::DisplayMath {
                     math,
@@ -1049,7 +1229,17 @@ fn mount_assembled_segments(
                 embed,
                 source_start,
                 source_end,
+                source_byte_start,
+                source_byte_end,
             } => {
+                if !embedded && let Some(ctx) = dblclick_ctx {
+                    attach_reading_embed_double_click(
+                        &embed,
+                        source_byte_start,
+                        source_byte_end,
+                        ctx.clone(),
+                    );
+                }
                 container.append(embed.widget());
                 segments.push(ReadingSegment::Embed {
                     embed,
@@ -1061,7 +1251,17 @@ fn mount_assembled_segments(
                 card,
                 source_start,
                 source_end,
+                source_byte_start,
+                source_byte_end,
             } => {
+                if !embedded && let Some(ctx) = dblclick_ctx {
+                    attach_reading_code_block_double_click(
+                        &card,
+                        source_byte_start,
+                        source_byte_end,
+                        ctx.clone(),
+                    );
+                }
                 container.append(card.widget());
                 segments.push(ReadingSegment::CodeBlock {
                     card,
@@ -1072,6 +1272,8 @@ fn mount_assembled_segments(
             AssembledSegment::Hr {
                 source_start,
                 source_end,
+                source_byte_start,
+                source_byte_end,
             } => {
                 let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
                 sep.add_css_class("hortus-reading-hr");
@@ -1079,8 +1281,20 @@ fn mount_assembled_segments(
                     sep.add_css_class("hortus-reading-hr-hc");
                 }
                 sep.set_hexpand(true);
-                container.append(&sep);
+                let wrapper = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                wrapper.set_hexpand(true);
+                wrapper.append(&sep);
+                if !embedded && let Some(ctx) = dblclick_ctx {
+                    attach_reading_source_block_double_click(
+                        wrapper.upcast_ref(),
+                        source_byte_start,
+                        source_byte_end,
+                        ctx.clone(),
+                    );
+                }
+                container.append(&wrapper);
                 segments.push(ReadingSegment::Hr {
+                    root: wrapper,
                     separator: sep,
                     source_start,
                     source_end,
@@ -1089,6 +1303,394 @@ fn mount_assembled_segments(
         }
     }
     segments
+}
+
+fn attach_reading_source_block_double_click(
+    widget: &gtk4::Widget,
+    source_byte_start: u64,
+    source_byte_end: u64,
+    ctx: ReadingDoubleClickCtx,
+) {
+    let click = gtk4::GestureClick::new();
+    click.set_button(1);
+    click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let weak_w = widget.downgrade();
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
+            return;
+        }
+        let Some(w) = weak_w.upgrade() else {
+            return;
+        };
+        if let Some(picked) = w.pick(x, y, gtk4::PickFlags::DEFAULT)
+            && is_chrome_widget(&picked)
+        {
+            return;
+        }
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
+        let vp_y = ctx.measure_source_block_viewport_y(&w, y);
+        ctx.emit(
+            source_byte_start,
+            source_byte_end,
+            vp_y,
+            ReadingDoubleClickTarget::SourceBlock,
+        );
+    });
+    widget.add_controller(click);
+}
+
+fn attach_reading_diagram_double_click(
+    card: &DiagramCard,
+    source_byte_start: u64,
+    source_byte_end: u64,
+    ctx: ReadingDoubleClickCtx,
+) {
+    let root = card.widget().clone();
+    let card_cb = card.clone();
+    let click = gtk4::GestureClick::new();
+    click.set_button(1);
+    click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
+            return;
+        }
+        if card_cb.should_exclude_double_click_at(x, y) {
+            return;
+        }
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
+        let vp_y = ctx.measure_source_block_viewport_y(card_cb.widget(), y);
+        ctx.emit(
+            source_byte_start,
+            source_byte_end,
+            vp_y,
+            ReadingDoubleClickTarget::SourceBlock,
+        );
+    });
+    root.add_controller(click);
+}
+
+fn attach_reading_embed_double_click(
+    embed: &EmbedCard,
+    source_byte_start: u64,
+    source_byte_end: u64,
+    ctx: ReadingDoubleClickCtx,
+) {
+    let root = embed.widget().clone();
+    let embed_cb = embed.clone();
+    let click = gtk4::GestureClick::new();
+    click.set_button(1);
+    click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
+            return;
+        }
+        if embed_cb.should_exclude_double_click_at(x, y) {
+            return;
+        }
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
+        let vp_y = ctx.measure_source_block_viewport_y(embed_cb.widget(), y);
+        ctx.emit(
+            source_byte_start,
+            source_byte_end,
+            vp_y,
+            ReadingDoubleClickTarget::SourceBlock,
+        );
+    });
+    root.add_controller(click);
+}
+
+fn attach_reading_code_block_double_click(
+    card: &CodeBlockCard,
+    source_byte_start: u64,
+    source_byte_end: u64,
+    ctx: ReadingDoubleClickCtx,
+) {
+    let root = card.widget().clone();
+    let tv_weak = card.text_view().downgrade();
+    let tools_weak = card.tools_box().downgrade();
+    let root_weak = root.downgrade();
+    let click = gtk4::GestureClick::new();
+    click.set_button(1);
+    click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
+            return;
+        }
+        let (Some(root_w), Some(tv)) = (root_weak.upgrade(), tv_weak.upgrade()) else {
+            return;
+        };
+        if let Some(picked) = root_w.pick(x, y, gtk4::PickFlags::DEFAULT) {
+            if is_chrome_widget(&picked) {
+                return;
+            }
+            if let Some(tools) = tools_weak.upgrade()
+                && (picked == tools || picked.is_ancestor(&tools))
+            {
+                return;
+            }
+            let in_body = picked == tv || picked.is_ancestor(&tv);
+            let (inner_off, iter) = if in_body
+                && let Some(pt) =
+                    root_w.compute_point(&tv, &graphene::Point::new(x as f32, y as f32))
+            {
+                let it = crate::editor::code_block_editor::iter_for_widget_point(
+                    &tv,
+                    f64::from(pt.x()),
+                    f64::from(pt.y()),
+                );
+                (it.offset().max(0) as usize, it)
+            } else {
+                (0usize, tv.buffer().start_iter())
+            };
+            let rect = tv.iter_location(&iter);
+            let (_, wy) =
+                tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, rect.x(), rect.y());
+            let vp_y = ctx.measure_viewport_y(tv.upcast_ref(), 0.0, f64::from(wy));
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            ctx.emit(
+                source_byte_start,
+                source_byte_end,
+                vp_y,
+                ReadingDoubleClickTarget::CodeBlock {
+                    inner_char_offset: Some(inner_off),
+                },
+            );
+        }
+    });
+    root.add_controller(click);
+}
+
+fn attach_reading_table_double_click(
+    table: &TableBlock,
+    source_byte_start: u64,
+    source_byte_end: u64,
+    ctx: ReadingDoubleClickCtx,
+) {
+    for cell in table.cells() {
+        let frame = cell.frame.clone();
+        let cell_cb = cell.clone();
+        let ctx_cb = ctx.clone();
+        let click = gtk4::GestureClick::new();
+        click.set_button(1);
+        click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        click.connect_pressed(move |gesture, n_press, x, y| {
+            if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
+                return;
+            }
+            if let Some(picked) = cell_cb.frame.pick(x, y, gtk4::PickFlags::DEFAULT)
+                && is_chrome_widget(&picked)
+            {
+                return;
+            }
+            if cell_cb.is_point_over_link(x, y) {
+                return;
+            }
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            let vp_y = ctx_cb.measure_viewport_y(cell_cb.frame.upcast_ref(), 0.0, 0.0);
+            ctx_cb.emit(
+                source_byte_start,
+                source_byte_end,
+                vp_y,
+                ReadingDoubleClickTarget::TableCell {
+                    row: cell_cb.row,
+                    col: cell_cb.col,
+                },
+            );
+        });
+        frame.add_controller(click);
+    }
+}
+
+fn is_point_over_text_link(tv: &gtk4::TextView, spans: &[LinkSpan], x: f64, y: f64) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    let (bx, by) = tv.window_to_buffer_coords(
+        gtk4::TextWindowType::Widget,
+        x.round() as i32,
+        y.round() as i32,
+    );
+    tv.iter_at_location(bx, by).is_some_and(|it| {
+        let off = it.offset();
+        spans
+            .iter()
+            .any(|s| off >= s.char_start && off < s.char_end)
+    })
+}
+
+fn attach_reading_text_double_click(
+    text_view: &gtk4::TextView,
+    link_spans: &Rc<Vec<LinkSpan>>,
+    inline_anchors: &[InlineAnchor],
+    source_spans: &[DisplaySourceSpan],
+    source_anchors: &[(u64, i32)],
+    source_text: &Arc<str>,
+    ctx: ReadingDoubleClickCtx,
+) {
+    let weak_tv = text_view.downgrade();
+    let spans_cb = Rc::clone(link_spans);
+    let inline_meta: Vec<(i32, gtk4::glib::WeakRef<gtk4::Widget>, u64, u64)> = inline_anchors
+        .iter()
+        .map(|a| {
+            (
+                a.local_char_pos as i32,
+                a.widget.downgrade(),
+                a.source_byte_start,
+                a.source_byte_end,
+            )
+        })
+        .collect();
+    let src_spans: Vec<DisplaySourceSpan> = source_spans.to_vec();
+    let src_anchors: Vec<(u64, i32)> = source_anchors.to_vec();
+    let shared_src = Arc::clone(source_text);
+
+    let click = gtk4::GestureClick::new();
+    click.set_button(1);
+    click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
+            return;
+        }
+        let Some(tv) = weak_tv.upgrade() else {
+            return;
+        };
+        if is_point_over_text_link(&tv, &spans_cb, x, y) {
+            return;
+        }
+        let buf = tv.buffer();
+
+        // 1. 优先识别行内数学公式子控件（InlineMathCanvas / TextChildAnchor）
+        if let Some(picked) = tv.pick(x, y, gtk4::PickFlags::DEFAULT) {
+            for (pos, weak_w, sb0, sb1) in &inline_meta {
+                if let Some(w) = weak_w.upgrade()
+                    && (picked == w || picked.is_ancestor(&w))
+                {
+                    let iter = buf.iter_at_offset((*pos).clamp(0, buf.char_count()));
+                    let rect = tv.iter_location(&iter);
+                    let (_, wy) = tv.buffer_to_window_coords(
+                        gtk4::TextWindowType::Widget,
+                        rect.x(),
+                        rect.y(),
+                    );
+                    let vp_y = ctx.measure_viewport_y(tv.upcast_ref(), 0.0, f64::from(wy));
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    ctx.emit(
+                        *sb0,
+                        *sb1,
+                        vp_y,
+                        ReadingDoubleClickTarget::Prose {
+                            exact_source_byte: *sb0,
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+
+        let (bx, by) = tv.window_to_buffer_coords(
+            gtk4::TextWindowType::Widget,
+            x.round() as i32,
+            y.round() as i32,
+        );
+        let iter = if let Some((mut it, trailing)) = tv.iter_at_position(bx, by) {
+            if trailing > 0 && !it.ends_line() {
+                it.forward_chars(trailing);
+            }
+            it
+        } else if let Some(it) = tv.iter_at_location(bx, by) {
+            it
+        } else {
+            tv.line_at_y(by.max(0)).0
+        };
+        let click_char = iter.offset();
+
+        // 也兜底命中 U+FFFC 锚点字符（如点在行内公式边界像素上）
+        if let Some((pos, _, sb0, sb1)) = inline_meta
+            .iter()
+            .find(|(pos, _, _, _)| *pos == click_char || (*pos + 1 == click_char && bx > 0))
+        {
+            let it_anchor = buf.iter_at_offset((*pos).clamp(0, buf.char_count()));
+            let rect = tv.iter_location(&it_anchor);
+            let (_, wy) =
+                tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, rect.x(), rect.y());
+            let vp_y = ctx.measure_viewport_y(tv.upcast_ref(), 0.0, f64::from(wy));
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            ctx.emit(
+                *sb0,
+                *sb1,
+                vp_y,
+                ReadingDoubleClickTarget::Prose {
+                    exact_source_byte: *sb0,
+                },
+            );
+            return;
+        }
+
+        let rect = tv.iter_location(&iter);
+        let (_, wy) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, rect.x(), rect.y());
+        let vp_y = ctx.measure_viewport_y(tv.upcast_ref(), 0.0, f64::from(wy));
+
+        // 2. 命中 DisplaySourceSpan：优先精确区间（含 Frontmatter 条）
+        let matched_span = src_spans
+            .iter()
+            .find(|sp| click_char >= sp.disp_char_start && click_char < sp.disp_char_end)
+            .or_else(|| {
+                src_spans
+                    .iter()
+                    .rev()
+                    .find(|sp| click_char >= sp.disp_char_start && click_char <= sp.disp_char_end)
+            });
+
+        if let Some(sp) = matched_span {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            if sp.kind == DisplaySpanKind::Frontmatter {
+                ctx.emit(
+                    sp.src_byte_start,
+                    sp.src_byte_end,
+                    vp_y,
+                    ReadingDoubleClickTarget::SourceBlock,
+                );
+                return;
+            }
+            let total = buf.char_count();
+            let s_it = buf.iter_at_offset(sp.disp_char_start.clamp(0, total));
+            let e_it = buf.iter_at_offset(sp.disp_char_end.clamp(0, total));
+            let disp_slice = buf.slice(&s_it, &e_it, true).to_string();
+            let sb0 = (sp.src_byte_start as usize).min(shared_src.len());
+            let sb1 = (sp.src_byte_end as usize).min(shared_src.len()).max(sb0);
+            let src_slice = shared_src.get(sb0..sb1).unwrap_or("");
+            let rel_char = click_char.saturating_sub(sp.disp_char_start).max(0) as usize;
+            let exact_byte = map_display_char_to_source_byte(
+                &disp_slice,
+                rel_char,
+                src_slice,
+                sp.src_byte_start,
+            );
+            ctx.emit(
+                sp.src_byte_start,
+                sp.src_byte_end,
+                vp_y,
+                ReadingDoubleClickTarget::Prose {
+                    exact_source_byte: exact_byte,
+                },
+            );
+            return;
+        }
+
+        // 3. 兜底使用重映射后的 source_anchors 回推源字节偏移
+        let (src_u16, _) = resolve_reading_anchor_pair(&src_anchors, click_char);
+        let exact_byte = Utf16Mapper::new(&shared_src).utf16_to_byte(src_u16 as usize) as u64;
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
+        ctx.emit(
+            exact_byte,
+            exact_byte,
+            vp_y,
+            ReadingDoubleClickTarget::Prose {
+                exact_source_byte: exact_byte,
+            },
+        );
+    });
+    text_view.add_controller(click);
 }
 
 /// 识别阅读态列表行、直接剥离嵌套列表前导缩进字符区间（取代 `invisible(true)` 以根治 GTK4 4.22 `GNOME/gtk#8346`），
@@ -1100,6 +1702,7 @@ fn strip_reading_list_indents<A>(
     mut anchor_pos: impl FnMut(&mut A) -> &mut usize,
     link_spans: &mut Vec<LinkSpan>,
     source_anchors: &mut [(u64, i32)],
+    source_spans: &mut Vec<DisplaySourceSpan>,
 ) -> Vec<ReadingListLineMeta> {
     let mut stripped_char_ranges: Vec<(usize, usize)> = Vec::new();
     let mut stripped_byte_ranges: Vec<(usize, usize)> = Vec::new();
@@ -1297,6 +1900,14 @@ fn strip_reading_list_indents<A>(
             *ch = map_char(*ch);
         }
 
+        source_spans.retain_mut(|sp| {
+            let ns = map_char(sp.disp_char_start);
+            let ne = map_char(sp.disp_char_end);
+            sp.disp_char_start = ns;
+            sp.disp_char_end = ne;
+            ns < ne
+        });
+
         for meta in list_lines.iter_mut() {
             meta.marker_char_offset = map_char(meta.marker_char_offset);
         }
@@ -1401,6 +2012,7 @@ fn install_text_segment(
     env: &ReadingEnv,
     embedded: bool,
     is_first_segment: bool,
+    dblclick_ctx: Option<&ReadingDoubleClickCtx>,
 ) -> (gtk4::Widget, TextSegment) {
     let tag_table = create_reading_tag_table_for_font(env.font_size, embedded);
     let tag_set = MaskTagSet::new(&tag_table);
@@ -1411,6 +2023,7 @@ fn install_text_segment(
         |anchor| &mut anchor.local_char_pos,
         &mut data.link_spans,
         &mut data.source_anchors,
+        &mut data.source_spans,
     );
 
     let buffer = gtk4::TextBuffer::new(Some(&tag_table));
@@ -1609,7 +2222,11 @@ fn install_text_segment(
         {
             let tv_weak = text_view.downgrade();
             let disp = Rc::clone(&dispatcher);
-            click.connect_released(move |_, _, x, y| {
+            click.connect_released(move |_, n_press, x, y| {
+                // A-L19-3：链接单击严格限定 n_press == 1，避免双击链接文字重复跳转或误切编辑
+                if n_press != 1 {
+                    return;
+                }
                 if let Some(tv) = tv_weak.upgrade() {
                     disp.activate_at_point(&tv, x, y);
                 }
@@ -1617,6 +2234,18 @@ fn install_text_segment(
         }
         text_view.add_controller(click);
         link_dispatcher = Some(dispatcher);
+    }
+
+    if !embedded && let Some(ctx) = dblclick_ctx {
+        attach_reading_text_double_click(
+            &text_view,
+            &spans,
+            &data.inline_anchors,
+            &data.source_spans,
+            &data.source_anchors,
+            &data.source_text,
+            ctx.clone(),
+        );
     }
 
     let root_widget: gtk4::Widget = if has_accent_bars || has_h1 || has_vector_markers {

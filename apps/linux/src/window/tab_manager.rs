@@ -104,6 +104,12 @@ impl WindowInner {
             .hexpand(true)
             .child(&reading_viewport)
             .build();
+        if let Some(vp) = reading_scrolled
+            .child()
+            .and_then(|c| c.downcast::<gtk4::Viewport>().ok())
+        {
+            vp.set_vscroll_policy(gtk4::ScrollablePolicy::Natural);
+        }
         {
             let weak = Rc::downgrade(self);
             let shared_scroll = Rc::clone(&shared_path);
@@ -490,7 +496,15 @@ impl WindowInner {
         let surface = build_reading_surface(&prepared, &env, on_collapse, on_scene_updated);
 
         let revision = prepared.revision;
-        let (edit_view, edit_buffer, edit_state, reading_slot, live_preview, live_preview_blocks) = {
+        let (
+            edit_view,
+            edit_buffer,
+            edit_state,
+            reading_slot,
+            live_preview,
+            live_preview_blocks,
+            source_mode,
+        ) = {
             let st = self.state.borrow();
             let Some(tab) = st.tab_by_identity(tab_id, vault_open_gen, None) else {
                 return;
@@ -502,6 +516,7 @@ impl WindowInner {
                 tab.reading_slot.clone(),
                 tab.live_preview.clone(),
                 tab.live_preview_blocks.clone(),
+                tab.source_mode,
             )
         };
         let host_cbs =
@@ -548,7 +563,7 @@ impl WindowInner {
         }
         live_preview.set_inline_math(edit_inline_math);
         live_preview.set_runs(&applied_runs);
-        let enable_live = !is_mmd_path(rel);
+        let enable_live = !is_mmd_path(rel) && !source_mode;
         live_preview.set_enabled(enable_live);
         if enable_live {
             live_preview_blocks.apply_prepared_blocks(edit_blocks_payload);

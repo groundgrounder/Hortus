@@ -8,6 +8,7 @@ use crate::core::{ColorSchemeChoice, PanelRegion, StaticToolKind};
 use crate::dock::DockTabId;
 use crate::services::ConfigSnapshot;
 use crate::settings::SettingsPage;
+use crate::window::reading_dblclick::ReadingDoubleClickRequest;
 use hortus_ffi::SaveChoice;
 use libadwaita as adw;
 
@@ -24,10 +25,7 @@ pub enum WindowCommand {
     RelayoutActiveTab(i32),
     SwitchActiveEditMode,
     ToggleSourceMode,
-    SwitchToSourceAtByte {
-        note_path: String,
-        byte_start: u64,
-    },
+    ReadingDoubleClick(ReadingDoubleClickRequest),
     OpenFocus {
         note_path: String,
         ordinal: u32,

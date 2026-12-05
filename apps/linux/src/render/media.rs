@@ -433,6 +433,118 @@ impl ImageBlock {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_IMAGE_EXTERNAL_LAUNCH_SPY: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub struct ExternalImageLaunchSpyGuard;
+
+#[cfg(test)]
+impl ExternalImageLaunchSpyGuard {
+    pub fn install() -> Self {
+        TEST_IMAGE_EXTERNAL_LAUNCH_SPY.with(|slot| {
+            *slot.borrow_mut() = Some(Vec::new());
+        });
+        Self
+    }
+
+    pub fn take_paths(&self) -> Vec<PathBuf> {
+        TEST_IMAGE_EXTERNAL_LAUNCH_SPY.with(|slot| {
+            slot.borrow_mut()
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        })
+    }
+}
+
+#[cfg(test)]
+impl Drop for ExternalImageLaunchSpyGuard {
+    fn drop(&mut self) {
+        TEST_IMAGE_EXTERNAL_LAUNCH_SPY.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+fn launch_image_externally(path: &Path, win_weak: Option<&glib::WeakRef<gtk4::Window>>) {
+    #[cfg(test)]
+    {
+        let intercepted = TEST_IMAGE_EXTERNAL_LAUNCH_SPY.with(|slot| {
+            if let Some(ref mut log) = *slot.borrow_mut() {
+                log.push(path.to_path_buf());
+                true
+            } else {
+                false
+            }
+        });
+        if intercepted {
+            return;
+        }
+    }
+    let file = gio::File::for_path(path);
+    let launcher = gtk4::FileLauncher::new(Some(&file));
+    let win = win_weak.and_then(glib::WeakRef::upgrade);
+    launcher.launch(win.as_ref(), gio::Cancellable::NONE, |_| {});
+}
+
+fn show_image_context_menu(
+    anchor: &gtk4::Widget,
+    x: f64,
+    y: f64,
+    path: PathBuf,
+    win_weak: Option<glib::WeakRef<gtk4::Window>>,
+) -> gtk4::Popover {
+    let popover = gtk4::Popover::new();
+    popover.set_autohide(true);
+    popover.set_has_arrow(true);
+    popover.set_parent(anchor);
+    popover.set_pointing_to(Some(&gdk::Rectangle::new(
+        x.round() as i32,
+        y.round() as i32,
+        1,
+        1,
+    )));
+
+    let list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    list.add_css_class("hortus-image-context-menu");
+
+    let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let lbl = gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::ImageOpenExternally)));
+    lbl.set_xalign(0.0);
+    lbl.set_hexpand(true);
+    row_box.append(&lbl);
+
+    let btn = gtk4::Button::builder().child(&row_box).build();
+    btn.add_css_class("flat");
+    let weak_pop = popover.downgrade();
+    btn.connect_clicked(move |_| {
+        if let Some(p) = weak_pop.upgrade() {
+            p.popdown();
+        }
+        launch_image_externally(&path, win_weak.as_ref());
+    });
+    list.append(&btn);
+    popover.set_child(Some(&list));
+
+    let weak_closed = popover.downgrade();
+    popover.connect_closed(move |_| {
+        let weak_unparent = weak_closed.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(p) = weak_unparent.upgrade()
+                && p.parent().is_some()
+            {
+                p.unparent();
+            }
+        });
+    });
+    popover.popup();
+    popover
+}
+
 /// 构造图片（或远程禁止联网占位 / 错误降级卡片）GTK4 控件。
 pub fn build_image_widget(
     media: &PreparedMedia,
@@ -462,17 +574,87 @@ pub fn build_image_widget(
         if !block.image_path.is_empty() {
             let path = PathBuf::from(&block.image_path);
             let win_weak = parent_window.map(glib::object::ObjectExt::downgrade);
-            let click = gtk4::GestureClick::new();
-            click.set_button(1);
-            click.connect_pressed(move |_, n_press, _, _| {
-                if n_press >= 2 {
-                    let file = gio::File::for_path(&path);
-                    let launcher = gtk4::FileLauncher::new(Some(&file));
-                    let win = win_weak.as_ref().and_then(glib::WeakRef::upgrade);
-                    launcher.launch(win.as_ref(), gio::Cancellable::NONE, |_| {});
+
+            // Decision 1A：Ctrl+单击调用系统外部看图，释放普通双击给阅读态切编辑
+            let ctrl_click = gtk4::GestureClick::new();
+            ctrl_click.set_button(1);
+            ctrl_click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            {
+                let path_cb = path.clone();
+                let win_cb = win_weak.clone();
+                ctrl_click.connect_pressed(move |gesture, n_press, _, _| {
+                    let mods = gesture.current_event_state();
+                    if n_press == 1
+                        && mods.contains(gdk::ModifierType::CONTROL_MASK)
+                        && !mods.intersects(
+                            gdk::ModifierType::ALT_MASK
+                                | gdk::ModifierType::SUPER_MASK
+                                | gdk::ModifierType::META_MASK,
+                        )
+                    {
+                        gesture.set_state(gtk4::EventSequenceState::Claimed);
+                        launch_image_externally(&path_cb, win_cb.as_ref());
+                    }
+                });
+            }
+            picture.add_controller(ctrl_click);
+
+            // Decision 1A：右键上下文菜单提供“用外部应用打开 / Open Externally”（零循环引用/安全 unparent）
+            let active_menu: Rc<std::cell::RefCell<Option<glib::WeakRef<gtk4::Popover>>>> =
+                Rc::new(std::cell::RefCell::new(None));
+            let right_click = gtk4::GestureClick::new();
+            right_click.set_button(3);
+            right_click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            {
+                let pic_weak = picture.downgrade();
+                let menu_slot = Rc::clone(&active_menu);
+                right_click.connect_pressed(move |gesture, n_press, x, y| {
+                    if n_press != 1 {
+                        return;
+                    }
+                    let Some(pic) = pic_weak.upgrade() else {
+                        return;
+                    };
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    let prev = menu_slot.borrow_mut().take().and_then(|w| w.upgrade());
+                    if let Some(old_pop) = prev {
+                        old_pop.popdown();
+                        if old_pop.parent().is_some() {
+                            old_pop.unparent();
+                        }
+                    }
+                    let pop = show_image_context_menu(
+                        pic.upcast_ref(),
+                        x,
+                        y,
+                        path.clone(),
+                        win_weak.clone(),
+                    );
+                    *menu_slot.borrow_mut() = Some(pop.downgrade());
+                });
+            }
+            picture.add_controller(right_click);
+
+            let menu_unmap = Rc::clone(&active_menu);
+            picture.connect_unmap(move |_| {
+                let prev = menu_unmap.borrow_mut().take().and_then(|w| w.upgrade());
+                if let Some(old_pop) = prev {
+                    old_pop.popdown();
+                    if old_pop.parent().is_some() {
+                        old_pop.unparent();
+                    }
                 }
             });
-            picture.add_controller(click);
+            let menu_destroy = Rc::clone(&active_menu);
+            picture.connect_destroy(move |_| {
+                let prev = menu_destroy.borrow_mut().take().and_then(|w| w.upgrade());
+                if let Some(old_pop) = prev {
+                    old_pop.popdown();
+                    if old_pop.parent().is_some() {
+                        old_pop.unparent();
+                    }
+                }
+            });
         }
 
         if !block.image_alt.is_empty() {
@@ -555,16 +737,59 @@ pub fn build_image_widget(
 
 pub type LinkOpenCallback = Rc<dyn Fn(String, Option<String>)>;
 pub type LinkOpenUriCallback = Rc<dyn Fn(String)>;
+pub type CellLinkRanges = Rc<Vec<(i32, i32)>>;
+
+/// 阅读态表格单元格元数据，用于按 `(row, col)` 挂载精确双击路由与链接冲突排除。
+#[derive(Clone)]
+pub struct ReadingTableCell {
+    pub row: usize,
+    pub col: usize,
+    pub frame: gtk4::Box,
+    pub content: gtk4::Widget,
+    pub link_ranges: Option<CellLinkRanges>,
+}
+
+impl ReadingTableCell {
+    /// 判断 `frame` 局部坐标 `(x, y)` 是否命中该单元格内的链接区间。
+    pub fn is_point_over_link(&self, x: f64, y: f64) -> bool {
+        let Some(ref ranges) = self.link_ranges else {
+            return false;
+        };
+        let Ok(tv) = self.content.clone().downcast::<gtk4::TextView>() else {
+            return false;
+        };
+        let Some(pt) = self
+            .frame
+            .compute_point(&tv, &gtk4::graphene::Point::new(x as f32, y as f32))
+        else {
+            return false;
+        };
+        let (bx, by) = tv.window_to_buffer_coords(
+            gtk4::TextWindowType::Widget,
+            pt.x().round() as i32,
+            pt.y().round() as i32,
+        );
+        tv.iter_at_location(bx, by).is_some_and(|it| {
+            let off = it.offset();
+            ranges.iter().any(|(s, e)| off >= *s && off < *e)
+        })
+    }
+}
 
 /// 原生块级表格控件句柄：外层非传播自然宽的横向滚动容器包装 `GtkGrid`。
 #[derive(Clone)]
 pub struct TableBlock {
     root: gtk4::Widget,
+    cells: Vec<ReadingTableCell>,
 }
 
 impl TableBlock {
     pub fn widget(&self) -> &gtk4::Widget {
         &self.root
+    }
+
+    pub fn cells(&self) -> &[ReadingTableCell] {
+        &self.cells
     }
 }
 
@@ -594,6 +819,34 @@ pub(crate) fn build_table_cell_content_widget(
     on_open_uri: Option<LinkOpenUriCallback>,
     shared_table_cache: &mut Option<(gtk4::TextTagTable, crate::platform::style::MaskTagSet)>,
 ) -> gtk4::Widget {
+    build_table_cell_content_widget_with_links(
+        cell,
+        cell_math_list,
+        col_w,
+        align,
+        is_header,
+        selectable_plain,
+        require_ctrl_for_links,
+        on_open_link,
+        on_open_uri,
+        shared_table_cache,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_table_cell_content_widget_with_links(
+    cell: &LocalTableCell,
+    cell_math_list: &[PreparedMathBlock],
+    col_w: f64,
+    align: u8,
+    is_header: bool,
+    selectable_plain: bool,
+    require_ctrl_for_links: bool,
+    on_open_link: Option<LinkOpenCallback>,
+    on_open_uri: Option<LinkOpenUriCallback>,
+    shared_table_cache: &mut Option<(gtk4::TextTagTable, crate::platform::style::MaskTagSet)>,
+) -> (gtk4::Widget, Option<CellLinkRanges>) {
     let is_plain = is_plain_table_cell(cell, cell_math_list);
     if is_plain {
         let lbl = gtk4::Label::new(Some(&cell.text));
@@ -622,7 +875,7 @@ pub(crate) fn build_table_cell_content_widget(
         if is_header {
             lbl.add_css_class("hortus-table-header");
         }
-        return lbl.upcast();
+        return (lbl.upcast(), None);
     }
 
     let (table, tag_set) = shared_table_cache.get_or_insert_with(|| {
@@ -721,7 +974,7 @@ pub(crate) fn build_table_cell_content_widget(
         }
     }
 
-    if cell_has_links(cell) {
+    let link_ranges = if cell_has_links(cell) {
         attach_simple_cell_links(
             &tv,
             &cell.text,
@@ -731,11 +984,13 @@ pub(crate) fn build_table_cell_content_widget(
             require_ctrl_for_links,
             on_open_link,
             on_open_uri,
-        );
-    }
+        )
+    } else {
+        None
+    };
 
     tv.set_hexpand(true);
-    tv.upcast()
+    (tv.upcast(), link_ranges)
 }
 
 /// 使用内核计算列宽、对齐方式、行内样式及单元格内公式构造原生 `GtkGrid` 表格。
@@ -759,6 +1014,7 @@ pub fn build_table_widget(
 
     let mut shared_table_cache: Option<(gtk4::TextTagTable, crate::platform::style::MaskTagSet)> =
         None;
+    let mut reading_cells: Vec<ReadingTableCell> = Vec::with_capacity(rows * cols);
 
     for r in 0..rows {
         let is_header = r == 0;
@@ -789,7 +1045,7 @@ pub fn build_table_widget(
             }
             frame.set_hexpand(true);
 
-            let content = build_table_cell_content_widget(
+            let (content, link_ranges) = build_table_cell_content_widget_with_links(
                 cell,
                 cell_math_list,
                 col_w,
@@ -803,6 +1059,13 @@ pub fn build_table_widget(
             );
             frame.append(&content);
             grid.attach(&frame, c as i32, r as i32, 1, 1);
+            reading_cells.push(ReadingTableCell {
+                row: r,
+                col: c,
+                frame,
+                content,
+                link_ranges,
+            });
         }
     }
 
@@ -820,6 +1083,7 @@ pub fn build_table_widget(
     crate::platform::viewport::install_vertical_scroll_passthrough(&scroll);
     TableBlock {
         root: scroll.upcast(),
+        cells: reading_cells,
     }
 }
 
@@ -905,7 +1169,7 @@ fn attach_simple_cell_links(
     require_ctrl: bool,
     on_open_link: Option<LinkOpenCallback>,
     on_open_uri: Option<LinkOpenUriCallback>,
-) {
+) -> Option<CellLinkRanges> {
     let mut link_ranges: Vec<(i32, i32, CellLinkAction)> = Vec::new();
     let mut wiki_targets = wikilink_cell_targets(source).into_iter();
     for run in runs {
@@ -943,13 +1207,18 @@ fn attach_simple_cell_links(
         }
     }
     if link_ranges.is_empty() {
-        return;
+        return None;
     }
+    let plain_ranges: Rc<Vec<(i32, i32)>> =
+        Rc::new(link_ranges.iter().map(|(s, e, _)| (*s, *e)).collect());
     let map = Rc::new(link_ranges);
     let click = gtk4::GestureClick::new();
     click.set_button(1);
     let tv_weak = tv.downgrade();
-    click.connect_pressed(move |gesture, _, x, y| {
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        if n_press != 1 {
+            return;
+        }
         if require_ctrl
             && !gesture
                 .current_event_state()
@@ -984,6 +1253,7 @@ fn attach_simple_cell_links(
         }
     });
     tv.add_controller(click);
+    Some(plain_ranges)
 }
 
 /// 从单元格 Markdown 源中提取 `[显示文字](url)` 形式的外链。

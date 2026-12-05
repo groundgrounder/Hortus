@@ -36,10 +36,23 @@ impl ModeSwitchAnchor {
     }
 }
 
+/// 编辑态保锚纵坐标采样口径：
+/// - `LineTop`：`Ctrl+E` 与块级展开源码（按行盒顶边）；
+/// - `GlyphTop`：阅读态双击正文/行内公式（按字形顶边，消除段前距差异）；
+/// - `InlineCodeLine` / `InlineTableCell`：保持原位块卡片折叠并按卡内目标行/格顶边对齐。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditAnchorMeasure {
+    LineTop,
+    GlyphTop,
+    InlineCodeLine { inner_char_offset: Option<usize> },
+    InlineTableCell { row: usize, col: usize },
+}
+
 struct ActiveEditAnchor {
     generation: u64,
     anchor: ModeSwitchAnchor,
     anchor_char_off: usize,
+    measure: EditAnchorMeasure,
     expected_cursor: i32,
     last_applied_scroll: Option<f64>,
     last_applied_upper: Option<f64>,
@@ -152,6 +165,7 @@ impl EditAnchorGuard {
         let weak_view = edit_view.downgrade();
         let weak_buf = edit_view.buffer().downgrade();
         let weak_scrolled = edit_scrolled.downgrade();
+        let weak_blocks = live_preview_blocks.downgrade();
         live_preview_blocks.set_on_repositioned(Some(Rc::new(move || {
             let (Some(g), Some(view), Some(buf), Some(scrolled)) = (
                 weak_rep.upgrade(),
@@ -161,7 +175,8 @@ impl EditAnchorGuard {
             ) else {
                 return;
             };
-            g.reapply_if_active(&view, &buf, &scrolled);
+            let blocks = weak_blocks.upgrade();
+            g.reapply_with_blocks(&view, &buf, &scrolled, blocks.as_ref());
         })));
     }
 
@@ -174,11 +189,22 @@ impl EditAnchorGuard {
 
     /// 按锚点当前 `line_yrange` 与 `viewport_offset_y` 精确静默回写 `vadjustment`。
     /// 返回 `true` 表示锚点仍处于活跃态，返回 `false` 表示已释放。
+    #[cfg(test)]
     pub fn reapply_if_active(
         &self,
         edit_view: &gtk4::TextView,
         edit_buffer: &gtk4::TextBuffer,
         edit_scrolled: &gtk4::ScrolledWindow,
+    ) -> bool {
+        self.reapply_with_blocks(edit_view, edit_buffer, edit_scrolled, None)
+    }
+
+    pub fn reapply_with_blocks(
+        &self,
+        edit_view: &gtk4::TextView,
+        edit_buffer: &gtk4::TextBuffer,
+        edit_scrolled: &gtk4::ScrolledWindow,
+        blocks: Option<&LivePreviewBlocksController>,
     ) -> bool {
         let mut guard = self.active.borrow_mut();
         let Some(st) = guard.as_mut() else {
@@ -202,7 +228,22 @@ impl EditAnchorGuard {
                 return false;
             }
         }
-        let target_doc_y = edit_char_doc_y(edit_view, edit_buffer, st.anchor_char_off);
+        let target_doc_y = match st.measure {
+            EditAnchorMeasure::LineTop => {
+                edit_char_doc_y(edit_view, edit_buffer, st.anchor_char_off)
+            }
+            EditAnchorMeasure::GlyphTop => {
+                edit_char_glyph_doc_y(edit_view, edit_buffer, st.anchor_char_off)
+            }
+            EditAnchorMeasure::InlineCodeLine { inner_char_offset } => blocks
+                .and_then(|b| {
+                    b.active_code_target_doc_y(edit_view, edit_scrolled, inner_char_offset)
+                })
+                .unwrap_or_else(|| edit_char_doc_y(edit_view, edit_buffer, st.anchor_char_off)),
+            EditAnchorMeasure::InlineTableCell { row, col } => blocks
+                .and_then(|b| b.active_table_cell_doc_y(edit_view, edit_scrolled, row, col))
+                .unwrap_or_else(|| edit_char_doc_y(edit_view, edit_buffer, st.anchor_char_off)),
+        };
         let max_y = (vadj.upper() - vadj.page_size()).max(0.0);
         let desired = if st.anchor.is_top() {
             0.0
@@ -228,6 +269,18 @@ impl EditAnchorGuard {
         }
         true
     }
+}
+
+/// 计算编辑态某字符字形顶部在滚动文档空间中的 Y 坐标（`top_margin + iter_location.y`）。
+pub fn edit_char_glyph_doc_y(
+    edit_view: &gtk4::TextView,
+    edit_buffer: &gtk4::TextBuffer,
+    char_off: usize,
+) -> f64 {
+    let clamped = char_off.min(edit_buffer.char_count().max(0) as usize);
+    let iter = edit_buffer.iter_at_offset(clamped as i32);
+    let rect = edit_view.iter_location(&iter);
+    f64::from(edit_view.top_margin()) + f64::from(rect.y())
 }
 
 /// 计算编辑态某字符所在行顶部在滚动文档空间中的 Y 坐标（`top_margin + line_yrange.0`）。
@@ -290,7 +343,7 @@ pub fn capture_reading_anchor(reading: &ReadingSurfaceHandle) -> ModeSwitchAncho
 /// 选择切入编辑态时的光标落点：
 /// - `expand_block_at_anchor == true`（如从阅读卡片点击进入源码）：精确落于目标字符；
 /// - `expand_block_at_anchor == false`（如 `Ctrl+E` 切换模式）：若目标行落在折叠块内，优先选邻近非块行以免切态瞬间展开块引发高度突变。
-fn choose_edit_cursor_char(
+pub(crate) fn choose_edit_cursor_char(
     edit_buffer: &gtk4::TextBuffer,
     blocks: &LivePreviewBlocksController,
     anchor_char_off: usize,
@@ -390,6 +443,41 @@ pub(crate) fn launch_source_mode_anchor_sync(
     scroll_gen: u64,
     attempts_left: u8,
 ) {
+    if anchor.is_top() {
+        let info = {
+            let st = win.state.borrow();
+            st.tabs
+                .get(rel)
+                .map(|t| (t.edit_scrolled.clone(), Rc::clone(&t.mode_anchor)))
+        };
+        if let Some((scrolled, guard)) = info {
+            guard.cancel();
+            scrolled.vadjustment().set_value(0.0);
+        }
+        return;
+    }
+    launch_reading_dblclick_anchor_sync(
+        win,
+        rel,
+        anchor_char_off,
+        anchor,
+        EditAnchorMeasure::LineTop,
+        scroll_gen,
+        attempts_left,
+    );
+}
+
+/// 阅读态双击切入编辑后的零跳动保锚：不改外层光标，按目标口径（字形/行顶/原位代码行/原位表格格）收敛滚动。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_reading_dblclick_anchor_sync(
+    win: &Rc<WindowInner>,
+    rel: &str,
+    anchor_char_off: usize,
+    anchor: ModeSwitchAnchor,
+    measure: EditAnchorMeasure,
+    scroll_gen: u64,
+    attempts_left: u8,
+) {
     let info = {
         let st = win.state.borrow();
         st.tabs.get(rel).map(|tab| {
@@ -399,38 +487,32 @@ pub(crate) fn launch_source_mode_anchor_sync(
                 tab.edit_view.clone(),
                 tab.edit_buffer.clone(),
                 tab.edit_scrolled.clone(),
+                tab.live_preview_blocks.clone(),
                 Rc::clone(&tab.mode_anchor),
             )
         })
     };
-    let Some((tab_id, vault_open_gen, edit_view, edit_buffer, edit_scrolled, guard)) = info else {
+    let Some((tab_id, vault_open_gen, edit_view, edit_buffer, edit_scrolled, blocks, guard)) = info
+    else {
         return;
     };
-
-    if anchor.is_top() {
-        guard.cancel();
-        edit_scrolled.vadjustment().set_value(0.0);
-        return;
-    }
-
     let clamped_anchor = anchor_char_off.min(edit_buffer.char_count().max(0) as usize);
     let expected_cursor = edit_buffer.cursor_position();
     guard.arm(ActiveEditAnchor {
         generation: scroll_gen,
         anchor,
         anchor_char_off: clamped_anchor,
+        measure,
         expected_cursor,
         last_applied_scroll: None,
         last_applied_upper: None,
         last_anchor_doc_y: None,
         stable_ticks: 0,
-        deadline: Instant::now() + Duration::from_millis(450),
+        deadline: Instant::now() + Duration::from_millis(550),
     });
-
     if edit_view.is_mapped() && edit_view.width() > 0 {
-        let _ = guard.reapply_if_active(&edit_view, &edit_buffer, &edit_scrolled);
+        let _ = guard.reapply_with_blocks(&edit_view, &edit_buffer, &edit_scrolled, Some(&blocks));
     }
-
     schedule_edit_anchor_settle(
         Rc::downgrade(win),
         tab_id,
@@ -498,6 +580,7 @@ pub(crate) fn launch_edit_anchor_sync(
         generation: scroll_gen,
         anchor,
         anchor_char_off,
+        measure: EditAnchorMeasure::LineTop,
         expected_cursor,
         last_applied_scroll: None,
         last_applied_upper: None,
@@ -507,7 +590,7 @@ pub(crate) fn launch_edit_anchor_sync(
     });
 
     if edit_view.is_mapped() && edit_view.width() > 0 {
-        let _ = guard.reapply_if_active(&edit_view, &edit_buffer, &edit_scrolled);
+        let _ = guard.reapply_with_blocks(&edit_view, &edit_buffer, &edit_scrolled, Some(&blocks));
     }
 
     schedule_edit_anchor_settle(
@@ -575,7 +658,19 @@ fn schedule_edit_anchor_settle(
         let mapped = edit_view.is_mapped() && edit_view.width() > 0 && edit_host.width() > 0;
         if mapped {
             edit_host.sync_margins_for_width(edit_host.width());
-            if !guard.reapply_if_active(&edit_view, &edit_buffer, &edit_scrolled) {
+            let is_inline = guard.active.borrow().as_ref().is_some_and(|a| {
+                matches!(
+                    a.measure,
+                    EditAnchorMeasure::InlineCodeLine { .. }
+                        | EditAnchorMeasure::InlineTableCell { .. }
+                )
+            });
+            if is_inline {
+                guard.applying_scroll.set(true);
+                blocks.ensure_active_inline_focus();
+                guard.applying_scroll.set(false);
+            }
+            if !guard.reapply_with_blocks(&edit_view, &edit_buffer, &edit_scrolled, Some(&blocks)) {
                 return;
             }
         }

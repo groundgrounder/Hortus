@@ -25,7 +25,6 @@ pub struct DiagramCallbacks {
     pub on_collapse_changed: Rc<dyn Fn(u32, Vec<String>, SceneData)>,
     pub on_scene_updated: Rc<dyn Fn(u32, SceneData)>,
     pub on_open_link: Rc<dyn Fn(String, Option<String>)>,
-    pub on_open_source: Rc<dyn Fn(u64, u64)>,
     pub on_focus: Rc<dyn Fn(u32)>,
     pub on_export: Rc<dyn Fn(DiagramExportKind, DiagramExportMeta)>,
 }
@@ -68,6 +67,57 @@ pub struct DiagramCard {
 impl DiagramCard {
     pub fn widget(&self) -> &gtk4::Widget {
         &self.root
+    }
+
+    /// 判断卡片根控件坐标 `(x, y)` 是否命中工具栏按钮、弹窗、滚动条、可折叠节点或图内双链（阅读态双击应排除）。
+    pub fn should_exclude_double_click_at(&self, x: f64, y: f64) -> bool {
+        if let Some(picked) = self.root.pick(x, y, gtk4::PickFlags::DEFAULT)
+            && (picked.ancestor(gtk4::Button::static_type()).is_some()
+                || picked.ancestor(gtk4::MenuButton::static_type()).is_some()
+                || picked.ancestor(gtk4::Popover::static_type()).is_some()
+                || picked.ancestor(gtk4::Scrollbar::static_type()).is_some())
+        {
+            return true;
+        }
+        if let Some(ref st) = self.state
+            && let Some(pt) = self
+                .root
+                .compute_point(&st.drawing, &gtk4::graphene::Point::new(x as f32, y as f32))
+        {
+            let s = st.scene.borrow();
+            if let Some(hit) = hit_test(&s, f64::from(pt.x()), f64::from(pt.y()))
+                && (hit.can_collapse || hit.link_target.is_some())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub fn first_collapsible_node_point_in_root(&self) -> Option<(f64, f64)> {
+        let st = self.state.as_ref()?;
+        let rect = {
+            let s = st.scene.borrow();
+            s.hit_regions
+                .iter()
+                .find(|h| h.can_collapse)
+                .map(|h| h.rect.clone())?
+        };
+        let cx = (rect.x + rect.width * 0.5) as f32;
+        let cy = (rect.y + rect.height * 0.5) as f32;
+        let pt = st
+            .drawing
+            .compute_point(&self.root, &gtk4::graphene::Point::new(cx, cy))?;
+        Some((f64::from(pt.x()), f64::from(pt.y())))
+    }
+
+    #[cfg(test)]
+    pub fn collapsed_node_ids_for_test(&self) -> Vec<String> {
+        self.state
+            .as_ref()
+            .map(|st| st.collapsed.borrow().clone())
+            .unwrap_or_default()
     }
 
     #[cfg(feature = "automation")]
@@ -405,7 +455,12 @@ pub fn build_diagram_card(
     click.set_button(1);
     {
         let weak = Rc::downgrade(&state);
-        click.connect_pressed(move |_, _, x, y| {
+        click.connect_pressed(move |gesture, n_press, x, y| {
+            // A-L19-5 / B-L19-4：节点折叠与图内双链严格限定 n_press == 1，
+            // 且不在单击普通节点时直接跳源码，避免破坏阅读态双击语义。
+            if n_press != 1 {
+                return;
+            }
             let Some(st) = weak.upgrade() else { return };
             let hit = {
                 let s = st.scene.borrow();
@@ -413,11 +468,11 @@ pub fn build_diagram_card(
             };
             let Some(hit) = hit else { return };
             if hit.can_collapse {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
                 trigger_collapse_toggle(&st, &hit.node_id);
             } else if let Some(target) = hit.link_target {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
                 (st.callbacks.on_open_link)(target, hit.link_heading);
-            } else if hit.source_end > hit.source_start {
-                (st.callbacks.on_open_source)(hit.source_start, hit.source_end);
             }
         });
     }
@@ -598,7 +653,6 @@ mod tests {
                         })
                     },
                     on_open_link: Rc::new(|_, _| {}),
-                    on_open_source: Rc::new(|_, _| {}),
                     on_focus: Rc::new(|_| {}),
                     on_export: Rc::new(|_, _| {}),
                 };

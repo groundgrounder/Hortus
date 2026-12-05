@@ -412,7 +412,13 @@ fn attach_double_click_open_source(
     target.add_controller(click);
 }
 
-/// 构造阅读态独立原生代码块卡片（只读，双击卡片任意非按钮区进入编辑源码）。
+/// 构造阅读态独立原生代码块卡片（只读，双击手势由 `reading/surface.rs` 按非嵌入表面统一托管）。
+pub fn build_reading_code_block_card(code: &str, language: Option<String>) -> CodeBlockCard {
+    build_code_block_card_inner(code, language, 0, 0, None, false)
+}
+
+/// 构造阅读态独立原生代码块卡片（旧回调接口，供既有组件单测兼容）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_code_block_card(
     code: &str,
     language: Option<String>,

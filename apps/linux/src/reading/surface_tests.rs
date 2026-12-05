@@ -87,7 +87,7 @@ fn reading_surface_code_block_cards_support_find_plain_text_and_zero_cycles() {
                     on_export_diagram: Rc::new(|_, _| {}),
                     on_open_focus: Rc::new(|_, _| {}),
                 },
-                on_open_source: Rc::new(|_, _| {}),
+                on_double_click: None,
                 on_open_tag: Rc::new(|_| {}),
             };
 
@@ -249,7 +249,7 @@ fn reading_surface_multilevel_lists_hanging_indent_h1_overlay_and_narrow_clamp()
                     on_export_diagram: Rc::new(|_, _| {}),
                     on_open_focus: Rc::new(|_, _| {}),
                 },
-                on_open_source: Rc::new(|_, _| {}),
+                on_double_click: None,
                 on_open_tag: Rc::new(|_| {}),
             };
 
@@ -523,6 +523,7 @@ fn strip_reading_list_indents_remaps_all_offsets_precisely() {
         (100, total_old_chars),
     ];
 
+    let mut source_spans: Vec<DisplaySourceSpan> = Vec::new();
     let list_lines = strip_reading_list_indents(
         &mut text,
         &mut runs,
@@ -530,6 +531,7 @@ fn strip_reading_list_indents_remaps_all_offsets_precisely() {
         |p| p,
         &mut link_spans,
         &mut source_anchors,
+        &mut source_spans,
     );
 
     let expected = concat!(
@@ -723,7 +725,7 @@ fn reading_surface_nested_lists_zero_invisible_and_hit_test_safety() {
                     on_export_diagram: Rc::new(|_, _| {}),
                     on_open_focus: Rc::new(|_, _| {}),
                 },
-                on_open_source: Rc::new(|_, _| {}),
+                on_double_click: None,
                 on_open_tag: Rc::new(|_| {}),
             };
 
@@ -1030,6 +1032,7 @@ fn l17b_f27_strip_reading_list_indents_no_mask_bleed_after_short_run() {
     let mut links: Vec<LinkSpan> = Vec::new();
     let mut src_anchors: Vec<(u64, i32)> = vec![(0, 0), (12, line0_end)];
 
+    let mut source_spans: Vec<DisplaySourceSpan> = Vec::new();
     let metas = strip_reading_list_indents(
         &mut text,
         &mut runs,
@@ -1037,6 +1040,7 @@ fn l17b_f27_strip_reading_list_indents_no_mask_bleed_after_short_run() {
         |p| p,
         &mut links,
         &mut src_anchors,
+        &mut source_spans,
     );
     assert_eq!(
         metas.len(),
@@ -1129,7 +1133,7 @@ fn l18_f41_embed_card_propagates_accent_hc_theme_and_list_relayout() {
                     on_export_diagram: Rc::new(|_, _| {}),
                     on_open_focus: Rc::new(|_, _| {}),
                 },
-                on_open_source: Rc::new(|_, _| {}),
+                on_double_click: None,
                 on_open_tag: Rc::new(|_| {}),
             };
 

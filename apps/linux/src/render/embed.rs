@@ -55,6 +55,9 @@ impl EmbedRequest {
     }
 }
 
+/// 嵌入卡片内部可交互链接命中检测回调（仅持弱引用，输入为卡片根控件坐标 `(root, x, y)`）。
+pub type EmbedInteractiveCheck = Rc<dyn Fn(&gtk4::Widget, f64, f64) -> bool>;
+
 /// 嵌入正文回调返回值：控件及嵌套的可重排/可刷新主题子组件列表。
 pub struct EmbedBodyResult {
     pub widget: gtk4::Widget,
@@ -64,6 +67,7 @@ pub struct EmbedBodyResult {
     pub list_relayouts: Vec<Rc<dyn Fn(f64)>>,
     pub hr_separators: Vec<gtk4::Separator>,
     pub nested_embeds: Vec<EmbedCard>,
+    pub link_hit_checks: Vec<EmbedInteractiveCheck>,
 }
 
 #[derive(Default)]
@@ -74,6 +78,7 @@ struct EmbedInnerRefs {
     list_relayouts: Vec<Rc<dyn Fn(f64)>>,
     hr_separators: Vec<gtk4::Separator>,
     nested_embeds: Vec<EmbedCard>,
+    link_hit_checks: Vec<EmbedInteractiveCheck>,
 }
 
 /// 由 `reading` 层注入的子正文构建回调，避免 `render` 反向依赖 `reading`。
@@ -98,6 +103,59 @@ pub struct EmbedCard {
 impl EmbedCard {
     pub fn widget(&self) -> &gtk4::Widget {
         &self.root
+    }
+
+    /// 判断嵌入卡片根控件坐标 `(x, y)` 是否落在顶栏打开按钮、内部按钮、内嵌双链或内嵌图表可折叠/链接节点上。
+    pub fn should_exclude_double_click_at(&self, x: f64, y: f64) -> bool {
+        if let Some(picked) = self.root.pick(x, y, gtk4::PickFlags::DEFAULT)
+            && (picked.ancestor(gtk4::Button::static_type()).is_some()
+                || picked.ancestor(gtk4::MenuButton::static_type()).is_some()
+                || picked.ancestor(gtk4::Popover::static_type()).is_some()
+                || picked.ancestor(gtk4::Scrollbar::static_type()).is_some())
+        {
+            return true;
+        }
+        let refs = self.refs.borrow();
+        for check in &refs.link_hit_checks {
+            if check(&self.root, x, y) {
+                return true;
+            }
+        }
+        for diag in &refs.diagrams {
+            if let Some(pt) = self.root.compute_point(
+                diag.widget(),
+                &gtk4::graphene::Point::new(x as f32, y as f32),
+            ) {
+                let dx = f64::from(pt.x());
+                let dy = f64::from(pt.y());
+                if dx >= 0.0
+                    && dy >= 0.0
+                    && dx <= f64::from(diag.widget().width())
+                    && dy <= f64::from(diag.widget().height())
+                    && diag.should_exclude_double_click_at(dx, dy)
+                {
+                    return true;
+                }
+            }
+        }
+        for nested in &refs.nested_embeds {
+            if let Some(pt) = self.root.compute_point(
+                nested.widget(),
+                &gtk4::graphene::Point::new(x as f32, y as f32),
+            ) {
+                let nx = f64::from(pt.x());
+                let ny = f64::from(pt.y());
+                if nx >= 0.0
+                    && ny >= 0.0
+                    && nx <= f64::from(nested.widget().width())
+                    && ny <= f64::from(nested.widget().height())
+                    && nested.should_exclude_double_click_at(nx, ny)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn relayout_to_width(&self, avail_w: f64) {
@@ -507,6 +565,7 @@ fn populate_embed_card(
             refs.list_relayouts.extend(body.list_relayouts);
             refs.hr_separators.extend(body.hr_separators);
             refs.nested_embeds.extend(body.nested_embeds);
+            refs.link_hit_checks.extend(body.link_hit_checks);
         }
         "diagram" => {
             if let Some(diagram) = prepared.diagrams.into_iter().next() {
@@ -540,7 +599,6 @@ fn populate_embed_card(
                             (open_note)(path, heading);
                         }
                     }),
-                    on_open_source: Rc::new(|_, _| {}),
                     on_focus: Rc::new(move |ordinal| (focus_cb)(note_for_focus.clone(), ordinal)),
                     on_export: export_cb,
                 };

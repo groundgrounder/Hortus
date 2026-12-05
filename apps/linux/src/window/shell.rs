@@ -483,10 +483,7 @@ impl WindowInner {
             WindowCommand::RelayoutActiveTab(width) => self.apply_relayout_width(width),
             WindowCommand::SwitchActiveEditMode => self.switch_edit_mode(),
             WindowCommand::ToggleSourceMode => self.toggle_source_mode(),
-            WindowCommand::SwitchToSourceAtByte {
-                note_path,
-                byte_start,
-            } => self.switch_to_source_at_byte(&note_path, byte_start),
+            WindowCommand::ReadingDoubleClick(req) => self.handle_reading_double_click(req),
             WindowCommand::OpenFocus { note_path, ordinal } => {
                 self.open_focus_mode(&note_path, ordinal)
             }

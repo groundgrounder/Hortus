@@ -11,7 +11,7 @@ use crate::reading::prepare::NoteReadingStats;
 use crate::reading::prepare::PreparedReadingNote;
 use crate::reading::prepare::{DecodedBlock, DecodedReadingModel, DecodedRun};
 use crate::reading::surface::ReadingEnv;
-use crate::render::code_block::{CodeBlockCard, build_code_block_card};
+use crate::render::code_block::{CodeBlockCard, build_reading_code_block_card};
 use crate::render::code_syntax::{extract_fence_language, find_opening_fence_line};
 use crate::render::diagram::{DiagramExportKind, DiagramExportMeta, RenderedDiagram};
 use crate::render::diagram_card::{DiagramCallbacks, DiagramCard, build_diagram_card};
@@ -52,11 +52,28 @@ pub struct LinkSpan {
     pub action: LinkAction,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplaySpanKind {
+    Prose,
+    Frontmatter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplaySourceSpan {
+    pub disp_char_start: i32,
+    pub disp_char_end: i32,
+    pub src_byte_start: u64,
+    pub src_byte_end: u64,
+    pub kind: DisplaySpanKind,
+}
+
 #[derive(Clone)]
 pub struct InlineAnchor {
     pub local_char_pos: usize,
     pub widget: gtk4::Widget,
     pub rise_pango: i32,
+    pub source_byte_start: u64,
+    pub source_byte_end: u64,
 }
 
 pub struct TextSegmentData {
@@ -65,6 +82,8 @@ pub struct TextSegmentData {
     pub inline_anchors: Vec<InlineAnchor>,
     pub link_spans: Vec<LinkSpan>,
     pub source_anchors: Vec<(u64, i32)>,
+    pub source_spans: Vec<DisplaySourceSpan>,
+    pub source_text: Arc<str>,
     pub source_start: u64,
     pub source_end: u64,
 }
@@ -75,35 +94,49 @@ pub enum AssembledSegment {
         card: DiagramCard,
         source_start: u64,
         source_end: u64,
+        source_byte_start: u64,
+        source_byte_end: u64,
     },
     Table {
         table: TableBlock,
         source_start: u64,
         source_end: u64,
+        source_byte_start: u64,
+        source_byte_end: u64,
     },
     Image {
         image: ImageBlock,
         source_start: u64,
         source_end: u64,
+        source_byte_start: u64,
+        source_byte_end: u64,
     },
     DisplayMath {
         math: DisplayMathBlock,
         source_start: u64,
         source_end: u64,
+        source_byte_start: u64,
+        source_byte_end: u64,
     },
     Embed {
         embed: EmbedCard,
         source_start: u64,
         source_end: u64,
+        source_byte_start: u64,
+        source_byte_end: u64,
     },
     CodeBlock {
         card: CodeBlockCard,
         source_start: u64,
         source_end: u64,
+        source_byte_start: u64,
+        source_byte_end: u64,
     },
     Hr {
         source_start: u64,
         source_end: u64,
+        source_byte_start: u64,
+        source_byte_end: u64,
     },
 }
 
@@ -122,6 +155,8 @@ struct BlockBreak {
     char_end: usize,
     source_start: u64,
     source_end: u64,
+    source_byte_start: u64,
+    source_byte_end: u64,
     kind: BlockBreakKind,
 }
 
@@ -207,9 +242,10 @@ pub fn assemble_reading_segments(
 
     let mut char_runs: Vec<CharRun> = Vec::with_capacity(model.runs.len());
     let mut block_breaks: Vec<BlockBreak> = Vec::new();
-    let mut inline_anchors: Vec<(usize, gtk4::Widget, i32)> = Vec::new();
+    let mut inline_anchors: Vec<(usize, gtk4::Widget, i32, u64, u64)> = Vec::new();
     let mut link_spans: Vec<LinkSpan> = Vec::new();
     let mut source_char_anchors: Vec<(u64, usize)> = Vec::new();
+    let mut display_source_spans: Vec<DisplaySourceSpan> = Vec::with_capacity(model.runs.len());
     let mut seen_hr_chars = HashSet::new();
 
     for (idx, blk) in model.blocks.iter().enumerate() {
@@ -268,6 +304,32 @@ pub fn assemble_reading_segments(
             }
             let abs_src_u16 = blk_src_u16 + run.source_start;
 
+            if r_char_end > r_char_start {
+                if (final_mask & 16384) != 0 {
+                    let fm_b0 = src_mapper.utf16_to_byte(blk_src_u16 as usize) as u64;
+                    let fm_b1 =
+                        src_mapper.utf16_to_byte((blk_src_u16 + blk.source_length) as usize) as u64;
+                    display_source_spans.push(DisplaySourceSpan {
+                        disp_char_start: r_char_start as i32,
+                        disp_char_end: r_char_end as i32,
+                        src_byte_start: fm_b0,
+                        src_byte_end: fm_b1.max(fm_b0),
+                        kind: DisplaySpanKind::Frontmatter,
+                    });
+                } else if run.source_length > 0 {
+                    let sb0 = src_mapper.utf16_to_byte(abs_src_u16 as usize) as u64;
+                    let sb1 =
+                        src_mapper.utf16_to_byte((abs_src_u16 + run.source_length) as usize) as u64;
+                    display_source_spans.push(DisplaySourceSpan {
+                        disp_char_start: r_char_start as i32,
+                        disp_char_end: r_char_end as i32,
+                        src_byte_start: sb0,
+                        src_byte_end: sb1.max(sb0),
+                        kind: DisplaySpanKind::Prose,
+                    });
+                }
+            }
+
             if r_char_end > r_char_start && run.source_length > 0 {
                 source_char_anchors.push((abs_src_u16, r_char_start));
                 if run.length == run.source_length {
@@ -296,11 +358,14 @@ pub fn assemble_reading_segments(
             {
                 let zw_char = disp_mapper.byte_to_char(zw_byte);
                 if seen_hr_chars.insert(zw_char) {
+                    let hr_src_end = blk_src_u16 + blk.source_length;
                     block_breaks.push(BlockBreak {
                         char_start: zw_char,
                         char_end: zw_char + 1,
                         source_start: blk_src_u16,
-                        source_end: blk_src_u16 + blk.source_length,
+                        source_end: hr_src_end,
+                        source_byte_start: src_mapper.utf16_to_byte(blk_src_u16 as usize) as u64,
+                        source_byte_end: src_mapper.utf16_to_byte(hr_src_end as usize) as u64,
                         kind: BlockBreakKind::Hr,
                     });
                 }
@@ -421,11 +486,14 @@ pub fn assemble_reading_segments(
                 ),
                 env.content_width,
             );
+            let diag_end_u16 = blk.source_start + blk.source_length;
             block_breaks.push(BlockBreak {
                 char_start: char_pos,
                 char_end: char_pos + 1,
                 source_start: blk.source_start,
-                source_end: blk.source_start + blk.source_length,
+                source_end: diag_end_u16,
+                source_byte_start: src_mapper.utf16_to_byte(blk.source_start as usize) as u64,
+                source_byte_end: src_mapper.utf16_to_byte(diag_end_u16 as usize) as u64,
                 kind: BlockBreakKind::Diagram(card),
             });
         }
@@ -449,11 +517,14 @@ pub fn assemble_reading_segments(
             if m.block.block {
                 let math_block = build_display_math_widget(m, env.content_width);
                 let src_start = m.block.source_start;
+                let src_end = src_start + m.block.source_length;
                 block_breaks.push(BlockBreak {
                     char_start: char_pos,
                     char_end: char_pos + 1,
                     source_start: src_start,
-                    source_end: src_start + m.block.source_length,
+                    source_end: src_end,
+                    source_byte_start: src_mapper.utf16_to_byte(src_start as usize) as u64,
+                    source_byte_end: src_mapper.utf16_to_byte(src_end as usize) as u64,
                     kind: BlockBreakKind::DisplayMath(math_block),
                 });
             } else {
@@ -466,7 +537,11 @@ pub fn assemble_reading_segments(
                         -((px * 0.75 * f64::from(pango::SCALE)).round() as i32)
                     })
                     .unwrap_or(0);
-                inline_anchors.push((char_pos, widget, rise_pango));
+                let src_b0 = src_mapper.utf16_to_byte(m.block.source_start as usize) as u64;
+                let src_b1 = src_mapper
+                    .utf16_to_byte((m.block.source_start + m.block.source_length) as usize)
+                    as u64;
+                inline_anchors.push((char_pos, widget, rise_pango, src_b0, src_b1.max(src_b0)));
             }
         }
     }
@@ -519,11 +594,14 @@ pub fn assemble_reading_segments(
                     env.callbacks.clone(),
                     embed_body_builder.clone(),
                 );
+                let embed_end_u16 = src_u16 + link.length_utf16;
                 block_breaks.push(BlockBreak {
                     char_start: char_pos,
                     char_end: char_pos + 1,
                     source_start: src_u16,
-                    source_end: src_u16 + link.length_utf16,
+                    source_end: embed_end_u16,
+                    source_byte_start: src_mapper.utf16_to_byte(src_u16 as usize) as u64,
+                    source_byte_end: src_mapper.utf16_to_byte(embed_end_u16 as usize) as u64,
                     kind: BlockBreakKind::Embed(card),
                 });
                 continue;
@@ -537,23 +615,31 @@ pub fn assemble_reading_segments(
                 Some(env.callbacks.on_open_note.clone()),
                 Some(env.callbacks.on_open_external.clone()),
             );
+            let tbl_end_u16 = item
+                .block
+                .source_start
+                .max(blk.source_start + blk.source_length);
             block_breaks.push(BlockBreak {
                 char_start: char_pos,
                 char_end: char_pos + 1,
                 source_start: item.block.source_start,
-                source_end: item
-                    .block
-                    .source_start
-                    .max(blk.source_start + blk.source_length),
+                source_end: tbl_end_u16,
+                source_byte_start: src_mapper.utf16_to_byte(item.block.source_start as usize)
+                    as u64,
+                source_byte_end: src_mapper.utf16_to_byte(tbl_end_u16 as usize) as u64,
                 kind: BlockBreakKind::Table(tbl),
             });
         } else {
             let img = build_image_widget(item, env.content_width, env.parent_window.as_ref());
+            let img_end_u16 = item.block.source_start + item.block.source_length.max(1);
             block_breaks.push(BlockBreak {
                 char_start: char_pos,
                 char_end: char_pos + 1,
                 source_start: item.block.source_start,
-                source_end: item.block.source_start + item.block.source_length.max(1),
+                source_end: img_end_u16,
+                source_byte_start: src_mapper.utf16_to_byte(item.block.source_start as usize)
+                    as u64,
+                source_byte_end: src_mapper.utf16_to_byte(img_end_u16 as usize) as u64,
                 kind: BlockBreakKind::Image(img),
             });
         }
@@ -567,18 +653,14 @@ pub fn assemble_reading_segments(
         &disp_mapper,
         &src_mapper,
     ) {
-        let card = build_code_block_card(
-            &cb.code,
-            cb.language,
-            cb.source_byte_start,
-            cb.source_byte_end,
-            env.on_open_source.clone(),
-        );
+        let card = build_reading_code_block_card(&cb.code, cb.language);
         block_breaks.push(BlockBreak {
             char_start: cb.char_start,
             char_end: cb.char_end,
             source_start: cb.source_start_u16,
             source_end: cb.source_end_u16,
+            source_byte_start: cb.source_byte_start,
+            source_byte_end: cb.source_byte_end,
             kind: BlockBreakKind::CodeBlock(card),
         });
     }
@@ -591,6 +673,7 @@ pub fn assemble_reading_segments(
     link_spans.sort_by_key(|l| l.char_start);
     source_char_anchors.sort_by_key(|a| (a.1, a.0));
     source_char_anchors.dedup_by_key(|a| a.1);
+    display_source_spans.sort_by_key(|s| (s.disp_char_start, s.disp_char_end));
 
     split_into_segments(
         text,
@@ -599,6 +682,8 @@ pub fn assemble_reading_segments(
         &inline_anchors,
         &link_spans,
         &source_char_anchors,
+        &display_source_spans,
+        &shared_diagram_source,
         block_breaks,
     )
 }
@@ -609,15 +694,19 @@ struct SegmentCursors {
     inline_idx: usize,
     link_idx: usize,
     anchor_idx: usize,
+    span_idx: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn split_into_segments(
     text: &str,
     disp_mapper: &Utf16Mapper,
     char_runs: &[CharRun],
-    inline_anchors: &[(usize, gtk4::Widget, i32)],
+    inline_anchors: &[(usize, gtk4::Widget, i32, u64, u64)],
     link_spans: &[LinkSpan],
     source_char_anchors: &[(u64, usize)],
+    display_source_spans: &[DisplaySourceSpan],
+    shared_source: &Arc<str>,
     block_breaks: Vec<BlockBreak>,
 ) -> Vec<AssembledSegment> {
     let total_chars = disp_mapper.char_len();
@@ -639,6 +728,8 @@ fn split_into_segments(
                 inline_anchors,
                 link_spans,
                 source_char_anchors,
+                display_source_spans,
+                shared_source,
                 &mut cursors,
                 raw_start,
                 raw_end,
@@ -655,35 +746,49 @@ fn split_into_segments(
                 card,
                 source_start: brk.source_start,
                 source_end: brk.source_end,
+                source_byte_start: brk.source_byte_start,
+                source_byte_end: brk.source_byte_end,
             },
             BlockBreakKind::Table(table) => AssembledSegment::Table {
                 table,
                 source_start: brk.source_start,
                 source_end: brk.source_end,
+                source_byte_start: brk.source_byte_start,
+                source_byte_end: brk.source_byte_end,
             },
             BlockBreakKind::Image(image) => AssembledSegment::Image {
                 image,
                 source_start: brk.source_start,
                 source_end: brk.source_end,
+                source_byte_start: brk.source_byte_start,
+                source_byte_end: brk.source_byte_end,
             },
             BlockBreakKind::DisplayMath(math) => AssembledSegment::DisplayMath {
                 math,
                 source_start: brk.source_start,
                 source_end: brk.source_end,
+                source_byte_start: brk.source_byte_start,
+                source_byte_end: brk.source_byte_end,
             },
             BlockBreakKind::Embed(embed) => AssembledSegment::Embed {
                 embed,
                 source_start: brk.source_start,
                 source_end: brk.source_end,
+                source_byte_start: brk.source_byte_start,
+                source_byte_end: brk.source_byte_end,
             },
             BlockBreakKind::CodeBlock(card) => AssembledSegment::CodeBlock {
                 card,
                 source_start: brk.source_start,
                 source_end: brk.source_end,
+                source_byte_start: brk.source_byte_start,
+                source_byte_end: brk.source_byte_end,
             },
             BlockBreakKind::Hr => AssembledSegment::Hr {
                 source_start: brk.source_start,
                 source_end: brk.source_end,
+                source_byte_start: brk.source_byte_start,
+                source_byte_end: brk.source_byte_end,
             },
         };
         last_src_u16 = brk.source_end.max(last_src_u16);
@@ -705,6 +810,8 @@ fn split_into_segments(
             inline_anchors,
             link_spans,
             source_char_anchors,
+            display_source_spans,
+            shared_source,
             &mut cursors,
             raw_start,
             total_chars,
@@ -723,9 +830,11 @@ fn build_text_segment_slice(
     text: &str,
     disp_mapper: &Utf16Mapper,
     char_runs: &[CharRun],
-    inline_anchors: &[(usize, gtk4::Widget, i32)],
+    inline_anchors: &[(usize, gtk4::Widget, i32, u64, u64)],
     link_spans: &[LinkSpan],
     source_char_anchors: &[(u64, usize)],
+    display_source_spans: &[DisplaySourceSpan],
+    shared_source: &Arc<str>,
     cursors: &mut SegmentCursors,
     raw_start: usize,
     raw_end: usize,
@@ -785,7 +894,7 @@ fn build_text_segment_slice(
         cursors.inline_idx += 1;
     }
     let mut seg_inline = Vec::new();
-    for (pos, w, rise) in &inline_anchors[cursors.inline_idx..] {
+    for (pos, w, rise, sb0, sb1) in &inline_anchors[cursors.inline_idx..] {
         if *pos >= seg_end {
             break;
         }
@@ -793,6 +902,8 @@ fn build_text_segment_slice(
             local_char_pos: *pos - seg_start,
             widget: w.clone(),
             rise_pango: *rise,
+            source_byte_start: *sb0,
+            source_byte_end: *sb1,
         });
         cursors.inline_idx += 1;
     }
@@ -837,6 +948,31 @@ fn build_text_segment_slice(
         seg_anchors.push((fallback_src_start, 0));
     }
 
+    while cursors.span_idx < display_source_spans.len()
+        && (display_source_spans[cursors.span_idx].disp_char_end as usize) <= seg_start
+    {
+        cursors.span_idx += 1;
+    }
+    let mut seg_spans = Vec::new();
+    for sp in &display_source_spans[cursors.span_idx..] {
+        if (sp.disp_char_start as usize) >= seg_end {
+            break;
+        }
+        if (sp.disp_char_end as usize) > seg_start {
+            let cs = (sp.disp_char_start as usize).max(seg_start) - seg_start;
+            let ce = (sp.disp_char_end as usize).min(seg_end) - seg_start;
+            if cs < ce {
+                seg_spans.push(DisplaySourceSpan {
+                    disp_char_start: cs as i32,
+                    disp_char_end: ce as i32,
+                    src_byte_start: sp.src_byte_start,
+                    src_byte_end: sp.src_byte_end,
+                    kind: sp.kind,
+                });
+            }
+        }
+    }
+
     let src_start = seg_anchors
         .first()
         .map(|a| a.0)
@@ -854,6 +990,8 @@ fn build_text_segment_slice(
         inline_anchors: seg_inline,
         link_spans: seg_links,
         source_anchors: seg_anchors,
+        source_spans: seg_spans,
+        source_text: Arc::clone(shared_source),
         source_start: src_start,
         source_end: src_end,
     })
@@ -869,7 +1007,6 @@ pub fn make_diagram_callbacks(
     let open_note = env.callbacks.on_open_note.clone();
     let export_cb = env.callbacks.on_export_diagram.clone();
     let focus_cb = env.callbacks.on_open_focus.clone();
-    let open_src = env.on_open_source.clone();
     let shared_path = if note_path == env.note_path {
         Rc::clone(&env.shared_note_path)
     } else {
@@ -888,7 +1025,6 @@ pub fn make_diagram_callbacks(
                 (open_note)(resolved, heading);
             }
         }),
-        on_open_source: open_src,
         on_focus: Rc::new(move |ordinal| {
             let path = shared_focus.borrow().clone();
             (focus_cb)(path, ordinal);
@@ -1200,6 +1336,7 @@ mod tests {
             action: LinkAction::Tag("demo".into()),
         }];
         let anchors = vec![(0, 2), (10, 8)];
+        let shared_src: Arc<str> = Arc::from(text);
         let mut cursors = SegmentCursors::default();
         let seg = build_text_segment_slice(
             text,
@@ -1208,6 +1345,8 @@ mod tests {
             &[],
             &links,
             &anchors,
+            &[],
+            &shared_src,
             &mut cursors,
             0,
             text.chars().count(),
@@ -1350,7 +1489,7 @@ mod tests {
                         on_export_diagram: Rc::new(|_, _| {}),
                         on_open_focus: Rc::new(|_, _| {}),
                     },
-                    on_open_source: Rc::new(|_, _| {}),
+                    on_double_click: None,
                     on_open_tag: Rc::new(|_| {}),
                 };
                 let embed_builder = crate::reading::surface::make_embed_body_builder();
