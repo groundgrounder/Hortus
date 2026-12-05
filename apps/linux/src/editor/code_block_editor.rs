@@ -681,7 +681,6 @@ impl InlineCodeBlockEditor {
         Self { inner }
     }
 
-    #[cfg(test)]
     pub fn card(&self) -> &CodeBlockCard {
         &self.inner.card
     }

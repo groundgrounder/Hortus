@@ -22,13 +22,24 @@ impl LivePreviewBlocksController {
         block_id: u64,
         cursor_char_offset: Option<i32>,
     ) {
+        Self::enter_code_block_with_scroll_pin(inner, block_id, cursor_char_offset, true);
+    }
+
+    pub(super) fn enter_code_block_with_scroll_pin(
+        inner: &Rc<LivePreviewBlocksInner>,
+        block_id: u64,
+        cursor_char_offset: Option<i32>,
+        pin_scroll: bool,
+    ) {
         let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade()) else {
             return;
         };
         if !view.is_editable() {
             return;
         }
-        let saved_vscroll = inner.scrolled.upgrade().map(|s| s.vadjustment().value());
+        let saved_vscroll = pin_scroll
+            .then(|| inner.scrolled.upgrade().map(|s| s.vadjustment().value()))
+            .flatten();
 
         if inner.state.borrow().table_session.is_some() {
             Self::close_table_editor_inner(inner, true, false);

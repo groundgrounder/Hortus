@@ -585,6 +585,7 @@ pub enum Key {
     MediaOutside,
     MediaSvgUnsupported,
     MediaDecodeFailed,
+    ImageOpenExternally,
     SvgInvalidUtf8,
     SvgXmlParseFailed,
     SvgMissingRoot,
@@ -1302,6 +1303,7 @@ fn pair(key: Key) -> (&'static str, &'static str) {
             "SVG 文件格式不支持或无法解析",
         ),
         Key::MediaDecodeFailed => ("Couldn’t decode image", "图片解码失败"),
+        Key::ImageOpenExternally => ("Open Externally", "用外部应用打开"),
         Key::SvgInvalidUtf8 => (
             "SVG file is not valid UTF-8",
             "SVG 文件不是有效的 UTF-8 编码",
@@ -1779,6 +1781,7 @@ mod tests {
         Key::MediaOutside,
         Key::MediaSvgUnsupported,
         Key::MediaDecodeFailed,
+        Key::ImageOpenExternally,
         Key::SvgInvalidUtf8,
         Key::SvgXmlParseFailed,
         Key::SvgMissingRoot,

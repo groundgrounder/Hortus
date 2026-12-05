@@ -1812,7 +1812,7 @@ fn live_preview_blocks_13_reading_vs_editing_quantitative_typography_parity() {
                     on_export_diagram: Rc::new(|_, _| {}),
                     on_open_focus: Rc::new(|_, _| {}),
                 },
-                on_open_source: Rc::new(|_, _| {}),
+                on_double_click: None,
                 on_open_tag: Rc::new(|_| {}),
             };
             let surface =

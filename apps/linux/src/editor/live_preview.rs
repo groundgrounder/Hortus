@@ -4970,7 +4970,7 @@ pub(crate) mod tests {
                         on_export_diagram: Rc::new(|_, _| {}),
                         on_open_focus: Rc::new(|_, _| {}),
                     },
-                    on_open_source: Rc::new(|_, _| {}),
+                    on_double_click: None,
                     on_open_tag: Rc::new(|_| {}),
                 };
                 let surface = build_reading_surface(

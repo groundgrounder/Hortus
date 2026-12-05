@@ -238,7 +238,6 @@ impl EditableTableCard {
             .map(|e| (e.row, e.col))
     }
 
-    #[cfg(any(test, feature = "automation"))]
     pub fn active_text_view(&self) -> Option<gtk4::TextView> {
         self.inner
             .active_editor
@@ -247,7 +246,6 @@ impl EditableTableCard {
             .map(|e| e.text_view.clone())
     }
 
-    #[cfg(test)]
     pub fn cell_frame(&self, row: usize, col: usize) -> Option<gtk4::Box> {
         self.inner
             .cells

@@ -40,6 +40,16 @@ impl LivePreviewBlocksController {
         row: usize,
         col: usize,
     ) {
+        Self::enter_table_cell_with_scroll_pin(inner, block_id, row, col, true);
+    }
+
+    pub(super) fn enter_table_cell_with_scroll_pin(
+        inner: &Rc<LivePreviewBlocksInner>,
+        block_id: u64,
+        row: usize,
+        col: usize,
+        pin_scroll: bool,
+    ) {
         let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade()) else {
             return;
         };
@@ -49,7 +59,9 @@ impl LivePreviewBlocksController {
         if inner.state.borrow().code_session.is_some() {
             Self::close_code_editor_inner(inner, true, false);
         }
-        let saved_vscroll = inner.scrolled.upgrade().map(|s| s.vadjustment().value());
+        let saved_vscroll = pin_scroll
+            .then(|| inner.scrolled.upgrade().map(|s| s.vadjustment().value()))
+            .flatten();
 
         let existing_bid = inner
             .state

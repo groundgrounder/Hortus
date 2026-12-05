@@ -8,7 +8,6 @@
 //! - 所有内核解析与渲染准备全部在后台工作线程执行，主线程仅轻量挂载、复用与同步坐标；
 //! - 全程仅持弱引用，`teardown()` 彻底卸载全部覆盖控件、清理占位标签与定时器，保证零引用循环。
 
-use crate::core::Utf16Mapper;
 use crate::editor::code_block_editor::{CodeCardCallbacks, FencedCodeModel, InlineCodeBlockEditor};
 use crate::editor::live_preview::{LivePreviewBlockEvent, LivePreviewController};
 use crate::editor::table_editor::{
@@ -344,6 +343,20 @@ pub struct LivePreviewBlocksController {
     inner: Rc<LivePreviewBlocksInner>,
 }
 
+/// 弱引用块控制器句柄，避免在 `on_repositioned` 等回调内形成循环引用。
+#[derive(Clone)]
+pub struct WeakLivePreviewBlocksController {
+    inner: Weak<LivePreviewBlocksInner>,
+}
+
+impl WeakLivePreviewBlocksController {
+    pub fn upgrade(&self) -> Option<LivePreviewBlocksController> {
+        self.inner
+            .upgrade()
+            .map(|inner| LivePreviewBlocksController { inner })
+    }
+}
+
 impl Default for LivePreviewBlocksController {
     fn default() -> Self {
         Self::new()
@@ -661,6 +674,255 @@ impl LivePreviewBlocksController {
     pub fn is_inline_editing(&self) -> bool {
         let st = self.inner.state.borrow();
         st.table_session.is_some() || st.code_session.is_some()
+    }
+
+    /// 检查给定源码行是否落在已准备好的可原位编辑围栏代码块内（排除 4 空格缩进与嵌套代码块）。
+    pub fn has_editable_code_block_at_line(&self, line_idx: usize) -> bool {
+        let st = self.inner.state.borrow();
+        st.enabled
+            && st.blocks.iter().any(|b| {
+                b.kind == EditBlockKind::CodeBlock
+                    && b.code_editor.is_some()
+                    && !b.dirty
+                    && line_idx >= b.first_line
+                    && line_idx <= b.last_line
+            })
+    }
+
+    /// 检查给定源码行是否落在已准备好的可原位编辑表格卡片内。
+    pub fn has_editable_table_at_line(&self, line_idx: usize) -> bool {
+        let st = self.inner.state.borrow();
+        st.enabled
+            && st.blocks.iter().any(|b| {
+                b.kind == EditBlockKind::Table
+                    && b.table_card.is_some()
+                    && !b.dirty
+                    && line_idx >= b.first_line
+                    && line_idx <= b.last_line
+            })
+    }
+
+    /// 按源码行号直接激活对应折叠代码块卡片进入原位编辑，并将光标精准落入框内字符位置。
+    pub fn activate_code_block_at_line(
+        &self,
+        line_idx: usize,
+        cursor_char_offset: Option<i32>,
+        pin_scroll: bool,
+    ) -> bool {
+        let block_id = {
+            let mut st = self.inner.state.borrow_mut();
+            if !st.enabled {
+                return false;
+            }
+            if !pin_scroll && let Some(src) = st.table_scroll_pin_source.take() {
+                src.remove();
+            }
+            st.blocks
+                .iter()
+                .find(|b| {
+                    b.kind == EditBlockKind::CodeBlock
+                        && b.code_editor.is_some()
+                        && !b.dirty
+                        && line_idx >= b.first_line
+                        && line_idx <= b.last_line
+                })
+                .map(|b| b.id)
+        };
+        let Some(bid) = block_id else {
+            return false;
+        };
+        Self::enter_code_block_with_scroll_pin(&self.inner, bid, cursor_char_offset, pin_scroll);
+        let active = self
+            .inner
+            .state
+            .borrow()
+            .code_session
+            .as_ref()
+            .is_some_and(|s| s.block_id == bid);
+        if !active {
+            return false;
+        }
+        let needs_mount = {
+            let st = self.inner.state.borrow();
+            st.blocks
+                .iter()
+                .find(|b| b.id == bid)
+                .is_some_and(|b| !b.folded || !b.mounted || !b.slot.is_visible())
+        };
+        if needs_mount {
+            Self::reconcile_visibility_inner(&self.inner, false);
+            Self::reposition_all_inner(&self.inner);
+        }
+        self.ensure_active_inline_focus();
+        true
+    }
+
+    /// 按源码行号直接激活对应折叠表格卡片的 `(row, col)` 单元格进入格内原位编辑。
+    pub fn activate_table_cell_at_line(
+        &self,
+        line_idx: usize,
+        row: usize,
+        col: usize,
+        pin_scroll: bool,
+    ) -> bool {
+        let block_id = {
+            let mut st = self.inner.state.borrow_mut();
+            if !st.enabled {
+                return false;
+            }
+            if !pin_scroll && let Some(src) = st.table_scroll_pin_source.take() {
+                src.remove();
+            }
+            st.blocks
+                .iter()
+                .find(|b| {
+                    b.kind == EditBlockKind::Table
+                        && b.table_card.is_some()
+                        && !b.dirty
+                        && line_idx >= b.first_line
+                        && line_idx <= b.last_line
+                })
+                .map(|b| b.id)
+        };
+        let Some(bid) = block_id else {
+            return false;
+        };
+        Self::enter_table_cell_with_scroll_pin(&self.inner, bid, row, col, pin_scroll);
+        let active = self
+            .inner
+            .state
+            .borrow()
+            .table_session
+            .as_ref()
+            .is_some_and(|s| s.block_id == bid);
+        if !active {
+            return false;
+        }
+        let needs_mount = {
+            let st = self.inner.state.borrow();
+            st.blocks
+                .iter()
+                .find(|b| b.id == bid)
+                .is_some_and(|b| !b.folded || !b.mounted || !b.slot.is_visible())
+        };
+        if needs_mount {
+            Self::reconcile_visibility_inner(&self.inner, false);
+            Self::reposition_all_inner(&self.inner);
+        }
+        self.ensure_active_inline_focus();
+        true
+    }
+
+    /// 同步执行一次折叠块重排（用于在阅读→编辑切换首帧立刻挂载可见覆盖槽位）。
+    pub fn ensure_repositioned_now(&self) {
+        Self::reposition_all_inner(&self.inner);
+    }
+
+    /// 确保当前活动的原位代码块或表格单元格编辑器已获焦（用于首次映射覆盖槽位后的帧收敛）。
+    pub fn ensure_active_inline_focus(&self) {
+        let target_tv = {
+            let st = self.inner.state.borrow();
+            if let Some(ref sess) = st.code_session {
+                st.blocks
+                    .iter()
+                    .find(|b| b.id == sess.block_id)
+                    .and_then(|b| b.code_editor.as_ref())
+                    .map(|ed| ed.card().text_view().clone())
+            } else if let Some(ref sess) = st.table_session {
+                st.blocks
+                    .iter()
+                    .find(|b| b.id == sess.block_id)
+                    .and_then(|b| b.table_card.as_ref())
+                    .and_then(|card| card.active_text_view())
+            } else {
+                None
+            }
+        };
+        if let Some(tv) = target_tv
+            && tv.is_mapped()
+            && !tv.has_focus()
+        {
+            tv.grab_focus();
+        }
+    }
+
+    /// 实测当前活动代码块卡片内目标字符行在编辑滚动文档空间中的精确 Y 坐标。
+    pub fn active_code_target_doc_y(
+        &self,
+        edit_view: &gtk4::TextView,
+        edit_scrolled: &gtk4::ScrolledWindow,
+        inner_char_offset: Option<usize>,
+    ) -> Option<f64> {
+        let st = self.inner.state.borrow();
+        let sess = st.code_session.as_ref()?;
+        let blk = st.blocks.iter().find(|b| b.id == sess.block_id)?;
+        if blk.mounted && blk.slot.is_visible() {
+            if let Some(ref ed) = blk.code_editor {
+                let tv = ed.card().text_view();
+                if tv.is_mapped() && tv.height() > 0 {
+                    let buf = ed.card().buffer();
+                    let off = inner_char_offset
+                        .unwrap_or(0)
+                        .min(buf.char_count().max(0) as usize) as i32;
+                    let iter = buf.iter_at_offset(off);
+                    let rect = tv.iter_location(&iter);
+                    let (_, wy) = tv.buffer_to_window_coords(
+                        gtk4::TextWindowType::Widget,
+                        rect.x(),
+                        rect.y(),
+                    );
+                    if let Some(pt) =
+                        tv.compute_point(edit_scrolled, &gtk4::graphene::Point::new(0.0, wy as f32))
+                    {
+                        return Some(edit_scrolled.vadjustment().value() + f64::from(pt.y()));
+                    }
+                }
+            }
+            if blk.slot.is_mapped()
+                && blk.slot.height() > 0
+                && let Some(pt) = blk
+                    .slot
+                    .compute_point(edit_scrolled, &gtk4::graphene::Point::new(0.0, 0.0))
+            {
+                return Some(edit_scrolled.vadjustment().value() + f64::from(pt.y()));
+            }
+        }
+        blk.folded
+            .then(|| f64::from(edit_view.top_margin()) + f64::from(blk.block_top))
+    }
+
+    /// 实测当前活动表格卡片中 `(row, col)` 单元格顶边在编辑滚动文档空间中的精确 Y 坐标。
+    pub fn active_table_cell_doc_y(
+        &self,
+        edit_view: &gtk4::TextView,
+        edit_scrolled: &gtk4::ScrolledWindow,
+        row: usize,
+        col: usize,
+    ) -> Option<f64> {
+        let st = self.inner.state.borrow();
+        let sess = st.table_session.as_ref()?;
+        let blk = st.blocks.iter().find(|b| b.id == sess.block_id)?;
+        if blk.mounted && blk.slot.is_visible() {
+            if let Some(ref card) = blk.table_card
+                && let Some(frame) = card.cell_frame(row, col)
+                && frame.is_mapped()
+                && frame.height() > 0
+                && let Some(pt) =
+                    frame.compute_point(edit_scrolled, &gtk4::graphene::Point::new(0.0, 0.0))
+            {
+                return Some(edit_scrolled.vadjustment().value() + f64::from(pt.y()));
+            }
+            if blk.slot.is_mapped()
+                && blk.slot.height() > 0
+                && let Some(pt) = blk
+                    .slot
+                    .compute_point(edit_scrolled, &gtk4::graphene::Point::new(0.0, 0.0))
+            {
+                return Some(edit_scrolled.vadjustment().value() + f64::from(pt.y()));
+            }
+        }
+        blk.folded
+            .then(|| f64::from(edit_view.top_margin()) + f64::from(blk.block_top))
     }
 
     /// 当前活动块级原位编辑器（代码块或表格单元格）是否正处于 IME 组合态。
@@ -1307,6 +1569,13 @@ impl LivePreviewBlocksController {
         *self.inner.on_repositioned_cb.borrow_mut() = cb;
     }
 
+    /// 获取仅持有弱引用的块控制器句柄，用于回调解环。
+    pub fn downgrade(&self) -> WeakLivePreviewBlocksController {
+        WeakLivePreviewBlocksController {
+            inner: Rc::downgrade(&self.inner),
+        }
+    }
+
     pub fn has_pending_reposition(&self) -> bool {
         self.inner.state.borrow().reposition_source.is_some()
     }
@@ -1400,6 +1669,26 @@ impl LivePreviewBlocksController {
             .iter()
             .map(|b| (b.kind, b.slot.clone()))
             .collect()
+    }
+
+    #[cfg(test)]
+    pub fn active_code_editor_for_test(&self) -> Option<InlineCodeBlockEditor> {
+        let st = self.inner.state.borrow();
+        let bid = st.code_session.as_ref()?.block_id;
+        st.blocks
+            .iter()
+            .find(|b| b.id == bid)
+            .and_then(|b| b.code_editor.clone())
+    }
+
+    #[cfg(test)]
+    pub fn active_table_card_for_test(&self) -> Option<EditableTableCard> {
+        let st = self.inner.state.borrow();
+        let bid = st.table_session.as_ref()?.block_id;
+        st.blocks
+            .iter()
+            .find(|b| b.id == bid)
+            .and_then(|b| b.table_card.clone())
     }
 
     #[cfg(test)]
@@ -2697,8 +2986,6 @@ impl LivePreviewBlocksController {
                 let host_link = host_cbs.on_open_link.clone();
                 let host_focus = host_cbs.on_focus_diagram.clone();
                 let host_export = host_cbs.on_export_diagram.clone();
-                let weak_src = Rc::downgrade(inner);
-                let src_for_click = Arc::clone(source_text);
 
                 let callbacks = DiagramCallbacks {
                     on_collapse_changed: Rc::new(move |ord, collapsed, scene| {
@@ -2720,13 +3007,6 @@ impl LivePreviewBlocksController {
                     on_open_link: Rc::new(move |target, heading| {
                         if let Some(ref cb) = host_link {
                             cb(target, heading);
-                        }
-                    }),
-                    on_open_source: Rc::new(move |byte_start, _| {
-                        if let Some(inner) = weak_src.upgrade() {
-                            let b = (byte_start as usize).min(src_for_click.len());
-                            let char_off = Utf16Mapper::new(&src_for_click).byte_to_char(b);
-                            Self::enter_block_source_inner(&inner, block_id, Some(char_off));
                         }
                     }),
                     on_focus: Rc::new(move |ord| {
