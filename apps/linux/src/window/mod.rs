@@ -25,5 +25,7 @@ pub mod vault_lifecycle;
 mod audit_l17b_lifecycle_tests;
 #[cfg(test)]
 mod audit_l17b_sync_tests;
+#[cfg(test)]
+mod l19a_source_mode_tests;
 
 pub use shell::HortusWindow;

@@ -7,6 +7,10 @@ pub mod code_block_editor;
 mod code_block_editor_tests;
 pub mod completion;
 pub mod findbar;
+#[cfg(test)]
+mod l19a_pointer_ime_tests;
+#[cfg(test)]
+pub(crate) mod l19a_xtest_helper;
 pub mod live_preview;
 pub mod live_preview_blocks;
 pub mod live_preview_blocks_sync;
