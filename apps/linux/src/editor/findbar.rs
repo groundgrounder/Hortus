@@ -299,6 +299,25 @@ impl FindBar {
         self.inner.state.borrow_mut().on_reveal_match = Some(Rc::new(cb));
     }
 
+    /// 退出源码模式切回实时预览时，若查找栏处于打开且存在当前命中，立即同步恢复 `find_exposed` 展开范围。
+    pub fn sync_reveal_current_match(&self) {
+        if !self.inner.bar.is_search_mode() {
+            return;
+        }
+        let (reveal, range) = {
+            let st = self.inner.state.borrow();
+            let range = if st.targets.len() == 1 {
+                st.matches.get(st.current).map(|m| (m.start, m.end))
+            } else {
+                None
+            };
+            (st.on_reveal_match.clone(), range)
+        };
+        if let Some(cb) = reveal {
+            cb(range);
+        }
+    }
+
     /// 设置查找/替换前同步冲刷钩子（用于在进入查询、单个替换或全部替换前先提交并收起原位编辑草稿）。
     pub fn set_on_before_mutate(&self, cb: Option<Rc<dyn Fn()>>) {
         self.inner.state.borrow_mut().on_before_mutate = cb;

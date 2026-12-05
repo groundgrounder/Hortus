@@ -76,6 +76,7 @@ impl WindowInner {
             }
         });
         self.window.add_action(&toggle_edit);
+        self.register_source_mode_action_and_shortcut();
 
         let weak = Rc::downgrade(self);
         let focus_diag = gio::SimpleAction::new("focus-diagram", None);

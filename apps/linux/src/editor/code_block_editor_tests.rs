@@ -869,20 +869,20 @@ fn code_block_editor_05_escape_hatch_readonly_exemption_and_findbar_coordination
             // 恢复可写
             h.view.set_editable(true);
 
-            // 2. 卡内改字后点击铅笔“编辑源码”按钮：先提交未保存改动，再退出原位编辑并展开原始围栏源码
+            // 2. 卡内改字后逃生舱展开源码：先提交未保存改动，再退出原位编辑并展开原始围栏源码
             assert!(h.blocks.activate_code_block_by_index(0, Some(0)));
             let tv0 = h.blocks.active_code_text_view().unwrap();
-            tv0.buffer().insert_at_cursor("// before-pencil\n");
-            assert!(h.blocks.click_block_edit_button(0));
+            tv0.buffer().insert_at_cursor("// before-escape\n");
+            assert!(h.blocks.enter_block_source_by_index(0));
             pump_gtk(40);
             assert!(!h.blocks.is_code_editing());
             assert!(
                 !h.blocks.debug_snapshots()[0].folded,
-                "pencil button must expand raw fenced markdown"
+                "enter_block_source_by_index must expand raw fenced markdown"
             );
             assert!(
-                h.full_text().contains("// before-pencil\n"),
-                "pencil button must commit unsaved edits before expanding source"
+                h.full_text().contains("// before-escape\n"),
+                "enter_block_source_by_index must commit unsaved edits before expanding source"
             );
 
             // 移出光标复折并刷新

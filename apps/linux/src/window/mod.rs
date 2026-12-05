@@ -15,6 +15,7 @@ pub mod save_notice;
 pub mod session;
 pub mod shell;
 pub mod sidebar_resize;
+pub mod source_mode;
 pub mod state;
 pub mod tab_manager;
 pub mod terminal_agent;

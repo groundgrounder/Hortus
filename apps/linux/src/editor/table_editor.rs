@@ -78,7 +78,6 @@ struct EditableTableCardInner {
     root: gtk4::Widget,
     scroll: gtk4::ScrolledWindow,
     grid: gtk4::Grid,
-    edit_btn: gtk4::Button,
     target_width: Cell<i32>,
     cells: RefCell<Vec<Vec<CellSlotEntry>>>,
     col_widths: RefCell<Vec<f64>>,
@@ -98,7 +97,6 @@ impl EditableTableCard {
         block_id: u64,
         media: &PreparedMedia,
         col_w: i32,
-        edit_btn: &gtk4::Button,
         callbacks: TableCardCallbacks,
     ) -> Self {
         let grid = gtk4::Grid::new();
@@ -128,18 +126,6 @@ impl EditableTableCard {
         frame.set_halign(gtk4::Align::Fill);
         frame.append(&scroll);
 
-        edit_btn.add_css_class("hortus-live-block-edit-btn");
-        edit_btn.set_halign(gtk4::Align::End);
-        edit_btn.set_valign(gtk4::Align::Start);
-        edit_btn.set_margin_top(6);
-        edit_btn.set_margin_end(6);
-
-        let overlay = gtk4::Overlay::new();
-        overlay.set_hexpand(true);
-        overlay.set_halign(gtk4::Align::Fill);
-        overlay.set_child(Some(&frame));
-        overlay.add_overlay(edit_btn);
-
         let col_widths: Vec<f64> = media.block.columns.iter().map(|&w| w.max(40.0)).collect();
         let alignments: Vec<TableAlign> = media
             .block
@@ -150,10 +136,9 @@ impl EditableTableCard {
 
         let inner = Rc::new(EditableTableCardInner {
             block_id,
-            root: overlay.upcast(),
+            root: frame.upcast(),
             scroll,
             grid,
-            edit_btn: edit_btn.clone(),
             target_width: Cell::new(col_w.max(160)),
             cells: RefCell::new(Vec::new()),
             col_widths: RefCell::new(col_widths),
@@ -178,6 +163,8 @@ impl EditableTableCard {
         let clamped = col_w.max(160);
         let prev = self.inner.target_width.replace(clamped);
         if self.inner.grid.size_request().0 != clamped {
+            #[cfg(test)]
+            crate::platform::viewport::note_slot_queue_resize();
             self.inner.grid.set_size_request(clamped, -1);
         }
         if prev != clamped {
@@ -223,8 +210,20 @@ impl EditableTableCard {
         &self.inner.grid
     }
 
-    pub fn set_floating_pencil_visible(&self, visible: bool) {
-        self.inner.edit_btn.set_visible(visible);
+    pub fn active_selection_char_offsets(&self) -> Option<(usize, usize, usize, usize)> {
+        let active = self.inner.active_editor.borrow();
+        let ed = active.as_ref()?;
+        let ins = ed
+            .buffer
+            .iter_at_mark(&ed.buffer.get_insert())
+            .offset()
+            .max(0) as usize;
+        let bound = ed
+            .buffer
+            .iter_at_mark(&ed.buffer.selection_bound())
+            .offset()
+            .max(0) as usize;
+        Some((ed.row, ed.col, ins, bound))
     }
 
     pub fn contains_widget(&self, widget: &gtk4::Widget) -> bool {
@@ -246,6 +245,16 @@ impl EditableTableCard {
             .borrow()
             .as_ref()
             .map(|e| e.text_view.clone())
+    }
+
+    #[cfg(test)]
+    pub fn cell_frame(&self, row: usize, col: usize) -> Option<gtk4::Box> {
+        self.inner
+            .cells
+            .borrow()
+            .get(row)
+            .and_then(|r| r.get(col))
+            .map(|e| e.frame.clone())
     }
 
     pub fn current_draft(&self) -> Option<(usize, usize, String)> {
@@ -348,6 +357,12 @@ impl EditableTableCard {
         let _ = col_w;
 
         let preedit_active = Rc::new(Cell::new(false));
+        {
+            let pre_unmap = Rc::clone(&preedit_active);
+            tv.connect_unmap(move |_| {
+                pre_unmap.set(false);
+            });
+        }
         {
             let pre_flag = Rc::clone(&preedit_active);
             let weak_inner = Rc::downgrade(&self.inner);
@@ -519,11 +534,13 @@ impl EditableTableCard {
             tv.add_controller(key_ctrl);
         }
 
-        // 失焦检测（在下一 idle 核对焦点是否真正移出表格、操作条与右键菜单）
+        // 失焦检测（在下一 idle 核对焦点是否真正移出表格、操作条与右键菜单；同步强制归零 preedit_active）
         {
             let focus_ctrl = gtk4::EventControllerFocus::new();
             let weak_inner = Rc::downgrade(&self.inner);
+            let pre_leave = Rc::clone(&preedit_active);
             focus_ctrl.connect_leave(move |_| {
+                pre_leave.set(false);
                 let Some(inner) = weak_inner.upgrade() else {
                     return;
                 };
@@ -559,7 +576,6 @@ impl EditableTableCard {
             preedit_active,
         });
 
-        self.set_floating_pencil_visible(false);
         self.scroll_cell_horizontally_if_clipped(&frame);
         tv.grab_focus();
         true

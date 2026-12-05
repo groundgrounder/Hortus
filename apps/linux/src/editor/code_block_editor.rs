@@ -221,6 +221,34 @@ impl FencedCodeModel {
         }
         out
     }
+
+    /// 将代码正文内的字符偏移映射为序列化围栏块内的精确字符偏移（供切入源码模式无缝交接光标与选区）。
+    pub fn body_char_offset_to_source_offset(&self, body_char_off: usize) -> usize {
+        let eff_open = self.effective_fence_len();
+        let line_ending_chars = self.line_ending.chars().count();
+        let mut src_off =
+            self.opening_indent.chars().count() + eff_open + self.info_string.chars().count();
+        if self.body.is_empty() && self.had_zero_body_lines {
+            return src_off;
+        }
+        let body_indent_chars = self.body_indent.chars().count();
+        let mut rem = body_char_off.min(self.body.chars().count());
+        for (idx, line) in self.body.split('\n').enumerate() {
+            src_off += line_ending_chars;
+            let line_chars = line.chars().count();
+            if !line.is_empty() {
+                src_off += body_indent_chars;
+            }
+            if rem <= line_chars {
+                return src_off + rem;
+            }
+            src_off += line_chars;
+            // 消耗逻辑正文中的 '\n'
+            rem = rem.saturating_sub(line_chars + 1);
+            let _ = idx;
+        }
+        src_off
+    }
 }
 
 fn parse_closing_fence_line(
@@ -457,6 +485,7 @@ struct InlineCodeBlockEditorInner {
     callbacks: RefCell<Option<CodeCardCallbacks>>,
     buffer_changed_id: RefCell<Option<glib::SignalHandlerId>>,
     preedit_changed_id: RefCell<Option<glib::SignalHandlerId>>,
+    unmap_id: RefCell<Option<glib::SignalHandlerId>>,
     controllers: RefCell<Vec<(glib::WeakRef<gtk4::Widget>, gtk4::EventController)>>,
 }
 
@@ -489,6 +518,7 @@ impl InlineCodeBlockEditor {
             callbacks: RefCell::new(Some(callbacks)),
             buffer_changed_id: RefCell::new(None),
             preedit_changed_id: RefCell::new(None),
+            unmap_id: RefCell::new(None),
             controllers: RefCell::new(Vec::new()),
         });
 
@@ -586,7 +616,16 @@ impl InlineCodeBlockEditor {
             ));
         }
 
-        // 4. 失焦监听：焦点离开卡片内 TextView 时通知宿主在下一 idle 核对并提交收起
+        // 4. 失焦与 unmap 监听：强制归零 preedit_active，并在焦点离开卡片时通知宿主提交收起
+        {
+            let weak_inner = Rc::downgrade(&inner);
+            let id = tv.connect_unmap(move |_| {
+                if let Some(inner) = weak_inner.upgrade() {
+                    inner.preedit_active.set(false);
+                }
+            });
+            *inner.unmap_id.borrow_mut() = Some(id);
+        }
         {
             let focus_ctrl = gtk4::EventControllerFocus::new();
             let weak_inner = Rc::downgrade(&inner);
@@ -594,6 +633,7 @@ impl InlineCodeBlockEditor {
                 let Some(inner) = weak_inner.upgrade() else {
                     return;
                 };
+                inner.preedit_active.set(false);
                 if !inner.editing.get() {
                     return;
                 }
@@ -672,6 +712,26 @@ impl InlineCodeBlockEditor {
 
     pub fn current_code(&self) -> String {
         self.inner.card.code_text()
+    }
+
+    pub fn selection_char_offsets(&self) -> (usize, usize) {
+        let buf = self.inner.card.buffer();
+        let ins = buf.iter_at_mark(&buf.get_insert()).offset().max(0) as usize;
+        let bound = buf.iter_at_mark(&buf.selection_bound()).offset().max(0) as usize;
+        (ins, bound)
+    }
+
+    pub fn last_line_char_offset(&self) -> i32 {
+        let buf = self.inner.card.buffer();
+        let last_line = (buf.line_count() - 1).max(0);
+        buf.iter_at_line(last_line)
+            .map(|mut it| {
+                if !it.ends_line() {
+                    let _ = it.forward_to_line_end();
+                }
+                it.offset()
+            })
+            .unwrap_or_else(|| buf.char_count())
     }
 
     /// 激活卡片内原位直接编辑，重置本地撤销栈并将光标精确落到指定字符偏移。
@@ -935,6 +995,9 @@ impl InlineCodeBlockEditor {
             self.inner.card.buffer().disconnect(id);
         }
         if let Some(id) = self.inner.preedit_changed_id.borrow_mut().take() {
+            self.inner.card.text_view().disconnect(id);
+        }
+        if let Some(id) = self.inner.unmap_id.borrow_mut().take() {
             self.inner.card.text_view().disconnect(id);
         }
         for (weak_w, ctrl) in self.inner.controllers.borrow_mut().drain(..) {

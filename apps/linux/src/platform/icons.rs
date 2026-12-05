@@ -126,6 +126,126 @@ pub fn create_bottom_panel_toggle(tooltip: &str) -> gtk4::ToggleButton {
     button
 }
 
+fn draw_source_mode_icon(snapshot: &gdk::Snapshot, width: f64, height: f64, fg: gdk::RGBA) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let Some(snapshot) = snapshot.downcast_ref::<gtk4::Snapshot>() else {
+        return;
+    };
+    let cr = snapshot.append_cairo(&graphene::Rect::new(0.0, 0.0, width as f32, height as f32));
+    let _ = cr.save();
+    cr.scale(width / 16.0, height / 16.0);
+    cr.set_source_rgba(
+        f64::from(fg.red()),
+        f64::from(fg.green()),
+        f64::from(fg.blue()),
+        f64::from(fg.alpha()),
+    );
+    cr.set_line_width(1.7);
+    cr.set_line_cap(gtk4::cairo::LineCap::Round);
+    cr.set_line_join(gtk4::cairo::LineJoin::Round);
+
+    // 左尖括号 `<`
+    cr.move_to(5.2, 4.2);
+    cr.line_to(1.6, 8.0);
+    cr.line_to(5.2, 11.8);
+    let _ = cr.stroke();
+
+    // 右尖括号 `>`
+    cr.move_to(10.8, 4.2);
+    cr.line_to(14.4, 8.0);
+    cr.line_to(10.8, 11.8);
+    let _ = cr.stroke();
+
+    // 中间斜杠 `/`
+    cr.move_to(9.4, 3.0);
+    cr.line_to(6.6, 13.0);
+    let _ = cr.stroke();
+
+    let _ = cr.restore();
+}
+
+mod source_icon_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct SourceModeSymbolicIcon;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for SourceModeSymbolicIcon {
+        const NAME: &'static str = "HortusSourceModeSymbolicIcon";
+        type Type = super::SourceModeSymbolicIcon;
+        type Interfaces = (gdk::Paintable, gtk4::SymbolicPaintable);
+    }
+
+    impl ObjectImpl for SourceModeSymbolicIcon {}
+
+    impl PaintableImpl for SourceModeSymbolicIcon {
+        fn flags(&self) -> gdk::PaintableFlags {
+            gdk::PaintableFlags::STATIC_SIZE
+        }
+
+        fn intrinsic_width(&self) -> i32 {
+            ICON_SIZE
+        }
+
+        fn intrinsic_height(&self) -> i32 {
+            ICON_SIZE
+        }
+
+        fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+            draw_source_mode_icon(snapshot, width, height, gdk::RGBA::BLACK);
+        }
+    }
+
+    impl SymbolicPaintableImpl for SourceModeSymbolicIcon {
+        fn snapshot_symbolic(
+            &self,
+            snapshot: &gdk::Snapshot,
+            width: f64,
+            height: f64,
+            colors: &[gdk::RGBA],
+        ) {
+            let fg = colors.first().copied().unwrap_or(gdk::RGBA::BLACK);
+            draw_source_mode_icon(snapshot, width, height, fg);
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct SourceModeSymbolicIcon(ObjectSubclass<source_icon_imp::SourceModeSymbolicIcon>)
+        @implements gdk::Paintable, gtk4::SymbolicPaintable;
+}
+
+impl Default for SourceModeSymbolicIcon {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SourceModeSymbolicIcon {
+    pub fn new() -> Self {
+        glib::Object::new()
+    }
+}
+
+/// 创建编辑态顶栏“源码模式”切换按钮（原生 `</>` 矢量符号，绑定 `win.toggle-source-mode`）。
+pub fn create_source_mode_toggle(tooltip: &str) -> gtk4::ToggleButton {
+    let paintable = SourceModeSymbolicIcon::new();
+    let image = gtk4::Image::from_paintable(Some(&paintable));
+    image.set_pixel_size(ICON_SIZE);
+    let button = gtk4::ToggleButton::builder()
+        .child(&image)
+        .tooltip_text(tooltip)
+        .action_name("win.toggle-source-mode")
+        .visible(false)
+        .build();
+    button.add_css_class("flat");
+    button.add_css_class("image-button");
+    button
+}
+
 /// 表格可视化编辑器操作条与菜单专属 16×16 原生 `SymbolicPaintable` 符号种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableIconKind {

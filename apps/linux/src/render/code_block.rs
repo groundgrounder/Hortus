@@ -289,15 +289,13 @@ pub fn apply_code_plain_only(buffer: &gtk4::TextBuffer) {
     buffer.apply_tag_by_name("syn_plain", &full_start, &full_end);
 }
 
-/// 阅读态与编辑态共享原生代码块卡片句柄：保留只读 `GtkTextView` 交互、`FindBar` 查找、编辑按钮挂载与主题实时刷新。
+/// 阅读态与编辑态共享原生代码块卡片句柄：保留 `GtkTextView` 交互、`FindBar` 查找与主题实时刷新。
 #[derive(Clone)]
 pub struct CodeBlockCard {
     root: gtk4::Widget,
     text_view: gtk4::TextView,
     buffer: gtk4::TextBuffer,
     tools_box: gtk4::Box,
-    copy_btn: gtk4::Button,
-    has_header: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     hscroll: gtk4::ScrolledWindow,
     language: Option<String>,
@@ -342,21 +340,6 @@ impl CodeBlockCard {
     /// 原地重刷全部词法高亮标签（不干扰缓冲区原生撤销栈）。
     pub fn rehighlight(&self) {
         apply_code_syntax_highlighting(&self.buffer, self.language.as_deref());
-    }
-
-    /// 在右上角工具区（有语言顶栏时位于复制按钮左侧，无顶栏时置于轻量悬浮胶囊内）前置附加动作按钮（如编辑态“编辑源码”铅笔钮）。
-    pub fn prepend_action_button(&self, btn: &gtk4::Button) {
-        btn.add_css_class("flat");
-        btn.add_css_class("hortus-code-copy-btn");
-        btn.set_focus_on_click(false);
-        btn.set_valign(gtk4::Align::Center);
-        if !self.has_header {
-            self.copy_btn.remove_css_class("hortus-code-copy-floating");
-            self.copy_btn.set_valign(gtk4::Align::Center);
-            self.tools_box.add_css_class("hortus-code-tools-floating");
-            self.text_view.set_right_margin(72);
-        }
-        self.tools_box.prepend(btn);
     }
 
     /// 原地同步代码卡片语法高亮与查找高亮配色（无控件重建、无引用循环）。
@@ -447,21 +430,10 @@ pub fn build_code_block_card(
     )
 }
 
-/// 构造编辑态原位可编辑代码块卡片：保留完全一致的视觉外壳、顶栏与语法高亮，
-/// 仅在顶栏语言区支持双击展开原始围栏 Markdown，代码正文区保留双击选词与单击原位编辑。
-pub fn build_editable_code_block_card(
-    code: &str,
-    language: Option<String>,
-    on_open_source: Rc<dyn Fn()>,
-) -> CodeBlockCard {
-    build_code_block_card_inner(
-        code,
-        language,
-        0,
-        0,
-        Some(Rc::new(move |_, _| on_open_source())),
-        false,
-    )
+/// 构造编辑态原位可编辑代码块卡片：保留完全一致的视觉外壳、顶栏复制按钮与语法高亮，
+/// 不再挂顶栏语言双击退源码（需要编辑原始围栏语法时统一用源码模式 `Ctrl+/`）。
+pub fn build_editable_code_block_card(code: &str, language: Option<String>) -> CodeBlockCard {
+    build_code_block_card_inner(code, language, 0, 0, None, false)
 }
 
 fn build_code_block_card_inner(
@@ -573,8 +545,6 @@ fn build_code_block_card_inner(
         text_view,
         buffer,
         tools_box,
-        copy_btn,
-        has_header,
         hscroll,
         language: language.filter(|l| !l.trim().is_empty()),
     }

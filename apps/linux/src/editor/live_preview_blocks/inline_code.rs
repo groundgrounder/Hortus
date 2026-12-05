@@ -61,19 +61,33 @@ impl LivePreviewBlocksController {
 
         let target = {
             let st = inner.state.borrow();
+            let same_kind_ordinal = st
+                .blocks
+                .iter()
+                .filter(|b| b.kind == EditBlockKind::CodeBlock)
+                .position(|b| b.id == block_id)
+                .unwrap_or(0);
             st.blocks
                 .iter()
                 .find(|b| b.id == block_id && b.kind == EditBlockKind::CodeBlock)
                 .and_then(|b| {
-                    b.code_editor
-                        .clone()
-                        .map(|ed| (b.first_line, b.last_line, ed))
+                    b.code_editor.clone().map(|ed| {
+                        (
+                            b.first_line,
+                            b.last_line,
+                            b.fingerprint,
+                            same_kind_ordinal,
+                            ed,
+                        )
+                    })
                 })
         };
-        let Some((first_line, last_line, editor)) = target else {
+        let Some((first_line, last_line, source_fingerprint, same_kind_ordinal, editor)) = target
+        else {
             return;
         };
-        let Some((_, _, raw_slice)) = Self::read_buffer_line_slice(&buffer, first_line, last_line)
+        let Some((start_iter, _, raw_slice)) =
+            Self::read_buffer_line_slice(&buffer, first_line, last_line)
         else {
             return;
         };
@@ -81,6 +95,7 @@ impl LivePreviewBlocksController {
             return;
         };
         let synced_body = editor.current_code();
+        let anchor_mark = buffer.create_mark(None, &start_iter, true);
 
         {
             let mut st = inner.state.borrow_mut();
@@ -95,6 +110,9 @@ impl LivePreviewBlocksController {
                 block_id,
                 first_line,
                 last_line,
+                anchor_mark,
+                source_fingerprint,
+                same_kind_ordinal,
                 model,
                 synced_body,
                 pending_idle_sync: false,
@@ -233,6 +251,51 @@ impl LivePreviewBlocksController {
         ed.current_code() != synced
     }
 
+    pub(super) fn close_code_editor_to_source_cursor(
+        inner: &Rc<LivePreviewBlocksInner>,
+    ) -> Option<(usize, usize)> {
+        let sel_in_body = {
+            let st = inner.state.borrow();
+            let sess = st.code_session.as_ref()?;
+            st.blocks
+                .iter()
+                .find(|b| b.id == sess.block_id)
+                .and_then(|b| b.code_editor.as_ref())
+                .map(InlineCodeBlockEditor::selection_char_offsets)
+        };
+        let Some((ins_off, bound_off)) = sel_in_body else {
+            Self::close_code_editor_inner(inner, true, false);
+            return None;
+        };
+
+        Self::writeback_active_code_if_changed(inner);
+
+        let mapped_outer = {
+            let st = inner.state.borrow();
+            let buffer = inner.buffer.upgrade();
+            match (st.code_session.as_ref(), buffer) {
+                (Some(sess), Some(buf)) => {
+                    let block_start_char = buf
+                        .iter_at_line(sess.first_line as i32)
+                        .map(|it| it.offset().max(0) as usize)
+                        .unwrap_or(0);
+                    let total_chars = buf.char_count().max(0) as usize;
+                    let outer_ins = (block_start_char
+                        + sess.model.body_char_offset_to_source_offset(ins_off))
+                    .min(total_chars);
+                    let outer_bound = (block_start_char
+                        + sess.model.body_char_offset_to_source_offset(bound_off))
+                    .min(total_chars);
+                    Some((outer_ins, outer_bound))
+                }
+                _ => None,
+            }
+        };
+
+        Self::close_code_editor_inner(inner, false, false);
+        mapped_outer
+    }
+
     pub(super) fn close_code_editor_inner(
         inner: &Rc<LivePreviewBlocksInner>,
         commit_draft: bool,
@@ -247,7 +310,7 @@ impl LivePreviewBlocksController {
             Self::writeback_active_code_if_changed(inner);
         }
 
-        let editor_and_synced = {
+        let (editor_and_synced, anchor_mark) = {
             let mut st = inner.state.borrow_mut();
             if let Some(src) = st.code_focus_out_source.take() {
                 src.remove();
@@ -256,14 +319,19 @@ impl LivePreviewBlocksController {
                 src.remove();
             }
             let sess = st.code_session.take();
-            sess.and_then(|s| {
+            let mark = sess.as_ref().map(|s| s.anchor_mark.clone());
+            let ed_info = sess.and_then(|s| {
                 st.blocks
                     .iter()
                     .find(|b| b.id == s.block_id)
                     .and_then(|b| b.code_editor.clone())
                     .map(|ed| (ed, s.synced_body))
-            })
+            });
+            (ed_info, mark)
         };
+        if let (Some(mark), Some(buf)) = (anchor_mark, inner.buffer.upgrade()) {
+            super::delete_mark_if_valid(&buf, &mark);
+        }
 
         if let Some((ed, synced_body)) = editor_and_synced {
             ed.deactivate();

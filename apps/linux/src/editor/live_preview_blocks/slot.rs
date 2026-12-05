@@ -5,6 +5,7 @@
 //! 编辑态块级卡片的精确锁宽容器 `LiveBlockSlot` 及其垂直滚轮透传。
 
 use super::MIN_COLUMN_WIDTH_PX;
+use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -136,6 +137,7 @@ impl LiveBlockSlot {
         let w: gtk4::Widget = child.clone().upcast();
         w.set_parent(&obj);
         *obj.imp().child.borrow_mut() = Some(w);
+        install_slot_pointer_barrier(&obj);
         install_slot_scroll_passthrough(&obj);
         obj
     }
@@ -170,6 +172,8 @@ impl LiveBlockSlot {
         let clamped = width.max(MIN_COLUMN_WIDTH_PX);
         if self.imp().target_width.get() != clamped {
             self.imp().target_width.set(clamped);
+            #[cfg(test)]
+            crate::platform::viewport::note_slot_queue_resize();
             self.queue_resize();
             true
         } else {
@@ -190,6 +194,8 @@ impl LiveBlockSlot {
             imp.target_width.set(next_w);
             imp.max_viewport_width.set(next_vw);
             imp.max_viewport_height.set(next_vh);
+            #[cfg(test)]
+            crate::platform::viewport::note_slot_queue_resize();
             self.queue_resize();
             true
         } else {
@@ -219,6 +225,24 @@ impl LiveBlockSlot {
         self.imp().full_height.set(full_h);
         full_h
     }
+}
+
+/// 在 `LiveBlockSlot` 冒泡阶段截断指针/触摸事件，防止代码块、表格、Mermaid 与嵌入卡片内的点击、
+/// 双击、拖选或边框点击冒泡至外层 `edit_view` 内置 `GtkGestureDrag` 抢焦或展开原始源码；
+/// 显式放行 `Scroll` 与键盘事件，保证滚轮透传、卡片内横向滚动、双击选词与拖选均原生可用。
+fn install_slot_pointer_barrier(slot: &LiveBlockSlot) {
+    let legacy = gtk4::EventControllerLegacy::new();
+    legacy.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+    legacy.connect_event(|_, event| match event.event_type() {
+        gdk::EventType::ButtonPress
+        | gdk::EventType::ButtonRelease
+        | gdk::EventType::MotionNotify
+        | gdk::EventType::TouchBegin
+        | gdk::EventType::TouchUpdate
+        | gdk::EventType::TouchEnd => glib::Propagation::Stop,
+        _ => glib::Propagation::Proceed,
+    });
+    slot.add_controller(legacy);
 }
 
 /// 兜底将无内层滚动容器的块卡片（图片、错误降级卡片等）上的垂直滚轮平滑透传给外层 `edit_scrolled`。

@@ -60,6 +60,7 @@ pub struct OpenNoteTab {
     pub headings: Vec<HeadingItem>,
     pub session: Option<Arc<DocumentSession>>,
     pub editing: bool,
+    pub source_mode: bool,
     pub source_loaded: bool,
     pub reading_loaded: bool,
     pub pending_heading: Option<String>,

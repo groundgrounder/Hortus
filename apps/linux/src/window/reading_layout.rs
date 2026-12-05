@@ -431,7 +431,7 @@ impl WindowInner {
                         (old_reading, old_diagrams),
                     )
                 };
-                if edit_rev_matches {
+                if edit_rev_matches && live_preview.is_enabled() {
                     live_preview
                         .set_inline_math(std::mem::take(&mut edit_blocks_payload.inline_math));
                     live_blocks.apply_prepared_blocks(edit_blocks_payload);
@@ -674,13 +674,20 @@ impl WindowInner {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastNoNoteOpen));
             return;
         };
-        let active_inline_blocks = {
+        let (active_inline_blocks, active_lp) = {
             let st = self.state.borrow();
             st.tabs
                 .get(&path)
-                .filter(|t| t.editing && t.live_preview_blocks.is_inline_editing())
-                .map(|t| t.live_preview_blocks.clone())
+                .map(|t| {
+                    let blk = (t.editing && t.live_preview_blocks.is_inline_editing())
+                        .then(|| t.live_preview_blocks.clone());
+                    (blk, Some(t.live_preview.clone()))
+                })
+                .unwrap_or((None, None))
         };
+        if let Some(lp) = active_lp {
+            lp.reset_preedit();
+        }
         if let Some(blk) = active_inline_blocks {
             blk.commit_and_close_inline_editors(false);
         }

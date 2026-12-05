@@ -400,8 +400,8 @@ fn live_preview_blocks_02_cursor_click_edit_and_findbar_expand_and_refold() {
             assert!(after_leave.iter().all(|s| s.folded && s.mounted));
             assert_eq!(count_visible_slot_children(&h.view), 4);
 
-            // 2. 点击公式块“编辑源码”按钮：光标自动跳入块内并立即展开源码
-            assert!(h.blocks.click_block_edit_button(1));
+            // 2. 触发公式块进入源码：光标自动跳入块内并立即展开源码
+            assert!(h.blocks.enter_block_source_by_index(1));
             pump_gtk(40);
             let after_click = h.blocks.debug_snapshots();
             let cursor_line = h.buffer.iter_at_mark(&h.buffer.get_insert()).line().max(0) as usize;
@@ -521,7 +521,7 @@ fn live_preview_blocks_04_fold_unfold_and_recompute_preserve_native_undo_stack()
             let snaps = h.blocks.debug_snapshots();
             h.place_cursor_on_line(snaps[0].first_line);
             h.place_cursor_on_line(0);
-            assert!(h.blocks.click_block_edit_button(1));
+            assert!(h.blocks.enter_block_source_by_index(1));
             pump_gtk(30);
             h.place_cursor_on_line(0);
             h.prepare_and_apply_bg(false);
@@ -919,8 +919,8 @@ fn live_preview_blocks_09_fenced_code_block_cards_lifecycle_theme_and_exemptions
             pump_gtk(20);
             assert!(h.buffer.can_undo());
 
-            // 1. 点击编辑按钮展开第 0 个代码块源码，移出后自动复折
-            assert!(h.blocks.click_block_edit_button(0));
+            // 1. 触发第 0 个代码块展开源码，移出后自动复折
+            assert!(h.blocks.enter_block_source_by_index(0));
             pump_gtk(40);
             let after_btn = h.blocks.debug_snapshots();
             assert!(!after_btn[0].folded && !after_btn[0].mounted);
@@ -1203,8 +1203,8 @@ fn live_preview_blocks_10_standalone_embed_cards_lifecycle_theme_resize_and_zero
                 "apply_theme must refresh embedded note TextTagTable colors"
             );
 
-            // 3. 点击编辑按钮、光标移入、FindBar 命中与 Ctrl+A 展开复折
-            assert!(blocks.click_block_edit_button(1));
+            // 3. 触发块进入源码、光标移入、FindBar 命中与 Ctrl+A 展开复折
+            assert!(blocks.enter_block_source_by_index(1));
             pump_gtk(40);
             assert!(!blocks.debug_snapshots()[1].folded);
             assert!(blocks.debug_snapshots()[2].folded && blocks.debug_snapshots()[3].folded);
@@ -1618,8 +1618,8 @@ fn live_preview_blocks_12_frontmatter_collapse_expand_edit_undo_findbar_and_zero
             assert_eq!(raw, md);
             assert!(!raw.contains('\u{fffc}'));
 
-            // 4. 点击右侧编辑按钮立即展开为原始 YAML 源码，光标落入 Frontmatter 区间
-            assert!(h.blocks.click_block_edit_button(0));
+            // 4. 触发 Frontmatter 展开为原始 YAML 源码，光标落入 Frontmatter 区间
+            assert!(h.blocks.enter_block_source_by_index(0));
             pump_gtk(40);
             let after_click = h.blocks.debug_snapshots();
             assert!(!after_click[0].folded && !after_click[0].mounted);

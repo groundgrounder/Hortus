@@ -15,7 +15,9 @@ use crate::editor::live_preview_math::{
     inline_math_for_line, measure_dollar_and_baseline, quantize_math_extra_px,
     remove_pooled_math_tags_on_range, shift_inline_math_for_delete, shift_inline_math_for_insert,
 };
-use crate::editor::live_preview_overlay::draw_live_preview_overlay;
+use crate::editor::live_preview_overlay::{
+    CachedOverlayGeometry, draw_live_preview_overlay_cached, sample_live_preview_overlay_cache,
+};
 use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
 use crate::platform::style::shift_applied_runs_for_delete;
 use crate::platform::typography::{
@@ -99,11 +101,21 @@ pub enum LivePreviewBlockEvent {
 }
 
 type BlockEventCallback = Rc<dyn Fn(LivePreviewBlockEvent)>;
+type PreeditListener = Rc<dyn Fn(bool)>;
 type PrefixWidthCache = HashMap<(String, Option<(usize, usize)>, Option<(usize, usize, i32)>), i32>;
 
 struct LivePreviewState {
     enabled: bool,
     preedit_active: bool,
+    preedit_gen: u64,
+    preedit_line_range: Option<(usize, usize)>,
+    preedit_sync_source: Option<glib::SourceId>,
+    pending_deferred_runs: bool,
+    pending_deferred_inline_math: bool,
+    pending_deferred_refold: bool,
+    preedit_listeners: Vec<PreeditListener>,
+    overlay_cache: CachedOverlayGeometry,
+    overlay_resample_source: Option<glib::SourceId>,
     runs: Vec<(usize, usize, u32)>,
     inline_math: Vec<EditInlineMathItem>,
     known_char_count: usize,
@@ -129,6 +141,15 @@ impl Default for LivePreviewState {
         Self {
             enabled: false,
             preedit_active: false,
+            preedit_gen: 0,
+            preedit_line_range: None,
+            preedit_sync_source: None,
+            pending_deferred_runs: false,
+            pending_deferred_inline_math: false,
+            pending_deferred_refold: false,
+            preedit_listeners: Vec::new(),
+            overlay_cache: CachedOverlayGeometry::default(),
+            overlay_resample_source: None,
             runs: Vec::new(),
             inline_math: Vec::new(),
             known_char_count: 0,
@@ -156,6 +177,7 @@ struct LivePreviewHandlers {
     buffer_handlers: Vec<(glib::WeakRef<gtk4::TextBuffer>, glib::SignalHandlerId)>,
     view_handlers: Vec<(glib::WeakRef<gtk4::TextView>, glib::SignalHandlerId)>,
     vadj_handlers: Vec<(glib::WeakRef<gtk4::Adjustment>, glib::SignalHandlerId)>,
+    focus_ctrl: Option<(glib::WeakRef<gtk4::TextView>, gtk4::EventControllerFocus)>,
 }
 
 impl LivePreviewHandlers {
@@ -174,6 +196,11 @@ impl LivePreviewHandlers {
             if let Some(obj) = weak.upgrade() {
                 obj.disconnect(id);
             }
+        }
+        if let Some((weak_v, ctrl)) = self.focus_ctrl.take()
+            && let Some(v) = weak_v.upgrade()
+        {
+            v.remove_controller(&ctrl);
         }
     }
 }
@@ -194,11 +221,26 @@ struct LivePreviewInner {
     state: RefCell<LivePreviewState>,
     handlers: RefCell<LivePreviewHandlers>,
     reentrant_guard: Cell<bool>,
+    #[cfg(test)]
+    in_preedit_callback: Cell<bool>,
+    #[cfg(test)]
+    preedit_sync_reentrant_ops: Cell<usize>,
 }
 
 impl Drop for LivePreviewInner {
     fn drop(&mut self) {
         self.handlers.borrow_mut().disconnect_all();
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(src) = st.preedit_sync_source.take() {
+                src.remove();
+            }
+            if let Some(src) = st.overlay_resample_source.take() {
+                src.remove();
+            }
+            st.preedit_listeners.clear();
+            st.overlay_cache.clear();
+        }
         if let Some(area) = self.overlay_area.upgrade() {
             area.unset_draw_func();
         }
@@ -343,6 +385,10 @@ impl LivePreviewController {
                 state: RefCell::new(LivePreviewState::default()),
                 handlers: RefCell::new(LivePreviewHandlers::default()),
                 reentrant_guard: Cell::new(false),
+                #[cfg(test)]
+                in_preedit_callback: Cell::new(false),
+                #[cfg(test)]
+                preedit_sync_reentrant_ops: Cell::new(0),
             }),
         }
     }
@@ -479,7 +525,8 @@ impl LivePreviewController {
             handlers.buffer_handlers.push((buffer.downgrade(), id));
         }
 
-        // 5. preedit-changed：fcitx5 输入法组合态期间保持光标行展开并暂停隐藏切换
+        // 5. preedit-changed（F-IME1/2）：信号回调内禁止同步改标签或强验布局，仅轻量记录状态并合并投递 idle；
+        //    同时在 focus-out 与 unmap 强制归零 preedit_active，绝不永久滞留。
         {
             let weak = Rc::downgrade(&self.inner);
             let id = view.connect_preedit_changed(move |_, preedit| {
@@ -487,6 +534,26 @@ impl LivePreviewController {
                 Self::set_preedit_active_inner(&inner, !preedit.is_empty());
             });
             handlers.view_handlers.push((view.downgrade(), id));
+        }
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = view.connect_unmap(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    Self::force_reset_preedit_inner(&inner);
+                }
+            });
+            handlers.view_handlers.push((view.downgrade(), id));
+        }
+        {
+            let focus = gtk4::EventControllerFocus::new();
+            let weak = Rc::downgrade(&self.inner);
+            focus.connect_leave(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    Self::force_reset_preedit_inner(&inner);
+                }
+            });
+            view.add_controller(focus.clone());
+            handlers.focus_ctrl = Some((view.downgrade(), focus));
         }
 
         // 6. 窗口映射或缩放改变编辑列宽留白时重绘覆盖层并按需同步真实 Pango 列表缩进与行内公式槽宽
@@ -541,13 +608,16 @@ impl LivePreviewController {
             handlers.view_handlers.push((view.downgrade(), id));
         }
 
-        // 7. 垂直滚动 / 视口尺寸变化时重绘覆盖层
+        // 7. 垂直滚动 / 视口尺寸变化时先用缓存重绘当前帧，并在空闲周期增量重采样过扫描窗口
         let vadj = scrolled.vadjustment();
         {
             let weak = Rc::downgrade(&self.inner);
             let id = vadj.connect_value_changed(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    Self::queue_draw_inner(&inner);
+                    if let Some(area) = inner.overlay_area.upgrade() {
+                        area.queue_draw();
+                    }
+                    Self::schedule_overlay_resample_inner(&inner);
                 }
             });
             handlers.vadj_handlers.push((vadj.downgrade(), id));
@@ -556,19 +626,18 @@ impl LivePreviewController {
             let weak = Rc::downgrade(&self.inner);
             let id = vadj.connect_changed(move |_| {
                 if let Some(inner) = weak.upgrade() {
-                    Self::queue_draw_inner(&inner);
+                    Self::schedule_overlay_resample_inner(&inner);
                 }
             });
             handlers.vadj_handlers.push((vadj.downgrade(), id));
         }
 
-        // 8. 覆盖层绘制函数（仅捕获 Weak，绝不形成循环引用）
+        // 8. 覆盖层绘制函数（F-IME3）：Paint/Snapshot 阶段严格只读缓存几何，零调用 line_at_y/line_yrange/iter_location/cursor_locations
         {
             let weak = Rc::downgrade(&self.inner);
             overlay_area.set_draw_func(move |area, cr, width, height| {
                 let Some(inner) = weak.upgrade() else { return };
-                let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade())
-                else {
+                let Some(view) = inner.view.upgrade() else {
                     return;
                 };
                 let Ok(st) = inner.state.try_borrow() else {
@@ -577,19 +646,7 @@ impl LivePreviewController {
                 if !st.enabled {
                     return;
                 }
-                draw_live_preview_overlay(
-                    area,
-                    cr,
-                    width,
-                    height,
-                    &view,
-                    &buffer,
-                    &st.runs,
-                    &st.inline_math,
-                    st.active_lines,
-                    st.find_exposed,
-                    &st.owned_block_ranges,
-                );
+                draw_live_preview_overlay_cached(area, cr, width, height, &view, &st.overlay_cache);
             });
         }
     }
@@ -607,31 +664,44 @@ impl LivePreviewController {
         if !changed {
             return;
         }
+        // 切入/退出源码模式时强制归零 preedit_active，防止组合态滞留
+        Self::clear_preedit_flag_now(&self.inner);
         if !enabled {
-            if let Some(buffer) = self.inner.buffer.upgrade() {
-                Self::clear_all_live_tags(&self.inner, &buffer);
-            }
-            let preedit = {
+            {
                 let mut st = self.inner.state.borrow_mut();
                 st.active_lines = None;
                 st.find_exposed = None;
                 st.folded_any = false;
                 st.owned_block_ranges.clear();
-                st.preedit_active
-            };
+                st.pending_deferred_runs = false;
+                st.pending_deferred_inline_math = false;
+                st.pending_deferred_refold = false;
+                st.overlay_cache.clear();
+                if let Some(src) = st.overlay_resample_source.take() {
+                    src.remove();
+                }
+            }
+            // P-02：先通知块控制器提交并关闭活动内层编辑器、把光标/选区换算落位到外层 edit_buffer 并归还焦点、
+            // 卸载全部 slot 与作废旧块池，再全缓冲清理所有 Live Preview 标签，杜绝焦点悬空与标签重贴。
             Self::emit_block_event(
                 &self.inner,
                 LivePreviewBlockEvent::SyncVisibility {
                     enabled: false,
-                    preedit_active: preedit,
+                    preedit_active: false,
                     active_lines: None,
                     find_exposed: None,
                 },
             );
+            if let Some(buffer) = self.inner.buffer.upgrade() {
+                Self::clear_all_live_tags(&self.inner, &buffer);
+            }
+            if let Some(area) = self.inner.overlay_area.upgrade() {
+                area.queue_draw();
+            }
         } else {
             Self::refold_all_non_active(&self.inner);
+            Self::queue_draw_inner(&self.inner);
         }
-        Self::queue_draw_inner(&self.inner);
     }
 
     pub fn set_owned_block_ranges(&self, ranges: Vec<(usize, usize)>) {
@@ -640,6 +710,14 @@ impl LivePreviewController {
 
     pub fn set_block_event_callback(&self, cb: Option<BlockEventCallback>) {
         self.inner.state.borrow_mut().block_event_cb = cb;
+    }
+
+    pub fn add_preedit_listener(&self, listener: PreeditListener) {
+        self.inner
+            .state
+            .borrow_mut()
+            .preedit_listeners
+            .push(listener);
     }
 
     pub fn snapshot_visibility(&self) -> VisibilitySnapshot {
@@ -652,9 +730,17 @@ impl LivePreviewController {
         )
     }
 
-    #[cfg(test)]
     pub fn is_enabled(&self) -> bool {
         self.inner.state.borrow().enabled
+    }
+
+    pub fn is_preedit_active(&self) -> bool {
+        self.inner.state.borrow().preedit_active
+    }
+
+    /// 在失焦、`unmap`、切标签或切模式时强制归零组合态并合并补刷暂缓的样式/块同步。
+    pub fn reset_preedit(&self) {
+        Self::force_reset_preedit_inner(&self.inner);
     }
 
     /// 供单元测试模拟输入法组合态（与 `preedit-changed` 行为完全一致）。
@@ -663,13 +749,28 @@ impl LivePreviewController {
         Self::set_preedit_active_inner(&self.inner, active);
     }
 
+    #[cfg(test)]
+    pub fn preedit_sync_reentrant_ops(&self) -> usize {
+        self.inner.preedit_sync_reentrant_ops.get()
+    }
+
+    #[cfg(test)]
+    pub fn reset_preedit_sync_reentrant_ops(&self) {
+        self.inner.preedit_sync_reentrant_ops.set(0);
+    }
+
+    #[cfg(test)]
+    pub fn resample_overlay_now_for_test(&self) {
+        Self::rebuild_overlay_cache_inner(&self.inner);
+    }
+
     /// 在 `apply_source_styles_diff_timed` 完成后更新样式缓存并增量刷新受影响的非活动行。
     pub fn set_runs(&self, new_runs: &[(usize, usize, u32)]) {
         let Some(buffer) = self.inner.buffer.upgrade() else {
             return;
         };
         let total_chars = buffer.char_count().max(0) as usize;
-        let (enabled, was_folded, dirty_char_span) = {
+        let (enabled, preedit, was_folded, dirty_char_span) = {
             let mut st = self.inner.state.borrow_mut();
             st.known_char_count = total_chars;
             let dirty = if !st.folded_any {
@@ -679,10 +780,17 @@ impl LivePreviewController {
             };
             st.runs.clear();
             st.runs.extend_from_slice(new_runs);
-            (st.enabled, st.folded_any, dirty)
+            if st.enabled && st.preedit_active {
+                st.pending_deferred_runs = true;
+            }
+            (st.enabled, st.preedit_active, st.folded_any, dirty)
         };
         if !enabled {
             sync_first_line_no_top_pad(&buffer);
+            return;
+        }
+        if preedit {
+            // F-IME2：组合态活跃期间暂缓对缓冲标签的破坏性改写，待组合结束合并补刷一次
             return;
         }
         sync_first_line_no_top_pad(&buffer);
@@ -713,7 +821,7 @@ impl LivePreviewController {
             return;
         };
         let total_chars = buffer.char_count().max(0) as usize;
-        let (enabled, was_folded, dirty_char_span) = {
+        let (enabled, preedit, was_folded, dirty_char_span) = {
             let mut st = self.inner.state.borrow_mut();
             let dirty = diff_inline_math_char_span(&st.inline_math, &new_items);
             if dirty.is_none() {
@@ -721,9 +829,12 @@ impl LivePreviewController {
             }
             st.inline_math = new_items;
             st.max_cached_math_w = 0;
-            (st.enabled, st.folded_any, dirty)
+            if st.enabled && st.preedit_active {
+                st.pending_deferred_inline_math = true;
+            }
+            (st.enabled, st.preedit_active, st.folded_any, dirty)
         };
-        if !enabled || !was_folded {
+        if !enabled || !was_folded || preedit {
             return;
         }
         if let Some((dirty_start, dirty_end)) = dirty_char_span {
@@ -994,6 +1105,19 @@ impl LivePreviewController {
         self.inner.live_task_checked_spacing.set(None);
         self.inner.live_math_fallback.set(None);
         let mut st = self.inner.state.borrow_mut();
+        if let Some(src) = st.preedit_sync_source.take() {
+            src.remove();
+        }
+        if let Some(src) = st.overlay_resample_source.take() {
+            src.remove();
+        }
+        st.preedit_active = false;
+        st.preedit_line_range = None;
+        st.pending_deferred_runs = false;
+        st.pending_deferred_inline_math = false;
+        st.pending_deferred_refold = false;
+        st.preedit_listeners.clear();
+        st.overlay_cache.clear();
         st.runs.clear();
         st.inline_math.clear();
         st.active_lines = None;
@@ -1022,77 +1146,260 @@ impl LivePreviewController {
         Rc::strong_count(&self.inner)
     }
 
-    fn queue_draw_inner(inner: &Rc<LivePreviewInner>) {
-        if let Some(area) = inner.overlay_area.upgrade() {
-            area.queue_draw();
+    fn note_preedit_reentrant_op(inner: &LivePreviewInner) {
+        #[cfg(test)]
+        if inner.in_preedit_callback.get() {
+            inner
+                .preedit_sync_reentrant_ops
+                .set(inner.preedit_sync_reentrant_ops.get().saturating_add(1));
         }
+        #[cfg(not(test))]
+        let _ = inner;
+    }
+
+    fn queue_draw_inner(inner: &Rc<LivePreviewInner>) {
+        Self::schedule_overlay_resample_inner(inner);
+    }
+
+    fn schedule_overlay_resample_inner(inner: &Rc<LivePreviewInner>) {
+        {
+            let st = inner.state.borrow();
+            if st.overlay_resample_source.is_some() || st.preedit_active {
+                return;
+            }
+        }
+        let weak = Rc::downgrade(inner);
+        let src = glib::idle_add_local_once(move || {
+            let Some(inner) = weak.upgrade() else { return };
+            inner.state.borrow_mut().overlay_resample_source = None;
+            if inner.state.borrow().preedit_active {
+                return;
+            }
+            Self::rebuild_overlay_cache_inner(&inner);
+            if let Some(area) = inner.overlay_area.upgrade() {
+                area.queue_draw();
+            }
+        });
+        inner.state.borrow_mut().overlay_resample_source = Some(src);
+    }
+
+    fn rebuild_overlay_cache_inner(inner: &Rc<LivePreviewInner>) {
+        Self::note_preedit_reentrant_op(inner);
+        let (Some(view), Some(buffer)) = (inner.view.upgrade(), inner.buffer.upgrade()) else {
+            return;
+        };
+        let mut st = inner.state.borrow_mut();
+        if !st.enabled {
+            st.overlay_cache.clear();
+            return;
+        }
+        let LivePreviewState {
+            ref mut overlay_cache,
+            ref runs,
+            ref inline_math,
+            active_lines,
+            find_exposed,
+            ref owned_block_ranges,
+            ..
+        } = *st;
+        sample_live_preview_overlay_cache(
+            overlay_cache,
+            &view,
+            &buffer,
+            runs,
+            inline_math,
+            active_lines,
+            find_exposed,
+            owned_block_ranges,
+        );
     }
 
     fn emit_block_event(inner: &Rc<LivePreviewInner>, event: LivePreviewBlockEvent) {
+        Self::note_preedit_reentrant_op(inner);
         let cb = inner.state.borrow().block_event_cb.clone();
         if let Some(cb) = cb {
             cb(event);
         }
     }
 
-    fn set_preedit_active_inner(inner: &Rc<LivePreviewInner>, active: bool) {
-        let changed = {
+    fn notify_preedit_listeners(inner: &Rc<LivePreviewInner>, active: bool) {
+        let listeners = inner.state.borrow().preedit_listeners.clone();
+        for cb in listeners {
+            cb(active);
+        }
+    }
+
+    fn clear_preedit_flag_now(inner: &Rc<LivePreviewInner>) {
+        let was_active = {
             let mut st = inner.state.borrow_mut();
-            if st.preedit_active == active {
-                false
-            } else {
-                st.preedit_active = active;
-                true
+            if let Some(src) = st.preedit_sync_source.take() {
+                src.remove();
             }
+            st.preedit_gen = st.preedit_gen.wrapping_add(1);
+            st.preedit_line_range = None;
+            std::mem::replace(&mut st.preedit_active, false)
+        };
+        if was_active {
+            Self::notify_preedit_listeners(inner, false);
+        }
+    }
+
+    fn force_reset_preedit_inner(inner: &Rc<LivePreviewInner>) {
+        if !inner.state.borrow().preedit_active {
+            return;
+        }
+        Self::set_preedit_active_inner(inner, false);
+    }
+
+    /// F-IME1：`GtkTextView::preedit-changed` 回调内禁止任何同步 `apply_tag`/`remove_tag`、
+    /// `reconcile_visibility_inner`/`reposition_all_inner`/`line_yrange`/`move_overlay`/`queue_resize`，
+    /// 仅轻量记录组合态、当前组合行与递增代号，并将实际重同步合并投递到 `idle_add_local_once`。
+    fn set_preedit_active_inner(inner: &Rc<LivePreviewInner>, active: bool) {
+        #[cfg(test)]
+        let prev_in_cb = inner.in_preedit_callback.replace(true);
+        struct PreeditCbGuard<'a> {
+            inner: &'a LivePreviewInner,
+            #[cfg(test)]
+            prev: bool,
+        }
+        impl Drop for PreeditCbGuard<'_> {
+            fn drop(&mut self) {
+                #[cfg(test)]
+                self.inner.in_preedit_callback.set(self.prev);
+                #[cfg(not(test))]
+                let _ = self.inner;
+            }
+        }
+        let _cb_guard = PreeditCbGuard {
+            inner,
+            #[cfg(test)]
+            prev: prev_in_cb,
+        };
+
+        let cur_line_range = if active {
+            inner
+                .buffer
+                .upgrade()
+                .map(|buf| current_active_line_range(&buf))
+        } else {
+            None
+        };
+
+        let (changed, preedit_gen) = {
+            let mut st = inner.state.borrow_mut();
+            let changed = st.preedit_active != active;
+            st.preedit_active = active;
+            if let Some(range) = cur_line_range {
+                st.preedit_line_range = Some(match st.preedit_line_range {
+                    Some((p0, p1)) => (p0.min(range.0), p1.max(range.1)),
+                    None => range,
+                });
+            }
+            if !changed {
+                return;
+            }
+            st.preedit_gen = st.preedit_gen.wrapping_add(1);
+            if let Some(old) = st.preedit_sync_source.take() {
+                old.remove();
+            }
+            if active && let Some(old_ov) = st.overlay_resample_source.take() {
+                old_ov.remove();
+            }
+            (true, st.preedit_gen)
         };
         if !changed {
             return;
         }
-        if active {
-            // 输入法组合开始：确保当前光标行已展开，且期间暂停折叠切换
-            if let Some(buffer) = inner.buffer.upgrade()
-                && inner.state.borrow().enabled
-            {
-                let cur_range = current_active_line_range(&buffer);
-                let (active_lines, find_exposed) = {
-                    let mut st = inner.state.borrow_mut();
-                    let next = Some(match st.active_lines {
-                        Some((p0, p1)) => (p0.min(cur_range.0), p1.max(cur_range.1)),
-                        None => cur_range,
-                    });
-                    st.active_lines = next;
-                    (next, st.find_exposed)
-                };
-                Self::emit_block_event(
-                    inner,
-                    LivePreviewBlockEvent::SyncVisibility {
-                        enabled: true,
-                        preedit_active: true,
-                        active_lines,
-                        find_exposed,
-                    },
-                );
-                Self::unfold_line_range(inner, &buffer, cur_range.0, cur_range.1);
+        Self::notify_preedit_listeners(inner, active);
+
+        let weak = Rc::downgrade(inner);
+        let src = glib::idle_add_local_once(move || {
+            let Some(inner) = weak.upgrade() else { return };
+            Self::flush_preedit_sync_idle(&inner, preedit_gen);
+        });
+        inner.state.borrow_mut().preedit_sync_source = Some(src);
+    }
+
+    fn flush_preedit_sync_idle(inner: &Rc<LivePreviewInner>, expected_gen: u64) {
+        let (active, enabled, composing_range, deferred_runs, deferred_math, deferred_refold) = {
+            let mut st = inner.state.borrow_mut();
+            st.preedit_sync_source = None;
+            if st.preedit_gen != expected_gen {
+                return;
             }
-        } else {
-            let (enabled, active_lines, find_exposed) = {
-                let st = inner.state.borrow();
-                (st.enabled, st.active_lines, st.find_exposed)
+            let active = st.preedit_active;
+            let range = if active {
+                st.preedit_line_range
+            } else {
+                st.preedit_line_range.take()
             };
-            if enabled {
-                Self::emit_block_event(
-                    inner,
-                    LivePreviewBlockEvent::SyncVisibility {
-                        enabled: true,
-                        preedit_active: false,
-                        active_lines,
-                        find_exposed,
-                    },
-                );
-            }
-            Self::sync_active_lines_inner(inner);
+            let (dr, dm, dref) = if !active {
+                (
+                    std::mem::take(&mut st.pending_deferred_runs),
+                    std::mem::take(&mut st.pending_deferred_inline_math),
+                    std::mem::take(&mut st.pending_deferred_refold),
+                )
+            } else {
+                (false, false, false)
+            };
+            (active, st.enabled, range, dr, dm, dref)
+        };
+        if !enabled {
+            return;
         }
-        Self::queue_draw_inner(inner);
+        let Some(buffer) = inner.buffer.upgrade() else {
+            return;
+        };
+
+        if active {
+            let cur_range = composing_range.unwrap_or_else(|| current_active_line_range(&buffer));
+            let (active_lines, find_exposed) = {
+                let mut st = inner.state.borrow_mut();
+                let next = Some(match st.active_lines {
+                    Some((p0, p1)) => (p0.min(cur_range.0), p1.max(cur_range.1)),
+                    None => cur_range,
+                });
+                st.active_lines = next;
+                (next, st.find_exposed)
+            };
+            Self::emit_block_event(
+                inner,
+                LivePreviewBlockEvent::SyncVisibility {
+                    enabled: true,
+                    preedit_active: true,
+                    active_lines,
+                    find_exposed,
+                },
+            );
+            Self::unfold_line_range(inner, &buffer, cur_range.0, cur_range.1);
+        } else {
+            let (active_lines, find_exposed) = {
+                let st = inner.state.borrow();
+                (st.active_lines, st.find_exposed)
+            };
+            Self::emit_block_event(
+                inner,
+                LivePreviewBlockEvent::SyncVisibility {
+                    enabled: true,
+                    preedit_active: false,
+                    active_lines,
+                    find_exposed,
+                },
+            );
+            if deferred_refold {
+                Self::refold_all_non_active(inner);
+            } else {
+                Self::sync_active_lines_inner(inner);
+                if deferred_runs {
+                    let total_lines = buffer.line_count().max(1) as usize;
+                    sync_first_line_no_top_pad(&buffer);
+                    Self::refresh_non_active_line_range(inner, &buffer, 0, total_lines - 1);
+                } else if deferred_math {
+                    Self::refresh_inline_math_lines(inner, &buffer);
+                }
+            }
+            Self::queue_draw_inner(inner);
+        }
     }
 
     fn on_after_insert(
@@ -1105,7 +1412,7 @@ impl LivePreviewController {
         let insert_pos = (location_after.offset().max(0) as usize).saturating_sub(inserted_chars);
         let added_nl = text.bytes().filter(|&b| b == b'\n').count();
         let edited_line = buffer.iter_at_offset(insert_pos as i32).line().max(0) as usize;
-        let (enabled, should_refold_edited) = {
+        let (enabled, preedit, should_refold_edited) = {
             let mut st = inner.state.borrow_mut();
             st.known_char_count = buffer.char_count().max(0) as usize;
             if inserted_chars > 0 {
@@ -1114,11 +1421,14 @@ impl LivePreviewController {
             }
             shift_line_range_for_insert(&mut st.active_lines, edited_line, added_nl);
             shift_line_range_for_insert(&mut st.find_exposed, edited_line, added_nl);
+            if st.enabled && st.preedit_active {
+                st.pending_deferred_runs = true;
+            }
             let non_active_edit =
                 st.enabled && !is_line_expanded(edited_line, st.active_lines, st.find_exposed);
-            (st.enabled, non_active_edit)
+            (st.enabled, st.preedit_active, non_active_edit)
         };
-        if edited_line == 0 {
+        if edited_line == 0 && !preedit {
             sync_first_line_no_top_pad(buffer);
         }
         if !enabled {
@@ -1132,6 +1442,9 @@ impl LivePreviewController {
                 line_delta: added_nl as isize,
             },
         );
+        if preedit {
+            return;
+        }
         let last_edited = edited_line + added_nl;
         if should_refold_edited {
             // 例如在非活动行一键点击切换任务复选框或程序化调整父级缩进：立即重应用该行隐藏/遮罩，避免等待 260ms 闪现源码
@@ -1154,7 +1467,7 @@ impl LivePreviewController {
 
     fn on_after_delete(inner: &Rc<LivePreviewInner>, buffer: &gtk4::TextBuffer) {
         let total_chars = buffer.char_count().max(0) as usize;
-        let (enabled, deleted_span) = {
+        let (enabled, preedit, deleted_span) = {
             let mut st = inner.state.borrow_mut();
             st.known_char_count = total_chars;
             let mut span = None;
@@ -1188,9 +1501,12 @@ impl LivePreviewController {
                     }
                 }
             }
-            (st.enabled, span)
+            if st.enabled && st.preedit_active {
+                st.pending_deferred_runs = true;
+            }
+            (st.enabled, st.preedit_active, span)
         };
-        if deleted_span.is_some_and(|(first_line, _, _)| first_line == 0) {
+        if deleted_span.is_some_and(|(first_line, _, _)| first_line == 0) && !preedit {
             sync_first_line_no_top_pad(buffer);
         }
         if !enabled {
@@ -1205,6 +1521,9 @@ impl LivePreviewController {
                     line_delta,
                 },
             );
+            if preedit {
+                return;
+            }
             if total_chars > 0 {
                 let expanded = {
                     let st = inner.state.borrow();
@@ -1345,6 +1664,10 @@ impl LivePreviewController {
             let mut st = inner.state.borrow_mut();
             st.known_char_count = buffer.char_count().max(0) as usize;
             st.active_lines = Some(active);
+            if st.preedit_active {
+                st.pending_deferred_refold = true;
+                return;
+            }
             st.folded_any = true;
             (st.enabled, st.preedit_active, st.find_exposed)
         };
@@ -1393,6 +1716,7 @@ impl LivePreviewController {
     }
 
     fn clear_all_live_tags(inner: &Rc<LivePreviewInner>, buffer: &gtk4::TextBuffer) {
+        Self::note_preedit_reentrant_op(inner);
         let start = buffer.start_iter();
         let end = buffer.end_iter();
         if let Some(tag) = inner.live_hidden.upgrade() {
@@ -1445,6 +1769,7 @@ impl LivePreviewController {
         first_line: usize,
         last_line: usize,
     ) {
+        Self::note_preedit_reentrant_op(inner);
         if last_line < first_line {
             return;
         }
@@ -1486,6 +1811,7 @@ impl LivePreviewController {
     }
 
     fn fold_single_line(inner: &Rc<LivePreviewInner>, buffer: &gtk4::TextBuffer, line_idx: usize) {
+        Self::note_preedit_reentrant_op(inner);
         if is_line_in_ranges(line_idx, &inner.state.borrow().owned_block_ranges) {
             return;
         }

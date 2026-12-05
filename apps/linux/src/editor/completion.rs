@@ -178,7 +178,31 @@ impl LinkCompletion {
         self.inner.panel.is_visible()
     }
 
+    pub fn set_preedit_active(&self, active: bool) {
+        self.inner.preedit_active.set(active);
+        if active {
+            let needs_hide = self.inner.panel.is_visible()
+                || self.inner.state.borrow().debounce_source.is_some();
+            if needs_hide {
+                let weak = Rc::downgrade(&self.inner);
+                glib::idle_add_local_once(move || {
+                    if let Some(inner) = weak.upgrade()
+                        && inner.preedit_active.get()
+                    {
+                        Self::hide_inner(&inner);
+                    }
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_preedit_active(&self) -> bool {
+        self.inner.preedit_active.get()
+    }
+
     pub fn teardown(&self) {
+        self.inner.preedit_active.set(false);
         Self::hide_inner(&self.inner);
         self.inner.handlers.borrow_mut().disconnect_all();
         if let Some(overlay) = self.inner.overlay.upgrade()
@@ -270,7 +294,32 @@ impl LinkCompletion {
             let weak = Rc::downgrade(&self.inner);
             let id = view.connect_preedit_changed(move |_, preedit| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.preedit_active.set(!preedit.is_empty());
+                    let active = !preedit.is_empty();
+                    inner.preedit_active.set(active);
+                    if active
+                        && (inner.panel.is_visible()
+                            || inner.state.borrow().debounce_source.is_some())
+                    {
+                        let weak_hide = Rc::downgrade(&inner);
+                        glib::idle_add_local_once(move || {
+                            if let Some(inner) = weak_hide.upgrade()
+                                && inner.preedit_active.get()
+                            {
+                                Self::hide_inner(&inner);
+                            }
+                        });
+                    }
+                }
+            });
+            handlers.view_handlers.push((view.downgrade(), id));
+        }
+
+        {
+            let weak = Rc::downgrade(&self.inner);
+            let id = view.connect_unmap(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.preedit_active.set(false);
+                    Self::hide_inner(&inner);
                 }
             });
             handlers.view_handlers.push((view.downgrade(), id));
@@ -281,6 +330,7 @@ impl LinkCompletion {
             let weak = Rc::downgrade(&self.inner);
             focus.connect_leave(move |_| {
                 if let Some(inner) = weak.upgrade() {
+                    inner.preedit_active.set(false);
                     Self::hide_inner(&inner);
                 }
             });
@@ -396,6 +446,10 @@ impl LinkCompletion {
     }
 
     fn refresh_for_cursor(inner: &Rc<CompletionInner>, buffer: &gtk4::TextBuffer) {
+        if inner.preedit_active.get() {
+            Self::hide_inner(inner);
+            return;
+        }
         let Some(view) = inner.view.upgrade() else {
             return;
         };
@@ -507,7 +561,11 @@ impl LinkCompletion {
     }
 
     fn show_at_cursor(inner: &Rc<CompletionInner>, view: &gtk4::TextView) {
-        if !view.is_editable() || !view.has_focus() || !view.is_mapped() {
+        if inner.preedit_active.get()
+            || !view.is_editable()
+            || !view.has_focus()
+            || !view.is_mapped()
+        {
             Self::hide_inner(inner);
             return;
         }

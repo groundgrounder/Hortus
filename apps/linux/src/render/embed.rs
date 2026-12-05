@@ -88,24 +88,16 @@ pub type EmbedBodyBuilder = Rc<
     ) -> EmbedBodyResult,
 >;
 
-/// 原生块级嵌入卡片句柄：支持原地向内传播宽度重排、主题刷新与标题栏右侧轻量编辑动作按钮。
+/// 原生块级嵌入卡片句柄：支持原地向内传播宽度重排与主题刷新。
 #[derive(Clone)]
 pub struct EmbedCard {
     root: gtk4::Widget,
-    header_row: gtk4::Box,
     refs: Rc<RefCell<EmbedInnerRefs>>,
 }
 
 impl EmbedCard {
     pub fn widget(&self) -> &gtk4::Widget {
         &self.root
-    }
-
-    /// 在嵌入卡片标题栏最右侧追加克制的编辑铅笔按钮，不遮挡标题跳转链接。
-    pub fn append_header_action_button(&self, button: &gtk4::Button) {
-        button.add_css_class("hortus-embed-edit-btn");
-        button.set_valign(gtk4::Align::Center);
-        self.header_row.append(button);
     }
 
     pub fn relayout_to_width(&self, avail_w: f64) {
@@ -452,7 +444,6 @@ pub fn build_embed_card(
 
     EmbedCard {
         root: card.upcast(),
-        header_row,
         refs,
     }
 }

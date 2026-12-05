@@ -341,6 +341,105 @@ fn choose_edit_cursor_char(
     clamped
 }
 
+/// 采样切入/退出源码模式时的保锚目标：若当前光标所在行位于视口内，优先锚定光标行，
+/// 否则退回视口顶部首个可见行，减少源码与实时预览切换时的画面跳跃。
+pub(crate) fn capture_source_mode_anchor(
+    edit_view: &gtk4::TextView,
+    edit_buffer: &gtk4::TextBuffer,
+    edit_scrolled: &gtk4::ScrolledWindow,
+    blocks: &LivePreviewBlocksController,
+    edit_text: &str,
+) -> (usize, ModeSwitchAnchor) {
+    let scroll_val = edit_scrolled.vadjustment().value();
+    let page_h = edit_scrolled
+        .vadjustment()
+        .page_size()
+        .max(f64::from(edit_view.height().max(1)));
+    let top_margin = f64::from(edit_view.top_margin());
+    let cur_it = edit_buffer.iter_at_mark(&edit_buffer.get_insert());
+    let cur_line = cur_it.line().max(0) as usize;
+    let cur_line_start = edit_buffer.iter_at_line(cur_line as i32).unwrap_or(cur_it);
+    let (cur_y, cur_h) = edit_view.line_yrange(&cur_line_start);
+    let cur_doc_y = top_margin + f64::from(cur_y);
+    let cur_vp_y = cur_doc_y - scroll_val;
+    if cur_vp_y >= -f64::from(cur_h.max(16)) && cur_vp_y <= page_h {
+        let char_off = cur_line_start.offset().max(0) as usize;
+        let source_utf16 = Utf16Mapper::new(edit_text).char_to_utf16(char_off) as u64;
+        return (
+            char_off,
+            ModeSwitchAnchor {
+                source_utf16,
+                viewport_offset_y: cur_vp_y.clamp(0.0, page_h),
+            },
+        );
+    }
+    let anchor = capture_edit_anchor(edit_view, edit_buffer, edit_scrolled, blocks, edit_text);
+    let mapper = Utf16Mapper::new(edit_text);
+    let char_off = mapper
+        .utf16_to_char(anchor.source_utf16 as usize)
+        .min(edit_buffer.char_count().max(0) as usize);
+    (char_off, anchor)
+}
+
+/// 切入/退出源码模式后的无损光标保锚：严禁移动用户当前光标或选区，仅在布局与块重排收敛期间静默补偿 `vadjustment`。
+pub(crate) fn launch_source_mode_anchor_sync(
+    win: &Rc<WindowInner>,
+    rel: &str,
+    anchor_char_off: usize,
+    anchor: ModeSwitchAnchor,
+    scroll_gen: u64,
+    attempts_left: u8,
+) {
+    let info = {
+        let st = win.state.borrow();
+        st.tabs.get(rel).map(|tab| {
+            (
+                tab.tab_id,
+                st.vault_open_gen,
+                tab.edit_view.clone(),
+                tab.edit_buffer.clone(),
+                tab.edit_scrolled.clone(),
+                Rc::clone(&tab.mode_anchor),
+            )
+        })
+    };
+    let Some((tab_id, vault_open_gen, edit_view, edit_buffer, edit_scrolled, guard)) = info else {
+        return;
+    };
+
+    if anchor.is_top() {
+        guard.cancel();
+        edit_scrolled.vadjustment().set_value(0.0);
+        return;
+    }
+
+    let clamped_anchor = anchor_char_off.min(edit_buffer.char_count().max(0) as usize);
+    let expected_cursor = edit_buffer.cursor_position();
+    guard.arm(ActiveEditAnchor {
+        generation: scroll_gen,
+        anchor,
+        anchor_char_off: clamped_anchor,
+        expected_cursor,
+        last_applied_scroll: None,
+        last_applied_upper: None,
+        last_anchor_doc_y: None,
+        stable_ticks: 0,
+        deadline: Instant::now() + Duration::from_millis(450),
+    });
+
+    if edit_view.is_mapped() && edit_view.width() > 0 {
+        let _ = guard.reapply_if_active(&edit_view, &edit_buffer, &edit_scrolled);
+    }
+
+    schedule_edit_anchor_settle(
+        Rc::downgrade(win),
+        tab_id,
+        vault_open_gen,
+        scroll_gen,
+        attempts_left,
+    );
+}
+
 /// 启动阅读→编辑静默保锚，在视图首次映射及 `live_preview_blocks` 首轮重排后精确还原 `viewport_offset_y`。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn launch_edit_anchor_sync(

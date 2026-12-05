@@ -203,36 +203,6 @@ const BASE_CSS: &str = r#"
     opacity: 0.80;
 }
 
-.hortus-frontmatter-edit-btn {
-    min-width: 22px;
-    min-height: 22px;
-    padding: 0px 2px;
-    margin: 0px;
-    border-radius: 6px;
-    opacity: 0.62;
-    transition: opacity 120ms ease, background-color 120ms ease;
-}
-
-.hortus-frontmatter-edit-btn:hover {
-    opacity: 1.0;
-}
-
-.hortus-live-block-edit-btn {
-    background-color: alpha(@popover_bg_color, 0.90);
-    border: 1px solid alpha(currentColor, 0.12);
-    border-radius: 999px;
-    min-width: 26px;
-    min-height: 26px;
-    padding: 2px;
-    opacity: 0.72;
-    box-shadow: 0 2px 6px alpha(black, 0.12);
-    transition: opacity 120ms ease, background-color 120ms ease;
-}
-
-.hortus-live-block-edit-btn:hover {
-    opacity: 1.0;
-}
-
 .hortus-diagram-fallback,
 .hortus-math-fallback,
 .hortus-media-placeholder {
@@ -262,19 +232,6 @@ const BASE_CSS: &str = r#"
     font-weight: 600;
     font-size: 0.92em;
     border-radius: 6px;
-}
-
-.hortus-embed-edit-btn {
-    min-width: 24px;
-    min-height: 24px;
-    padding: 2px 4px;
-    border-radius: 6px;
-    opacity: 0.72;
-    transition: opacity 120ms ease, background-color 120ms ease;
-}
-
-.hortus-embed-edit-btn:hover {
-    opacity: 1.0;
 }
 
 .hortus-table-wrap {

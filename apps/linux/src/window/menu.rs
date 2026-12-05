@@ -127,6 +127,10 @@ pub fn build_primary_menu(
         Some(tr(Key::MenuToggleReadingEditing)),
         Some("win.toggle-edit-mode"),
     );
+    file_sec.append(
+        Some(tr(Key::MenuSourceMode)),
+        Some("win.toggle-source-mode"),
+    );
     file_sec.append(Some(tr(Key::MenuCloseTab)), Some("win.close-tab"));
     menu.append_section(None, &file_sec);
 

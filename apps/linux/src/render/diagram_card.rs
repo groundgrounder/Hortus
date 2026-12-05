@@ -62,22 +62,12 @@ pub struct DiagramCard {
     root: gtk4::Widget,
     #[cfg_attr(not(feature = "automation"), allow(dead_code))]
     canvas: Option<gtk4::ScrolledWindow>,
-    tools: Option<gtk4::Box>,
     state: Option<Rc<DiagramCardState>>,
 }
 
 impl DiagramCard {
     pub fn widget(&self) -> &gtk4::Widget {
         &self.root
-    }
-
-    pub fn prepend_tool_button(&self, btn: &gtk4::Button) -> bool {
-        if let Some(ref tools) = self.tools {
-            tools.prepend(btn);
-            true
-        } else {
-            false
-        }
     }
 
     #[cfg(feature = "automation")]
@@ -281,7 +271,6 @@ pub fn build_diagram_card(
                 content_width,
             ),
             canvas: None,
-            tools: None,
             state: None,
         };
     }
@@ -295,7 +284,6 @@ pub fn build_diagram_card(
                 content_width,
             ),
             canvas: None,
-            tools: None,
             state: None,
         };
     };
@@ -504,7 +492,6 @@ pub fn build_diagram_card(
     DiagramCard {
         root: overlay.upcast(),
         canvas: Some(canvas),
-        tools: Some(tools),
         state: Some(state),
     }
 }

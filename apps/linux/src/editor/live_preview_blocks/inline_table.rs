@@ -100,19 +100,33 @@ impl LivePreviewBlocksController {
 
         let target = {
             let st = inner.state.borrow();
+            let same_kind_ordinal = st
+                .blocks
+                .iter()
+                .filter(|b| b.kind == EditBlockKind::Table)
+                .position(|b| b.id == block_id)
+                .unwrap_or(0);
             st.blocks
                 .iter()
                 .find(|b| b.id == block_id && b.kind == EditBlockKind::Table)
                 .and_then(|b| {
-                    b.table_card
-                        .clone()
-                        .map(|card| (b.first_line, b.last_line, card))
+                    b.table_card.clone().map(|card| {
+                        (
+                            b.first_line,
+                            b.last_line,
+                            b.fingerprint,
+                            same_kind_ordinal,
+                            card,
+                        )
+                    })
                 })
         };
-        let Some((first_line, last_line, card)) = target else {
+        let Some((first_line, last_line, source_fingerprint, same_kind_ordinal, card)) = target
+        else {
             return;
         };
-        let Some((_, _, raw_slice)) = Self::read_buffer_line_slice(&buffer, first_line, last_line)
+        let Some((start_iter, _, raw_slice)) =
+            Self::read_buffer_line_slice(&buffer, first_line, last_line)
         else {
             return;
         };
@@ -125,6 +139,7 @@ impl LivePreviewBlocksController {
         let align = model.alignment(c);
         let expand_irregular = card.row_col_counts().1 < model.col_count();
         let model_for_expand = expand_irregular.then(|| model.clone());
+        let anchor_mark = buffer.create_mark(None, &start_iter, true);
 
         {
             let mut st = inner.state.borrow_mut();
@@ -136,6 +151,9 @@ impl LivePreviewBlocksController {
                 block_id,
                 first_line,
                 last_line,
+                anchor_mark,
+                source_fingerprint,
+                same_kind_ordinal,
                 synced_model: model.clone(),
                 model,
                 active_row: r,
@@ -332,6 +350,48 @@ impl LivePreviewBlocksController {
             && crate::editor::table_editor_model::escape_cell_for_gfm(&draft) != expected
     }
 
+    pub(super) fn close_table_editor_to_source_cursor(
+        inner: &Rc<LivePreviewBlocksInner>,
+    ) -> Option<(usize, usize)> {
+        let sel_info = {
+            let st = inner.state.borrow();
+            let sess = st.table_session.as_ref()?;
+            let cell_sel = st
+                .blocks
+                .iter()
+                .find(|b| b.id == sess.block_id)
+                .and_then(|b| b.table_card.as_ref())
+                .and_then(EditableTableCard::active_selection_char_offsets);
+            Some(cell_sel.unwrap_or((sess.active_row, sess.active_col, 0, 0)))
+        };
+        let Some((row, col, ins_off, bound_off)) = sel_info else {
+            Self::close_table_editor_inner(inner, true, false);
+            return None;
+        };
+
+        Self::commit_active_cell_draft_inner(inner, true);
+
+        let mapped_outer = {
+            let st = inner.state.borrow();
+            let buffer = inner.buffer.upgrade();
+            match (st.table_session.as_ref(), buffer) {
+                (Some(sess), Some(buf)) => Some(map_table_cell_cursor_to_outer(
+                    &buf,
+                    sess.first_line,
+                    sess.last_line,
+                    row,
+                    col,
+                    ins_off,
+                    bound_off,
+                )),
+                _ => None,
+            }
+        };
+
+        Self::close_table_editor_inner(inner, false, false);
+        mapped_outer
+    }
+
     pub(super) fn close_table_editor_inner(
         inner: &Rc<LivePreviewBlocksInner>,
         commit_draft: bool,
@@ -346,7 +406,7 @@ impl LivePreviewBlocksController {
             Self::commit_active_cell_draft_inner(inner, true);
         }
 
-        let (card, popover_to_close) = {
+        let (card, popover_to_close, anchor_mark) = {
             let mut st = inner.state.borrow_mut();
             if let Some(src) = st.table_focus_out_source.take() {
                 src.remove();
@@ -355,6 +415,7 @@ impl LivePreviewBlocksController {
                 src.remove();
             }
             let sess = st.table_session.take();
+            let mark = sess.as_ref().map(|s| s.anchor_mark.clone());
             if let Some(ref bar) = st.table_action_bar {
                 bar.set_visible(false);
             }
@@ -365,15 +426,17 @@ impl LivePreviewBlocksController {
                     .and_then(|b| b.table_card.clone())
             });
             let pop = st.active_context_menu.take().and_then(|w| w.upgrade());
-            (card, pop)
+            (card, pop, mark)
         };
+        if let (Some(mark), Some(buf)) = (anchor_mark, inner.buffer.upgrade()) {
+            super::delete_mark_if_valid(&buf, &mark);
+        }
 
         if let Some(pop) = popover_to_close {
             close_and_unparent_popover(&pop);
         }
         if let Some(card) = card {
             card.deactivate_cell(None);
-            card.set_floating_pencil_visible(true);
         }
 
         if return_focus_to_edit_view && let Some(view) = inner.view.upgrade() {
@@ -1000,6 +1063,17 @@ impl LivePreviewBlocksController {
     }
 
     #[cfg(test)]
+    pub fn table_cards(&self) -> Vec<EditableTableCard> {
+        self.inner
+            .state
+            .borrow()
+            .blocks
+            .iter()
+            .filter_map(|b| b.table_card.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
     pub fn table_action_bar(&self) -> Option<TableFloatingActionBar> {
         self.inner.state.borrow().table_action_bar.clone()
     }
@@ -1049,4 +1123,69 @@ impl LivePreviewBlocksController {
             .as_ref()
             .and_then(glib::WeakRef::upgrade)
     }
+}
+
+/// 将 GFM 表格中 `(row, col)` 单元格内的光标/选区字符偏移精准映射至外层 `edit_buffer` 源码字符偏移。
+fn map_table_cell_cursor_to_outer(
+    buffer: &gtk4::TextBuffer,
+    first_line: usize,
+    last_line: usize,
+    row: usize,
+    col: usize,
+    ins_off: usize,
+    bound_off: usize,
+) -> (usize, usize) {
+    let total_lines = buffer.line_count().max(1) as usize;
+    let target_line = if row == 0 {
+        first_line
+    } else {
+        first_line + 1 + row
+    }
+    .min(last_line)
+    .min(total_lines - 1);
+    let Some(line_start_it) = buffer.iter_at_line(target_line as i32) else {
+        return (0, 0);
+    };
+    let line_start_char = line_start_it.offset().max(0) as usize;
+    let mut line_end_it = line_start_it;
+    if !line_end_it.ends_line() {
+        let _ = line_end_it.forward_to_line_end();
+    }
+    let line_text = buffer.text(&line_start_it, &line_end_it, true);
+    let chars: Vec<char> = line_text.chars().collect();
+    let mut pipes: Vec<usize> = Vec::new();
+    let mut escaped = false;
+    for (i, &ch) in chars.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '|' {
+            pipes.push(i);
+        }
+    }
+    let cell_span = if pipes.len() >= 2 && col + 1 < pipes.len() {
+        let raw_start = pipes[col] + 1;
+        let raw_end = pipes[col + 1];
+        let mut s = raw_start;
+        while s < raw_end && chars[s].is_whitespace() {
+            s += 1;
+        }
+        let mut e = raw_end;
+        while e > s && chars[e - 1].is_whitespace() {
+            e -= 1;
+        }
+        (s, e)
+    } else {
+        (0, chars.len())
+    };
+    let max_len = cell_span.1.saturating_sub(cell_span.0);
+    let total_chars = buffer.char_count().max(0) as usize;
+    let outer_ins = (line_start_char + cell_span.0 + ins_off.min(max_len)).min(total_chars);
+    let outer_bound = (line_start_char + cell_span.0 + bound_off.min(max_len)).min(total_chars);
+    (outer_ins, outer_bound)
 }

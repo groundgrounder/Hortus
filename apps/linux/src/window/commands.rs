@@ -23,6 +23,7 @@ pub enum WindowCommand {
     },
     RelayoutActiveTab(i32),
     SwitchActiveEditMode,
+    ToggleSourceMode,
     SwitchToSourceAtByte {
         note_path: String,
         byte_start: u64,

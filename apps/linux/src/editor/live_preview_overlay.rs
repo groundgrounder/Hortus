@@ -2,8 +2,13 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! 编辑态实时预览覆盖层绘制：仅遍历 `TextView::visible_rect()` 可视物理行（O(可视行数)），
-//! 绘制列内引用/Callout 左侧 3px 竖条、H1 底部细线、水平分隔线，并调用共享原语绘制三级无序矢量符号与圆角任务复选框。
+//! 编辑态实时预览覆盖层两阶段绘制（消除 GTK4 Paint/Snapshot 期同步布局校验 `F-IME3`）：
+//! - **采样阶段（`sample_live_preview_overlay_cache`）**：仅在布局有效后的空闲/滚动/样式更新时机运行，
+//!   以 `visible_rect` ± 半屏过扫描窗口 O(可视行数) 预采样引用/Callout 竖条、H1 底线、水平分隔线、
+//!   多级列表矢量符号、任务复选框与行内公式槽位，全部以缓冲坐标缓存至 `CachedOverlayGeometry`；
+//! - **绘制阶段（`draw_live_preview_overlay_cached`）**：在 GTK4 `DrawingArea::draw_func`（Paint/Snapshot 期）
+//!   仅读取缓存几何，经纯算术 `buffer_to_window_coords` + `compute_point` 偏移裁剪后绘制，
+//!   **严格零调用** `line_at_y()` / `line_yrange()` / `iter_location()` / `cursor_locations()`。
 
 use crate::editor::live_preview::{
     MASK_CALLOUT, PROTECTED_BLOCK_MASK, analyze_line_live_preview_with_math, is_line_expanded,
@@ -22,18 +27,115 @@ use crate::platform::list_markers::{
 use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
 use crate::platform::style::ThemeContext;
 use crate::platform::typography::hr_rule_alpha;
+use crate::render::math::PreparedMath;
 use gtk4::cairo;
 use gtk4::graphene;
 use gtk4::prelude::*;
+use std::sync::Arc;
 
 const MAX_CALLOUT_LOOKBACK_LINES: usize = 64;
 
+#[cfg(test)]
+std::thread_local! {
+    static IN_OVERLAY_DRAW_FUNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAINT_LAYOUT_QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OVERLAY_DRAW_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_overlay_paint_probes() {
+    PAINT_LAYOUT_QUERY_COUNT.with(|c| c.set(0));
+    OVERLAY_DRAW_CALL_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn overlay_paint_layout_query_count() -> usize {
+    PAINT_LAYOUT_QUERY_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn overlay_draw_call_count() -> usize {
+    OVERLAY_DRAW_CALL_COUNT.with(std::cell::Cell::get)
+}
+
+#[derive(Clone, Debug)]
+struct CachedQuoteBar {
+    y_top_buf: i32,
+    line_h: f64,
+    is_callout: bool,
+    prev_is_same: bool,
+    next_is_same: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CachedH1Rule {
+    y_top_buf: i32,
+    line_h: f64,
+}
+
+#[derive(Clone, Debug)]
+struct CachedHrRule {
+    y_buf: i32,
+    glyph_h: i32,
+}
+
+#[derive(Clone, Debug)]
+struct CachedBullet {
+    x_buf: i32,
+    y_buf: i32,
+    glyph_h: f64,
+    depth: usize,
+}
+
+#[derive(Clone, Debug)]
+struct CachedTaskBox {
+    x_buf: i32,
+    y_buf: i32,
+    glyph_h: f64,
+    checked: bool,
+}
+
+#[derive(Clone)]
+struct CachedInlineMath {
+    x_buf: i32,
+    y_buf: i32,
+    loc_h: f64,
+    unspaced_h: f64,
+    baseline_0: f64,
+    math: Arc<PreparedMath>,
+}
+
+/// 预采样缓存的可视区（含上下半屏过扫描）装饰几何，全部采用缓冲坐标以便滚动帧零开销平移绘制。
+#[derive(Default)]
+pub(crate) struct CachedOverlayGeometry {
+    pub(crate) valid: bool,
+    col_w: i32,
+    quotes: Vec<CachedQuoteBar>,
+    h1_rules: Vec<CachedH1Rule>,
+    hr_rules: Vec<CachedHrRule>,
+    bullets: Vec<CachedBullet>,
+    task_boxes: Vec<CachedTaskBox>,
+    inline_maths: Vec<CachedInlineMath>,
+}
+
+impl CachedOverlayGeometry {
+    pub(crate) fn clear(&mut self) {
+        self.valid = false;
+        self.col_w = 0;
+        self.quotes.clear();
+        self.h1_rules.clear();
+        self.hr_rules.clear();
+        self.bullets.clear();
+        self.task_boxes.clear();
+        self.inline_maths.clear();
+    }
+}
+
+/// 布局有效后的空闲/滚动/样式更新时机调用：预采样当前可视区 ± 半屏过扫描内的装饰几何。
+/// 严禁在 GTK4 Paint/Snapshot `draw_func` 或 `preedit-changed` 回调内调用本函数。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_live_preview_overlay(
-    area: &gtk4::DrawingArea,
-    cr: &cairo::Context,
-    width: i32,
-    height: i32,
+pub(crate) fn sample_live_preview_overlay_cache(
+    cache: &mut CachedOverlayGeometry,
     view: &gtk4::TextView,
     buffer: &gtk4::TextBuffer,
     runs: &[(usize, usize, u32)],
@@ -42,7 +144,15 @@ pub(crate) fn draw_live_preview_overlay(
     find_exposed: Option<(usize, usize)>,
     owned_block_ranges: &[(usize, usize)],
 ) {
-    if width <= 0 || height <= 0 || !view.is_mapped() {
+    #[cfg(test)]
+    IN_OVERLAY_DRAW_FUNC.with(|in_draw| {
+        if in_draw.get() {
+            PAINT_LAYOUT_QUERY_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+        }
+    });
+
+    cache.clear();
+    if !view.is_mapped() {
         return;
     }
     let view_w = view.width();
@@ -51,53 +161,23 @@ pub(crate) fn draw_live_preview_overlay(
         return;
     }
 
-    let Some(view_origin) = view.compute_point(area, &graphene::Point::new(0.0, 0.0)) else {
-        return;
-    };
-    let clip_x = f64::from(view_origin.x());
-    let clip_y = f64::from(view_origin.y());
-    let clip_w = f64::from(view_w);
-    let clip_h = f64::from(view_h);
-
-    let _ = cr.save();
-    cr.rectangle(clip_x, clip_y, clip_w, clip_h);
-    cr.clip();
-
     let vis = view.visible_rect();
-    let (first_iter, _) = view.line_at_y(vis.y().max(0));
-    let (last_iter, _) = view.line_at_y((vis.y() + vis.height()).max(0));
+    let overscan = (vis.height().max(view_h) / 2).clamp(120, 600);
+    let y_start = (vis.y() - overscan).max(0);
+    let y_end = (vis.y() + vis.height().max(view_h) + overscan).max(0);
+    let (first_iter, _) = view.line_at_y(y_start);
+    let (last_iter, _) = view.line_at_y(y_end);
     let total_lines = buffer.line_count().max(1) as usize;
     let first_line = (first_iter.line().max(0) as usize).min(total_lines - 1);
     let last_line = (last_iter.line().max(0) as usize).min(total_lines - 1);
 
     let left_margin = view.left_margin().max(0);
     let right_margin = view.right_margin().max(0);
-    let col_left_ax = clip_x + f64::from(left_margin);
-    let col_right_ax = (clip_x + f64::from((view_w - right_margin).max(left_margin + 40)))
-        .min(clip_x + clip_w - 4.0);
-
-    let theme = ThemeContext::current();
-    let fg = view.color();
-    let marker_colors = ListMarkerColors::from_theme(theme, &fg);
-
-    let quote_color = quote_bar_color(theme, &fg);
-    let callout_color = callout_bar_color(theme);
-    let h1_rule_color = with_alpha(
-        &fg,
-        if theme.high_contrast {
-            0.34
-        } else if theme.is_dark {
-            0.16
-        } else {
-            0.14
-        },
-    );
-    let hr_color = with_alpha(&fg, hr_rule_alpha(theme));
+    cache.col_w = (view_w - left_margin - right_margin).max(120);
 
     let mut in_callout_block = detect_preceding_callout_block(buffer, runs, first_line);
     let visible_list_depths =
         compute_visible_list_depths(buffer, runs, owned_block_ranges, first_line, last_line);
-    let col_w = (view_w - left_margin - right_margin).max(120);
     let mut dollar_metrics: [Option<(i32, f64, f64)>; 7] = [None; 7];
 
     for line_idx in first_line..=last_line {
@@ -127,85 +207,46 @@ pub(crate) fn draw_live_preview_overlay(
             in_callout_block = false;
         }
 
-        let (y_top_buf, line_h_buf) = view.line_yrange(&line_start_iter);
-        let Some((_, y_top_ax)) = buf_to_area(view, area, 0, y_top_buf) else {
-            continue;
-        };
-        let line_h = f64::from(line_h_buf.max(1));
+        let need_line_yrange =
+            dec.is_quote || dec.is_callout_header || has_callout_mask || dec.is_h1;
+        if need_line_yrange {
+            let (y_top_buf, line_h_buf) = view.line_yrange(&line_start_iter);
+            let line_h = f64::from(line_h_buf.max(1));
 
-        // 1. 引用块 / Callout 左侧 3.0px 竖条（统一绘制于正文列内左缘，与阅读态 1:1 对齐）
-        if dec.is_quote || dec.is_callout_header || has_callout_mask {
-            let is_callout = in_callout_block || dec.is_callout_header || has_callout_mask;
-            let bar_w = BLOCK_LEFT_BAR_WIDTH_PX;
-            let bar_x = col_left_ax
-                + if is_callout {
-                    CALLOUT_LEFT_BAR_OFFSET_X
-                } else {
-                    QUOTE_LEFT_BAR_OFFSET_X
-                };
-            let prev_is_same = line_idx > 0
-                && !dec.is_callout_header
-                && line_matches_quote_kind(buffer, runs, line_idx - 1, is_callout);
-            let next_is_same = line_idx + 1 < total_lines
-                && !line_has_callout_header(buffer, runs, line_idx + 1)
-                && line_matches_quote_kind(buffer, runs, line_idx + 1, is_callout);
-            let top_pad = if prev_is_same {
-                0.0
-            } else {
-                BLOCK_LEFT_BAR_VERTICAL_PAD_PX
-            };
-            let bot_pad = if next_is_same {
-                0.0
-            } else {
-                BLOCK_LEFT_BAR_VERTICAL_PAD_PX
-            };
-            let bar_y = y_top_ax + top_pad;
-            let bar_h = (line_h - top_pad - bot_pad).max(4.0);
-            set_source_rgba(
-                cr,
-                if is_callout {
-                    &callout_color
-                } else {
-                    &quote_color
-                },
-            );
-            if prev_is_same && next_is_same {
-                cr.rectangle(bar_x, bar_y, bar_w, bar_h);
-            } else {
-                draw_rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, BLOCK_LEFT_BAR_RADIUS_PX);
+            if dec.is_quote || dec.is_callout_header || has_callout_mask {
+                let is_callout = in_callout_block || dec.is_callout_header || has_callout_mask;
+                let prev_is_same = line_idx > 0
+                    && !dec.is_callout_header
+                    && line_matches_quote_kind(buffer, runs, line_idx - 1, is_callout);
+                let next_is_same = line_idx + 1 < total_lines
+                    && !line_has_callout_header(buffer, runs, line_idx + 1)
+                    && line_matches_quote_kind(buffer, runs, line_idx + 1, is_callout);
+                cache.quotes.push(CachedQuoteBar {
+                    y_top_buf,
+                    line_h,
+                    is_callout,
+                    prev_is_same,
+                    next_is_same,
+                });
             }
-            let _ = cr.fill();
+
+            if dec.is_h1 {
+                cache.h1_rules.push(CachedH1Rule { y_top_buf, line_h });
+            }
         }
 
-        // 2. H1 底部 1px 细分割线（基于整段 line_yrange 底部定位，绝不被行尾 `\n` 误导或压过字形下伸部）
-        if dec.is_h1 && col_right_ax > col_left_ax + 8.0 {
-            let rule_y = (y_top_ax + line_h - 1.5).floor() + 0.5;
-            set_source_rgba(cr, &h1_rule_color);
-            cr.set_line_width(1.0);
-            cr.move_to(col_left_ax, rule_y);
-            cr.line_to(col_right_ax, rule_y);
-            let _ = cr.stroke();
-        }
-
-        // 以下元素仅在非活动行绘制替代矢量图形（活动行完整露出源码）
         if expanded {
             continue;
         }
 
-        // 3. 水平分隔线（--- / *** / ___）：原字符已由 live_masked 透明占位保持行高
-        if dec.is_rule && col_right_ax > col_left_ax + 8.0 {
+        if dec.is_rule {
             let rect = view.iter_location(&line_start_iter);
-            if let Some((_, glyph_top_ax)) = buf_to_area(view, area, 0, rect.y()) {
-                let mid_y = (glyph_top_ax + f64::from(rect.height().max(12)) * 0.5).floor() + 0.5;
-                set_source_rgba(cr, &hr_color);
-                cr.set_line_width(1.0);
-                cr.move_to(col_left_ax, mid_y);
-                cr.line_to(col_right_ax, mid_y);
-                let _ = cr.stroke();
-            }
+            cache.hr_rules.push(CachedHrRule {
+                y_buf: rect.y(),
+                glyph_h: rect.height().max(12),
+            });
         }
 
-        // 4. 多级无序列表矢量符号：调用共享原语绘制（0 实心圆 / 1 空心圆环 / 2 圆角小方块）
         if let Some(bullet_char) = dec.bullet_char {
             let hidden_before: usize = plan
                 .hidden_ranges
@@ -215,25 +256,19 @@ pub(crate) fn draw_live_preview_overlay(
             let vis_bullet = bullet_char.saturating_sub(hidden_before);
             let b_iter = buffer.iter_at_offset(vis_bullet as i32);
             let r_start = view.iter_location(&b_iter);
-            if let Some((bx_ax, by_ax)) = buf_to_area(view, area, r_start.x(), r_start.y()) {
-                let depth = visible_list_depths
-                    .get(line_idx.saturating_sub(first_line))
-                    .copied()
-                    .unwrap_or(0);
-                draw_unordered_bullet(
-                    cr,
-                    bx_ax,
-                    by_ax,
-                    f64::from(r_start.height()),
-                    depth,
-                    &marker_colors,
-                );
-            }
+            let depth = visible_list_depths
+                .get(line_idx.saturating_sub(first_line))
+                .copied()
+                .unwrap_or(0);
+            cache.bullets.push(CachedBullet {
+                x_buf: r_start.x(),
+                y_buf: r_start.y(),
+                glyph_h: f64::from(r_start.height()),
+                depth,
+            });
         }
 
-        // 5. 任务列表圆角复选框（☐ / ☑）：调用共享原语绘制
         if let Some((box_char, checked)) = dec.task_box {
-            // GTK4 TextLayout 在行首存在 invisible(true) 字符（前导空白 + `- ` / `> `）时，iter_location 按可见字符位置映射。
             let hidden_before: usize = plan
                 .hidden_ranges
                 .iter()
@@ -242,19 +277,14 @@ pub(crate) fn draw_live_preview_overlay(
             let vis_box_char = box_char.saturating_sub(hidden_before);
             let s_iter = buffer.iter_at_offset(vis_box_char as i32);
             let r_start = view.iter_location(&s_iter);
-            if let Some((bx_ax, by_ax)) = buf_to_area(view, area, r_start.x(), r_start.y()) {
-                draw_task_checkbox(
-                    cr,
-                    bx_ax,
-                    by_ax,
-                    f64::from(r_start.height()),
-                    checked,
-                    &marker_colors,
-                );
-            }
+            cache.task_boxes.push(CachedTaskBox {
+                x_buf: r_start.x(),
+                y_buf: r_start.y(),
+                glyph_h: f64::from(r_start.height()),
+                checked,
+            });
         }
 
-        // 6. 行内 `$...$`（含同行混排 `$$...$$`）公式矢量绘制：基线对齐正文并按槽宽安全裁剪
         if !line_math.is_empty()
             && !line_runs
                 .iter()
@@ -275,14 +305,8 @@ pub(crate) fn draw_live_preview_overlay(
                 {
                     continue;
                 }
-                // GTK4 中 `cursor_locations` 会正确折算同行前置 `invisible(true)` 标签与多字节 UTF-8 偏移，
-                // 避免 `iter_location` 在同行含隐藏标记或多项行内公式时产生字节偏移错位。
                 let m_iter = buffer.iter_at_offset(item.char_start as i32);
                 let (loc, _) = view.cursor_locations(Some(&m_iter));
-                let Some((slot_x_ax, loc_top_ax)) = buf_to_area(view, area, loc.x(), loc.y())
-                else {
-                    continue;
-                };
                 let lvl = if item.heading_level() > 0 {
                     item.heading_level()
                 } else {
@@ -291,20 +315,210 @@ pub(crate) fn draw_live_preview_overlay(
                 let idx = (lvl as usize).min(6);
                 let (_, unspaced_h, baseline_0) = *dollar_metrics[idx]
                     .get_or_insert_with(|| measure_dollar_and_baseline(view, idx as u8));
-                draw_inline_math_in_slot(
-                    cr,
-                    math,
-                    slot_x_ax,
-                    loc_top_ax,
-                    f64::from(loc.height().max(12)),
+                cache.inline_maths.push(CachedInlineMath {
+                    x_buf: loc.x(),
+                    y_buf: loc.y(),
+                    loc_h: f64::from(loc.height().max(12)),
                     unspaced_h,
                     baseline_0,
-                    col_w,
-                    col_right_ax,
-                    fg,
-                );
+                    math: Arc::clone(math),
+                });
             }
         }
+    }
+
+    cache.valid = true;
+}
+
+/// GTK4 Paint/Snapshot `draw_func` 专用纯缓存绘制入口：
+/// 严禁触发同步 `line_at_y` / `line_yrange` / `iter_location` / `cursor_locations` 布局校验，
+/// 仅读取预采样缓存并做便宜裁剪/坐标平移绘制。
+pub(crate) fn draw_live_preview_overlay_cached(
+    area: &gtk4::DrawingArea,
+    cr: &cairo::Context,
+    width: i32,
+    height: i32,
+    view: &gtk4::TextView,
+    cache: &CachedOverlayGeometry,
+) {
+    #[cfg(test)]
+    {
+        IN_OVERLAY_DRAW_FUNC.with(|f| f.set(true));
+        OVERLAY_DRAW_CALL_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+    }
+    struct DrawGuard;
+    impl Drop for DrawGuard {
+        fn drop(&mut self) {
+            #[cfg(test)]
+            IN_OVERLAY_DRAW_FUNC.with(|f| f.set(false));
+        }
+    }
+    let _guard = DrawGuard;
+
+    if width <= 0 || height <= 0 || !cache.valid || !view.is_mapped() {
+        return;
+    }
+    let view_w = view.width();
+    let view_h = view.height();
+    if view_w <= 0 || view_h <= 0 {
+        return;
+    }
+
+    let Some(view_origin) = view.compute_point(area, &graphene::Point::new(0.0, 0.0)) else {
+        return;
+    };
+    let clip_x = f64::from(view_origin.x());
+    let clip_y = f64::from(view_origin.y());
+    let clip_w = f64::from(view_w);
+    let clip_h = f64::from(view_h);
+    let clip_bottom = clip_y + clip_h;
+
+    let (origin_wx, origin_wy) = view.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, 0);
+    let buf_to_ax = |bx: i32| clip_x + f64::from(origin_wx + bx);
+    let buf_to_ay = |by: i32| clip_y + f64::from(origin_wy + by);
+
+    let left_margin = view.left_margin().max(0);
+    let right_margin = view.right_margin().max(0);
+    let col_left_ax = clip_x + f64::from(left_margin);
+    let col_right_ax = (clip_x + f64::from((view_w - right_margin).max(left_margin + 40)))
+        .min(clip_x + clip_w - 4.0);
+    let col_w = cache
+        .col_w
+        .max((view_w - left_margin - right_margin).max(120));
+
+    let theme = ThemeContext::current();
+    let fg = view.color();
+    let marker_colors = ListMarkerColors::from_theme(theme, &fg);
+    let quote_color = quote_bar_color(theme, &fg);
+    let callout_color = callout_bar_color(theme);
+    let h1_rule_color = with_alpha(
+        &fg,
+        if theme.high_contrast {
+            0.34
+        } else if theme.is_dark {
+            0.16
+        } else {
+            0.14
+        },
+    );
+    let hr_color = with_alpha(&fg, hr_rule_alpha(theme));
+
+    let _ = cr.save();
+    cr.rectangle(clip_x, clip_y, clip_w, clip_h);
+    cr.clip();
+
+    // 1. 引用块 / Callout 左侧 3.0px 竖条
+    for q in &cache.quotes {
+        let y_top_ax = buf_to_ay(q.y_top_buf);
+        if y_top_ax + q.line_h < clip_y - 4.0 || y_top_ax > clip_bottom + 4.0 {
+            continue;
+        }
+        let bar_w = BLOCK_LEFT_BAR_WIDTH_PX;
+        let bar_x = col_left_ax
+            + if q.is_callout {
+                CALLOUT_LEFT_BAR_OFFSET_X
+            } else {
+                QUOTE_LEFT_BAR_OFFSET_X
+            };
+        let top_pad = if q.prev_is_same {
+            0.0
+        } else {
+            BLOCK_LEFT_BAR_VERTICAL_PAD_PX
+        };
+        let bot_pad = if q.next_is_same {
+            0.0
+        } else {
+            BLOCK_LEFT_BAR_VERTICAL_PAD_PX
+        };
+        let bar_y = y_top_ax + top_pad;
+        let bar_h = (q.line_h - top_pad - bot_pad).max(4.0);
+        set_source_rgba(
+            cr,
+            if q.is_callout {
+                &callout_color
+            } else {
+                &quote_color
+            },
+        );
+        if q.prev_is_same && q.next_is_same {
+            cr.rectangle(bar_x, bar_y, bar_w, bar_h);
+        } else {
+            draw_rounded_rect(cr, bar_x, bar_y, bar_w, bar_h, BLOCK_LEFT_BAR_RADIUS_PX);
+        }
+        let _ = cr.fill();
+    }
+
+    // 2. H1 底部 1px 细分割线
+    if col_right_ax > col_left_ax + 8.0 {
+        for h1 in &cache.h1_rules {
+            let y_top_ax = buf_to_ay(h1.y_top_buf);
+            let rule_y = (y_top_ax + h1.line_h - 1.5).floor() + 0.5;
+            if rule_y < clip_y - 4.0 || rule_y > clip_bottom + 4.0 {
+                continue;
+            }
+            set_source_rgba(cr, &h1_rule_color);
+            cr.set_line_width(1.0);
+            cr.move_to(col_left_ax, rule_y);
+            cr.line_to(col_right_ax, rule_y);
+            let _ = cr.stroke();
+        }
+    }
+
+    // 3. 水平分隔线（--- / *** / ___）
+    if col_right_ax > col_left_ax + 8.0 {
+        for hr in &cache.hr_rules {
+            let glyph_top_ax = buf_to_ay(hr.y_buf);
+            let mid_y = (glyph_top_ax + f64::from(hr.glyph_h) * 0.5).floor() + 0.5;
+            if mid_y < clip_y - 4.0 || mid_y > clip_bottom + 4.0 {
+                continue;
+            }
+            set_source_rgba(cr, &hr_color);
+            cr.set_line_width(1.0);
+            cr.move_to(col_left_ax, mid_y);
+            cr.line_to(col_right_ax, mid_y);
+            let _ = cr.stroke();
+        }
+    }
+
+    // 4. 多级无序列表矢量符号
+    for b in &cache.bullets {
+        let bx_ax = buf_to_ax(b.x_buf);
+        let by_ax = buf_to_ay(b.y_buf);
+        if by_ax + b.glyph_h < clip_y - 4.0 || by_ax > clip_bottom + 4.0 {
+            continue;
+        }
+        draw_unordered_bullet(cr, bx_ax, by_ax, b.glyph_h, b.depth, &marker_colors);
+    }
+
+    // 5. 任务列表圆角复选框
+    for t in &cache.task_boxes {
+        let bx_ax = buf_to_ax(t.x_buf);
+        let by_ax = buf_to_ay(t.y_buf);
+        if by_ax + t.glyph_h < clip_y - 4.0 || by_ax > clip_bottom + 4.0 {
+            continue;
+        }
+        draw_task_checkbox(cr, bx_ax, by_ax, t.glyph_h, t.checked, &marker_colors);
+    }
+
+    // 6. 行内 `$...$` 公式矢量绘制
+    for m in &cache.inline_maths {
+        let slot_x_ax = buf_to_ax(m.x_buf);
+        let loc_top_ax = buf_to_ay(m.y_buf);
+        if loc_top_ax + m.loc_h < clip_y - 24.0 || loc_top_ax > clip_bottom + 24.0 {
+            continue;
+        }
+        draw_inline_math_in_slot(
+            cr,
+            &m.math,
+            slot_x_ax,
+            loc_top_ax,
+            m.loc_h,
+            m.unspaced_h,
+            m.baseline_0,
+            col_w,
+            col_right_ax,
+            fg,
+        );
     }
 
     let _ = cr.restore();
@@ -388,15 +602,4 @@ fn compute_visible_list_depths(
         }
     }
     depths
-}
-
-fn buf_to_area(
-    view: &gtk4::TextView,
-    area: &gtk4::DrawingArea,
-    bx: i32,
-    by: i32,
-) -> Option<(f64, f64)> {
-    let (wx, wy) = view.buffer_to_window_coords(gtk4::TextWindowType::Widget, bx, by);
-    let pt = view.compute_point(area, &graphene::Point::new(wx as f32, wy as f32))?;
-    Some((f64::from(pt.x()), f64::from(pt.y())))
 }

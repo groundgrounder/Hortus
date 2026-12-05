@@ -62,6 +62,7 @@ fn main() -> std::process::ExitCode {
     app.set_accels_for_action("win.align-table", &["<Control><Shift>t"]);
     app.set_accels_for_action("win.toggle-task", &["<Control>Return"]);
     app.set_accels_for_action("win.toggle-edit-mode", &["<Control>e"]);
+    app.set_accels_for_action("win.toggle-source-mode", &["<Control>slash"]);
     app.set_accels_for_action("win.focus-diagram", &["<Control><Shift>d"]);
     app.set_accels_for_action("win.toggle-left-sidebar", &["<Control><Shift>s"]);
     app.set_accels_for_action("win.toggle-right-sidebar", &["<Control><Shift>i"]);

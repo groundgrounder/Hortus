@@ -61,10 +61,26 @@ impl WindowInner {
         self.update_tab_notice(rel);
 
         {
+            let weak_win = Rc::downgrade(self);
             let edit_pre = edit_state.clone();
-            edit_view.connect_preedit_changed(move |_, preedit| {
-                edit_pre.borrow_mut().preedit_active = !preedit.is_empty();
-            });
+            let comp_pre = completion.clone();
+            live_preview.add_preedit_listener(Rc::new(move |active| {
+                comp_pre.set_preedit_active(active);
+                let replay_path = {
+                    let mut edit = edit_pre.borrow_mut();
+                    edit.preedit_active = active;
+                    (!active && std::mem::take(&mut edit.pending_restyle_after_preedit))
+                        .then(|| edit.path.clone())
+                };
+                if let Some(path_now) = replay_path {
+                    let weak_replay = weak_win.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(win) = weak_replay.upgrade() {
+                            win.reapply_styles_for_tab(&path_now);
+                        }
+                    });
+                }
+            }));
         }
         {
             let edit_begin = edit_state.clone();
@@ -335,6 +351,10 @@ impl WindowInner {
                 if styles.revision != revision || outline.revision != revision {
                     return;
                 }
+                if live_preview.is_preedit_active() {
+                    edit_state_bg.borrow_mut().pending_restyle_after_preedit = true;
+                    return;
+                }
                 let mapper = Utf16Mapper::new(&text);
                 let apply_started = Instant::now();
                 let mut prev_runs =
@@ -418,6 +438,10 @@ impl WindowInner {
                 (edit.text.clone(), edit.revision)
             };
             if styles.revision != revision {
+                return;
+            }
+            if live_preview.is_preedit_active() {
+                edit_state.borrow_mut().pending_restyle_after_preedit = true;
                 return;
             }
             let mapper = Utf16Mapper::new(&text);

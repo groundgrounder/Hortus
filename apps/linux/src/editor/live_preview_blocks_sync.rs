@@ -116,6 +116,14 @@ pub fn schedule_edit_blocks_refresh(win: &Rc<WindowInner>, path: &str, delay_ms:
     let Some((tab_id, vault_open_gen, session, edit_state, generation)) = ({
         let st = win.state.borrow();
         st.tabs.get(path).and_then(|tab| {
+            if !tab.live_preview.is_enabled() {
+                let mut edit = tab.edit_state.borrow_mut();
+                if let Some(id) = edit.blocks_refresh_source.take() {
+                    id.remove();
+                }
+                edit.blocks_refresh_gen = edit.blocks_refresh_gen.wrapping_add(1);
+                return None;
+            }
             let session = tab.session.clone()?;
             let edit_state = tab.edit_state.clone();
             let generation = {
@@ -198,6 +206,14 @@ pub fn refresh_edit_blocks_now(win: &Rc<WindowInner>, path: &str) {
         let services = st.services.clone();
         let vault_handle = st.vault_handle();
         let tab_info = st.tabs.get(path).and_then(|tab| {
+            if !tab.live_preview.is_enabled() {
+                let mut edit = tab.edit_state.borrow_mut();
+                if let Some(id) = edit.blocks_refresh_source.take() {
+                    id.remove();
+                }
+                edit.blocks_refresh_gen = edit.blocks_refresh_gen.wrapping_add(1);
+                return None;
+            }
             let session = tab.session.clone()?;
             let root = if !tab.vault_root.is_empty() {
                 tab.vault_root.clone()
@@ -286,6 +302,7 @@ pub fn refresh_edit_blocks_now(win: &Rc<WindowInner>, path: &str) {
                     let edit = tab.edit_state.borrow();
                     let cur_theme = ThemeContext::current();
                     edit.session_bound
+                        && tab.live_preview.is_enabled()
                         && edit.blocks_refresh_gen == generation
                         && edit.revision == payload.revision
                         && payload.revision >= expected_revision

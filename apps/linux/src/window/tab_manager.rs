@@ -258,6 +258,15 @@ impl WindowInner {
         tab_overlay.set_child(Some(&page_wrap));
         let completion = LinkCompletion::new();
         completion.bind(&edit_view, &edit_buffer, &tab_overlay);
+        {
+            let comp_check = completion.clone();
+            live_preview_blocks
+                .set_completion_popup_check(Some(Rc::new(move || comp_check.is_popup_visible())));
+            let comp_pre = completion.clone();
+            live_preview.add_preedit_listener(Rc::new(move |active| {
+                comp_pre.set_preedit_active(active);
+            }));
+        }
         if let Some(ref handle) = vault_handle {
             completion.set_handle(Arc::clone(handle));
         }
@@ -301,6 +310,7 @@ impl WindowInner {
                     headings: Vec::new(),
                     session: None,
                     editing: false,
+                    source_mode: false,
                     source_loaded: false,
                     reading_loaded: false,
                     pending_heading: heading,
@@ -538,8 +548,11 @@ impl WindowInner {
         }
         live_preview.set_inline_math(edit_inline_math);
         live_preview.set_runs(&applied_runs);
-        live_preview.set_enabled(!is_mmd_path(rel));
-        live_preview_blocks.apply_prepared_blocks(edit_blocks_payload);
+        let enable_live = !is_mmd_path(rel);
+        live_preview.set_enabled(enable_live);
+        if enable_live {
+            live_preview_blocks.apply_prepared_blocks(edit_blocks_payload);
+        }
         {
             let mut edit = edit_state.borrow_mut();
             edit.suppress = false;
@@ -674,7 +687,7 @@ impl WindowInner {
             tab.live_preview.teardown();
             if self.state.borrow().tabs.is_empty() {
                 self.center_stack.set_visible_child_name("empty");
-                self.edit_badge.set_visible(false);
+                self.sync_source_mode_ui();
                 self.render_outline_empty(crate::i18n::tr(crate::i18n::Key::NoNoteOpen));
             } else {
                 self.sync_active_tab_ui();
@@ -695,22 +708,33 @@ impl WindowInner {
 
     pub fn sync_active_tab_ui(self: &Rc<Self>) {
         let active_path = self.active_tab_path();
-        let inactive_blocks: Vec<LivePreviewBlocksController> = self
-            .state
-            .borrow()
-            .tabs
-            .values()
-            .filter(|t| {
-                active_path.as_deref() != Some(t.path.as_str())
-                    && t.live_preview_blocks.is_inline_editing()
-            })
-            .map(|t| t.live_preview_blocks.clone())
-            .collect();
+        let (inactive_blocks, inactive_lps): (
+            Vec<LivePreviewBlocksController>,
+            Vec<LivePreviewController>,
+        ) = {
+            let st = self.state.borrow();
+            let mut blks = Vec::new();
+            let mut lps = Vec::new();
+            for t in st.tabs.values() {
+                if active_path.as_deref() != Some(t.path.as_str()) {
+                    if t.live_preview_blocks.is_inline_editing() {
+                        blks.push(t.live_preview_blocks.clone());
+                    }
+                    if t.live_preview.is_preedit_active() {
+                        lps.push(t.live_preview.clone());
+                    }
+                }
+            }
+            (blks, lps)
+        };
         for blk in inactive_blocks {
             blk.commit_and_close_inline_editors(false);
         }
+        for lp in inactive_lps {
+            lp.reset_preedit();
+        }
         let Some(path) = active_path else {
-            self.edit_badge.set_visible(false);
+            self.sync_source_mode_ui();
             self.render_outline_empty(crate::i18n::tr(crate::i18n::Key::NoNoteOpen));
             return;
         };
@@ -722,7 +746,7 @@ impl WindowInner {
                 return;
             }
         };
-        self.edit_badge.set_visible(editing);
+        self.sync_source_mode_ui();
         self.mode_toggle_btn.set_icon_name(if editing {
             "view-reveal-symbolic"
         } else {

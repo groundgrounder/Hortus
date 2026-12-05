@@ -64,6 +64,7 @@ pub struct WindowInner {
     pub outline_box: gtk4::Box,
     pub bottom_toggle: gtk4::ToggleButton,
     pub edit_badge: gtk4::Label,
+    pub source_mode_toggle: gtk4::ToggleButton,
     pub mode_toggle_btn: gtk4::Button,
     pub primary_menu_button: gtk4::MenuButton,
     pub tool_dock: ToolDock,
@@ -154,6 +155,10 @@ impl HortusWindow {
             .build();
         mode_toggle_btn.add_css_class("flat");
 
+        let source_mode_toggle = crate::platform::icons::create_source_mode_toggle(
+            crate::i18n::tr(crate::i18n::Key::TooltipSourceMode),
+        );
+
         let menu_button = gtk4::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipMainMenu))
@@ -179,6 +184,7 @@ impl HortusWindow {
         header_bar.pack_end(&right_toggle);
         header_bar.pack_end(&overview_btn);
         header_bar.pack_end(&mode_toggle_btn);
+        header_bar.pack_end(&source_mode_toggle);
         header_bar.pack_end(&edit_badge);
         toolbar_view.add_top_bar(&header_bar);
 
@@ -407,6 +413,7 @@ impl HortusWindow {
             outline_box,
             bottom_toggle,
             edit_badge,
+            source_mode_toggle,
             mode_toggle_btn,
             primary_menu_button: menu_button,
             tool_dock,
@@ -475,6 +482,7 @@ impl WindowInner {
             } => self.open_note_or_resolve(&source_note, &raw_target, heading),
             WindowCommand::RelayoutActiveTab(width) => self.apply_relayout_width(width),
             WindowCommand::SwitchActiveEditMode => self.switch_edit_mode(),
+            WindowCommand::ToggleSourceMode => self.toggle_source_mode(),
             WindowCommand::SwitchToSourceAtByte {
                 note_path,
                 byte_start,

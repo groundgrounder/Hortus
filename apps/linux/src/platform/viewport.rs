@@ -310,6 +310,50 @@ impl HortusReadingViewport {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static IN_EDIT_ALLOCATE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static ALLOCATE_SYNC_QUEUE_RESIZE_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+struct EnterEditAllocateGuard;
+
+#[cfg(test)]
+impl EnterEditAllocateGuard {
+    fn enter() -> Self {
+        IN_EDIT_ALLOCATE_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnterEditAllocateGuard {
+    fn drop(&mut self) {
+        IN_EDIT_ALLOCATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// 供测试断言 `HortusEditLayout::allocate` 周期内零同步 `queue_resize()` 触发。
+#[cfg(test)]
+pub(crate) fn note_slot_queue_resize() {
+    IN_EDIT_ALLOCATE_DEPTH.with(|d| {
+        if d.get() > 0 {
+            ALLOCATE_SYNC_QUEUE_RESIZE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn reset_allocate_sync_queue_resize_count() {
+    ALLOCATE_SYNC_QUEUE_RESIZE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn allocate_sync_queue_resize_count() -> usize {
+    ALLOCATE_SYNC_QUEUE_RESIZE_COUNT.with(Cell::get)
+}
+
 mod edit_layout_imp {
     use super::*;
 
@@ -349,20 +393,25 @@ mod edit_layout_imp {
         }
 
         fn allocate(&self, widget: &gtk4::Widget, width: i32, height: i32, baseline: i32) {
-            let invalidated = widget
+            #[cfg(test)]
+            let _alloc_guard = super::EnterEditAllocateGuard::enter();
+            let (min_overlay_w, min_overlay_h) = widget
                 .downcast_ref::<super::HortusEditHost>()
-                .is_some_and(|host| host.on_pre_allocate(width, height));
+                .map_or((0, 0), super::HortusEditHost::min_overlay_size);
             if let Some(child) = widget.first_child()
                 && child.should_layout()
             {
-                if invalidated {
-                    let _ = child.measure(gtk4::Orientation::Horizontal, -1);
-                    let _ = child.measure(gtk4::Orientation::Vertical, width);
-                }
-                child.allocate(width, height, baseline, None);
+                // 缩窗/开底栏首帧在 idle 收缩块槽位之前，以纯缓存 min_overlay_size 下限分配子滚动窗并由宿主 Overflow::Hidden 裁剪，
+                // 杜绝 allocate 内 queue_resize() 的同时消除 GtkTextViewChild 的 Allocation width/height too small 告警。
+                child.allocate(
+                    width.max(min_overlay_w),
+                    height.max(min_overlay_h),
+                    baseline,
+                    None,
+                );
             }
             if let Some(host) = widget.downcast_ref::<super::HortusEditHost>() {
-                host.on_allocated(width);
+                host.on_allocated(width, height);
             }
         }
     }
@@ -379,7 +428,7 @@ impl HortusEditLayout {
     }
 }
 
-type PreAllocateCallback = Rc<dyn Fn(i32, i32) -> bool>;
+type ViewportAllocatedCallback = Rc<dyn Fn(i32, i32)>;
 
 mod edit_imp {
     use super::*;
@@ -391,8 +440,10 @@ mod edit_imp {
         pub margin_guards: RefCell<Vec<(glib::WeakRef<gtk4::TextView>, glib::SignalHandlerId)>>,
         pub hadj_guard: RefCell<Option<(glib::WeakRef<gtk4::Adjustment>, glib::SignalHandlerId)>>,
         pub last_width: Cell<i32>,
+        pub last_height: Cell<i32>,
+        pub min_overlay_size: Cell<(i32, i32)>,
         pub idle_source: RefCell<Option<glib::SourceId>>,
-        pub on_pre_allocate: RefCell<Option<PreAllocateCallback>>,
+        pub on_viewport_allocated: RefCell<Option<ViewportAllocatedCallback>>,
     }
 
     #[glib::object_subclass]
@@ -405,6 +456,7 @@ mod edit_imp {
     impl ObjectImpl for HortusEditHost {
         fn constructed(&self) {
             self.parent_constructed();
+            self.obj().set_overflow(gtk4::Overflow::Hidden);
             self.obj().set_layout_manager(Some(HortusEditLayout::new()));
         }
 
@@ -423,7 +475,7 @@ mod edit_imp {
                 adj.disconnect(handler_id);
             }
             *self.edit_view.borrow_mut() = None;
-            *self.on_pre_allocate.borrow_mut() = None;
+            *self.on_viewport_allocated.borrow_mut() = None;
             if let Some(child) = self.child.borrow_mut().take() {
                 child.unparent();
             }
@@ -462,10 +514,19 @@ mod edit_imp {
             let weak = self.obj().downgrade();
             let id = glib::idle_add_local_once(move || {
                 let Some(obj) = weak.upgrade() else { return };
-                obj.imp().idle_source.borrow_mut().take();
+                let imp = obj.imp();
+                imp.idle_source.borrow_mut().take();
                 let w = obj.width();
-                let effective = if w > 0 { w } else { obj.imp().last_width.get() };
-                obj.sync_margins_for_width(effective);
+                let h = obj.height();
+                let effective_w = if w > 0 { w } else { imp.last_width.get() };
+                let effective_h = if h > 0 { h } else { imp.last_height.get() };
+                obj.sync_margins_for_width(effective_w);
+                if effective_w > 0 && effective_h > 0 {
+                    let cb = imp.on_viewport_allocated.borrow().clone();
+                    if let Some(cb) = cb {
+                        cb(effective_w, effective_h);
+                    }
+                }
             });
             *self.idle_source.borrow_mut() = Some(id);
         }
@@ -494,19 +555,26 @@ impl HortusEditHost {
         obj
     }
 
-    pub fn connect_pre_allocate(&self, cb: impl Fn(i32, i32) -> bool + 'static) {
-        *self.imp().on_pre_allocate.borrow_mut() = Some(Rc::new(cb));
+    /// 绑定分配周期外（单次合并 idle）视口尺寸变更通知，杜绝在 `LayoutManager::allocate` 内部触发 `queue_resize()`。
+    pub fn connect_viewport_allocated(&self, cb: impl Fn(i32, i32) + 'static) {
+        *self.imp().on_viewport_allocated.borrow_mut() = Some(Rc::new(cb));
     }
 
-    pub(super) fn on_pre_allocate(&self, width: i32, height: i32) -> bool {
-        if width <= 0 || height <= 0 {
-            return false;
-        }
-        let cb = self.imp().on_pre_allocate.borrow().clone();
-        cb.is_some_and(|f| f(width, height))
+    pub fn set_min_overlay_size(&self, width: i32, height: i32) {
+        self.imp()
+            .min_overlay_size
+            .set((width.max(0), height.max(0)));
     }
 
-    pub(super) fn on_allocated(&self, width: i32) {
+    pub fn min_overlay_size(&self) -> (i32, i32) {
+        self.imp().min_overlay_size.get()
+    }
+
+    pub fn last_allocated_size(&self) -> (i32, i32) {
+        (self.imp().last_width.get(), self.imp().last_height.get())
+    }
+
+    pub(super) fn on_allocated(&self, width: i32, height: i32) {
         if width <= 0 {
             return;
         }
@@ -524,8 +592,13 @@ impl HortusEditHost {
             .as_ref()
             .and_then(|c| c.downcast_ref::<gtk4::ScrolledWindow>())
             .is_some_and(|s| s.hadjustment().value().abs() > 0.01);
-        if imp.last_width.get() != width || margins_stale || hadj_drifted {
+        let dims_changed =
+            imp.last_width.get() != width || (height > 0 && imp.last_height.get() != height);
+        if dims_changed || margins_stale || hadj_drifted {
             imp.last_width.set(width);
+            if height > 0 {
+                imp.last_height.set(height);
+            }
             imp.schedule_margin_sync();
         }
     }
@@ -676,7 +749,7 @@ impl HortusEditHost {
             adj.disconnect(handler_id);
         }
         *imp.edit_view.borrow_mut() = None;
-        *imp.on_pre_allocate.borrow_mut() = None;
+        *imp.on_viewport_allocated.borrow_mut() = None;
     }
 }
 
