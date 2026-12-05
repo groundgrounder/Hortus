@@ -24,6 +24,8 @@ final class NoteDocument {
     var message: String
     var saveMilliseconds = 0.0
     var reading = true
+    /// 按标签页独立的类 Typora 源码模式开关（Markdown 笔记默认关闭；仅内存中随标签页保留）。
+    var sourceMode = false
     /// 当前正文视图是否已排版出可进入专注模式的图块；视图安装、更新和卸载时同步。
     var hasPreparedDiagrams = false {
         didSet { if hasPreparedDiagrams != oldValue { onDiagramAvailabilityChange?() } }

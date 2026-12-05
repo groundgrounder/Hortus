@@ -3,9 +3,17 @@ import SwiftUI
 
 @Observable @MainActor
 final class ToolbarGeometry {
+    static let trailingItemIdentifiers: Set<String> = ["source-mode", "bottom-panel", "right-panel"]
     var alignedOrigin: CGFloat = 0
     var compactOrigin: CGFloat = 0
     var trailingClearance: CGFloat = 0
+
+    static func computeTrailingClearance(windowWidth: CGFloat, itemMinX: [(id: String, minX: CGFloat)]) -> CGFloat? {
+        guard let trailing = itemMinX.filter({ trailingItemIdentifiers.contains($0.id) }).map(\.minX).min() else {
+            return nil
+        }
+        return windowWidth - trailing + 20
+    }
 }
 
 /// 从工具栏的实际布局求水平留白，不假定红绿灯、按钮或系统间距的宽度。
@@ -43,11 +51,11 @@ struct ToolbarProbe: NSViewRepresentable {
                     let origin = x - spacer.frame.width
                     if abs(geometry.alignedOrigin - origin) > 0.25 { geometry.alignedOrigin = origin }
                 } else if abs(geometry.compactOrigin - x) > 0.25 { geometry.compactOrigin = x }
-                let trailing = (toolbar.visibleItems ?? []).filter { $0.itemIdentifier.rawValue == "bottom-panel" || $0.itemIdentifier.rawValue == "right-panel" }
-                    .compactMap(\.view).filter { $0.window === window }
-                    .map { $0.convert($0.bounds, to: nil).minX }.min()
-                if let trailing {
-                    let clearance = window.frame.width - trailing + 20
+                let trailingItems: [(id: String, minX: CGFloat)] = (toolbar.visibleItems ?? []).compactMap { item in
+                    guard let view = item.view, view.window === window else { return nil }
+                    return (item.itemIdentifier.rawValue, view.convert(view.bounds, to: nil).minX)
+                }
+                if let clearance = ToolbarGeometry.computeTrailingClearance(windowWidth: window.frame.width, itemMinX: trailingItems) {
                     if abs(geometry.trailingClearance - clearance) > 0.25 { geometry.trailingClearance = clearance }
                 }
             }

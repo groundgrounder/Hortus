@@ -226,6 +226,12 @@ private struct HortusCommands: Commands {
         CommandGroup(after: .toolbar) {
             Button(workspace.current?.document?.reading == true ? "Switch to Editing" : "Switch to Reading") { workspace.toggleView() }
                 .keyboardShortcut("e", modifiers: .command).disabled(workspace.current?.document == nil)
+            Toggle(L10n.string("Source Mode"), isOn: Binding(
+                get: { workspace.isCurrentSourceMode },
+                set: { _ in workspace.toggleSourceMode() }
+            ))
+            .keyboardShortcut("/", modifiers: .command)
+            .disabled(!workspace.canToggleSourceMode)
         }
         CommandMenu("View") {
             Button(L10n.string("Focus Diagram")) { workspace.toggleFocusMode() }

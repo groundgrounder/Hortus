@@ -1022,10 +1022,43 @@ final class Workspace {
 
     var textView: DiagramTextView? { current?.document?.mountedTextView }
 
+    var canToggleSourceMode: Bool {
+        guard let tab = current, tab.document != nil else { return false }
+        return !tab.path.lowercased().hasSuffix(".mmd")
+    }
+
+    var isCurrentSourceMode: Bool {
+        guard let tab = current, let document = tab.document,
+              !tab.path.lowercased().hasSuffix(".mmd") else { return false }
+        return document.sourceMode
+    }
+
     /// 菜单与快捷键共用一条队列：较早的切换完成后才开始下一次，第二次不会读到过渡中的表面。
     func toggleView() {
         if focusSession != nil { exitFocus(restore: false) }
         enqueueViewSwitch { [weak self] in await self?.toggleCurrentView() }
+    }
+
+    /// 类 Typora 源码模式切换（⌘/）：编辑态实时预览↔源码模式，阅读态直接切入编辑态并开启源码模式，.mmd 忽略。
+    func toggleSourceMode() {
+        guard canToggleSourceMode else { return }
+        if focusSession != nil { exitFocus(restore: false) }
+        enqueueViewSwitch { [weak self] in await self?.toggleCurrentSourceMode() }
+    }
+
+    func toggleCurrentSourceMode() async {
+        guard let tab = current, let document = tab.document,
+              !tab.path.lowercased().hasSuffix(".mmd") else { return }
+        if document.reading {
+            document.sourceMode = true
+            await toggleCurrentView()
+            return
+        }
+        let next = !document.sourceMode
+        document.sourceMode = next
+        if let view = document.mountedTextView, !view.isReading {
+            view.setSourceMode(next)
+        }
     }
 
     /// 阅读面点击图节点/边跳源码：与 ⌘E 共用同一条队列、锚点状态、会话保存与聚焦。

@@ -86,6 +86,7 @@ struct EditorView: View {
                 } else {
                 NoteText(text: readable?.text ?? "", path: readable?.path ?? "", vault: workspace.root ?? "", fontSize: workspace.fontSize,
                          service: workspace.diagrams, core: workspace.diagramCore, document: readable?.document,
+                         sourceMode: readable?.document?.sourceMode ?? false,
                          remember: { ordinal, nodes in
                              if let path = readable?.path { workspace.rememberDiagram(note: path, block: ordinal, collapsed: nodes) }
                          },

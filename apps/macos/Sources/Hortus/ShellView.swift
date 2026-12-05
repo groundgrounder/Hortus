@@ -114,6 +114,23 @@ struct ShellView: View {
         }
         // 去掉标题后中间没有弹性空间了，要显式撑开，面板按钮才会回到右上角
         ToolbarSpacer(.flexible)
+        if let tab = workspace.current, let document = tab.document,
+           !document.reading, !tab.path.lowercased().hasSuffix(".mmd") {
+            ToolbarItem(id: "source-mode", placement: .primaryAction) {
+                Toggle(isOn: Binding(
+                    get: { document.sourceMode },
+                    set: { next in
+                        if next != document.sourceMode { workspace.toggleSourceMode() }
+                    }
+                )) {
+                    Label(L10n.string("Source Mode"), systemImage: "chevron.left.forwardslash.chevron.right")
+                }
+                .toggleStyle(.button)
+                .tint(document.sourceMode ? .accentColor : nil)
+                .help(L10n.string("Source Mode ⌘/"))
+                .accessibilityIdentifier("source-mode-toggle")
+            }
+        }
         ToolbarItem(id: "bottom-panel", placement: .primaryAction) {
             toggle(.bottom, symbol: "rectangle.bottomthird.inset.filled", help: "Bottom Panel ⌘J")
         }
