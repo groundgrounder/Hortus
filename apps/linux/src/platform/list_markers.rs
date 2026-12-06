@@ -5,7 +5,8 @@
 //! 共享 Cairo 矢量列表符号（三级循环 `•`/`◦`/`▪`）与圆角任务复选框（`☐`/`☑`）绘制原语，
 //! 供阅读态 `reading/surface.rs` 与编辑态 `editor/live_preview_overlay.rs` 同源调用。
 
-use crate::platform::style::{ThemeContext, is_dark_color, palette_for_theme_with};
+use crate::platform::callout::oklch_rgba;
+use crate::platform::style::{ThemeContext, is_dark_color};
 use gtk4::cairo;
 use gtk4::gdk;
 
@@ -19,7 +20,6 @@ pub struct ListMarkerColors {
 
 impl ListMarkerColors {
     pub fn from_theme(theme: ThemeContext, fg: &gdk::RGBA) -> Self {
-        let palette = palette_for_theme_with(theme.is_dark, theme.accent, theme.high_contrast);
         let bullet = with_alpha(
             fg,
             if theme.high_contrast {
@@ -40,11 +40,17 @@ impl ListMarkerColors {
                 0.46
             },
         );
-        let checkbox_fill = palette.link;
+        // 低饱和协调青绿语义色（呼应 Mermaid OKLCH 色板），保持清晰白/深勾与足额对比度。
+        let checkbox_fill = match (theme.is_dark, theme.high_contrast) {
+            (false, false) => oklch_rgba(0.47, 0.085, 176.0, 1.0),
+            (false, true) => oklch_rgba(0.38, 0.095, 176.0, 1.0),
+            (true, false) => oklch_rgba(0.52, 0.085, 176.0, 1.0),
+            (true, true) => oklch_rgba(0.68, 0.095, 176.0, 1.0),
+        };
         let checkmark = if is_dark_color(&checkbox_fill) {
             gdk::RGBA::new(0.98, 0.99, 1.0, 1.0)
         } else {
-            gdk::RGBA::new(0.08, 0.10, 0.14, 1.0)
+            gdk::RGBA::new(0.06, 0.09, 0.12, 1.0)
         };
         Self {
             bullet,
@@ -70,7 +76,6 @@ pub fn set_source_rgba(cr: &cairo::Context, c: &gdk::RGBA) {
 
 pub const BLOCK_LEFT_BAR_WIDTH_PX: f64 = 3.0;
 pub const QUOTE_LEFT_BAR_OFFSET_X: f64 = 2.0;
-pub const CALLOUT_LEFT_BAR_OFFSET_X: f64 = 0.0;
 pub const BLOCK_LEFT_BAR_VERTICAL_PAD_PX: f64 = 2.0;
 pub const BLOCK_LEFT_BAR_RADIUS_PX: f64 = 1.5;
 
@@ -86,12 +91,6 @@ pub fn quote_bar_color(theme: ThemeContext, fg: &gdk::RGBA) -> gdk::RGBA {
             0.24
         },
     )
-}
-
-/// Callout 左侧 3px 竖条共享配色：统一使用对比度修正后的 `palette.link`。
-pub fn callout_bar_color(theme: ThemeContext) -> gdk::RGBA {
-    let palette = palette_for_theme_with(theme.is_dark, theme.accent, theme.high_contrast);
-    with_alpha(&palette.link, if theme.high_contrast { 0.96 } else { 0.84 })
 }
 
 pub fn draw_rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -151,7 +150,77 @@ pub fn draw_unordered_bullet(
     }
 }
 
-/// 在标记槽左缘 `slot_x` 原位绘制圆角任务复选框（未勾选描边空框 / 已勾选强调色填充白勾）。
+/// 行内代码圆角微胶囊绘制几何参数（统一供阅读态与编辑态叠加层传入）。
+#[derive(Clone, Copy, Debug)]
+pub struct InlineCodePillBounds {
+    pub x0: f64,
+    pub x1: f64,
+    pub rect_y: f64,
+    pub rect_h: f64,
+    pub min_x: f64,
+    pub max_x: f64,
+}
+
+/// 返回主题对应的行内代码微胶囊 `(fill, border)` 配色。
+pub fn inline_code_pill_colors(theme: ThemeContext) -> (gdk::RGBA, gdk::RGBA) {
+    match (theme.is_dark, theme.high_contrast) {
+        (false, false) => (
+            gdk::RGBA::new(0.20, 0.26, 0.36, 0.072),
+            gdk::RGBA::new(0.20, 0.26, 0.36, 0.13),
+        ),
+        (false, true) => (
+            gdk::RGBA::new(0.16, 0.22, 0.32, 0.115),
+            gdk::RGBA::new(0.16, 0.22, 0.32, 0.34),
+        ),
+        (true, false) => (
+            gdk::RGBA::new(0.76, 0.82, 0.92, 0.115),
+            gdk::RGBA::new(0.76, 0.82, 0.92, 0.18),
+        ),
+        (true, true) => (
+            gdk::RGBA::new(0.82, 0.88, 0.96, 0.16),
+            gdk::RGBA::new(0.82, 0.88, 0.96, 0.38),
+        ),
+    }
+}
+
+/// 共享紧凑圆角行内代码微胶囊绘制原语（阅读态与编辑态统一）：
+/// 紧贴字形高度而非涂满整段 `line-height: 1.58`，`radius = 4.5px`，带柔和淡底与极淡微描边。
+pub fn draw_inline_code_pill(
+    cr: &cairo::Context,
+    bounds: InlineCodePillBounds,
+    theme: ThemeContext,
+) {
+    if bounds.x1 <= bounds.x0 + 0.5 || bounds.rect_h <= 4.0 {
+        return;
+    }
+    let pad_x = 2.5;
+    let px = (bounds.x0 - pad_x).max(bounds.min_x);
+    let px_end = (bounds.x1 + pad_x).min(bounds.max_x.max(px + 2.0));
+    let pw = (px_end - px).max(2.0);
+    let pill_h = (bounds.rect_h * 0.76).clamp(15.0, (bounds.rect_h - 2.5).max(15.0));
+    let py = bounds.rect_y + (bounds.rect_h - pill_h) * 0.50;
+    let radius = 4.5_f64.min(pill_h * 0.42).min(pw * 0.45);
+    let (fill, border) = inline_code_pill_colors(theme);
+
+    let _ = cr.save();
+    draw_rounded_rect(cr, px, py, pw, pill_h, radius);
+    set_source_rgba(cr, &fill);
+    let _ = cr.fill();
+    draw_rounded_rect(
+        cr,
+        px + 0.5,
+        py + 0.5,
+        (pw - 1.0).max(1.0),
+        (pill_h - 1.0).max(1.0),
+        (radius - 0.5).max(0.0),
+    );
+    set_source_rgba(cr, &border);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+    let _ = cr.restore();
+}
+
+/// 在标记槽左缘 `slot_x` 原位绘制圆角任务复选框（未勾选描边空框 / 已勾选协调青绿填充白勾）。
 pub fn draw_task_checkbox(
     cr: &cairo::Context,
     slot_x: f64,

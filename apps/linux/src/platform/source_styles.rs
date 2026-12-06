@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::core::{Utf16Mapper, decode_source_styles};
+use crate::platform::callout::CalloutKind;
 use gtk4::prelude::*;
 
 /// 内部合成位：标记属于整块 Callout（标题行及所有连续正文行）的字符区间，
@@ -25,6 +26,7 @@ pub struct MaskTagSet {
     highlight: Option<gtk4::TextTag>,
     comment: Option<gtk4::TextTag>,
     callout: Option<gtk4::TextTag>,
+    callout_titles: [Option<gtk4::TextTag>; 6],
     callout_block: Option<gtk4::TextTag>,
     frontmatter: Option<gtk4::TextTag>,
     task: Option<gtk4::TextTag>,
@@ -56,10 +58,29 @@ impl MaskTagSet {
             highlight: lookup("highlight"),
             comment: lookup("comment"),
             callout: lookup("callout"),
+            callout_titles: [
+                lookup(CalloutKind::Note.title_tag_name()),
+                lookup(CalloutKind::Tip.title_tag_name()),
+                lookup(CalloutKind::Warning.title_tag_name()),
+                lookup(CalloutKind::Danger.title_tag_name()),
+                lookup(CalloutKind::Example.title_tag_name()),
+                lookup(CalloutKind::Quote.title_tag_name()),
+            ],
             callout_block: lookup("callout_block"),
             frontmatter: lookup("frontmatter"),
             task: lookup("task"),
         }
+    }
+}
+
+fn callout_kind_index(kind: CalloutKind) -> usize {
+    match kind {
+        CalloutKind::Note => 0,
+        CalloutKind::Tip => 1,
+        CalloutKind::Warning => 2,
+        CalloutKind::Danger => 3,
+        CalloutKind::Example => 4,
+        CalloutKind::Quote => 5,
     }
 }
 
@@ -112,6 +133,9 @@ impl MaskTagSet {
         remove_cached(buffer, &self.highlight, s, e);
         remove_cached(buffer, &self.comment, s, e);
         remove_cached(buffer, &self.callout, s, e);
+        for tag in &self.callout_titles {
+            remove_cached(buffer, tag, s, e);
+        }
         remove_cached(buffer, &self.callout_block, s, e);
         remove_cached(buffer, &self.frontmatter, s, e);
         remove_cached(buffer, &self.task, s, e);
@@ -192,6 +216,28 @@ fn update_mask_tags_delta(
     sync_flag(1024, &tags.highlight);
     sync_flag(2048, &tags.comment);
     sync_flag(4096, &tags.callout);
+    let prev_co_title_idx = if (prev_mask & 4096) != 0 {
+        Some(callout_kind_index(
+            CalloutKind::from_mask(prev_mask).unwrap_or(CalloutKind::Note),
+        ))
+    } else {
+        None
+    };
+    let next_co_title_idx = if (next_mask & 4096) != 0 {
+        Some(callout_kind_index(
+            CalloutKind::from_mask(next_mask).unwrap_or(CalloutKind::Note),
+        ))
+    } else {
+        None
+    };
+    if prev_co_title_idx != next_co_title_idx {
+        if let Some(idx) = prev_co_title_idx {
+            remove_cached(buffer, &tags.callout_titles[idx], s, e);
+        }
+        if let Some(idx) = next_co_title_idx {
+            apply_cached(buffer, &tags.callout_titles[idx], s, e);
+        }
+    }
     if prev_callout_block != next_callout_block {
         if prev_callout_block {
             remove_cached(buffer, &tags.callout_block, s, e);
@@ -332,6 +378,8 @@ pub fn apply_mask_tags_cached(
     }
     if mask & 4096 != 0 {
         apply_cached(buffer, &tags.callout, s, e);
+        let idx = callout_kind_index(CalloutKind::from_mask(mask).unwrap_or(CalloutKind::Note));
+        apply_cached(buffer, &tags.callout_titles[idx], s, e);
     }
     if is_callout_block {
         apply_cached(buffer, &tags.callout_block, s, e);
@@ -583,7 +631,7 @@ fn promote_edit_quote_and_callout_runs(
         }
 
         let mut line = start_line;
-        let mut in_callout = false;
+        let mut active_callout_kind: Option<CalloutKind> = None;
         let mut scan_run = run_idx;
         while line < total_lines {
             let Some(ls_it) = buffer.iter_at_line(line as i32) else {
@@ -608,21 +656,34 @@ fn promote_edit_quote_and_callout_runs(
 
             let has_callout = (line_mask & 4096) != 0;
             let has_quote = (line_mask & 64) != 0;
+            let line_str_opt =
+                if has_callout || (!has_quote && (line_mask & (32 | 65536 | 16384)) == 0) {
+                    Some(buffer.text(&ls_it, &le_it, true))
+                } else {
+                    None
+                };
             let is_bare_quote = !has_callout
                 && !has_quote
                 && (line_mask & (32 | 65536 | 16384)) == 0
-                && buffer
-                    .text(&ls_it, &le_it, true)
-                    .trim_start_matches(' ')
-                    .starts_with('>');
+                && line_str_opt
+                    .as_deref()
+                    .is_some_and(|s| s.trim_start_matches(' ').starts_with('>'));
             if !has_callout && !has_quote && !is_bare_quote {
                 break;
             }
             if has_callout {
-                in_callout = true;
+                let parsed = line_str_opt
+                    .as_deref()
+                    .and_then(CalloutKind::from_source_line)
+                    .unwrap_or(CalloutKind::Note);
+                active_callout_kind = Some(parsed);
             }
             if le > ls {
-                let extra = if in_callout { MASK_CALLOUT_BLOCK } else { 64 };
+                let extra = if let Some(kind) = active_callout_kind {
+                    MASK_CALLOUT_BLOCK | kind.to_mask_bits()
+                } else {
+                    64
+                };
                 promotions.push((ls, le, extra));
             }
             line += 1;

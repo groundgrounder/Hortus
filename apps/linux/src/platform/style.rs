@@ -17,7 +17,7 @@ pub use crate::platform::source_styles::{
 #[cfg(feature = "automation")]
 pub use crate::platform::source_styles::{apply_source_styles_timed, apply_source_styles_with};
 
-const BASE_CSS: &str = r#"
+pub(crate) const BASE_CSS: &str = r#"
 .hortus-header-bar {
     border-bottom: 1px solid alpha(currentColor, 0.07);
 }
@@ -161,18 +161,18 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-diagram-card {
-    border-radius: 12px;
-    border: 1px solid alpha(currentColor, 0.09);
-    background-color: alpha(currentColor, 0.025);
-    padding: 4px;
+    border-radius: 0px;
+    border: none;
+    background-color: transparent;
+    padding: 0px;
 }
 
 .hortus-diagram-tools {
     background-color: alpha(@popover_bg_color, 0.92);
-    border: 1px solid alpha(currentColor, 0.12);
+    border: 1px solid alpha(currentColor, 0.11);
     border-radius: 999px;
-    padding: 2px 4px;
-    box-shadow: 0 2px 8px alpha(black, 0.14);
+    padding: 2px 3px;
+    box-shadow: 0 2px 8px alpha(black, 0.12);
 }
 
 .hortus-live-block-frame {
@@ -194,13 +194,39 @@ const BASE_CSS: &str = r#"
 .hortus-frontmatter-bar {
     background-color: transparent;
     padding: 0px;
+    min-height: 0px;
+    font-size: 0.88em;
+    line-height: 1.38;
 }
 
-.hortus-frontmatter-label {
-    font-family: monospace;
+.hortus-fm-badge {
     font-size: 0.92em;
-    line-height: 1.58;
-    opacity: 0.80;
+    font-weight: 600;
+    opacity: 0.58;
+    margin-right: 4px;
+}
+
+.hortus-fm-sep {
+    opacity: 0.34;
+    margin: 0px 2px;
+}
+
+.hortus-fm-key {
+    opacity: 0.58;
+}
+
+.hortus-fm-value {
+    opacity: 0.90;
+}
+
+.hortus-fm-chip {
+    font-size: 0.92em;
+    line-height: 1.18;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background-color: alpha(currentColor, 0.068);
+    border: 1px solid alpha(currentColor, 0.14);
+    opacity: 0.92;
 }
 
 .hortus-diagram-fallback,
@@ -323,21 +349,21 @@ const BASE_CSS: &str = r#"
 .hortus-code-card,
 .hortus-note-view .hortus-code-card {
     border-radius: 10px;
-    border: 1px solid alpha(currentColor, 0.13);
-    background-color: alpha(currentColor, 0.058);
+    border: 1px solid alpha(currentColor, 0.10);
+    background-color: alpha(currentColor, 0.052);
     line-height: 1.25;
 }
 
 .hortus-code-card-editing,
 .hortus-note-view .hortus-code-card-editing {
-    border-color: alpha(@accent_color, 0.72);
-    box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.55);
+    border-color: alpha(@accent_color, 0.42);
+    box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.22);
 }
 
 .hortus-code-header {
     padding: 4px 8px 4px 14px;
-    border-bottom: 1px solid alpha(currentColor, 0.08);
-    background-color: alpha(currentColor, 0.025);
+    border-bottom: 1px solid alpha(currentColor, 0.06);
+    background-color: alpha(currentColor, 0.018);
 }
 
 .hortus-code-lang {
@@ -441,9 +467,17 @@ const BASE_CSS: &str = r#"
     padding: 4px 10px;
 }
 
+.hortus-search-group {
+    background-color: alpha(currentColor, 0.026);
+    border: 1px solid alpha(currentColor, 0.075);
+    border-radius: 10px;
+    padding: 4px;
+    margin-bottom: 6px;
+}
+
 .hortus-result-row {
-    padding: 7px 10px;
-    border-radius: 8px;
+    padding: 6px 9px;
+    border-radius: 7px;
     transition: background-color 120ms ease;
 }
 
@@ -463,16 +497,33 @@ const BASE_CSS: &str = r#"
 
 .hortus-result-snippet {
     font-size: 0.88em;
-    opacity: 0.86;
+    opacity: 0.88;
 }
 
 .hortus-quick-open {
     min-width: 520px;
 }
 
+.hortus-quick-open-list {
+    background: transparent;
+    padding: 6px;
+}
+
 .hortus-quick-open-list row {
     padding: 6px 10px;
     border-radius: 7px;
+    margin: 1px 0px;
+    transition: background-color 120ms ease;
+}
+
+.hortus-quick-open-list row:hover {
+    background-color: alpha(currentColor, 0.055);
+}
+
+.hortus-quick-open-list row:selected,
+.hortus-quick-open-list row:selected:hover {
+    background-color: alpha(@accent_bg_color, 0.16);
+    color: @accent_color;
 }
 
 .hortus-completion-popover {
@@ -484,12 +535,28 @@ const BASE_CSS: &str = r#"
     border: 1px solid alpha(currentColor, 0.12);
     border-radius: 12px;
     box-shadow: 0 6px 20px alpha(black, 0.18), 0 1px 4px alpha(black, 0.08);
-    padding: 6px;
+    padding: 5px;
+}
+
+.hortus-completion-popover list {
+    background: transparent;
 }
 
 .hortus-completion-popover row {
     padding: 5px 10px;
     border-radius: 7px;
+    margin: 1px 0px;
+    transition: background-color 120ms ease;
+}
+
+.hortus-completion-popover row:hover {
+    background-color: alpha(currentColor, 0.055);
+}
+
+.hortus-completion-popover row:selected,
+.hortus-completion-popover row:selected:hover {
+    background-color: alpha(@accent_bg_color, 0.16);
+    color: @accent_color;
 }
 
 .hortus-math-inline-fallback {
@@ -503,7 +570,8 @@ const BASE_CSS: &str = r#"
     border-radius: 999px;
     font-size: 0.90em;
     background-color: alpha(currentColor, 0.055);
-    transition: background-color 120ms ease;
+    border: 1px solid transparent;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }
 
 .hortus-tag-chip:hover {
@@ -511,14 +579,22 @@ const BASE_CSS: &str = r#"
 }
 
 .hortus-tag-chip.hortus-tag-chip-selected {
-    background-color: @accent_bg_color;
-    color: @accent_fg_color;
+    background-color: alpha(@accent_bg_color, 0.16);
+    color: @accent_color;
+    border: 1px solid alpha(@accent_bg_color, 0.30);
+    font-weight: 600;
 }
 
 .hortus-tag-chip.hortus-tag-chip-selected:hover,
 .hortus-tag-chip.hortus-tag-chip-selected:active {
-    background-color: @accent_bg_color;
-    color: @accent_fg_color;
+    background-color: alpha(@accent_bg_color, 0.22);
+    color: @accent_color;
+}
+
+.hortus-tag-chip.hortus-tag-chip-selected.hortus-tag-chip-selected-hc {
+    background-color: alpha(@accent_bg_color, 0.28);
+    color: @accent_color;
+    border: 1.5px solid @accent_color;
 }
 
 .hortus-backlink-row {
@@ -866,7 +942,6 @@ fn accent_tag_neighbor(accent: &gdk::RGBA, is_dark: bool) -> gdk::RGBA {
 
 pub struct TagThemePalette {
     pub marker: gdk::RGBA,
-    pub code_bg: gdk::RGBA,
     pub codeblock_bg: gdk::RGBA,
     pub quote: gdk::RGBA,
     pub link: gdk::RGBA,
@@ -874,10 +949,13 @@ pub struct TagThemePalette {
     pub highlight_bg: gdk::RGBA,
     pub comment: gdk::RGBA,
     pub frontmatter: gdk::RGBA,
+    pub fm_badge: gdk::RGBA,
+    pub fm_key: gdk::RGBA,
+    pub fm_value: gdk::RGBA,
+    pub fm_sep: gdk::RGBA,
     pub unresolved_link: gdk::RGBA,
-    pub callout_bg: gdk::RGBA,
-    pub callout_title: gdk::RGBA,
     pub task: gdk::RGBA,
+    pub task_done_text: gdk::RGBA,
     pub find_match_bg: gdk::RGBA,
     pub find_current_bg: gdk::RGBA,
 }
@@ -894,29 +972,34 @@ pub fn palette_for_theme_with(
     };
     let min_accent_contrast = if high_contrast { 6.5 } else { 4.5 };
     let accent_opaque = gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), 1.0);
-    let link = adjust_for_contrast(accent_opaque, &surface_bg, min_accent_contrast);
+    // 标准模式轻微柔化高饱和强调色（高对比保持纯强调色），同时严格通过 WCAG 对比度校验。
+    let link_seed = if high_contrast {
+        accent_opaque
+    } else {
+        let soften_target = if is_dark {
+            gdk::RGBA::new(0.76, 0.80, 0.86, 1.0)
+        } else {
+            gdk::RGBA::new(0.24, 0.28, 0.36, 1.0)
+        };
+        blend_rgba(&accent_opaque, &soften_target, 0.14)
+    };
+    let link = adjust_for_contrast(link_seed, &surface_bg, min_accent_contrast);
     let tag = adjust_for_contrast(
         accent_tag_neighbor(&accent_opaque, is_dark),
         &surface_bg,
         min_accent_contrast,
     );
-    let callout_alpha = match (is_dark, high_contrast) {
-        (true, true) => 0.22,
-        (true, false) => 0.13,
-        (false, true) => 0.14,
-        (false, false) => 0.08,
+    let min_done_contrast = if high_contrast { 7.0 } else { 4.8 };
+    let task_done_seed = if is_dark {
+        gdk::RGBA::new(0.58, 0.61, 0.66, 1.0)
+    } else {
+        gdk::RGBA::new(0.41, 0.44, 0.49, 1.0)
     };
-    let callout_bg = gdk::RGBA::new(
-        accent_opaque.red(),
-        accent_opaque.green(),
-        accent_opaque.blue(),
-        callout_alpha,
-    );
+    let task_done_text = adjust_for_contrast(task_done_seed, &surface_bg, min_done_contrast);
 
     if is_dark {
         TagThemePalette {
             marker: gdk::RGBA::new(0.64, 0.68, 0.74, if high_contrast { 0.88 } else { 0.66 }),
-            code_bg: gdk::RGBA::new(0.76, 0.82, 0.90, if high_contrast { 0.28 } else { 0.18 }),
             codeblock_bg: gdk::RGBA::new(1.0, 1.0, 1.0, if high_contrast { 0.135 } else { 0.092 }),
             quote: gdk::RGBA::new(0.73, 0.77, 0.83, if high_contrast { 0.98 } else { 0.90 }),
             link,
@@ -924,22 +1007,24 @@ pub fn palette_for_theme_with(
             highlight_bg: gdk::RGBA::new(0.92, 0.72, 0.16, if high_contrast { 0.42 } else { 0.30 }),
             comment: gdk::RGBA::new(0.62, 0.66, 0.73, if high_contrast { 0.86 } else { 0.72 }),
             frontmatter: gdk::RGBA::new(0.66, 0.70, 0.77, if high_contrast { 0.92 } else { 0.82 }),
+            fm_badge: gdk::RGBA::new(0.64, 0.68, 0.75, if high_contrast { 0.92 } else { 0.64 }),
+            fm_key: gdk::RGBA::new(0.62, 0.66, 0.73, if high_contrast { 0.88 } else { 0.62 }),
+            fm_value: gdk::RGBA::new(0.86, 0.89, 0.94, if high_contrast { 0.98 } else { 0.90 }),
+            fm_sep: gdk::RGBA::new(0.62, 0.66, 0.73, if high_contrast { 0.65 } else { 0.38 }),
             unresolved_link: gdk::RGBA::new(
                 0.66,
                 0.70,
                 0.76,
                 if high_contrast { 0.96 } else { 0.88 },
             ),
-            callout_bg,
-            callout_title: link,
             task: link,
+            task_done_text,
             find_match_bg: gdk::RGBA::new(0.82, 0.64, 0.10, 0.44),
             find_current_bg: gdk::RGBA::new(0.92, 0.50, 0.12, 0.66),
         }
     } else {
         TagThemePalette {
             marker: gdk::RGBA::new(0.42, 0.45, 0.50, if high_contrast { 0.85 } else { 0.62 }),
-            code_bg: gdk::RGBA::new(0.42, 0.48, 0.56, if high_contrast { 0.20 } else { 0.13 }),
             codeblock_bg: gdk::RGBA::new(0.0, 0.0, 0.0, if high_contrast { 0.095 } else { 0.060 }),
             quote: gdk::RGBA::new(0.35, 0.39, 0.44, if high_contrast { 0.98 } else { 0.92 }),
             link,
@@ -947,15 +1032,18 @@ pub fn palette_for_theme_with(
             highlight_bg: gdk::RGBA::new(0.97, 0.84, 0.20, if high_contrast { 0.45 } else { 0.34 }),
             comment: gdk::RGBA::new(0.42, 0.46, 0.51, if high_contrast { 0.86 } else { 0.72 }),
             frontmatter: gdk::RGBA::new(0.40, 0.44, 0.50, if high_contrast { 0.90 } else { 0.80 }),
+            fm_badge: gdk::RGBA::new(0.38, 0.42, 0.48, if high_contrast { 0.90 } else { 0.62 }),
+            fm_key: gdk::RGBA::new(0.40, 0.44, 0.50, if high_contrast { 0.86 } else { 0.60 }),
+            fm_value: gdk::RGBA::new(0.18, 0.21, 0.26, if high_contrast { 0.98 } else { 0.90 }),
+            fm_sep: gdk::RGBA::new(0.40, 0.44, 0.50, if high_contrast { 0.65 } else { 0.36 }),
             unresolved_link: gdk::RGBA::new(
                 0.46,
                 0.50,
                 0.56,
                 if high_contrast { 0.96 } else { 0.88 },
             ),
-            callout_bg,
-            callout_title: link,
             task: link,
+            task_done_text,
             find_match_bg: gdk::RGBA::new(0.98, 0.86, 0.30, 0.44),
             find_current_bg: gdk::RGBA::new(0.98, 0.60, 0.14, 0.66),
         }
@@ -975,6 +1063,11 @@ pub fn apply_tag_table_theme_with(
     high_contrast: bool,
 ) {
     let p = palette_for_theme_with(is_dark, accent, high_contrast);
+    let theme_ctx = ThemeContext {
+        is_dark,
+        high_contrast,
+        accent,
+    };
     let set_fg = |name: &str, rgba: &gdk::RGBA| {
         if let Some(tag) = table.lookup(name) {
             tag.set_foreground_rgba(Some(rgba));
@@ -986,23 +1079,52 @@ pub fn apply_tag_table_theme_with(
         }
     };
     set_fg("marker", &p.marker);
-    set_bg("code", &p.code_bg);
+    // 行内代码不再使用铺满 1.58 行高的直角 background_rgba，改为覆盖层紧凑圆角微胶囊绘制。
+    if let Some(tag) = table.lookup("code") {
+        tag.set_background_rgba(None);
+    }
     if let Some(tag) = table.lookup("codeblock") {
         tag.set_paragraph_background_rgba(Some(&p.codeblock_bg));
     }
     set_fg("quote", &p.quote);
     set_fg("quote_block", &p.quote);
-    set_fg("link", &p.link);
+    let link_underline = if high_contrast {
+        pango::Underline::Single
+    } else {
+        pango::Underline::None
+    };
+    if let Some(tag) = table.lookup("link") {
+        tag.set_foreground_rgba(Some(&p.link));
+        tag.set_underline(link_underline);
+    }
+    if let Some(tag) = table.lookup("unresolved_link") {
+        tag.set_foreground_rgba(Some(&p.unresolved_link));
+        tag.set_underline(link_underline);
+    }
     set_fg("tag", &p.tag);
     set_bg("highlight", &p.highlight_bg);
     set_fg("comment", &p.comment);
     set_fg("frontmatter", &p.frontmatter);
-    set_fg("unresolved_link", &p.unresolved_link);
+    set_fg("fm_badge", &p.fm_badge);
+    set_fg("fm_key", &p.fm_key);
+    set_fg("fm_value", &p.fm_value);
+    set_fg("fm_chip", &p.fm_value);
+    set_fg("fm_sep", &p.fm_sep);
+    // 移除直角 callout_block 矩形底色，由双态覆盖层绘制 10px 圆角语义卡片。
     if let Some(tag) = table.lookup("callout_block") {
-        tag.set_paragraph_background_rgba(Some(&p.callout_bg));
+        tag.set_paragraph_background_rgba(None);
     }
-    set_fg("callout", &p.callout_title);
+    let default_callout = crate::platform::callout::callout_palette(
+        crate::platform::callout::CalloutKind::Note,
+        theme_ctx,
+    );
+    set_fg("callout", &default_callout.title);
+    for kind in crate::platform::callout::CalloutKind::ALL {
+        let cp = crate::platform::callout::callout_palette(kind, theme_ctx);
+        set_fg(kind.title_tag_name(), &cp.title);
+    }
     set_fg("task", &p.task);
+    set_fg("task_done_text", &p.task_done_text);
     // Pango 将 alpha == 0 视为未设置（回退为 100% 不透明），必须给非零极小 alpha 且对齐底色 RGB 才能真正隐形占位。
     let masked_fg = if is_dark {
         gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 0.002)
@@ -1057,8 +1179,7 @@ pub fn create_tag_table_for_mode_with_font(
     table.add(
         &gtk4::TextTag::builder()
             .name("frontmatter")
-            .family("monospace")
-            .scale(0.92)
+            .scale(0.88)
             .pixels_above_lines(0)
             .pixels_below_lines(if is_reading {
                 frontmatter_below_px(font_size, embedded)
@@ -1067,6 +1188,22 @@ pub fn create_tag_table_for_mode_with_font(
             })
             .build(),
     );
+    table.add(
+        &gtk4::TextTag::builder()
+            .name("fm_badge")
+            .weight(600)
+            .scale(0.82)
+            .build(),
+    );
+    table.add(&gtk4::TextTag::builder().name("fm_key").scale(0.88).build());
+    table.add(
+        &gtk4::TextTag::builder()
+            .name("fm_value")
+            .scale(0.88)
+            .build(),
+    );
+    table.add(&gtk4::TextTag::builder().name("fm_chip").scale(0.83).build());
+    table.add(&gtk4::TextTag::builder().name("fm_sep").scale(0.88).build());
     table.add(
         &gtk4::TextTag::builder()
             .name("codeblock")
@@ -1119,6 +1256,23 @@ pub fn create_tag_table_for_mode_with_font(
     }
     table.add(&gtk4::TextTag::builder().name("quote").build());
     table.add(&gtk4::TextTag::builder().name("callout").weight(600).build());
+    for kind in crate::platform::callout::CalloutKind::ALL {
+        table.add(
+            &gtk4::TextTag::builder()
+                .name(kind.title_tag_name())
+                .weight(600)
+                .build(),
+        );
+    }
+    // Callout 标题行首行正向缩进，为 14.5px 矢量图标 + 6.5px 间距留槽，严禁设左右边距（F03）。
+    table.add(
+        &gtk4::TextTag::builder()
+            .name("callout_icon_indent")
+            .indent(crate::platform::callout::CALLOUT_TITLE_ICON_INDENT_PX)
+            .build(),
+    );
+    // 已完成任务行正文轻度视觉退后（优先级低于链接/代码/高亮/查找，不遮盖语义强调）。
+    table.add(&gtk4::TextTag::builder().name("task_done_text").build());
 
     for level in 1u8..=6 {
         let m = heading_metrics(level, font_size, embedded);
@@ -1179,15 +1333,11 @@ pub fn create_tag_table_for_mode_with_font(
     table.add(&gtk4::TextTag::builder().name("highlight").build());
     table.add(&gtk4::TextTag::builder().name("task").weight(600).build());
     table.add(&gtk4::TextTag::builder().name("tag").weight(500).build());
+    table.add(&gtk4::TextTag::builder().name("unresolved_link").build());
+    table.add(&gtk4::TextTag::builder().name("link").build());
     table.add(
         &gtk4::TextTag::builder()
-            .name("unresolved_link")
-            .underline(pango::Underline::Single)
-            .build(),
-    );
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("link")
+            .name("link_hover")
             .underline(pango::Underline::Single)
             .build(),
     );
@@ -1347,20 +1497,28 @@ mod tests {
         }
         let table = create_tag_table_for_theme(false);
         let light_link = table.lookup("link").unwrap().foreground_rgba().unwrap();
-        let light_callout = table
-            .lookup("callout_block")
+        let light_callout_title = table
+            .lookup("callout_title_note")
             .unwrap()
-            .paragraph_background_rgba()
+            .foreground_rgba()
             .unwrap();
+        assert!(
+            table
+                .lookup("callout_block")
+                .unwrap()
+                .paragraph_background_rgba()
+                .is_none(),
+            "callout_block must not carry rectangular paragraph_background_rgba"
+        );
         apply_tag_table_theme(&table, true);
         let dark_link = table.lookup("link").unwrap().foreground_rgba().unwrap();
-        let dark_callout = table
-            .lookup("callout_block")
+        let dark_callout_title = table
+            .lookup("callout_title_note")
             .unwrap()
-            .paragraph_background_rgba()
+            .foreground_rgba()
             .unwrap();
         assert_ne!(light_link, dark_link);
-        assert_ne!(light_callout, dark_callout);
+        assert_ne!(light_callout_title, dark_callout_title);
         assert_eq!(dark_link, palette_for_theme(true).link);
     }
 
@@ -1442,11 +1600,19 @@ mod tests {
 
         apply_tag_table_theme_with(&table, true, blue, false);
         let link_blue = table.lookup("link").unwrap().foreground_rgba().unwrap();
-        let callout_blue = table
-            .lookup("callout_block")
-            .unwrap()
-            .paragraph_background_rgba()
-            .unwrap();
+        assert_eq!(
+            table.lookup("link").unwrap().underline(),
+            pango::Underline::None,
+            "standard mode links should omit heavy default underline"
+        );
+        assert!(
+            table
+                .lookup("callout_block")
+                .unwrap()
+                .paragraph_background_rgba()
+                .is_none(),
+            "callout_block uses rounded Cairo card instead of rectangular paragraph background"
+        );
         let task_blue = table.lookup("task").unwrap().foreground_rgba().unwrap();
         let codeblock_bg = table
             .lookup("codeblock")
@@ -1457,11 +1623,6 @@ mod tests {
 
         apply_tag_table_theme_with(&table, true, orange, false);
         let link_orange = table.lookup("link").unwrap().foreground_rgba().unwrap();
-        let callout_orange = table
-            .lookup("callout_block")
-            .unwrap()
-            .paragraph_background_rgba()
-            .unwrap();
         let task_orange = table.lookup("task").unwrap().foreground_rgba().unwrap();
         let unresolved = table
             .lookup("unresolved_link")
@@ -1480,7 +1641,6 @@ mod tests {
             .unwrap();
 
         assert_ne!(link_blue, link_orange);
-        assert_ne!(callout_blue, callout_orange);
         assert_ne!(task_blue, task_orange);
         assert_ne!(link_orange, unresolved);
         assert_ne!(find_match, find_current);
@@ -1490,13 +1650,16 @@ mod tests {
 
         apply_tag_table_theme_with(&table, true, blue, true);
         let link_hc = table.lookup("link").unwrap().foreground_rgba().unwrap();
-        let callout_hc = table
-            .lookup("callout_block")
-            .unwrap()
-            .paragraph_background_rgba()
-            .unwrap();
         assert!(contrast_ratio(&link_hc, &dark_bg) >= 6.5);
-        assert!(callout_hc.alpha() > callout_blue.alpha());
+        assert_eq!(
+            table.lookup("link").unwrap().underline(),
+            pango::Underline::Single,
+            "high contrast mode must restore crisp link underline"
+        );
+        assert_eq!(
+            table.lookup("unresolved_link").unwrap().underline(),
+            pango::Underline::Single
+        );
     }
 
     #[test]
@@ -1513,8 +1676,6 @@ mod tests {
         assert!(dark_hc.codeblock_bg.alpha() > dark.codeblock_bg.alpha());
         assert!((0.055..=0.068).contains(&light.codeblock_bg.alpha()));
         assert!(light_hc.codeblock_bg.alpha() > light.codeblock_bg.alpha());
-        assert!(dark.code_bg.alpha() > 0.15);
-        assert!(light.code_bg.alpha() > 0.11);
 
         for is_dark in [false, true] {
             let edit_tbl = create_tag_table_for_mode(is_dark, false);
@@ -1522,6 +1683,10 @@ mod tests {
             let inline = edit_tbl.lookup("code").unwrap();
             assert!((cb.scale() - 0.95).abs() < 1e-6);
             assert!((inline.scale() - 0.94).abs() < 1e-6);
+            assert!(
+                inline.background_rgba().is_none(),
+                "inline code uses compact Cairo pill instead of full line-height background_rgba"
+            );
             assert!(!cb.property::<bool>("left-margin-set"));
             assert!(!cb.property::<bool>("right-margin-set"));
             assert!(!inline.property::<bool>("left-margin-set"));

@@ -58,7 +58,7 @@ pub fn scale_typography_px(base_px: i32, font_size: f64, embedded: bool) -> i32 
 /// 既保证阅读态与编辑态像素级对齐，又严守编辑态零 `pixels_below_lines >= 2` 防 GTK4 `GNOME/gtk#8346` 护栏）。
 pub fn heading_metrics(level: u8, font_size: f64, embedded: bool) -> HeadingMetrics {
     let (scale, weight, line_height, base_above) = match level {
-        1 => (1.78, 700, 1.32, 18),
+        1 => (1.78, 700, 1.36, 18),
         2 => (1.36, 700, 1.32, 20),
         3 => (1.18, 700, 1.34, 15),
         4 => (1.08, 600, 1.36, 11),
@@ -72,6 +72,22 @@ pub fn heading_metrics(level: u8, font_size: f64, embedded: bool) -> HeadingMetr
         above_px: scale_typography_px(base_above, font_size, embedded),
         below_px: 0,
     }
+}
+
+/// 统一 H1 底部 1px 细线透明度（浅色 0.10、深色 0.12、高对比 0.30），供阅读态与编辑态共享。
+pub fn h1_rule_alpha(theme: crate::platform::style::ThemeContext) -> f32 {
+    if theme.high_contrast {
+        0.30
+    } else if theme.is_dark {
+        0.12
+    } else {
+        0.10
+    }
+}
+
+/// 统一 H1 底部 1px 细线纵坐标（下沉 +3px 至 H1 下方自然段距内，为中文底边与 `g/p/y` 降部留足呼吸留白）。
+pub fn h1_rule_y(line_bottom_y: f64) -> f64 {
+    (line_bottom_y + 3.0).floor() + 0.5
 }
 
 /// 统一水平分隔线透明度（高对比 0.42、标准暗/亮 0.20），与 `.hortus-reading-hr` CSS 同源。

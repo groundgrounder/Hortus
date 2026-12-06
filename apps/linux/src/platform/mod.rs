@@ -2,7 +2,9 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod callout;
 pub mod fonts;
+pub mod frontmatter;
 pub mod icons;
 pub mod list_markers;
 pub mod pangocairo;
