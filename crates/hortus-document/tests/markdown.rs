@@ -341,3 +341,82 @@ fn ordered_list_markers_include_one_to_three_leading_spaces() {
         assert!(!spans.iter().any(|span| span.kind == Kind::UnorderedList));
     }
 }
+
+#[test]
+fn list_fenced_code_opening_indent_is_included_in_marker() {
+    let loose = "- item\n\n  ```python\n  def foo():\n      return 1\n  ```\n";
+    contains(loose, Kind::Marker, "  ```python\n");
+    contains(loose, Kind::Marker, "  ```\n");
+
+    let tight = "- item\n  ```rust\n  let a = 1;\n  ```\n";
+    contains(tight, Kind::Marker, "  ```rust\n");
+    contains(tight, Kind::Marker, "  ```\n");
+
+    let nested = "- outer\n  - inner\n    ```ts\n    const n = 1;\n    ```\n";
+    contains(nested, Kind::Marker, "    ```ts\n");
+    contains(nested, Kind::Marker, "    ```\n");
+
+    let tabbed = "- item\n\t```sh\n\techo hi\n\t```\n";
+    contains(tabbed, Kind::Marker, "\t```sh\n");
+    contains(tabbed, Kind::Marker, "\t```\n");
+
+    // 同行列表符与开围栏不得误合并为一个 Marker。
+    let same_line = "- ```python\n  x = 1\n  ```\n";
+    contains(same_line, Kind::Marker, "- ");
+    contains(same_line, Kind::Marker, "```python\n");
+}
+
+#[test]
+fn quote_and_callout_fenced_code_closing_fence_is_marked() {
+    let quote = "> Quote\n>\n> ```json\n> {\"a\": 1}\n> ```\n";
+    contains(quote, Kind::Marker, "> ```\n");
+
+    let nested_quote = "> > ~~~sh\n> > echo hi\n> > ~~~\n";
+    contains(nested_quote, Kind::Marker, "> > ~~~\n");
+
+    let callout = "> [!note] Title\n> ```sh\n> echo \"hello\"\n> ```\n";
+    contains(callout, Kind::Marker, "> ```\n");
+
+    // 顶层未闭合代码块末行若为正文 `> ``` `，不得误判为闭围栏。
+    let unclosed_top = "```text\n> ```\n";
+    assert!(
+        !markdown::analyze(unclosed_top)
+            .iter()
+            .any(|s| s.kind == Kind::Marker && s.bytes.start > 0)
+    );
+}
+
+#[test]
+fn indented_code_block_first_line_indent_has_code_block_mask() {
+    let source = "Paragraph\n\n    indented line 1\n    indented line 2\n";
+    let first_line_start = source.find("    indented line 1").unwrap();
+    let spans = markdown::analyze(source);
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.kind == Kind::CodeBlock && s.bytes.start == first_line_start),
+        "首行前导 4 空格应纳入 CodeBlock: {spans:?}"
+    );
+    let runs = markdown::runs(source);
+    let first_utf16 = source[..first_line_start].encode_utf16().count();
+    let code_mask = Kind::CodeBlock.mask();
+    for offset in first_utf16..first_utf16 + 4 {
+        let run = runs
+            .iter()
+            .find(|r| r.range.start <= offset && offset < r.range.end)
+            .unwrap();
+        assert_ne!(
+            run.mask & code_mask,
+            0,
+            "首行前导空白偏移 {offset} 缺少 CodeBlock 掩码"
+        );
+    }
+
+    let quoted_indented = ">     qline 1\n>     qline 2\n";
+    let q_ws = quoted_indented.find("    qline 1").unwrap();
+    assert!(
+        markdown::analyze(quoted_indented)
+            .iter()
+            .any(|s| s.kind == Kind::CodeBlock && s.bytes.start == q_ws)
+    );
+}

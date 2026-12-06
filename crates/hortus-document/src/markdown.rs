@@ -43,6 +43,17 @@ fn line_start(text: &str, position: usize) -> usize {
         .map_or(0, |(index, character)| index + character.len_utf8())
 }
 
+fn strip_fence_container_prefix(mut line: &str, allow_quote: bool) -> &str {
+    loop {
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if allow_quote && let Some(rest) = trimmed.strip_prefix('>') {
+            line = rest;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Marker,
@@ -369,20 +380,69 @@ fn analyze_into(
                         let first = source.find('\n').map_or(source.len(), |i| i + 1);
                         let tail = source.trim_end_matches(['\n', '\r']);
                         let last = tail.rfind('\n').map_or(0, |i| i + 1);
-                        let opening = source.trim_start_matches(' ');
-                        let fence = opening.as_bytes()[0];
-                        let minimum = opening.bytes().take_while(|&b| b == fence).count();
-                        let closing = tail[last..].trim_start_matches(' ');
-                        let count = closing.bytes().take_while(|&b| b == fence).count();
-                        let closed =
-                            last >= first && count >= minimum && closing[count..].trim().is_empty();
+                        let opening = source.trim_start_matches([' ', '\t']);
+                        let open_ls = line_start(text, r.start);
+                        let close_start = r.start + last;
+                        let close_ls = line_start(text, close_start);
+                        let in_quote = quote_prefix_ends.contains_key(&open_ls)
+                            || quote_prefix_ends.contains_key(&close_ls);
+                        let closed = if let Some(&fence) = opening.as_bytes().first() {
+                            let minimum = opening.bytes().take_while(|&b| b == fence).count();
+                            let closing = strip_fence_container_prefix(&tail[last..], in_quote);
+                            let count = closing.bytes().take_while(|&b| b == fence).count();
+                            last >= first && count >= minimum && closing[count..].trim().is_empty()
+                        } else {
+                            false
+                        };
                         push(spans, Kind::CodeBlock, r.clone());
-                        push(spans, Kind::Marker, r.start..r.start + first);
+                        let open_ws_start = quote_prefix_ends
+                            .get(&open_ls)
+                            .copied()
+                            .unwrap_or(open_ls)
+                            .min(r.start);
+                        let open_marker_start = if text[open_ws_start..r.start]
+                            .bytes()
+                            .all(|b| matches!(b, b' ' | b'\t'))
+                        {
+                            open_ws_start
+                        } else {
+                            r.start
+                        };
+                        push(spans, Kind::Marker, open_marker_start..r.start + first);
                         if closed {
-                            push(spans, Kind::Marker, r.start + last..r.end);
+                            let close_ws_start = quote_prefix_ends
+                                .get(&close_ls)
+                                .copied()
+                                .unwrap_or(close_ls)
+                                .min(close_start);
+                            let close_marker_start = if text[close_ws_start..close_start]
+                                .bytes()
+                                .all(|b| matches!(b, b' ' | b'\t'))
+                            {
+                                close_ws_start
+                            } else {
+                                close_start
+                            };
+                            push(spans, Kind::Marker, close_marker_start..r.end);
                         }
                     }
-                    CodeBlockKind::Indented => push(spans, Kind::CodeBlock, r),
+                    CodeBlockKind::Indented => {
+                        let ls = line_start(text, r.start);
+                        let ws_start = quote_prefix_ends
+                            .get(&ls)
+                            .copied()
+                            .unwrap_or(ls)
+                            .min(r.start);
+                        let start = if text[ws_start..r.start]
+                            .bytes()
+                            .all(|b| matches!(b, b' ' | b'\t'))
+                        {
+                            ws_start
+                        } else {
+                            r.start
+                        };
+                        push(spans, Kind::CodeBlock, start..r.end);
+                    }
                 }
             }
             Event::Start(Tag::BlockQuote(_)) => {

@@ -643,3 +643,106 @@ fn tab_nested_unordered_ordered_and_task_lists_preserve_tabs_newlines_and_utf16_
         .collect();
     assert_eq!(rendered, "• 外层\n\t• \u{fffc}\n");
 }
+
+#[test]
+fn reading_projection_cleanly_handles_container_and_indented_code_blocks() {
+    let code_mask = hortus_document::markdown::Kind::CodeBlock.mask();
+
+    // 1. 松散、紧贴、嵌套与 Tab 列表内围栏代码块：首行不残留开围栏前导空格，且从行首即带 CodeBlock 掩码。
+    for (source, expected_first_code_line) in [
+        (
+            "- item\n\n  ```python\n  def foo():\n      return 1\n  ```\n",
+            "  def foo():",
+        ),
+        (
+            "- item\n  ```rust\n  let a = 1;\n  let b = 2;\n  ```\n",
+            "  let a = 1;",
+        ),
+        (
+            "- outer\n  - inner\n    ```js\n    const x = 1;\n    ```\n",
+            "    const x = 1;",
+        ),
+        ("- item\n\t```sh\n\techo hi\n\t```\n", "\techo hi"),
+    ] {
+        let model = Cache::default().model(source, false);
+        let rendered: String = model
+            .blocks
+            .iter()
+            .map(|b| b.content.text.as_str())
+            .collect();
+        assert!(!rendered.contains("```"), "不应残留围栏: {rendered:?}");
+        let lines: Vec<&str> = rendered.lines().collect();
+        let code_line = lines
+            .iter()
+            .copied()
+            .find(|l| l.contains(expected_first_code_line.trim()))
+            .expect("缺少代码首行");
+        assert_eq!(
+            code_line, expected_first_code_line,
+            "代码首行残留开围栏缩进: {rendered:?}"
+        );
+        let block = &model.blocks[0];
+        let byte_pos = block.content.text.find(expected_first_code_line).unwrap();
+        let disp_pos = block.content.text[..byte_pos].encode_utf16().count();
+        let run = block
+            .content
+            .runs
+            .iter()
+            .find(|r| r.display.start <= disp_pos && disp_pos < r.display.end)
+            .expect("应找到代码首行 run");
+        assert_ne!(
+            run.mask & code_mask,
+            0,
+            "代码首行起始偏移 {disp_pos} 必须带 CodeBlock 掩码"
+        );
+    }
+
+    // 2. 单层/多层引用与 Callout 内围栏代码块（反引号与波浪线）：阅读投影绝对不含闭围栏。
+    for source in [
+        "> Quote\n>\n> ```json\n> {\"a\": 1}\n> ```\n",
+        "> > ```rust\n> > let x = 1;\n> > ```\n",
+        "> > ~~~sh\n> > echo hi\n> > ~~~\n",
+        "> [!note] Title\n> ```sh\n> echo \"hello\"\n> ```\n",
+        "> [!tip] Empty\n> ```rust\n> ```\n",
+    ] {
+        let model = Cache::default().model(source, false);
+        let rendered: String = model
+            .blocks
+            .iter()
+            .map(|b| b.content.text.as_str())
+            .collect();
+        assert!(
+            !rendered.contains("```") && !rendered.contains("~~~"),
+            "引用/Callout 阅读投影泄露闭围栏: {rendered:?}"
+        );
+    }
+
+    // 3. 4 空格缩进代码块首行前导空白携带 CodeBlock 掩码，与后续行一致。
+    let indented = "Para\n\n    line 1\n    line 2\n";
+    let model = Cache::default().model(indented, false);
+    let mut full_text = String::new();
+    let mut full_masks: Vec<u32> = Vec::new();
+    for block in &model.blocks {
+        let base = full_masks.len();
+        let len16 = block.content.text.encode_utf16().count();
+        full_masks.resize(base + len16, 0);
+        for run in &block.content.runs {
+            for mask in &mut full_masks[base + run.display.start..base + run.display.end] {
+                *mask |= run.mask;
+            }
+        }
+        full_text.push_str(&block.content.text);
+    }
+    let first_pos = full_text.find("    line 1").expect("应找到缩进代码块首行");
+    let second_pos = full_text.find("    line 2").expect("应找到缩进代码块次行");
+    for pos in [first_pos, second_pos] {
+        let disp = full_text[..pos].encode_utf16().count();
+        for (offset, mask) in full_masks.iter().enumerate().skip(disp).take(4) {
+            assert_ne!(
+                mask & code_mask,
+                0,
+                "缩进代码块前导空白偏移 {offset} 缺少 CodeBlock 掩码"
+            );
+        }
+    }
+}
