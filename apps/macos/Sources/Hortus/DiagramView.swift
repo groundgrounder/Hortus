@@ -7,9 +7,12 @@ final class DiagramView: NSView {
     var onToggle: ((String) -> Void)?
     var onSourceRange: ((NSRange) -> Void)?
     var onEditSource: (() -> Void)?
+    var onReadingDoubleClick: (() -> Void)?
     var onFocus: (() -> Void)?
     var onOpenLink: ((String, String?) -> Void)?
     var exportRequestProvider: (() -> DiagramExportRequest?)?
+    /// 最近一次触发 `onSourceRange` 的命中区域（视图自身坐标），供阅读态测算实测 `viewportOffset`。
+    private(set) var lastInteractionRectInSelf: CGRect?
     var highlightedNodeID: String? {
         didSet { if oldValue != highlightedNodeID { needsDisplay = true } }
     }
@@ -90,10 +93,12 @@ final class DiagramView: NSView {
         edges = []
         onToggle = nil
         onEditSource = nil
+        onReadingDoubleClick = nil
         onSourceRange = nil
         onFocus = nil
         onOpenLink = nil
         exportRequestProvider = nil
+        lastInteractionRectInSelf = nil
         highlightedNodeID = nil
         removeFromSuperview()
     }
@@ -251,14 +256,19 @@ final class DiagramView: NSView {
     override func mouseDown(with event: NSEvent) {
         guard prepared.acceptsInteraction else { return }
         let point = convert(event.locationInWindow, from: nil)
+        if !focusButton.isHidden, focusButton.frame.contains(point) { return }
         // ⌘-点击优先于折叠与链接：可折叠节点也直接跳到源码。
-        if event.modifierFlags.contains(.command), let range = sourceRange(at: point) {
+        if event.clickCount == 1, event.modifierFlags.contains(.command), let range = sourceRange(at: point) {
+            let hitRect = prepared.topHit(at: point)?.rect.cgRect ?? CGRect(x: point.x, y: point.y, width: 1, height: 20)
+            lastInteractionRectInSelf = hitRect
+            defer { lastInteractionRectInSelf = nil }
             onSourceRange?(range)
             return
         }
         let hit = prepared.topHit(at: point)
         if let hit, hit.canCollapse {
-            // 可折叠节点保持单击折叠；⌥-点击才打开节点内双链。
+            // 可折叠节点严格限定单击折叠；双击不连折两次，也不误切编辑态。
+            guard event.clickCount == 1 else { return }
             if event.modifierFlags.contains(.option), let target = hit.linkTarget {
                 onOpenLink?(target, hit.linkHeading)
             } else {
@@ -267,15 +277,24 @@ final class DiagramView: NSView {
             return
         }
         if let hit, let target = hit.linkTarget {
+            // 节点双链严格限定单击打开；双击不重复触发，也不误切编辑态。
+            guard event.clickCount == 1 else { return }
             onOpenLink?(target, hit.linkHeading)
             return
         }
-        if let range = sourceRange(at: point) {
+        if onSourceRange != nil, let range = sourceRange(at: point) {
+            let hitRect = hit?.rect.cgRect ?? CGRect(x: point.x, y: point.y, width: 1, height: 20)
+            lastInteractionRectInSelf = hitRect
+            defer { lastInteractionRectInSelf = nil }
             onSourceRange?(range)
             return
         }
-        if event.clickCount == 2, canEditSource {
-            onEditSource?()
+        if DiagramTextView.isUnmodifiedDoubleClick(event) {
+            if canEditSource {
+                onEditSource?()
+            } else {
+                onReadingDoubleClick?()
+            }
         }
     }
 }

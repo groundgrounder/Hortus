@@ -237,7 +237,7 @@ enum ReadingInspection {
             result["media_frames"] = view.mediaViews.filter { !$0.isHidden }.map { NSStringFromRect($0.frame) }
             if arguments.contains("--media-preview"),
                let image = view.mediaViews.first(where: { !$0.isHidden && $0.hasDecodedImage }),
-               let event = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [],
+               let event = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [.command],
                     timestamp: 0, windowNumber: view.window?.windowNumber ?? 0, context: nil,
                     eventNumber: 0, clickCount: 1, pressure: 1) {
                 image.mouseDown(with: event)

@@ -318,7 +318,23 @@ extension DiagramTextView {
                 tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false)
             }
         }
-        if isReading, readingCoordinator?.clickKnowledge(event) == true || readingCoordinator?.clickTask(event) == true { return }
+        if isReading {
+            if isEmbedded {
+                if Self.isUnmodifiedDoubleClick(event) {
+                    if embeddedHitsInteractiveElement?(event) != true {
+                        onEmbeddedDoubleClick?()
+                    }
+                    return
+                }
+                super.mouseDown(with: event)
+                return
+            }
+            if readingCoordinator?.clickKnowledge(event) == true || readingCoordinator?.clickTask(event) == true { return }
+            if Self.isUnmodifiedDoubleClick(event),
+               readingCoordinator?.handleDoubleClick(event) == true { return }
+            super.mouseDown(with: event)
+            return
+        }
         if !isReading, openCollapsedTypography(at: event) { return }
         if !isReading, !compositionActive, event.modifierFlags.contains(.command),
            let position = knowledgeCharacter(at: event), let onCommandLink,

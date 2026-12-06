@@ -21,6 +21,8 @@ struct ReadingText: NSViewRepresentable {
     let core: WorkspaceCore?
     /// 阅读面点击图节点/边时进入编辑视图；由 Workspace 的统一切换队列处理。
     let openSource: (Int, Int) -> Void
+    /// 阅读面全元素双击或图节点跳转进入编辑视图（携带实测视口偏移与结构化落点目标）。
+    var openSourceEntry: ((Int, Int, CGFloat?, EditingEntryTarget) -> Void)? = nil
     let remember: (UInt32, [String]) -> Void
     var onFocus: ((UInt32) -> Void)? = nil
     var refreshToken: Int = 0
@@ -63,11 +65,18 @@ struct ReadingText: NSViewRepresentable {
             let knowledgeVersion: Int
         }
 
+        private struct ReadingCodeSourceRange {
+            let displayBody: NSRange
+            let sourceBody: NSRange
+            let isFenced: Bool
+        }
+
         weak var view: DiagramTextView?
         var input: ReadingText?
         var model: ReadingViewModel?
         private var preparedMath: [PreparedMathBlock] = []
         var ranges: [NSRange] = []
+        private var readingCodeSourceRanges: [ReadingCodeSourceRange] = []
         private var omittedOffsets: [Int: [Int]] = [:]
         private var propertiesLabelDeltas: [Int] = []
         var task: Task<Void, Never>?
@@ -118,7 +127,7 @@ struct ReadingText: NSViewRepresentable {
             let staleText = input.document.textRevision != input.document.revision
             let indexChanged = self.input?.knowledgeVersion != input.knowledgeVersion
                 && (staleText || input.document.text.contains("[["))
-            if changed { detach(); model = nil; ranges = []; fallbacks = []; rendered = []; initial = true }
+            if changed { detach(); model = nil; ranges = []; readingCodeSourceRanges = []; fallbacks = []; rendered = []; initial = true }
             self.input = input
             guard let view else { return }
             view.representedPath = input.path; view.representedDocument = ObjectIdentifier(input.document)
@@ -153,7 +162,31 @@ struct ReadingText: NSViewRepresentable {
                 guard let self, let view, !view.compositionActive, let input = self.input,
                       let block = self.rendered.first(where: { $0.ordinal == ordinal }),
                       block.revision == input.document.revision else { return }
-                input.openSource(range.location, range.length)
+                let viewportOffset: CGFloat? = view.diagramViews[ordinal].flatMap { diagramView in
+                    if let hitRect = diagramView.lastInteractionRectInSelf {
+                        let inHost = diagramView.convert(hitRect, to: view)
+                        return view.viewportOffsetForRect(inHost) ?? view.viewportOffsetForRect(diagramView.frame)
+                    }
+                    return view.viewportOffsetForRect(diagramView.frame)
+                }
+                _ = self.requestEditingEntry(
+                    sourceStart: range.location,
+                    selectionLength: range.length,
+                    viewportOffset: viewportOffset,
+                    entryTarget: .sourceBlock
+                )
+            }
+            view.onReadingDiagramDoubleClick = { [weak self, weak view] ordinal in
+                guard let self, let view, !view.compositionActive, let input = self.input,
+                      let block = self.rendered.first(where: { $0.ordinal == ordinal }),
+                      block.revision == input.document.revision else { return }
+                let viewportOffset = view.diagramViews[ordinal].flatMap { view.viewportOffsetForRect($0.frame) }
+                _ = self.requestEditingEntry(
+                    sourceStart: Int(block.sourceStart),
+                    selectionLength: 0,
+                    viewportOffset: viewportOffset,
+                    entryTarget: .sourceBlock
+                )
             }
             view.onToggle = { [weak self] ordinal, id in
                 guard let self, let index = rendered.firstIndex(where: { $0.ordinal == ordinal }) else { return }
@@ -240,7 +273,7 @@ struct ReadingText: NSViewRepresentable {
                 input?.document.onReload = nil; input?.document.onClosing = nil
                 input?.document.onStateChange = nil; input?.document.viewOwner = nil
             }
-            input = nil; model = nil; ranges = []; omittedOffsets = [:]; propertiesLabelDeltas = []; fallbacks = []; rendered = []; source = ""
+            input = nil; model = nil; ranges = []; readingCodeSourceRanges = []; omittedOffsets = [:]; propertiesLabelDeltas = []; fallbacks = []; rendered = []; source = ""
             preparedMath = []; knowledge = nil
             pendingInitialSource = nil; pendingAnchor = nil
             pendingRevealSource = nil; pendingRevealViewportOffset = nil
@@ -430,11 +463,13 @@ struct ReadingText: NSViewRepresentable {
             }
             for (item, media) in zip(items, view.mediaViews) {
                 guard item.prepared.block.imageWiki, item.prepared.reason.hasPrefix("embed."),
-                      let handle = input.knowledgeHandle,
-                      let offset = Self.utf16Offset(byte: Int(item.prepared.block.sourceStart), in: live),
-                      let link = embeds.first(where: {
-                          UInt64(offset) >= $0.startUtf16 && UInt64(offset) < $0.startUtf16 + $0.lengthUtf16
-                      }) else { continue }
+                      let handle = input.knowledgeHandle else { continue }
+                let directUtf16 = UInt64(item.prepared.block.sourceStart)
+                let fallbackUtf16 = Self.utf16Offset(byte: Int(item.prepared.block.sourceStart), in: live).map(UInt64.init)
+                guard let link = embeds.first(where: { candidate in
+                    (directUtf16 >= candidate.startUtf16 && directUtf16 < candidate.startUtf16 + candidate.lengthUtf16)
+                        || (fallbackUtf16.map { $0 >= candidate.startUtf16 && $0 < candidate.startUtf16 + candidate.lengthUtf16 } ?? false)
+                }) else { continue }
                 let request = EmbedRequest(source: input.path, target: link.target, heading: link.heading,
                                            alias: link.alias, ancestors: [input.path], depth: 0,
                                            handle: handle, vault: input.vault, width: width, size: input.fontSize,
@@ -733,6 +768,7 @@ struct ReadingText: NSViewRepresentable {
                 }
             }
             styling.installReading(runs, size: input.fontSize)
+            var nextCodeSourceRanges: [ReadingCodeSourceRange] = []
             let readingCodeBlocks: [CodeBlockDescriptor] = {
                 guard !input.path.lowercased().hasSuffix(".mmd") else { return [] }
                 var found: [CodeBlockDescriptor] = []
@@ -764,12 +800,52 @@ struct ReadingText: NSViewRepresentable {
                         let dispRange = NSRange(location: blockDisplayStart + dispLocalStart,
                                                 length: dispLocalEnd - dispLocalStart)
                         let runSourceStart = Int(block.sourceStart + firstRun.sourceStart)
+                        let runSourceEnd = min(sourceText.length, Int(block.sourceStart + lastRun.sourceStart + lastRun.sourceLength))
                         let openLine = CodeSyntaxHighlighter.findOpeningFenceLine(
                             in: sourceText,
                             blockStart: Int(block.sourceStart),
                             bodyStart: runSourceStart
                         )
                         let openInfo = openLine.flatMap { CodeSyntaxHighlighter.parseOpeningFence(line: $0.line) }
+                        if let openLine, let openInfo {
+                            let openRange = sourceText.lineRange(for: NSRange(location: openLine.offset, length: 0))
+                            let bodyStart = min(sourceText.length, NSMaxRange(openRange))
+                            let blockSourceEnd = min(sourceText.length, Int(block.sourceStart + block.sourceLength))
+                            var closingStart = blockSourceEnd
+                            var cursor = blockSourceEnd
+                            while cursor > bodyStart {
+                                let lineRange = sourceText.lineRange(for: NSRange(location: cursor - 1, length: 0))
+                                let raw = sourceText.substring(with: lineRange)
+                                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !trimmed.isEmpty {
+                                    if CodeSyntaxHighlighter.parseClosingFence(
+                                        line: raw,
+                                        fenceChar: openInfo.fenceChar,
+                                        minCount: openInfo.fenceCount
+                                    ) != nil {
+                                        closingStart = lineRange.location
+                                    }
+                                    break
+                                }
+                                if lineRange.location <= bodyStart { break }
+                                cursor = lineRange.location
+                            }
+                            let sourceBody = NSRange(
+                                location: min(bodyStart, closingStart),
+                                length: max(0, closingStart - bodyStart)
+                            )
+                            nextCodeSourceRanges.append(ReadingCodeSourceRange(
+                                displayBody: dispRange,
+                                sourceBody: sourceBody,
+                                isFenced: true
+                            ))
+                        } else {
+                            nextCodeSourceRanges.append(ReadingCodeSourceRange(
+                                displayBody: dispRange,
+                                sourceBody: NSRange(location: runSourceStart, length: max(0, runSourceEnd - runSourceStart)),
+                                isFenced: false
+                            ))
+                        }
                         found.append(CodeBlockDescriptor(
                             range: dispRange,
                             openingLine: NSRange(location: dispRange.location, length: 0),
@@ -785,6 +861,7 @@ struct ReadingText: NSViewRepresentable {
                 }
                 return found.sorted { $0.bodyRange.location < $1.bodyRange.location }
             }()
+            readingCodeSourceRanges = nextCodeSourceRanges.sorted { $0.displayBody.location < $1.displayBody.location }
             styling.installReadingCodeBlocks(readingCodeBlocks)
             let indices = Dictionary(uniqueKeysWithValues: next.blocks.enumerated().map { ($0.element.id, $0.offset) })
             let formulas = math.compactMap { item -> NoteMath? in
@@ -1114,6 +1191,7 @@ struct ReadingText: NSViewRepresentable {
         }
 
         func clickKnowledge(_ event: NSEvent) -> Bool {
+            guard event.clickCount == 1 else { return false }
             guard let view, let input, !pending, let knowledge,
                   model?.revision == input.document.revision,
                   let position = view.knowledgeCharacter(at: event),
@@ -1136,6 +1214,7 @@ struct ReadingText: NSViewRepresentable {
         }
 
         func clickTask(_ event: NSEvent) -> Bool {
+            guard event.clickCount == 1 else { return false }
             guard let view, let input, input.document.readOnlyReason == nil, !input.document.dirty, !pending, let model else { return false }
             let position = view.characterIndexForInsertion(at: view.convert(event.locationInWindow, from: nil))
             guard let i = ranges.firstIndex(where: { NSLocationInRange(position, $0) }) else { return false }
@@ -1155,6 +1234,296 @@ struct ReadingText: NSViewRepresentable {
             input.document.edited(range: NSRange(location: sourcePosition, length: 1), replacement: character == " " ? "x" : " ")
             Task { await input.document.saveNow(); refresh() }
             return true
+        }
+
+        /// 判断事件是否落在双链、外链、标签、任务复选框或代码复制按钮上；双击这些区域时不切入编辑态。
+        func hitsInteractiveElement(_ event: NSEvent) -> Bool {
+            guard let view else { return false }
+            let point = view.convert(event.locationInWindow, from: nil)
+            if view.codeCopyButtons.values.contains(where: { !$0.isHidden && $0.frame.contains(point) }) {
+                return true
+            }
+            if let position = view.knowledgeCharacter(at: event) {
+                let mask = SourceStyleMask(rawValue: styling.mask(at: position))
+                if mask.containsAny([.wiki, .link, .tag]) {
+                    return true
+                }
+            }
+            if let model, let window = view.window {
+                let position = view.characterIndexForInsertion(at: point)
+                if let i = ranges.firstIndex(where: { NSLocationInRange(position, $0) }) {
+                    let local = originalDisplayOffset(position - ranges[i].location, block: i)
+                    if let run = model.firstRun(in: model.blocks[i].runRange, matching: {
+                        $0.mask & 131072 != 0 && local >= Int($0.start)
+                            && local < Int($0.start + $0.length)
+                    }) {
+                        let displayRunStart = projectedDisplayOffset(Int(run.start), block: i)
+                        let checkRange = NSRange(location: ranges[i].location + displayRunStart, length: 1)
+                        let rect = view.firstRect(forCharacterRange: checkRange, actualRange: nil)
+                        if rect.insetBy(dx: -2, dy: -2).contains(window.convertPoint(toScreen: event.locationInWindow)) {
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+
+        /// 阅读态统一切入编辑入口：严格校验同版快照且非异步刷新中，再携带实测视口偏移与结构化目标切换。
+        @discardableResult
+        func requestEditingEntry(
+            sourceStart: Int,
+            selectionLength: Int = 0,
+            viewportOffset: CGFloat?,
+            entryTarget: EditingEntryTarget = .prose
+        ) -> Bool {
+            guard let view, !view.isEmbedded, !view.compositionActive,
+                  let input, !pending,
+                  let model, model.revision == input.document.revision else { return false }
+            let sourceText = source as NSString
+            let limit = sourceText.length
+            var clampedStart = min(max(0, sourceStart), limit)
+            let clampedLength = min(max(0, selectionLength), max(0, limit - clampedStart))
+            // 避免零宽光标落入 UTF-16 代理对低半部（如 emoji 中间）。
+            if clampedLength == 0, clampedStart > 0, clampedStart < limit {
+                let unit = sourceText.character(at: clampedStart)
+                if unit >= 0xDC00 && unit <= 0xDFFF {
+                    clampedStart -= 1
+                }
+            }
+            if let openSourceEntry = input.openSourceEntry {
+                openSourceEntry(clampedStart, clampedLength, viewportOffset, entryTarget)
+            } else {
+                input.openSource(clampedStart, clampedLength)
+            }
+            return true
+        }
+
+        @discardableResult
+        func handleMediaDoubleClick(media: MediaView, viewportOffset: CGFloat?) -> Bool {
+            guard let view,
+                  let index = view.mediaViews.firstIndex(where: { $0 === media }),
+                  index < view.mediaBlocks.count else { return false }
+            let item = view.mediaBlocks[index]
+            let sourceStart = Int(item.prepared.block.sourceStart)
+            let offset = viewportOffset ?? view.viewportOffsetForRect(media.frame)
+            return requestEditingEntry(
+                sourceStart: sourceStart,
+                selectionLength: 0,
+                viewportOffset: offset,
+                entryTarget: .sourceBlock
+            )
+        }
+
+        @discardableResult
+        func handleTableDoubleClick(media: MediaView, row: Int, column: Int, viewportOffset: CGFloat) -> Bool {
+            guard let view,
+                  let index = view.mediaViews.firstIndex(where: { $0 === media }),
+                  index < view.mediaBlocks.count else { return false }
+            let item = view.mediaBlocks[index]
+            let tableRange = NSRange(
+                location: Int(item.prepared.block.sourceStart),
+                length: Int(item.prepared.block.sourceLength)
+            )
+            let rowSourceStart = Self.tableRowSourceLocation(in: source as NSString, tableRange: tableRange, row: row)
+            return requestEditingEntry(
+                sourceStart: rowSourceStart,
+                selectionLength: 0,
+                viewportOffset: viewportOffset,
+                entryTarget: .tableCell(row: row, column: column)
+            )
+        }
+
+        private static func tableRowSourceLocation(in source: NSString, tableRange: NSRange, row: Int) -> Int {
+            guard tableRange.location >= 0, tableRange.location <= source.length else { return 0 }
+            let clampedEnd = min(NSMaxRange(tableRange), source.length)
+            guard row > 0 else { return tableRange.location }
+            var lineStart = tableRange.location
+            let targetLineIndex = row + 1 // 第 0 行表头、第 1 行分隔符、第 2 行起为数据行
+            var currentLine = 0
+            while currentLine < targetLineIndex && lineStart < clampedEnd {
+                let line = source.lineRange(for: NSRange(location: lineStart, length: 0))
+                let next = NSMaxRange(line)
+                if next <= lineStart || next >= clampedEnd { break }
+                lineStart = next
+                currentLine += 1
+            }
+            return min(lineStart, max(tableRange.location, clampedEnd - 1))
+        }
+
+        func handleDoubleClick(_ event: NSEvent) -> Bool {
+            guard let view, !view.isEmbedded, !view.compositionActive,
+                  let input, !pending,
+                  let model, model.revision == input.document.revision else { return false }
+            // 双击落在链接、标签、任务复选框或复制按钮上时直接消费该事件，不切编辑也不触发文本选词。
+            if hitsInteractiveElement(event) { return true }
+            let point = view.convert(event.locationInWindow, from: nil)
+
+            // 1. 顶部 Frontmatter 紧凑属性条（offset == 0 且命中 propertiesLine 区域）。
+            if view.sourceUTF16Length > 0,
+               (styling.mask(at: 0) & SourceStyleMask.frontmatter.rawValue) != 0 {
+                let propRect = rect(at: 0)
+                let stripRect = CGRect(
+                    x: view.textContainerInset.width,
+                    y: propRect.minY,
+                    width: view.layoutContentWidth,
+                    height: propRect.height
+                )
+                if !propRect.isEmpty, stripRect.contains(point) {
+                    return requestEditingEntry(
+                        sourceStart: 0,
+                        selectionLength: 0,
+                        viewportOffset: view.viewportOffsetForRect(propRect),
+                        entryTarget: .sourceBlock
+                    )
+                }
+            }
+
+            // 2. 常规（非宽）行内数学公式：先查已挂载公式视图帧，再按插入点回退查附件。
+            if let formulaView = view.inlineMathViews.first(where: { !$0.isHidden && $0.frame.insetBy(dx: -2, dy: -2).contains(point) }) {
+                let att = formulaView.attachment
+                let pos = att.item.range.location
+                let offset = view.viewportOffsetForCharacter(at: pos) ?? view.viewportOffsetForRect(formulaView.frame)
+                return requestEditingEntry(
+                    sourceStart: Int(att.item.prepared.block.sourceStart),
+                    selectionLength: 0,
+                    viewportOffset: offset,
+                    entryTarget: .prose
+                )
+            }
+            let insertion = view.characterIndexForInsertion(at: point)
+            if insertion != NSNotFound, let window = view.window {
+                let screenPoint = window.convertPoint(toScreen: event.locationInWindow)
+                for candidate in [insertion, insertion - 1] where candidate >= 0 {
+                    guard let att = view.inlineMath[candidate] else { continue }
+                    let charRect = view.firstRect(forCharacterRange: NSRange(location: candidate, length: 1), actualRange: nil)
+                    if !charRect.isEmpty, charRect.insetBy(dx: -2, dy: -2).contains(screenPoint) {
+                        let offset = view.viewportOffsetForCharacter(at: candidate)
+                        return requestEditingEntry(
+                            sourceStart: Int(att.item.prepared.block.sourceStart),
+                            selectionLength: 0,
+                            viewportOffset: offset,
+                            entryTarget: .prose
+                        )
+                    }
+                }
+            }
+
+            // 3. 代码块顶栏非按钮区：落到代码正文首行，并保持围栏折叠与零跳动。
+            let headerHeight = MacTypography.codeBlockHeaderHeight(fontSize: view.bodyFontSize)
+            for code in readingCodeSourceRanges where code.isFenced && code.displayBody.length > 0 {
+                let headRect = rect(at: code.displayBody.location)
+                guard !headRect.isEmpty else { continue }
+                let headerRect = CGRect(
+                    x: view.textContainerInset.width - 10,
+                    y: headRect.minY,
+                    width: view.layoutContentWidth + 20,
+                    height: headerHeight
+                )
+                if headerRect.contains(point) {
+                    let offset = view.viewportOffsetForCharacter(at: code.displayBody.location)
+                        ?? view.viewportOffsetForRect(headerRect)
+                    return requestEditingEntry(
+                        sourceStart: code.sourceBody.location,
+                        selectionLength: 0,
+                        viewportOffset: offset,
+                        entryTarget: .prose
+                    )
+                }
+            }
+
+            // 4. 水平分隔线（覆盖整条横线宽度的任意落点）。
+            if let manager = view.textLayoutManager, let content = manager.textContentManager {
+                let containerPoint = CGPoint(
+                    x: max(0, point.x - view.textContainerInset.width),
+                    y: max(0, point.y - view.textContainerInset.height)
+                )
+                if let fragment = manager.textLayoutFragment(for: containerPoint) as? NoteLayoutFragment,
+                   SourceStyleMask(rawValue: fragment.sourceMask).contains(.rule) {
+                    let fragOffset = content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location)
+                    if let sourceOffset = sourcePosition(at: fragOffset) {
+                        let fragRect = fragment.layoutFragmentFrame.offsetBy(
+                            dx: view.textContainerInset.width,
+                            dy: view.textContainerInset.height
+                        )
+                        return requestEditingEntry(
+                            sourceStart: sourceOffset,
+                            selectionLength: 0,
+                            viewportOffset: view.viewportOffsetForRect(fragRect),
+                            entryTarget: .sourceBlock
+                        )
+                    }
+                }
+            }
+
+            guard insertion != NSNotFound, insertion >= 0, insertion <= view.sourceUTF16Length else { return false }
+
+            // 5. 代码块正文区域：围栏代码块严格钳制在开围栏行之后、闭围栏行之前，绝不退回裸露围栏源码。
+            if let code = matchingCodeSourceRange(for: insertion, point: point, in: view) {
+                let displayEnd = NSMaxRange(code.displayBody)
+                let clampedDisplay: Int
+                let mappedSource: Int
+                if insertion >= displayEnd, displayEnd > code.displayBody.location {
+                    clampedDisplay = displayEnd - 1
+                    mappedSource = sourceEnd(at: clampedDisplay)
+                } else {
+                    clampedDisplay = min(max(insertion, code.displayBody.location), max(code.displayBody.location, displayEnd - 1))
+                    mappedSource = sourcePosition(at: clampedDisplay) ?? code.sourceBody.location
+                }
+                let finalSource: Int
+                if code.isFenced && code.sourceBody.length > 0 {
+                    let maxInside = max(code.sourceBody.location, NSMaxRange(code.sourceBody) - 1)
+                    finalSource = min(max(mappedSource, code.sourceBody.location), maxInside)
+                } else {
+                    finalSource = mappedSource
+                }
+                let offset = view.viewportOffsetForCharacter(at: clampedDisplay)
+                return requestEditingEntry(
+                    sourceStart: finalSource,
+                    selectionLength: 0,
+                    viewportOffset: offset,
+                    entryTarget: .prose
+                )
+            }
+
+            // 6. 普通正文 / 标题 / 列表 / 引用 / Callout。
+            let resolvedSource: Int?
+            if let direct = sourcePosition(at: insertion) {
+                resolvedSource = direct
+            } else if insertion == view.sourceUTF16Length, view.sourceUTF16Length > 0 {
+                resolvedSource = sourceLength
+            } else {
+                resolvedSource = nil
+            }
+            guard let sourceOffset = resolvedSource else { return false }
+            let probePos = min(insertion, max(0, view.sourceUTF16Length - 1))
+            let isRule = view.sourceUTF16Length > 0 && SourceStyleMask(rawValue: styling.mask(at: probePos)).contains(.rule)
+            let offset = view.viewportOffsetForCharacter(at: insertion)
+                ?? (insertion > 0 ? view.viewportOffsetForCharacter(at: insertion - 1) : nil)
+            return requestEditingEntry(
+                sourceStart: sourceOffset,
+                selectionLength: 0,
+                viewportOffset: offset,
+                entryTarget: isRule ? .sourceBlock : .prose
+            )
+        }
+
+        private func matchingCodeSourceRange(for insertion: Int, point: CGPoint, in view: DiagramTextView) -> ReadingCodeSourceRange? {
+            if let direct = readingCodeSourceRanges.first(where: { NSLocationInRange(insertion, $0.displayBody) }) {
+                return direct
+            }
+            // 点击在代码块末行末尾换行处时，校验垂直坐标仍落在该代码块卡片内再归属。
+            if insertion > 0,
+               let trailing = readingCodeSourceRanges.first(where: { NSMaxRange($0.displayBody) == insertion }) {
+                let firstRect = rect(at: trailing.displayBody.location)
+                let lastPos = max(trailing.displayBody.location, NSMaxRange(trailing.displayBody) - 1)
+                let lastRect = rect(at: lastPos)
+                if !firstRect.isEmpty, !lastRect.isEmpty,
+                   point.y >= firstRect.minY - 1, point.y <= lastRect.maxY + 1 {
+                    return trailing
+                }
+            }
+            return nil
         }
         func textLayoutManager(_ manager: NSTextLayoutManager, textLayoutFragmentFor location: any NSTextLocation, in element: NSTextElement) -> NSTextLayoutFragment {
             let fragment = NoteLayoutFragment(textElement: element, range: nil)

@@ -79,6 +79,7 @@ final class TableCanvas: NSView {
     private var activeRowMinHeight: CGFloat?
     var edit: (() -> Void)?
     var onSelectCell: ((Int, Int, CGPoint) -> Void)?
+    var onDoubleClickCell: ((Int, Int, CGFloat) -> Void)?
     var onContextMenu: ((Int, Int) -> NSMenu?)?
     var onOpenLink: ((String, String?) -> Void)?
     var onShowTag: ((String) -> Void)?
@@ -540,24 +541,50 @@ final class TableCanvas: NSView {
         return (cell, index)
     }
 
+    private func enclosingDiagramTextView() -> DiagramTextView? {
+        var ancestor = superview
+        while let current = ancestor {
+            if let host = current as? DiagramTextView { return host }
+            ancestor = current.superview
+        }
+        return nil
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if onOpenLink != nil || onShowTag != nil {
             if let (cell, index) = hitTestCell(at: point) {
                 if let link = cellLinks[cell].first(where: { NSLocationInRange(index, $0.range) }),
                    let onOpenLink {
-                    onOpenLink(link.target, link.heading)
+                    if event.clickCount == 1 {
+                        onOpenLink(link.target, link.heading)
+                    }
                     return
                 }
                 if let tag = cellTags[cell].first(where: { NSLocationInRange(index, $0.range) }),
                    let onShowTag {
-                    onShowTag(tag.tag)
+                    if event.clickCount == 1 {
+                        onShowTag(tag.tag)
+                    }
                     return
                 }
             }
         }
         if let onSelectCell, let coord = cellCoordinate(at: point) {
             onSelectCell(coord.row, coord.column, point)
+            return
+        }
+        if DiagramTextView.isUnmodifiedDoubleClick(event),
+           let onDoubleClickCell,
+           let coord = cellCoordinate(at: point) {
+            let rect = cellFrame(row: coord.row, column: coord.column)
+            if let host = enclosingDiagramTextView(), !host.isEmbedded {
+                let rectInHost = convert(rect, to: host)
+                let offset = host.viewportOffsetForRect(rectInHost) ?? (rectInHost.minY - host.visibleRect.minY)
+                onDoubleClickCell(coord.row, coord.column, offset)
+            } else {
+                onDoubleClickCell(coord.row, coord.column, 0)
+            }
             return
         }
         edit?()
@@ -631,6 +658,10 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     var onSelectTableCell: ((Int, Int, CGPoint) -> Void)? {
         didSet { tableCanvas?.onSelectCell = onSelectTableCell }
     }
+    var onDoubleClickTableCell: ((Int, Int, CGFloat) -> Void)? {
+        didSet { tableCanvas?.onDoubleClickCell = onDoubleClickTableCell }
+    }
+    var onReadingDoubleClick: ((CGFloat?) -> Void)?
     var onTableContextMenu: ((Int, Int) -> NSMenu?)? {
         didSet { tableCanvas?.onContextMenu = onTableContextMenu }
     }
@@ -847,6 +878,10 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     }
 
     func installEmbed(_ card: EmbeddedNoteView) {
+        card.onDoubleClickCard = { [weak self] in
+            guard let self else { return }
+            self.onReadingDoubleClick?(self.measuredReadingViewportOffset())
+        }
         if embeddedCard === card { return }
         embeddedCard?.cancel()
         embeddedCard?.removeFromSuperview()
@@ -874,6 +909,16 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         decoding?.cancel(); decoding = nil
         embeddedCard?.cancel()
         watchers.forEach { $0.cancel() }; watchers = []
+        onEdit = nil
+        onSelectTableCell = nil
+        onDoubleClickTableCell = nil
+        onReadingDoubleClick = nil
+        onTableContextMenu = nil
+        onOpenLink = nil
+        onShowTag = nil
+        onSizeChange = nil
+        onRefresh = nil
+        onImageDisplayed = nil
         if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.dataSource === self {
             panel.orderOut(nil); panel.dataSource = nil
         }
@@ -993,18 +1038,77 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
             }
         }
     }
+    var isPreviewableLocalImage: Bool {
+        prepared.block.columns.isEmpty && embeddedCard == nil && prepared.reason.isEmpty && !prepared.block.imagePath.isEmpty
+    }
+
+    func measuredReadingViewportOffset() -> CGFloat? {
+        guard let host = superview as? DiagramTextView, !host.isEmbedded else { return nil }
+        return host.viewportOffsetForRect(frame)
+    }
+
+    #if DEBUG
+    var inspectionPreviewCount = 0
+    var suppressPreviewPanelForTesting = false
+    #endif
+
     override func mouseDown(with event: NSEvent) {
-        if embeddedCard != nil { return }
-        if let onEdit { onEdit(); return }
-        if prepared.reason == "image.remote", let url = URL(string: prepared.block.imageTarget),
-           ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
-            NSWorkspace.shared.open(url); return
+        if embeddedCard != nil {
+            if DiagramTextView.isUnmodifiedDoubleClick(event), let onReadingDoubleClick {
+                onReadingDoubleClick(measuredReadingViewportOffset())
+            }
+            return
         }
+        if let onEdit { onEdit(); return }
+        if prepared.reason == "image.remote" {
+            let point = convert(event.locationInWindow, from: nil)
+            let linkRect = CGRect(x: 0, y: 24, width: bounds.width, height: 24)
+            if event.clickCount == 1,
+               event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty,
+               let url = URL(string: prepared.block.imageTarget),
+               ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                NSWorkspace.shared.open(url)
+                return
+            }
+            if DiagramTextView.isUnmodifiedDoubleClick(event), !linkRect.contains(point),
+               let onReadingDoubleClick {
+                onReadingDoubleClick(measuredReadingViewportOffset())
+            }
+            return
+        }
+        // 本地图片：⌘+单击调用 QuickLook，无修饰键双击切入编辑态，普通单击不弹 QuickLook。
+        if event.clickCount == 1, event.modifierFlags.contains(.command), isPreviewableLocalImage {
+            showPreview()
+            return
+        }
+        if DiagramTextView.isUnmodifiedDoubleClick(event), let onReadingDoubleClick {
+            onReadingDoubleClick(measuredReadingViewportOffset())
+        }
+    }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if isPreviewableLocalImage {
+            let menu = NSMenu()
+            let item = NSMenuItem(
+                title: L10n.string("Quick Look"),
+                action: #selector(quickLookFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            menu.addItem(item)
+            return menu
+        }
+        return super.menu(for: event)
+    }
+    @objc private func quickLookFromMenu(_ sender: Any?) {
         showPreview()
     }
     func showPreview() {
-        guard prepared.reason.isEmpty, !prepared.block.imagePath.isEmpty,
-              let panel = QLPreviewPanel.shared() else { return }
+        guard isPreviewableLocalImage else { return }
+        #if DEBUG
+        inspectionPreviewCount += 1
+        if suppressPreviewPanelForTesting { return }
+        #endif
+        guard let panel = QLPreviewPanel.shared() else { return }
         panel.dataSource = self; panel.reloadData(); panel.makeKeyAndOrderFront(nil)
     }
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { previewItem == nil ? 0 : 1 }
@@ -1085,6 +1189,8 @@ extension DiagramTextView {
             media.onImageDisplayed = { [weak self] in self?.recordMediaDisplay() }
             prepare?(item, media)
             if !isReading {
+                media.onDoubleClickTableCell = nil
+                media.onReadingDoubleClick = nil
                 if !item.prepared.block.columns.isEmpty {
                     media.onEdit = nil
                     media.onSelectTableCell = { [weak self, weak media] row, column, point in
@@ -1110,6 +1216,34 @@ extension DiagramTextView {
                 media.onEdit = nil
                 media.onSelectTableCell = nil
                 media.onTableContextMenu = nil
+                if isEmbedded {
+                    media.onDoubleClickTableCell = { [weak self] _, _, _ in
+                        self?.onEmbeddedDoubleClick?()
+                    }
+                    media.onReadingDoubleClick = { [weak self] _ in
+                        self?.onEmbeddedDoubleClick?()
+                    }
+                } else if !item.prepared.block.columns.isEmpty {
+                    media.onReadingDoubleClick = nil
+                    media.onDoubleClickTableCell = { [weak self, weak media] row, column, viewportOffset in
+                        guard let self, let media else { return }
+                        _ = self.readingCoordinator?.handleTableDoubleClick(
+                            media: media,
+                            row: row,
+                            column: column,
+                            viewportOffset: viewportOffset
+                        )
+                    }
+                } else {
+                    media.onDoubleClickTableCell = nil
+                    media.onReadingDoubleClick = { [weak self, weak media] viewportOffset in
+                        guard let self, let media else { return }
+                        _ = self.readingCoordinator?.handleMediaDoubleClick(
+                            media: media,
+                            viewportOffset: viewportOffset
+                        )
+                    }
+                }
             }
             return media
         }
@@ -1153,10 +1287,15 @@ extension DiagramTextView {
     func updateMediaProjection() {
         let selections = selectedRanges.map(\.rangeValue)
         let activeTableRange = !isReading ? tableEditor.activeProjectedRange : nil
+        let pendingTableRange = !isReading ? editingCoordinator?.pendingTableEntryRange : nil
         let projected = mediaBlocks.filter { item in
             if isReading { return true }
             if let activeTableRange,
                activeTableRange == item.range || NSIntersectionRange(activeTableRange, item.range).length > 0 {
+                return true
+            }
+            if let pendingTableRange, !item.prepared.block.columns.isEmpty,
+               pendingTableRange == item.range || NSIntersectionRange(pendingTableRange, item.range).length > 0 {
                 return true
             }
             return !selections.contains { selection in

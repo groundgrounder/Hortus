@@ -100,8 +100,29 @@ final class InlineMathView: NSView {
         host.editingCoordinator?.mediaSelectionChanged()
         return true
     }
+    fileprivate func activateForReadingDoubleClickIfNeeded(_ event: NSEvent) -> Bool {
+        guard DiagramTextView.isUnmodifiedDoubleClick(event) else { return false }
+        var ancestor = superview
+        while ancestor != nil && !(ancestor is DiagramTextView) { ancestor = ancestor?.superview }
+        guard let host = ancestor as? DiagramTextView, host.isReading else { return false }
+        if host.isEmbedded {
+            host.onEmbeddedDoubleClick?()
+            return host.onEmbeddedDoubleClick != nil
+        }
+        guard let coordinator = host.readingCoordinator else { return false }
+        let pos = attachment.item.range.location
+        let rectInHost = convert(bounds, to: host)
+        let offset = host.viewportOffsetForCharacter(at: pos) ?? host.viewportOffsetForRect(rectInHost)
+        return coordinator.requestEditingEntry(
+            sourceStart: Int(attachment.item.prepared.block.sourceStart),
+            selectionLength: 0,
+            viewportOffset: offset,
+            entryTarget: .prose
+        )
+    }
     override func mouseDown(with event: NSEvent) {
         if activateForEditingIfNeeded() { return }
+        if activateForReadingDoubleClickIfNeeded(event) { return }
         super.mouseDown(with: event)
     }
 }
@@ -119,7 +140,10 @@ private final class InlineMathCanvas: NSView {
     override func mouseDown(with event: NSEvent) {
         var ancestor = superview
         while ancestor != nil && !(ancestor is InlineMathView) { ancestor = ancestor?.superview }
-        if (ancestor as? InlineMathView)?.activateForEditingIfNeeded() == true { return }
+        if let owner = ancestor as? InlineMathView {
+            if owner.activateForEditingIfNeeded() { return }
+            if owner.activateForReadingDoubleClickIfNeeded(event) { return }
+        }
         super.mouseDown(with: event)
     }
     override func draw(_ dirtyRect: NSRect) {

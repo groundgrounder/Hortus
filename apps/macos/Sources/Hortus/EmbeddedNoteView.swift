@@ -229,6 +229,26 @@ final class EmbeddedFallbackScrollView: AxisLockedScrollView {
     }
 }
 
+/// 嵌入卡片边界提示标签：事件透传给卡片宿主，使双击错误提示条也能切入父笔记源码。
+@MainActor
+private final class EmbedMessageLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// 嵌入图失败源码回退正文：保留选区复制，并将阅读态无修饰键双击冒泡给父笔记卡片。
+@MainActor
+private final class EmbeddedFallbackTextView: NSTextView {
+    var onDoubleClick: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        if DiagramTextView.isUnmodifiedDoubleClick(event), let onDoubleClick {
+            onDoubleClick()
+            return
+        }
+        super.mouseDown(with: event)
+    }
+}
+
 /// 阅读视图里的原生嵌入卡片：标题栏可跳转，正文沿用阅读排版，边界状态退化为提示条。
 @MainActor
 final class EmbeddedNoteView: NSView {
@@ -238,9 +258,10 @@ final class EmbeddedNoteView: NSView {
     var onOpen: ((String, String?) -> Void)?
     var onOpenLink: ((String, String?) -> Void)?
     var onShowTag: ((String) -> Void)?
+    var onDoubleClickCard: (() -> Void)?
 
     private let titleButton = NSButton()
-    private let message = NSTextField(labelWithString: "")
+    private let message = EmbedMessageLabel(labelWithString: "")
     private var body: NSView?
     private weak var diagramView: DiagramView?
     private var diagram: NoteDiagram?
@@ -295,6 +316,7 @@ final class EmbeddedNoteView: NSView {
     func cancel() {
         task?.cancel(); task = nil
         diagramTask?.cancel(); diagramTask = nil
+        onDoubleClickCard = nil
         (body as? EmbeddedReadingView)?.cancel()
     }
 
@@ -338,6 +360,7 @@ final class EmbeddedNoteView: NSView {
             let reading = EmbeddedReadingView(prepared: prepared, request: request)
             reading.onOpenLink = { [weak self] path, heading in self?.onOpenLink?(path, heading) }
             reading.onShowTag = { [weak self] tag in self?.onShowTag?(tag) }
+            reading.onDoubleClickCard = { [weak self] in self?.onDoubleClickCard?() }
             reading.onReload = { [weak self] in self?.reload() }
             reading.onSizeChange = { [weak self, weak reading] height in
                 guard let reading else { return }
@@ -361,6 +384,7 @@ final class EmbeddedNoteView: NSView {
                     guard let self, let block = self.diagram else { return nil }
                     return request.diagramExport(info: prepared.info, block: block)
                 }
+                view.onReadingDoubleClick = { [weak self] in self?.onDoubleClickCard?() }
                 self.diagram = diagram
                 diagramView = view
                 setBody(view, height: scene.scene.height)
@@ -436,7 +460,8 @@ final class EmbeddedNoteView: NSView {
         scroll.autohidesScrollers = true
         scroll.hasHorizontalScroller = false
         scroll.horizontalScrollElasticity = .none
-        let text = NSTextView(frame: CGRect(x: 0, y: 0, width: bodyWidth, height: 44))
+        let text = EmbeddedFallbackTextView(frame: CGRect(x: 0, y: 0, width: bodyWidth, height: 44))
+        text.onDoubleClick = { [weak self] in self?.onDoubleClickCard?() }
         text.isEditable = false
         text.isSelectable = true
         text.drawsBackground = false
@@ -523,6 +548,17 @@ final class EmbeddedNoteView: NSView {
         rule.fill()
     }
 
+    override func mouseDown(with event: NSEvent) {
+        if DiagramTextView.isUnmodifiedDoubleClick(event) {
+            let point = convert(event.locationInWindow, from: nil)
+            if !titleButton.frame.contains(point), let onDoubleClickCard {
+                onDoubleClickCard()
+                return
+            }
+        }
+        super.mouseDown(with: event)
+    }
+
     @objc private func openSource() {
         guard let path = content?.resolvedPath else { return }
         onOpen?(path, content?.heading ?? request.heading)
@@ -568,6 +604,7 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     private let request: EmbedRequest
     var onOpenLink: ((String, String?) -> Void)?
     var onShowTag: ((String) -> Void)?
+    var onDoubleClickCard: (() -> Void)?
     var onSizeChange: ((CGFloat) -> Void)?
     var onReload: (() -> Void)?
     private var width: CGFloat
@@ -599,6 +636,8 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
         textView.sourceStyling = styling
         textView.textLayoutManager?.delegate = self
         textView.onDocumentHeightChange = { [weak self] in self?.sizeChanged() }
+        textView.onEmbeddedDoubleClick = { [weak self] in self?.onDoubleClickCard?() }
+        textView.embeddedHitsInteractiveElement = { [weak self] event in self?.hitsInteractiveElement(event) ?? false }
         addSubview(textView)
         let click = NSClickGestureRecognizer(target: self, action: #selector(handleClick(_:)))
         click.delaysPrimaryMouseButtonEvents = false
@@ -680,6 +719,7 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     func cancel() {
         diagramTasks.values.forEach { $0.cancel() }
         diagramTasks.removeAll()
+        onDoubleClickCard = nil
         textView.tearDownForRemoval()
     }
 
@@ -765,12 +805,14 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
             existing.onOpen = { [weak self] target, heading in self?.onOpenLink?(target, heading) }
             existing.onOpenLink = { [weak self] target, heading in self?.onOpenLink?(target, heading) }
             existing.onShowTag = { [weak self] tag in self?.onShowTag?(tag) }
+            existing.onDoubleClickCard = { [weak self] in self?.onDoubleClickCard?() }
             return
         }
         let card = EmbeddedNoteView(nested)
         card.onOpen = { [weak self] target, heading in self?.onOpenLink?(target, heading) }
         card.onOpenLink = { [weak self] target, heading in self?.onOpenLink?(target, heading) }
         card.onShowTag = { [weak self] tag in self?.onShowTag?(tag) }
+        card.onDoubleClickCard = { [weak self] in self?.onDoubleClickCard?() }
         media.installEmbed(card)
     }
 
@@ -817,8 +859,15 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
     }
 
     @objc private func handleClick(_ recognizer: NSClickGestureRecognizer) {
-        guard let event = NSApp.currentEvent, let position = textView.knowledgeCharacter(at: event) else { return }
+        guard let event = NSApp.currentEvent, event.clickCount == 1,
+              let position = textView.knowledgeCharacter(at: event) else { return }
         activate(at: position)
+    }
+
+    private func hitsInteractiveElement(_ event: NSEvent) -> Bool {
+        guard let position = textView.knowledgeCharacter(at: event) else { return false }
+        let mask = SourceStyleMask(rawValue: styling.mask(at: position))
+        return mask.containsAny([.wiki, .link, .tag])
     }
 
     private func activate(at position: Int) {

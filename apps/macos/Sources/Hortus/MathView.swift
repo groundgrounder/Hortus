@@ -55,7 +55,7 @@ private final class MathCanvas: NSView {
         let hit = MainActor.assumeIsolated { AccessibilityHitResult(value: cachedFormulaAccessibility(at: point)) }
         return hit.value ?? super.accessibilityHitTest(point)
     }
-    override func mouseDown(with event: NSEvent) { owner?.onSelect?() }
+    override func mouseDown(with event: NSEvent) { owner?.handleMouseDown(event) }
     override func menu(for event: NSEvent) -> NSMenu? { owner?.menu(for: event) }
 }
 
@@ -73,6 +73,7 @@ final class MathBlockView: NSView {
     var quoteHead = true
     var quoteTail = true
     var onSelect: (() -> Void)?
+    var onDoubleClick: ((CGFloat?) -> Void)?
     private(set) var maximumDrawMilliseconds = 0.0
     override var isFlipped: Bool { true }
     init(_ item: NoteMath, width: Double, size: Double, prefixWidth: Double = 0, scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle) {
@@ -123,7 +124,16 @@ final class MathBlockView: NSView {
         let hit = MainActor.assumeIsolated { AccessibilityHitResult(value: cachedFormulaAccessibility(at: point)) }
         return hit.value ?? super.accessibilityHitTest(point)
     }
-    override func mouseDown(with event: NSEvent) { onSelect?() }
+    fileprivate func handleMouseDown(_ event: NSEvent) {
+        if DiagramTextView.isUnmodifiedDoubleClick(event), let onDoubleClick {
+            let host = superview as? DiagramTextView
+            let offset = (host != nil && host?.isEmbedded == false) ? host?.viewportOffsetForRect(frame) : nil
+            onDoubleClick(offset)
+            return
+        }
+        onSelect?()
+    }
+    override func mouseDown(with event: NSEvent) { handleMouseDown(event) }
     override func menu(for event: NSEvent) -> NSMenu? {
         onSelect?()
         let menu = NSMenu()
@@ -330,6 +340,7 @@ extension DiagramTextView {
                 changedRanges.append(block.paragraphRange)
             }
             math.item = item
+            math.onDoubleClick = nil
             math.onSelect = { [weak self, weak math] in
                 guard let self, let math, !self.compositionActive else { return }
                 self.editingCoordinator?.userDidInteract()
@@ -526,6 +537,19 @@ extension DiagramTextView {
             if reused == nil || math.item.range != item.range { changed.append(item.range) }
             math.item = item
             math.onSelect = { [weak self] in self?.setSelectedRange(item.range) }
+            math.onDoubleClick = { [weak self, weak math] viewportOffset in
+                guard let self, let math else { return }
+                if self.isEmbedded {
+                    self.onEmbeddedDoubleClick?()
+                    return
+                }
+                _ = self.readingCoordinator?.requestEditingEntry(
+                    sourceStart: Int(math.item.prepared.block.sourceStart),
+                    selectionLength: 0,
+                    viewportOffset: viewportOffset,
+                    entryTarget: .sourceBlock
+                )
+            }
             if math.superview !== self { math.isHidden = true; addSubview(math) }
             return math
         }
