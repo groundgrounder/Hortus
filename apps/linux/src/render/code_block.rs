@@ -7,6 +7,7 @@
 //! 内部采用只读原生 `gtk4::TextView` + `gtk4::TextBuffer`（零 WebView），
 //! 保留自由框选、复制、`FindBar` 跨段全文查找与横向滚动（挂载纵滚透传）。
 
+use crate::platform::callout::oklch_rgba;
 #[cfg(any(test, feature = "automation"))]
 use crate::platform::style::contrast_ratio;
 use crate::platform::style::{
@@ -23,8 +24,8 @@ use std::time::Duration;
 const CODE_CARD_DARK_BASE: gdk::RGBA =
     gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0);
 const CODE_CARD_LIGHT_BASE: gdk::RGBA = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
-const CODE_CARD_DARK_TINT_ALPHA: f32 = 0.058;
-const CODE_CARD_LIGHT_TINT_ALPHA: f32 = 0.058;
+const CODE_CARD_DARK_TINT_ALPHA: f32 = 0.052;
+const CODE_CARD_LIGHT_TINT_ALPHA: f32 = 0.052;
 const COPY_FEEDBACK_MS: u64 = 1600;
 
 pub use crate::render::code_syntax::{SyntaxKind, extract_fence_language, highlight_code};
@@ -71,54 +72,41 @@ pub fn code_syntax_palette_for(ctx: ThemeContext) -> CodeSyntaxPalette {
         gdk::RGBA::new(ctx.accent.red(), ctx.accent.green(), ctx.accent.blue(), 1.0);
 
     if ctx.is_dark {
-        let fn_base = blend_rgba(&gdk::RGBA::new(0.49, 0.74, 0.98, 1.0), &accent_opaque, 0.25);
+        // 复刻 Mermaid theme.rs 低饱和 OKLCH 6 色序（蓝 252° / 青绿 192° / 靛紫 286° / 琥珀 66° / 翠绿 154° / 玫红 12°）
+        let fn_seed = oklch_rgba(0.76, 0.088, 252.0, 1.0);
+        let fn_base = blend_rgba(&fn_seed, &accent_opaque, 0.16);
         CodeSyntaxPalette {
             card_bg,
-            plain: adjust_for_contrast(gdk::RGBA::new(0.93, 0.94, 0.96, 1.0), &card_bg, min_plain),
-            keyword: adjust_for_contrast(gdk::RGBA::new(0.79, 0.59, 0.97, 1.0), &card_bg, min_main),
-            string: adjust_for_contrast(gdk::RGBA::new(0.55, 0.85, 0.61, 1.0), &card_bg, min_main),
+            plain: adjust_for_contrast(oklch_rgba(0.925, 0.010, 260.0, 1.0), &card_bg, min_plain),
+            keyword: adjust_for_contrast(oklch_rgba(0.77, 0.092, 286.0, 1.0), &card_bg, min_main),
+            string: adjust_for_contrast(oklch_rgba(0.78, 0.082, 154.0, 1.0), &card_bg, min_main),
             comment: adjust_for_contrast(
-                gdk::RGBA::new(0.58, 0.62, 0.68, 1.0),
+                oklch_rgba(0.65, 0.016, 258.0, 1.0),
                 &card_bg,
                 min_comment,
             ),
-            number: adjust_for_contrast(gdk::RGBA::new(0.95, 0.70, 0.47, 1.0), &card_bg, min_main),
-            type_name: adjust_for_contrast(
-                gdk::RGBA::new(0.47, 0.82, 0.87, 1.0),
-                &card_bg,
-                min_main,
-            ),
+            number: adjust_for_contrast(oklch_rgba(0.79, 0.088, 66.0, 1.0), &card_bg, min_main),
+            type_name: adjust_for_contrast(oklch_rgba(0.78, 0.078, 192.0, 1.0), &card_bg, min_main),
             function: adjust_for_contrast(fn_base, &card_bg, min_main),
-            attribute: adjust_for_contrast(
-                gdk::RGBA::new(0.94, 0.58, 0.62, 1.0),
-                &card_bg,
-                min_main,
-            ),
+            attribute: adjust_for_contrast(oklch_rgba(0.76, 0.092, 12.0, 1.0), &card_bg, min_main),
         }
     } else {
-        let fn_base = blend_rgba(&gdk::RGBA::new(0.11, 0.36, 0.74, 1.0), &accent_opaque, 0.25);
+        let fn_seed = oklch_rgba(0.45, 0.098, 252.0, 1.0);
+        let fn_base = blend_rgba(&fn_seed, &accent_opaque, 0.16);
         CodeSyntaxPalette {
             card_bg,
-            plain: adjust_for_contrast(gdk::RGBA::new(0.14, 0.15, 0.18, 1.0), &card_bg, min_plain),
-            keyword: adjust_for_contrast(gdk::RGBA::new(0.44, 0.18, 0.67, 1.0), &card_bg, min_main),
-            string: adjust_for_contrast(gdk::RGBA::new(0.11, 0.44, 0.23, 1.0), &card_bg, min_main),
+            plain: adjust_for_contrast(oklch_rgba(0.24, 0.014, 255.0, 1.0), &card_bg, min_plain),
+            keyword: adjust_for_contrast(oklch_rgba(0.45, 0.102, 286.0, 1.0), &card_bg, min_main),
+            string: adjust_for_contrast(oklch_rgba(0.45, 0.088, 154.0, 1.0), &card_bg, min_main),
             comment: adjust_for_contrast(
-                gdk::RGBA::new(0.38, 0.42, 0.47, 1.0),
+                oklch_rgba(0.51, 0.016, 255.0, 1.0),
                 &card_bg,
                 min_comment,
             ),
-            number: adjust_for_contrast(gdk::RGBA::new(0.65, 0.30, 0.04, 1.0), &card_bg, min_main),
-            type_name: adjust_for_contrast(
-                gdk::RGBA::new(0.05, 0.41, 0.46, 1.0),
-                &card_bg,
-                min_main,
-            ),
+            number: adjust_for_contrast(oklch_rgba(0.46, 0.096, 66.0, 1.0), &card_bg, min_main),
+            type_name: adjust_for_contrast(oklch_rgba(0.45, 0.082, 192.0, 1.0), &card_bg, min_main),
             function: adjust_for_contrast(fn_base, &card_bg, min_main),
-            attribute: adjust_for_contrast(
-                gdk::RGBA::new(0.64, 0.15, 0.28, 1.0),
-                &card_bg,
-                min_main,
-            ),
+            attribute: adjust_for_contrast(oklch_rgba(0.46, 0.102, 12.0, 1.0), &card_bg, min_main),
         }
     }
 }

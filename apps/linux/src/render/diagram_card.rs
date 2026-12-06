@@ -47,8 +47,8 @@ struct DiagramCardState {
     callbacks: DiagramCallbacks,
 }
 
-/// `.hortus-diagram-card` CSS 水平 chrome（`4px padding + 1px border` × 2 = `10px`）。
-pub const DIAGRAM_CARD_HORIZONTAL_CHROME: f64 = 10.0;
+/// `.hortus-diagram-card` 外壳零边框/零内边距（由 Mermaid 画布自带统一 14px 圆角与 1px 描边），水平 chrome 为 `0px`。
+pub const DIAGRAM_CARD_HORIZONTAL_CHROME: f64 = 0.0;
 
 /// 计算传入图引擎的内容宽度：扣除外框 padding/border，避免多余 10px 横向滚动条。
 pub fn diagram_render_width(avail_w: f64) -> f64 {
@@ -339,6 +339,7 @@ pub fn build_diagram_card(
     };
 
     let ordinal = initial.ordinal;
+    let initial_scene_w = scene.width;
     let drawing = gtk4::DrawingArea::new();
     drawing.set_content_width(scene.width.ceil().max(120.0) as i32);
     drawing.set_content_height(scene.height.ceil().max(48.0) as i32);
@@ -354,7 +355,13 @@ pub fn build_diagram_card(
         collapsed: RefCell::new(initial.collapsed),
         previous: RefCell::new(initial.previous),
         hovered: RefCell::new(None),
-        last_width: Cell::new(diagram_render_width(content_width)),
+        last_width: Cell::new(
+            if (diagram_render_width(content_width) - initial_scene_w).abs() > 16.0 {
+                initial_scene_w.max(240.0)
+            } else {
+                diagram_render_width(content_width)
+            },
+        ),
         rerender_gen: Cell::new(0),
         pending_relayouts: Cell::new(0),
         pending_collapse_persist: Cell::new(false),
@@ -483,8 +490,8 @@ pub fn build_diagram_card(
     tools.add_css_class("hortus-diagram-tools");
     tools.set_halign(gtk4::Align::End);
     tools.set_valign(gtk4::Align::Start);
-    tools.set_margin_top(6);
-    tools.set_margin_end(6);
+    tools.set_margin_top(10);
+    tools.set_margin_end(10);
 
     let focus_btn = gtk4::Button::builder()
         .icon_name("view-fullscreen-symbolic")
@@ -544,11 +551,15 @@ pub fn build_diagram_card(
     overlay.set_halign(gtk4::Align::Fill);
     overlay.add_css_class("hortus-diagram-card");
 
-    DiagramCard {
+    let card = DiagramCard {
         root: overlay.upcast(),
         canvas: Some(canvas),
         state: Some(state),
+    };
+    if (diagram_render_width(content_width) - initial_scene_w).abs() > 16.0 {
+        card.relayout_to_width(content_width);
     }
+    card
 }
 
 fn build_diagram_fallback_card(
@@ -724,5 +735,36 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[test]
+    fn l20a_mermaid_card_zero_chrome_and_no_outer_border() {
+        assert_eq!(
+            DIAGRAM_CARD_HORIZONTAL_CHROME, 0.0,
+            "L20a 3.1: Mermaid card outer horizontal chrome must be 0.0px"
+        );
+        assert!(
+            (diagram_render_width(920.0) - 920.0).abs() < 1e-6,
+            "L20a 3.1: diagram render width must fill full column width without double-border shrinkage"
+        );
+        let css = crate::platform::style::BASE_CSS;
+        let card_pos = css
+            .find(".hortus-diagram-card {")
+            .expect(".hortus-diagram-card CSS rule must exist");
+        let card_rule_end = css[card_pos..].find('}').expect("closing brace") + card_pos;
+        let card_rule = &css[card_pos..=card_rule_end];
+        assert!(
+            card_rule.contains("border: none;"),
+            ".hortus-diagram-card must remove outer border to avoid double frame: {card_rule}"
+        );
+        assert!(
+            card_rule.contains("padding: 0px;"),
+            ".hortus-diagram-card must remove outer padding: {card_rule}"
+        );
+        assert!(
+            card_rule.contains("background-color: transparent;"),
+            ".hortus-diagram-card must use transparent outer container: {card_rule}"
+        );
+        eprintln!("PASS [non-skipped]: l20a_mermaid_card_zero_chrome_and_no_outer_border");
     }
 }
