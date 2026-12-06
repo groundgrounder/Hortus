@@ -73,70 +73,111 @@ struct CodeBlockDescriptor: Equatable, Hashable, Sendable {
     var isEmptyPlaceholder: Bool = false
 }
 
-/// macOS 原生 HIG 质感词法高亮与代码卡片配色（自适应浅色、深色与增强对比度）。
+/// macOS 现代技术文档低饱和词法高亮与代码卡片配色（与 Mermaid `theme.rs` OKLCH 6 色协调，自适应浅/深/增强对比度三态）。
 enum CodeSyntaxPalette {
+    /// 自适应浅/深/增强对比度的动态代码正文前景色。
+    nonisolated static let dynamicBaseTextColor: NSColor = ColorMath.dynamicColor { dark, hc in
+        baseTextColor(dark: dark, increasedContrast: hc)
+    }
+
+    private nonisolated static let dynamicSyntaxColors: [CodeSyntaxKind: NSColor] = Dictionary(
+        uniqueKeysWithValues: CodeSyntaxKind.allCases.map { kind in
+            (kind, ColorMath.dynamicColor { dark, hc in
+                color(for: kind, dark: dark, increasedContrast: hc)
+            })
+        }
+    )
+
+    /// 自适应浅/深/增强对比度的动态词法高亮前景色，切换外观即时生效零滞后。
+    nonisolated static func dynamicColor(for kind: CodeSyntaxKind) -> NSColor {
+        dynamicSyntaxColors[kind] ?? color(for: kind, dark: false, increasedContrast: false)
+    }
+
+    /// 代码块正文基础文字色（确保标准 >= 7.0:1、增强对比度 >= 9.0:1）。
+    nonisolated static func baseTextColor(dark: Bool, increasedContrast: Bool) -> NSColor {
+        if dark {
+            return increasedContrast
+                ? ColorMath.oklch(l: 0.96, c: 0.006, h: 255)
+                : ColorMath.oklch(l: 0.92, c: 0.008, h: 255)
+        } else {
+            return increasedContrast
+                ? ColorMath.oklch(l: 0.16, c: 0.010, h: 255)
+                : ColorMath.oklch(l: 0.24, c: 0.012, h: 255)
+        }
+    }
+
+    /// 卡片背景在基准画布上的合成底色，供 WCAG 2.1 对比度测算与测试门禁复用。
+    nonisolated static func effectiveCardBackground(dark: Bool, increasedContrast: Bool) -> NSColor {
+        let canvas = dark ? ColorMath.darkCanvasBackground : ColorMath.lightCanvasBackground
+        let overlay = cardBackgroundColor(dark: dark, increasedContrast: increasedContrast)
+        return ColorMath.composite(overlay, over: canvas, dark: dark)
+    }
+
     nonisolated static func color(for kind: CodeSyntaxKind, dark: Bool, increasedContrast: Bool) -> NSColor {
+        // 统一向 Mermaid `theme.rs` 6 色低饱和 OKLCH 调性靠拢：
+        // keyword → 靛紫 286°, function → 沉静蓝 252°, type → 清朗青绿 192°,
+        // string → 柔和森绿 154°, number → 克制陶红 18°, attribute → 温润琥珀 64°, comment → 冷静板岩灰 255°。
         if dark {
             switch kind {
             case .keyword:
                 return increasedContrast
-                    ? NSColor(srgbRed: 1.00, green: 0.48, blue: 0.72, alpha: 1)
-                    : NSColor(srgbRed: 0.99, green: 0.37, blue: 0.64, alpha: 1)
+                    ? ColorMath.oklch(l: 0.87, c: 0.105, h: 286)
+                    : ColorMath.oklch(l: 0.80, c: 0.105, h: 286)
             case .string:
                 return increasedContrast
-                    ? NSColor(srgbRed: 1.00, green: 0.52, blue: 0.47, alpha: 1)
-                    : NSColor(srgbRed: 0.99, green: 0.42, blue: 0.36, alpha: 1)
+                    ? ColorMath.oklch(l: 0.87, c: 0.100, h: 154)
+                    : ColorMath.oklch(l: 0.80, c: 0.095, h: 154)
             case .comment:
                 return increasedContrast
-                    ? NSColor(srgbRed: 0.63, green: 0.69, blue: 0.74, alpha: 1)
-                    : NSColor(srgbRed: 0.50, green: 0.55, blue: 0.60, alpha: 1)
+                    ? ColorMath.oklch(l: 0.75, c: 0.012, h: 260)
+                    : ColorMath.oklch(l: 0.66, c: 0.014, h: 260)
             case .number:
                 return increasedContrast
-                    ? NSColor(srgbRed: 0.90, green: 0.83, blue: 0.50, alpha: 1)
-                    : NSColor(srgbRed: 0.82, green: 0.75, blue: 0.41, alpha: 1)
+                    ? ColorMath.oklch(l: 0.87, c: 0.105, h: 18)
+                    : ColorMath.oklch(l: 0.79, c: 0.108, h: 18)
             case .type:
                 return increasedContrast
-                    ? NSColor(srgbRed: 0.51, green: 0.89, blue: 1.00, alpha: 1)
-                    : NSColor(srgbRed: 0.36, green: 0.85, blue: 1.00, alpha: 1)
+                    ? ColorMath.oklch(l: 0.88, c: 0.095, h: 192)
+                    : ColorMath.oklch(l: 0.81, c: 0.092, h: 192)
             case .function:
                 return increasedContrast
-                    ? NSColor(srgbRed: 0.52, green: 0.84, blue: 0.76, alpha: 1)
-                    : NSColor(srgbRed: 0.40, green: 0.72, blue: 0.64, alpha: 1)
+                    ? ColorMath.oklch(l: 0.87, c: 0.100, h: 252)
+                    : ColorMath.oklch(l: 0.80, c: 0.100, h: 252)
             case .attribute:
                 return increasedContrast
-                    ? NSColor(srgbRed: 1.00, green: 0.66, blue: 0.40, alpha: 1)
-                    : NSColor(srgbRed: 0.99, green: 0.56, blue: 0.25, alpha: 1)
+                    ? ColorMath.oklch(l: 0.89, c: 0.100, h: 64)
+                    : ColorMath.oklch(l: 0.82, c: 0.098, h: 64)
             }
         } else {
             switch kind {
             case .keyword:
                 return increasedContrast
-                    ? NSColor(srgbRed: 0.49, green: 0.07, blue: 0.46, alpha: 1)
-                    : NSColor(srgbRed: 0.61, green: 0.14, blue: 0.58, alpha: 1)
+                    ? ColorMath.oklch(l: 0.31, c: 0.125, h: 286)
+                    : ColorMath.oklch(l: 0.43, c: 0.122, h: 286)
             case .string:
                 return increasedContrast
-                    ? NSColor(srgbRed: 0.62, green: 0.04, blue: 0.03, alpha: 1)
-                    : NSColor(srgbRed: 0.77, green: 0.10, blue: 0.09, alpha: 1)
+                    ? ColorMath.oklch(l: 0.31, c: 0.095, h: 154)
+                    : ColorMath.oklch(l: 0.43, c: 0.098, h: 154)
             case .comment:
                 return increasedContrast
-                    ? NSColor(srgbRed: 0.26, green: 0.31, blue: 0.35, alpha: 1)
-                    : NSColor(srgbRed: 0.36, green: 0.42, blue: 0.47, alpha: 1)
+                    ? ColorMath.oklch(l: 0.43, c: 0.012, h: 255)
+                    : ColorMath.oklch(l: 0.53, c: 0.014, h: 255)
             case .number:
                 return increasedContrast
-                    ? NSColor(srgbRed: 0.07, green: 0.00, blue: 0.61, alpha: 1)
-                    : NSColor(srgbRed: 0.11, green: 0.00, blue: 0.81, alpha: 1)
+                    ? ColorMath.oklch(l: 0.32, c: 0.115, h: 18)
+                    : ColorMath.oklch(l: 0.44, c: 0.118, h: 18)
             case .type:
                 return increasedContrast
-                    ? NSColor(srgbRed: 0.06, green: 0.32, blue: 0.35, alpha: 1)
-                    : NSColor(srgbRed: 0.11, green: 0.42, blue: 0.45, alpha: 1)
+                    ? ColorMath.oklch(l: 0.31, c: 0.088, h: 192)
+                    : ColorMath.oklch(l: 0.43, c: 0.090, h: 192)
             case .function:
                 return increasedContrast
-                    ? NSColor(srgbRed: 0.09, green: 0.26, blue: 0.49, alpha: 1)
-                    : NSColor(srgbRed: 0.14, green: 0.34, blue: 0.63, alpha: 1)
+                    ? ColorMath.oklch(l: 0.31, c: 0.118, h: 252)
+                    : ColorMath.oklch(l: 0.43, c: 0.115, h: 252)
             case .attribute:
                 return increasedContrast
-                    ? NSColor(srgbRed: 0.37, green: 0.21, blue: 0.11, alpha: 1)
-                    : NSColor(srgbRed: 0.47, green: 0.29, blue: 0.16, alpha: 1)
+                    ? ColorMath.oklch(l: 0.32, c: 0.095, h: 64)
+                    : ColorMath.oklch(l: 0.44, c: 0.102, h: 64)
             }
         }
     }
