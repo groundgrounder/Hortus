@@ -2,6 +2,16 @@ import AppKit
 import HortusCore
 import HortusApple
 
+/// 阅读态切入编辑态时的结构化落点意图（消费后立即清空）。
+enum EditingEntryTarget: Equatable, Sendable {
+    /// 正文、标题、列表、引用、Callout、行内公式、代码块正文精准落点。
+    case prose
+    /// 切入编辑态后直达可视化表格原位格内编辑对应单元格。
+    case tableCell(row: Int, column: Int)
+    /// 块级公式、图片、Mermaid、嵌入笔记、Frontmatter、分隔线展开定位。
+    case sourceBlock
+}
+
 @Observable @MainActor
 final class NoteDocument {
     let diagramIdentity = UUID().uuidString
@@ -34,6 +44,8 @@ final class NoteDocument {
     var sourceSelectionLength = 0
     /// 阅读↔编辑模式切换时保留目标行相对视口顶部的垂直偏移（仅当目标行原在可视区内时写入，消费后即清空）。
     var sourceAnchorViewportOffset: CGFloat?
+    /// 阅读态双击切入编辑态时的待激活落点目标（消费后立即清空）。
+    var pendingEditingEntryTarget: EditingEntryTarget?
     var marked = false
     var knowledgeRenameLocked = false
     @ObservationIgnored private var completingLink = false

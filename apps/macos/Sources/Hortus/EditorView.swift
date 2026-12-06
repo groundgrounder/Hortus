@@ -73,6 +73,15 @@ struct EditorView: View {
                                 openSource: { start, length in
                                     workspace.switchToEditing(document: document, anchor: start, selectionLength: length)
                                 },
+                                openSourceEntry: { start, length, viewportOffset, entryTarget in
+                                    workspace.switchToEditing(
+                                        document: document,
+                                        anchor: start,
+                                        selectionLength: length,
+                                        viewportOffset: viewportOffset,
+                                        entryTarget: entryTarget
+                                    )
+                                },
                                 remember: { ordinal, nodes in
                                     if let path = readable?.path { workspace.rememberDiagram(note: path, block: ordinal, collapsed: nodes) }
                                 },

@@ -201,6 +201,7 @@ struct NoteText: NSViewRepresentable {
             let location: Int
             let length: Int
             let viewportOffset: CGFloat?
+            let entryTarget: EditingEntryTarget
         }
 
         /// 只读切入编辑等初始定位的首屏保锚状态；首轮样式与媒体落稳或用户主动交互后立即释放。
@@ -215,6 +216,13 @@ struct NoteText: NSViewRepresentable {
         var hasPendingInitialAnchor: Bool { pendingInitialAnchor != nil }
         var pendingInitialAnchorLocation: Int? { pendingInitialAnchor?.location }
         var pendingInitialAnchorOffset: CGFloat? { pendingInitialAnchor?.viewportOffset }
+        /// 等待首轮媒体落稳以激活表格原位编辑时，保持目标表格折叠不退回管道符源码。
+        var pendingTableEntryRange: NSRange? {
+            guard let anchor = pendingInitialAnchor,
+                  case .tableCell = anchor.entryTarget,
+                  let view, !view.sourceMode else { return nil }
+            return NSRange(location: anchor.location, length: max(1, anchor.length))
+        }
         var isSuppressingLayoutScroll: Bool { layoutSuppressionDepth > 0 }
         #if DEBUG
         /// 仅单测观测首屏定位触发次数，确认首轮样式完成前不会对无样式纯正文做无效跳动。
@@ -420,12 +428,20 @@ struct NoteText: NSViewRepresentable {
             view.isEditable = document != nil && document?.readOnlyReason == nil && document?.issue != .recovery
                 && document?.knowledgeRenameLocked == false && input?.knowledgeLocked == false
             if !preserve, let document,
-               (document.sourceSelectionLength > 0 || document.sourceAnchor > 0 || document.sourceAnchorViewportOffset != nil) {
+               (document.sourceSelectionLength > 0 || document.sourceAnchor > 0
+                || document.sourceAnchorViewportOffset != nil || document.pendingEditingEntryTarget != nil) {
                 let preservedOffset = document.sourceAnchorViewportOffset
+                let entryTarget = view.sourceMode ? .prose : (document.pendingEditingEntryTarget ?? .prose)
                 document.sourceAnchorViewportOffset = nil
+                document.pendingEditingEntryTarget = nil
                 let location = min(max(0, document.sourceAnchor), view.sourceUTF16Length)
                 let length = min(max(0, document.sourceSelectionLength), max(0, view.sourceUTF16Length - location))
-                pendingInitialAnchor = PendingInitialAnchor(location: location, length: length, viewportOffset: preservedOffset)
+                pendingInitialAnchor = PendingInitialAnchor(
+                    location: location,
+                    length: length,
+                    viewportOffset: preservedOffset,
+                    entryTarget: entryTarget
+                )
                 awaitingInitialStyles = view.sourceUTF16Length > 0
                 awaitingInitialMedia = !view.sourceMode
                 appliedInitialAnchorOnce = false
@@ -445,6 +461,7 @@ struct NoteText: NSViewRepresentable {
                 }
             } else if !preserve {
                 document?.sourceAnchorViewportOffset = nil
+                document?.pendingEditingEntryTarget = nil
             }
             schedule(force: true)
             scheduleStyles(force: true)
@@ -530,7 +547,12 @@ struct NoteText: NSViewRepresentable {
             if let view, viewportOffset != nil {
                 let location = min(max(0, caret.location), view.sourceUTF16Length)
                 let length = min(max(0, caret.length), max(0, view.sourceUTF16Length - location))
-                pendingInitialAnchor = PendingInitialAnchor(location: location, length: length, viewportOffset: viewportOffset)
+                pendingInitialAnchor = PendingInitialAnchor(
+                    location: location,
+                    length: length,
+                    viewportOffset: viewportOffset,
+                    entryTarget: .prose
+                )
                 awaitingInitialStyles = view.sourceUTF16Length > 0
                 awaitingInitialMedia = !view.sourceMode
                 appliedInitialAnchorOnce = false
@@ -557,9 +579,113 @@ struct NoteText: NSViewRepresentable {
             }
             let location = min(max(0, anchor.location), view.sourceUTF16Length)
             let length = min(max(0, anchor.length), max(0, view.sourceUTF16Length - location))
-            view.setSelectedRange(NSRange(location: location, length: length))
+            let selectionRange = NSRange(location: location, length: length)
+            view.setSelectedRange(selectionRange)
             view.updateTypographyProjection(invalidate: true)
             view.updateActiveEditingLineRanges(invalidate: true)
+            // 块级源码切入（如阅读态双击 Mermaid 或点节点跳源码）需同步展开对应 Mermaid 源码块。
+            if anchor.entryTarget == .sourceBlock, !view.sourceMode, !awaitingInitialMedia, !view.blocks.isEmpty {
+                let targetExpanded = Set(view.blocks.filter { block in
+                    length == 0 ? NSLocationInRange(location, block.range)
+                        : NSIntersectionRange(selectionRange, block.range).length > 0
+                }.map(\.ordinal))
+                if !targetExpanded.isEmpty, !targetExpanded.isSubset(of: view.expanded) {
+                    view.expanded.formUnion(targetExpanded)
+                    view.install(view.blocks)
+                }
+            }
+            // 阅读态双击表格单元格：在首轮媒体落稳后直接定位目标单元格并激活原位格内编辑，全程不退回管道符源码。
+            if case let .tableCell(row, column) = anchor.entryTarget, !view.sourceMode, !awaitingInitialMedia {
+                let tableMatch: (index: Int, media: MediaView)? = {
+                    for (idx, item) in view.mediaBlocks.enumerated() where idx < view.mediaViews.count {
+                        guard !item.prepared.block.columns.isEmpty else { continue }
+                        if NSLocationInRange(location, item.range)
+                            || (length > 0 && NSIntersectionRange(selectionRange, item.range).length > 0)
+                            || location == NSMaxRange(item.range) {
+                            return (idx, view.mediaViews[idx])
+                        }
+                    }
+                    return nil
+                }()
+                if let (idx, mediaView) = tableMatch {
+                    let tableLoc = view.mediaBlocks[idx].range.location
+                    let clip = scroll.contentView
+                    let defaultTopPadding = min(40, max(16, clip.bounds.height * 0.08))
+                    let canvas = mediaView.tableCanvas
+                    let clampedRow = canvas.map { min(max(0, row), max(0, $0.heights.count - 1)) } ?? 0
+                    let clampedCol = canvas.map { min(max(0, column), max(0, $0.columns.count - 1)) } ?? 0
+                    let cellLocal = canvas?.cellFrame(row: clampedRow, column: clampedCol) ?? .zero
+                    for _ in 0..<3 {
+                        _ = view.characterLineRect(at: tableLoc, ensureLayout: true)
+                        view.needsLayout = true
+                        view.layoutSubtreeIfNeeded()
+                        guard let tableRect = view.characterLineRect(at: tableLoc, ensureLayout: false)
+                                ?? view.characterLineRect(at: tableLoc, ensureLayout: true),
+                              !tableRect.isEmpty else { break }
+                        let cellMinY = tableRect.minY + cellLocal.minY
+                        let cellHeight = cellLocal.height > 0 ? cellLocal.height : tableRect.height
+                        let maxY = max(0, view.frame.height - clip.bounds.height)
+                        let desiredOffset = anchor.viewportOffset.map {
+                            DiagramTextView.clampedViewportOffset($0, targetHeight: cellHeight, viewportHeight: clip.bounds.height)
+                        } ?? defaultTopPadding
+                        let desiredY = min(maxY, max(0, cellMinY - desiredOffset))
+                        if abs(clip.bounds.origin.y - desiredY) <= 0.25 { break }
+                        clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
+                        scroll.reflectScrolledClipView(clip)
+                    }
+                    view.needsLayout = true
+                    view.layoutSubtreeIfNeeded()
+                    view.tableEditor.beginEditing(mediaView: mediaView, row: row, column: column)
+                    if view.tableEditor.isActive {
+                        if let cellOffset = anchor.viewportOffset, let canvas = mediaView.tableCanvas,
+                           let activeCoord = view.tableEditor.session?.activeCell {
+                            view.layoutSubtreeIfNeeded()
+                            let activeRectInCanvas = canvas.cellFrame(row: activeCoord.row, column: activeCoord.column)
+                            let activeRectInHost = view.convert(activeRectInCanvas, from: canvas)
+                            if !activeRectInHost.isEmpty {
+                                let clampedOffset = DiagramTextView.clampedViewportOffset(
+                                    cellOffset,
+                                    targetHeight: activeRectInHost.height,
+                                    viewportHeight: clip.bounds.height
+                                )
+                                let maxY = max(0, view.frame.height - clip.bounds.height)
+                                let desiredY = min(maxY, max(0, activeRectInHost.minY - clampedOffset))
+                                if abs(clip.bounds.origin.y - desiredY) > 0.25 {
+                                    clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
+                                    scroll.reflectScrolledClipView(clip)
+                                    view.tableEditor.repositionActionBar()
+                                }
+                            }
+                        }
+                        view.applySourceHighlight(caret: location)
+                        document?.updateActiveHeading(for: location)
+                        appliedInitialAnchorOnce = true
+                        #if DEBUG
+                        initialAnchorApplyCount += 1
+                        #endif
+                        pendingInitialAnchor = nil
+                        lastAnchorScrollY = nil
+                        return
+                    }
+                }
+                // 不可原位编辑（只读或无法解析）时安全降级为定位到表格源行并零跳动。
+                pendingInitialAnchor = nil
+                lastAnchorScrollY = nil
+                view.updateMediaProjection()
+                view.revealCharacter(
+                    at: location,
+                    length: length,
+                    alignTop: anchor.viewportOffset == nil,
+                    viewportOffset: anchor.viewportOffset
+                )
+                view.applySourceHighlight(caret: location)
+                document?.updateActiveHeading(for: location)
+                appliedInitialAnchorOnce = true
+                #if DEBUG
+                initialAnchorApplyCount += 1
+                #endif
+                return
+            }
             view.revealCharacter(
                 at: location,
                 length: length,
@@ -1740,6 +1866,21 @@ final class DiagramTextView: NSTextView {
         return min(max(offset, minOffset), maxOffset)
     }
 
+    /// 统一判断是否为左键、无修饰键双击手势（供阅读态正文、公式、代码块、表格、图片、Mermaid 与嵌入卡片共用）。
+    static func isUnmodifiedDoubleClick(_ event: NSEvent) -> Bool {
+        event.type == .leftMouseDown
+            && event.clickCount == 2
+            && event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty
+    }
+
+    /// 计算任意文档坐标矩形相对当前视口顶部的安全垂直偏移（不在可视区内返回 nil）。
+    func viewportOffsetForRect(_ rectInSelf: CGRect) -> CGFloat? {
+        let visible = visibleRect
+        guard visible.height > 1, !rectInSelf.isEmpty else { return nil }
+        guard rectInSelf.maxY > visible.minY + 0.5, rectInSelf.minY < visible.maxY - 0.5 else { return nil }
+        return Self.clampedViewportOffset(rectInSelf.minY - visible.minY, targetHeight: rectInSelf.height, viewportHeight: visible.height)
+    }
+
     /// 返回字符偏移所在精确视觉行的文档坐标矩形（若落在折叠图表/媒体内部则回退至块首段）。
     func characterLineRect(at position: Int, ensureLayout: Bool = false) -> CGRect? {
         let clampedPosition = min(max(0, position), sourceUTF16Length)
@@ -1964,6 +2105,7 @@ final class DiagramTextView: NSTextView {
     var onToggle: ((UInt32, String) -> Void)?
     var onEditSource: ((UInt32) -> Void)?
     var onSourceRange: ((UInt32, NSRange) -> Void)?
+    var onReadingDiagramDoubleClick: ((UInt32) -> Void)?
     var onFocus: ((UInt32) -> Void)?
     var onOpenLink: ((UInt32, String, String?) -> Void)?
     var exportRequestProvider: ((UInt32) -> DiagramExportRequest?)?
@@ -1971,6 +2113,9 @@ final class DiagramTextView: NSTextView {
     var onCommit: (() -> Void)?
     /// 嵌入卡片没有外层滚动容器，文档高度变化要通知卡片同步尺寸。
     var onDocumentHeightChange: (() -> Void)?
+    /// 嵌入阅读子视图未命中链接/标签/按钮时将双击向上冒泡至父笔记卡片。
+    var onEmbeddedDoubleClick: (() -> Void)?
+    var embeddedHitsInteractiveElement: ((NSEvent) -> Bool)?
     var expanded: Set<UInt32> = []
     private var installedExpanded: Set<UInt32> = []
     private(set) var activeEditingLineRanges: [NSRange] = []
@@ -2588,6 +2733,11 @@ final class DiagramTextView: NSTextView {
                     view.onEditSource = { [weak self] in self?.onEditSource?(block.ordinal) }
                     view.onSourceRange = { [weak self] range in self?.onSourceRange?(block.ordinal, range) }
                     view.onFocus = { [weak self] in self?.onFocus?(block.ordinal) }
+                    if isReading {
+                        view.onReadingDoubleClick = { [weak self] in self?.onReadingDiagramDoubleClick?(block.ordinal) }
+                    }
+                } else if isReading {
+                    view.onReadingDoubleClick = { [weak self] in self?.onEmbeddedDoubleClick?() }
                 }
                 view.onOpenLink = { [weak self] target, heading in
                     self?.onOpenLink?(block.ordinal, target, heading)
@@ -3120,6 +3270,7 @@ final class DiagramTextView: NSTextView {
         cancelFindBarMonitor()
         undoManager?.removeAllActions()
         onWidthOrThemeChange = nil; onToggle = nil; onEditSource = nil; onSourceRange = nil
+        onReadingDiagramDoubleClick = nil; onEmbeddedDoubleClick = nil; embeddedHitsInteractiveElement = nil
         onFocus = nil; onOpenLink = nil; exportRequestProvider = nil
         onFreshRender = nil; onCompositionState = nil; onCommit = nil
         delegate = nil; textStorage?.delegate = nil

@@ -1061,10 +1061,22 @@ final class Workspace {
         }
     }
 
-    /// 阅读面点击图节点/边跳源码：与 ⌘E 共用同一条队列、锚点状态、会话保存与聚焦。
-    func switchToEditing(document: NoteDocument, anchor: Int, selectionLength: Int) {
+    /// 阅读面双击或点击图节点/边切入编辑：与 ⌘E 共用同一条队列、锚点状态、会话保存与聚焦。
+    func switchToEditing(
+        document: NoteDocument,
+        anchor: Int,
+        selectionLength: Int,
+        viewportOffset: CGFloat? = nil,
+        entryTarget: EditingEntryTarget = .prose
+    ) {
         enqueueViewSwitch { [weak self] in
-            await self?.enterEditing(document, anchor: anchor, selectionLength: selectionLength)
+            await self?.enterEditing(
+                document,
+                anchor: anchor,
+                selectionLength: selectionLength,
+                viewportOffset: viewportOffset,
+                entryTarget: entryTarget
+            )
         }
     }
 
@@ -1076,11 +1088,18 @@ final class Workspace {
         }
     }
 
-    private func enterEditing(_ document: NoteDocument, anchor: Int, selectionLength: Int) async {
+    private func enterEditing(
+        _ document: NoteDocument,
+        anchor: Int,
+        selectionLength: Int,
+        viewportOffset: CGFloat?,
+        entryTarget: EditingEntryTarget
+    ) async {
         guard current?.document === document, !document.marked else { return }
         document.sourceAnchor = anchor
         document.sourceSelectionLength = selectionLength
-        document.sourceAnchorViewportOffset = nil
+        document.sourceAnchorViewportOffset = viewportOffset
+        document.pendingEditingEntryTarget = entryTarget
         if document.reading {
             if document.initialSourceStyles == nil {
                 document.initialSourceStyles = SourceStyling.request(document.io, since: .max, force: true)
@@ -1092,6 +1111,7 @@ final class Workspace {
     }
     func toggleCurrentView() async {
         guard let document = current?.document else { return }
+        document.pendingEditingEntryTarget = nil
         if !document.reading,
            let editing = textView.flatMap({ $0.isReading ? nil : $0 }),
            editing.tableEditor.isActive {
@@ -1204,8 +1224,10 @@ final class Workspace {
             guard let document else { return }
             for _ in 0..<80 {
                 guard !document.reading, app.keyWindow === window else { return }
-                if let view = document.mountedTextView, !view.isReading,
-                   view.window === window, view.isEditable, window.makeFirstResponder(view) { return }
+                if let view = document.mountedTextView, !view.isReading, view.window === window {
+                    if view.tableEditor.isActive { return }
+                    if view.isEditable, window.makeFirstResponder(view) { return }
+                }
                 try? await Task.sleep(for: .milliseconds(10))
             }
         }
