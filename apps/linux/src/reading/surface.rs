@@ -7,7 +7,6 @@
 
 use crate::core::Utf16Mapper;
 use crate::platform::callout::{self, CalloutKind};
-use crate::platform::frontmatter::{self, FormattedFrontmatterLine};
 use crate::platform::list_markers::{
     self, InlineCodePillBounds, ListMarkerColors, draw_inline_code_pill, draw_task_checkbox,
     draw_unordered_bullet,
@@ -2079,10 +2078,6 @@ fn install_text_segment(
         .iter()
         .any(|(_, _, mask)| ((mask >> 24) & 0xff) == 1);
     let has_inline_code = data.runs.iter().any(|(_, _, mask)| (mask & 16) != 0);
-    let has_fm_chips = data
-        .frontmatter_layout
-        .as_ref()
-        .is_some_and(|fm| !fm.chip_spans.is_empty());
     for (cs, ce, mask) in data.runs {
         if cs < ce {
             apply_mask_tags_cached(
@@ -2114,8 +2109,8 @@ fn install_text_segment(
         for &sp in &fm.value_spans {
             apply_fm_span("fm_value", sp);
         }
-        for &sp in &fm.chip_spans {
-            apply_fm_span("fm_chip", sp);
+        for &sp in &fm.tag_spans {
+            apply_fm_span("fm_tag", sp);
         }
         for &sp in &fm.sep_spans {
             apply_fm_span("fm_sep", sp);
@@ -2399,10 +2394,9 @@ fn install_text_segment(
     }
 
     let callout_blocks_rc = Rc::new(data.callout_blocks);
-    let fm_layout_rc = Rc::new(data.frontmatter_layout);
     let root_widget: gtk4::Widget =
-        if has_accent_bars || has_h1 || has_vector_markers || has_inline_code || has_fm_chips {
-            wrap_reading_block_bars(&text_view, list_lines_rc, callout_blocks_rc, fm_layout_rc)
+        if has_accent_bars || has_h1 || has_vector_markers || has_inline_code {
+            wrap_reading_block_bars(&text_view, list_lines_rc, callout_blocks_rc)
         } else {
             text_view.clone().upcast()
         };
@@ -2424,7 +2418,6 @@ fn wrap_reading_block_bars(
     text_view: &gtk4::TextView,
     list_lines: Rc<Vec<ReadingListLineMeta>>,
     callout_blocks: Rc<Vec<ReadingCalloutMeta>>,
-    fm_layout: Rc<Option<FormattedFrontmatterLine>>,
 ) -> gtk4::Widget {
     let overlay = gtk4::Overlay::new();
     overlay.set_hexpand(true);
@@ -2476,11 +2469,6 @@ fn wrap_reading_block_bars(
                     h1_alpha,
                 ),
             );
-        }
-        if let Some(ref fm) = *fm_layout
-            && !fm.chip_spans.is_empty()
-        {
-            draw_reading_frontmatter_chips(cr, &tv, &buf, &fm.chip_spans, theme);
         }
         if let Some(code_tag) = table.lookup("code") {
             draw_reading_inline_code_pills(cr, &tv, &buf, &code_tag, theme);
@@ -2634,41 +2622,6 @@ fn draw_reading_callout_cards_from_tag(
             theme,
         );
         iter = span_end;
-    }
-}
-
-fn draw_reading_frontmatter_chips(
-    cr: &cairo::Context,
-    tv: &gtk4::TextView,
-    buf: &gtk4::TextBuffer,
-    chip_spans: &[(i32, i32)],
-    theme: ThemeContext,
-) {
-    let total = buf.char_count();
-    for &(s, e) in chip_spans {
-        let cs = s.clamp(0, total);
-        let ce = e.clamp(cs, total);
-        if ce <= cs {
-            continue;
-        }
-        let s_it = buf.iter_at_offset(cs);
-        let last_it = buf.iter_at_offset(ce - 1);
-        let r0 = tv.iter_location(&s_it);
-        let r1 = tv.iter_location(&last_it);
-        if r0.y() != r1.y() {
-            continue;
-        }
-        let (wx0, wy0) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, r0.x(), r0.y());
-        let (wx1, _) =
-            tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, r1.x() + r1.width(), r1.y());
-        frontmatter::draw_frontmatter_chip_pill(
-            cr,
-            f64::from(wx0),
-            f64::from(wx1),
-            f64::from(wy0),
-            f64::from(r0.height()),
-            theme,
-        );
     }
 }
 

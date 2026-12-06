@@ -193,40 +193,11 @@ pub(crate) const BASE_CSS: &str = r#"
 
 .hortus-frontmatter-bar {
     background-color: transparent;
+    border: none;
     padding: 0px;
+    margin: 0px;
     min-height: 0px;
-    font-size: 0.88em;
-    line-height: 1.38;
-}
-
-.hortus-fm-badge {
-    font-size: 0.92em;
-    font-weight: 600;
-    opacity: 0.58;
-    margin-right: 4px;
-}
-
-.hortus-fm-sep {
-    opacity: 0.34;
-    margin: 0px 2px;
-}
-
-.hortus-fm-key {
-    opacity: 0.58;
-}
-
-.hortus-fm-value {
-    opacity: 0.90;
-}
-
-.hortus-fm-chip {
-    font-size: 0.92em;
-    line-height: 1.18;
-    padding: 1px 6px;
-    border-radius: 6px;
-    background-color: alpha(currentColor, 0.068);
-    border: 1px solid alpha(currentColor, 0.14);
-    opacity: 0.92;
+    line-height: 1.52;
 }
 
 .hortus-diagram-fallback,
@@ -952,6 +923,7 @@ pub struct TagThemePalette {
     pub fm_badge: gdk::RGBA,
     pub fm_key: gdk::RGBA,
     pub fm_value: gdk::RGBA,
+    pub fm_tag: gdk::RGBA,
     pub fm_sep: gdk::RGBA,
     pub unresolved_link: gdk::RGBA,
     pub task: gdk::RGBA,
@@ -989,6 +961,17 @@ pub fn palette_for_theme_with(
         &surface_bg,
         min_accent_contrast,
     );
+    let fm_tag_seed = if high_contrast {
+        tag
+    } else {
+        let mute_target = if is_dark {
+            gdk::RGBA::new(0.68, 0.72, 0.78, 1.0)
+        } else {
+            gdk::RGBA::new(0.34, 0.38, 0.45, 1.0)
+        };
+        blend_rgba(&tag, &mute_target, 0.24)
+    };
+    let fm_tag = adjust_for_contrast(fm_tag_seed, &surface_bg, min_accent_contrast);
     let min_done_contrast = if high_contrast { 7.0 } else { 4.8 };
     let task_done_seed = if is_dark {
         gdk::RGBA::new(0.58, 0.61, 0.66, 1.0)
@@ -1010,6 +993,7 @@ pub fn palette_for_theme_with(
             fm_badge: gdk::RGBA::new(0.64, 0.68, 0.75, if high_contrast { 0.92 } else { 0.64 }),
             fm_key: gdk::RGBA::new(0.62, 0.66, 0.73, if high_contrast { 0.88 } else { 0.62 }),
             fm_value: gdk::RGBA::new(0.86, 0.89, 0.94, if high_contrast { 0.98 } else { 0.90 }),
+            fm_tag,
             fm_sep: gdk::RGBA::new(0.62, 0.66, 0.73, if high_contrast { 0.65 } else { 0.38 }),
             unresolved_link: gdk::RGBA::new(
                 0.66,
@@ -1035,6 +1019,7 @@ pub fn palette_for_theme_with(
             fm_badge: gdk::RGBA::new(0.38, 0.42, 0.48, if high_contrast { 0.90 } else { 0.62 }),
             fm_key: gdk::RGBA::new(0.40, 0.44, 0.50, if high_contrast { 0.86 } else { 0.60 }),
             fm_value: gdk::RGBA::new(0.18, 0.21, 0.26, if high_contrast { 0.98 } else { 0.90 }),
+            fm_tag,
             fm_sep: gdk::RGBA::new(0.40, 0.44, 0.50, if high_contrast { 0.65 } else { 0.36 }),
             unresolved_link: gdk::RGBA::new(
                 0.46,
@@ -1108,7 +1093,7 @@ pub fn apply_tag_table_theme_with(
     set_fg("fm_badge", &p.fm_badge);
     set_fg("fm_key", &p.fm_key);
     set_fg("fm_value", &p.fm_value);
-    set_fg("fm_chip", &p.fm_value);
+    set_fg("fm_tag", &p.fm_tag);
     set_fg("fm_sep", &p.fm_sep);
     // 移除直角 callout_block 矩形底色，由双态覆盖层绘制 10px 圆角语义卡片。
     if let Some(tag) = table.lookup("callout_block") {
@@ -1202,7 +1187,7 @@ pub fn create_tag_table_for_mode_with_font(
             .scale(0.88)
             .build(),
     );
-    table.add(&gtk4::TextTag::builder().name("fm_chip").scale(0.83).build());
+    table.add(&gtk4::TextTag::builder().name("fm_tag").scale(0.88).build());
     table.add(&gtk4::TextTag::builder().name("fm_sep").scale(0.88).build());
     table.add(
         &gtk4::TextTag::builder()

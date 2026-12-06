@@ -2,25 +2,26 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! YAML Frontmatter 结构化解析与双态共享展示原语：
-//! - 去除等宽调试日志感，区分柔和键名与清晰键值；
-//! - 对 `tags` / `aliases` 等数组字段剥离 `[...]`，呈现轻量圆角微胶囊（`.hortus-fm-chip`）。
+//! YAML Frontmatter 结构化解析与双态共享无框排印原语：
+//! - 去除等宽调试日志感与胶囊方框/描边，区分低调 `Properties` 标识、柔和键名与清晰键值；
+//! - `tags` / `tag` 项排成清爽无框 `#tag` 形式（低饱和强调色），`aliases` 等其他数组值排成逗号分隔纯文本；
+//! - 阅读态与编辑态消费完全相同的 `format_reading_frontmatter_line` 文案、字号缩放与配色，实现双态横纵零跳动。
 
-use crate::platform::list_markers::{draw_rounded_rect, set_source_rgba};
-use crate::platform::style::ThemeContext;
-use gtk4::cairo;
+use crate::platform::style::{ThemeContext, palette_for_theme_with};
 use gtk4::gdk;
+use gtk4::pango;
 use gtk4::prelude::*;
 
 const MAX_DISPLAY_FIELDS: usize = 6;
-const MAX_CHIPS_PER_FIELD: usize = 6;
+const MAX_ITEMS_PER_FIELD: usize = 6;
 const MAX_SCALAR_CHARS: usize = 42;
-const MAX_CHIP_CHARS: usize = 24;
+const MAX_ITEM_CHARS: usize = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrontmatterValue {
     Scalar(String),
-    Chips(Vec<String>),
+    Tags(Vec<String>),
+    List(Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +30,11 @@ pub struct FrontmatterField {
     pub value: FrontmatterValue,
 }
 
-fn is_chip_key(key: &str) -> bool {
+fn is_tag_key(key: &str) -> bool {
+    matches!(key.trim().to_ascii_lowercase().as_str(), "tags" | "tag")
+}
+
+fn is_list_key(key: &str) -> bool {
     matches!(
         key.trim().to_ascii_lowercase().as_str(),
         "tags" | "tag" | "aliases" | "alias" | "keywords" | "categories"
@@ -57,7 +62,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn parse_inline_chips(raw_val: &str) -> Vec<String> {
+fn parse_inline_list(raw_val: &str, strip_hash: bool) -> Vec<String> {
     let trimmed = raw_val.trim();
     let inner = trimmed
         .strip_prefix('[')
@@ -69,11 +74,15 @@ fn parse_inline_chips(raw_val: &str) -> Vec<String> {
             let cleaned = strip_quotes(part)
                 .trim_matches(|c| c == '[' || c == ']')
                 .trim();
-            cleaned.trim_start_matches('#').trim()
+            if strip_hash {
+                cleaned.trim_start_matches('#').trim()
+            } else {
+                cleaned
+            }
         })
         .filter(|item| !item.is_empty())
-        .map(|item| truncate_chars(item, MAX_CHIP_CHARS))
-        .take(MAX_CHIPS_PER_FIELD)
+        .map(|item| truncate_chars(item, MAX_ITEM_CHARS))
+        .take(MAX_ITEMS_PER_FIELD)
         .collect()
 }
 
@@ -89,10 +98,12 @@ pub fn parse_frontmatter_yaml(yaml_body: &str) -> Vec<FrontmatterField> {
                          items: &mut Vec<String>| {
         if let Some(key) = key_opt.take() {
             if !items.is_empty() {
-                fields.push(FrontmatterField {
-                    key,
-                    value: FrontmatterValue::Chips(std::mem::take(items)),
-                });
+                let value = if is_tag_key(&key) {
+                    FrontmatterValue::Tags(std::mem::take(items))
+                } else {
+                    FrontmatterValue::List(std::mem::take(items))
+                };
+                fields.push(FrontmatterField { key, value });
             } else {
                 items.clear();
             }
@@ -117,15 +128,18 @@ pub fn parse_frontmatter_yaml(yaml_body: &str) -> Vec<FrontmatterField> {
         if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| (trimmed == "-").then_some(""))
-            && pending_list_key.is_some()
+            && let Some(ref list_key) = pending_list_key
         {
-            let cleaned = strip_quotes(rest)
+            let base = strip_quotes(rest)
                 .trim_matches(|c| c == '[' || c == ']')
-                .trim()
-                .trim_start_matches('#')
                 .trim();
-            if !cleaned.is_empty() && pending_list_items.len() < MAX_CHIPS_PER_FIELD {
-                pending_list_items.push(truncate_chars(cleaned, MAX_CHIP_CHARS));
+            let cleaned = if is_tag_key(list_key) {
+                base.trim_start_matches('#').trim()
+            } else {
+                base
+            };
+            if !cleaned.is_empty() && pending_list_items.len() < MAX_ITEMS_PER_FIELD {
+                pending_list_items.push(truncate_chars(cleaned, MAX_ITEM_CHARS));
             }
             continue;
         }
@@ -149,12 +163,20 @@ pub fn parse_frontmatter_yaml(yaml_body: &str) -> Vec<FrontmatterField> {
         }
 
         let looks_like_array = raw_val.starts_with('[') && raw_val.ends_with(']');
-        if is_chip_key(key) || looks_like_array {
-            let chips = parse_inline_chips(raw_val);
-            if !chips.is_empty() {
+        if is_tag_key(key) {
+            let tags = parse_inline_list(raw_val, true);
+            if !tags.is_empty() {
                 fields.push(FrontmatterField {
                     key: key.to_string(),
-                    value: FrontmatterValue::Chips(chips),
+                    value: FrontmatterValue::Tags(tags),
+                });
+            }
+        } else if is_list_key(key) || looks_like_array {
+            let items = parse_inline_list(raw_val, false);
+            if !items.is_empty() {
+                fields.push(FrontmatterField {
+                    key: key.to_string(),
+                    value: FrontmatterValue::List(items),
                 });
             }
         } else {
@@ -202,18 +224,21 @@ pub fn parse_frontmatter_summary_line(summary_after_marker: &str) -> Vec<Frontma
     parse_frontmatter_yaml(&synthetic)
 }
 
-/// 供阅读态单行 Frontmatter 文本段使用的精确字符区间标注。
+/// 供阅读态与编辑态单行 Frontmatter 排印共享的精确字符区间标注（无框排印，不含胶囊框）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FormattedFrontmatterLine {
     pub text: String,
     pub badge_span: (i32, i32),
     pub key_spans: Vec<(i32, i32)>,
     pub value_spans: Vec<(i32, i32)>,
-    pub chip_spans: Vec<(i32, i32)>,
+    pub tag_spans: Vec<(i32, i32)>,
     pub sep_spans: Vec<(i32, i32)>,
 }
 
-/// 生成阅读态 Frontmatter 单行展示文本与各语义区间（不含原始 `[...]` 方括号）。
+/// 生成双态共享的 Frontmatter 单行无框排印文本与各语义区间：
+/// - 剥离原始 `[...]` 方括号；
+/// - `tags` / `tag` 排为清爽无框 `#tag  #tag2`；
+/// - `aliases` 等其他数组排为逗号分隔纯文本 `A, B`。
 pub fn format_reading_frontmatter_line(
     prop_label: &str,
     fields: &[FrontmatterField],
@@ -231,7 +256,7 @@ pub fn format_reading_frontmatter_line(
     let badge_span = push_str(prop_label);
     let mut key_spans = Vec::new();
     let mut value_spans = Vec::new();
-    let mut chip_spans = Vec::new();
+    let mut tag_spans = Vec::new();
     let mut sep_spans = Vec::new();
 
     for (idx, field) in fields.iter().enumerate() {
@@ -249,15 +274,21 @@ pub fn format_reading_frontmatter_line(
                 let _ = push_str(" ");
                 value_spans.push(push_str(val));
             }
-            FrontmatterValue::Chips(chips) => {
-                for (c_idx, chip) in chips.iter().enumerate() {
-                    if c_idx == 0 {
-                        let _ = push_str("  ");
+            FrontmatterValue::Tags(tags) => {
+                for (t_idx, tag) in tags.iter().enumerate() {
+                    if t_idx == 0 {
+                        let _ = push_str(" ");
                     } else {
-                        let _ = push_str("   ");
+                        let _ = push_str("  ");
                     }
-                    chip_spans.push(push_str(chip));
+                    let formatted_tag = format!("#{tag}");
+                    tag_spans.push(push_str(&formatted_tag));
                 }
+            }
+            FrontmatterValue::List(items) => {
+                let _ = push_str(" ");
+                let joined = items.join(", ");
+                value_spans.push(push_str(&joined));
             }
         }
     }
@@ -267,7 +298,7 @@ pub fn format_reading_frontmatter_line(
         badge_span,
         key_spans,
         value_spans,
-        chip_spans,
+        tag_spans,
         sep_spans,
     }
 }
@@ -282,77 +313,122 @@ pub fn format_frontmatter_tooltip(prop_label: &str, fields: &[FrontmatterField])
     for f in fields {
         match &f.value {
             FrontmatterValue::Scalar(v) => lines.push(format!("{}: {v}", f.key)),
-            FrontmatterValue::Chips(chips) => {
-                lines.push(format!("{}: {}", f.key, chips.join(", ")))
+            FrontmatterValue::Tags(tags) => {
+                let joined = tags
+                    .iter()
+                    .map(|t| format!("#{t}"))
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                lines.push(format!("{}: {joined}", f.key));
             }
+            FrontmatterValue::List(items) => lines.push(format!("{}: {}", f.key, items.join(", "))),
         }
     }
     lines.join("\n")
 }
 
-/// 构造编辑态非激活 Frontmatter 单行属性条控件（与阅读态同源：无衬线、柔和键值、圆角标签微胶囊、零横向溢出与零窄窗最小宽度告警）。
+fn char_span_to_byte_span(text: &str, (cs, ce): (i32, i32)) -> Option<(u32, u32)> {
+    if ce <= cs || cs < 0 {
+        return None;
+    }
+    let mut iter = text.char_indices();
+    let b0 = iter.nth(cs as usize).map(|(b, _)| b)?;
+    let b1 = if ce as usize >= text.chars().count() {
+        text.len()
+    } else {
+        text.char_indices()
+            .nth(ce as usize)
+            .map_or(text.len(), |(b, _)| b)
+    };
+    (b1 > b0).then_some((b0 as u32, b1 as u32))
+}
+
+fn push_rgba_attrs(attrs: &pango::AttrList, rgba: &gdk::RGBA, start_b: u32, end_b: u32) {
+    let mut fg = pango::AttrColor::new_foreground(
+        (f64::from(rgba.red().clamp(0.0, 1.0)) * 65535.0).round() as u16,
+        (f64::from(rgba.green().clamp(0.0, 1.0)) * 65535.0).round() as u16,
+        (f64::from(rgba.blue().clamp(0.0, 1.0)) * 65535.0).round() as u16,
+    );
+    fg.set_start_index(start_b);
+    fg.set_end_index(end_b);
+    attrs.insert(fg);
+
+    let alpha_u16 = (f64::from(rgba.alpha().clamp(0.0, 1.0)) * 65535.0)
+        .round()
+        .clamp(1.0, 65535.0) as u16;
+    if alpha_u16 < 65535 {
+        let mut fa = pango::AttrInt::new_foreground_alpha(alpha_u16);
+        fa.set_start_index(start_b);
+        fa.set_end_index(end_b);
+        attrs.insert(fa);
+    }
+}
+
+/// 构造编辑态非激活 Frontmatter 单行无框排印条控件：
+/// 与阅读态共用完全一致的 `format_reading_frontmatter_line` 文案、字号缩放与调色板，
+/// 彻底移除微胶囊方框与描边，保持切入编辑横纵零跳动与窄窗零横向溢出。
 pub fn build_edit_frontmatter_bar(
     prop_label: &str,
     fields: &[FrontmatterField],
 ) -> gtk4::ScrolledWindow {
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    row.add_css_class("hortus-frontmatter-bar");
-    row.add_css_class("hortus-reading-view");
-    row.set_hexpand(true);
-    row.set_halign(gtk4::Align::Fill);
-    row.set_valign(gtk4::Align::Center);
+    let formatted = format_reading_frontmatter_line(prop_label, fields);
+    let theme = ThemeContext::current();
+    let pal = palette_for_theme_with(theme.is_dark, theme.accent, theme.high_contrast);
+
+    let attrs = pango::AttrList::new();
+    let full_end = formatted.text.len() as u32;
+    if full_end > 0 {
+        let mut base_scale = pango::AttrFloat::new_scale(0.88);
+        base_scale.set_start_index(0);
+        base_scale.set_end_index(full_end);
+        attrs.insert(base_scale);
+        push_rgba_attrs(&attrs, &pal.frontmatter, 0, full_end);
+    }
+    if let Some((b0, b1)) = char_span_to_byte_span(&formatted.text, formatted.badge_span) {
+        let mut weight = pango::AttrInt::new_weight(pango::Weight::Semibold);
+        weight.set_start_index(b0);
+        weight.set_end_index(b1);
+        attrs.insert(weight);
+        let mut scale = pango::AttrFloat::new_scale(0.82);
+        scale.set_start_index(b0);
+        scale.set_end_index(b1);
+        attrs.insert(scale);
+        push_rgba_attrs(&attrs, &pal.fm_badge, b0, b1);
+    }
+    for &sp in &formatted.key_spans {
+        if let Some((b0, b1)) = char_span_to_byte_span(&formatted.text, sp) {
+            push_rgba_attrs(&attrs, &pal.fm_key, b0, b1);
+        }
+    }
+    for &sp in &formatted.value_spans {
+        if let Some((b0, b1)) = char_span_to_byte_span(&formatted.text, sp) {
+            push_rgba_attrs(&attrs, &pal.fm_value, b0, b1);
+        }
+    }
+    for &sp in &formatted.tag_spans {
+        if let Some((b0, b1)) = char_span_to_byte_span(&formatted.text, sp) {
+            push_rgba_attrs(&attrs, &pal.fm_tag, b0, b1);
+        }
+    }
+    for &sp in &formatted.sep_spans {
+        if let Some((b0, b1)) = char_span_to_byte_span(&formatted.text, sp) {
+            push_rgba_attrs(&attrs, &pal.fm_sep, b0, b1);
+        }
+    }
+
+    let label = gtk4::Label::new(Some(&formatted.text));
+    label.set_attributes(Some(&attrs));
+    label.add_css_class("hortus-frontmatter-bar");
+    label.add_css_class("hortus-reading-view");
+    label.set_single_line_mode(true);
+    label.set_xalign(0.0);
+    label.set_yalign(0.5);
+    label.set_hexpand(true);
+    label.set_halign(gtk4::Align::Fill);
+    label.set_valign(gtk4::Align::Center);
 
     let tooltip = format_frontmatter_tooltip(prop_label, fields);
-    row.set_tooltip_text(Some(&tooltip));
-
-    let badge = gtk4::Label::new(Some(prop_label));
-    badge.add_css_class("hortus-fm-badge");
-    badge.set_single_line_mode(true);
-    badge.set_valign(gtk4::Align::Center);
-    row.append(&badge);
-
-    for (idx, field) in fields.iter().enumerate() {
-        if idx > 0 {
-            let sep = gtk4::Label::new(Some("·"));
-            sep.add_css_class("hortus-fm-sep");
-            sep.set_single_line_mode(true);
-            sep.set_valign(gtk4::Align::Center);
-            row.append(&sep);
-        }
-
-        let item_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        item_box.set_valign(gtk4::Align::Center);
-
-        let key_lbl = gtk4::Label::new(Some(&format!("{}:", field.key)));
-        key_lbl.add_css_class("hortus-fm-key");
-        key_lbl.set_single_line_mode(true);
-        key_lbl.set_valign(gtk4::Align::Center);
-        item_box.append(&key_lbl);
-
-        match &field.value {
-            FrontmatterValue::Scalar(val) => {
-                let val_lbl = gtk4::Label::new(Some(val));
-                val_lbl.add_css_class("hortus-fm-value");
-                val_lbl.set_single_line_mode(true);
-                val_lbl.set_valign(gtk4::Align::Center);
-                item_box.append(&val_lbl);
-            }
-            FrontmatterValue::Chips(chips) => {
-                let chips_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-                chips_box.set_valign(gtk4::Align::Center);
-                for chip_text in chips {
-                    let chip = gtk4::Label::new(Some(chip_text));
-                    chip.add_css_class("hortus-fm-chip");
-                    chip.set_single_line_mode(true);
-                    chip.set_valign(gtk4::Align::Center);
-                    chips_box.append(&chip);
-                }
-                item_box.append(&chips_box);
-            }
-        }
-
-        row.append(&item_box);
-    }
+    label.set_tooltip_text(Some(&tooltip));
 
     let scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::External)
@@ -363,67 +439,11 @@ pub fn build_edit_frontmatter_bar(
         .hexpand(true)
         .vexpand(false)
         .can_focus(false)
-        .child(&row)
+        .child(&label)
         .build();
     scroll.set_tooltip_text(Some(&tooltip));
     crate::platform::viewport::install_vertical_scroll_passthrough(&scroll);
     scroll
-}
-
-/// 阅读态 Frontmatter 标签微胶囊（与 `.hortus-fm-chip` 保持一致的圆角、淡底与微描边）Cairo 绘制原语。
-pub fn draw_frontmatter_chip_pill(
-    cr: &cairo::Context,
-    x0: f64,
-    x1: f64,
-    rect_y: f64,
-    rect_h: f64,
-    theme: ThemeContext,
-) {
-    if x1 <= x0 + 1.0 || rect_h <= 4.0 {
-        return;
-    }
-    let pad_x = 4.5;
-    let pill_h = (rect_h * 0.78).clamp(15.0, (rect_h - 1.0).max(15.0));
-    let px = (x0 - pad_x).max(0.5);
-    let pw = (x1 - x0) + pad_x * 2.0;
-    let py = rect_y + (rect_h - pill_h) * 0.50;
-    let radius = (pill_h * 0.45).min(6.0);
-
-    let (fill, border) = match (theme.is_dark, theme.high_contrast) {
-        (false, false) => (
-            gdk::RGBA::new(0.20, 0.25, 0.34, 0.068),
-            gdk::RGBA::new(0.20, 0.25, 0.34, 0.14),
-        ),
-        (false, true) => (
-            gdk::RGBA::new(0.16, 0.22, 0.32, 0.11),
-            gdk::RGBA::new(0.16, 0.22, 0.32, 0.34),
-        ),
-        (true, false) => (
-            gdk::RGBA::new(0.76, 0.82, 0.92, 0.105),
-            gdk::RGBA::new(0.76, 0.82, 0.92, 0.19),
-        ),
-        (true, true) => (
-            gdk::RGBA::new(0.82, 0.88, 0.96, 0.15),
-            gdk::RGBA::new(0.82, 0.88, 0.96, 0.38),
-        ),
-    };
-
-    let _ = cr.save();
-    draw_rounded_rect(cr, px, py, pw, pill_h, radius);
-    set_source_rgba(cr, &fill);
-    let _ = cr.fill();
-    draw_rounded_rect(
-        cr,
-        px + 0.5,
-        py + 0.5,
-        (pw - 1.0).max(1.0),
-        (pill_h - 1.0).max(1.0),
-        (radius - 0.5).max(0.0),
-    );
-    set_source_rgba(cr, &border);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
-    let _ = cr.restore();
 }
 
 #[cfg(test)]
@@ -448,11 +468,11 @@ mod tests {
 
     #[test]
     fn l20a_frontmatter_structured_parse_chips_and_edit_expand() {
-        // 1. 解析多形态 YAML：行内数组、块级列表、空数组、长字段、引号清理
+        // 1. 解析多形态 YAML：行内数组、块级列表、空数组、长字段、引号清理；区分 Tags(#tag) 与普通 List(逗号分隔)
         let yaml = "\
 ---
 title: \"Architecture Overview\"
-tags: [rust, \"gtk-4\", design-system]
+tags: [rust, \"#gtk-4\", design-system]
 aliases:
   - 'Core UI'
   - Quick Ref
@@ -469,70 +489,73 @@ summary: A deliberately very long description value that should remain clean and
         assert_eq!(fields[1].key, "tags");
         assert_eq!(
             fields[1].value,
-            FrontmatterValue::Chips(vec!["rust".into(), "gtk-4".into(), "design-system".into()])
+            FrontmatterValue::Tags(vec!["rust".into(), "gtk-4".into(), "design-system".into()])
         );
         assert_eq!(fields[2].key, "aliases");
         assert_eq!(
             fields[2].value,
-            FrontmatterValue::Chips(vec!["Core UI".into(), "Quick Ref".into()])
+            FrontmatterValue::List(vec!["Core UI".into(), "Quick Ref".into()])
         );
-        // 空列表不产生孤立空胶囊
+        // 空列表不产生孤立字段
         assert!(
             fields.iter().all(|f| f.key != "empty_tags"),
-            "empty YAML list should not produce noisy empty chip field"
+            "empty YAML list should not produce noisy empty field"
         );
 
-        // 2. 阅读态单行结构化格式：去除 `[`/`]`，生成准确 chip_spans
+        // 2. 双态共享单行无框排印：去除 `[`/`]`，tags 呈 `#tag`，aliases 呈逗号分隔纯文本
         let formatted = format_reading_frontmatter_line("Properties", &fields);
         assert!(
             !formatted.text.contains('[') && !formatted.text.contains(']'),
-            "reading frontmatter line must strip raw brackets: {}",
+            "frontmatter line must strip raw brackets: {}",
             formatted.text
         );
-        assert!(
-            formatted.chip_spans.len() >= 4,
-            "expected chip spans for tags/aliases, got {:?}",
-            formatted.chip_spans
-        );
         let chars: Vec<char> = formatted.text.chars().collect();
-        let chip_texts: Vec<String> = formatted
-            .chip_spans
+        let tag_texts: Vec<String> = formatted
+            .tag_spans
             .iter()
             .map(|&(s, e)| chars[s as usize..e as usize].iter().collect())
             .collect();
-        assert!(chip_texts.contains(&"rust".to_string()));
-        assert!(chip_texts.contains(&"gtk-4".to_string()));
-        assert!(chip_texts.contains(&"Core UI".to_string()));
+        assert_eq!(tag_texts, vec!["#rust", "#gtk-4", "#design-system"]);
+        let value_texts: Vec<String> = formatted
+            .value_spans
+            .iter()
+            .map(|&(s, e)| chars[s as usize..e as usize].iter().collect())
+            .collect();
+        assert!(value_texts.contains(&"Architecture Overview".to_string()));
+        assert!(value_texts.contains(&"Core UI, Quick Ref".to_string()));
+        assert!(
+            !crate::platform::style::BASE_CSS.contains(".hortus-fm-chip"),
+            "BASE_CSS must not retain bordered capsule .hortus-fm-chip"
+        );
 
-        // 3. 编辑态折叠栏控件：无原始 `[`/`]`，微胶囊使用 .hortus-fm-chip，点击展开原样保留
+        // 3. 编辑态折叠栏控件：无胶囊框，字符文案与阅读态完全一致，点击展开原样保留
+        let expected_text = formatted.text.clone();
         crate::editor::live_preview::tests::run_on_gtk_test_thread(
             "l20a_frontmatter_structured_parse_chips_and_edit_expand",
             move || {
                 let bar = build_edit_frontmatter_bar("Properties", &fields);
                 let mut labels = Vec::new();
                 collect_labels(bar.upcast_ref(), &mut labels);
-                assert!(
-                    labels
-                        .iter()
-                        .any(|(t, c)| t == "Properties" && c.iter().any(|x| x == "hortus-fm-badge")),
-                    "edit frontmatter bar must include subtle Properties micro-badge"
+                assert_eq!(
+                    labels.len(),
+                    1,
+                    "borderless edit frontmatter bar should use a single unified label for exact read/edit parity: {labels:?}"
                 );
-                let chips: Vec<&str> = labels
-                    .iter()
-                    .filter(|(_, c)| c.iter().any(|x| x == "hortus-fm-chip"))
-                    .map(|(t, _)| t.as_str())
-                    .collect();
-                assert!(chips.contains(&"rust"));
-                assert!(chips.contains(&"gtk-4"));
-                assert!(chips.contains(&"Core UI"));
-                for (text, _) in &labels {
-                    assert!(
-                        !text.contains('[') && !text.contains(']'),
-                        "edit frontmatter label must not expose raw YAML brackets: {text}"
-                    );
-                }
+                assert_eq!(
+                    labels[0].0, expected_text,
+                    "edit frontmatter bar text must match reading frontmatter line character-for-character"
+                );
+                assert!(
+                    labels[0].1.iter().all(|c| c != "hortus-fm-chip"),
+                    "edit frontmatter bar must not carry capsule class hortus-fm-chip"
+                );
+                assert!(
+                    !labels[0].0.contains('[') && !labels[0].0.contains(']'),
+                    "edit frontmatter label must not expose raw YAML brackets: {}",
+                    labels[0].0
+                );
 
-                // 验证编辑态 LivePreviewBlockOverlay 点击折叠 frontmatter 可展开源码
+                // 验证编辑态点击折叠 frontmatter 可展开源码
                 let table = crate::platform::style::create_edit_tag_table();
                 let buffer = gtk4::TextBuffer::new(Some(&table));
                 let doc = format!("{yaml}\n\n# Heading\n\nBody paragraph.\n");

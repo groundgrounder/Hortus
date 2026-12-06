@@ -850,6 +850,7 @@ fn collect_prepared_edit_blocks(
                 summary_fp.as_bytes(),
                 &[u8::from(dark), u8::from(high_contrast)],
                 &font_bytes,
+                &accent_bytes,
             ],
         );
         blocks.push(PreparedEditBlock {
