@@ -389,10 +389,6 @@ pub fn build_edit_frontmatter_bar(
         weight.set_start_index(b0);
         weight.set_end_index(b1);
         attrs.insert(weight);
-        let mut scale = pango::AttrFloat::new_scale(0.82);
-        scale.set_start_index(b0);
-        scale.set_end_index(b1);
-        attrs.insert(scale);
         push_rgba_attrs(&attrs, &pal.fm_badge, b0, b1);
     }
     for &sp in &formatted.key_spans {

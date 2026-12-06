@@ -1173,22 +1173,18 @@ pub fn create_tag_table_for_mode_with_font(
             })
             .build(),
     );
+    // `frontmatter` 已统一施加 `scale(0.88)`；子语义标签不再重复设 `scale`，
+    // 避免 Pango TextTag 缩放连乘（0.88 × 0.88）导致阅读态与编辑态 Frontmatter 字号及横向宽度不一致。
     table.add(
         &gtk4::TextTag::builder()
             .name("fm_badge")
             .weight(600)
-            .scale(0.82)
             .build(),
     );
-    table.add(&gtk4::TextTag::builder().name("fm_key").scale(0.88).build());
-    table.add(
-        &gtk4::TextTag::builder()
-            .name("fm_value")
-            .scale(0.88)
-            .build(),
-    );
-    table.add(&gtk4::TextTag::builder().name("fm_tag").scale(0.88).build());
-    table.add(&gtk4::TextTag::builder().name("fm_sep").scale(0.88).build());
+    table.add(&gtk4::TextTag::builder().name("fm_key").build());
+    table.add(&gtk4::TextTag::builder().name("fm_value").build());
+    table.add(&gtk4::TextTag::builder().name("fm_tag").build());
+    table.add(&gtk4::TextTag::builder().name("fm_sep").build());
     table.add(
         &gtk4::TextTag::builder()
             .name("codeblock")
