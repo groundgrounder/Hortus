@@ -251,7 +251,6 @@ pub enum Key {
     DockToolsSection,
 
     // 编辑 / 查找 / 补全
-    CompletionHeader,
     FindPlaceholder,
     FindPrevTooltip,
     FindNextTooltip,
@@ -282,7 +281,6 @@ pub enum Key {
     TagsNoMatch,
     TagsCount,
     TagsSelectedSuffix,
-    TagsOpenAndJump,
     TagsNoNotes,
     TagsLoadingNotes,
 
@@ -775,7 +773,6 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::DockToolMoveHere => ("{0} (Move here)", "{0}（移至此处）"),
         Key::DockToolsSection => ("Tools", "工具面板"),
 
-        Key::CompletionHeader => ("Insert link", "插入双链"),
         Key::FindPlaceholder => ("Find", "查找"),
         Key::FindPrevTooltip => ("Previous match (Shift+Enter)", "上一个匹配 (Shift+Enter)"),
         Key::FindNextTooltip => ("Next match (Enter)", "下一个匹配 (Enter)"),
@@ -814,7 +811,6 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::TagsNoMatch => ("No matching tags", "没有匹配的标签"),
         Key::TagsCount => ("{0} tags{1}", "{0} 个标签{1}"),
         Key::TagsSelectedSuffix => (" · selected #{0}", " · 已选 #{0}"),
-        Key::TagsOpenAndJump => ("Open note", "打开笔记"),
         Key::TagsNoNotes => ("No notes with this tag", "没有笔记使用该标签"),
         Key::TagsLoadingNotes => ("Loading notes…", "正在加载标签笔记…"),
 
@@ -1459,7 +1455,6 @@ mod tests {
         Key::DockToolHere,
         Key::DockToolMoveHere,
         Key::DockToolsSection,
-        Key::CompletionHeader,
         Key::FindPlaceholder,
         Key::FindPrevTooltip,
         Key::FindNextTooltip,
@@ -1488,7 +1483,6 @@ mod tests {
         Key::TagsNoMatch,
         Key::TagsCount,
         Key::TagsSelectedSuffix,
-        Key::TagsOpenAndJump,
         Key::TagsNoNotes,
         Key::TagsLoadingNotes,
         Key::LocationRoot,

@@ -76,7 +76,10 @@ impl QuickOpen {
         let scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .vexpand(true)
+            .propagate_natural_height(true)
+            .min_content_height(140)
+            .max_content_height(380)
+            .vexpand(false)
             .child(&list)
             .build();
         root.append(&entry);
@@ -171,7 +174,6 @@ impl QuickOpen {
         let dialog = adw::Dialog::builder()
             .title(crate::i18n::tr(crate::i18n::Key::QuickOpenTitle))
             .content_width(500)
-            .content_height(460)
             .build();
         dialog.add_css_class("hortus-quick-open");
         dialog.set_child(Some(&inner.root));
@@ -279,7 +281,9 @@ impl QuickOpen {
                         } else {
                             st.selected = st.selected.saturating_sub(1);
                         }
-                        render_quick_hits(&inner.list, &st.hits, st.selected);
+                        if let Some(row) = inner.list.row_at_index(st.selected as i32) {
+                            inner.list.select_row(Some(&row));
+                        }
                         glib::Propagation::Stop
                     }
                     Key::Return | Key::KP_Enter => {
@@ -354,16 +358,20 @@ fn render_quick_hits(list: &gtk4::ListBox, hits: &[QuickOpenHit], selected: usiz
     while let Some(row) = list.row_at_index(0) {
         list.remove(&row);
     }
+    let mut selected_row: Option<gtk4::ListBoxRow> = None;
     for (index, hit) in hits.iter().enumerate() {
         let row = gtk4::ListBoxRow::new();
         let label = entry_row(&hit.title, None, Some(&hit.path));
-        label.set_margin_start(6);
-        label.set_margin_end(6);
+        label.set_margin_start(4);
+        label.set_margin_end(4);
         row.set_child(Some(&label));
-        if index == selected {
-            row.add_css_class("suggested-action");
-        }
         list.append(&row);
+        if index == selected {
+            selected_row = Some(row);
+        }
+    }
+    if let Some(row) = selected_row {
+        list.select_row(Some(&row));
     }
 }
 
@@ -394,5 +402,61 @@ mod tests {
         assert_eq!(weak.strong_count(), 1);
         drop(quick);
         assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn l20a_quick_open_selected_row_and_compact_natural_height() {
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l20a_quick_open_selected_row_and_compact_natural_height",
+            || {
+                let quick = QuickOpen::new();
+                let hits = vec![
+                    QuickOpenHit {
+                        path: "notes/alpha.md".into(),
+                        title: "Alpha".into(),
+                        path_matches: vec![],
+                        title_matches: vec![],
+                    },
+                    QuickOpenHit {
+                        path: "notes/beta.md".into(),
+                        title: "Beta".into(),
+                        path_matches: vec![],
+                        title_matches: vec![],
+                    },
+                ];
+                render_quick_hits(&quick.inner.list, &hits, 0);
+                let sel = quick
+                    .inner
+                    .list
+                    .selected_row()
+                    .expect("QuickOpen must visually select row 0");
+                assert_eq!(sel.index(), 0);
+                assert!(quick.inner.list.has_css_class("hortus-quick-open-list"));
+
+                // 验证列表外层 ScrolledWindow 按内容自然撑高且有紧凑上限，无大段空白
+                let mut found_scroll = None;
+                let mut child = quick.inner.root.first_child();
+                while let Some(c) = child {
+                    if let Ok(sw) = c.clone().downcast::<gtk4::ScrolledWindow>() {
+                        found_scroll = Some(sw);
+                        break;
+                    }
+                    child = c.next_sibling();
+                }
+                let sw = found_scroll.expect("QuickOpen must contain a ScrolledWindow");
+                assert!(
+                    sw.propagates_natural_height(),
+                    "QuickOpen ScrolledWindow must propagate natural height for compact few-hit display"
+                );
+                assert!(
+                    sw.max_content_height() > 0 && sw.max_content_height() <= 440,
+                    "QuickOpen max_content_height should be compact (<= 440), got {}",
+                    sw.max_content_height()
+                );
+                eprintln!(
+                    "PASS [non-skipped]: l20a_quick_open_selected_row_and_compact_natural_height"
+                );
+            },
+        );
     }
 }

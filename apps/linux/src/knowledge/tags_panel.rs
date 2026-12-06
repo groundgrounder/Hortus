@@ -194,6 +194,13 @@ impl TagsPanel {
         }
     }
 
+    /// 主题切换（浅/深/高对比度）时同步刷新已选标签胶囊的高对比边框样式。
+    pub fn refresh_theme(&self) {
+        if !self.inner.state.borrow().tags.is_empty() {
+            Self::render(&self.inner);
+        }
+    }
+
     /// 后台异步刷新全库标签列表（不阻塞主线程）。
     pub fn refresh(&self) {
         let (handle, generation) = {
@@ -381,11 +388,12 @@ impl TagsPanel {
             btn.add_css_class("hortus-tag-chip");
             btn.set_halign(gtk4::Align::Start);
             let is_selected = selected.as_deref() == Some(tag.0.as_str());
+            btn.add_css_class("flat");
             if is_selected {
-                btn.add_css_class("suggested-action");
                 btn.add_css_class("hortus-tag-chip-selected");
-            } else {
-                btn.add_css_class("flat");
+                if crate::platform::style::ThemeContext::current().high_contrast {
+                    btn.add_css_class("hortus-tag-chip-selected-hc");
+                }
             }
             let selected_tag = tag.0.clone();
             let selected_tag_cb = tag.0.clone();
@@ -423,7 +431,7 @@ impl TagsPanel {
                 if selected_notes_for.as_deref() == Some(tag.0.as_str()) {
                     visible_notes = selected_notes.len();
                     for note in &selected_notes {
-                        let row = entry_row(note, None, Some(tr(Key::TagsOpenAndJump)));
+                        let row = entry_row(note, None, None);
                         let open_btn = gtk4::Button::builder()
                             .child(&row)
                             .halign(gtk4::Align::Fill)
@@ -535,6 +543,89 @@ mod tests {
                 assert!(
                     st.tags.iter().all(|t| t.tag != "sharedtag"),
                     "B 库面板只应包含 B 库标签"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn l20a_tags_panel_soft_selected_chip_and_no_redundant_subtitle() {
+        fn collect_texts(w: &gtk4::Widget, out: &mut Vec<String>) {
+            if let Some(lbl) = w.downcast_ref::<gtk4::Label>() {
+                out.push(lbl.text().to_string());
+            }
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                collect_texts(&child, out);
+                c = child.next_sibling();
+            }
+        }
+
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l20a_tags_panel_soft_selected_chip_and_no_redundant_subtitle",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("alpha.md"), "# Alpha\n\n#design #rust\n").unwrap();
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle = core
+                    .open_vault(vault.to_string_lossy().into_owned())
+                    .unwrap();
+                handle.update_search_index(vec!["alpha.md".into()], vec![]);
+
+                let panel = TagsPanel::new();
+                panel.set_handle(handle);
+                panel.refresh();
+                let ctx = glib::MainContext::default();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if !panel.inner.state.borrow().tags.is_empty() {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                panel.select_tag("#design");
+                let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < deadline2 {
+                    if !panel.inner.state.borrow().selected_notes.is_empty() {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+
+                // 1. 选中标签胶囊使用柔和 .hortus-tag-chip-selected，不再使用高饱和 suggested-action
+                let st = panel.inner.state.borrow();
+                let (_, selected_btn) = st
+                    .tag_buttons
+                    .iter()
+                    .find(|(t, _)| t == "design")
+                    .expect("expected #design chip button");
+                assert!(selected_btn.has_css_class("hortus-tag-chip-selected"));
+                assert!(!selected_btn.has_css_class("suggested-action"));
+                drop(st);
+
+                // 2. 命中笔记行移除冗余的 "Open note" / "打开笔记" 副标题
+                let mut texts = Vec::new();
+                collect_texts(panel.inner.list.upcast_ref(), &mut texts);
+                assert!(
+                    texts
+                        .iter()
+                        .any(|t| t.contains("Alpha") || t.contains("alpha")),
+                    "expected note title in tags notes list, got {texts:?}"
+                );
+                assert!(
+                    texts.iter().all(|t| t != "Open note" && t != "打开笔记"),
+                    "redundant 'Open note' subtitle must be removed from tags panel: {texts:?}"
+                );
+                eprintln!(
+                    "PASS [non-skipped]: l20a_tags_panel_soft_selected_chip_and_no_redundant_subtitle"
                 );
             },
         );

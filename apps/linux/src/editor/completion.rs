@@ -5,8 +5,7 @@
 //! 编辑态 `[[` 双链自动补全：仅读取当前光标行切片触发，Weak 解环（C-05 修复）。
 
 use crate::core::Utf16Mapper;
-use crate::i18n::{Key, tr};
-use crate::knowledge::widgets::{dim_label, entry_row};
+use crate::knowledge::widgets::entry_row;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -116,16 +115,10 @@ impl LinkCompletion {
         panel.set_can_focus(false);
         panel.set_focusable(false);
         panel.set_visible(false);
-        let header = dim_label(tr(Key::CompletionHeader));
-        header.set_margin_top(4);
-        header.set_margin_bottom(4);
-        header.set_margin_start(10);
         let list = gtk4::ListBox::new();
         list.set_selection_mode(gtk4::SelectionMode::Single);
         list.set_activate_on_single_click(true);
         list.set_focusable(false);
-        panel.append(&header);
-        panel.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         panel.append(&list);
 
         let inner = Rc::new(CompletionInner {
@@ -442,7 +435,9 @@ impl LinkCompletion {
         } else {
             st.selected = st.selected.saturating_sub(1);
         }
-        render_completion_items(&inner.list, &st);
+        if let Some(row) = inner.list.row_at_index(st.selected as i32) {
+            inner.list.select_row(Some(&row));
+        }
     }
 
     fn refresh_for_cursor(inner: &Rc<CompletionInner>, buffer: &gtk4::TextBuffer) {
@@ -611,7 +606,7 @@ impl LinkCompletion {
             )
             .unwrap_or(point_bottom);
         let item_count = inner.state.borrow().items.len().clamp(1, 8) as i32;
-        let est_height = (36 + item_count * 42).clamp(78, 240);
+        let est_height = (14 + item_count * 42).clamp(56, 240);
         let overlay_h = overlay.height().max(est_height);
         let margin_start = (point_bottom.x().max(0.0) as i32).min((overlay.width() - 340).max(0));
         let below_y = point_bottom.y().max(0.0) as i32;
@@ -750,18 +745,22 @@ fn render_completion_items(list: &gtk4::ListBox, state: &CompletionState) {
     while let Some(row) = list.row_at_index(0) {
         list.remove(&row);
     }
+    let mut selected_row: Option<gtk4::ListBoxRow> = None;
     for (index, item) in state.items.iter().enumerate() {
         let row = gtk4::ListBoxRow::new();
         row.set_activatable(true);
         row.set_focusable(false);
         let label = entry_row(&item.title, None, Some(&item.path));
-        label.set_margin_start(6);
-        label.set_margin_end(6);
+        label.set_margin_start(4);
+        label.set_margin_end(4);
         row.set_child(Some(&label));
-        if index == state.selected {
-            row.add_css_class("suggested-action");
-        }
         list.append(&row);
+        if index == state.selected {
+            selected_row = Some(row);
+        }
+    }
+    if let Some(row) = selected_row {
+        list.select_row(Some(&row));
     }
 }
 
@@ -1156,6 +1155,109 @@ mod tests {
                 }
                 eprintln!(
                     "PASS [non-skipped]: l18_f39_link_completion_mouse_row_activated_and_teardown_cleanup"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn l20a_link_completion_headerless_selected_row_and_non_focusable() {
+        fn collect_texts(w: &gtk4::Widget, out: &mut Vec<String>) {
+            if let Some(lbl) = w.downcast_ref::<gtk4::Label>() {
+                out.push(lbl.text().to_string());
+            }
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                collect_texts(&child, out);
+                c = child.next_sibling();
+            }
+        }
+
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l20a_link_completion_headerless_selected_row_and_non_focusable",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Alpha.md"), "# Alpha\n").unwrap();
+                std::fs::write(vault.join("AlphaTwo.md"), "# Alpha Two\n").unwrap();
+
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle = core
+                    .open_vault(vault.to_string_lossy().into_owned())
+                    .unwrap();
+                handle.update_search_index(vec!["Alpha.md".into(), "AlphaTwo.md".into()], vec![]);
+
+                let buffer = gtk4::TextBuffer::new(None);
+                let view = gtk4::TextView::with_buffer(&buffer);
+                let overlay = gtk4::Overlay::new();
+                overlay.set_child(Some(&view));
+                let win = gtk4::Window::builder()
+                    .default_width(640)
+                    .default_height(420)
+                    .child(&overlay)
+                    .build();
+                win.present();
+                view.grab_focus();
+
+                let ctx = glib::MainContext::default();
+                let ready = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < ready {
+                    if view.is_mapped() && view.has_focus() {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+
+                let completion = LinkCompletion::new();
+                completion.set_handle(handle);
+                completion.bind(&view, &buffer, &overlay);
+                assert!(
+                    !completion.inner.panel.is_focusable(),
+                    "[[ completion panel must remain non-focusable (IME/focus safe)"
+                );
+
+                buffer.set_text("Link [[Alpha");
+                let end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
+
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    if completion.is_popup_visible() && completion.item_count() >= 2 {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                assert!(completion.is_popup_visible());
+                let sel = completion
+                    .inner
+                    .list
+                    .selected_row()
+                    .expect("completion list must highlight row 0 by default");
+                assert_eq!(sel.index(), 0);
+
+                // 无冗余 "Insert link" / "插入链接" 顶部标题
+                let mut texts = Vec::new();
+                collect_texts(completion.inner.panel.upcast_ref(), &mut texts);
+                assert!(
+                    texts.iter().all(|t| t != "Insert link" && t != "插入链接"),
+                    "completion popup must omit redundant top header: {texts:?}"
+                );
+
+                completion.teardown();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                eprintln!(
+                    "PASS [non-skipped]: l20a_link_completion_headerless_selected_row_and_non_focusable"
                 );
             },
         );

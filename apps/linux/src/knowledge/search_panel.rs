@@ -27,6 +27,7 @@ struct SearchState {
     cancellations: u32,
     stale_dropped: u32,
     last_query: String,
+    last_results: Rc<Vec<SearchResult>>,
     groups: usize,
     matches: usize,
     pending: bool,
@@ -86,7 +87,7 @@ impl SearchPanel {
         status.set_margin_top(4);
         status.set_margin_bottom(6);
 
-        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let list = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         list.set_margin_start(6);
         list.set_margin_end(6);
         list.set_margin_bottom(12);
@@ -128,6 +129,7 @@ impl SearchPanel {
             st.pending = false;
             st.dirty = false;
             st.group_buttons.clear();
+            st.last_results = Rc::new(Vec::new());
             st.groups = 0;
             st.matches = 0;
             st.last_query.clear();
@@ -178,6 +180,18 @@ impl SearchPanel {
         if dirty {
             self.rerun_now();
         }
+    }
+
+    /// 主题（浅/深/高对比度）切换时原位刷新已展示搜索结果的命中高亮色。
+    pub fn refresh_theme(&self) {
+        let (query, results) = {
+            let st = self.inner.state.borrow();
+            if st.last_results.is_empty() || st.last_query.trim().is_empty() {
+                return;
+            }
+            (st.last_query.clone(), Rc::clone(&st.last_results))
+        };
+        Self::render_search_results(&self.inner, &query, &results);
     }
 
     /// 立即执行一次查询（跳过输入防抖），用于并发取消验证。
@@ -248,6 +262,7 @@ impl SearchPanel {
             inner.status.set_label(tr(Key::SearchPrompt));
             let mut st = inner.state.borrow_mut();
             st.group_buttons.clear();
+            st.last_results = Rc::new(Vec::new());
             st.groups = 0;
             st.matches = 0;
             st.pending = false;
@@ -312,6 +327,7 @@ impl SearchPanel {
             let mut st = inner.state.borrow_mut();
             st.groups = result.len();
             st.matches = result.iter().map(|r| r.matches.len()).sum();
+            st.last_results = Rc::new(result);
         });
     }
 
@@ -330,6 +346,7 @@ impl SearchPanel {
 
         for result in results {
             let group = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            group.add_css_class("hortus-search-group");
             let header = entry_row(
                 &result.title,
                 None,
@@ -457,6 +474,79 @@ mod tests {
                     st.stale_dropped >= 1 || st.cancellations >= 1,
                     "应记录过期丢弃或取消"
                 );
+            },
+        );
+    }
+
+    #[test]
+    fn l20a_search_panel_theme_highlight_and_group_cards() {
+        use crate::knowledge::widgets::snippet_markup_for_theme;
+        use crate::platform::style::{DEFAULT_ACCENT_RGBA, ThemeContext};
+
+        // 1. 浅/深/高对比度均输出主题自适应 <span background=... foreground=... weight="bold"> 高亮
+        for is_dark in [false, true] {
+            for high_contrast in [false, true] {
+                let ctx = ThemeContext {
+                    is_dark,
+                    high_contrast,
+                    accent: DEFAULT_ACCENT_RGBA,
+                };
+                let markup =
+                    snippet_markup_for_theme("Build a <hortus> parser in Rust", 0, 8, 8, ctx);
+                assert!(
+                    markup.contains("<span background=\"#")
+                        && markup.contains("foreground=\"#")
+                        && markup.contains("weight=\"bold\">&lt;hortus&gt;</span>"),
+                    "unexpected search hit highlight markup (dark={is_dark}, hc={high_contrast}): {markup}"
+                );
+            }
+        }
+
+        // 2. 搜索结果按文档分组容器带有 .hortus-search-group
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l20a_search_panel_theme_highlight_and_group_cards",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(
+                    vault.join("guide.md"),
+                    "# Guide\n\nSearchable oklch highlight token here.\n",
+                )
+                .unwrap();
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle = core
+                    .open_vault(vault.to_string_lossy().into_owned())
+                    .unwrap();
+                handle.update_search_index(vec!["guide.md".into()], vec![]);
+
+                let panel = SearchPanel::new();
+                panel.set_handle(handle);
+                SearchPanel::schedule_query(&panel.inner, "oklch".into(), true);
+                let ctx = glib::MainContext::default();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if panel.inner.state.borrow().groups >= 1 {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                assert!(panel.inner.state.borrow().groups >= 1);
+                let first_group = panel
+                    .inner
+                    .list
+                    .first_child()
+                    .expect("expected search result group widget");
+                assert!(
+                    first_group.has_css_class("hortus-search-group"),
+                    "search document group must carry .hortus-search-group"
+                );
+                eprintln!("PASS [non-skipped]: l20a_search_panel_theme_highlight_and_group_cards");
             },
         );
     }

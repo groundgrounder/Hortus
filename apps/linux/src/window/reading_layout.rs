@@ -286,6 +286,8 @@ impl WindowInner {
             self.refresh_reading_tab(&p, target);
         }
         self.focus.refresh_theme();
+        self.search_panel.refresh_theme();
+        self.tags_panel.refresh_theme();
     }
 
     pub fn refresh_reading_tab(

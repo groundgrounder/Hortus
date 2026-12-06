@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::core::Utf16Mapper;
+use crate::platform::style::ThemeContext;
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::rc::Rc;
@@ -19,12 +20,23 @@ pub fn escape_markup(text: &str) -> String {
     glib::markup_escape_text(text).to_string()
 }
 
-/// 把 `snippet` 中的匹配区间（UTF-16，相对整篇笔记）转换成 Pango 加粗标记。
-pub fn snippet_markup(
+/// 按给定主题返回搜索命中词的 `(背景色, 前景色)` 十六进制配对（满足浅/深/高对比度 WCAG 清晰可读）。
+pub fn search_hit_markup_colors(theme: ThemeContext) -> (&'static str, &'static str) {
+    match (theme.is_dark, theme.high_contrast) {
+        (false, false) => ("#FCE8A6", "#231B04"),
+        (false, true) => ("#F7D354", "#0C0900"),
+        (true, false) => ("#5E4A16", "#FFF2C2"),
+        (true, true) => ("#7D6112", "#FFFFFF"),
+    }
+}
+
+/// 把 `snippet` 中的匹配区间（UTF-16，相对整篇笔记）转换成随主题自适应的 Pango 高亮加粗标记。
+pub fn snippet_markup_for_theme(
     snippet: &str,
     snippet_start_utf16: u32,
     match_start_utf16: u32,
     length: u32,
+    theme: ThemeContext,
 ) -> String {
     let mapper = Utf16Mapper::new(snippet);
     let rel_start = match_start_utf16.saturating_sub(snippet_start_utf16) as usize;
@@ -36,11 +48,31 @@ pub fn snippet_markup(
     let before = &snippet[..b0];
     let hit = &snippet[b0..b1];
     let after = &snippet[b1..];
+    if hit.is_empty() {
+        return escape_markup(snippet);
+    }
+    let (bg, fg) = search_hit_markup_colors(theme);
     format!(
-        "{}<b>{}</b>{}",
+        "{}<span background=\"{bg}\" foreground=\"{fg}\" weight=\"bold\">{}</span>{}",
         escape_markup(before),
         escape_markup(hit),
         escape_markup(after)
+    )
+}
+
+/// 把 `snippet` 中的匹配区间（UTF-16，相对整篇笔记）转换成当前主题的 Pango 高亮加粗标记。
+pub fn snippet_markup(
+    snippet: &str,
+    snippet_start_utf16: u32,
+    match_start_utf16: u32,
+    length: u32,
+) -> String {
+    snippet_markup_for_theme(
+        snippet,
+        snippet_start_utf16,
+        match_start_utf16,
+        length,
+        ThemeContext::current(),
     )
 }
 
