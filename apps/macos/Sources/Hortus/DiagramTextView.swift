@@ -1278,12 +1278,30 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     var codeBlockCardStyle = false
     var codeBlockLanguage: String?
     var codeBlockHeaderHeight: CGFloat = 0
+    var codeBlockTopGap: CGFloat = 0
     var codeBlockIsDark = false
     var blockPadding: CGFloat = 0
     var propertiesLine: NSAttributedString?
     var enhancedContrast = false
     static let quoteBarWidth: CGFloat = 3
     static let h1RuleHeight: CGFloat = 1
+
+    /// 代码块卡片在文本容器坐标系下的水平范围 `[minX, maxX]`（0 为正文列左沿，`noticeWidth` 为正文列右沿）。
+    /// 绘制、`renderingSurfaceBounds`、复制按钮定位与阅读态顶栏双击热区统一复用同一几何。
+    func codeBlockCardHorizontalBounds() -> (minX: CGFloat, maxX: CGFloat) {
+        let styleMask = SourceStyleMask(rawValue: sourceMask)
+        if styleMask.containsAny(.quoteOrCallout) {
+            let left = max(Self.quoteBarWidth + 8, quoteTextIndent)
+            let right = max(left + 40, noticeWidth)
+            return (left, right)
+        }
+        if layoutFragmentFrame.minX > 0.5 {
+            let left = max(-10, layoutFragmentFrame.minX - 10)
+            let right = max(left + 40, noticeWidth + 10)
+            return (left, right)
+        }
+        return (-10, noticeWidth + 10)
+    }
     /// H1 底部 1 pt 细分割线在当前片段内的 Y 坐标（落在标题文字底部留白内，不压字）。
     var h1RuleLocalY: CGFloat {
         let lastLine = textLineFragments.last(where: { $0.characterRange.length > 0 }) ?? textLineFragments.last
@@ -1315,7 +1333,13 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         if styleMask.containsAny([.codeBlock, .quote, .callout]) {
             // 原生表面默认只覆盖字形；块底色与位于正文列左沿的 3 pt 引用竖条也要纳入绘制范围。
             let leftExtend = min(-12, -layoutFragmentFrame.minX)
-            let rightPad: CGFloat = (styleMask.contains(.codeBlock) && codeBlockCardStyle) ? 12 : 5
+            let rightPad: CGFloat
+            if styleMask.contains(.codeBlock) && codeBlockCardStyle {
+                let cardBounds = codeBlockCardHorizontalBounds()
+                rightPad = max(12, cardBounds.maxX - noticeWidth + 2)
+            } else {
+                rightPad = 5
+            }
             rect = rect.union(CGRect(x: leftExtend, y: 0, width: noticeWidth + rightPad - leftExtend, height: layoutFragmentFrame.height))
         }
         if styleMask.contains(.rule) {
@@ -1333,7 +1357,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     override var topMargin: CGFloat {
         super.topMargin
             + (reason == nil ? 0 : 24)
-            + (codeBlockHead ? (codeBlockCardStyle ? codeBlockHeaderHeight + blockPadding : blockPadding) : 0)
+            + (codeBlockHead ? (codeBlockCardStyle ? codeBlockTopGap + codeBlockHeaderHeight + blockPadding : blockPadding) : 0)
     }
 
     override var bottomMargin: CGFloat {
@@ -1356,17 +1380,11 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         if styleMask.containsAny([.codeBlock, .quote, .callout]) {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-            let rect = CGRect(x: point.x - 5, y: point.y, width: noticeWidth + 10, height: layoutFragmentFrame.height)
-            if styleMask.contains(.codeBlock) {
-                if codeBlockCardStyle {
-                    drawCodeBlockCard(at: point)
-                } else {
-                    NSColor.labelColor.withAlphaComponent(enhancedContrast ? 0.10 : 0.045).setFill()
-                    rect.fill()
-                }
-            } else {
+            let columnLeft = point.x - layoutFragmentFrame.minX
+            let inQuoteOrCallout = styleMask.containsAny(.quoteOrCallout)
+            if inQuoteOrCallout {
                 let isCallout = styleMask.contains(.callout)
-                let barX = point.x - layoutFragmentFrame.minX
+                let barX = columnLeft
                 if isCallout {
                     NSColor.controlAccentColor.withAlphaComponent(enhancedContrast ? 0.12 : 0.055).setFill()
                     CGRect(x: barX, y: point.y, width: noticeWidth, height: layoutFragmentFrame.height).fill()
@@ -1376,14 +1394,43 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
                     : NSColor.secondaryLabelColor.withAlphaComponent(enhancedContrast ? 0.65 : 0.32)).setFill()
                 let firstLine = textLineFragments.first(where: { $0.characterRange.length > 0 }) ?? textLineFragments.first
                 let lastLine = textLineFragments.last(where: { $0.characterRange.length > 0 }) ?? textLineFragments.last
-                let topInset = quoteHead ? max(2, (firstLine?.typographicBounds.minY ?? 2) - 2) : 0
-                let bottomY = quoteTail
-                    ? min(layoutFragmentFrame.height - 2, (lastLine?.typographicBounds.maxY ?? layoutFragmentFrame.height) + 2)
-                    : layoutFragmentFrame.height
+                let isCodeCard = styleMask.contains(.codeBlock) && codeBlockCardStyle
+                let topInset: CGFloat
+                if quoteHead {
+                    topInset = (isCodeCard && codeBlockHead)
+                        ? codeBlockTopGap + 2
+                        : max(2, (firstLine?.typographicBounds.minY ?? 2) - 2)
+                } else {
+                    topInset = 0
+                }
+                let bottomY: CGFloat
+                if quoteTail {
+                    bottomY = (isCodeCard && codeBlockTail)
+                        ? max(topInset, layoutFragmentFrame.height - 2)
+                        : min(layoutFragmentFrame.height - 2, (lastLine?.typographicBounds.maxY ?? layoutFragmentFrame.height) + 2)
+                } else {
+                    bottomY = layoutFragmentFrame.height
+                }
                 // TextKit 2 会把段落左缩进计入 layoutFragmentFrame.minX（point.x 已包含缩进）；
-                // 扣除 layoutFragmentFrame.minX 让 3 pt 引用竖条稳稳对齐正文列左沿，与缩进文字留出清晰间距。
+                // 扣除 layoutFragmentFrame.minX 让 3 pt 引用竖条稳稳对齐正文列左沿，与缩进文字/内嵌代码卡片留出清晰间距。
                 CGRect(x: barX, y: point.y + topInset, width: Self.quoteBarWidth,
                        height: max(0, bottomY - topInset)).fill()
+            }
+            if styleMask.contains(.codeBlock) {
+                if codeBlockCardStyle {
+                    drawCodeBlockCard(at: point)
+                } else {
+                    let rect: CGRect
+                    if inQuoteOrCallout {
+                        let left = max(Self.quoteBarWidth + 8, quoteTextIndent) - 4
+                        let right = max(left + 20, noticeWidth)
+                        rect = CGRect(x: columnLeft + left, y: point.y, width: right - left, height: layoutFragmentFrame.height)
+                    } else {
+                        rect = CGRect(x: point.x - 5, y: point.y, width: noticeWidth + 10, height: layoutFragmentFrame.height)
+                    }
+                    NSColor.labelColor.withAlphaComponent(enhancedContrast ? 0.10 : 0.045).setFill()
+                    rect.fill()
+                }
             }
             NSGraphicsContext.restoreGraphicsState()
         }
@@ -1407,7 +1454,15 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         drawReason(at: point, in: context)
     }
     private func drawCodeBlockCard(at point: CGPoint) {
-        let cardRect = CGRect(x: point.x - 10, y: point.y, width: noticeWidth + 20, height: layoutFragmentFrame.height)
+        let topGap = codeBlockHead ? codeBlockTopGap : 0
+        let cardBounds = codeBlockCardHorizontalBounds()
+        let columnLeft = point.x - layoutFragmentFrame.minX
+        let cardRect = CGRect(
+            x: columnLeft + cardBounds.minX,
+            y: point.y + topGap,
+            width: max(0, cardBounds.maxX - cardBounds.minX),
+            height: max(0, layoutFragmentFrame.height - topGap)
+        )
         let r: CGFloat = min(8, cardRect.width / 2, cardRect.height / 2)
         let topR: CGFloat = codeBlockHead ? r : 0
         let botR: CGFloat = codeBlockTail ? r : 0
@@ -1879,7 +1934,7 @@ final class DiagramTextView: NSTextView {
     /// 计算任意文档坐标矩形相对当前视口顶部的安全垂直偏移（不在可视区内返回 nil）。
     func viewportOffsetForRect(_ rectInSelf: CGRect) -> CGFloat? {
         let visible = visibleRect
-        guard visible.height > 1, !rectInSelf.isEmpty else { return nil }
+        guard visible.height > 1, rectInSelf.height > 0 else { return nil }
         guard rectInSelf.maxY > visible.minY + 0.5, rectInSelf.minY < visible.maxY - 0.5 else { return nil }
         return Self.clampedViewportOffset(rectInSelf.minY - visible.minY, targetHeight: rectInSelf.height, viewportHeight: visible.height)
     }
@@ -1938,7 +1993,7 @@ final class DiagramTextView: NSTextView {
     func viewportOffsetForCharacter(at position: Int) -> CGFloat? {
         let visible = visibleRect
         guard visible.height > 1, let target = characterLineRect(at: position, ensureLayout: false),
-              !target.isEmpty else { return nil }
+              target.height > 0 else { return nil }
         guard target.maxY > visible.minY + 0.5, target.minY < visible.maxY - 0.5 else { return nil }
         return Self.clampedViewportOffset(target.minY - visible.minY, targetHeight: target.height, viewportHeight: visible.height)
     }
@@ -2828,6 +2883,7 @@ final class DiagramTextView: NSTextView {
         fragment.codeBlockCardStyle = false
         fragment.codeBlockLanguage = nil
         fragment.codeBlockHeaderHeight = 0
+        fragment.codeBlockTopGap = 0
         fragment.codeBlockIsDark = false
         fragment.blockPadding = 0
         fragment.quoteHead = true
@@ -2912,7 +2968,7 @@ final class DiagramTextView: NSTextView {
                 let next = NSMaxRange(line)
                 let codeDescriptor: CodeBlockDescriptor?
                 if isReading {
-                    codeDescriptor = styling.codeBlock(containing: offset)
+                    codeDescriptor = styling.codeBlock(containing: offset) ?? styling.codeBlock(overlapping: line)
                 } else if isLivePreviewDocument {
                     codeDescriptor = typographyBlock?.codeBlock
                 } else {
@@ -2923,8 +2979,30 @@ final class DiagramTextView: NSTextView {
                     fragment.codeBlockLanguage = codeDescriptor.language
                     fragment.codeBlockHeaderHeight = MacTypography.codeBlockHeaderHeight(fontSize: bodyFontSize)
                     fragment.blockPadding = MacTypography.codeBlockCardPadding(fontSize: bodyFontSize)
-                    fragment.codeBlockHead = line.location == codeDescriptor.bodyRange.location
+                    fragment.codeBlockHead = line.location <= codeDescriptor.bodyRange.location
+                        && NSMaxRange(line) > codeDescriptor.bodyRange.location
                     fragment.codeBlockTail = NSMaxRange(line) >= NSMaxRange(codeDescriptor.bodyRange)
+                    if fragment.codeBlockHead {
+                        if isReading {
+                            if previous >= 0 {
+                                let prevLine = storage.mutableString.lineRange(for: NSRange(location: previous, length: 0))
+                                let prevDescriptor = styling.codeBlock(containing: previous)
+                                    ?? styling.codeBlock(overlapping: prevLine)
+                                if let prevDescriptor, prevDescriptor.isFenced,
+                                   prevDescriptor.bodyRange != codeDescriptor.bodyRange {
+                                    fragment.codeBlockTopGap = MacTypography.codeBlockAdjacentGap(fontSize: bodyFontSize)
+                                }
+                            }
+                        } else if isLivePreviewDocument {
+                            let beforeBlock = codeDescriptor.range.location - 1
+                            if beforeBlock >= 0,
+                               let prevCollapsed = collapsedTypographyBlock(at: beforeBlock)?.codeBlock,
+                               prevCollapsed.isFenced,
+                               prevCollapsed.bodyRange != codeDescriptor.bodyRange {
+                                fragment.codeBlockTopGap = MacTypography.codeBlockAdjacentGap(fontSize: bodyFontSize)
+                            }
+                        }
+                    }
                 } else {
                     fragment.blockPadding = MacTypography.codeBlockPadding(fontSize: bodyFontSize)
                     fragment.codeBlockHead = typographyBlock?.hidden.contains { NSLocationInRange(previous, $0) } == true
@@ -3288,6 +3366,28 @@ final class DiagramTextView: NSTextView {
         NotificationCenter.default.removeObserver(self)
     }
 
+    /// 返回指定字符偏移所在围栏代码块卡片在视图坐标系下的完整矩形（与 `drawCodeBlockCard` / 复制按钮同源）。
+    func codeBlockHeaderRect(at offset: Int, headerHeight: CGFloat) -> CGRect? {
+        guard let manager = textLayoutManager, let content = manager.textContentManager,
+              offset >= 0, offset <= sourceUTF16Length,
+              let location = content.location(content.documentRange.location, offsetBy: offset) else { return nil }
+        if let end = content.location(location, offsetBy: min(1, sourceUTF16Length - offset)),
+           let range = NSTextRange(location: location, end: end) {
+            manager.ensureLayout(for: range)
+        }
+        guard let fragment = manager.textLayoutFragment(for: location) as? NoteLayoutFragment else { return nil }
+        let frame = fragment.layoutFragmentFrame
+        guard frame.height > 0 else { return nil }
+        let bounds = fragment.codeBlockCardHorizontalBounds()
+        let topGap = fragment.codeBlockHead ? fragment.codeBlockTopGap : 0
+        return CGRect(
+            x: textContainerInset.width + bounds.minX,
+            y: textContainerInset.height + frame.minY + topGap,
+            width: max(0, bounds.maxX - bounds.minX),
+            height: headerHeight
+        )
+    }
+
     override func layout() {
         let started = ProcessInfo.processInfo.systemUptime
         defer { recordMainWork(since: started) }
@@ -3314,7 +3414,11 @@ final class DiagramTextView: NSTextView {
                 if fragment.codeBlockCardStyle && fragment.codeBlockHead && !self.sourceMode {
                     let descriptor: CodeBlockDescriptor?
                     if self.isReading {
+                        let lineRange = (self.textStorage?.mutableString).map { storage in
+                            storage.lineRange(for: NSRange(location: min(offset, max(0, storage.length)), length: 0))
+                        }
                         descriptor = self.sourceStyling?.codeBlock(containing: offset)
+                            ?? lineRange.flatMap { self.sourceStyling?.codeBlock(overlapping: $0) }
                     } else {
                         descriptor = self.collapsedTypographyBlock(at: offset)?.codeBlock
                     }
@@ -3330,17 +3434,24 @@ final class DiagramTextView: NSTextView {
                             button = created
                         }
                         let bodyRange = descriptor.bodyRange
+                        let isEmptyPlaceholder = descriptor.isEmptyPlaceholder
                         button.onCopy = { [weak self] in
-                            guard let self, let storage = self.textStorage,
+                            guard let self else { return }
+                            if isEmptyPlaceholder {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString("", forType: .string)
+                                return
+                            }
+                            guard let storage = self.textStorage,
                                   bodyRange.location >= 0, NSMaxRange(bodyRange) <= storage.length else { return }
                             let raw = (storage.string as NSString).substring(with: bodyRange)
                             let pure = CodeSyntaxHighlighter.copyableBody(from: raw)
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(pure, forType: .string)
                         }
-                        let fragOrigin = fragment.layoutFragmentFrame.origin
-                        let cardRight = self.textContainerInset.width + fragOrigin.x + self.layoutContentWidth + 10
-                        let headerTop = self.textContainerInset.height + fragOrigin.y
+                        let cardBounds = fragment.codeBlockCardHorizontalBounds()
+                        let cardRight = self.textContainerInset.width + cardBounds.maxX
+                        let headerTop = self.textContainerInset.height + fragment.layoutFragmentFrame.minY + fragment.codeBlockTopGap
                         let btnSize = CGSize(width: 24, height: 20)
                         button.frame = CGRect(
                             x: floor(cardRight - btnSize.width - 8),

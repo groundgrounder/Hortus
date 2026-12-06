@@ -71,6 +71,19 @@ struct ReadingText: NSViewRepresentable {
             let isFenced: Bool
         }
 
+        private struct InjectedCodePlaceholder {
+            let rawLocal: Int
+            var projectedLocal: Int
+            let length: Int
+            let sourceRange: Range<Int>
+            let bodySourceStart: Int
+            let mask: SourceStyleMask
+            let language: String?
+            let fenceChar: UTF16.CodeUnit
+            let fenceCount: Int
+            let isTopLevel: Bool
+        }
+
         weak var view: DiagramTextView?
         var input: ReadingText?
         var model: ReadingViewModel?
@@ -78,6 +91,7 @@ struct ReadingText: NSViewRepresentable {
         var ranges: [NSRange] = []
         private var readingCodeSourceRanges: [ReadingCodeSourceRange] = []
         private var omittedOffsets: [Int: [Int]] = [:]
+        private var insertedPlaceholders: [Int: [InjectedCodePlaceholder]] = [:]
         private var propertiesLabelDeltas: [Int] = []
         var task: Task<Void, Never>?
         private var debounceTask: Task<Void, Never>?
@@ -127,7 +141,7 @@ struct ReadingText: NSViewRepresentable {
             let staleText = input.document.textRevision != input.document.revision
             let indexChanged = self.input?.knowledgeVersion != input.knowledgeVersion
                 && (staleText || input.document.text.contains("[["))
-            if changed { detach(); model = nil; ranges = []; readingCodeSourceRanges = []; fallbacks = []; rendered = []; initial = true }
+            if changed { detach(); model = nil; ranges = []; readingCodeSourceRanges = []; omittedOffsets = [:]; insertedPlaceholders = [:]; fallbacks = []; rendered = []; initial = true }
             self.input = input
             guard let view else { return }
             view.representedPath = input.path; view.representedDocument = ObjectIdentifier(input.document)
@@ -567,7 +581,9 @@ struct ReadingText: NSViewRepresentable {
             var blockLengths = [Int](repeating: 0, count: next.blocks.count)
             var labelDeltas = [Int](repeating: 0, count: next.blocks.count)
             var nextOmittedOffsets: [Int: [Int]] = [:]
+            var nextInsertedPlaceholders: [Int: [InjectedCodePlaceholder]] = [:]
             var displayShift = 0
+            let isMmdDocument = input.path.lowercased().hasSuffix(".mmd")
             let mayHaveInlineComments: Bool = {
                 let utf8 = source.utf8
                 var prev: UInt8 = 0
@@ -685,10 +701,32 @@ struct ReadingText: NSViewRepresentable {
                             }
                         }
                         nextOmittedOffsets[index] = removedLocal
-                        blockLengths[index] = originalLength - removedLocal.count
-                    } else {
-                        blockLengths[index] = originalLength
                     }
+                    var emptyPlaceholders = (!isMmdDocument && !block.diagram)
+                        ? Self.detectEmptyFencedCodeBlocks(in: sourceText, block: block, model: next)
+                        : []
+                    var insertedTotal = 0
+                    if !emptyPlaceholders.isEmpty {
+                        let mutable: NSMutableString
+                        if let existing = mutableDisplayText { mutable = existing }
+                        else { mutable = NSMutableString(string: next.text); mutableDisplayText = mutable }
+                        var basePositions: [Int] = []
+                        basePositions.reserveCapacity(emptyPlaceholders.count)
+                        for i in emptyPlaceholders.indices {
+                            let raw = emptyPlaceholders[i].rawLocal
+                            let removedBefore = removedLocal.filter { $0 < raw }.count
+                            let basePos = raw - removedBefore
+                            basePositions.append(basePos)
+                            emptyPlaceholders[i].projectedLocal = basePos + insertedTotal
+                            insertedTotal += emptyPlaceholders[i].length
+                        }
+                        for i in emptyPlaceholders.indices.reversed() {
+                            let pos = min(max(0, displayStart + basePositions[i]), mutable.length)
+                            mutable.insert("\u{200b}\n", at: pos)
+                        }
+                        nextInsertedPlaceholders[index] = emptyPlaceholders
+                    }
+                    blockLengths[index] = originalLength - removedLocal.count + insertedTotal
                 }
                 displayShift += blockLengths[index] - originalLength
             }
@@ -710,7 +748,8 @@ struct ReadingText: NSViewRepresentable {
                 else {
                     for runIndex in block.runRange {
                         let run = next.run(at: runIndex)
-                        var start = Int(run.start)
+                        let rawStart = Int(run.start)
+                        var start = rawStart
                         var runLength = Int(run.length)
                         if labelDeltas[index] != 0 {
                             if start == 0 && run.mask == SourceStyleMask.frontmatter.rawValue {
@@ -718,11 +757,17 @@ struct ReadingText: NSViewRepresentable {
                             } else if start >= 1 {
                                 start += labelDeltas[index]
                             }
-                        } else if !nextOmittedOffsets.isEmpty, let removed = nextOmittedOffsets[index] {
-                            let removedBefore = removed.filter { $0 < start }.count
-                            let removedInside = removed.filter { $0 >= start && $0 < start + runLength }.count
-                            start -= removedBefore
-                            runLength = max(0, runLength - removedInside)
+                        } else {
+                            if !nextOmittedOffsets.isEmpty, let removed = nextOmittedOffsets[index] {
+                                let removedBefore = removed.filter { $0 < start }.count
+                                let removedInside = removed.filter { $0 >= start && $0 < start + runLength }.count
+                                start -= removedBefore
+                                runLength = max(0, runLength - removedInside)
+                            }
+                            if let placeholders = nextInsertedPlaceholders[index] {
+                                let addedBefore = placeholders.filter { $0.rawLocal <= rawStart }.reduce(0) { $0 + $1.length }
+                                start += addedBefore
+                            }
                         }
                         if runLength == 0 { continue }
                         let sourceStart = Int(block.sourceStart + run.sourceStart)
@@ -736,7 +781,7 @@ struct ReadingText: NSViewRepresentable {
                            unresolved[index].contains(sourceStart) { mask.insert(.unresolved) }
                         // An empty quote line projects to a newline whose Rust run has no quote bit.
                         // Recover the container from the mapped source line to keep the rule continuous.
-                        if !mask.containsAny([.codeBlock, .frontmatter, .quote]), run.length == run.sourceLength,
+                        if !mask.containsAny([.frontmatter, .quote]), run.length == run.sourceLength,
                            sourceStart < sourceText.length,
                            [0x0A, 0x0D].contains(sourceText.character(at: sourceStart)) {
                             let line = sourceText.lineRange(for: NSRange(location: sourceStart, length: 0))
@@ -750,6 +795,15 @@ struct ReadingText: NSViewRepresentable {
                         }
                         if runLength > 0 {
                             runs.append(SourceStyleRun(start: UInt64(offset + start), length: UInt64(runLength), mask: mask.rawValue))
+                        }
+                    }
+                    if let placeholders = nextInsertedPlaceholders[index] {
+                        for placeholder in placeholders {
+                            runs.append(SourceStyleRun(
+                                start: UInt64(offset + placeholder.projectedLocal),
+                                length: UInt64(placeholder.length),
+                                mask: placeholder.mask.rawValue
+                            ))
                         }
                     }
                 }
@@ -776,6 +830,7 @@ struct ReadingText: NSViewRepresentable {
                     let blockDisplayStart = nextRanges[index].location
                     let blockDisplayLen = nextRanges[index].length
                     guard blockDisplayLen > 0 else { continue }
+                    let blockPlaceholders = nextInsertedPlaceholders[index] ?? []
                     var runIdx = block.runRange.lowerBound
                     while runIdx < block.runRange.upperBound {
                         let firstRun = next.run(at: runIdx)
@@ -783,9 +838,30 @@ struct ReadingText: NSViewRepresentable {
                             runIdx += 1
                             continue
                         }
+                        let runSourceStart = Int(block.sourceStart + firstRun.sourceStart)
+                        let openLine = CodeSyntaxHighlighter.findOpeningFenceLine(
+                            in: sourceText,
+                            blockStart: Int(block.sourceStart),
+                            bodyStart: runSourceStart
+                        )
+                        let openInfo = openLine.flatMap { CodeSyntaxHighlighter.parseOpeningFence(line: $0.line) }
                         var groupEnd = runIdx + 1
+                        var prevRunSourceEnd = min(sourceText.length, Int(block.sourceStart + firstRun.sourceStart + firstRun.sourceLength))
                         while groupEnd < block.runRange.upperBound,
                               SourceStyleMask(rawValue: next.run(at: groupEnd).mask).contains(.codeBlock) {
+                            let currRun = next.run(at: groupEnd)
+                            let currRunSourceStart = min(sourceText.length, Int(block.sourceStart + currRun.sourceStart))
+                            if let openInfo, currRunSourceStart > prevRunSourceEnd {
+                                let gap = sourceText.substring(with: NSRange(location: prevRunSourceEnd, length: currRunSourceStart - prevRunSourceEnd))
+                                if CodeSyntaxHighlighter.containsClosingFence(
+                                    in: gap,
+                                    fenceChar: openInfo.fenceChar,
+                                    minCount: openInfo.fenceCount
+                                ) {
+                                    break
+                                }
+                            }
+                            prevRunSourceEnd = max(prevRunSourceEnd, min(sourceText.length, Int(block.sourceStart + currRun.sourceStart + currRun.sourceLength)))
                             groupEnd += 1
                         }
                         runIdx = groupEnd
@@ -794,41 +870,34 @@ struct ReadingText: NSViewRepresentable {
                         let rawEnd = Int(lastRun.start + lastRun.length)
                         let removedBeforeStart = nextOmittedOffsets[index]?.filter { $0 < rawStart }.count ?? 0
                         let removedBeforeEnd = nextOmittedOffsets[index]?.filter { $0 < rawEnd }.count ?? 0
-                        let dispLocalStart = rawStart - removedBeforeStart + (rawStart > 0 ? labelDeltas[index] : 0)
-                        let dispLocalEnd = rawEnd - removedBeforeEnd + (rawEnd > 0 ? labelDeltas[index] : 0)
+                        let addedBeforeStart = blockPlaceholders.filter { $0.rawLocal <= rawStart }.reduce(0) { $0 + $1.length }
+                        let addedBeforeEnd = blockPlaceholders.filter { $0.rawLocal < rawEnd }.reduce(0) { $0 + $1.length }
+                        let dispLocalStart = rawStart - removedBeforeStart + addedBeforeStart + (rawStart > 0 ? labelDeltas[index] : 0)
+                        let dispLocalEnd = rawEnd - removedBeforeEnd + addedBeforeEnd + (rawEnd > 0 ? labelDeltas[index] : 0)
                         guard dispLocalEnd > dispLocalStart else { continue }
                         let dispRange = NSRange(location: blockDisplayStart + dispLocalStart,
                                                 length: dispLocalEnd - dispLocalStart)
-                        let runSourceStart = Int(block.sourceStart + firstRun.sourceStart)
                         let runSourceEnd = min(sourceText.length, Int(block.sourceStart + lastRun.sourceStart + lastRun.sourceLength))
-                        let openLine = CodeSyntaxHighlighter.findOpeningFenceLine(
-                            in: sourceText,
-                            blockStart: Int(block.sourceStart),
-                            bodyStart: runSourceStart
-                        )
-                        let openInfo = openLine.flatMap { CodeSyntaxHighlighter.parseOpeningFence(line: $0.line) }
                         if let openLine, let openInfo {
                             let openRange = sourceText.lineRange(for: NSRange(location: openLine.offset, length: 0))
                             let bodyStart = min(sourceText.length, NSMaxRange(openRange))
                             let blockSourceEnd = min(sourceText.length, Int(block.sourceStart + block.sourceLength))
-                            var closingStart = blockSourceEnd
-                            var cursor = blockSourceEnd
-                            while cursor > bodyStart {
-                                let lineRange = sourceText.lineRange(for: NSRange(location: cursor - 1, length: 0))
+                            var closingStart = min(blockSourceEnd, max(bodyStart, runSourceEnd))
+                            var cursor = bodyStart
+                            while cursor < blockSourceEnd {
+                                let lineRange = sourceText.lineRange(for: NSRange(location: cursor, length: 0))
                                 let raw = sourceText.substring(with: lineRange)
-                                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !trimmed.isEmpty {
-                                    if CodeSyntaxHighlighter.parseClosingFence(
-                                        line: raw,
-                                        fenceChar: openInfo.fenceChar,
-                                        minCount: openInfo.fenceCount
-                                    ) != nil {
-                                        closingStart = lineRange.location
-                                    }
+                                if CodeSyntaxHighlighter.parseClosingFence(
+                                    line: raw,
+                                    fenceChar: openInfo.fenceChar,
+                                    minCount: openInfo.fenceCount
+                                ) != nil {
+                                    closingStart = lineRange.location
                                     break
                                 }
-                                if lineRange.location <= bodyStart { break }
-                                cursor = lineRange.location
+                                let nextCursor = NSMaxRange(lineRange)
+                                if nextCursor <= cursor { break }
+                                cursor = nextCursor
                             }
                             let sourceBody = NSRange(
                                 location: min(bodyStart, closingStart),
@@ -858,6 +927,29 @@ struct ReadingText: NSViewRepresentable {
                             isTopLevel: openInfo?.isTopLevel ?? false
                         ))
                     }
+                    for placeholder in blockPlaceholders {
+                        let dispRange = NSRange(
+                            location: blockDisplayStart + placeholder.projectedLocal,
+                            length: placeholder.length
+                        )
+                        nextCodeSourceRanges.append(ReadingCodeSourceRange(
+                            displayBody: dispRange,
+                            sourceBody: NSRange(location: placeholder.bodySourceStart, length: 0),
+                            isFenced: true
+                        ))
+                        found.append(CodeBlockDescriptor(
+                            range: dispRange,
+                            openingLine: NSRange(location: dispRange.location, length: 0),
+                            closingLine: NSRange(location: NSMaxRange(dispRange), length: 0),
+                            bodyRange: dispRange,
+                            language: placeholder.language,
+                            fenceChar: placeholder.fenceChar,
+                            fenceCount: placeholder.fenceCount,
+                            isFenced: true,
+                            isTopLevel: placeholder.isTopLevel,
+                            isEmptyPlaceholder: true
+                        ))
+                    }
                 }
                 return found.sorted { $0.bodyRange.location < $1.bodyRange.location }
             }()
@@ -867,7 +959,9 @@ struct ReadingText: NSViewRepresentable {
             let formulas = math.compactMap { item -> NoteMath? in
                 guard let index = indices[item.block.blockId] else { return nil }
                 let rawLocal = Int(item.block.displayStart - next.blocks[index].displayStart)
-                let local = rawLocal - (nextOmittedOffsets[index]?.filter { $0 < rawLocal }.count ?? 0)
+                let removed = nextOmittedOffsets[index]?.filter { $0 < rawLocal }.count ?? 0
+                let added = nextInsertedPlaceholders[index]?.filter { $0.rawLocal <= rawLocal }.reduce(0) { $0 + $1.length } ?? 0
+                let local = rawLocal - removed + added
                 return NoteMath(range: NSRange(location: nextRanges[index].location + local, length: Int(item.block.displayLength)),
                                 prepared: item, offset: local)
             }
@@ -891,7 +985,7 @@ struct ReadingText: NSViewRepresentable {
             view.invalidateInlineMath()
             phaseMilliseconds["swift_assembly_ms"] = assemblyMilliseconds
             phaseMilliseconds["text_storage_ms"] = (ProcessInfo.processInfo.systemUptime - assemblyStart) * 1000 - assemblyMilliseconds
-            model = next; ranges = nextRanges; omittedOffsets = nextOmittedOffsets; propertiesLabelDeltas = labelDeltas; fallbacks = fallback; view.sourceUTF16Length = storage.length
+            model = next; ranges = nextRanges; omittedOffsets = nextOmittedOffsets; insertedPlaceholders = nextInsertedPlaceholders; propertiesLabelDeltas = labelDeltas; fallbacks = fallback; view.sourceUTF16Length = storage.length
             view.install(nextDiagrams)
             input.document.hasPreparedDiagrams = view.blocks.contains { $0.prepared != nil }
             view.needsLayout = true
@@ -1000,9 +1094,136 @@ struct ReadingText: NSViewRepresentable {
             return nil
         }
 
+        private static func detectEmptyFencedCodeBlocks(
+            in sourceText: NSString,
+            block: ReadingBlock,
+            model: ReadingViewModel
+        ) -> [InjectedCodePlaceholder] {
+            let blockStart = Int(block.sourceStart)
+            let blockEnd = min(sourceText.length, Int(block.sourceStart + block.sourceLength))
+            guard blockEnd > blockStart else { return [] }
+            let searchRange = NSRange(location: blockStart, length: blockEnd - blockStart)
+            let hasBackticks = sourceText.range(of: "```", options: [], range: searchRange).location != NSNotFound
+            let hasTildes = sourceText.range(of: "~~~", options: [], range: searchRange).location != NSNotFound
+            guard hasBackticks || hasTildes else { return [] }
+
+            var results: [InjectedCodePlaceholder] = []
+            var cursor = blockStart
+            var inHtmlComment = false
+            var inPercentComment = false
+
+            while cursor < blockEnd {
+                let lineRange = sourceText.lineRange(for: NSRange(location: cursor, length: 0))
+                let lineEnd = min(NSMaxRange(lineRange), blockEnd)
+                guard lineEnd > cursor else { break }
+                let rawLine = sourceText.substring(with: NSRange(location: lineRange.location, length: lineEnd - lineRange.location))
+
+                if inHtmlComment {
+                    if rawLine.contains("-->") { inHtmlComment = false }
+                    cursor = lineEnd
+                    continue
+                }
+                if inPercentComment {
+                    if rawLine.contains("%%") { inPercentComment = false }
+                    cursor = lineEnd
+                    continue
+                }
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("<!--") {
+                    if !trimmed.contains("-->") { inHtmlComment = true }
+                    cursor = lineEnd
+                    continue
+                }
+                if trimmed.hasPrefix("%%") {
+                    let afterOpen = trimmed.dropFirst(2)
+                    if !afterOpen.contains("%%") { inPercentComment = true }
+                    cursor = lineEnd
+                    continue
+                }
+
+                guard let openInfo = CodeSyntaxHighlighter.parseOpeningFence(line: rawLine),
+                      let fenceLocal = CodeSyntaxHighlighter.openingFenceOffset(in: rawLine) else {
+                    cursor = lineEnd
+                    continue
+                }
+                let fenceStart = lineRange.location + fenceLocal
+
+                var closeCursor = lineEnd
+                var matchedClose: NSRange?
+                while closeCursor < blockEnd {
+                    let closeRange = sourceText.lineRange(for: NSRange(location: closeCursor, length: 0))
+                    let closeEnd = min(NSMaxRange(closeRange), blockEnd)
+                    guard closeEnd > closeCursor else { break }
+                    let closeRaw = sourceText.substring(with: NSRange(location: closeRange.location, length: closeEnd - closeRange.location))
+                    if CodeSyntaxHighlighter.parseClosingFence(
+                        line: closeRaw,
+                        fenceChar: openInfo.fenceChar,
+                        minCount: openInfo.fenceCount
+                    ) != nil {
+                        matchedClose = NSRange(location: closeRange.location, length: closeEnd - closeRange.location)
+                        break
+                    }
+                    closeCursor = closeEnd
+                }
+
+                guard let closeRange = matchedClose else {
+                    cursor = lineEnd
+                    continue
+                }
+                let closeEnd = NSMaxRange(closeRange)
+                cursor = closeEnd
+
+                // 仅处理非 Mermaid 且投影正文为空的已闭合围栏代码块。
+                guard openInfo.language?.lowercased() != "mermaid" else { continue }
+                var hasVisibleRunInFence = false
+                var rawLocal = Int(block.displayLength)
+                var foundAfter = false
+                for runIndex in block.runRange {
+                    let run = model.run(at: runIndex)
+                    let rStart = Int(block.sourceStart + run.sourceStart)
+                    let rEnd = rStart + Int(run.sourceLength)
+                    if rEnd > fenceStart && rStart < closeEnd {
+                        hasVisibleRunInFence = true
+                        break
+                    }
+                    if !foundAfter && rStart >= closeEnd {
+                        rawLocal = Int(run.start)
+                        foundAfter = true
+                    }
+                }
+                guard !hasVisibleRunInFence else { continue }
+
+                var mask: SourceStyleMask = [.codeBlock, .fencedCode]
+                let leadingQuote = rawLine.drop { $0 == " " || $0 == "\t" }.first == ">"
+                if leadingQuote {
+                    mask.insert(.quote)
+                }
+                results.append(InjectedCodePlaceholder(
+                    rawLocal: rawLocal,
+                    projectedLocal: rawLocal,
+                    length: 2,
+                    sourceRange: lineRange.location..<closeEnd,
+                    bodySourceStart: lineEnd,
+                    mask: mask,
+                    language: openInfo.language,
+                    fenceChar: openInfo.fenceChar,
+                    fenceCount: openInfo.fenceCount,
+                    isTopLevel: openInfo.isTopLevel
+                ))
+            }
+            return results
+        }
+
         private func originalDisplayOffset(_ offset: Int, block: Int) -> Int {
             let delta = propertiesLabelDeltas[block]
             var local = delta == 0 ? offset : max(0, offset - delta)
+            if let placeholders = insertedPlaceholders[block] {
+                var subtracted = 0
+                for p in placeholders where p.projectedLocal + p.length <= local {
+                    subtracted += p.length
+                }
+                local = max(0, local - subtracted)
+            }
             if let omitted = omittedOffsets[block] {
                 for offset in omitted where offset <= local { local += 1 }
             }
@@ -1011,7 +1232,8 @@ struct ReadingText: NSViewRepresentable {
 
         private func projectedDisplayOffset(_ offset: Int, block: Int) -> Int {
             let removed = omittedOffsets[block]?.filter { $0 < offset }.count ?? 0
-            return offset - removed + (offset > 0 ? propertiesLabelDeltas[block] : 0)
+            let added = insertedPlaceholders[block]?.filter { $0.rawLocal <= offset }.reduce(0) { $0 + $1.length } ?? 0
+            return offset - removed + added + (offset > 0 ? propertiesLabelDeltas[block] : 0)
         }
 
         func sourcePosition(at position: Int) -> Int? {
@@ -1020,7 +1242,13 @@ struct ReadingText: NSViewRepresentable {
             if let index = ranges.firstIndex(where: { NSLocationInRange(position, $0) })
                 ?? ranges.firstIndex(where: { $0.length == 0 && position == $0.location }) {
                 let block = model.blocks[index]
-                let local = originalDisplayOffset(position - ranges[index].location, block: index)
+                let displayedLocal = position - ranges[index].location
+                if let placeholder = insertedPlaceholders[index]?.first(where: {
+                    displayedLocal >= $0.projectedLocal && displayedLocal < $0.projectedLocal + $0.length
+                }) {
+                    return placeholder.bodySourceStart
+                }
+                let local = originalDisplayOffset(displayedLocal, block: index)
                 guard let run = model.firstRun(in: block.runRange, matching: {
                     local >= Int($0.start) && local < Int($0.start + $0.length)
                 }) else { return Int(block.sourceStart) }
@@ -1036,6 +1264,9 @@ struct ReadingText: NSViewRepresentable {
             if source == sourceLength { return view.sourceUTF16Length }
             guard let index = model.blocks.firstIndex(where: { source < Int($0.sourceStart + $0.sourceLength) })
             else { return view.sourceUTF16Length }
+            if let placeholder = insertedPlaceholders[index]?.first(where: { $0.sourceRange.contains(source) }) {
+                return min(view.sourceUTF16Length, ranges[index].location + placeholder.projectedLocal)
+            }
             let block = model.blocks[index], local = max(0, source - Int(block.sourceStart))
             let run = model.firstRun(in: block.runRange, matching: {
                 local < Int($0.sourceStart + $0.sourceLength)
@@ -1172,7 +1403,13 @@ struct ReadingText: NSViewRepresentable {
         private func sourceEnd(at position: Int) -> Int {
             guard let model, let i = ranges.firstIndex(where: { NSLocationInRange(position, $0) }) else { return source.utf16.count }
             let block = model.blocks[i]
-            let local = originalDisplayOffset(position - ranges[i].location, block: i)
+            let displayedLocal = position - ranges[i].location
+            if let placeholder = insertedPlaceholders[i]?.first(where: {
+                displayedLocal >= $0.projectedLocal && displayedLocal < $0.projectedLocal + $0.length
+            }) {
+                return placeholder.sourceRange.upperBound
+            }
+            let local = originalDisplayOffset(displayedLocal, block: i)
             guard let run = model.firstRun(in: block.runRange, matching: {
                 local >= Int($0.start) && local < Int($0.start + $0.length)
             }) else { return Int(block.sourceStart + block.sourceLength) }
@@ -1412,14 +1649,10 @@ struct ReadingText: NSViewRepresentable {
             // 3. 代码块顶栏非按钮区：落到代码正文首行，并保持围栏折叠与零跳动。
             let headerHeight = MacTypography.codeBlockHeaderHeight(fontSize: view.bodyFontSize)
             for code in readingCodeSourceRanges where code.isFenced && code.displayBody.length > 0 {
-                let headRect = rect(at: code.displayBody.location)
-                guard !headRect.isEmpty else { continue }
-                let headerRect = CGRect(
-                    x: view.textContainerInset.width - 10,
-                    y: headRect.minY,
-                    width: view.layoutContentWidth + 20,
-                    height: headerHeight
-                )
+                guard let headerRect = view.codeBlockHeaderRect(
+                    at: code.displayBody.location,
+                    headerHeight: headerHeight
+                ) else { continue }
                 if headerRect.contains(point) {
                     let offset = view.viewportOffsetForCharacter(at: code.displayBody.location)
                         ?? view.viewportOffsetForRect(headerRect)
@@ -1471,13 +1704,18 @@ struct ReadingText: NSViewRepresentable {
                     mappedSource = sourcePosition(at: clampedDisplay) ?? code.sourceBody.location
                 }
                 let finalSource: Int
-                if code.isFenced && code.sourceBody.length > 0 {
-                    let maxInside = max(code.sourceBody.location, NSMaxRange(code.sourceBody) - 1)
-                    finalSource = min(max(mappedSource, code.sourceBody.location), maxInside)
+                if code.isFenced {
+                    if code.sourceBody.length > 0 {
+                        let maxInside = max(code.sourceBody.location, NSMaxRange(code.sourceBody) - 1)
+                        finalSource = min(max(mappedSource, code.sourceBody.location), maxInside)
+                    } else {
+                        finalSource = code.sourceBody.location
+                    }
                 } else {
                     finalSource = mappedSource
                 }
                 let offset = view.viewportOffsetForCharacter(at: clampedDisplay)
+                    ?? view.viewportOffsetForRect(rect(at: clampedDisplay))
                 return requestEditingEntry(
                     sourceStart: finalSource,
                     selectionLength: 0,
@@ -1518,7 +1756,7 @@ struct ReadingText: NSViewRepresentable {
                 let firstRect = rect(at: trailing.displayBody.location)
                 let lastPos = max(trailing.displayBody.location, NSMaxRange(trailing.displayBody) - 1)
                 let lastRect = rect(at: lastPos)
-                if !firstRect.isEmpty, !lastRect.isEmpty,
+                if firstRect.height > 0, lastRect.height > 0,
                    point.y >= firstRect.minY - 1, point.y <= lastRect.maxY + 1 {
                     return trailing
                 }

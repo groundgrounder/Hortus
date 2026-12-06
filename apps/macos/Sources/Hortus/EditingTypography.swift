@@ -66,33 +66,57 @@ struct EditingTypography: Equatable, Sendable {
             guard end <= source.length, range.length > 0 else { continue }
             switch kind {
             case .fencedCode:
-                let first = source.lineRange(for: NSRange(location: range.location, length: 0))
-                let last = source.lineRange(for: NSRange(location: end - 1, length: 0))
-                guard NSMaxRange(first) < last.location else { continue }
-                let opening = source.substring(with: first)
-                guard let openInfo = CodeSyntaxHighlighter.parseOpeningFence(line: opening),
-                      openInfo.isTopLevel else { continue }
-                if openInfo.language?.lowercased() == "mermaid" { continue }
-                let closingLine = source.substring(with: last)
-                guard let closeInfo = CodeSyntaxHighlighter.parseClosingFence(
-                    line: closingLine,
-                    fenceChar: openInfo.fenceChar,
-                    minCount: openInfo.fenceCount
-                ), closeInfo.isTopLevel else { continue }
-                let body = NSRange(location: NSMaxRange(first), length: last.location - NSMaxRange(first))
-                let fullRange = NSUnionRange(first, last)
-                let descriptor = CodeBlockDescriptor(
-                    range: fullRange,
-                    openingLine: first,
-                    closingLine: last,
-                    bodyRange: body,
-                    language: openInfo.language,
-                    fenceChar: openInfo.fenceChar,
-                    fenceCount: openInfo.fenceCount,
-                    isFenced: true,
-                    isTopLevel: true
-                )
-                blocks.append(Block(range: fullRange, hidden: [first, last], properties: nil, codeBlock: descriptor))
+                var cursor = range.location
+                while cursor < end {
+                    let first = source.lineRange(for: NSRange(location: cursor, length: 0))
+                    let nextAfterFirst = NSMaxRange(first)
+                    guard nextAfterFirst > cursor else { break }
+                    let opening = source.substring(with: first)
+                    guard let openInfo = CodeSyntaxHighlighter.parseOpeningFence(line: opening) else {
+                        cursor = nextAfterFirst
+                        continue
+                    }
+                    var closeLine: NSRange?
+                    var closeInfo: CodeSyntaxHighlighter.ClosingFenceInfo?
+                    var scan = nextAfterFirst
+                    while scan < end {
+                        let lineRange = source.lineRange(for: NSRange(location: scan, length: 0))
+                        let nextScan = NSMaxRange(lineRange)
+                        guard nextScan > scan else { break }
+                        let raw = source.substring(with: lineRange)
+                        if let matched = CodeSyntaxHighlighter.parseClosingFence(
+                            line: raw,
+                            fenceChar: openInfo.fenceChar,
+                            minCount: openInfo.fenceCount
+                        ) {
+                            closeLine = lineRange
+                            closeInfo = matched
+                            break
+                        }
+                        scan = nextScan
+                    }
+                    guard let last = closeLine, let closeInfo else {
+                        break
+                    }
+                    cursor = NSMaxRange(last)
+                    guard openInfo.isTopLevel, closeInfo.isTopLevel,
+                          openInfo.language?.lowercased() != "mermaid",
+                          nextAfterFirst < last.location else { continue }
+                    let body = NSRange(location: nextAfterFirst, length: last.location - nextAfterFirst)
+                    let fullRange = NSUnionRange(first, last)
+                    let descriptor = CodeBlockDescriptor(
+                        range: fullRange,
+                        openingLine: first,
+                        closingLine: last,
+                        bodyRange: body,
+                        language: openInfo.language,
+                        fenceChar: openInfo.fenceChar,
+                        fenceCount: openInfo.fenceCount,
+                        isFenced: true,
+                        isTopLevel: true
+                    )
+                    blocks.append(Block(range: fullRange, hidden: [first, last], properties: nil, codeBlock: descriptor))
+                }
             case .comment:
                 let comment = Self.commentRange(around: range, in: source)
                 let end = NSMaxRange(comment)

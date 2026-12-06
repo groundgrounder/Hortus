@@ -70,6 +70,7 @@ struct CodeBlockDescriptor: Equatable, Hashable, Sendable {
     var fenceCount: Int
     var isFenced: Bool
     var isTopLevel: Bool
+    var isEmptyPlaceholder: Bool = false
 }
 
 /// macOS 原生 HIG 质感词法高亮与代码卡片配色（自适应浅色、深色与增强对比度）。
@@ -418,6 +419,61 @@ enum CodeSyntaxHighlighter {
         parseOpeningFence(line: openingLine)?.language
     }
 
+    /// 返回围栏字符在单行中的 UTF-16 起始偏移（跳过容器前缀 `>`、列表标记与空白），非围栏行返回 `nil`。
+    nonisolated static func openingFenceOffset(in line: String) -> Int? {
+        let stripped = stripLineEndings(line)
+        guard parseOpeningFence(line: stripped) != nil else { return nil }
+        let topSpaceCount = stripped.prefix { $0 == " " }.count
+        if topSpaceCount <= 3 {
+            let afterSpaces = stripped.dropFirst(topSpaceCount)
+            if let first = afterSpaces.first, first == "`" || first == "~" {
+                let count = afterSpaces.prefix { $0 == first }.count
+                if count >= 3 {
+                    return stripped[..<afterSpaces.startIndex].utf16.count
+                }
+            }
+        }
+        var s = stripped[...]
+        while true {
+            let trimmed = s.drop { $0 == " " || $0 == "\t" }
+            if trimmed.first == ">" {
+                s = trimmed.dropFirst()
+                continue
+            }
+            s = trimmed
+            break
+        }
+        if s.hasPrefix("- ") || s.hasPrefix("* ") || s.hasPrefix("+ ") {
+            s = s.dropFirst(2).drop { $0 == " " || $0 == "\t" }
+        } else {
+            let digits = s.prefix { $0.isASCII && $0.isNumber }
+            if !digits.isEmpty {
+                let after = s.dropFirst(digits.count)
+                if after.hasPrefix(". ") || after.hasPrefix(") ") {
+                    s = after.dropFirst(2).drop { $0 == " " || $0 == "\t" }
+                }
+            }
+        }
+        guard let first = s.first, first == "`" || first == "~" else { return nil }
+        return stripped[..<s.startIndex].utf16.count
+    }
+
+    /// 检查给定源码片段中是否包含至少一条合法闭围栏行（用于区分同容器内无空行紧邻的两个围栏代码块）。
+    nonisolated static func containsClosingFence(
+        in text: String,
+        fenceChar: UTF16.CodeUnit,
+        minCount: Int
+    ) -> Bool {
+        var found = false
+        text.enumerateLines { line, stop in
+            if parseClosingFence(line: line, fenceChar: fenceChar, minCount: minCount) != nil {
+                found = true
+                stop = true
+            }
+        }
+        return found
+    }
+
     /// 从围栏代码块正文起始偏移向前最多回溯 4 行定位起始围栏行（跳过空行与引用 `>` 前缀）。
     nonisolated static func findOpeningFenceLine(
         in source: NSString,
@@ -426,33 +482,36 @@ enum CodeSyntaxHighlighter {
     ) -> (offset: Int, line: String)? {
         guard blockStart >= 0, blockStart <= source.length else { return nil }
         let effectiveBody = min(max(blockStart, bodyStart), source.length)
-        // 先检查 blockStart 本身所在行（常规顶层与阅读态模型起点即为开围栏行）。
-        let blockLineRange = source.lineRange(for: NSRange(location: blockStart, length: 0))
-        let blockLine = source.substring(with: blockLineRange)
-        if parseOpeningFence(line: blockLine) != nil {
-            return (blockLineRange.location, blockLine)
+        if effectiveBody > blockStart {
+            var end = effectiveBody
+            for _ in 0..<4 {
+                while end > blockStart {
+                    let ch = source.character(at: end - 1)
+                    if ch == 0x0A || ch == 0x0D { end -= 1 } else { break }
+                }
+                guard end > blockStart else { break }
+                let lineRange = source.lineRange(for: NSRange(location: end - 1, length: 0))
+                let start = max(blockStart, lineRange.location)
+                let line = source.substring(with: NSRange(location: start, length: end - start))
+                let trimmed = line.drop { $0 == " " || $0 == "\t" || $0 == ">" }
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty {
+                    end = start
+                    continue
+                }
+                if parseOpeningFence(line: line) != nil {
+                    return (start, line)
+                }
+                return nil
+            }
         }
-        guard effectiveBody > blockStart else { return nil }
-        var end = effectiveBody
-        for _ in 0..<4 {
-            while end > blockStart {
-                let ch = source.character(at: end - 1)
-                if ch == 0x0A || ch == 0x0D { end -= 1 } else { break }
+        // 仅当正文起点与块起点重合时直接检查 blockStart 所在行，避免容器内第 2 个代码块误匹配块首第 1 个开围栏。
+        if effectiveBody == blockStart, blockStart < source.length {
+            let blockLineRange = source.lineRange(for: NSRange(location: blockStart, length: 0))
+            let blockLine = source.substring(with: blockLineRange)
+            if parseOpeningFence(line: blockLine) != nil {
+                return (blockLineRange.location, blockLine)
             }
-            guard end > blockStart else { return nil }
-            let lineRange = source.lineRange(for: NSRange(location: end - 1, length: 0))
-            let start = max(blockStart, lineRange.location)
-            let line = source.substring(with: NSRange(location: start, length: end - start))
-            let trimmed = line.drop { $0 == " " || $0 == "\t" || $0 == ">" }
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                end = start
-                continue
-            }
-            if parseOpeningFence(line: line) != nil {
-                return (start, line)
-            }
-            return nil
         }
         return nil
     }

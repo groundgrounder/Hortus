@@ -94,6 +94,10 @@ enum MacTypography {
         (8 * fontSize / 15).rounded()
     }
 
+    static func codeBlockAdjacentGap(fontSize: Double) -> CGFloat {
+        (8 * fontSize / 15).rounded()
+    }
+
     static func propertiesLineHeight(fontSize: Double) -> CGFloat {
         let font = NSFont.systemFont(ofSize: fontSize)
         return ceil(font.ascender - font.descender + font.leading) + codeBlockPadding(fontSize: fontSize)
@@ -525,8 +529,25 @@ enum MacTypography {
             return updated
         }
 
-        // 代码块、Frontmatter、水平分隔线不套用列表悬挂缩进或引用文字缩进。
-        guard !styleMask.containsAny(.blockCodeOrMeta) else {
+        // 代码块、Frontmatter、水平分隔线不套用列表悬挂缩进；
+        // 位于引用或 Callout 内的代码块按引用内容区左缩进，避开 3 pt 竖条并留出卡片内边距。
+        if styleMask.containsAny(.blockCodeOrMeta) {
+            if styleMask.contains(.codeBlock) && isQuote {
+                let baseStyle = (source.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+                    ?? paragraphStyle(for: paragraphMask, fontSize: fontSize)
+                let isFencedCard = isReading && (styleMask.contains(.fencedCode)
+                    || styling.codeBlock(overlapping: range)?.isFenced == true)
+                let indent = isFencedCard ? quoteLeftIndent + 10 : quoteLeftIndent
+                let updated = NSMutableAttributedString(attributedString: source)
+                let mutable = (baseStyle.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                mutable.firstLineHeadIndent = indent
+                mutable.headIndent = indent
+                if isFencedCard {
+                    mutable.tailIndent = -10
+                }
+                updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
+                return updated
+            }
             return source
         }
 
@@ -953,33 +974,56 @@ final class SourceStyling {
             }
             let start = Int(run.start)
             guard start >= 0, end > start, end <= source.length else { continue }
-            let first = source.lineRange(for: NSRange(location: start, length: 0))
-            let last = source.lineRange(for: NSRange(location: end - 1, length: 0))
-            let openingRaw = source.substring(with: first)
-            guard let openInfo = CodeSyntaxHighlighter.parseOpeningFence(line: openingRaw) else { continue }
-            if openInfo.language?.lowercased() == "mermaid" { continue }
-            let bodyStart = NSMaxRange(first)
-            guard bodyStart <= source.length else { continue }
-            let closingRaw = source.substring(with: last)
-            let closeInfo = last.location >= bodyStart
-                ? CodeSyntaxHighlighter.parseClosingFence(line: closingRaw, fenceChar: openInfo.fenceChar, minCount: openInfo.fenceCount)
-                : nil
-            let bodyEnd = closeInfo != nil ? last.location : NSMaxRange(last)
-            guard bodyEnd > bodyStart else { continue }
-            let closingRange = closeInfo != nil ? last : NSRange(location: bodyEnd, length: 0)
-            let fullRange = closeInfo != nil ? NSUnionRange(first, last) : NSRange(location: first.location, length: bodyEnd - first.location)
-            let topLevel = openInfo.isTopLevel && (closeInfo?.isTopLevel == true)
-            result.append(CodeBlockDescriptor(
-                range: fullRange,
-                openingLine: first,
-                closingLine: closingRange,
-                bodyRange: NSRange(location: bodyStart, length: bodyEnd - bodyStart),
-                language: openInfo.language,
-                fenceChar: openInfo.fenceChar,
-                fenceCount: openInfo.fenceCount,
-                isFenced: true,
-                isTopLevel: topLevel
-            ))
+            var cursor = start
+            while cursor < end {
+                let first = source.lineRange(for: NSRange(location: cursor, length: 0))
+                let bodyStart = NSMaxRange(first)
+                guard bodyStart > cursor, bodyStart <= source.length else { break }
+                let openingRaw = source.substring(with: first)
+                guard let openInfo = CodeSyntaxHighlighter.parseOpeningFence(line: openingRaw) else {
+                    cursor = bodyStart
+                    continue
+                }
+                var closeLine: NSRange?
+                var closeInfo: CodeSyntaxHighlighter.ClosingFenceInfo?
+                var scan = bodyStart
+                while scan < end {
+                    let lineRange = source.lineRange(for: NSRange(location: scan, length: 0))
+                    let nextScan = NSMaxRange(lineRange)
+                    guard nextScan > scan else { break }
+                    let raw = source.substring(with: lineRange)
+                    if let matched = CodeSyntaxHighlighter.parseClosingFence(
+                        line: raw,
+                        fenceChar: openInfo.fenceChar,
+                        minCount: openInfo.fenceCount
+                    ) {
+                        closeLine = lineRange
+                        closeInfo = matched
+                        break
+                    }
+                    scan = nextScan
+                }
+                let blockEnd = closeLine.map(NSMaxRange) ?? end
+                cursor = blockEnd
+                if openInfo.language?.lowercased() == "mermaid" { continue }
+                let bodyEnd = closeLine?.location ?? min(end, source.length)
+                guard bodyEnd > bodyStart else { continue }
+                let closingRange = closeLine ?? NSRange(location: bodyEnd, length: 0)
+                let fullRange = closeLine.map { NSUnionRange(first, $0) }
+                    ?? NSRange(location: first.location, length: bodyEnd - first.location)
+                let topLevel = openInfo.isTopLevel && (closeInfo?.isTopLevel == true)
+                result.append(CodeBlockDescriptor(
+                    range: fullRange,
+                    openingLine: first,
+                    closingLine: closingRange,
+                    bodyRange: NSRange(location: bodyStart, length: bodyEnd - bodyStart),
+                    language: openInfo.language,
+                    fenceChar: openInfo.fenceChar,
+                    fenceCount: openInfo.fenceCount,
+                    isFenced: true,
+                    isTopLevel: topLevel
+                ))
+            }
         }
         result.sort { $0.bodyRange.location < $1.bodyRange.location }
         codeBlocks = result
@@ -1484,6 +1528,8 @@ final class SourceStyling {
         }
         if !view.representedPath.lowercased().hasSuffix(".mmd"),
            let block = codeBlock(overlapping: range),
+           block.isFenced,
+           !block.isEmptyPlaceholder,
            let fullText = view.textStorage?.string as NSString?,
            NSMaxRange(block.bodyRange) <= fullText.length {
             let overlap = NSIntersectionRange(range, block.bodyRange)
