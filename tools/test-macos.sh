@@ -9,9 +9,31 @@ test_cmd=(
   -Xlinker -framework -Xlinker CoreFoundation -Xlinker -framework -Xlinker CoreServices
   -Xlinker -framework -Xlinker Security -Xlinker -liconv --no-parallel
 )
-if [[ -t 1 ]]; then
-  "${test_cmd[@]}"
-else
-  # 非 TTY 管道下 swiftpm-testing 按块缓冲 stdout，通过 PTY 实时逐行刷出日志并保留真实退出码。
-  python3 -B -c 'import os, pty, sys; st = pty.spawn(sys.argv[1:]); sys.exit(os.waitstatus_to_exitcode(st) if os.WIFEXITED(st) else 128 + os.WTERMSIG(st))' "${test_cmd[@]}"
-fi
+# 始终通过 PTY 实时逐行刷出 swiftpm-testing 日志，同时校验真实完成汇总行，防止无头宿主退出码 0 提前静默截断测试。
+python3 -B - "${test_cmd[@]}" <<'PY'
+import os
+import pty
+import re
+import sys
+
+chunks = []
+
+
+def read_master(fd):
+    data = os.read(fd, 4096)
+    if data:
+        chunks.append(data)
+    return data
+
+
+status = pty.spawn(sys.argv[1:], read_master)
+code = os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
+if code != 0:
+    sys.exit(code)
+
+text = b"".join(chunks).decode("utf-8", errors="replace")
+plain = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+if not re.search(r"Test run with \d+ tests? in \d+ suites? passed", plain):
+    sys.stderr.write("ERROR: swift test exited 0 without a completed Swift Testing summary line\n")
+    sys.exit(1)
+PY

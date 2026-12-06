@@ -1776,6 +1776,9 @@ final class DiagramTextView: NSTextView {
     private(set) var formulaAccessibilityBuildCount = 0
     /// 嵌入卡片里的正文没有自己的滚动容器，不能借用宿主窗口的滚动几何。
     var isEmbedded = false
+    /// 测试环境禁用落入 NSTextView.mouseDown 模态追踪，避免无头宿主无硬件 mouseUp 时无限阻塞。
+    var suppressSuperMouseDownForTesting = false
+    var suppressedSuperMouseDownCountForTesting = 0
     var embeddedTerminalSelection: (() -> SendToTerminalSelection.Selection?)?
     private var hostScroll: DiagramScrollView? {
         guard !isEmbedded, let scroll = enclosingScrollView as? DiagramScrollView else { return nil }

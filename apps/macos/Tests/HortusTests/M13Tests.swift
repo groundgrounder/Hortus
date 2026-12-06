@@ -17,7 +17,12 @@ struct M13Tests {
             with: .leftMouseDown, location: point, modifierFlags: modifiers, timestamp: timestamp,
             windowNumber: window.windowNumber, context: nil, eventNumber: eventNumber, clickCount: 1, pressure: 1
         ))
+        let before = view.suppressedSuperMouseDownCountForTesting
+        view.suppressSuperMouseDownForTesting = true
+        defer { view.suppressSuperMouseDownForTesting = false }
         view.mouseDown(with: down)
+        #expect(view.suppressedSuperMouseDownCountForTesting == before,
+                "sendClick 未命中自定义拦截，已阻止落入 NSTextView.mouseDown 模态死等 (point=\(point))")
     }
 
     // MARK: - A1：只读→编辑锚点精准保位
@@ -1267,10 +1272,10 @@ struct M13Tests {
         f.layoutHost()
 
         // 1. 嵌套任务复选框点击（二级与三级）无回归，且不展开源码。
-        for (markerNeedle, expectedAfter) in [
+        for (clickIndex, (markerNeedle, expectedAfter)) in [
             ("- [ ] 二级任务", "  - [x] 二级任务"),
             ("- [x] 三级已完成任务", "    - [ ] 三级已完成任务"),
-        ] {
+        ].enumerated() {
             let cur = f.view.string as NSString
             let taskLoc = cur.range(of: markerNeedle).location
             try #require(taskLoc != NSNotFound)
@@ -1279,7 +1284,10 @@ struct M13Tests {
             let boxRect = f.view.firstRect(forCharacterRange: NSRange(location: taskLoc, length: 1), actualRange: nil)
             try #require(!boxRect.isEmpty)
             let winPt = f.window.convertPoint(fromScreen: CGPoint(x: boxRect.midX, y: boxRect.midY))
-            try sendClick(to: f.view, in: f.window, at: winPt, timestamp: 0, eventNumber: 1)
+            try sendClick(to: f.view, in: f.window, at: winPt, timestamp: Double(clickIndex) * 0.1, eventNumber: clickIndex + 1)
+            for _ in 0..<200 where f.coordinator.styling.pending {
+                try await Task.sleep(for: .milliseconds(5))
+            }
             f.layoutHost()
             #expect(f.view.string.contains(expectedAfter))
         }

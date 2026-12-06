@@ -88,6 +88,7 @@ struct M18Tests {
 
             readingView = DiagramTextView(diagramLayout: true)
             readingView.isReading = true
+            readingView.suppressSuperMouseDownForTesting = true
             readingView.isEditable = false
             readingView.isSelectable = true
             readingView.isRichText = true
@@ -909,6 +910,7 @@ struct M18Tests {
         let card = try #require(embedCard, "嵌入卡片应完成渲染")
         let innerReading = try #require(card.inspectionReadingView)
         let innerTextView = innerReading.inspectionTextView
+        innerTextView.suppressSuperMouseDownForTesting = true
 
         // 1. 顶栏打开按钮指向被嵌入笔记
         card.inspectionOpen()

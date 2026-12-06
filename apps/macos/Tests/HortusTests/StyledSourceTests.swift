@@ -108,7 +108,12 @@ struct StyledSourceTests {
         let point = f.window.convertPoint(fromScreen: CGPoint(x: rect.midX, y: rect.midY))
         let mouse = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0,
             windowNumber: f.window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-        f.view.mouseDown(with: mouse); #expect(f.view.string.hasPrefix("- [x]"))
+        let beforeMouseFallback = f.view.suppressedSuperMouseDownCountForTesting
+        f.view.suppressSuperMouseDownForTesting = true
+        f.view.mouseDown(with: mouse)
+        f.view.suppressSuperMouseDownForTesting = false
+        #expect(f.view.suppressedSuperMouseDownCountForTesting == beforeMouseFallback)
+        #expect(f.view.string.hasPrefix("- [x]"))
         for _ in 0..<300 {
             if !f.document.dirty { break }
             try await Task.sleep(for: .milliseconds(5))

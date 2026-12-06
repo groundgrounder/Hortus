@@ -54,7 +54,12 @@ struct LivePreviewTests {
             with: .leftMouseDown, location: point, modifierFlags: modifiers, timestamp: timestamp,
             windowNumber: window.windowNumber, context: nil, eventNumber: eventNumber, clickCount: 1, pressure: 1
         ))
+        let before = view.suppressedSuperMouseDownCountForTesting
+        view.suppressSuperMouseDownForTesting = true
+        defer { view.suppressSuperMouseDownForTesting = false }
         view.mouseDown(with: down)
+        #expect(view.suppressedSuperMouseDownCountForTesting == before,
+                "sendClick 未命中自定义拦截，已阻止落入 NSTextView.mouseDown 模态死等 (point=\(point))")
     }
 
     // MARK: - A1：按行实时预览投影与白名单完整度

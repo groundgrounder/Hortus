@@ -2,8 +2,8 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! L19a 专项回归测试（A2 真实 X11/XTest 指针传播链路 + 方向键进出 + 380ms 草稿保护，
-//! 以及 A4 中文 IME 预编辑生命周期、allocate 零 queue_resize 与覆盖层 Paint 零布局查询）。
+//! 指针事件隔离、方向键进出、草稿保护与中文输入法预编辑周期回归测试，
+//! 同时校验分配阶段零重排请求以及覆盖层绘制阶段零布局查询。
 
 use crate::core::Utf16Mapper;
 use crate::editor::completion::LinkCompletion;

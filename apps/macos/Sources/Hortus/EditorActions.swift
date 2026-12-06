@@ -167,19 +167,82 @@ final class EditorActions {
         return true
     }
     func clickTask(in view: DiagramTextView, event: NSEvent) -> Bool {
+        guard let window = view.window, let storage = view.textStorage else { return false }
         let point = view.convert(event.locationInWindow, from: nil)
-        let position = view.characterIndexForInsertion(at: point)
-        guard let (line, lineRange, match) = item(in: view, at: position), match.range(at: 4).location != NSNotFound else { return false }
-        let marker = line.substring(with: match.range(at: 2))
-        let isProjectedTask = view.shouldUseLivePreview(for: lineRange)
-            && (marker == "-" || marker == "*" || marker == "+")
-        let targetRange = isProjectedTask
-            ? NSRange(location: lineRange.location + match.range(at: 2).location, length: 1)
-            : NSRange(location: lineRange.location + match.range(at: 4).location, length: 3)
-        let rect = view.firstRect(forCharacterRange: targetRange, actualRange: nil)
-        guard let window = view.window, rect.insetBy(dx: -3, dy: -2).contains(window.convertPoint(toScreen: event.locationInWindow)) else { return false }
-        window.makeFirstResponder(view)
-        return toggleTask(in: view, at: position)
+        let screenPoint = window.convertPoint(toScreen: event.locationInWindow)
+        var candidates: [Int] = []
+        if let manager = view.textLayoutManager, let content = manager.textContentManager {
+            let local = CGPoint(x: point.x - view.textContainerInset.width, y: point.y - view.textContainerInset.height)
+            if let fragment = manager.textLayoutFragment(for: local)
+                ?? manager.textLayoutFragment(for: CGPoint(x: 5, y: local.y)),
+               let loc = fragment.textElement?.elementRange?.location {
+                let offset = content.offset(from: content.documentRange.location, to: loc)
+                if offset >= 0, offset <= storage.length {
+                    candidates.append(offset)
+                }
+            }
+        }
+        let insertion = view.characterIndexForInsertion(at: point)
+        if insertion != NSNotFound, insertion >= 0, insertion <= storage.length, !candidates.contains(insertion) {
+            candidates.append(insertion)
+        }
+        for position in candidates {
+            guard let (line, lineRange, match) = item(in: view, at: position),
+                  match.range(at: 4).location != NSNotFound else { continue }
+            let marker = line.substring(with: match.range(at: 2))
+            let isProjectedTask = view.shouldUseLivePreview(for: lineRange)
+                && (marker == "-" || marker == "*" || marker == "+")
+            let targetRange = isProjectedTask
+                ? NSRange(location: lineRange.location + match.range(at: 2).location, length: 1)
+                : NSRange(location: lineRange.location + match.range(at: 4).location, length: 3)
+            let rect = view.firstRect(forCharacterRange: targetRange, actualRange: nil)
+            let hitByScreen = !rect.isEmpty && rect.insetBy(dx: -3, dy: -2).contains(screenPoint)
+            let hitByLayout: Bool
+            if hitByScreen {
+                hitByLayout = true
+            } else if let layoutRect = taskGlyphViewRect(in: view, lineRange: lineRange, targetRange: targetRange) {
+                hitByLayout = layoutRect.insetBy(dx: -3, dy: -2).contains(point)
+            } else {
+                hitByLayout = false
+            }
+            guard hitByLayout else { continue }
+            window.makeFirstResponder(view)
+            return toggleTask(in: view, at: lineRange.location)
+        }
+        return false
+    }
+
+    private func taskGlyphViewRect(in view: DiagramTextView, lineRange: NSRange, targetRange: NSRange) -> CGRect? {
+        guard let manager = view.textLayoutManager,
+              let content = manager.textContentManager,
+              let startLoc = content.location(content.documentRange.location, offsetBy: lineRange.location) else {
+            return nil
+        }
+        manager.ensureLayout(for: NSTextRange(location: startLoc))
+        guard let fragment = manager.textLayoutFragment(for: startLoc) else { return nil }
+        let localStartInPara = targetRange.location - lineRange.location
+        let localEndInPara = NSMaxRange(targetRange) - lineRange.location
+        for lineFragment in fragment.textLineFragments {
+            let lineCharRange = lineFragment.characterRange
+            guard localStartInPara >= lineCharRange.location,
+                  localStartInPara < NSMaxRange(lineCharRange) else { continue }
+            let startInLine = localStartInPara - lineCharRange.location
+            let endInLine = min(localEndInPara - lineCharRange.location, lineFragment.attributedString.length)
+            guard startInLine >= 0, endInLine >= startInLine,
+                  endInLine <= lineFragment.attributedString.length else { continue }
+            let startX = lineFragment.locationForCharacter(at: startInLine).x
+            let endX = lineFragment.locationForCharacter(at: endInLine).x
+            let width = max(endX - startX, CGFloat(view.bodyFontSize) * 0.85)
+            let originX = view.textContainerInset.width
+                + fragment.layoutFragmentFrame.minX
+                + lineFragment.typographicBounds.minX
+                + startX
+            let originY = view.textContainerInset.height
+                + fragment.layoutFragmentFrame.minY
+                + lineFragment.typographicBounds.minY
+            return CGRect(x: originX, y: originY, width: width, height: lineFragment.typographicBounds.height)
+        }
+        return nil
     }
     private func replace(_ view: DiagramTextView, range: NSRange, text: String) {
         guard view.isEditable else { return }
@@ -311,6 +374,13 @@ extension DiagramTextView {
         monitor.cancel()
         findBarMonitor = nil
     }
+    private func forwardSuperMouseDown(_ event: NSEvent) {
+        if suppressSuperMouseDownForTesting {
+            suppressedSuperMouseDownCountForTesting += 1
+            return
+        }
+        super.mouseDown(with: event)
+    }
     override func mouseDown(with event: NSEvent) {
         if !isReading {
             editingCoordinator?.userDidInteract()
@@ -326,13 +396,13 @@ extension DiagramTextView {
                     }
                     return
                 }
-                super.mouseDown(with: event)
+                forwardSuperMouseDown(event)
                 return
             }
             if readingCoordinator?.clickKnowledge(event) == true || readingCoordinator?.clickTask(event) == true { return }
             if Self.isUnmodifiedDoubleClick(event),
                readingCoordinator?.handleDoubleClick(event) == true { return }
-            super.mouseDown(with: event)
+            forwardSuperMouseDown(event)
             return
         }
         if !isReading, openCollapsedTypography(at: event) { return }
@@ -342,7 +412,7 @@ extension DiagramTextView {
             onCommandLink(position)
             return
         }
-        if !editorActions.clickTask(in: self, event: event) { super.mouseDown(with: event) }
+        if !editorActions.clickTask(in: self, event: event) { forwardSuperMouseDown(event) }
     }
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event)
