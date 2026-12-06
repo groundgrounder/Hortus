@@ -450,6 +450,182 @@ mod tests {
         assert_eq!(resized.metrics.edge_crossings, 0);
     }
 
+    fn relayout_fixture(direction: &str, first_members: usize) -> Graph {
+        use std::fmt::Write;
+
+        let mut source = format!("flowchart {direction}\n");
+        for group in 1..=6 {
+            writeln!(source, "subgraph SG_{group} [Stage {group}]\ndirection LR").unwrap();
+            let members = if group == 1 { first_members } else { 3 };
+            for member in 1..=members {
+                writeln!(
+                    source,
+                    "N{group}_{member}[\"输入数据 Sample input<br/>输出结果 Stage result\"]"
+                )
+                .unwrap();
+                if member > 1 {
+                    writeln!(source, "N{group}_{} --> N{group}_{member}", member - 1).unwrap();
+                }
+            }
+            if group == 1 && members > 3 {
+                writeln!(source, "N1_1 --> N1_{members}").unwrap();
+            }
+            source.push_str("end\n");
+        }
+        source.push_str("SG_1 ~~~ SG_2 ~~~ SG_3 ~~~ SG_4 ~~~ SG_5 ~~~ SG_6\n");
+        graph(&source)
+    }
+
+    fn layout_fixture(graph: &Graph, width: f64, previous: Option<&GraphScene>) -> GraphScene {
+        layout_graph(
+            graph,
+            &LayoutOptions {
+                width,
+                previous: previous.map(|scene| scene.previous.clone()),
+                ..Default::default()
+            },
+            &mut crate::DeterministicMetrics,
+        )
+        .unwrap()
+    }
+
+    fn anchor_rect(scene: &GraphScene, id: &str) -> Rect {
+        scene
+            .previous
+            .nodes
+            .iter()
+            .find(|anchor| anchor.node_id == id)
+            .unwrap()
+            .rect
+    }
+
+    fn assert_relayout_bounds(scene: &GraphScene) {
+        assert_eq!(scene.metrics.node_overlaps, 0);
+        assert!(!scene.metrics.horizontal_overflow);
+        for anchor in &scene.previous.nodes {
+            let rect = anchor.rect;
+            assert!(
+                rect.x >= 0.0
+                    && rect.y >= 0.0
+                    && rect.x + rect.width <= scene.scene.width + 0.01
+                    && rect.y + rect.height <= scene.scene.height + 0.01,
+                "{} out of bounds: {rect:?}",
+                anchor.node_id
+            );
+        }
+    }
+
+    fn assert_compact_containers(scene: &GraphScene, initial: &GraphScene) {
+        let mut ids: Vec<_> = (1..=6).map(|i| format!("SG_{i}")).collect();
+        if scene.previous.direction == Direction::BottomToTop {
+            ids.reverse();
+        }
+        let gap = |scene: &GraphScene, pair: &[String]| {
+            let upper = anchor_rect(scene, &pair[0]);
+            let lower = anchor_rect(scene, &pair[1]);
+            lower.y - (upper.y + upper.height)
+        };
+        let top = anchor_rect(scene, &ids[0]).y;
+        let gaps: Vec<_> = ids.windows(2).map(|pair| gap(scene, pair)).collect();
+        println!(
+            "{:?} width={:.0} top={top:.2} gaps={gaps:?} height={:.2} initial_height={:.2}",
+            scene.previous.direction, scene.scene.width, scene.scene.height, initial.scene.height
+        );
+        assert!((top - outer_margin(scene.scene.width)).abs() <= 1.0);
+        for (pair, actual) in ids.windows(2).zip(gaps) {
+            assert!(
+                actual > 0.0 && actual <= RANK_GAP_DENSE + 1.0,
+                "{pair:?}: {actual}"
+            );
+            assert!((actual - gap(initial, pair)).abs() <= 1.0);
+        }
+        assert!((scene.scene.height - initial.scene.height).abs() <= 1.0);
+        assert_relayout_bounds(scene);
+    }
+
+    #[test]
+    fn relayout_wider_containers_compact_to_initial_spacing() {
+        let graph = relayout_fixture("TD", 6);
+        let narrow = layout_fixture(&graph, 480.0, None);
+        let initial = layout_fixture(&graph, 900.0, None);
+        assert!(anchor_rect(&narrow, "SG_1").height - anchor_rect(&initial, "SG_1").height > 100.0);
+        let wider = layout_fixture(&graph, 900.0, Some(&narrow));
+        assert_compact_containers(&wider, &initial);
+    }
+
+    #[test]
+    fn relayout_containers_keep_order_through_width_round_trip() {
+        for direction in ["TD", "BT"] {
+            let graph = relayout_fixture(direction, 6);
+            let narrow = layout_fixture(&graph, 460.0, None);
+            let wide = layout_fixture(&graph, 900.0, None);
+            let narrower = layout_fixture(&graph, 460.0, Some(&wide));
+            assert_compact_containers(&narrower, &narrow);
+            let widened = layout_fixture(&graph, 900.0, Some(&narrow));
+            let narrowed = layout_fixture(&graph, 460.0, Some(&widened));
+            assert_compact_containers(&narrowed, &narrow);
+            let widened_again = layout_fixture(&graph, 900.0, Some(&narrowed));
+            assert_compact_containers(&widened, &wide);
+            assert_compact_containers(&widened_again, &wide);
+        }
+    }
+
+    #[test]
+    fn relayout_same_width_container_height_edits_keep_order() {
+        let large_graph = relayout_fixture("TD", 10);
+        let small_graph = relayout_fixture("TD", 2);
+        let large = layout_fixture(&large_graph, 760.0, None);
+        let small = layout_fixture(&small_graph, 760.0, None);
+        assert!(anchor_rect(&large, "SG_1").height - anchor_rect(&small, "SG_1").height > 100.0);
+        assert_eq!(
+            anchor_rect(&large, "SG_2").height,
+            anchor_rect(&small, "SG_2").height
+        );
+        let shrunk = layout_fixture(&small_graph, 760.0, Some(&large));
+        assert_compact_containers(&shrunk, &small);
+        let grown = layout_fixture(&large_graph, 760.0, Some(&shrunk));
+        assert_compact_containers(&grown, &large);
+    }
+
+    #[test]
+    fn relayout_wider_horizontal_bands_follow_current_row_heights() {
+        let graph = graph(
+            "flowchart LR\nA[\"输入数据 校验结果 整理记录 提交报告 Sample input and output\"] \
+             --> B --> C --> D --> E[\"输入数据 校验结果 整理记录 提交报告 Sample input and output\"] \
+             --> F --> G --> H",
+        );
+        let narrow = layout_fixture(&graph, 480.0, None);
+        let initial = layout_fixture(&graph, 900.0, None);
+        let wider = layout_fixture(&graph, 900.0, Some(&narrow));
+        let upper = anchor_rect(&wider, "A");
+        let lower = anchor_rect(&wider, "E");
+        let gap = lower.y - (upper.y + upper.height);
+        println!(
+            "LR top={:.2} upper_height_before={:.2} upper_height_after={:.2} second_y_before={:.2} second_y_after={:.2} gap={gap:.2} crossings={}",
+            upper.y,
+            anchor_rect(&narrow, "A").height,
+            upper.height,
+            anchor_rect(&narrow, "E").y,
+            lower.y,
+            wider.metrics.edge_crossings
+        );
+        assert!(anchor_rect(&narrow, "A").height - upper.height > 1.0);
+        assert!((upper.y - outer_margin(wider.scene.width)).abs() <= 1.0);
+        assert!((gap - LR_BAND_GAP).abs() <= 1.0);
+        assert!(lower.y < anchor_rect(&narrow, "E").y - 1.0);
+        assert_eq!(wider.metrics.stability_reason, "retained_horizontal_bands");
+        assert_eq!(
+            groups(&wider.previous.nodes),
+            groups(&narrow.previous.nodes)
+        );
+        assert_eq!(
+            groups(&wider.previous.nodes),
+            groups(&initial.previous.nodes)
+        );
+        assert_eq!(wider.metrics.edge_crossings, 0);
+        assert_relayout_bounds(&wider);
+    }
+
     #[test]
     fn dense_dag_layout_has_no_crossing() {
         let graph = graph(include_str!(

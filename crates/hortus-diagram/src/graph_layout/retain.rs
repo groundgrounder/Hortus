@@ -15,7 +15,6 @@ pub(super) fn retain_positions(
         return (0, "direction_changed".into());
     }
     let width_changed = (previous.width - options.width).abs() > 0.25;
-    let width_initial = width_changed.then(|| (boxes.to_vec(), groups.to_vec()));
     let previous_index: HashMap<&str, usize> = previous
         .nodes
         .iter()
@@ -32,6 +31,23 @@ pub(super) fn retain_positions(
     ) {
         return (0, reason.into());
     }
+    if matches!(
+        graph.direction,
+        Direction::TopToBottom | Direction::BottomToTop
+    ) {
+        // 改宽或层高变化时，以当前初排的层距和拓扑顺序为准。
+        if width_changed {
+            return (0, "width_vertical_relayout".into());
+        }
+        if graph.nodes.iter().zip(boxes.iter()).any(|(node, boxed)| {
+            previous_index.get(node.id.as_str()).is_some_and(|old| {
+                (previous.nodes[*old].rect.height - boxed.rect.height).abs() > 1.0
+            })
+        }) {
+            return (0, "height_vertical_relayout".into());
+        }
+    }
+    let width_initial = width_changed.then(|| (boxes.to_vec(), groups.to_vec()));
     // 横向改宽按旧行带整体装箱，不能把单个溢出节点依次丢到行尾下方。
     if width_changed
         && matches!(
@@ -420,6 +436,7 @@ fn retain_horizontal_bands(
     previous_index: &HashMap<&str, usize>,
     width_initial: Option<&(Vec<BoxedNode>, Vec<usize>)>,
 ) -> (usize, String) {
+    let outer = outer_margin(options.width);
     let mut rows = BTreeMap::<usize, Vec<usize>>::new();
     for (i, node) in graph.nodes.iter().enumerate() {
         if let Some(old) = previous_index.get(node.id.as_str()) {
@@ -429,10 +446,10 @@ fn retain_horizontal_bands(
     let fits = rows.values().all(|row| {
         row.iter().map(|i| boxes[*i].rect.width).sum::<f64>()
             + 32.0 * row.len().saturating_sub(1) as f64
-            <= options.width - 2.0 * OUTER
+            <= options.width - 2.0 * outer
     });
     if fits {
-        let mut bottom = OUTER - 64.0;
+        let mut y = outer;
         for (group, mut row) in rows {
             let anchor = |i: usize| {
                 let index = previous_index
@@ -451,12 +468,8 @@ fn retain_horizontal_bands(
                 .iter()
                 .map(|i| anchor(*i).rect.x + anchor(*i).rect.width)
                 .fold(0.0, f64::max);
-            let mut x = ((left + right - total) / 2.0).clamp(OUTER, options.width - OUTER - total);
-            let y = row
-                .iter()
-                .map(|i| anchor(*i).rect.y)
-                .fold(f64::INFINITY, f64::min)
-                .max(bottom + 64.0);
+            let mut x = ((left + right - total) / 2.0).clamp(outer, options.width - outer - total);
+            let mut bottom = y;
             for i in row {
                 boxes[i].rect.x = x;
                 boxes[i].rect.y = y;
@@ -464,6 +477,7 @@ fn retain_horizontal_bands(
                 x += boxes[i].rect.width + 32.0;
                 bottom = bottom.max(y + boxes[i].rect.height);
             }
+            y = bottom + LR_BAND_GAP;
         }
         if let Some((initial_boxes, initial_groups)) = width_initial {
             let initial_bands = vertical_bands(
