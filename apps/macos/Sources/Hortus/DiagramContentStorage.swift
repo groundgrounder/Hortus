@@ -19,6 +19,8 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
             guard let view = editor, let styling = view.sourceStyling, let storage = textStorage,
                   !styling.runs.isEmpty, NSMaxRange(range) <= storage.length else { return nil }
             let documentText = storage.string as NSString
+            let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            let increasedContrast = view.increasedContrast
             let styled = styling.paragraph(storage.attributedSubstring(from: range), range: range, in: view)
             let useLivePreview = view.shouldUseLivePreview(for: range)
             let inlineMathAttachments = useLivePreview ? view.editingInlineMathAttachments(in: range) : []
@@ -31,7 +33,9 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
                     fontSize: view.bodyFontSize,
                     documentText: documentText,
                     skipInlineRanges: inlineMathRanges,
-                    footnotes: view.editingTypography.footnotes
+                    footnotes: view.editingTypography.footnotes,
+                    dark: dark,
+                    increasedContrast: increasedContrast
                 )
                 : styled
             let withMath = useLivePreview && !inlineMathAttachments.isEmpty
@@ -45,7 +49,11 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
                 isMmd: view.representedPath.lowercased().hasSuffix(".mmd"),
                 fontSize: view.bodyFontSize,
                 availableWidth: view.layoutContentWidth,
-                documentText: documentText
+                documentText: documentText,
+                isLivePreview: useLivePreview,
+                sourceMode: view.sourceMode,
+                dark: dark,
+                increasedContrast: increasedContrast
             )
             let hidden = inlineMedia.map { NSIntersectionRange($0, range) }.filter { $0.length > 0 }
             guard !hidden.isEmpty else { return NSTextParagraph(attributedString: laidOut) }

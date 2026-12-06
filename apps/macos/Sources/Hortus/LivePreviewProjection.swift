@@ -170,7 +170,9 @@ enum LivePreviewProjection {
         fontSize: Double,
         documentText: NSString? = nil,
         skipInlineRanges: [NSRange] = [],
-        footnotes: [Int: EditingTypography.Footnote] = [:]
+        footnotes: [Int: EditingTypography.Footnote] = [:],
+        dark: Bool = false,
+        increasedContrast: Bool = false
     ) -> NSAttributedString {
         let totalLength = source.length
         guard totalLength > 0 else { return source }
@@ -238,6 +240,7 @@ enum LivePreviewProjection {
         }
 
         // 0. 水平分隔线（SourceStyleMask.rule）：隐藏源码字符，保留正文行高，由 NoteLayoutFragment 绘制细线。
+        var resolvedCalloutKind: CalloutKind = .note
         var hasRule = false
         for index in 0..<contentLength where SourceStyleMask(rawValue: masks[index]).contains(.rule) {
             actions[index] = .hide
@@ -281,6 +284,8 @@ enum LivePreviewProjection {
                 }
                 if end > cursor + 2 && chars[end - 1] == 0x5D {
                     calloutHandled = true
+                    let rawType = String(utf16CodeUnits: Array(chars[(cursor + 2)..<(end - 1)]), count: (end - 1) - (cursor + 2))
+                    resolvedCalloutKind = CalloutKind.from(rawType: rawType)
                     var titleStart = end
                     while titleStart < contentLength && (chars[titleStart] == 0x20 || chars[titleStart] == 0x09) {
                         titleStart += 1
@@ -300,7 +305,6 @@ enum LivePreviewProjection {
                         cursor = titleStart
                     } else {
                         // 无自定义标题：在原 `[!type]` 等长范围内展示首字母大写的清洁类型名。
-                        let rawType = String(utf16CodeUnits: Array(chars[(cursor + 2)..<(end - 1)]), count: (end - 1) - (cursor + 2))
                         let displayTitle = MacTextUtilities.formatCalloutTitle(rawType)
                         let units = Array(displayTitle.utf16)
                         let slotLength = end - cursor
@@ -489,7 +493,10 @@ enum LivePreviewProjection {
             chars: chars,
             actions: actions,
             styling: styling,
-            fontSize: fontSize
+            fontSize: fontSize,
+            calloutKind: resolvedCalloutKind,
+            dark: dark,
+            increasedContrast: increasedContrast
         )
     }
 
@@ -707,10 +714,18 @@ enum LivePreviewProjection {
         chars: [UTF16.CodeUnit],
         actions: [CharAction],
         styling: SourceStyling,
-        fontSize: Double
+        fontSize: Double,
+        calloutKind: CalloutKind,
+        dark: Bool,
+        increasedContrast: Bool
     ) -> NSAttributedString {
         let projected = NSMutableAttributedString(attributedString: source)
-        let calloutAttributes = MacTypography.calloutTitleAttributes(fontSize: fontSize)
+        let calloutAttributes = MacTypography.calloutTitleAttributes(
+            fontSize: fontSize,
+            kind: calloutKind,
+            dark: dark,
+            increasedContrast: increasedContrast
+        )
         var index = 0
         while index < actions.count {
             switch actions[index] {
@@ -725,9 +740,10 @@ enum LivePreviewProjection {
                 let runRange = NSRange(location: runStart, length: index - runStart)
                 let replacement = String(repeating: "\u{2060}", count: runRange.length)
                 projected.replaceCharacters(in: runRange, with: replacement)
-                // 保留字体与段落样式确保行高不坍缩，仅清除前景色、背景色和删除线。
+                // 保留字体与段落样式确保行高不坍缩，仅清除前景色、背景色、微胶囊与删除线。
                 projected.addAttribute(.foregroundColor, value: NSColor.clear, range: runRange)
                 projected.removeAttribute(.backgroundColor, range: runRange)
+                projected.removeAttribute(.inlinePill, range: runRange)
                 projected.removeAttribute(.strikethroughStyle, range: runRange)
                 projected.removeAttribute(.underlineStyle, range: runRange)
             case .replace(let unit, let mask):

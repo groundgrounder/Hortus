@@ -103,8 +103,18 @@ enum MacTypography {
         return ceil(font.ascender - font.descender + font.leading) + codeBlockPadding(fontSize: fontSize)
     }
 
-    static func calloutTitleAttributes(fontSize: Double) -> [NSAttributedString.Key: Any] {
-        [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold), .foregroundColor: NSColor.controlAccentColor]
+    static func calloutTitleAttributes(
+        fontSize: Double,
+        kind: CalloutKind = .note,
+        dark: Bool = false,
+        increasedContrast: Bool = false
+    ) -> [NSAttributedString.Key: Any] {
+        _ = (dark, increasedContrast)
+        return [
+            .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
+            .foregroundColor: CalloutTheme.dynamicTitleColor(for: kind),
+            .calloutTitleKind: kind.rawValue,
+        ]
     }
 
     /// 列表统一块级左缩进（15 pt 时 17 pt），相对正文形成清晰块级层次。
@@ -459,7 +469,7 @@ enum MacTypography {
         return NSRange(location: start, length: listEnd - start)
     }
 
-    /// 为最终显示段落补齐列表分级缩进、无序层级符号（阅读态等长替换）、悬挂对齐以及空行段距收口。
+    /// 为最终显示段落补齐列表分级缩进、无序层级符号（阅读态等长替换）、悬挂对齐、任务复选框矢量展示、Callout 标题图标留白以及空行段距收口。
     @MainActor
     static func applyParagraphLayout(
         to source: NSAttributedString,
@@ -469,7 +479,11 @@ enum MacTypography {
         isMmd: Bool,
         fontSize: Double,
         availableWidth: CGFloat,
-        documentText: NSString? = nil
+        documentText: NSString? = nil,
+        isLivePreview: Bool = true,
+        sourceMode: Bool = false,
+        dark: Bool = false,
+        increasedContrast: Bool = false
     ) -> NSAttributedString {
         guard !isMmd, source.length > 0 else { return source }
         let raw = source.string as NSString
@@ -498,9 +512,13 @@ enum MacTypography {
         let isFirstParagraph = range.location == 0
         let styleMask = SourceStyleMask(rawValue: paragraphMask)
         let headingLevel = styleMask.headingLevel
-        let isQuote = styleMask.containsAny(.quoteOrCallout)
+        let calloutDescriptor = sourceMode ? nil : (styling.calloutDescriptor(at: range.location) ?? styling.calloutDescriptor(overlapping: contentDocRange))
+        let inCallout = calloutDescriptor != nil || (!sourceMode && styleMask.contains(.callout))
+        let isQuote = styleMask.containsAny(.quoteOrCallout) || inCallout
         let quoteLeftIndent = isQuote ? quoteIndent(fontSize: fontSize) : 0
+        let calloutTailIndent: CGFloat = inCallout ? -12 : 0
         if !styleMask.containsAny([.codeBlock, .frontmatter, .callout]),
+           !inCallout,
            raw.character(at: 0) == 0x2060 || isQuote,
            let documentText, NSMaxRange(range) <= documentText.length {
             let rawLine = documentText.substring(with: range)
@@ -524,6 +542,7 @@ enum MacTypography {
             if isQuote {
                 mutable.firstLineHeadIndent = quoteLeftIndent
                 mutable.headIndent = quoteLeftIndent
+                if calloutTailIndent < 0 { mutable.tailIndent = calloutTailIndent }
             }
             updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
             return updated
@@ -543,7 +562,9 @@ enum MacTypography {
                 mutable.firstLineHeadIndent = indent
                 mutable.headIndent = indent
                 if isFencedCard {
-                    mutable.tailIndent = -10
+                    mutable.tailIndent = inCallout ? -20 : -10
+                } else if calloutTailIndent < 0 {
+                    mutable.tailIndent = calloutTailIndent
                 }
                 updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
                 return updated
@@ -585,6 +606,31 @@ enum MacTypography {
                         in: NSRange(location: info.markerIndex, length: 1),
                         with: String(utf16CodeUnits: [desiredBullet], count: 1)
                     )
+                }
+            }
+
+            // 阅读态与编辑态非活动行任务列表：隐藏原生锯齿 `☐`/`☑`，标记矢量圆角框绘制，并对已完成任务正文轻度柔化。
+            let markerUnit = chars[info.markerIndex]
+            if (isReading || isLivePreview) && !sourceMode && (markerUnit == uncheckedBox || markerUnit == checkedBox) {
+                let isChecked = markerUnit == checkedBox
+                let boxRange = NSRange(location: info.markerIndex, length: 1)
+                updated.addAttribute(.foregroundColor, value: NSColor.clear, range: boxRange)
+                updated.addAttribute(.vectorTaskCheckbox, value: isChecked, range: boxRange)
+                if isChecked && info.prefixEnd < contentLength {
+                    let completedColor = TaskCheckboxTheme.dynamicCompletedTextColor
+                    let bodyRange = NSRange(location: info.prefixEnd, length: contentLength - info.prefixEnd)
+                    updated.enumerateAttributes(in: bodyRange, options: []) { attrs, subrange, _ in
+                        if let fg = attrs[.foregroundColor] as? NSColor, fg == NSColor.clear {
+                            return
+                        }
+                        if let rawMask = attrs[.sourceStyle] as? UInt32 {
+                            let m = SourceStyleMask(rawValue: rawMask)
+                            if m.containsAny([.link, .wiki, .tag]) {
+                                return
+                            }
+                        }
+                        updated.addAttribute(.foregroundColor, value: completedColor, range: subrange)
+                    }
                 }
             }
 
@@ -646,6 +692,7 @@ enum MacTypography {
 
             mutable.firstLineHeadIndent = firstLineHeadIndent
             mutable.headIndent = headIndent
+            if calloutTailIndent < 0 { mutable.tailIndent = calloutTailIndent }
             if isFirstParagraph { mutable.paragraphSpacingBefore = 0 }
             mutable.paragraphSpacing = listParagraphSpacing(fontSize: fontSize)
             updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
@@ -654,10 +701,25 @@ enum MacTypography {
         }
 
         if isQuote {
+            var isCalloutTitleLine = inCallout && !sourceMode && (
+                calloutDescriptor.map { NSIntersectionRange(range, $0.titleLine).length > 0 } ?? false
+            )
+            if !isCalloutTitleLine && inCallout && !sourceMode && (isReading || isLivePreview) {
+                source.enumerateAttribute(.calloutTitleKind, in: NSRange(location: 0, length: contentLength), options: []) { value, _, stop in
+                    if value != nil {
+                        isCalloutTitleLine = true
+                        stop.pointee = true
+                    }
+                }
+            }
+            let effectiveLeftIndent = isCalloutTitleLine
+                ? quoteLeftIndent + CalloutTheme.titleIconReservedWidth(fontSize: fontSize)
+                : quoteLeftIndent
             let updated = NSMutableAttributedString(attributedString: source)
             let mutable = (baseStyle.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
-            mutable.firstLineHeadIndent = quoteLeftIndent
-            mutable.headIndent = quoteLeftIndent
+            mutable.firstLineHeadIndent = effectiveLeftIndent
+            mutable.headIndent = effectiveLeftIndent
+            if calloutTailIndent < 0 { mutable.tailIndent = calloutTailIndent }
             if isFirstParagraph { mutable.paragraphSpacingBefore = 0 }
             updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
             return updated
@@ -880,9 +942,11 @@ final class SourceStyling {
     private var openedAt = 0.0
     private(set) var runs: [SourceStyleRun] = []
     private(set) var codeBlocks: [CodeBlockDescriptor] = []
+    private(set) var calloutBlocks: [CalloutBlockDescriptor] = []
     private let syntaxCache = CodeSyntaxCache()
     private var attributes: [UInt32: [NSAttributedString.Key: Any]] = [:]
     private var fontSize = 0.0
+    private var dark = false
     private var contrast = false
     private(set) var isReading = false
     private var typographyRevision: UInt64?
@@ -907,7 +971,7 @@ final class SourceStyling {
         generation += 1; task?.cancel(); task = nil
         typographyRevision = nil; unresolved = []
         cachedFootnoteSpans = nil; cachedFootnoteMappings = []
-        runs = []; codeBlocks = []; syntaxCache.clear()
+        runs = []; codeBlocks = []; calloutBlocks = []; syntaxCache.clear()
         revision = .max; force = true; requiresFullInvalidation = true; again = false; pending = false
         openedAt = ProcessInfo.processInfo.systemUptime
         openMilliseconds = 0
@@ -923,6 +987,83 @@ final class SourceStyling {
 
     func installReadingCodeBlocks(_ blocks: [CodeBlockDescriptor]) {
         codeBlocks = blocks
+    }
+
+    func installReadingCallouts(_ blocks: [CalloutBlockDescriptor]) {
+        calloutBlocks = blocks.sorted { $0.range.location < $1.range.location }
+    }
+
+    func calloutDescriptor(at offset: Int) -> CalloutBlockDescriptor? {
+        guard !calloutBlocks.isEmpty, offset >= 0 else { return nil }
+        var lower = 0, upper = calloutBlocks.count
+        while lower < upper {
+            let mid = (lower + upper) / 2
+            if NSMaxRange(calloutBlocks[mid].range) <= offset { lower = mid + 1 }
+            else { upper = mid }
+        }
+        guard lower < calloutBlocks.count, NSLocationInRange(offset, calloutBlocks[lower].range) else { return nil }
+        return calloutBlocks[lower]
+    }
+
+    func calloutDescriptor(overlapping range: NSRange) -> CalloutBlockDescriptor? {
+        guard range.length > 0, !calloutBlocks.isEmpty else { return nil }
+        var lower = 0, upper = calloutBlocks.count
+        while lower < upper {
+            let mid = (lower + upper) / 2
+            if NSMaxRange(calloutBlocks[mid].range) <= range.location { lower = mid + 1 }
+            else { upper = mid }
+        }
+        guard lower < calloutBlocks.count, NSIntersectionRange(range, calloutBlocks[lower].range).length > 0 else { return nil }
+        return calloutBlocks[lower]
+    }
+
+    func rebuildEditingCallouts(in source: NSString) {
+        guard source.length > 0 else { calloutBlocks = []; return }
+        var result: [CalloutBlockDescriptor] = []
+        var visitedLineStarts: Set<Int> = []
+        let emptyQuoteProbe: SourceStyleMask = [.marker, .quote, .codeBlock]
+
+        func lineMask(at range: NSRange) -> SourceStyleMask {
+            var mask = SourceStyleMask()
+            overlapping(range) { run, _ in mask.formUnion(SourceStyleMask(rawValue: run.mask)) }
+            if mask.intersection(emptyQuoteProbe) == .marker {
+                let raw = source.substring(with: range)
+                if MacTextUtilities.isEmptyQuoteLine(raw) { mask.insert(.quote) }
+            }
+            return mask
+        }
+
+        for run in runs {
+            guard SourceStyleMask(rawValue: run.mask).contains(.callout) else { continue }
+            let pos = Int(run.start)
+            guard pos >= 0, pos < source.length else { continue }
+            let titleLine = source.lineRange(for: NSRange(location: pos, length: 0))
+            guard visitedLineStarts.insert(titleLine.location).inserted else { continue }
+            let rawTitle = source.substring(with: titleLine)
+            guard let rawType = CalloutKind.extractRawType(from: rawTitle) else { continue }
+            let kind = CalloutKind.from(rawType: rawType)
+            var blockEnd = NSMaxRange(titleLine)
+            while blockEnd < source.length {
+                let nextLine = source.lineRange(for: NSRange(location: blockEnd, length: 0))
+                guard NSMaxRange(nextLine) > blockEnd else { break }
+                let nextMask = lineMask(at: nextLine)
+                if nextMask.contains(.callout) {
+                    let nextRaw = source.substring(with: nextLine)
+                    if CalloutKind.extractRawType(from: nextRaw) != nil {
+                        break
+                    }
+                }
+                guard nextMask.containsAny(.quoteOrCallout) else { break }
+                blockEnd = NSMaxRange(nextLine)
+            }
+            result.append(CalloutBlockDescriptor(
+                range: NSRange(location: titleLine.location, length: blockEnd - titleLine.location),
+                titleLine: titleLine,
+                kind: kind
+            ))
+        }
+        result.sort { $0.range.location < $1.range.location }
+        calloutBlocks = result
     }
 
     func codeBlock(containing offset: Int) -> CodeBlockDescriptor? {
@@ -1030,9 +1171,10 @@ final class SourceStyling {
     }
     func schedule(view: DiagramTextView, document: NoteDocument?, size: Double, force: Bool = false) {
         guard let document, !view.compositionActive else { return }
+        let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let contrast = view.increasedContrast
-        if fontSize != size || self.contrast != contrast || isReading != view.isReading {
-            fontSize = size; self.contrast = contrast; isReading = view.isReading; attributes = [:]; self.force = true
+        if fontSize != size || self.dark != dark || self.contrast != contrast || isReading != view.isReading {
+            fontSize = size; self.dark = dark; self.contrast = contrast; isReading = view.isReading; attributes = [:]; self.force = true
             requiresFullInvalidation = true
         }
         if force { requiresFullInvalidation = true }
@@ -1345,6 +1487,25 @@ final class SourceStyling {
             }
             return nil
         }
+        calloutBlocks = calloutBlocks.compactMap { block in
+            if NSMaxRange(range) <= block.range.location {
+                return CalloutBlockDescriptor(
+                    range: NSRange(location: block.range.location + delta, length: block.range.length),
+                    titleLine: NSRange(location: block.titleLine.location + delta, length: block.titleLine.length),
+                    kind: block.kind
+                )
+            }
+            if range.location >= NSMaxRange(block.range) { return block }
+            if range.location >= NSMaxRange(block.titleLine) && NSMaxRange(range) <= NSMaxRange(block.range) {
+                let newLen = max(block.titleLine.length, block.range.length + delta)
+                return CalloutBlockDescriptor(
+                    range: NSRange(location: block.range.location, length: newLen),
+                    titleLine: block.titleLine,
+                    kind: block.kind
+                )
+            }
+            return nil
+        }
         let end = NSMaxRange(range)
         for index in firstRun(endingAfter: UInt64(range.location))..<runs.count {
             var run = runs[index]
@@ -1392,6 +1553,11 @@ final class SourceStyling {
                 || patch.contains(where: { SourceStyleMask(rawValue: $0.mask).contains(.fencedCode) })
             if mayHaveFenced {
                 rebuildEditingCodeBlocks(in: storage.string as NSString)
+            }
+            let mayHaveCallout = !calloutBlocks.isEmpty
+                || patch.contains(where: { SourceStyleMask(rawValue: $0.mask).contains(.callout) })
+            if mayHaveCallout {
+                rebuildEditingCallouts(in: storage.string as NSString)
             }
         }
         // 原始存储只保留统一的正文属性；语义样式在等长的显示段落中生成。
@@ -1501,7 +1667,11 @@ final class SourceStyling {
         let marked = view.compositionActive ? view.markedRange() : NSRange(location: NSNotFound, length: 0)
         // setMarkedText 调用原生实现前，组合范围尚未建立，此时完整保留原生属性。
         if view.compositionActive && marked.location == NSNotFound { return result }
-        let codeMask: UInt32 = view.representedPath.lowercased().hasSuffix(".mmd") ? SourceStyleMask.codeBlock.rawValue : 0
+        let isMmd = view.representedPath.lowercased().hasSuffix(".mmd")
+        let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let hc = view.increasedContrast
+        let useInlinePills = !isMmd && !view.sourceMode && (view.isReading || view.shouldUseLivePreview(for: range))
+        let codeMask: UInt32 = isMmd ? SourceStyleMask.codeBlock.rawValue : 0
         func apply(_ attributes: [NSAttributedString.Key: Any], _ target: NSRange) {
             let blocked = marked.location == NSNotFound ? NSRange(location: 0, length: 0) : NSIntersectionRange(marked, target)
             if blocked.length == 0 { result.setAttributes(attributes, range: NSRange(location: target.location - range.location, length: target.length)) }
@@ -1510,10 +1680,48 @@ final class SourceStyling {
                 if NSMaxRange(target) > NSMaxRange(blocked) { result.setAttributes(attributes, range: NSRange(location: NSMaxRange(blocked) - range.location, length: NSMaxRange(target) - NSMaxRange(blocked))) }
             }
         }
+        func styledAttributes(for maskValue: UInt32, at location: Int) -> [NSAttributedString.Key: Any] {
+            var attrs = style(maskValue)
+            let m = SourceStyleMask(rawValue: maskValue)
+            if m.contains(.calloutTitle) && !view.sourceMode {
+                let kind = calloutDescriptor(at: location)?.kind ?? .note
+                attrs.merge(MacTypography.calloutTitleAttributes(fontSize: fontSize, kind: kind, dark: dark, increasedContrast: hc)) { _, title in title }
+            }
+            if useInlinePills && !m.containsAny([.codeBlock, .fencedCode, .marker]) {
+                var pillMask = InlinePillMask()
+                if m.contains(.inlineCode) { pillMask.insert(.inlineCode) }
+                if m.contains(.tag) {
+                    pillMask.insert(.tag)
+                    attrs[.foregroundColor] = InlinePillTheme.dynamicTagTextColor
+                }
+                if m.contains(.highlight) { pillMask.insert(.highlight) }
+                if !pillMask.isEmpty {
+                    attrs.removeValue(forKey: .backgroundColor)
+                    attrs[.inlinePill] = pillMask.rawValue
+                }
+            }
+            return attrs
+        }
         apply(style(codeMask), range)
+        let paraNS = result.string as NSString
         overlapping(range) { run, intersection in
-            apply(style(run.mask | codeMask), intersection)
-            guard SourceStyleMask(rawValue: run.mask).contains(.wiki) else { return }
+            apply(styledAttributes(for: run.mask | codeMask, at: intersection.location), intersection)
+            let runStyle = SourceStyleMask(rawValue: run.mask)
+            if useInlinePills && runStyle.contains(.tag) && !runStyle.containsAny([.codeBlock, .fencedCode, .marker]) {
+                let localStart = intersection.location - range.location
+                if localStart > 0 && paraNS.character(at: localStart - 1) == 0x23 {
+                    let hashDocPos = intersection.location - 1
+                    let hashRange = NSRange(location: hashDocPos, length: 1)
+                    let hashBlocked = marked.location == NSNotFound ? NSRange(location: 0, length: 0) : NSIntersectionRange(marked, hashRange)
+                    if hashBlocked.length == 0 {
+                        let localHash = NSRange(location: localStart - 1, length: 1)
+                        result.removeAttribute(.backgroundColor, range: localHash)
+                        result.addAttribute(.inlinePill, value: InlinePillMask.tag.rawValue, range: localHash)
+                        result.addAttribute(.foregroundColor, value: InlinePillTheme.dynamicTagTextColor, range: localHash)
+                    }
+                }
+            }
+            guard runStyle.contains(.wiki) else { return }
             var lower = 0, upper = unresolved.count
             while lower < upper {
                 let midpoint = (lower + upper) / 2
@@ -1523,10 +1731,11 @@ final class SourceStyling {
             for index in lower..<unresolved.count {
                 let missing = unresolved[index]
                 if missing.location >= NSMaxRange(intersection) { break }
-                apply(style(run.mask | codeMask | SourceStyleMask.unresolved.rawValue), NSIntersectionRange(missing, intersection))
+                let missingTarget = NSIntersectionRange(missing, intersection)
+                apply(styledAttributes(for: run.mask | codeMask | SourceStyleMask.unresolved.rawValue, at: missingTarget.location), missingTarget)
             }
         }
-        if !view.representedPath.lowercased().hasSuffix(".mmd"),
+        if !isMmd,
            let block = codeBlock(overlapping: range),
            block.isFenced,
            !block.isEmptyPlaceholder,
@@ -1534,11 +1743,24 @@ final class SourceStyling {
            NSMaxRange(block.bodyRange) <= fullText.length {
             let overlap = NSIntersectionRange(range, block.bodyRange)
             if overlap.length > 0 {
+                let baseCodeColor = CodeSyntaxPalette.dynamicBaseTextColor
+                let baseBlocked = marked.location == NSNotFound ? NSRange(location: 0, length: 0) : NSIntersectionRange(marked, overlap)
+                if baseBlocked.length == 0 {
+                    result.addAttribute(.foregroundColor, value: baseCodeColor,
+                                        range: NSRange(location: overlap.location - range.location, length: overlap.length))
+                } else {
+                    if overlap.location < baseBlocked.location {
+                        result.addAttribute(.foregroundColor, value: baseCodeColor,
+                                            range: NSRange(location: overlap.location - range.location, length: baseBlocked.location - overlap.location))
+                    }
+                    if NSMaxRange(overlap) > NSMaxRange(baseBlocked) {
+                        result.addAttribute(.foregroundColor, value: baseCodeColor,
+                                            range: NSRange(location: NSMaxRange(baseBlocked) - range.location, length: NSMaxRange(overlap) - NSMaxRange(baseBlocked)))
+                    }
+                }
                 let body = fullText.substring(with: block.bodyRange)
                 let spans = syntaxCache.spans(for: body, language: block.language)
                 if !spans.isEmpty {
-                    let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-                    let hc = view.increasedContrast
                     let localStart = overlap.location - block.bodyRange.location
                     let localEnd = localStart + overlap.length
                     var low = 0, high = spans.count
@@ -1553,7 +1775,7 @@ final class SourceStyling {
                         let docSpan = NSRange(location: block.bodyRange.location + span.range.location, length: span.range.length)
                         let target = NSIntersectionRange(docSpan, overlap)
                         guard target.length > 0 else { continue }
-                        let color = CodeSyntaxPalette.color(for: span.kind, dark: dark, increasedContrast: hc)
+                        let color = CodeSyntaxPalette.dynamicColor(for: span.kind)
                         let blocked = marked.location == NSNotFound ? NSRange(location: 0, length: 0) : NSIntersectionRange(marked, target)
                         if blocked.length == 0 {
                             result.addAttribute(.foregroundColor, value: color,

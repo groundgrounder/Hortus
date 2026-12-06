@@ -596,6 +596,7 @@ struct ReadingText: NSViewRepresentable {
             let sourceText = source as NSString
             let nextNSString = next.text as NSString
             var calloutTitles: [Int: [Range<Int>]] = [:]
+            var calloutTitleKinds: [Int: [(rawRange: Range<Int>, kind: CalloutKind)]] = [:]
             for (index, block) in next.blocks.enumerated() {
                 let originalLength = Int(block.displayLength)
                 let displayStart = Int(block.displayStart) + displayShift
@@ -663,8 +664,18 @@ struct ReadingText: NSViewRepresentable {
                                 removedLocal.append(contentsOf: (local + Int(run.length) - 2)..<(title - Int(block.displayStart)))
                             }
                             let titleStart = custom ? title : start
+                            let type = String(prefix.dropLast(2))
+                            let calloutKind: CalloutKind = {
+                                let srcStart = Int(block.sourceStart + run.sourceStart)
+                                if srcStart >= 0 && srcStart < sourceText.length {
+                                    let srcLine = sourceText.substring(with: sourceText.lineRange(for: NSRange(location: srcStart, length: 0)))
+                                    if let extracted = CalloutKind.extractRawType(from: srcLine) {
+                                        return CalloutKind.from(rawType: extracted)
+                                    }
+                                }
+                                return CalloutKind.from(rawType: type)
+                            }()
                             if !custom {
-                                let type = String(prefix.dropLast(2))
                                 let formatted = MacTextUtilities.formatCalloutTitle(type)
                                 if formatted.utf16.count == type.utf16.count && formatted != type {
                                     let mutable: NSMutableString
@@ -673,7 +684,9 @@ struct ReadingText: NSViewRepresentable {
                                     mutable.replaceCharacters(in: NSRange(location: displayStart + local, length: formatted.utf16.count), with: formatted)
                                 }
                             }
-                            calloutTitles[index, default: []].append((titleStart - Int(block.displayStart))..<(lineEnd - Int(block.displayStart)))
+                            let titleRange = (titleStart - Int(block.displayStart))..<(lineEnd - Int(block.displayStart))
+                            calloutTitles[index, default: []].append(titleRange)
+                            calloutTitleKinds[index, default: []].append((rawRange: titleRange, kind: calloutKind))
                         } else if run.length == 3, nextNSString.character(at: start) == 0x0A,
                                   nextNSString.character(at: start + 1) == 0xFFFC, nextNSString.character(at: start + 2) == 0x0A {
                             let sourceRange = NSRange(location: Int(block.sourceStart + run.sourceStart), length: Int(run.sourceLength))
@@ -822,6 +835,49 @@ struct ReadingText: NSViewRepresentable {
                 }
             }
             styling.installReading(runs, size: input.fontSize)
+            let readingCallouts: [CalloutBlockDescriptor] = {
+                guard !calloutTitleKinds.isEmpty else { return [] }
+                let dispNS = displayedText as NSString
+                var titleAnchors: [(titleLine: NSRange, kind: CalloutKind)] = []
+                for (index, entries) in calloutTitleKinds {
+                    guard index < nextRanges.count else { continue }
+                    let blockDisplayStart = nextRanges[index].location
+                    let omitted = nextOmittedOffsets[index] ?? []
+                    let placeholders = nextInsertedPlaceholders[index] ?? []
+                    for entry in entries {
+                        let rawStart = entry.rawRange.lowerBound
+                        let removedBefore = omitted.filter { $0 < rawStart }.count
+                        let addedBefore = placeholders.filter { $0.rawLocal <= rawStart }.reduce(0) { $0 + $1.length }
+                        let projStart = blockDisplayStart + rawStart - removedBefore + addedBefore + (rawStart > 0 ? labelDeltas[index] : 0)
+                        guard projStart >= 0, projStart < dispNS.length else { continue }
+                        let titleLine = dispNS.lineRange(for: NSRange(location: projStart, length: 0))
+                        titleAnchors.append((titleLine: titleLine, kind: entry.kind))
+                    }
+                }
+                titleAnchors.sort { $0.titleLine.location < $1.titleLine.location }
+                let titleStarts = Set(titleAnchors.map(\.titleLine.location))
+                var descriptors: [CalloutBlockDescriptor] = []
+                descriptors.reserveCapacity(titleAnchors.count)
+                for anchor in titleAnchors {
+                    var blockEnd = NSMaxRange(anchor.titleLine)
+                    while blockEnd < dispNS.length {
+                        if titleStarts.contains(blockEnd) { break }
+                        let nextLine = dispNS.lineRange(for: NSRange(location: blockEnd, length: 0))
+                        guard NSMaxRange(nextLine) > blockEnd else { break }
+                        var lineMask = SourceStyleMask()
+                        styling.overlapping(nextLine) { run, _ in lineMask.formUnion(SourceStyleMask(rawValue: run.mask)) }
+                        guard lineMask.containsAny(.quoteOrCallout) else { break }
+                        blockEnd = NSMaxRange(nextLine)
+                    }
+                    descriptors.append(CalloutBlockDescriptor(
+                        range: NSRange(location: anchor.titleLine.location, length: blockEnd - anchor.titleLine.location),
+                        titleLine: anchor.titleLine,
+                        kind: anchor.kind
+                    ))
+                }
+                return descriptors
+            }()
+            styling.installReadingCallouts(readingCallouts)
             var nextCodeSourceRanges: [ReadingCodeSourceRange] = []
             let readingCodeBlocks: [CodeBlockDescriptor] = {
                 guard !input.path.lowercased().hasSuffix(".mmd") else { return [] }

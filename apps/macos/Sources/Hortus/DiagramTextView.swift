@@ -1273,6 +1273,15 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     var quoteTextIndent: CGFloat = 16
     var quoteHead = true
     var quoteTail = true
+    var isDark = false
+    var bodyFontSize: Double = 15
+    var calloutCardStyle = false
+    var calloutKind: CalloutKind = .note
+    var calloutShowsIcon = false
+    var calloutTopGap: CGFloat = 0
+    var calloutVerticalPadding: CGFloat = 0
+    var hasInlinePills = false
+    var hasVectorCheckbox = false
     var codeBlockHead = false
     var codeBlockTail = false
     var codeBlockCardStyle = false
@@ -1282,9 +1291,16 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     var codeBlockIsDark = false
     var blockPadding: CGFloat = 0
     var propertiesLine: NSAttributedString?
+    var propertiesSummary: FrontmatterSummary?
     var enhancedContrast = false
     static let quoteBarWidth: CGFloat = 3
     static let h1RuleHeight: CGFloat = 1
+
+    /// H1 底部 1 pt 呼吸细线透明度（浅色 0.11、深色 0.14、增强对比度 0.32）。
+    nonisolated static func h1RuleAlpha(dark: Bool, increasedContrast: Bool) -> CGFloat {
+        if increasedContrast { return 0.32 }
+        return dark ? 0.14 : 0.11
+    }
 
     /// 代码块卡片在文本容器坐标系下的水平范围 `[minX, maxX]`（0 为正文列左沿，`noticeWidth` 为正文列右沿）。
     /// 绘制、`renderingSurfaceBounds`、复制按钮定位与阅读态顶栏双击热区统一复用同一几何。
@@ -1292,7 +1308,8 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         let styleMask = SourceStyleMask(rawValue: sourceMask)
         if styleMask.containsAny(.quoteOrCallout) {
             let left = max(Self.quoteBarWidth + 8, quoteTextIndent)
-            let right = max(left + 40, noticeWidth)
+            let rightInset: CGFloat = (styleMask.contains(.callout) && calloutCardStyle) ? 10 : 0
+            let right = max(left + 40, noticeWidth - rightInset)
             return (left, right)
         }
         if layoutFragmentFrame.minX > 0.5 {
@@ -1302,15 +1319,15 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         }
         return (-10, noticeWidth + 10)
     }
-    /// H1 底部 1 pt 细分割线在当前片段内的 Y 坐标（落在标题文字底部留白内，不压字）。
+    /// H1 底部 1 pt 细分割线在当前片段内的 Y 坐标（落在标题文字降部下方清晰呼吸留白内，不贴字）。
     var h1RuleLocalY: CGFloat {
         let lastLine = textLineFragments.last(where: { $0.characterRange.length > 0 }) ?? textLineFragments.last
         let textBottom = lastLine?.typographicBounds.maxY ?? layoutFragmentFrame.height
         let trailing = layoutFragmentFrame.height - textBottom
-        if trailing >= 8 {
-            return floor(textBottom + min(trailing * 0.45, 8))
+        if trailing >= 10 {
+            return floor(textBottom + min(trailing * 0.52, 10))
         }
-        return floor(textBottom + 6)
+        return floor(textBottom + 7)
     }
     override var layoutFragmentFrame: CGRect {
         guard let replacement else {
@@ -1329,9 +1346,12 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         }
         var rect = super.renderingSurfaceBounds
         if reason != nil { rect.size.width = max(rect.width, noticeWidth) }
+        if hasInlinePills || hasVectorCheckbox {
+            rect = rect.insetBy(dx: -4, dy: -2)
+        }
         let styleMask = SourceStyleMask(rawValue: sourceMask)
         if styleMask.containsAny([.codeBlock, .quote, .callout]) {
-            // 原生表面默认只覆盖字形；块底色与位于正文列左沿的 3 pt 引用竖条也要纳入绘制范围。
+            // 原生表面默认只覆盖字形；块底色、Callout 圆角卡片与位于正文列左沿的 3 pt 引用竖条也要纳入绘制范围。
             let leftExtend = min(-12, -layoutFragmentFrame.minX)
             let rightPad: CGFloat
             if styleMask.contains(.codeBlock) && codeBlockCardStyle {
@@ -1340,7 +1360,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
             } else {
                 rightPad = 5
             }
-            rect = rect.union(CGRect(x: leftExtend, y: 0, width: noticeWidth + rightPad - leftExtend, height: layoutFragmentFrame.height))
+            rect = rect.union(CGRect(x: leftExtend, y: -1, width: noticeWidth + rightPad - leftExtend, height: layoutFragmentFrame.height + 2))
         }
         if styleMask.contains(.rule) {
             // 非活动分隔线源码隐藏后字形宽度为零，水平细线仍须纳入完整绘制表面。
@@ -1357,13 +1377,116 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     override var topMargin: CGFloat {
         super.topMargin
             + (reason == nil ? 0 : 24)
+            + (calloutCardStyle && quoteHead ? calloutTopGap + calloutVerticalPadding : 0)
             + (codeBlockHead ? (codeBlockCardStyle ? codeBlockTopGap + codeBlockHeaderHeight + blockPadding : blockPadding) : 0)
     }
 
     override var bottomMargin: CGFloat {
-        super.bottomMargin + (codeBlockTail ? blockPadding : 0)
+        super.bottomMargin
+            + (codeBlockTail ? blockPadding : 0)
+            + (calloutCardStyle && quoteTail ? calloutVerticalPadding : 0)
     }
+
+    /// 提取当前段落全部行内微胶囊（行内代码 / 正文标签 / 荧光高亮）的逐行包围盒，支持单行与跨折行。
+    func inlinePillRects(at origin: CGPoint) -> [(kind: InlinePillMask, rect: CGRect)] {
+        var result: [(InlinePillMask, CGRect)] = []
+        let drawOrder: [InlinePillMask] = [.highlight, .tag, .inlineCode]
+        for lineFragment in textLineFragments {
+            let lineRange = lineFragment.characterRange
+            guard lineRange.length > 0 else { continue }
+            let attr = lineFragment.attributedString
+            guard NSMaxRange(lineRange) <= attr.length else { continue }
+            let rawNS = attr.string as NSString
+            let baselineY = origin.y + lineFragment.typographicBounds.minY + lineFragment.glyphOrigin.y
+            attr.enumerateAttribute(.inlinePill, in: lineRange, options: []) { value, runRange, _ in
+                guard let raw = value as? Int, raw != 0 else { return }
+                let pillMask = InlinePillMask(rawValue: raw)
+                var trimEnd = NSMaxRange(runRange)
+                while trimEnd > runRange.location {
+                    let ch = rawNS.character(at: trimEnd - 1)
+                    if ch == 0x0A || ch == 0x0D || ch == 0x2060 {
+                        trimEnd -= 1
+                    } else {
+                        break
+                    }
+                }
+                var trimStart = runRange.location
+                while trimStart < trimEnd && rawNS.character(at: trimStart) == 0x2060 {
+                    trimStart += 1
+                }
+                guard trimEnd > trimStart else { return }
+                let startX = lineFragment.locationForCharacter(at: trimStart).x
+                var endX = lineFragment.locationForCharacter(at: trimEnd).x
+                if endX <= startX + 0.5 && trimEnd >= NSMaxRange(lineRange) {
+                    endX = lineFragment.typographicBounds.width
+                }
+                guard endX > startX + 0.5 else { return }
+                let font = (attr.attribute(.font, at: trimStart, effectiveRange: nil) as? NSFont)
+                    ?? NSFont.systemFont(ofSize: bodyFontSize)
+                let glyphTop = baselineY - font.ascender
+                let glyphHeight = max(1, font.ascender - font.descender)
+                for kind in drawOrder where pillMask.contains(kind) {
+                    let style: InlinePillStyle
+                    switch kind {
+                    case .inlineCode:
+                        style = InlinePillTheme.inlineCodeStyle(dark: isDark, increasedContrast: enhancedContrast)
+                    case .tag:
+                        style = InlinePillTheme.tagStyle(dark: isDark, increasedContrast: enhancedContrast)
+                    default:
+                        style = InlinePillTheme.highlightStyle(dark: isDark, increasedContrast: enhancedContrast)
+                    }
+                    let pillRect = CGRect(
+                        x: origin.x + lineFragment.typographicBounds.minX + startX - style.horizontalPadding,
+                        y: glyphTop - style.verticalPadding,
+                        width: (endX - startX) + style.horizontalPadding * 2,
+                        height: glyphHeight + style.verticalPadding * 2
+                    )
+                    result.append((kind, pillRect))
+                }
+            }
+        }
+        return result
+    }
+
+    /// 提取当前段落全部矢量圆角任务复选框的绘制盒与完成态。
+    func vectorTaskCheckboxRects(at origin: CGPoint) -> [(checked: Bool, rect: CGRect)] {
+        var result: [(Bool, CGRect)] = []
+        for lineFragment in textLineFragments {
+            let lineRange = lineFragment.characterRange
+            guard lineRange.length > 0 else { continue }
+            let attr = lineFragment.attributedString
+            guard NSMaxRange(lineRange) <= attr.length else { continue }
+            let baselineY = origin.y + lineFragment.typographicBounds.minY + lineFragment.glyphOrigin.y
+            attr.enumerateAttribute(.vectorTaskCheckbox, in: lineRange, options: []) { value, runRange, _ in
+                guard let isChecked = value as? Bool else { return }
+                let startX = lineFragment.locationForCharacter(at: runRange.location).x
+                let endIndex = min(NSMaxRange(runRange), NSMaxRange(lineRange))
+                var endX = lineFragment.locationForCharacter(at: endIndex).x
+                if endX <= startX + 0.5 && endIndex >= NSMaxRange(lineRange) {
+                    endX = lineFragment.typographicBounds.width
+                }
+                let font = (attr.attribute(.font, at: runRange.location, effectiveRange: nil) as? NSFont)
+                    ?? NSFont.systemFont(ofSize: bodyFontSize)
+                let boxSize = TaskCheckboxTheme.boxSize(fontSize: Double(font.pointSize))
+                let glyphWidth = max(0, endX - startX)
+                let boxX = origin.x + lineFragment.typographicBounds.minX
+                    + (glyphWidth > 0.5 ? (startX + endX - boxSize) * 0.5 : startX)
+                let capCenterY = baselineY - font.capHeight * 0.5
+                let boxY = round(capCenterY - boxSize * 0.5)
+                result.append((isChecked, CGRect(x: boxX, y: boxY, width: boxSize, height: boxSize)))
+            }
+        }
+        return result
+    }
+
     override func draw(at point: CGPoint, in context: CGContext) {
+        if let propertiesSummary {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            drawPropertiesStrip(at: point, summary: propertiesSummary)
+            NSGraphicsContext.restoreGraphicsState()
+            return
+        }
         if let propertiesLine {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
@@ -1383,38 +1506,35 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
             let columnLeft = point.x - layoutFragmentFrame.minX
             let inQuoteOrCallout = styleMask.containsAny(.quoteOrCallout)
             if inQuoteOrCallout {
-                let isCallout = styleMask.contains(.callout)
-                let barX = columnLeft
-                if isCallout {
-                    NSColor.controlAccentColor.withAlphaComponent(enhancedContrast ? 0.12 : 0.055).setFill()
-                    CGRect(x: barX, y: point.y, width: noticeWidth, height: layoutFragmentFrame.height).fill()
-                }
-                (isCallout
-                    ? NSColor.controlAccentColor.withAlphaComponent(enhancedContrast ? 1 : 0.75)
-                    : NSColor.secondaryLabelColor.withAlphaComponent(enhancedContrast ? 0.65 : 0.32)).setFill()
-                let firstLine = textLineFragments.first(where: { $0.characterRange.length > 0 }) ?? textLineFragments.first
-                let lastLine = textLineFragments.last(where: { $0.characterRange.length > 0 }) ?? textLineFragments.last
-                let isCodeCard = styleMask.contains(.codeBlock) && codeBlockCardStyle
-                let topInset: CGFloat
-                if quoteHead {
-                    topInset = (isCodeCard && codeBlockHead)
-                        ? codeBlockTopGap + 2
-                        : max(2, (firstLine?.typographicBounds.minY ?? 2) - 2)
+                if styleMask.contains(.callout) && calloutCardStyle {
+                    drawCalloutCard(at: point, columnLeft: columnLeft)
                 } else {
-                    topInset = 0
+                    let barX = columnLeft
+                    NSColor.secondaryLabelColor.withAlphaComponent(enhancedContrast ? 0.65 : 0.32).setFill()
+                    let firstLine = textLineFragments.first(where: { $0.characterRange.length > 0 }) ?? textLineFragments.first
+                    let lastLine = textLineFragments.last(where: { $0.characterRange.length > 0 }) ?? textLineFragments.last
+                    let isCodeCard = styleMask.contains(.codeBlock) && codeBlockCardStyle
+                    let topInset: CGFloat
+                    if quoteHead {
+                        topInset = (isCodeCard && codeBlockHead)
+                            ? codeBlockTopGap + 2
+                            : max(2, (firstLine?.typographicBounds.minY ?? 2) - 2)
+                    } else {
+                        topInset = 0
+                    }
+                    let bottomY: CGFloat
+                    if quoteTail {
+                        bottomY = (isCodeCard && codeBlockTail)
+                            ? max(topInset, layoutFragmentFrame.height - 2)
+                            : min(layoutFragmentFrame.height - 2, (lastLine?.typographicBounds.maxY ?? layoutFragmentFrame.height) + 2)
+                    } else {
+                        bottomY = layoutFragmentFrame.height
+                    }
+                    // TextKit 2 会把段落左缩进计入 layoutFragmentFrame.minX（point.x 已包含缩进）；
+                    // 扣除 layoutFragmentFrame.minX 让 3 pt 引用竖条稳稳对齐正文列左沿，与缩进文字/内嵌代码卡片留出清晰间距。
+                    CGRect(x: barX, y: point.y + topInset, width: Self.quoteBarWidth,
+                           height: max(0, bottomY - topInset)).fill()
                 }
-                let bottomY: CGFloat
-                if quoteTail {
-                    bottomY = (isCodeCard && codeBlockTail)
-                        ? max(topInset, layoutFragmentFrame.height - 2)
-                        : min(layoutFragmentFrame.height - 2, (lastLine?.typographicBounds.maxY ?? layoutFragmentFrame.height) + 2)
-                } else {
-                    bottomY = layoutFragmentFrame.height
-                }
-                // TextKit 2 会把段落左缩进计入 layoutFragmentFrame.minX（point.x 已包含缩进）；
-                // 扣除 layoutFragmentFrame.minX 让 3 pt 引用竖条稳稳对齐正文列左沿，与缩进文字/内嵌代码卡片留出清晰间距。
-                CGRect(x: barX, y: point.y + topInset, width: Self.quoteBarWidth,
-                       height: max(0, bottomY - topInset)).fill()
             }
             if styleMask.contains(.codeBlock) {
                 if codeBlockCardStyle {
@@ -1423,7 +1543,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
                     let rect: CGRect
                     if inQuoteOrCallout {
                         let left = max(Self.quoteBarWidth + 8, quoteTextIndent) - 4
-                        let right = max(left + 20, noticeWidth)
+                        let right = max(left + 20, noticeWidth - (calloutCardStyle ? 10 : 0))
                         rect = CGRect(x: columnLeft + left, y: point.y, width: right - left, height: layoutFragmentFrame.height)
                     } else {
                         rect = CGRect(x: point.x - 5, y: point.y, width: noticeWidth + 10, height: layoutFragmentFrame.height)
@@ -1441,11 +1561,23 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
             context.fill(CGRect(x: point.x, y: ruleY, width: noticeWidth, height: 0.5))
             context.restoreGState()
         }
+        if hasInlinePills {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            drawInlinePills(at: point)
+            NSGraphicsContext.restoreGraphicsState()
+        }
         super.draw(at: point, in: context)
+        if hasVectorCheckbox {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+            drawVectorTaskCheckboxes(at: point, in: context)
+            NSGraphicsContext.restoreGraphicsState()
+        }
         if headingLevel == 1 {
             NSGraphicsContext.saveGraphicsState()
             NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-            NSColor.separatorColor.withAlphaComponent(0.60).setFill()
+            NSColor.separatorColor.withAlphaComponent(Self.h1RuleAlpha(dark: isDark, increasedContrast: enhancedContrast)).setFill()
             let ruleWidth = max(0, noticeWidth - layoutFragmentFrame.minX)
             CGRect(x: point.x, y: point.y + h1RuleLocalY,
                    width: ruleWidth, height: Self.h1RuleHeight).fill()
@@ -1453,15 +1585,343 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         }
         drawReason(at: point, in: context)
     }
+
+    private func drawCalloutCard(at point: CGPoint, columnLeft: CGFloat) {
+        let topGap = quoteHead ? calloutTopGap : 0
+        let topOuterInset: CGFloat = quoteHead ? 1.5 : 0
+        let bottomOuterInset: CGFloat = quoteTail ? 1.5 : 0
+        let cardRect = CGRect(
+            x: columnLeft,
+            y: point.y + topGap + topOuterInset,
+            width: max(0, noticeWidth),
+            height: max(0, layoutFragmentFrame.height - topGap - topOuterInset - bottomOuterInset)
+        )
+        guard cardRect.width > 2, cardRect.height > 1 else { return }
+
+        let r = min(CalloutTheme.cornerRadius, cardRect.width / 2, cardRect.height / 2)
+        let topR: CGFloat = quoteHead ? r : 0
+        let botR: CGFloat = quoteTail ? r : 0
+        let palette = CalloutTheme.palette(for: calloutKind, dark: isDark, increasedContrast: enhancedContrast)
+
+        let fillPath = Self.cardPath(rect: cardRect, topRadius: topR, bottomRadius: botR)
+        palette.background.setFill()
+        fillPath.fill()
+
+        // 左侧 3 pt 语义竖条裁剪在 10 pt 连续圆角路径内部，顶部与底部圆角过渡柔和顺滑。
+        NSGraphicsContext.saveGraphicsState()
+        fillPath.addClip()
+        palette.accentBar.setFill()
+        CGRect(x: cardRect.minX, y: cardRect.minY, width: CalloutTheme.accentBarWidth, height: cardRect.height).fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        let strokeW = enhancedContrast ? CalloutTheme.increasedContrastBorderWidth : CalloutTheme.borderWidth
+        let halfStroke = strokeW * 0.5
+        let strokeRect = CGRect(
+            x: cardRect.minX + halfStroke,
+            y: cardRect.minY + (quoteHead ? halfStroke : 0),
+            width: max(0, cardRect.width - strokeW),
+            height: max(0, cardRect.height - (quoteHead ? halfStroke : 0) - (quoteTail ? halfStroke : 0))
+        )
+        palette.border.setStroke()
+        if quoteHead && quoteTail {
+            let strokePath = Self.cardPath(
+                rect: strokeRect,
+                topRadius: max(0, topR - halfStroke),
+                bottomRadius: max(0, botR - halfStroke)
+            )
+            strokePath.lineWidth = strokeW
+            strokePath.stroke()
+        } else {
+            let edge = NSBezierPath()
+            edge.lineWidth = strokeW
+            if quoteHead {
+                let cr = max(0, topR - halfStroke)
+                edge.move(to: CGPoint(x: strokeRect.minX, y: strokeRect.maxY))
+                edge.line(to: CGPoint(x: strokeRect.minX, y: strokeRect.minY + cr))
+                edge.appendArc(from: CGPoint(x: strokeRect.minX, y: strokeRect.minY),
+                               to: CGPoint(x: strokeRect.minX + cr, y: strokeRect.minY), radius: cr)
+                edge.line(to: CGPoint(x: strokeRect.maxX - cr, y: strokeRect.minY))
+                edge.appendArc(from: CGPoint(x: strokeRect.maxX, y: strokeRect.minY),
+                               to: CGPoint(x: strokeRect.maxX, y: strokeRect.minY + cr), radius: cr)
+                edge.line(to: CGPoint(x: strokeRect.maxX, y: strokeRect.maxY))
+            } else if quoteTail {
+                let cr = max(0, botR - halfStroke)
+                edge.move(to: CGPoint(x: strokeRect.minX, y: strokeRect.minY))
+                edge.line(to: CGPoint(x: strokeRect.minX, y: strokeRect.maxY - cr))
+                edge.appendArc(from: CGPoint(x: strokeRect.minX, y: strokeRect.maxY),
+                               to: CGPoint(x: strokeRect.minX + cr, y: strokeRect.maxY), radius: cr)
+                edge.line(to: CGPoint(x: strokeRect.maxX - cr, y: strokeRect.maxY))
+                edge.appendArc(from: CGPoint(x: strokeRect.maxX, y: strokeRect.maxY),
+                               to: CGPoint(x: strokeRect.maxX, y: strokeRect.maxY - cr), radius: cr)
+                edge.line(to: CGPoint(x: strokeRect.maxX, y: strokeRect.minY))
+            } else {
+                edge.move(to: CGPoint(x: strokeRect.minX, y: strokeRect.minY))
+                edge.line(to: CGPoint(x: strokeRect.minX, y: strokeRect.maxY))
+                edge.move(to: CGPoint(x: strokeRect.maxX, y: strokeRect.minY))
+                edge.line(to: CGPoint(x: strokeRect.maxX, y: strokeRect.maxY))
+            }
+            edge.stroke()
+        }
+
+        if calloutShowsIcon,
+           let firstLine = textLineFragments.first(where: { $0.characterRange.length > 0 }) ?? textLineFragments.first {
+            let iconSide = CalloutTheme.iconSize(fontSize: bodyFontSize)
+            let weight: NSFont.Weight = enhancedContrast ? .semibold : .medium
+            let config = NSImage.SymbolConfiguration(pointSize: iconSide * 0.92, weight: weight)
+                .applying(NSImage.SymbolConfiguration(paletteColors: [palette.title]))
+            if let symbol = NSImage(systemSymbolName: calloutKind.symbolName, accessibilityDescription: nil)?
+                .withSymbolConfiguration(config) {
+                let titleFont = NSFont.systemFont(ofSize: bodyFontSize, weight: .semibold)
+                let baselineY = point.y + firstLine.typographicBounds.minY + firstLine.glyphOrigin.y
+                let capCenterY = baselineY - titleFont.capHeight * 0.5
+                let box = CGRect(
+                    x: columnLeft + quoteTextIndent,
+                    y: round(capCenterY - iconSide * 0.5),
+                    width: iconSide,
+                    height: iconSide
+                )
+                let symSize = symbol.size
+                let targetRect: CGRect
+                if symSize.width > 0.5 && symSize.height > 0.5 {
+                    let scale = min(box.width / symSize.width, box.height / symSize.height)
+                    let drawW = symSize.width * scale
+                    let drawH = symSize.height * scale
+                    targetRect = CGRect(
+                        x: box.minX + (box.width - drawW) * 0.5,
+                        y: box.minY + (box.height - drawH) * 0.5,
+                        width: drawW,
+                        height: drawH
+                    )
+                } else {
+                    targetRect = box
+                }
+                symbol.draw(in: targetRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+            }
+        }
+    }
+
+    private func drawInlinePills(at point: CGPoint) {
+        let pills = inlinePillRects(at: point)
+        for item in pills {
+            let style: InlinePillStyle
+            switch item.kind {
+            case .inlineCode:
+                style = InlinePillTheme.inlineCodeStyle(dark: isDark, increasedContrast: enhancedContrast)
+            case .tag:
+                style = InlinePillTheme.tagStyle(dark: isDark, increasedContrast: enhancedContrast)
+            default:
+                style = InlinePillTheme.highlightStyle(dark: isDark, increasedContrast: enhancedContrast)
+            }
+            let r = min(style.cornerRadius, item.rect.width * 0.5, item.rect.height * 0.5)
+            let path = NSBezierPath(roundedRect: item.rect, xRadius: r, yRadius: r)
+            style.fill.setFill()
+            path.fill()
+            if let border = style.border {
+                let strokeRect = item.rect.insetBy(dx: style.borderWidth * 0.5, dy: style.borderWidth * 0.5)
+                let strokeR = max(0, r - style.borderWidth * 0.5)
+                let strokePath = NSBezierPath(roundedRect: strokeRect, xRadius: strokeR, yRadius: strokeR)
+                border.setStroke()
+                strokePath.lineWidth = style.borderWidth
+                strokePath.stroke()
+            }
+        }
+    }
+
+    private func drawVectorTaskCheckboxes(at point: CGPoint, in context: CGContext) {
+        let boxes = vectorTaskCheckboxRects(at: point)
+        for item in boxes {
+            let rect = item.rect
+            let r = min(TaskCheckboxTheme.cornerRadius, rect.width * 0.5, rect.height * 0.5)
+            if item.checked {
+                let fillPath = NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r)
+                TaskCheckboxTheme.checkedFill(dark: isDark, increasedContrast: enhancedContrast).setFill()
+                fillPath.fill()
+
+                context.saveGState()
+                context.setStrokeColor(TaskCheckboxTheme.checkedCheckmark(dark: isDark, increasedContrast: enhancedContrast).cgColor)
+                context.setLineWidth(max(1.55, rect.width * 0.145))
+                context.setLineCap(.round)
+                context.setLineJoin(.round)
+                context.beginPath()
+                context.move(to: CGPoint(x: rect.minX + rect.width * 0.26, y: rect.minY + rect.height * 0.52))
+                context.addLine(to: CGPoint(x: rect.minX + rect.width * 0.44, y: rect.minY + rect.height * 0.70))
+                context.addLine(to: CGPoint(x: rect.minX + rect.width * 0.76, y: rect.minY + rect.height * 0.34))
+                context.strokePath()
+                context.restoreGState()
+            } else {
+                let strokeW: CGFloat = enhancedContrast ? 1.5 : 1.25
+                let insetRect = rect.insetBy(dx: strokeW * 0.5, dy: strokeW * 0.5)
+                let path = NSBezierPath(roundedRect: insetRect, xRadius: max(0, r - strokeW * 0.5), yRadius: max(0, r - strokeW * 0.5))
+                TaskCheckboxTheme.uncheckedFill(dark: isDark, increasedContrast: enhancedContrast).setFill()
+                path.fill()
+                TaskCheckboxTheme.uncheckedBorder(dark: isDark, increasedContrast: enhancedContrast).setStroke()
+                path.lineWidth = strokeW
+                path.stroke()
+            }
+        }
+    }
+
+    private func drawPropertiesStrip(at point: CGPoint, summary: FrontmatterSummary) {
+        let stripRect = CGRect(origin: point, size: CGSize(width: noticeWidth, height: layoutFragmentFrame.height))
+        guard stripRect.width > 12, stripRect.height > 4 else { return }
+
+        let propSize = max(11, floor(bodyFontSize * 0.85 * 2) / 2)
+        let labelFont = NSFont.systemFont(ofSize: max(10.5, propSize - 0.5), weight: .medium)
+        let keyFont = NSFont.systemFont(ofSize: propSize, weight: .regular)
+        let valueFont = NSFont.systemFont(ofSize: propSize, weight: .regular)
+        let pillFont = NSFont.systemFont(ofSize: max(10.5, propSize - 0.5), weight: .medium)
+
+        let labelColor = enhancedContrast ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor
+        let keyColor = enhancedContrast
+            ? NSColor.secondaryLabelColor
+            : NSColor.secondaryLabelColor.withAlphaComponent(0.76)
+        let valueColor = enhancedContrast
+            ? NSColor.labelColor
+            : NSColor.labelColor.withAlphaComponent(0.84)
+        let dividerColor = NSColor.separatorColor.withAlphaComponent(enhancedContrast ? 0.55 : 0.30)
+
+        let centerY = stripRect.minY + stripRect.height * 0.5
+        let maxX = stripRect.maxX
+        var x = stripRect.minX
+
+        func drawInlineText(_ string: String, font: NSFont, color: NSColor, maxWidth: CGFloat) -> CGFloat {
+            guard maxWidth > 4, !string.isEmpty else { return 0 }
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingTail
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color,
+                .paragraphStyle: paragraph,
+            ]
+            let measured = ceil((string as NSString).size(withAttributes: attrs).width)
+            let drawW = min(measured, maxWidth)
+            let textH = ceil(font.ascender - font.descender + font.leading)
+            let textY = floor(centerY - textH * 0.5)
+            (string as NSString).draw(
+                with: CGRect(x: x, y: textY, width: drawW, height: textH),
+                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                attributes: attrs
+            )
+            return drawW
+        }
+
+        // 1. 左侧低调 `属性` / `Properties` 微标 + 细竖分隔
+        let labelW = drawInlineText(summary.label, font: labelFont, color: labelColor, maxWidth: maxX - x)
+        x += labelW
+        guard !summary.fields.isEmpty, x + 16 < maxX else { return }
+
+        x += 8
+        dividerColor.setFill()
+        let divH = min(stripRect.height - 6, max(10, propSize))
+        CGRect(x: floor(x), y: floor(centerY - divH * 0.5), width: 0.5, height: divH).fill()
+        x += 9
+
+        // 2. 逐项绘制结构化键值与无方括号微胶囊，超宽时右侧自然截断不溢出
+        let ellipsis = "…"
+        let ellipsisAttrs: [NSAttributedString.Key: Any] = [.font: valueFont, .foregroundColor: labelColor]
+        let ellipsisW = ceil((ellipsis as NSString).size(withAttributes: ellipsisAttrs).width)
+
+        for (fieldIdx, field) in summary.fields.enumerated() {
+            if fieldIdx > 0 {
+                if x + 18 >= maxX {
+                    _ = drawInlineText(ellipsis, font: valueFont, color: labelColor, maxWidth: maxX - x)
+                    break
+                }
+                x += 5
+                let dotW = drawInlineText("·", font: keyFont, color: labelColor, maxWidth: maxX - x)
+                x += dotW + 5
+            }
+
+            switch field {
+            case .scalar(let key, let value):
+                let keyText = key + ":"
+                let keyW = ceil((keyText as NSString).size(withAttributes: [.font: keyFont]).width)
+                if x + keyW + 8 > maxX {
+                    _ = drawInlineText(ellipsis, font: valueFont, color: labelColor, maxWidth: maxX - x)
+                    return
+                }
+                x += drawInlineText(keyText, font: keyFont, color: keyColor, maxWidth: maxX - x)
+                if !value.isEmpty {
+                    x += 4
+                    let remaining = maxX - x
+                    let valMeasured = ceil((value as NSString).size(withAttributes: [.font: valueFont]).width)
+                    let drawn = drawInlineText(value, font: valueFont, color: valueColor, maxWidth: remaining)
+                    x += drawn
+                    if valMeasured > remaining {
+                        return
+                    }
+                }
+            case .pills(let key, let items, let isTag):
+                let keyText = key + ":"
+                let keyW = ceil((keyText as NSString).size(withAttributes: [.font: keyFont]).width)
+                if x + keyW + 12 > maxX {
+                    _ = drawInlineText(ellipsis, font: valueFont, color: labelColor, maxWidth: maxX - x)
+                    return
+                }
+                x += drawInlineText(keyText, font: keyFont, color: keyColor, maxWidth: maxX - x) + 6
+                let pillStyle = isTag
+                    ? InlinePillTheme.tagStyle(dark: isDark, increasedContrast: enhancedContrast)
+                    : InlinePillTheme.inlineCodeStyle(dark: isDark, increasedContrast: enhancedContrast)
+                let pillTextColor = isTag
+                    ? InlinePillTheme.tagTextColor(dark: isDark, increasedContrast: enhancedContrast)
+                    : valueColor
+                let pillTextH = ceil(pillFont.ascender - pillFont.descender)
+                let pillH = min(stripRect.height - 2, pillTextH + 4)
+                let pillY = floor(centerY - pillH * 0.5)
+                let hPad: CGFloat = 6.0
+
+                for (itemIdx, item) in items.enumerated() {
+                    if itemIdx > 0 { x += 5 }
+                    let itemW = ceil((item as NSString).size(withAttributes: [.font: pillFont]).width)
+                    let pillW = itemW + hPad * 2
+                    let reserveForMore = (itemIdx + 1 < items.count || fieldIdx + 1 < summary.fields.count) ? ellipsisW + 4 : 0
+                    if x + pillW > maxX - reserveForMore {
+                        if maxX - x >= ellipsisW {
+                            _ = drawInlineText(ellipsis, font: valueFont, color: labelColor, maxWidth: maxX - x)
+                        }
+                        return
+                    }
+                    let pillRect = CGRect(x: x, y: pillY, width: pillW, height: pillH)
+                    let r = min(5.0, pillRect.height * 0.5, pillRect.width * 0.5)
+                    let path = NSBezierPath(roundedRect: pillRect, xRadius: r, yRadius: r)
+                    pillStyle.fill.setFill()
+                    path.fill()
+                    if let border = pillStyle.border {
+                        let sw = pillStyle.borderWidth
+                        let sp = NSBezierPath(roundedRect: pillRect.insetBy(dx: sw * 0.5, dy: sw * 0.5),
+                                              xRadius: max(0, r - sw * 0.5), yRadius: max(0, r - sw * 0.5))
+                        border.setStroke()
+                        sp.lineWidth = sw
+                        sp.stroke()
+                    }
+                    let textY = floor(pillRect.midY - pillTextH * 0.5)
+                    (item as NSString).draw(
+                        in: CGRect(x: pillRect.minX + hPad, y: textY, width: itemW, height: pillTextH),
+                        withAttributes: [.font: pillFont, .foregroundColor: pillTextColor]
+                    )
+                    x += pillW
+                }
+            case .plain(let text):
+                let remaining = maxX - x
+                let measured = ceil((text as NSString).size(withAttributes: [.font: valueFont]).width)
+                let drawn = drawInlineText(text, font: valueFont, color: keyColor, maxWidth: remaining)
+                x += drawn
+                if measured > remaining {
+                    return
+                }
+            }
+        }
+    }
     private func drawCodeBlockCard(at point: CGPoint) {
         let topGap = codeBlockHead ? codeBlockTopGap : 0
+        let bottomInset = (calloutCardStyle && quoteTail) ? calloutVerticalPadding : 0
         let cardBounds = codeBlockCardHorizontalBounds()
         let columnLeft = point.x - layoutFragmentFrame.minX
         let cardRect = CGRect(
             x: columnLeft + cardBounds.minX,
             y: point.y + topGap,
             width: max(0, cardBounds.maxX - cardBounds.minX),
-            height: max(0, layoutFragmentFrame.height - topGap)
+            height: max(0, layoutFragmentFrame.height - topGap - bottomInset)
         )
         let r: CGFloat = min(8, cardRect.width / 2, cardRect.height / 2)
         let topR: CGFloat = codeBlockHead ? r : 0
@@ -2740,6 +3200,18 @@ final class DiagramTextView: NSTextView {
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        if !compositionActive, let storage = textStorage, storage.length > 0 {
+            diagramStorage?.performEditingTransaction {
+                storage.beginEditing()
+                storage.edited(.editedAttributes, range: NSRange(location: 0, length: storage.length), changeInLength: 0)
+                storage.endEditing()
+            }
+            if let manager = textLayoutManager, let content = manager.textContentManager {
+                manager.invalidateLayout(for: content.documentRange)
+            }
+            needsLayout = true
+            needsDisplay = true
+        }
         onWidthOrThemeChange?()
     }
     func install(_ blocks: [NoteDiagram]) {
@@ -2873,18 +3345,29 @@ final class DiagramTextView: NSTextView {
         lastInstallRestoredDiagramViewport = true
     }
     func configure(_ fragment: NoteLayoutFragment, at offset: Int) {
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         fragment.replacement = nil
         fragment.replacementPrefix = nil
         fragment.previewHeight = 0
         fragment.reason = nil
         fragment.propertiesLine = nil
+        fragment.propertiesSummary = nil
+        fragment.isDark = dark
+        fragment.bodyFontSize = bodyFontSize
+        fragment.calloutCardStyle = false
+        fragment.calloutKind = .note
+        fragment.calloutShowsIcon = false
+        fragment.calloutTopGap = 0
+        fragment.calloutVerticalPadding = 0
+        fragment.hasInlinePills = false
+        fragment.hasVectorCheckbox = false
         fragment.codeBlockHead = false
         fragment.codeBlockTail = false
         fragment.codeBlockCardStyle = false
         fragment.codeBlockLanguage = nil
         fragment.codeBlockHeaderHeight = 0
         fragment.codeBlockTopGap = 0
-        fragment.codeBlockIsDark = false
+        fragment.codeBlockIsDark = dark
         fragment.blockPadding = 0
         fragment.quoteHead = true
         fragment.quoteTail = true
@@ -2912,6 +3395,7 @@ final class DiagramTextView: NSTextView {
                 paragraph.lineBreakMode = .byTruncatingTail
                 fragment.propertiesLine = NSAttributedString(string: properties,
                     attributes: [.font: bodyFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: paragraph])
+                fragment.propertiesSummary = FrontmatterSummary.parse(properties)
                 fragment.replacement = CGSize(width: layoutContentWidth, height: MacTypography.propertiesLineHeight(fontSize: bodyFontSize))
                 return
             }
@@ -2933,10 +3417,25 @@ final class DiagramTextView: NSTextView {
             fragment.headingLevel = SourceStyleMask(rawValue: fragment.sourceMask).headingLevel
             let line = storage.mutableString.lineRange(for: NSRange(location: offset, length: 0))
             let blockStyleBits: SourceStyleMask = [.codeBlock, .quote, .callout, .rule]
+            let pillBits: SourceStyleMask = [.inlineCode, .tag, .highlight]
+            let isMmd = representedPath.lowercased().hasSuffix(".mmd")
+            let liveOrReading = !isMmd && !sourceMode && (isReading || shouldUseLivePreview(for: line))
             styling.overlapping(line) { run, _ in
                 fragment.sourceMask |= run.mask & blockStyleBits.rawValue
-                let level = SourceStyleMask(rawValue: run.mask).headingLevel
+                let m = SourceStyleMask(rawValue: run.mask)
+                let level = m.headingLevel
                 if level > 0 && fragment.headingLevel == 0 { fragment.headingLevel = level }
+                if liveOrReading && !m.containsAny([.codeBlock, .fencedCode, .marker]) && m.containsAny(pillBits) {
+                    fragment.hasInlinePills = true
+                }
+            }
+            if liveOrReading {
+                let rawLine = storage.mutableString.substring(with: line)
+                if rawLine.contains("\u{2610}") || rawLine.contains("\u{2611}") {
+                    fragment.hasVectorCheckbox = true
+                } else if !isReading, rawLine.contains("[ ]") || rawLine.contains("[x]") || rawLine.contains("[X]") {
+                    fragment.hasVectorCheckbox = true
+                }
             }
             if SourceStyleMask(rawValue: fragment.sourceMask).contains(.codeBlock) { fragment.headingLevel = 0 }
             let emptyQuoteProbe: SourceStyleMask = [.marker, .quote, .codeBlock]
@@ -2962,7 +3461,6 @@ final class DiagramTextView: NSTextView {
             }
             let fragmentMask = SourceStyleMask(rawValue: fragment.sourceMask)
             if fragmentMask.contains(.codeBlock) {
-                let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
                 fragment.codeBlockIsDark = dark
                 let previous = line.location - 1
                 let next = NSMaxRange(line)
@@ -3013,17 +3511,41 @@ final class DiagramTextView: NSTextView {
             }
             if fragmentMask.containsAny(.quoteOrCallout) {
                 let end = collapsedEditingMathBlock(at: offset).map { NSMaxRange($0.paragraphRange) } ?? NSMaxRange(line)
-                fragment.quoteHead = !adjacentMask(at: line.location - 1).containsAny(.quoteOrCallout)
-                fragment.quoteTail = !adjacentMask(at: end).containsAny(.quoteOrCallout)
-                // Rust 标记整段引用，Callout 语义只附着在标题行。
-                if !fragmentMask.contains(.callout), !fragment.quoteHead {
-                    var start = line.location
-                    while start > 0 {
-                        let prior = start - 1
-                        let mask = adjacentMask(at: prior)
-                        if mask.contains(.callout) { fragment.sourceMask |= SourceStyleMask.callout.rawValue; break }
-                        guard mask.contains(.quote) else { break }
-                        start = storage.mutableString.lineRange(for: NSRange(location: prior, length: 0)).location
+                let currentCallout = styling.calloutDescriptor(at: offset) ?? styling.calloutDescriptor(overlapping: line)
+                if let currentCallout {
+                    fragment.sourceMask |= SourceStyleMask.callout.rawValue
+                    let prevCallout = line.location > 0 ? styling.calloutDescriptor(at: line.location - 1) : nil
+                    let nextCallout = end < storage.length ? styling.calloutDescriptor(at: end) : nil
+                    fragment.quoteHead = (prevCallout?.range != currentCallout.range)
+                    fragment.quoteTail = (nextCallout?.range != currentCallout.range)
+                    if !sourceMode {
+                        fragment.calloutCardStyle = true
+                        fragment.calloutKind = currentCallout.kind
+                        fragment.calloutVerticalPadding = CalloutTheme.cardVerticalPadding(fontSize: bodyFontSize)
+                        let isTitleLine = NSIntersectionRange(line, currentCallout.titleLine).length > 0
+                        fragment.calloutShowsIcon = isTitleLine && (isReading || shouldUseLivePreview(for: line))
+                        if fragment.quoteHead, let prevCallout, prevCallout.range != currentCallout.range {
+                            fragment.calloutTopGap = 6
+                        }
+                    }
+                } else {
+                    fragment.quoteHead = !adjacentMask(at: line.location - 1).containsAny(.quoteOrCallout)
+                    fragment.quoteTail = !adjacentMask(at: end).containsAny(.quoteOrCallout)
+                    // Rust 标记整段引用，Callout 语义只附着在标题行。
+                    if !fragmentMask.contains(.callout), !fragment.quoteHead {
+                        var start = line.location
+                        while start > 0 {
+                            let prior = start - 1
+                            let mask = adjacentMask(at: prior)
+                            if mask.contains(.callout) { fragment.sourceMask |= SourceStyleMask.callout.rawValue; break }
+                            guard mask.contains(.quote) else { break }
+                            start = storage.mutableString.lineRange(for: NSRange(location: prior, length: 0)).location
+                        }
+                    }
+                    if !sourceMode && SourceStyleMask(rawValue: fragment.sourceMask).contains(.callout) {
+                        fragment.calloutCardStyle = true
+                        fragment.calloutKind = .note
+                        fragment.calloutVerticalPadding = CalloutTheme.cardVerticalPadding(fontSize: bodyFontSize)
                     }
                 }
             }

@@ -40,21 +40,41 @@ private final class TableCellAccessibilityElement: NSAccessibilityElement {
     }
 }
 
-/// 表格行底色与表头分隔线样式（浅/深及增强对比度自适应）。
+/// 表格行底色、8 pt 连续圆角外框与分隔线样式（浅/深及增强对比度自适应）。
 enum TableVisualStyle {
+    static let cornerRadius: CGFloat = 8.0
+    static let outerBorderWidth: CGFloat = 0.5
+    static let increasedContrastOuterBorderWidth: CGFloat = 0.85
+
     static func headerFillColor(dark: Bool, increasedContrast: Bool) -> NSColor {
-        let alpha: CGFloat = increasedContrast ? (dark ? 0.14 : 0.10) : (dark ? 0.08 : 0.055)
+        let alpha: CGFloat = increasedContrast ? (dark ? 0.13 : 0.095) : (dark ? 0.068 : 0.048)
         return NSColor.labelColor.withAlphaComponent(alpha)
     }
 
     static func evenRowFillColor(dark: Bool, increasedContrast: Bool) -> NSColor {
-        let alpha: CGFloat = increasedContrast ? (dark ? 0.07 : 0.05) : (dark ? 0.038 : 0.028)
+        let alpha: CGFloat = increasedContrast ? (dark ? 0.065 : 0.046) : (dark ? 0.032 : 0.022)
         return NSColor.labelColor.withAlphaComponent(alpha)
     }
 
-    static func headerDividerColor(increasedContrast: Bool) -> NSColor {
-        increasedContrast ? NSColor.secondaryLabelColor.withAlphaComponent(0.65)
-            : NSColor.separatorColor.withAlphaComponent(0.85)
+    static func headerDividerColor(dark: Bool, increasedContrast: Bool) -> NSColor {
+        if increasedContrast {
+            return NSColor.secondaryLabelColor.withAlphaComponent(0.65)
+        }
+        return NSColor.labelColor.withAlphaComponent(dark ? 0.16 : 0.12)
+    }
+
+    static func bodyDividerColor(dark: Bool, increasedContrast: Bool) -> NSColor {
+        if increasedContrast {
+            return NSColor.secondaryLabelColor.withAlphaComponent(0.42)
+        }
+        return NSColor.labelColor.withAlphaComponent(dark ? 0.09 : 0.07)
+    }
+
+    static func outerBorderColor(dark: Bool, increasedContrast: Bool) -> NSColor {
+        if increasedContrast {
+            return NSColor.labelColor.withAlphaComponent(dark ? 0.38 : 0.30)
+        }
+        return NSColor.labelColor.withAlphaComponent(dark ? 0.15 : 0.11)
     }
 
     static let headerDividerWidth: CGFloat = 1.0
@@ -426,9 +446,15 @@ final class TableCanvas: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        // 表头柔和语义底色 + 1 pt 底边线，偶数数据行微弱斑马纹；只画行线不画竖线。
+        // 8 pt 连续圆角外框 + 0.5 pt 细腻描边；表头淡底与偶数行极弱斑马纹裁剪在圆角路径内，杜绝尖角透出。
         let isDark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let highContrast = MacTextUtilities.increasedContrast(for: self, override: increasedContrast)
+        let cornerRadius = min(TableVisualStyle.cornerRadius, bounds.width * 0.5, bounds.height * 0.5)
+        let clipPath = NSBezierPath(roundedRect: bounds, xRadius: cornerRadius, yRadius: cornerRadius)
+
+        NSGraphicsContext.saveGraphicsState()
+        clipPath.addClip()
+
         var y: CGFloat = 0
         let bodyLines = NSBezierPath()
         bodyLines.lineWidth = TableVisualStyle.bodyDividerWidth
@@ -436,20 +462,7 @@ final class TableCanvas: NSView {
             let rowRect = CGRect(x: 0, y: y, width: bounds.width, height: height)
             if row == 0 {
                 TableVisualStyle.headerFillColor(dark: isDark, increasedContrast: highContrast).setFill()
-                let radius: CGFloat = min(4, height / 2, bounds.width / 2)
-                if heights.count == 1 {
-                    NSBezierPath(roundedRect: rowRect, xRadius: radius, yRadius: radius).fill()
-                } else {
-                    let path = NSBezierPath()
-                    path.move(to: CGPoint(x: rowRect.minX, y: rowRect.maxY))
-                    path.appendArc(from: CGPoint(x: rowRect.minX, y: rowRect.minY),
-                                   to: CGPoint(x: rowRect.maxX, y: rowRect.minY), radius: radius)
-                    path.appendArc(from: CGPoint(x: rowRect.maxX, y: rowRect.minY),
-                                   to: CGPoint(x: rowRect.maxX, y: rowRect.maxY), radius: radius)
-                    path.line(to: CGPoint(x: rowRect.maxX, y: rowRect.maxY))
-                    path.close()
-                    path.fill()
-                }
+                rowRect.fill()
             } else if row % 2 == 0 {
                 TableVisualStyle.evenRowFillColor(dark: isDark, increasedContrast: highContrast).setFill()
                 rowRect.fill()
@@ -466,18 +479,18 @@ final class TableCanvas: NSView {
                 x += width
             }
             y += height
-            if row == 0 {
-                TableVisualStyle.headerDividerColor(increasedContrast: highContrast).setFill()
+            if row == 0 && heights.count > 1 {
+                TableVisualStyle.headerDividerColor(dark: isDark, increasedContrast: highContrast).setFill()
                 CGRect(x: 0, y: y - TableVisualStyle.headerDividerWidth, width: bounds.width, height: TableVisualStyle.headerDividerWidth).fill()
-            } else {
+            } else if row < heights.count - 1 {
                 bodyLines.move(to: CGPoint(x: 0, y: y))
                 bodyLines.line(to: CGPoint(x: bounds.width, y: y))
             }
         }
-        NSColor.separatorColor.setStroke()
+        TableVisualStyle.bodyDividerColor(dark: isDark, increasedContrast: highContrast).setStroke()
         bodyLines.stroke()
 
-        // 高亮当前活动编辑格：克制的语义淡底 + 1.5 pt controlAccentColor 细框。
+        // 高亮当前活动编辑格：克制的语义淡底 + 1.5 pt controlAccentColor 细框（随圆角外框柔和裁剪）。
         if let active = activeEditingCell {
             let rect = cellFrame(row: active.row, column: active.column)
             if !rect.isEmpty {
@@ -490,6 +503,21 @@ final class TableCanvas: NSView {
                 path.stroke()
             }
         }
+
+        NSGraphicsContext.restoreGraphicsState()
+
+        // 0.5 pt 连续圆角外边框
+        let borderWidth = highContrast ? TableVisualStyle.increasedContrastOuterBorderWidth : TableVisualStyle.outerBorderWidth
+        let borderInset = borderWidth * 0.5
+        let borderRect = bounds.insetBy(dx: borderInset, dy: borderInset)
+        let borderPath = NSBezierPath(
+            roundedRect: borderRect,
+            xRadius: max(0, cornerRadius - borderInset),
+            yRadius: max(0, cornerRadius - borderInset)
+        )
+        borderPath.lineWidth = borderWidth
+        TableVisualStyle.outerBorderColor(dark: isDark, increasedContrast: highContrast).setStroke()
+        borderPath.stroke()
     }
 
     override func resetCursorRects() {

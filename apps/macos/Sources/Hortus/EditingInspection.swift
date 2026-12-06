@@ -22,6 +22,9 @@ enum EditingInspection {
         if mode == "codeblock-source-snapshots" {
             return try await codeBlockSourceSnapshots(workspace: workspace, document: document, arguments: arguments)
         }
+        if mode == "content-aesthetics-snapshots" {
+            return try await contentAestheticsSnapshots(workspace: workspace, document: document, arguments: arguments)
+        }
         if document.reading { await workspace.toggleCurrentView() }
         for _ in 0..<500 {
             if DiagramInspection.current(document: workspace.current?.document)?.isReading == false { break }
@@ -1515,6 +1518,81 @@ enum EditingInspection {
                 "utf16": view.sourceUTF16Length,
                 "folded_fences": view.collapsedTypography.filter(\.isFencedCode).count,
                 "copy_buttons": view.codeCopyButtons.count,
+                "undo_clean": view.undoManager?.canUndo != true,
+            ])
+        }
+        return ["captures": evidence]
+    }
+
+    private static func contentAestheticsSnapshots(workspace: Workspace, document: NoteDocument,
+                                                   arguments: [String]) async throws -> [String: Any] {
+        let dirPrefix = "--typography-snapshots-dir="
+        guard let output = arguments.first(where: { $0.hasPrefix(dirPrefix) })?.dropFirst(dirPrefix.count),
+              !output.isEmpty else { throw CocoaError(.coderValueNotFound) }
+        let directory = URL(fileURLWithPath: String(output), isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let first = try await DiagramInspection.settled(document: document)
+        guard let window = first.window else { throw CocoaError(.coderValueNotFound) }
+        window.setContentSize(NSSize(width: 1200, height: 960))
+        window.layoutIfNeeded()
+        let previousAppearance = NSApp.appearance
+        defer { NSApp.appearance = previousAppearance }
+        var evidence: [[String: Any]] = []
+
+        let shots: [(name: String, reading: Bool, dark: Bool, scrollBottom: Bool)] = [
+            ("m19a-reading-top-light", true, false, false),
+            ("m19a-reading-top-dark", true, true, false),
+            ("m19a-reading-bottom-light", true, false, true),
+            ("m19a-reading-bottom-dark", true, true, true),
+            ("m19a-editing-top-light", false, false, false),
+        ]
+
+        for shot in shots {
+            NSApp.appearance = NSAppearance(named: shot.dark ? .darkAqua : .aqua)
+            window.appearance = NSApp.appearance
+            window.displayIfNeeded()
+            if document.reading != shot.reading { await workspace.toggleCurrentView() }
+            try await Task.sleep(for: .milliseconds(80))
+            try await wait {
+                guard let view = DiagramInspection.current(document: document), view.isReading == shot.reading else { return false }
+                let isDark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                let readingIdle = !shot.reading || (view.readingCoordinator?.pending == false)
+                return isDark == shot.dark && !view.diagramPending && readingIdle && (shot.reading || view.sourceStyling?.pending == false)
+            }
+            let view = try await DiagramInspection.settled(document: document)
+            guard view.window === window, let scroll = view.enclosingScrollView else { throw CocoaError(.coderValueNotFound) }
+            if !shot.reading {
+                window.makeFirstResponder(view)
+                view.setSelectedRange(NSRange(location: view.sourceUTF16Length, length: 0))
+            }
+            view.layoutSubtreeIfNeeded()
+            if shot.scrollBottom {
+                for _ in 0..<2 {
+                    let targetY = max(0, view.frame.height - scroll.contentView.bounds.height)
+                    scroll.contentView.scroll(to: CGPoint(x: 0, y: targetY))
+                    scroll.reflectScrolledClipView(scroll.contentView)
+                    view.layoutSubtreeIfNeeded()
+                    window.displayIfNeeded()
+                    try await Task.sleep(for: .milliseconds(120))
+                }
+            } else {
+                scroll.contentView.scroll(to: .zero)
+                scroll.reflectScrolledClipView(scroll.contentView)
+                view.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+            }
+            try await Task.sleep(for: .milliseconds(240))
+            try await AppDelegate.snapshot(to: directory.appendingPathComponent(shot.name + ".png").path, window: window)
+            evidence.append([
+                "name": shot.name,
+                "window": window.windowNumber,
+                "window_size": [window.frame.width, window.frame.height],
+                "scale": window.backingScaleFactor,
+                "scroll_y": scroll.contentView.bounds.minY,
+                "font_size": view.bodyFontSize,
+                "reading": shot.reading,
+                "dark": shot.dark,
+                "utf16": view.sourceUTF16Length,
                 "undo_clean": view.undoManager?.canUndo != true,
             ])
         }
