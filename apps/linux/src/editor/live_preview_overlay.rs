@@ -41,12 +41,14 @@ std::thread_local! {
     static IN_OVERLAY_DRAW_FUNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PAINT_LAYOUT_QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OVERLAY_DRAW_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OVERLAY_SKIPPED_STALE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(crate) fn reset_overlay_paint_probes() {
     PAINT_LAYOUT_QUERY_COUNT.with(|c| c.set(0));
     OVERLAY_DRAW_CALL_COUNT.with(|c| c.set(0));
+    OVERLAY_SKIPPED_STALE_COUNT.with(|c| c.set(0));
 }
 
 #[cfg(test)]
@@ -57,6 +59,11 @@ pub(crate) fn overlay_paint_layout_query_count() -> usize {
 #[cfg(test)]
 pub(crate) fn overlay_draw_call_count() -> usize {
     OVERLAY_DRAW_CALL_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn overlay_skipped_stale_count() -> usize {
+    OVERLAY_SKIPPED_STALE_COUNT.with(std::cell::Cell::get)
 }
 
 #[derive(Clone, Debug)]
@@ -121,10 +128,22 @@ struct CachedInlineMath {
     math: Arc<PreparedMath>,
 }
 
+/// 采样期记录的视图布局指纹：Paint 期仅做 O(1) 属性比对（零布局查询），
+/// 一旦检测到 `view_w` 或左右/顶边距与缓存采样时不一致，跳过绘制陈旧坐标并等待重采样。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OverlayLayoutKey {
+    pub(crate) view_w: i32,
+    pub(crate) left_margin: i32,
+    pub(crate) right_margin: i32,
+    pub(crate) top_margin: i32,
+    pub(crate) vadj_upper_px: i32,
+}
+
 /// 预采样缓存的可视区（含上下半屏过扫描）装饰几何，全部采用缓冲坐标以便滚动帧零开销平移绘制。
 #[derive(Default)]
 pub(crate) struct CachedOverlayGeometry {
     pub(crate) valid: bool,
+    pub(crate) layout_key: OverlayLayoutKey,
     col_w: i32,
     quotes: Vec<CachedQuoteBar>,
     callout_cards: Vec<CachedCalloutCard>,
@@ -137,8 +156,13 @@ pub(crate) struct CachedOverlayGeometry {
 }
 
 impl CachedOverlayGeometry {
+    pub(crate) fn invalidate(&mut self) {
+        self.valid = false;
+    }
+
     pub(crate) fn clear(&mut self) {
         self.valid = false;
+        self.layout_key = OverlayLayoutKey::default();
         self.col_w = 0;
         self.quotes.clear();
         self.callout_cards.clear();
@@ -149,6 +173,17 @@ impl CachedOverlayGeometry {
         self.task_boxes.clear();
         self.inline_maths.clear();
     }
+}
+
+#[cfg(test)]
+pub(crate) fn cached_inline_code_pills_for_test(
+    cache: &CachedOverlayGeometry,
+) -> Vec<(i32, i32, i32, f64)> {
+    cache
+        .inline_code_pills
+        .iter()
+        .map(|p| (p.x0_buf, p.x1_buf, p.y_buf, p.rect_h))
+        .collect()
 }
 
 #[cfg(test)]
@@ -209,7 +244,19 @@ pub(crate) fn sample_live_preview_overlay_cache(
 
     let left_margin = view.left_margin().max(0);
     let right_margin = view.right_margin().max(0);
+    let top_margin = view.top_margin().max(0);
+    let vadj_upper_px = view
+        .vadjustment()
+        .map(|a| a.upper().round() as i32)
+        .unwrap_or(0);
     cache.col_w = (view_w - left_margin - right_margin).max(120);
+    cache.layout_key = OverlayLayoutKey {
+        view_w,
+        left_margin,
+        right_margin,
+        top_margin,
+        vadj_upper_px,
+    };
 
     let mut active_callout_kind = detect_preceding_callout_kind(buffer, runs, first_line);
     let mut current_callout: Option<CachedCalloutCard> = None;
@@ -444,6 +491,7 @@ pub(crate) fn sample_live_preview_overlay_cache(
 /// GTK4 Paint/Snapshot `draw_func` 专用纯缓存绘制入口：
 /// 严禁触发同步 `line_at_y` / `line_yrange` / `iter_location` / `cursor_locations` 布局校验，
 /// 仅读取预采样缓存并做便宜裁剪/坐标平移绘制。
+/// 若缓存已失效或视图宽度/边距与采样指纹不一致，则跳过陈旧几何绘制并返回 `false` 提示调度重采样。
 pub(crate) fn draw_live_preview_overlay_cached(
     area: &gtk4::DrawingArea,
     cr: &cairo::Context,
@@ -451,7 +499,7 @@ pub(crate) fn draw_live_preview_overlay_cached(
     height: i32,
     view: &gtk4::TextView,
     cache: &CachedOverlayGeometry,
-) {
+) -> bool {
     #[cfg(test)]
     {
         IN_OVERLAY_DRAW_FUNC.with(|f| f.set(true));
@@ -466,17 +514,34 @@ pub(crate) fn draw_live_preview_overlay_cached(
     }
     let _guard = DrawGuard;
 
-    if width <= 0 || height <= 0 || !cache.valid || !view.is_mapped() {
-        return;
+    if width <= 0 || height <= 0 || !view.is_mapped() {
+        return false;
+    }
+    if !cache.valid {
+        #[cfg(test)]
+        OVERLAY_SKIPPED_STALE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+        return false;
     }
     let view_w = view.width();
     let view_h = view.height();
     if view_w <= 0 || view_h <= 0 {
-        return;
+        return false;
+    }
+    let left_margin = view.left_margin().max(0);
+    let right_margin = view.right_margin().max(0);
+    let top_margin = view.top_margin().max(0);
+    if cache.layout_key.view_w != view_w
+        || cache.layout_key.left_margin != left_margin
+        || cache.layout_key.right_margin != right_margin
+        || cache.layout_key.top_margin != top_margin
+    {
+        #[cfg(test)]
+        OVERLAY_SKIPPED_STALE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+        return false;
     }
 
     let Some(view_origin) = view.compute_point(area, &graphene::Point::new(0.0, 0.0)) else {
-        return;
+        return false;
     };
     let clip_x = f64::from(view_origin.x());
     let clip_y = f64::from(view_origin.y());
@@ -488,8 +553,6 @@ pub(crate) fn draw_live_preview_overlay_cached(
     let buf_to_ax = |bx: i32| clip_x + f64::from(origin_wx + bx);
     let buf_to_ay = |by: i32| clip_y + f64::from(origin_wy + by);
 
-    let left_margin = view.left_margin().max(0);
-    let right_margin = view.right_margin().max(0);
     let col_left_ax = clip_x + f64::from(left_margin);
     let col_right_ax = (clip_x + f64::from((view_w - right_margin).max(left_margin + 40)))
         .min(clip_x + clip_w - 4.0);
@@ -663,6 +726,7 @@ pub(crate) fn draw_live_preview_overlay_cached(
     }
 
     let _ = cr.restore();
+    true
 }
 
 fn line_matches_quote_kind(

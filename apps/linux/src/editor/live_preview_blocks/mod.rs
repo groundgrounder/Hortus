@@ -2624,6 +2624,7 @@ impl LivePreviewBlocksController {
         let on_repositioned = inner.on_repositioned_cb.borrow().clone();
         if let Some(cb) = on_repositioned {
             cb();
+            Self::queue_overlay_draw(inner);
         }
     }
 

@@ -559,6 +559,13 @@ impl LivePreviewController {
             let weak = Rc::downgrade(&self.inner);
             let id = view.connect_unmap(move |_| {
                 if let Some(inner) = weak.upgrade() {
+                    {
+                        let mut st = inner.state.borrow_mut();
+                        st.overlay_cache.invalidate();
+                        if let Some(src) = st.overlay_resample_source.take() {
+                            src.remove();
+                        }
+                    }
                     Self::force_reset_preedit_inner(&inner);
                 }
             });
@@ -576,11 +583,12 @@ impl LivePreviewController {
             handlers.focus_ctrl = Some((view.downgrade(), focus));
         }
 
-        // 6. 窗口映射或缩放改变编辑列宽留白时重绘覆盖层并按需同步真实 Pango 列表缩进与行内公式槽宽
+        // 6. 窗口映射或缩放改变编辑列宽留白时先同步失效旧覆盖层缓存，再按需同步真实 Pango 列表缩进与行内公式槽宽
         {
             let weak = Rc::downgrade(&self.inner);
             let id = view.connect_map(move |_| {
                 if let Some(inner) = weak.upgrade() {
+                    Self::invalidate_overlay_cache_inner(&inner, true);
                     let (refresh_lists, refresh_math) = {
                         let mut st = inner.state.borrow_mut();
                         st.prefix_width_cache.clear();
@@ -611,6 +619,7 @@ impl LivePreviewController {
             let weak = Rc::downgrade(&self.inner);
             let id = view.connect_left_margin_notify(move |_| {
                 if let Some(inner) = weak.upgrade() {
+                    Self::invalidate_overlay_cache_inner(&inner, true);
                     Self::on_column_width_maybe_changed(&inner);
                     Self::queue_draw_inner(&inner);
                 }
@@ -621,6 +630,7 @@ impl LivePreviewController {
             let weak = Rc::downgrade(&self.inner);
             let id = view.connect_right_margin_notify(move |_| {
                 if let Some(inner) = weak.upgrade() {
+                    Self::invalidate_overlay_cache_inner(&inner, true);
                     Self::on_column_width_maybe_changed(&inner);
                     Self::queue_draw_inner(&inner);
                 }
@@ -660,13 +670,25 @@ impl LivePreviewController {
                 let Some(view) = inner.view.upgrade() else {
                     return;
                 };
-                let Ok(st) = inner.state.try_borrow() else {
-                    return;
+                let needs_resample = {
+                    let Ok(st) = inner.state.try_borrow() else {
+                        return;
+                    };
+                    if !st.enabled {
+                        return;
+                    }
+                    !draw_live_preview_overlay_cached(
+                        area,
+                        cr,
+                        width,
+                        height,
+                        &view,
+                        &st.overlay_cache,
+                    )
                 };
-                if !st.enabled {
-                    return;
+                if needs_resample {
+                    Self::schedule_overlay_resample_inner(&inner);
                 }
-                draw_live_preview_overlay_cached(area, cr, width, height, &view, &st.overlay_cache);
             });
         }
     }
@@ -719,13 +741,26 @@ impl LivePreviewController {
                 area.queue_draw();
             }
         } else {
+            Self::invalidate_overlay_cache_inner(&self.inner, true);
             Self::refold_all_non_active(&self.inner);
             Self::queue_draw_inner(&self.inner);
         }
     }
 
     pub fn set_owned_block_ranges(&self, ranges: Vec<(usize, usize)>) {
-        self.inner.state.borrow_mut().owned_block_ranges = ranges;
+        let changed = {
+            let mut st = self.inner.state.borrow_mut();
+            if st.owned_block_ranges == ranges {
+                false
+            } else {
+                st.owned_block_ranges = ranges;
+                true
+            }
+        };
+        if changed {
+            Self::invalidate_overlay_cache_inner(&self.inner, true);
+            Self::queue_draw_inner(&self.inner);
+        }
     }
 
     pub fn set_block_event_callback(&self, cb: Option<BlockEventCallback>) {
@@ -815,8 +850,10 @@ impl LivePreviewController {
         }
         sync_first_line_no_top_pad(&buffer);
         if !was_folded {
+            Self::invalidate_overlay_cache_inner(&self.inner, true);
             Self::refold_all_non_active(&self.inner);
         } else if let Some((dirty_start, dirty_end)) = dirty_char_span {
+            Self::invalidate_overlay_cache_inner(&self.inner, true);
             let total_lines = buffer.line_count().max(1) as usize;
             let first_line = (buffer
                 .iter_at_offset(dirty_start.min(total_chars) as i32)
@@ -857,6 +894,7 @@ impl LivePreviewController {
         if !enabled || !was_folded || preedit {
             return;
         }
+        Self::invalidate_overlay_cache_inner(&self.inner, true);
         if let Some((dirty_start, dirty_end)) = dirty_char_span {
             let total_lines = buffer.line_count().max(1) as usize;
             let first_line = (buffer
@@ -928,6 +966,7 @@ impl LivePreviewController {
                 }
             }
         }
+        Self::invalidate_overlay_cache_inner(&self.inner, true);
         Self::queue_draw_inner(&self.inner);
     }
 
@@ -969,6 +1008,7 @@ impl LivePreviewController {
         if !enabled {
             return;
         }
+        Self::invalidate_overlay_cache_inner(&self.inner, true);
         Self::emit_block_event(
             &self.inner,
             LivePreviewBlockEvent::SyncVisibility {
@@ -1063,6 +1103,7 @@ impl LivePreviewController {
     }
 
     pub fn queue_draw(&self) {
+        Self::invalidate_overlay_cache_inner(&self.inner, true);
         Self::queue_draw_inner(&self.inner);
     }
 
@@ -1177,6 +1218,21 @@ impl LivePreviewController {
         }
         #[cfg(not(test))]
         let _ = inner;
+    }
+
+    fn invalidate_overlay_cache_inner(inner: &Rc<LivePreviewInner>, queue_area_redraw: bool) {
+        let was_valid = {
+            let mut st = inner.state.borrow_mut();
+            let prev = st.overlay_cache.valid;
+            st.overlay_cache.invalidate();
+            prev
+        };
+        if queue_area_redraw
+            && was_valid
+            && let Some(area) = inner.overlay_area.upgrade()
+        {
+            area.queue_draw();
+        }
     }
 
     fn queue_draw_inner(inner: &Rc<LivePreviewInner>) {
@@ -1467,6 +1523,7 @@ impl LivePreviewController {
         if preedit {
             return;
         }
+        Self::invalidate_overlay_cache_inner(inner, true);
         let last_edited = edited_line + added_nl;
         if should_refold_edited {
             // 例如在非活动行一键点击切换任务复选框或程序化调整父级缩进：立即重应用该行隐藏/遮罩，避免等待 260ms 闪现源码
@@ -1546,6 +1603,7 @@ impl LivePreviewController {
             if preedit {
                 return;
             }
+            Self::invalidate_overlay_cache_inner(inner, true);
             if total_chars > 0 {
                 let expanded = {
                     let st = inner.state.borrow();
@@ -1596,6 +1654,9 @@ impl LivePreviewController {
         };
         if !enabled {
             return;
+        }
+        if !preedit {
+            Self::invalidate_overlay_cache_inner(inner, true);
         }
         inner.reentrant_guard.set(true);
 
@@ -2218,11 +2279,16 @@ impl LivePreviewController {
             return;
         };
         let col_w = current_edit_column_width(&view);
-        let (needs_list_refresh, needs_math_refresh) = {
+        let (needs_list_refresh, needs_math_refresh, invalidated) = {
             let mut st = inner.state.borrow_mut();
             let prev = st.last_col_w;
+            let was_valid = st.overlay_cache.valid;
+            let width_changed = col_w != prev;
+            if st.enabled && width_changed {
+                st.overlay_cache.invalidate();
+            }
             if !st.enabled || !st.folded_any || (col_w - prev).abs() < 8 {
-                (false, false)
+                (false, false, st.enabled && width_changed && was_valid)
             } else {
                 st.last_col_w = col_w;
                 let prev_cap = (f64::from(prev.max(120)) * 0.45).round() as i32;
@@ -2233,9 +2299,12 @@ impl LivePreviewController {
                 let next_math_cap = (col_w - 16).max(80);
                 let math_refresh = !st.inline_math.is_empty()
                     && st.max_cached_math_w >= prev_math_cap.min(next_math_cap);
-                (list_refresh, math_refresh)
+                (list_refresh, math_refresh, was_valid)
             }
         };
+        if invalidated && let Some(area) = inner.overlay_area.upgrade() {
+            area.queue_draw();
+        }
         if let Some(buffer) = inner.buffer.upgrade() {
             if needs_list_refresh {
                 let total_lines = buffer.line_count().max(1) as usize;
@@ -5843,7 +5912,24 @@ Tail paragraph for cursor parking.
                 );
                 let theme = theme_of(is_dark, hc);
                 let (pill_fill, pill_border) = inline_code_pill_colors(theme);
-                assert!(pill_fill.alpha() > 0.05 && pill_border.alpha() > pill_fill.alpha());
+                assert!(
+                    pill_fill.alpha() > 0.05 && pill_fill.alpha() < 0.20,
+                    "inline code fill alpha should stay subtle: {} (dark={is_dark}, hc={hc})",
+                    pill_fill.alpha()
+                );
+                if hc {
+                    assert!(
+                        pill_border.alpha() > pill_fill.alpha(),
+                        "high-contrast inline code should keep visible border: {}",
+                        pill_border.alpha()
+                    );
+                } else {
+                    assert!(
+                        pill_border.alpha().abs() < 1e-6,
+                        "standard light/dark inline code must have zero border alpha, got {} (dark={is_dark})",
+                        pill_border.alpha()
+                    );
+                }
 
                 let markers = ListMarkerColors::from_theme(theme, &body_fg);
                 let check_cr = contrast_ratio(&markers.checkmark, &markers.checkbox_fill);
@@ -5969,7 +6055,7 @@ Tail paragraph for cursor parking.
                 let surf = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, 820, 480)
                     .unwrap();
                 let cr = gtk4::cairo::Context::new(&surf).unwrap();
-                {
+                let drew = {
                     let st = ctrl.inner.state.borrow();
                     crate::editor::live_preview_overlay::draw_live_preview_overlay_cached(
                         &overlay_area,
@@ -5978,8 +6064,9 @@ Tail paragraph for cursor parking.
                         480,
                         &view,
                         &st.overlay_cache,
-                    );
-                }
+                    )
+                };
+                assert!(drew, "valid cache matching view geometry must draw");
                 assert_eq!(
                     crate::editor::live_preview_overlay::overlay_draw_call_count(),
                     1
@@ -5997,6 +6084,241 @@ Tail paragraph for cursor parking.
                 }
                 eprintln!(
                     "PASS [non-skipped]: l20a_typography_h1_inline_code_pills_links_tasks_and_low_sat_code"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn l20a_overlay_cache_invalidation_prevents_stale_inline_code_jump() {
+        use crate::editor::live_preview_overlay::{
+            cached_inline_code_pills_for_test, draw_live_preview_overlay_cached,
+            overlay_paint_layout_query_count, overlay_skipped_stale_count,
+            reset_overlay_paint_probes,
+        };
+
+        run_on_gtk_test_thread(
+            "l20a_overlay_cache_invalidation_prevents_stale_inline_code_jump",
+            || {
+                let doc = "# Heading One\n\nUse `cargo test` and `gtk4::TextView` here.\n\nMiddle line.\n\nTail line.\n";
+                let table = crate::platform::style::create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_text(doc);
+                let view = gtk4::TextView::builder()
+                    .buffer(&buffer)
+                    .wrap_mode(gtk4::WrapMode::WordChar)
+                    .left_margin(24)
+                    .right_margin(24)
+                    .build();
+                let overlay_area = gtk4::DrawingArea::new();
+                let overlay = gtk4::Overlay::new();
+                overlay.set_child(Some(&view));
+                overlay.add_overlay(&overlay_area);
+                let scrolled = gtk4::ScrolledWindow::builder().child(&overlay).build();
+                let win = gtk4::Window::builder()
+                    .default_width(820)
+                    .default_height(480)
+                    .child(&scrolled)
+                    .build();
+                win.present();
+
+                let ctx = glib::MainContext::default();
+                let pump = |rounds: usize| {
+                    for _ in 0..rounds {
+                        while ctx.pending() {
+                            ctx.iteration(false);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                };
+                pump(14);
+
+                let ctrl = LivePreviewController::new();
+                ctrl.bind(&view, &buffer, &overlay_area, &scrolled);
+                let tail = buffer.iter_at_line(6).unwrap();
+                buffer.place_cursor(&tail);
+                let char_runs = kernel_runs_for_markdown("L20aCacheJump.md", doc);
+                let tag_set = crate::platform::style::MaskTagSet::new(&table);
+                for &(s, e, m) in &char_runs {
+                    let si = buffer.iter_at_offset(s as i32);
+                    let ei = buffer.iter_at_offset(e as i32);
+                    crate::platform::style::apply_mask_tags_cached(&buffer, &tag_set, &si, &ei, m);
+                }
+                ctrl.set_runs(&char_runs);
+                ctrl.set_enabled(true);
+                assert!(
+                    !ctrl.inner.state.borrow().overlay_cache.valid,
+                    "set_enabled(true) must synchronously keep overlay_cache invalid until resample"
+                );
+                pump(12);
+                ctrl.resample_overlay_now_for_test();
+
+                let initial_pills = {
+                    let st = ctrl.inner.state.borrow();
+                    assert!(st.overlay_cache.valid);
+                    assert_eq!(st.overlay_cache.layout_key.left_margin, 24);
+                    assert_eq!(st.overlay_cache.layout_key.right_margin, 24);
+                    assert_eq!(st.overlay_cache.layout_key.view_w, view.width());
+                    cached_inline_code_pills_for_test(&st.overlay_cache)
+                };
+                assert_eq!(
+                    initial_pills.len(),
+                    2,
+                    "expected 2 cached inline code pills"
+                );
+
+                // 1. 边距变化必须立即同步失效旧缓存；即使强制伪造 valid=true，Paint 期也按布局指纹跳过陈旧坐标且零布局查询
+                view.set_left_margin(120);
+                view.set_right_margin(120);
+                assert!(
+                    !ctrl.inner.state.borrow().overlay_cache.valid,
+                    "margin change must synchronously invalidate overlay_cache"
+                );
+
+                reset_overlay_paint_probes();
+                let surf = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, 820, 480)
+                    .unwrap();
+                let cr = gtk4::cairo::Context::new(&surf).unwrap();
+                {
+                    let mut st = ctrl.inner.state.borrow_mut();
+                    st.overlay_cache.valid = true; // 模拟尚未清除的旧指纹缓存
+                    let drew = draw_live_preview_overlay_cached(
+                        &overlay_area,
+                        &cr,
+                        820,
+                        480,
+                        &view,
+                        &st.overlay_cache,
+                    );
+                    assert!(
+                        !drew,
+                        "draw_live_preview_overlay_cached must skip stale geometry when margins mismatch layout_key"
+                    );
+                    st.overlay_cache.invalidate();
+                }
+                assert!(overlay_skipped_stale_count() >= 1);
+                assert_eq!(
+                    overlay_paint_layout_query_count(),
+                    0,
+                    "stale layout fingerprint guard must perform ZERO layout queries during Paint"
+                );
+
+                pump(12);
+                let shifted_pills = {
+                    let st = ctrl.inner.state.borrow();
+                    assert!(st.overlay_cache.valid);
+                    assert_eq!(st.overlay_cache.layout_key.left_margin, 120);
+                    cached_inline_code_pills_for_test(&st.overlay_cache)
+                };
+                assert_eq!(shifted_pills.len(), 2);
+                let dx = shifted_pills[0].0 - initial_pills[0].0;
+                assert!(
+                    (dx - 96).abs() <= 2,
+                    "pill x0_buf must shift by exact left_margin delta (+96px), got dx={dx}"
+                );
+
+                // 2. 光标进入与离开含行内代码行必须同步失效缓存；
+                //    进入活动行后反引号恢复可见，行内代码片段 x0 精确右移并与 cursor_locations 零漂移对齐
+                let code_line_it = buffer.iter_at_line(2).unwrap();
+                buffer.place_cursor(&code_line_it);
+                assert!(
+                    !ctrl.inner.state.borrow().overlay_cache.valid,
+                    "sync_active_lines_inner must synchronously invalidate overlay_cache"
+                );
+                pump(12);
+                let expanded_pills = {
+                    let st = ctrl.inner.state.borrow();
+                    assert!(st.overlay_cache.valid);
+                    cached_inline_code_pills_for_test(&st.overlay_cache)
+                };
+                assert_eq!(expanded_pills.len(), 2);
+                assert!(
+                    expanded_pills[0].0 > shifted_pills[0].0,
+                    "active-line inline code x0 must shift right once opening backtick unfolds: folded={:?}, expanded={:?}",
+                    shifted_pills[0],
+                    expanded_pills[0]
+                );
+                assert!(
+                    expanded_pills[1].0 > shifted_pills[1].0,
+                    "second inline code pill x0 must shift right across 3 unfolded backticks: folded={:?}, expanded={:?}",
+                    shifted_pills[1],
+                    expanded_pills[1]
+                );
+                let cargo_s = doc[..doc.find("cargo test").unwrap()].chars().count() as i32;
+                let cargo_e = cargo_s + "cargo test".chars().count() as i32;
+                let (c0, _) = view.cursor_locations(Some(&buffer.iter_at_offset(cargo_s)));
+                let (c1, _) = view.cursor_locations(Some(&buffer.iter_at_offset(cargo_e)));
+                assert_eq!(
+                    (expanded_pills[0].0, expanded_pills[0].1),
+                    (c0.x(), c1.x()),
+                    "cached pill x-span must match cursor_locations with zero drift"
+                );
+
+                buffer.place_cursor(&buffer.iter_at_line(6).unwrap());
+                assert!(!ctrl.inner.state.borrow().overlay_cache.valid);
+                pump(12);
+                let refolded_pills =
+                    cached_inline_code_pills_for_test(&ctrl.inner.state.borrow().overlay_cache);
+                assert_eq!(
+                    refolded_pills[0].0, shifted_pills[0].0,
+                    "leaving active line must restore exact folded inline code x0"
+                );
+
+                // 3. set_owned_block_ranges 与块重排 queue_draw 均必须同步失效缓存
+                ctrl.set_owned_block_ranges(vec![(0, 0)]);
+                assert!(
+                    !ctrl.inner.state.borrow().overlay_cache.valid,
+                    "set_owned_block_ranges must synchronously invalidate overlay_cache"
+                );
+                pump(10);
+                assert!(ctrl.inner.state.borrow().overlay_cache.valid);
+                ctrl.queue_draw();
+                assert!(
+                    !ctrl.inner.state.borrow().overlay_cache.valid,
+                    "queue_draw (block reposition) must synchronously invalidate overlay_cache"
+                );
+                pump(10);
+                assert!(ctrl.inner.state.borrow().overlay_cache.valid);
+
+                // 4. unmap（离开编辑态）与 map（重新切入编辑态）均必须失效旧缓存，严防首帧抢画旧坐标
+                view.set_visible(false);
+                pump(6);
+                assert!(
+                    !ctrl.inner.state.borrow().overlay_cache.valid,
+                    "unmap must invalidate overlay_cache so re-entering edit mode never paints stale frame"
+                );
+                view.set_left_margin(48);
+                view.set_right_margin(48);
+                view.set_visible(true);
+                assert!(
+                    !ctrl.inner.state.borrow().overlay_cache.valid,
+                    "first frame after map must keep cache invalid until idle resample completes"
+                );
+                pump(12);
+                reset_overlay_paint_probes();
+                let drew_after_map = {
+                    let st = ctrl.inner.state.borrow();
+                    assert!(st.overlay_cache.valid);
+                    assert_eq!(st.overlay_cache.layout_key.left_margin, 48);
+                    draw_live_preview_overlay_cached(
+                        &overlay_area,
+                        &cr,
+                        820,
+                        480,
+                        &view,
+                        &st.overlay_cache,
+                    )
+                };
+                assert!(drew_after_map);
+                assert_eq!(overlay_paint_layout_query_count(), 0);
+
+                ctrl.teardown();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                eprintln!(
+                    "PASS [non-skipped]: l20a_overlay_cache_invalidation_prevents_stale_inline_code_jump"
                 );
             },
         );

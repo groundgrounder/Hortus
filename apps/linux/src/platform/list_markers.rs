@@ -161,20 +161,22 @@ pub struct InlineCodePillBounds {
     pub max_x: f64,
 }
 
-/// 返回主题对应的行内代码微胶囊 `(fill, border)` 配色。
+/// 返回主题对应的行内代码圆角淡底 `(fill, border)` 配色：
+/// 标准浅/深色彻底去除 1px 描边框（`border.alpha() == 0.0`），呈 GitHub/Notion 质感无框柔和底色；
+/// 高对比度模式保留清晰边界以保无障碍辨识。
 pub fn inline_code_pill_colors(theme: ThemeContext) -> (gdk::RGBA, gdk::RGBA) {
     match (theme.is_dark, theme.high_contrast) {
         (false, false) => (
-            gdk::RGBA::new(0.20, 0.26, 0.36, 0.072),
-            gdk::RGBA::new(0.20, 0.26, 0.36, 0.13),
+            gdk::RGBA::new(0.22, 0.27, 0.36, 0.075),
+            gdk::RGBA::new(0.0, 0.0, 0.0, 0.0),
         ),
         (false, true) => (
             gdk::RGBA::new(0.16, 0.22, 0.32, 0.115),
             gdk::RGBA::new(0.16, 0.22, 0.32, 0.34),
         ),
         (true, false) => (
-            gdk::RGBA::new(0.76, 0.82, 0.92, 0.115),
-            gdk::RGBA::new(0.76, 0.82, 0.92, 0.18),
+            gdk::RGBA::new(0.76, 0.82, 0.90, 0.115),
+            gdk::RGBA::new(0.0, 0.0, 0.0, 0.0),
         ),
         (true, true) => (
             gdk::RGBA::new(0.82, 0.88, 0.96, 0.16),
@@ -183,8 +185,9 @@ pub fn inline_code_pill_colors(theme: ThemeContext) -> (gdk::RGBA, gdk::RGBA) {
     }
 }
 
-/// 共享紧凑圆角行内代码微胶囊绘制原语（阅读态与编辑态统一）：
-/// 紧贴字形高度而非涂满整段 `line-height: 1.58`，`radius = 4.5px`，带柔和淡底与极淡微描边。
+/// 共享紧凑圆角行内代码淡底绘制原语（阅读态与编辑态统一）：
+/// 紧贴字形高度而非涂满整段 `line-height: 1.58`，`radius = 3.8px`，
+/// 标准浅/深色仅绘无框柔和淡底，高对比度模式补绘清晰边界。
 pub fn draw_inline_code_pill(
     cr: &cairo::Context,
     bounds: InlineCodePillBounds,
@@ -193,30 +196,32 @@ pub fn draw_inline_code_pill(
     if bounds.x1 <= bounds.x0 + 0.5 || bounds.rect_h <= 4.0 {
         return;
     }
-    let pad_x = 2.5;
+    let pad_x = 3.0;
     let px = (bounds.x0 - pad_x).max(bounds.min_x);
     let px_end = (bounds.x1 + pad_x).min(bounds.max_x.max(px + 2.0));
     let pw = (px_end - px).max(2.0);
-    let pill_h = (bounds.rect_h * 0.76).clamp(15.0, (bounds.rect_h - 2.5).max(15.0));
+    let pill_h = (bounds.rect_h * 0.78).clamp(15.5, (bounds.rect_h - 3.0).max(15.5));
     let py = bounds.rect_y + (bounds.rect_h - pill_h) * 0.50;
-    let radius = 4.5_f64.min(pill_h * 0.42).min(pw * 0.45);
+    let radius = 3.8_f64.min(pill_h * 0.36).min(pw * 0.40);
     let (fill, border) = inline_code_pill_colors(theme);
 
     let _ = cr.save();
     draw_rounded_rect(cr, px, py, pw, pill_h, radius);
     set_source_rgba(cr, &fill);
     let _ = cr.fill();
-    draw_rounded_rect(
-        cr,
-        px + 0.5,
-        py + 0.5,
-        (pw - 1.0).max(1.0),
-        (pill_h - 1.0).max(1.0),
-        (radius - 0.5).max(0.0),
-    );
-    set_source_rgba(cr, &border);
-    cr.set_line_width(1.0);
-    let _ = cr.stroke();
+    if border.alpha() > 0.001 {
+        draw_rounded_rect(
+            cr,
+            px + 0.5,
+            py + 0.5,
+            (pw - 1.0).max(1.0),
+            (pill_h - 1.0).max(1.0),
+            (radius - 0.5).max(0.0),
+        );
+        set_source_rgba(cr, &border);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
+    }
     let _ = cr.restore();
 }
 
