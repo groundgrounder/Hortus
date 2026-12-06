@@ -11,22 +11,23 @@
 //!   **严格零调用** `line_at_y()` / `line_yrange()` / `iter_location()` / `cursor_locations()`。
 
 use crate::editor::live_preview::{
-    MASK_CALLOUT, PROTECTED_BLOCK_MASK, analyze_line_live_preview_with_math, is_line_expanded,
-    is_line_in_ranges, line_has_callout_header, line_is_quote_like, line_text_without_newline,
-    runs_for_line, seed_list_stack_before_line,
+    MASK_CALLOUT, MASK_INLINE_CODE, PROTECTED_BLOCK_MASK, analyze_line_live_preview_with_math,
+    is_line_expanded, is_line_in_ranges, line_has_callout_header, line_is_quote_like,
+    line_text_without_newline, runs_for_line, seed_list_stack_before_line,
 };
 use crate::editor::live_preview_math::{
     EditInlineMathItem, draw_inline_math_in_slot, inline_math_for_line, measure_dollar_and_baseline,
 };
+use crate::platform::callout::{self, CalloutKind};
 use crate::platform::list_markers::{
     BLOCK_LEFT_BAR_RADIUS_PX, BLOCK_LEFT_BAR_VERTICAL_PAD_PX, BLOCK_LEFT_BAR_WIDTH_PX,
-    CALLOUT_LEFT_BAR_OFFSET_X, ListMarkerColors, QUOTE_LEFT_BAR_OFFSET_X, callout_bar_color,
+    InlineCodePillBounds, ListMarkerColors, QUOTE_LEFT_BAR_OFFSET_X, draw_inline_code_pill,
     draw_rounded_rect, draw_task_checkbox, draw_unordered_bullet, quote_bar_color, set_source_rgba,
     with_alpha,
 };
 use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
 use crate::platform::style::ThemeContext;
-use crate::platform::typography::hr_rule_alpha;
+use crate::platform::typography::{h1_rule_alpha, h1_rule_y, hr_rule_alpha};
 use crate::render::math::PreparedMath;
 use gtk4::cairo;
 use gtk4::graphene;
@@ -62,9 +63,24 @@ pub(crate) fn overlay_draw_call_count() -> usize {
 struct CachedQuoteBar {
     y_top_buf: i32,
     line_h: f64,
-    is_callout: bool,
     prev_is_same: bool,
     next_is_same: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CachedCalloutCard {
+    y_top_buf: i32,
+    y_bot_buf: i32,
+    kind: CalloutKind,
+    header_icon: Option<(i32, f64)>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedInlineCodePill {
+    x0_buf: i32,
+    x1_buf: i32,
+    y_buf: i32,
+    rect_h: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +127,8 @@ pub(crate) struct CachedOverlayGeometry {
     pub(crate) valid: bool,
     col_w: i32,
     quotes: Vec<CachedQuoteBar>,
+    callout_cards: Vec<CachedCalloutCard>,
+    inline_code_pills: Vec<CachedInlineCodePill>,
     h1_rules: Vec<CachedH1Rule>,
     hr_rules: Vec<CachedHrRule>,
     bullets: Vec<CachedBullet>,
@@ -123,12 +141,30 @@ impl CachedOverlayGeometry {
         self.valid = false;
         self.col_w = 0;
         self.quotes.clear();
+        self.callout_cards.clear();
+        self.inline_code_pills.clear();
         self.h1_rules.clear();
         self.hr_rules.clear();
         self.bullets.clear();
         self.task_boxes.clear();
         self.inline_maths.clear();
     }
+}
+
+#[cfg(test)]
+pub(crate) fn cached_overlay_counts_for_test(
+    cache: &CachedOverlayGeometry,
+) -> (usize, usize, usize) {
+    let icon_count = cache
+        .callout_cards
+        .iter()
+        .filter(|c| c.header_icon.is_some())
+        .count();
+    (
+        cache.callout_cards.len(),
+        icon_count,
+        cache.inline_code_pills.len(),
+    )
 }
 
 /// 布局有效后的空闲/滚动/样式更新时机调用：预采样当前可视区 ± 半屏过扫描内的装饰几何。
@@ -175,14 +211,18 @@ pub(crate) fn sample_live_preview_overlay_cache(
     let right_margin = view.right_margin().max(0);
     cache.col_w = (view_w - left_margin - right_margin).max(120);
 
-    let mut in_callout_block = detect_preceding_callout_block(buffer, runs, first_line);
+    let mut active_callout_kind = detect_preceding_callout_kind(buffer, runs, first_line);
+    let mut current_callout: Option<CachedCalloutCard> = None;
     let visible_list_depths =
         compute_visible_list_depths(buffer, runs, owned_block_ranges, first_line, last_line);
     let mut dollar_metrics: [Option<(i32, f64, f64)>; 7] = [None; 7];
 
     for line_idx in first_line..=last_line {
         if is_line_in_ranges(line_idx, owned_block_ranges) {
-            in_callout_block = false;
+            active_callout_kind = None;
+            if let Some(card) = current_callout.take() {
+                cache.callout_cards.push(card);
+            }
             continue;
         }
         let Some(line_start_iter) = buffer.iter_at_line(line_idx as i32) else {
@@ -198,41 +238,109 @@ pub(crate) fn sample_live_preview_overlay_cache(
         let dec = &plan.decoration;
         let expanded = is_line_expanded(line_idx, active_lines, find_exposed);
 
-        let has_callout_mask = line_runs
+        let has_callout_header_mask = line_runs.iter().any(|&(_, _, m)| (m & MASK_CALLOUT) != 0);
+        let has_callout_block_mask = line_runs
             .iter()
-            .any(|&(_, _, m)| (m & (MASK_CALLOUT | MASK_CALLOUT_BLOCK)) != 0);
-        if dec.is_callout_header || has_callout_mask {
-            in_callout_block = true;
-        } else if !dec.is_quote {
-            in_callout_block = false;
+            .any(|&(_, _, m)| (m & MASK_CALLOUT_BLOCK) != 0);
+        let is_callout_header = dec.is_callout_header || has_callout_header_mask;
+
+        if is_callout_header {
+            let kind = line_runs
+                .iter()
+                .find_map(|&(_, _, m)| CalloutKind::from_mask(m))
+                .or_else(|| CalloutKind::from_source_line(&line_text))
+                .unwrap_or(CalloutKind::Note);
+            active_callout_kind = Some(kind);
+        } else if !dec.is_quote && !has_callout_block_mask {
+            active_callout_kind = None;
+            if let Some(card) = current_callout.take() {
+                cache.callout_cards.push(card);
+            }
         }
 
         let need_line_yrange =
-            dec.is_quote || dec.is_callout_header || has_callout_mask || dec.is_h1;
+            dec.is_quote || is_callout_header || has_callout_block_mask || dec.is_h1;
         if need_line_yrange {
             let (y_top_buf, line_h_buf) = view.line_yrange(&line_start_iter);
             let line_h = f64::from(line_h_buf.max(1));
 
-            if dec.is_quote || dec.is_callout_header || has_callout_mask {
-                let is_callout = in_callout_block || dec.is_callout_header || has_callout_mask;
-                let prev_is_same = line_idx > 0
-                    && !dec.is_callout_header
-                    && line_matches_quote_kind(buffer, runs, line_idx - 1, is_callout);
-                let next_is_same = line_idx + 1 < total_lines
-                    && !line_has_callout_header(buffer, runs, line_idx + 1)
-                    && line_matches_quote_kind(buffer, runs, line_idx + 1, is_callout);
-                cache.quotes.push(CachedQuoteBar {
-                    y_top_buf,
-                    line_h,
-                    is_callout,
-                    prev_is_same,
-                    next_is_same,
+            if dec.is_quote || is_callout_header || has_callout_block_mask {
+                let callout_kind = active_callout_kind.or_else(|| {
+                    has_callout_block_mask.then(|| {
+                        line_runs
+                            .iter()
+                            .find_map(|&(_, _, m)| CalloutKind::from_mask(m))
+                            .unwrap_or(CalloutKind::Note)
+                    })
                 });
+                if let Some(kind) = callout_kind {
+                    let y_bot_buf = y_top_buf + line_h_buf.max(1);
+                    if is_callout_header {
+                        if let Some(prev) = current_callout.take() {
+                            cache.callout_cards.push(prev);
+                        }
+                        let header_icon = if !expanded {
+                            let r = view.iter_location(&line_start_iter);
+                            Some((r.y(), f64::from(r.height())))
+                        } else {
+                            None
+                        };
+                        current_callout = Some(CachedCalloutCard {
+                            y_top_buf,
+                            y_bot_buf,
+                            kind,
+                            header_icon,
+                        });
+                    } else if let Some(card) = current_callout.as_mut() {
+                        card.y_bot_buf = card.y_bot_buf.max(y_bot_buf);
+                    } else {
+                        current_callout = Some(CachedCalloutCard {
+                            y_top_buf,
+                            y_bot_buf,
+                            kind,
+                            header_icon: None,
+                        });
+                    }
+                } else {
+                    if let Some(prev) = current_callout.take() {
+                        cache.callout_cards.push(prev);
+                    }
+                    let prev_is_same =
+                        line_idx > 0 && line_matches_quote_kind(buffer, runs, line_idx - 1, false);
+                    let next_is_same = line_idx + 1 < total_lines
+                        && !line_has_callout_header(buffer, runs, line_idx + 1)
+                        && line_matches_quote_kind(buffer, runs, line_idx + 1, false);
+                    cache.quotes.push(CachedQuoteBar {
+                        y_top_buf,
+                        line_h,
+                        prev_is_same,
+                        next_is_same,
+                    });
+                }
             }
 
             if dec.is_h1 {
                 cache.h1_rules.push(CachedH1Rule { y_top_buf, line_h });
             }
+        }
+
+        // 行内代码紧凑圆角微胶囊预采样（折叠态剔除隐藏反引号，活动行保留反引号全跨度，均零 Paint 期布局查询）
+        if !line_runs
+            .iter()
+            .any(|&(_, _, m)| (m & PROTECTED_BLOCK_MASK) != 0)
+            && line_runs
+                .iter()
+                .any(|&(_, _, m)| (m & MASK_INLINE_CODE) != 0)
+        {
+            sample_inline_code_pills_on_line(
+                &mut cache.inline_code_pills,
+                view,
+                buffer,
+                line_start,
+                line_end,
+                line_runs,
+                if expanded { &[] } else { &plan.hidden_ranges },
+            );
         }
 
         if expanded {
@@ -327,6 +435,9 @@ pub(crate) fn sample_live_preview_overlay_cache(
         }
     }
 
+    if let Some(card) = current_callout.take() {
+        cache.callout_cards.push(card);
+    }
     cache.valid = true;
 }
 
@@ -390,36 +501,53 @@ pub(crate) fn draw_live_preview_overlay_cached(
     let fg = view.color();
     let marker_colors = ListMarkerColors::from_theme(theme, &fg);
     let quote_color = quote_bar_color(theme, &fg);
-    let callout_color = callout_bar_color(theme);
-    let h1_rule_color = with_alpha(
-        &fg,
-        if theme.high_contrast {
-            0.34
-        } else if theme.is_dark {
-            0.16
-        } else {
-            0.14
-        },
-    );
+    let h1_rule_color = with_alpha(&fg, h1_rule_alpha(theme));
     let hr_color = with_alpha(&fg, hr_rule_alpha(theme));
 
     let _ = cr.save();
     cr.rectangle(clip_x, clip_y, clip_w, clip_h);
     cr.clip();
 
-    // 1. 引用块 / Callout 左侧 3.0px 竖条
+    // 1a. Callout 10px 圆角语义卡片 + 14.5px 细线矢量小图标
+    if col_right_ax > col_left_ax + 16.0 {
+        let card_w = col_right_ax - col_left_ax;
+        for card in &cache.callout_cards {
+            let y_top_ax = buf_to_ay(card.y_top_buf) + 2.0;
+            let y_bot_ax = buf_to_ay(card.y_bot_buf) + 4.0;
+            if y_bot_ax < clip_y - 4.0 || y_top_ax > clip_bottom + 4.0 {
+                continue;
+            }
+            callout::draw_callout_card(
+                cr,
+                col_left_ax,
+                y_top_ax,
+                card_w,
+                (y_bot_ax - y_top_ax).max(12.0),
+                card.kind,
+                theme,
+            );
+            if let Some((glyph_y_buf, glyph_h)) = card.header_icon {
+                let icon_y_ax = buf_to_ay(glyph_y_buf);
+                callout::draw_callout_icon(
+                    cr,
+                    col_left_ax + 16.0,
+                    icon_y_ax,
+                    glyph_h,
+                    card.kind,
+                    theme,
+                );
+            }
+        }
+    }
+
+    // 1b. 普通引用块左侧 3.0px 竖条
     for q in &cache.quotes {
         let y_top_ax = buf_to_ay(q.y_top_buf);
         if y_top_ax + q.line_h < clip_y - 4.0 || y_top_ax > clip_bottom + 4.0 {
             continue;
         }
         let bar_w = BLOCK_LEFT_BAR_WIDTH_PX;
-        let bar_x = col_left_ax
-            + if q.is_callout {
-                CALLOUT_LEFT_BAR_OFFSET_X
-            } else {
-                QUOTE_LEFT_BAR_OFFSET_X
-            };
+        let bar_x = col_left_ax + QUOTE_LEFT_BAR_OFFSET_X;
         let top_pad = if q.prev_is_same {
             0.0
         } else {
@@ -432,14 +560,7 @@ pub(crate) fn draw_live_preview_overlay_cached(
         };
         let bar_y = y_top_ax + top_pad;
         let bar_h = (q.line_h - top_pad - bot_pad).max(4.0);
-        set_source_rgba(
-            cr,
-            if q.is_callout {
-                &callout_color
-            } else {
-                &quote_color
-            },
-        );
+        set_source_rgba(cr, &quote_color);
         if q.prev_is_same && q.next_is_same {
             cr.rectangle(bar_x, bar_y, bar_w, bar_h);
         } else {
@@ -448,11 +569,11 @@ pub(crate) fn draw_live_preview_overlay_cached(
         let _ = cr.fill();
     }
 
-    // 2. H1 底部 1px 细分割线
+    // 2. H1 底部 1px 柔和细分割线
     if col_right_ax > col_left_ax + 8.0 {
         for h1 in &cache.h1_rules {
             let y_top_ax = buf_to_ay(h1.y_top_buf);
-            let rule_y = (y_top_ax + h1.line_h - 1.5).floor() + 0.5;
+            let rule_y = h1_rule_y(y_top_ax + h1.line_h);
             if rule_y < clip_y - 4.0 || rule_y > clip_bottom + 4.0 {
                 continue;
             }
@@ -478,6 +599,26 @@ pub(crate) fn draw_live_preview_overlay_cached(
             cr.line_to(col_right_ax, mid_y);
             let _ = cr.stroke();
         }
+    }
+
+    // 3b. 行内代码紧凑圆角微胶囊（纯缓存平移绘制，Paint 期零布局查询）
+    for pill in &cache.inline_code_pills {
+        let y_ax = buf_to_ay(pill.y_buf);
+        if y_ax + pill.rect_h < clip_y - 4.0 || y_ax > clip_bottom + 4.0 {
+            continue;
+        }
+        draw_inline_code_pill(
+            cr,
+            InlineCodePillBounds {
+                x0: buf_to_ax(pill.x0_buf),
+                x1: buf_to_ax(pill.x1_buf),
+                rect_y: y_ax,
+                rect_h: pill.rect_h,
+                min_x: col_left_ax,
+                max_x: col_right_ax,
+            },
+            theme,
+        );
     }
 
     // 4. 多级无序列表矢量符号
@@ -549,26 +690,160 @@ fn line_matches_quote_kind(
     }
 }
 
-fn detect_preceding_callout_block(
+fn sample_inline_code_pills_on_line(
+    out: &mut Vec<CachedInlineCodePill>,
+    view: &gtk4::TextView,
+    buffer: &gtk4::TextBuffer,
+    line_start: usize,
+    line_end: usize,
+    line_runs: &[(usize, usize, u32)],
+    hidden_ranges: &[(usize, usize)],
+) {
+    // 合并同行连续的 MASK_INLINE_CODE 字符区间
+    let mut code_spans: Vec<(usize, usize)> = Vec::new();
+    for &(rs, re, m) in line_runs {
+        if (m & MASK_INLINE_CODE) == 0 {
+            continue;
+        }
+        let s = rs.max(line_start);
+        let e = re.min(line_end);
+        if e <= s {
+            continue;
+        }
+        match code_spans.last_mut() {
+            Some((_, last_e)) if *last_e == s => *last_e = e,
+            _ => code_spans.push((s, e)),
+        }
+    }
+    if code_spans.is_empty() {
+        return;
+    }
+
+    let total = buffer.char_count().max(0) as usize;
+    for (raw_s, raw_e) in code_spans {
+        // 剔除已被 live_hidden 隐藏的起止反引号，得到实际可见行内代码片段
+        let mut vis_spans: Vec<(usize, usize)> = Vec::new();
+        let mut cur = raw_s;
+        for &(hs, he) in hidden_ranges {
+            if he <= cur {
+                continue;
+            }
+            if hs >= raw_e {
+                break;
+            }
+            if hs > cur {
+                vis_spans.push((cur, hs.min(raw_e)));
+            }
+            cur = cur.max(he);
+        }
+        if cur < raw_e {
+            vis_spans.push((cur, raw_e));
+        }
+
+        for (vs, ve) in vis_spans {
+            let s = vs.min(total);
+            let e = ve.min(total);
+            if e <= s {
+                continue;
+            }
+            let s_it = buffer.iter_at_offset(s as i32);
+            let e_it = buffer.iter_at_offset(e as i32);
+            let (c_start, _) = view.cursor_locations(Some(&s_it));
+            let (c_end, _) = view.cursor_locations(Some(&e_it));
+            // 快速路径：整段行内代码未折行（99% 场景），仅两次 cursor_locations 即得 Pango 精确可见像素边界
+            // （原生免疫同行 live_hidden/invisible(true) 导致的 iter_location 偏移漂移）。
+            if c_start.y() == c_end.y() && c_end.x() > c_start.x() {
+                out.push(CachedInlineCodePill {
+                    x0_buf: c_start.x(),
+                    x1_buf: c_end.x(),
+                    y_buf: c_start.y(),
+                    rect_h: f64::from(c_start.height().max(c_end.height())),
+                });
+                continue;
+            }
+            // 折行路径：按视觉行拆分为多段独立圆角微胶囊
+            let mut seg_s = s_it;
+            let end_off = e as i32;
+            while seg_s.offset() < end_off {
+                let (cs, _) = view.cursor_locations(Some(&seg_s));
+                let line_y = cs.y();
+                let mut seg_h = cs.height();
+                let mut last_same_x = cs.x();
+                let mut last_same_off = seg_s.offset();
+                let mut probe = seg_s;
+                let mut hit_same_line_end = false;
+                while probe.forward_char() {
+                    let (cp, _) = view.cursor_locations(Some(&probe));
+                    if cp.y() != line_y {
+                        break;
+                    }
+                    seg_h = seg_h.max(cp.height());
+                    last_same_x = cp.x();
+                    last_same_off = probe.offset();
+                    if probe.offset() >= end_off {
+                        hit_same_line_end = true;
+                        break;
+                    }
+                }
+                let x1 = if hit_same_line_end {
+                    last_same_x
+                } else {
+                    let chars_in_seg = (last_same_off - seg_s.offset()).max(0);
+                    let approx_char_w = if chars_in_seg > 0 && last_same_x > cs.x() {
+                        ((last_same_x - cs.x()) / chars_in_seg).clamp(6, 16)
+                    } else {
+                        8
+                    };
+                    last_same_x + approx_char_w
+                };
+                if x1 > cs.x() {
+                    out.push(CachedInlineCodePill {
+                        x0_buf: cs.x(),
+                        x1_buf: x1,
+                        y_buf: line_y,
+                        rect_h: f64::from(seg_h),
+                    });
+                }
+                if probe.offset() <= seg_s.offset() || probe.offset() >= end_off {
+                    break;
+                }
+                seg_s = probe;
+            }
+        }
+    }
+}
+
+fn detect_preceding_callout_kind(
     buffer: &gtk4::TextBuffer,
     runs: &[(usize, usize, u32)],
     first_line: usize,
-) -> bool {
+) -> Option<CalloutKind> {
     if first_line == 0 || !line_is_quote_like(buffer, runs, first_line) {
-        return false;
+        return None;
     }
     let min_line = first_line.saturating_sub(MAX_CALLOUT_LOOKBACK_LINES);
     let mut line = first_line;
     while line > min_line {
         line -= 1;
         if line_has_callout_header(buffer, runs, line) {
-            return true;
+            if let Some(it) = buffer.iter_at_line(line as i32) {
+                let (ls, _, txt) = line_text_without_newline(buffer, &it);
+                let le = ls + txt.chars().count();
+                let line_runs = runs_for_line(runs, ls, le);
+                let kind = line_runs
+                    .iter()
+                    .find_map(|&(_, _, m)| CalloutKind::from_mask(m))
+                    .or_else(|| CalloutKind::from_source_line(&txt))
+                    .unwrap_or(CalloutKind::Note);
+                return Some(kind);
+            }
+            return Some(CalloutKind::Note);
         }
         if !line_is_quote_like(buffer, runs, line) {
-            return false;
+            return None;
         }
     }
-    false
+    None
 }
 
 /// 复用 `live_preview::seed_list_stack_before_line`（含 `indent_cols == 0` 早停优化）回溯连续列表块，

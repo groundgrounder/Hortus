@@ -6,8 +6,11 @@
 //! 支持原地宽度重排（零销毁重建）、精准跨段滚动锚点与双链坐标命中。
 
 use crate::core::Utf16Mapper;
+use crate::platform::callout::{self, CalloutKind};
+use crate::platform::frontmatter::{self, FormattedFrontmatterLine};
 use crate::platform::list_markers::{
-    self, ListMarkerColors, draw_task_checkbox, draw_unordered_bullet,
+    self, InlineCodePillBounds, ListMarkerColors, draw_inline_code_pill, draw_task_checkbox,
+    draw_unordered_bullet,
 };
 use crate::platform::source_styles::MASK_CALLOUT_BLOCK;
 use crate::platform::style::{
@@ -15,15 +18,16 @@ use crate::platform::style::{
 };
 use crate::platform::typography::{
     BLOCK_CARD_SPACING_PX, ListMarkerKind, MonotonicListStack, PAGE_BOTTOM_MARGIN_PX,
-    PAGE_TOP_MARGIN_PX, measure_prefix_width_px_with_spacing, reading_list_layout_metrics,
-    sync_first_line_no_top_pad, unified_list_above_px, unified_prose_above_px,
-    unordered_bullet_for_depth,
+    PAGE_TOP_MARGIN_PX, h1_rule_alpha, h1_rule_y, measure_prefix_width_px_with_spacing,
+    reading_list_layout_metrics, sync_first_line_no_top_pad, unified_list_above_px,
+    unified_prose_above_px, unordered_bullet_for_depth,
 };
 #[cfg(feature = "automation")]
 use crate::reading::assemble::compute_stats;
 use crate::reading::assemble::{
     AssembledSegment, DisplaySourceSpan, DisplaySpanKind, InlineAnchor, LinkAction, LinkSpan,
-    TextSegmentData, assemble_reading_segments, convert_embed_to_model, make_diagram_callbacks,
+    ReadingCalloutMeta, TextSegmentData, assemble_reading_segments, convert_embed_to_model,
+    make_diagram_callbacks,
 };
 #[cfg(feature = "automation")]
 use crate::reading::prepare::NoteReadingStats;
@@ -1133,7 +1137,7 @@ fn mount_assembled_segments(
         match item {
             AssembledSegment::Text(data) => {
                 let (widget_to_append, seg) =
-                    install_text_segment(data, env, embedded, seg_idx == 0, dblclick_ctx);
+                    install_text_segment(*data, env, embedded, seg_idx == 0, dblclick_ctx);
                 container.append(&widget_to_append);
                 segments.push(ReadingSegment::Text(seg));
             }
@@ -1694,8 +1698,32 @@ fn attach_reading_text_double_click(
 }
 
 /// 识别阅读态列表行、直接剥离嵌套列表前导缩进字符区间（取代 `invisible(true)` 以根治 GTK4 4.22 `GNOME/gtk#8346`），
-/// 并以单一 O(N) 前缀表同步重映射 `runs`、`inline_anchors`、`link_spans`、`source_anchors` 与 `marker_char_offset`。
+/// 并以单一 O(N) 前缀表同步重映射 `runs`、`inline_anchors`、`link_spans`、`source_anchors`、`source_spans`、`callout_blocks` 与 `marker_char_offset`。
+#[cfg_attr(not(test), allow(dead_code))]
 fn strip_reading_list_indents<A>(
+    text: &mut String,
+    runs: &mut Vec<(i32, i32, u32)>,
+    inline_anchors: &mut Vec<A>,
+    anchor_pos: impl FnMut(&mut A) -> &mut usize,
+    link_spans: &mut Vec<LinkSpan>,
+    source_anchors: &mut [(u64, i32)],
+    source_spans: &mut Vec<DisplaySourceSpan>,
+) -> Vec<ReadingListLineMeta> {
+    let mut ignored_callouts = Vec::new();
+    strip_reading_list_indents_with_callouts(
+        text,
+        runs,
+        inline_anchors,
+        anchor_pos,
+        link_spans,
+        source_anchors,
+        source_spans,
+        &mut ignored_callouts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn strip_reading_list_indents_with_callouts<A>(
     text: &mut String,
     runs: &mut Vec<(i32, i32, u32)>,
     inline_anchors: &mut Vec<A>,
@@ -1703,6 +1731,7 @@ fn strip_reading_list_indents<A>(
     link_spans: &mut Vec<LinkSpan>,
     source_anchors: &mut [(u64, i32)],
     source_spans: &mut Vec<DisplaySourceSpan>,
+    callout_blocks: &mut Vec<ReadingCalloutMeta>,
 ) -> Vec<ReadingListLineMeta> {
     let mut stripped_char_ranges: Vec<(usize, usize)> = Vec::new();
     let mut stripped_byte_ranges: Vec<(usize, usize)> = Vec::new();
@@ -1908,6 +1937,16 @@ fn strip_reading_list_indents<A>(
             ns < ne
         });
 
+        callout_blocks.retain_mut(|co| {
+            let ns = map_char(co.start_char);
+            let ne = map_char(co.end_char);
+            let nh = map_char(co.header_char).clamp(ns, ne);
+            co.start_char = ns;
+            co.end_char = ne;
+            co.header_char = nh;
+            ns < ne
+        });
+
         for meta in list_lines.iter_mut() {
             meta.marker_char_offset = map_char(meta.marker_char_offset);
         }
@@ -2016,7 +2055,7 @@ fn install_text_segment(
 ) -> (gtk4::Widget, TextSegment) {
     let tag_table = create_reading_tag_table_for_font(env.font_size, embedded);
     let tag_set = MaskTagSet::new(&tag_table);
-    let list_lines = strip_reading_list_indents(
+    let list_lines = strip_reading_list_indents_with_callouts(
         &mut data.text,
         &mut data.runs,
         &mut data.inline_anchors,
@@ -2024,6 +2063,7 @@ fn install_text_segment(
         &mut data.link_spans,
         &mut data.source_anchors,
         &mut data.source_spans,
+        &mut data.callout_blocks,
     );
 
     let buffer = gtk4::TextBuffer::new(Some(&tag_table));
@@ -2038,6 +2078,11 @@ fn install_text_segment(
         .runs
         .iter()
         .any(|(_, _, mask)| ((mask >> 24) & 0xff) == 1);
+    let has_inline_code = data.runs.iter().any(|(_, _, mask)| (mask & 16) != 0);
+    let has_fm_chips = data
+        .frontmatter_layout
+        .as_ref()
+        .is_some_and(|fm| !fm.chip_spans.is_empty());
     for (cs, ce, mask) in data.runs {
         if cs < ce {
             apply_mask_tags_cached(
@@ -2050,9 +2095,54 @@ fn install_text_segment(
         }
     }
 
-    // 对阅读态无序符号（•/◦/▪）与任务符号（☐/☑）施加透明占位标签，由覆盖层调用共享 Cairo 矢量绘制函数原位绘制
+    // 应用结构化 Frontmatter 键/值/徽章/标签微胶囊层次标签
+    if let Some(ref fm) = data.frontmatter_layout {
+        let total = buffer.char_count();
+        let apply_fm_span = |tag_name: &str, (s, e): (i32, i32)| {
+            if let Some(tag) = tag_table.lookup(tag_name) {
+                let cs = s.clamp(0, total);
+                let ce = e.clamp(cs, total);
+                if ce > cs {
+                    buffer.apply_tag(&tag, &buffer.iter_at_offset(cs), &buffer.iter_at_offset(ce));
+                }
+            }
+        };
+        apply_fm_span("fm_badge", fm.badge_span);
+        for &sp in &fm.key_spans {
+            apply_fm_span("fm_key", sp);
+        }
+        for &sp in &fm.value_spans {
+            apply_fm_span("fm_value", sp);
+        }
+        for &sp in &fm.chip_spans {
+            apply_fm_span("fm_chip", sp);
+        }
+        for &sp in &fm.sep_spans {
+            apply_fm_span("fm_sep", sp);
+        }
+    }
+
+    // 为阅读态每个 Callout 标题行施加首行图标缩进（为 14.5px 矢量图标 + 6.5px 间距留槽）
+    if let Some(indent_tag) = tag_table.lookup("callout_icon_indent") {
+        let total = buffer.char_count();
+        for co in &data.callout_blocks {
+            let hc = co.header_char.clamp(0, total);
+            let s_it = buffer.iter_at_offset(hc);
+            let mut e_it = s_it;
+            if !e_it.ends_line() {
+                let _ = e_it.forward_to_line_end();
+            }
+            if e_it.offset() > s_it.offset() {
+                buffer.apply_tag(&indent_tag, &s_it, &e_it);
+            }
+        }
+    }
+
+    // 对阅读态无序符号（•/◦/▪）与任务符号（☐/☑）施加透明占位标签，由覆盖层调用共享 Cairo 矢量绘制函数原位绘制；
+    // 同时对已完成任务行正文施加轻度视觉退后标签（task_done_text）。
     let reading_bullet_masked = tag_table.lookup("reading_bullet_masked");
     let reading_task_masked = tag_table.lookup("reading_task_masked");
+    let task_done_text_tag = tag_table.lookup("task_done_text");
     let total_chars = buffer.char_count();
     for meta in &list_lines {
         if !meta.is_reading_symbol {
@@ -2069,9 +2159,24 @@ fn install_text_segment(
                     buffer.apply_tag(tag, &buffer.iter_at_offset(s), &buffer.iter_at_offset(e));
                 }
             }
-            ListMarkerKind::Task { .. } => {
+            ListMarkerKind::Task { checked } => {
                 if let Some(ref tag) = reading_task_masked {
                     buffer.apply_tag(tag, &buffer.iter_at_offset(s), &buffer.iter_at_offset(e));
+                }
+                if checked
+                    && let Some(ref done_tag) = task_done_text_tag
+                    && let Some(line_start_it) = buffer.iter_at_line(meta.line_idx)
+                {
+                    let content_start = (s + meta.marker_text.chars().count() as i32)
+                        .clamp(line_start_it.offset(), total_chars);
+                    let s_it = buffer.iter_at_offset(content_start);
+                    let mut e_it = s_it;
+                    if !e_it.ends_line() {
+                        let _ = e_it.forward_to_line_end();
+                    }
+                    if e_it.offset() > s_it.offset() {
+                        buffer.apply_tag(done_tag, &s_it, &e_it);
+                    }
                 }
             }
             ListMarkerKind::Ordered => {}
@@ -2188,23 +2293,68 @@ fn install_text_segment(
 
     let mut link_dispatcher = None;
     if !spans.is_empty() {
+        let hovered_span: Rc<std::cell::Cell<Option<(i32, i32)>>> =
+            Rc::new(std::cell::Cell::new(None));
         let motion = gtk4::EventControllerMotion::new();
         {
             let tv_weak = text_view.downgrade();
             let spans_m = spans.clone();
+            let hovered_m = Rc::clone(&hovered_span);
             motion.connect_motion(move |_, x, y| {
                 let Some(tv_m) = tv_weak.upgrade() else {
                     return;
                 };
                 let (bx, by) =
                     tv_m.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
-                let over_link = tv_m.iter_at_location(bx, by).is_some_and(|it| {
+                let hit = tv_m.iter_at_location(bx, by).and_then(|it| {
                     let off = it.offset();
                     spans_m
                         .iter()
-                        .any(|s| off >= s.char_start && off < s.char_end)
+                        .find(|s| off >= s.char_start && off < s.char_end)
+                        .map(|s| (s.char_start, s.char_end))
                 });
-                tv_m.set_cursor_from_name(if over_link { Some("pointer") } else { None });
+                tv_m.set_cursor_from_name(if hit.is_some() { Some("pointer") } else { None });
+                if hovered_m.get() != hit {
+                    let buf = tv_m.buffer();
+                    if let Some(hover_tag) = buf.tag_table().lookup("link_hover") {
+                        let total = buf.char_count();
+                        if let Some((ps, pe)) = hovered_m.get() {
+                            buf.remove_tag(
+                                &hover_tag,
+                                &buf.iter_at_offset(ps.clamp(0, total)),
+                                &buf.iter_at_offset(pe.clamp(0, total)),
+                            );
+                        }
+                        if let Some((ns, ne)) = hit {
+                            buf.apply_tag(
+                                &hover_tag,
+                                &buf.iter_at_offset(ns.clamp(0, total)),
+                                &buf.iter_at_offset(ne.clamp(0, total)),
+                            );
+                        }
+                    }
+                    hovered_m.set(hit);
+                }
+            });
+        }
+        {
+            let tv_weak = text_view.downgrade();
+            let hovered_l = Rc::clone(&hovered_span);
+            motion.connect_leave(move |_| {
+                if let Some((ps, pe)) = hovered_l.take()
+                    && let Some(tv_l) = tv_weak.upgrade()
+                {
+                    tv_l.set_cursor_from_name(None);
+                    let buf = tv_l.buffer();
+                    if let Some(hover_tag) = buf.tag_table().lookup("link_hover") {
+                        let total = buf.char_count();
+                        buf.remove_tag(
+                            &hover_tag,
+                            &buf.iter_at_offset(ps.clamp(0, total)),
+                            &buf.iter_at_offset(pe.clamp(0, total)),
+                        );
+                    }
+                }
             });
         }
         text_view.add_controller(motion);
@@ -2248,11 +2398,14 @@ fn install_text_segment(
         );
     }
 
-    let root_widget: gtk4::Widget = if has_accent_bars || has_h1 || has_vector_markers {
-        wrap_reading_block_bars(&text_view, list_lines_rc)
-    } else {
-        text_view.clone().upcast()
-    };
+    let callout_blocks_rc = Rc::new(data.callout_blocks);
+    let fm_layout_rc = Rc::new(data.frontmatter_layout);
+    let root_widget: gtk4::Widget =
+        if has_accent_bars || has_h1 || has_vector_markers || has_inline_code || has_fm_chips {
+            wrap_reading_block_bars(&text_view, list_lines_rc, callout_blocks_rc, fm_layout_rc)
+        } else {
+            text_view.clone().upcast()
+        };
 
     let seg = TextSegment {
         view: text_view,
@@ -2270,6 +2423,8 @@ fn install_text_segment(
 fn wrap_reading_block_bars(
     text_view: &gtk4::TextView,
     list_lines: Rc<Vec<ReadingListLineMeta>>,
+    callout_blocks: Rc<Vec<ReadingCalloutMeta>>,
+    fm_layout: Rc<Option<FormattedFrontmatterLine>>,
 ) -> gtk4::Widget {
     let overlay = gtk4::Overlay::new();
     overlay.set_hexpand(true);
@@ -2302,26 +2457,13 @@ fn wrap_reading_block_bars(
                 &color,
             );
         }
-        if let Some(tag) = table.lookup("callout_block") {
-            let color = list_markers::callout_bar_color(theme);
-            draw_tag_left_bars(
-                cr,
-                &tv,
-                &buf,
-                &tag,
-                list_markers::CALLOUT_LEFT_BAR_OFFSET_X,
-                list_markers::BLOCK_LEFT_BAR_WIDTH_PX,
-                &color,
-            );
+        if !callout_blocks.is_empty() {
+            draw_reading_callout_cards(cr, &tv, &buf, &callout_blocks, theme);
+        } else if let Some(tag) = table.lookup("callout_block") {
+            draw_reading_callout_cards_from_tag(cr, &tv, &buf, &tag, theme);
         }
         if let Some(tag) = table.lookup("h1") {
-            let h1_alpha = if theme.high_contrast {
-                0.34
-            } else if theme.is_dark {
-                0.16
-            } else {
-                0.14
-            };
+            let h1_alpha = f64::from(h1_rule_alpha(theme));
             draw_reading_h1_rules(
                 cr,
                 &tv,
@@ -2334,6 +2476,14 @@ fn wrap_reading_block_bars(
                     h1_alpha,
                 ),
             );
+        }
+        if let Some(ref fm) = *fm_layout
+            && !fm.chip_spans.is_empty()
+        {
+            draw_reading_frontmatter_chips(cr, &tv, &buf, &fm.chip_spans, theme);
+        }
+        if let Some(code_tag) = table.lookup("code") {
+            draw_reading_inline_code_pills(cr, &tv, &buf, &code_tag, theme);
         }
         if !list_lines.is_empty() {
             let colors = ListMarkerColors::from_theme(theme, &fg);
@@ -2381,6 +2531,223 @@ fn wrap_reading_block_bars(
     overlay.upcast()
 }
 
+fn draw_reading_callout_cards(
+    cr: &cairo::Context,
+    tv: &gtk4::TextView,
+    buf: &gtk4::TextBuffer,
+    callouts: &[ReadingCalloutMeta],
+    theme: ThemeContext,
+) {
+    let total = buf.char_count();
+    let x0 = f64::from(tv.left_margin().max(0));
+    let x1 = f64::from((tv.width() - tv.right_margin().max(0)).max(tv.left_margin() + 24));
+    let card_w = (x1 - x0).max(0.0);
+    let view_h = f64::from(tv.height().max(1));
+    if card_w < 16.0 {
+        return;
+    }
+    for co in callouts {
+        let cs = co.start_char.clamp(0, total);
+        let ce = co.end_char.clamp(cs, total);
+        if ce <= cs {
+            continue;
+        }
+        let span_start = buf.iter_at_offset(cs);
+        let mut last_line_iter = buf.iter_at_offset(ce);
+        if last_line_iter.offset() > span_start.offset() && last_line_iter.starts_line() {
+            last_line_iter.backward_char();
+        }
+        let (by0, _) = tv.line_yrange(&span_start);
+        let (by1, bh1) = tv.line_yrange(&last_line_iter);
+        let (_, wy0) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, by0);
+        let (_, wy1) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, by1 + bh1);
+        let card_top = f64::from(wy0) + 2.0;
+        let card_bot = (f64::from(wy1) + 4.0).min(view_h - 0.5);
+        let card_h = (card_bot - card_top).max(12.0);
+        callout::draw_callout_card(cr, x0, card_top, card_w, card_h, co.kind, theme);
+
+        let hc = co.header_char.clamp(0, total);
+        if hc < total {
+            let hdr_it = buf.iter_at_offset(hc);
+            let rect = tv.iter_location(&hdr_it);
+            let (_, glyph_wy) =
+                tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, rect.x(), rect.y());
+            let icon_x = x0 + 16.0;
+            callout::draw_callout_icon(
+                cr,
+                icon_x,
+                f64::from(glyph_wy),
+                f64::from(rect.height()),
+                co.kind,
+                theme,
+            );
+        }
+    }
+}
+
+fn draw_reading_callout_cards_from_tag(
+    cr: &cairo::Context,
+    tv: &gtk4::TextView,
+    buf: &gtk4::TextBuffer,
+    tag: &gtk4::TextTag,
+    theme: ThemeContext,
+) {
+    let x0 = f64::from(tv.left_margin().max(0));
+    let x1 = f64::from((tv.width() - tv.right_margin().max(0)).max(tv.left_margin() + 24));
+    let card_w = (x1 - x0).max(0.0);
+    let view_h = f64::from(tv.height().max(1));
+    if card_w < 16.0 {
+        return;
+    }
+    let mut iter = buf.start_iter();
+    while !iter.is_end() {
+        if !iter.has_tag(tag) {
+            if !iter.forward_to_tag_toggle(Some(tag)) {
+                break;
+            }
+            if !iter.has_tag(tag) {
+                continue;
+            }
+        }
+        let span_start = iter;
+        let mut span_end = span_start;
+        if !span_end.forward_to_tag_toggle(Some(tag)) {
+            span_end = buf.end_iter();
+        }
+        let mut last_line_iter = span_end;
+        if last_line_iter.offset() > span_start.offset() && last_line_iter.starts_line() {
+            last_line_iter.backward_char();
+        }
+        let (by0, _) = tv.line_yrange(&span_start);
+        let (by1, bh1) = tv.line_yrange(&last_line_iter);
+        let (_, wy0) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, by0);
+        let (_, wy1) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, by1 + bh1);
+        let card_top = f64::from(wy0) + 2.0;
+        let card_bot = (f64::from(wy1) + 4.0).min(view_h - 0.5);
+        callout::draw_callout_card(
+            cr,
+            x0,
+            card_top,
+            card_w,
+            (card_bot - card_top).max(12.0),
+            CalloutKind::Note,
+            theme,
+        );
+        iter = span_end;
+    }
+}
+
+fn draw_reading_frontmatter_chips(
+    cr: &cairo::Context,
+    tv: &gtk4::TextView,
+    buf: &gtk4::TextBuffer,
+    chip_spans: &[(i32, i32)],
+    theme: ThemeContext,
+) {
+    let total = buf.char_count();
+    for &(s, e) in chip_spans {
+        let cs = s.clamp(0, total);
+        let ce = e.clamp(cs, total);
+        if ce <= cs {
+            continue;
+        }
+        let s_it = buf.iter_at_offset(cs);
+        let last_it = buf.iter_at_offset(ce - 1);
+        let r0 = tv.iter_location(&s_it);
+        let r1 = tv.iter_location(&last_it);
+        if r0.y() != r1.y() {
+            continue;
+        }
+        let (wx0, wy0) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, r0.x(), r0.y());
+        let (wx1, _) =
+            tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, r1.x() + r1.width(), r1.y());
+        frontmatter::draw_frontmatter_chip_pill(
+            cr,
+            f64::from(wx0),
+            f64::from(wx1),
+            f64::from(wy0),
+            f64::from(r0.height()),
+            theme,
+        );
+    }
+}
+
+fn draw_reading_inline_code_pills(
+    cr: &cairo::Context,
+    tv: &gtk4::TextView,
+    buf: &gtk4::TextBuffer,
+    code_tag: &gtk4::TextTag,
+    theme: ThemeContext,
+) {
+    let min_x = f64::from(tv.left_margin().max(0));
+    let max_x = f64::from((tv.width() - tv.right_margin().max(0)).max(tv.left_margin() + 16));
+    let mut iter = buf.start_iter();
+    while !iter.is_end() {
+        if !iter.has_tag(code_tag) {
+            if !iter.forward_to_tag_toggle(Some(code_tag)) {
+                break;
+            }
+            if !iter.has_tag(code_tag) {
+                continue;
+            }
+        }
+        let span_start = iter;
+        let mut span_end = span_start;
+        if !span_end.forward_to_tag_toggle(Some(code_tag)) {
+            span_end = buf.end_iter();
+        }
+        let end_off = span_end.offset();
+        let mut seg_s = span_start;
+        while seg_s.offset() < end_off {
+            if seg_s.char() == '\n' {
+                if !seg_s.forward_char() {
+                    break;
+                }
+                continue;
+            }
+            let r_start = tv.iter_location(&seg_s);
+            let line_y = r_start.y();
+            let mut seg_last = seg_s;
+            let mut probe = seg_s;
+            while probe.forward_char() && probe.offset() < end_off {
+                if probe.char() == '\n' {
+                    break;
+                }
+                let rp = tv.iter_location(&probe);
+                if rp.y() != line_y {
+                    break;
+                }
+                seg_last = probe;
+            }
+            let r_end = tv.iter_location(&seg_last);
+            let (wx0, wy0) =
+                tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, r_start.x(), r_start.y());
+            let (wx1, _) = tv.buffer_to_window_coords(
+                gtk4::TextWindowType::Widget,
+                r_end.x() + r_end.width(),
+                r_end.y(),
+            );
+            draw_inline_code_pill(
+                cr,
+                InlineCodePillBounds {
+                    x0: f64::from(wx0),
+                    x1: f64::from(wx1),
+                    rect_y: f64::from(wy0),
+                    rect_h: f64::from(r_start.height().max(r_end.height())),
+                    min_x,
+                    max_x,
+                },
+                theme,
+            );
+            if probe.offset() <= seg_s.offset() {
+                break;
+            }
+            seg_s = probe;
+        }
+        iter = span_end;
+    }
+}
+
 fn draw_reading_h1_rules(
     cr: &cairo::Context,
     tv: &gtk4::TextView,
@@ -2416,7 +2783,7 @@ fn draw_reading_h1_rules(
         }
         let (by1, bh1) = tv.line_yrange(&last_line_iter);
         let (_, wy1) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, 0, by1 + bh1);
-        let rule_y = (f64::from(wy1) - 1.5).floor() + 0.5;
+        let rule_y = h1_rule_y(f64::from(wy1)).min(f64::from(tv.height().max(2)) - 0.5);
         cr.move_to(x0, rule_y);
         cr.line_to(x1, rule_y);
         let _ = cr.stroke();

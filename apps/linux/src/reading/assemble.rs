@@ -5,6 +5,11 @@
 //! 阅读分段模型组装：合并连续文本段与行内公式，遇到块级非文本元素切分原生子控件。
 
 use crate::core::Utf16Mapper;
+use crate::platform::callout::CalloutKind;
+use crate::platform::frontmatter::{
+    FormattedFrontmatterLine, extract_frontmatter_yaml_body, format_reading_frontmatter_line,
+    parse_frontmatter_summary_line, parse_frontmatter_yaml,
+};
 #[cfg(feature = "automation")]
 use crate::reading::prepare::NoteReadingStats;
 #[cfg(feature = "automation")]
@@ -76,6 +81,14 @@ pub struct InlineAnchor {
     pub source_byte_end: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadingCalloutMeta {
+    pub start_char: i32,
+    pub end_char: i32,
+    pub header_char: i32,
+    pub kind: CalloutKind,
+}
+
 pub struct TextSegmentData {
     pub text: String,
     pub runs: Vec<(i32, i32, u32)>,
@@ -83,13 +96,15 @@ pub struct TextSegmentData {
     pub link_spans: Vec<LinkSpan>,
     pub source_anchors: Vec<(u64, i32)>,
     pub source_spans: Vec<DisplaySourceSpan>,
+    pub callout_blocks: Vec<ReadingCalloutMeta>,
+    pub frontmatter_layout: Option<FormattedFrontmatterLine>,
     pub source_text: Arc<str>,
     pub source_start: u64,
     pub source_end: u64,
 }
 
 pub enum AssembledSegment {
-    Text(TextSegmentData),
+    Text(Box<TextSegmentData>),
     Diagram {
         card: DiagramCard,
         source_start: u64,
@@ -192,16 +207,30 @@ pub fn assemble_reading_segments(
 ) -> Vec<AssembledSegment> {
     let prop_label = crate::i18n::tr(crate::i18n::Key::ReadingPropertiesLabel);
     let has_props = model.text.starts_with('\u{e000}');
-    let (text_cow, prop_delta_u16): (std::borrow::Cow<'_, str>, isize) = if has_props {
-        let mut owned = String::with_capacity(model.text.len() + prop_label.len());
-        owned.push_str(prop_label);
-        owned.push_str(&model.text['\u{e000}'.len_utf8()..]);
+    let (text_cow, prop_delta_u16, frontmatter_layout): (
+        std::borrow::Cow<'_, str>,
+        isize,
+        Option<FormattedFrontmatterLine>,
+    ) = if has_props {
+        let old_line_end = model.text.find('\n').unwrap_or(model.text.len());
+        let old_line = &model.text[..old_line_end];
+        let fields = extract_frontmatter_yaml_body(source_text)
+            .map(parse_frontmatter_yaml)
+            .unwrap_or_else(|| parse_frontmatter_summary_line(&old_line['\u{e000}'.len_utf8()..]));
+        let formatted = format_reading_frontmatter_line(prop_label, &fields);
+        let old_u16 = old_line.encode_utf16().count() as isize;
+        let new_u16 = formatted.text.encode_utf16().count() as isize;
+        let mut owned =
+            String::with_capacity(formatted.text.len() + model.text.len() - old_line_end);
+        owned.push_str(&formatted.text);
+        owned.push_str(&model.text[old_line_end..]);
         (
             std::borrow::Cow::Owned(owned),
-            prop_label.encode_utf16().count() as isize - 1,
+            new_u16 - old_u16,
+            Some(formatted),
         )
     } else {
-        (std::borrow::Cow::Borrowed(model.text.as_str()), 0)
+        (std::borrow::Cow::Borrowed(model.text.as_str()), 0, None)
     };
     let text: &str = text_cow.as_ref();
 
@@ -246,6 +275,7 @@ pub fn assemble_reading_segments(
     let mut link_spans: Vec<LinkSpan> = Vec::new();
     let mut source_char_anchors: Vec<(u64, usize)> = Vec::new();
     let mut display_source_spans: Vec<DisplaySourceSpan> = Vec::with_capacity(model.runs.len());
+    let mut callout_blocks: Vec<ReadingCalloutMeta> = Vec::new();
     let mut seen_hr_chars = HashSet::new();
 
     for (idx, blk) in model.blocks.iter().enumerate() {
@@ -256,9 +286,39 @@ pub fn assemble_reading_segments(
 
         let slice = &model.runs[blk.run_start..blk.run_start + blk.run_len];
         let blk_has_callout = slice.iter().any(|r| (r.mask & 4096) != 0);
-        let mut in_callout_span = false;
-        let mut callout_span_start: Option<usize> = None;
-        let mut callout_span_end: usize = 0;
+        let mut active_callout: Option<(usize, usize, CalloutKind)> = None;
+
+        let flush_callout =
+            |active: Option<(usize, usize, CalloutKind)>,
+             char_runs: &mut Vec<CharRun>,
+             callout_blocks: &mut Vec<ReadingCalloutMeta>| {
+                let Some((cs, mut ce, kind)) = active else {
+                    return;
+                };
+                while ce > cs {
+                    let b0 = disp_mapper.char_to_byte(ce - 1);
+                    let b1 = disp_mapper.char_to_byte(ce);
+                    if text.get(b0..b1).is_some_and(|s| s == "\n" || s == "\r") {
+                        ce -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                if ce > cs {
+                    char_runs.push(CharRun {
+                        char_start: cs,
+                        char_end: ce,
+                        mask: crate::platform::source_styles::MASK_CALLOUT_BLOCK
+                            | kind.to_mask_bits(),
+                    });
+                    callout_blocks.push(ReadingCalloutMeta {
+                        start_char: cs as i32,
+                        end_char: ce as i32,
+                        header_char: cs as i32,
+                        kind,
+                    });
+                }
+            };
 
         for (r_idx, run) in slice.iter().enumerate() {
             let mut r_start = blk_disp_u16 + run.start as usize;
@@ -272,20 +332,33 @@ pub fn assemble_reading_segments(
             }
             let r_char_start = disp_mapper.utf16_to_char(r_start);
             let r_char_end = disp_mapper.utf16_to_char(r_start + r_len);
+            let abs_src_u16 = blk_src_u16 + run.source_start;
 
             let mut final_mask = run.mask;
             if blk_has_callout {
                 if (final_mask & 4096) != 0 {
-                    in_callout_span = true;
-                    final_mask |= crate::platform::source_styles::MASK_CALLOUT_BLOCK;
-                    if callout_span_start.is_none() {
-                        callout_span_start = Some(r_char_start);
+                    let kind = if let Some((_, _, existing_kind)) = active_callout {
+                        existing_kind
+                    } else {
+                        let src_b = src_mapper.utf16_to_byte(abs_src_u16 as usize);
+                        let src_line = line_slice_at_byte(source_text, src_b);
+                        let disp_b = disp_mapper.char_to_byte(r_char_start);
+                        let disp_line = line_slice_at_byte(text, disp_b);
+                        CalloutKind::from_source_line(src_line)
+                            .or_else(|| CalloutKind::from_reading_display_line(disp_line))
+                            .unwrap_or(CalloutKind::Note)
+                    };
+                    final_mask |=
+                        crate::platform::source_styles::MASK_CALLOUT_BLOCK | kind.to_mask_bits();
+                    match active_callout.as_mut() {
+                        Some((_, end, _)) => *end = (*end).max(r_char_end),
+                        None => active_callout = Some((r_char_start, r_char_end, kind)),
                     }
-                    callout_span_end = callout_span_end.max(r_char_end);
-                } else if in_callout_span {
+                } else if let Some((_, end, kind)) = active_callout.as_mut() {
                     if (final_mask & 64) != 0 {
-                        final_mask |= crate::platform::source_styles::MASK_CALLOUT_BLOCK;
-                        callout_span_end = callout_span_end.max(r_char_end);
+                        final_mask |= crate::platform::source_styles::MASK_CALLOUT_BLOCK
+                            | kind.to_mask_bits();
+                        *end = (*end).max(r_char_end);
                     } else {
                         let b0 = disp_mapper.char_to_byte(r_char_start);
                         let b1 = disp_mapper.char_to_byte(r_char_end);
@@ -294,15 +367,19 @@ pub fn assemble_reading_segments(
                             .iter()
                             .any(|nr| (nr.mask & (64 | 4096)) != 0);
                         if is_ws && more_quote_ahead {
-                            final_mask |= crate::platform::source_styles::MASK_CALLOUT_BLOCK;
-                            callout_span_end = callout_span_end.max(r_char_end);
+                            final_mask |= crate::platform::source_styles::MASK_CALLOUT_BLOCK
+                                | kind.to_mask_bits();
+                            *end = (*end).max(r_char_end);
                         } else if !is_ws {
-                            in_callout_span = false;
+                            flush_callout(
+                                active_callout.take(),
+                                &mut char_runs,
+                                &mut callout_blocks,
+                            );
                         }
                     }
                 }
             }
-            let abs_src_u16 = blk_src_u16 + run.source_start;
 
             if r_char_end > r_char_start {
                 if (final_mask & 16384) != 0 {
@@ -426,25 +503,7 @@ pub fn assemble_reading_segments(
                 });
             }
         }
-        if let Some(cs) = callout_span_start {
-            let mut ce = callout_span_end;
-            while ce > cs {
-                let b0 = disp_mapper.char_to_byte(ce - 1);
-                let b1 = disp_mapper.char_to_byte(ce);
-                if text.get(b0..b1).is_some_and(|s| s == "\n" || s == "\r") {
-                    ce -= 1;
-                } else {
-                    break;
-                }
-            }
-            if ce > cs {
-                char_runs.push(CharRun {
-                    char_start: cs,
-                    char_end: ce,
-                    mask: crate::platform::source_styles::MASK_CALLOUT_BLOCK,
-                });
-            }
-        }
+        flush_callout(active_callout.take(), &mut char_runs, &mut callout_blocks);
     }
 
     let mut diag_ord = 0u32;
@@ -674,6 +733,7 @@ pub fn assemble_reading_segments(
     source_char_anchors.sort_by_key(|a| (a.1, a.0));
     source_char_anchors.dedup_by_key(|a| a.1);
     display_source_spans.sort_by_key(|s| (s.disp_char_start, s.disp_char_end));
+    callout_blocks.sort_by_key(|c| (c.start_char, c.end_char));
 
     split_into_segments(
         text,
@@ -683,6 +743,8 @@ pub fn assemble_reading_segments(
         &link_spans,
         &source_char_anchors,
         &display_source_spans,
+        &callout_blocks,
+        frontmatter_layout.as_ref(),
         &shared_diagram_source,
         block_breaks,
     )
@@ -695,6 +757,21 @@ struct SegmentCursors {
     link_idx: usize,
     anchor_idx: usize,
     span_idx: usize,
+    callout_idx: usize,
+}
+
+fn line_slice_at_byte(text: &str, byte_pos: usize) -> &str {
+    if text.is_empty() {
+        return "";
+    }
+    let clamped = byte_pos.min(text.len());
+    let mut b = clamped;
+    while b > 0 && !text.is_char_boundary(b) {
+        b -= 1;
+    }
+    let start = text[..b].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[b..].find('\n').map_or(text.len(), |i| b + i);
+    text.get(start..end).unwrap_or("").trim_end_matches('\r')
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -706,6 +783,8 @@ fn split_into_segments(
     link_spans: &[LinkSpan],
     source_char_anchors: &[(u64, usize)],
     display_source_spans: &[DisplaySourceSpan],
+    callout_blocks: &[ReadingCalloutMeta],
+    frontmatter_layout: Option<&FormattedFrontmatterLine>,
     shared_source: &Arc<str>,
     block_breaks: Vec<BlockBreak>,
 ) -> Vec<AssembledSegment> {
@@ -729,6 +808,8 @@ fn split_into_segments(
                 link_spans,
                 source_char_anchors,
                 display_source_spans,
+                callout_blocks,
+                frontmatter_layout,
                 shared_source,
                 &mut cursors,
                 raw_start,
@@ -738,7 +819,7 @@ fn split_into_segments(
             )
         {
             last_src_u16 = seg.source_end;
-            segments.push(AssembledSegment::Text(seg));
+            segments.push(AssembledSegment::Text(Box::new(seg)));
         }
 
         let brk_seg = match brk.kind {
@@ -811,6 +892,8 @@ fn split_into_segments(
             link_spans,
             source_char_anchors,
             display_source_spans,
+            callout_blocks,
+            frontmatter_layout,
             shared_source,
             &mut cursors,
             raw_start,
@@ -818,7 +901,7 @@ fn split_into_segments(
             last_src_u16,
             end_src_u16,
         ) {
-            segments.push(AssembledSegment::Text(seg));
+            segments.push(AssembledSegment::Text(Box::new(seg)));
         }
     }
 
@@ -834,6 +917,8 @@ fn build_text_segment_slice(
     link_spans: &[LinkSpan],
     source_char_anchors: &[(u64, usize)],
     display_source_spans: &[DisplaySourceSpan],
+    callout_blocks: &[ReadingCalloutMeta],
+    frontmatter_layout: Option<&FormattedFrontmatterLine>,
     shared_source: &Arc<str>,
     cursors: &mut SegmentCursors,
     raw_start: usize,
@@ -973,6 +1058,39 @@ fn build_text_segment_slice(
         }
     }
 
+    while cursors.callout_idx < callout_blocks.len()
+        && (callout_blocks[cursors.callout_idx].end_char as usize) <= seg_start
+    {
+        cursors.callout_idx += 1;
+    }
+    let mut seg_callouts = Vec::new();
+    for co in &callout_blocks[cursors.callout_idx..] {
+        if (co.start_char as usize) >= seg_end {
+            break;
+        }
+        if (co.end_char as usize) > seg_start {
+            let cs = (co.start_char as usize).max(seg_start) - seg_start;
+            let ce = (co.end_char as usize).min(seg_end) - seg_start;
+            let hc = (co.header_char as usize)
+                .clamp(seg_start, seg_end)
+                .saturating_sub(seg_start);
+            if cs < ce {
+                seg_callouts.push(ReadingCalloutMeta {
+                    start_char: cs as i32,
+                    end_char: ce as i32,
+                    header_char: hc as i32,
+                    kind: co.kind,
+                });
+            }
+        }
+    }
+
+    let seg_frontmatter_layout = if seg_start == 0 {
+        frontmatter_layout.cloned()
+    } else {
+        None
+    };
+
     let src_start = seg_anchors
         .first()
         .map(|a| a.0)
@@ -991,6 +1109,8 @@ fn build_text_segment_slice(
         link_spans: seg_links,
         source_anchors: seg_anchors,
         source_spans: seg_spans,
+        callout_blocks: seg_callouts,
+        frontmatter_layout: seg_frontmatter_layout,
         source_text: Arc::clone(shared_source),
         source_start: src_start,
         source_end: src_end,
@@ -1346,6 +1466,8 @@ mod tests {
             &links,
             &anchors,
             &[],
+            &[],
+            None,
             &shared_src,
             &mut cursors,
             0,

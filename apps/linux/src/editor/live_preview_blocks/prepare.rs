@@ -11,6 +11,9 @@ use crate::editor::code_block_editor::FencedCodeModel;
 use crate::editor::live_preview_math::{
     EditInlineMathItem, collect_edit_inline_math, extract_edit_inline_math_from_reading,
 };
+use crate::platform::frontmatter::{
+    FrontmatterField, format_frontmatter_tooltip, parse_frontmatter_yaml,
+};
 use crate::platform::style::ThemeContext;
 use crate::reading::prepare::{DecodedReadingModel, PreparedReadingNote};
 use crate::render::code_syntax::{extract_fence_language, find_opening_fence_line};
@@ -41,7 +44,7 @@ pub enum EditBlockKind {
 #[derive(Clone)]
 pub enum PreparedEditBlockData {
     Frontmatter {
-        summary: String,
+        fields: Vec<FrontmatterField>,
     },
     Mermaid {
         diagram: RenderedDiagram,
@@ -767,46 +770,38 @@ fn extract_fenced_code_blocks_for_edit(
 }
 
 /// 提取文档第 0 行起合法闭合的 YAML Frontmatter（`---\n...\n---` / `...`），
-/// 生成与阅读态 `reading.rs` + `assemble.rs` 完全一致的单行紧凑属性摘要。
+/// 解析结构化键值与无方括号标签胶囊列表，供编辑态与阅读态共享展示口径。
 fn extract_frontmatter_for_edit(
     source_text: &str,
     mapper: &Utf16Mapper,
-) -> Option<(usize, usize, usize, usize, usize, String)> {
+) -> Option<(usize, usize, usize, usize, usize, Vec<FrontmatterField>)> {
     if !(source_text.starts_with("---\n") || source_text.starts_with("---\r\n")) {
         return None;
     }
     let first_nl = source_text.find('\n')?;
-    let mut byte_pos = first_nl + 1;
-    let mut fields: Vec<&str> = Vec::new();
-    let mut closing: Option<(usize, usize)> = None;
+    let body_start = first_nl + 1;
+    let mut byte_pos = body_start;
+    let mut closing: Option<(usize, usize, usize)> = None;
 
-    for (line_idx, raw_line) in (1usize..).zip(source_text[byte_pos..].split_inclusive('\n')) {
+    for (line_idx, raw_line) in (1usize..).zip(source_text[body_start..].split_inclusive('\n')) {
         let trimmed_end = raw_line.trim_end_matches(['\r', '\n']);
         if matches!(trimmed_end.trim(), "---" | "...") {
-            closing = Some((line_idx, byte_pos + trimmed_end.len()));
+            closing = Some((line_idx, byte_pos, byte_pos + trimmed_end.len()));
             break;
-        }
-        let field = trimmed_end.trim();
-        if !field.is_empty() {
-            fields.push(field);
         }
         byte_pos += raw_line.len();
     }
 
-    let (last_line, end_byte) = closing?;
-    let prop_label = crate::i18n::tr(crate::i18n::Key::ReadingPropertiesLabel);
-    let summary = if fields.is_empty() {
-        prop_label.to_string()
-    } else {
-        format!("{prop_label}  {}", fields.join("  ·  "))
-    };
+    let (last_line, body_end, end_byte) = closing?;
+    let yaml_body = source_text.get(body_start..body_end).unwrap_or("");
+    let fields = parse_frontmatter_yaml(yaml_body);
     Some((
         0,
         last_line,
         0,
         mapper.byte_to_char(end_byte),
         end_byte,
-        summary,
+        fields,
     ))
 }
 
@@ -842,15 +837,17 @@ fn collect_prepared_edit_blocks(
     let accent_bytes: Vec<u8> = accent_bits.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut blocks = Vec::new();
 
-    if let Some((first_line, last_line, source_start_char, source_end_char, end_byte, summary)) =
+    if let Some((first_line, last_line, source_start_char, source_end_char, end_byte, fields)) =
         extract_frontmatter_for_edit(source_text, &mapper)
     {
         let snippet = source_text.get(0..end_byte).unwrap_or("");
+        let prop_label = crate::i18n::tr(crate::i18n::Key::ReadingPropertiesLabel);
+        let summary_fp = format_frontmatter_tooltip(prop_label, &fields);
         let fp = hash_bytes(
             7,
             &[
                 snippet.as_bytes(),
-                summary.as_bytes(),
+                summary_fp.as_bytes(),
                 &[u8::from(dark), u8::from(high_contrast)],
                 &font_bytes,
             ],
@@ -862,7 +859,7 @@ fn collect_prepared_edit_blocks(
             source_start_char,
             source_end_char,
             fingerprint: fp,
-            data: PreparedEditBlockData::Frontmatter { summary },
+            data: PreparedEditBlockData::Frontmatter { fields },
         });
     }
 

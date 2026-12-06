@@ -218,6 +218,8 @@ struct LivePreviewInner {
     live_task_unchecked_spacing: glib::WeakRef<gtk4::TextTag>,
     live_task_checked_spacing: glib::WeakRef<gtk4::TextTag>,
     live_math_fallback: glib::WeakRef<gtk4::TextTag>,
+    callout_icon_indent: glib::WeakRef<gtk4::TextTag>,
+    task_done_text: glib::WeakRef<gtk4::TextTag>,
     state: RefCell<LivePreviewState>,
     handlers: RefCell<LivePreviewHandlers>,
     reentrant_guard: Cell<bool>,
@@ -255,6 +257,8 @@ struct LiveLineTagSet {
     task_un_sp: Option<gtk4::TextTag>,
     task_ck_sp: Option<gtk4::TextTag>,
     math_fb: Option<gtk4::TextTag>,
+    callout_icon_indent: Option<gtk4::TextTag>,
+    task_done_text: Option<gtk4::TextTag>,
 }
 
 impl LiveLineTagSet {
@@ -267,6 +271,8 @@ impl LiveLineTagSet {
             task_un_sp: inner.live_task_unchecked_spacing.upgrade(),
             task_ck_sp: inner.live_task_checked_spacing.upgrade(),
             math_fb: inner.live_math_fallback.upgrade(),
+            callout_icon_indent: inner.callout_icon_indent.upgrade(),
+            task_done_text: inner.task_done_text.upgrade(),
         }
     }
 
@@ -300,6 +306,12 @@ impl LiveLineTagSet {
             buffer.remove_tag(tag, start, end_incl_nl);
         }
         if let Some(ref tag) = self.math_fb {
+            buffer.remove_tag(tag, start, end_incl_nl);
+        }
+        if let Some(ref tag) = self.callout_icon_indent {
+            buffer.remove_tag(tag, start, end_incl_nl);
+        }
+        if let Some(ref tag) = self.task_done_text {
             buffer.remove_tag(tag, start, end_incl_nl);
         }
         remove_pooled_math_tags_on_range(
@@ -382,6 +394,8 @@ impl LivePreviewController {
                 live_task_unchecked_spacing: glib::WeakRef::new(),
                 live_task_checked_spacing: glib::WeakRef::new(),
                 live_math_fallback: glib::WeakRef::new(),
+                callout_icon_indent: glib::WeakRef::new(),
+                task_done_text: glib::WeakRef::new(),
                 state: RefCell::new(LivePreviewState::default()),
                 handlers: RefCell::new(LivePreviewHandlers::default()),
                 reentrant_guard: Cell::new(false),
@@ -433,6 +447,12 @@ impl LivePreviewController {
         self.inner
             .live_math_fallback
             .set(table.lookup("live_math_fallback").as_ref());
+        self.inner
+            .callout_icon_indent
+            .set(table.lookup("callout_icon_indent").as_ref());
+        self.inner
+            .task_done_text
+            .set(table.lookup("task_done_text").as_ref());
         let font_size = {
             let mut st = self.inner.state.borrow_mut();
             st.known_char_count = buffer.char_count().max(0) as usize;
@@ -1104,6 +1124,8 @@ impl LivePreviewController {
         self.inner.live_task_unchecked_spacing.set(None);
         self.inner.live_task_checked_spacing.set(None);
         self.inner.live_math_fallback.set(None);
+        self.inner.callout_icon_indent.set(None);
+        self.inner.task_done_text.set(None);
         let mut st = self.inner.state.borrow_mut();
         if let Some(src) = st.preedit_sync_source.take() {
             src.remove();
@@ -1740,6 +1762,12 @@ impl LivePreviewController {
         if let Some(tag) = inner.live_math_fallback.upgrade() {
             buffer.remove_tag(&tag, &start, &end);
         }
+        if let Some(tag) = inner.callout_icon_indent.upgrade() {
+            buffer.remove_tag(&tag, &start, &end);
+        }
+        if let Some(tag) = inner.task_done_text.upgrade() {
+            buffer.remove_tag(&tag, &start, &end);
+        }
         let (list_tags, math_w_tags, math_vpad_tags): (
             Vec<gtk4::TextTag>,
             Vec<gtk4::TextTag>,
@@ -1883,6 +1911,7 @@ impl LivePreviewController {
             apply_line_plan_tags(
                 buffer,
                 &line_start_iter,
+                &line_end_iter,
                 line_start,
                 &plan,
                 tags.hidden.as_ref(),
@@ -1891,6 +1920,8 @@ impl LivePreviewController {
                 tags.task_un_sp.as_ref(),
                 tags.task_ck_sp.as_ref(),
                 tags.math_fb.as_ref(),
+                tags.callout_icon_indent.as_ref(),
+                tags.task_done_text.as_ref(),
             );
             if !line_math.is_empty()
                 && let Some(ref view) = view_opt
@@ -2065,6 +2096,7 @@ impl LivePreviewController {
                         apply_line_plan_tags(
                             buffer,
                             &line_iter,
+                            &line_end_iter,
                             line_start,
                             &p,
                             tags.hidden.as_ref(),
@@ -2073,6 +2105,8 @@ impl LivePreviewController {
                             tags.task_un_sp.as_ref(),
                             tags.task_ck_sp.as_ref(),
                             tags.math_fb.as_ref(),
+                            tags.callout_icon_indent.as_ref(),
+                            tags.task_done_text.as_ref(),
                         );
                         if !line_math.is_empty()
                             && let Some(ref view) = view_opt
@@ -2819,6 +2853,7 @@ fn apply_list_tag_to_line(
 fn apply_line_plan_tags(
     buffer: &gtk4::TextBuffer,
     line_start_iter: &gtk4::TextIter,
+    line_end_iter: &gtk4::TextIter,
     line_start: usize,
     plan: &LinePreviewPlan,
     hidden_tag: Option<&gtk4::TextTag>,
@@ -2827,6 +2862,8 @@ fn apply_line_plan_tags(
     task_un_sp_tag: Option<&gtk4::TextTag>,
     task_ck_sp_tag: Option<&gtk4::TextTag>,
     math_fallback_tag: Option<&gtk4::TextTag>,
+    callout_icon_indent_tag: Option<&gtk4::TextTag>,
+    task_done_text_tag: Option<&gtk4::TextTag>,
 ) {
     if let Some(tag) = hidden_tag {
         for &(s, e) in &plan.hidden_ranges {
@@ -2891,6 +2928,22 @@ fn apply_line_plan_tags(
             }
             buffer.apply_tag(tag, &si, &ei);
         }
+        if checked && let Some(done_tag) = task_done_text_tag {
+            let mut content_it = *line_start_iter;
+            let _ = content_it.forward_chars((box_char + 3 - line_start) as i32);
+            while !content_it.ends_line() && matches!(content_it.char(), ' ' | '\t') {
+                let _ = content_it.forward_char();
+            }
+            if line_end_iter.offset() > content_it.offset() {
+                buffer.apply_tag(done_tag, &content_it, line_end_iter);
+            }
+        }
+    }
+    if plan.decoration.is_callout_header
+        && let Some(indent_tag) = callout_icon_indent_tag
+        && line_end_iter.offset() > line_start_iter.offset()
+    {
+        buffer.apply_tag(indent_tag, line_start_iter, line_end_iter);
     }
 }
 
@@ -5276,8 +5329,8 @@ pub(crate) mod tests {
                     assert_eq!(quote_x, lm + 18, "win_w={win_w}: quote must be lm + 18");
                     assert_eq!(
                         callout_hdr_x,
-                        lm + 16,
-                        "win_w={win_w}: callout header must be lm + 16"
+                        lm + 16 + crate::platform::callout::CALLOUT_TITLE_ICON_INDENT_PX,
+                        "win_w={win_w}: folded callout header must reserve icon slot at lm + 16 + icon_indent"
                     );
                     assert_eq!(
                         callout_body_x,
@@ -5549,5 +5602,403 @@ pub(crate) mod tests {
             }
             eprintln!("PASS [non-skipped]: l18_f41_live_preview_teardown_clears_list_tag_pool");
         });
+    }
+
+    #[test]
+    fn l20a_callout_semantic_palette_wcag_and_dual_mode_rendering() {
+        use crate::platform::callout::{CalloutKind, callout_palette};
+        use crate::platform::style::{
+            DEFAULT_ACCENT_RGBA, MaskTagSet, ThemeContext, apply_mask_tags_cached, composite_over,
+            contrast_ratio,
+        };
+
+        // 1. 语义分类、常见别名、未知兜底与折叠语法 [!] + / -
+        assert_eq!(CalloutKind::from_raw("note"), CalloutKind::Note);
+        assert_eq!(CalloutKind::from_raw("abstract"), CalloutKind::Note);
+        assert_eq!(CalloutKind::from_raw("info"), CalloutKind::Note);
+        assert_eq!(CalloutKind::from_raw("todo"), CalloutKind::Note);
+        assert_eq!(CalloutKind::from_raw("tip"), CalloutKind::Tip);
+        assert_eq!(CalloutKind::from_raw("success"), CalloutKind::Tip);
+        assert_eq!(CalloutKind::from_raw("warning"), CalloutKind::Warning);
+        assert_eq!(CalloutKind::from_raw("caution"), CalloutKind::Warning);
+        assert_eq!(CalloutKind::from_raw("danger"), CalloutKind::Danger);
+        assert_eq!(CalloutKind::from_raw("bug"), CalloutKind::Danger);
+        assert_eq!(CalloutKind::from_raw("example"), CalloutKind::Example);
+        assert_eq!(CalloutKind::from_raw("quote"), CalloutKind::Quote);
+        assert_eq!(CalloutKind::from_raw("cite"), CalloutKind::Quote);
+        assert_eq!(
+            CalloutKind::from_raw("custom-unknown-kind"),
+            CalloutKind::Note
+        );
+        assert_eq!(
+            CalloutKind::from_source_line("> [!tip]+ Foldable Tip"),
+            Some(CalloutKind::Tip)
+        );
+        assert_eq!(
+            CalloutKind::from_source_line("> [!warning]- Collapsed Warn"),
+            Some(CalloutKind::Warning)
+        );
+
+        // 2. 浅色/深色/高对比度全语义组 WCAG 对比度校验
+        for is_dark in [false, true] {
+            let page_bg = if is_dark {
+                gtk4::gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0)
+            } else {
+                gtk4::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0)
+            };
+            let body_fg = if is_dark {
+                gtk4::gdk::RGBA::new(0.92, 0.92, 0.92, 1.0)
+            } else {
+                gtk4::gdk::RGBA::new(0.10, 0.10, 0.10, 1.0)
+            };
+            for high_contrast in [false, true] {
+                let ctx = ThemeContext {
+                    is_dark,
+                    high_contrast,
+                    accent: DEFAULT_ACCENT_RGBA,
+                };
+                let min_title = if high_contrast { 6.5 } else { 4.8 };
+                for kind in CalloutKind::ALL {
+                    let pal = callout_palette(kind, ctx);
+                    let card_surface = composite_over(&pal.fill, &page_bg);
+                    let title_cr = contrast_ratio(&pal.title, &card_surface);
+                    let body_cr = contrast_ratio(&body_fg, &card_surface);
+                    assert!(
+                        title_cr >= min_title,
+                        "Callout {kind:?} (dark={is_dark}, hc={high_contrast}) title contrast {title_cr:.2} < {min_title}"
+                    );
+                    assert!(
+                        body_cr >= 10.0,
+                        "Callout {kind:?} (dark={is_dark}, hc={high_contrast}) body contrast {body_cr:.2} < 10.0"
+                    );
+                }
+            }
+        }
+
+        // 3. 编辑态双态同源：折叠态显示矢量图标 + 语义标题色 + 首行缩进；光标进入标题行展开源码后自动隐藏图标
+        run_on_gtk_test_thread(
+            "l20a_callout_semantic_palette_wcag_and_dual_mode_rendering",
+            || {
+                let doc = "\
+> [!tip] Performance Tip
+> Keep overlay paint cache strictly layout-free.
+
+> [!warning] Caution
+> Never mutate cursor inside draw_func.
+
+Tail paragraph for cursor parking.
+";
+                let table = crate::platform::style::create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_text(doc);
+                let view = gtk4::TextView::builder()
+                    .buffer(&buffer)
+                    .wrap_mode(gtk4::WrapMode::WordChar)
+                    .left_margin(24)
+                    .right_margin(24)
+                    .build();
+                let overlay_area = gtk4::DrawingArea::new();
+                let overlay = gtk4::Overlay::new();
+                overlay.set_child(Some(&view));
+                overlay.add_overlay(&overlay_area);
+                let scrolled = gtk4::ScrolledWindow::builder().child(&overlay).build();
+                let win = gtk4::Window::builder()
+                    .default_width(820)
+                    .default_height(540)
+                    .child(&scrolled)
+                    .build();
+                win.present();
+
+                let ctx = glib::MainContext::default();
+                for _ in 0..16 {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+
+                let ctrl = LivePreviewController::new();
+                ctrl.bind(&view, &buffer, &overlay_area, &scrolled);
+                let tail = buffer.iter_at_line(6).unwrap();
+                buffer.place_cursor(&tail);
+                let char_runs = kernel_runs_for_markdown("L20aCallout.md", doc);
+                let tag_set = MaskTagSet::new(&table);
+                for &(s, e, m) in &char_runs {
+                    let si = buffer.iter_at_offset(s as i32);
+                    let ei = buffer.iter_at_offset(e as i32);
+                    apply_mask_tags_cached(&buffer, &tag_set, &si, &ei, m);
+                }
+                ctrl.set_runs(&char_runs);
+                ctrl.set_enabled(true);
+                for _ in 0..12 {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+
+                // 验证语义标题色标签与图标缩进标签已按类型施加
+                let tip_tag = table.lookup("callout_title_tip").unwrap();
+                let warn_tag = table.lookup("callout_title_warning").unwrap();
+                let indent_tag = table.lookup("callout_icon_indent").unwrap();
+                let tip_title_off = doc[..doc.find("Performance").unwrap()].chars().count() as i32;
+                let warn_title_off = doc[..doc.find("Caution").unwrap()].chars().count() as i32;
+                assert!(buffer.iter_at_offset(tip_title_off).has_tag(&tip_tag));
+                assert!(buffer.iter_at_offset(warn_title_off).has_tag(&warn_tag));
+                assert!(buffer.iter_at_line(0).unwrap().has_tag(&indent_tag));
+                assert!(buffer.iter_at_line(3).unwrap().has_tag(&indent_tag));
+
+                // 强制采样覆盖层缓存：2 张 Callout 卡片、2 个矢量图标均处于折叠显示态
+                ctrl.resample_overlay_now_for_test();
+                let (cards_folded, icons_folded, _) =
+                    crate::editor::live_preview_overlay::cached_overlay_counts_for_test(
+                        &ctrl.inner.state.borrow().overlay_cache,
+                    );
+                assert_eq!(cards_folded, 2, "expected 2 callout cards in overlay cache");
+                assert_eq!(
+                    icons_folded, 2,
+                    "both folded callout headers must carry vector icons"
+                );
+
+                // 光标移入第 0 行展开 `> [!tip]` 源码：第 0 张卡片图标必须隐藏，仅剩第 2 张卡片保留图标
+                let hdr0 = buffer.iter_at_line(0).unwrap();
+                buffer.place_cursor(&hdr0);
+                for _ in 0..10 {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                ctrl.resample_overlay_now_for_test();
+                let (cards_expanded, icons_expanded, _) =
+                    crate::editor::live_preview_overlay::cached_overlay_counts_for_test(
+                        &ctrl.inner.state.borrow().overlay_cache,
+                    );
+                assert_eq!(cards_expanded, 2);
+                assert_eq!(
+                    icons_expanded, 1,
+                    "expanding line 0 callout header must hide its vector icon to avoid overlapping `> [!tip]`"
+                );
+                assert!(
+                    !buffer.iter_at_line(0).unwrap().has_tag(&indent_tag),
+                    "expanded callout header line must remove callout_icon_indent"
+                );
+
+                ctrl.teardown();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                eprintln!(
+                    "PASS [non-skipped]: l20a_callout_semantic_palette_wcag_and_dual_mode_rendering"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn l20a_typography_h1_inline_code_pills_links_tasks_and_low_sat_code() {
+        use crate::platform::list_markers::{ListMarkerColors, inline_code_pill_colors};
+        use crate::platform::style::{
+            DEFAULT_ACCENT_RGBA, ThemeContext, apply_tag_table_theme_with, contrast_ratio,
+            create_tag_table_for_mode, palette_for_theme_with,
+        };
+        use crate::platform::typography::{h1_rule_alpha, h1_rule_y};
+        use crate::render::code_block::code_syntax_palette_for;
+
+        // 1. H1 底线轻盈 alpha 与 1.46 行高下行部呼吸留白
+        let theme_of = |is_dark: bool, high_contrast: bool| ThemeContext {
+            is_dark,
+            high_contrast,
+            accent: DEFAULT_ACCENT_RGBA,
+        };
+        assert!((h1_rule_alpha(theme_of(false, false)) - 0.10).abs() < 1e-6);
+        assert!((h1_rule_alpha(theme_of(true, false)) - 0.12).abs() < 1e-6);
+        assert!(h1_rule_alpha(theme_of(false, true)) >= 0.28);
+        assert!(h1_rule_alpha(theme_of(true, true)) >= 0.28);
+        assert!(
+            h1_rule_y(100.0) >= 103.0,
+            "H1 rule must leave >= 3px breathing space below descenders"
+        );
+
+        // 2. 链接默认无下划线（高对比恢复）+ 已完成任务柔和配色 WCAG 校验
+        for is_dark in [false, true] {
+            let page_bg = if is_dark {
+                gtk4::gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0)
+            } else {
+                gtk4::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0)
+            };
+            let body_fg = if is_dark {
+                gtk4::gdk::RGBA::new(0.92, 0.92, 0.92, 1.0)
+            } else {
+                gtk4::gdk::RGBA::new(0.10, 0.10, 0.10, 1.0)
+            };
+            for hc in [false, true] {
+                let pal = palette_for_theme_with(is_dark, DEFAULT_ACCENT_RGBA, hc);
+                let min_done = if hc { 7.0 } else { 4.5 };
+                let done_cr = contrast_ratio(&pal.task_done_text, &page_bg);
+                assert!(
+                    done_cr >= min_done,
+                    "task_done_text contrast {done_cr:.2} < {min_done} (dark={is_dark}, hc={hc})"
+                );
+                let theme = theme_of(is_dark, hc);
+                let (pill_fill, pill_border) = inline_code_pill_colors(theme);
+                assert!(pill_fill.alpha() > 0.05 && pill_border.alpha() > pill_fill.alpha());
+
+                let markers = ListMarkerColors::from_theme(theme, &body_fg);
+                let check_cr = contrast_ratio(&markers.checkmark, &markers.checkbox_fill);
+                assert!(
+                    check_cr >= 3.0,
+                    "completed task checkbox checkmark contrast {check_cr:.2} < 3.0 (dark={is_dark}, hc={hc})"
+                );
+
+                // 3. 代码块低饱和 OKLCH 语法色盘严格满足 WCAG 阈值
+                let code_pal = code_syntax_palette_for(theme);
+                let min_plain = if hc { 9.0 } else { 7.0 };
+                let min_main = if hc { 7.0 } else { 4.8 };
+                let min_comment = if hc { 4.6 } else { 3.6 };
+                assert!(contrast_ratio(&code_pal.plain, &code_pal.card_bg) >= min_plain);
+                for (name, c) in [
+                    ("keyword", code_pal.keyword),
+                    ("string", code_pal.string),
+                    ("number", code_pal.number),
+                    ("type_name", code_pal.type_name),
+                    ("function", code_pal.function),
+                    ("attribute", code_pal.attribute),
+                ] {
+                    let cr = contrast_ratio(&c, &code_pal.card_bg);
+                    assert!(
+                        cr >= min_main,
+                        "code syntax {name} contrast {cr:.2} < {min_main} (dark={is_dark}, hc={hc})"
+                    );
+                }
+                assert!(contrast_ratio(&code_pal.comment, &code_pal.card_bg) >= min_comment);
+            }
+        }
+
+        // 4. 编辑态行内代码圆角微胶囊预采样 + Paint 期零布局查询 + link_hover / HC 下划线
+        run_on_gtk_test_thread(
+            "l20a_typography_h1_inline_code_pills_links_tasks_and_low_sat_code",
+            || {
+                let tbl = create_tag_table_for_mode(false, false);
+                assert_eq!(
+                    tbl.lookup("link").unwrap().underline(),
+                    pango::Underline::None
+                );
+                assert_eq!(
+                    tbl.lookup("link_hover").unwrap().underline(),
+                    pango::Underline::Single
+                );
+                assert!(tbl.lookup("code").unwrap().background_rgba().is_none());
+                apply_tag_table_theme_with(&tbl, false, DEFAULT_ACCENT_RGBA, true);
+                assert_eq!(
+                    tbl.lookup("link").unwrap().underline(),
+                    pango::Underline::Single
+                );
+
+                let doc = "# Heading One\n\nUse `cargo test` and `gtk4::TextView` here.\n- [x] Done task item\n\nTail line.\n";
+                let table = crate::platform::style::create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_text(doc);
+                let view = gtk4::TextView::builder()
+                    .buffer(&buffer)
+                    .wrap_mode(gtk4::WrapMode::WordChar)
+                    .left_margin(24)
+                    .right_margin(24)
+                    .build();
+                let overlay_area = gtk4::DrawingArea::new();
+                let overlay = gtk4::Overlay::new();
+                overlay.set_child(Some(&view));
+                overlay.add_overlay(&overlay_area);
+                let scrolled = gtk4::ScrolledWindow::builder().child(&overlay).build();
+                let win = gtk4::Window::builder()
+                    .default_width(820)
+                    .default_height(480)
+                    .child(&scrolled)
+                    .build();
+                win.present();
+
+                let ctx = glib::MainContext::default();
+                for _ in 0..16 {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+
+                let ctrl = LivePreviewController::new();
+                ctrl.bind(&view, &buffer, &overlay_area, &scrolled);
+                let tail = buffer.iter_at_line(5).unwrap();
+                buffer.place_cursor(&tail);
+                let char_runs = kernel_runs_for_markdown("L20aTypo.md", doc);
+                let tag_set = crate::platform::style::MaskTagSet::new(&table);
+                for &(s, e, m) in &char_runs {
+                    let si = buffer.iter_at_offset(s as i32);
+                    let ei = buffer.iter_at_offset(e as i32);
+                    crate::platform::style::apply_mask_tags_cached(&buffer, &tag_set, &si, &ei, m);
+                }
+                ctrl.set_runs(&char_runs);
+                ctrl.set_enabled(true);
+                for _ in 0..12 {
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+
+                ctrl.resample_overlay_now_for_test();
+                let (_, _, pill_count) =
+                    crate::editor::live_preview_overlay::cached_overlay_counts_for_test(
+                        &ctrl.inner.state.borrow().overlay_cache,
+                    );
+                assert!(
+                    pill_count >= 2,
+                    "expected >= 2 cached inline code pills, got {pill_count}"
+                );
+
+                // 验证已完成任务行正文已施加 task_done_text 标签
+                let done_tag = table.lookup("task_done_text").unwrap();
+                let done_off = doc[..doc.find("Done task").unwrap()].chars().count() as i32;
+                assert!(
+                    buffer.iter_at_offset(done_off).has_tag(&done_tag),
+                    "completed task content must carry task_done_text tag"
+                );
+
+                // 主动触发一次离屏 Cairo 绘制，验证 Paint 期严格零布局查询
+                crate::editor::live_preview_overlay::reset_overlay_paint_probes();
+                let surf = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, 820, 480)
+                    .unwrap();
+                let cr = gtk4::cairo::Context::new(&surf).unwrap();
+                {
+                    let st = ctrl.inner.state.borrow();
+                    crate::editor::live_preview_overlay::draw_live_preview_overlay_cached(
+                        &overlay_area,
+                        &cr,
+                        820,
+                        480,
+                        &view,
+                        &st.overlay_cache,
+                    );
+                }
+                assert_eq!(
+                    crate::editor::live_preview_overlay::overlay_draw_call_count(),
+                    1
+                );
+                assert_eq!(
+                    crate::editor::live_preview_overlay::overlay_paint_layout_query_count(),
+                    0,
+                    "L20a 3.4: inline code pill & callout overlay paint must perform ZERO layout queries"
+                );
+
+                ctrl.teardown();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                eprintln!(
+                    "PASS [non-skipped]: l20a_typography_h1_inline_code_pills_links_tasks_and_low_sat_code"
+                );
+            },
+        );
     }
 }

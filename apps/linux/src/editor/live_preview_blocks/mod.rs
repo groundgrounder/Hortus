@@ -2409,7 +2409,7 @@ impl LivePreviewBlocksController {
         // 第 1 阶段：按列宽测量每个折叠块的真实完整自然高度，并按相邻空行实测高度精确标定上下留白与 live_block_pad_<px>
         let blank_tag = buffer.tag_table().lookup("blank_line");
         let mut measured_heights: Vec<(usize, i32, i32)> = Vec::new();
-        let (max_vw, max_vh) = {
+        let (max_vw, max_vh, effective_w, diagrams_to_relayout) = {
             let mut st = inner.state.borrow_mut();
             let font_size = st.font_size;
             let (host_w, host_h) = inner
@@ -2440,9 +2440,12 @@ impl LivePreviewBlocksController {
             let max_vw = if vw > 0 { (vw - 2).max(1) } else { 0 };
             let max_vh = if vh > 0 { (vh - 8).max(1) } else { 0 };
             let effective_w = if max_vw > 0 { col_w.min(max_vw) } else { col_w };
+            let width_jumped =
+                st.last_col_w == 0 || (effective_w - st.last_col_w).abs() >= WIDTH_BUCKET_PX;
             st.last_col_w = effective_w;
 
             let mut prev_block_end_and_bot: Option<(usize, i32)> = None;
+            let mut diagrams_to_relayout: Vec<DiagramCard> = Vec::new();
             let desired_card_gap = crate::platform::typography::BLOCK_CARD_SPACING_PX;
             let desired_fm_below =
                 crate::platform::typography::frontmatter_below_px(font_size, false);
@@ -2450,6 +2453,9 @@ impl LivePreviewBlocksController {
             for idx in 0..st.blocks.len() {
                 if !st.blocks[idx].folded {
                     continue;
+                }
+                if width_jumped && let Some(ref card) = st.blocks[idx].diagram_card {
+                    diagrams_to_relayout.push(card.clone());
                 }
                 let kind = st.blocks[idx].kind;
                 let first_line = st.blocks[idx].first_line;
@@ -2544,9 +2550,12 @@ impl LivePreviewBlocksController {
                 measured_heights.push((idx, block_h, top_gap));
             }
             prune_unused_pad_tags(&buffer, &mut st.pad_tags, &active_pad_values);
-            (max_vw, max_vh)
+            (max_vw, max_vh, effective_w, diagrams_to_relayout)
         };
         let _ = max_vw;
+        for card in diagrams_to_relayout {
+            card.relayout_to_width(f64::from(effective_w));
+        }
 
         // 第 2 阶段：所有前置块的垂直占位已写入，再统一查询最新缓冲坐标并 add_overlay / move_overlay
         {
@@ -2952,23 +2961,10 @@ impl LivePreviewBlocksController {
         };
 
         match &item.data {
-            PreparedEditBlockData::Frontmatter { summary } => {
-                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                row.add_css_class("hortus-frontmatter-bar");
-                row.add_css_class("hortus-reading-view");
-                row.set_hexpand(true);
-                row.set_halign(gtk4::Align::Fill);
-                row.set_valign(gtk4::Align::Center);
-
-                let label = gtk4::Label::new(Some(summary));
-                label.add_css_class("hortus-frontmatter-label");
-                label.set_xalign(0.0);
-                label.set_hexpand(true);
-                label.set_single_line_mode(true);
-                label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-                label.set_tooltip_text(Some(summary));
-
-                row.append(&label);
+            PreparedEditBlockData::Frontmatter { fields } => {
+                let prop_label = crate::i18n::tr(crate::i18n::Key::ReadingPropertiesLabel);
+                let row =
+                    crate::platform::frontmatter::build_edit_frontmatter_bar(prop_label, fields);
                 attach_single_click_to_edit(&row, Rc::downgrade(inner), block_id);
                 let slot = wrap_slot(row.upcast_ref());
                 (slot, None, None, None, None, None)
