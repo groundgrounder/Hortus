@@ -269,10 +269,11 @@ struct M16Tests {
         #expect(board.string(forType: .string) == "<!-- folded line -->")
         try select("Parking", in: editing.view)
         #expect(editing.view.undoManager?.canUndo == false)
-        for title in ["Public title", "Warning"] {
+        for (title, expectedKind) in [("Public title", CalloutKind.note), ("Warning", CalloutKind.warning)] {
             let location = try offset(title, in: reading.view.string)
             let attributes = try paragraph(reading.view, at: location).attributes(at: 0, effectiveRange: nil)
-            #expect(attributes[.foregroundColor] as? NSColor == .controlAccentColor)
+            #expect(attributes[.foregroundColor] as? NSColor == CalloutTheme.dynamicTitleColor(for: expectedKind))
+            #expect(attributes[.calloutTitleKind] as? String == expectedKind.rawValue)
         }
         #expect(reading.view.string.contains("[2] First definition"))
         #expect(reading.view.string.contains("[1] Second definition"))

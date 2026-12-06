@@ -141,7 +141,9 @@ struct LivePreviewTests {
         let inline = try paragraphAttributedString(in: f.view, forLineContaining: "**加粗**")
         #expect(visibleText(inline) == "正文含 加粗、双下划线、斜体、单下划线、粗斜体、删除线、行内代码、含 `反引号` 的代码 与 高亮。")
         let highlightPos = (inline.string as NSString).range(of: "高亮").location
-        #expect(inline.attribute(.backgroundColor, at: highlightPos, effectiveRange: nil) != nil)
+        #expect(inline.attribute(.backgroundColor, at: highlightPos, effectiveRange: nil) == nil)
+        #expect((inline.attribute(.inlinePill, at: highlightPos, effectiveRange: nil) as? Int) == InlinePillMask.highlight.rawValue)
+        #expect(inline.attribute(.inlinePill, at: highlightPos - 1, effectiveRange: nil) == nil)
         #expect(inline.attribute(.backgroundColor, at: highlightPos - 1, effectiveRange: nil) == nil)
 
         // 4. 普通链接隐藏 `[` 与 `](url)`，相邻链接与紧邻注释不串扰。
