@@ -144,14 +144,17 @@ impl MathEngine {
 impl DocumentSession {
     pub fn math_blocks(&self) -> Result<Vec<MathBlock>, CoreError> {
         self.with_core(|state| {
+            if state.file_kind() == hortus_vault::FileKind::PlainText {
+                return Ok(Vec::new());
+            }
             let revision = state.document.revision();
             if state
                 .reading_snapshot
                 .as_ref()
                 .is_none_or(|(cached, _)| *cached != revision)
             {
-                let mmd = state.relative.to_lowercase().ends_with(".mmd");
-                let model = state.document.reading(mmd)?;
+                let kind = state.document_kind();
+                let model = state.document.reading_kind(kind)?;
                 state.reading_snapshot = Some((revision, model));
             }
             let mut result = Vec::new();

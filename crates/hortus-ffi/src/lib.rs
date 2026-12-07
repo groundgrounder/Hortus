@@ -65,6 +65,33 @@ impl From<serde_json::Error> for CoreError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FileKind {
+    Markdown,
+    Mermaid,
+    PlainText,
+}
+
+impl From<hortus_vault::FileKind> for FileKind {
+    fn from(value: hortus_vault::FileKind) -> Self {
+        match value {
+            hortus_vault::FileKind::Markdown => Self::Markdown,
+            hortus_vault::FileKind::Mermaid => Self::Mermaid,
+            hortus_vault::FileKind::PlainText => Self::PlainText,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn file_kind_for_path(path: String) -> Option<FileKind> {
+    hortus_vault::file_kind(&path).map(Into::into)
+}
+
+#[uniffi::export]
+pub fn syntax_language_for_path(path: String) -> Option<String> {
+    hortus_vault::syntax_language(&path).map(str::to_owned)
+}
+
 #[derive(uniffi::Record)]
 pub struct TreeEntry {
     pub path: String,

@@ -746,3 +746,55 @@ fn reading_projection_cleanly_handles_container_and_indented_code_blocks() {
         }
     }
 }
+
+#[test]
+fn plain_text_document_kind_is_pure_one_to_one_with_empty_outline_and_styles() {
+    use hortus_document::{Document, DocumentKind};
+
+    let raw = "---\n# YAML comment\nkey: \"**bold** $x^2$ [[link]] %%comment%%\"\n\nitems:\n  - a\n  - b 😀\n";
+    let mut doc = Document::new(raw);
+
+    assert!(
+        doc.outline_kind(DocumentKind::PlainText)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        doc.style_changes_for_kind(DocumentKind::PlainText, u64::MAX, true)
+            .unwrap()
+            .is_empty()
+    );
+
+    let model = doc.reading_kind(DocumentKind::PlainText).unwrap();
+    assert!(model.blocks.len() >= 2);
+    let mut joined = String::new();
+    let mut expected_source = 0usize;
+    for block in &model.blocks {
+        let len16 = block.content.text.encode_utf16().count();
+        assert_eq!(block.source, expected_source..expected_source + len16);
+        assert!(!block.content.diagram);
+        assert!(block.content.media.is_empty());
+        assert!(block.content.math.is_empty());
+        assert_eq!(block.content.runs.len(), 1);
+        let run = &block.content.runs[0];
+        assert_eq!(run.mask, 0);
+        assert_eq!(run.display, 0..len16);
+        assert_eq!(run.source, 0..len16);
+        joined.push_str(&block.content.text);
+        expected_source += len16;
+    }
+    assert_eq!(joined, raw);
+
+    // 修改第二段后，仅重建受影响块，第一块完整复用。
+    let pos = raw.find("items:").unwrap();
+    let pos16 = raw[..pos].encode_utf16().count();
+    doc.replace(pos16, 5, "entries").unwrap();
+    let updated = doc.reading_kind(DocumentKind::PlainText).unwrap();
+    assert_eq!(updated.rebuilt, 1);
+    assert_eq!(updated.blocks[0].id, model.blocks[0].id);
+    assert!(
+        doc.style_changes_for_kind(DocumentKind::PlainText, doc.revision(), false)
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -453,7 +453,7 @@ fn rename_entries_keeps_folders_whole_and_rejects_conflicts() {
     // 笔记不允许改成不受识别的扩展名，避免重命名后从文件树消失。
     assert_eq!(
         vault
-            .rename_entry("Beta.md", "plain.txt")
+            .rename_entry("Beta.md", "plain.log")
             .unwrap_err()
             .to_string(),
         "vault.invalid_name"
@@ -587,5 +587,144 @@ fn case_only_rename_keeps_a_single_entry() {
         }
         tree.contains_key("Case.md") && !tree.contains_key("case.md")
     });
+    vault.close();
+}
+
+#[test]
+fn plain_text_extensions_size_guardrails_create_and_rename() {
+    use hortus_vault::{
+        FileKind, PLAIN_TEXT_MAX_BYTES, file_kind, is_knowledge_note, is_plain_text,
+        is_supported_file, syntax_language,
+    };
+
+    for (name, expected_lang) in [
+        ("notes.txt", None),
+        ("roadmap.yaml", Some("yaml")),
+        ("config.yml", Some("yaml")),
+        ("UPPER.YAML", Some("yaml")),
+        ("settings.toml", Some("toml")),
+        ("data.json", Some("json")),
+        ("table.csv", None),
+        ("grid.tsv", None),
+    ] {
+        assert_eq!(file_kind(name), Some(FileKind::PlainText), "{name}");
+        assert!(is_supported_file(name), "{name}");
+        assert!(is_plain_text(name), "{name}");
+        assert!(!is_knowledge_note(name), "{name}");
+        assert_eq!(syntax_language(name), expected_lang, "{name}");
+    }
+    for name in ["note.md", "doc.markdown", "NOTE.MD"] {
+        assert_eq!(file_kind(name), Some(FileKind::Markdown), "{name}");
+        assert!(is_knowledge_note(name), "{name}");
+        assert!(!is_plain_text(name), "{name}");
+        assert_eq!(syntax_language(name), None, "{name}");
+    }
+    assert_eq!(file_kind("graph.mmd"), Some(FileKind::Mermaid));
+    assert!(is_knowledge_note("graph.mmd"));
+    assert_eq!(syntax_language("graph.mmd"), None);
+
+    for rejected in [
+        "main.rs",
+        "script.py",
+        "app.js",
+        "index.html",
+        "style.css",
+        "debug.log",
+        ".env",
+        ".DS_Store",
+        ".hidden.yaml",
+    ] {
+        assert_eq!(file_kind(rejected), None, "{rejected}");
+        assert!(!is_supported_file(rejected), "{rejected}");
+        assert!(!is_plain_text(rejected), "{rejected}");
+        assert!(!is_knowledge_note(rejected), "{rejected}");
+        assert_eq!(syntax_language(rejected), None, "{rejected}");
+    }
+
+    let dir = TempDir::new().unwrap();
+    for name in [
+        "notes.txt",
+        "roadmap.yaml",
+        "config.yml",
+        "UPPER.YAML",
+        "settings.toml",
+        "data.json",
+        "table.csv",
+        "grid.tsv",
+        "guide.md",
+    ] {
+        fs::write(dir.path().join(name), "sample\r\n").unwrap();
+    }
+    for ignored in [
+        "main.rs",
+        "script.py",
+        "app.js",
+        "debug.log",
+        ".env",
+        ".DS_Store",
+        ".hidden.json",
+    ] {
+        fs::write(dir.path().join(ignored), "ignored").unwrap();
+    }
+    // 超过 4 MiB 的伴随文本文件必须跳过扫描并在直读时返回明确错误码。
+    let oversized = vec![b'a'; PLAIN_TEXT_MAX_BYTES as usize + 1];
+    fs::write(dir.path().join("huge.json"), &oversized).unwrap();
+
+    let vault = Vault::open(dir.path()).unwrap();
+    let tree = initial(&vault);
+    for name in [
+        "notes.txt",
+        "roadmap.yaml",
+        "config.yml",
+        "UPPER.YAML",
+        "settings.toml",
+        "data.json",
+        "table.csv",
+        "grid.tsv",
+        "guide.md",
+    ] {
+        assert!(tree.contains_key(name), "missing {name}");
+    }
+    for ignored in [
+        "main.rs",
+        "script.py",
+        "app.js",
+        "debug.log",
+        ".env",
+        ".DS_Store",
+        ".hidden.json",
+        "huge.json",
+    ] {
+        assert!(!tree.contains_key(ignored), "unexpected {ignored}");
+    }
+    assert_eq!(vault.read_note("roadmap.yaml").unwrap(), "sample\n");
+    assert_eq!(
+        vault.read_note("huge.json").unwrap_err().to_string(),
+        "vault.file_too_large"
+    );
+
+    // 新建：无受支持扩展名默认补 .md，带 7 种受支持伴随后缀保留原名。
+    let default_md = vault.create_note("", "draft").unwrap();
+    assert_eq!(default_md.path, "draft.md");
+    let created_yaml = vault.create_note("", "config.yaml").unwrap();
+    assert_eq!(created_yaml.path, "config.yaml");
+    let created_txt = vault.create_note("", "scratch.txt").unwrap();
+    assert_eq!(created_txt.path, "scratch.txt");
+
+    // 重命名：允许在全部受支持后缀间改名，拒绝改为非白名单后缀。
+    let renamed = vault.rename_entry("draft.md", "draft.txt").unwrap();
+    assert_eq!(renamed.path, "draft.txt");
+    let renamed_back = vault.rename_entry("draft.txt", "draft.yaml").unwrap();
+    assert_eq!(renamed_back.path, "draft.yaml");
+    for bad in ["draft.py", "draft.rs", "draft.log"] {
+        assert_eq!(
+            vault
+                .rename_entry("draft.yaml", bad)
+                .unwrap_err()
+                .to_string(),
+            "vault.invalid_name",
+            "{bad}"
+        );
+    }
     vault.close();
 }

@@ -187,14 +187,17 @@ pub(crate) fn blocks(
 impl DocumentSession {
     pub fn media_blocks(&self, width: f64, size: f64) -> Result<Vec<MediaBlock>, CoreError> {
         self.with_core(|state| {
+            if state.file_kind() == hortus_vault::FileKind::PlainText {
+                return Ok(Vec::new());
+            }
             let revision = state.document.revision();
             if state
                 .reading_snapshot
                 .as_ref()
                 .is_none_or(|(cached, _)| *cached != revision)
             {
-                let mmd = state.relative.to_lowercase().ends_with(".mmd");
-                let model = state.document.reading(mmd)?;
+                let kind = state.document_kind();
+                let model = state.document.reading_kind(kind)?;
                 state.reading_snapshot = Some((revision, model));
             }
             let model = &state.reading_snapshot.as_ref().unwrap().1;
@@ -220,6 +223,9 @@ impl DocumentSession {
     }
     pub fn align_table(&self, caret: u64) -> Result<Option<TablePatch>, CoreError> {
         self.with_core(|state| {
+            if state.file_kind() != hortus_vault::FileKind::Markdown {
+                return Ok(None);
+            }
             Ok(
                 media::align_table(&state.document.text()?, caret as usize).map(|patch| {
                     TablePatch {

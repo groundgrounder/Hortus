@@ -1,10 +1,13 @@
 //! 文档会话负责增量镜像与保存状态，平台只提交原生编辑范围和用户的冲突选择。
 use crate::{CoreError, WorkspaceCore};
 use hortus_document::{
-    Document,
+    Document, DocumentKind,
     reading::{Model, Run},
 };
-use hortus_vault::note::{self, DiskVersion, Format, Recovery, WriteFailure};
+use hortus_vault::{
+    FileKind as VaultFileKind, PLAIN_TEXT_MAX_BYTES,
+    note::{self, DiskVersion, Format, Recovery, WriteFailure},
+};
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -328,6 +331,18 @@ struct PendingExternal {
     text: String,
 }
 impl State {
+    pub(crate) fn file_kind(&self) -> VaultFileKind {
+        hortus_vault::file_kind(&self.relative).unwrap_or(VaultFileKind::Markdown)
+    }
+
+    pub(crate) fn document_kind(&self) -> DocumentKind {
+        match self.file_kind() {
+            VaultFileKind::Markdown => DocumentKind::Markdown,
+            VaultFileKind::Mermaid => DocumentKind::Mermaid,
+            VaultFileKind::PlainText => DocumentKind::PlainText,
+        }
+    }
+
     /// 只读状态只取决于当前文件（或缺失时的父目录）权限和编码，与正文版本无关。
     fn read_only_reason(path: &Path, disk: Option<&DiskVersion>) -> Option<String> {
         // 只做有效性检查，避免为了权限再解码一次正文。
@@ -441,10 +456,17 @@ impl State {
     fn relocate(&mut self, new_relative: &str) -> Result<(), CoreError> {
         let absolute = note::note_path(&self.root, new_relative)?;
         // 平台层先完成磁盘重命名再迁移会话；新路径必须已经存在。
-        fs::symlink_metadata(&absolute).map_err(|error| match error.kind() {
+        let meta = fs::symlink_metadata(&absolute).map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => CoreError::failure("vault.not_found"),
             _ => CoreError::from(error),
         })?;
+        if hortus_vault::is_plain_text(new_relative)
+            && meta.is_file()
+            && meta.len() > PLAIN_TEXT_MAX_BYTES
+        {
+            return Err(CoreError::failure("vault.file_too_large"));
+        }
+        let old_kind = self.document_kind();
         let new_recovery = self.recovery.for_note(new_relative);
         if self.pending_recovery.is_some() || self.recovery_revision.is_some() {
             // 恢复稿 JSON 内含笔记路径归属，须按新路径重写；旧文件随即清理。
@@ -456,6 +478,9 @@ impl State {
         self.recovery = new_recovery;
         self.relative = new_relative.into();
         self.path = absolute.clone();
+        if self.document_kind() != old_kind {
+            self.invalidate_derived();
+        }
         let disk = note::read(&absolute)?;
         if let Some(disk) = disk.as_ref()
             && note::same_version(self.baseline.as_ref(), Some(disk))
@@ -528,6 +553,13 @@ impl WorkspaceCore {
         let root = fs::canonicalize(vault)?;
         store.validate_vault(&root)?;
         let absolute = note::note_path(&root, &path)?;
+        if hortus_vault::is_plain_text(&path)
+            && let Ok(meta) = fs::symlink_metadata(&absolute)
+            && meta.is_file()
+            && meta.len() > PLAIN_TEXT_MAX_BYTES
+        {
+            return Err(CoreError::failure("vault.file_too_large"));
+        }
         let recovery = Recovery::new(&store.directories.cache, &root, &path);
         let recovered = recovery.load_note()?;
         let baseline = note::read(&absolute)?;
@@ -931,12 +963,16 @@ impl DocumentSession {
 
 #[uniffi::export]
 impl DocumentSession {
+    pub fn file_kind(&self) -> crate::FileKind {
+        self.lock_state().file_kind().into()
+    }
+
     pub fn outline(&self) -> Result<DocumentOutline, CoreError> {
         self.with_core(|state| {
-            let mmd = state.relative.to_lowercase().ends_with(".mmd");
+            let kind = state.document_kind();
             let headings = state
                 .document
-                .outline(mmd)?
+                .outline_kind(kind)?
                 .iter()
                 .map(|heading| DocumentHeading {
                     level: heading.level,
@@ -956,8 +992,8 @@ impl DocumentSession {
 
     pub fn reading_model_since(&self, since: u64) -> Result<ReadingModel, CoreError> {
         self.with_core(|state| {
-            let mmd = state.relative.to_lowercase().ends_with(".mmd");
-            let model = state.document.reading(mmd)?;
+            let kind = state.document_kind();
+            let model = state.document.reading_kind(kind)?;
             let revision = state.document.revision();
             let previous = state.reading_snapshot.take();
             let result = if since != FULL_READING_MODEL {
@@ -978,7 +1014,8 @@ impl DocumentSession {
     pub fn source_styles(&self, since: u64, force: bool) -> Result<SourceStyles, CoreError> {
         self.with_core(|state| {
             let started = Instant::now();
-            let runs = state.document.style_changes(since, force)?;
+            let kind = state.document_kind();
+            let runs = state.document.style_changes_for_kind(kind, since, force)?;
             let analysis_micros = started.elapsed().as_micros() as u64;
             let mut packed_runs = Vec::with_capacity(runs.len() * 20);
             for run in runs {
@@ -1012,21 +1049,21 @@ impl DocumentSession {
     pub fn snapshot(&self) -> Result<DocumentSnapshot, CoreError> {
         let state = self.lock_state();
         let text = state.document.text()?;
-        let blocks = if state.relative.to_lowercase().ends_with(".mmd") {
-            vec![DocumentBlockRange {
+        let blocks = match state.file_kind() {
+            VaultFileKind::Mermaid => vec![DocumentBlockRange {
                 ordinal: 1,
                 start: 0,
                 length: text.encode_utf16().count() as u64,
-            }]
-        } else {
-            Document::mermaid_ranges(&text)
+            }],
+            VaultFileKind::PlainText => Vec::new(),
+            VaultFileKind::Markdown => Document::mermaid_ranges(&text)
                 .into_iter()
                 .map(|(ordinal, start, length)| DocumentBlockRange {
                     ordinal,
                     start,
                     length,
                 })
-                .collect()
+                .collect(),
         };
         Ok(DocumentSnapshot {
             revision: state.document.revision(),
@@ -1053,6 +1090,13 @@ impl DocumentSession {
     pub fn refresh(&self) -> Result<DocumentUpdate, CoreError> {
         let mut state = self.lock_state();
         let _ = note::note_path(&state.root, &state.relative)?;
+        if state.file_kind() == VaultFileKind::PlainText
+            && let Ok(meta) = fs::symlink_metadata(&state.path)
+            && meta.is_file()
+            && meta.len() > PLAIN_TEXT_MAX_BYTES
+        {
+            return Err(CoreError::failure("vault.file_too_large"));
+        }
         let disk = note::read(&state.path)?;
         // 权限独立于正文版本，即使字节未变也要重新派生。
         state.read_only = State::read_only_reason(&state.path, disk.as_ref());
@@ -1095,6 +1139,13 @@ impl DocumentSession {
     pub fn use_disk(&self) -> Result<DocumentUpdate, CoreError> {
         let mut state = self.lock_state();
         let _ = note::note_path(&state.root, &state.relative)?;
+        if state.file_kind() == VaultFileKind::PlainText
+            && let Ok(meta) = fs::symlink_metadata(&state.path)
+            && meta.is_file()
+            && meta.len() > PLAIN_TEXT_MAX_BYTES
+        {
+            return Err(CoreError::failure("vault.file_too_large"));
+        }
         match note::read(&state.path)? {
             Some(disk) => Ok(state.propose(disk)),
             None => state.conflict(true),

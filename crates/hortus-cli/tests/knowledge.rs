@@ -649,3 +649,85 @@ fn explicit_paths_prefer_the_exact_case_before_folded_matches() {
         assert_eq!(result["links"][0]["in_diagram"], in_diagram);
     }
 }
+
+#[test]
+fn plain_text_files_are_searchable_without_polluting_knowledge_queries() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = dir.path().join("vault");
+    fs::create_dir(&vault).unwrap();
+    write(&vault.join("guide.md"), "# Guide\n\n[[guide]] #real-tag\n");
+    write(
+        &vault.join("roadmap.yaml"),
+        "# Comment Not Title\n#yaml-tag\nrefs: \"[[guide]] [[ghost]]\"\nneedle: yaml_search_hit\n",
+    );
+    write(
+        &vault.join("data.json"),
+        "{\"matrix\": [[1, 2]], \"needle\": \"json_search_hit\"}\n",
+    );
+    write(&vault.join("ignore.py"), "# py_secret_token\n");
+    // 超过 2 MiB 的伴随纯文本跳过搜索索引。
+    let large_txt = format!(
+        "too_large_search_token\n{}",
+        "a".repeat(hortus_vault::PLAIN_TEXT_SEARCH_MAX_BYTES as usize + 512)
+    );
+    write(&vault.join("large.txt"), &large_txt);
+
+    let vault_str = vault.to_str().unwrap();
+
+    // search 命中 roadmap.yaml 与 data.json，标题为文件名；忽略 ignore.py 与 > 2 MiB large.txt。
+    let yaml_search = json(&run(
+        dir.path(),
+        &["search", "yaml_search_hit", "--vault", vault_str],
+        &[],
+    ));
+    let results = yaml_search["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["path"], "roadmap.yaml");
+    assert_eq!(results[0]["title"], "roadmap.yaml");
+
+    let py_search = json(&run(
+        dir.path(),
+        &["search", "py_secret_token", "--vault", vault_str],
+        &[],
+    ));
+    assert!(py_search["results"].as_array().unwrap().is_empty());
+
+    let large_search = json(&run(
+        dir.path(),
+        &["search", "too_large_search_token", "--vault", vault_str],
+        &[],
+    ));
+    assert!(large_search["results"].as_array().unwrap().is_empty());
+
+    // tags / backlinks / orphans / broken-links 零污染。
+    let tags = json(&run(dir.path(), &["tags", "--vault", vault_str], &[]));
+    assert_eq!(tags["count"], 1);
+    assert_eq!(tags["tags"][0]["tag"], "real-tag");
+
+    let backlinks = json(&run(
+        dir.path(),
+        &["backlinks", "guide", "--vault", vault_str],
+        &[],
+    ));
+    assert_eq!(backlinks["count"], 1);
+    assert_eq!(backlinks["backlinks"][0]["source"], "guide.md");
+
+    let orphans = json(&run(dir.path(), &["orphans", "--vault", vault_str], &[]));
+    assert_eq!(orphans["count"], 0);
+
+    let broken = json(&run(
+        dir.path(),
+        &["broken-links", "--vault", vault_str],
+        &[],
+    ));
+    assert_eq!(broken["count"], 0);
+
+    // outline 对 PlainText 返回空大纲。
+    let outline = json(&run(
+        dir.path(),
+        &["outline", "roadmap.yaml", "--vault", vault_str],
+        &[],
+    ));
+    assert_eq!(outline["note"], "roadmap.yaml");
+    assert!(outline["headings"].as_array().unwrap().is_empty());
+}

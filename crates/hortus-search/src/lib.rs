@@ -152,10 +152,26 @@ impl SearchIndex {
         self.notes.is_empty()
     }
 
+    pub fn text(&self, path: &str) -> Option<&str> {
+        self.notes.get(path).map(|note| note.text.as_str())
+    }
+
     pub fn upsert(&mut self, path: impl Into<String>, text: impl Into<String>) {
         let path = path.into();
         let text = text.into();
         let title = first_heading(&text).unwrap_or_else(|| file_name(&path));
+        self.upsert_with_title(path, text, title);
+    }
+
+    /// 伴随纯文本文件固定使用文件名作标题，不运行 `first_heading` 提取 `#` 注释。
+    pub fn upsert_plain_text(&mut self, path: impl Into<String>, text: impl Into<String>) {
+        let path = path.into();
+        let text = text.into();
+        let title = file_name(&path);
+        self.upsert_with_title(path, text, title);
+    }
+
+    fn upsert_with_title(&mut self, path: String, text: String, title: String) {
         let ascii_fold_safe = text.is_ascii()
             || !text
                 .chars()
@@ -844,6 +860,31 @@ mod tests {
         assert!(
             elapsed.as_secs() < 5,
             "concurrent 3000-note search too slow: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn plain_text_uses_file_name_as_title_and_supports_quick_open_and_full_text() {
+        let mut index = SearchIndex::new();
+        let yaml = "# Not A Heading\nowner: alice\nnote: 伴随文本检索\n";
+        index.upsert_plain_text("config/roadmap.yaml", yaml);
+        assert_eq!(index.text("config/roadmap.yaml"), Some(yaml));
+
+        let quick = index.quick_open("roadmap", 10);
+        assert_eq!(quick.len(), 1);
+        assert_eq!(quick[0].path, "config/roadmap.yaml");
+        assert_eq!(quick[0].title, "roadmap.yaml");
+
+        let hits = index.search("伴随文本", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "config/roadmap.yaml");
+        assert_eq!(hits[0].title, "roadmap.yaml");
+        assert_eq!(hits[0].count, 1);
+        assert_eq!(
+            hits[0].matches[0].start,
+            "# Not A Heading\nowner: alice\nnote: "
+                .encode_utf16()
+                .count() as u32
         );
     }
 }

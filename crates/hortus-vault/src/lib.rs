@@ -10,6 +10,72 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    Markdown,
+    Mermaid,
+    PlainText,
+}
+
+/// 伴随纯文本文件扫描与打开单文件上限（4 MiB）。
+pub const PLAIN_TEXT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// 伴随纯文本文件纳入全文搜索索引的单文件上限（2 MiB）。
+pub const PLAIN_TEXT_SEARCH_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 集中判定文件类别（大小写不敏感；`.` 开头的隐藏文件一律返回 `None`）。
+pub fn file_kind(path: impl AsRef<Path>) -> Option<FileKind> {
+    let path = path.as_ref();
+    let file_name = path.file_name().and_then(|name| name.to_str())?;
+    if file_name.starts_with('.') {
+        return None;
+    }
+    let ext = path.extension().and_then(|ext| ext.to_str())?;
+    if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+        Some(FileKind::Markdown)
+    } else if ext.eq_ignore_ascii_case("mmd") {
+        Some(FileKind::Mermaid)
+    } else if ["txt", "yaml", "yml", "toml", "json", "csv", "tsv"]
+        .iter()
+        .any(|supported| ext.eq_ignore_ascii_case(supported))
+    {
+        Some(FileKind::PlainText)
+    } else {
+        None
+    }
+}
+
+pub fn is_supported_file(name: &str) -> bool {
+    file_kind(name).is_some()
+}
+
+pub fn is_plain_text(path: impl AsRef<Path>) -> bool {
+    file_kind(path) == Some(FileKind::PlainText)
+}
+
+pub fn is_knowledge_note(path: impl AsRef<Path>) -> bool {
+    matches!(
+        file_kind(path),
+        Some(FileKind::Markdown | FileKind::Mermaid)
+    )
+}
+
+pub fn syntax_language(path: impl AsRef<Path>) -> Option<&'static str> {
+    let path = path.as_ref();
+    if !is_plain_text(path) {
+        return None;
+    }
+    let ext = path.extension().and_then(|ext| ext.to_str())?;
+    if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
+        Some("yaml")
+    } else if ext.eq_ignore_ascii_case("toml") {
+        Some("toml")
+    } else if ext.eq_ignore_ascii_case("json") {
+        Some("json")
+    } else {
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub path: String,
@@ -121,17 +187,6 @@ fn validate_name(name: &str) -> io::Result<String> {
     Ok(trimmed.into())
 }
 
-fn has_note_extension(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ["md", "markdown", "mmd"]
-                .iter()
-                .any(|supported| ext.eq_ignore_ascii_case(supported))
-        })
-}
-
 /// 解析库内相对路径（空字符串表示库根）：逐段核对可见性与符号链接，
 /// 拒绝经过符号链接或越出 `root` 的目标；不存在返回 `vault.not_found`。
 fn resolve_inside(root: &Path, relative: &str) -> io::Result<PathBuf> {
@@ -179,14 +234,15 @@ fn entry(root: &Path, absolute: &Path) -> io::Result<Option<Entry>> {
         return Ok(None);
     }
     let directory = metadata.is_dir();
-    let ext = relative.extension().and_then(|s| s.to_str()).unwrap_or("");
-    if !directory
-        && (!metadata.is_file()
-            || !["md", "markdown", "mmd"]
-                .iter()
-                .any(|s| ext.eq_ignore_ascii_case(s)))
-    {
-        return Ok(None);
+    if !directory {
+        if !metadata.is_file() {
+            return Ok(None);
+        }
+        match file_kind(relative) {
+            None => return Ok(None),
+            Some(FileKind::PlainText) if metadata.len() > PLAIN_TEXT_MAX_BYTES => return Ok(None),
+            Some(_) => {}
+        }
     }
     let path = relative
         .to_str()
@@ -298,9 +354,17 @@ impl Vault {
         }
         let absolute = self.root.join(path);
         let resolved = fs::canonicalize(&absolute)?;
-        if !resolved.starts_with(&self.root)
-            || !matches!(entry(&self.root, &absolute)?, Some(e) if !e.directory)
-        {
+        if !resolved.starts_with(&self.root) {
+            return Err(io::Error::other("vault.outside_root"));
+        }
+        let metadata = fs::symlink_metadata(&absolute)?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(io::Error::other("vault.outside_root"));
+        }
+        if is_plain_text(path) && metadata.len() > PLAIN_TEXT_MAX_BYTES {
+            return Err(io::Error::other("vault.file_too_large"));
+        }
+        if !matches!(entry(&self.root, &absolute)?, Some(e) if !e.directory) {
             return Err(io::Error::other("vault.outside_root"));
         }
         // 搜索索引必须和 DocumentSession 看到同一份正文，否则 UTF-16 范围会偏移。
@@ -315,7 +379,7 @@ impl Vault {
             return Err(io::Error::other("vault.not_found"));
         }
         let mut name = validate_name(name)?;
-        if !has_note_extension(&name) {
+        if !is_supported_file(&name) {
             // 纯扩展名（如 `.md`）已被隐藏名规则拒绝；这里只补缺失的扩展名。
             name.push_str(".md");
         }
@@ -367,10 +431,16 @@ impl Vault {
             return Ok(source_entry);
         }
         if !source_entry.directory
-            && has_note_extension(&source_entry.name)
-            && !has_note_extension(&new_name)
+            && is_supported_file(&source_entry.name)
+            && !is_supported_file(&new_name)
         {
             return Err(io::Error::other("vault.invalid_name"));
+        }
+        if !source_entry.directory
+            && is_plain_text(&new_name)
+            && source_meta.len() > PLAIN_TEXT_MAX_BYTES
+        {
+            return Err(io::Error::other("vault.file_too_large"));
         }
         let parent = source
             .parent()

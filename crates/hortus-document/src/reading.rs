@@ -1,4 +1,5 @@
 //! 阅读文本、语义类别和源码映射；缓存只保留当前文档的块，不持有平台视图。
+use crate::DocumentKind;
 use crate::markdown::{self, Kind};
 use crate::math::{self, Style};
 use crate::media::{self, Image, Media, Table};
@@ -61,7 +62,7 @@ pub struct Cache {
     previous_ranges: Vec<Range<usize>>,
     next_id: u64,
     previous_source: Option<String>,
-    previous_mmd: bool,
+    previous_kind: Option<DocumentKind>,
     previous_context_safe: bool,
     previous_container_fences: bool,
     cached_blocks: Vec<Block>,
@@ -316,14 +317,55 @@ fn split_container_fences(
     (output, diagrams)
 }
 
+fn plain_text_ranges(text: &str) -> Vec<Range<usize>> {
+    const MAX_LINES_PER_BLOCK: usize = 64;
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut block_start = 0usize;
+    let mut offset = 0usize;
+    let mut lines_in_block = 0usize;
+    for line in markdown::split_lines_inclusive(text) {
+        offset += line.len();
+        lines_in_block += 1;
+        let is_blank = line.trim().is_empty();
+        if (is_blank || lines_in_block >= MAX_LINES_PER_BLOCK) && offset > block_start {
+            ranges.push(block_start..offset);
+            block_start = offset;
+            lines_in_block = 0;
+        }
+    }
+    if block_start < text.len() {
+        ranges.push(block_start..text.len());
+    }
+    ranges
+}
+
 impl Cache {
     pub fn model(&mut self, text: &str, mmd: bool) -> Model {
-        if self.previous_mmd == mmd && self.previous_source.as_deref() == Some(text) {
+        self.model_kind(
+            text,
+            if mmd {
+                DocumentKind::Mermaid
+            } else {
+                DocumentKind::Markdown
+            },
+        )
+    }
+
+    pub fn model_kind(&mut self, text: &str, kind: DocumentKind) -> Model {
+        if self.previous_kind == Some(kind) && self.previous_source.as_deref() == Some(text) {
             return Model {
                 blocks: self.cached_blocks.clone(),
                 rebuilt: 0,
             };
         }
+        if kind == DocumentKind::PlainText {
+            return self.plain_text_model(text);
+        }
+        let mmd = kind == DocumentKind::Mermaid;
+        let same_kind = self.previous_kind == Some(kind);
         let mut front = 0;
         if text.starts_with("---\n") || text.starts_with("---\r\n") {
             let first = text.find('\n').unwrap() + 1;
@@ -354,10 +396,7 @@ impl Cache {
             .previous_source
             .as_deref()
             .filter(|_| {
-                self.previous_mmd == mmd
-                    && front == 0
-                    && fences.is_empty()
-                    && !self.previous_container_fences
+                same_kind && front == 0 && fences.is_empty() && !self.previous_container_fences
             })
             .and_then(|previous| {
                 incremental_ranges(
@@ -421,7 +460,7 @@ impl Cache {
             .collect();
         let mut reused_blocks = vec![None; ranges.len()];
         let mut fast_update = incremental.is_some()
-            || (self.previous_mmd == mmd
+            || (same_kind
                 && old_blocks.len() == ranges.len()
                 && can_reuse_block_semantics(self.previous_source.as_deref(), text));
         if let Some((_, changed_index)) = &incremental {
@@ -477,7 +516,7 @@ impl Cache {
             }
         }
         let mut old: HashMap<_, VecDeque<_>> = HashMap::new();
-        if !fast_update {
+        if !fast_update && same_kind {
             for (source, diagram, spans, refs, id, content) in old_blocks.drain(..).flatten() {
                 old.entry((source, diagram, spans, refs))
                     .or_default()
@@ -539,9 +578,69 @@ impl Cache {
         }
         self.previous_ranges = next_ranges;
         self.previous_source = Some(text.to_owned());
-        self.previous_mmd = mmd;
+        self.previous_kind = Some(kind);
         self.previous_context_safe = incremental.is_some() || context_is_safe(text);
         self.previous_container_fences = !fences.is_empty();
+        self.cached_blocks.clone_from(&result.blocks);
+        result
+    }
+
+    fn plain_text_model(&mut self, text: &str) -> Model {
+        let ranges = plain_text_ranges(text);
+        let mut old: HashMap<String, VecDeque<(u64, Arc<Content>)>> = HashMap::new();
+        let previous = std::mem::take(&mut self.previous);
+        if self.previous_kind == Some(DocumentKind::PlainText) {
+            for (source, _, _, _, id, content) in previous {
+                old.entry(source).or_default().push_back((id, content));
+            }
+        }
+        let mut result = Model::default();
+        let mut source_offset = 0usize;
+        let mut next_ranges = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            next_ranges.push(range.clone());
+            let slice = &text[range];
+            let utf16_len = slice.encode_utf16().count();
+            let (id, content) =
+                if let Some(cached) = old.get_mut(slice).and_then(VecDeque::pop_front) {
+                    cached
+                } else {
+                    self.next_id += 1;
+                    result.rebuilt += 1;
+                    let runs = if utf16_len > 0 {
+                        vec![Run {
+                            display: 0..utf16_len,
+                            source: 0..utf16_len,
+                            mask: 0,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        self.next_id,
+                        Arc::new(Content {
+                            text: slice.to_owned(),
+                            runs,
+                            diagram: false,
+                            media: Vec::new(),
+                            math: Vec::new(),
+                        }),
+                    )
+                };
+            result.blocks.push(Block {
+                id,
+                source: source_offset..source_offset + utf16_len,
+                content: content.clone(),
+            });
+            source_offset += utf16_len;
+            self.previous
+                .push((slice.to_owned(), false, Vec::new(), Vec::new(), id, content));
+        }
+        self.previous_ranges = next_ranges;
+        self.previous_source = Some(text.to_owned());
+        self.previous_kind = Some(DocumentKind::PlainText);
+        self.previous_context_safe = false;
+        self.previous_container_fences = false;
         self.cached_blocks.clone_from(&result.blocks);
         result
     }

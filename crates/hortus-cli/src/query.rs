@@ -1,8 +1,12 @@
 //! Read-only vault loading and JSON output for the knowledge queries.
 
+use hortus_document::DocumentKind;
 use hortus_links::{KnowledgeIndex, LinkResolution, tag_key};
 use hortus_search::SearchIndex;
-use hortus_vault::note::Format;
+use hortus_vault::{
+    FileKind, PLAIN_TEXT_MAX_BYTES, PLAIN_TEXT_SEARCH_MAX_BYTES, file_kind, is_knowledge_note,
+    is_supported_file, note::Format,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
@@ -15,6 +19,8 @@ use std::time::{Duration, SystemTime};
 pub struct NoteFile {
     pub text: String,
     pub mmd: bool,
+    pub kind: FileKind,
+    pub raw_len: u64,
 }
 
 pub struct Vault {
@@ -185,18 +191,38 @@ impl CachedVault {
                 continue;
             };
             let (_format, text, _valid) = Format::decode(&bytes);
-            let mmd = hortus_links::is_mmd_path(&relative);
+            let kind = file_kind(&relative).unwrap_or(FileKind::Markdown);
+            let mmd = kind == FileKind::Mermaid;
             if self
                 .vault
                 .notes
                 .get(&relative)
-                .is_none_or(|note| note.text != text)
+                .is_none_or(|note| note.text != text || note.raw_len != stamp.len)
             {
-                self.knowledge.upsert(relative.clone(), text.clone());
-                self.search.upsert(relative.clone(), text.clone());
-                self.vault
-                    .notes
-                    .insert(relative.clone(), NoteFile { text, mmd });
+                match kind {
+                    FileKind::PlainText => {
+                        self.knowledge.remove(&relative);
+                        if stamp.len <= PLAIN_TEXT_SEARCH_MAX_BYTES {
+                            self.search
+                                .upsert_plain_text(relative.clone(), text.clone());
+                        } else {
+                            self.search.remove(&relative);
+                        }
+                    }
+                    FileKind::Markdown | FileKind::Mermaid => {
+                        self.knowledge.upsert(relative.clone(), text.clone());
+                        self.search.upsert(relative.clone(), text.clone());
+                    }
+                }
+                self.vault.notes.insert(
+                    relative.clone(),
+                    NoteFile {
+                        text,
+                        mmd,
+                        kind,
+                        raw_len: stamp.len,
+                    },
+                );
             }
             next_meta.insert(relative, stamp);
             self.reread_files += 1;
@@ -282,7 +308,7 @@ impl Vault {
             return Ok(note);
         }
         let query_name = normalized.rsplit('/').next().unwrap_or(&normalized);
-        let query_has_extension = has_note_extension(query_name);
+        let query_has_extension = is_supported_file(query_name);
         let query_stem = stem(query_name);
         let mut matches = self
             .notes
@@ -292,7 +318,7 @@ impl Vault {
                 if query_has_extension {
                     name.eq_ignore_ascii_case(query_name)
                 } else {
-                    stem(name).eq_ignore_ascii_case(query_stem)
+                    is_knowledge_note(path) && stem(name).eq_ignore_ascii_case(query_stem)
                 }
             })
             .cloned()
@@ -306,7 +332,7 @@ impl Vault {
 
     fn match_exact(&self, query: &str) -> Option<String> {
         let mut forms = vec![query.to_owned()];
-        if !has_note_extension(query) {
+        if !is_supported_file(query) {
             forms.push(format!("{query}.md"));
             forms.push(format!("{query}.markdown"));
             forms.push(format!("{query}.mmd"));
@@ -406,10 +432,23 @@ fn scan(
             scan(root, &entry.path(), false, notes)?;
             continue;
         }
-        if !file_type.is_file() || !has_note_extension(name) {
+        let Some(kind) = file_kind(name) else {
+            continue;
+        };
+        if !file_type.is_file() {
             continue;
         }
         let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        let raw_len = metadata.len();
+        if kind == FileKind::PlainText && raw_len > PLAIN_TEXT_MAX_BYTES {
+            continue;
+        }
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
@@ -422,7 +461,9 @@ fn scan(
             relative,
             NoteFile {
                 text,
-                mmd: hortus_links::is_mmd_path(name),
+                mmd: kind == FileKind::Mermaid,
+                kind,
+                raw_len,
             },
         );
     }
@@ -463,7 +504,10 @@ fn scan_metadata(
             scan_metadata(root, &entry.path(), false, meta)?;
             continue;
         }
-        if !file_type.is_file() || !has_note_extension(name) {
+        let Some(kind) = file_kind(name) else {
+            continue;
+        };
+        if !file_type.is_file() {
             continue;
         }
         let path = entry.path();
@@ -471,6 +515,9 @@ fn scan_metadata(
             continue;
         };
         if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        if kind == FileKind::PlainText && metadata.len() > PLAIN_TEXT_MAX_BYTES {
             continue;
         }
         let Ok(relative) = path.strip_prefix(root) else {
@@ -482,19 +529,9 @@ fn scan_metadata(
     Ok(())
 }
 
-fn has_note_extension(name: &str) -> bool {
-    let Some((_, extension)) = name.rsplit_once('.') else {
-        return false;
-    };
-    matches!(
-        extension.to_ascii_lowercase().as_str(),
-        "md" | "markdown" | "mmd"
-    )
-}
-
 fn stem(name: &str) -> &str {
     name.rsplit_once('.')
-        .filter(|_| has_note_extension(name))
+        .filter(|_| is_knowledge_note(name))
         .map_or(name, |(stem, _)| stem)
 }
 
@@ -513,7 +550,9 @@ fn has_symlink_component(root: &Path, relative: &Path) -> bool {
 fn knowledge(vault: &Vault) -> KnowledgeIndex {
     let mut index = KnowledgeIndex::new();
     for (path, note) in &vault.notes {
-        index.upsert(path.clone(), note.text.clone());
+        if note.kind != FileKind::PlainText {
+            index.upsert(path.clone(), note.text.clone());
+        }
     }
     index
 }
@@ -552,7 +591,16 @@ pub fn search(explicit: Option<&Path>, query: &str, limit: usize) -> Result<(), 
 pub fn search_value(vault: &Vault, query: &str, limit: usize) -> Value {
     let mut index = SearchIndex::new();
     for (path, note) in &vault.notes {
-        index.upsert(path.clone(), note.text.clone());
+        match note.kind {
+            FileKind::PlainText => {
+                if note.raw_len <= PLAIN_TEXT_SEARCH_MAX_BYTES {
+                    index.upsert_plain_text(path.clone(), note.text.clone());
+                }
+            }
+            FileKind::Markdown | FileKind::Mermaid => {
+                index.upsert(path.clone(), note.text.clone());
+            }
+        }
     }
     search_value_with_index(vault, &index, query, limit)
 }
@@ -606,9 +654,17 @@ pub fn backlinks_value_with_index(
     note: &str,
 ) -> Result<Value, String> {
     let note = vault.resolve_note(note)?;
-    let backlinks = index
-        .backlinks(&note)
-        .ok_or_else(|| format!("note not found: {note}"))?;
+    let backlinks = if vault
+        .notes
+        .get(&note)
+        .is_some_and(|file| file.kind == FileKind::PlainText)
+    {
+        Vec::new()
+    } else {
+        index
+            .backlinks(&note)
+            .ok_or_else(|| format!("note not found: {note}"))?
+    };
     let items = backlinks
         .into_iter()
         .map(|backlink| {
@@ -648,9 +704,17 @@ pub fn links_value_with_index(
     note: &str,
 ) -> Result<Value, String> {
     let note = vault.resolve_note(note)?;
-    let links = index
-        .links(&note)
-        .ok_or_else(|| format!("note not found: {note}"))?;
+    let links = if vault
+        .notes
+        .get(&note)
+        .is_some_and(|file| file.kind == FileKind::PlainText)
+    {
+        Vec::new()
+    } else {
+        index
+            .links(&note)
+            .ok_or_else(|| format!("note not found: {note}"))?
+    };
     let items = links
         .into_iter()
         .map(|link| {
@@ -725,8 +789,13 @@ pub fn outline_value(vault: &Vault, note: &str) -> Result<Value, String> {
         return Err(format!("note not found: {note}"));
     };
     let mut document = hortus_document::Document::new(&file.text);
+    let doc_kind = match file.kind {
+        FileKind::Markdown => DocumentKind::Markdown,
+        FileKind::Mermaid => DocumentKind::Mermaid,
+        FileKind::PlainText => DocumentKind::PlainText,
+    };
     let headings = document
-        .outline(file.mmd)
+        .outline_kind(doc_kind)
         .map_err(|error| format!("unable to read outline: {error}"))?;
     let headings = headings
         .iter()

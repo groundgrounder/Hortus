@@ -8,6 +8,13 @@ pub mod media;
 pub mod outline;
 pub mod reading;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentKind {
+    Markdown,
+    Mermaid,
+    PlainText,
+}
+
 pub struct Document {
     units: Vec<u16>,
     revision: u64,
@@ -17,7 +24,7 @@ pub struct Document {
     style_revision: u64,
     dirty_style: Option<std::ops::Range<usize>>,
     reading: reading::Cache,
-    outline: Option<(u64, bool, Vec<outline::Heading>)>,
+    outline: Option<(u64, DocumentKind, Vec<outline::Heading>)>,
     #[cfg(feature = "test-hooks")]
     panic_reading: bool,
 }
@@ -63,22 +70,35 @@ impl Document {
         self.outline = None;
     }
     pub fn outline(&mut self, mmd: bool) -> io::Result<&[outline::Heading]> {
+        self.outline_kind(if mmd {
+            DocumentKind::Mermaid
+        } else {
+            DocumentKind::Markdown
+        })
+    }
+    pub fn outline_kind(&mut self, kind: DocumentKind) -> io::Result<&[outline::Heading]> {
         if !self
             .outline
             .as_ref()
-            .is_some_and(|(revision, mode, _)| *revision == self.revision && *mode == mmd)
+            .is_some_and(|(revision, mode, _)| *revision == self.revision && *mode == kind)
         {
-            let headings = if mmd {
-                Vec::new()
-            } else {
-                outline::parse(&self.text()?)
+            let headings = match kind {
+                DocumentKind::Markdown => outline::parse(&self.text()?),
+                DocumentKind::Mermaid | DocumentKind::PlainText => Vec::new(),
             };
-            self.outline = Some((self.revision, mmd, headings));
+            self.outline = Some((self.revision, kind, headings));
         }
         Ok(&self.outline.as_ref().unwrap().2)
     }
     pub fn reading(&mut self, mmd: bool) -> io::Result<reading::Model> {
-        let model = self.reading.model(&self.text()?, mmd);
+        self.reading_kind(if mmd {
+            DocumentKind::Mermaid
+        } else {
+            DocumentKind::Markdown
+        })
+    }
+    pub fn reading_kind(&mut self, kind: DocumentKind) -> io::Result<reading::Model> {
+        let model = self.reading.model_kind(&self.text()?, kind);
         #[cfg(feature = "test-hooks")]
         if std::mem::take(&mut self.panic_reading) {
             panic!("inject reading kernel panic after cache update");
@@ -130,6 +150,22 @@ impl Document {
     }
     /// 已有样式随文本变更平移；公共前后缀保持不动，仅返回需要覆盖的连续片段。
     pub fn style_changes(&mut self, since: u64, force: bool) -> io::Result<Vec<markdown::Run>> {
+        self.style_changes_for_kind(DocumentKind::Markdown, since, force)
+    }
+
+    pub fn style_changes_for_kind(
+        &mut self,
+        kind: DocumentKind,
+        since: u64,
+        force: bool,
+    ) -> io::Result<Vec<markdown::Run>> {
+        if kind == DocumentKind::PlainText {
+            self.styles.clear();
+            self.styled = false;
+            self.style_revision = self.revision;
+            self.dirty_style = None;
+            return Ok(Vec::new());
+        }
         let force = force || since != self.style_revision;
         let next = self.analyzer.runs(&self.text()?);
         let mut changed_range = if force || !self.styled {

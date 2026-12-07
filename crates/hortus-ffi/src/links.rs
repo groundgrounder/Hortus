@@ -401,7 +401,21 @@ impl VaultHandle {
         let updates = upserted
             .into_iter()
             .map(|path| {
-                let text = self.vault.read_note(&path).ok();
+                let text = if hortus_vault::is_plain_text(&path) {
+                    let absolute = self.vault.root().join(&path);
+                    match std::fs::symlink_metadata(&absolute) {
+                        Ok(meta)
+                            if !meta.file_type().is_symlink()
+                                && meta.is_file()
+                                && meta.len() <= hortus_vault::PLAIN_TEXT_SEARCH_MAX_BYTES =>
+                        {
+                            self.vault.read_note(&path).ok()
+                        }
+                        _ => None,
+                    }
+                } else {
+                    self.vault.read_note(&path).ok()
+                };
                 (path, text)
             })
             .collect::<Vec<_>>();
@@ -416,11 +430,31 @@ impl VaultHandle {
         let mut links = recover_write(&self.links);
         for (path, text) in updates {
             if let Some(text) = text {
-                if links.text(&path) == Some(&text) {
-                    continue;
+                match hortus_vault::file_kind(&path) {
+                    Some(hortus_vault::FileKind::PlainText) => {
+                        // 防止 `.md` 重命名为 `.txt` 后残留在知识图谱中。
+                        links.remove(&path);
+                        if text.len() as u64 > hortus_vault::PLAIN_TEXT_SEARCH_MAX_BYTES {
+                            search.remove(&path);
+                            continue;
+                        }
+                        if search.text(&path) == Some(&text) {
+                            continue;
+                        }
+                        search.upsert_plain_text(path, text);
+                    }
+                    Some(hortus_vault::FileKind::Markdown | hortus_vault::FileKind::Mermaid) => {
+                        if links.text(&path) == Some(&text) {
+                            continue;
+                        }
+                        links.upsert(path.clone(), text.clone());
+                        search.upsert(path, text);
+                    }
+                    None => {
+                        links.remove(&path);
+                        search.remove(&path);
+                    }
                 }
-                links.upsert(path.clone(), text.clone());
-                search.upsert(path, text);
             } else {
                 links.remove(&path);
                 search.remove(&path);
@@ -665,6 +699,12 @@ impl VaultHandle {
     }
 
     pub fn knowledge_markup(&self, path: String, text: String) -> KnowledgeMarkupInfo {
+        if hortus_vault::is_plain_text(&path) {
+            return KnowledgeMarkupInfo {
+                links: Vec::new(),
+                tags: Vec::new(),
+            };
+        }
         let (links, tags) = recover_read(&self.links).markup(&path, &text);
         let mut offsets = UTF16Offset::default();
         let tags = tags
@@ -742,6 +782,16 @@ impl VaultHandle {
     }
 
     pub fn plan_rename_links(&self, old_path: String, new_path: String) -> RenameLinkPlanInfo {
+        if !hortus_vault::is_knowledge_note(&old_path) {
+            recover_lock(&self.rename_plans)
+                .pending
+                .retain(|(old, _), _| old != &old_path);
+            return RenameLinkPlanInfo {
+                affected_notes: 0,
+                total_rewrites: 0,
+                files: Vec::new(),
+            };
+        }
         let index = recover_read(&self.links);
         let mut plans = recover_lock(&self.rename_plans);
         let mut planned: BTreeMap<String, PlannedFile> = BTreeMap::new();
