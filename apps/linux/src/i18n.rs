@@ -181,7 +181,6 @@ pub enum Key {
 
     // 主窗与菜单
     TooltipToggleLeftSidebar,
-    OpenFolderBtn,
     OpenFolderEllipsis,
     TooltipOpenFolder,
     EditBadge,
@@ -535,13 +534,11 @@ pub enum Key {
     SettingsReloadedStatus,
 
     // 阅读 / 图表 / 公式 / 媒体 / 字体
-    FocusTitle,
     FocusZoomOutTooltip,
     FocusZoomInTooltip,
     FocusFitBtn,
     FocusFitTooltip,
     FocusActualTooltip,
-    FocusExportBtn,
     FocusPinBarTooltip,
     FocusUnpinBarTooltip,
     FocusExitTooltip,
@@ -687,7 +684,6 @@ fn pair(key: Key) -> (&'static str, &'static str) {
             "Toggle Left Sidebar (Ctrl+Shift+S)",
             "切换左侧栏 (Ctrl+Shift+S)",
         ),
-        Key::OpenFolderBtn => ("Open Folder", "打开文件夹"),
         Key::OpenFolderEllipsis => ("Open Folder…", "打开文件夹…"),
         Key::TooltipOpenFolder => ("Open Folder (Ctrl+O)", "打开文件夹 (Ctrl+O)"),
         Key::EditBadge => ("Editing", "编辑"),
@@ -1212,13 +1208,11 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::SettingsConflictOverwriteBtn => ("Overwrite", "覆盖保存"),
         Key::SettingsReloadedStatus => ("Reloaded from disk", "已重新加载配置"),
 
-        Key::FocusTitle => ("Diagram Focus", "图表专注模式"),
         Key::FocusZoomOutTooltip => ("Zoom out (Ctrl+-)", "缩小 (Ctrl+-)"),
         Key::FocusZoomInTooltip => ("Zoom in (Ctrl+=)", "放大 (Ctrl+=)"),
         Key::FocusFitBtn => ("Fit", "适应"),
         Key::FocusFitTooltip => ("Fit to window (Ctrl+0)", "适应画布 (Ctrl+0)"),
         Key::FocusActualTooltip => ("Actual size 100% (Ctrl+1)", "实际大小 100% (Ctrl+1)"),
-        Key::FocusExportBtn => ("Export", "导出"),
         Key::FocusPinBarTooltip => ("Keep controls visible", "固定控制栏"),
         Key::FocusUnpinBarTooltip => ("Auto-hide controls", "自动隐藏控制栏"),
         Key::FocusExitTooltip => (
@@ -1390,7 +1384,6 @@ mod tests {
         #[cfg(feature = "automation")]
         Key::CliUsageAutoSuffix,
         Key::TooltipToggleLeftSidebar,
-        Key::OpenFolderBtn,
         Key::OpenFolderEllipsis,
         Key::TooltipOpenFolder,
         Key::EditBadge,
@@ -1727,13 +1720,11 @@ mod tests {
         Key::SettingsConflictReloadBtn,
         Key::SettingsConflictOverwriteBtn,
         Key::SettingsReloadedStatus,
-        Key::FocusTitle,
         Key::FocusZoomOutTooltip,
         Key::FocusZoomInTooltip,
         Key::FocusFitBtn,
         Key::FocusFitTooltip,
         Key::FocusActualTooltip,
-        Key::FocusExportBtn,
         Key::FocusPinBarTooltip,
         Key::FocusUnpinBarTooltip,
         Key::FocusExitTooltip,

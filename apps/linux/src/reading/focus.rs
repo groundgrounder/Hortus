@@ -100,7 +100,9 @@ struct FocusInner {
     bar: gtk4::Box,
     pin_btn: gtk4::ToggleButton,
     export_popover: gtk4::Popover,
-    percent_label: gtk4::Label,
+    zoom_percent_label: gtk4::Label,
+    #[cfg(test)]
+    zoom_reset_btn: gtk4::Button,
     bar_state: RefCell<FocusBarState>,
     open_gen_counter: Cell<u64>,
     session: RefCell<Option<FocusState>>,
@@ -146,59 +148,68 @@ impl FocusController {
         drawing.set_focusable(true);
         root.set_child(Some(&drawing));
 
-        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         bar.add_css_class("hortus-focus-bar");
-        bar.set_margin_top(12);
-        bar.set_margin_start(16);
-        bar.set_margin_end(16);
-        bar.set_margin_bottom(16);
-
-        let title_label = gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::FocusTitle)));
-        title_label.add_css_class("heading");
-        title_label.set_ellipsize(pango::EllipsizeMode::End);
-        title_label.set_max_width_chars(16);
-        title_label.set_margin_start(6);
-        title_label.set_margin_end(2);
-
-        let percent_label = gtk4::Label::new(Some("100%"));
-        percent_label.add_css_class("numeric");
-        percent_label.add_css_class("dim-label");
-        percent_label.set_width_chars(5);
+        bar.set_margin_top(10);
+        bar.set_margin_start(12);
+        bar.set_margin_end(12);
+        bar.set_margin_bottom(12);
 
         let zoom_out_btn = gtk4::Button::builder()
             .icon_name("zoom-out-symbolic")
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::FocusZoomOutTooltip))
+            .valign(gtk4::Align::Center)
             .build();
         zoom_out_btn.add_css_class("flat");
+        zoom_out_btn.add_css_class("circular");
+
+        let zoom_percent_label = gtk4::Label::new(Some("100%"));
+        zoom_percent_label.add_css_class("numeric");
+        zoom_percent_label.set_width_chars(5);
+        zoom_percent_label.set_xalign(0.5);
+
+        let zoom_reset_btn = gtk4::Button::builder()
+            .child(&zoom_percent_label)
+            .tooltip_text(crate::i18n::tr(crate::i18n::Key::FocusActualTooltip))
+            .valign(gtk4::Align::Center)
+            .build();
+        zoom_reset_btn.add_css_class("flat");
+        zoom_reset_btn.add_css_class("hortus-focus-zoom-btn");
 
         let zoom_in_btn = gtk4::Button::builder()
             .icon_name("zoom-in-symbolic")
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::FocusZoomInTooltip))
+            .valign(gtk4::Align::Center)
             .build();
         zoom_in_btn.add_css_class("flat");
+        zoom_in_btn.add_css_class("circular");
 
         let fit_btn = gtk4::Button::with_label(crate::i18n::tr(crate::i18n::Key::FocusFitBtn));
         fit_btn.set_tooltip_text(Some(crate::i18n::tr(crate::i18n::Key::FocusFitTooltip)));
+        fit_btn.set_valign(gtk4::Align::Center);
         fit_btn.add_css_class("flat");
+        fit_btn.add_css_class("hortus-focus-text-btn");
 
-        let actual_btn = gtk4::Button::with_label("100%");
-        actual_btn.set_tooltip_text(Some(crate::i18n::tr(crate::i18n::Key::FocusActualTooltip)));
-        actual_btn.add_css_class("flat");
-
-        let divider = gtk4::Separator::new(gtk4::Orientation::Vertical);
-        divider.set_margin_top(4);
-        divider.set_margin_bottom(4);
-        divider.set_margin_start(2);
-        divider.set_margin_end(2);
+        let export_divider = gtk4::Separator::new(gtk4::Orientation::Vertical);
+        export_divider.add_css_class("hortus-focus-sep");
+        export_divider.set_valign(gtk4::Align::Center);
 
         let export_btn = gtk4::MenuButton::builder()
-            .label(crate::i18n::tr(crate::i18n::Key::FocusExportBtn))
+            .icon_name("document-save-symbolic")
+            .tooltip_text(crate::i18n::tr(crate::i18n::Key::DiagramExportBtnTooltip))
+            .valign(gtk4::Align::Center)
             .build();
         export_btn.add_css_class("flat");
+        export_btn.add_css_class("circular");
+
+        let actions_divider = gtk4::Separator::new(gtk4::Orientation::Vertical);
+        actions_divider.add_css_class("hortus-focus-sep");
+        actions_divider.set_valign(gtk4::Align::Center);
 
         let pin_btn = gtk4::ToggleButton::builder()
             .icon_name("view-pin-symbolic")
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::FocusPinBarTooltip))
+            .valign(gtk4::Align::Center)
             .build();
         pin_btn.add_css_class("flat");
         pin_btn.add_css_class("circular");
@@ -206,18 +217,17 @@ impl FocusController {
         let close_btn = gtk4::Button::builder()
             .icon_name("window-close-symbolic")
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::FocusExitTooltip))
+            .valign(gtk4::Align::Center)
             .build();
         close_btn.add_css_class("flat");
         close_btn.add_css_class("circular");
 
-        let controls_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        controls_box.append(&title_label);
-        controls_box.append(&percent_label);
+        let controls_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         controls_box.append(&zoom_out_btn);
+        controls_box.append(&zoom_reset_btn);
         controls_box.append(&zoom_in_btn);
         controls_box.append(&fit_btn);
-        controls_box.append(&actual_btn);
-        controls_box.append(&divider);
+        controls_box.append(&export_divider);
         controls_box.append(&export_btn);
 
         let controls_scroll = gtk4::ScrolledWindow::builder()
@@ -232,6 +242,7 @@ impl FocusController {
         controls_scroll.set_has_frame(false);
 
         bar.append(&controls_scroll);
+        bar.append(&actions_divider);
         bar.append(&pin_btn);
         bar.append(&close_btn);
 
@@ -263,7 +274,9 @@ impl FocusController {
                 bar,
                 pin_btn,
                 export_popover,
-                percent_label,
+                zoom_percent_label,
+                #[cfg(test)]
+                zoom_reset_btn: zoom_reset_btn.clone(),
                 bar_state: RefCell::new(FocusBarState::default()),
                 open_gen_counter: Cell::new(0),
                 session: RefCell::new(None),
@@ -274,7 +287,7 @@ impl FocusController {
             &zoom_in_btn,
             &zoom_out_btn,
             &fit_btn,
-            &actual_btn,
+            &zoom_reset_btn,
             &close_btn,
         );
         Self { inner }
@@ -1154,7 +1167,7 @@ impl FocusController {
             .as_ref()
             .map(|st| (st.scale * 100.0).round() as i32);
         if let Some(pct) = pct {
-            inner.percent_label.set_text(&format!("{pct}%"));
+            inner.zoom_percent_label.set_text(&format!("{pct}%"));
         }
     }
 
@@ -1754,6 +1767,135 @@ mod tests {
                 focus.teardown();
                 win.close();
                 pump_gtk_ms(40);
+            },
+        );
+    }
+
+    fn collect_widget_labels(root: &gtk4::Widget, out: &mut Vec<String>) {
+        if let Some(lbl) = root.downcast_ref::<gtk4::Label>() {
+            out.push(lbl.text().to_string());
+        }
+        let mut child = root.first_child();
+        while let Some(c) = child {
+            collect_widget_labels(&c, out);
+            child = c.next_sibling();
+        }
+    }
+
+    #[test]
+    fn l20b_04_focus_floating_capsule_merged_zoom_compact_width_and_interactions() {
+        run_on_gtk_test_thread(
+            "l20b_04_focus_floating_capsule_merged_zoom_compact_width_and_interactions",
+            || {
+                crate::platform::style::install_css();
+                let log_guard = crate::editor::l19a_xtest_helper::GtkLogGuard::install();
+                let tmp = tempfile::tempdir().unwrap();
+                let focus = FocusController::new();
+                let win = gtk4::Window::builder()
+                    .default_width(1000)
+                    .default_height(700)
+                    .child(focus.root())
+                    .build();
+                win.present();
+                pump_gtk_ms(80);
+
+                focus.open(make_dummy_focus_request(&tmp), dummy_callbacks());
+                pump_gtk_ms(80);
+
+                // 1. 先重置到 100%，验证悬浮栏内不存在重复 "100%" 与 "Diagram Focus" 占宽标题
+                FocusController::actual_size_inner(&focus.inner);
+                pump_gtk_ms(40);
+                let mut labels = Vec::new();
+                collect_widget_labels(focus.inner.bar.upcast_ref(), &mut labels);
+                let hundred_count = labels.iter().filter(|t| t.as_str() == "100%").count();
+                assert_eq!(
+                    hundred_count, 1,
+                    "focus bar must merge duplicate 100% widgets into a single live readout button, labels={labels:?}"
+                );
+                assert!(
+                    !labels
+                        .iter()
+                        .any(|t| t == "Diagram Focus" || t == "图表专注模式"),
+                    "focus bar must not contain redundant Diagram Focus title, labels={labels:?}"
+                );
+                assert!(focus.inner.zoom_percent_label.has_css_class("numeric"));
+                assert_eq!(
+                    focus.inner.zoom_reset_btn.tooltip_text().as_deref(),
+                    Some(crate::i18n::tr(crate::i18n::Key::FocusActualTooltip))
+                );
+
+                // 2. 缩放后按钮实时更新百分比，单击按钮即重置为 100%
+                FocusController::zoom_factor_inner(&focus.inner, 1.45);
+                pump_gtk_ms(30);
+                let zoomed_text = focus.inner.zoom_percent_label.text().to_string();
+                assert_eq!(
+                    zoomed_text, "145%",
+                    "zoom readout button must reflect live scale percentage"
+                );
+                focus.inner.zoom_reset_btn.emit_clicked();
+                pump_gtk_ms(30);
+                assert_eq!(
+                    focus.inner.zoom_percent_label.text().as_str(),
+                    "100%",
+                    "clicking zoom readout button must reset text to 100%"
+                );
+                let scale_after = focus.inner.session.borrow().as_ref().unwrap().scale;
+                assert!(
+                    (scale_after - 1.0).abs() < 1e-6,
+                    "clicking zoom readout button must reset scale to 1.0, got {scale_after}"
+                );
+
+                // 3. 轻量化胶囊尺寸：bar_min_w <= 320 且 close_btn 仍为 bar.last_child()
+                let (bar_min_w, bar_nat_w, _, _) =
+                    focus.inner.bar.measure(gtk4::Orientation::Horizontal, -1);
+                eprintln!(
+                    "L20b focus bar width: min={bar_min_w}px nat={bar_nat_w}px labels={labels:?}"
+                );
+                assert!(
+                    bar_min_w <= 320,
+                    "focus bar min width must be <= 320px, got {bar_min_w}"
+                );
+                let last_child = focus
+                    .inner
+                    .bar
+                    .last_child()
+                    .expect("close button must remain last child of bar");
+                let last_btn = last_child
+                    .downcast::<gtk4::Button>()
+                    .expect("last child of bar must be close Button");
+                assert_eq!(
+                    last_btn.icon_name().as_deref(),
+                    Some("window-close-symbolic")
+                );
+
+                // 4. 热区自动隐藏、悬停穿透、Pin 常驻与导出菜单保活均完好
+                FocusController::handle_root_pointer_motion(&focus.inner, 360.0);
+                pump_gtk_ms(AUTO_HIDE_DELAY_MS + 200);
+                assert!(!focus.inner.bar_revealer.reveals_child());
+                assert!(!focus.inner.bar_revealer.can_target());
+
+                FocusController::handle_root_pointer_motion(&focus.inner, 24.0);
+                pump_gtk_ms(50);
+                assert!(focus.inner.bar_revealer.reveals_child());
+
+                focus.inner.pin_btn.set_active(true);
+                FocusController::handle_root_pointer_motion(&focus.inner, 360.0);
+                pump_gtk_ms(AUTO_HIDE_DELAY_MS + 120);
+                assert!(focus.inner.bar_revealer.reveals_child());
+
+                focus.inner.pin_btn.set_active(false);
+                FocusController::handle_export_popover_visible(&focus.inner, true);
+                pump_gtk_ms(AUTO_HIDE_DELAY_MS + 120);
+                assert!(focus.inner.bar_revealer.reveals_child());
+                FocusController::handle_export_popover_visible(&focus.inner, false);
+
+                focus.close();
+                focus.teardown();
+                win.close();
+                pump_gtk_ms(40);
+                log_guard.assert_zero_warnings(
+                    "l20b_04_focus_floating_capsule_merged_zoom_compact_width_and_interactions",
+                );
             },
         );
     }

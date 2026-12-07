@@ -22,9 +22,35 @@ pub(crate) const BASE_CSS: &str = r#"
     border-bottom: 1px solid alpha(currentColor, 0.07);
 }
 
+.hortus-header-sep {
+    min-width: 1px;
+    min-height: 16px;
+    margin: 0px 4px;
+    background-color: alpha(currentColor, 0.12);
+}
+
 .hortus-tab-bar {
     background-color: @window_bg_color;
     border-bottom: 1px solid alpha(currentColor, 0.08);
+}
+
+.hortus-tab-bar .box {
+    background-color: transparent;
+    color: inherit;
+    box-shadow: none;
+    padding: 0px;
+}
+
+.hortus-tab-bar tabbox {
+    min-height: 32px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+}
+
+.hortus-tab-bar tab {
+    min-height: 24px;
+    padding: 4px;
+    border-radius: 8px;
 }
 
 .hortus-content-surface {
@@ -115,6 +141,23 @@ pub(crate) const BASE_CSS: &str = r#"
     padding: 8px 10px 6px 10px;
 }
 
+.hortus-files-actions {
+    padding: 4px 8px 2px 8px;
+}
+
+.hortus-files-actions button {
+    min-width: 26px;
+    min-height: 26px;
+    padding: 2px 4px;
+    border-radius: 6px;
+    opacity: 0.72;
+    transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.hortus-files-actions button:hover {
+    opacity: 1.0;
+}
+
 .hortus-bottom-panel {
     border-top: 1px solid alpha(currentColor, 0.10);
     background-color: @window_bg_color;
@@ -140,13 +183,13 @@ pub(crate) const BASE_CSS: &str = r#"
 }
 
 .hortus-mode-badge {
-    font-size: 0.82em;
+    font-size: 0.80em;
     font-weight: 600;
-    padding: 3px 10px;
+    padding: 3px 9px;
     border-radius: 999px;
-    background-color: alpha(@accent_bg_color, 0.15);
+    background-color: alpha(@accent_bg_color, 0.13);
     color: @accent_color;
-    border: 1px solid alpha(@accent_bg_color, 0.24);
+    border: none;
 }
 
 .hortus-reading-view,
@@ -391,15 +434,43 @@ pub(crate) const BASE_CSS: &str = r#"
 }
 
 .hortus-focus-bar {
-    padding: 5px 10px;
+    padding: 3px 6px;
     border-radius: 999px;
-    background-color: alpha(@popover_bg_color, 0.92);
-    border: 1px solid alpha(currentColor, 0.14);
-    box-shadow: 0 4px 16px alpha(black, 0.20), 0 1px 4px alpha(black, 0.10);
+    background-color: alpha(@popover_bg_color, 0.88);
+    border: 1px solid alpha(currentColor, 0.10);
+    box-shadow: 0 2px 10px alpha(black, 0.12), 0 1px 2px alpha(black, 0.06);
+}
+
+.hortus-focus-bar button,
+.hortus-focus-bar togglebutton,
+.hortus-focus-bar menubutton > button {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 2px 5px;
+    border-radius: 999px;
+}
+
+.hortus-focus-bar .hortus-focus-zoom-btn {
+    padding: 2px 6px;
+    font-size: 0.88em;
+    font-weight: 600;
+    color: alpha(@popover_fg_color, 0.86);
+}
+
+.hortus-focus-bar .hortus-focus-text-btn {
+    padding: 2px 8px;
+    font-size: 0.88em;
+}
+
+.hortus-focus-sep {
+    min-width: 1px;
+    min-height: 16px;
+    margin: 0px 3px;
+    background-color: alpha(currentColor, 0.12);
 }
 
 .hortus-focus-bar togglebutton:checked {
-    background-color: alpha(@accent_bg_color, 0.18);
+    background-color: alpha(@accent_bg_color, 0.16);
     color: @accent_color;
 }
 
@@ -579,31 +650,32 @@ pub(crate) const BASE_CSS: &str = r#"
 }
 
 .hortus-tool-strip {
-    min-height: 36px;
-    padding: 4px 6px;
+    min-height: 32px;
+    padding: 4px 3px;
     background-color: transparent;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
 }
 
 .hortus-tool-tab {
     min-width: 0;
-    min-height: 26px;
-    padding: 3px 9px;
+    min-height: 24px;
+    padding: 3px 8px;
     border-radius: 7px;
-    color: alpha(@window_fg_color, 0.74);
+    color: alpha(@window_fg_color, 0.72);
     transition: background-color 140ms ease, color 140ms ease;
 }
 
 .hortus-tool-tab.hortus-tool-tab-sidebar {
     min-width: 0;
-    padding: 3px 8px;
+    padding: 3px 5px;
 }
 
 .hortus-tool-tab.hortus-tool-tab-bottom {
-    padding: 3px 10px;
+    padding: 3px 9px;
 }
 
 .hortus-tool-tab:hover {
-    background-color: alpha(currentColor, 0.06);
+    background-color: alpha(currentColor, 0.055);
     color: @window_fg_color;
 }
 
@@ -616,7 +688,7 @@ pub(crate) const BASE_CSS: &str = r#"
 .hortus-tool-action-btn,
 .hortus-tool-action-btn > button,
 .hortus-tool-action-btn button {
-    min-width: 26px;
+    min-width: 24px;
     min-height: 26px;
     padding: 2px;
     margin: 0;
@@ -730,6 +802,29 @@ pub(crate) const BASE_CSS: &str = r#"
     background-color: alpha(@error_color, 0.16);
     color: @error_color;
     font-size: 0.84em;
+}
+
+@media (prefers-contrast: more) {
+    .hortus-header-sep {
+        background-color: alpha(currentColor, 0.35);
+    }
+
+    .hortus-tab-bar,
+    .hortus-tool-strip {
+        border-bottom: 1px solid alpha(currentColor, 0.28);
+    }
+
+    .hortus-mode-badge {
+        border: 1px solid alpha(@accent_color, 0.55);
+    }
+
+    .hortus-focus-bar {
+        border: 1px solid alpha(currentColor, 0.36);
+    }
+
+    .hortus-focus-sep {
+        background-color: alpha(currentColor, 0.32);
+    }
 }
 "#;
 

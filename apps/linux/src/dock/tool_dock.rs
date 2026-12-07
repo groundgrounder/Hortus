@@ -142,7 +142,7 @@ struct DockTabEntry {
 
 struct RegionWidgets {
     root: gtk4::Box,
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     strip_bar: gtk4::Box,
     strip_scroll: gtk4::ScrolledWindow,
     tabs_box: gtk4::Box,
@@ -342,12 +342,11 @@ impl ToolDock {
         content_stack.set_visible_child_name("empty");
 
         root.append(&strip_bar);
-        root.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         root.append(&content_stack);
 
         RegionWidgets {
             root,
-            #[cfg(feature = "automation")]
+            #[cfg(any(test, feature = "automation"))]
             strip_bar,
             strip_scroll,
             tabs_box,
@@ -371,12 +370,10 @@ impl ToolDock {
         let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         root.add_css_class("hortus-tool-tab");
         root.set_overflow(gtk4::Overflow::Hidden);
-        root.set_valign(gtk4::Align::Fill);
-        root.set_margin_top(2);
-        root.set_margin_bottom(2);
+        root.set_valign(gtk4::Align::Center);
         root.set_tooltip_text(Some(title));
 
-        let center_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
+        let center_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         center_box.set_halign(gtk4::Align::Center);
         center_box.set_valign(gtk4::Align::Center);
 
@@ -621,10 +618,10 @@ impl ToolDock {
                 .inner
                 .label
                 .create_pango_layout(Some(&entry.title));
-            let text_w = layout.pixel_size().0 + 6;
-            // padding(16) + icon(14) + center gap(4) + border/slack(4)
-            let full_w = text_w + 16 + 14 + 4 + 4;
-            let icon_w = 16 + 14 + 2;
+            let text_w = layout.pixel_size().0 + 2;
+            // padding(10) + icon(14) + center gap(4) + bold slack(2)
+            let full_w = text_w + 10 + 14 + 4 + 2;
+            let icon_w = 10 + 14 + 4;
             items.push(ChipMeasure {
                 chip: entry.chip.clone(),
                 selected: is_sel,
@@ -1499,6 +1496,14 @@ impl ToolDock {
         for rw in self.inner.regions.values() {
             rw.add_menu.remove_all();
         }
+    }
+
+    #[cfg(test)]
+    pub fn strip_bar_widget(&self, region: PanelRegion) -> Option<gtk4::Box> {
+        self.inner
+            .regions
+            .get(&region)
+            .map(|rw| rw.strip_bar.clone())
     }
 
     #[cfg(feature = "automation")]

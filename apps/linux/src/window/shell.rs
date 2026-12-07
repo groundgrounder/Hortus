@@ -51,6 +51,8 @@ pub struct WindowInner {
     pub focus: FocusController,
     pub tab_overview: adw::TabOverview,
     pub toolbar_view: adw::ToolbarView,
+    #[cfg(test)]
+    pub header_bar: adw::HeaderBar,
     pub window_title: adw::WindowTitle,
     pub left_split: adw::OverlaySplitView,
     pub right_split: adw::OverlaySplitView,
@@ -59,6 +61,8 @@ pub struct WindowInner {
     pub center_paned: gtk4::Paned,
     pub center_stack: gtk4::Stack,
     pub empty_status: adw::StatusPage,
+    #[cfg(test)]
+    pub tab_bar: adw::TabBar,
     pub tab_view: adw::TabView,
     pub vault_tree: VaultTree,
     pub outline_box: gtk4::Box,
@@ -136,7 +140,6 @@ impl HortusWindow {
             .build();
         let open_vault_btn = gtk4::Button::builder()
             .icon_name("folder-open-symbolic")
-            .label(crate::i18n::tr(crate::i18n::Key::OpenFolderBtn))
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipOpenFolder))
             .action_name("win.open-vault")
             .build();
@@ -146,6 +149,7 @@ impl HortusWindow {
 
         let edit_badge = gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::EditBadge)));
         edit_badge.add_css_class("hortus-mode-badge");
+        edit_badge.set_valign(gtk4::Align::Center);
         edit_badge.set_visible(false);
 
         let mode_toggle_btn = gtk4::Button::builder()
@@ -179,10 +183,15 @@ impl HortusWindow {
             .action_name("win.toggle-tab-overview")
             .build();
 
+        let header_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
+        header_sep.add_css_class("hortus-header-sep");
+        header_sep.set_valign(gtk4::Align::Center);
+
         header_bar.pack_end(&menu_button);
         header_bar.pack_end(&bottom_toggle);
         header_bar.pack_end(&right_toggle);
         header_bar.pack_end(&overview_btn);
+        header_bar.pack_end(&header_sep);
         header_bar.pack_end(&mode_toggle_btn);
         header_bar.pack_end(&source_mode_toggle);
         header_bar.pack_end(&edit_badge);
@@ -199,13 +208,9 @@ impl HortusWindow {
         let tags_panel = TagsPanel::new();
 
         let files_page = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        let files_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        files_header.add_css_class("hortus-panel-header");
-        let files_title = gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::ToolFiles)));
-        files_title.add_css_class("caption");
-        files_title.add_css_class("dim-label");
-        files_title.set_xalign(0.0);
-        files_title.set_hexpand(true);
+        let files_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        files_actions.add_css_class("hortus-files-actions");
+        files_actions.set_halign(gtk4::Align::End);
         let new_note_btn = gtk4::Button::builder()
             .icon_name("document-new-symbolic")
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipNewNote))
@@ -218,11 +223,9 @@ impl HortusWindow {
             .action_name("win.new-folder")
             .build();
         new_folder_btn.add_css_class("flat");
-        files_header.append(&files_title);
-        files_header.append(&new_note_btn);
-        files_header.append(&new_folder_btn);
-        files_page.append(&files_header);
-        files_page.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        files_actions.append(&new_note_btn);
+        files_actions.append(&new_folder_btn);
+        files_page.append(&files_actions);
         files_page.append(vault_tree.widget());
 
         let outline_scroll = gtk4::ScrolledWindow::builder()
@@ -264,6 +267,7 @@ impl HortusWindow {
         tab_view.set_vexpand(true);
         tab_view.set_hexpand(true);
         let tab_bar = adw::TabBar::new();
+        tab_bar.add_css_class("inline");
         tab_bar.add_css_class("hortus-tab-bar");
         tab_bar.set_view(Some(&tab_view));
         tab_bar.set_autohide(false);
@@ -400,6 +404,8 @@ impl HortusWindow {
             focus,
             tab_overview,
             toolbar_view,
+            #[cfg(test)]
+            header_bar,
             window_title,
             left_split,
             right_split,
@@ -408,6 +414,8 @@ impl HortusWindow {
             center_paned,
             center_stack,
             empty_status,
+            #[cfg(test)]
+            tab_bar,
             tab_view,
             vault_tree,
             outline_box,
