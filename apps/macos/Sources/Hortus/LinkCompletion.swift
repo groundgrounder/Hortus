@@ -49,6 +49,8 @@ final class LinkCompletion {
     private(set) var results: [LinkCompletionInfo] = []
     private(set) var selected = 0
     var onScreen: Bool { panel?.isVisible == true }
+    /// 只读暴露当前补全浮窗，供测试校验非激活面板属性（`canBecomeKey == false`）。
+    var activePanel: NSPanel? { panel }
 
     func update(view: DiagramTextView, handle: VaultHandle?, edited: Bool) {
         guard view.isEditable, !view.compositionActive, let handle, let window = view.window,
@@ -143,7 +145,13 @@ final class LinkCompletion {
         guard let window = view.window, let request else { return }
         let caret = view.firstRect(forCharacterRange: NSRange(location: request.caret, length: 0), actualRange: nil)
         guard !caret.isEmpty || caret.height > 0, let screen = window.screen?.visibleFrame else { return }
-        let width: CGFloat = 260, height = CGFloat(results.count) * 30 + 8
+        let width: CGFloat = 280
+        let rowHeight: CGFloat = 30
+        let rowSpacing: CGFloat = 2
+        let outerPadding: CGFloat = 5
+        let height = CGFloat(results.count) * rowHeight
+            + CGFloat(max(0, results.count - 1)) * rowSpacing
+            + outerPadding * 2
         let origin = CGPoint(x: min(max(screen.minX, caret.minX), screen.maxX - width),
                              y: caret.minY - height - 4 >= screen.minY ? caret.minY - height - 4 : caret.maxY + 4)
         let rect = CGRect(origin: origin, size: CGSize(width: width, height: height))
@@ -159,6 +167,7 @@ final class LinkCompletion {
             popup.appearance = view.effectiveAppearance
             panel = popup
         }
+        popup.appearance = view.effectiveAppearance
         popup.contentView = NSHostingView(rootView: LinkCompletionRows(hits: results, selected: selected) { [weak self, weak view] index in
             if let view { self?.accept(index, in: view) }
         })
@@ -169,37 +178,60 @@ final class LinkCompletion {
 }
 
 private struct LinkCompletionRows: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let hits: [LinkCompletionInfo]
     let selected: Int
     let choose: (Int) -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
+        let dark = colorScheme == .dark
+        let increased = contrast == .increased
+        let popoverShape = RoundedRectangle(cornerRadius: ChromeMetrics.popoverRadius, style: .continuous)
+        VStack(spacing: 2) {
             ForEach(hits.indices, id: \.self) { index in
                 let hit = hits[index]
+                let isSelected = index == selected
                 Button { choose(index) } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "doc.text").foregroundStyle(.secondary)
-                        Text(hit.title).lineLimit(1)
-                        Spacer(minLength: 4)
-                        if let alias = hit.matchedAlias {
-                            Text(alias).foregroundStyle(.secondary).lineLimit(1)
-                        } else if hit.path.contains("/") {
-                            Text((hit.path as NSString).deletingLastPathComponent)
-                                .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    ChromeInteractiveRow(selected: isSelected, cornerRadius: ChromeMetrics.compactRowRadius) { _ in
+                        HStack(spacing: 7) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 12))
+                                .foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                            Text(hit.title)
+                                .font(.callout.weight(isSelected ? .medium : .regular))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer(minLength: 6)
+                            if let alias = hit.matchedAlias {
+                                Text(alias)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            } else if hit.path.contains("/") {
+                                Text((hit.path as NSString).deletingLastPathComponent)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
                         }
+                        .padding(.horizontal, 8)
+                        .frame(height: 30)
                     }
-                    .padding(.horizontal, 8).frame(height: 30)
-                    .background(index == selected ? Color.accentColor.opacity(0.14) : .clear,
-                                in: RoundedRectangle(cornerRadius: 5))
-                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityAddTraits(index == selected ? .isSelected : [])
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
-        .padding(4).font(.callout)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
+        .padding(5)
+        .background(increased ? AnyShapeStyle(.thickMaterial) : AnyShapeStyle(.regularMaterial), in: popoverShape)
+        .overlay {
+            popoverShape.strokeBorder(
+                ChromePalette.floatingSurfaceBorder(dark: dark, increasedContrast: increased),
+                lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased)
+            )
+        }
         .accessibilityLabel(L10n.string("Link suggestions"))
     }
 }

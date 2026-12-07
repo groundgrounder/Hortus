@@ -79,21 +79,16 @@ struct ChangesPanel: View {
                 if model.loadingSessions || model.loadingSummary {
                     ProgressView().controlSize(.mini)
                 }
-                Button {
+                ChromeIconButton(
+                    systemImage: "arrow.clockwise",
+                    help: L10n.string("Refresh Changes"),
+                    disabled: model.loadingSessions || model.loadingSummary
+                ) {
                     Task {
                         await model.refreshSessions(preferred: model.selectedSessionID)
                         await model.refreshSummary()
                     }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.callout)
-                        .frame(width: 22, height: 22)
-                        .contentShape(.rect)
                 }
-                .buttonStyle(.plain)
-                .disabled(model.loadingSessions || model.loadingSummary)
-                .help(L10n.string("Refresh Changes"))
-                .accessibilityLabel(L10n.string("Refresh Changes"))
             }
             if model.sessions.isEmpty {
                 Text(L10n.string("No reviewable sessions"))
@@ -311,37 +306,37 @@ struct ChangesPanel: View {
         return Button {
             Task { await model.selectEntry(entry.id) }
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: changeSymbol(entry.change))
-                    .font(.caption)
-                    .foregroundStyle(changeColor(entry.change))
-                    .frame(width: 14)
-                VStack(alignment: .leading, spacing: 1) {
-                    if entry.change == "renamed", let old = entry.oldPath {
-                        Text("\(old) → \(entry.id)")
-                            .font(.caption)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    } else {
-                        Text(entry.id)
-                            .font(.caption)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+            ChromeInteractiveRow(selected: selected) { _ in
+                HStack(spacing: 6) {
+                    Image(systemName: changeSymbol(entry.change))
+                        .font(.caption)
+                        .foregroundStyle(changeColor(entry.change))
+                        .frame(width: 14)
+                    VStack(alignment: .leading, spacing: 1) {
+                        if entry.change == "renamed", let old = entry.oldPath {
+                            Text("\(old) → \(entry.id)")
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else {
+                            Text(entry.id)
+                                .font(.caption)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        if let after = entry.after {
+                            Text(metadataSummary(after))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
-                    if let after = entry.after {
-                        Text(metadataSummary(after))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? AnyShapeStyle(Color.accentColor.opacity(0.14)) : AnyShapeStyle(.clear), in: .rect(cornerRadius: 6))
-            .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(entryAccessibilityLabel(entry))
@@ -471,7 +466,7 @@ struct ChangesPanel: View {
                 diffRow(line)
             }
         }
-        .background(Color.primary.opacity(0.03), in: .rect(cornerRadius: 5))
+        .background(Color.primary.opacity(0.03), in: .rect(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
     }
 
     private func diffRow(_ line: ReviewDiffLine) -> some View {

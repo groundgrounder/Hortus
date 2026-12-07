@@ -1,0 +1,387 @@
+import AppKit
+import HortusCore
+import SwiftUI
+
+/// M19b macOS 壳层与次级面板统一视觉设计令牌：
+/// - 统一圆角体系（16 pt 大悬浮容器 / 12 pt 轻量气泡 / 6–7 pt 列表行与紧凑控件）；
+/// - 统一浅色 / 深色 / 增强对比度三态柔和选中态、悬停态、微描边与输入槽；
+/// - 与 `ContentAesthetics.swift` 同源的 OKLCH / WCAG 2.1 搜索命中高亮色板；
+/// - Quick Open 紧凑自适应结果列表高度计算。
+
+enum ChromeMetrics {
+    /// 大悬浮容器连续圆角（侧栏 `GroupView`、Quick Open 浮层）。
+    nonisolated static let floatingSurfaceRadius: CGFloat = 16.0
+    /// 轻量气泡弹窗连续圆角（`[[` 双链补全浮窗）。
+    nonisolated static let popoverRadius: CGFloat = 12.0
+    /// 搜索分组卡片等内嵌次级分组容器圆角。
+    nonisolated static let groupCardRadius: CGFloat = 10.0
+    /// 列表项 / 菜单行 / 胶囊按钮统一连续圆角（6–8 pt 区间）。
+    nonisolated static let rowRadius: CGFloat = 7.0
+    /// 紧凑气泡内列表行圆角（`[[` 双链补全项）。
+    nonisolated static let compactRowRadius: CGFloat = 6.0
+    /// 紧凑搜索输入槽与工具图标按钮圆角。
+    nonisolated static let controlRadius: CGFloat = 7.0
+    /// 侧栏标签条内工具标签与 `+` 按钮统一视觉高度。
+    nonisolated static let tabItemHeight: CGFloat = 26.0
+    /// 细描边线宽（增强对比度下略微加粗确保边界清晰）。
+    nonisolated static func hairlineBorderWidth(increasedContrast: Bool) -> CGFloat {
+        increasedContrast ? 1.0 : 0.5
+    }
+}
+
+enum ChromePalette {
+    /// 全面板统一列表选中态底色（与 `OutlinePanel` 协调的柔和强调色胶囊）。
+    nonisolated static func rowSelectionFill(increasedContrast: Bool) -> Color {
+        Color.accentColor.opacity(increasedContrast ? 0.24 : 0.14)
+    }
+
+    /// 增强对比度下的选中行清晰描边，标准态保持克制无重框。
+    nonisolated static func rowSelectionBorder(increasedContrast: Bool) -> Color {
+        increasedContrast ? Color.accentColor.opacity(0.72) : .clear
+    }
+
+    /// 全面板统一克制悬停态底色。
+    nonisolated static func rowHoverFill(increasedContrast: Bool) -> Color {
+        Color.primary.opacity(increasedContrast ? 0.11 : 0.05)
+    }
+
+    /// 列表行组合背景色（选中优先于悬停）。
+    nonisolated static func rowBackground(selected: Bool, hovered: Bool, increasedContrast: Bool) -> Color {
+        if selected { return rowSelectionFill(increasedContrast: increasedContrast) }
+        if hovered { return rowHoverFill(increasedContrast: increasedContrast) }
+        return .clear
+    }
+
+    /// 顶栏工具标签选中态中性胶囊底色。
+    nonisolated static func tabSelectedFill(increasedContrast: Bool) -> Color {
+        Color.primary.opacity(increasedContrast ? 0.18 : 0.095)
+    }
+
+    /// 顶栏工具标签与图标按钮悬停态底色。
+    nonisolated static func controlHoverFill(increasedContrast: Bool) -> Color {
+        Color.primary.opacity(increasedContrast ? 0.14 : 0.06)
+    }
+
+    /// 搜索 / 标签过滤输入槽柔和背景。
+    nonisolated static func inputFieldFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.12 : 0.075)
+        }
+        return Color.black.opacity(increasedContrast ? 0.075 : 0.045)
+    }
+
+    /// 搜索 / 标签过滤输入槽描边（聚焦时极淡强调描边，告别原生粗蓝焦点框）。
+    nonisolated static func inputFieldBorder(focused: Bool, increasedContrast: Bool) -> Color {
+        if focused {
+            return Color.accentColor.opacity(increasedContrast ? 0.88 : 0.48)
+        }
+        return Color.primary.opacity(increasedContrast ? 0.34 : 0.11)
+    }
+
+    /// 浮层与弹窗外沿 0.5 pt 细腻描边。
+    nonisolated static func floatingSurfaceBorder(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.38 : 0.15)
+        }
+        return Color.black.opacity(increasedContrast ? 0.32 : 0.09)
+    }
+
+    /// 极淡呼吸分隔线。
+    nonisolated static func subtleDivider(increasedContrast: Bool) -> Color {
+        Color.primary.opacity(increasedContrast ? 0.26 : 0.08)
+    }
+
+    /// 计数 / 行号微胶囊底色。
+    nonisolated static func badgeFill(increasedContrast: Bool) -> Color {
+        Color.primary.opacity(increasedContrast ? 0.15 : 0.065)
+    }
+
+    /// 搜索结果单篇笔记分组的极轻层次底色。
+    nonisolated static func groupCardFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.08 : 0.04)
+        }
+        return Color.black.opacity(increasedContrast ? 0.05 : 0.025)
+    }
+
+    /// 搜索结果分组卡片细腻描边。
+    nonisolated static func groupCardBorder(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.24 : 0.08)
+        }
+        return Color.black.opacity(increasedContrast ? 0.22 : 0.065)
+    }
+}
+
+// MARK: - 搜索命中高可读高亮主题（浅 / 深 / 增强对比度三态 WCAG 2.1 验证）
+
+struct SearchHighlightPalette: Equatable, Sendable {
+    let background: NSColor
+    let foreground: NSColor
+}
+
+enum SearchHighlightTheme {
+    /// 侧栏面板在浅色与深色下的代表性有效底色（用于静态 WCAG 2.1 对比度测算）。
+    nonisolated static let lightPanelSurface = ColorMath.oklch(l: 0.962, c: 0.002, h: 255)
+    nonisolated static let darkPanelSurface = ColorMath.oklch(l: 0.215, c: 0.004, h: 260)
+
+    /// 复刻 M19a 暖琥珀调性的三态搜索命中高亮色板：
+    /// - 标准浅/深态确保前景色与高亮合成底色对比度 >= 4.5:1（实测 > 6.5:1）；
+    /// - 增强对比度浅/深态确保对比度 >= 7.0:1（实测 > 7.5:1）。
+    nonisolated static func palette(dark: Bool, increasedContrast: Bool) -> SearchHighlightPalette {
+        if dark {
+            if increasedContrast {
+                return SearchHighlightPalette(
+                    background: ColorMath.oklch(l: 0.40, c: 0.092, h: 72, alpha: 0.90),
+                    foreground: ColorMath.oklch(l: 0.985, c: 0.022, h: 86)
+                )
+            }
+            return SearchHighlightPalette(
+                background: ColorMath.oklch(l: 0.45, c: 0.095, h: 74, alpha: 0.62),
+                foreground: ColorMath.oklch(l: 0.955, c: 0.055, h: 84)
+            )
+        } else {
+            if increasedContrast {
+                return SearchHighlightPalette(
+                    background: NSColor(srgbRed: 0.99, green: 0.83, blue: 0.30, alpha: 0.86),
+                    foreground: ColorMath.oklch(l: 0.16, c: 0.036, h: 60)
+                )
+            }
+            return SearchHighlightPalette(
+                background: NSColor(srgbRed: 0.99, green: 0.86, blue: 0.42, alpha: 0.60),
+                foreground: ColorMath.oklch(l: 0.24, c: 0.058, h: 60)
+            )
+        }
+    }
+
+    nonisolated static let dynamicBackground: NSColor = ColorMath.dynamicColor { dark, hc in
+        palette(dark: dark, increasedContrast: hc).background
+    }
+
+    nonisolated static let dynamicForeground: NSColor = ColorMath.dynamicColor { dark, hc in
+        palette(dark: dark, increasedContrast: hc).foreground
+    }
+
+    /// Quick Open 标题/路径命中字符的高可读强调前景色。
+    nonisolated static func quickOpenMatchColor(dark: Bool, increasedContrast: Bool) -> NSColor {
+        let hue = 252.0
+        if dark {
+            return increasedContrast
+                ? ColorMath.oklch(l: 0.87, c: 0.115, h: hue)
+                : ColorMath.oklch(l: 0.77, c: 0.125, h: hue)
+        }
+        return increasedContrast
+            ? ColorMath.oklch(l: 0.33, c: 0.155, h: hue)
+            : ColorMath.oklch(l: 0.45, c: 0.140, h: hue)
+    }
+
+    nonisolated static let dynamicQuickOpenMatchColor: NSColor = ColorMath.dynamicColor { dark, hc in
+        quickOpenMatchColor(dark: dark, increasedContrast: hc)
+    }
+
+    /// 构造全文搜索摘要高亮富文本；统一平铺空白字符并做严格 UTF-16 越界防护。
+    nonisolated static func attributedSnippet(
+        for match: SearchTextMatch,
+        fontSize: CGFloat = NSFont.preferredFont(forTextStyle: .callout).pointSize,
+        dark: Bool? = nil,
+        increasedContrast: Bool? = nil
+    ) -> NSAttributedString {
+        // 换行、制表符换成空格，摘要排成一段；都是一换一，UTF-16 偏移不变。
+        let flat = match.snippet
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+        let baseFont = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        let text = NSMutableAttributedString(
+            string: flat,
+            attributes: [
+                .foregroundColor: NSColor.labelColor,
+                .font: baseFont,
+            ]
+        )
+        let start = Int(match.start) - Int(match.snippetStart)
+        let length = Int(match.length)
+        if start >= 0, length > 0, start <= text.length, length <= text.length - start {
+            let range = NSRange(location: start, length: length)
+            let bg: NSColor
+            let fg: NSColor
+            if let dark, let increasedContrast {
+                let resolved = palette(dark: dark, increasedContrast: increasedContrast)
+                bg = resolved.background
+                fg = resolved.foreground
+            } else {
+                bg = dynamicBackground
+                fg = dynamicForeground
+            }
+            text.addAttributes([
+                .backgroundColor: bg,
+                .foregroundColor: fg,
+                .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
+            ], range: range)
+        }
+        return text
+    }
+
+    /// 构造 Quick Open 标题或路径命中高亮富文本；多区间严格越界防护并增强命中字重。
+    nonisolated static func attributedQuickOpenText(
+        _ value: String,
+        ranges: [SearchMatchRange],
+        fontSize: CGFloat,
+        baseWeight: NSFont.Weight,
+        dark: Bool? = nil,
+        increasedContrast: Bool? = nil
+    ) -> NSAttributedString {
+        let baseFont = NSFont.systemFont(ofSize: fontSize, weight: baseWeight)
+        let matchFont = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let text = NSMutableAttributedString(string: value, attributes: [.font: baseFont])
+        let matchColor: NSColor
+        if let dark, let increasedContrast {
+            matchColor = quickOpenMatchColor(dark: dark, increasedContrast: increasedContrast)
+        } else {
+            matchColor = dynamicQuickOpenMatchColor
+        }
+        for match in ranges {
+            let start = Int(match.start)
+            let length = Int(match.length)
+            if start >= 0, length > 0, start <= text.length, length <= text.length - start {
+                let range = NSRange(location: start, length: length)
+                text.addAttributes([
+                    .foregroundColor: matchColor,
+                    .font: matchFont,
+                ], range: range)
+            }
+        }
+        return text
+    }
+}
+
+// MARK: - Quick Open 自适应紧凑列表高度
+
+enum QuickOpenLayout {
+    nonisolated static let panelWidth: CGFloat = 620
+    nonisolated static let rowHeight: CGFloat = 46
+    nonisolated static let rowSpacing: CGFloat = 2
+    nonisolated static let listVerticalPadding: CGFloat = 6
+    nonisolated static let maxListHeight: CGFloat = 360
+
+    /// 按结果数量与实测内容高度计算紧凑列表高度：少结果零空洞，多结果平滑滚动并封顶 360 pt。
+    nonisolated static func listHeight(resultCount: Int, measuredContentHeight: CGFloat? = nil) -> CGFloat {
+        guard resultCount > 0 else { return 0 }
+        let estimated = CGFloat(resultCount) * rowHeight
+            + CGFloat(max(0, resultCount - 1)) * rowSpacing
+            + listVerticalPadding * 2
+        if let measured = measuredContentHeight, measured > 0 {
+            return min(ceil(measured), maxListHeight)
+        }
+        return min(estimated, maxListHeight)
+    }
+}
+
+// MARK: - 共享悬停 / 选中行与柔和输入槽 SwiftUI 组件
+
+/// 统一列表行背景：柔和强调选中胶囊 + 极淡中性悬停底色 + 增强对比度描边。
+struct ChromeInteractiveRow<Content: View>: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    let selected: Bool
+    var cornerRadius: CGFloat = ChromeMetrics.rowRadius
+    var onHoverChange: ((Bool) -> Void)?
+    @ViewBuilder let content: (Bool) -> Content
+    @State private var hovered = false
+
+    init(
+        selected: Bool = false,
+        cornerRadius: CGFloat = ChromeMetrics.rowRadius,
+        onHoverChange: ((Bool) -> Void)? = nil,
+        @ViewBuilder content: @escaping (Bool) -> Content
+    ) {
+        self.selected = selected
+        self.cornerRadius = cornerRadius
+        self.onHoverChange = onHoverChange
+        self.content = content
+    }
+
+    var body: some View {
+        let increased = contrast == .increased
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content(hovered)
+            .background(
+                ChromePalette.rowBackground(selected: selected, hovered: hovered, increasedContrast: increased),
+                in: shape
+            )
+            .overlay {
+                if selected && increased {
+                    shape.strokeBorder(
+                        ChromePalette.rowSelectionBorder(increasedContrast: true),
+                        lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: true)
+                    )
+                }
+            }
+            .contentShape(shape)
+            .onHover { isHovered in
+                hovered = isHovered
+                onHoverChange?(isHovered)
+            }
+    }
+}
+
+/// 侧栏面板顶部轻量图标按钮（新建笔记、新建文件夹、刷新等），提供统一圆角悬停反馈。
+struct ChromeIconButton: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    let systemImage: String
+    let help: String
+    var size: CGFloat = 24
+    var iconSize: CGFloat = 12.5
+    var disabled: Bool = false
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let increased = contrast == .increased
+        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: iconSize, weight: .regular))
+                .foregroundStyle(hovered && !disabled ? .primary : .secondary)
+                .frame(width: size, height: size)
+                .background(
+                    hovered && !disabled
+                        ? ChromePalette.controlHoverFill(increasedContrast: increased)
+                        : .clear,
+                    in: shape
+                )
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .onHover { hovered = $0 }
+        .help(help)
+        .accessibilityLabel(help)
+    }
+}
+
+/// 侧栏面板统一柔和圆角输入槽（替代原生粗蓝焦点框）。
+struct ChromeInputSlot<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let focused: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let increased = contrast == .increased
+        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+        content()
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(
+                ChromePalette.inputFieldFill(dark: dark, increasedContrast: increased),
+                in: shape
+            )
+            .overlay {
+                shape.strokeBorder(
+                    ChromePalette.inputFieldBorder(focused: focused, increasedContrast: increased),
+                    lineWidth: focused ? 1.0 : ChromeMetrics.hairlineBorderWidth(increasedContrast: increased)
+                )
+            }
+    }
+}

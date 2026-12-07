@@ -2,7 +2,6 @@ import SwiftUI
 
 struct OutlinePanel: View {
     @Environment(Workspace.self) private var workspace
-    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         if let document = workspace.current?.document {
@@ -19,21 +18,16 @@ struct OutlinePanel: View {
                                     document.activeHeadingStart = Int(heading.start)
                                     workspace.revealHeading(heading, path: workspace.current?.path)
                                 } label: {
-                                    Text(verbatim: heading.title)
-                                        .font(.callout.weight(active ? .semibold : (heading.level <= 2 ? .medium : .regular)))
-                                        .foregroundStyle(active ? .primary : (heading.level <= 2 ? .primary : .secondary))
-                                        .lineLimit(1).truncationMode(.tail)
-                                        .padding(.leading, CGFloat(heading.level - 1) * 12 + 6)
-                                        .padding(.trailing, 6)
-                                        .padding(.vertical, 5)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .background(
-                                            active
-                                                ? AnyShapeStyle(Color.accentColor.opacity(contrast == .increased ? 0.24 : 0.14))
-                                                : AnyShapeStyle(.clear),
-                                            in: .rect(cornerRadius: 6)
-                                        )
-                                        .contentShape(.rect)
+                                    ChromeInteractiveRow(selected: active) { hovered in
+                                        Text(verbatim: heading.title)
+                                            .font(.callout.weight(active ? .semibold : (heading.level <= 2 ? .medium : .regular)))
+                                            .foregroundStyle(active || hovered || heading.level <= 2 ? .primary : .secondary)
+                                            .lineLimit(1).truncationMode(.tail)
+                                            .padding(.leading, CGFloat(heading.level - 1) * 12 + 8)
+                                            .padding(.trailing, 8)
+                                            .padding(.vertical, 5)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
                                 }
                                 .buttonStyle(.plain)
                                 .id(Int(heading.start))

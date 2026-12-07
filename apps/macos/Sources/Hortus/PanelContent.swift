@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PanelContent: View {
     @Environment(Workspace.self) private var workspace
+    @Environment(\.colorSchemeContrast) private var contrast
     let tool: ToolID
 
     var body: some View {
@@ -31,22 +32,40 @@ struct PanelContent: View {
         Group {
             if workspace.root != nil {
                 VStack(spacing: 0) {
-                    HStack {
+                    HStack(spacing: 2) {
                         Text(URL(fileURLWithPath: workspace.root!).lastPathComponent)
-                            .font(.caption.weight(.medium)).foregroundStyle(.secondary).lineLimit(1)
-                        Spacer()
-                        Button { workspace.requestNewNote() } label: {
-                            Image(systemName: "square.and.pencil")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        ChromeIconButton(
+                            systemImage: "square.and.pencil",
+                            help: L10n.string("New Note")
+                        ) {
+                            workspace.requestNewNote()
                         }
-                        .buttonStyle(.borderless).help(L10n.string("New Note"))
-                        .accessibilityLabel(L10n.string("New Note"))
-                        Button { workspace.requestNewFolder() } label: {
-                            Image(systemName: "folder.badge.plus")
+                        ChromeIconButton(
+                            systemImage: "folder.badge.plus",
+                            help: L10n.string("New Folder")
+                        ) {
+                            workspace.requestNewFolder()
                         }
-                        .buttonStyle(.borderless).help(L10n.string("New Folder"))
-                        .accessibilityLabel(L10n.string("New Folder"))
-                        if workspace.scanning { ProgressView().controlSize(.mini).accessibilityLabel(L10n.string("Scanning folder")) }
-                    }.padding(.horizontal, 14).padding(.vertical, 6)
+                        if workspace.scanning {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .padding(.leading, 2)
+                                .accessibilityLabel(L10n.string("Scanning folder"))
+                        }
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 8)
+                    .padding(.top, 5)
+                    .padding(.bottom, 5)
+                    Rectangle()
+                        .fill(ChromePalette.subtleDivider(increasedContrast: contrast == .increased))
+                        .frame(height: 1)
+                        .padding(.horizontal, 10)
                     FileTree()
                         .overlay {
                             if workspace.entries.isEmpty && !workspace.scanning {

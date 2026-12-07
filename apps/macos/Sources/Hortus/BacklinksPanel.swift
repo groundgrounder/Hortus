@@ -3,9 +3,13 @@ import HortusCore
 
 struct BacklinksPanel: View {
     @Environment(Workspace.self) private var workspace
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var entries: [BacklinkInfo] = []
 
     var body: some View {
+        let dark = colorScheme == .dark
+        let increased = contrast == .increased
         let path = workspace.current?.path
         let version = workspace.context?.knowledgeVersion
         VStack(alignment: .leading, spacing: 8) {
@@ -20,35 +24,65 @@ struct BacklinksPanel: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 8) {
                         let groups = Dictionary(grouping: entries, by: \.source)
                         ForEach(groups.keys.sorted(), id: \.self) { source in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(source).font(.caption.weight(.semibold))
-                                    .lineLimit(1).truncationMode(.middle).help(source)
-                                    .accessibilityAddTraits(.isHeader)
-                                ForEach(groups[source] ?? [], id: \.startUtf16) { entry in
+                            let groupEntries = groups[source] ?? []
+                            let cardShape = RoundedRectangle(cornerRadius: ChromeMetrics.groupCardRadius, style: .continuous)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "doc.text")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                    Text(source)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1).truncationMode(.middle)
+                                        .help(source)
+                                        .accessibilityAddTraits(.isHeader)
+                                    Spacer(minLength: 4)
+                                    Text(groupEntries.count, format: .number)
+                                        .font(.caption2.weight(.medium).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5.5).padding(.vertical, 1)
+                                        .background(ChromePalette.badgeFill(increasedContrast: increased), in: .capsule)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.top, 2)
+                                ForEach(groupEntries, id: \.startUtf16) { entry in
                                     Button {
                                         workspace.openBacklink(entry)
                                     } label: {
-                                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                            Text(entry.line, format: .number)
-                                                .monospacedDigit().foregroundStyle(.secondary)
-                                            if entry.inDiagram {
-                                                Image(systemName: "point.3.connected.trianglepath.dotted")
-                                                    .help(L10n.string("Mermaid diagram"))
-                                                    .accessibilityLabel(L10n.string("Mermaid diagram"))
+                                        ChromeInteractiveRow { _ in
+                                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                                Text(entry.line, format: .number)
+                                                    .font(.caption2.weight(.medium).monospacedDigit())
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                                    .frame(minWidth: 24)
+                                                    .background(ChromePalette.badgeFill(increasedContrast: increased),
+                                                                in: .rect(cornerRadius: 4, style: .continuous))
+                                                if entry.inDiagram {
+                                                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                        .help(L10n.string("Mermaid diagram"))
+                                                        .accessibilityLabel(L10n.string("Mermaid diagram"))
+                                                }
+                                                if entry.embed {
+                                                    Image(systemName: "arrow.down.right.square")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                        .help(L10n.string("Embedded link"))
+                                                        .accessibilityLabel(L10n.string("Embedded link"))
+                                                }
+                                                Text(entry.context)
+                                                    .font(.caption)
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+                                                Spacer(minLength: 0)
                                             }
-                                            if entry.embed {
-                                                Image(systemName: "arrow.down.right.square")
-                                                    .help(L10n.string("Embedded link"))
-                                                    .accessibilityLabel(L10n.string("Embedded link"))
-                                            }
-                                            Text(entry.context).lineLimit(2)
-                                            Spacer(minLength: 0)
+                                            .padding(.horizontal, 6).padding(.vertical, 5)
                                         }
-                                        .font(.caption).padding(.vertical, 4)
-                                        .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityIdentifier("backlink-\(entry.source)-\(entry.line)")
@@ -62,9 +96,17 @@ struct BacklinksPanel: View {
                                     #endif
                                 }
                             }
+                            .padding(6)
+                            .background(ChromePalette.groupCardFill(dark: dark, increasedContrast: increased), in: cardShape)
+                            .overlay {
+                                cardShape.strokeBorder(
+                                    ChromePalette.groupCardBorder(dark: dark, increasedContrast: increased),
+                                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased)
+                                )
+                            }
                         }
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 8)
                 }
             }
         }
