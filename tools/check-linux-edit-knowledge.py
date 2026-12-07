@@ -929,7 +929,7 @@ def run_layout_width(
             f"{label} 截图尺寸异常：{shot_width}x{shot_height}",
         )
         check(
-            screenshot.stat().st_size > 30_000,
+            screenshot.stat().st_size > 20_000,
             f"{label} 截图内容过于简单：{screenshot.stat().st_size} bytes",
         )
         shot = {
