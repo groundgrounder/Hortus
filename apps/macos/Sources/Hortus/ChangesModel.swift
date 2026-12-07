@@ -44,9 +44,9 @@ final class ChangesModel {
     var canOpenSelectedNote: Bool {
         guard let entry = selectedEntry, let path = entry.newPath,
               entry.after?.kind == "file", root != nil else { return false }
+        guard HortusFile.isSupported(path) else { return false }
         if let detail, detail.entry.id == entry.id { return detail.text }
-        let suffix = (path as NSString).pathExtension.lowercased()
-        return ["md", "markdown", "mmd", "mermaid"].contains(suffix)
+        return true
     }
 
     /// 只有当前详情仍匹配选中条目、且是文本文件时才提供按处回滚。

@@ -1,6 +1,38 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Text file": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text file"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文本文件"
+          }
+        }
+      }
+    },
+    "This text file exceeds the 4 MB size limit": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This text file exceeds the 4 MB size limit"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该文本文件超过 4 MB 大小上限"
+          }
+        }
+      }
+    },
     "The diagram could not be rendered or written.": {
       "localizations": {
         "en": {

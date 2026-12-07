@@ -792,7 +792,7 @@ final class Workspace {
                                        "open_document_ms": loaded.2 * 1000,
                                        "initial_snapshot_ms": loaded.3 * 1000,
                                        "main_actor_handoff_ms": max(0, ProcessInfo.processInfo.systemUptime - loaded.4) * 1000]
-            case .failure(let error): self.tabs[index].error = L10n.error(error)
+            case .failure(let error): self.tabs[index].error = L10n.macError(error)
             }
             if self.closingTabs.contains(path) {
                 if let document = self.tabs.first(where: { $0.path == path })?.document {
@@ -1022,14 +1022,19 @@ final class Workspace {
 
     var textView: DiagramTextView? { current?.document?.mountedTextView }
 
+    var canAlignTableSource: Bool {
+        guard let tab = current, let document = tab.document, !document.reading else { return false }
+        return HortusFile.isMarkdown(tab.path)
+    }
+
     var canToggleSourceMode: Bool {
         guard let tab = current, tab.document != nil else { return false }
-        return !tab.path.lowercased().hasSuffix(".mmd")
+        return HortusFile.isMarkdown(tab.path)
     }
 
     var isCurrentSourceMode: Bool {
         guard let tab = current, let document = tab.document,
-              !tab.path.lowercased().hasSuffix(".mmd") else { return false }
+              HortusFile.isMarkdown(tab.path) else { return false }
         return document.sourceMode
     }
 
@@ -1039,7 +1044,7 @@ final class Workspace {
         enqueueViewSwitch { [weak self] in await self?.toggleCurrentView() }
     }
 
-    /// 类 Typora 源码模式切换（⌘/）：编辑态实时预览↔源码模式，阅读态直接切入编辑态并开启源码模式，.mmd 忽略。
+    /// 类 Typora 源码模式切换（⌘/）：编辑态实时预览↔源码模式，阅读态直接切入编辑态并开启源码模式，非 Markdown 忽略。
     func toggleSourceMode() {
         guard canToggleSourceMode else { return }
         if focusSession != nil { exitFocus(restore: false) }
@@ -1048,7 +1053,7 @@ final class Workspace {
 
     func toggleCurrentSourceMode() async {
         guard let tab = current, let document = tab.document,
-              !tab.path.lowercased().hasSuffix(".mmd") else { return }
+              HortusFile.isMarkdown(tab.path) else { return }
         if document.reading {
             document.sourceMode = true
             await toggleCurrentView()

@@ -212,6 +212,7 @@ final class NoteDocument {
         do {
             let update = try await io.performSelf { try $0.relocateOnQueue(root: root, newPath: newPath) }
             apply(update)
+            scheduleOutline(delay: .zero)
         } catch { message = "document.save_failed"; issue = .saveFailed }
     }
     func recover(_ restore: Bool) async {

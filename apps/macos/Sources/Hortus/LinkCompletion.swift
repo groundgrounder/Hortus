@@ -54,7 +54,7 @@ final class LinkCompletion {
 
     func update(view: DiagramTextView, handle: VaultHandle?, edited: Bool) {
         guard view.isEditable, !view.compositionActive, let handle, let window = view.window,
-              window.firstResponder === view, !view.representedPath.lowercased().hasSuffix(".mmd"),
+              window.firstResponder === view, HortusFile.isMarkdownDocument(view.representedPath),
               let next = Request(view: view) else {
             close()
             return

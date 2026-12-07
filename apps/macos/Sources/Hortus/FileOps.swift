@@ -122,7 +122,7 @@ extension Workspace {
         let isFolder = entry.directory
         let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard FileNaming.localError(name) == nil,
-              isFolder || ["md", "markdown", "mmd"].contains((name as NSString).pathExtension.lowercased()) else {
+              isFolder || HortusFile.isSupported(name) else {
             throw CoreError.Failure(kind: "vault.invalid_name")
         }
         let parent = entry.parent
@@ -338,7 +338,7 @@ extension Workspace {
                 return
             } catch {
                 current = name
-                validation = L10n.error(error)
+                validation = L10n.macError(error)
             }
         }
     }

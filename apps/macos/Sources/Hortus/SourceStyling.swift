@@ -963,6 +963,11 @@ final class SourceStyling {
     }
     private var cachedFootnoteSpans: [CachedFootnoteSpan]?
     private var cachedFootnoteMappings: [CachedFootnoteMapping] = []
+    private var plainTextCachedPath: String?
+    private var plainTextCachedText: String?
+    private(set) var plainTextSpans: [CodeSyntaxSpan] = []
+    private(set) var plainTextDegraded = false
+    private var plainTextDirtyRange: NSRange?
     #if DEBUG
     private(set) var readingModelRequestsForFootnotes = 0
     #endif
@@ -971,6 +976,8 @@ final class SourceStyling {
         generation += 1; task?.cancel(); task = nil
         typographyRevision = nil; unresolved = []
         cachedFootnoteSpans = nil; cachedFootnoteMappings = []
+        plainTextCachedPath = nil; plainTextCachedText = nil
+        plainTextSpans = []; plainTextDegraded = false; plainTextDirtyRange = nil
         runs = []; codeBlocks = []; calloutBlocks = []; syntaxCache.clear()
         revision = .max; force = true; requiresFullInvalidation = true; again = false; pending = false
         openedAt = ProcessInfo.processInfo.systemUptime
@@ -983,6 +990,102 @@ final class SourceStyling {
         typographyRevision = nil
         requiresFullInvalidation = true
         force = true
+    }
+
+    func preparePlainTextSyntax(text: String, path: String) {
+        if plainTextCachedPath == path && plainTextCachedText == text {
+            return
+        }
+        plainTextCachedPath = path
+        plainTextCachedText = text
+        let result = PlainTextStyling.highlight(text: text, path: path)
+        plainTextSpans = result.spans
+        plainTextDegraded = result.degraded
+    }
+
+    func plainTextParagraph(_ source: NSAttributedString, range: NSRange, in view: DiagramTextView) -> NSAttributedString {
+        let result = NSMutableAttributedString(attributedString: source)
+        let marked = view.compositionActive ? view.markedRange() : NSRange(location: NSNotFound, length: 0)
+        if view.compositionActive && marked.location == NSNotFound { return result }
+        let base = PlainTextStyling.baseAttributes(fontSize: view.bodyFontSize)
+        func applyBase(_ target: NSRange) {
+            let blocked = marked.location == NSNotFound ? NSRange(location: 0, length: 0) : NSIntersectionRange(marked, target)
+            if blocked.length == 0 {
+                result.setAttributes(base, range: NSRange(location: target.location - range.location, length: target.length))
+            } else {
+                if target.location < blocked.location {
+                    result.setAttributes(base, range: NSRange(location: target.location - range.location, length: blocked.location - target.location))
+                }
+                if NSMaxRange(target) > NSMaxRange(blocked) {
+                    result.setAttributes(base, range: NSRange(location: NSMaxRange(blocked) - range.location, length: NSMaxRange(target) - NSMaxRange(blocked)))
+                }
+            }
+        }
+        applyBase(range)
+        if !view.compositionActive, let fullText = view.textStorage?.string {
+            preparePlainTextSyntax(text: fullText, path: view.representedPath)
+        }
+        if !plainTextSpans.isEmpty {
+            var low = 0, high = plainTextSpans.count
+            while low < high {
+                let mid = (low + high) / 2
+                if NSMaxRange(plainTextSpans[mid].range) <= range.location { low = mid + 1 } else { high = mid }
+            }
+            var idx = low
+            let rangeEnd = NSMaxRange(range)
+            while idx < plainTextSpans.count && plainTextSpans[idx].range.location < rangeEnd {
+                let span = plainTextSpans[idx]
+                idx += 1
+                let target = NSIntersectionRange(span.range, range)
+                guard target.length > 0 else { continue }
+                let color = CodeSyntaxPalette.dynamicColor(for: span.kind)
+                let blocked = marked.location == NSNotFound ? NSRange(location: 0, length: 0) : NSIntersectionRange(marked, target)
+                if blocked.length == 0 {
+                    result.addAttribute(.foregroundColor, value: color,
+                                        range: NSRange(location: target.location - range.location, length: target.length))
+                } else {
+                    if target.location < blocked.location {
+                        result.addAttribute(.foregroundColor, value: color,
+                                            range: NSRange(location: target.location - range.location, length: blocked.location - target.location))
+                    }
+                    if NSMaxRange(target) > NSMaxRange(blocked) {
+                        result.addAttribute(.foregroundColor, value: color,
+                                            range: NSRange(location: NSMaxRange(blocked) - range.location, length: NSMaxRange(target) - NSMaxRange(blocked)))
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private static func spanDiffRange(old: [CodeSyntaxSpan], new: [CodeSyntaxSpan], limit: Int) -> NSRange? {
+        guard limit > 0 else { return nil }
+        var prefix = 0
+        let minCount = min(old.count, new.count)
+        while prefix < minCount && old[prefix] == new[prefix] {
+            prefix += 1
+        }
+        var oldEnd = old.count
+        var newEnd = new.count
+        while oldEnd > prefix && newEnd > prefix && old[oldEnd - 1] == new[newEnd - 1] {
+            oldEnd -= 1
+            newEnd -= 1
+        }
+        if prefix == oldEnd && prefix == newEnd { return nil }
+        var start = limit
+        var end = 0
+        for index in prefix..<oldEnd {
+            start = min(start, old[index].range.location)
+            end = max(end, NSMaxRange(old[index].range))
+        }
+        for index in prefix..<newEnd {
+            start = min(start, new[index].range.location)
+            end = max(end, NSMaxRange(new[index].range))
+        }
+        let clampedStart = min(max(0, start), limit)
+        let clampedEnd = min(max(clampedStart, end), limit)
+        guard clampedEnd > clampedStart else { return nil }
+        return NSRange(location: clampedStart, length: clampedEnd - clampedStart)
     }
 
     func installReadingCodeBlocks(_ blocks: [CodeBlockDescriptor]) {
@@ -1506,6 +1609,32 @@ final class SourceStyling {
             }
             return nil
         }
+        if !plainTextSpans.isEmpty {
+            let editEnd = NSMaxRange(range)
+            plainTextSpans = plainTextSpans.compactMap { span in
+                if editEnd <= span.range.location {
+                    return CodeSyntaxSpan(
+                        range: NSRange(location: span.range.location + delta, length: span.range.length),
+                        kind: span.kind
+                    )
+                }
+                if range.location >= NSMaxRange(span.range) {
+                    return span
+                }
+                return nil
+            }
+        }
+        if plainTextCachedPath != nil {
+            plainTextCachedText = nil
+            let edited = NSRange(location: range.location, length: max(0, range.length + delta))
+            if let existing = plainTextDirtyRange {
+                let start = min(existing.location, edited.location)
+                let end = max(max(0, NSMaxRange(existing) + delta), NSMaxRange(edited))
+                plainTextDirtyRange = NSRange(location: start, length: max(0, end - start))
+            } else {
+                plainTextDirtyRange = edited
+            }
+        }
         let end = NSMaxRange(range)
         for index in firstRun(endingAfter: UInt64(range.location))..<runs.count {
             var run = runs[index]
@@ -1519,6 +1648,63 @@ final class SourceStyling {
     @discardableResult
     func apply(_ patch: [SourceStyleRun], to view: DiagramTextView) -> Bool {
         guard !view.compositionActive, let storage = view.textStorage else { return false }
+        if HortusFile.isPlainText(view.representedPath) {
+            let effectiveSize = fontSize > 0 ? fontSize : view.bodyFontSize
+            let base = PlainTextStyling.baseAttributes(fontSize: effectiveSize)
+            view.sourceTypingAttributes = base
+            view.defaultParagraphStyle = base[.paragraphStyle] as? NSParagraphStyle
+            view.typingAttributes = base
+            runs = []; codeBlocks = []; calloutBlocks = []; unresolved = []
+            if storage.length == 0 {
+                plainTextCachedPath = view.representedPath
+                plainTextCachedText = ""
+                plainTextSpans = []
+                plainTextDegraded = false
+                plainTextDirtyRange = nil
+                requiresFullInvalidation = false
+                return false
+            }
+            let start = ProcessInfo.processInfo.systemUptime
+            let fullInvalidate = requiresFullInvalidation || plainTextCachedPath != view.representedPath
+            requiresFullInvalidation = false
+            let previousSpans = fullInvalidate ? [] : plainTextSpans
+            let previousDegraded = plainTextDegraded
+            let dirty = plainTextDirtyRange
+            plainTextDirtyRange = nil
+            let fullString = storage.string
+            let fullNS = fullString as NSString
+            preparePlainTextSyntax(text: fullString, path: view.representedPath)
+            let targetRange: NSRange?
+            if fullInvalidate || previousDegraded != plainTextDegraded {
+                targetRange = NSRange(location: 0, length: storage.length)
+            } else {
+                var invalidRange = Self.spanDiffRange(old: previousSpans, new: plainTextSpans, limit: storage.length)
+                if let dirty {
+                    let clampedLoc = min(max(0, dirty.location), storage.length)
+                    let clampedEnd = min(storage.length, max(clampedLoc, NSMaxRange(dirty)))
+                    let lineCovered = fullNS.lineRange(for: NSRange(location: clampedLoc, length: clampedEnd - clampedLoc))
+                    invalidRange = invalidRange.map { NSUnionRange($0, lineCovered) } ?? lineCovered
+                }
+                targetRange = invalidRange
+            }
+            guard let invalidationRange = targetRange, invalidationRange.length > 0 else {
+                applications += 1
+                view.recordMainWork(since: start)
+                return false
+            }
+            view.diagramStorage?.performEditingTransaction {
+                if fullInvalidate {
+                    storage.setAttributes(base, range: NSRange(location: 0, length: storage.length))
+                }
+                storage.edited(.editedAttributes, range: invalidationRange, changeInLength: 0)
+            }
+            appliedCharacters += invalidationRange.length
+            applications += 1
+            view.needsLayout = true
+            view.needsDisplay = true
+            view.recordMainWork(since: start)
+            return true
+        }
         let base = style(view.representedPath.lowercased().hasSuffix(".mmd") ? SourceStyleMask.codeBlock.rawValue : 0)
         view.sourceTypingAttributes = base; view.defaultParagraphStyle = base[.paragraphStyle] as? NSParagraphStyle
         view.typingAttributes = base

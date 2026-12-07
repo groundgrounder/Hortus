@@ -15,7 +15,8 @@ enum EditorFind {
 final class EditorActions {
     private let list = try! NSRegularExpression(pattern: #"^([ \t]*)([-+*]|[0-9]+[.)])([ \t]+)(\[[ xX]\](?:[ \t]+|$))?(.*)$"#)
     private func item(in view: DiagramTextView, at position: Int) -> (NSString, NSRange, NSTextCheckingResult)? {
-        guard !view.compositionActive, let storage = view.textStorage, position <= storage.length else { return nil }
+        guard !HortusFile.isPlainText(view.representedPath), !view.compositionActive,
+              let storage = view.textStorage, position <= storage.length else { return nil }
         if storage.length > 0, let mask = view.sourceStyling?.mask(at: min(position, storage.length - 1)),
            mask & (16 | 65536) != 0 { return nil }
         let source = storage.string as NSString
@@ -297,7 +298,8 @@ extension DiagramTextView {
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.shift, .option, .command],
-           event.charactersIgnoringModifiers?.lowercased() == "t", isEditable {
+           event.charactersIgnoringModifiers?.lowercased() == "t", isEditable,
+           !HortusFile.isPlainText(representedPath) {
             alignTableSource(nil); return true
         }
         if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
@@ -399,14 +401,15 @@ extension DiagramTextView {
                 forwardSuperMouseDown(event)
                 return
             }
-            if readingCoordinator?.clickKnowledge(event) == true || readingCoordinator?.clickTask(event) == true { return }
+            if !HortusFile.isPlainText(representedPath),
+               (readingCoordinator?.clickKnowledge(event) == true || readingCoordinator?.clickTask(event) == true) { return }
             if Self.isUnmodifiedDoubleClick(event),
                readingCoordinator?.handleDoubleClick(event) == true { return }
             forwardSuperMouseDown(event)
             return
         }
         if !isReading, openCollapsedTypography(at: event) { return }
-        if !isReading, !compositionActive, event.modifierFlags.contains(.command),
+        if !isReading, !HortusFile.isPlainText(representedPath), !compositionActive, event.modifierFlags.contains(.command),
            let position = knowledgeCharacter(at: event), let onCommandLink,
            SourceStyleMask(rawValue: sourceStyling?.mask(at: position) ?? 0).contains(.wiki) {
             onCommandLink(position)
@@ -416,7 +419,7 @@ extension DiagramTextView {
     }
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event)
-        if isReading {
+        if isReading, !HortusFile.isPlainText(representedPath) {
             let item = NSMenuItem(title: L10n.string("Copy Markdown Source"), action: #selector(copyMarkdown(_:)), keyEquivalent: "")
             item.target = self; menu?.addItem(item)
         }

@@ -17,7 +17,12 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
     func textContentStorage(_ storage: NSTextContentStorage, textParagraphWith range: NSRange) -> NSTextParagraph? {
         guard diagrams.contains(where: { NSLocationInRange(range.location, $0) }) else {
             guard let view = editor, let styling = view.sourceStyling, let storage = textStorage,
-                  !styling.runs.isEmpty, NSMaxRange(range) <= storage.length else { return nil }
+                  NSMaxRange(range) <= storage.length else { return nil }
+            if HortusFile.isPlainText(view.representedPath) {
+                let plain = styling.plainTextParagraph(storage.attributedSubstring(from: range), range: range, in: view)
+                return NSTextParagraph(attributedString: plain)
+            }
+            guard !styling.runs.isEmpty else { return nil }
             let documentText = storage.string as NSString
             let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             let increasedContrast = view.increasedContrast

@@ -212,7 +212,7 @@ private struct HortusCommands: Commands {
         CommandGroup(after: .textEditing) {
             Button("Align Table Source") { NSApp.sendAction(#selector(DiagramTextView.alignTableSource(_:)), to: nil, from: nil) }
                 .keyboardShortcut("t", modifiers: [.shift, .option, .command])
-                .disabled(workspace.current?.document?.reading != false)
+                .disabled(!workspace.canAlignTableSource)
             Button("Find…") { EditorFind.perform(.showFindInterface) }.keyboardShortcut("f", modifiers: .command)
             Button("Find Next") { EditorFind.perform(.nextMatch) }.keyboardShortcut("g", modifiers: .command)
             Button("Find Previous") { EditorFind.perform(.previousMatch) }.keyboardShortcut("g", modifiers: [.shift, .command])

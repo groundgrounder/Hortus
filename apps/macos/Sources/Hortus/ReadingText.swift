@@ -137,11 +137,13 @@ struct ReadingText: NSViewRepresentable {
 
         func update(_ input: ReadingText) {
             let changed = self.input?.document !== input.document
+            let pathChanged = self.input?.path != input.path
             let tokenChanged = self.input?.refreshToken != input.refreshToken
             let staleText = input.document.textRevision != input.document.revision
             let indexChanged = self.input?.knowledgeVersion != input.knowledgeVersion
                 && (staleText || input.document.text.contains("[["))
             if changed { detach(); model = nil; ranges = []; readingCodeSourceRanges = []; omittedOffsets = [:]; insertedPlaceholders = [:]; fallbacks = []; rendered = []; initial = true }
+            else if pathChanged { model = nil }
             self.input = input
             guard let view else { return }
             view.representedPath = input.path; view.representedDocument = ObjectIdentifier(input.document)
@@ -301,9 +303,10 @@ struct ReadingText: NSViewRepresentable {
             let contrast = view.increasedContrast
             if force { forcedGeneration &+= 1 }
             let sourceText = input.document.text
+            let isPlainText = HortusFile.isPlainText(input.path)
             // 编辑后镜像正文可能落后于 Rust 会话；此时不能按旧正文剪枝知识扫描。
             let staleText = input.document.textRevision != input.document.revision
-            let hasLinks = staleText || sourceText.contains("[[")
+            let hasLinks = !isPlainText && (staleText || sourceText.contains("[["))
             let version = hasLinks ? input.knowledgeVersion : 0
             let key = RefreshKey(revision: input.document.revision, width: width, dark: dark, increasedContrast: contrast,
                                  size: input.fontSize, scrollerStyle: view.formulaScrollerStyle.rawValue, forcedGeneration: forcedGeneration, knowledgeVersion: version)
@@ -328,7 +331,7 @@ struct ReadingText: NSViewRepresentable {
             let oldModel = model
             let cachedKnowledge = model?.revision == input.document.revision && installedKnowledgeVersion == version ? knowledge : nil
             let handle = input.knowledgeHandle
-            let scanKnowledge = staleText || hasLinks || sourceText.contains("#")
+            let scanKnowledge = !isPlainText && (staleText || hasLinks || sourceText.contains("#"))
             let modelRevision = model?.revision ?? UInt64.max
             let io = input.document.io
             let queuedAt = ProcessInfo.processInfo.systemUptime
@@ -349,14 +352,14 @@ struct ReadingText: NSViewRepresentable {
                     }
                     let modelTime = (ProcessInfo.processInfo.systemUptime - modelStart) * 1000
                     let snapshotStart = ProcessInfo.processInfo.systemUptime
-                    let math = try session.mathBlocks()
-                    // 镜像正文过时或存在图/公式时，快照提供与修订对齐的 Markdown 原文。
-                    let snapshot = staleText || model.blocks.contains(where: \.diagram) || !math.isEmpty
+                    let math = isPlainText ? [] : try session.mathBlocks()
+                    // 镜像正文过时或存在图/公式时，快照提供与修订对齐的原文。
+                    let snapshot = staleText || (!isPlainText && (model.blocks.contains(where: \.diagram) || !math.isEmpty))
                         ? try session.snapshot() : nil
                     let workerEnd = ProcessInfo.processInfo.systemUptime
-                    let media = try session.mediaBlocks(width: width, size: input.fontSize)
-                    let knowledge = cachedKnowledge ?? (scanKnowledge
-                        ? handle?.knowledgeMarkup(path: input.path, text: snapshot?.text ?? sourceText) : nil)
+                    let media = isPlainText ? [] : try session.mediaBlocks(width: width, size: input.fontSize)
+                    let knowledge = isPlainText ? nil : (cachedKnowledge ?? (scanKnowledge
+                        ? handle?.knowledgeMarkup(path: input.path, text: snapshot?.text ?? sourceText) : nil))
                     return (model, snapshot, modelTime, (workerEnd - snapshotStart) * 1000,
                             modelStart, workerEnd, media, math, knowledge)
                 }, completion: { [weak self, weak view] result in
@@ -561,8 +564,11 @@ struct ReadingText: NSViewRepresentable {
             let assemblyStart = ProcessInfo.processInfo.systemUptime
             let anchor = visibleAnchor()
             let old = model
+            let isMmdDocument = HortusFile.isMermaid(input.path)
+            let isPlainTextDocument = HortusFile.isPlainText(input.path)
             let hasProperties: Bool = {
-                guard next.text.hasPrefix("\u{e000}"),
+                guard !isPlainTextDocument,
+                      next.text.hasPrefix("\u{e000}"),
                       let firstBlock = next.blocks.first,
                       firstBlock.displayStart == 0,
                       !firstBlock.runRange.isEmpty else { return false }
@@ -583,8 +589,8 @@ struct ReadingText: NSViewRepresentable {
             var nextOmittedOffsets: [Int: [Int]] = [:]
             var nextInsertedPlaceholders: [Int: [InjectedCodePlaceholder]] = [:]
             var displayShift = 0
-            let isMmdDocument = input.path.lowercased().hasSuffix(".mmd")
             let mayHaveInlineComments: Bool = {
+                guard !isPlainTextDocument else { return false }
                 let utf8 = source.utf8
                 var prev: UInt8 = 0
                 for byte in utf8 {
@@ -618,6 +624,8 @@ struct ReadingText: NSViewRepresentable {
                     else { mutable = NSMutableString(string: next.text); mutableDisplayText = mutable }
                     mutable.replaceCharacters(in: NSRange(location: displayStart, length: 1), with: label)
                     blockLengths[index] = originalLength + labelDeltas[index]
+                } else if isPlainTextDocument {
+                    blockLengths[index] = originalLength
                 } else {
                     var removedLocal: [Int] = []
                     if mayHaveInlineComments, !block.diagram && block.runRange.count >= 2 {
@@ -823,6 +831,9 @@ struct ReadingText: NSViewRepresentable {
                 offset += length
             }
             let displayedText = mutableDisplayText.map { $0 as String } ?? next.text
+            if isPlainTextDocument {
+                styling.preparePlainTextSyntax(text: displayedText, path: input.path)
+            }
             let assemblyMilliseconds = (ProcessInfo.processInfo.systemUptime - assemblyStart) * 1000
             var prefix = 0, suffix = 0
             if !themeChanged, let old {
@@ -880,7 +891,7 @@ struct ReadingText: NSViewRepresentable {
             styling.installReadingCallouts(readingCallouts)
             var nextCodeSourceRanges: [ReadingCodeSourceRange] = []
             let readingCodeBlocks: [CodeBlockDescriptor] = {
-                guard !input.path.lowercased().hasSuffix(".mmd") else { return [] }
+                guard !isMmdDocument && !isPlainTextDocument else { return [] }
                 var found: [CodeBlockDescriptor] = []
                 for (index, block) in next.blocks.enumerated() where !block.diagram && !fallback[index] {
                     let blockDisplayStart = nextRanges[index].location
@@ -1033,7 +1044,10 @@ struct ReadingText: NSViewRepresentable {
                 let replacementStart = prefix < nextRanges.count ? nextRanges[prefix].location : textLength
                 let replacementEnd = suffix > 0 ? nextRanges[nextRanges.count - suffix].location : textLength
                 let replacementText = (displayedText as NSString).substring(with: NSRange(location: replacementStart, length: replacementEnd - replacementStart))
-                let replacement = NSMutableAttributedString(string: replacementText, attributes: styling.style(0))
+                let baseAttrs = isPlainTextDocument
+                    ? PlainTextStyling.baseAttributes(fontSize: input.fontSize)
+                    : styling.style(0)
+                let replacement = NSMutableAttributedString(string: replacementText, attributes: baseAttrs)
                 // 存储只含显示文字；段落被原生视口请求时才附加同一套语义样式。
                 changedCharacters = replacement.length
                 view.diagramStorage?.performEditingTransaction { storage.replaceCharacters(in: NSRange(location: start, length: end - start), with: replacement) }

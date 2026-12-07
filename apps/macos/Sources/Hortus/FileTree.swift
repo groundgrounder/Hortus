@@ -148,8 +148,8 @@ struct FileTree: NSViewRepresentable {
                 ])
             }
             cell.textField?.stringValue = node.entry.name
-            cell.imageView?.image = NSImage(systemSymbolName: node.entry.directory ? "folder" : "doc.text", accessibilityDescription: nil)
-            cell.setAccessibilityLabel(L10n.string("%@, %@", node.entry.name, node.entry.directory ? L10n.string("Folder") : L10n.string("Note")))
+            cell.imageView?.image = NSImage(systemSymbolName: HortusFile.symbolName(for: node.entry), accessibilityDescription: nil)
+            cell.setAccessibilityLabel(L10n.string("%@, %@", node.entry.name, HortusFile.accessibilityTypeName(for: node.entry)))
             cell.toolTip = node.entry.path
             return cell
         }

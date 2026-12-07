@@ -210,7 +210,7 @@ struct SearchPanel: View {
                             let cardShape = RoundedRectangle(cornerRadius: ChromeMetrics.groupCardRadius, style: .continuous)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
-                                    Image(systemName: "doc.text")
+                                    Image(systemName: HortusFile.symbolName(forPath: result.path, isDirectory: false))
                                         .font(.system(size: 11))
                                         .foregroundStyle(.secondary)
                                     Text(result.title)
@@ -367,7 +367,7 @@ struct QuickOpenOverlay: View {
                                 } label: {
                                     ChromeInteractiveRow(selected: isSelected, cornerRadius: ChromeMetrics.rowRadius) { _ in
                                         HStack(spacing: 10) {
-                                            Image(systemName: "doc.text")
+                                            Image(systemName: HortusFile.symbolName(forPath: result.path, isDirectory: false))
                                                 .font(.system(size: 13.5))
                                                 .foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                                                 .frame(width: 18)

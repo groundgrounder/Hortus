@@ -279,7 +279,7 @@ struct NoteText: NSViewRepresentable {
             input.document?.viewOwner = self
             guard let view else { return }
             view.representedPath = input.path
-            let effectiveSourceMode = input.sourceMode && !input.path.lowercased().hasSuffix(".mmd")
+            let effectiveSourceMode = input.sourceMode && HortusFile.isMarkdownDocument(input.path)
             if changed {
                 view.sourceMode = effectiveSourceMode
             } else if view.sourceMode != effectiveSourceMode {
@@ -292,7 +292,11 @@ struct NoteText: NSViewRepresentable {
             view.sourceStyling = styling
             view.representedDocument = input.document.map(ObjectIdentifier.init)
             view.delegate = self; view.textStorage?.delegate = self; view.textLayoutManager?.delegate = self
-            if changed { view.font = .systemFont(ofSize: input.fontSize) }
+            if changed {
+                view.font = HortusFile.isPlainText(input.path)
+                    ? PlainTextStyling.font(size: input.fontSize)
+                    : .systemFont(ofSize: input.fontSize)
+            }
             view.isEditable = input.document != nil && input.document?.readOnlyReason == nil && input.document?.issue != .recovery
                 && input.document?.knowledgeRenameLocked == false && !input.knowledgeLocked && !loading
             if !view.isEditable { view.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false) }
@@ -443,7 +447,7 @@ struct NoteText: NSViewRepresentable {
                     entryTarget: entryTarget
                 )
                 awaitingInitialStyles = view.sourceUTF16Length > 0
-                awaitingInitialMedia = !view.sourceMode
+                awaitingInitialMedia = !view.sourceMode && !HortusFile.isPlainText(view.representedPath)
                 appliedInitialAnchorOnce = false
                 lastAnchorScrollY = nil
                 initialAnchorToken += 1
@@ -554,7 +558,7 @@ struct NoteText: NSViewRepresentable {
                     entryTarget: .prose
                 )
                 awaitingInitialStyles = view.sourceUTF16Length > 0
-                awaitingInitialMedia = !view.sourceMode
+                awaitingInitialMedia = !view.sourceMode && !HortusFile.isPlainText(view.representedPath)
                 appliedInitialAnchorOnce = false
                 lastAnchorScrollY = nil
                 initialAnchorToken += 1
@@ -1020,7 +1024,8 @@ struct NoteText: NSViewRepresentable {
         func mediaSelectionChanged() { selectionChanged() }
 
         func alignTable() {
-            guard let view, let document, view.isEditable, !view.compositionActive else { return }
+            guard let view, let document, view.isEditable, !view.compositionActive,
+                  HortusFile.isMarkdownDocument(view.representedPath) else { return }
             let selection = view.selectedRange(), revision = document.revision
             let documentID = ObjectIdentifier(document)
             Task { [weak self, weak view, weak document] in
@@ -1070,11 +1075,24 @@ struct NoteText: NSViewRepresentable {
         }
         func schedule(force: Bool = false, debounce: Bool = false) {
             guard let input, let view, !loading, !view.compositionActive else { return }
-            if view.sourceMode {
+            if view.sourceMode || HortusFile.isPlainText(input.path) {
                 generation += 1
                 task?.cancel()
                 task = nil
                 view.diagramPending = false
+                if HortusFile.isPlainText(input.path) {
+                    if !blocks.isEmpty || !preparedMath.isEmpty {
+                        blocks = []
+                        preparedMath = []
+                        view.clearAttachedContent()
+                        view.install([])
+                        syncPreparedDiagrams()
+                    }
+                    if awaitingInitialMedia {
+                        awaitingInitialMedia = false
+                        applyPendingInitialAnchorIfReady()
+                    }
+                }
                 return
             }
             let width = view.layoutContentWidth
@@ -2648,11 +2666,11 @@ final class DiagramTextView: NSTextView {
     var pendingExpandedCodeBlock: (oldRange: NSRange, newBlock: EditingTypography.Block)?
 
     var isLivePreviewDocument: Bool {
-        !isReading && !sourceMode && !representedPath.lowercased().hasSuffix(".mmd")
+        !isReading && !sourceMode && HortusFile.isMarkdownDocument(representedPath)
     }
 
     func setSourceMode(_ enabled: Bool) {
-        guard !isReading, !representedPath.lowercased().hasSuffix(".mmd"), sourceMode != enabled else { return }
+        guard !isReading, HortusFile.isMarkdownDocument(representedPath), sourceMode != enabled else { return }
         if enabled {
             if tableEditor.isActive {
                 _ = tableEditor.commitDraftBeforePersistence(finishComposition: true)
@@ -3418,8 +3436,9 @@ final class DiagramTextView: NSTextView {
             let line = storage.mutableString.lineRange(for: NSRange(location: offset, length: 0))
             let blockStyleBits: SourceStyleMask = [.codeBlock, .quote, .callout, .rule]
             let pillBits: SourceStyleMask = [.inlineCode, .tag, .highlight]
-            let isMmd = representedPath.lowercased().hasSuffix(".mmd")
-            let liveOrReading = !isMmd && !sourceMode && (isReading || shouldUseLivePreview(for: line))
+            let isMmd = HortusFile.isMermaid(representedPath)
+            let isPlainText = HortusFile.isPlainText(representedPath)
+            let liveOrReading = !isMmd && !isPlainText && !sourceMode && (isReading || shouldUseLivePreview(for: line))
             styling.overlapping(line) { run, _ in
                 fragment.sourceMask |= run.mask & blockStyleBits.rawValue
                 let m = SourceStyleMask(rawValue: run.mask)
