@@ -16,15 +16,17 @@ final class DiagramView: NSView {
     var highlightedNodeID: String? {
         didSet { if oldValue != highlightedNodeID { needsDisplay = true } }
     }
+    /// 仅在显式实拍/自检参数下保持悬浮专注胶囊可见，正常运行时严格按悬停显隐。
+    static var alwaysShowFocusButtonForInspection = false
     private var hover: NSTrackingArea?
-    private lazy var focusButton: NSButton = {
-        let button = NSButton(title: L10n.string("Focus"), target: self, action: #selector(enterFocus))
-        button.bezelStyle = .inline
-        button.font = .systemFont(ofSize: 12)
-        button.isHidden = true
+    private lazy var focusButton: DiagramFocusCapsuleButton = {
+        let button = DiagramFocusCapsuleButton(title: L10n.string("Focus"), target: self, action: #selector(enterFocus))
+        button.isHidden = !(Self.alwaysShowFocusButtonForInspection && onFocus != nil)
         addSubview(button)
         return button
     }()
+    /// 只读暴露悬浮专注胶囊按钮，供测试校验几何安全内边距、悬停态与无障碍标识。
+    var inspectionFocusButton: DiagramFocusCapsuleButton { focusButton }
     private var nodes: [DiagramAccessibilityNode] = []
     private var edges: [DiagramAccessibilityEdge] = []
     override var isFlipped: Bool { true }
@@ -74,6 +76,7 @@ final class DiagramView: NSView {
             return edge
         }
         needsDisplay = true
+        layoutFocusButton()
         window?.invalidateCursorRects(for: self)
     }
     override func accessibilityChildren() -> [Any]? { nodes + edges.map { $0 as NSAccessibilityElement } }
@@ -103,24 +106,46 @@ final class DiagramView: NSView {
         removeFromSuperview()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func layout() {
+        super.layout()
+        layoutFocusButton()
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let hover { removeTrackingArea(hover) }
         let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
         addTrackingArea(area); hover = area
-        let focusWidth: CGFloat = 62
-        focusButton.frame = NSRect(x: max(0, bounds.width - focusWidth - 10), y: 8, width: focusWidth, height: 24)
+        layoutFocusButton()
     }
+
+    private func layoutFocusButton() {
+        let size = focusButton.preferredSize(forAvailableWidth: bounds.width)
+        let trailing = DiagramFocusCapsuleButton.trailingInset
+        let top = DiagramFocusCapsuleButton.topInset
+        let x = max(6, bounds.width - size.width - trailing)
+        let y = max(4, min(top, bounds.height - size.height - 4))
+        let width = min(size.width, max(0, bounds.width - x - 4))
+        let height = min(size.height, max(0, bounds.height - y - 4))
+        focusButton.frame = NSRect(x: x, y: y, width: width, height: height)
+        if Self.alwaysShowFocusButtonForInspection {
+            focusButton.isHidden = onFocus == nil
+        }
+    }
+
     /// 编辑态且笔记可写时允许双击空白区展开图块源码。
     var canEditSource: Bool {
         guard onEditSource != nil, let host = superview as? DiagramTextView else { return false }
         return !host.isReading && host.isEditable
     }
     override func mouseEntered(with event: NSEvent) {
+        layoutFocusButton()
         focusButton.isHidden = onFocus == nil
     }
     override func mouseExited(with event: NSEvent) {
-        focusButton.isHidden = true
+        if !Self.alwaysShowFocusButtonForInspection {
+            focusButton.isHidden = true
+        }
     }
     @objc private func enterFocus() { onFocus?() }
     @objc private func jumpFromMenu(_ item: NSMenuItem) {
@@ -296,6 +321,196 @@ final class DiagramView: NSView {
                 onReadingDoubleClick?()
             }
         }
+    }
+}
+
+/// Mermaid 画布右上角轻量悬浮胶囊按钮：SF Symbol + 简洁文案，自适应浅 / 深 / 增强对比度与悬停态。
+@MainActor
+final class DiagramFocusCapsuleButton: NSButton {
+    struct VisualStyle: Equatable, Sendable {
+        let fill: NSColor
+        let border: NSColor
+        let borderWidth: CGFloat
+        let foreground: NSColor
+    }
+
+    static let symbolName = "arrow.up.left.and.arrow.down.right"
+    static let preferredHeight: CGFloat = 24
+    static let topInset: CGFloat = 10
+    static let trailingInset: CGFloat = 10
+    private static let horizontalPadding: CGFloat = 9
+    private static let iconGap: CGFloat = 4.5
+    private static let titleFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+
+    private var trackingArea: NSTrackingArea?
+    private(set) var isHovered = false {
+        didSet { if oldValue != isHovered { needsDisplay = true } }
+    }
+    private(set) var compactIconOnly = false
+
+    override var isFlipped: Bool { true }
+
+    convenience init(title: String, target: AnyObject?, action: Selector?) {
+        self.init(frame: .zero)
+        self.title = title
+        self.target = target
+        self.action = action
+        isBordered = false
+        focusRingType = .none
+        font = Self.titleFont
+        toolTip = L10n.string("Focus Mode")
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
+        setAccessibilityTitle(title)
+        setAccessibilityHelp(L10n.string("Focus Mode"))
+    }
+
+    func preferredSize(forAvailableWidth availableWidth: CGFloat) -> NSSize {
+        let textWidth = (title as NSString).size(withAttributes: [.font: Self.titleFont]).width
+        let iconWidth: CGFloat = 11
+        let fullWidth = ceil(Self.horizontalPadding * 2 + iconWidth + Self.iconGap + textWidth)
+        if availableWidth > 0, fullWidth + Self.trailingInset * 2 > availableWidth {
+            compactIconOnly = true
+            return NSSize(width: 26, height: Self.preferredHeight)
+        }
+        compactIconOnly = false
+        return NSSize(width: max(56, fullWidth), height: Self.preferredHeight)
+    }
+
+    nonisolated static func style(
+        dark: Bool,
+        increasedContrast: Bool,
+        hovered: Bool,
+        highlighted: Bool
+    ) -> VisualStyle {
+        if dark {
+            if increasedContrast {
+                return VisualStyle(
+                    fill: ColorMath.oklch(l: highlighted ? 0.34 : (hovered ? 0.27 : 0.20), c: 0.010, h: 260, alpha: 0.97),
+                    border: NSColor.white.withAlphaComponent(hovered || highlighted ? 0.78 : 0.56),
+                    borderWidth: 1.0,
+                    foreground: NSColor.white
+                )
+            }
+            return VisualStyle(
+                fill: ColorMath.oklch(l: highlighted ? 0.34 : (hovered ? 0.29 : 0.23), c: highlighted ? 0.020 : 0.010, h: 258, alpha: hovered || highlighted ? 0.94 : 0.84),
+                border: NSColor.white.withAlphaComponent(highlighted ? 0.38 : (hovered ? 0.28 : 0.16)),
+                borderWidth: 0.5,
+                foreground: ColorMath.oklch(l: hovered || highlighted ? 0.96 : 0.87, c: 0.008, h: 260)
+            )
+        } else {
+            if increasedContrast {
+                return VisualStyle(
+                    fill: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: highlighted ? 0.92 : 0.97),
+                    border: NSColor.black.withAlphaComponent(hovered || highlighted ? 0.68 : 0.48),
+                    borderWidth: 1.0,
+                    foreground: NSColor(srgbRed: 0.10, green: 0.10, blue: 0.12, alpha: 1.0)
+                )
+            }
+            return VisualStyle(
+                fill: highlighted
+                    ? ColorMath.oklch(l: 0.935, c: 0.016, h: 252, alpha: 0.96)
+                    : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: hovered ? 0.96 : 0.86),
+                border: hovered || highlighted
+                    ? NSColor.controlAccentColor.withAlphaComponent(highlighted ? 0.48 : 0.34)
+                    : NSColor.black.withAlphaComponent(0.11),
+                borderWidth: 0.5,
+                foreground: ColorMath.oklch(l: hovered || highlighted ? 0.20 : 0.34, c: 0.012, h: 255)
+            )
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let best = effectiveAppearance.bestMatch(from: [
+            .accessibilityHighContrastDarkAqua,
+            .accessibilityHighContrastAqua,
+            .darkAqua,
+            .aqua,
+        ])
+        let dark = (best == .darkAqua || best == .accessibilityHighContrastDarkAqua)
+        let hc = (best == .accessibilityHighContrastAqua || best == .accessibilityHighContrastDarkAqua)
+            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let visual = Self.style(dark: dark, increasedContrast: hc, hovered: isHovered, highlighted: isHighlighted)
+
+        let inset = visual.borderWidth / 2.0
+        let pillRect = bounds.insetBy(dx: inset, dy: inset)
+        guard pillRect.width > 2, pillRect.height > 2 else { return }
+        let radius = pillRect.height / 2.0
+        let path = NSBezierPath(roundedRect: pillRect, xRadius: radius, yRadius: radius)
+
+        visual.fill.setFill()
+        path.fill()
+        visual.border.setStroke()
+        path.lineWidth = visual.borderWidth
+        path.stroke()
+
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 9.8, weight: .medium)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [visual.foreground]))
+        let icon = NSImage(systemSymbolName: Self.symbolName, accessibilityDescription: title)?
+            .withSymbolConfiguration(symbolConfig)
+
+        if compactIconOnly {
+            if let icon {
+                let iconSize = icon.size
+                let origin = NSPoint(
+                    x: (bounds.width - iconSize.width) / 2.0,
+                    y: (bounds.height - iconSize.height) / 2.0
+                )
+                icon.draw(in: NSRect(origin: origin, size: iconSize))
+            }
+            return
+        }
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: Self.titleFont,
+            .foregroundColor: visual.foreground,
+        ]
+        let attributedTitle = NSAttributedString(string: title, attributes: attrs)
+        let titleSize = attributedTitle.size()
+        let iconSize = icon?.size ?? NSSize(width: 10, height: 10)
+        let totalWidth = iconSize.width + Self.iconGap + titleSize.width
+        let startX = max(Self.horizontalPadding - 2, (bounds.width - totalWidth) / 2.0)
+
+        if let icon {
+            let iconRect = NSRect(
+                x: startX,
+                y: (bounds.height - iconSize.height) / 2.0,
+                width: iconSize.width,
+                height: iconSize.height
+            )
+            icon.draw(in: iconRect)
+        }
+        let textRect = NSRect(
+            x: startX + iconSize.width + Self.iconGap,
+            y: (bounds.height - titleSize.height) / 2.0 - 0.5,
+            width: titleSize.width,
+            height: titleSize.height
+        )
+        attributedTitle.draw(in: textRect)
     }
 }
 

@@ -41,7 +41,7 @@ struct GroupView: View {
                     layout.split($0, to: region, after: group.id)
                 })
         }
-        .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
+        .glassEffect(.regular, in: .rect(cornerRadius: ChromeMetrics.floatingSurfaceRadius, style: .continuous))
     }
 }
 
@@ -130,83 +130,18 @@ struct TabStrip: View {
     }
 
     private func tab(_ tool: ToolID, selected: Bool) -> some View {
-        // 文本只有放得下完整标题时才出现；放不下就整段隐藏，不截断、不省略。
-        ViewThatFits(in: .horizontal) {
-            Label {
-                Text(title(tool))
-                    .background(ContentFrameProbe(name: tool.probeName + "-title"))
-            } icon: {
-                Image(systemName: symbol(tool))
-            }
-            .labelStyle(.titleAndIcon)
-            .fixedSize(horizontal: true, vertical: false)
-            Image(systemName: symbol(tool))
-        }
-        .font(.callout.weight(selected ? .semibold : .regular))
-        .foregroundStyle(selected ? .primary : .secondary)
-        .padding(.horizontal, 9).padding(.vertical, 5)
-        .background(selected ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear), in: .capsule)
-        .contentShape(.capsule)
-        .onTapGesture { layout.select(tool, in: group.id) }
-        .draggable(tool.token)
-        // 拖动开始时亮出所有落点，结束（放下或取消）时收起
-        .onDragSessionUpdated { session in
-            #if DEBUG
-            let before = layout.dragging
-            #endif
-            switch session.phase {
-            case .initial, .active: layout.dragging = tool
-            default: layout.dragging = nil
-            }
-            #if DEBUG
-            DragInspection.recordDrag(session, tool: tool, groupID: group.id,
-                                      before: before, after: layout.dragging)
-            #endif
-        }
-        .contextMenu { menu(for: tool) }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(title(tool))
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-        .accessibilityAction { layout.select(tool, in: group.id) }
-        .accessibilityAction(named: L10n.string("Close %@", title(tool))) { workspace.closeTool(tool) }
-        .help(title(tool))
-        .background(ContentFrameProbe(name: tool.probeName))
+        TabStripItemView(
+            tool: tool,
+            title: title(tool),
+            symbol: symbol(tool),
+            selected: selected,
+            groupID: group.id,
+            contextMenu: { menu(for: tool) }
+        )
     }
 
     private var addMenu: some View {
-        Menu {
-            ForEach(StaticTool.allCases) { tool in
-                Button(tool.title) { workspace.addStaticTool(tool, to: group.id) }
-            }
-            Divider()
-            Button(L10n.string("New Shell")) { workspace.addShell(to: group.id) }
-                .disabled(workspace.root == nil)
-            Button(L10n.string("New Agent")) { workspace.addAgent(to: group.id) }
-                .disabled(workspace.root == nil)
-            if workspace.agentProfiles.count > 1 {
-                Menu(L10n.string("New Agent Profile")) {
-                    ForEach(workspace.agentProfiles, id: \.id) { profile in
-                        Button(profile.name) {
-                            workspace.addAgent(to: group.id, launchMode: .profile(id: profile.id, name: profile.name))
-                        }
-                    }
-                }
-                .disabled(workspace.root == nil)
-            }
-            Button(L10n.string("Custom Agent Command…")) { workspace.presentCustomAgentSheet(for: group.id) }
-                .disabled(workspace.root == nil)
-        } label: {
-            Image(systemName: "plus")
-                .font(.callout)
-                .frame(width: 22, height: 22)
-                .contentShape(.rect)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .help(L10n.string("Add Tool"))
-        .accessibilityLabel(L10n.string("Add Tool"))
-        .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
+        TabStripAddMenuButton(group: group)
     }
 
     private func title(_ tool: ToolID) -> String {
@@ -239,5 +174,127 @@ struct TabStrip: View {
         }
         Divider()
         Button(L10n.string("Close %@", title(tool))) { workspace.closeTool(tool) }
+    }
+}
+
+private struct TabStripItemView<MenuContent: View>: View {
+    @Environment(Layout.self) private var layout
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.colorSchemeContrast) private var contrast
+    let tool: ToolID
+    let title: String
+    let symbol: String
+    let selected: Bool
+    let groupID: UUID
+    @ViewBuilder let contextMenu: () -> MenuContent
+    @State private var hovered = false
+
+    var body: some View {
+        let increased = contrast == .increased
+        // 文本只有放得下完整标题时才出现；放不下就整段隐藏，不截断、不省略。
+        ViewThatFits(in: .horizontal) {
+            Label {
+                Text(title)
+                    .background(ContentFrameProbe(name: tool.probeName + "-title"))
+            } icon: {
+                Image(systemName: symbol)
+            }
+            .labelStyle(.titleAndIcon)
+            .fixedSize(horizontal: true, vertical: false)
+            Image(systemName: symbol)
+        }
+        .font(.callout.weight(selected ? .semibold : .regular))
+        .foregroundStyle(selected || hovered ? .primary : .secondary)
+        .padding(.horizontal, 9)
+        .frame(minHeight: ChromeMetrics.tabItemHeight)
+        .background(
+            selected
+                ? ChromePalette.tabSelectedFill(increasedContrast: increased)
+                : (hovered ? ChromePalette.controlHoverFill(increasedContrast: increased) : .clear),
+            in: .capsule
+        )
+        .overlay {
+            if selected && increased {
+                Capsule().strokeBorder(Color.primary.opacity(0.32), lineWidth: 1)
+            }
+        }
+        .contentShape(.capsule)
+        .onHover { hovered = $0 }
+        .onTapGesture { layout.select(tool, in: groupID) }
+        .draggable(tool.token)
+        // 拖动开始时亮出所有落点，结束（放下或取消）时收起
+        .onDragSessionUpdated { session in
+            #if DEBUG
+            let before = layout.dragging
+            #endif
+            switch session.phase {
+            case .initial, .active: layout.dragging = tool
+            default: layout.dragging = nil
+            }
+            #if DEBUG
+            DragInspection.recordDrag(session, tool: tool, groupID: groupID,
+                                      before: before, after: layout.dragging)
+            #endif
+        }
+        .contextMenu { contextMenu() }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { layout.select(tool, in: groupID) }
+        .accessibilityAction(named: L10n.string("Close %@", title)) { workspace.closeTool(tool) }
+        .help(title)
+        .background(ContentFrameProbe(name: tool.probeName))
+    }
+}
+
+private struct TabStripAddMenuButton: View {
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.colorSchemeContrast) private var contrast
+    let group: PanelGroup
+    @State private var hovered = false
+
+    var body: some View {
+        let increased = contrast == .increased
+        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+        Menu {
+            ForEach(StaticTool.allCases) { tool in
+                Button(tool.title) { workspace.addStaticTool(tool, to: group.id) }
+            }
+            Divider()
+            Button(L10n.string("New Shell")) { workspace.addShell(to: group.id) }
+                .disabled(workspace.root == nil)
+            Button(L10n.string("New Agent")) { workspace.addAgent(to: group.id) }
+                .disabled(workspace.root == nil)
+            if workspace.agentProfiles.count > 1 {
+                Menu(L10n.string("New Agent Profile")) {
+                    ForEach(workspace.agentProfiles, id: \.id) { profile in
+                        Button(profile.name) {
+                            workspace.addAgent(to: group.id, launchMode: .profile(id: profile.id, name: profile.name))
+                        }
+                    }
+                }
+                .disabled(workspace.root == nil)
+            }
+            Button(L10n.string("Custom Agent Command…")) { workspace.presentCustomAgentSheet(for: group.id) }
+                .disabled(workspace.root == nil)
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(hovered ? .primary : .secondary)
+                .frame(width: ChromeMetrics.tabItemHeight, height: ChromeMetrics.tabItemHeight)
+                .background(
+                    hovered ? ChromePalette.controlHoverFill(increasedContrast: increased) : .clear,
+                    in: shape
+                )
+                .contentShape(shape)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .onHover { hovered = $0 }
+        .help(L10n.string("Add Tool"))
+        .accessibilityLabel(L10n.string("Add Tool"))
+        .accessibilityIdentifier("group-add-button")
+        .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
     }
 }

@@ -255,7 +255,7 @@ final class ApplicationWorkspace {
         window.delegate = delegate
         restoreFrame(record)
         if activeID == record.id { activate(record) }
-        if window.toolbar != nil { record.focusGuard = ToolbarFocusGuard(window: window) }
+        if record.focusGuard == nil { record.focusGuard = ToolbarFocusGuard(window: window) }
     }
 
     private func restoreFrame(_ record: WindowRecord) {

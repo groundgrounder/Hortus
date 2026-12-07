@@ -418,6 +418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if args.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
         if args.contains("--light") { NSApp.appearance = NSAppearance(named: .aqua) }
         if args.contains("--simulate-high-contrast") { NSApp.appearance = NSAppearance(named: .aqua) }
+        if args.contains("--inspect-show-diagram-focus") { DiagramView.alwaysShowFocusButtonForInspection = true }
         DiagramInspection.startScrollStabilityRecorder(arguments: args)
         EditorCommandInspection.start(arguments: args)
         presentInitialWindow?()
@@ -461,7 +462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // 观察者在主队列上回调；窗口对象只在主线程使用。
             nonisolated(unsafe) let object = note.object
             MainActor.assumeIsolated {
-                guard let self, let window = object as? NSWindow, window.toolbar != nil,
+                guard let self, let window = object as? NSWindow,
                       let record = self.application?.records.first(where: { $0.window === window }) else { return }
                 if record.focusGuard == nil { record.focusGuard = ToolbarFocusGuard(window: window) }
             }
@@ -943,6 +944,16 @@ private struct VaultWindowRoot: View {
                     if let arg = args.first(where: { $0.hasPrefix("--search-query=") }) {
                         workspace.showSearchPanel()
                         workspace.updateSearch(query: String(arg.dropFirst("--search-query=".count)), marked: false)
+                    }
+                    if let arg = args.first(where: { $0.hasPrefix("--inspect-select-tool=") }) {
+                        let raw = String(arg.dropFirst("--inspect-select-tool=".count))
+                        if let tool = StaticTool(rawValue: raw) {
+                            let id = ToolID.tool(tool)
+                            if let region = layout.region(containing: id), let group = layout.group(containing: id) {
+                                layout.visible[region] = true
+                                layout.select(id, in: group.id)
+                            }
+                        }
                     }
                     if args.contains("--search-wait-for-scan") { await workspace.waitForSearchTasks() }
                     if args.contains("--inspect-hide-left") { layout.visible[.left] = false }
