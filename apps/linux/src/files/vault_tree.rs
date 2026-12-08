@@ -4,7 +4,10 @@
 
 //! 目录树视图与 `VaultNode`：彻底消除非安全 GObject quark 存储（G-09 修复），改由 `expander.list_row()` 取节点。
 
-use crate::core::{TreeEntryItem, is_note_file_name, sort_tree_entries};
+use crate::core::{
+    FileKind, TreeEntryItem, file_kind_for_path, is_supported_file_name, sort_tree_entries,
+    syntax_language_for_path,
+};
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::glib::subclass::prelude::*;
@@ -208,11 +211,10 @@ impl VaultTree {
             let Some(label) = icon.next_sibling().and_downcast::<gtk4::Label>() else {
                 return;
             };
-            if node.is_directory() {
-                icon.set_icon_name(Some("folder-symbolic"));
-            } else {
-                icon.set_icon_name(Some("x-office-document-symbolic"));
-            }
+            icon.set_icon_name(Some(tree_icon_name_for_entry(
+                &node.path(),
+                node.is_directory(),
+            )));
             label.set_text(&node.name());
         });
 
@@ -247,7 +249,7 @@ impl VaultTree {
                 };
                 if node.is_directory() {
                     tree_row.set_expanded(!tree_row.is_expanded());
-                } else if is_note_file_name(&node.name()) {
+                } else if is_supported_file_name(&node.name()) {
                     let cb = inner.on_open_note.borrow().clone();
                     if let Some(cb) = cb {
                         cb(node.path());
@@ -357,6 +359,11 @@ impl VaultTree {
         (entries.len(), note_paths.len(), note_paths)
     }
 
+    #[cfg(test)]
+    pub fn test_entry_paths(&self) -> Vec<String> {
+        self.inner.entries.borrow().keys().cloned().collect()
+    }
+
     pub fn select_path(&self, target_path: &str) {
         let Some(model) = self
             .inner
@@ -405,6 +412,23 @@ impl VaultTree {
                 break;
             }
         }
+    }
+}
+
+/// 按文件类型返回 Adwaita 单色 symbolic 图标名，在文件树中温和区分目录、笔记、结构化配置文本与普通纯文本。
+pub fn tree_icon_name_for_entry(path: &str, is_directory: bool) -> &'static str {
+    if is_directory {
+        return "folder-symbolic";
+    }
+    match file_kind_for_path(path) {
+        Some(FileKind::PlainText) => {
+            if syntax_language_for_path(path).is_some() {
+                "document-properties-symbolic"
+            } else {
+                "text-x-generic-symbolic"
+            }
+        }
+        Some(FileKind::Markdown | FileKind::Mermaid) | None => "x-office-document-symbolic",
     }
 }
 

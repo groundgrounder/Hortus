@@ -195,8 +195,9 @@ pub fn prompt_rename(
     entry.select_region(0, -1);
     body.append(&entry);
 
+    let supports_links = is_dir || !crate::core::is_plain_text_path(&path);
     let update_switch = gtk4::Switch::new();
-    update_switch.set_active(true);
+    update_switch.set_active(supports_links);
     update_switch.set_valign(gtk4::Align::Center);
     let switch_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     let switch_label = gtk4::Label::new(Some(tr(Key::RenameUpdateLinksSwitch)));
@@ -204,6 +205,7 @@ pub fn prompt_rename(
     switch_label.set_hexpand(true);
     switch_row.append(&switch_label);
     switch_row.append(&update_switch);
+    switch_row.set_visible(supports_links);
     body.append(&switch_row);
 
     let preview = gtk4::Label::new(Some(tr(Key::RenameCalculatingLinks)));
@@ -211,6 +213,7 @@ pub fn prompt_rename(
     preview.add_css_class("caption");
     preview.set_xalign(0.0);
     preview.set_wrap(true);
+    preview.set_visible(supports_links);
     body.append(&preview);
 
     let cancel = gtk4::Button::with_label(tr(Key::Cancel));
@@ -238,6 +241,9 @@ pub fn prompt_rename(
         let current_name = current_name.clone();
         let path = path.clone();
         Rc::new(move || {
+            if !supports_links {
+                return;
+            }
             let (Some(entry), Some(preview), Some(update_switch)) = (
                 entry_weak.upgrade(),
                 preview_weak.upgrade(),
@@ -338,7 +344,7 @@ pub fn prompt_rename(
             }
             confirm_btn.set_sensitive(false);
             let _ = dialog_done.close();
-            on_confirm(name, switch_done.is_active());
+            on_confirm(name, supports_links && switch_done.is_active());
         };
         let submit_btn = submit.clone();
         confirm.connect_clicked(move |_| submit_btn());

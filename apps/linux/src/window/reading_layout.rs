@@ -200,11 +200,9 @@ impl WindowInner {
         raw_target: &str,
         heading: Option<String>,
     ) {
-        let lower = raw_target.trim().to_ascii_lowercase();
-        let has_path_hint = raw_target.contains('/')
-            || lower.ends_with(".md")
-            || lower.ends_with(".markdown")
-            || lower.ends_with(".mmd");
+        let trimmed_target = raw_target.trim();
+        let has_path_hint =
+            raw_target.contains('/') || crate::core::is_supported_file_name(trimmed_target);
         if has_path_hint {
             let known = self
                 .state

@@ -452,6 +452,16 @@ impl ChangesPanel {
         });
     }
 
+    #[cfg(test)]
+    pub fn test_render_summary(&self, summary: SessionReviewSummary) {
+        Self::render_summary(&self.inner, summary);
+    }
+
+    #[cfg(test)]
+    pub fn test_entries_box(&self) -> gtk4::Box {
+        self.inner.entries_box.clone()
+    }
+
     fn render_summary(inner: &Rc<ChangesPanelInner>, summary: SessionReviewSummary) {
         clear_box(&inner.entries_box);
         let c = &summary.counts;

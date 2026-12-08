@@ -190,19 +190,34 @@ pub fn sort_tree_entries(entries: &mut [TreeEntryItem]) {
     });
 }
 
+pub use hortus_vault::FileKind;
+
+pub fn file_kind_for_path(path: &str) -> Option<FileKind> {
+    hortus_vault::file_kind(path)
+}
+
+pub fn is_supported_file_name(name: &str) -> bool {
+    hortus_vault::is_supported_file(name)
+}
+
+pub fn is_markdown_path(path: &str) -> bool {
+    hortus_vault::file_kind(path) == Some(FileKind::Markdown)
+}
+
 pub fn is_mmd_path(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".mmd")
+    hortus_vault::file_kind(path) == Some(FileKind::Mermaid)
+}
+
+pub fn is_plain_text_path(path: &str) -> bool {
+    hortus_vault::is_plain_text(path)
+}
+
+pub fn syntax_language_for_path(path: &str) -> Option<&'static str> {
+    hortus_vault::syntax_language(path)
 }
 
 pub fn is_note_file_name(name: &str) -> bool {
-    std::path::Path::new(name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("md")
-                || ext.eq_ignore_ascii_case("markdown")
-                || ext.eq_ignore_ascii_case("mmd")
-        })
+    is_supported_file_name(name)
 }
 
 #[cfg(test)]

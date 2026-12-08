@@ -627,6 +627,7 @@ pub enum Key {
     TableAlignLeft,
     TableAlignCenter,
     TableAlignRight,
+    ErrVaultFileTooLarge,
 }
 
 fn pair(key: Key) -> (&'static str, &'static str) {
@@ -1352,7 +1353,26 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::TableAlignLeft => ("Align Left", "左对齐"),
         Key::TableAlignCenter => ("Align Center", "居中对齐"),
         Key::TableAlignRight => ("Align Right", "右对齐"),
+        Key::ErrVaultFileTooLarge => (
+            "This text file exceeds the 4 MB size limit",
+            "该文本文件超过 4 MB 大小限制",
+        ),
     }
+}
+
+/// 将内核错误码（如 `vault.file_too_large`）映射为指定语言的用户友好提示。
+pub fn localize_core_error_for(lang: Lang, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "vault.file_too_large" || trimmed.contains("vault.file_too_large") {
+        tr_for(lang, Key::ErrVaultFileTooLarge).to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// 按当前界面语言本地化内核错误码。
+pub fn localize_core_error(raw: &str) -> String {
+    localize_core_error_for(current_lang(), raw)
 }
 
 #[cfg(test)]
@@ -1813,6 +1833,7 @@ mod tests {
         Key::TableAlignLeft,
         Key::TableAlignCenter,
         Key::TableAlignRight,
+        Key::ErrVaultFileTooLarge,
     ];
 
     #[test]
