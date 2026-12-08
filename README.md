@@ -1,7 +1,7 @@
 <h1>Hortus</h1>
 <p><strong><a href="README.zh-CN.md">简体中文</a></strong></p>
 
-Hortus is a native Markdown knowledge viewer built for reading alongside AI agents on **macOS 26.0+**, **Linux (GTK4)**, **Android**, **iOS**. Every client shares one Rust core with zero WebView.
+Hortus is a Markdown app for reading, editing, Mermaid diagrams, and working with AI agents on **macOS 26.0+**, **Linux (GTK4)**, **Android**, and **iOS**. All four clients share one Rust core without a WebView.
 
 ![The same 81-node Mermaid tree at 700 px: Mermaid default layout beside Hortus readable columns](docs/images/mermaid-comparison.png)
 
@@ -9,27 +9,29 @@ Hortus is a native Markdown knowledge viewer built for reading alongside AI agen
 
 ## Why Hortus
 
-Most note apps focus on typing. When AI agents draft or reorganize your notes, most of your time goes into reading, verifying diffs, keeping large diagrams legible. Hortus opens notes in a reading view first, snapshots your vault before an agent starts, keeps native editing one keystroke away.
+Many Markdown apps bundle a browser engine, shrink large Mermaid diagrams until the text is hard to read, and leave AI agent workflows to external terminals and manual Git commits. Hortus puts reading, editing, 22 Mermaid diagram types, a built-in terminal, and full-vault snapshots in one app backed by a single Rust core.
 
-| | Typical write-first note app | Hortus |
+| | Typical web-based note app | Hortus |
 |---|---|---|
-| Opening a note | Opens in an editor | Opens in a centered reading view; `⌘E` / `Ctrl+E` enters editing |
-| Running an agent | External window or plugin | Built-in terminal tabs at the vault root, multi-profile launch, bundled `hortus` CLI |
-| Safety net | Manual Git commits | Automatic full-vault snapshot before launch; review diffs, roll back by hunk, file, or session |
-| Large Mermaid diagrams | Shrunk down or scrolled sideways | 22 native Mermaid diagram types at readable text sizes |
-| Runtime footprint | Bundled browser engine | Native interfaces share one Rust core and use no WebView |
+| Reading & editing | Editor-only or browser-rendered preview | Opens in a centered reading view; double-click or press `⌘E` / `Ctrl+E` for Live Preview, code and table editing, or `⌘/` / `Ctrl+/` for Source Mode |
+| Large Mermaid diagrams | Shrunk down or scrolled sideways | 22 Mermaid diagram types laid out in Rust; large trees wrap into columns at body text size |
+| Running an agent | External window or plugin | Built-in terminal tabs at the vault root, multi-profile launch, bundled `hortus` CLI, and read-only MCP |
+| Safety net | Manual Git commits | Full-vault snapshot before launch; review diffs and roll back by hunk, file, or session |
+| Runtime footprint | Bundled browser engine | Platform UI toolkits over one Rust core, with no WebView |
 | Notes folder | Mixed with app state | Holds only your files; settings live in `~/.config/hortus` |
 
-## Reading view
+## Reading and editing
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-reading-dark.png">
-  <img alt="Hortus reading view showing callouts, an aligned table, a code block, native LaTeX math" src="docs/images/workspace-reading-light.png" width="800">
+  <img alt="Hortus workspace showing callouts, an aligned table, a code block, and LaTeX math" src="docs/images/workspace-reading-light.png" width="800">
 </picture>
 
-- Notes open inside a centered column on wide screens, hiding raw Markdown syntax or comments (`<!-- … -->`, `%% … %%`).
-- Headings, lists, interactive checkboxes, quotes, callouts, footnotes, code blocks, aligned tables, local images render natively; YAML frontmatter shows as compact properties.
-- Inline (`$…$`) or display (`$$…$$`) LaTeX formulas typeset natively via RaTeX with bundled KaTeX fonts, copying back original `$` / `$$` source.
+- Notes open in a centered column on wide screens, hiding Markdown syntax and comments (`<!-- … -->`, `%% … %%`). Headings, lists, checkboxes, quotes, callouts, footnotes, code blocks, aligned tables, local images, and YAML frontmatter render directly; inline (`$…$`) and display (`$$…$$`) LaTeX formulas typeset via RaTeX with bundled KaTeX fonts and copy back original `$` / `$$` source.
+- On macOS and Linux, double-click anywhere in reading view or press `⌘E` / `Ctrl+E` to edit without shifting the page. Reading and editing share the same typography: Markdown syntax expands on the active line while formulas, images, Mermaid cards, and embeds stay rendered in place, and YAML frontmatter fits on one line.
+- Click or double-click code blocks and table cells to edit them in place with syntax highlighting and table controls. Press `⌘/` on macOS or `Ctrl+/` on Linux to switch between Live Preview and Source Mode.
+- On macOS and Linux, open and edit companion plain-text and config files (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`) in monospace with syntax highlighting for YAML, TOML, and JSON. Quick Open and full-text search include them while keeping the knowledge graph for notes and diagrams.
+- Editing includes `[[` wikilink completion, list continuation, vault-wide link updates when renaming notes or folders, atomic saving that preserves file metadata, and two-way sync with `~/.config/hortus/config.toml` without stripping comments.
 
 ## Embeds
 
@@ -100,16 +102,6 @@ Connect any MCP-compatible agent over stdio:
 ```
 
 `hortus mcp` exposes 9 read-only tools (`hortus_search`, `hortus_backlinks`, `hortus_links`, `hortus_tags`, `hortus_outline`, `hortus_orphans`, `hortus_broken_links`, `hortus_mermaid_check`, `hortus_guide`) plus the `hortus://guide` resource, with zero disk writes or network calls.
-
-## Native editing
-
-- On macOS and Linux, press `⌘E` / `Ctrl+E` to edit with Live Preview. Markdown source expands on the line you edit. Inline and display formulas, images, Mermaid cards, and embeds render in place, and YAML frontmatter fits on one line.
-- Double-click any element in reading view to edit it without shifting the view. Code blocks and table cells open for editing right where you clicked.
-- Edit code blocks in place with live syntax highlighting. Press `⌘/` on macOS or `Ctrl+/` on Linux to switch between Live Preview and Source Mode.
-- Reading and editing share the same typography. Editing also supports `[[` wikilink completion and list continuation.
-- On macOS and Linux, open and edit companion plain-text and configuration files (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`). Both views use monospace text, with live syntax highlighting for YAML, TOML, and JSON. Quick Open and full-text search include these files. The knowledge graph is reserved for notes and diagrams.
-- Rename single notes or folders with vault-wide link updates; atomic saving preserves file metadata.
-- Settings sync two-way with `~/.config/hortus/config.toml` while keeping your comments intact.
 
 ## Platforms
 

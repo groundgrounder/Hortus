@@ -1,7 +1,7 @@
 <h1>Hortus</h1>
 <p><strong><a href="README.md">English</a></strong></p>
 
-Hortus 是一款跨平台原生 Markdown 知识库应用，面向阅读、AI Agent 协作场景，覆盖 **macOS 26.0+**、**Linux（GTK4）**、**Android**、**iOS**。四端共用一套 Rust 内核，零 WebView。
+Hortus 是一款 Markdown 笔记应用，支持阅读、编辑、Mermaid 图表和 AI Agent 协作，支持 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS** 。四端共用一套 Rust 内核，不用 WebView。
 
 ![同一张 81 节点 Mermaid 树形图放进 700 px：左为 Mermaid 默认布局，右为 Hortus 分栏排版](docs/images/mermaid-comparison.png)
 
@@ -9,27 +9,29 @@ Hortus 是一款跨平台原生 Markdown 知识库应用，面向阅读、AI Age
 
 ## 为什么做 Hortus
 
-多数笔记软件围绕手写输入设计。当越来越多笔记由 AI Agent 起草、整理，人大部分时间花在阅读、核对改动、看清大图上。Hortus 默认打开阅读视图，在 Agent 启动前自动拍全库快照，需要手动修改时一键切到原生编辑。
+很多 Markdown 笔记软件内置了浏览器引擎，画大幅 Mermaid 图时会缩成小字或只能横滚，接入 AI Agent 时也只能外开终端、手动用 Git 备份。Hortus 共用一套 Rust 内核，把阅读、编辑、22 类 Mermaid 图表、内置终端和全库快照做进同一个应用里。
 
-| | 常见写优先笔记软件 | Hortus |
+| | 常见 Web / Electron 笔记软件 | Hortus |
 |---|---|---|
-| 打开笔记 | 直接进编辑器 | 默认进居中阅读视图；`⌘E` / `Ctrl+E` 切编辑 |
-| 运行 Agent | 外开终端或装插件 | 库根目录内置终端、多配置档启动、内置 `hortus` CLI |
-| 改动兜底 | 手动 Git 提交 | 启动前自动全库快照；支持按块、单文件、整场回滚 |
-| 大幅 Mermaid 图 | 整体缩成小字或横滚 | 22 类原生 Mermaid 图型，文字清晰可读 |
-| 运行占用 | 自带浏览器内核 | 四端原生界面共享一套 Rust 内核，零 WebView |
-| 笔记目录 | 混入应用状态配置 | 只放用户文件；设置集中存于 `~/.config/hortus` |
+| 阅读与编辑 | 纯编辑框或浏览器预览 | 默认居中阅读；双击或按 `⌘E` / `Ctrl+E` 切入实时预览、代码块和表格编辑，按 `⌘/` / `Ctrl+/` 切到源码模式 |
+| 大幅 Mermaid 图 | 整体缩成小字或横滚 | 22 类 Mermaid 图型，Rust 排版，大图按正文字号分栏 |
+| 运行 Agent | 外开终端或装插件 | 根目录内置终端、多配置档启动、自带 `hortus` CLI 与只读 MCP |
+| 改动兜底 | 手动 Git 提交 | 启动前拍全库快照；支持按块、单文件或整场回滚 |
+| 运行占用 | 自带浏览器内核 | 四端用各自系统框架绘制，共用一套 Rust 内核，不用 WebView |
+| 笔记目录 | 混入应用状态配置 | 只放用户文件；设置存在 `~/.config/hortus` |
 
-## 阅读视图
+## 阅读与编辑
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-reading-dark.png">
-  <img alt="Hortus 阅读视图展示 callout、列对齐表格、代码块、原生 LaTeX 公式" src="docs/images/workspace-reading-light.png" width="800">
+  <img alt="Hortus 工作区展示 callout、列对齐表格、代码块和 LaTeX 公式" src="docs/images/workspace-reading-light.png" width="800">
 </picture>
 
-- 宽屏下正文自动排在居中舒适列宽内，隐藏原始 Markdown 标记符、注释（`<!-- … -->`、`%% … %%`）。
-- 标题、列表、可勾选任务、引用、callout、脚注、代码块、列对齐表格、本地图片原生渲染；YAML frontmatter 以紧凑属性行展示。
-- 行内（`$…$`）、块级（`$$…$$`）LaTeX 公式由 RaTeX 配合内置 KaTeX 字体原生排版，复制还原 `$` / `$$` 源码，出错原地提示原因。
+- 笔记打开后排在居中列宽里，隐藏 Markdown 标记符和注释（`<!-- … -->`、`%% … %%`）。标题、列表、任务复选框、引用、callout、脚注、代码块、列对齐表格、本地图片和 YAML Frontmatter 直接渲染；行内（`$…$`）和块级（`$$…$$`）LaTeX 公式通过 RaTeX 与内置 KaTeX 字体排版，复制时还原 `$` / `$$` 源码，出错就地提示原因。
+- 在 macOS 和 Linux 上双击任意位置，或按 `⌘E` / `Ctrl+E` 即可进入实时预览编辑，画面位置保持不变。阅读和编辑用同一套排版，编辑哪一行就展开哪一行的源码，公式、图片、Mermaid 图表和笔记嵌入留在原地显示，YAML Frontmatter 收为一行。
+- 单击或双击代码块和表格单元格可直接在原地修改，代码块支持词法高亮，表格提供格内编辑；macOS 按 `⌘/`、Linux 按 `Ctrl+/` 在实时预览和源码模式之间切换。
+- macOS 和 Linux 可打开和编辑伴随文本与配置文件（`.txt`、`.yaml`、`.yml`、`.toml`、`.json`、`.csv`、`.tsv`），双态均为等宽排版，YAML、TOML 和 JSON 支持词法高亮；快速打开和全文搜索收录这些文件，知识图谱只保留笔记和图表。
+- 编辑支持 `[[` 双链补全和列表续写；重命名笔记或文件夹时自动更新库内双链；保存走原子替换，保留文件元数据；设置窗口与 `~/.config/hortus/config.toml` 双向同步，不覆盖手动注释。
 
 ## 内容内嵌
 
@@ -100,16 +102,6 @@ Hortus 用 Rust 为 22 类原生 Mermaid 图型排版，四端与命令行共用
 ```
 
 `hortus mcp` 提供 9 个只读工具（`hortus_search`、`hortus_backlinks`、`hortus_links`、`hortus_tags`、`hortus_outline`、`hortus_orphans`、`hortus_broken_links`、`hortus_mermaid_check`、`hortus_guide`）及 `hortus://guide` 资源，零写盘、零联网。
-
-## 原生编辑
-
-- 在 macOS 和 Linux 上按 `⌘E` / `Ctrl+E` 进入实时预览（Live Preview）编辑。编辑哪一行，就展开哪一行的 Markdown 源码。行内与块级公式、图片、Mermaid 图卡和笔记嵌入原位呈现，YAML Frontmatter 收为一行。
-- 在阅读视图双击任意元素即可进入编辑，画面位置保持不变。双击代码块或表格单元格，可直接在块内或格内编辑。
-- 代码块支持原位编辑和实时语法高亮。macOS 按 `⌘/`，Linux 按 `Ctrl+/`，在实时预览和源码模式之间切换。
-- 阅读与编辑使用相同排版。编辑时也支持 `[[` 双链补全与列表续写。
-- macOS 和 Linux 可直接打开和编辑伴随纯文本和配置文件（`.txt`、`.yaml`、`.yml`、`.toml`、`.json`、`.csv`、`.tsv`）。阅读和编辑均采用等宽排版，YAML、TOML 和 JSON 支持实时语法高亮。这些文件可通过快速打开和全文搜索找到，知识图谱仅收录笔记和图表。
-- 重命名单篇笔记或整个文件夹自动批量更新库内双链；原子保存完整保留文件元数据。
-- 设置窗口双向读写 `~/.config/hortus/config.toml`，完整保留手动注释。
 
 ## 四端原生
 
