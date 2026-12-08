@@ -6,7 +6,7 @@
 
 use super::{MAX_BLOCK_PAD_PX, MIN_COLUMN_WIDTH_PX, PAD_STEP_PX, WIDTH_BUCKET_PX};
 use crate::core::Utf16Mapper;
-use crate::core::is_mmd_path;
+use crate::core::is_markdown_path;
 use crate::editor::code_block_editor::FencedCodeModel;
 use crate::editor::live_preview_math::{
     EditInlineMathItem, collect_edit_inline_math, extract_edit_inline_math_from_reading,
@@ -312,7 +312,7 @@ pub fn prepare_edit_blocks_bg(
 ) -> Result<PreparedEditBlocksPayload, String> {
     let width_bucket = quantize_width_bucket(req.content_width);
     let font_size_bits = req.font_size.to_bits();
-    if is_mmd_path(&req.note_path) {
+    if !is_markdown_path(&req.note_path) {
         let rev = req.session.snapshot().map(|s| s.revision).unwrap_or(0);
         return Ok(empty_edit_blocks_payload(
             rev,
@@ -554,7 +554,7 @@ pub fn extract_edit_blocks_from_reading(
 ) -> PreparedEditBlocksPayload {
     let width_bucket = quantize_width_bucket(content_width);
     let accent_bits = accent_rgba_bits(theme.accent);
-    if prepared.is_mmd || is_mmd_path(&prepared.path) {
+    if prepared.is_mmd || prepared.is_plain_text || !is_markdown_path(&prepared.path) {
         return empty_edit_blocks_payload(
             prepared.revision,
             theme.is_dark,

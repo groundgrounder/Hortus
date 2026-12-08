@@ -199,6 +199,17 @@ pub(crate) const BASE_CSS: &str = r#"
     color: @view_fg_color;
 }
 
+.hortus-plain-text-view {
+    font-family: monospace;
+    line-height: 1.50;
+    background-color: @view_bg_color;
+    color: @view_fg_color;
+}
+
+.hortus-reading-view.hortus-plain-text-view {
+    background-color: transparent;
+}
+
 .hortus-reading-box {
     padding: 0px;
 }
@@ -839,7 +850,7 @@ fn format_font_css(font_size_px: f64) -> String {
     let code_px = (px * 0.94).max(11.0);
     let table_px = (px * 0.93).max(11.0);
     format!(
-        ".hortus-note-view, .hortus-reading-view, .hortus-embedded-reading-view {{ font-size: {px:.1}px; }}\n.hortus-code-view, .hortus-note-view .hortus-code-view {{ font-size: {code_px:.1}px; }}\n.hortus-table-wrap, .hortus-note-view .hortus-table-wrap {{ font-size: {table_px:.1}px; }}\n"
+        ".hortus-note-view, .hortus-reading-view, .hortus-embedded-reading-view {{ font-size: {px:.1}px; }}\n.hortus-plain-text-view, .hortus-code-view, .hortus-note-view .hortus-code-view {{ font-size: {code_px:.1}px; }}\n.hortus-table-wrap, .hortus-note-view .hortus-table-wrap {{ font-size: {table_px:.1}px; }}\n"
     )
 }
 
@@ -1232,6 +1243,7 @@ pub fn apply_tag_table_theme_with(
     };
     set_bg("live_math_fallback", &math_fallback_bg);
     set_fg("live_math_fallback", &math_fallback_fg);
+    crate::platform::plain_text::apply_plain_text_tag_theme(table, theme_ctx);
     set_bg("find_match", &p.find_match_bg);
     set_bg("find_current", &p.find_current_bg);
 }
@@ -1474,6 +1486,7 @@ pub fn create_tag_table_for_mode_with_font(
                 .build(),
         );
     }
+    crate::platform::plain_text::register_plain_text_tags(&table);
     table.add(&gtk4::TextTag::builder().name("find_match").build());
     table.add(&gtk4::TextTag::builder().name("find_current").build());
 

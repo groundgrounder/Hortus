@@ -4,9 +4,8 @@
 
 //! 标签页创建、后台首屏加载、页面关闭销毁与活跃标签界面同步。
 
-use crate::core::Utf16Mapper;
-use crate::core::is_mmd_path;
 use crate::core::model::HeadingItem;
+use crate::core::{is_markdown_path, is_mmd_path};
 use crate::editor::live_preview_blocks_sync::{
     extract_edit_preview_from_reading, make_live_block_host_callbacks,
 };
@@ -14,7 +13,8 @@ use crate::editor::{
     EditState, FindBar, LinkCompletion, LivePreviewBlocksController, LivePreviewController,
 };
 use crate::knowledge::clear_box;
-use crate::platform::style::{apply_source_styles_diff_timed, create_edit_tag_table_for_font};
+use crate::platform::plain_text::{apply_edit_buffer_styles, sync_edit_view_file_kind};
+use crate::platform::style::create_edit_tag_table_for_font;
 use crate::platform::{
     HortusEditHost, HortusReadingViewport, READING_COLUMN_MAX_WIDTH, effective_reading_column_width,
 };
@@ -31,7 +31,6 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
 
 impl WindowInner {
     pub fn open_note_at(self: &Rc<Self>, relpath: &str, heading: Option<String>) {
@@ -191,6 +190,7 @@ impl WindowInner {
             .hexpand(true)
             .build();
         edit_view.add_css_class("hortus-note-view");
+        sync_edit_view_file_kind(relpath, &edit_view, initial_font_size);
         let edit_scrolled = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::External)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -263,6 +263,7 @@ impl WindowInner {
         let tab_overlay = gtk4::Overlay::new();
         tab_overlay.set_child(Some(&page_wrap));
         let completion = LinkCompletion::new();
+        completion.set_enabled(is_markdown_path(relpath));
         completion.bind(&edit_view, &edit_buffer, &tab_overlay);
         {
             let comp_check = completion.clone();
@@ -440,16 +441,21 @@ impl WindowInner {
                                 )
                             })
                     };
+                    let localized_err = crate::i18n::localize_core_error(&err);
                     if let Some((edit_view, edit_buffer, reading_slot)) = widgets {
                         edit_view.set_editable(false);
-                        let msg = crate::i18n::fmt1(crate::i18n::Key::ReadNoteFailed, &err);
+                        let msg =
+                            crate::i18n::fmt1(crate::i18n::Key::ReadNoteFailed, &localized_err);
                         edit_buffer.set_text(&msg);
                         clear_box(&reading_slot);
                         let err_lbl = gtk4::Label::new(Some(&msg));
                         err_lbl.set_margin_top(24);
                         reading_slot.append(&err_lbl);
                     }
-                    win.show_toast(&crate::i18n::fmt1(crate::i18n::Key::OpenNoteFailed, &err));
+                    win.show_toast(&crate::i18n::fmt1(
+                        crate::i18n::Key::OpenNoteFailed,
+                        &localized_err,
+                    ));
                     #[cfg(feature = "automation")]
                     crate::automation::maybe_schedule_automation(&win);
                 }
@@ -552,18 +558,20 @@ impl WindowInner {
             edit_view.set_buffer(None::<&gtk4::TextBuffer>);
         }
         edit_buffer.set_text(&text);
-        let style_started = Instant::now();
         let mut applied_runs = Vec::new();
-        let mapper = Utf16Mapper::new(&text);
-        let _ =
-            apply_source_styles_diff_timed(&edit_buffer, &mapper, packed_runs, &mut applied_runs);
-        let load_style_micros = style_started.elapsed().as_micros() as u64;
+        let load_style_micros =
+            apply_edit_buffer_styles(rel, &edit_buffer, &text, packed_runs, &mut applied_runs);
         if detach_for_load {
             edit_view.set_buffer(Some(&edit_buffer));
         }
-        live_preview.set_inline_math(edit_inline_math);
-        live_preview.set_runs(&applied_runs);
-        let enable_live = !is_mmd_path(rel) && !source_mode;
+        let enable_live = is_markdown_path(rel) && !source_mode;
+        if enable_live {
+            live_preview.set_inline_math(edit_inline_math);
+            live_preview.set_runs(&applied_runs);
+        } else {
+            live_preview.clear_inline_math();
+            live_preview.set_runs(&[]);
+        }
         live_preview.set_enabled(enable_live);
         if enable_live {
             live_preview_blocks.apply_prepared_blocks(edit_blocks_payload);

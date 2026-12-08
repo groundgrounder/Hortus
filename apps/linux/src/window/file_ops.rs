@@ -370,6 +370,7 @@ impl WindowInner {
                 return;
             }
         };
+        let update_links = update_links && (is_dir || !crate::core::is_plain_text_path(old_path));
         self.state.borrow_mut().files_busy = true;
         let weak = Rc::downgrade(self);
         let old_path = old_path.to_string();
@@ -726,6 +727,13 @@ impl WindowInner {
         moved: &[(String, String)],
     ) -> Vec<(String, String)> {
         let mut moved_tabs = Vec::new();
+        let font_size = self
+            .state
+            .borrow()
+            .services
+            .as_ref()
+            .map(|s| s.config.snapshot().font_size)
+            .unwrap_or(15.0);
         {
             let mut st = self.state.borrow_mut();
             for (old, new) in moved {
@@ -734,6 +742,14 @@ impl WindowInner {
                     *tab.shared_path.borrow_mut() = new.clone();
                     tab.edit_state.borrow_mut().path = new.clone();
                     tab.page.set_tooltip(new);
+                    let is_md = crate::core::is_markdown_path(new);
+                    crate::platform::plain_text::sync_edit_view_file_kind(
+                        new,
+                        &tab.edit_view,
+                        font_size,
+                    );
+                    tab.completion.set_enabled(is_md);
+                    tab.live_preview.set_enabled(is_md && !tab.source_mode);
                     st.tabs.insert(new.clone(), tab);
                     moved_tabs.push((old.clone(), new.clone()));
                 }
@@ -741,7 +757,11 @@ impl WindowInner {
         }
         for (_, new) in &moved_tabs {
             self.update_tab_title(new);
+            self.reapply_styles_for_tab(new);
             self.refresh_document_tab(new);
+        }
+        if !moved_tabs.is_empty() {
+            self.sync_source_mode_ui();
         }
         moved_tabs
     }

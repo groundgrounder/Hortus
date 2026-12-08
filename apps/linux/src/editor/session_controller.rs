@@ -205,11 +205,14 @@ pub fn execute_native_list_return(
     buffer: &gtk4::TextBuffer,
     edit_state: &Rc<RefCell<EditState>>,
 ) -> bool {
-    let locked = {
+    let (locked, is_markdown) = {
         let edit = edit_state.borrow();
-        edit.suppress || edit.is_edit_locked()
+        (
+            edit.suppress || edit.is_edit_locked(),
+            crate::core::is_markdown_path(&edit.path),
+        )
     };
-    if locked || !view.is_editable() || !view.has_focus() {
+    if locked || !is_markdown || !view.is_editable() || !view.has_focus() {
         return false;
     }
     let Some(prefix) = compute_return_list_prefix(buffer) else {

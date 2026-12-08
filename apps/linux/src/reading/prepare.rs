@@ -198,6 +198,7 @@ pub struct NoteReadingStats {
 pub struct PreparedReadingNote {
     pub path: String,
     pub is_mmd: bool,
+    pub is_plain_text: bool,
     pub revision: u64,
     pub source_text: String,
     pub headings: Vec<HeadingItem>,
@@ -228,6 +229,32 @@ pub struct PrepareReadingRequest {
 /// 在后台线程准备整篇笔记的 Reading 数据：解码模型、渲染 Mermaid、排版公式、清洗/解码图片及解析嵌入。
 pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedReadingNote, String> {
     let is_mmd = crate::core::is_mmd_path(&req.note_path);
+    let is_plain_text = crate::core::is_plain_text_path(&req.note_path);
+    if is_plain_text {
+        let snapshot = req
+            .session
+            .snapshot()
+            .map_err(|e| crate::i18n::fmt1(crate::i18n::Key::ReadNoteFailed, e))?;
+        return Ok(PreparedReadingNote {
+            path: req.note_path.clone(),
+            is_mmd: false,
+            is_plain_text: true,
+            revision: snapshot.revision,
+            source_text: snapshot.text,
+            headings: Vec::new(),
+            model: DecodedReadingModel {
+                text: String::new(),
+                blocks: Vec::new(),
+                runs: Vec::new(),
+            },
+            diagrams: Vec::new(),
+            math: Vec::new(),
+            media: Vec::new(),
+            knowledge: None,
+            embeds: HashMap::new(),
+            prepared_off_main_thread: std::thread::current().id() != req.main_thread,
+        });
+    }
     let mut consistent = None;
     for _ in 0..3 {
         let wire = req
@@ -429,6 +456,7 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
     Ok(PreparedReadingNote {
         path: req.note_path.clone(),
         is_mmd,
+        is_plain_text: false,
         revision: wire.revision,
         source_text,
         headings,

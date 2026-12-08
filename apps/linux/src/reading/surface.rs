@@ -902,6 +902,13 @@ pub fn build_reading_surface(
             on_double_click: Rc::clone(cb),
         });
 
+    if let Some(vp) = scrolled
+        .child()
+        .and_then(|c| c.downcast::<gtk4::Viewport>().ok())
+    {
+        vp.set_scroll_to_focus(!prepared.is_plain_text);
+    }
+
     if prepared.is_mmd {
         let diag = prepared
             .diagrams
@@ -944,6 +951,64 @@ pub fn build_reading_surface(
             source_start: 0,
             source_end: prepared.source_text.encode_utf16().count() as u64,
         }];
+        return ReadingSurfaceHandle {
+            root: content_box.clone().upcast(),
+            content_box,
+            scrolled,
+            segments,
+            surface_id,
+            scroll_token: Rc::new(std::cell::Cell::new(0)),
+            programmatic_scroll: Rc::new(std::cell::Cell::new(false)),
+            #[cfg(feature = "automation")]
+            stats,
+        };
+    }
+
+    if prepared.is_plain_text {
+        let table = crate::platform::plain_text::create_plain_text_reading_tag_table(
+            ThemeContext::current(),
+        );
+        let buffer = gtk4::TextBuffer::new(Some(&table));
+        buffer.set_text(&prepared.source_text);
+        let _ = crate::platform::plain_text::apply_plain_text_highlighting(&buffer, &prepared.path);
+        let view = gtk4::TextView::builder()
+            .buffer(&buffer)
+            .editable(false)
+            .cursor_visible(false)
+            .wrap_mode(gtk4::WrapMode::WordChar)
+            .left_margin(0)
+            .right_margin(0)
+            .top_margin(0)
+            .bottom_margin(0)
+            .pixels_above_lines(0)
+            .pixels_below_lines(0)
+            .pixels_inside_wrap(2)
+            .hexpand(true)
+            .vexpand(false)
+            .build();
+        view.add_css_class("hortus-reading-view");
+        view.add_css_class("hortus-plain-text-view");
+        if let Some(ref ctx) = dblclick_ctx {
+            attach_plain_text_reading_double_click(
+                &view,
+                Arc::new(prepared.source_text.clone()),
+                ctx.clone(),
+            );
+        }
+        content_box.append(&view);
+        let source_anchors =
+            crate::platform::plain_text::build_plain_text_line_anchors(&prepared.source_text);
+        let source_end = prepared.source_text.encode_utf16().count() as u64;
+        let segments = vec![ReadingSegment::Text(TextSegment {
+            view,
+            buffer,
+            source_anchors,
+            source_start: 0,
+            source_end,
+            link_spans: Rc::new(Vec::new()),
+            link_dispatcher: None,
+            list_layout: None,
+        })];
         return ReadingSurfaceHandle {
             root: content_box.clone().upcast(),
             content_box,
@@ -1306,6 +1371,58 @@ fn mount_assembled_segments(
         }
     }
     segments
+}
+
+fn attach_plain_text_reading_double_click(
+    text_view: &gtk4::TextView,
+    source_text: Arc<String>,
+    ctx: ReadingDoubleClickCtx,
+) {
+    let weak_tv = text_view.downgrade();
+    let click = gtk4::GestureClick::new();
+    click.set_button(1);
+    click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        if n_press != 2 || !has_no_dblclick_modifiers(gesture) {
+            return;
+        }
+        let Some(tv) = weak_tv.upgrade() else {
+            return;
+        };
+        let (bx, by) = tv.window_to_buffer_coords(
+            gtk4::TextWindowType::Widget,
+            x.round() as i32,
+            y.round() as i32,
+        );
+        let iter = if let Some((mut it, trailing)) = tv.iter_at_position(bx, by) {
+            if trailing > 0 && !it.ends_line() {
+                it.forward_chars(trailing);
+            }
+            it
+        } else if let Some(it) = tv.iter_at_location(bx, by) {
+            it
+        } else {
+            tv.line_at_y(by.max(0)).0
+        };
+        let click_char = iter.offset().max(0) as usize;
+        let exact_byte = source_text
+            .char_indices()
+            .nth(click_char)
+            .map_or(source_text.len(), |(b, _)| b) as u64;
+        let rect = tv.iter_location(&iter);
+        let (_, wy) = tv.buffer_to_window_coords(gtk4::TextWindowType::Widget, rect.x(), rect.y());
+        let vp_y = ctx.measure_viewport_y(tv.upcast_ref(), 0.0, f64::from(wy));
+        gesture.set_state(gtk4::EventSequenceState::Claimed);
+        ctx.emit(
+            exact_byte,
+            exact_byte,
+            vp_y,
+            ReadingDoubleClickTarget::Prose {
+                exact_source_byte: exact_byte,
+            },
+        );
+    });
+    text_view.add_controller(click);
 }
 
 fn attach_reading_source_block_double_click(

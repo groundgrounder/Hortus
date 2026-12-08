@@ -4,7 +4,6 @@
 
 //! 外部变更原子接受、冲突恢复、草稿恢复与跨页/跨库竞态安全重载。
 
-use crate::core::Utf16Mapper;
 use crate::core::model::HeadingItem;
 use crate::editor::save_sync::{
     AcceptExternalOutcome, EditReloadAnchor, RefreshDecision, ReloadPayload,
@@ -13,7 +12,7 @@ use crate::editor::save_sync::{
     restore_edit_reload_anchor, use_disk_and_fetch_payload,
 };
 use crate::files::operations::short_error;
-use crate::platform::style::apply_source_styles_diff_timed;
+use crate::platform::plain_text::apply_edit_buffer_styles;
 use crate::window::shell::WindowInner;
 use gtk4::gio;
 use gtk4::glib;
@@ -267,7 +266,8 @@ impl WindowInner {
             Ok(Err(err)) => {
                 let locked = edit_state.borrow().is_edit_locked();
                 edit_view.set_editable(!locked);
-                self.show_toast(&crate::i18n::fmt1(err_toast, err));
+                let localized = crate::i18n::localize_core_error(&err);
+                self.show_toast(&crate::i18n::fmt1(err_toast, localized));
             }
             Err(_) => {
                 let locked = edit_state.borrow().is_edit_locked();
@@ -351,11 +351,11 @@ impl WindowInner {
         live_preview_blocks.clear_blocks();
         live_preview.clear_inline_math();
         buffer.set_text(&text);
-        let mapper = Utf16Mapper::new(&text);
         let mut applied_runs = Vec::new();
-        let _ = apply_source_styles_diff_timed(
+        let _ = apply_edit_buffer_styles(
+            &path,
             &buffer,
-            &mapper,
+            &text,
             &styles.packed_runs,
             &mut applied_runs,
         );

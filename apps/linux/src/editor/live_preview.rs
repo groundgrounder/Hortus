@@ -952,7 +952,11 @@ impl LivePreviewController {
         };
         if let Some(view) = self.inner.view.upgrade() {
             apply_edit_tab_stops(&view, font_size);
-            view.set_pixels_above_lines(unified_prose_above_px(font_size, false));
+            if view.has_css_class("hortus-plain-text-view") {
+                view.set_pixels_above_lines(0);
+            } else {
+                view.set_pixels_above_lines(unified_prose_above_px(font_size, false));
+            }
             view.set_pixels_below_lines(0);
         }
         if let Some(buffer) = self.inner.buffer.upgrade() {

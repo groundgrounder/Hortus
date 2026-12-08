@@ -75,6 +75,7 @@ struct CompletionInner {
     handlers: RefCell<CompletionHandlers>,
     view: glib::WeakRef<gtk4::TextView>,
     overlay: glib::WeakRef<gtk4::Overlay>,
+    enabled: Cell<bool>,
     preedit_active: Cell<bool>,
     queries: Cell<u32>,
 }
@@ -128,6 +129,7 @@ impl LinkCompletion {
             handlers: RefCell::new(CompletionHandlers::default()),
             view: glib::WeakRef::new(),
             overlay: glib::WeakRef::new(),
+            enabled: Cell::new(true),
             preedit_active: Cell::new(false),
             queries: Cell::new(0),
         });
@@ -161,6 +163,13 @@ impl LinkCompletion {
 
     pub fn set_handle(&self, handle: Arc<VaultHandle>) {
         self.inner.state.borrow_mut().handle = Some(handle);
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.inner.enabled.set(enabled);
+        if !enabled {
+            Self::hide_inner(&self.inner);
+        }
     }
 
     pub fn hide(&self) {
@@ -441,7 +450,7 @@ impl LinkCompletion {
     }
 
     fn refresh_for_cursor(inner: &Rc<CompletionInner>, buffer: &gtk4::TextBuffer) {
-        if inner.preedit_active.get() {
+        if !inner.enabled.get() || inner.preedit_active.get() {
             Self::hide_inner(inner);
             return;
         }
@@ -556,7 +565,8 @@ impl LinkCompletion {
     }
 
     fn show_at_cursor(inner: &Rc<CompletionInner>, view: &gtk4::TextView) {
-        if inner.preedit_active.get()
+        if !inner.enabled.get()
+            || inner.preedit_active.get()
             || !view.is_editable()
             || !view.has_focus()
             || !view.is_mapped()
@@ -642,7 +652,7 @@ impl LinkCompletion {
             Self::hide_inner(inner);
             return;
         };
-        if !view.is_editable() || !view.has_focus() || !view.is_mapped() {
+        if !inner.enabled.get() || !view.is_editable() || !view.has_focus() || !view.is_mapped() {
             Self::hide_inner(inner);
             return;
         }

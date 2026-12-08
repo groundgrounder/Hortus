@@ -9,7 +9,7 @@
 //! - 覆盖层按真实 Pango 基线对齐并调用 `draw_prepared_math` 绘制矢量公式，超宽安全裁剪。
 
 use crate::core::Utf16Mapper;
-use crate::core::is_mmd_path;
+use crate::core::is_markdown_path;
 use crate::platform::typography::{BASE_FONT_SIZE, heading_metrics};
 use crate::reading::prepare::PreparedReadingNote;
 #[cfg(test)]
@@ -159,7 +159,7 @@ pub fn collect_edit_inline_math(
 pub fn extract_edit_inline_math_from_reading(
     prepared: &PreparedReadingNote,
 ) -> Vec<EditInlineMathItem> {
-    if prepared.is_mmd || is_mmd_path(&prepared.path) {
+    if prepared.is_mmd || prepared.is_plain_text || !is_markdown_path(&prepared.path) {
         return Vec::new();
     }
     collect_edit_inline_math(&prepared.source_text, &prepared.math)
@@ -173,7 +173,7 @@ pub fn prepare_edit_inline_math_bg(
     font_size: f64,
     note_path: &str,
 ) -> Result<(u64, Vec<EditInlineMathItem>), String> {
-    if is_mmd_path(note_path) {
+    if !is_markdown_path(note_path) {
         let rev = session.snapshot().map(|s| s.revision).unwrap_or(0);
         return Ok((rev, Vec::new()));
     }
@@ -717,7 +717,7 @@ mod tests {
 
             ctrl.set_inline_math(items);
             ctrl.set_runs(&applied_runs);
-            ctrl.set_enabled(!is_mmd_path(note_rel));
+            ctrl.set_enabled(is_markdown_path(note_rel));
             pump_gtk(60);
 
             Self {

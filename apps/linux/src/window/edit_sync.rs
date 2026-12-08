@@ -4,15 +4,16 @@
 
 //! 编辑缓冲区实时同步、列表续写、节流样式重放、自动保存、检查点与文内动作。
 
-use crate::core::Utf16Mapper;
 use crate::core::model::HeadingItem;
-use crate::core::{normalize_line_endings, task_checkbox_char_toggle_at};
+use crate::core::{
+    Utf16Mapper, is_markdown_path, normalize_line_endings, task_checkbox_char_toggle_at,
+};
 use crate::editor::save_sync::{finish_checkpoint_attempt, should_run_checkpoint};
 use crate::editor::session_controller::{
     EditCommitOutcome, commit_delete_to_session, commit_insert_to_session,
     execute_native_list_return, should_continue_list_on_key,
 };
-use crate::platform::style::apply_source_styles_diff_timed;
+use crate::platform::plain_text::apply_restyle_if_current;
 use crate::window::shell::WindowInner;
 use gtk4::gio;
 use gtk4::glib;
@@ -344,30 +345,19 @@ impl WindowInner {
                 else {
                     return;
                 };
-                let (text, revision) = {
-                    let edit = edit_state_bg.borrow();
-                    (edit.text.clone(), edit.revision)
-                };
-                if styles.revision != revision || outline.revision != revision {
+                if styles.revision != outline.revision {
                     return;
                 }
-                if live_preview.is_preedit_active() {
-                    edit_state_bg.borrow_mut().pending_restyle_after_preedit = true;
-                    return;
-                }
-                let mapper = Utf16Mapper::new(&text);
-                let apply_started = Instant::now();
-                let mut prev_runs =
-                    std::mem::take(&mut edit_state_bg.borrow_mut().last_applied_runs);
-                let _ = apply_source_styles_diff_timed(
+                let Some(apply_micros) = apply_restyle_if_current(
+                    &path_now,
                     &buffer,
-                    &mapper,
+                    &live_preview,
+                    &edit_state_bg,
+                    styles.revision,
                     &styles.packed_runs,
-                    &mut prev_runs,
-                );
-                live_preview.set_runs(&prev_runs);
-                edit_state_bg.borrow_mut().last_applied_runs = prev_runs;
-                let apply_micros = apply_started.elapsed().as_micros() as u64;
+                ) else {
+                    return;
+                };
                 {
                     let mut edit = edit_state_bg.borrow_mut();
                     edit.restyles += 1;
@@ -425,35 +415,28 @@ impl WindowInner {
             let (Some(win), Ok(Ok(styles))) = (weak.upgrade(), styles) else {
                 return;
             };
-            let Some((buffer, live_preview)) = win
+            let Some((path_now, buffer, live_preview)) = win
                 .state
                 .borrow()
                 .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
-                .map(|t| (t.edit_buffer.clone(), t.live_preview.clone()))
+                .map(|t| {
+                    (
+                        t.path.clone(),
+                        t.edit_buffer.clone(),
+                        t.live_preview.clone(),
+                    )
+                })
             else {
                 return;
             };
-            let (text, revision) = {
-                let edit = edit_state.borrow();
-                (edit.text.clone(), edit.revision)
-            };
-            if styles.revision != revision {
-                return;
-            }
-            if live_preview.is_preedit_active() {
-                edit_state.borrow_mut().pending_restyle_after_preedit = true;
-                return;
-            }
-            let mapper = Utf16Mapper::new(&text);
-            let mut prev_runs = std::mem::take(&mut edit_state.borrow_mut().last_applied_runs);
-            let _ = apply_source_styles_diff_timed(
+            let _ = apply_restyle_if_current(
+                &path_now,
                 &buffer,
-                &mapper,
+                &live_preview,
+                &edit_state,
+                styles.revision,
                 &styles.packed_runs,
-                &mut prev_runs,
             );
-            live_preview.set_runs(&prev_runs);
-            edit_state.borrow_mut().last_applied_runs = prev_runs;
         });
     }
 
@@ -631,6 +614,9 @@ impl WindowInner {
     }
 
     pub fn perform_toggle_task_at(&self, path: &str, caret: usize) -> bool {
+        if !is_markdown_path(path) {
+            return false;
+        }
         let (editing, editable, buffer, text) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
@@ -663,6 +649,9 @@ impl WindowInner {
         let Some(path) = self.active_tab_path() else {
             return;
         };
+        if !is_markdown_path(&path) {
+            return;
+        }
         let active_inline_blocks = {
             let st = self.state.borrow();
             st.tabs

@@ -5,7 +5,7 @@
 //! 窗口层与 `LivePreviewBlocksController` 的异步刷新与弱引用回调桥接。
 //! 拆出独立模块以保持 `window/*.rs` 简洁可读且均 <= 800 行。
 
-use crate::core::is_mmd_path;
+use crate::core::is_markdown_path;
 use crate::editor::live_preview_blocks::{
     LiveBlockHostCallbacks, PrepareEditBlocksRequest, PreparedEditBlocksPayload, accent_rgba_bits,
     extract_edit_blocks_from_reading, prepare_edit_blocks_bg,
@@ -110,7 +110,7 @@ pub fn make_live_block_host_callbacks(
 
 /// 编辑期间按指定防抖时长（推荐 380ms）调度后台块级实时预览增量刷新。
 pub fn schedule_edit_blocks_refresh(win: &Rc<WindowInner>, path: &str, delay_ms: u64) {
-    if is_mmd_path(path) {
+    if !is_markdown_path(path) {
         return;
     }
     let Some((tab_id, vault_open_gen, session, edit_state, generation)) = ({
@@ -186,7 +186,7 @@ pub fn extract_edit_preview_from_reading(
 
 /// 立即在后台线程准备当前编辑态块级数据与行内公式，并受 `(tab_id, vault_open_gen, revision, dark, width_bucket)` 世代校验保护。
 pub fn refresh_edit_blocks_now(win: &Rc<WindowInner>, path: &str) {
-    if is_mmd_path(path) {
+    if !is_markdown_path(path) {
         return;
     }
     let Some((
