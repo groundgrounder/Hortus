@@ -1,5 +1,5 @@
 <h1>Hortus</h1>
-<p><strong><a href="README.md">English</a></strong></p>
+<p><strong><a href="https://groundgrounder.github.io/Hortus/?lang=zh">主页</a></strong> · <strong><a href="README.md">English</a></strong></p>
 
 Hortus 是一款 Markdown 笔记应用，支持阅读、编辑、Mermaid 图表和 AI Agent 协作，支持 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS** 。四端共用一套 Rust 内核，不用 WebView。
 

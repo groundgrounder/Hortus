@@ -1,5 +1,5 @@
 <h1>Hortus</h1>
-<p><strong><a href="README.zh-CN.md">简体中文</a></strong></p>
+<p><strong><a href="https://groundgrounder.github.io/Hortus/">Website</a></strong> · <strong><a href="README.zh-CN.md">简体中文</a></strong></p>
 
 Hortus is a Markdown app for reading, editing, Mermaid diagrams, and working with AI agents on **macOS 26.0+**, **Linux (GTK4)**, **Android**, and **iOS**. All four clients share one Rust core without a WebView.
 
