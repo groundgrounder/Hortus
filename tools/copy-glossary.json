@@ -1,0 +1,69 @@
+{
+  "version": "1.0.0",
+  "product": "Hortus",
+  "scope": "Single source of truth for Hortus UI copy and external product documentation (shared across dev, business, and media).",
+  "preferred": {
+    "文件夹": ["笔记库", "知识库"],
+    "Agent": ["智能体", "[agent]"],
+    "设置": ["偏好设置"],
+    "草稿": ["恢复稿"],
+    "恢复": ["回滚"],
+    "新建笔记": ["新笔记"],
+    "筛选": ["过滤"]
+  },
+  "forbidden": [
+    "安全快照",
+    "无损",
+    "零污染",
+    "严格隔离",
+    "绝不丢失",
+    "零延迟",
+    "温润",
+    "精印",
+    "呼吸感",
+    "开箱",
+    "全景",
+    "一键",
+    "元数据",
+    "普通文件",
+    "明确选择覆盖",
+    "独立磁盘挂载根",
+    "多父节点关系",
+    "知识导航",
+    "全景网格",
+    "shell 拆分",
+    "IDE",
+    "Preferences"
+  ],
+  "single_point_label_patterns": ["与", "和", "及", " / "],
+  "single_point_key_suffixes": [
+    "Title",
+    "Header",
+    "Section",
+    "Label",
+    "Tab",
+    "Menu",
+    "Btn",
+    "Action",
+    "Rail"
+  ],
+  "single_point_allowlist": {
+    "MenuFindReplace": "Lexicalized compound without conjunction",
+    "SearchReplace": "Lexicalized compound without conjunction"
+  },
+  "diagnostic_scope_prefixes": ["diag", "selfCheck", "engine"],
+  "diagnostic_terms": ["Mermaid", "KaTeX", "RaTeX", "Rust", "SHA-256", "px", "ms"],
+  "platform_exceptions": {
+    "macos": ["废纸篓", "好"],
+    "linux": ["回收站", "确定"]
+  },
+  "forbidden_directions": [
+    "右上角",
+    "左上角",
+    "右下角",
+    "左下角",
+    "左侧打开",
+    "右侧分屏"
+  ],
+  "key_allowlists": {}
+}

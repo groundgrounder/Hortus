@@ -22,21 +22,21 @@
       } catch (_) {}
     })();
   </script>
-  <title>Hortus — Markdown app for reading, editing, diagrams, and AI agents</title>
-  <meta name="description" content="Hortus is a Markdown app for reading, editing, 22 Mermaid diagram types, and working with AI agents on macOS, Linux, Android, and iOS. One Rust core, no WebView.">
+  <title>Hortus: Native Markdown app</title>
+  <meta name="description" content="Hortus is an offline Markdown app for reading, editing, 22 Mermaid diagram types, and AI Agent terminal workflows on macOS, Linux, Android, and iOS. One Rust core, no WebView.">
   <link rel="icon" type="image/svg+xml" href="assets/hortus-icon.svg">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Hortus">
-  <meta property="og:title" content="Hortus — Markdown app for reading, editing, diagrams, and AI agents">
-  <meta property="og:description" content="One Rust core, no WebView. Reading, in-place editing, 22 Mermaid diagram types, RaTeX math, built-in terminal, and full-vault snapshots on macOS, Linux, Android, and iOS.">
+  <meta property="og:title" content="Hortus: Native Markdown app">
+  <meta property="og:description" content="One Rust core, no WebView. Reading, in-place editing, 22 Mermaid diagram types, RaTeX math, built-in terminal, and folder snapshots on macOS, Linux, Android, and iOS.">
   <meta property="og:url" content="https://groundgrounder.github.io/Hortus/">
   <meta property="og:image" content="https://groundgrounder.github.io/Hortus/assets/og-preview.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Hortus — Markdown app for reading, editing, diagrams, and AI agents">
-  <meta name="twitter:description" content="Markdown app for reading, editing, 22 Mermaid diagram types, and AI agent workflows on macOS, Linux, Android, and iOS. One Rust core, no WebView.">
+  <meta name="twitter:title" content="Hortus: Native Markdown app">
+  <meta name="twitter:description" content="Offline Markdown app for reading, editing, 22 Mermaid diagram types, and AI Agent workflows on macOS, Linux, Android, and iOS. One Rust core, no WebView.">
   <meta name="twitter:image" content="https://groundgrounder.github.io/Hortus/assets/og-preview.png">
 
   <link rel="stylesheet" href="styles.css">
@@ -93,8 +93,8 @@
       <div class="container">
         <div class="hero-copy">
           <p class="hero-badge" data-i18n="hero_badge">One Rust Core · No WebView · 4 Platforms</p>
-          <h1 class="hero-title" id="main-heading" tabindex="-1" data-i18n="hero_title">Markdown for reading, editing, diagrams, and AI agents.</h1>
-          <p class="hero-subtitle" data-i18n="hero_subtitle">One Rust core across macOS, Linux, Android, and iOS without a WebView—with 22 Mermaid diagram types, a built-in terminal, and full-vault snapshots.</p>
+          <h1 class="hero-title" id="main-heading" tabindex="-1" data-i18n="hero_title">Native offline Markdown app</h1>
+          <p class="hero-subtitle" data-i18n="hero_subtitle">One Rust core across macOS, Linux, Android, and iOS without a WebView, combining reading, editing, 22 Mermaid diagram types, a built-in terminal, and folder snapshots.</p>
           <div class="hero-actions">
             <a class="btn btn-primary" id="hero-download-btn" href="#download" data-i18n="hero_cta_download">Download Hortus</a>
             <a class="btn btn-secondary" href="https://github.com/groundgrounder/Hortus" target="_blank" rel="noopener noreferrer" data-i18n="hero_cta_github">View on GitHub</a>
@@ -130,9 +130,9 @@
     <section class="section section-subtle" id="features">
       <div class="container">
         <div class="section-header">
-          <p class="section-eyebrow" data-i18n="why_eyebrow">Why Hortus</p>
-          <h2 class="section-title" data-i18n="why_title">Reading, editing, diagrams, and agents in one app.</h2>
-          <p class="section-lead" data-i18n="why_lead">Many Markdown apps bundle a browser engine, shrink large Mermaid diagrams until the text is hard to read, and leave AI agent workflows to external terminals and manual Git commits. Hortus puts them in one app backed by a single Rust core.</p>
+          <p class="section-eyebrow" data-i18n="why_eyebrow">Comparison</p>
+          <h2 class="section-title" data-i18n="why_title">One native workspace</h2>
+          <p class="section-lead" data-i18n="why_lead">Typical web or Electron note apps bundle a browser engine, shrink large Mermaid diagrams until labels become hard to read, and leave AI Agent workflows to external terminals and manual Git commits. Hortus puts them in one app backed by a single Rust core.</p>
         </div>
 
         <div class="pillars-grid">
@@ -140,7 +140,7 @@
             <div class="pillar-icon" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
             </div>
-            <h3 data-i18n="pillar1_title">Reading &amp; in-place editing</h3>
+            <h3 data-i18n="pillar1_title">Live Preview editing</h3>
             <p data-i18n="pillar1_body">Notes open in a centered column. Double-click or press ⌘E / Ctrl+E for Live Preview without shifting the page, edit code blocks and tables in place, or press ⌘/ / Ctrl+/ for Source Mode.</p>
           </article>
 
@@ -148,52 +148,52 @@
             <div class="pillar-icon" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             </div>
-            <h3 data-i18n="pillar2_title">Notes folder &amp; companion files</h3>
-            <p data-i18n="pillar2_body">Your folder holds only your files—settings live in ~/.config/hortus. Beyond .md and .mmd, desktop apps open and edit companion .yaml, .toml, .json, .txt, .csv, and .tsv files.</p>
+            <h3 data-i18n="pillar2_title">Companion plain-text files</h3>
+            <p data-i18n="pillar2_body">Your folder holds only user files while settings live in ~/.config/hortus. Beyond .md and .mmd, desktop apps open and edit companion .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files.</p>
           </article>
 
           <article class="pillar-card">
             <div class="pillar-icon" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3m6-3v3M9 20v3m6-3v3M20 9h3m-3 5h3M1 9h3m-3 5h3"/></svg>
             </div>
-            <h3 data-i18n="pillar3_title">One Rust core, no WebView</h3>
-            <p data-i18n="pillar3_body">Parsing, full-text search, link indexing, 22 Mermaid layouts, RaTeX math, and snapshots run in one Rust core. AppKit, GTK4, Jetpack Compose, and SwiftUI draw directly without a browser engine.</p>
+            <h3 data-i18n="pillar3_title">Single Rust core</h3>
+            <p data-i18n="pillar3_body">Parsing, full-text search, link indexing, 22 Mermaid layouts, RaTeX math, and snapshots run in one Rust core. AppKit, GTK4, Jetpack Compose, and SwiftUI draw directly without a WebView.</p>
           </article>
 
           <article class="pillar-card">
             <div class="pillar-icon" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.6 7.5 10.7 15.2M15.4 7.5 13.3 15.2M9 6h6"/></svg>
             </div>
-            <h3 data-i18n="pillar4_title">Knowledge graph &amp; embeds</h3>
+            <h3 data-i18n="pillar4_title">Knowledge graph</h3>
             <p data-i18n="pillar4_body">Follow [[wikilinks]] with heading anchors, render note and standalone .mmd embeds inline, track active headings in Outline, filter hierarchical #tags and backlinks, and run live full-text search.</p>
           </article>
         </div>
 
         <div class="compare-table-wrap">
           <table class="compare-table">
-            <caption data-i18n="cmp_caption">How Hortus compares with typical web-based note apps</caption>
+            <caption data-i18n="cmp_caption">How Hortus compares with typical web or Electron note apps</caption>
             <thead>
               <tr>
-                <th scope="col" data-i18n="cmp_col_aspect">Workflow</th>
-                <th scope="col" data-i18n="cmp_col_typical">Typical web / Electron note app</th>
+                <th scope="col" data-i18n="cmp_col_aspect">Dimension</th>
+                <th scope="col" data-i18n="cmp_col_typical">Typical web or Electron note app</th>
                 <th scope="col">Hortus</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <th scope="row" data-i18n="cmp_row1_k">Reading &amp; editing</th>
-                <td data-i18n="cmp_row1_a">Editor-only or browser-rendered preview</td>
-                <td data-i18n="cmp_row1_b">Centered reading view by default; double-click or press ⌘E / Ctrl+E for Live Preview, code and table editing, or ⌘/ / Ctrl+/ for Source Mode</td>
+                <th scope="row" data-i18n="cmp_row1_k">Editing model</th>
+                <td data-i18n="cmp_row1_a">Plain editor or browser preview</td>
+                <td data-i18n="cmp_row1_b">Centered reading view by default; double-click or press ⌘E / Ctrl+E for Live Preview, code block, and table editing, or ⌘/ / Ctrl+/ for Source Mode</td>
               </tr>
               <tr>
-                <th scope="row" data-i18n="cmp_row2_k">Running an agent</th>
-                <td data-i18n="cmp_row2_a">External window or plugin</td>
-                <td data-i18n="cmp_row2_b">Built-in terminal tabs at the vault root, multi-profile launch, bundled hortus CLI, and read-only MCP</td>
+                <th scope="row" data-i18n="cmp_row2_k">Agent workflows</th>
+                <td data-i18n="cmp_row2_a">External terminal or plugin</td>
+                <td data-i18n="cmp_row2_b">Built-in terminal at the folder root, multi-profile launch, bundled hortus CLI, and read-only MCP</td>
               </tr>
               <tr>
-                <th scope="row" data-i18n="cmp_row3_k">Safety net</th>
+                <th scope="row" data-i18n="cmp_row3_k">Change recovery</th>
                 <td data-i18n="cmp_row3_a">Manual Git commits</td>
-                <td data-i18n="cmp_row3_b">Full-vault snapshot before launch; review diffs and roll back by hunk, file, or session</td>
+                <td data-i18n="cmp_row3_b">Folder snapshot before launch; restore by block, file, or session after digest verification</td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="cmp_row4_k">Large Mermaid diagrams</th>
@@ -201,9 +201,9 @@
                 <td data-i18n="cmp_row4_b">22 Mermaid diagram types laid out in Rust; large trees wrap into columns at body text size</td>
               </tr>
               <tr>
-                <th scope="row" data-i18n="cmp_row5_k">Notes folder</th>
+                <th scope="row" data-i18n="cmp_row5_k">Folder boundary</th>
                 <td data-i18n="cmp_row5_a">Mixed with app state</td>
-                <td data-i18n="cmp_row5_b">Holds only your files; settings live in ~/.config/hortus</td>
+                <td data-i18n="cmp_row5_b">Holds only user files; settings live in ~/.config/hortus</td>
               </tr>
             </tbody>
           </table>
@@ -216,7 +216,7 @@
       <div class="container">
         <div class="section-header">
           <p class="section-eyebrow" data-i18n="mermaid_eyebrow">Mermaid Diagrams</p>
-          <h2 class="section-title" data-i18n="mermaid_title">22 Mermaid diagram types, laid out in Rust.</h2>
+          <h2 class="section-title" data-i18n="mermaid_title">22 Mermaid diagram types laid out in Rust</h2>
           <p class="section-lead" data-i18n="mermaid_lead">All four apps and the CLI share one layout engine. Mindmaps and tree-shaped flowcharts wrap into columns at body text size instead of shrinking into unreadable strips.</p>
         </div>
 
@@ -355,7 +355,7 @@
 
           <div class="catalog-group">
             <div class="catalog-group-head">
-              <h4 data-i18n="cat_system">Architecture &amp; Spec</h4>
+              <h4 data-i18n="cat_system">System</h4>
               <span class="count-badge">4</span>
             </div>
             <ul class="type-tags" role="list">
@@ -376,37 +376,37 @@
       <div class="container">
         <div class="section-header">
           <p class="section-eyebrow" data-i18n="agent_eyebrow">AI Agent Workflows</p>
-          <h2 class="section-title" data-i18n="agent_title">Built-in terminal with snapshot rollback.</h2>
-          <p class="section-lead" data-i18n="agent_lead">Run terminal AI agents directly at your vault root. Hortus snapshots the folder before launch so every edit can be inspected and reversed.</p>
+          <h2 class="section-title" data-i18n="agent_title">Built-in terminal with snapshot restore</h2>
+          <p class="section-lead" data-i18n="agent_lead">Run terminal AI Agents directly at your folder root. Hortus snapshots the folder before launch so every change can be inspected and restored.</p>
         </div>
 
         <div class="steps-grid">
           <article class="step-card">
             <span class="step-num">01</span>
-            <h3 data-i18n="step1_title">Built-in terminal &amp; agent profiles</h3>
-            <p data-i18n="step1_body">Press ⌃` / Ctrl+` to open a terminal at the vault root with HORTUS_VAULT set and bundled hortus in PATH. Manage named profiles or run a custom command.</p>
+            <h3 data-i18n="step1_title">Built-in terminal</h3>
+            <p data-i18n="step1_body">Press ⌃` / Ctrl+` to open a terminal at the folder root with HORTUS_VAULT set and bundled hortus in PATH. Manage named profiles or run a custom command.</p>
           </article>
 
           <article class="step-card">
             <span class="step-num">02</span>
-            <h3 data-i18n="step2_title">Full-vault snapshot before launch</h3>
-            <p data-i18n="step2_body">Before an agent starts, Hortus takes a copy-on-write snapshot (APFS / reflink) outside your notes folder. If snapshotting fails, the agent does not launch.</p>
+            <h3 data-i18n="step2_title">Folder snapshot</h3>
+            <p data-i18n="step2_body">Before an Agent starts, Hortus takes a copy-on-write snapshot (APFS or reflink) inside the app data directory. If snapshotting fails, Hortus refuses to launch the Agent.</p>
           </article>
 
           <article class="step-card">
             <span class="step-num">03</span>
-            <h3 data-i18n="step3_title">Diff review &amp; hunk rollback</h3>
-            <p data-i18n="step3_body">External edits refresh open notes in place. Inspect line-level diffs in Changes and roll back a hunk, file, or full session with digest checks.</p>
+            <h3 data-i18n="step3_title">Change restore</h3>
+            <p data-i18n="step3_body">External edits refresh open notes in place. Inspect line-level changes in Changes and restore a block, file, or full session after digest verification.</p>
           </article>
         </div>
 
         <div class="agent-media-grid">
           <figure class="agent-shot-figure">
             <div class="product-frame">
-              <img class="theme-light-only" src="assets/changes-review-light.webp" alt="Hortus Changes panel in light appearance showing line-level additions and removals with Revert Hunk, Revert File, and Roll Back All controls" width="1600" height="1018" loading="lazy" decoding="async" data-i18n-alt="alt_changes_light">
-              <img class="theme-dark-only" src="assets/changes-review-dark.webp" alt="Hortus Changes panel in dark appearance showing line-level additions and removals with Revert Hunk, Revert File, and Roll Back All controls" width="1600" height="1018" loading="lazy" decoding="async" data-i18n-alt="alt_changes_dark">
+              <img class="theme-light-only" src="assets/changes-review-light.webp" alt="Hortus Changes panel in light appearance showing line-level additions and removals with block, file, and session restore controls" width="1600" height="1018" loading="lazy" decoding="async" data-i18n-alt="alt_changes_light">
+              <img class="theme-dark-only" src="assets/changes-review-dark.webp" alt="Hortus Changes panel in dark appearance showing line-level additions and removals with block, file, and session restore controls" width="1600" height="1018" loading="lazy" decoding="async" data-i18n-alt="alt_changes_dark">
             </div>
-            <figcaption data-i18n="changes_caption">Changes panel beside the rendered note—each hunk can be reverted on its own.</figcaption>
+            <figcaption data-i18n="changes_caption">Inspect session changes beside the rendered note and restore any block individually.</figcaption>
           </figure>
 
           <div class="code-card">
@@ -452,16 +452,16 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
     <section class="section" id="download">
       <div class="container">
         <div class="section-header">
-          <p class="section-eyebrow" data-i18n="dl_eyebrow">Performance &amp; Download</p>
-          <h2 class="section-title" data-i18n="dl_title">Four platforms, one Rust core.</h2>
-          <p class="section-lead" data-i18n="dl_lead">Distributed via GitHub Releases and Nix flake—no bundled browser engine, no telemetry, no sync daemon.</p>
+          <p class="section-eyebrow" data-i18n="dl_eyebrow">Download</p>
+          <h2 class="section-title" data-i18n="dl_title">Four native platforms</h2>
+          <p class="section-lead" data-i18n="dl_lead">Distributed via GitHub Releases and Nix flake, with no browser engine, no telemetry, and no background sync daemon.</p>
         </div>
 
         <!-- Verified 1.0.0 Benchmarks -->
         <div class="benchmarks-box">
           <div class="benchmarks-head">
-            <h3 data-i18n="bench_title">Measured footprint &amp; startup</h3>
-            <p class="benchmarks-note" data-i18n="bench_note">Measured on Hortus 1.0.0 · CC0 demo vault · 5-run medians</p>
+            <h3 data-i18n="bench_title">Measured performance</h3>
+            <p class="benchmarks-note" data-i18n="bench_note">Measured on Hortus 1.0.0 · CC0 demo folder · 5-run medians (1 MB = 1,000,000 bytes)</p>
           </div>
 
           <div class="benchmarks-split">
@@ -470,11 +470,11 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
               <dl class="bench-metrics">
                 <div class="bench-metric">
                   <dt data-i18n="bench_mac_size">Installed (incl. CLI)</dt>
-                  <dd>22.1 MiB</dd>
+                  <dd>23.2 MB</dd>
                 </div>
                 <div class="bench-metric">
                   <dt data-i18n="bench_mac_ram">RAM (81-node map)</dt>
-                  <dd>~137 MiB</dd>
+                  <dd>~144 MB</dd>
                 </div>
                 <div class="bench-metric">
                   <dt data-i18n="bench_mac_proc">Processes</dt>
@@ -488,7 +488,7 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
               <dl class="bench-metrics">
                 <div class="bench-metric">
                   <dt data-i18n="bench_linux_size">ELF (GUI + CLI)</dt>
-                  <dd>20.0 MiB</dd>
+                  <dd>20.9 MB</dd>
                 </div>
                 <div class="bench-metric">
                   <dt data-i18n="bench_linux_cold">Cold launch</dt>
@@ -513,7 +513,7 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
             <span data-i18n="dl_latest_label">Latest release</span>
             <span class="release-version" id="release-version">v1.2.0</span>
           </div>
-          <a id="all-releases-link" href="https://github.com/groundgrounder/Hortus/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="dl_all_releases">All release assets &amp; SHA-256 digests →</a>
+          <a id="all-releases-link" href="https://github.com/groundgrounder/Hortus/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="dl_all_releases">All release assets (with SHA-256 digests) →</a>
         </div>
 
         <div class="platforms-grid">
@@ -581,14 +581,14 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
             </div>
           </article>
 
-          <!-- iOS / iPadOS -->
+          <!-- iOS -->
           <article class="platform-card" data-platform="ios">
             <div class="platform-top">
-              <h3>iOS / iPadOS</h3>
+              <h3>iOS</h3>
               <span class="rec-tag" data-i18n="rec_badge">Recommended</span>
             </div>
-            <p class="platform-req" data-i18n="ios_req">iOS 18.0+ · arm64</p>
-            <p class="platform-desc" data-i18n="ios_desc">SwiftUI with Core Text and Core Graphics for local reading, editing, embeds, LaTeX math, and SVG export.</p>
+            <p class="platform-req" data-i18n="ios_req">iOS / iPadOS 18.0+ · arm64</p>
+            <p class="platform-desc" data-i18n="ios_desc">SwiftUI with Core Text and Core Graphics on iPhone and iPad for local reading, editing, embeds, LaTeX math, and SVG export.</p>
             <div class="platform-links">
               <a class="btn btn-primary btn-sm" id="dl-ios-ipa" href="https://github.com/groundgrounder/Hortus/releases/download/v1.2.0/Hortus-1.2.0-ios-arm64-unsigned.ipa" data-i18n="ios_btn">Download .ipa</a>
             </div>
@@ -608,7 +608,7 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
         <img class="brand-icon" src="assets/hortus-icon.svg" alt="" width="24" height="24" loading="lazy">
         <div>
           <strong>Hortus</strong>
-          <p data-i18n="footer_tagline">Markdown app for reading, editing, diagrams, and AI agents. One Rust core, no WebView.</p>
+          <p data-i18n="footer_tagline">Offline cross-platform Markdown app. One Rust core, no WebView.</p>
         </div>
       </div>
 
