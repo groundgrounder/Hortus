@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Unit tests (positive and negative cases) for tools/check-ui-copy.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CHECKER_PATH = REPO_ROOT / "tools/check-ui-copy.py"
+GLOSSARY_PATH = REPO_ROOT / "tools/copy-glossary.json"
+
+
+def load_checker():
+    spec = importlib.util.spec_from_file_location("check_ui_copy", CHECKER_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+CHECKER = load_checker()
+
+
+def write_clean_fixture(root: Path) -> Path:
+    glossary = json.loads(GLOSSARY_PATH.read_text(encoding="utf-8"))
+    (root / "tools").mkdir(parents=True, exist_ok=True)
+    glossary_file = root / "tools/copy-glossary.json"
+    glossary_file.write_text(
+        json.dumps(glossary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    # macOS
+    (root / "apps/macos/Sources/Hortus").mkdir(parents=True, exist_ok=True)
+    xcstrings = {
+        "sourceLanguage": "en",
+        "version": "1.0",
+        "strings": {
+            "New Note": {
+                "localizations": {
+                    "en": {"stringUnit": {"state": "translated", "value": "New Note"}},
+                    "zh-Hans": {"stringUnit": {"state": "translated", "value": "新建笔记"}},
+                }
+            },
+            "Refresh Note": {
+                "localizations": {
+                    "en": {"stringUnit": {"state": "translated", "value": "Refresh Note"}},
+                    "zh-Hans": {"stringUnit": {"state": "translated", "value": "刷新笔记"}},
+                }
+            },
+            "No difference": {
+                "localizations": {
+                    "en": {"stringUnit": {"state": "translated", "value": "No difference"}},
+                    "zh-Hans": {"stringUnit": {"state": "translated", "value": "没有差异"}},
+                }
+            },
+            "Open %@": {
+                "localizations": {
+                    "en": {"stringUnit": {"state": "translated", "value": "Open %@"}},
+                    "zh-Hans": {"stringUnit": {"state": "translated", "value": "打开「%@」"}},
+                }
+            },
+            "Find Replace": {
+                "localizations": {
+                    "en": {"stringUnit": {"state": "translated", "value": "Find Replace"}},
+                    "zh-Hans": {"stringUnit": {"state": "translated", "value": "查找替换"}},
+                }
+            },
+        },
+    }
+    (root / "apps/macos/Localizable.xcstrings").write_text(
+        json.dumps(xcstrings, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (root / "apps/macos/Sources/Hortus/App.swift").write_text(
+        """
+import SwiftUI
+// 中文注释应被忽略
+struct DemoApp {
+    func build() {
+        _ = L10n.string("New Note")
+        _ = L10n.string("Refresh Note")
+        _ = L10n.string("No difference")
+        _ = L10n.string("Open %@", "a.md")
+        _ = L10n.string("Find Replace")
+        assert(true, "调试断言中文应被忽略")
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    # Linux
+    (root / "apps/linux/src").mkdir(parents=True, exist_ok=True)
+    (root / "apps/linux/src/i18n.rs").write_text(
+        """
+pub enum Key {
+    MenuSaveNote,
+    SettingsPageAppearance,
+    #[cfg(feature = "automation")]
+    CliUsageAutoSuffix,
+}
+
+fn pair(key: Key) -> (&'static str, &'static str) {
+    match key {
+        Key::MenuSaveNote => ("Save Note", "保存笔记"),
+        Key::SettingsPageAppearance => ("Appearance", "外观"),
+        #[cfg(feature = "automation")]
+        Key::CliUsageAutoSuffix => ("auto", "自动化 --vault"),
+    }
+}
+
+pub fn localize_core_error_for() {}
+""",
+        encoding="utf-8",
+    )
+    (root / "apps/linux/src/main.rs").write_text(
+        """
+// 生产注释中的中文不报错
+fn main() {
+    let _ = Key::MenuSaveNote;
+    let _ = Key::SettingsPageAppearance;
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sample() {
+        let _ = "测试中的中文不报错";
+    }
+}
+""",
+        encoding="utf-8",
+    )
+
+    # Android
+    (root / "apps/android/app/src/main/res/values").mkdir(parents=True, exist_ok=True)
+    (root / "apps/android/app/src/main/res/values-zh-rCN").mkdir(parents=True, exist_ok=True)
+    (root / "apps/android/app/src/main/java/demo").mkdir(parents=True, exist_ok=True)
+    (root / "apps/android/app/src/main/res/values/strings.xml").write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="knowledge_empty_outline">No headings</string>
+    <string name="check_atomic_save">Atomic save</string>
+    <string name="font_difference">%1$.2f px max</string>
+</resources>
+""",
+        encoding="utf-8",
+    )
+    (root / "apps/android/app/src/main/res/values-zh-rCN/strings.xml").write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="knowledge_empty_outline">暂无标题</string>
+    <string name="check_atomic_save">原子保存</string>
+    <string name="font_difference">最大 %1$.2f px</string>
+</resources>
+""",
+        encoding="utf-8",
+    )
+    (root / "apps/android/app/src/main/java/demo/Screen.kt").write_text(
+        """
+// 注释中文忽略
+val a = R.string.knowledge_empty_outline
+val b = R.string.check_atomic_save
+val c = R.string.font_difference
+""",
+        encoding="utf-8",
+    )
+
+    # iOS
+    (root / "apps/ios/Hortus").mkdir(parents=True, exist_ok=True)
+    (root / "apps/ios/Hortus/IOSView.swift").write_text(
+        """
+import SwiftUI
+// 注释中文忽略
+let label = L10n.string("New Note")
+""",
+        encoding="utf-8",
+    )
+    return glossary_file
+
+
+class TestUICopyCheck(unittest.TestCase):
+    def test_clean_fixture_passes_zero_violations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+            report = CHECKER.run_check(root, glossary)
+            self.assertTrue(report["passed"], report["violations"])
+            self.assertEqual(report["total_violations"], 0)
+            self.assertEqual(
+                report["platforms"]["linux"]["excluded_automation_keys"],
+                ["CliUsageAutoSuffix"],
+            )
+
+    def test_negative_1_glossary_forbidden_and_diagnostic_leak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+            xc_path = root / "apps/macos/Localizable.xcstrings"
+            data = json.loads(xc_path.read_text(encoding="utf-8"))
+            data["strings"]["New Note"]["localizations"]["zh-Hans"]["stringUnit"]["value"] = "回滚安全快照元数据"
+            data["strings"]["Open %@"]["localizations"]["zh-Hans"]["stringUnit"]["value"] = "打开 %@，最大 12 px"
+            xc_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+            report = CHECKER.run_check(root, glossary)
+            self.assertFalse(report["passed"])
+            rules = {(v["category"], v["rule"], v["key"]) for v in report["violations"]}
+            self.assertIn(("glossary_and_forbidden", "preferred_term", "New Note"), rules)
+            self.assertIn(("glossary_and_forbidden", "forbidden_term", "New Note"), rules)
+            self.assertIn(("glossary_and_forbidden", "diagnostic_term_leak", "Open %@"), rules)
+
+    def test_negative_2_single_point_compound_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+            i18n = root / "apps/linux/src/i18n.rs"
+            text = i18n.read_text(encoding="utf-8").replace(
+                'Key::SettingsPageAppearance => ("Appearance", "外观"),',
+                'Key::SettingsPageAppearance => ("Reading & Typography", "外观与阅读"),',
+            )
+            i18n.write_text(text, encoding="utf-8")
+
+            report = CHECKER.run_check(root, glossary)
+            self.assertFalse(report["passed"])
+            cats = [v for v in report["violations"] if v["category"] == "single_point_labels"]
+            self.assertGreaterEqual(len(cats), 2)
+
+    def test_negative_3_punctuation_units_spacing_and_placeholders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+            # macOS: curly quotes + placeholder mismatch + 磅 + missing CJK-Latin space
+            xc_path = root / "apps/macos/Localizable.xcstrings"
+            data = json.loads(xc_path.read_text(encoding="utf-8"))
+            data["strings"]["Open %@"]["localizations"]["zh-Hans"]["stringUnit"]["value"] = "打开“%d”文件12磅……"
+            xc_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+            # Android: empty state trailing period + MiB
+            zh_xml = root / "apps/android/app/src/main/res/values-zh-rCN/strings.xml"
+            zh_xml.write_text(
+                zh_xml.read_text(encoding="utf-8").replace(
+                    "<string name=\"knowledge_empty_outline\">暂无标题</string>",
+                    "<string name=\"knowledge_empty_outline\">暂无标题，超过 4 MiB。</string>",
+                ),
+                encoding="utf-8",
+            )
+
+            report = CHECKER.run_check(root, glossary)
+            self.assertFalse(report["passed"])
+            rules = {v["rule"] for v in report["violations"] if v["category"] == "punctuation_units_placeholders"}
+            self.assertIn("chinese_curly_quote", rules)
+            self.assertIn("bad_ellipsis", rules)
+            self.assertIn("forbidden_unit", rules)
+            self.assertIn("placeholder_mismatch", rules)
+            self.assertIn("cjk_latin_spacing", rules)
+            self.assertIn("trailing_period", rules)
+
+    def test_negative_4_layout_directions_and_menu_shortcuts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+            i18n = root / "apps/linux/src/i18n.rs"
+            text = i18n.read_text(encoding="utf-8").replace(
+                'Key::MenuSaveNote => ("Save Note", "保存笔记"),',
+                'Key::MenuSaveNote => ("Save Note (Ctrl+S)", "在右上角保存 (Ctrl+S)"),',
+            )
+            i18n.write_text(text, encoding="utf-8")
+
+            report = CHECKER.run_check(root, glossary)
+            self.assertFalse(report["passed"])
+            rules = {v["rule"] for v in report["violations"] if v["category"] == "layout_and_shortcuts"}
+            self.assertIn("forbidden_direction", rules)
+            self.assertIn("menu_handwritten_shortcut", rules)
+
+    def test_negative_5_dead_keys_missing_ios_key_and_hardcoded_cn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = write_clean_fixture(root)
+            # Dead key in macOS
+            xc_path = root / "apps/macos/Localizable.xcstrings"
+            data = json.loads(xc_path.read_text(encoding="utf-8"))
+            data["strings"]["Orphan Key"] = {
+                "localizations": {
+                    "en": {"stringUnit": {"state": "translated", "value": "Orphan Key"}},
+                    "zh-Hans": {"stringUnit": {"state": "translated", "value": "孤立键"}},
+                }
+            }
+            xc_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+            # Missing key & hardcoded CN in iOS
+            ios_view = root / "apps/ios/Hortus/IOSView.swift"
+            ios_view.write_text(
+                """
+import SwiftUI
+let a = L10n.string("Missing On iOS")
+let b = Text("硬编码中文")
+""",
+                encoding="utf-8",
+            )
+
+            # Hardcoded CN in Linux prod source
+            linux_main = root / "apps/linux/src/main.rs"
+            linux_main.write_text(
+                linux_main.read_text(encoding="utf-8") + '\nfn ui() { let _ = "硬编码界面文案"; }\n',
+                encoding="utf-8",
+            )
+
+            report = CHECKER.run_check(root, glossary)
+            self.assertFalse(report["passed"])
+            rules = {v["rule"] for v in report["violations"] if v["category"] == "coverage_and_hygiene"}
+            self.assertIn("dead_l10n_key", rules)
+            self.assertIn("missing_l10n_key", rules)
+            self.assertIn("hardcoded_cn_ui_string", rules)
+
+    def test_negative_6_cli_exit_code_and_schema_empty_allowlist_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary_file = write_clean_fixture(root)
+            g = json.loads(glossary_file.read_text(encoding="utf-8"))
+            g["single_point_allowlist"]["BadEntry"] = "   "
+            glossary_file.write_text(json.dumps(g, ensure_ascii=False), encoding="utf-8")
+
+            out_dir = root / "out"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(CHECKER_PATH),
+                    "--root",
+                    str(root),
+                    "--glossary",
+                    str(glossary_file),
+                    "--output",
+                    str(out_dir),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            payload = json.loads(proc.stdout)
+            self.assertFalse(payload["passed"])
+            self.assertTrue((out_dir / "ui-copy-report.json").is_file())
+            self.assertTrue((out_dir / "summary.txt").is_file())
+            self.assertIn(
+                "schema.empty_allowlist_reason",
+                {v["rule"] for v in payload["violations"]},
+            )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

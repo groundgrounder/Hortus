@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "product": "Hortus",
   "scope": "Single source of truth for Hortus UI copy and external product documentation (shared across dev, business, and media).",
   "preferred": {
@@ -31,28 +31,94 @@
     "多父节点关系",
     "知识导航",
     "全景网格",
+    "树形结构",
     "shell 拆分",
     "IDE",
     "Preferences"
   ],
-  "single_point_label_patterns": ["与", "和", "及", " / "],
+  "ui_preferred_zh": {
+    "恢复": ["回滚", "还原"],
+    "改动": ["更改"],
+    "草稿": ["恢复稿"],
+    "新建笔记": ["新笔记"],
+    "筛选": ["过滤"],
+    "文件夹": ["笔记库", "知识库"],
+    "Agent": ["智能体", "[agent]"],
+    "设置": ["偏好设置"],
+    "pt": ["磅"],
+    "KB": ["KiB"],
+    "MB": ["MiB"]
+  },
+  "ui_forbidden_zh": [
+    "shell",
+    "VTE4",
+    "diff",
+    "hunk",
+    "argv",
+    "接入",
+    "歧义",
+    "装载",
+    "内存中",
+    "Vault",
+    "vault"
+  ],
+  "ui_forbidden_en": [
+    "KiB",
+    "MiB",
+    "Vault",
+    "vault",
+    "Preferences",
+    "IDE",
+    "shell splitting",
+    "hunk",
+    "argv"
+  ],
+  "single_point_label_patterns": ["与", "和", "及", " / ", " & "],
   "single_point_key_suffixes": [
     "Title",
     "Header",
+    "Heading",
     "Section",
     "Label",
     "Tab",
     "Menu",
     "Btn",
     "Action",
-    "Rail"
+    "Rail",
+    "Page",
+    "Group",
+    "Switch",
+    "Tooltip"
   ],
   "single_point_allowlist": {
     "MenuFindReplace": "Lexicalized compound without conjunction",
-    "SearchReplace": "Lexicalized compound without conjunction"
+    "SearchReplace": "Lexicalized compound without conjunction",
+    "The recovery draft does not match this note": "Full error sentence using preposition 与 (does not match)",
+    "This change no longer matches the reviewed change": "Full error sentence using preposition 与 (no longer matches)",
+    "FocusExitTooltip": "Tooltip listing dual keyboard shortcut (Esc / Ctrl+Shift+D)",
+    "DiagramExportBtnTooltip": "Tooltip listing supported export formats (SVG / PNG / PDF)",
+    "ChangesSummaryStats": "Compact diff counter format (+N / ~N / -N)"
   },
-  "diagnostic_scope_prefixes": ["diag", "selfCheck", "engine"],
-  "diagnostic_terms": ["Mermaid", "KaTeX", "RaTeX", "Rust", "SHA-256", "px", "ms"],
+  "diagnostic_scope_prefixes": [
+    "diag",
+    "selfCheck",
+    "engine",
+    "check_",
+    "status_",
+    "font_difference",
+    "section_foundation_status",
+    "Diagnostics"
+  ],
+  "diagnostic_terms": [
+    "Mermaid",
+    "KaTeX",
+    "RaTeX",
+    "Rust",
+    "SHA-256",
+    "px",
+    "ms",
+    "原子保存"
+  ],
   "platform_exceptions": {
     "macos": ["废纸篓", "好"],
     "linux": ["回收站", "确定"]
@@ -65,5 +131,26 @@
     "左侧打开",
     "右侧分屏"
   ],
-  "key_allowlists": {}
+  "key_allowlists": {
+    "embed.file": "Dynamic media reason code emitted by hortus-document and looked up via L10n.string(reason)",
+    "embed.note": "Dynamic media reason code emitted by hortus-document and looked up via L10n.string(reason)",
+    "image.invalid_path": "Dynamic media reason code emitted by hortus-document and looked up via L10n.string(reason)",
+    "image.not_file": "Dynamic media reason code emitted by hortus-document and looked up via L10n.string(reason)",
+    "image.unsupported": "Dynamic media reason code emitted by hortus-document and looked up via L10n.string(reason)",
+    "CliMissingVaultArg": "CLI --vault flag name is preserved per design-spec section 10",
+    "CliUsageProd": "CLI --help output documents --vault flag and <px> pixel dimension per design-spec section 10",
+    "AboutThirdPartyNoticesSummary": "Third-party license notice legally requires naming Rust libraries and KaTeX fonts",
+    "FontsKatexMissing": "Font-loading diagnostic message naming required bundled KaTeX TTF files",
+    "Mermaid diagram": "VoiceOver accessibility label naming the Mermaid diagram format",
+    "Open a Markdown or Mermaid note from the file tree": "Empty-state hint naming supported Markdown and Mermaid (.mmd) formats",
+    "ToastOpenDiagramNoteFirst": "Toast hint naming the Mermaid diagram format",
+    "ToastNoMermaidDiagram": "Toast hint naming the Mermaid diagram format",
+    "DiagramUnsupported": "Diagram fallback error naming the Mermaid diagram format",
+    "DiagramUnsupportedTyped": "Diagram fallback error naming the Mermaid diagram format",
+    "DiagramSyntaxErr": "Diagram fallback error naming Mermaid syntax errors"
+  },
+  "source_hardcoded_cn_allowlist": {
+    "apps/macos/Sources/Hortus/SendToTerminal.swift": "Tested terminal PTY selection payload header format (not a UI label)",
+    "apps/macos/Sources/Hortus/ContentAesthetics.swift": "Frontmatter summary parser fallback matching localized Properties prefix"
+  }
 }
