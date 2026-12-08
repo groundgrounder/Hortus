@@ -44,6 +44,12 @@ jobs:
       - name: Test math checkers
         run: python3 -B tools/test-math-checks.py
 
+      - name: Test UI copy checker
+        run: python3 -B tools/test-ui-copy-check.py
+
+      - name: Check UI copy across platforms
+        run: python3 -B tools/check-ui-copy.py
+
   macos-and-public-tree:
     name: macOS app and public tree
     runs-on: xcode-27
