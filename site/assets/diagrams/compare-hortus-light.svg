@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="700.000" height="1058.350" viewBox="0 0 700.000 1058.350" role="img" aria-label="Mermaid tree">
+<rect x="0.000" y="0.000" width="700.000" height="1058.350" rx="14.000" fill="#d9dde2"/>
+<rect x="1.000" y="1.000" width="698.000" height="1056.350" rx="13.000" fill="#f9fafc"/>
+<path d="M 1.000 14.000 L 1.111 12.303 L 1.443 10.635 L 1.990 9.025 L 2.742 7.500 L 3.686 6.086 L 4.808 4.808 L 6.086 3.686 L 7.500 2.742 L 9.025 1.990 L 10.635 1.443 L 12.303 1.111 L 14.000 1.000 L 686.000 1.000 L 687.697 1.111 L 689.365 1.443 L 690.975 1.990 L 692.500 2.742 L 693.914 3.686 L 695.192 4.808 L 696.314 6.086 L 697.258 7.500 L 698.010 9.025 L 698.557 10.635 L 698.889 12.303 L 699.000 14.000 L 699.000 64.850 L 1.000 64.850 Z" fill="#ebf1f8" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<line x1="1.000" y1="64.850" x2="699.000" y2="64.850" stroke="#d5dae0" stroke-width="1.000"/>
+<text x="24.000" y="44.112" font-family="-apple-system, BlinkMacSystemFont" font-size="21.000" font-weight="650" fill="#14191f" xml:space="preserve" textLength="136.510" lengthAdjust="spacingAndGlyphs">Learning map</text>
+<rect x="25.250" y="91.850" width="3.000" height="15.000" rx="1.500" fill="#215d99"/>
+<text x="34.000" y="105.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#215d99" xml:space="preserve" textLength="84.611" lengthAdjust="spacingAndGlyphs">Ask better</text>
+<text x="41.500" y="137.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="139.453" lengthAdjust="spacingAndGlyphs">Frame the question</text>
+<text x="59.000" y="166.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="135.652" lengthAdjust="spacingAndGlyphs">Name the unknown</text>
+<text x="59.000" y="195.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="160.620" lengthAdjust="spacingAndGlyphs">Choose a useful scope</text>
+<line x1="44.250" y1="146.350" x2="44.250" y2="204.350" stroke="#bed2e8" stroke-width="1.500"/>
+<text x="41.500" y="226.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="128.533" lengthAdjust="spacingAndGlyphs">Make a prediction</text>
+<text x="59.000" y="255.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="145.562" lengthAdjust="spacingAndGlyphs">State an expectation</text>
+<text x="59.000" y="284.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="139.746" lengthAdjust="spacingAndGlyphs">Notice assumptions</text>
+<line x1="44.250" y1="235.350" x2="44.250" y2="293.350" stroke="#bed2e8" stroke-width="1.500"/>
+<text x="41.500" y="315.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="123.926" lengthAdjust="spacingAndGlyphs">Choose evidence</text>
+<text x="59.000" y="344.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="112.800" lengthAdjust="spacingAndGlyphs">Find one source</text>
+<text x="59.000" y="373.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="122.908" lengthAdjust="spacingAndGlyphs">Check its context</text>
+<line x1="44.250" y1="324.350" x2="44.250" y2="382.350" stroke="#bed2e8" stroke-width="1.500"/>
+<line x1="26.750" y1="117.350" x2="26.750" y2="384.350" stroke="#bed2e8" stroke-width="1.750"/>
+<rect x="25.250" y="414.850" width="3.000" height="15.000" rx="1.500" fill="#006e6b"/>
+<text x="34.000" y="428.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#006e6b" xml:space="preserve" textLength="108.370" lengthAdjust="spacingAndGlyphs">Read actively</text>
+<text x="41.500" y="460.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="137.666" lengthAdjust="spacingAndGlyphs">Preview the source</text>
+<text x="59.000" y="489.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="130.598" lengthAdjust="spacingAndGlyphs">Scan the headings</text>
+<text x="59.000" y="518.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="136.765" lengthAdjust="spacingAndGlyphs">Find the main claim</text>
+<line x1="44.250" y1="469.350" x2="44.250" y2="527.350" stroke="#b4d8d6" stroke-width="1.500"/>
+<text x="41.500" y="549.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="134.729" lengthAdjust="spacingAndGlyphs">Read with purpose</text>
+<text x="59.000" y="578.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="140.852" lengthAdjust="spacingAndGlyphs">Follow one question</text>
+<text x="59.000" y="607.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="127.324" lengthAdjust="spacingAndGlyphs">Mark one surprise</text>
+<line x1="44.250" y1="558.350" x2="44.250" y2="616.350" stroke="#b4d8d6" stroke-width="1.500"/>
+<text x="41.500" y="638.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="80.977" lengthAdjust="spacingAndGlyphs">Keep a trail</text>
+<text x="59.000" y="667.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="129.316" lengthAdjust="spacingAndGlyphs">Record the source</text>
+<text x="59.000" y="696.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="126.189" lengthAdjust="spacingAndGlyphs">Link related notes</text>
+<line x1="44.250" y1="647.350" x2="44.250" y2="705.350" stroke="#b4d8d6" stroke-width="1.500"/>
+<line x1="26.750" y1="440.350" x2="26.750" y2="707.350" stroke="#b4d8d6" stroke-width="1.750"/>
+<rect x="25.250" y="737.850" width="3.000" height="15.000" rx="1.500" fill="#574f98"/>
+<text x="34.000" y="751.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#574f98" xml:space="preserve" textLength="87.423" lengthAdjust="spacingAndGlyphs">Take notes</text>
+<text x="41.500" y="783.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="112.156" lengthAdjust="spacingAndGlyphs">Use your words</text>
+<text x="59.000" y="812.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="160.100" lengthAdjust="spacingAndGlyphs">Write a short summary</text>
+<text x="59.000" y="841.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="129.199" lengthAdjust="spacingAndGlyphs">Keep one example</text>
+<line x1="44.250" y1="792.350" x2="44.250" y2="850.350" stroke="#cdcce8" stroke-width="1.500"/>
+<text x="41.500" y="872.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="103.535" lengthAdjust="spacingAndGlyphs">Connect ideas</text>
+<text x="59.000" y="901.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="116.572" lengthAdjust="spacingAndGlyphs">Add a useful link</text>
+<text x="59.000" y="930.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="125.215" lengthAdjust="spacingAndGlyphs">Name the relation</text>
+<line x1="44.250" y1="881.350" x2="44.250" y2="939.350" stroke="#cdcce8" stroke-width="1.500"/>
+<text x="41.500" y="961.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="92.007" lengthAdjust="spacingAndGlyphs">Keep it small</text>
+<text x="59.000" y="990.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="131.968" lengthAdjust="spacingAndGlyphs">One topic per note</text>
+<text x="59.000" y="1019.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="80.259" lengthAdjust="spacingAndGlyphs">A clear title</text>
+<line x1="44.250" y1="970.350" x2="44.250" y2="1028.350" stroke="#cdcce8" stroke-width="1.500"/>
+<line x1="26.750" y1="763.350" x2="26.750" y2="1030.350" stroke="#cdcce8" stroke-width="1.750"/>
+<rect x="253.250" y="91.850" width="3.000" height="15.000" rx="1.500" fill="#824800"/>
+<text x="262.000" y="105.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#824800" xml:space="preserve" textLength="67.184" lengthAdjust="spacingAndGlyphs">Practice</text>
+<text x="269.500" y="137.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="86.946" lengthAdjust="spacingAndGlyphs">Start simply</text>
+<text x="287.000" y="166.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="153.721" lengthAdjust="spacingAndGlyphs">Try a worked example</text>
+<text x="287.000" y="195.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="124.739" lengthAdjust="spacingAndGlyphs">Change one input</text>
+<line x1="272.250" y1="146.350" x2="272.250" y2="204.350" stroke="#e1cbb6" stroke-width="1.500"/>
+<text x="269.500" y="226.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="94.841" lengthAdjust="spacingAndGlyphs">Vary the task</text>
+<text x="287.000" y="255.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="139.160" lengthAdjust="spacingAndGlyphs">Compare two cases</text>
+<text x="287.000" y="284.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="113.555" lengthAdjust="spacingAndGlyphs">Test a boundary</text>
+<line x1="272.250" y1="235.350" x2="272.250" y2="293.350" stroke="#e1cbb6" stroke-width="1.500"/>
+<text x="269.500" y="315.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="99.060" lengthAdjust="spacingAndGlyphs">Use feedback</text>
+<text x="287.000" y="344.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="115.862" lengthAdjust="spacingAndGlyphs">Check the result</text>
+<text x="287.000" y="373.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="109.387" lengthAdjust="spacingAndGlyphs">Fix one mistake</text>
+<line x1="272.250" y1="324.350" x2="272.250" y2="382.350" stroke="#e1cbb6" stroke-width="1.500"/>
+<line x1="254.750" y1="117.350" x2="254.750" y2="384.350" stroke="#e1cbb6" stroke-width="1.750"/>
+<rect x="253.250" y="414.850" width="3.000" height="15.000" rx="1.500" fill="#0a6d3b"/>
+<text x="262.000" y="428.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#0a6d3b" xml:space="preserve" textLength="49.041" lengthAdjust="spacingAndGlyphs">Recall</text>
+<text x="269.500" y="460.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="121.392" lengthAdjust="spacingAndGlyphs">Close the source</text>
+<text x="287.000" y="489.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="149.224" lengthAdjust="spacingAndGlyphs">Explain from memory</text>
+<text x="287.000" y="518.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="131.917" lengthAdjust="spacingAndGlyphs">Draw the structure</text>
+<line x1="272.250" y1="469.350" x2="272.250" y2="527.350" stroke="#bdd7c4" stroke-width="1.500"/>
+<text x="269.500" y="549.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="112.441" lengthAdjust="spacingAndGlyphs">Check the gaps</text>
+<text x="287.000" y="578.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="142.288" lengthAdjust="spacingAndGlyphs">Compare the details</text>
+<text x="287.000" y="607.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="146.602" lengthAdjust="spacingAndGlyphs">Name an uncertainty</text>
+<line x1="272.250" y1="558.350" x2="272.250" y2="616.350" stroke="#bdd7c4" stroke-width="1.500"/>
+<text x="269.500" y="638.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="85.115" lengthAdjust="spacingAndGlyphs">Return later</text>
+<text x="287.000" y="667.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="136.384" lengthAdjust="spacingAndGlyphs">Space the sessions</text>
+<text x="287.000" y="696.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="125.684" lengthAdjust="spacingAndGlyphs">Mix related topics</text>
+<line x1="272.250" y1="647.350" x2="272.250" y2="705.350" stroke="#bdd7c4" stroke-width="1.500"/>
+<line x1="254.750" y1="440.350" x2="254.750" y2="707.350" stroke="#bdd7c4" stroke-width="1.750"/>
+<rect x="253.250" y="737.850" width="3.000" height="15.000" rx="1.500" fill="#8f3b49"/>
+<text x="262.000" y="751.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#8f3b49" xml:space="preserve" textLength="131.202" lengthAdjust="spacingAndGlyphs">Build something</text>
+<text x="269.500" y="783.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="143.547" lengthAdjust="spacingAndGlyphs">Choose an outcome</text>
+<text x="287.000" y="812.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="133.301" lengthAdjust="spacingAndGlyphs">Make it observable</text>
+<text x="287.000" y="841.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="149.004" lengthAdjust="spacingAndGlyphs">Limit the first version</text>
+<line x1="272.250" y1="792.350" x2="272.250" y2="850.350" stroke="#e7c6c9" stroke-width="1.500"/>
+<text x="269.500" y="872.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="134.832" lengthAdjust="spacingAndGlyphs">Run an experiment</text>
+<text x="287.000" y="901.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="144.309" lengthAdjust="spacingAndGlyphs">Change one variable</text>
+<text x="287.000" y="930.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="115.166" lengthAdjust="spacingAndGlyphs">Keep a short log</text>
+<line x1="272.250" y1="881.350" x2="272.250" y2="939.350" stroke="#e7c6c9" stroke-width="1.500"/>
+<text x="269.500" y="961.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="140.479" lengthAdjust="spacingAndGlyphs">Finish a small piece</text>
+<text x="287.000" y="990.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="101.030" lengthAdjust="spacingAndGlyphs">Test the result</text>
+<text x="287.000" y="1019.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="148.616" lengthAdjust="spacingAndGlyphs">Save a clear example</text>
+<line x1="272.250" y1="970.350" x2="272.250" y2="1028.350" stroke="#e7c6c9" stroke-width="1.500"/>
+<line x1="254.750" y1="763.350" x2="254.750" y2="1030.350" stroke="#e7c6c9" stroke-width="1.750"/>
+<rect x="481.250" y="91.850" width="3.000" height="15.000" rx="1.500" fill="#215d99"/>
+<text x="490.000" y="105.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#215d99" xml:space="preserve" textLength="57.629" lengthAdjust="spacingAndGlyphs">Review</text>
+<text x="497.500" y="137.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="73.674" lengthAdjust="spacingAndGlyphs">Look back</text>
+<text x="515.000" y="166.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="116.836" lengthAdjust="spacingAndGlyphs">Find one change</text>
+<text x="515.000" y="195.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="152.161" lengthAdjust="spacingAndGlyphs">Notice repeated gaps</text>
+<line x1="500.250" y1="146.350" x2="500.250" y2="204.350" stroke="#bed2e8" stroke-width="1.500"/>
+<text x="497.500" y="226.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="108.376" lengthAdjust="spacingAndGlyphs">Adjust the plan</text>
+<text x="515.000" y="255.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="129.653" lengthAdjust="spacingAndGlyphs">Keep what worked</text>
+<text x="515.000" y="284.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="144.478" lengthAdjust="spacingAndGlyphs">Drop one distraction</text>
+<line x1="500.250" y1="235.350" x2="500.250" y2="293.350" stroke="#bed2e8" stroke-width="1.500"/>
+<text x="497.500" y="315.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="153.354" lengthAdjust="spacingAndGlyphs">Choose the next step</text>
+<text x="515.000" y="344.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="115.613" lengthAdjust="spacingAndGlyphs">Write one action</text>
+<text x="515.000" y="373.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="142.324" lengthAdjust="spacingAndGlyphs">Set a stopping point</text>
+<line x1="500.250" y1="324.350" x2="500.250" y2="382.350" stroke="#bed2e8" stroke-width="1.500"/>
+<line x1="482.750" y1="117.350" x2="482.750" y2="384.350" stroke="#bed2e8" stroke-width="1.750"/>
+<rect x="481.250" y="414.850" width="3.000" height="15.000" rx="1.500" fill="#006e6b"/>
+<text x="490.000" y="428.586" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#006e6b" xml:space="preserve" textLength="47.059" lengthAdjust="spacingAndGlyphs">Share</text>
+<text x="497.500" y="460.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="104.128" lengthAdjust="spacingAndGlyphs">Explain clearly</text>
+<text x="515.000" y="489.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="160.320" lengthAdjust="spacingAndGlyphs">Lead with the question</text>
+<text x="515.000" y="518.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="128.840" lengthAdjust="spacingAndGlyphs">Show the example</text>
+<line x1="500.250" y1="469.350" x2="500.250" y2="527.350" stroke="#b4d8d6" stroke-width="1.500"/>
+<text x="497.500" y="549.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="110.632" lengthAdjust="spacingAndGlyphs">Invite feedback</text>
+<text x="515.000" y="578.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="159.639" lengthAdjust="spacingAndGlyphs">Ask a precise question</text>
+<text x="515.000" y="607.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="140.134" lengthAdjust="spacingAndGlyphs">Listen for confusion</text>
+<line x1="500.250" y1="558.350" x2="500.250" y2="616.350" stroke="#b4d8d6" stroke-width="1.500"/>
+<text x="497.500" y="638.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="500" fill="#14191f" xml:space="preserve" textLength="116.221" lengthAdjust="spacingAndGlyphs">Keep it reusable</text>
+<text x="515.000" y="667.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="113.342" lengthAdjust="spacingAndGlyphs">Link the context</text>
+<text x="515.000" y="696.519" font-family="-apple-system, BlinkMacSystemFont" font-size="15.000" font-weight="400" fill="#3d434a" xml:space="preserve" textLength="114.419" lengthAdjust="spacingAndGlyphs">Update the note</text>
+<line x1="500.250" y1="647.350" x2="500.250" y2="705.350" stroke="#b4d8d6" stroke-width="1.500"/>
+<line x1="482.750" y1="440.350" x2="482.750" y2="707.350" stroke="#b4d8d6" stroke-width="1.750"/>
+</svg>

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820.000" height="444.000" viewBox="0 0 820.000 444.000" role="img" aria-label="Mermaid gantt chart">
+<rect x="0.000" y="0.000" width="820.000" height="444.000" rx="14.000" fill="#2c2f35"/>
+<rect x="1.000" y="1.000" width="818.000" height="442.000" rx="13.000" fill="#131519"/>
+<text x="290.319" y="41.236" font-family="-apple-system, BlinkMacSystemFont" font-size="16.500" font-weight="600" fill="#e6eaef" xml:space="preserve" textLength="239.363" lengthAdjust="spacingAndGlyphs">Weekly Research &amp; Synthesis</text>
+<rect x="24.000" y="62.000" width="772.000" height="358.000" rx="10.000" fill="#41474f"/>
+<rect x="25.000" y="63.000" width="770.000" height="356.000" rx="9.000" fill="#1d2025"/>
+<path d="M 24.650 72.000 L 24.730 70.780 L 24.969 69.580 L 25.362 68.422 L 25.903 67.325 L 26.582 66.308 L 27.389 65.389 L 28.308 64.582 L 29.325 63.903 L 30.422 63.362 L 31.580 62.969 L 32.780 62.730 L 34.000 62.650 L 786.000 62.650 L 787.220 62.730 L 788.420 62.969 L 789.578 63.362 L 790.675 63.903 L 791.692 64.582 L 792.611 65.389 L 793.418 66.308 L 794.097 67.325 L 794.638 68.422 L 795.031 69.580 L 795.270 70.780 L 795.350 72.000 L 795.350 94.000 L 24.650 94.000 Z" fill="#252a31" stroke="#000000" stroke-opacity="0.000" stroke-width="0.000"/>
+<line x1="24.650" y1="94.000" x2="795.350" y2="94.000" stroke="#353941" stroke-width="1.000"/>
+<line x1="201.220" y1="63.000" x2="201.220" y2="419.000" stroke="#353941" stroke-width="1.000"/>
+<text x="213.220" y="82.460" font-family="-apple-system, BlinkMacSystemFont" font-size="11.800" font-weight="500" fill="#8b8f97" xml:space="preserve" textLength="36.656" lengthAdjust="spacingAndGlyphs">Apr 01</text>
+<line x1="326.976" y1="94.000" x2="326.976" y2="419.000" stroke="#353941" stroke-opacity="0.480" stroke-width="0.850"/>
+<text x="307.639" y="82.460" font-family="-apple-system, BlinkMacSystemFont" font-size="11.800" font-weight="500" fill="#8b8f97" xml:space="preserve" textLength="38.673" lengthAdjust="spacingAndGlyphs">Apr 03</text>
+<line x1="440.732" y1="94.000" x2="440.732" y2="419.000" stroke="#353941" stroke-opacity="0.480" stroke-width="0.850"/>
+<text x="421.442" y="82.460" font-family="-apple-system, BlinkMacSystemFont" font-size="11.800" font-weight="500" fill="#8b8f97" xml:space="preserve" textLength="38.580" lengthAdjust="spacingAndGlyphs">Apr 05</text>
+<line x1="554.488" y1="94.000" x2="554.488" y2="419.000" stroke="#353941" stroke-opacity="0.480" stroke-width="0.850"/>
+<text x="535.621" y="82.460" font-family="-apple-system, BlinkMacSystemFont" font-size="11.800" font-weight="500" fill="#8b8f97" xml:space="preserve" textLength="37.733" lengthAdjust="spacingAndGlyphs">Apr 07</text>
+<line x1="668.244" y1="94.000" x2="668.244" y2="419.000" stroke="#353941" stroke-opacity="0.480" stroke-width="0.850"/>
+<text x="648.841" y="82.460" font-family="-apple-system, BlinkMacSystemFont" font-size="11.800" font-weight="500" fill="#8b8f97" xml:space="preserve" textLength="38.805" lengthAdjust="spacingAndGlyphs">Apr 09</text>
+<text x="755.211" y="82.460" font-family="-apple-system, BlinkMacSystemFont" font-size="11.800" font-weight="500" fill="#8b8f97" xml:space="preserve" textLength="34.789" lengthAdjust="spacingAndGlyphs">Apr 11</text>
+<rect x="25.000" y="94.000" width="770.000" height="28.000" rx="0.000" fill="#1f242b"/>
+<rect x="33.000" y="100.000" width="3.000" height="16.000" rx="1.500" fill="#86b8f1"/>
+<text x="42.000" y="112.838" font-family="-apple-system, BlinkMacSystemFont" font-size="12.800" font-weight="600" fill="#86b8f1" xml:space="preserve" textLength="50.538" lengthAdjust="spacingAndGlyphs">Capture</text>
+<line x1="25.000" y1="122.000" x2="795.000" y2="122.000" stroke="#353941" stroke-opacity="0.750" stroke-width="0.800"/>
+<line x1="25.000" y1="156.000" x2="795.000" y2="156.000" stroke="#353941" stroke-opacity="0.450" stroke-width="0.650"/>
+<text x="36.000" y="143.913" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#8b8f97" xml:space="preserve" textLength="129.867" lengthAdjust="spacingAndGlyphs">Read primary papers</text>
+<rect x="213.220" y="129.000" width="170.634" height="20.000" rx="10.000" fill="#4c535d"/>
+<rect x="214.220" y="130.000" width="168.634" height="18.000" rx="9.000" fill="#2e333a"/>
+<text x="291.193" y="143.384" font-family="-apple-system, BlinkMacSystemFont" font-size="11.600" font-weight="500" fill="#ebeff4" xml:space="preserve" textLength="14.687" lengthAdjust="spacingAndGlyphs">3d</text>
+<line x1="25.000" y1="190.000" x2="795.000" y2="190.000" stroke="#353941" stroke-opacity="0.450" stroke-width="0.650"/>
+<text x="36.000" y="177.913" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#8b8f97" xml:space="preserve" textLength="131.200" lengthAdjust="spacingAndGlyphs">Link concepts &amp; tags</text>
+<rect x="383.854" y="163.000" width="113.756" height="20.000" rx="10.000" fill="#4c535d"/>
+<rect x="384.854" y="164.000" width="111.756" height="18.000" rx="9.000" fill="#2e333a"/>
+<text x="433.521" y="177.384" font-family="-apple-system, BlinkMacSystemFont" font-size="11.600" font-weight="500" fill="#ebeff4" xml:space="preserve" textLength="14.421" lengthAdjust="spacingAndGlyphs">2d</text>
+<rect x="25.000" y="190.000" width="770.000" height="28.000" rx="0.000" fill="#1f242b"/>
+<rect x="33.000" y="196.000" width="3.000" height="16.000" rx="1.500" fill="#5ec8c4"/>
+<text x="42.000" y="208.838" font-family="-apple-system, BlinkMacSystemFont" font-size="12.800" font-weight="600" fill="#5ec8c4" xml:space="preserve" textLength="102.650" lengthAdjust="spacingAndGlyphs">Agent Synthesis</text>
+<line x1="25.000" y1="218.000" x2="795.000" y2="218.000" stroke="#353941" stroke-opacity="0.750" stroke-width="0.800"/>
+<line x1="25.000" y1="252.000" x2="795.000" y2="252.000" stroke="#353941" stroke-opacity="0.450" stroke-width="0.650"/>
+<text x="36.000" y="239.913" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="128.470" lengthAdjust="spacingAndGlyphs">Snapshot vault state</text>
+<path d="M 497.610 227.500 L 505.110 235.000 L 497.610 242.500 L 490.110 235.000 Z" fill="#8c87d7" stroke="#1d2025" stroke-width="1.600"/>
+<text x="512.110" y="239.384" font-family="-apple-system, BlinkMacSystemFont" font-size="11.600" font-weight="500" fill="#babec4" xml:space="preserve" textLength="35.757" lengthAdjust="spacingAndGlyphs">04-06</text>
+<line x1="25.000" y1="286.000" x2="795.000" y2="286.000" stroke="#353941" stroke-opacity="0.450" stroke-width="0.650"/>
+<text x="36.000" y="273.913" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="153.220" lengthAdjust="spacingAndGlyphs">Draft summary &amp; graphs</text>
+<rect x="497.610" y="259.000" width="113.756" height="20.000" rx="10.000" fill="#6baffa"/>
+<rect x="498.610" y="260.000" width="111.756" height="18.000" rx="9.000" fill="#458cd8"/>
+<text x="547.278" y="273.384" font-family="-apple-system, BlinkMacSystemFont" font-size="11.600" font-weight="500" fill="#0e1218" xml:space="preserve" textLength="14.421" lengthAdjust="spacingAndGlyphs">2d</text>
+<line x1="25.000" y1="320.000" x2="795.000" y2="320.000" stroke="#353941" stroke-opacity="0.450" stroke-width="0.650"/>
+<text x="36.000" y="307.913" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="118.542" lengthAdjust="spacingAndGlyphs">Check broken links</text>
+<rect x="611.366" y="293.000" width="56.878" height="20.000" rx="10.000" fill="#49c0bc"/>
+<rect x="612.366" y="294.000" width="54.878" height="18.000" rx="9.000" fill="#0a9a96"/>
+<text x="633.388" y="307.384" font-family="-apple-system, BlinkMacSystemFont" font-size="11.600" font-weight="500" fill="#0e1218" xml:space="preserve" textLength="12.835" lengthAdjust="spacingAndGlyphs">1d</text>
+<rect x="25.000" y="320.000" width="770.000" height="28.000" rx="0.000" fill="#1f242b"/>
+<rect x="33.000" y="326.000" width="3.000" height="16.000" rx="1.500" fill="#aeabf0"/>
+<text x="42.000" y="338.837" font-family="-apple-system, BlinkMacSystemFont" font-size="12.800" font-weight="600" fill="#aeabf0" xml:space="preserve" textLength="44.706" lengthAdjust="spacingAndGlyphs">Review</text>
+<line x1="25.000" y1="348.000" x2="795.000" y2="348.000" stroke="#353941" stroke-opacity="0.750" stroke-width="0.800"/>
+<line x1="25.000" y1="382.000" x2="795.000" y2="382.000" stroke="#353941" stroke-opacity="0.450" stroke-width="0.650"/>
+<text x="36.000" y="369.913" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="112.404" lengthAdjust="spacingAndGlyphs">Inspect hunk diffs</text>
+<rect x="668.244" y="355.000" width="113.756" height="20.000" rx="10.000" fill="#a5a1ea"/>
+<rect x="669.244" y="356.000" width="111.756" height="18.000" rx="9.000" fill="#817cc3"/>
+<text x="717.912" y="369.384" font-family="-apple-system, BlinkMacSystemFont" font-size="11.600" font-weight="500" fill="#0e1218" xml:space="preserve" textLength="14.421" lengthAdjust="spacingAndGlyphs">2d</text>
+<line x1="25.000" y1="416.000" x2="795.000" y2="416.000" stroke="#353941" stroke-opacity="0.450" stroke-width="0.650"/>
+<text x="36.000" y="403.913" font-family="-apple-system, BlinkMacSystemFont" font-size="13.000" font-weight="500" fill="#e6eaef" xml:space="preserve" textLength="121.653" lengthAdjust="spacingAndGlyphs">Publish clean notes</text>
+<path d="M 782.000 391.500 L 789.500 399.000 L 782.000 406.500 L 774.500 399.000 Z" fill="#8c87d7" stroke="#1d2025" stroke-width="1.600"/>
+<text x="736.030" y="403.384" font-family="-apple-system, BlinkMacSystemFont" font-size="11.600" font-weight="500" fill="#babec4" xml:space="preserve" textLength="31.470" lengthAdjust="spacingAndGlyphs">04-11</text>
+</svg>
