@@ -36,5 +36,7 @@ mod l19b_reading_dblclick_tests;
 mod l19b_zero_jump_tests;
 #[cfg(test)]
 mod l20b_chrome_focus_tests;
+#[cfg(test)]
+mod l21_plain_text_tests;
 
 pub use shell::HortusWindow;
