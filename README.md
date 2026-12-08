@@ -107,12 +107,13 @@ Connect any MCP-compatible agent over stdio:
 - Double-click any element in reading view to edit it without shifting the view. Code blocks and table cells open for editing right where you clicked.
 - Edit code blocks in place with live syntax highlighting. Press `⌘/` on macOS or `Ctrl+/` on Linux to switch between Live Preview and Source Mode.
 - Reading and editing share the same typography. Editing also supports `[[` wikilink completion and list continuation.
+- On macOS and Linux, open and edit companion plain-text and configuration files (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`). Both views use monospace text, with live syntax highlighting for YAML, TOML, and JSON. Quick Open and full-text search include these files. The knowledge graph is reserved for notes and diagrams.
 - Rename single notes or folders with vault-wide link updates; atomic saving preserves file metadata.
 - Settings sync two-way with `~/.config/hortus/config.toml` while keeping your comments intact.
 
 ## Platforms
 
-All four native apps support the same 22 Mermaid diagram types. On macOS and Linux, double-click to edit in place from reading view, edit code blocks with live syntax highlighting, and switch between Live Preview and Source Mode with `⌘/` or `Ctrl+/`, respectively.
+All four native apps support the same 22 Mermaid diagram types. On macOS and Linux, double-click to edit in place from reading view, edit code blocks with live syntax highlighting, and switch between Live Preview and Source Mode with `⌘/` or `Ctrl+/`, respectively. Both desktop apps also open and edit companion plain-text and configuration files.
 
 - **macOS** uses AppKit and SwiftUI for a multi-window workspace with dockable tool tabs. It follows system appearance and supports English and Simplified Chinese.
 - **Linux** uses GTK4, libadwaita, and VTE4 with dockable tabs, portal file dialogs, and `fcitx5` input.
@@ -148,7 +149,7 @@ Measured on the original [CC0 demo vault](fixtures/demo-vault/README.md); each n
 
 Requires **macOS 26.0 or later on Apple Silicon**. The DMG is signed ad hoc.
 
-1. Download `Hortus-1.1.1-arm64.dmg` from [Releases](https://github.com/groundgrounder/Hortus/releases), then drag Hortus into Applications.
+1. Download `Hortus-1.2.0-arm64.dmg` from [Releases](https://github.com/groundgrounder/Hortus/releases), then drag Hortus into Applications.
 2. Approve the first launch using either method:
 
 **System Settings:** After the blocked attempt, click **Done**, open **System Settings → Privacy & Security**, click **Open Anyway**.
@@ -160,7 +161,7 @@ xattr -dr com.apple.quarantine /Applications/Hortus.app
 open /Applications/Hortus.app
 ```
 
-When a terminal session opens protected folders such as Documents, macOS prompts once for folder permission; after an update, re-approve in **Privacy & Security → Files & Folders** if needed. Standalone CLI downloads as `hortus-cli-1.1.1-arm64.tar.gz`.
+When a terminal session opens protected folders such as Documents, macOS prompts once for folder permission; after an update, re-approve in **Privacy & Security → Files & Folders** if needed. Standalone CLI downloads as `hortus-cli-1.2.0-arm64.tar.gz`.
 
 ### Linux
 
@@ -168,18 +169,18 @@ Requires **GTK4 ≥ 4.16**, **libadwaita ≥ 1.6**, **VTE4 ≥ 0.76** on `x86_64
 
 - **Nix flake:** `nix profile add github:groundgrounder/Hortus`
 - **Packages from [Releases](https://github.com/groundgrounder/Hortus/releases):**
-  - Debian / Ubuntu — `hortus-linux_1.1.1_amd64.deb`
-  - Fedora / RHEL — `hortus-linux-1.1.1-1.x86_64.rpm`
-  - Portable desktop tarball — `hortus-linux-1.1.1-x86_64-linux.tar.gz`
-  - Standalone CLI tarball — `hortus-cli-1.1.1-x86_64-linux.tar.gz`
+  - Debian / Ubuntu — `hortus-linux_1.2.0_amd64.deb`
+  - Fedora / RHEL — `hortus-linux-1.2.0-1.x86_64.rpm`
+  - Portable desktop tarball — `hortus-linux-1.2.0-x86_64-linux.tar.gz`
+  - Standalone CLI tarball — `hortus-cli-1.2.0-x86_64-linux.tar.gz`
 
 ### Android
 
-Download `Hortus-1.1.1-android-arm64.apk` from [Releases](https://github.com/groundgrounder/Hortus/releases) on Android 10+ (`arm64-v8a`, API 29+). Grant folder access to open a local vault synced via your external sync tool; the APK requests zero `INTERNET` permission.
+Download `Hortus-1.2.0-android-arm64.apk` from [Releases](https://github.com/groundgrounder/Hortus/releases) on Android 10+ (`arm64-v8a`, API 29+). Grant folder access to open a local vault synced via your external sync tool; the APK requests zero `INTERNET` permission.
 
 ### iOS
 
-Download `Hortus-1.1.1-ios-arm64-unsigned.ipa` from [Releases](https://github.com/groundgrounder/Hortus/releases) (iOS / iPadOS 18.0+, `arm64`). Sign with your own Apple ID via AltStore, SideStore, or Sideloadly.
+Download `Hortus-1.2.0-ios-arm64-unsigned.ipa` from [Releases](https://github.com/groundgrounder/Hortus/releases) (iOS / iPadOS 18.0+, `arm64`). Sign with your own Apple ID via AltStore, SideStore, or Sideloadly.
 
 ## Architecture
 

@@ -107,12 +107,13 @@ Hortus 用 Rust 为 22 类原生 Mermaid 图型排版，四端与命令行共用
 - 在阅读视图双击任意元素即可进入编辑，画面位置保持不变。双击代码块或表格单元格，可直接在块内或格内编辑。
 - 代码块支持原位编辑和实时语法高亮。macOS 按 `⌘/`，Linux 按 `Ctrl+/`，在实时预览和源码模式之间切换。
 - 阅读与编辑使用相同排版。编辑时也支持 `[[` 双链补全与列表续写。
+- macOS 和 Linux 可直接打开和编辑伴随纯文本和配置文件（`.txt`、`.yaml`、`.yml`、`.toml`、`.json`、`.csv`、`.tsv`）。阅读和编辑均采用等宽排版，YAML、TOML 和 JSON 支持实时语法高亮。这些文件可通过快速打开和全文搜索找到，知识图谱仅收录笔记和图表。
 - 重命名单篇笔记或整个文件夹自动批量更新库内双链；原子保存完整保留文件元数据。
 - 设置窗口双向读写 `~/.config/hortus/config.toml`，完整保留手动注释。
 
 ## 四端原生
 
-四端原生应用支持相同的 22 类 Mermaid 图型。macOS 和 Linux 均支持从阅读视图双击原位编辑、在代码块内实时语法高亮，以及用 `⌘/` 或 `Ctrl+/` 在实时预览和源码模式间切换。
+四端原生应用支持相同的 22 类 Mermaid 图型。macOS 和 Linux 均支持从阅读视图双击原位编辑、在代码块内实时语法高亮，以及用 `⌘/` 或 `Ctrl+/` 在实时预览和源码模式间切换。两款桌面应用也支持打开和编辑伴随纯文本和配置文件。
 
 - **macOS** 用 AppKit 和 SwiftUI 提供多窗口工作区，支持工具标签停靠。界面跟随系统外观，支持简体中文与英文。
 - **Linux** 用 GTK4、libadwaita 和 VTE4 提供桌面工作区，支持标签停靠、Portal 文件对话框和 `fcitx5` 输入法。
@@ -148,7 +149,7 @@ Hortus 用 Rust 为 22 类原生 Mermaid 图型排版，四端与命令行共用
 
 需要 **macOS 26.0 或更高版本、Apple 芯片 Mac**。DMG 采用 ad-hoc 签名。
 
-1. 从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.1.1-arm64.dmg`，拖入“应用程序”。
+1. 从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.0-arm64.dmg`，拖入“应用程序”。
 2. 首次打开任选以下方式放行：
 
 **系统设置：** 被系统拦截后点 **完成**，打开 **系统设置 → 隐私安全**，点 **仍要打开**。
@@ -160,7 +161,7 @@ xattr -dr com.apple.quarantine /Applications/Hortus.app
 open /Applications/Hortus.app
 ```
 
-内置终端访问“文稿”等受保护目录时系统会弹出授权提示；应用更新后按需在系统设置重新授权即可。独立 CLI 包为 `hortus-cli-1.1.1-arm64.tar.gz`。
+内置终端访问“文稿”等受保护目录时系统会弹出授权提示；应用更新后按需在系统设置重新授权即可。独立 CLI 包为 `hortus-cli-1.2.0-arm64.tar.gz`。
 
 ### Linux
 
@@ -168,18 +169,18 @@ open /Applications/Hortus.app
 
 - **Nix flake：** `nix profile add github:groundgrounder/Hortus`
 - **从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载安装包：**
-  - Debian / Ubuntu — `hortus-linux_1.1.1_amd64.deb`
-  - Fedora / RHEL — `hortus-linux-1.1.1-1.x86_64.rpm`
-  - 桌面端便携包 — `hortus-linux-1.1.1-x86_64-linux.tar.gz`
-  - 独立 CLI 包 — `hortus-cli-1.1.1-x86_64-linux.tar.gz`
+  - Debian / Ubuntu — `hortus-linux_1.2.0_amd64.deb`
+  - Fedora / RHEL — `hortus-linux-1.2.0-1.x86_64.rpm`
+  - 桌面端便携包 — `hortus-linux-1.2.0-x86_64-linux.tar.gz`
+  - 独立 CLI 包 — `hortus-cli-1.2.0-x86_64-linux.tar.gz`
 
 ### Android
 
-从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.1.1-android-arm64.apk`（Android 10+ / API 29+，`arm64-v8a`）。授权目录访问后即可打开本地笔记库，应用零 `INTERNET` 权限。
+从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.0-android-arm64.apk`（Android 10+ / API 29+，`arm64-v8a`）。授权目录访问后即可打开本地笔记库，应用零 `INTERNET` 权限。
 
 ### iOS
 
-从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.1.1-ios-arm64-unsigned.ipa`（iOS / iPadOS 18.0+，`arm64`），通过 AltStore、SideStore 或 Sideloadly 用个人 Apple ID 签名安装。
+从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.0-ios-arm64-unsigned.ipa`（iOS / iPadOS 18.0+，`arm64`），通过 AltStore、SideStore 或 Sideloadly 用个人 Apple ID 签名安装。
 
 ## 架构
 
