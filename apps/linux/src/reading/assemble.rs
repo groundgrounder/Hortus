@@ -1279,9 +1279,94 @@ fn extract_code_block_spans(
     const CODE_BLOCK_MASK: u32 = 32 | 65536;
     const FENCED_CODE_MASK: u32 = 65536;
 
+    struct ActiveCodeSpan {
+        blk_idx: usize,
+        disp_s_u16: usize,
+        disp_e_u16: usize,
+        src_s_u16: u64,
+        src_e_u16: u64,
+        blk_src_b0: usize,
+        blk_src_end_u16: u64,
+        blk_src_b1: usize,
+        is_fenced: bool,
+    }
+
+    let flush = |out: &mut Vec<ExtractedCodeBlock>, span: ActiveCodeSpan| {
+        let char_start = disp_mapper.utf16_to_char(span.disp_s_u16);
+        let char_end = disp_mapper.utf16_to_char(span.disp_e_u16);
+        if char_end <= char_start {
+            return;
+        }
+        let b0 = disp_mapper.char_to_byte(char_start);
+        let b1 = disp_mapper.char_to_byte(char_end);
+        let Some(raw_code) = text.get(b0..b1) else {
+            return;
+        };
+        let display_code = raw_code
+            .strip_suffix("\r\n")
+            .or_else(|| raw_code.strip_suffix('\n'))
+            .unwrap_or(raw_code);
+        if display_code.is_empty() && raw_code.trim().is_empty() {
+            return;
+        }
+
+        let body_src_u16 = span.src_s_u16;
+        let body_src_b0 = src_mapper.utf16_to_byte(body_src_u16 as usize);
+        let body_end_u16 = span.src_e_u16.min(span.blk_src_end_u16);
+        let body_end_b1 = src_mapper.utf16_to_byte(body_end_u16 as usize);
+
+        let (language, source_start_u16, source_end_u16, source_byte_start, source_byte_end) =
+            if span.is_fenced {
+                if let Some((fence_b0, fence_line)) =
+                    find_opening_fence_line(source_text, span.blk_src_b0, body_src_b0)
+                {
+                    let lang = extract_fence_language(fence_line);
+                    let start_u16 = src_mapper.byte_to_utf16(fence_b0) as u64;
+                    let is_whole_block = fence_b0 == span.blk_src_b0;
+                    let (end_u16, end_b1) = if is_whole_block {
+                        (span.blk_src_end_u16, span.blk_src_b1)
+                    } else {
+                        (body_end_u16, body_end_b1)
+                    };
+                    (lang, start_u16, end_u16, fence_b0 as u64, end_b1 as u64)
+                } else {
+                    (
+                        None,
+                        body_src_u16,
+                        body_end_u16,
+                        body_src_b0 as u64,
+                        body_end_b1 as u64,
+                    )
+                }
+            } else {
+                (
+                    None,
+                    body_src_u16,
+                    body_end_u16,
+                    body_src_b0 as u64,
+                    body_end_b1 as u64,
+                )
+            };
+
+        out.push(ExtractedCodeBlock {
+            char_start,
+            char_end,
+            source_start_u16,
+            source_end_u16,
+            source_byte_start,
+            source_byte_end,
+            code: display_code.to_string(),
+            language,
+        });
+    };
+
     let mut out = Vec::new();
+    let mut active: Option<ActiveCodeSpan> = None;
     for (idx, blk) in model.blocks.iter().enumerate() {
         if blk.diagram {
+            if let Some(span) = active.take() {
+                flush(&mut out, span);
+            }
             continue;
         }
         let blk_disp_u16 = block_disp_starts_u16[idx];
@@ -1291,78 +1376,6 @@ fn extract_code_block_spans(
         let blk_src_b1 = src_mapper.utf16_to_byte(blk_src_end_u16 as usize);
 
         let slice = &model.runs[blk.run_start..blk.run_start + blk.run_len];
-        let mut active: Option<(usize, usize, u64, u64, bool)> = None;
-
-        let flush = |out: &mut Vec<ExtractedCodeBlock>, span: (usize, usize, u64, u64, bool)| {
-            let (disp_s_u16, disp_e_u16, src_s_rel, src_e_rel, is_fenced) = span;
-            let char_start = disp_mapper.utf16_to_char(disp_s_u16);
-            let char_end = disp_mapper.utf16_to_char(disp_e_u16);
-            if char_end <= char_start {
-                return;
-            }
-            let b0 = disp_mapper.char_to_byte(char_start);
-            let b1 = disp_mapper.char_to_byte(char_end);
-            let Some(raw_code) = text.get(b0..b1) else {
-                return;
-            };
-            let display_code = raw_code
-                .strip_suffix("\r\n")
-                .or_else(|| raw_code.strip_suffix('\n'))
-                .unwrap_or(raw_code);
-            if display_code.is_empty() && raw_code.trim().is_empty() {
-                return;
-            }
-
-            let body_src_u16 = blk_src_u16 + src_s_rel;
-            let body_src_b0 = src_mapper.utf16_to_byte(body_src_u16 as usize);
-            let body_end_u16 = (blk_src_u16 + src_e_rel).min(blk_src_end_u16);
-            let body_end_b1 = src_mapper.utf16_to_byte(body_end_u16 as usize);
-
-            let (language, source_start_u16, source_end_u16, source_byte_start, source_byte_end) =
-                if is_fenced {
-                    if let Some((fence_b0, fence_line)) =
-                        find_opening_fence_line(source_text, blk_src_b0, body_src_b0)
-                    {
-                        let lang = extract_fence_language(fence_line);
-                        let start_u16 = src_mapper.byte_to_utf16(fence_b0) as u64;
-                        let is_whole_block = fence_b0 == blk_src_b0;
-                        let (end_u16, end_b1) = if is_whole_block {
-                            (blk_src_end_u16, blk_src_b1)
-                        } else {
-                            (body_end_u16, body_end_b1)
-                        };
-                        (lang, start_u16, end_u16, fence_b0 as u64, end_b1 as u64)
-                    } else {
-                        (
-                            None,
-                            body_src_u16,
-                            body_end_u16,
-                            body_src_b0 as u64,
-                            body_end_b1 as u64,
-                        )
-                    }
-                } else {
-                    (
-                        None,
-                        body_src_u16,
-                        body_end_u16,
-                        body_src_b0 as u64,
-                        body_end_b1 as u64,
-                    )
-                };
-
-            out.push(ExtractedCodeBlock {
-                char_start,
-                char_end,
-                source_start_u16,
-                source_end_u16,
-                source_byte_start,
-                source_byte_end,
-                code: display_code.to_string(),
-                language,
-            });
-        };
-
         for run in slice {
             if run.mask & CODE_BLOCK_MASK == 0 || run.length == 0 {
                 if let Some(span) = active.take() {
@@ -1372,29 +1385,42 @@ fn extract_code_block_spans(
             }
             let r_s = blk_disp_u16 + run.start as usize;
             let r_e = r_s + run.length as usize;
-            let r_src_s = run.source_start;
-            let r_src_e = run.source_start + run.source_length;
+            let r_src_s = blk_src_u16 + run.source_start;
+            let r_src_e = blk_src_u16 + run.source_start + run.source_length;
             let is_fenced = (run.mask & FENCED_CODE_MASK) != 0;
 
-            match active.as_mut() {
-                Some((_s, e, _ss, se, fenced)) if *e == r_s && *fenced == is_fenced => {
-                    *e = r_e;
-                    *se = (*se).max(r_src_e);
+            let can_merge = active.as_ref().is_some_and(|span| {
+                span.disp_e_u16 == r_s
+                    && span.is_fenced == is_fenced
+                    && (span.blk_idx == idx || !is_fenced)
+            });
+            if can_merge {
+                let span = active.as_mut().unwrap();
+                span.blk_idx = idx;
+                span.disp_e_u16 = r_e;
+                span.src_e_u16 = span.src_e_u16.max(r_src_e);
+                span.blk_src_end_u16 = span.blk_src_end_u16.max(blk_src_end_u16);
+                span.blk_src_b1 = span.blk_src_b1.max(blk_src_b1);
+            } else {
+                if let Some(prev) = active.take() {
+                    flush(&mut out, prev);
                 }
-                Some(_) => {
-                    if let Some(prev) = active.take() {
-                        flush(&mut out, prev);
-                    }
-                    active = Some((r_s, r_e, r_src_s, r_src_e, is_fenced));
-                }
-                None => {
-                    active = Some((r_s, r_e, r_src_s, r_src_e, is_fenced));
-                }
+                active = Some(ActiveCodeSpan {
+                    blk_idx: idx,
+                    disp_s_u16: r_s,
+                    disp_e_u16: r_e,
+                    src_s_u16: r_src_s,
+                    src_e_u16: r_src_e,
+                    blk_src_b0,
+                    blk_src_end_u16,
+                    blk_src_b1,
+                    is_fenced,
+                });
             }
         }
-        if let Some(span) = active.take() {
-            flush(&mut out, span);
-        }
+    }
+    if let Some(span) = active.take() {
+        flush(&mut out, span);
     }
     out
 }
