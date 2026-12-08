@@ -2216,27 +2216,73 @@ final class DiagramTextView: NSTextView {
     func knowledgeCharacter(at event: NSEvent) -> Int? {
         let point = convert(event.locationInWindow, from: nil)
         let insertion = characterIndexForInsertion(at: point)
-        guard let window, insertion != NSNotFound else { return nil }
-        let screenPoint = window.convertPoint(toScreen: event.locationInWindow)
-        for position in [insertion, insertion - 1] where (0..<sourceUTF16Length).contains(position) {
-            let rect = firstRect(forCharacterRange: NSRange(location: position, length: 1), actualRange: nil)
-            if rect.insetBy(dx: 0, dy: -1).contains(screenPoint) { return position }
+        if let window, insertion != NSNotFound {
+            let screenPoint = window.convertPoint(toScreen: event.locationInWindow)
+            for position in [insertion, insertion - 1] where (0..<sourceUTF16Length).contains(position) {
+                let rect = firstRect(forCharacterRange: NSRange(location: position, length: 1), actualRange: nil)
+                if rect.insetBy(dx: 0, dy: -1).contains(screenPoint) { return position }
+            }
+            // 非活动实时预览行存在零宽占位符（如 [[目标|别名]] 的隐藏前缀），insertion 可能落于零宽段首，沿本行向两侧跳过零宽字符兜底命中。
+            if sourceUTF16Length > 0 {
+                let clamped = min(max(0, insertion), sourceUTF16Length - 1)
+                let lineRange = (string as NSString).lineRange(for: NSRange(location: clamped, length: 0))
+                if shouldUseLivePreview(for: lineRange) {
+                    let lineEnd = min(NSMaxRange(lineRange), sourceUTF16Length)
+                    let forwardLimit = min(lineEnd, clamped + 128)
+                    for position in clamped..<forwardLimit {
+                        let rect = firstRect(forCharacterRange: NSRange(location: position, length: 1), actualRange: nil)
+                        if !rect.isEmpty, rect.insetBy(dx: 0, dy: -1).contains(screenPoint) { return position }
+                    }
+                    let backwardLimit = max(lineRange.location, clamped - 128)
+                    for position in stride(from: clamped - 1, through: backwardLimit, by: -1) where position >= 0 {
+                        let rect = firstRect(forCharacterRange: NSRange(location: position, length: 1), actualRange: nil)
+                        if !rect.isEmpty, rect.insetBy(dx: 0, dy: -1).contains(screenPoint) { return position }
+                    }
+                }
+            }
         }
-        // 非活动实时预览行存在零宽占位符（如 [[目标|别名]] 的隐藏前缀），insertion 可能落于零宽段首，沿本行向两侧跳过零宽字符兜底命中。
-        guard sourceUTF16Length > 0 else { return nil }
-        let clamped = min(max(0, insertion), sourceUTF16Length - 1)
-        let lineRange = (string as NSString).lineRange(for: NSRange(location: clamped, length: 0))
-        guard shouldUseLivePreview(for: lineRange) else { return nil }
-        let lineEnd = min(NSMaxRange(lineRange), sourceUTF16Length)
-        let forwardLimit = min(lineEnd, clamped + 128)
-        for position in clamped..<forwardLimit {
-            let rect = firstRect(forCharacterRange: NSRange(location: position, length: 1), actualRange: nil)
-            if !rect.isEmpty, rect.insetBy(dx: 0, dy: -1).contains(screenPoint) { return position }
-        }
-        let backwardLimit = max(lineRange.location, clamped - 128)
-        for position in stride(from: clamped - 1, through: backwardLimit, by: -1) where position >= 0 {
-            let rect = firstRect(forCharacterRange: NSRange(location: position, length: 1), actualRange: nil)
-            if !rect.isEmpty, rect.insetBy(dx: 0, dy: -1).contains(screenPoint) { return position }
+        return layoutKnowledgeCharacter(at: point)
+    }
+
+    private func layoutKnowledgeCharacter(at point: CGPoint) -> Int? {
+        guard let manager = textLayoutManager,
+              let content = manager.textContentManager,
+              sourceUTF16Length > 0 else { return nil }
+        let local = CGPoint(x: point.x - textContainerInset.width, y: point.y - textContainerInset.height)
+        guard let fragment = manager.textLayoutFragment(for: local),
+              let elementLocation = fragment.textElement?.elementRange?.location else { return nil }
+        let fragStart = content.offset(from: content.documentRange.location, to: elementLocation)
+        guard fragStart >= 0, fragStart < sourceUTF16Length else { return nil }
+        let fragOrigin = fragment.layoutFragmentFrame.origin
+        let pointInFragment = CGPoint(x: local.x - fragOrigin.x, y: local.y - fragOrigin.y)
+        for lineFragment in fragment.textLineFragments {
+            let lineBounds = lineFragment.typographicBounds
+            guard lineBounds.insetBy(dx: 0, dy: -1).contains(pointInFragment) else { continue }
+            let lineRange = lineFragment.characterRange
+            guard lineRange.length > 0 else { continue }
+            let attr = lineFragment.attributedString
+            let lineEnd = min(NSMaxRange(lineRange), attr.length)
+            guard lineEnd > lineRange.location else { continue }
+            let rawNS = attr.string as NSString
+            let xInLine = pointInFragment.x - lineBounds.minX
+            for localIdx in lineRange.location..<lineEnd {
+                let ch = rawNS.character(at: localIdx)
+                if ch == 0x0A || ch == 0x0D || ch == 0x2060 { continue }
+                let startX = lineFragment.locationForCharacter(at: localIdx).x
+                var endX = lineFragment.locationForCharacter(at: localIdx + 1).x
+                if endX <= startX + 0.5 && localIdx + 1 >= lineEnd {
+                    endX = lineBounds.width
+                }
+                let minX = min(startX, endX)
+                let maxX = max(startX, endX)
+                guard maxX > minX + 0.01 else { continue }
+                if xInLine >= minX && xInLine <= maxX {
+                    let absolute = fragStart + localIdx
+                    if (0..<sourceUTF16Length).contains(absolute) {
+                        return absolute
+                    }
+                }
+            }
         }
         return nil
     }
