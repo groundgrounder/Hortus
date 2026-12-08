@@ -364,7 +364,7 @@ final class TerminalController {
                 guard session.startAgent(executable: executable, args: args,
                                          session: record.id, path: environmentPath,
                                          guideFile: guideFile) else {
-                    tab.agentPhase = .failed(L10n.string("Unable to start the shell"))
+                    tab.agentPhase = .failed(L10n.string("Unable to start the terminal"))
                     self.mark(record.id, "failed", nil)
                     return
                 }
@@ -418,7 +418,7 @@ final class TerminalController {
         }
         tab.session.onFailedToStart = { [weak self, weak tab] in
             guard let self, let tab, tab.kind == .agent else { return }
-            tab.agentPhase = .failed(L10n.string("Unable to start the shell"))
+            tab.agentPhase = .failed(L10n.string("Unable to start the terminal"))
             self.mark(tab.agentSessionID, "failed", nil)
         }
     }

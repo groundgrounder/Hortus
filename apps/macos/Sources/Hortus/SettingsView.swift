@@ -409,7 +409,7 @@ private struct ConfigurationSettingsView: View {
                         .accessibilityLabel(L10n.string("Reload configuration from disk"))
                 }
             }
-            Section(L10n.string("Command Line & MCP")) {
+            Section(L10n.string("Command Line")) {
                 LabeledContent(L10n.string("Command Line Tool")) {
                     cliStatusView
                 }

@@ -156,7 +156,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "没有反链"
+            "value": "暂无反链"
           }
         }
       }
@@ -284,7 +284,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "“%1$@”匹配多篇笔记：%2$@"
+            "value": "「%1$@」匹配多篇笔记：%2$@"
           }
         }
       }
@@ -300,7 +300,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未找到“%@”对应的笔记"
+            "value": "未找到「%@」对应的笔记"
           }
         }
       }
@@ -316,7 +316,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "未找到标题“%@”"
+            "value": "未找到标题「%@」"
           }
         }
       }
@@ -673,22 +673,6 @@
         }
       }
     },
-    "Formula fonts could not be loaded": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Formula fonts could not be loaded"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法加载公式字体"
-          }
-        }
-      }
-    },
     "Formula fonts could not be loaded: %@; showing source": {
       "localizations": {
         "en": {
@@ -732,7 +716,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这些笔记的最新正文既没能写入笔记文件，也没能写入恢复稿。解决问题后可以重试，或放弃这些更改。"
+            "value": "这些笔记的最新正文既没能写入笔记文件，也没能写入草稿。解决问题后可以重试，或放弃这些修改。"
           }
         }
       }
@@ -748,7 +732,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "放弃更改并关闭"
+            "value": "放弃修改并关闭"
           }
         }
       }
@@ -764,7 +748,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "放弃更改并退出"
+            "value": "放弃修改并退出"
           }
         }
       }
@@ -812,7 +796,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "没有标题"
+            "value": "暂无标题"
           }
         }
       }
@@ -956,7 +940,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "字号必须在 9 到 40 磅之间"
+            "value": "字号必须在 9 到 40 pt 之间"
           }
         }
       }
@@ -1036,7 +1020,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "恢复稿与此笔记不匹配"
+            "value": "草稿与此笔记不匹配"
           }
         }
       }
@@ -1361,22 +1345,6 @@
         }
       }
     },
-    "Tree diagram": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tree diagram"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "树形图"
-          }
-        }
-      }
-    },
     "Unable to Read Note": {
       "localizations": {
         "en": {
@@ -1452,7 +1420,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新笔记"
+            "value": "新建笔记"
           }
         }
       }
@@ -1468,7 +1436,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新文件夹"
+            "value": "新建文件夹"
           }
         }
       }
@@ -1484,7 +1452,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新笔记…"
+            "value": "新建笔记…"
           }
         }
       }
@@ -1500,7 +1468,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新文件夹…"
+            "value": "新建文件夹…"
           }
         }
       }
@@ -1713,22 +1681,6 @@
         }
       }
     },
-    "Edit Source": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Edit Source"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "编辑源码"
-          }
-        }
-      }
-    },
     "Switch to Editing": {
       "localizations": {
         "en": {
@@ -1900,7 +1852,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "要将“%@”移到废纸篓吗？"
+            "value": "要将「%@」移到废纸篓吗？"
           }
         }
       }
@@ -1932,7 +1884,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "放弃更改并移到废纸篓"
+            "value": "放弃修改并移到废纸篓"
           }
         }
       }
@@ -1948,7 +1900,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "以下笔记有未保存的更改，将被一并放弃："
+            "value": "以下笔记有未保存的修改，将被一并放弃："
           }
         }
       }
@@ -1980,7 +1932,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "没有最近打开的文件夹"
+            "value": "暂无最近打开的文件夹"
           }
         }
       }
@@ -2081,22 +2033,6 @@
         }
       }
     },
-    "Operation failed: %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Operation failed: %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "操作失败：%@"
-          }
-        }
-      }
-    },
     "Outline": {
       "localizations": {
         "en": {
@@ -2157,22 +2093,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "切换到阅读视图"
-          }
-        }
-      }
-    },
-    "Read-only: %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Read-only: %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "只读：%@"
           }
         }
       }
@@ -2285,22 +2205,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "选择一篇笔记"
-          }
-        }
-      }
-    },
-    "Show source": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Show source"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "显示源码"
           }
         }
       }
@@ -2481,22 +2385,6 @@
         }
       }
     },
-    "Your edits are unsaved": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Your edits are unsaved"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你的修改尚未保存"
-          }
-        }
-      }
-    },
     "Not a tree; showing source": {
       "localizations": {
         "en": {
@@ -2508,7 +2396,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "不是树形结构，显示源码"
+            "value": "无法按树形排列，显示源码"
           }
         }
       }
@@ -2556,7 +2444,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "发现未保存的恢复稿"
+            "value": "发现未保存草稿"
           }
         }
       }
@@ -2588,7 +2476,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "只读文件的恢复稿暂不能覆盖；恢复稿已保留"
+            "value": "只读文件的草稿暂不能覆盖，已保留草稿"
           }
         }
       }
@@ -2961,18 +2849,18 @@
         }
       }
     },
-    "Unable to start the shell": {
+    "Unable to start the terminal": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Unable to start the shell"
+            "value": "Unable to start the terminal"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "无法启动 shell"
+            "value": "无法启动终端"
           }
         }
       }
@@ -3041,70 +2929,6 @@
         }
       }
     },
-    "New Shell Tab": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "New Shell Tab"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新建终端标签"
-          }
-        }
-      }
-    },
-    "New Agent Tab": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "New Agent Tab"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新建 Agent 标签"
-          }
-        }
-      }
-    },
-    "New Terminal Tab": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "New Terminal Tab"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新建终端标签"
-          }
-        }
-      }
-    },
-    "Open a terminal tab": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open a terminal tab"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "打开一个终端标签"
-          }
-        }
-      }
-    },
     "Preparing snapshot…": {
       "localizations": {
         "en": {
@@ -3169,22 +2993,6 @@
         }
       }
     },
-    "Unable to start the agent": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to start the agent"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法启动 Agent"
-          }
-        }
-      }
-    },
     "Agent launch is not configured in ~/.config/hortus/config.toml": {
       "localizations": {
         "en": {
@@ -3196,7 +3004,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "尚未在 ~/.config/hortus/config.toml 配置 [agent] 启动模板"
+            "value": "尚未在 ~/.config/hortus/config.toml 配置 Agent 启动命令"
           }
         }
       }
@@ -3377,22 +3185,6 @@
         }
       }
     },
-    "The folder contains an entry that cannot be snapshotted": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The folder contains an entry that cannot be snapshotted"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "文件夹里有无法安全快照的条目"
-          }
-        }
-      }
-    },
     "The snapshot destination already exists": {
       "localizations": {
         "en": {
@@ -3436,7 +3228,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "会话元数据无效"
+            "value": "会话信息无效"
           }
         }
       }
@@ -3564,7 +3356,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "会话 %@：还原全部已审阅的改动？将影响 %d 项更改。"
+            "value": "会话 %@：恢复全部已审阅的改动？将影响 %d 项改动。"
           }
         }
       }
@@ -3580,7 +3372,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "删除会话 %@ 的快照？文件夹不会被改动，但此会话将无法再审阅或回滚。"
+            "value": "删除会话 %@ 的快照？文件夹不会被改动，但此会话将无法再审阅或恢复。"
           }
         }
       }
@@ -3590,13 +3382,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Roll Back All"
+            "value": "Restore All"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "全部回滚"
+            "value": "全部恢复"
           }
         }
       }
@@ -3606,13 +3398,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Revert File"
+            "value": "Restore File"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "回滚此文件"
+            "value": "恢复此文件"
           }
         }
       }
@@ -3644,7 +3436,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "从会话快照还原全部已审阅的改动"
+            "value": "从会话快照恢复全部已审阅的改动"
           }
         }
       }
@@ -3676,7 +3468,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "从会话快照还原此文件"
+            "value": "从会话快照恢复此文件"
           }
         }
       }
@@ -3692,7 +3484,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "仅反向还原此改动"
+            "value": "仅恢复这一处改动"
           }
         }
       }
@@ -3724,23 +3516,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "从会话快照还原 %@？不会覆盖未保存的编辑。"
-          }
-        }
-      }
-    },
-    "Restore every reviewed change in this session? This affects %d changes.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Restore every reviewed change in this session? This affects %d changes."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "还原本次会话的全部已审阅改动？将影响 %d 项更改。"
+            "value": "从会话快照恢复 %@？不会覆盖未保存的编辑。"
           }
         }
       }
@@ -3756,7 +3532,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请先停止 Agent，再回滚或删除快照"
+            "value": "请先停止 Agent，再恢复或删除快照"
           }
         }
       }
@@ -3772,7 +3548,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请先保存或关闭受影响笔记中的未保存编辑，再执行回滚"
+            "value": "请先保存或关闭受影响笔记中的未保存编辑，再执行恢复"
           }
         }
       }
@@ -3782,13 +3558,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reverted %@"
+            "value": "Restored %@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已还原 %@"
+            "value": "已恢复 %@"
           }
         }
       }
@@ -3798,13 +3574,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rolled back %d changes"
+            "value": "Restored %d changes"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已回滚 %d 项更改"
+            "value": "已恢复 %d 项改动"
           }
         }
       }
@@ -3814,13 +3590,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rolled back %d changes; %d skipped because the disk changed"
+            "value": "Restored %d changes; %d skipped because the disk changed"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已回滚 %d 项更改；%d 项因磁盘已变化而跳过"
+            "value": "已恢复 %d 项改动；%d 项因磁盘已变化而跳过"
           }
         }
       }
@@ -3830,13 +3606,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rolled back %d changes; %d skipped because the disk changed, %d failed"
+            "value": "Restored %d changes; %d skipped because the disk changed, %d failed"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已回滚 %d 项更改；%d 项因磁盘已变化而跳过，%d 项失败"
+            "value": "已恢复 %d 项改动；%d 项因磁盘已变化而跳过，%d 项失败"
           }
         }
       }
@@ -3868,7 +3644,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "磁盘在审阅后已变化，请先刷新再回滚。"
+            "value": "磁盘在审阅后已变化，请先刷新再恢复。"
           }
         }
       }
@@ -3884,7 +3660,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "回滚此更改时文件已变化"
+            "value": "恢复此改动时文件已变化"
           }
         }
       }
@@ -3900,7 +3676,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "文件夹不为空；请先回滚其中新增的内容"
+            "value": "文件夹不为空；请先恢复其中新增的内容"
           }
         }
       }
@@ -3916,7 +3692,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "有文件挡住了回滚所需的文件夹"
+            "value": "有文件挡住了恢复所需的文件夹"
           }
         }
       }
@@ -3996,7 +3772,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "没有可审阅的会话"
+            "value": "暂无可审阅的会话"
           }
         }
       }
@@ -4092,7 +3868,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "本次会话没有改动"
+            "value": "本次会话暂无改动"
           }
         }
       }
@@ -5068,7 +4844,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "你的修改尚未写入。请重新加载当前文件，或明确选择覆盖。"
+            "value": "你的修改尚未写入。请重新加载当前文件，或选择覆盖保存。"
           }
         }
       }
@@ -5148,7 +4924,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "磅"
+            "value": "pt"
           }
         }
       }
@@ -5628,7 +5404,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "config.toml 已在磁盘上被修改。请重新加载，或明确选择覆盖。"
+            "value": "config.toml 已在磁盘上被修改。请重新加载，或选择覆盖保存。"
           }
         }
       }
@@ -6241,22 +6017,6 @@
         }
       }
     },
-    "Version": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Version"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "版本"
-          }
-        }
-      }
-    },
     "Repository": {
       "localizations": {
         "en": {
@@ -6269,22 +6029,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "仓库"
-          }
-        }
-      }
-    },
-    "Share": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Share"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "分享"
           }
         }
       }
@@ -6417,38 +6161,6 @@
         }
       }
     },
-    "Discard Changes": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discard Changes"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "放弃更改"
-          }
-        }
-      }
-    },
-    "Delete": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Delete"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "删除"
-          }
-        }
-      }
-    },
     "AGPL-3.0-only": {
       "localizations": {
         "en": {
@@ -6465,38 +6177,6 @@
         }
       }
     },
-    "Open Folder": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open Folder"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "打开文件夹"
-          }
-        }
-      }
-    },
-    "No folders yet": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No folders yet"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "暂无文件夹"
-          }
-        }
-      }
-    },
     "Name": {
       "localizations": {
         "en": {
@@ -6509,38 +6189,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "名称"
-          }
-        }
-      }
-    },
-    "Rename Note": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Rename Note"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "重命名笔记"
-          }
-        }
-      }
-    },
-    "Unsaved changes": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unsaved changes"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未保存的更改"
           }
         }
       }
@@ -6582,13 +6230,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Revert Change"
+            "value": "Restore Change"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "回滚这一处"
+            "value": "恢复这一处"
           }
         }
       }
@@ -6598,13 +6246,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Revert change at line %d"
+            "value": "Restore change at line %d"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "回滚第 %d 行的更改"
+            "value": "恢复第 %d 行的改动"
           }
         }
       }
@@ -6620,7 +6268,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这一处已与审阅时的更改不一致"
+            "value": "这一处已与审阅时的改动不一致"
           }
         }
       }
@@ -6636,7 +6284,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "只有文本文件的更改支持按处回滚"
+            "value": "只有文本文件的改动支持按处恢复"
           }
         }
       }
@@ -6833,18 +6481,18 @@
         }
       }
     },
-    "Command Line & MCP": {
+    "Command Line": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Command Line & MCP"
+            "value": "Command Line"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "命令行与 MCP"
+            "value": "命令行"
           }
         }
       }
@@ -7036,7 +6684,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 已存在普通文件，请先移除或改名。"
+            "value": "%@ 已存在同名文件，请先移除或改名。"
           }
         }
       }
@@ -7277,22 +6925,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "右对齐"
-          }
-        }
-      }
-    },
-    "Source": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Source"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "源码"
           }
         }
       }

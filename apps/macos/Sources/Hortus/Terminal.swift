@@ -88,7 +88,7 @@ final class TerminalSession {
         case .empty: return L10n.string("Open a folder to use the terminal")
         case .starting, .startingAgent, .running: return ""
         case .exited: return L10n.string("Process exited")
-        case .failed: return L10n.string("Unable to start the shell")
+        case .failed: return L10n.string("Unable to start the terminal")
         }
     }
 

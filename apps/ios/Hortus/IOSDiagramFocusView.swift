@@ -84,7 +84,7 @@ struct IOSDiagramFocusView: View {
                         fitToViewport(in: viewportSize)
                     }
                     .accessibilityIdentifier("focus-fit")
-                    Button("100%") {
+                    Button(L10n.string("100%")) {
                         scale = 1.0
                         if let prepared, viewportSize.width > 1 {
                             offset = CGSize(
