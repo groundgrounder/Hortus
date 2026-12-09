@@ -689,10 +689,7 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::TooltipOpenFolder => ("Open Folder (Ctrl+O)", "打开文件夹 (Ctrl+O)"),
         Key::EditBadge => ("Editing", "编辑"),
         Key::SourceBadge => ("Source", "源码"),
-        Key::TooltipToggleEditMode => (
-            "Switch View (Ctrl+E)",
-            "切换视图 (Ctrl+E)",
-        ),
+        Key::TooltipToggleEditMode => ("Switch View (Ctrl+E)", "切换视图 (Ctrl+E)"),
         Key::TooltipSourceMode => ("Source Mode (Ctrl+/)", "源码模式 (Ctrl+/)"),
         Key::TooltipMainMenu => ("Main Menu", "主菜单"),
         Key::TooltipToggleBottomPanel => ("Toggle Bottom Panel (Ctrl+J)", "切换底部面板 (Ctrl+J)"),
