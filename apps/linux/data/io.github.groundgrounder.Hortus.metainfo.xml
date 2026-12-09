@@ -2,8 +2,8 @@
 <component type="desktop-application">
   <id>io.github.groundgrounder.Hortus</id>
   <name>Hortus</name>
-  <summary>Native Markdown notes with Mermaid diagrams and terminal Agents</summary>
-  <summary xml:lang="zh-Hans">原生 Markdown 笔记，支持 Mermaid 图表与终端 Agent</summary>
+  <summary>Native offline Markdown app with 22 Mermaid diagrams and terminal Agents</summary>
+  <summary xml:lang="zh-Hans">离线原生 Markdown 笔记应用，支持 22 类 Mermaid 图表和终端 Agent</summary>
   <metadata_license>FSFAP</metadata_license>
   <project_license>AGPL-3.0-only</project_license>
   <developer id="io.github.groundgrounder">
@@ -11,15 +11,27 @@
   </developer>
   <description>
     <p>
-      Hortus is a native Linux Markdown application with local Mermaid diagram rendering,
-      TeX math typesetting, an integrated terminal, and Agent change review tools.
+      Hortus is an offline, native Linux Markdown application built on GTK4, libadwaita, VTE4,
+      and a shared Rust core without a WebView. It opens plain Markdown folders or existing
+      Obsidian folders directly (ignoring .obsidian) and keeps settings in ~/.config/hortus.
+    </p>
+    <p>
+      Notes open in a centered reading view and switch in place to Live Preview, code block,
+      table, or Source Mode editing, alongside companion plain-text files (.txt, .yaml, .yml,
+      .toml, .json, .csv, .tsv), 22 native Mermaid diagram types, RaTeX math typesetting,
+      built-in terminal tabs, and pre-launch folder snapshots with change restore.
     </p>
     <p xml:lang="zh-Hans">
-      Hortus 是原生 Linux Markdown 应用，内置本地 Mermaid 图表渲染、TeX 数学公式排版、集成终端与 Agent 会话改动审阅。
+      Hortus 是一款离线运行的 Linux 原生 Markdown 笔记应用，基于 GTK4、libadwaita、VTE4 与共享 Rust 内核构建，不使用 WebView。应用可直接打开本地 Markdown 文件夹或现有 Obsidian 文件夹（自动忽略 .obsidian），并将配置集中存放在 ~/.config/hortus。
+    </p>
+    <p xml:lang="zh-Hans">
+      打开笔记默认进入居中阅读视图，支持原位切换实时预览、代码块、表格和源码模式编辑，同时支持 7 种伴随纯文本文件、22 类原生 Mermaid 图型、RaTeX 数学公式、内置终端以及启动前文件夹快照与改动恢复。
     </p>
   </description>
   <launchable type="desktop-id">io.github.groundgrounder.Hortus.desktop</launchable>
-  <url type="homepage">https://github.com/groundgrounder/Hortus</url>
+  <url type="homepage">https://groundgrounder.github.io/Hortus/</url>
+  <url type="vcs-browser">https://github.com/groundgrounder/Hortus</url>
+  <url type="bugtracker">https://github.com/groundgrounder/Hortus/issues</url>
   <provides>
     <binary>hortus-gtk</binary>
   </provides>

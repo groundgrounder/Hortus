@@ -105,21 +105,27 @@
         <div class="hero-showcase">
           <div class="showcase-bar">
             <div class="segmented-tabs" role="tablist" aria-label="Workspace views" data-i18n-aria="hero_tabs_aria" data-tabs="hero">
-              <button type="button" role="tab" id="tab-hero-reading" aria-selected="true" data-i18n="hero_tab_reading">Reading View</button>
-              <button type="button" role="tab" id="tab-hero-editing" aria-selected="false" tabindex="-1" data-i18n="hero_tab_editing">Live Preview Editing</button>
+              <button type="button" role="tab" id="tab-hero-reading" aria-selected="true" data-i18n="hero_tab_reading">Reading (macOS)</button>
+              <button type="button" role="tab" id="tab-hero-editing" aria-selected="false" tabindex="-1" data-i18n="hero_tab_editing">Editing (macOS)</button>
+              <button type="button" role="tab" id="tab-hero-linux" aria-selected="false" tabindex="-1" data-i18n="hero_tab_linux">Linux (GTK4)</button>
             </div>
             <p class="showcase-hint" data-i18n="hero_hint">Double-click any block or press ⌘E / Ctrl+E to edit in place.</p>
           </div>
 
           <div class="product-frame">
             <div class="panel-slot" role="tabpanel" id="panel-hero-reading" aria-labelledby="tab-hero-reading">
-              <img class="theme-light-only" src="assets/workspace-reading-light.webp" alt="Hortus reading view in light appearance showing callouts, an aligned table, a code block, LaTeX math, and companion files in the folder tree" width="1600" height="1018" fetchpriority="high" data-i18n-alt="alt_hero_reading_light">
-              <img class="theme-dark-only" src="assets/workspace-reading-dark.webp" alt="Hortus reading view in dark appearance showing callouts, an aligned table, a code block, LaTeX math, and companion files in the folder tree" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_reading_dark">
+              <img class="theme-light-only" src="assets/workspace-reading-light.webp" alt="Hortus macOS reading view in light appearance showing callouts, an aligned table, a code block, LaTeX math, and companion files in the folder tree" width="1600" height="1018" fetchpriority="high" data-i18n-alt="alt_hero_reading_light">
+              <img class="theme-dark-only" src="assets/workspace-reading-dark.webp" alt="Hortus macOS reading view in dark appearance showing callouts, an aligned table, a code block, LaTeX math, and companion files in the folder tree" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_reading_dark">
             </div>
 
             <div class="panel-slot" role="tabpanel" id="panel-hero-editing" aria-labelledby="tab-hero-editing" hidden>
-              <img class="theme-light-only" src="assets/workspace-editing-light.webp" alt="Hortus Live Preview editing in light appearance with Markdown source expanded at the cursor while callouts, tables, and code blocks render in place" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_editing_light">
-              <img class="theme-dark-only" src="assets/workspace-editing-dark.webp" alt="Hortus Live Preview editing in dark appearance with Markdown source expanded at the cursor while callouts, tables, and code blocks render in place" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_editing_dark">
+              <img class="theme-light-only" src="assets/workspace-editing-light.webp" alt="Hortus macOS Live Preview editing in light appearance with Markdown source expanded at the cursor while callouts, tables, and code blocks render in place" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_editing_light">
+              <img class="theme-dark-only" src="assets/workspace-editing-dark.webp" alt="Hortus macOS Live Preview editing in dark appearance with Markdown source expanded at the cursor while callouts, tables, and code blocks render in place" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_editing_dark">
+            </div>
+
+            <div class="panel-slot" role="tabpanel" id="panel-hero-linux" aria-labelledby="tab-hero-linux" hidden>
+              <img class="theme-light-only" src="assets/workspace-linux-light.webp" alt="Hortus Linux GTK4 and libadwaita workspace in light appearance with native Live Preview editing" width="1440" height="900" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_linux_light">
+              <img class="theme-dark-only" src="assets/workspace-linux-dark.webp" alt="Hortus Linux GTK4 and libadwaita workspace in dark appearance with native Live Preview editing" width="1440" height="900" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_linux_dark">
             </div>
           </div>
         </div>
@@ -149,7 +155,7 @@
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             </div>
             <h3 data-i18n="pillar2_title">Companion plain-text files</h3>
-            <p data-i18n="pillar2_body">Your folder holds only user files while settings live in ~/.config/hortus. Beyond .md and .mmd, desktop apps open and edit companion .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files.</p>
+            <p data-i18n="pillar2_body">Open plain Markdown folders or existing Obsidian folders directly (ignoring .obsidian) while settings live in ~/.config/hortus. Desktop apps also edit companion .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files.</p>
           </article>
 
           <article class="pillar-card">
@@ -203,7 +209,7 @@
               <tr>
                 <th scope="row" data-i18n="cmp_row5_k">Folder boundary</th>
                 <td data-i18n="cmp_row5_a">Mixed with app state</td>
-                <td data-i18n="cmp_row5_b">Holds only user files; settings live in ~/.config/hortus</td>
+                <td data-i18n="cmp_row5_b">Opens existing Obsidian folders directly (ignoring .obsidian); settings live in ~/.config/hortus</td>
               </tr>
             </tbody>
           </table>
@@ -274,8 +280,8 @@
           <div class="diagram-stage">
             <div class="panel-slot" role="tabpanel" id="panel-diag-flowchart" aria-labelledby="tab-diag-flowchart">
               <div class="diagram-panel-inner">
-                <img class="theme-light-only" src="assets/diagrams/flowchart-light.svg" alt="Mermaid flowchart with nested subgraphs and Mermaid v11 node shapes in light theme" width="820" height="542" loading="lazy" decoding="async" data-i18n-alt="alt_diag_flowchart">
-                <img class="theme-dark-only" src="assets/diagrams/flowchart-dark.svg" alt="Mermaid flowchart with nested subgraphs and Mermaid v11 node shapes in dark theme" width="820" height="542" loading="lazy" decoding="async" data-i18n-alt="alt_diag_flowchart">
+                <img class="theme-light-only" src="assets/diagrams/flowchart-light.svg" alt="Mermaid flowchart with nested subgraphs and Mermaid v11 node shapes in light theme" width="820" height="740" loading="lazy" decoding="async" data-i18n-alt="alt_diag_flowchart">
+                <img class="theme-dark-only" src="assets/diagrams/flowchart-dark.svg" alt="Mermaid flowchart with nested subgraphs and Mermaid v11 node shapes in dark theme" width="820" height="740" loading="lazy" decoding="async" data-i18n-alt="alt_diag_flowchart">
                 <p class="diagram-caption" data-i18n="diag_cap_flowchart">Nested subgraphs, orthogonal routing, and Mermaid v11 @{ shape } syntax rendered to SVG.</p>
               </div>
             </div>
@@ -384,7 +390,7 @@
           <article class="step-card">
             <span class="step-num">01</span>
             <h3 data-i18n="step1_title">Built-in terminal</h3>
-            <p data-i18n="step1_body">Press ⌃` / Ctrl+` to open a terminal at the folder root with HORTUS_VAULT set and bundled hortus in PATH. Manage named profiles or run a custom command.</p>
+            <p data-i18n="step1_body">Press ⌃` on macOS or Ctrl+J on Linux to open a terminal at the folder root with HORTUS_VAULT set and bundled hortus in PATH. Manage named profiles or run a custom command.</p>
           </article>
 
           <article class="step-card">
@@ -403,10 +409,10 @@
         <div class="agent-media-grid">
           <figure class="agent-shot-figure">
             <div class="product-frame">
-              <img class="theme-light-only" src="assets/changes-review-light.webp" alt="Hortus Changes panel in light appearance showing line-level additions and removals with block, file, and session restore controls" width="1600" height="1018" loading="lazy" decoding="async" data-i18n-alt="alt_changes_light">
-              <img class="theme-dark-only" src="assets/changes-review-dark.webp" alt="Hortus Changes panel in dark appearance showing line-level additions and removals with block, file, and session restore controls" width="1600" height="1018" loading="lazy" decoding="async" data-i18n-alt="alt_changes_dark">
+              <img class="theme-light-only" src="assets/changes-review-light.webp" alt="Hortus Linux GTK4 Changes panel in light appearance showing line-level additions and removals with block, file, and session restore controls" width="1440" height="900" loading="lazy" decoding="async" data-i18n-alt="alt_changes_light">
+              <img class="theme-dark-only" src="assets/changes-review-dark.webp" alt="Hortus Linux GTK4 Changes panel in dark appearance showing line-level additions and removals with block, file, and session restore controls" width="1440" height="900" loading="lazy" decoding="async" data-i18n-alt="alt_changes_dark">
             </div>
-            <figcaption data-i18n="changes_caption">Inspect session changes beside the rendered note and restore any block individually.</figcaption>
+            <figcaption data-i18n="changes_caption">Inspect session changes beside the rendered note and restore any block individually (Linux GTK4).</figcaption>
           </figure>
 
           <div class="code-card">
@@ -457,20 +463,24 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
           <p class="section-lead" data-i18n="dl_lead">Distributed via GitHub Releases and Nix flake, with no browser engine, no telemetry, and no background sync daemon.</p>
         </div>
 
-        <!-- Verified 1.0.0 Benchmarks -->
+        <!-- Verified Benchmarks -->
         <div class="benchmarks-box">
           <div class="benchmarks-head">
             <h3 data-i18n="bench_title">Measured performance</h3>
-            <p class="benchmarks-note" data-i18n="bench_note">Measured on Hortus 1.0.0 · CC0 demo folder · 5-run medians (1 MB = 1,000,000 bytes)</p>
+            <p class="benchmarks-note" data-i18n="bench_note">CC0 demo folder · 5-run medians (1 MB = 1,000,000 bytes)</p>
           </div>
 
           <div class="benchmarks-split">
             <div class="bench-platform">
-              <p class="bench-platform-title" data-i18n="bench_mac_label">macOS (Apple M3 MacBook Air)</p>
+              <p class="bench-platform-title" data-i18n="bench_mac_label">macOS 1.0.0 (Apple M3 MacBook Air)</p>
               <dl class="bench-metrics">
                 <div class="bench-metric">
                   <dt data-i18n="bench_mac_size">Installed (incl. CLI)</dt>
                   <dd>23.2 MB</dd>
+                </div>
+                <div class="bench-metric">
+                  <dt data-i18n="bench_mac_warm">Warm launch</dt>
+                  <dd>~0.9 s</dd>
                 </div>
                 <div class="bench-metric">
                   <dt data-i18n="bench_mac_ram">RAM (81-node map)</dt>
@@ -484,23 +494,23 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
             </div>
 
             <div class="bench-platform">
-              <p class="bench-platform-title" data-i18n="bench_linux_label">Linux (NixOS x86_64)</p>
+              <p class="bench-platform-title" data-i18n="bench_linux_label">Linux 1.2.0 (NixOS x86_64)</p>
               <dl class="bench-metrics">
                 <div class="bench-metric">
                   <dt data-i18n="bench_linux_size">ELF (GUI + CLI)</dt>
-                  <dd>20.9 MB</dd>
+                  <dd>25.2 MB</dd>
                 </div>
                 <div class="bench-metric">
                   <dt data-i18n="bench_linux_cold">Cold launch</dt>
-                  <dd>223.7 ms</dd>
+                  <dd>204.6 ms</dd>
+                </div>
+                <div class="bench-metric">
+                  <dt data-i18n="bench_linux_ram">RAM RSS</dt>
+                  <dd>300.6 MB</dd>
                 </div>
                 <div class="bench-metric">
                   <dt data-i18n="bench_linux_cpu">15 s idle CPU</dt>
                   <dd>0.0%</dd>
-                </div>
-                <div class="bench-metric">
-                  <dt data-i18n="bench_linux_net">Network sockets</dt>
-                  <dd>0</dd>
                 </div>
               </dl>
             </div>
@@ -534,7 +544,7 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
               </div>
               <p class="platform-note">
                 <span data-i18n="mac_note">Ad-hoc signed; first launch requires approval—see</span>
-                <a href="https://github.com/groundgrounder/Hortus#macos" target="_blank" rel="noopener noreferrer" data-i18n="mac_note_link">README steps</a>.
+                <a id="mac-readme-link" href="https://github.com/groundgrounder/Hortus#macos" target="_blank" rel="noopener noreferrer" data-i18n="mac_note_link">README steps</a>.
               </p>
             </div>
           </article>
@@ -545,7 +555,7 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
               <h3>Linux</h3>
               <span class="rec-tag" data-i18n="rec_badge">Recommended</span>
             </div>
-            <p class="platform-req" data-i18n="linux_req">GTK4 / libadwaita / VTE4 · x86_64</p>
+            <p class="platform-req" data-i18n="linux_req">x86_64 · GTK4 ≥ 4.16 · libadwaita ≥ 1.6 · VTE4 ≥ 0.76</p>
             <p class="platform-desc" data-i18n="linux_desc">GTK4, libadwaita, and VTE4 desktop app with bundled hortus CLI, Portal dialogs, and fcitx5 input.</p>
             <div class="platform-links">
               <a class="btn btn-primary btn-sm" id="dl-linux-deb" href="https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-linux_1.2.1_amd64.deb" data-i18n="linux_btn">Download .deb</a>
@@ -562,6 +572,7 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
                   <span data-i18n="btn_copy">Copy</span>
                 </button>
               </div>
+              <p class="platform-note" data-i18n="linux_note">Debian 13+, Ubuntu 25.04+, Fedora 42+, or NixOS.</p>
             </div>
           </article>
 

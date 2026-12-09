@@ -168,7 +168,7 @@
             '';
 
             meta = with pkgs.lib; {
-              description = "Hortus native GTK4 + libadwaita Markdown knowledge viewer";
+              description = "Hortus native offline GTK4 + libadwaita Markdown app";
               license = licenses.agpl3Only;
               platforms = [ "x86_64-linux" ];
               mainProgram = "hortus-gtk";

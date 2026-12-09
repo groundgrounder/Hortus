@@ -1,11 +1,11 @@
 <h1>Hortus</h1>
-<p><strong><a href="https://groundgrounder.github.io/Hortus/?lang=zh">主页</a></strong> · <strong><a href="README.md">English</a></strong></p>
+<p><strong><a href="https://groundgrounder.github.io/Hortus/?lang=zh">主页</a></strong> · <strong><a href="README.md">English</a></strong> · <a href="#安装">安装</a> · <a href="#实测数据">实测数据</a></p>
 
-Hortus 1.2.1 是一款离线运行的跨平台 Markdown 笔记应用，支持 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS**，采用 AGPL-3.0-only 开源许可证。四端共用一套 Rust 内核，不使用 WebView，在同一个应用中提供阅读、编辑、22 类 Mermaid 图表和 AI Agent 终端协作。
+Hortus 是一款离线运行的跨平台原生 Markdown 笔记应用，支持 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS**，采用 AGPL-3.0-only 开源许可证。四端共用一套 Rust 内核，不使用 WebView，可直接打开本地 Markdown 文件夹或现有 Obsidian 文件夹（自动忽略 `.obsidian`），在同一应用中提供阅读、编辑、22 类 Mermaid 图表和 AI Agent 终端协作。
 
 ![同一张 81 节点 Mermaid 树形图在 700 px 宽度下的排版对比：左为 Mermaid 默认布局，右为 Hortus 分栏排版](docs/images/mermaid-comparison.png)
 
-[![前往 GitHub Releases 下载](docs/images/download-macos.svg)](https://github.com/groundgrounder/Hortus/releases)
+[![前往 GitHub Releases 下载](docs/images/download-releases-zh.svg)](https://github.com/groundgrounder/Hortus/releases)
 
 ## 方案差异
 
@@ -18,42 +18,45 @@ Hortus 1.2.1 是一款离线运行的跨平台 Markdown 笔记应用，支持 **
 | Agent 协作 | 额外打开终端或安装插件 | 文件夹根目录内置终端、多配置档启动、自带 `hortus` CLI 与只读 MCP |
 | 改动恢复 | 手动提交 Git 备份 | 启动前创建文件夹快照；校验摘要后按块、单文件或整场会话恢复 |
 | 运行形态 | 自带浏览器内核 | 四端使用各自系统框架绘制，共用一套 Rust 内核，不使用 WebView |
-| 文件夹边界 | 混入应用状态与配置 | 文件夹中只放用户文件；应用设置存放在 `~/.config/hortus` |
+| 文件夹边界 | 混入应用状态与配置 | 兼容现有 Obsidian 文件夹并自动忽略 `.obsidian`；应用设置存放在 `~/.config/hortus` |
 
-## 阅读
+## 笔记工作区
+
+Hortus 在同一个标签页中提供阅读、编辑和本地知识图谱浏览，切换视图时保持当前滚动位置。
+
+### 阅读
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-reading-dark.png">
-  <img alt="Hortus 工作区展示 Callout、列对齐表格、代码块和 LaTeX 公式" src="docs/images/workspace-reading-light.png" width="800">
+  <img alt="Hortus macOS 端阅读视图，展示语义 Callout、列对齐表格、语法高亮代码块、LaTeX 公式和伴随纯文本文件" src="docs/images/workspace-reading-light.png" width="800">
 </picture>
 
 打开笔记后，Hortus 默认在居中列宽中展示正文，隐藏 Markdown 标记符以及 `<!-- … -->`、`%% … %%` 注释。
 
-- 界面直接渲染标题、列表、任务复选框、引用、Callout、脚注、代码块、列对齐表格、本地图片和 YAML Frontmatter。
+- 界面直接渲染标题、列表、任务复选框、引用、Callout、脚注、代码块、列对齐表格、本地图片和紧凑 YAML Frontmatter 属性条。
 - 行内公式（`$…$`）和块级公式（`$$…$$`）通过 RaTeX 与内置 KaTeX 字体排版；复制公式时还原原始 `$` 或 `$$` 源码，公式出错时在原地显示原因。
 - 当外部程序修改已打开的笔记文件时，阅读界面会自动刷新并保持当前滚动位置。
 
-## 编辑
+### 编辑
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-editing-linux-dark.png">
+  <img alt="Hortus Linux GTK4 端实时预览编辑视图，光标所在行展开源码，块级元素保持原地渲染" src="docs/images/workspace-editing-linux-light.png" width="800">
+</picture>
 
 在 macOS 和 Linux 上双击任意位置，或按 `⌘E`（Linux 按 `Ctrl+E`）即可切换为实时预览编辑，当前滚动位置保持不变。
 
 - 编辑视图与阅读视图共用同一套排版：光标所在行展开 Markdown 源码，公式、图片、Mermaid 图表和嵌入卡片继续在原地显示，YAML Frontmatter 收为单行。
 - 单击或双击代码块和表格单元格后，可以直接在原地修改内容；代码块支持实时词法高亮，表格支持格内编辑。编辑状态下，macOS 按 `⌘/`、Linux 按 `Ctrl+/` 可在实时预览与源码模式之间切换。
-- macOS 和 Linux 支持打开并编辑文件夹中的伴随纯文本文件（`.txt`、`.yaml`、`.yml`、`.toml`、`.json`、`.csv`、`.tsv`）。这类文件采用等宽字体排版，YAML, TOML 和 JSON 支持词法高亮；快速打开和全文搜索收录这些文件，知识图谱不纳入这些文件。
+- macOS 和 Linux 支持打开并编辑文件夹中的 7 种伴随纯文本文件（`.txt`、`.yaml`、`.yml`、`.toml`、`.json`、`.csv`、`.tsv`）。这类文件采用等宽排版，YAML, TOML 和 JSON 支持词法高亮；快速打开和全文搜索收录这些文件，知识图谱不纳入这些文件。
 - 编辑支持 `[[` 双链补全和列表续写；重命名笔记或文件夹时，Hortus 会自动更新文件夹内的双链。
-- 保存时采用原子替换写入磁盘，保留文件创建时间与权限；设置界面与 `~/.config/hortus/config.toml` 同步，写入时保留用户手动注释。
+- 保存时采用原子替换写入磁盘，保留文件权限；设置界面与 `~/.config/hortus/config.toml` 双向同步，写入时保留用户手动注释。
 
-## 内嵌
-
-在笔记中写入 `![[笔记]]`、`![[笔记#章节]]`、`![[笔记|别名]]` 或独立图表 `![[diagram.mmd]]` 后，阅读视图会在原地渲染原生嵌入卡片。
-
-- 嵌入卡片完整保留 Markdown 格式、LaTeX 公式、本地图片、Mermaid 交互和嵌套双链。
-- 引擎在展开内嵌时会自动检测循环引用，并将嵌套深度限制在 3 层以内。
-
-## 知识图谱
+### 知识图谱
 
 在阅读视图中点击带标题锚点的 `[[双链]]` 可以跳转至对应位置，点击 `#标签` 可以按标签筛选笔记。
 
+- **内容内嵌**：写入 `![[笔记]]`、`![[笔记#章节]]`、`![[笔记|别名]]` 或独立图表 `![[diagram.mmd]]` 后，阅读视图会在原地渲染嵌入卡片，保留 Markdown 格式、公式、图片、Mermaid 交互和嵌套双链，并自动检测循环引用（上限 3 层）。
 - **反链**：列出引用当前笔记的全部来源，包含正文双链、内容内嵌和 Mermaid 节点双链。
 - **标签**：按层级筛选文件夹中的 `#标签`。
 - **大纲**：随滚动高亮当前所在标题。
@@ -64,7 +67,7 @@ Hortus 1.2.1 是一款离线运行的跨平台 Markdown 笔记应用，支持 **
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/flowchart-dark.png">
-  <img alt="Hortus 原生渲染 Mermaid 流程图，展示正交折线、菱形判断和边标签" src="docs/images/flowchart-light.png" width="800">
+  <img alt="Hortus 原生渲染 Mermaid 流程图，展示嵌套子图、正交连线和 Mermaid v11 节点形状" src="docs/images/flowchart-light.png" width="800">
 </picture>
 
 Hortus 内置 Rust 编写的 Mermaid 排版引擎，原生支持 22 类图型，四端应用与命令行输出同一套布局：
@@ -77,21 +80,25 @@ Hortus 内置 Rust 编写的 Mermaid 排版引擎，原生支持 22 类图型，
 绘制思维导图和树形流程图时，引擎按正文字号分栏排版，并记住分支的折叠状态。流程图支持最多 8 层嵌套 `subgraph`、跨子图边界连线以及 Mermaid v11 的 `@{ shape, label }` 节点形状语法。全部 22 类图型均支持 YAML Frontmatter（`title` 和 `config`）。遇到 `zenuml` 等暂未支持的图型时，界面直接显示源码。
 
 - 点击图表节点内的 `[[双链]]` 可直接跳转，按住 `⌘` 点击可定位源码。
-- 进入专注模式（macOS 按 `⇧⌘D`）后，界面提供 25%–400% 矢量缩放、平移、小地图和节点搜索；macOS 和 Linux 上的顶部悬浮栏会在静止后自动隐藏。
+- 进入专注模式（macOS 按 `⇧⌘D`，Linux 按 `Ctrl+Shift+D`）后，界面提供 25%–400% 矢量缩放、平移、小地图和节点搜索；macOS 和 Linux 上的顶部悬浮栏会在静止后自动隐藏。
 - 任意已排版图表都可以直接导出为 **SVG**、**2× PNG** 或 **矢量 PDF**。
 
-## 终端
+## AI Agent 协作
 
-按 `⌃\``（Linux 按 `Ctrl+\``）后，Hortus 会在当前文件夹根目录打开内置终端，自动注入 `HORTUS_VAULT` 环境变量，并将内置 `hortus` 命令加入 `PATH`。
+Hortus 在桌面端提供内置终端、启动前文件夹快照、会话改动恢复以及离线只读命令行与 MCP 接口，方便在不破坏原有文件结构的前提下让命令行 Agent 协助整理笔记。
 
-- 打开 **设置 → Agent** 后，应用无需执行外部程序即可扫描已安装的 CLI（`omp`、`codex`、`claude`、`gemini`、`opencode`、`aider`、`goose`），并支持管理多套命名 `[[agent.profiles]]` 配置档或通过**自定义命令**弹窗临时启动。
-- 按 `⌃⌘L` 可发送当前笔记相对路径到终端，按 `⇧⌃⌘L` 可将选区通过 bracketed paste 发送到终端，发送后不会自动按回车执行。
+### 终端
 
-## 快照恢复
+macOS 按 `⌃\``、Linux 按 `Ctrl+J` 后，Hortus 会在当前文件夹根目录打开内置终端，自动注入 `HORTUS_VAULT` 环境变量，并将内置 `hortus` 命令加入 `PATH`。
+
+- 打开 **设置 → Agent** 后，应用无需执行外部程序即可扫描已安装的 CLI（`omp`、`codex`、`claude`、`gemini`、`opencode`、`aider`、`goose`），支持管理多套命名 `[[agent.profiles]]` 配置档或通过**自定义命令**弹窗临时启动。
+- 按 `⌃⌘L`（Linux 按 `Ctrl+Shift+L`）可发送当前笔记相对路径到终端，按 `⇧⌃⌘L`（Linux 按 `Ctrl+Shift+K`）可将选区经 bracketed paste 发送到终端，发送后不会自动按回车执行。
+
+### 快照恢复
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/changes-review-dark.png">
-  <img alt="Hortus「改动」面板展示行级改动对比与恢复按钮" src="docs/images/changes-review-light.png" width="800">
+  <img alt="Hortus Linux GTK4 端「改动」面板，展示行级改动对比与恢复按钮" src="docs/images/changes-review-light.png" width="800">
 </picture>
 
 启动独立 Agent 标签前，Hortus 会自动为整个文件夹创建快照并存放在应用数据目录中；在支持写时复制的系统上优先使用 APFS 或 reflink，保留附件权限，跳过 `.git`，不跟随符号链接。
@@ -99,13 +106,13 @@ Hortus 内置 Rust 编写的 Mermaid 排版引擎，原生支持 22 类图型，
 - 当快照未能完整建立时，Hortus 会拒绝启动该 Agent 会话。
 - 外部改动会原地刷新打开中的笔记；打开右侧**改动**面板可逐块查看行级增删与重命名记录，在校验文件摘要后按块、单文件或整场会话恢复内容。
 
-## 命令行
+### 命令行
 
-macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`，打开 **设置 → Agent** 可直接将其软链至 `~/.local/bin/hortus`；GitHub Releases 中另提供各平台独立压缩包。
+macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 → Agent** 可直接软链至 `~/.local/bin/hortus`），Linux 桌面安装包同样内置同级 `hortus` 命令；GitHub Releases 中另提供各平台独立压缩包。
 
 `hortus` 命令行支持离线输出结构化 JSON，覆盖 `search`、`backlinks`、`links`、`tags`、`outline`、`orphans`、`broken-links`、`mermaid check`、`mermaid render` 和 `guide` 子命令。
 
-## MCP
+### MCP
 
 通过 stdio 可以将 `hortus` 接入任意支持 MCP 的 Agent：
 
@@ -124,7 +131,7 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`，打开 **设�
 
 ## 平台支持
 
-四端原生应用支持相同的 22 类 Mermaid 图型。macOS 和 Linux 桌面端均支持阅读视图双击原位编辑、代码块实时词法高亮、源码模式切换（`⌘/` 或 `Ctrl+/`）以及伴随纯文本文件读写。
+四端原生应用共用一套 Rust 内核与相同的 22 类 Mermaid 图型，均不依赖 WebView。
 
 - **macOS**：基于 AppKit 和 SwiftUI 提供多窗口工作区，支持工具标签停靠、跟随系统外观以及简体中文和英文界面。
 - **Linux**：基于 GTK4, libadwaita 和 VTE4 提供桌面工作区，支持标签停靠、Portal 文件对话框和 `fcitx5` 输入法。
@@ -144,13 +151,13 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`，打开 **设�
 | 打开 81 节点演示大图内存 | 约 144 MB |
 | 进程数 | 1 个原生进程 |
 
-**Linux 1.0.0**（`x86_64` NixOS 生产二进制，测法见 `tools/check-linux-release.py`）：
+**Linux 1.2.0**（`x86_64` NixOS 生产二进制，同口径测法见 `tools/check-linux-release.py`）：
 
-| 指标 | Hortus 1.0.0（Linux `x86_64`） |
+| 指标 | Hortus 1.2.0（Linux `x86_64`） |
 | --- | --- |
-| 二进制体积（ELF） | 20.9 MB（`hortus-gtk` 16.2 MB + `hortus` CLI 4.7 MB） |
-| 冷启动中位数 | 223.7 ms |
-| 打开演示文件夹内存 RSS | 292.1 MB |
+| 二进制体积（ELF） | 25.2 MB（`hortus-gtk` 19.1 MB + `hortus` CLI 6.1 MB） |
+| 冷启动中位数 | 204.6 ms |
+| 打开演示文件夹内存 RSS | 300.6 MB |
 | 15 s 静息 CPU 增量 | 0.0% |
 | 进程数 | 1 个原生进程 |
 | 网络套接字 | 0 个 |
@@ -164,7 +171,7 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`，打开 **设�
 1. 从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.1-arm64.dmg`，将应用放入「应用程序」文件夹。
 2. 首次打开时任选以下方式放行：
 
-- **系统设置**：被系统拦截后点击**完成**，打开 **系统设置 → 隐私安全**，点击**仍要打开**。
+- **系统设置**：被系统拦截后点击**完成**，打开 **系统设置 → 隐私与安全性**，点击**仍要打开**。
 - **终端命令**：
 
 ```sh
@@ -176,9 +183,10 @@ open /Applications/Hortus.app
 
 ### Linux
 
-`x86_64` 桌面环境需 **GTK4 ≥ 4.16**、**libadwaita ≥ 1.6**、**VTE4 ≥ 0.76**（支持 Debian 13+、Ubuntu 25.04+、Fedora 42+ 和 NixOS）。
+`x86_64` 桌面环境需 **GTK4 ≥ 4.16**、**libadwaita ≥ 1.6**、**VTE4 ≥ 0.76**（支持 Debian 13+, Ubuntu 25.04+, Fedora 42+ 和 NixOS）。
 
-- **Nix flake**：执行 `nix profile add github:groundgrounder/Hortus`。
+- **Nix 试用**：执行 `nix run github:groundgrounder/Hortus`。
+- **Nix 安装**：执行 `nix profile add github:groundgrounder/Hortus`。
 - **Debian 系**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux_1.2.1_amd64.deb`（适用于 Debian 和 Ubuntu）。
 - **Fedora 系**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux-1.2.1-1.x86_64.rpm`（适用于 Fedora 和 RHEL）。
 - **便携包**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux-1.2.1-x86_64-linux.tar.gz`。
@@ -242,9 +250,9 @@ flowchart TD
 </details>
 
 <details>
-<summary>持续集成</summary>
+<summary>CI 流程</summary>
 
-CI 在拉取请求、推送 `main` 或手动触发时运行。Ubuntu 节点检查 Rust 格式、Clippy、工作区测试和公式检查器测试；macOS 节点以警告即错误构建应用、运行 Swift 测试并检查公开树。
+CI 在拉取请求、推送 `main` 或手动触发时运行。Ubuntu 节点检查 Rust 格式、Clippy、工作区测试、公式检查器测试和跨端文案门禁；macOS 节点以警告即错误构建应用、运行 Swift 测试并检查公开树。
 
 `.github/workflows/linux-packages.yml` 在 `debian:trixie`（Debian 13）和 `fedora:43` 容器中构建 `.deb`、`.rpm` 和 `.tar.gz` 包，完成真包安装烟测后上传 Artifacts。
 
