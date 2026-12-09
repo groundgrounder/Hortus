@@ -1,11 +1,42 @@
+<div align="center">
+
+<img src="docs/images/hortus-icon.svg" alt="Hortus" width="76" height="76">
+
 <h1>Hortus</h1>
-<p><strong><a href="https://groundgrounder.github.io/Hortus/">Website</a></strong> · <strong><a href="README.zh-CN.md">简体中文</a></strong> · <a href="#install">Install</a> · <a href="#performance">Performance</a></p>
 
-Hortus is an offline, cross-platform native Markdown app for **macOS 26.0+**, **Linux (GTK4)**, **Android**, and **iOS**, licensed under AGPL-3.0-only. All four apps share one Rust core without a WebView, opening plain Markdown folders or existing Obsidian folders directly (ignoring `.obsidian`) while combining reading, editing, 22 Mermaid diagram types, and built-in AI Agent terminal workflows.
+<p>Offline cross-platform native Markdown app · One Rust core · No WebView</p>
 
-![The same 81-node Mermaid tree at 700 px: Mermaid default layout beside Hortus readable columns](docs/images/mermaid-comparison.png)
+<p>
+  <strong><a href="https://groundgrounder.github.io/Hortus/">Website</a></strong>
+  &nbsp;·&nbsp;
+  <strong><a href="README.zh-CN.md">简体中文</a></strong>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/groundgrounder/Hortus/releases">GitHub Releases</a>
+  &nbsp;·&nbsp;
+  <a href="#performance">Performance</a>
+  &nbsp;·&nbsp;
+  AGPL-3.0-only
+</p>
 
-[![Download from GitHub Releases](docs/images/download-releases.svg)](https://github.com/groundgrounder/Hortus/releases)
+<p>
+  <a href="#macos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-macos-dark.svg"><img alt="Download for macOS (Apple Silicon · DMG)" src="docs/images/btn-macos-light.svg" width="176" height="54"></picture></a>
+  &nbsp;
+  <a href="#linux"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-linux-dark.svg"><img alt="Download for Linux (DEB · RPM · Nix)" src="docs/images/btn-linux-light.svg" width="176" height="54"></picture></a>
+  &nbsp;
+  <a href="#android"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-android-dark.svg"><img alt="Download for Android (ARM64 · APK)" src="docs/images/btn-android-light.svg" width="176" height="54"></picture></a>
+  &nbsp;
+  <a href="#ios"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-ios-dark.svg"><img alt="Download for iOS (Sideload · IPA)" src="docs/images/btn-ios-light.svg" width="176" height="54"></picture></a>
+</p>
+
+</div>
+
+<p align="center">
+  <img alt="The same 81-node Mermaid tree at 700 px: Mermaid default layout beside Hortus readable columns" src="docs/images/mermaid-comparison.png" width="860">
+  <br>
+  <sub>The same 81-node Mermaid tree at 700 px: Mermaid default layout (left) beside Hortus native Rust columns (right)</sub>
+</p>
+
+Hortus runs on **macOS 26.0+**, **Linux (GTK4)**, **Android**, and **iOS**. All four apps share one Rust core without a WebView, opening plain Markdown folders or existing Obsidian folders directly (ignoring `.obsidian`) while combining reading, editing, 22 Mermaid diagram types, and built-in AI Agent terminal workflows.
 
 ## Comparison
 
@@ -26,10 +57,14 @@ Hortus combines reading, Live Preview editing, and local knowledge graph navigat
 
 ### Reading
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-reading-dark.png">
-  <img alt="Hortus macOS reading view showing semantic callouts, an aligned table, a syntax-highlighted code block, LaTeX math, and companion plain-text files" src="docs/images/workspace-reading-light.png" width="800">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-reading-dark.png">
+    <img alt="Hortus macOS reading view showing semantic callouts, an aligned table, a syntax-highlighted code block, LaTeX math, and companion plain-text files" src="docs/images/workspace-reading-light.png" width="820">
+  </picture>
+  <br>
+  <sub>Native macOS reading view (AppKit + SwiftUI)</sub>
+</p>
 
 When you open a note, Hortus displays it in a centered column by default, hiding Markdown syntax and comments (`<!-- … -->`, `%% … %%`).
 
@@ -39,10 +74,14 @@ When you open a note, Hortus displays it in a centered column by default, hiding
 
 ### Editing
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-editing-linux-dark.png">
-  <img alt="Hortus Linux GTK4 Live Preview editing view expanding Markdown syntax at the active line while keeping block elements rendered in place" src="docs/images/workspace-editing-linux-light.png" width="800">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-editing-linux-dark.png">
+    <img alt="Hortus Linux GTK4 Live Preview editing view expanding Markdown syntax at the active line while keeping block elements rendered in place" src="docs/images/workspace-editing-linux-light.png" width="820">
+  </picture>
+  <br>
+  <sub>Native Linux Live Preview editing (GTK4 + libadwaita)</sub>
+</p>
 
 On macOS and Linux, double-click anywhere in reading view or press `⌘E` (`Ctrl+E` on Linux) to switch into Live Preview editing without shifting the scroll position.
 
@@ -65,10 +104,14 @@ Click `[[wikilinks]]` (including heading anchors) in reading view to jump to the
 
 ## Mermaid diagrams
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/flowchart-dark.png">
-  <img alt="Hortus native Mermaid flowchart rendering with nested subgraphs, orthogonal routing, and Mermaid v11 node shapes" src="docs/images/flowchart-light.png" width="800">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/flowchart-dark.png">
+    <img alt="Hortus native Mermaid flowchart rendering with nested subgraphs, orthogonal routing, and Mermaid v11 node shapes" src="docs/images/flowchart-light.png" width="760">
+  </picture>
+  <br>
+  <sub>Native Rust layout: nested subgraphs, orthogonal routing, and Mermaid v11 node shapes</sub>
+</p>
 
 Hortus includes a Rust Mermaid layout engine supporting 22 native diagram types with identical layouts across all four apps and the CLI:
 
@@ -96,10 +139,14 @@ Press `⌃\`` on macOS or `Ctrl+J` on Linux to open the built-in terminal at the
 
 ### Snapshot restore
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/changes-review-dark.png">
-  <img alt="Hortus Linux GTK4 Changes panel showing line-level diff alongside restore controls" src="docs/images/changes-review-light.png" width="800">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/changes-review-dark.png">
+    <img alt="Hortus Linux GTK4 Changes panel showing line-level diff alongside restore controls" src="docs/images/changes-review-light.png" width="820">
+  </picture>
+  <br>
+  <sub>Linux GTK4 Changes panel: inspect line-level diffs beside the note and restore individually</sub>
+</p>
 
 Before starting an Agent tab, Hortus captures a snapshot of the entire folder inside the app data directory, using APFS or reflink copy-on-write when supported, preserving attachment permissions, skipping `.git`, and never following symlinks.
 
@@ -164,12 +211,27 @@ Measured on the original [CC0 demo folder](fixtures/demo-vault/README.md); each 
 
 ## Install
 
+All `v1.2.1` packages and native SHA-256 digests are published on [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
+
+| Platform | Requirements | Packages (`v1.2.1`) |
+| --- | --- | --- |
+| **macOS** | macOS 26.0+, Apple Silicon | [`Hortus-1.2.1-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.2.1-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.2.1_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.2.1-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.2.1-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.2.1-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.2.1-android-arm64.apk`][dl-android] |
+| **iOS** | iOS or iPadOS 18.0+, `arm64` | [`Hortus-1.2.1-ios-arm64-unsigned.ipa`][dl-ios] |
+
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/Hortus-1.2.1-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-cli-1.2.1-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-linux_1.2.1_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-linux-1.2.1-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-linux-1.2.1-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-cli-1.2.1-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/Hortus-1.2.1-android-arm64.apk
+[dl-ios]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/Hortus-1.2.1-ios-arm64-unsigned.ipa
+
 ### macOS
 
-Requires **macOS 26.0 or later on Apple Silicon**. The DMG is signed ad hoc.
-
-1. Download `Hortus-1.2.1-arm64.dmg` from [Releases](https://github.com/groundgrounder/Hortus/releases) and place Hortus in Applications.
-2. Approve the first launch using either option:
+The DMG is signed ad hoc. Place Hortus in Applications, then approve the first launch using either option:
 
 - **System Settings**: after the blocked attempt, click **Done**, open **System Settings → Privacy & Security**, and click **Open Anyway**.
 - **Terminal**:
@@ -179,35 +241,38 @@ xattr -dr com.apple.quarantine /Applications/Hortus.app
 open /Applications/Hortus.app
 ```
 
-When a terminal session opens protected folders such as Documents, macOS prompts for folder access; after an update, re-approve in **Privacy & Security → Files & Folders** if needed. The standalone CLI archive is `hortus-cli-1.2.1-arm64.tar.gz`.
+When a terminal session opens protected folders such as Documents, macOS prompts for folder access; after an update, re-approve in **Privacy & Security → Files & Folders** if needed.
 
 ### Linux
 
-Requires **GTK4 ≥ 4.16**, **libadwaita ≥ 1.6**, and **VTE4 ≥ 0.76** on `x86_64` (Debian 13+, Ubuntu 25.04+, Fedora 42+, or NixOS).
+Supports Debian 13+, Ubuntu 25.04+, Fedora 42+, and NixOS. Nix users can run or install directly:
 
-- **Nix try**: run `nix run github:groundgrounder/Hortus`.
-- **Nix install**: run `nix profile add github:groundgrounder/Hortus`.
-- **Debian family**: download `hortus-linux_1.2.1_amd64.deb` for Debian and Ubuntu from [Releases](https://github.com/groundgrounder/Hortus/releases).
-- **Fedora family**: download `hortus-linux-1.2.1-1.x86_64.rpm` for Fedora and RHEL from [Releases](https://github.com/groundgrounder/Hortus/releases).
-- **Portable archive**: download `hortus-linux-1.2.1-x86_64-linux.tar.gz` from [Releases](https://github.com/groundgrounder/Hortus/releases).
-- **Standalone CLI**: download `hortus-cli-1.2.1-x86_64-linux.tar.gz` from [Releases](https://github.com/groundgrounder/Hortus/releases).
+```sh
+# Try without installing
+nix run github:groundgrounder/Hortus
+
+# Install into user profile
+nix profile add github:groundgrounder/Hortus
+```
 
 ### Android
 
-Download `Hortus-1.2.1-android-arm64.apk` for Android 10+ / API 29+ (`arm64-v8a`) from [Releases](https://github.com/groundgrounder/Hortus/releases). Grant folder access to open a local synced folder; the APK requests no `INTERNET` permission.
+Install the signed APK and grant folder access to open a local synced folder. The APK requests no `INTERNET` permission.
 
 ### iOS
 
-Download `Hortus-1.2.1-ios-arm64-unsigned.ipa` for iOS or iPadOS 18.0+ (`arm64`) from [Releases](https://github.com/groundgrounder/Hortus/releases), and sign it with your personal Apple ID via AltStore, SideStore, or Sideloadly.
+Download the unsigned `.ipa` and sign it with your personal Apple ID via AltStore, SideStore, or Sideloadly.
 
 ## Architecture
 
 One Rust workspace (`crates/`) handles directory watching, file management, Markdown parsing, embeds, link and tag indexing, layout for 22 Mermaid diagram types, RaTeX math, full-text search, session snapshots, configuration, and offline CLI and MCP queries. Four native apps (`apps/macos/`, `apps/linux/`, `apps/android/`, `apps/ios/`) draw directly with platform frameworks without a WebView. Hortus generated the diagram below with `hortus mermaid render`.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.png">
-  <img alt="One shared Rust core feeds four native Hortus apps" src="docs/images/architecture-light.png" width="700">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.png">
+    <img alt="One shared Rust core feeds four native Hortus apps" src="docs/images/architecture-light.png" width="700">
+  </picture>
+</p>
 
 <details>
 <summary>Mermaid source</summary>

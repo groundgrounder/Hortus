@@ -1211,24 +1211,33 @@ kbd {
 
 .bench-metrics {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px 14px;
   margin: 0;
+}
+
+.bench-metric {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
 }
 
 .bench-metric dt {
   font-size: 12px;
+  line-height: 1.35;
   color: var(--ink-muted);
-  margin-bottom: 3px;
+  white-space: nowrap;
 }
 
 .bench-metric dd {
   margin: 0;
-  font-size: 20px;
+  font-size: 19px;
   font-weight: 680;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
   color: var(--ink-primary);
+  white-space: nowrap;
 }
 
 /* Download Header & Cards */
@@ -1331,8 +1340,8 @@ kbd {
 }
 
 .platform-extra {
-  margin-top: 10px;
-  min-height: 74px;
+  margin-top: 12px;
+  min-height: 126px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1341,8 +1350,28 @@ kbd {
 .platform-sublinks {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px 12px;
-  font-size: 12.8px;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.platform-sublinks a {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-weight: 540;
+  text-decoration: none;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.platform-sublinks a:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+  background: var(--bg-surface);
+  text-decoration: none;
 }
 
 .nix-snippet {
@@ -1350,17 +1379,22 @@ kbd {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 6px 8px;
+  padding: 5px 7px 5px 9px;
   border-radius: 7px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-code);
 }
 
 .nix-snippet code {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--ink-secondary);
   overflow-x: auto;
   white-space: nowrap;
+  scrollbar-width: none;
+}
+
+.nix-snippet code::-webkit-scrollbar {
+  display: none;
 }
 
 .platform-note {
@@ -1421,6 +1455,9 @@ kbd {
 /* Responsive Breakpoints (360px - 1440px+) */
 @media (max-width: 1024px) {
   .catalog-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .bench-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .platforms-grid {

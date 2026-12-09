@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="176" height="54" viewBox="0 0 176 54" role="img" aria-label="Android — ARM64 · APK">
+  <rect x="0.75" y="0.75" width="174.5" height="52.5" rx="10" fill="#151d19" stroke="#2a3b32" stroke-width="1.2"/>
+  <rect x="12" y="13" width="28" height="28" rx="7" fill="#1f3228"/>
+  <path d="M26 20v10m-3.5-3.5 3.5 3.5 3.5-3.5M21.5 33h9" fill="none" stroke="#7fc29d" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="49" y="25" fill="#edf3ef" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="600">Android</text>
+  <text x="49" y="40" fill="#95aba0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="400">ARM64 · APK</text>
+</svg>

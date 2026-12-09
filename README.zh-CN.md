@@ -1,11 +1,42 @@
+<div align="center">
+
+<img src="docs/images/hortus-icon.svg" alt="Hortus" width="76" height="76">
+
 <h1>Hortus</h1>
-<p><strong><a href="https://groundgrounder.github.io/Hortus/?lang=zh">主页</a></strong> · <strong><a href="README.md">English</a></strong> · <a href="#安装">安装</a> · <a href="#实测数据">实测数据</a></p>
 
-Hortus 是一款离线运行的跨平台原生 Markdown 笔记应用，支持 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS**，采用 AGPL-3.0-only 开源许可证。四端共用一套 Rust 内核，不使用 WebView，可直接打开本地 Markdown 文件夹或现有 Obsidian 文件夹（自动忽略 `.obsidian`），在同一应用中提供阅读、编辑、22 类 Mermaid 图表和 AI Agent 终端协作。
+<p>离线跨平台原生 Markdown 笔记应用 · 单核 Rust · 无 WebView</p>
 
-![同一张 81 节点 Mermaid 树形图在 700 px 宽度下的排版对比：左为 Mermaid 默认布局，右为 Hortus 分栏排版](docs/images/mermaid-comparison.png)
+<p>
+  <strong><a href="https://groundgrounder.github.io/Hortus/?lang=zh">产品主页</a></strong>
+  &nbsp;·&nbsp;
+  <strong><a href="README.md">English</a></strong>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/groundgrounder/Hortus/releases">GitHub Releases</a>
+  &nbsp;·&nbsp;
+  <a href="#实测数据">实测数据</a>
+  &nbsp;·&nbsp;
+  AGPL-3.0-only
+</p>
 
-[![前往 GitHub Releases 下载](docs/images/download-releases-zh.svg)](https://github.com/groundgrounder/Hortus/releases)
+<p>
+  <a href="#macos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-macos-dark.svg"><img alt="下载 macOS 版（Apple Silicon · DMG）" src="docs/images/btn-macos-light.svg" width="176" height="54"></picture></a>
+  &nbsp;
+  <a href="#linux"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-linux-dark.svg"><img alt="下载 Linux 版（DEB · RPM · Nix）" src="docs/images/btn-linux-light.svg" width="176" height="54"></picture></a>
+  &nbsp;
+  <a href="#android"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-android-dark.svg"><img alt="下载 Android 版（ARM64 · APK）" src="docs/images/btn-android-light.svg" width="176" height="54"></picture></a>
+  &nbsp;
+  <a href="#ios"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-ios-dark.svg"><img alt="下载 iOS 版（Sideload · IPA）" src="docs/images/btn-ios-light.svg" width="176" height="54"></picture></a>
+</p>
+
+</div>
+
+<p align="center">
+  <img alt="同一张 81 节点 Mermaid 树形图在 700 px 宽度下的排版对比：左为 Mermaid 默认布局，右为 Hortus 分栏排版" src="docs/images/mermaid-comparison.png" width="860">
+  <br>
+  <sub>同一张 81 节点 Mermaid 树形图在 700 px 宽度下：左为 Mermaid 默认布局，右为 Hortus 原生 Rust 分栏排版</sub>
+</p>
+
+Hortus 覆盖 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS**。四端共用一套 Rust 内核，不使用 WebView，可直接打开本地 Markdown 文件夹或现有 Obsidian 文件夹（自动忽略 `.obsidian`），在同一应用中提供阅读、编辑、22 类 Mermaid 图表和 AI Agent 终端协作。
 
 ## 方案差异
 
@@ -26,10 +57,14 @@ Hortus 在同一个标签页中提供阅读、编辑和本地知识图谱浏览�
 
 ### 阅读
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-reading-dark.png">
-  <img alt="Hortus macOS 端阅读视图，展示语义 Callout、列对齐表格、语法高亮代码块、LaTeX 公式和伴随纯文本文件" src="docs/images/workspace-reading-light.png" width="800">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-reading-dark.png">
+    <img alt="Hortus macOS 端阅读视图，展示语义 Callout、列对齐表格、语法高亮代码块、LaTeX 公式和伴随纯文本文件" src="docs/images/workspace-reading-light.png" width="820">
+  </picture>
+  <br>
+  <sub>macOS 原生阅读视图（AppKit + SwiftUI）</sub>
+</p>
 
 打开笔记后，Hortus 默认在居中列宽中展示正文，隐藏 Markdown 标记符以及 `<!-- … -->`、`%% … %%` 注释。
 
@@ -39,10 +74,14 @@ Hortus 在同一个标签页中提供阅读、编辑和本地知识图谱浏览�
 
 ### 编辑
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-editing-linux-dark.png">
-  <img alt="Hortus Linux GTK4 端实时预览编辑视图，光标所在行展开源码，块级元素保持原地渲染" src="docs/images/workspace-editing-linux-light.png" width="800">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-editing-linux-dark.png">
+    <img alt="Hortus Linux GTK4 端实时预览编辑视图，光标所在行展开源码，块级元素保持原地渲染" src="docs/images/workspace-editing-linux-light.png" width="820">
+  </picture>
+  <br>
+  <sub>Linux 原生实时预览编辑（GTK4 + libadwaita）</sub>
+</p>
 
 在 macOS 和 Linux 上双击任意位置，或按 `⌘E`（Linux 按 `Ctrl+E`）即可切换为实时预览编辑，当前滚动位置保持不变。
 
@@ -65,10 +104,14 @@ Hortus 在同一个标签页中提供阅读、编辑和本地知识图谱浏览�
 
 ## Mermaid 图表
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/flowchart-dark.png">
-  <img alt="Hortus 原生渲染 Mermaid 流程图，展示嵌套子图、正交连线和 Mermaid v11 节点形状" src="docs/images/flowchart-light.png" width="800">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/flowchart-dark.png">
+    <img alt="Hortus 原生渲染 Mermaid 流程图，展示嵌套子图、正交连线和 Mermaid v11 节点形状" src="docs/images/flowchart-light.png" width="760">
+  </picture>
+  <br>
+  <sub>Rust 引擎原生渲染：嵌套子图、正交路由与 Mermaid v11 扩展节点形状</sub>
+</p>
 
 Hortus 内置 Rust 编写的 Mermaid 排版引擎，原生支持 22 类图型，四端应用与命令行输出同一套布局：
 
@@ -96,10 +139,14 @@ macOS 按 `⌃\``、Linux 按 `Ctrl+J` 后，Hortus 会在当前文件夹根目�
 
 ### 快照恢复
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/changes-review-dark.png">
-  <img alt="Hortus Linux GTK4 端「改动」面板，展示行级改动对比与恢复按钮" src="docs/images/changes-review-light.png" width="800">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/changes-review-dark.png">
+    <img alt="Hortus Linux GTK4 端「改动」面板，展示行级改动对比与恢复按钮" src="docs/images/changes-review-light.png" width="820">
+  </picture>
+  <br>
+  <sub>Linux GTK4「改动」面板：在笔记旁逐块核对差异并按需恢复</sub>
+</p>
 
 启动独立 Agent 标签前，Hortus 会自动为整个文件夹创建快照并存放在应用数据目录中；在支持写时复制的系统上优先使用 APFS 或 reflink，保留附件权限，跳过 `.git`，不跟随符号链接。
 
@@ -164,12 +211,27 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 
 
 ## 安装
 
+最新版本 `v1.2.1` 全部安装包及原生 SHA-256 摘要均发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
+
+| 平台 | 系统要求 | 下载包（`v1.2.1`） |
+| --- | --- | --- |
+| **macOS** | macOS 26.0+，Apple 芯片 | [`Hortus-1.2.1-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.2.1-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.2.1_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.2.1-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.2.1-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.2.1-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Android 10+（API 29+），`arm64-v8a` | [`Hortus-1.2.1-android-arm64.apk`][dl-android] |
+| **iOS** | iOS 或 iPadOS 18.0+，`arm64` | [`Hortus-1.2.1-ios-arm64-unsigned.ipa`][dl-ios] |
+
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/Hortus-1.2.1-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-cli-1.2.1-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-linux_1.2.1_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-linux-1.2.1-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-linux-1.2.1-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-cli-1.2.1-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/Hortus-1.2.1-android-arm64.apk
+[dl-ios]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/Hortus-1.2.1-ios-arm64-unsigned.ipa
+
 ### macOS
 
-需要 **macOS 26.0 或更高版本、Apple 芯片 Mac**。DMG 采用 ad-hoc 签名。
-
-1. 从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.1-arm64.dmg`，将应用放入「应用程序」文件夹。
-2. 首次打开时任选以下方式放行：
+DMG 采用 ad-hoc 签名。下载后将应用放入「应用程序」文件夹，首次打开时任选以下方式放行：
 
 - **系统设置**：被系统拦截后点击**完成**，打开 **系统设置 → 隐私与安全性**，点击**仍要打开**。
 - **终端命令**：
@@ -179,35 +241,38 @@ xattr -dr com.apple.quarantine /Applications/Hortus.app
 open /Applications/Hortus.app
 ```
 
-内置终端访问「文稿」等受保护目录时，系统会弹出授权提示；应用更新后按需在系统设置中重新授权。独立 CLI 包为 `hortus-cli-1.2.1-arm64.tar.gz`。
+内置终端访问「文稿」等受保护目录时，系统会弹出授权提示；应用更新后按需在系统设置中重新授权。
 
 ### Linux
 
-`x86_64` 桌面环境需 **GTK4 ≥ 4.16**、**libadwaita ≥ 1.6**、**VTE4 ≥ 0.76**（支持 Debian 13+, Ubuntu 25.04+, Fedora 42+ 和 NixOS）。
+适用于 Debian 13+, Ubuntu 25.04+, Fedora 42+ 和 NixOS。Nix 用户可以直接试用或安装：
 
-- **Nix 试用**：执行 `nix run github:groundgrounder/Hortus`。
-- **Nix 安装**：执行 `nix profile add github:groundgrounder/Hortus`。
-- **Debian 系**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux_1.2.1_amd64.deb`（适用于 Debian 和 Ubuntu）。
-- **Fedora 系**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux-1.2.1-1.x86_64.rpm`（适用于 Fedora 和 RHEL）。
-- **便携包**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux-1.2.1-x86_64-linux.tar.gz`。
-- **独立 CLI**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-cli-1.2.1-x86_64-linux.tar.gz`。
+```sh
+# 零安装试用
+nix run github:groundgrounder/Hortus
+
+# 安装到用户环境
+nix profile add github:groundgrounder/Hortus
+```
 
 ### Android
 
-从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.1-android-arm64.apk`（要求 Android 10+ / API 29+，`arm64-v8a`）。授权目录访问后即可打开本地文件夹，应用不申请 `INTERNET` 权限。
+安装签名 APK 后授权目录访问即可打开本地文件夹，应用不申请 `INTERNET` 权限。
 
 ### iOS
 
-从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.1-ios-arm64-unsigned.ipa`（要求 iOS 或 iPadOS 18.0+，`arm64`），通过 AltStore, SideStore 或 Sideloadly 使用个人 Apple ID 签名安装。
+下载未签名 `.ipa` 后，通过 AltStore, SideStore 或 Sideloadly 使用个人 Apple ID 签名安装。
 
 ## 架构
 
 共享 Rust 工作区（`crates/`）负责目录监听、文件管理、Markdown 解析、内嵌展开、双链与标签索引、22 类 Mermaid 图型排版、RaTeX 公式排版、全文搜索、会话快照、配置读写以及离线 CLI 和 MCP 查询。四个原生应用（`apps/macos/`、`apps/linux/`、`apps/android/`、`apps/ios/`）直接调用各自的系统框架绘制，不使用 WebView。下图由 `hortus mermaid render` 生成。
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-zh-dark.png">
-  <img alt="Hortus 的四个原生应用共享同一套 Rust 内核" src="docs/images/architecture-zh-light.png" width="700">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-zh-dark.png">
+    <img alt="Hortus 的四个原生应用共享同一套 Rust 内核" src="docs/images/architecture-zh-light.png" width="700">
+  </picture>
+</p>
 
 <details>
 <summary>Mermaid 源码</summary>
