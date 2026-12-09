@@ -1,7 +1,7 @@
 <h1>Hortus</h1>
 <p><strong><a href="https://groundgrounder.github.io/Hortus/">Website</a></strong> · <strong><a href="README.zh-CN.md">简体中文</a></strong></p>
 
-Hortus 1.2.0 is an offline, cross-platform Markdown app for **macOS 26.0+**, **Linux (GTK4)**, **Android**, and **iOS**, licensed under AGPL-3.0-only. All four apps share one Rust core without a WebView, combining reading, editing, 22 Mermaid diagram types, and built-in AI Agent terminal workflows.
+Hortus 1.2.1 is an offline, cross-platform Markdown app for **macOS 26.0+**, **Linux (GTK4)**, **Android**, and **iOS**, licensed under AGPL-3.0-only. All four apps share one Rust core without a WebView, combining reading, editing, 22 Mermaid diagram types, and built-in AI Agent terminal workflows.
 
 ![The same 81-node Mermaid tree at 700 px: Mermaid default layout beside Hortus readable columns](docs/images/mermaid-comparison.png)
 
@@ -161,7 +161,7 @@ Measured on the original [CC0 demo folder](fixtures/demo-vault/README.md); each 
 
 Requires **macOS 26.0 or later on Apple Silicon**. The DMG is signed ad hoc.
 
-1. Download `Hortus-1.2.0-arm64.dmg` from [Releases](https://github.com/groundgrounder/Hortus/releases) and place Hortus in Applications.
+1. Download `Hortus-1.2.1-arm64.dmg` from [Releases](https://github.com/groundgrounder/Hortus/releases) and place Hortus in Applications.
 2. Approve the first launch using either option:
 
 - **System Settings**: after the blocked attempt, click **Done**, open **System Settings → Privacy & Security**, and click **Open Anyway**.
@@ -172,25 +172,25 @@ xattr -dr com.apple.quarantine /Applications/Hortus.app
 open /Applications/Hortus.app
 ```
 
-When a terminal session opens protected folders such as Documents, macOS prompts for folder access; after an update, re-approve in **Privacy & Security → Files & Folders** if needed. The standalone CLI archive is `hortus-cli-1.2.0-arm64.tar.gz`.
+When a terminal session opens protected folders such as Documents, macOS prompts for folder access; after an update, re-approve in **Privacy & Security → Files & Folders** if needed. The standalone CLI archive is `hortus-cli-1.2.1-arm64.tar.gz`.
 
 ### Linux
 
 Requires **GTK4 ≥ 4.16**, **libadwaita ≥ 1.6**, and **VTE4 ≥ 0.76** on `x86_64` (Debian 13+, Ubuntu 25.04+, Fedora 42+, or NixOS).
 
 - **Nix flake**: run `nix profile add github:groundgrounder/Hortus`.
-- **Debian family**: download `hortus-linux_1.2.0_amd64.deb` for Debian and Ubuntu from [Releases](https://github.com/groundgrounder/Hortus/releases).
-- **Fedora family**: download `hortus-linux-1.2.0-1.x86_64.rpm` for Fedora and RHEL from [Releases](https://github.com/groundgrounder/Hortus/releases).
-- **Portable archive**: download `hortus-linux-1.2.0-x86_64-linux.tar.gz` from [Releases](https://github.com/groundgrounder/Hortus/releases).
-- **Standalone CLI**: download `hortus-cli-1.2.0-x86_64-linux.tar.gz` from [Releases](https://github.com/groundgrounder/Hortus/releases).
+- **Debian family**: download `hortus-linux_1.2.1_amd64.deb` for Debian and Ubuntu from [Releases](https://github.com/groundgrounder/Hortus/releases).
+- **Fedora family**: download `hortus-linux-1.2.1-1.x86_64.rpm` for Fedora and RHEL from [Releases](https://github.com/groundgrounder/Hortus/releases).
+- **Portable archive**: download `hortus-linux-1.2.1-x86_64-linux.tar.gz` from [Releases](https://github.com/groundgrounder/Hortus/releases).
+- **Standalone CLI**: download `hortus-cli-1.2.1-x86_64-linux.tar.gz` from [Releases](https://github.com/groundgrounder/Hortus/releases).
 
 ### Android
 
-Download `Hortus-1.2.0-android-arm64.apk` for Android 10+ / API 29+ (`arm64-v8a`) from [Releases](https://github.com/groundgrounder/Hortus/releases). Grant folder access to open a local synced folder; the APK requests no `INTERNET` permission.
+Download `Hortus-1.2.1-android-arm64.apk` for Android 10+ / API 29+ (`arm64-v8a`) from [Releases](https://github.com/groundgrounder/Hortus/releases). Grant folder access to open a local synced folder; the APK requests no `INTERNET` permission.
 
 ### iOS
 
-Download `Hortus-1.2.0-ios-arm64-unsigned.ipa` for iOS or iPadOS 18.0+ (`arm64`) from [Releases](https://github.com/groundgrounder/Hortus/releases), and sign it with your personal Apple ID via AltStore, SideStore, or Sideloadly.
+Download `Hortus-1.2.1-ios-arm64-unsigned.ipa` for iOS or iPadOS 18.0+ (`arm64`) from [Releases](https://github.com/groundgrounder/Hortus/releases), and sign it with your personal Apple ID via AltStore, SideStore, or Sideloadly.
 
 ## Architecture
 

@@ -1,7 +1,7 @@
 <h1>Hortus</h1>
 <p><strong><a href="https://groundgrounder.github.io/Hortus/?lang=zh">主页</a></strong> · <strong><a href="README.md">English</a></strong></p>
 
-Hortus 1.2.0 是一款离线运行的跨平台 Markdown 笔记应用，支持 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS**，采用 AGPL-3.0-only 开源许可证。四端共用一套 Rust 内核，不使用 WebView，在同一个应用中提供阅读、编辑、22 类 Mermaid 图表和 AI Agent 终端协作。
+Hortus 1.2.1 是一款离线运行的跨平台 Markdown 笔记应用，支持 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS**，采用 AGPL-3.0-only 开源许可证。四端共用一套 Rust 内核，不使用 WebView，在同一个应用中提供阅读、编辑、22 类 Mermaid 图表和 AI Agent 终端协作。
 
 ![同一张 81 节点 Mermaid 树形图在 700 px 宽度下的排版对比：左为 Mermaid 默认布局，右为 Hortus 分栏排版](docs/images/mermaid-comparison.png)
 
@@ -161,7 +161,7 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`，打开 **设�
 
 需要 **macOS 26.0 或更高版本、Apple 芯片 Mac**。DMG 采用 ad-hoc 签名。
 
-1. 从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.0-arm64.dmg`，将应用放入「应用程序」文件夹。
+1. 从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.1-arm64.dmg`，将应用放入「应用程序」文件夹。
 2. 首次打开时任选以下方式放行：
 
 - **系统设置**：被系统拦截后点击**完成**，打开 **系统设置 → 隐私安全**，点击**仍要打开**。
@@ -172,25 +172,25 @@ xattr -dr com.apple.quarantine /Applications/Hortus.app
 open /Applications/Hortus.app
 ```
 
-内置终端访问「文稿」等受保护目录时，系统会弹出授权提示；应用更新后按需在系统设置中重新授权。独立 CLI 包为 `hortus-cli-1.2.0-arm64.tar.gz`。
+内置终端访问「文稿」等受保护目录时，系统会弹出授权提示；应用更新后按需在系统设置中重新授权。独立 CLI 包为 `hortus-cli-1.2.1-arm64.tar.gz`。
 
 ### Linux
 
 `x86_64` 桌面环境需 **GTK4 ≥ 4.16**、**libadwaita ≥ 1.6**、**VTE4 ≥ 0.76**（支持 Debian 13+、Ubuntu 25.04+、Fedora 42+ 和 NixOS）。
 
 - **Nix flake**：执行 `nix profile add github:groundgrounder/Hortus`。
-- **Debian 系**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux_1.2.0_amd64.deb`（适用于 Debian 和 Ubuntu）。
-- **Fedora 系**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux-1.2.0-1.x86_64.rpm`（适用于 Fedora 和 RHEL）。
-- **便携包**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux-1.2.0-x86_64-linux.tar.gz`。
-- **独立 CLI**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-cli-1.2.0-x86_64-linux.tar.gz`。
+- **Debian 系**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux_1.2.1_amd64.deb`（适用于 Debian 和 Ubuntu）。
+- **Fedora 系**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux-1.2.1-1.x86_64.rpm`（适用于 Fedora 和 RHEL）。
+- **便携包**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-linux-1.2.1-x86_64-linux.tar.gz`。
+- **独立 CLI**：从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `hortus-cli-1.2.1-x86_64-linux.tar.gz`。
 
 ### Android
 
-从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.0-android-arm64.apk`（要求 Android 10+ / API 29+，`arm64-v8a`）。授权目录访问后即可打开本地文件夹，应用不申请 `INTERNET` 权限。
+从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.1-android-arm64.apk`（要求 Android 10+ / API 29+，`arm64-v8a`）。授权目录访问后即可打开本地文件夹，应用不申请 `INTERNET` 权限。
 
 ### iOS
 
-从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.0-ios-arm64-unsigned.ipa`（要求 iOS 或 iPadOS 18.0+，`arm64`），通过 AltStore, SideStore 或 Sideloadly 使用个人 Apple ID 签名安装。
+从 [Releases](https://github.com/groundgrounder/Hortus/releases) 下载 `Hortus-1.2.1-ios-arm64-unsigned.ipa`（要求 iOS 或 iPadOS 18.0+，`arm64`），通过 AltStore, SideStore 或 Sideloadly 使用个人 Apple ID 签名安装。
 
 ## 架构
 
