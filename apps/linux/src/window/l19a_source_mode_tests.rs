@@ -11,7 +11,6 @@ use crate::editor::live_preview::tests::run_on_gtk_test_thread;
 use crate::editor::live_preview_blocks::{
     EditBlockKind, PrepareEditBlocksRequest, accent_rgba_bits, prepare_edit_blocks_bg,
 };
-use crate::i18n::{Key, tr};
 use crate::platform::style::DEFAULT_ACCENT_RGBA;
 use crate::window::audit_l17b_lifecycle_tests::{TestWindowHarness, pump_ms, pump_until};
 use gtk4::gdk;
@@ -304,10 +303,6 @@ fn target_token_fn() -> i32 {
                     "Ctrl+/ in reading mode must enter editing + source mode"
                 );
                 assert!(h.win.inner.source_mode_toggle.is_active());
-                assert_eq!(
-                    h.win.inner.edit_badge.label().as_str(),
-                    tr(Key::SourceBadge)
-                );
                 let action_state = h
                     .win
                     .inner
@@ -340,7 +335,6 @@ fn target_token_fn() -> i32 {
                     "Ctrl+KP_Divide must switch from source mode back to live preview and fold blocks"
                 );
                 assert!(!h.win.inner.source_mode_toggle.is_active());
-                assert_eq!(h.win.inner.edit_badge.label().as_str(), tr(Key::EditBadge));
 
                 // 3. 焦点在外层 edit_view 时按真实 XTest Ctrl+/ -> 切入源码模式且零 select-all、零折叠标签、零挂载 slot
                 let (view_a, buf_a) = {
@@ -684,7 +678,6 @@ fn target_token_fn() -> i32 {
                         .is_some_and(|t| t.editing && !t.source_mode)
                 }));
                 assert!(!h.win.inner.source_mode_toggle.is_active());
-                assert_eq!(h.win.inner.edit_badge.label().as_str(), tr(Key::EditBadge));
 
                 // A4：模拟 note-b 存在未清预编辑 -> 切标签到 note-a 时强制复位 note-b 的 preedit_active
                 {
@@ -698,10 +691,6 @@ fn target_token_fn() -> i32 {
                 h.win.inner.open_note_at("note-a.md", None);
                 pump_ms(80);
                 assert!(h.win.inner.source_mode_toggle.is_active());
-                assert_eq!(
-                    h.win.inner.edit_badge.label().as_str(),
-                    tr(Key::SourceBadge)
-                );
                 {
                     let st = h.win.inner.state.borrow();
                     let tb = st.tabs.get("note-b.md").unwrap();

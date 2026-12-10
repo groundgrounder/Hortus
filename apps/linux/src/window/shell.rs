@@ -67,7 +67,6 @@ pub struct WindowInner {
     pub vault_tree: VaultTree,
     pub outline_box: gtk4::Box,
     pub bottom_toggle: gtk4::ToggleButton,
-    pub edit_badge: gtk4::Label,
     pub source_mode_toggle: gtk4::ToggleButton,
     pub mode_toggle_btn: gtk4::Button,
     pub primary_menu_button: gtk4::MenuButton,
@@ -147,11 +146,6 @@ impl HortusWindow {
         header_bar.pack_start(&left_toggle);
         header_bar.pack_start(&open_vault_btn);
 
-        let edit_badge = gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::EditBadge)));
-        edit_badge.add_css_class("hortus-mode-badge");
-        edit_badge.set_valign(gtk4::Align::Center);
-        edit_badge.set_visible(false);
-
         let mode_toggle_btn = gtk4::Button::builder()
             .icon_name("document-edit-symbolic")
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipToggleEditMode))
@@ -194,7 +188,6 @@ impl HortusWindow {
         header_bar.pack_end(&header_sep);
         header_bar.pack_end(&mode_toggle_btn);
         header_bar.pack_end(&source_mode_toggle);
-        header_bar.pack_end(&edit_badge);
         toolbar_view.add_top_bar(&header_bar);
 
         #[cfg(feature = "automation")]
@@ -420,7 +413,6 @@ impl HortusWindow {
             vault_tree,
             outline_box,
             bottom_toggle,
-            edit_badge,
             source_mode_toggle,
             mode_toggle_btn,
             primary_menu_button: menu_button,

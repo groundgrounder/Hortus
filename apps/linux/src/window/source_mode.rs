@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! 类 Typora 源码模式状态机、Capture 阶段 `Ctrl+/` 拦截（压制 GTK4 `GtkTextView::select-all`）
-//! 及顶栏按钮/徽标/主菜单状态同步。
+//! 及顶栏源码模式按钮与主菜单状态同步。
 
-use crate::core::{is_markdown_path, is_mmd_path};
+use crate::core::is_markdown_path;
 use crate::window::commands::WindowCommand;
 use crate::window::mode_anchor::{capture_source_mode_anchor, launch_source_mode_anchor_sync};
 use crate::window::shell::WindowInner;
@@ -249,38 +249,22 @@ impl WindowInner {
         self.sync_source_mode_ui();
     }
 
-    /// 同步顶栏徽标（`编辑`/`源码`）、顶栏源码模式开关按钮与主菜单 `win.toggle-source-mode` 勾选/可用态。
+    /// 同步顶栏源码模式开关按钮与主菜单 `win.toggle-source-mode` 勾选/可用态。
     pub fn sync_source_mode_ui(&self) {
         let active_info = self.active_tab_path().and_then(|path| {
             let st = self.state.borrow();
-            st.tabs.get(&path).map(|tab| {
-                (
-                    tab.editing,
-                    tab.source_mode,
-                    is_markdown_path(&tab.path),
-                    is_mmd_path(&tab.path),
-                )
-            })
+            st.tabs
+                .get(&path)
+                .map(|tab| (tab.editing, tab.source_mode, is_markdown_path(&tab.path)))
         });
 
-        let (badge_visible, badge_text, toggle_visible, action_enabled, action_checked) =
-            match active_info {
-                None => (false, crate::i18n::Key::EditBadge, false, false, false),
-                Some((editing, source_mode, is_md, is_mmd)) => {
-                    let badge_key = if (is_md && source_mode) || is_mmd {
-                        crate::i18n::Key::SourceBadge
-                    } else {
-                        crate::i18n::Key::EditBadge
-                    };
-                    let show_toggle = editing && is_md;
-                    let enable_action = is_md;
-                    let checked = editing && source_mode && is_md;
-                    (editing, badge_key, show_toggle, enable_action, checked)
-                }
-            };
+        let (toggle_visible, action_enabled, action_checked) = match active_info {
+            None => (false, false, false),
+            Some((editing, source_mode, is_md)) => {
+                (editing && is_md, is_md, editing && source_mode && is_md)
+            }
+        };
 
-        self.edit_badge.set_label(crate::i18n::tr(badge_text));
-        self.edit_badge.set_visible(badge_visible);
         self.source_mode_toggle.set_visible(toggle_visible);
         if let Some(action) = self
             .window

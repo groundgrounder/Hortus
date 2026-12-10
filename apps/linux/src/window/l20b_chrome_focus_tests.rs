@@ -261,19 +261,36 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     overview_bounds.width()
                 );
 
-                // 3. 切换编辑态与源码态，验证 edit_badge / source_mode_toggle / mode_toggle_btn 语义完好
-                assert!(!win.inner.edit_badge.is_visible());
-                assert_eq!(win.inner.edit_badge.valign(), gtk4::Align::Center);
+                // 3. 顶栏不渲染冗余 .hortus-mode-badge，切换编辑态与源码态时按钮图标与开关语义完好
+                let mut mode_badges = Vec::new();
+                find_descendants_matching(
+                    win.inner.header_bar.upcast_ref(),
+                    &|w| w.has_css_class("hortus-mode-badge"),
+                    &mut mode_badges,
+                );
+                assert!(
+                    mode_badges.is_empty(),
+                    "header bar must not render redundant mode badge"
+                );
+                assert_eq!(
+                    win.inner.mode_toggle_btn.icon_name().as_deref(),
+                    Some("document-edit-symbolic")
+                );
+                assert!(!win.inner.source_mode_toggle.is_visible());
+
                 win.inner.switch_edit_mode();
                 pump_ms(80);
-                assert!(win.inner.edit_badge.is_visible());
-                assert_eq!(win.inner.edit_badge.label().as_str(), tr(Key::EditBadge));
+                assert_eq!(
+                    win.inner.mode_toggle_btn.icon_name().as_deref(),
+                    Some("view-reveal-symbolic")
+                );
                 assert!(win.inner.source_mode_toggle.is_visible());
+                assert!(!win.inner.source_mode_toggle.is_active());
 
                 win.inner.toggle_source_mode();
                 pump_ms(80);
-                assert!(win.inner.edit_badge.is_visible());
-                assert_eq!(win.inner.edit_badge.label().as_str(), tr(Key::SourceBadge));
+                assert!(win.inner.source_mode_toggle.is_visible());
+                assert!(win.inner.source_mode_toggle.is_active());
 
                 close_test_window(win);
             });
