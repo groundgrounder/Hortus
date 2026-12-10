@@ -1645,7 +1645,6 @@ enum EditorCommandInspection {
     static func snapshot(application: ApplicationWorkspace?) -> [String: Any] {
         var value: [String: Any] = ["uptime": ProcessInfo.processInfo.systemUptime]
         value["application_active"] = NSApp.isActive
-        value["find_shortcut"] = FindShortcut.inspection
         trackedViews.removeAll { $0.view == nil }
         value["live_editor_views"] = trackedViews.count
         let window = NSApp.keyWindow ?? NSApp.mainWindow

@@ -153,7 +153,8 @@ class Probe:
 
 
 def menu_names(pid):
-    script = ('tell application "System Events" to tell process "Hortus" to get name of every '
+    # 同一台机器可能还开着已安装的 Hortus；菜单读取必须锁定本次启动的进程。
+    script = (f'tell application "System Events" to tell (first process whose unix id is {pid}) to get name of every '
               'menu bar item of menu bar 1')
     result = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=20)
     if result.returncode != 0:
@@ -162,7 +163,7 @@ def menu_names(pid):
 
 
 def menu_items(pid, title):
-    script = (f'tell application "System Events" to tell process "Hortus" to get name of every '
+    script = (f'tell application "System Events" to tell (first process whose unix id is {pid}) to get name of every '
               f'menu item of menu 1 of menu bar item "{title}" of menu bar 1')
     result = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=20)
     if result.returncode != 0:
@@ -247,10 +248,6 @@ def monitor_of(run, name='note.md'):
 def key_monitor(run):
     view, _ = key_view_state(run)
     return view.get('find_monitor') or {}
-
-
-def hotkey_state(run):
-    return run.state().get('find_shortcut') or {}
 
 
 def ax_fields(run):
@@ -575,9 +572,8 @@ def replace_all(run, entry, screenshot):
     errors = []
     before_frame = frame_of(run.snapshot())
     before_actions = monitor_of(run).get('find_panel_actions', 0)
-    before_callbacks = hotkey_state(run).get('callbacks', 0)
     if entry == 'shortcut':
-        run.probe.key(3, 'cmd', 'opt')
+        run.probe.key(4, 'shift', 'cmd')
     else:
         run.probe.press_menu(run.pid, '编辑', '查找并替换…')
     time.sleep(0.9)
@@ -585,19 +581,15 @@ def replace_all(run, entry, screenshot):
     opened = observe(run, f'replace_open_{entry}', 'note.md')
     after_frame = frame_of(run.snapshot())
     after_actions = monitor_of(run).get('find_panel_actions', 0)
-    after_callbacks = hotkey_state(run).get('callbacks', 0)
     opened['window_before'] = before_frame
     opened['window_after'] = after_frame
     opened['find_action_delta'] = after_actions - before_actions
-    opened['hotkey_callback_delta'] = after_callbacks - before_callbacks
     if not valid_frame(before_frame) or not valid_frame(after_frame):
         errors.append(f'{entry} window frame unavailable: {before_frame} -> {after_frame}')
     elif before_frame != after_frame:
         errors.append(f'{entry} changed the window frame: {before_frame} -> {after_frame}')
     if after_actions - before_actions != 1:
         errors.append(f'{entry} find action ran {after_actions - before_actions} times, expected once')
-    if entry == 'shortcut' and after_callbacks - before_callbacks != 1:
-        errors.append(f'{entry} hotkey callback delta {after_callbacks - before_callbacks}, expected once')
     tree = run.probe.tree(run.pid)
     ax_fields = [element for element in tree.get('elements', [])
                  if element.get('role') == 'AXTextField' and element.get('position')]
@@ -789,7 +781,7 @@ def scenario_a5(base, probe, app):
 
 
 def scenario_v2a1(base, probe, app):
-    """Real ⌥⌘F: replace UI opens, window frame is unchanged, full replace/undo round trip."""
+    """Real ⇧⌘H: replace UI opens, window frame is unchanged, full replace/undo round trip."""
     notes = {'note.md': '# Note\n\nAlpha and Alpha here.\n\nTail.\n'}
     run = Run('v2a1', base, probe, app, notes)
     result = {'scenario': 'V2A1', 'runs': []}
@@ -941,39 +933,14 @@ def scenario_v2a2_cancel(base, probe, app):
     return result
 
 
-def start_textedit():
-    subprocess.run(['open', '-a', 'TextEdit'], check=True, capture_output=True)
-    time.sleep(1.5)
-    pid = int(subprocess.run(['pgrep', '-x', 'TextEdit'], capture_output=True, text=True).stdout.strip().split('\n')[-1])
-    subprocess.run(['osascript', '-e', 'tell application "TextEdit" to make new document'], capture_output=True)
-    time.sleep(0.8)
-    subprocess.run(['osascript', '-e', 'tell application "TextEdit" to activate'], capture_output=True)
-    time.sleep(0.4)
-    set_textedit_bounds()
-    return pid
-
-
-def set_textedit_bounds():
-    subprocess.run(['osascript', '-e',
-                    'tell application "TextEdit" to set bounds of front window to {300, 200, 900, 600}'],
-                   capture_output=True)
-    time.sleep(0.4)
-
-
-def close_textedit_document():
-    subprocess.run(['osascript', '-e', 'tell application "TextEdit" to close front window saving no'],
-                   capture_output=True)
-
-
 def scenario_v2a3(base, probe, app):
-    """Shortcut/menu identity, activation lifecycle, WindowGroup-only menus, no residue after quit."""
+    """⇧⌘H/menu identity, WindowGroup-only menus, no leftover windows after quit."""
     notes_a = {'a.md': '# A\n\nAlpha.\n'}
     notes_b = {'b.md': '# B\n\nBeta.\n'}
     run = Run('v2a3', base, probe, app, (notes_a, notes_b), windows=2)
     result = {'scenario': 'V2A3', 'runs': []}
     errors = []
     observations = {}
-    textedit_pid = None
     try:
         run.start()
         if not run.focus_editor():
@@ -981,85 +948,42 @@ def scenario_v2a3(base, probe, app):
         run.ensure_input(ABC)
         before_frame = frame_of(run.snapshot())
         before_actions = key_monitor(run).get('find_panel_actions', 0)
-        before_callbacks = hotkey_state(run).get('callbacks', 0)
-        run.probe.key(3, 'cmd', 'opt')
+        run.probe.key(4, 'shift', 'cmd')
         wait_until(lambda: len(ax_fields(run)) >= 2, timeout=3)
         after_frame = frame_of(run.snapshot())
         first_actions = key_monitor(run).get('find_panel_actions', 0)
-        first_callbacks = hotkey_state(run).get('callbacks', 0)
-        first_hotkey_actions = hotkey_state(run).get('actions', 0)
         observations['shortcut'] = {'window_before': before_frame, 'window_after': after_frame,
-                                    'action_delta': first_actions - before_actions,
-                                    'callback_delta': first_callbacks - before_callbacks}
+                                    'action_delta': first_actions - before_actions}
         if not valid_frame(before_frame) or not valid_frame(after_frame):
-            errors.append(f'⌥⌘F window frame unavailable: {before_frame} -> {after_frame}')
+            errors.append(f'⇧⌘H window frame unavailable: {before_frame} -> {after_frame}')
         elif before_frame != after_frame:
-            errors.append(f'⌥⌘F changed the window frame: {before_frame} -> {after_frame}')
+            errors.append(f'⇧⌘H changed the window frame: {before_frame} -> {after_frame}')
         if first_actions - before_actions != 1:
-            errors.append(f'⌥⌘F find action delta {first_actions - before_actions}, expected once')
-        if first_callbacks - before_callbacks != 1:
-            errors.append(f'⌥⌘F hotkey callback delta {first_callbacks - before_callbacks}, expected once')
-        run.probe.key(3, 'cmd', 'opt')
+            errors.append(f'⇧⌘H find action delta {first_actions - before_actions}, expected once')
+        run.probe.key(4, 'shift', 'cmd')
         time.sleep(0.4)
         repeat_actions = key_monitor(run).get('find_panel_actions', 0)
-        repeat_callbacks = hotkey_state(run).get('callbacks', 0)
-        repeat_hotkey_actions = hotkey_state(run).get('actions', 0)
-        observations['repeat'] = {'find_action_delta': repeat_actions - first_actions,
-                                  'callback_delta': repeat_callbacks - first_callbacks,
-                                  'hotkey_action_delta': repeat_hotkey_actions - first_hotkey_actions}
-        # 第二次按键时焦点已在查找栏字段，正文计数可以不变；热键回调与 action 仍必须各一次。
-        if repeat_callbacks - first_callbacks != 1 or repeat_hotkey_actions - first_hotkey_actions != 1:
-            errors.append('repeated ⌥⌘F did not execute exactly one hotkey action per key press')
+        observations['repeat'] = {'find_action_delta': repeat_actions - first_actions}
+        # 第二次按键时焦点已在查找栏字段，菜单命令仍不应重复执行查找重排。
         if repeat_actions - first_actions > 1:
-            errors.append('repeated ⌥⌘F executed the find action more than once')
+            errors.append('repeated ⇧⌘H executed the find action more than once')
         run.probe.key(53)
         time.sleep(0.2)
-        menu_callbacks = hotkey_state(run).get('callbacks', 0)
         menu_before = key_monitor(run).get('find_panel_actions', 0)
         run.probe.press_menu(run.pid, '编辑', '查找并替换…')
         wait_until(lambda: len(ax_fields(run)) >= 2, timeout=3)
         menu_after = key_monitor(run).get('find_panel_actions', 0)
-        observations['menu'] = {'action_delta': menu_after - menu_before,
-                                'callback_delta': hotkey_state(run).get('callbacks', 0) - menu_callbacks}
+        observations['menu'] = {'action_delta': menu_after - menu_before}
         if menu_after - menu_before != 1:
             errors.append('menu entry did not invoke the shared find action exactly once')
-        if hotkey_state(run).get('callbacks', 0) != menu_callbacks:
-            errors.append('menu entry unexpectedly went through the Carbon hotkey')
         run.probe.key(53)
         time.sleep(0.2)
 
-        registrations = hotkey_state(run).get('registrations', 0)
-        unregistrations = hotkey_state(run).get('unregistrations', 0)
-        textedit_pid = start_textedit()
-        wait_until(lambda: frontmost() == 'TextEdit', timeout=5)
-        wait_until(lambda: not run.state().get('application_active', True), timeout=3)
-        inactive = hotkey_state(run)
-        observations['deactivated'] = inactive
-        if inactive.get('registered'):
-            errors.append('hotkey stayed registered while Hortus was inactive')
-        if inactive.get('unregistrations') != unregistrations + 1:
-            errors.append('hotkey was not unregistered exactly once on deactivation')
-        textedit_before = frame_of(probe.ax(textedit_pid))
-        probe.key(3, 'cmd', 'opt')
-        time.sleep(0.7)
-        textedit_after = frame_of(probe.ax(textedit_pid))
-        observations['textedit_while_inactive'] = {'before': textedit_before, 'after': textedit_after}
-        if not valid_frame(textedit_before) or not valid_frame(textedit_after):
-            errors.append('TextEdit window frame unavailable while Hortus was inactive')
-        elif textedit_before == textedit_after:
-            errors.append('TextEdit no longer received the system window action while Hortus was inactive')
-
-        probe.activate(run.pid)
-        wait_until(lambda: frontmost() == 'Hortus', timeout=5)
-        wait_until(lambda: hotkey_state(run).get('registered'), timeout=3)
-        reactivated = hotkey_state(run)
-        observations['reactivated'] = reactivated
-        if reactivated.get('registrations') != registrations + 1:
-            errors.append(f'hotkey registrations did not increase exactly once: {registrations} -> {reactivated.get("registrations")}')
-        run.probe.key(3, 'cmd', 'opt')
-        wait_until(lambda: len(ax_fields(run)) >= 2, timeout=3)
-        run.probe.key(53)
-        time.sleep(0.2)
+        file_items = menu_items(run.pid, '文件')
+        observations['file_items'] = file_items
+        for title in ['关闭标签页', '关闭全部标签', '关闭窗口']:
+            if file_items.count(title) != 1:
+                errors.append(f'file menu item {title!r} count {file_items.count(title)}')
 
         probe.close_window(run.pid, 'a.md')
         wait_until(lambda: len(run.snapshot().get('windows', [])) == 1, timeout=3)
@@ -1089,23 +1013,9 @@ def scenario_v2a3(base, probe, app):
             run.process.wait(timeout=20)
         except subprocess.TimeoutExpired:
             errors.append('application did not quit on ⌘Q')
-        probe.activate(textedit_pid)
-        wait_until(lambda: frontmost() == 'TextEdit', timeout=5)
-        set_textedit_bounds()
-        quit_before = frame_of(probe.ax(textedit_pid))
-        probe.key(3, 'cmd', 'opt')
-        time.sleep(0.7)
-        quit_after = frame_of(probe.ax(textedit_pid))
-        observations['textedit_after_quit'] = {'before': quit_before, 'after': quit_after}
-        if not valid_frame(quit_before) or not valid_frame(quit_after):
-            errors.append('TextEdit window frame unavailable after Hortus quit')
-        elif quit_before == quit_after:
-            errors.append('exclusive hotkey registration survived application quit')
         result['runs'].append({'observations': observations, 'errors': errors, 'passed': not errors})
     finally:
         run.stop()
-        if textedit_pid is not None:
-            close_textedit_document()
     result['passed'] = all(item['passed'] for item in result['runs'])
     return result
 
@@ -1132,7 +1042,8 @@ def main():
     parser.add_argument('--runs', type=int, default=3)
     parser.add_argument('--immediate-runs', type=int, default=0,
                         help='V2A2 terminal-visible immediate repetitions; 0 = 10 for --runs>=3, else --runs')
-    parser.add_argument('--scenario', choices=['all', *SCENARIOS], default='all')
+    parser.add_argument('--scenario', default='all',
+                        help='single scenario, comma-separated list, or all')
     parser.add_argument('--skip-empty', action='store_true')
     parser.add_argument('--screenshots', type=Path)
     args = parser.parse_args()
@@ -1153,7 +1064,11 @@ def main():
     probe = Probe(probe_path)
     app = args.app.resolve()
     summary = {'status': 'passed', 'app': str(app), 'runs': args.runs, 'scenarios': {}}
-    selected = [name for name in SCENARIOS if args.scenario in ('all', name)]
+    wanted = [name.strip() for name in args.scenario.split(',') if name.strip()]
+    unknown = [name for name in wanted if name not in ('all', *SCENARIOS)]
+    if unknown or not wanted:
+        parser.error(f'unknown scenario: {", ".join(unknown) or args.scenario}')
+    selected = [name for name in SCENARIOS if 'all' in wanted or name in wanted]
     for name in selected:
         if args.skip_empty and name == 'A1-empty':
             continue

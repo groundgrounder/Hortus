@@ -1,6 +1,5 @@
 import SwiftUI
 import Darwin
-import Carbon
 import ScreenCaptureKit
 import CoreGraphics
 
@@ -37,66 +36,113 @@ enum UndoCommandRouter {
     }
 }
 
-/// ⌥⌘F 被系统窗口填充热键占用，菜单 key equivalent 不会送达；Carbon 热键能在
-/// 应用激活期间收到同一组合。独占注册让系统窗口填充不再同时触发，应用失活即注销，
-/// 因此其他 App 激活时仍保留系统行为。菜单与热键仍调用同一个查找 action。
+/// ⌘W 的唯一路由：有选中标签的工作区窗口关标签，其余可关闭窗口关窗口。
+/// 主菜单命令和测试共用这一入口，避免按窗口类型重复判断。
 @MainActor
-enum FindShortcut {
-    private static var hotKey: EventHotKeyRef?
-    private static var handler: EventHandlerRef?
-    private static let callback: EventHandlerUPP = { _, _, _ in
-        MainActor.assumeIsolated {
-            callbackCount += 1
-            perform()
+enum CloseCommandRouter {
+    enum Target {
+        case tab(Workspace, String)
+        case window(NSWindow)
+        case none
+    }
+
+    static func target(for window: NSWindow?, in application: ApplicationWorkspace) -> Target {
+        guard let window else { return .none }
+        guard let record = application.records.first(where: { $0.window === window }) else {
+            // 设置、关于等辅助窗口只关自身，绝不回头动主窗口的标签。
+            return .window(window)
         }
-        return noErr
-    }
-    private(set) static var registrationCount = 0
-    private(set) static var unregistrationCount = 0
-    private(set) static var callbackCount = 0
-    private(set) static var actionCount = 0
-    private(set) static var lastStatus: OSStatus = 0
-    static var isRegistered: Bool { hotKey != nil }
-    static var inspection: [String: Any] {
-        ["registered": isRegistered, "registrations": registrationCount,
-         "unregistrations": unregistrationCount, "callbacks": callbackCount,
-         "actions": actionCount, "last_status": Int(lastStatus)]
-    }
-
-    static func setEnabled(_ enabled: Bool) {
-        if enabled { register() } else { unregister() }
-    }
-
-    private static func register() {
-        guard hotKey == nil else { return }
-        if handler == nil {
-            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(GetApplicationEventTarget(), callback, 1, &spec, nil, &handler)
+        if let selected = record.workspace.selected,
+           record.workspace.tabs.contains(where: { $0.path == selected }) {
+            return .tab(record.workspace, selected)
         }
-        let id = EventHotKeyID(signature: OSType(0x484F5254), id: 1)
-        var reference: EventHotKeyRef?
-        let status = RegisterEventHotKey(UInt32(kVK_ANSI_F), UInt32(cmdKey | optionKey), id,
-                                         GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &reference)
-        lastStatus = status
-        hotKey = status == noErr ? reference : nil
-        if hotKey != nil { registrationCount += 1 }
+        return .window(window)
     }
 
-    private static func unregister() {
-        guard let hotKey else { return }
-        UnregisterEventHotKey(hotKey)
-        self.hotKey = nil
-        unregistrationCount += 1
+    static func perform(window: NSWindow? = NSApp.keyWindow, in application: ApplicationWorkspace) {
+        switch target(for: window, in: application) {
+        case let .tab(workspace, path): workspace.closeTab(path)
+        case let .window(window): window.performClose(nil)
+        case .none: break
+        }
+    }
+}
+
+/// 菜单快捷键的单一来源：命令视图与快捷键契约测试都读取这里。
+enum MenuShortcutSpec: Equatable {
+    case findAndReplace
+    case closeTab
+    case closeWindow
+
+    var key: KeyEquivalent {
+        switch self {
+        case .findAndReplace: return "h"
+        case .closeTab: return "w"
+        case .closeWindow: return "w"
+        }
     }
 
-    private static func perform() {
-        guard NSApp.isActive, let window = NSApp.keyWindow,
-              let text = window.firstResponder as? NSTextView else { return }
-        // 只在正文、表格格内编辑器或查找栏字段上响应；终端等其他响应者保持原行为。
-        guard text is DiagramTextView || text is TableCellEditorTextView
-            || String(describing: type(of: text)).contains("FindPatternField") else { return }
-        actionCount += 1
-        EditorFind.perform(.showReplaceInterface)
+    var modifiers: EventModifiers {
+        switch self {
+        case .findAndReplace: return [.shift, .command]
+        case .closeTab: return .command
+        case .closeWindow: return [.shift, .command]
+        }
+    }
+
+    var shortcut: KeyboardShortcut { KeyboardShortcut(key, modifiers: modifiers) }
+}
+
+/// 「文件」菜单关闭项的唯一列表：顺序、文案键、快捷键与启用条件都在这里定义。
+@MainActor
+enum CloseMenuCommand: CaseIterable, Hashable {
+    case tab
+    case allTabs
+    case window
+
+    var titleKey: String {
+        switch self {
+        case .tab: return "Close Tab"
+        case .allTabs: return "Close All Tabs"
+        case .window: return "Close Window"
+        }
+    }
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .tab: return "Close Tab"
+        case .allTabs: return "Close All Tabs"
+        case .window: return "Close Window"
+        }
+    }
+
+    var shortcut: KeyboardShortcut? {
+        switch self {
+        case .tab: return MenuShortcutSpec.closeTab.shortcut
+        case .allTabs: return nil
+        case .window: return MenuShortcutSpec.closeWindow.shortcut
+        }
+    }
+
+    /// ⌘W 只在没有任何可关闭窗口时禁用；选中标签为空时仍由路由器关闭窗口。
+    func isEnabled(application: ApplicationWorkspace, keyWindow: NSWindow? = NSApp.keyWindow) -> Bool {
+        switch self {
+        case .tab, .window:
+            return keyWindow != nil
+        case .allTabs:
+            return !(application.active?.workspace ?? application.initial.workspace).tabs.isEmpty
+        }
+    }
+
+    func perform(application: ApplicationWorkspace) {
+        switch self {
+        case .tab:
+            CloseCommandRouter.perform(in: application)
+        case .allTabs:
+            (application.active?.workspace ?? application.initial.workspace).closeAllTabs()
+        case .window:
+            NSApp.keyWindow?.performClose(nil)
+        }
     }
 }
 
@@ -202,8 +248,14 @@ private struct HortusCommands: Commands {
                 }
             }
             Divider()
-            Button("Close Tab") { workspace.closeTab() }.keyboardShortcut("w", modifiers: .command)
-                .disabled(workspace.selected == nil)
+            Button(CloseMenuCommand.tab.title) { CloseMenuCommand.tab.perform(application: application) }
+                .keyboardShortcut(CloseMenuCommand.tab.shortcut)
+                .disabled(!CloseMenuCommand.tab.isEnabled(application: application))
+            Button(CloseMenuCommand.allTabs.title) { CloseMenuCommand.allTabs.perform(application: application) }
+                .disabled(!CloseMenuCommand.allTabs.isEnabled(application: application))
+            Button(CloseMenuCommand.window.title) { CloseMenuCommand.window.perform(application: application) }
+                .keyboardShortcut(CloseMenuCommand.window.shortcut)
+                .disabled(!CloseMenuCommand.window.isEnabled(application: application))
         }
         CommandGroup(after: .newItem) {
             Button("Save") { workspace.saveCurrent() }.keyboardShortcut("s", modifiers: .command)
@@ -216,7 +268,8 @@ private struct HortusCommands: Commands {
             Button("Find…") { EditorFind.perform(.showFindInterface) }.keyboardShortcut("f", modifiers: .command)
             Button("Find Next") { EditorFind.perform(.nextMatch) }.keyboardShortcut("g", modifiers: .command)
             Button("Find Previous") { EditorFind.perform(.previousMatch) }.keyboardShortcut("g", modifiers: [.shift, .command])
-            Button("Find and Replace…") { EditorFind.perform(.showReplaceInterface) }.keyboardShortcut("f", modifiers: [.option, .command])
+            Button("Find and Replace…") { EditorFind.perform(.showReplaceInterface) }
+                .keyboardShortcut(MenuShortcutSpec.findAndReplace.shortcut)
             Divider()
             Button(L10n.string("Quick Open")) { workspace.presentQuickOpen() }
                 .keyboardShortcut("p", modifiers: .command)
@@ -423,15 +476,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         EditorCommandInspection.start(arguments: args)
         presentInitialWindow?()
         NSApp.activate()
-        FindShortcut.setEnabled(NSApp.isActive)
-        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification,
-                                               object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { FindShortcut.setEnabled(true) }
-        }
-        NotificationCenter.default.addObserver(forName: NSApplication.willResignActiveNotification,
-                                               object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { FindShortcut.setEnabled(false) }
-        }
 
         UndoMenuState.scheduleRefresh()
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
@@ -530,8 +574,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-
-    func applicationWillTerminate(_ notification: Notification) { FindShortcut.setEnabled(false) }
 
     func inspectWhenReady() {
         guard inspectionDeadline != nil, !inspectionStarted, let workspace = inspectionWorkspace else { return }

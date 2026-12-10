@@ -49,10 +49,25 @@ struct EditorTabs: View {
                 }
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background(tab.path == workspace.selected ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear), in: .capsule)
+                .contextMenu { TabContextMenu(path: tab.path) }
                 .help(tab.path)
                 .id(tab.path)
             }
         }.padding(4)
+    }
+}
+
+/// 顶部标签胶囊的右键菜单；与 TabDragButton 的 AppKit 菜单保持同组条目与启用条件。
+private struct TabContextMenu: View {
+    @Environment(Workspace.self) private var workspace
+    let path: String
+
+    var body: some View {
+        Button("Close Tab") { workspace.closeTab(path) }
+        Button("Close Other Tabs") { workspace.closeOtherTabs(keeping: path) }
+            .disabled(workspace.tabs.count <= 1)
+        Divider()
+        Button("Close All Tabs") { workspace.closeAllTabs() }
     }
 }
 

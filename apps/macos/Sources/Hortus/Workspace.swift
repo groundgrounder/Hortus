@@ -803,6 +803,7 @@ final class Workspace {
     }
 
     func closeTab(_ path: String? = nil) {
+        guard !preparingClose else { return }
         guard let target = path ?? selected, let index = tabs.firstIndex(where: { $0.path == target }) else { return }
         if focusSession?.note == target { exitFocus(restore: false) }
         application?.cancelTabDrags(in: self, path: target)
@@ -839,6 +840,96 @@ final class Workspace {
             case .cancel: self.closingTabs.remove(current)
             }
         }
+    }
+
+    /// 关闭全部标签；保留标签页为空，所有目标都走同一套未保存保护。
+    func closeAllTabs() {
+        closeTabs(Set(tabs.map(\.path)), keeping: nil)
+    }
+
+    /// 关闭除 `path` 外的全部标签。保留标签页的文档、未保存内容与会话不被触碰。
+    func closeOtherTabs(keeping path: String) {
+        guard tabs.count > 1, tabs.contains(where: { $0.path == path }) else { return }
+        closeTabs(Set(tabs.map(\.path)).subtracting([path]), keeping: path)
+    }
+
+    /// 批量关闭只在目标集合上操作：焦点、拖拽、关闭锁定与未保存提示都按目标筛选。
+    private func closeTabs(_ requested: Set<String>, keeping keep: String?) {
+        // 已在单页关闭流程里的标签不并入批量集合，避免两套持久化互相抢标签。
+        let targets = requested.filter { path in
+            tabs.contains(where: { $0.path == path }) && !closingTabs.contains(path)
+        }
+        guard !targets.isEmpty, !preparingClose else { return }
+        preparingClose = true
+        if let session = focusSession, targets.contains(session.note) { exitFocus(restore: false) }
+        for path in targets { application?.cancelTabDrags(in: self, path: path) }
+        // 已有正文的目标立即锁定；加载中的目标在决定完成后锁定，取消时不会误关。
+        for tab in tabs where targets.contains(tab.path) && !tab.loading && tab.document != nil {
+            closingTabs.insert(tab.path)
+        }
+        Task { [weak self] in await self?.finishClosingTabs(targets, keeping: keep) }
+    }
+
+    /// 逐一提交目标文档待落盘草稿并等待持久化；未保存目标统一弹窗后按决策收敛。
+    private func finishClosingTabs(_ targets: Set<String>, keeping keep: String?) async {
+        let requestEpoch = epoch
+        defer { preparingClose = false }
+        var pending = targets
+        while true {
+            var unsaved: [(String, NoteDocument)] = []
+            for path in pending {
+                guard epoch == requestEpoch,
+                      let index = tabs.firstIndex(where: { $0.path == path }) else {
+                    closingTabs.subtract(targets)
+                    return
+                }
+                guard !tabs[index].loading, let document = tabs[index].document else { continue }
+                _ = document.commitPendingTableDraft(finishComposition: true)
+                let persistence = await document.prepareToClose()
+                guard epoch == requestEpoch,
+                      tabs.contains(where: { $0.path == path && $0.document === document }) else {
+                    closingTabs.subtract(targets)
+                    return
+                }
+                if persistence == .unsaved { unsaved.append((path, document)) }
+            }
+            guard !unsaved.isEmpty else { break }
+            switch decideUnsaved(unsaved.map(\.0), quitting: false) {
+            case .retry:
+                // 只重试尚未落盘的目标文档；已持久化的目标不再重复准备。
+                pending = Set(unsaved.map(\.0))
+                continue
+            case .discard:
+                for (_, document) in unsaved { document.abandon() }
+            case .cancel:
+                // 中止批量关闭：目标标签保持可编辑，关闭锁定全部解除。
+                closingTabs.subtract(targets)
+                return
+            }
+            break
+        }
+        commitClosingTabs(targets, keeping: keep)
+    }
+
+    /// 持久化完成后一次性移除目标；加载中的目标交给加载完成回调安全关闭。
+    private func commitClosingTabs(_ targets: Set<String>, keeping keep: String?) {
+        let firstIndex = tabs.firstIndex { targets.contains($0.path) } ?? 0
+        var loading: Set<String> = []
+        for tab in tabs where targets.contains(tab.path) {
+            if tab.loading { loading.insert(tab.path) } else { tab.document?.stopForShutdown() }
+        }
+        tabs.removeAll { targets.contains($0.path) && !$0.loading }
+        closingTabs.subtract(targets)
+        closingTabs.formUnion(loading)
+        if let currentSelection = selected, !tabs.contains(where: { $0.path == currentSelection }) {
+            if let keep, tabs.contains(where: { $0.path == keep }) {
+                selected = keep
+            } else {
+                selected = tabs.isEmpty ? nil : tabs[min(firstIndex, tabs.count - 1)].path
+            }
+        }
+        syncFocusDiagramMenu()
+        scheduleSessionSave()
     }
 
     /// 批量准备关闭或切换知识库；全部文档都持久化后才返回 `.ready`。

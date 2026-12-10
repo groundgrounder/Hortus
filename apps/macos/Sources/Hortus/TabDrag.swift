@@ -102,6 +102,35 @@ struct TabDragButton: NSViewRepresentable {
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
         @objc private func open() { workspace?.openNote(path) }
+
+        /// 右键菜单固定作用于被点击的标签；与胶囊外层的 SwiftUI `.contextMenu` 保持同组条目。
+        func contextMenu() -> NSMenu {
+            let menu = NSMenu()
+            let close = NSMenuItem(title: L10n.string("Close Tab"), action: #selector(closeTabFromMenu), keyEquivalent: "")
+            close.target = self
+            menu.addItem(close)
+            let others = NSMenuItem(title: L10n.string("Close Other Tabs"), action: #selector(closeOtherTabsFromMenu), keyEquivalent: "")
+            others.target = self
+            others.isEnabled = (workspace?.tabs.count ?? 0) > 1
+            menu.addItem(others)
+            menu.addItem(.separator())
+            let all = NSMenuItem(title: L10n.string("Close All Tabs"), action: #selector(closeAllTabsFromMenu), keyEquivalent: "")
+            all.target = self
+            menu.addItem(all)
+            return menu
+        }
+
+        @objc private func closeTabFromMenu() { workspace?.closeTab(path) }
+        @objc private func closeOtherTabsFromMenu() { workspace?.closeOtherTabs(keeping: path) }
+        @objc private func closeAllTabsFromMenu() { workspace?.closeAllTabs() }
+
+        override func menu(for event: NSEvent) -> NSMenu? { contextMenu() }
+
+        /// 右键只弹出菜单，绝不进入左键跟踪循环。
+        override func rightMouseDown(with event: NSEvent) {
+            NSMenu.popUpContextMenu(contextMenu(), with: event, for: self)
+        }
+
         override func mouseDown(with event: NSEvent) {
             guard let workspace, let application = workspace.application, let sourceWindow = window else { return }
             #if DEBUG
