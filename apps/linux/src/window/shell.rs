@@ -442,6 +442,7 @@ impl HortusWindow {
         inner.install_width_probe(&resize_probe);
         inner.apply_sidebar_widths(DEFAULT_SIDEBAR_WIDTH, DEFAULT_SIDEBAR_WIDTH);
         inner.register_actions();
+        inner.install_tab_overview_and_menus();
         inner.init_knowledge_panels();
         inner.init_terminal_and_changes_panels();
         inner.install_tree_context_menu();
@@ -529,6 +530,8 @@ impl WindowInner {
             }
             WindowCommand::DockCloseTab(tab_id) => self.tool_dock.close_tab(tab_id),
             WindowCommand::CloseTabPage(page) => self.request_close_tab(page),
+            WindowCommand::CloseAllTabs => self.request_close_all_tabs(),
+            WindowCommand::CloseOtherTabs(page) => self.request_close_other_tabs(page),
             WindowCommand::ApplyColorScheme(scheme) => self.apply_color_scheme_and_sync(scheme),
             WindowCommand::NewWindow => self.open_new_window(),
             WindowCommand::OpenSettings(page) => self.open_settings_dialog(page),
@@ -578,6 +581,7 @@ impl WindowInner {
             if let Some(path) = win.path_for_page(page)
                 && win.state.borrow_mut().force_close.remove(&path)
             {
+                win.close_tab_overview_before_last_page_close();
                 return glib::Propagation::Proceed;
             }
             win.send_command(WindowCommand::CloseTabPage(page.clone()));
@@ -654,6 +658,7 @@ impl WindowInner {
             st.outline_items.clear();
             st.active_outline_index = None;
             st.last_alert_dialog.set(None);
+            st.tab_menu_target.set(None);
             self.commands.clear();
             (
                 st.self_keepalive.take(),
@@ -747,8 +752,20 @@ mod tests {
                 app_timeout.quit();
             });
             glib::idle_add_local_once(move || {
+                // libadwaita 1.9+ 的 AdwDialogHost 会拦截首次 close-request 先关闭活动 AdwDialog，
+                // 随后再次 close() 进入 handle_window_close() -> teardown() 并销毁主窗。
                 gtk_win.close();
-                glib::idle_add_local_once(move || app_on_close.quit());
+                let gtk_win_2 = gtk_win.clone();
+                let app_2 = app_on_close.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
+                    if gtk_win_2.is_visible() {
+                        gtk_win_2.close();
+                    }
+                    if gtk_win_2.is_visible() {
+                        gtk_win_2.destroy();
+                    }
+                    glib::idle_add_local_once(move || app_2.quit());
+                });
             });
         });
         app.run_with_args(&Vec::<String>::new());

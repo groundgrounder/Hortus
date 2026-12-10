@@ -717,6 +717,7 @@ impl WindowInner {
             }
             self.persist_window_session();
         }
+        self.sync_tab_overview_after_tab_closed();
     }
 
     pub fn active_tab_path(&self) -> Option<String> {

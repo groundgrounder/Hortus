@@ -9,6 +9,7 @@ use crate::services::AppServices;
 use crate::terminal::process::resolve_login_path;
 use crate::window::session::WindowInnerBridge;
 use crate::window::shell::WindowInner;
+use crate::window::tab_overview::BatchCloseScope;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -19,18 +20,23 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-type CloseSaveJob = (String, String, Arc<hortus_ffi::DocumentSession>);
+pub(super) type CloseSaveJob = (String, String, Arc<hortus_ffi::DocumentSession>);
 type TrackedCloseTab = (u64, String, u64, u64, Arc<hortus_ffi::DocumentSession>);
 
-enum CloseGateAction {
+pub(super) enum CloseGateAction {
     CloseWindow,
     SwitchVault {
         path: PathBuf,
         services: Arc<AppServices>,
     },
+    CloseTabs {
+        open_gen: u64,
+        scope: BatchCloseScope,
+        target_pages: Vec<glib::WeakRef<adw::TabPage>>,
+    },
 }
 
-struct CloseTabSnapshot {
+pub(super) struct CloseTabSnapshot {
     tab_id: u64,
     path: String,
     vault_root: String,
@@ -80,11 +86,19 @@ impl WindowInner {
     }
 
     fn collect_close_tab_snapshots(&self) -> (u64, Vec<CloseTabSnapshot>) {
+        self.collect_close_tab_snapshots_for(|_| true)
+    }
+
+    pub(super) fn collect_close_tab_snapshots_for(
+        &self,
+        include: impl Fn(&crate::window::state::OpenNoteTab) -> bool,
+    ) -> (u64, Vec<CloseTabSnapshot>) {
         let st = self.state.borrow();
         let fallback_root = st.vault_root().unwrap_or_default();
         let list = st
             .tabs
             .iter()
+            .filter(|(_, tab)| include(tab))
             .filter_map(|(path, tab)| {
                 let session = tab.session.clone()?;
                 let root = if tab.vault_root.is_empty() {
@@ -112,7 +126,7 @@ impl WindowInner {
         (st.vault_open_gen, list)
     }
 
-    fn build_unsaved_close_jobs(
+    pub(super) fn build_unsaved_close_jobs(
         &self,
         all_tabs: &[CloseTabSnapshot],
     ) -> (Vec<CloseSaveJob>, Vec<String>) {
@@ -144,7 +158,9 @@ impl WindowInner {
             let mut st = self.state.borrow_mut();
             st.window_close_inflight = true;
             for tab in st.tabs.values() {
-                tab.edit_state.borrow_mut().close_inflight = true;
+                if all_tabs.iter().any(|snap| snap.tab_id == tab.tab_id) {
+                    tab.edit_state.borrow_mut().close_inflight = true;
+                }
             }
         }
         for item in all_tabs {
@@ -163,9 +179,11 @@ impl WindowInner {
                 st.force_close.insert(path);
             }
         }
+        self.close_tab_overview_before_emptying();
         for page in existing_pages {
             self.tab_view.close_page(&page);
         }
+        self.sync_tab_actions_enabled();
     }
 
     pub fn initialize_services_async(self: &Rc<Self>) {
@@ -599,7 +617,7 @@ impl WindowInner {
         glib::Propagation::Stop
     }
 
-    fn run_close_gate_async(
+    pub(super) fn run_close_gate_async(
         self: &Rc<Self>,
         open_gen: u64,
         all_tabs: Vec<CloseTabSnapshot>,
@@ -659,6 +677,9 @@ impl WindowInner {
                         CloseGateAction::SwitchVault { path, .. } => {
                             win.open_vault_path_inner(path, false);
                         }
+                        CloseGateAction::CloseTabs { scope, .. } => {
+                            win.retry_close_tabs_gate(scope);
+                        }
                     }
                     return;
                 }
@@ -671,14 +692,14 @@ impl WindowInner {
                 }
             }
             if still_unsaved.is_empty() {
-                win.complete_close_gate_action(action);
+                win.complete_close_gate_action(action, !job_paths.is_empty());
             } else {
                 win.present_unsaved_gate_dialog(&still_unsaved, action);
             }
         });
     }
 
-    fn complete_close_gate_action(self: &Rc<Self>, action: CloseGateAction) {
+    fn complete_close_gate_action(self: &Rc<Self>, action: CloseGateAction, saved_any: bool) {
         self.state.borrow_mut().window_close_inflight = false;
         match action {
             CloseGateAction::CloseWindow => {
@@ -688,10 +709,17 @@ impl WindowInner {
             CloseGateAction::SwitchVault { path, services } => {
                 self.finish_open_vault_path(path, services);
             }
+            CloseGateAction::CloseTabs {
+                open_gen,
+                target_pages,
+                ..
+            } => {
+                self.finish_close_target_tabs(open_gen, target_pages, saved_any);
+            }
         }
     }
 
-    fn unlock_tabs_after_window_close(&self) {
+    pub(super) fn unlock_tabs_after_window_close(&self) {
         let views: Vec<(gtk4::TextView, bool)> = {
             let mut st = self.state.borrow_mut();
             st.window_close_inflight = false;
@@ -719,7 +747,7 @@ impl WindowInner {
             CloseGateAction::CloseWindow => {
                 ("quit", crate::i18n::tr(crate::i18n::Key::BtnDiscardAndQuit))
             }
-            CloseGateAction::SwitchVault { .. } => (
+            CloseGateAction::SwitchVault { .. } | CloseGateAction::CloseTabs { .. } => (
                 "discard",
                 crate::i18n::tr(crate::i18n::Key::BtnDiscardAndClose),
             ),
@@ -745,7 +773,7 @@ impl WindowInner {
                 win.state.borrow_mut().last_alert_dialog.set(None);
                 if response == confirm_id {
                     if let Some(act) = action_slot.borrow_mut().take() {
-                        win.complete_close_gate_action(act);
+                        win.complete_close_gate_action(act, false);
                     }
                 } else {
                     win.unlock_tabs_after_window_close();

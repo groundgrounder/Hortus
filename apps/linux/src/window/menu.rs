@@ -72,7 +72,7 @@ impl WindowInner {
                         })
                 };
                 if response == "close" {
-                    win.tab_view.close_page_finish(&page, true);
+                    win.finish_closing_tab_page(&page, true);
                 } else {
                     if let Some((view, locked)) = unlock {
                         view.set_editable(!locked);
@@ -132,6 +132,7 @@ pub fn build_primary_menu(
         Some("win.toggle-source-mode"),
     );
     file_sec.append(Some(tr(Key::MenuCloseTab)), Some("win.close-tab"));
+    file_sec.append(Some(tr(Key::MenuCloseAllTabs)), Some("win.close-all-tabs"));
     menu.append_section(None, &file_sec);
 
     let agent_sec = gio::Menu::new();

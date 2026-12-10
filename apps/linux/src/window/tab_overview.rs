@@ -1,0 +1,439 @@
+// Hortus - Linux GTK4 + libadwaita 原生界面
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! 标签总览治理、标签页右键菜单与走统一未保存闸门的批量关闭逻辑。
+
+use crate::i18n::{Key, tr};
+use crate::window::commands::WindowCommand;
+use crate::window::shell::WindowInner;
+use crate::window::vault_lifecycle::CloseGateAction;
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+pub(crate) enum BatchCloseScope {
+    All,
+    Except(glib::WeakRef<adw::TabPage>),
+}
+
+pub fn build_tab_overview_secondary_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append(Some(tr(Key::MenuCloseAllTabs)), Some("win.close-all-tabs"));
+    menu.append(
+        Some(tr(Key::MenuCloseTabOverview)),
+        Some("win.close-tab-overview"),
+    );
+    menu
+}
+
+pub fn build_tab_context_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    menu.append(Some(tr(Key::MenuCloseTab)), Some("win.tab-menu-close"));
+    menu.append(
+        Some(tr(Key::MenuCloseOtherTabs)),
+        Some("win.tab-menu-close-others"),
+    );
+    menu.append(Some(tr(Key::MenuCloseAllTabs)), Some("win.close-all-tabs"));
+    menu
+}
+
+impl WindowInner {
+    pub fn register_tab_overview_actions(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let toggle_overview = gio::SimpleAction::new("toggle-tab-overview", None);
+        toggle_overview.connect_activate(move |_, _| {
+            if let Some(win) = weak.upgrade() {
+                let next = !win.tab_overview.is_open();
+                if win.tab_view.n_pages() == 0 {
+                    win.sync_tab_actions_enabled();
+                    return;
+                }
+                win.tab_overview.set_open(next);
+            }
+        });
+        self.window.add_action(&toggle_overview);
+
+        let weak = Rc::downgrade(self);
+        let close_overview = gio::SimpleAction::new("close-tab-overview", None);
+        close_overview.connect_activate(move |_, _| {
+            if let Some(win) = weak.upgrade()
+                && win.tab_overview.is_open()
+                && win.tab_view.n_pages() > 0
+            {
+                win.tab_overview.set_open(false);
+            }
+        });
+        self.window.add_action(&close_overview);
+
+        let weak = Rc::downgrade(self);
+        let close_tab = gio::SimpleAction::new("close-tab", None);
+        close_tab.connect_activate(move |_, _| {
+            if let Some(win) = weak.upgrade()
+                && let Some(page) = win.tab_view.selected_page()
+            {
+                win.tab_view.close_page(&page);
+            }
+        });
+        self.window.add_action(&close_tab);
+
+        let weak = Rc::downgrade(self);
+        let close_all_tabs = gio::SimpleAction::new("close-all-tabs", None);
+        close_all_tabs.connect_activate(move |_, _| {
+            if let Some(win) = weak.upgrade() {
+                win.send_command(WindowCommand::CloseAllTabs);
+            }
+        });
+        self.window.add_action(&close_all_tabs);
+
+        let weak = Rc::downgrade(self);
+        let tab_menu_close = gio::SimpleAction::new("tab-menu-close", None);
+        tab_menu_close.connect_activate(move |_, _| {
+            if let Some(win) = weak.upgrade()
+                && let Some(page) = win.resolve_tab_menu_target()
+            {
+                win.tab_view.close_page(&page);
+            }
+        });
+        self.window.add_action(&tab_menu_close);
+
+        let weak = Rc::downgrade(self);
+        let tab_menu_close_others = gio::SimpleAction::new("tab-menu-close-others", None);
+        tab_menu_close_others.connect_activate(move |_, _| {
+            if let Some(win) = weak.upgrade()
+                && let Some(page) = win.resolve_tab_menu_target()
+            {
+                win.send_command(WindowCommand::CloseOtherTabs(page));
+            }
+        });
+        self.window.add_action(&tab_menu_close_others);
+    }
+
+    pub fn install_tab_overview_and_menus(self: &Rc<Self>) {
+        let overview_menu = build_tab_overview_secondary_menu();
+        self.tab_overview.set_secondary_menu(Some(&overview_menu));
+
+        let tab_menu = build_tab_context_menu();
+        self.tab_view.set_menu_model(Some(&tab_menu));
+
+        let weak = Rc::downgrade(self);
+        self.tab_overview.connect_open_notify(move |_| {
+            if let Some(win) = weak.upgrade()
+                && !win.state.borrow().disposing
+            {
+                win.sync_tab_actions_enabled();
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.tab_view.connect_n_pages_notify(move |_| {
+            if let Some(win) = weak.upgrade()
+                && !win.state.borrow().disposing
+            {
+                win.sync_tab_actions_enabled();
+            }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.tab_view.connect_setup_menu(move |_, page| {
+            if let Some(win) = weak.upgrade() {
+                win.handle_tab_setup_menu(page);
+            }
+        });
+
+        self.sync_tab_actions_enabled();
+    }
+
+    pub(crate) fn handle_tab_setup_menu(self: &Rc<Self>, page: Option<&adw::TabPage>) {
+        if self.state.borrow().disposing {
+            return;
+        }
+        if let Some(target) = page {
+            {
+                let mut st = self.state.borrow_mut();
+                st.tab_menu_gen = st.tab_menu_gen.wrapping_add(1);
+                st.tab_menu_target.set(Some(target));
+            }
+            self.sync_tab_actions_enabled();
+            return;
+        }
+        let clear_gen = {
+            let mut st = self.state.borrow_mut();
+            st.tab_menu_gen = st.tab_menu_gen.wrapping_add(1);
+            st.tab_menu_gen
+        };
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let cleared = {
+                let st = win.state.borrow();
+                if !st.disposing && st.tab_menu_gen == clear_gen {
+                    st.tab_menu_target.set(None);
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared {
+                win.sync_tab_actions_enabled();
+            }
+        });
+    }
+
+    fn is_page_in_tab_view(&self, page: &adw::TabPage) -> bool {
+        (0..self.tab_view.n_pages()).any(|idx| self.tab_view.nth_page(idx) == *page)
+    }
+
+    fn resolve_tab_menu_target(&self) -> Option<adw::TabPage> {
+        let page = self.state.borrow().tab_menu_target.upgrade()?;
+        self.is_page_in_tab_view(&page).then_some(page)
+    }
+
+    pub fn sync_tab_actions_enabled(&self) {
+        if self.state.borrow().disposing {
+            return;
+        }
+        let n_pages = self.tab_view.n_pages();
+        let overview_open = self.tab_overview.is_open();
+        let has_menu_target = self.resolve_tab_menu_target().is_some();
+
+        self.set_simple_action_enabled("toggle-tab-overview", n_pages > 0 || overview_open);
+        self.set_simple_action_enabled("close-tab-overview", overview_open);
+        self.set_simple_action_enabled("close-tab", n_pages > 0);
+        self.set_simple_action_enabled("close-all-tabs", n_pages > 0);
+        self.set_simple_action_enabled("tab-menu-close", has_menu_target && n_pages > 0);
+        self.set_simple_action_enabled("tab-menu-close-others", has_menu_target && n_pages > 1);
+    }
+
+    fn set_simple_action_enabled(&self, name: &str, enabled: bool) {
+        if let Some(action) = self
+            .window
+            .lookup_action(name)
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+            && action.is_enabled() != enabled
+        {
+            action.set_enabled(enabled);
+        }
+    }
+
+    fn close_tab_overview_immediately(&self) {
+        if self.state.borrow().disposing
+            || !self.tab_overview.is_open()
+            || self.tab_view.n_pages() == 0
+        {
+            return;
+        }
+        // libadwaita 在页数归零前同步收起总览时，跳过关闭动画可避免最后一张页随即卸载后
+        // 动画帧回调读取空 selected_page / 已销毁缩略图产生 Adwaita Critical。
+        let settings = self.tab_overview.settings();
+        let prev_animations = settings.is_gtk_enable_animations();
+        if prev_animations {
+            settings.set_gtk_enable_animations(false);
+        }
+        self.tab_overview.set_open(false);
+        if prev_animations {
+            settings.set_gtk_enable_animations(true);
+        }
+    }
+
+    pub(crate) fn close_tab_overview_before_last_page_close(&self) {
+        if self.tab_view.n_pages() == 1 {
+            self.close_tab_overview_immediately();
+        }
+    }
+
+    pub(crate) fn close_tab_overview_before_emptying(&self) {
+        self.close_tab_overview_immediately();
+    }
+
+    pub(crate) fn finish_closing_tab_page(&self, page: &adw::TabPage, confirm: bool) {
+        if confirm {
+            self.close_tab_overview_before_last_page_close();
+        }
+        self.tab_view.close_page_finish(page, confirm);
+    }
+
+    pub(crate) fn sync_tab_overview_after_tab_closed(&self) {
+        self.sync_tab_actions_enabled();
+    }
+
+    pub fn request_close_all_tabs(self: &Rc<Self>) {
+        self.request_close_tabs_inner(BatchCloseScope::All, true);
+    }
+
+    pub fn request_close_other_tabs(self: &Rc<Self>, keep_page: adw::TabPage) {
+        if !self.is_page_in_tab_view(&keep_page) || self.tab_view.n_pages() <= 1 {
+            self.sync_tab_actions_enabled();
+            return;
+        }
+        let weak_keep = glib::WeakRef::new();
+        weak_keep.set(Some(&keep_page));
+        self.request_close_tabs_inner(BatchCloseScope::Except(weak_keep), true);
+    }
+
+    pub(crate) fn retry_close_tabs_gate(self: &Rc<Self>, scope: BatchCloseScope) {
+        if let BatchCloseScope::Except(ref weak_keep) = scope
+            && weak_keep
+                .upgrade()
+                .is_none_or(|p| !self.is_page_in_tab_view(&p))
+        {
+            self.sync_tab_actions_enabled();
+            return;
+        }
+        self.request_close_tabs_inner(scope, false);
+    }
+
+    fn request_close_tabs_inner(self: &Rc<Self>, scope: BatchCloseScope, allow_retry: bool) {
+        if self.state.borrow().disposing || self.state.borrow().window_close_inflight {
+            return;
+        }
+        let keep_page = match &scope {
+            BatchCloseScope::All => None,
+            BatchCloseScope::Except(weak_keep) => {
+                let Some(page) = weak_keep.upgrade() else {
+                    return;
+                };
+                if !self.is_page_in_tab_view(&page) {
+                    return;
+                }
+                Some(page)
+            }
+        };
+
+        let target_pages_strong: Vec<adw::TabPage> = (0..self.tab_view.n_pages())
+            .map(|idx| self.tab_view.nth_page(idx))
+            .filter(|page| keep_page.as_ref().is_none_or(|keep| keep != page))
+            .collect();
+        if target_pages_strong.is_empty() {
+            self.sync_tab_actions_enabled();
+            return;
+        }
+
+        let (target_paths, target_tab_ids, any_tab_inflight) = {
+            let st = self.state.borrow();
+            let mut paths = Vec::new();
+            let mut ids = HashSet::new();
+            let mut inflight = false;
+            for (path, tab) in &st.tabs {
+                if keep_page.as_ref().is_some_and(|keep| keep == &tab.page) {
+                    continue;
+                }
+                if target_pages_strong.iter().any(|p| p == &tab.page) {
+                    if tab.edit_state.borrow().close_inflight {
+                        inflight = true;
+                    }
+                    paths.push(path.clone());
+                    ids.insert(tab.tab_id);
+                }
+            }
+            (paths, ids, inflight)
+        };
+        if any_tab_inflight {
+            return;
+        }
+
+        self.flush_inline_editors_for_paths(&target_paths, true);
+
+        let (open_gen, target_snapshots) =
+            self.collect_close_tab_snapshots_for(|tab| target_tab_ids.contains(&tab.tab_id));
+        let (unsaved_jobs, immediate_failed) = self.build_unsaved_close_jobs(&target_snapshots);
+        let target_pages: Vec<glib::WeakRef<adw::TabPage>> = target_pages_strong
+            .iter()
+            .map(|page| {
+                let weak = glib::WeakRef::new();
+                weak.set(Some(page));
+                weak
+            })
+            .collect();
+
+        if unsaved_jobs.is_empty() && immediate_failed.is_empty() {
+            self.finish_close_target_tabs(open_gen, target_pages, false);
+            return;
+        }
+
+        self.run_close_gate_async(
+            open_gen,
+            target_snapshots,
+            unsaved_jobs,
+            immediate_failed,
+            allow_retry,
+            CloseGateAction::CloseTabs {
+                open_gen,
+                scope,
+                target_pages,
+            },
+        );
+    }
+
+    pub(crate) fn finish_close_target_tabs(
+        self: &Rc<Self>,
+        open_gen: u64,
+        target_pages: Vec<glib::WeakRef<adw::TabPage>>,
+        saved_any: bool,
+    ) {
+        if self.state.borrow().disposing || self.state.borrow().vault_open_gen != open_gen {
+            self.unlock_tabs_after_window_close();
+            return;
+        }
+        let pages_to_close: Vec<adw::TabPage> = target_pages
+            .into_iter()
+            .filter_map(|w| w.upgrade())
+            .filter(|p| self.is_page_in_tab_view(p))
+            .collect();
+
+        let (saved_upserts, handle) = {
+            let mut st = self.state.borrow_mut();
+            let mut upserts = Vec::new();
+            for page in &pages_to_close {
+                if let Some((path, text)) = st
+                    .tabs
+                    .iter()
+                    .find(|(_, tab)| &tab.page == page)
+                    .map(|(p, tab)| (p.clone(), tab.edit_state.borrow().text.clone()))
+                {
+                    st.force_close.insert(path.clone());
+                    if saved_any {
+                        upserts.push((path, text));
+                    }
+                }
+            }
+            (upserts, st.vault_handle())
+        };
+
+        if saved_any && let Some(handle) = handle {
+            for (path, text) in saved_upserts {
+                handle.upsert_note_content(path, text);
+            }
+        }
+
+        let will_empty = pages_to_close.len() >= self.tab_view.n_pages() as usize;
+        if will_empty {
+            self.close_tab_overview_before_emptying();
+        }
+
+        for page in pages_to_close {
+            if self.is_page_in_tab_view(&page) {
+                self.tab_view.close_page(&page);
+            }
+        }
+
+        if self.state.borrow().tabs.is_empty() || self.tab_view.n_pages() == 0 {
+            self.center_stack.set_visible_child_name("empty");
+            self.sync_source_mode_ui();
+            self.render_outline_empty(tr(Key::NoNoteOpen));
+            self.sync_tab_actions_enabled();
+            self.persist_window_session();
+        } else {
+            self.sync_active_tab_ui();
+            self.sync_tab_actions_enabled();
+            self.persist_window_session();
+        }
+
+        if saved_any {
+            self.refresh_knowledge_after_write();
+        }
+    }
+}

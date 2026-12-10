@@ -57,16 +57,7 @@ impl WindowInner {
             }
         });
         self.window.add_action(&toggle_bottom);
-
-        let weak = Rc::downgrade(self);
-        let toggle_overview = gio::SimpleAction::new("toggle-tab-overview", None);
-        toggle_overview.connect_activate(move |_, _| {
-            if let Some(win) = weak.upgrade() {
-                let next = !win.tab_overview.is_open();
-                win.tab_overview.set_open(next);
-            }
-        });
-        self.window.add_action(&toggle_overview);
+        self.register_tab_overview_actions();
 
         let weak = Rc::downgrade(self);
         let toggle_edit = gio::SimpleAction::new("toggle-edit-mode", None);
@@ -123,17 +114,6 @@ impl WindowInner {
             }
         });
         self.window.add_action(&toggle_fullscreen);
-
-        let weak = Rc::downgrade(self);
-        let close_tab = gio::SimpleAction::new("close-tab", None);
-        close_tab.connect_activate(move |_, _| {
-            if let Some(win) = weak.upgrade()
-                && let Some(page) = win.tab_view.selected_page()
-            {
-                win.tab_view.close_page(&page);
-            }
-        });
-        self.window.add_action(&close_tab);
 
         let initial_scheme = self
             .options

@@ -56,6 +56,8 @@ pub enum WindowCommand {
     },
     DockCloseTab(DockTabId),
     CloseTabPage(adw::TabPage),
+    CloseAllTabs,
+    CloseOtherTabs(adw::TabPage),
     ApplyColorScheme(ColorSchemeChoice),
     NewWindow,
     OpenSettings(Option<SettingsPage>),

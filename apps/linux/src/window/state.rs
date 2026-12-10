@@ -134,6 +134,8 @@ pub struct WindowState {
     pub window_close_inflight: bool,
     pub last_alert: Option<String>,
     pub last_alert_dialog: glib::WeakRef<adw::AlertDialog>,
+    pub tab_menu_target: glib::WeakRef<adw::TabPage>,
+    pub tab_menu_gen: u64,
     pub settings_dialog: Option<crate::settings::SettingsDialog>,
     pub custom_agent_dialog: Option<crate::agent::CustomAgentDialog>,
     /// 窗口销毁期间不再拦截 close-page，避免对已关闭页面调用 close_page_finish。
@@ -257,6 +259,8 @@ impl WindowState {
             window_close_inflight: false,
             last_alert: None,
             last_alert_dialog: glib::WeakRef::new(),
+            tab_menu_target: glib::WeakRef::new(),
+            tab_menu_gen: 0,
             settings_dialog: None,
             custom_agent_dialog: None,
             disposing: false,

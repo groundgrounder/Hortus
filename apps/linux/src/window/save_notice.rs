@@ -410,11 +410,11 @@ impl WindowInner {
 
     fn request_close_tab_inner(self: &Rc<Self>, page: adw::TabPage, allow_retry: bool) {
         let Some(path) = self.path_for_page(&page) else {
-            self.tab_view.close_page_finish(&page, true);
+            self.finish_closing_tab_page(&page, true);
             return;
         };
         if self.state.borrow_mut().force_close.remove(&path) {
-            self.tab_view.close_page_finish(&page, true);
+            self.finish_closing_tab_page(&page, true);
             return;
         }
         let active_inline_blocks = {
@@ -448,7 +448,7 @@ impl WindowInner {
         let Some((tab_id, vault_open_gen, session, edit_state, edit_view, tab_vault_root)) =
             tab_info
         else {
-            self.tab_view.close_page_finish(&page, true);
+            self.finish_closing_tab_page(&page, true);
             return;
         };
         let needs_protection = session
@@ -457,7 +457,7 @@ impl WindowInner {
             .unwrap_or(false)
             || edit_state.borrow().dirty;
         if !needs_protection {
-            self.tab_view.close_page_finish(&page, true);
+            self.finish_closing_tab_page(&page, true);
             return;
         }
         let (edit_seq_before, rev_before) = {
@@ -476,7 +476,7 @@ impl WindowInner {
             let Some(win) = weak.upgrade() else { return };
             let Some(session) = session else {
                 edit_state.borrow_mut().close_inflight = false;
-                win.tab_view.close_page_finish(&page_bg, true);
+                win.finish_closing_tab_page(&page_bg, true);
                 return;
             };
             let session_id = Arc::clone(&session);
@@ -539,7 +539,7 @@ impl WindowInner {
                 }
             }
             if can_close {
-                win.tab_view.close_page_finish(&page_bg, true);
+                win.finish_closing_tab_page(&page_bg, true);
             } else {
                 win.update_tab_title(&path_now);
                 win.update_tab_notice(&path_now);

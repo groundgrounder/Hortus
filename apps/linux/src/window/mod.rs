@@ -19,6 +19,7 @@ pub mod sidebar_resize;
 pub mod source_mode;
 pub mod state;
 pub mod tab_manager;
+pub mod tab_overview;
 pub mod terminal_agent;
 pub mod vault_lifecycle;
 
