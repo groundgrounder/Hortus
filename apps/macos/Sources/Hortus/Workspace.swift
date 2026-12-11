@@ -876,8 +876,13 @@ final class Workspace {
         defer { preparingClose = false }
         var pending = targets
         while true {
+            let orderedPaths = tabs.map(\.path).filter { pending.contains($0) }
+            guard orderedPaths.count == pending.count else {
+                closingTabs.subtract(targets)
+                return
+            }
             var unsaved: [(String, NoteDocument)] = []
-            for path in pending {
+            for path in orderedPaths {
                 guard epoch == requestEpoch,
                       let index = tabs.firstIndex(where: { $0.path == path }) else {
                     closingTabs.subtract(targets)

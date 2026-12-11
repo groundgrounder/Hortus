@@ -1,6 +1,8 @@
 import AppKit
 import HortusApple
 import HortusCore
+import Observation
+import Synchronization
 import Testing
 @testable import Hortus
 
@@ -117,10 +119,34 @@ struct M21Tests {
         #expect(CloseMenuCommand.tab.isEnabled(application: application, keyWindow: window))
         #expect(CloseMenuCommand.window.isEnabled(application: application, keyWindow: window))
         #expect(!CloseMenuCommand.tab.isEnabled(application: application, keyWindow: nil))
+        #expect(!CloseMenuCommand.window.isEnabled(application: application, keyWindow: nil))
         #expect(!CloseMenuCommand.allTabs.isEnabled(application: application))
 
         application.initial.workspace.tabs = [NoteTab(path: "a.md", loading: false)]
         #expect(CloseMenuCommand.allTabs.isEnabled(application: application))
+    }
+
+    @Test func closeShortcutsObserveKeyWindowAvailability() {
+        let application = ApplicationWorkspace()
+        #expect(application.initial.workspace.tabs.isEmpty)
+
+        for command in [CloseMenuCommand.tab, .window] {
+            let changed = Mutex(false)
+            let initiallyEnabled = withObservationTracking {
+                command.isEnabled(application: application)
+            } onChange: {
+                changed.withLock { $0 = true }
+            }
+            #expect(!initiallyEnabled)
+
+            application.hasKeyWindow = true
+            #expect(changed.withLock { $0 })
+            #expect(command.isEnabled(application: application))
+            #expect(!command.isEnabled(application: application, keyWindow: nil))
+
+            application.hasKeyWindow = false
+            #expect(!command.isEnabled(application: application))
+        }
     }
 
     // MARK: - 批量关闭
@@ -193,7 +219,7 @@ struct M21Tests {
     }
 
     @Test func cancelKeepsTabsUnlockedAndEditable() async throws {
-        let fixture = try BatchFixture(names: ["keep.md", "a.md", "b.md"])
+        let fixture = try BatchFixture(names: ["keep.md", "b.md", "a.md"])
         defer { fixture.cleanup() }
         fixture.edit("a.md", "A 未存\n")
         fixture.edit("b.md", "B 未存\n")
@@ -201,7 +227,7 @@ struct M21Tests {
 
         var prompts: [[String]] = []
         fixture.workspace.promptUnsaved = { notes, quitting in
-            prompts.append(notes.sorted())
+            prompts.append(notes)
             #expect(!quitting)
             return .cancel
         }
@@ -209,8 +235,8 @@ struct M21Tests {
         fixture.workspace.closeOtherTabs(keeping: "keep.md")
         try await fixture.settle { !fixture.workspace.preparingClose }
 
-        #expect(prompts == [["a.md", "b.md"]])
-        #expect(fixture.workspace.tabs.map(\.path) == ["keep.md", "a.md", "b.md"])
+        #expect(prompts == [["b.md", "a.md"]])
+        #expect(fixture.workspace.tabs.map(\.path) == ["keep.md", "b.md", "a.md"])
         #expect(fixture.workspace.selected == "a.md")
         #expect(fixture.workspace.closingTabs.isEmpty)
         let document = try #require(fixture.documents["a.md"])
@@ -334,9 +360,18 @@ struct M21Tests {
         let workspace = Workspace()
         workspace.tabs = [NoteTab(path: "only.md", loading: false)]
         workspace.selected = "only.md"
-        let menu = try #require(tabButton(workspace, path: "only.md").menu(for: rightClickEvent()))
+        let button = tabButton(workspace, path: "only.md")
+        let menu = try #require(button.menu(for: rightClickEvent()))
+        menu.update()
         #expect(!menu.items[1].isEnabled)
         #expect(menu.items[1].title == L10n.string("Close Other Tabs"))
+        #expect(menu.items[0].isEnabled)
+        #expect(menu.items[3].isEnabled)
+
+        workspace.tabs.append(NoteTab(path: "another.md", loading: false))
+        let multiTabMenu = try #require(button.menu(for: rightClickEvent()))
+        multiTabMenu.update()
+        #expect(multiTabMenu.items[1].isEnabled)
     }
 
     // MARK: - 未保存保护夹具

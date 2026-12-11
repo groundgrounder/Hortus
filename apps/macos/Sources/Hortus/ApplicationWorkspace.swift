@@ -29,6 +29,7 @@ final class ApplicationWorkspace {
     var contexts: [String: VaultContext] = [:]
     var recent: [VaultState] = []
     var activeID: String?
+    var hasKeyWindow = false
     var restorationDiagnostics: [String] = []
     /// 最新默认模板：只有静态工具、尺寸和终端占位；新窗口从这里实例化。
     private(set) var layoutTemplate: LayoutState?
@@ -256,6 +257,7 @@ final class ApplicationWorkspace {
         restoreFrame(record)
         if activeID == record.id { activate(record) }
         if record.focusGuard == nil { record.focusGuard = ToolbarFocusGuard(window: window) }
+        syncKeyWindow()
     }
 
     private func restoreFrame(_ record: WindowRecord) {
@@ -272,6 +274,12 @@ final class ApplicationWorkspace {
         becameActive(record)
         record.window?.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        syncKeyWindow()
+    }
+
+    func syncKeyWindow() {
+        let hasKeyWindow = NSApp?.keyWindow != nil
+        if self.hasKeyWindow != hasKeyWindow { self.hasKeyWindow = hasKeyWindow }
     }
 
     /// 保存成功后只广播设置值；运行中的 shell/Agent 进程与会话保持原样。

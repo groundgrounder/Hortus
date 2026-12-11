@@ -125,12 +125,19 @@ enum CloseMenuCommand: CaseIterable, Hashable {
     }
 
     /// ⌘W 只在没有任何可关闭窗口时禁用；选中标签为空时仍由路由器关闭窗口。
-    func isEnabled(application: ApplicationWorkspace, keyWindow: NSWindow? = NSApp.keyWindow) -> Bool {
+    func isEnabled(application: ApplicationWorkspace) -> Bool {
         switch self {
         case .tab, .window:
-            return keyWindow != nil
+            return application.hasKeyWindow || NSApp?.keyWindow != nil
         case .allTabs:
             return !(application.active?.workspace ?? application.initial.workspace).tabs.isEmpty
+        }
+    }
+
+    func isEnabled(application: ApplicationWorkspace, keyWindow: NSWindow?) -> Bool {
+        switch self {
+        case .tab, .window: return keyWindow != nil
+        case .allTabs: return isEnabled(application: application)
         }
     }
 
@@ -186,6 +193,7 @@ struct HortusApp: App {
 
     var body: some Scene {
         let open = openWindow
+        let _ = delegate.application = application
         let _ = delegate.presentInitialWindow = { open(id: "main") }
         // 所有窗口都由应用请求创建；首窗在启动完成时打开，附加窗按记录标识打开。
         Window("Hortus", id: "main") {
@@ -474,11 +482,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if args.contains("--inspect-show-diagram-focus") { DiagramView.alwaysShowFocusButtonForInspection = true }
         DiagramInspection.startScrollStabilityRecorder(arguments: args)
         EditorCommandInspection.start(arguments: args)
-        presentInitialWindow?()
-        NSApp.activate()
-
-        UndoMenuState.scheduleRefresh()
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.willCloseNotification,
                      NSWindow.didUpdateNotification, NSText.didChangeNotification,
                      NSTextView.didChangeSelectionNotification,
                      NSMenu.didChangeItemNotification] {
@@ -487,6 +492,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ) { [weak self] note in
                 let menuChanged = note.name == NSMenu.didChangeItemNotification
                 MainActor.assumeIsolated {
+                    switch name {
+                    case NSWindow.didBecomeKeyNotification:
+                        self?.application?.syncKeyWindow()
+                    case NSWindow.didResignKeyNotification, NSWindow.willCloseNotification:
+                        // 通知发出后 AppKit 才可能更新 keyWindow 或选出接替窗口。
+                        DispatchQueue.main.async { [weak self] in self?.application?.syncKeyWindow() }
+                    default: break
+                    }
                     if menuChanged { FocusMenuState.invalidateCache() }
                     UndoMenuState.scheduleRefresh()
                     self?.scheduleSyncFocusDiagramMenu()
@@ -511,6 +524,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if record.focusGuard == nil { record.focusGuard = ToolbarFocusGuard(window: window) }
             }
         }
+        presentInitialWindow?()
+        NSApp.activate()
+        application?.syncKeyWindow()
+        UndoMenuState.scheduleRefresh()
+
         var terminalFontInspection = false
         var sendToTerminalInspection = false
         #if DEBUG
@@ -525,6 +543,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let deadlineSeconds = embedsInspectionRequested ? 120.0 : (stabilityInspection ? 30 : 15)
         DispatchQueue.main.asyncAfter(deadline: .now() + deadlineSeconds, execute: deadline)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.inspectWhenReady() }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        application?.syncKeyWindow()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -966,7 +988,6 @@ private struct VaultWindowRoot: View {
             .task {
                 let open = openWindow
                 application.showWindow = { id in open(id: "vault", value: id) }
-                delegate.application = application
                 let first = record === application.initial
                 if first {
                     await application.start()

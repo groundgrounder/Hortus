@@ -106,6 +106,7 @@ struct TabDragButton: NSViewRepresentable {
         /// 右键菜单固定作用于被点击的标签；与胶囊外层的 SwiftUI `.contextMenu` 保持同组条目。
         func contextMenu() -> NSMenu {
             let menu = NSMenu()
+            menu.autoenablesItems = false
             let close = NSMenuItem(title: L10n.string("Close Tab"), action: #selector(closeTabFromMenu), keyEquivalent: "")
             close.target = self
             menu.addItem(close)
