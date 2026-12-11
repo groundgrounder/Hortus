@@ -95,14 +95,12 @@ struct TabDragButton: NSViewRepresentable {
     final class Button: NSButton {
         private static let windowButtons = NSHashTable<Button>.weakObjects()
         private static let rightClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { event in
-            MainActor.assumeIsolated {
-                guard let window = event.window, let button = windowButtons.allObjects.first(where: {
-                    $0.window === window && !$0.isHiddenOrHasHiddenAncestor &&
-                        $0.visibleRect.contains($0.convert(event.locationInWindow, from: nil))
-                }) else { return event }
-                button.rightMouseDown(with: event)
-                return nil
-            }
+            guard let window = event.window, let button = windowButtons.allObjects.first(where: {
+                $0.window === window && !$0.isHiddenOrHasHiddenAncestor &&
+                    $0.visibleRect.contains($0.convert(event.locationInWindow, from: nil))
+            }) else { return event }
+            button.rightMouseDown(with: event)
+            return nil
         }
         weak var workspace: Workspace?
         var path = ""
