@@ -12,6 +12,9 @@ use gtk4::gio;
 use gtk4::pango;
 use gtk4::prelude::{FontExt, FontFamilyExt, FontMapExt, SettingsExt};
 use std::collections::HashSet;
+use std::sync::Mutex;
+
+static ENUM_LOCK: Mutex<()> = Mutex::new(());
 
 pub const DEFAULT_TERMINAL_SIZE_PT: f64 = 11.0;
 pub const EXPLICIT_SIZE_MIN_PT: f64 = 6.0;
@@ -199,17 +202,18 @@ pub fn open_desktop_interface_settings() -> Option<gio::Settings> {
     Some(gio::Settings::new("org.gnome.desktop.interface"))
 }
 
-/// 使用当前进程 `PangoCairoFontMap` 与桌面设置解析最终终端及代码真等宽字体。
+/// 使用独立隔离 `PangoFT2FontMap`（不触碰 Cairo 全局字体状态）与桌面设置解析最终终端及代码真等宽字体。
 pub fn resolve_terminal_font(configured: Option<&str>) -> ResolvedMonospaceFont {
-    let font_map = pangocairo::new_font_map();
+    let font_map = pangocairo::new_probe_font_map();
     let desktop = read_desktop_monospace_font_name();
     resolve_terminal_font_with(&font_map, desktop.as_deref(), configured)
 }
 
 /// 枚举本机已安装的全部真等宽字体家族名（去重、排除 `KaTeX_*` 与虚拟别名、
-/// 经双层真等宽校验、按大小写不敏感字典序排序），供设置页后台线程调用。
+/// 经双层真等宽校验、按大小写不敏感字典序排序），供设置页后台线程安全调用。
 pub fn installed_monospace_families() -> Vec<String> {
-    let font_map = pangocairo::new_font_map();
+    let _guard = ENUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let font_map = pangocairo::new_probe_font_map();
     installed_monospace_families_in(&font_map)
 }
 
@@ -870,7 +874,7 @@ mod tests {
     #[test]
     fn l23_01_true_monospace_verification_rejects_proportional_and_katex() {
         let _ = crate::platform::fonts::ensure_katex_fonts_registered_sync();
-        let font_map = pangocairo::new_font_map();
+        let font_map = pangocairo::new_probe_font_map();
 
         let mono_list = installed_monospace_families_in(&font_map);
         assert!(
@@ -941,7 +945,7 @@ mod tests {
     #[test]
     fn l23_02_broken_monospace_alias_recovers_to_healthy_western_monospace() {
         let tmp = tempfile::tempdir().unwrap();
-        let installed_default = pangocairo::new_font_map();
+        let installed_default = pangocairo::new_probe_font_map();
         let all_names: Vec<String> = installed_default
             .list_families()
             .into_iter()
@@ -1028,7 +1032,7 @@ mod tests {
 
     #[test]
     fn l23_03_explicit_specs_desktop_inheritance_and_fallback_reasons() {
-        let font_map = pangocairo::new_font_map();
+        let font_map = pangocairo::new_probe_font_map();
         let mono_list = installed_monospace_families_in(&font_map);
         let sample_mono = mono_list
             .iter()

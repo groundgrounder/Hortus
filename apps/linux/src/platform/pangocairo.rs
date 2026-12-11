@@ -77,7 +77,39 @@ pub fn new_font_map() -> pango::FontMap {
     unsafe { pango::FontMap::from_glib_full(pango_cairo_font_map_new()) }
 }
 
-/// 仅用于单测：创建绑定独立隔离 `FcConfig` 文件的 `PangoCairoFontMap`，不污染进程全局字体配置。
+/// 创建用于字体枚举与度量的独立 `PangoFT2FontMap`（96 DPI），不触碰 `libcairo` 全局 `cairo-ft` 状态。
+///
+/// 后台线程（`gio::spawn_blocking`）并发探测字体时，若使用 `PangoCairoFontMap` 会与 GTK4 主线程
+/// GSK Cairo 渲染共享 `libcairo` 进程级 `FT_Library` 与 `cairo_ft_apply_variations` 可变字体状态并引发竞态崩溃；
+/// `PangoFT2FontMap` 拥有独立私有 `FT_Library`，完全隔离主线程绘制。若平台缺失符号则安全退回 `new_font_map()`。
+pub fn new_probe_font_map() -> pango::FontMap {
+    // SAFETY: `libpangoft2-1.0.so.0` 已由 `libpangocairo-1.0` 动态加载；若符号存在，
+    // `pango_ft2_font_map_new` 返回新建 GObject 所有权引用，`pango_ft2_font_map_set_resolution`
+    // 仅操作该新建对象。
+    unsafe {
+        let new_sym = libc::dlsym(libc::RTLD_DEFAULT, c"pango_ft2_font_map_new".as_ptr());
+        if !new_sym.is_null() {
+            let new_fn: unsafe extern "C" fn() -> *mut pango::ffi::PangoFontMap =
+                std::mem::transmute(new_sym);
+            let fm_ptr = new_fn();
+            if !fm_ptr.is_null() {
+                let res_sym = libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    c"pango_ft2_font_map_set_resolution".as_ptr(),
+                );
+                if !res_sym.is_null() {
+                    let set_res_fn: unsafe extern "C" fn(*mut pango::ffi::PangoFontMap, f64, f64) =
+                        std::mem::transmute(res_sym);
+                    set_res_fn(fm_ptr, 96.0, 96.0);
+                }
+                return pango::FontMap::from_glib_full(fm_ptr);
+            }
+        }
+    }
+    new_font_map()
+}
+
+/// 仅用于单测：创建绑定独立隔离 `FcConfig` 文件的 `PangoFT2FontMap`（回退 `PangoCairoFontMap`），不污染进程全局字体配置。
 #[cfg(test)]
 pub fn new_font_map_with_fc_config_file(path: &Path) -> Result<pango::FontMap, String> {
     let raw = path
@@ -106,14 +138,11 @@ pub fn new_font_map_with_fc_config_file(path: &Path) -> Result<pango::FontMap, S
         }
         let set_cfg_fn: unsafe extern "C" fn(*mut pango::ffi::PangoFontMap, *mut c_void) =
             std::mem::transmute(set_cfg_sym);
-        let fm_ptr = pango_cairo_font_map_new();
-        if fm_ptr.is_null() {
-            FcConfigDestroy(cfg);
-            return Err("pango_cairo_font_map_new returned null".to_string());
-        }
+        let fm = new_probe_font_map();
+        let fm_ptr: *mut pango::ffi::PangoFontMap = fm.to_glib_none().0;
         set_cfg_fn(fm_ptr, cfg);
         FcConfigDestroy(cfg);
-        Ok(pango::FontMap::from_glib_full(fm_ptr))
+        Ok(fm)
     }
 }
 
