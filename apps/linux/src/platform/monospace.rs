@@ -20,7 +20,7 @@ pub const DESKTOP_SIZE_MIN_PT: f64 = 8.0;
 pub const DESKTOP_SIZE_MAX_PT: f64 = 32.0;
 
 const PROBE_SIZE_PT: i32 = 12;
-const PROBE_CHARS: [&str; 6] = ["i", "l", "1", "m", "W", "0"];
+const PROBE_CHARS: [&str; 10] = ["i", "l", "1", "I", ".", "a", "m", "M", "W", "0"];
 /// Pango 实测窄/宽 ASCII 字符最大允许逻辑宽差（`<= 0.5 px`）。
 pub const MAX_MONO_WIDTH_DIFF_PANGO: i32 = pango::SCALE / 2;
 /// 自动默认筛选的西文等宽字体健康单元格宽高比下限（`cell_w / cell_h`）。
@@ -74,8 +74,6 @@ pub struct ResolvedMonospaceFont {
 #[derive(Clone, Copy, Debug)]
 pub struct FamilyProbeMetrics {
     #[cfg(test)]
-    pub pango_is_monospace: bool,
-    #[cfg(test)]
     pub width_diff_pango: i32,
     #[cfg(test)]
     pub cell_width_pango: i32,
@@ -98,6 +96,13 @@ impl FamilyProbeMetrics {
 struct InstalledFamily {
     name: String,
     pango_is_monospace: bool,
+    pango_is_variable: bool,
+}
+
+impl InstalledFamily {
+    fn passes_pango_mono_precheck(&self) -> bool {
+        self.pango_is_monospace || self.pango_is_variable
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -209,15 +214,19 @@ pub fn installed_monospace_families() -> Vec<String> {
 }
 
 /// 在指定 `FontMap` 中枚举已安装真等宽字体家族（可测试注入）。
+///
+/// 双层判定：先以 `PangoFontFamily::is_monospace() || PangoFontFamily::is_variable()` 过滤静态比例族
+/// （兼容新式可变等宽字体如 `Noto Sans Mono` VF 在 Fontconfig 中缺失 `spacing=100` 的场景），
+/// 再经 Pango `Layout` 实测 10 个窄/宽 ASCII 字符，要求零缺字、零字体替换且最大逻辑宽差 `<= 0.5 px`。
 pub fn installed_monospace_families_in(font_map: &pango::FontMap) -> Vec<String> {
     let installed = collect_installed_families(font_map);
     let ctx = font_map.create_context();
     let mut out = Vec::new();
     for fam in &installed {
-        if !fam.pango_is_monospace || is_excluded_katex_family(&fam.name) {
+        if is_excluded_katex_family(&fam.name) || !fam.passes_pango_mono_precheck() {
             continue;
         }
-        let metrics = probe_family_metrics(font_map, &ctx, &fam.name, fam.pango_is_monospace);
+        let metrics = probe_family_metrics(font_map, &ctx, &fam.name);
         if metrics.is_true_monospace {
             out.push(fam.name.clone());
         }
@@ -239,9 +248,11 @@ pub fn verify_family_monospace_in(
     let trimmed = family_name.trim();
     if trimmed.is_empty() || is_excluded_katex_family(trimmed) {
         return FamilyProbeMetrics {
-            pango_is_monospace: false,
+            #[cfg(test)]
             width_diff_pango: i32::MAX,
+            #[cfg(test)]
             cell_width_pango: 0,
+            #[cfg(test)]
             cell_height_pango: 0,
             aspect_ratio: 0.0,
             is_true_monospace: false,
@@ -252,10 +263,23 @@ pub fn verify_family_monospace_in(
     let ctx = font_map.create_context();
     if let Some(idx) = find_installed_family(&installed, trimmed) {
         let fam = &installed[idx];
-        return probe_family_metrics(font_map, &ctx, &fam.name, fam.pango_is_monospace);
+        if !fam.passes_pango_mono_precheck() {
+            return FamilyProbeMetrics {
+                #[cfg(test)]
+                width_diff_pango: i32::MAX,
+                #[cfg(test)]
+                cell_width_pango: 0,
+                #[cfg(test)]
+                cell_height_pango: 0,
+                aspect_ratio: 0.0,
+                is_true_monospace: false,
+                is_cjk_primary: is_cjk_primary_family(&fam.name),
+            };
+        }
+        return probe_family_metrics(font_map, &ctx, &fam.name);
     }
     // 针对传入通用别名（如 "sans-serif"）也直接做实测并返回失败。
-    probe_family_metrics(font_map, &ctx, trimmed, false)
+    probe_family_metrics(font_map, &ctx, trimmed)
 }
 
 /// 可注入 `FontMap` 与桌面 `monospace-font-name` 字符串的完整分层真等宽字体解析器。
@@ -309,11 +333,10 @@ pub fn resolve_terminal_font_with(
             fallback_reason = Some(MonospaceFallbackReason::NotMonospace);
         } else if let Some(idx) = parsed.matched_installed {
             let fam = &installed[idx];
-            if is_excluded_katex_family(&fam.name) {
+            if is_excluded_katex_family(&fam.name) || !fam.passes_pango_mono_precheck() {
                 fallback_reason = Some(MonospaceFallbackReason::NotMonospace);
             } else {
-                let metrics =
-                    probe_family_metrics(font_map, &ctx, &fam.name, fam.pango_is_monospace);
+                let metrics = probe_family_metrics(font_map, &ctx, &fam.name);
                 if metrics.is_true_monospace {
                     let size_pt = explicit_size_pt.unwrap_or(default_size_pt);
                     let desc = build_font_description(
@@ -366,8 +389,8 @@ pub fn resolve_terminal_font_with(
         && let Some(idx) = desk.matched_installed
     {
         let fam = &installed[idx];
-        if !is_excluded_katex_family(&fam.name) {
-            let metrics = probe_family_metrics(font_map, &ctx, &fam.name, fam.pango_is_monospace);
+        if !is_excluded_katex_family(&fam.name) && fam.passes_pango_mono_precheck() {
+            let metrics = probe_family_metrics(font_map, &ctx, &fam.name);
             if metrics.is_healthy_auto_default() {
                 let desc = build_font_description(&fam.name, final_size_pt, weight, style, stretch);
                 return ResolvedMonospaceFont {
@@ -433,6 +456,7 @@ fn collect_installed_families(font_map: &pango::FontMap) -> Vec<InstalledFamily>
             out.push(InstalledFamily {
                 name,
                 pango_is_monospace: fam.is_monospace(),
+                pango_is_variable: fam.is_variable(),
             });
         }
     }
@@ -589,16 +613,34 @@ fn normalize_size(val: f64, range: (f64, f64), clamp: bool) -> Option<f64> {
     }
 }
 
+fn layout_uses_expected_family(layout: &pango::Layout, expected_family: &str) -> bool {
+    if layout.unknown_glyphs_count() > 0 {
+        return false;
+    }
+    let mut iter = layout.iter();
+    let Some(run) = iter.run_readonly() else {
+        return false;
+    };
+    let actual = run
+        .item()
+        .analysis()
+        .font()
+        .describe()
+        .family()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    !actual.is_empty()
+        && !is_excluded_katex_family(&actual)
+        && actual.eq_ignore_ascii_case(expected_family)
+}
+
 fn probe_family_metrics(
     font_map: &pango::FontMap,
     ctx: &pango::Context,
     family_name: &str,
-    pango_is_monospace: bool,
 ) -> FamilyProbeMetrics {
     let is_cjk_primary = is_cjk_primary_family(family_name);
-    let rejected = |_pango_mono: bool| FamilyProbeMetrics {
-        #[cfg(test)]
-        pango_is_monospace: _pango_mono,
+    let rejected = || FamilyProbeMetrics {
         #[cfg(test)]
         width_diff_pango: i32::MAX,
         #[cfg(test)]
@@ -610,7 +652,7 @@ fn probe_family_metrics(
         is_cjk_primary,
     };
     if family_name.trim().is_empty() || is_excluded_katex_family(family_name) {
-        return rejected(false);
+        return rejected();
     }
 
     let mut desc = pango::FontDescription::new();
@@ -618,19 +660,55 @@ fn probe_family_metrics(
     desc.set_size(PROBE_SIZE_PT * pango::SCALE);
 
     let Some(font) = font_map.load_font(ctx, &desc) else {
-        return rejected(pango_is_monospace);
+        return rejected();
     };
 
-    if font
+    let loaded_family = font
         .describe()
         .family()
-        .is_some_and(|f| is_excluded_katex_family(f.as_str()))
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    if loaded_family.is_empty()
+        || is_excluded_katex_family(&loaded_family)
+        || (!is_generic_alias_family(family_name)
+            && !loaded_family.eq_ignore_ascii_case(family_name))
     {
-        return rejected(false);
+        return rejected();
     }
 
     let layout = pango::Layout::new(ctx);
     layout.set_font_description(Some(&desc));
+
+    // 快速拒绝：先测窄字符 'i' 与宽字符 'W'，避免扫描比例/非拉丁字体时做冗余布局
+    layout.set_text("i");
+    if !is_generic_alias_family(family_name)
+        && !layout_uses_expected_family(&layout, &loaded_family)
+    {
+        return rejected();
+    }
+    let (_, logical_i) = layout.extents();
+    let wi = logical_i.width();
+    layout.set_text("W");
+    if !is_generic_alias_family(family_name)
+        && !layout_uses_expected_family(&layout, &loaded_family)
+    {
+        return rejected();
+    }
+    let (_, logical_w) = layout.extents();
+    let ww = logical_w.width();
+    if wi <= 0 || ww <= 0 || (ww - wi).abs() > MAX_MONO_WIDTH_DIFF_PANGO {
+        return FamilyProbeMetrics {
+            #[cfg(test)]
+            width_diff_pango: (ww - wi).abs(),
+            #[cfg(test)]
+            cell_width_pango: ww,
+            #[cfg(test)]
+            cell_height_pango: logical_w.height(),
+            aspect_ratio: 0.0,
+            is_true_monospace: false,
+            is_cjk_primary,
+        };
+    }
 
     let mut min_w = i32::MAX;
     let mut max_w = 0i32;
@@ -639,6 +717,11 @@ fn probe_family_metrics(
 
     for ch in PROBE_CHARS {
         layout.set_text(ch);
+        if !is_generic_alias_family(family_name)
+            && !layout_uses_expected_family(&layout, &loaded_family)
+        {
+            return rejected();
+        }
         let (_, logical) = layout.extents();
         let w = logical.width();
         min_w = min_w.min(w);
@@ -661,15 +744,15 @@ fn probe_family_metrics(
     } else {
         0.0
     };
-    let is_true_monospace = pango_is_monospace
+    // 严格要求：非通用比例别名、全部 10 个 ASCII 字符均由目标家族直接成型（零替换、零缺字）
+    // 且最大逻辑宽差 <= 0.5 px；同时兼容缺失 Fontconfig spacing=100 的新式可变等宽字体（如 Noto Sans Mono VF）。
+    let is_true_monospace = !is_generic_alias_family(family_name)
         && min_w > 0
         && zero_w > 0
         && line_h > 0
         && width_diff_pango <= MAX_MONO_WIDTH_DIFF_PANGO;
 
     FamilyProbeMetrics {
-        #[cfg(test)]
-        pango_is_monospace,
         #[cfg(test)]
         width_diff_pango,
         #[cfg(test)]
@@ -700,7 +783,10 @@ fn resolve_fontconfig_monospace_alias(
     }
     let idx = find_installed_family(installed, &actual_raw)?;
     let fam = &installed[idx];
-    let metrics = probe_family_metrics(font_map, ctx, &fam.name, fam.pango_is_monospace);
+    if !fam.passes_pango_mono_precheck() {
+        return None;
+    }
+    let metrics = probe_family_metrics(font_map, ctx, &fam.name);
     if metrics.is_healthy_auto_default() {
         Some(fam.name.clone())
     } else {
@@ -713,13 +799,12 @@ fn pick_deterministic_fallback(
     ctx: &pango::Context,
     installed: &[InstalledFamily],
 ) -> Option<String> {
-    // 1. 先按精选清晰终端 / 编程等宽字体表逐项快速探测，命中即返（避免全量扫描主线程卡顿）
+    // 1. 先按精选清晰终端 / 编程等宽字体表逐项快速探测（兼容可变等宽字体，如 Noto Sans Mono VF）
     for &preferred in PREFERRED_MONOSPACE_FAMILIES {
         if let Some(idx) = find_installed_family(installed, preferred) {
             let fam = &installed[idx];
-            if fam.pango_is_monospace && !is_excluded_katex_family(&fam.name) {
-                let metrics =
-                    probe_family_metrics(font_map, ctx, &fam.name, fam.pango_is_monospace);
+            if !is_excluded_katex_family(&fam.name) && fam.passes_pango_mono_precheck() {
+                let metrics = probe_family_metrics(font_map, ctx, &fam.name);
                 if metrics.is_healthy_auto_default() {
                     return Some(fam.name.clone());
                 }
@@ -727,21 +812,25 @@ fn pick_deterministic_fallback(
         }
     }
 
-    // 2. 其次在所有已安装真等宽家族中按字典序选健康宽高比西文真等宽；最后保底任意真等宽
+    // 2. 其次在所有已安装家族中优先检查 Pango 标记等宽者，再检查可变字体候选（兜底未标记 spacing 的可变等宽）
     let mut candidates: Vec<&InstalledFamily> = installed
         .iter()
-        .filter(|f| f.pango_is_monospace && !is_excluded_katex_family(&f.name))
+        .filter(|f| !is_excluded_katex_family(&f.name) && f.passes_pango_mono_precheck())
         .collect();
     candidates.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
+        b.pango_is_monospace
+            .cmp(&a.pango_is_monospace)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
             .then_with(|| a.name.cmp(&b.name))
     });
 
     let mut fallback_any_mono: Option<String> = None;
     for fam in candidates {
-        let metrics = probe_family_metrics(font_map, ctx, &fam.name, fam.pango_is_monospace);
+        let metrics = probe_family_metrics(font_map, ctx, &fam.name);
         if metrics.is_healthy_auto_default() {
             return Some(fam.name.clone());
         }
@@ -809,7 +898,6 @@ mod tests {
             mono_metrics.is_true_monospace,
             "{target_mono} should pass true monospace verification: {mono_metrics:?}"
         );
-        assert!(mono_metrics.pango_is_monospace);
         assert!(mono_metrics.cell_width_pango > 0 && mono_metrics.cell_height_pango > 0);
         assert!(
             mono_metrics.width_diff_pango <= MAX_MONO_WIDTH_DIFF_PANGO,
@@ -817,9 +905,27 @@ mod tests {
             mono_metrics.width_diff_pango
         );
 
-        // 比例字体与 KaTeX_Typewriter 均必须被拒绝
+        // 若存在可变等宽字体（如 Noto Sans Mono），同样必须通过双层校验且纳入枚举
+        let installed_all = collect_installed_families(&font_map);
+        if find_installed_family(&installed_all, "Noto Sans Mono").is_some() {
+            let vf_metrics = verify_family_monospace_in(&font_map, "Noto Sans Mono");
+            assert!(
+                vf_metrics.is_true_monospace,
+                "variable monospace Noto Sans Mono must pass verification: {vf_metrics:?}"
+            );
+            assert!(
+                mono_list
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case("Noto Sans Mono")),
+                "installed_monospace_families must include variable monospace Noto Sans Mono"
+            );
+        }
+
+        // 比例字体（含可变比例字体）、Emoji 与 KaTeX_Typewriter 均必须被拒绝
         for bad in [
             "Noto Sans CJK SC",
+            "Noto Sans",
+            "Noto Color Emoji",
             "DejaVu Sans",
             "sans-serif",
             "KaTeX_Typewriter",
