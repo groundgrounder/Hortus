@@ -64,7 +64,7 @@ struct PanelContent: View {
                     .padding(.bottom, 5)
                     Rectangle()
                         .fill(ChromePalette.subtleDivider(increasedContrast: contrast == .increased))
-                        .frame(height: 1)
+                        .frame(height: ChromeMetrics.hairlineBorderWidth(increasedContrast: contrast == .increased))
                         .padding(.horizontal, 10)
                     FileTree()
                         .overlay {

@@ -52,10 +52,11 @@ struct TagsPanel: View {
                         ForEach(visible) { row in
                             let isSelected = selected == row.id
                             Button { workspace.selectedTag = row.id } label: {
-                                ChromeInteractiveRow(selected: isSelected) { _ in
+                                ChromeInteractiveRow(selected: isSelected, cornerRadius: ChromeMetrics.sidebarRowRadius) { _ in
                                     HStack(spacing: 6) {
                                         Text("#" + row.name)
                                             .font(.callout.weight(isSelected ? .medium : .regular))
+                                            .foregroundStyle(isSelected ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
                                             .lineLimit(1).truncationMode(.middle)
                                         Spacer(minLength: 4)
                                         Text(row.count, format: .number)
@@ -64,7 +65,7 @@ struct TagsPanel: View {
                                             .padding(.horizontal, 6).padding(.vertical, 1.5)
                                             .background(ChromePalette.badgeFill(increasedContrast: increased), in: .capsule)
                                     }
-                                    .padding(.leading, CGFloat(min(row.depth, 5)) * 10 + 8)
+                                    .padding(.leading, CGFloat(min(row.depth, 5)) * 10 + 10)
                                     .padding(.trailing, 8).padding(.vertical, 5)
                                 }
                             }

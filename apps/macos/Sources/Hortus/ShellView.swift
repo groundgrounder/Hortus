@@ -1,13 +1,14 @@
 import SwiftUI
 
-/// 窗口骨架：正文铺满整个窗口，面板作为玻璃浮在上面，滚动时内容从玻璃下面经过（macOS 26 起的系统做法）。
-/// 左右侧栏贯穿全高，底部面板在两侧栏之间（与 VS Code 默认一致）
+/// 窗口骨架：macOS 27 贴边贯通侧栏 + 底部面板与紧凑单行 Safari 风格顶栏。
+/// 左右侧栏贯穿窗口全高（延伸至顶栏后方，内部内容按顶部安全区让出顶栏），底部面板位于两侧栏之间贴合底边。
 struct ShellView: View {
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var toolbarWidth: CGFloat = 1320
     @State private var geometry = ToolbarGeometry()
-    private let gap: CGFloat = 8
 
     var body: some View {
         ZStack {
@@ -18,7 +19,7 @@ struct ShellView: View {
         }
         .background(Color(nsColor: .textBackgroundColor).ignoresSafeArea())
         .toolbar { toolbarItems }
-        // 不要单独的顶栏：去掉标题和工具栏底，只留红绿灯和按钮浮在内容上；全屏时整行隐藏，指针移到顶部再出现
+        // 去掉标题与工具栏实体底栏，保持紧凑单行原生顶栏；全屏时整行隐藏，指针移到顶部再出现
         .toolbar(removing: .title)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .windowToolbarFullScreenVisibility(.onHover)
@@ -30,38 +31,89 @@ struct ShellView: View {
         }
     }
 
-    /// 正文让开浮在上面的面板；背景仍然铺满。顶部只留一点呼吸空间，正文可以滚到顶栏那一行下面
+    nonisolated static func computeEditorInsets(
+        leftShown: Bool,
+        leftWidth: CGFloat,
+        rightShown: Bool,
+        rightWidth: CGFloat,
+        bottomShown: Bool,
+        bottomHeight: CGFloat
+    ) -> EdgeInsets {
+        EdgeInsets(
+            top: 0,
+            leading: leftShown ? leftWidth : 0,
+            bottom: bottomShown ? bottomHeight : 0,
+            trailing: rightShown ? rightWidth : 0
+        )
+    }
+
+    static func editorInsets(for layout: Layout) -> EdgeInsets {
+        computeEditorInsets(
+            leftShown: layout.isShown(.left),
+            leftWidth: layout.size[.left] ?? 0,
+            rightShown: layout.isShown(.right),
+            rightWidth: layout.size[.right] ?? 0,
+            bottomShown: layout.isShown(.bottom),
+            bottomHeight: layout.size[.bottom] ?? 0
+        )
+    }
+
+    /// 正文列紧贴已展开的左右侧栏与底栏，无多余外边距裸缝。
     private var editorInsets: EdgeInsets {
-        let side = { (r: Region) in layout.isShown(r) ? (layout.size[r] ?? 0) + gap * 2 : 0 }
-        let bottom = layout.isShown(.bottom) ? (layout.size[.bottom] ?? 0) + gap * 2 : 0
-        return EdgeInsets(top: 8, leading: side(.left), bottom: bottom, trailing: side(.right))
+        Self.editorInsets(for: layout)
     }
 
     private var panels: some View {
-        ZStack(alignment: .top) {
-            HStack(alignment: .top, spacing: gap) {
-                // 左右侧栏都从顶栏那一行下面开始：红绿灯和左侧栏按钮浮在左侧栏上方，面板按钮浮在右侧栏上方，左右对称
-                if layout.isShown(.left) {
-                    RegionView(region: .left).frame(width: layout.size[.left])
-                        .background(ContentFrameProbe(name: "left-panel"))
-                        .overlay(alignment: .trailing) { ResizeHandle(region: .left, axis: .horizontal, sign: 1).offset(x: gap) }
-                }
-                // 中间列只承载底部面板，标签由系统工具栏统一管理。
-                VStack(alignment: .leading, spacing: gap) {
-                    Spacer(minLength: 0)
-                    if layout.isShown(.bottom) {
-                        RegionView(region: .bottom).frame(height: layout.size[.bottom])
-                            .overlay(alignment: .top) { ResizeHandle(region: .bottom, axis: .vertical, sign: -1).offset(y: -gap) }
+        let dark = colorScheme == .dark
+        let increased = contrast == .increased
+        return HStack(alignment: .top, spacing: 0) {
+            if layout.isShown(.left) {
+                RegionView(region: .left)
+                    .frame(width: layout.size[.left])
+                    .background {
+                        EdgeSidebarBackdrop(region: .left, dark: dark, increasedContrast: increased)
+                            .ignoresSafeArea(edges: .top)
                     }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                if layout.isShown(.right) {
-                    RegionView(region: .right).frame(width: layout.size[.right])
-                        .overlay(alignment: .leading) { ResizeHandle(region: .right, axis: .horizontal, sign: -1).offset(x: -gap) }
+                    .background(ContentFrameProbe(name: "left-panel"))
+                    .overlay(alignment: .trailing) {
+                        ResizeHandle(region: .left, axis: .horizontal, sign: 1)
+                            .offset(x: 4)
+                    }
+                    .zIndex(2)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                Rectangle()
+                    .fill(ChromePalette.topbarSeparator(dark: dark, increasedContrast: increased))
+                    .frame(height: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased))
+                    .allowsHitTesting(false)
+                Spacer(minLength: 0)
+                if layout.isShown(.bottom) {
+                    RegionView(region: .bottom)
+                        .frame(height: layout.size[.bottom])
+                        .background {
+                            EdgeBottomBackdrop(dark: dark, increasedContrast: increased)
+                        }
+                        .overlay(alignment: .top) {
+                            ResizeHandle(region: .bottom, axis: .vertical, sign: -1)
+                                .offset(y: -4)
+                        }
                 }
             }
-            .padding(.horizontal, gap)
-            .padding(.bottom, gap)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .zIndex(1)
+            if layout.isShown(.right) {
+                RegionView(region: .right)
+                    .frame(width: layout.size[.right])
+                    .background {
+                        EdgeSidebarBackdrop(region: .right, dark: dark, increasedContrast: increased)
+                            .ignoresSafeArea(edges: .top)
+                    }
+                    .overlay(alignment: .leading) {
+                        ResizeHandle(region: .right, axis: .horizontal, sign: -1)
+                            .offset(x: -4)
+                    }
+                    .zIndex(2)
+            }
         }
     }
 
@@ -71,7 +123,7 @@ struct ShellView: View {
             ZStack {
                 ForEach(Region.allCases.filter { !layout.isShown($0) }) { edgeZone($0) }
             }
-            .padding(gap)
+            .padding(8)
         }
     }
 
@@ -80,7 +132,7 @@ struct ShellView: View {
     private func edgeZone(_ region: Region) -> some View {
         let vertical = region != .bottom
         // 底部落点只在两侧之间（底部面板本来的位置），不压住侧栏或侧栏落点
-        let side = { (r: Region) in (layout.isShown(r) ? layout.size[r] ?? 0 : Self.edgeZoneWidth) + gap }
+        let side = { (r: Region) in layout.isShown(r) ? (layout.size[r] ?? 0) : Self.edgeZoneWidth }
         return Text(L10n.string("Move to %@", region.title))
             .font(.callout.weight(.medium)).foregroundStyle(.tint)
             .frame(maxWidth: vertical ? Self.edgeZoneWidth : .infinity, maxHeight: vertical ? .infinity : 150)
@@ -89,28 +141,68 @@ struct ShellView: View {
             .padding(.leading, vertical ? 0 : side(.left))
             .padding(.trailing, vertical ? 0 : side(.right))
             // 侧栏落点停在底部面板上方：侧栏收起时底部面板会伸到窗口边，不能被侧栏落点压住
-            .padding(.bottom, vertical && layout.isShown(.bottom) ? (layout.size[.bottom] ?? 0) + gap : 0)
+            .padding(.bottom, vertical && layout.isShown(.bottom) ? (layout.size[.bottom] ?? 0) : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: region == .left ? .leading : region == .right ? .trailing : .bottom)
     }
 
+    private var showsSourceModeButton: Bool {
+        guard let tab = workspace.current, let document = tab.document else { return false }
+        return !document.reading && HortusFile.isMarkdown(tab.path)
+    }
+
+    private var toolbarLayoutTrigger: Int {
+        var hasher = Hasher()
+        hasher.combine(layout.isShown(.left))
+        hasher.combine(layout.isShown(.right))
+        hasher.combine(Int((layout.size[.left] ?? 0).rounded()))
+        hasher.combine(Int((layout.size[.right] ?? 0).rounded()))
+        hasher.combine(Int(toolbarWidth.rounded()))
+        hasher.combine(showsSourceModeButton)
+        return hasher.finalize()
+    }
+
+    private var tabsSpan: ToolbarGeometry.TabsSpan {
+        ToolbarGeometry.computeTabsSpan(
+            toolbarWidth: toolbarWidth,
+            leftShown: layout.isShown(.left),
+            leftSidebarWidth: layout.size[.left] ?? 0,
+            rightShown: layout.isShown(.right),
+            rightSidebarWidth: layout.size[.right] ?? 0,
+            alignedOrigin: geometry.alignedOrigin,
+            compactOrigin: geometry.compactOrigin,
+            measuredTrailingClearance: geometry.trailingClearance
+        )
+    }
+
+    private func primaryGroup(in region: Region) -> PanelGroup? {
+        layout.availableGroups(in: region).first
+    }
+
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
+        ToolbarItem(id: "left-panel", placement: .navigation) {
             toggle(.left, symbol: "sidebar.left", help: "Left Sidebar ⌃⌘S")
+        }
+        if layout.isShown(.left), let leftGroup = primaryGroup(in: .left) {
+            ToolbarSpacer(.fixed, placement: .navigation)
+            ToolbarItem(id: "left-add", placement: .navigation) {
+                ToolbarAddToolMenu(group: leftGroup)
+            }
         }
         if !workspace.tabs.isEmpty {
             if layout.isShown(.left) {
                 ToolbarItem(id: "editor-alignment", placement: .navigation) {
-                    Color.clear.frame(width: alignmentWidth, height: 1)
+                    Color.clear.frame(width: tabsSpan.alignmentWidth, height: 1)
                 }
                 .sharedBackgroundVisibility(.hidden)
             } else {
                 ToolbarSpacer(.fixed, placement: .navigation)
             }
             ToolbarItem(id: "editor-tabs", placement: .navigation) {
-                EditorTabs(maximumWidth: max(1, toolbarWidth - tabsLeading - trailingClearance))
-                    .background(ToolbarProbe(geometry: geometry))
+                EditorTabs(maximumWidth: tabsSpan.availableWidth)
+                    .background(ToolbarProbe(geometry: geometry, trigger: toolbarLayoutTrigger))
             }
+            .sharedBackgroundVisibility(.hidden)
         }
         // 去掉标题后中间没有弹性空间了，要显式撑开，面板按钮才会回到右上角
         ToolbarSpacer(.flexible)
@@ -130,6 +222,13 @@ struct ShellView: View {
                 .help(L10n.string("Source Mode ⌘/"))
                 .accessibilityIdentifier("source-mode-toggle")
             }
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+        if layout.isShown(.right), let rightGroup = primaryGroup(in: .right) {
+            ToolbarItem(id: "right-add", placement: .primaryAction) {
+                ToolbarAddToolMenu(group: rightGroup)
+            }
+            ToolbarSpacer(.fixed, placement: .primaryAction)
         }
         ToolbarItem(id: "bottom-panel", placement: .primaryAction) {
             toggle(.bottom, symbol: "rectangle.bottomthird.inset.filled", help: "Bottom Panel ⌘J")
@@ -137,18 +236,6 @@ struct ShellView: View {
         ToolbarItem(id: "right-panel", placement: .primaryAction) {
             toggle(.right, symbol: "sidebar.right", help: "Right Sidebar ⌥⌘I")
         }
-    }
-
-    private var alignmentWidth: CGFloat {
-        max(0, (layout.size[.left] ?? 0) + gap * 2 - geometry.alignedOrigin)
-    }
-
-    private var tabsLeading: CGFloat {
-        layout.isShown(.left) ? (layout.size[.left] ?? 0) + gap * 2 : geometry.compactOrigin
-    }
-
-    private var trailingClearance: CGFloat {
-        max(layout.isShown(.right) ? (layout.size[.right] ?? 0) + gap * 2 : 0, geometry.trailingClearance)
     }
 
     private func toggle(_ region: Region, symbol: String, help: String) -> some View {
@@ -164,6 +251,37 @@ struct ShellView: View {
             withAnimation(.snappy) { layout.split(tool, to: region) }
             layout.dragging = nil
         }
+    }
+}
+
+/// 左右贴边贯通侧栏背景与 0.5 pt 边缘分隔线。
+private struct EdgeSidebarBackdrop: View {
+    let region: Region
+    let dark: Bool
+    let increasedContrast: Bool
+
+    var body: some View {
+        ChromePalette.sidebarSurface(dark: dark, increasedContrast: increasedContrast)
+            .overlay(alignment: region == .left ? .trailing : .leading) {
+                Rectangle()
+                    .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: increasedContrast))
+                    .frame(width: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast))
+            }
+    }
+}
+
+/// 底部贴边面板背景与顶部 0.5 pt 分隔线。
+private struct EdgeBottomBackdrop: View {
+    let dark: Bool
+    let increasedContrast: Bool
+
+    var body: some View {
+        ChromePalette.bottomPanelSurface(dark: dark, increasedContrast: increasedContrast)
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: increasedContrast))
+                    .frame(height: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast))
+            }
     }
 }
 

@@ -27,11 +27,21 @@ enum ToolLabelInspection {
         }
     }
 
+    private static func findInTree(_ name: String, in view: NSView) -> NSView? {
+        if view.identifier?.rawValue == name { return view }
+        return view.subviews.lazy.compactMap { findInTree(name, in: $0) }.first
+    }
+
     private static func probe(_ name: String, in window: NSWindow) -> NSView? {
-        guard let view = ToolDragInspection.find(name, in: window), !view.isHiddenOrHasHiddenAncestor else {
-            return nil
+        if let view = ToolDragInspection.find(name, in: window), !view.isHiddenOrHasHiddenAncestor {
+            return view
         }
-        return view
+        for item in window.toolbar?.items ?? [] {
+            if let root = item.view, let found = findInTree(name, in: root), !found.isHiddenOrHasHiddenAncestor {
+                return found
+            }
+        }
+        return nil
     }
 
     private static func frame(_ name: String, in window: NSWindow) -> CGRect? {
@@ -212,9 +222,31 @@ enum ToolLabelInspection {
     /// 静态工具关闭后从 + 菜单重加；按 StaticTool.allCases 顺序定位菜单项。
     private static func addViaPlus(_ tool: StaticTool, groupID: UUID, layout: Layout,
                                    window: NSWindow) async throws -> Bool {
-        guard try await ToolDragInspection.click("group-add-" + groupID.uuidString, window: window) else {
-            return false
+        let probeName = "group-add-" + groupID.uuidString
+        var clicked = try await ToolDragInspection.click(probeName, window: window)
+        if !clicked, CGPreflightPostEventAccess(), let view = probe(probeName, in: window) {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            let rect = window.convertToScreen(view.convert(view.bounds, to: nil))
+            let height = CGDisplayBounds(CGMainDisplayID()).height
+            let point = CGPoint(x: rect.midX, y: height - rect.midY)
+            try await Task.sleep(for: .milliseconds(100))
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
+                        .post(tap: .cghidEventTap)
+                    Thread.sleep(forTimeInterval: 0.1)
+                    CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)?
+                        .post(tap: .cghidEventTap)
+                    Thread.sleep(forTimeInterval: 0.08)
+                    CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)?
+                        .post(tap: .cghidEventTap)
+                    continuation.resume()
+                }
+            }
+            clicked = true
         }
+        guard clicked else { return false }
         try await Task.sleep(for: .milliseconds(500))
         let steps = (StaticTool.allCases.firstIndex(of: tool) ?? 0) + 1
         for _ in 0..<steps {

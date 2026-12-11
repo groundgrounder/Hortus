@@ -18,13 +18,17 @@ struct OutlinePanel: View {
                                     document.activeHeadingStart = Int(heading.start)
                                     workspace.revealHeading(heading, path: workspace.current?.path)
                                 } label: {
-                                    ChromeInteractiveRow(selected: active) { hovered in
+                                    ChromeInteractiveRow(selected: active, cornerRadius: ChromeMetrics.sidebarRowRadius) { hovered in
                                         Text(verbatim: heading.title)
                                             .font(.callout.weight(active ? .semibold : (heading.level <= 2 ? .medium : .regular)))
-                                            .foregroundStyle(active || hovered || heading.level <= 2 ? .primary : .secondary)
+                                            .foregroundStyle(
+                                                active
+                                                    ? AnyShapeStyle(.tint)
+                                                    : (hovered || heading.level <= 2 ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                                            )
                                             .lineLimit(1).truncationMode(.tail)
-                                            .padding(.leading, CGFloat(heading.level - 1) * 12 + 8)
-                                            .padding(.trailing, 8)
+                                            .padding(.leading, CGFloat(heading.level - 1) * 12 + 10)
+                                            .padding(.trailing, 10)
                                             .padding(.vertical, 5)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                     }

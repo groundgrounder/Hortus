@@ -1,23 +1,134 @@
 import AppKit
 import SwiftUI
 
+enum TopbarTabsMode: Equatable, Sendable {
+    case empty
+    case single
+    case multi
+}
+
+struct TopbarTabItemState: Equatable, Sendable {
+    let path: String
+    let isActive: Bool
+    let isHovered: Bool
+    let showsCapsuleSurface: Bool
+    let showsCloseButton: Bool
+    let showsLeadingSeparator: Bool
+}
+
+enum TopbarTabsLayout {
+    nonisolated static func mode(tabCount: Int) -> TopbarTabsMode {
+        switch tabCount {
+        case ...0: .empty
+        case 1: .single
+        default: .multi
+        }
+    }
+
+    nonisolated static func itemStates(
+        paths: [String],
+        selected: String?,
+        hovered: String?
+    ) -> [TopbarTabItemState] {
+        let single = paths.count == 1
+        return paths.enumerated().map { index, path in
+            let isActive = single || path == selected
+            let isHovered = path == hovered
+            let showsClose = single ? isHovered : (isActive || isHovered)
+            let showsSeparator: Bool
+            if single || index == 0 {
+                showsSeparator = false
+            } else {
+                let prev = paths[index - 1]
+                let prevActive = prev == selected
+                let prevHovered = prev == hovered
+                showsSeparator = !isActive && !isHovered && !prevActive && !prevHovered
+            }
+            return TopbarTabItemState(
+                path: path,
+                isActive: isActive,
+                isHovered: isHovered,
+                showsCapsuleSurface: isActive,
+                showsCloseButton: showsClose,
+                showsLeadingSeparator: showsSeparator
+            )
+        }
+    }
+
+    /// 单标签居中胶囊宽度：优先 180...340 pt 舒展显示，并随可用宽度自适应收缩。
+    nonisolated static func singleTabWidth(availableWidth: CGFloat, titleWidth: CGFloat) -> CGFloat {
+        let usable = max(1, availableWidth)
+        let preferred = max(
+            max(ChromeMetrics.topbarSingleTabMinWidth, 236),
+            min(ChromeMetrics.topbarSingleTabMaxWidth, ceil(titleWidth) + 92)
+        )
+        return min(usable, preferred)
+    }
+
+    /// 多标签宽度分配：空间充足时平分至上限 240 pt，超宽时锁定最小宽度并启用横向平滑滚动。
+    nonisolated static func multiTabWidth(tabCount: Int, availableWidth: CGFloat) -> (tabWidth: CGFloat, overflows: Bool) {
+        guard tabCount > 0 else { return (0, false) }
+        let usable = max(1, availableWidth)
+        let gaps = ChromeMetrics.topbarTabSpacing * CGFloat(max(0, tabCount - 1))
+        let equal = (usable - gaps) / CGFloat(tabCount)
+        if equal >= ChromeMetrics.topbarMultiTabMinWidth {
+            return (min(ChromeMetrics.topbarMultiTabMaxWidth, equal), false)
+        }
+        return (min(ChromeMetrics.topbarMultiTabMinWidth, usable), true)
+    }
+}
+
 struct EditorTabs: View {
     @Environment(Workspace.self) private var workspace
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var maximumWidth: CGFloat
-    @State private var contentWidth: CGFloat = 100
+    @State private var hoveredPath: String?
 
     var body: some View {
-        if !workspace.tabs.isEmpty {
+        let tabs = workspace.tabs
+        let mode = TopbarTabsLayout.mode(tabCount: tabs.count)
+        if mode != .empty {
+            let paths = tabs.map(\.path)
+            let states = TopbarTabsLayout.itemStates(paths: paths, selected: workspace.selected, hovered: hoveredPath)
+            let horizontalInset: CGFloat = 2
+            let innerWidth = max(1, maximumWidth - horizontalInset * 2)
+            let tabSizing: (width: CGFloat, overflows: Bool) = {
+                if mode == .single, let only = tabs.first {
+                    return (TopbarTabsLayout.singleTabWidth(availableWidth: innerWidth, titleWidth: measureTitleWidth(only.title)), false)
+                }
+                let result = TopbarTabsLayout.multiTabWidth(tabCount: tabs.count, availableWidth: innerWidth)
+                return (result.tabWidth, result.overflows)
+            }()
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
-                    tabContent
-                        .fixedSize()
-                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
+                    HStack(spacing: ChromeMetrics.topbarTabSpacing) {
+                        ForEach(Array(zip(tabs, states)), id: \.0.id) { tab, state in
+                            EditorTabCapsule(
+                                tab: tab,
+                                state: state,
+                                width: tabSizing.width,
+                                dark: colorScheme == .dark,
+                                increasedContrast: contrast == .increased,
+                                onHoverChanged: { isHovered in
+                                    if isHovered {
+                                        hoveredPath = tab.path
+                                    } else if hoveredPath == tab.path {
+                                        hoveredPath = nil
+                                    }
+                                }
+                            )
+                            .id(tab.path)
+                        }
+                    }
+                    .padding(.horizontal, horizontalInset)
+                    .padding(.vertical, 2)
+                    .frame(minWidth: maximumWidth, alignment: .center)
                 }
                 .scrollIndicators(.hidden)
-                .frame(width: min(contentWidth, maximumWidth))
-                .fixedSize(horizontal: false, vertical: true)
+                .scrollDisabled(!tabSizing.overflows)
+                .frame(width: maximumWidth, height: ChromeMetrics.topbarTabHeight + 4)
                 .onAppear {
                     if let path = workspace.selected { proxy.scrollTo(path, anchor: .trailing) }
                 }
@@ -27,33 +138,115 @@ struct EditorTabs: View {
                 .onChange(of: maximumWidth) { _, _ in
                     if let path = workspace.selected { proxy.scrollTo(path, anchor: .trailing) }
                 }
-                .onChange(of: contentWidth) { _, _ in
+                .onChange(of: tabs.count) { _, _ in
                     if let path = workspace.selected { proxy.scrollTo(path, anchor: .trailing) }
                 }
             }
         }
     }
 
-    private var tabContent: some View {
-        HStack(spacing: 2) {
-            ForEach(workspace.tabs) { tab in
-                HStack(spacing: 7) {
-                    TabDragButton(workspace: workspace, path: tab.path, title: tab.title, selected: tab.path == workspace.selected)
-                    .fixedSize()
-                    .accessibilityLabel(L10n.string("Open note %@", tab.title))
-                    .accessibilityAddTraits(tab.path == workspace.selected ? .isSelected : [])
-                    Button { workspace.closeTab(tab.path) } label: {
-                        Image(systemName: "xmark").font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
-                    }
-                .buttonStyle(.plain).accessibilityLabel(L10n.string("Close %@", tab.title))
-                }
-                .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(tab.path == workspace.selected ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear), in: .capsule)
-                .contextMenu { TabContextMenu(path: tab.path) }
-                .help(tab.path)
-                .id(tab.path)
+    private func measureTitleWidth(_ title: String) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        return ceil((title as NSString).size(withAttributes: [.font: font]).width)
+    }
+}
+
+private struct EditorTabCapsule: View {
+    @Environment(Workspace.self) private var workspace
+    let tab: NoteTab
+    let state: TopbarTabItemState
+    let width: CGFloat
+    let dark: Bool
+    let increasedContrast: Bool
+    let onHoverChanged: (Bool) -> Void
+    @State private var closeHovered = false
+
+    var body: some View {
+        let showBalance = width >= 216
+        HStack(spacing: 4) {
+            if showBalance {
+                Color.clear
+                    .frame(width: 14, height: 1)
+                    .allowsHitTesting(false)
             }
-        }.padding(4)
+            TabDragButton(
+                workspace: workspace,
+                path: tab.path,
+                title: tab.title,
+                selected: state.isActive,
+                hovered: state.isHovered
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityLabel(L10n.string("Open note %@", tab.title))
+            .accessibilityAddTraits(state.isActive ? .isSelected : [])
+            Button {
+                workspace.closeTab(tab.path)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(closeHovered ? .primary : .secondary)
+                    .frame(width: 18, height: 18)
+                    .background(
+                        closeHovered ? ChromePalette.controlHoverFill(increasedContrast: increasedContrast) : .clear,
+                        in: .circle
+                    )
+                    .contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .opacity(state.showsCloseButton ? 1 : 0)
+            .allowsHitTesting(state.showsCloseButton)
+            .onHover { closeHovered = $0 }
+            .accessibilityLabel(L10n.string("Close %@", tab.title))
+        }
+        .padding(.leading, showBalance ? 8 : 10)
+        .padding(.trailing, 5)
+        .frame(width: width, height: ChromeMetrics.topbarTabHeight)
+        .background { tabSurface }
+        .overlay(alignment: .leading) {
+            if state.showsLeadingSeparator {
+                Rectangle()
+                    .fill(ChromePalette.topbarTabSeparator(dark: dark, increasedContrast: increasedContrast))
+                    .frame(width: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast), height: 14)
+                    .offset(x: -(ChromeMetrics.topbarTabSpacing / 2))
+                    .allowsHitTesting(false)
+            }
+        }
+        .contentShape(.capsule)
+        .onHover(perform: onHoverChanged)
+        .contextMenu { TabContextMenu(path: tab.path) }
+        .help(tab.path)
+        .animation(.easeOut(duration: 0.12), value: state.isHovered)
+        .animation(.easeOut(duration: 0.12), value: state.isActive)
+    }
+
+    @ViewBuilder private var tabSurface: some View {
+        if state.showsCapsuleSurface {
+            if increasedContrast {
+                Capsule()
+                    .fill(ChromePalette.topbarActiveTabFill(dark: dark, increasedContrast: true))
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                ChromePalette.topbarActiveTabBorder(dark: dark, increasedContrast: true),
+                                lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: true)
+                            )
+                    }
+            } else {
+                Capsule()
+                    .fill(ChromePalette.topbarActiveTabFill(dark: dark, increasedContrast: false).opacity(dark ? 0.20 : 0.40))
+                    .glassEffect(.regular, in: .capsule)
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                ChromePalette.topbarActiveTabBorder(dark: dark, increasedContrast: false),
+                                lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: false)
+                            )
+                    }
+            }
+        } else if state.isHovered {
+            Capsule()
+                .fill(ChromePalette.topbarTabHoverFill(dark: dark, increasedContrast: increasedContrast))
+        }
     }
 }
 

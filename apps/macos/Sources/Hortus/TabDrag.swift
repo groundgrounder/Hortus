@@ -80,15 +80,28 @@ struct TabDragButton: NSViewRepresentable {
     let path: String
     let title: String
     let selected: Bool
+    var hovered: Bool = false
+
     func makeNSView(context: Context) -> Button { Button() }
     func updateNSView(_ button: Button, context: Context) {
         button.workspace = workspace; button.path = path
         button.title = title
-        button.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: selected ? .medium : .regular)
-        button.contentTintColor = selected ? .labelColor : .secondaryLabelColor
+        button.alignment = .center
+        button.lineBreakMode = .byTruncatingMiddle
+        button.font = .systemFont(ofSize: 12.5, weight: selected ? .medium : .regular)
+        button.contentTintColor = (selected || hovered) ? .labelColor : .secondaryLabelColor
         button.setAccessibilityLabel(L10n.string("Open note %@", title))
         button.setAccessibilityValue(selected ? 1 : 0)
         button.invalidateIntrinsicContentSize()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Button, context: Context) -> CGSize? {
+        let intrinsic = nsView.intrinsicContentSize
+        let height = max(22, intrinsic.height)
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            return CGSize(width: max(20, proposedWidth), height: height)
+        }
+        return CGSize(width: max(20, intrinsic.width), height: height)
     }
 
     /// AppKit 跟踪循环显式区别 mouse-up 与 Escape/失活；取消没有提交落点。
@@ -107,6 +120,9 @@ struct TabDragButton: NSViewRepresentable {
         override init(frame: NSRect) {
             super.init(frame: frame)
             isBordered = false; bezelStyle = .inline
+            alignment = .center
+            lineBreakMode = .byTruncatingMiddle
+            setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             target = self; action = #selector(open)
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }

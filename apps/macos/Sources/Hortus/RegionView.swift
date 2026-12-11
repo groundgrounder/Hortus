@@ -1,17 +1,39 @@
 import SwiftUI
 
-/// 一个停靠区域：若干组工具，侧栏里上下排，底部面板里左右排
+/// 一个停靠区域：若干组工具，侧栏里上下排，底部面板里左右排，组间以 0.5 pt 细分隔线衔接。
 struct RegionView: View {
     @Environment(Layout.self) private var layout
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     let region: Region
 
     var body: some View {
         let groups = layout.availableGroups(in: region)
-        GlassEffectContainer(spacing: 8) {
-            if region == .bottom {
-                HStack(spacing: 8) { ForEach(groups) { GroupView(region: region, group: $0) } }
-            } else {
-                VStack(spacing: 8) { ForEach(groups) { GroupView(region: region, group: $0) } }
+        let dark = colorScheme == .dark
+        let increased = contrast == .increased
+        let hairline = ChromeMetrics.hairlineBorderWidth(increasedContrast: increased)
+        let dividerColor = ChromePalette.chromeHairline(dark: dark, increasedContrast: increased)
+        if region == .bottom {
+            HStack(spacing: 0) {
+                ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                    if index > 0 {
+                        Rectangle()
+                            .fill(dividerColor)
+                            .frame(width: hairline)
+                    }
+                    GroupView(region: region, group: group, isPrimaryGroup: index == 0)
+                }
+            }
+        } else {
+            VStack(spacing: 0) {
+                ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                    if index > 0 {
+                        Rectangle()
+                            .fill(dividerColor)
+                            .frame(height: hairline)
+                    }
+                    GroupView(region: region, group: group, isPrimaryGroup: index == 0)
+                }
             }
         }
     }
@@ -19,29 +41,37 @@ struct RegionView: View {
 
 struct GroupView: View {
     @Environment(Layout.self) private var layout
+    @Environment(\.colorSchemeContrast) private var contrast
     let region: Region
     let group: PanelGroup
+    let isPrimaryGroup: Bool
 
     var body: some View {
+        let increased = contrast == .increased
+        let showsInlineAdd = region == .bottom || !isPrimaryGroup
         VStack(spacing: 0) {
-            TabStrip(group: group)
-                .padding(.horizontal, 6).padding(.top, 6).padding(.bottom, 2)
+            TabStrip(region: region, group: group, showsInlineAddButton: showsInlineAdd)
+                .padding(.horizontal, 10)
+                .padding(.top, region == .bottom ? 5 : (isPrimaryGroup ? 2 : 8))
+                .padding(.bottom, region == .bottom ? 5 : 8)
                 // 拖到标签栏：并入这一组
                 .modifier(DropZone(name: "merge:" + group.id.uuidString,
                                    enabled: layout.canMerge(layout.dragging, into: group), shape: .capsule) {
                     layout.move($0, into: group.id)
                 })
+            Rectangle()
+                .fill(ChromePalette.subtleDivider(increasedContrast: increased))
+                .frame(height: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased))
             PanelContent(tool: group.selected)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(ContentFrameProbe(name: "group-content-" + group.id.uuidString))
                 // 拖到内容区：在这一组后面新开一组。高亮只盖住新组会出现的那一半
                 .modifier(DropZone(name: "split:" + group.id.uuidString,
-                                   enabled: layout.canSplit(layout.dragging, after: group), shape: .rect(cornerRadius: 12),
+                                   enabled: layout.canSplit(layout.dragging, after: group), shape: .rect(cornerRadius: 10),
                                    preview: region == .bottom ? .trailing : .bottom) {
                     layout.split($0, to: region, after: group.id)
                 })
         }
-        .glassEffect(.regular, in: .rect(cornerRadius: ChromeMetrics.floatingSurfaceRadius, style: .continuous))
     }
 }
 
@@ -115,33 +145,49 @@ struct DropZone<S: Shape>: ViewModifier {
 struct TabStrip: View {
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let region: Region
     let group: PanelGroup
+    let showsInlineAddButton: Bool
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(group.tabs) { tool in
-                tab(tool, selected: tool == group.selected)
+        let dark = colorScheme == .dark
+        let increased = contrast == .increased
+        let fillsWidth = region != .bottom
+        HStack(spacing: 6) {
+            HStack(spacing: 2) {
+                ForEach(group.tabs) { tool in
+                    tab(tool, selected: tool == group.selected, fillsWidth: fillsWidth)
+                }
             }
-            Spacer(minLength: 2)
-            addMenu
+            .padding(ChromeMetrics.sidebarSegmentedPadding)
+            .frame(maxWidth: fillsWidth ? .infinity : nil)
+            .background(
+                ChromePalette.segmentedTrackFill(dark: dark, increasedContrast: increased),
+                in: .capsule
+            )
+            if region == .bottom {
+                Spacer(minLength: 4)
+            }
+            if showsInlineAddButton {
+                TabStripAddMenuButton(group: group)
+            }
         }
         .lineLimit(1)
         .background(ContentFrameProbe(name: "group-tabs-" + group.id.uuidString))
     }
 
-    private func tab(_ tool: ToolID, selected: Bool) -> some View {
+    private func tab(_ tool: ToolID, selected: Bool, fillsWidth: Bool) -> some View {
         TabStripItemView(
             tool: tool,
             title: title(tool),
             symbol: symbol(tool),
             selected: selected,
+            fillsWidth: fillsWidth,
             groupID: group.id,
             contextMenu: { menu(for: tool) }
         )
-    }
-
-    private var addMenu: some View {
-        TabStripAddMenuButton(group: group)
     }
 
     private func title(_ tool: ToolID) -> String {
@@ -180,42 +226,50 @@ struct TabStrip: View {
 private struct TabStripItemView<MenuContent: View>: View {
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     let tool: ToolID
     let title: String
     let symbol: String
     let selected: Bool
+    let fillsWidth: Bool
     let groupID: UUID
     @ViewBuilder let contextMenu: () -> MenuContent
     @State private var hovered = false
 
     var body: some View {
+        let dark = colorScheme == .dark
         let increased = contrast == .increased
-        // 文本只有放得下完整标题时才出现；放不下就整段隐藏，不截断、不省略。
+        // 文本放得下完整标题时显示纯文字（macOS 27 全胶囊分段器），极窄时整段退回图标，绝不截断省略。
         ViewThatFits(in: .horizontal) {
-            Label {
-                Text(title)
-                    .background(ContentFrameProbe(name: tool.probeName + "-title"))
-            } icon: {
-                Image(systemName: symbol)
-            }
-            .labelStyle(.titleAndIcon)
-            .fixedSize(horizontal: true, vertical: false)
+            Text(title)
+                .background(ContentFrameProbe(name: tool.probeName + "-title"))
+                .fixedSize(horizontal: true, vertical: false)
             Image(systemName: symbol)
         }
         .font(.callout.weight(selected ? .semibold : .regular))
         .foregroundStyle(selected || hovered ? .primary : .secondary)
-        .padding(.horizontal, 9)
-        .frame(minHeight: ChromeMetrics.tabItemHeight)
-        .background(
-            selected
-                ? ChromePalette.tabSelectedFill(increasedContrast: increased)
-                : (hovered ? ChromePalette.controlHoverFill(increasedContrast: increased) : .clear),
-            in: .capsule
-        )
-        .overlay {
-            if selected && increased {
-                Capsule().strokeBorder(Color.primary.opacity(0.32), lineWidth: 1)
+        .padding(.horizontal, fillsWidth ? 6 : 11)
+        .frame(maxWidth: fillsWidth ? .infinity : nil, minHeight: ChromeMetrics.tabItemHeight)
+        .background {
+            if selected {
+                Capsule()
+                    .fill(ChromePalette.segmentedActiveFill(dark: dark, increasedContrast: increased))
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                ChromePalette.segmentedActiveBorder(dark: dark, increasedContrast: increased),
+                                lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased)
+                            )
+                    }
+                    .shadow(
+                        color: .black.opacity(dark ? 0.28 : 0.08),
+                        radius: 2,
+                        y: 1
+                    )
+            } else if hovered {
+                Capsule()
+                    .fill(ChromePalette.controlHoverFill(increasedContrast: increased))
             }
         }
         .contentShape(.capsule)
@@ -244,39 +298,67 @@ private struct TabStripItemView<MenuContent: View>: View {
         .accessibilityAction(named: L10n.string("Close %@", title)) { workspace.closeTool(tool) }
         .help(title)
         .background(ContentFrameProbe(name: tool.probeName))
+        .animation(.easeOut(duration: 0.12), value: selected)
+        .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+}
+
+/// 顶栏 `+` 菜单与底栏/次级拆分组 `+` 按钮共用的工具添加菜单项。
+struct AddToolMenuItems: View {
+    @Environment(Workspace.self) private var workspace
+    let groupID: UUID
+
+    var body: some View {
+        ForEach(StaticTool.allCases) { tool in
+            Button(tool.title) { workspace.addStaticTool(tool, to: groupID) }
+        }
+        Divider()
+        Button(L10n.string("New Shell")) { workspace.addShell(to: groupID) }
+            .disabled(workspace.root == nil)
+        Button(L10n.string("New Agent")) { workspace.addAgent(to: groupID) }
+            .disabled(workspace.root == nil)
+        if workspace.agentProfiles.count > 1 {
+            Menu(L10n.string("New Agent Profile")) {
+                ForEach(workspace.agentProfiles, id: \.id) { profile in
+                    Button(profile.name) {
+                        workspace.addAgent(to: groupID, launchMode: .profile(id: profile.id, name: profile.name))
+                    }
+                }
+            }
+            .disabled(workspace.root == nil)
+        }
+        Button(L10n.string("Custom Agent Command…")) { workspace.presentCustomAgentSheet(for: groupID) }
+            .disabled(workspace.root == nil)
+    }
+}
+
+/// 顶栏左右动态 `+` 圆形玻璃菜单按钮（随对应侧栏展开/收起显隐）。
+struct ToolbarAddToolMenu: View {
+    let group: PanelGroup
+
+    var body: some View {
+        Menu {
+            AddToolMenuItems(groupID: group.id)
+        } label: {
+            Label(L10n.string("Add Tool"), systemImage: "plus")
+        }
+        .menuIndicator(.hidden)
+        .help(L10n.string("Add Tool"))
+        .accessibilityLabel(L10n.string("Add Tool"))
+        .accessibilityIdentifier("group-add-button")
+        .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
     }
 }
 
 private struct TabStripAddMenuButton: View {
-    @Environment(Workspace.self) private var workspace
     @Environment(\.colorSchemeContrast) private var contrast
     let group: PanelGroup
     @State private var hovered = false
 
     var body: some View {
         let increased = contrast == .increased
-        let shape = RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
         Menu {
-            ForEach(StaticTool.allCases) { tool in
-                Button(tool.title) { workspace.addStaticTool(tool, to: group.id) }
-            }
-            Divider()
-            Button(L10n.string("New Shell")) { workspace.addShell(to: group.id) }
-                .disabled(workspace.root == nil)
-            Button(L10n.string("New Agent")) { workspace.addAgent(to: group.id) }
-                .disabled(workspace.root == nil)
-            if workspace.agentProfiles.count > 1 {
-                Menu(L10n.string("New Agent Profile")) {
-                    ForEach(workspace.agentProfiles, id: \.id) { profile in
-                        Button(profile.name) {
-                            workspace.addAgent(to: group.id, launchMode: .profile(id: profile.id, name: profile.name))
-                        }
-                    }
-                }
-                .disabled(workspace.root == nil)
-            }
-            Button(L10n.string("Custom Agent Command…")) { workspace.presentCustomAgentSheet(for: group.id) }
-                .disabled(workspace.root == nil)
+            AddToolMenuItems(groupID: group.id)
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 12, weight: .medium))
@@ -284,9 +366,9 @@ private struct TabStripAddMenuButton: View {
                 .frame(width: ChromeMetrics.tabItemHeight, height: ChromeMetrics.tabItemHeight)
                 .background(
                     hovered ? ChromePalette.controlHoverFill(increasedContrast: increased) : .clear,
-                    in: shape
+                    in: .circle
                 )
-                .contentShape(shape)
+                .contentShape(.circle)
         }
         .menuStyle(.button)
         .buttonStyle(.plain)

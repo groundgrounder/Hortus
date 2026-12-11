@@ -15,9 +15,10 @@ struct FileTree: NSViewRepresentable {
         outline.outlineTableColumn = column
         outline.headerView = nil
         outline.rowHeight = 26
-        outline.intercellSpacing = NSSize(width: 0, height: 1)
+        outline.intercellSpacing = NSSize(width: 0, height: 2)
         outline.indentationPerLevel = 15
-        outline.style = .sourceList
+        outline.style = .plain
+        outline.selectionHighlightStyle = .regular
         outline.backgroundColor = .clear
         outline.allowsEmptySelection = true
         outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
@@ -30,7 +31,7 @@ struct FileTree: NSViewRepresentable {
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.contentInsets = NSEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+        scroll.contentInsets = NSEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
         return scroll
     }
 
@@ -123,6 +124,10 @@ struct FileTree: NSViewRepresentable {
         func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
             (item as? Node)?.entry.directory ?? false
         }
+        func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
+            FileTreeRowView()
+        }
+
         func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
             guard let node = item as? Node else { return nil }
             let id = NSUserInterfaceItemIdentifier("file")
@@ -139,16 +144,21 @@ struct FileTree: NSViewRepresentable {
                 cell.addSubview(image); cell.addSubview(text)
                 cell.textField = text; cell.imageView = image
                 NSLayoutConstraint.activate([
-                    image.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
+                    image.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
                     image.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                    image.widthAnchor.constraint(equalToConstant: 16), image.heightAnchor.constraint(equalToConstant: 16),
+                    image.widthAnchor.constraint(equalToConstant: 15), image.heightAnchor.constraint(equalToConstant: 15),
                     text.leadingAnchor.constraint(equalTo: image.trailingAnchor, constant: 6),
-                    text.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
+                    text.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8),
                     text.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
                 ])
             }
+            let row = outlineView.row(forItem: item)
+            let isRowSelected = row >= 0 && outlineView.isRowSelected(row)
             cell.textField?.stringValue = node.entry.name
+            cell.textField?.font = .systemFont(ofSize: 13, weight: isRowSelected ? .medium : .regular)
+            cell.textField?.textColor = isRowSelected ? .controlAccentColor : .labelColor
             cell.imageView?.image = NSImage(systemSymbolName: HortusFile.symbolName(for: node.entry), accessibilityDescription: nil)
+            cell.imageView?.contentTintColor = isRowSelected ? .controlAccentColor : .secondaryLabelColor
             cell.setAccessibilityLabel(L10n.string("%@, %@", node.entry.name, HortusFile.accessibilityTypeName(for: node.entry)))
             cell.toolTip = node.entry.path
             return cell
@@ -244,6 +254,123 @@ struct FileTree: NSViewRepresentable {
      override func draw(_ dirtyRect: NSRect) {
          super.draw(dirtyRect)
          if numberOfRows > 0 { DispatchQueue.main.async { [weak self] in self?.didDraw?() } }
+     }
+ }
+
+ /// 文件树自定义选中与悬停行视图：与 `ChromePalette.rowSelectionFill` 同源，
+ /// 在浅色、深色、增强对比度及焦点切往正文时均保持统一的柔和强调色胶囊选中态。
+ @MainActor final class FileTreeRowView: NSTableRowView {
+     struct SelectionStyle {
+         let fill: NSColor
+         let border: NSColor
+         let borderWidth: CGFloat
+         let cornerRadius: CGFloat
+     }
+
+     private var tracking: NSTrackingArea?
+     var isHovered = false {
+         didSet {
+             if isHovered != oldValue { needsDisplay = true }
+         }
+     }
+
+     /// 固定 `.normal` 内景样式，防止 AppKit 把失焦选中行刷成灰底或反转文字颜色。
+     override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+
+     override var isSelected: Bool {
+         didSet {
+             if isSelected != oldValue {
+                 syncCellAppearance()
+                 needsDisplay = true
+             }
+         }
+     }
+
+     override func didAddSubview(_ subview: NSView) {
+         super.didAddSubview(subview)
+         syncCellAppearance()
+     }
+
+     override func updateTrackingAreas() {
+         super.updateTrackingAreas()
+         if let tracking { removeTrackingArea(tracking) }
+         let area = NSTrackingArea(
+             rect: bounds,
+             options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+             owner: self,
+             userInfo: nil
+         )
+         addTrackingArea(area)
+         tracking = area
+     }
+
+     override func mouseEntered(with event: NSEvent) {
+         super.mouseEntered(with: event)
+         isHovered = true
+     }
+
+     override func mouseExited(with event: NSEvent) {
+         super.mouseExited(with: event)
+         isHovered = false
+     }
+
+     nonisolated static func selectionStyle(dark: Bool, increasedContrast: Bool, rowHeight: CGFloat) -> SelectionStyle {
+         SelectionStyle(
+             fill: ChromePalette.nsRowSelectionFill(dark: dark, increasedContrast: increasedContrast),
+             border: ChromePalette.nsRowSelectionBorder(dark: dark, increasedContrast: increasedContrast),
+             borderWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast),
+             cornerRadius: min(ChromeMetrics.sidebarRowRadius, max(6, rowHeight / 2))
+         )
+     }
+
+     private func appearanceFlags() -> (dark: Bool, increasedContrast: Bool) {
+         let best = effectiveAppearance.bestMatch(from: [
+             .darkAqua,
+             .aqua,
+             .accessibilityHighContrastDarkAqua,
+             .accessibilityHighContrastAqua,
+         ])
+         let dark = best == .darkAqua || best == .accessibilityHighContrastDarkAqua
+         let increasedContrast = best == .accessibilityHighContrastDarkAqua
+             || best == .accessibilityHighContrastAqua
+             || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+         return (dark, increasedContrast)
+     }
+
+     private func syncCellAppearance() {
+         for subview in subviews {
+             guard let cell = subview as? NSTableCellView else { continue }
+             cell.textField?.font = .systemFont(ofSize: 13, weight: isSelected ? .medium : .regular)
+             cell.textField?.textColor = isSelected ? .controlAccentColor : .labelColor
+             cell.imageView?.contentTintColor = isSelected ? .controlAccentColor : .secondaryLabelColor
+         }
+     }
+
+     override func drawBackground(in dirtyRect: NSRect) {
+         guard !isSelected, isHovered else { return }
+         let (dark, increasedContrast) = appearanceFlags()
+         let rect = bounds.insetBy(dx: 2, dy: 0.5)
+         guard rect.width > 0, rect.height > 0 else { return }
+         let radius = min(ChromeMetrics.sidebarRowRadius, rect.height / 2)
+         let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+         ChromePalette.nsRowHoverFill(dark: dark, increasedContrast: increasedContrast).setFill()
+         path.fill()
+     }
+
+     override func drawSelection(in dirtyRect: NSRect) {
+         guard selectionHighlightStyle != .none else { return }
+         let (dark, increasedContrast) = appearanceFlags()
+         let rect = bounds.insetBy(dx: 2, dy: 0.5)
+         guard rect.width > 0, rect.height > 0 else { return }
+         let style = Self.selectionStyle(dark: dark, increasedContrast: increasedContrast, rowHeight: rect.height)
+         let path = NSBezierPath(roundedRect: rect, xRadius: style.cornerRadius, yRadius: style.cornerRadius)
+         style.fill.setFill()
+         path.fill()
+         if increasedContrast {
+             style.border.setStroke()
+             path.lineWidth = style.borderWidth
+             path.stroke()
+         }
      }
  }
 
