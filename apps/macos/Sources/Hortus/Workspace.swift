@@ -1087,7 +1087,16 @@ final class Workspace {
             }
         }
         document.onOutlineReady = { [weak self] in self?.revealPendingLinkHeading() }
-        document.onCopy = { [weak self] copy in self?.openNote(copy) }
+        document.onCopy = { [weak self, weak document] copy in
+            guard let self else { return }
+            if document?.isStandalone == true {
+                Task { @MainActor [weak self] in
+                    await self?.application?.openExternalPath(copy)
+                }
+            } else {
+                self.openNote(copy)
+            }
+        }
         document.onDiagramAvailabilityChange = { [weak self, weak document] in
             guard let self, document === self.current?.document else { return }
             self.syncFocusDiagramMenu()
@@ -1119,18 +1128,17 @@ final class Workspace {
     var textView: DiagramTextView? { current?.document?.mountedTextView }
 
     var canAlignTableSource: Bool {
-        guard let tab = current, let document = tab.document, !document.reading else { return false }
-        return HortusFile.isMarkdown(tab.path)
+        guard let document = current?.document, !document.reading else { return false }
+        return document.isMarkdown
     }
 
     var canToggleSourceMode: Bool {
-        guard let tab = current, tab.document != nil else { return false }
-        return HortusFile.isMarkdown(tab.path)
+        guard let document = current?.document else { return false }
+        return document.isMarkdown
     }
 
     var isCurrentSourceMode: Bool {
-        guard let tab = current, let document = tab.document,
-              HortusFile.isMarkdown(tab.path) else { return false }
+        guard let document = current?.document, document.isMarkdown else { return false }
         return document.sourceMode
     }
 
@@ -1148,8 +1156,7 @@ final class Workspace {
     }
 
     func toggleCurrentSourceMode() async {
-        guard let tab = current, let document = tab.document,
-              HortusFile.isMarkdown(tab.path) else { return }
+        guard let document = current?.document, document.isMarkdown else { return }
         if document.reading {
             document.sourceMode = true
             await toggleCurrentView()
@@ -1391,9 +1398,17 @@ final class Workspace {
 
     func enterFocus(block ordinal: UInt32) {
         guard focusSession == nil, let document = current?.document, let path = selected,
-              let vault = root, let view = document.mountedTextView else { return }
+              let view = document.mountedTextView else { return }
+        let vault: String
         var initial: DiagramFocus?
-        if let core { initial = try? core.diagramFocus(vault: vault, note: path, block: ordinal) }
+        if let root, !document.isStandalone {
+            vault = root
+            if let core { initial = try? core.diagramFocus(vault: vault, note: path, block: ordinal) }
+        } else if document.isStandalone {
+            vault = ""
+        } else {
+            return
+        }
         focusSession = DiagramFocusSession(
             note: path, vault: vault, ordinal: ordinal, document: document,
             reading: document.reading,

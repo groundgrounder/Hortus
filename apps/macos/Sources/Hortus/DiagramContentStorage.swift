@@ -18,7 +18,7 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
         guard diagrams.contains(where: { NSLocationInRange(range.location, $0) }) else {
             guard let view = editor, let styling = view.sourceStyling, let storage = textStorage,
                   NSMaxRange(range) <= storage.length else { return nil }
-            if HortusFile.isPlainText(view.representedPath) {
+            if view.isPlainTextDocument {
                 let plain = styling.plainTextParagraph(storage.attributedSubstring(from: range), range: range, in: view)
                 return NSTextParagraph(attributedString: plain)
             }
@@ -51,7 +51,7 @@ final class DiagramContentStorage: NSTextContentStorage, @preconcurrency NSTextC
                 range: range,
                 styling: styling,
                 isReading: view.isReading,
-                isMmd: view.representedPath.lowercased().hasSuffix(".mmd"),
+                isMmd: view.isMermaidDocument,
                 fontSize: view.bodyFontSize,
                 availableWidth: view.layoutContentWidth,
                 documentText: documentText,

@@ -4,8 +4,19 @@ import HortusCore
 
 /// 基于共享 Rust 内核的统一文件分类、图标与无障碍语义辅助。
 enum HortusFile {
+    /// 全部受支持的 10 种文件扩展名（大小写不敏感）。
+    nonisolated static let supportedExtensions: [String] = [
+        "md", "markdown", "mmd", "txt", "yaml", "yml", "toml", "json", "csv", "tsv",
+    ]
+
     nonisolated static func kind(for path: String) -> FileKind? {
         fileKindForPath(path: path)
+    }
+
+    /// 轻量编辑模式文件类别：放行隐藏目录、点开头文件名及按显示/规范路径判定的符号链接。
+    nonisolated static func standaloneKind(for path: String, canonicalPath: String? = nil) -> FileKind? {
+        standaloneFileKindForPath(path: path)
+            ?? canonicalPath.flatMap { standaloneFileKindForPath(path: $0) }
     }
 
     nonisolated static func isPlainText(_ path: String) -> Bool {
@@ -29,8 +40,18 @@ enum HortusFile {
         kind(for: path) != nil
     }
 
+    nonisolated static func isStandaloneSupported(_ path: String, canonicalPath: String? = nil) -> Bool {
+        standaloneKind(for: path, canonicalPath: canonicalPath) != nil
+    }
+
     nonisolated static func syntaxLanguage(for path: String) -> String? {
         syntaxLanguageForPath(path: path)
+    }
+
+    /// 单文件后缀优先的词法语言判定：优先显示路径扩展名，再回退规范路径扩展名。
+    nonisolated static func standaloneSyntaxLanguage(for path: String, canonicalPath: String? = nil) -> String? {
+        standaloneSyntaxLanguageForPath(path: path)
+            ?? canonicalPath.flatMap { standaloneSyntaxLanguageForPath(path: $0) }
     }
 
     nonisolated static func symbolName(for entry: TreeEntry) -> String {
@@ -94,7 +115,11 @@ enum PlainTextStyling {
     }
 
     nonisolated static func highlight(text: String, path: String) -> (spans: [CodeSyntaxSpan], degraded: Bool) {
-        guard !text.isEmpty, let language = HortusFile.syntaxLanguage(for: path) else {
+        highlight(text: text, syntaxLanguage: HortusFile.syntaxLanguage(for: path))
+    }
+
+    nonisolated static func highlight(text: String, syntaxLanguage: String?) -> (spans: [CodeSyntaxSpan], degraded: Bool) {
+        guard !text.isEmpty, let language = syntaxLanguage else {
             return ([], false)
         }
         if exceedsHighlightGuardrail(text) {
@@ -128,13 +153,27 @@ enum PlainTextStyling {
 }
 
 extension L10n {
-    /// macOS 层补充新内核错误码的本地化映射，不改动共享 apps/apple 层。
+    /// macOS 层补充单文件与新内核错误码的本地化映射，不改动共享 apps/apple 层。
     static func macError(_ error: Error) -> String {
         if let coreError = error as? CoreError,
-           case let .Failure(kind) = coreError,
-           kind == "vault.file_too_large" {
-            return string("This text file exceeds the 4 MB size limit")
+           case let .Failure(kind) = coreError {
+            return macErrorKey(kind)
         }
         return L10n.error(error)
+    }
+
+    static func macErrorKey(_ key: String) -> String {
+        switch key {
+        case "vault.file_too_large":
+            return string("This text file exceeds the 4 MB size limit")
+        case "document.missing":
+            return string("The file was deleted or moved")
+        case "document.not_file":
+            return string("The selected item is not a file")
+        case "document.unsupported_file":
+            return string("This file format is not supported")
+        default:
+            return L10n.errorKey(key)
+        }
     }
 }

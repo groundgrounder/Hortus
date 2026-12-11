@@ -147,6 +147,9 @@ struct ReadingText: NSViewRepresentable {
             self.input = input
             guard let view else { return }
             view.representedPath = input.path; view.representedDocument = ObjectIdentifier(input.document)
+            view.representedFileKindOverride = input.document.fileKind
+            view.representedSyntaxLanguageOverride = input.document.plainTextSyntaxLanguage
+            view.isStandaloneDocument = input.document.isStandalone
             view.bodyFontSize = input.fontSize
             view.updateColumnInset()
             view.sourceStyling = styling; view.textLayoutManager?.delegate = self
@@ -303,7 +306,7 @@ struct ReadingText: NSViewRepresentable {
             let contrast = view.increasedContrast
             if force { forcedGeneration &+= 1 }
             let sourceText = input.document.text
-            let isPlainText = HortusFile.isPlainText(input.path)
+            let isPlainText = input.document.isPlainText
             // 编辑后镜像正文可能落后于 Rust 会话；此时不能按旧正文剪枝知识扫描。
             let staleText = input.document.textRevision != input.document.revision
             let hasLinks = !isPlainText && (staleText || sourceText.contains("[["))
@@ -392,7 +395,7 @@ struct ReadingText: NSViewRepresentable {
                                             }
                                         }
                                         diagrams = await input.service.render(source: snapshot.text,
-                                            mmd: input.path.lowercased().hasSuffix(".mmd"), blocks: diagrams,
+                                            mmd: input.document.isMermaid, blocks: diagrams,
                                             width: width, dark: dark, requestGeneration: UInt64(token), fontGeneration: input.fontSize.bitPattern)
                                     }
                                     let media = await LocalImageCache.shared.prepare(reading.6, vault: input.vault,
@@ -564,8 +567,8 @@ struct ReadingText: NSViewRepresentable {
             let assemblyStart = ProcessInfo.processInfo.systemUptime
             let anchor = visibleAnchor()
             let old = model
-            let isMmdDocument = HortusFile.isMermaid(input.path)
-            let isPlainTextDocument = HortusFile.isPlainText(input.path)
+            let isMmdDocument = input.document.isMermaid
+            let isPlainTextDocument = input.document.isPlainText
             let hasProperties: Bool = {
                 guard !isPlainTextDocument,
                       next.text.hasPrefix("\u{e000}"),
@@ -832,7 +835,10 @@ struct ReadingText: NSViewRepresentable {
             }
             let displayedText = mutableDisplayText.map { $0 as String } ?? next.text
             if isPlainTextDocument {
-                styling.preparePlainTextSyntax(text: displayedText, path: input.path)
+                let language = input.document.plainTextSyntaxLanguage
+                styling.preparePlainTextSyntax(text: displayedText,
+                                               cacheKey: input.path + "\u{0}" + (language ?? ""),
+                                               syntaxLanguage: language)
             }
             let assemblyMilliseconds = (ProcessInfo.processInfo.systemUptime - assemblyStart) * 1000
             var prefix = 0, suffix = 0

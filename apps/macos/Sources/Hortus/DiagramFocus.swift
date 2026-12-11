@@ -916,7 +916,7 @@ final class FocusCanvasView: NSView {
         self.session = session
         self.core = core
         self.fontSize = fontSize
-        if let core {
+        if let core, !session.document.isStandalone, !session.vault.isEmpty {
             collapsed = Set((try? core.collapsedNodes(vault: session.vault, note: session.note, block: session.ordinal)) ?? [])
         } else {
             collapsed = []
@@ -950,7 +950,7 @@ final class FocusCanvasView: NSView {
             }
         }
     }
-    private var mmd: Bool { session.note.lowercased().hasSuffix(".mmd") }
+    private var mmd: Bool { session.document.isMermaid }
     private var viewport: CGRect { bounds }
 
     func cancelAllTasks() {
@@ -991,8 +991,9 @@ final class FocusCanvasView: NSView {
             do {
                 let snapshot = try await document.io.perform { try $0.snapshot() }
                 guard !Task.isCancelled else { return }
+                let cacheCore = (document.isStandalone || vault.isEmpty) ? nil : core
                 var blocks = try await service.blocks(snapshot: snapshot, vault: vault, note: note,
-                                                     core: core, documentIdentity: document.diagramIdentity)
+                                                     core: cacheCore, documentIdentity: document.diagramIdentity)
                 guard !Task.isCancelled else { return }
                 guard let index = blocks.firstIndex(where: { $0.ordinal == ordinal }) else {
                     throw CocoaError(.coderValueNotFound)
@@ -1458,8 +1459,9 @@ final class FocusCanvasView: NSView {
         searchTask = Task { [weak self] in
             do {
                 let snapshot = try await document.io.perform { try $0.snapshot() }
+                let cacheCore = (document.isStandalone || vault.isEmpty) ? nil : core
                 var blocks = try await service.blocks(snapshot: snapshot, vault: vault, note: note,
-                                                      core: core, documentIdentity: document.diagramIdentity)
+                                                      core: cacheCore, documentIdentity: document.diagramIdentity)
                 guard let index = blocks.firstIndex(where: { $0.ordinal == ordinal }) else { return }
                 blocks[index].collapsed = []
                 let rendered = await service.render(source: snapshot.text, mmd: mmd, blocks: [blocks[index]],

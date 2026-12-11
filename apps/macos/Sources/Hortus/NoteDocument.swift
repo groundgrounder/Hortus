@@ -16,6 +16,26 @@ enum EditingEntryTarget: Equatable, Sendable {
 final class NoteDocument {
     let diagramIdentity = UUID().uuidString
     let io: DocumentIO
+    let isStandalone: Bool
+    /// 轻量编辑模式下的显示路径（保留原始符号链接名与后缀）；文件夹模式下为 `nil`。
+    let standaloneDisplayPath: String?
+    /// 来自 Rust 会话的权威文件类别；符号链接换靶刷新后同步更新。
+    var fileKind: FileKind
+    /// 来自 Rust 会话的规范磁盘路径与规范父目录。
+    var canonicalPath: String
+    var parentDir: String
+    var isMarkdown: Bool { fileKind == .markdown }
+    var isMermaid: Bool { fileKind == .mermaid }
+    var isPlainText: Bool { fileKind == .plainText }
+    /// 纯文本词法高亮语言：轻量模式优先显示路径扩展名，再回退规范路径扩展名。
+    var plainTextSyntaxLanguage: String? {
+        guard fileKind == .plainText else { return nil }
+        if isStandalone {
+            return HortusFile.standaloneSyntaxLanguage(for: standaloneDisplayPath ?? canonicalPath,
+                                                       canonicalPath: canonicalPath)
+        }
+        return HortusFile.syntaxLanguage(for: io.url.path)
+    }
     // 只在打开、外部载入和恢复时改变；日常输入保留在原生存储与 Rust 镜像中。
     var text: String
     private(set) var textRevision: UInt64
@@ -75,8 +95,14 @@ final class NoteDocument {
     @ObservationIgnored private var refreshAgain = false
     @ObservationIgnored private var closed = false
 
-    init(io: DocumentIO, initial: DocumentUpdate, prepareSourceStyles: Bool = false) {
-        self.io = io; text = initial.text ?? ""; revision = initial.revision; textRevision = initial.revision
+    init(io: DocumentIO, initial: DocumentUpdate, prepareSourceStyles: Bool = false, standaloneDisplayPath: String? = nil) {
+        self.io = io
+        self.isStandalone = io.session.isStandalone()
+        self.standaloneDisplayPath = standaloneDisplayPath
+        self.fileKind = io.session.fileKind()
+        self.canonicalPath = io.session.canonicalPath()
+        self.parentDir = io.session.parentDir()
+        text = initial.text ?? ""; revision = initial.revision; textRevision = initial.revision
         dirty = initial.dirty; persistence = initial.persistence; readOnlyReason = initial.readOnlyReason
         issue = initial.issue; message = initial.message
         // 已确定以编辑模式打开时，先启动样式分析，与原生视图创建重叠。
@@ -165,6 +191,7 @@ final class NoteDocument {
         guard !marked, dirty || issue == .missing else { return }
         do {
             let update = try await io.save(choice)
+            if isStandalone { syncStandaloneMetadata() }
             apply(update)
             if update.issue == .none && !update.dirty { onSaved?() }
             if issue == .saveFailed { scheduleSave(delay: .seconds(2)) }
@@ -183,12 +210,23 @@ final class NoteDocument {
         if marked || refreshing { refreshAgain = true; return }
         refreshing = true; refreshAgain = false
         refreshStartedAt = ProcessInfo.processInfo.systemUptime
+        let io = io
         // 只读取外部版本并提议；接受在 MainActor 确认没有新输入和组合后由 apply 排队。
-        io.submit({ try $0.refresh() }, completion: { [weak self] result in
+        io.submit({ session in
+            let update = try session.refresh()
+            if session.isStandalone() {
+                io.syncStandaloneURLOnQueue()
+                return (update, Optional((session.fileKind(), session.canonicalPath(), session.parentDir())))
+            }
+            return (update, nil)
+        }, completion: { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let update):
+            case .success(let (update, metadata)):
                 refreshIOMilliseconds = (ProcessInfo.processInfo.systemUptime - refreshStartedAt) * 1000
+                if let (kind, canonical, parent) = metadata {
+                    applyStandaloneMetadata(kind: kind, canonicalPath: canonical, parentDir: parent)
+                }
                 apply(update, external: true, preserveTableDraft: true)
             case .failure:
                 message = "document.save_failed"; issue = .saveFailed
@@ -201,16 +239,40 @@ final class NoteDocument {
         autoSave?.cancel()
         guard !marked else { return }
         do {
-            let update = try await io.perform { try $0.useDisk() }
+            let io = io
+            let (update, metadata) = try await io.perform { session -> (DocumentUpdate, (FileKind, String, String)?) in
+                let update = try session.useDisk()
+                if session.isStandalone() {
+                    io.syncStandaloneURLOnQueue()
+                    return (update, (session.fileKind(), session.canonicalPath(), session.parentDir()))
+                }
+                return (update, nil)
+            }
+            if let (kind, canonical, parent) = metadata {
+                applyStandaloneMetadata(kind: kind, canonicalPath: canonical, parentDir: parent)
+            }
             if update.revision != revision { refresh(); return }
             apply(update, external: true)
         } catch { message = "document.save_failed"; issue = .saveFailed }
+    }
+    private func syncStandaloneMetadata() {
+        applyStandaloneMetadata(kind: io.session.fileKind(),
+                                canonicalPath: io.session.canonicalPath(),
+                                parentDir: io.session.parentDir())
+    }
+    private func applyStandaloneMetadata(kind: FileKind, canonicalPath: String, parentDir: String) {
+        if fileKind != kind { fileKind = kind }
+        if self.canonicalPath != canonicalPath { self.canonicalPath = canonicalPath }
+        if self.parentDir != parentDir { self.parentDir = parentDir }
     }
 
     /// 重命名后的路径迁移：正文、未保存状态与恢复稿保留，保存直达新路径。
     func relocate(root: String, to newPath: String) async {
         do {
             let update = try await io.performSelf { try $0.relocateOnQueue(root: root, newPath: newPath) }
+            fileKind = io.session.fileKind()
+            canonicalPath = io.session.canonicalPath()
+            parentDir = io.session.parentDir()
             apply(update)
             scheduleOutline(delay: .zero)
         } catch { message = "document.save_failed"; issue = .saveFailed }
@@ -234,6 +296,7 @@ final class NoteDocument {
         _ = commitPendingTableDraft(finishComposition: true)
         // 组合输入同样留在恢复稿中，但未提交的组合不写进用户笔记。
         let update = await io.prepareForClose(noteWrite: !marked)
+        if isStandalone { syncStandaloneMetadata() }
         apply(update)
         if update.persistence == .unsaved, dirty, !marked { scheduleSave(delay: .seconds(2)) }
         return update.persistence

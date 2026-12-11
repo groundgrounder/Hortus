@@ -993,12 +993,16 @@ final class SourceStyling {
     }
 
     func preparePlainTextSyntax(text: String, path: String) {
-        if plainTextCachedPath == path && plainTextCachedText == text {
+        preparePlainTextSyntax(text: text, cacheKey: path, syntaxLanguage: HortusFile.syntaxLanguage(for: path))
+    }
+
+    func preparePlainTextSyntax(text: String, cacheKey: String, syntaxLanguage: String?) {
+        if plainTextCachedPath == cacheKey && plainTextCachedText == text {
             return
         }
-        plainTextCachedPath = path
+        plainTextCachedPath = cacheKey
         plainTextCachedText = text
-        let result = PlainTextStyling.highlight(text: text, path: path)
+        let result = PlainTextStyling.highlight(text: text, syntaxLanguage: syntaxLanguage)
         plainTextSpans = result.spans
         plainTextDegraded = result.degraded
     }
@@ -1023,7 +1027,10 @@ final class SourceStyling {
         }
         applyBase(range)
         if !view.compositionActive, let fullText = view.textStorage?.string {
-            preparePlainTextSyntax(text: fullText, path: view.representedPath)
+            let language = view.effectivePlainTextSyntaxLanguage
+            preparePlainTextSyntax(text: fullText,
+                                   cacheKey: view.representedPath + "\u{0}" + (language ?? ""),
+                                   syntaxLanguage: language)
         }
         if !plainTextSpans.isEmpty {
             var low = 0, high = plainTextSpans.count
@@ -1648,15 +1655,17 @@ final class SourceStyling {
     @discardableResult
     func apply(_ patch: [SourceStyleRun], to view: DiagramTextView) -> Bool {
         guard !view.compositionActive, let storage = view.textStorage else { return false }
-        if HortusFile.isPlainText(view.representedPath) {
+        if view.isPlainTextDocument {
             let effectiveSize = fontSize > 0 ? fontSize : view.bodyFontSize
             let base = PlainTextStyling.baseAttributes(fontSize: effectiveSize)
             view.sourceTypingAttributes = base
             view.defaultParagraphStyle = base[.paragraphStyle] as? NSParagraphStyle
             view.typingAttributes = base
             runs = []; codeBlocks = []; calloutBlocks = []; unresolved = []
+            let language = view.effectivePlainTextSyntaxLanguage
+            let cacheKey = view.representedPath + "\u{0}" + (language ?? "")
             if storage.length == 0 {
-                plainTextCachedPath = view.representedPath
+                plainTextCachedPath = cacheKey
                 plainTextCachedText = ""
                 plainTextSpans = []
                 plainTextDegraded = false
@@ -1665,7 +1674,7 @@ final class SourceStyling {
                 return false
             }
             let start = ProcessInfo.processInfo.systemUptime
-            let fullInvalidate = requiresFullInvalidation || plainTextCachedPath != view.representedPath
+            let fullInvalidate = requiresFullInvalidation || plainTextCachedPath != cacheKey
             requiresFullInvalidation = false
             let previousSpans = fullInvalidate ? [] : plainTextSpans
             let previousDegraded = plainTextDegraded
@@ -1673,7 +1682,7 @@ final class SourceStyling {
             plainTextDirtyRange = nil
             let fullString = storage.string
             let fullNS = fullString as NSString
-            preparePlainTextSyntax(text: fullString, path: view.representedPath)
+            preparePlainTextSyntax(text: fullString, cacheKey: cacheKey, syntaxLanguage: language)
             let targetRange: NSRange?
             if fullInvalidate || previousDegraded != plainTextDegraded {
                 targetRange = NSRange(location: 0, length: storage.length)
@@ -1705,7 +1714,7 @@ final class SourceStyling {
             view.recordMainWork(since: start)
             return true
         }
-        let base = style(view.representedPath.lowercased().hasSuffix(".mmd") ? SourceStyleMask.codeBlock.rawValue : 0)
+        let base = style(view.isMermaidDocument ? SourceStyleMask.codeBlock.rawValue : 0)
         view.sourceTypingAttributes = base; view.defaultParagraphStyle = base[.paragraphStyle] as? NSParagraphStyle
         view.typingAttributes = base
         if storage.length == 0 { runs = []; return false }
@@ -1734,7 +1743,7 @@ final class SourceStyling {
             }
             runs.replaceSubrange(a..<b, with: replacement)
         }
-        if !view.isReading && !view.representedPath.lowercased().hasSuffix(".mmd") {
+        if !view.isReading && !view.isMermaidDocument {
             let mayHaveFenced = !codeBlocks.isEmpty
                 || patch.contains(where: { SourceStyleMask(rawValue: $0.mask).contains(.fencedCode) })
             if mayHaveFenced {
@@ -1853,7 +1862,7 @@ final class SourceStyling {
         let marked = view.compositionActive ? view.markedRange() : NSRange(location: NSNotFound, length: 0)
         // setMarkedText 调用原生实现前，组合范围尚未建立，此时完整保留原生属性。
         if view.compositionActive && marked.location == NSNotFound { return result }
-        let isMmd = view.representedPath.lowercased().hasSuffix(".mmd")
+        let isMmd = view.isMermaidDocument
         let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let hc = view.increasedContrast
         let useInlinePills = !isMmd && !view.sourceMode && (view.isReading || view.shouldUseLivePreview(for: range))

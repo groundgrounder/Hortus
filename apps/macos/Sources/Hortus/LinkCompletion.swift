@@ -53,8 +53,8 @@ final class LinkCompletion {
     var activePanel: NSPanel? { panel }
 
     func update(view: DiagramTextView, handle: VaultHandle?, edited: Bool) {
-        guard view.isEditable, !view.compositionActive, let handle, let window = view.window,
-              window.firstResponder === view, HortusFile.isMarkdownDocument(view.representedPath),
+        guard view.isEditable, !view.compositionActive, !view.isStandaloneDocument, let handle, let window = view.window,
+              window.firstResponder === view, view.isMarkdownDocument,
               let next = Request(view: view) else {
             close()
             return

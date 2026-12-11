@@ -311,7 +311,7 @@ struct EditorView: View {
                 .allowsHitTesting(readable != nil)
                 .accessibilityHidden(readable == nil)
                 }
-                if workspace.root == nil {
+                if workspace.root == nil && note == nil {
                     EmptyWorkspace()
                 } else if let note {
                     if note.loading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
@@ -356,8 +356,11 @@ struct EditorView: View {
     }
 }
 
-private struct DocumentNotice: View {
+struct DocumentNotice: View {
     let document: NoteDocument
+    var closeLabel: String?
+    var onCloseMissing: (() -> Void)?
+
     var body: some View {
         if document.issue != .none || document.readOnlyReason != nil {
             VStack(alignment: .leading, spacing: 6) {
@@ -371,7 +374,11 @@ private struct DocumentNotice: View {
                         Button("Save Conflict Copy") { Task { await document.saveNow(.conflictCopy) } }
                     case .missing:
                         Button("Save to Original Path") { Task { await document.saveNow(.recreate) } }
-                        CloseMissingNote()
+                        if let onCloseMissing {
+                            Button(closeLabel ?? L10n.string("Close Window")) { onCloseMissing() }
+                        } else {
+                            CloseMissingNote()
+                        }
                     case .recovery:
                         Button("Restore") { Task { await document.recover(true) } }.disabled(document.readOnlyReason != nil)
                         Button("Discard") { Task { await document.recover(false) } }

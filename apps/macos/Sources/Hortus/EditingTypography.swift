@@ -335,7 +335,7 @@ extension DiagramTextView {
     }
 
     func enclosingCodeBlockBody(for selection: NSRange) -> CodeBlockDescriptor? {
-        guard !isReading, HortusFile.isMarkdownDocument(representedPath),
+        guard !isReading, isMarkdownDocument,
               let storage = textStorage, storage.length > 0 else { return nil }
         let candidates = collapsedTypography.compactMap(\.codeBlock) + (sourceStyling?.codeBlocks ?? [])
         for code in candidates where code.isFenced && code.bodyRange.length > 0 {

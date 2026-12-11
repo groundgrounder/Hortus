@@ -158,8 +158,8 @@ struct ShellView: View {
     }
 
     private var showsSourceModeButton: Bool {
-        guard let tab = workspace.current, let document = tab.document else { return false }
-        return !document.reading && HortusFile.isMarkdown(tab.path)
+        guard let document = workspace.current?.document else { return false }
+        return !document.reading && document.isMarkdown
     }
 
     private var toolbarLayoutTrigger: Int {
@@ -231,8 +231,8 @@ struct ShellView: View {
         }
         // 去掉标题后中间没有弹性空间了，要显式撑开，面板按钮才会回到右上角
         ToolbarSpacer(.flexible)
-        if let tab = workspace.current, let document = tab.document,
-           !document.reading, HortusFile.isMarkdown(tab.path) {
+        if let document = workspace.current?.document,
+           !document.reading, document.isMarkdown {
             ToolbarItem(id: "source-mode", placement: .primaryAction) {
                 Toggle(isOn: Binding(
                     get: { document.sourceMode },
