@@ -104,6 +104,12 @@ enum ToolbarInspection {
         window.setFrame(frame, display: true)
         try await Task.sleep(for: .milliseconds(250))
         samples.append(measure(window: window, layout: layout))
+        // 不增删工具栏项直接放大窗口，校验 NSToolbarItemViewer 容器宽度随窗口同步展宽。
+        let expandedWidth = min(1710, window.screen?.visibleFrame.width ?? 1710)
+        frame.size.width = max(originalFrame.width, expandedWidth)
+        window.setFrame(frame, display: true)
+        try await Task.sleep(for: .milliseconds(250))
+        samples.append(measure(window: window, layout: layout))
         return samples
     }
 
@@ -150,6 +156,9 @@ enum ToolbarInspection {
             parent = view.superview
         }
         let tabFrame = frame(probe)
+        let itemViewFrame = frame(itemView)
+        let itemViewer = ToolbarGeometry.toolbarItemContainer(for: itemView)
+        let itemViewerFrame = frame(itemViewer)
         let hostFrame = probe.window?.frame ?? .zero
         result.merge([
             "found": true,
@@ -158,6 +167,8 @@ enum ToolbarInspection {
             "ancestors": ancestors,
             "item": item.itemIdentifier.rawValue,
             "tabs_x": tabFrame.minX, "tabs_width": tabFrame.width, "tabs_y": tabFrame.minY,
+            "tabs_item_x": itemViewFrame.minX, "tabs_item_width": itemViewFrame.width,
+            "tabs_viewer_x": itemViewerFrame.minX, "tabs_viewer_width": itemViewerFrame.width,
             "toolbar_host_frame": NSStringFromRect(hostFrame),
             "toolbar_intersects_content": hostFrame.intersection(window.frame).height > 0,
             "sidebar_button_right": window.toolbar?.items.first?.view.map { frame($0).maxX } ?? -1,

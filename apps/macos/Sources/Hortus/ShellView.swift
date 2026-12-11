@@ -163,12 +163,15 @@ struct ShellView: View {
     }
 
     private var toolbarLayoutTrigger: Int {
+        let span = tabsSpan
         var hasher = Hasher()
         hasher.combine(layout.isShown(.left))
         hasher.combine(layout.isShown(.right))
         hasher.combine(Int((layout.size[.left] ?? 0).rounded()))
         hasher.combine(Int((layout.size[.right] ?? 0).rounded()))
         hasher.combine(Int(toolbarWidth.rounded()))
+        hasher.combine(Int(span.availableWidth.rounded()))
+        hasher.combine(Int(span.alignmentWidth.rounded()))
         hasher.combine(showsSourceModeButton)
         return hasher.finalize()
     }
@@ -201,17 +204,28 @@ struct ShellView: View {
             }
         }
         if !workspace.tabs.isEmpty {
+            let span = tabsSpan
+            let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(alignmentWidth: span.alignmentWidth)
+            let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(for: span, leftShown: layout.isShown(.left))
             if layout.isShown(.left) {
                 ToolbarItem(id: "editor-alignment", placement: .navigation) {
-                    Color.clear.frame(width: tabsSpan.alignmentWidth, height: 1)
+                    Color.clear.frame(width: alignmentSpacerWidth, height: 1)
                 }
                 .sharedBackgroundVisibility(.hidden)
             } else {
                 ToolbarSpacer(.fixed, placement: .navigation)
             }
             ToolbarItem(id: "editor-tabs", placement: .navigation) {
-                EditorTabs(maximumWidth: tabsSpan.availableWidth)
-                    .background(ToolbarProbe(geometry: geometry, trigger: toolbarLayoutTrigger))
+                EditorTabs(maximumWidth: effectiveTabsWidth)
+                    .background(
+                        ToolbarProbe(
+                            geometry: geometry,
+                            leftShown: layout.isShown(.left),
+                            expectedTabsWidth: effectiveTabsWidth,
+                            expectedAlignmentWidth: layout.isShown(.left) ? alignmentSpacerWidth : 0,
+                            trigger: toolbarLayoutTrigger
+                        )
+                    )
             }
             .sharedBackgroundVisibility(.hidden)
         }
