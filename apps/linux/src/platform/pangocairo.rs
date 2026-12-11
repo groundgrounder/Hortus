@@ -14,6 +14,14 @@ unsafe extern "C" {
     fn FcInit() -> c_int;
     fn FcConfigGetCurrent() -> *mut c_void;
     fn FcConfigAppFontAddFile(config: *mut c_void, file: *const c_char) -> c_int;
+    #[cfg(test)]
+    fn FcConfigCreate() -> *mut c_void;
+    #[cfg(test)]
+    fn FcConfigParseAndLoad(config: *mut c_void, file: *const c_char, complain: c_int) -> c_int;
+    #[cfg(test)]
+    fn FcConfigBuildFonts(config: *mut c_void) -> c_int;
+    #[cfg(test)]
+    fn FcConfigDestroy(config: *mut c_void);
 
     fn pango_cairo_font_map_new() -> *mut pango::ffi::PangoFontMap;
     fn pango_cairo_font_map_set_default(fontmap: *mut pango::ffi::PangoFontMap);
@@ -67,6 +75,46 @@ pub fn fc_add_app_font_file(path: &Path) -> Result<(), String> {
 pub fn new_font_map() -> pango::FontMap {
     // SAFETY: pango_cairo_font_map_new 返回新建的 GObject 引用，由 from_glib_full 接管。
     unsafe { pango::FontMap::from_glib_full(pango_cairo_font_map_new()) }
+}
+
+/// 仅用于单测：创建绑定独立隔离 `FcConfig` 文件的 `PangoCairoFontMap`，不污染进程全局字体配置。
+#[cfg(test)]
+pub fn new_font_map_with_fc_config_file(path: &Path) -> Result<pango::FontMap, String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 fontconfig path: {}", path.display()))?;
+    let cstr = CString::new(raw).map_err(|_| "fontconfig path contains NUL".to_string())?;
+    // SAFETY: 使用独立的 FcConfig 并仅绑定到新建的私有 PangoCairoFcFontMap，
+    // pango_fc_font_map_set_config 内部会递增引用计数，随后安全销毁本地句柄。
+    unsafe {
+        let cfg = FcConfigCreate();
+        if cfg.is_null() {
+            return Err("FcConfigCreate returned null".to_string());
+        }
+        if FcConfigParseAndLoad(cfg, cstr.as_ptr(), 0) == 0 {
+            FcConfigDestroy(cfg);
+            return Err(format!("FcConfigParseAndLoad failed for {raw}"));
+        }
+        if FcConfigBuildFonts(cfg) == 0 {
+            FcConfigDestroy(cfg);
+            return Err(format!("FcConfigBuildFonts failed for {raw}"));
+        }
+        let set_cfg_sym = libc::dlsym(libc::RTLD_DEFAULT, c"pango_fc_font_map_set_config".as_ptr());
+        if set_cfg_sym.is_null() {
+            FcConfigDestroy(cfg);
+            return Err("dlsym(pango_fc_font_map_set_config) returned null".to_string());
+        }
+        let set_cfg_fn: unsafe extern "C" fn(*mut pango::ffi::PangoFontMap, *mut c_void) =
+            std::mem::transmute(set_cfg_sym);
+        let fm_ptr = pango_cairo_font_map_new();
+        if fm_ptr.is_null() {
+            FcConfigDestroy(cfg);
+            return Err("pango_cairo_font_map_new returned null".to_string());
+        }
+        set_cfg_fn(fm_ptr, cfg);
+        FcConfigDestroy(cfg);
+        Ok(pango::FontMap::from_glib_full(fm_ptr))
+    }
 }
 
 /// 将指定 `FontMap` 设为当前线程 `PangoCairo` 默认字体映射（仅主线程完成后调用）。

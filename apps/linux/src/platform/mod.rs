@@ -7,6 +7,7 @@ pub mod fonts;
 pub mod frontmatter;
 pub mod icons;
 pub mod list_markers;
+pub mod monospace;
 pub mod pangocairo;
 pub mod plain_text;
 pub mod source_styles;
