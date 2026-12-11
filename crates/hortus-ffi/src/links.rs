@@ -1041,6 +1041,7 @@ impl VaultHandle {
             self.vault.root(),
             Path::new(&resolved),
             &resolver,
+            false,
             width,
             size,
         )?;

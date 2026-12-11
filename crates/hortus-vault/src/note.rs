@@ -99,6 +99,46 @@ pub fn note_path(root: &Path, relative: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+#[derive(Debug)]
+pub struct StandaloneTarget {
+    pub canonical_path: PathBuf,
+    pub display_path: PathBuf,
+    pub parent_dir: PathBuf,
+    pub kind: crate::FileKind,
+}
+
+pub fn resolve_standalone_path(input: &Path) -> io::Result<StandaloneTarget> {
+    fn missing(error: io::Error) -> io::Error {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::new(io::ErrorKind::NotFound, "document.missing")
+        } else {
+            error
+        }
+    }
+    let display_path = std::path::absolute(input)?;
+    let canonical_path = display_path.canonicalize().map_err(missing)?;
+    let metadata = fs::metadata(&canonical_path).map_err(missing)?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("document.not_file"));
+    }
+    let kind = crate::standalone_file_kind(&display_path)
+        .or_else(|| crate::standalone_file_kind(&canonical_path))
+        .ok_or_else(|| io::Error::other("document.unsupported_file"))?;
+    if kind == crate::FileKind::PlainText && metadata.len() > crate::PLAIN_TEXT_MAX_BYTES {
+        return Err(io::Error::other("vault.file_too_large"));
+    }
+    let parent_dir = canonical_path
+        .parent()
+        .ok_or_else(|| io::Error::other("note.missing_parent"))?
+        .to_path_buf();
+    Ok(StandaloneTarget {
+        canonical_path,
+        display_path,
+        parent_dir,
+        kind,
+    })
+}
+
 pub fn read(path: &Path) -> io::Result<Option<DiskVersion>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(DiskVersion::new(bytes))),
@@ -270,6 +310,173 @@ pub fn atomic_replace(
     Ok(DiskVersion::new(bytes.to_vec()))
 }
 
+/// 为规范化的单文件目标暂存并原子发布。在目标卷内暂存才能保证原子替换。
+pub fn atomic_replace_standalone(
+    path: &Path,
+    bytes: &[u8],
+    baseline: Option<&DiskVersion>,
+    temporary: Option<&Path>,
+    permissions: Option<fs::Permissions>,
+) -> Result<DiskVersion, WriteFailure> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("note.missing_parent"))?;
+    if !writable_directory(parent) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "note.directory_not_writable",
+        )
+        .into());
+    }
+    let stage = |directory: &Path| {
+        tempfile::Builder::new()
+            .prefix(".hortus-save-")
+            .tempfile_in(directory)
+    };
+    if let Some(staged) = temporary
+        .filter(|directory| writable_directory(directory) && same_filesystem(directory, parent))
+        .and_then(|directory| stage(directory).ok())
+    {
+        match write_standalone(&staged, path, bytes, baseline, permissions.as_ref()) {
+            Err(WriteFailure::Io(error)) if error.kind() == io::ErrorKind::CrossesDevices => {}
+            result => return result,
+        }
+    }
+    let staged = stage(parent)?;
+    write_standalone(&staged, path, bytes, baseline, permissions.as_ref())
+}
+
+fn same_filesystem(first: &Path, second: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((fs::metadata(first), fs::metadata(second)), (Ok(a), Ok(b)) if a.dev() == b.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        // 跨卷重命名会由发布时的错误触发回退。
+        let _ = (first, second);
+        true
+    }
+}
+
+fn write_standalone(
+    staged: &tempfile::NamedTempFile,
+    path: &Path,
+    bytes: &[u8],
+    baseline: Option<&DiskVersion>,
+    permissions: Option<&fs::Permissions>,
+) -> Result<DiskVersion, WriteFailure> {
+    let target = match fs::symlink_metadata(path) {
+        Ok(_) if baseline.is_none() => return Err(WriteFailure::Changed),
+        Ok(meta) if !meta.is_file() => return Err(WriteFailure::Changed),
+        Ok(meta) => Some(meta),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if baseline.is_some() {
+                return Err(WriteFailure::Missing);
+            }
+            None
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if target.is_some() && !writable(path) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "note.not_writable").into());
+    }
+    let mut file = staged.as_file();
+    file.write_all(bytes)?;
+    #[cfg(target_os = "macos")]
+    let mut cleanup = macos::StagingCleanup::new(file);
+    if let Some(meta) = target {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = meta;
+            macos::copy_metadata(&fs::File::open(path)?, file)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        file.set_permissions(meta.permissions())?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        copy_access_acl(&fs::File::open(path)?, file)?;
+    } else if let Some(permissions) = permissions {
+        file.set_permissions(permissions.clone())?;
+    }
+    file.sync_all()?;
+    if let Some(baseline) = baseline {
+        if fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+            return Err(WriteFailure::Changed);
+        }
+        let Some(current) = read(path)? else {
+            return Err(WriteFailure::Missing);
+        };
+        if !baseline.matches(&current) {
+            return Err(WriteFailure::Changed);
+        }
+        fs::rename(staged.path(), path)?;
+    } else {
+        publish_new(staged.path(), path)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        cleanup.published = true;
+    }
+    // 与文件夹保存一致，系统不支持目录同步时保留已发布的成功结果。
+    let _ = fs::File::open(path.parent().unwrap()).and_then(|file| file.sync_all());
+    Ok(DiskVersion::new(bytes.to_vec()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn copy_access_acl(source: &fs::File, staged: &fs::File) -> io::Result<()> {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn fgetxattr(fd: c_int, name: *const c_char, value: *mut c_void, size: usize) -> isize;
+        fn fsetxattr(
+            fd: c_int,
+            name: *const c_char,
+            value: *const c_void,
+            size: usize,
+            flags: c_int,
+        ) -> c_int;
+        fn fremovexattr(fd: c_int, name: *const c_char) -> c_int;
+    }
+    const ENODATA: i32 = 61;
+    let name = c"system.posix_acl_access".as_ptr();
+    let absent = |error: &io::Error| {
+        error.raw_os_error() == Some(ENODATA) || error.kind() == io::ErrorKind::Unsupported
+    };
+    // Linux 的 xattr 大小上限为 64 KiB，一次读取即可取得完整 ACL。
+    let mut acl = vec![0_u8; 64 * 1024];
+    // 两个文件描述符和名称、缓冲区在整个同步调用期间有效。
+    let size = unsafe { fgetxattr(source.as_raw_fd(), name, acl.as_mut_ptr().cast(), acl.len()) };
+    if size >= 0 {
+        let result = unsafe {
+            fsetxattr(
+                staged.as_raw_fd(),
+                name,
+                acl.as_ptr().cast(),
+                size as usize,
+                0,
+            )
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        return Err(io::Error::last_os_error());
+    }
+    let error = io::Error::last_os_error();
+    if !absent(&error) {
+        return Err(error);
+    }
+    // 暂存目录可能带默认 ACL；原文件没有 ACL 时要移除继承项。
+    if unsafe { fremovexattr(staged.as_raw_fd(), name) } != 0 {
+        let error = io::Error::last_os_error();
+        if !absent(&error) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "android")]
 fn android_cache_to_shared_vault(temporary: &Path, vault: &Path) -> bool {
     let Some(data) = temporary.parent().and_then(Path::parent) else {
@@ -364,12 +571,22 @@ struct RecoveryData {
     format: Format,
 }
 
+#[derive(Clone)]
 pub struct Recovery {
     path: PathBuf,
     vault: String,
     note: String,
 }
 impl Recovery {
+    pub fn standalone(cache: &Path, display_path: &Path) -> Self {
+        // 链接换靶后重开同一路径时仍可恢复草稿。
+        Self::new(
+            &cache.join("standalone"),
+            Path::new("__hortus_standalone__"),
+            &display_path.to_string_lossy(),
+        )
+    }
+
     pub fn new(cache: &Path, root: &Path, note: &str) -> Self {
         let vault = root.to_string_lossy().into_owned();
         // 路径不允许 NUL，以它分隔可避免两段路径拼接产生歧义。

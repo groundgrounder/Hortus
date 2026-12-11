@@ -1,6 +1,8 @@
 //! 文件库：后台分批扫描、系统文件监听、原子保存与恢复稿。
 pub mod note;
+mod standalone;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
+pub use standalone::StandaloneFileWatcher;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
@@ -29,6 +31,12 @@ pub fn file_kind(path: impl AsRef<Path>) -> Option<FileKind> {
     if file_name.starts_with('.') {
         return None;
     }
+    standalone_file_kind(path)
+}
+
+/// 轻量编辑模式接受带受支持扩展名的隐藏文件。
+pub fn standalone_file_kind(path: impl AsRef<Path>) -> Option<FileKind> {
+    let path = path.as_ref();
     let ext = path.extension().and_then(|ext| ext.to_str())?;
     if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
         Some(FileKind::Markdown)
@@ -64,6 +72,11 @@ pub fn syntax_language(path: impl AsRef<Path>) -> Option<&'static str> {
     if !is_plain_text(path) {
         return None;
     }
+    standalone_syntax_language(path)
+}
+
+pub fn standalone_syntax_language(path: impl AsRef<Path>) -> Option<&'static str> {
+    let path = path.as_ref();
     let ext = path.extension().and_then(|ext| ext.to_str())?;
     if ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml") {
         Some("yaml")
@@ -168,6 +181,43 @@ fn allowed(path: &Path) -> bool {
         }
         _ => false,
     })
+}
+
+/// 仅把文件树中可见的文件路由到已打开的库。
+pub fn resolve_vault_relative_path(
+    vault: impl AsRef<Path>,
+    file_path: impl AsRef<Path>,
+) -> Option<String> {
+    let vault = std::path::absolute(vault).ok()?;
+    let root = vault.canonicalize().ok()?;
+    let input = std::path::absolute(file_path).ok()?;
+    let canonical = input.canonicalize().ok()?;
+    canonical.strip_prefix(&root).ok()?;
+    // 检查来路，避免规范化掩盖库内符号链接或隐藏路径。
+    let input_relative = if let Ok(relative) = input
+        .strip_prefix(&vault)
+        .or_else(|_| input.strip_prefix(&root))
+    {
+        relative
+    } else {
+        // 系统可能通过根目录的别名传入路径，例如 macOS 的 /var 与 /private/var。
+        let anchor = input
+            .ancestors()
+            .skip(1)
+            .filter(|ancestor| ancestor.canonicalize().is_ok_and(|path| path == root))
+            .last()?;
+        input.strip_prefix(anchor).ok()?
+    };
+    if resolve_inside(&root, input_relative.to_str()?)
+        .ok()?
+        .canonicalize()
+        .ok()?
+        != canonical
+    {
+        return None;
+    }
+    let entry = entry(&root, &canonical).ok()??;
+    (!entry.directory).then(|| entry.path.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 /// 校验单段名称：去首尾空白后不得为空、`.`、`..`、隐藏项或 `node_modules`，

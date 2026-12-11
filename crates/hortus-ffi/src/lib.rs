@@ -92,6 +92,52 @@ pub fn syntax_language_for_path(path: String) -> Option<String> {
     hortus_vault::syntax_language(&path).map(str::to_owned)
 }
 
+#[uniffi::export]
+pub fn standalone_file_kind_for_path(path: String) -> Option<FileKind> {
+    hortus_vault::standalone_file_kind(path).map(Into::into)
+}
+
+#[uniffi::export]
+pub fn standalone_syntax_language_for_path(path: String) -> Option<String> {
+    hortus_vault::standalone_syntax_language(path).map(str::to_owned)
+}
+
+#[uniffi::export]
+pub fn resolve_vault_relative_path(vault: String, file_path: String) -> Option<String> {
+    hortus_vault::resolve_vault_relative_path(vault, file_path)
+}
+
+#[derive(uniffi::Object)]
+pub struct StandaloneFileWatchHandle {
+    watcher: hortus_vault::StandaloneFileWatcher,
+}
+
+#[uniffi::export]
+impl StandaloneFileWatchHandle {
+    pub fn canonical_path(&self) -> String {
+        self.watcher.canonical_path().to_string_lossy().into_owned()
+    }
+
+    pub fn wait_for_change(&self) -> bool {
+        self.watcher.wait_for_change()
+    }
+
+    pub fn close(&self) {
+        self.watcher.close();
+    }
+}
+
+#[uniffi::export]
+impl WorkspaceCore {
+    pub fn watch_standalone_file(
+        &self,
+        path: String,
+    ) -> Result<Arc<StandaloneFileWatchHandle>, CoreError> {
+        let watcher = hortus_vault::StandaloneFileWatcher::open(path.as_ref())?;
+        Ok(Arc::new(StandaloneFileWatchHandle { watcher }))
+    }
+}
+
 #[derive(uniffi::Record)]
 pub struct TreeEntry {
     pub path: String,

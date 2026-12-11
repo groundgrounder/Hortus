@@ -163,16 +163,21 @@ impl ImageResolver {
             .unwrap_or_default()
     }
 
-    pub fn resolve(&self, root: &Path, note: &Path, target: &str, wiki: bool) -> ImagePath {
+    fn direct_resolution(
+        root: &Path,
+        note: &Path,
+        target: &str,
+        wiki: bool,
+    ) -> (ImagePath, Option<String>) {
         let direct = resolve_direct(root, note, target, wiki);
         if !matches!(
             direct,
             ImagePath::Rejected("image.missing" | "image.unsupported" | "image.not_file")
         ) {
-            return direct;
+            return (direct, None);
         }
         let Some(decoded) = percent_decode(target) else {
-            return direct;
+            return (direct, None);
         };
         let extension = Path::new(&decoded)
             .extension()
@@ -180,17 +185,33 @@ impl ImageResolver {
             .unwrap_or("")
             .to_lowercase();
         if wiki && !image_extension(&extension) {
-            return ImagePath::Rejected(
-                if matches!(extension.as_str(), "" | "md" | "markdown" | "mmd") {
-                    "embed.note"
-                } else {
-                    "embed.file"
-                },
-            );
+            let reason = if matches!(extension.as_str(), "" | "md" | "markdown" | "mmd") {
+                "embed.note"
+            } else {
+                "embed.file"
+            };
+            return (ImagePath::Rejected(reason), None);
         }
-        if direct != ImagePath::Rejected("image.missing") {
+        let fallback = (direct == ImagePath::Rejected("image.missing")).then_some(decoded);
+        (direct, fallback)
+    }
+
+    /// 轻量编辑模式只解析直达路径，不建立目录索引。
+    pub fn resolve_direct_only(
+        &self,
+        root: &Path,
+        note: &Path,
+        target: &str,
+        wiki: bool,
+    ) -> ImagePath {
+        Self::direct_resolution(root, note, target, wiki).0
+    }
+
+    pub fn resolve(&self, root: &Path, note: &Path, target: &str, wiki: bool) -> ImagePath {
+        let (direct, fallback) = Self::direct_resolution(root, note, target, wiki);
+        let Some(decoded) = fallback else {
             return direct;
-        }
+        };
         let Ok(root) = root.canonicalize() else {
             return direct;
         };

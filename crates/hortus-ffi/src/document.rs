@@ -8,11 +8,11 @@ use hortus_vault::{
     FileKind as VaultFileKind, PLAIN_TEXT_MAX_BYTES,
     note::{self, DiskVersion, Format, Recovery, WriteFailure},
 };
-use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
+use std::{fs, io};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum DocumentIssue {
@@ -310,6 +310,7 @@ pub(crate) struct State {
     pub(crate) root: PathBuf,
     pub(crate) relative: String,
     path: PathBuf,
+    standalone: Option<StandaloneDocument>,
     baseline: Option<DiskVersion>,
     format: Format,
     permissions: Option<fs::Permissions>,
@@ -325,13 +326,26 @@ pub(crate) struct State {
     issue: DocumentIssue,
     message: String,
 }
+struct StandaloneDocument {
+    display_path: PathBuf,
+    baseline_path: PathBuf,
+    kind: VaultFileKind,
+}
+
 struct PendingExternal {
     disk: DiskVersion,
     format: Format,
     text: String,
 }
 impl State {
+    pub(crate) fn is_standalone(&self) -> bool {
+        self.standalone.is_some()
+    }
+
     pub(crate) fn file_kind(&self) -> VaultFileKind {
+        if let Some(standalone) = &self.standalone {
+            return standalone.kind;
+        }
         hortus_vault::file_kind(&self.relative).unwrap_or(VaultFileKind::Markdown)
     }
 
@@ -363,6 +377,70 @@ impl State {
         };
         (!writable).then(|| "readonly.no_write_permission".into())
     }
+
+    fn read_current_disk(&mut self) -> Result<Option<DiskVersion>, CoreError> {
+        if let Some(standalone) = &mut self.standalone {
+            let target = match note::resolve_standalone_path(&standalone.display_path) {
+                Ok(target) => target,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let disk = note::read(&target.canonical_path)?;
+            let kind_changed = standalone.kind != target.kind;
+            standalone.kind = target.kind;
+            if self.path != target.canonical_path {
+                self.pending_external = None;
+                self.permissions = fs::metadata(&target.canonical_path)
+                    .ok()
+                    .map(|m| m.permissions());
+                self.relative = target
+                    .canonical_path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                self.root = target.parent_dir;
+                self.path = target.canonical_path;
+            }
+            if kind_changed {
+                self.invalidate_derived();
+            }
+            return Ok(disk);
+        }
+        note::note_path(&self.root, &self.relative)?;
+        if self.file_kind() == VaultFileKind::PlainText
+            && let Ok(meta) = fs::symlink_metadata(&self.path)
+            && meta.is_file()
+            && meta.len() > PLAIN_TEXT_MAX_BYTES
+        {
+            return Err(CoreError::failure("vault.file_too_large"));
+        }
+        Ok(note::read(&self.path)?)
+    }
+
+    fn baseline_matches_path(&self) -> bool {
+        self.standalone
+            .as_ref()
+            .is_none_or(|document| document.baseline_path == self.path)
+    }
+
+    fn can_recreate_standalone(&self) -> bool {
+        let display = &self.standalone.as_ref().unwrap().display_path;
+        let destination = match fs::read_link(display) {
+            Ok(target) => display.parent().unwrap().join(target),
+            Err(_) => display.clone(),
+        };
+        // 对已断链的输入只重建会话原本的目标。
+        let same_target = destination
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .zip(destination.file_name())
+            .is_some_and(|(parent, name)| parent.join(name) == self.path);
+        same_target
+            && fs::symlink_metadata(&self.path)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    }
+
     fn propose(&mut self, disk: DiskVersion) -> DocumentUpdate {
         let (format, text, _) = Format::decode(&disk.bytes);
         self.read_only = Self::read_only_reason(&self.path, Some(&disk));
@@ -422,6 +500,9 @@ impl State {
         let PendingExternal { disk, format, text } = pending;
         self.format = format;
         self.baseline = Some(disk);
+        if let Some(standalone) = &mut self.standalone {
+            standalone.baseline_path.clone_from(&self.path);
+        }
         self.permissions = fs::metadata(&self.path).ok().map(|m| m.permissions());
         self.read_only = Self::read_only_reason(&self.path, self.baseline.as_ref());
         self.document.reset(&text);
@@ -454,6 +535,9 @@ impl State {
     /// 修订号保持不变；新路径内容与基线一致时刷新指纹并退出 Missing，
     /// 避免随后的 `refresh`/`save` 误报 Missing 或 Conflict。
     fn relocate(&mut self, new_relative: &str) -> Result<(), CoreError> {
+        if self.is_standalone() {
+            return Err(CoreError::failure("document.standalone_unsupported"));
+        }
         let absolute = note::note_path(&self.root, new_relative)?;
         // 平台层先完成磁盘重命名再迁移会话；新路径必须已经存在。
         let meta = fs::symlink_metadata(&absolute).map_err(|error| match error.kind() {
@@ -513,8 +597,103 @@ struct SaveSnapshot {
     path: PathBuf,
     root: PathBuf,
     relative: String,
+    standalone: bool,
+    conflict_extension: Option<std::ffi::OsString>,
     recovery: Recovery,
     should_checkpoint: bool,
+}
+
+impl SaveSnapshot {
+    fn write(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        baseline: Option<&DiskVersion>,
+        temporary: &Path,
+    ) -> Result<DiskVersion, WriteFailure> {
+        if self.standalone {
+            note::atomic_replace_standalone(
+                path,
+                bytes,
+                baseline,
+                (!temporary.as_os_str().is_empty()).then_some(temporary),
+                self.permissions.clone(),
+            )
+        } else {
+            note::atomic_replace(
+                path,
+                bytes,
+                baseline,
+                temporary,
+                &self.root,
+                self.permissions.clone(),
+            )
+        }
+    }
+
+    fn write_disk(
+        &self,
+        bytes: &[u8],
+        temporary: &Path,
+        choice: SaveChoice,
+        standalone_disk: Option<&DiskVersion>,
+    ) -> Result<SaveDiskOutcome, CoreError> {
+        if matches!(choice, SaveChoice::ConflictCopy) {
+            let stem = self.path.file_stem().unwrap().to_string_lossy();
+            let extension = self.path.extension().or(self.conflict_extension.as_deref());
+            for index in 1..=10000 {
+                let suffix = if index == 1 {
+                    String::new()
+                } else {
+                    format!(" {index}")
+                };
+                let ext = extension.unwrap_or_default().to_string_lossy();
+                let filename = format!("{stem} (conflict copy){suffix}.{ext}");
+                let path = self.path.with_file_name(filename);
+                match self.write(&path, bytes, None, temporary) {
+                    Ok(_) => {
+                        let copy_path = if self.standalone {
+                            &path
+                        } else {
+                            path.strip_prefix(&self.root).unwrap()
+                        };
+                        return Ok(SaveDiskOutcome::ConflictCopy {
+                            copy_path: copy_path.to_string_lossy().into_owned(),
+                            disk: if self.standalone && standalone_disk.is_none() {
+                                None
+                            } else {
+                                note::read(&self.path)?
+                            },
+                        });
+                    }
+                    Err(WriteFailure::Changed) => continue,
+                    Err(WriteFailure::Missing) => {
+                        return Ok(SaveDiskOutcome::Conflict { missing: true });
+                    }
+                    Err(WriteFailure::Io(error)) => return Err(error.into()),
+                }
+            }
+            return Err(CoreError::failure("document.conflict_copy_exhausted"));
+        }
+
+        let current;
+        let baseline = match choice {
+            SaveChoice::Normal => self.baseline.as_ref(),
+            SaveChoice::KeepMine if self.standalone => standalone_disk,
+            SaveChoice::KeepMine => {
+                current = note::read(&self.path)?;
+                current.as_ref()
+            }
+            SaveChoice::Recreate => None,
+            SaveChoice::ConflictCopy => unreachable!(),
+        };
+        match self.write(&self.path, bytes, baseline, temporary) {
+            Ok(version) => Ok(SaveDiskOutcome::Saved(version)),
+            Err(WriteFailure::Changed) => Ok(SaveDiskOutcome::Conflict { missing: false }),
+            Err(WriteFailure::Missing) => Ok(SaveDiskOutcome::Conflict { missing: true }),
+            Err(WriteFailure::Io(error)) => Err(error.into()),
+        }
+    }
 }
 
 enum SavePrep {
@@ -526,7 +705,7 @@ enum SavePrep {
 enum SaveDiskOutcome {
     Saved(DiskVersion),
     ConflictCopy {
-        copy_relative: String,
+        copy_path: String,
         disk: Option<DiskVersion>,
     },
     Conflict {
@@ -561,8 +740,47 @@ impl WorkspaceCore {
             return Err(CoreError::failure("vault.file_too_large"));
         }
         let recovery = Recovery::new(&store.directories.cache, &root, &path);
+        DocumentSession::open(root, path, absolute, recovery, None)
+    }
+
+    pub fn open_standalone_document(
+        &self,
+        path: String,
+    ) -> Result<Arc<DocumentSession>, CoreError> {
+        let target = note::resolve_standalone_path(Path::new(&path))?;
+        let cache = self.store.lock().unwrap().directories.cache.clone();
+        let recovery = Recovery::standalone(&cache, &target.display_path);
+        let relative = target
+            .canonical_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let standalone = StandaloneDocument {
+            display_path: target.display_path,
+            baseline_path: target.canonical_path.clone(),
+            kind: target.kind,
+        };
+        DocumentSession::open(
+            target.parent_dir,
+            relative,
+            target.canonical_path,
+            recovery,
+            Some(standalone),
+        )
+    }
+}
+
+impl DocumentSession {
+    fn open(
+        root: PathBuf,
+        relative: String,
+        path: PathBuf,
+        recovery: Recovery,
+        standalone: Option<StandaloneDocument>,
+    ) -> Result<Arc<Self>, CoreError> {
         let recovered = recovery.load_note()?;
-        let baseline = note::read(&absolute)?;
+        let baseline = note::read(&path)?;
         if baseline.is_none() && recovered.is_none() {
             return Err(CoreError::failure("document.missing"));
         }
@@ -572,7 +790,7 @@ impl WorkspaceCore {
                 .map(|b| b.bytes.as_slice())
                 .unwrap_or_default(),
         );
-        let read_only = State::read_only_reason(&absolute, baseline.as_ref());
+        let read_only = State::read_only_reason(&path, baseline.as_ref());
         let pending_recovery = recovered.filter(|(saved, _)| saved != &text || baseline.is_none());
         if pending_recovery.is_none() {
             recovery.clear()?;
@@ -582,15 +800,16 @@ impl WorkspaceCore {
         } else {
             DocumentIssue::None
         };
-        Ok(Arc::new(DocumentSession {
+        Ok(Arc::new(Self {
             state: Mutex::new(State {
                 document: Document::new(&text),
                 root,
-                relative: path,
-                path: absolute.clone(),
+                relative,
+                permissions: fs::metadata(&path).ok().map(|m| m.permissions()),
+                path,
+                standalone,
                 baseline,
                 format,
-                permissions: fs::metadata(absolute).ok().map(|m| m.permissions()),
                 recovery,
                 pending_recovery,
                 recovery_revision: None,
@@ -652,7 +871,7 @@ impl DocumentSession {
                 text: state.document.text()?,
                 format: state.format.clone(),
                 revision: state.document.revision(),
-                recovery: state.recovery.for_note(&state.relative),
+                recovery: state.recovery.clone(),
             }))
         } else {
             Ok(None)
@@ -709,7 +928,14 @@ impl DocumentSession {
                 path: state.path.clone(),
                 root: state.root.clone(),
                 relative: state.relative.clone(),
-                recovery: state.recovery.for_note(&state.relative),
+                standalone: state.is_standalone(),
+                conflict_extension: state.standalone.as_ref().and_then(|target| {
+                    target
+                        .display_path
+                        .extension()
+                        .map(std::ffi::OsStr::to_os_string)
+                }),
+                recovery: state.recovery.clone(),
                 should_checkpoint: state.pending_recovery.is_none()
                     && (state.dirty
                         || matches!(
@@ -720,7 +946,7 @@ impl DocumentSession {
         })();
 
         let result: Result<DocumentUpdate, CoreError> = (|| {
-            let snap = match prep_result? {
+            let mut snap = match prep_result? {
                 SavePrep::Early(update) => return Ok(update),
                 SavePrep::ConflictCheckpoint(ckpt) => {
                     if let Some(ckpt) = ckpt {
@@ -739,9 +965,10 @@ impl DocumentSession {
             // 恢复稿只是主文件保存失败时的降级保障；缓存故障不应阻止可写的笔记先落盘。
             let checkpoint_written = snap.should_checkpoint
                 && snap.recovery.write_note(&snap.text, &snap.format).is_ok();
-            let _ = note::note_path(&snap.root, &snap.relative)?;
+            if !snap.standalone {
+                note::note_path(&snap.root, &snap.relative)?;
+            }
             let bytes = snap.format.encode(&snap.text);
-            let temp = temporary.to_path_buf();
 
             #[cfg(test)]
             if let Some(hook) = self
@@ -753,83 +980,40 @@ impl DocumentSession {
                 hook();
             }
 
-            let disk_outcome: Result<SaveDiskOutcome, CoreError> =
-                if matches!(choice, SaveChoice::ConflictCopy) {
-                    let stem = snap.path.file_stem().unwrap().to_string_lossy();
-                    let ext = snap.path.extension().unwrap_or_default().to_string_lossy();
-                    let mut found = None;
-                    for index in 1..=10000 {
-                        let suffix = if index == 1 {
-                            String::new()
-                        } else {
-                            format!(" {index}")
-                        };
-                        let filename = format!("{stem} (conflict copy){suffix}.{ext}");
-                        let path = snap.path.with_file_name(filename);
-                        match note::atomic_replace(
-                            &path,
-                            &bytes,
-                            None,
-                            &temp,
-                            &snap.root,
-                            snap.permissions.clone(),
-                        ) {
-                            Ok(_) => {
-                                let copy_relative = path
-                                    .strip_prefix(&snap.root)
-                                    .unwrap()
-                                    .to_string_lossy()
-                                    .into_owned();
-                                let disk = note::read(&snap.path)?;
-                                found = Some(SaveDiskOutcome::ConflictCopy {
-                                    copy_relative,
-                                    disk,
-                                });
-                                break;
-                            }
-                            Err(WriteFailure::Changed) => continue,
-                            Err(WriteFailure::Missing) => {
-                                found = Some(SaveDiskOutcome::Conflict { missing: true });
-                                break;
-                            }
-                            Err(WriteFailure::Io(error)) => return Err(error.into()),
-                        }
-                    }
-                    match found {
-                        Some(outcome) => Ok(outcome),
-                        None => Err(CoreError::failure("document.conflict_copy_exhausted")),
+            let disk_outcome = if snap.standalone {
+                let (disk, must_resolve) = {
+                    let mut state = self.lock_state();
+                    let disk = state.read_current_disk()?;
+                    let must_resolve = match choice {
+                        SaveChoice::Normal => disk.is_none() || !state.baseline_matches_path(),
+                        SaveChoice::KeepMine => disk.is_none(),
+                        SaveChoice::Recreate => disk.is_none() && !state.can_recreate_standalone(),
+                        SaveChoice::ConflictCopy => false,
+                    };
+                    snap.path.clone_from(&state.path);
+                    snap.permissions.clone_from(&state.permissions);
+                    (disk, must_resolve)
+                };
+                if must_resolve {
+                    SaveDiskOutcome::Conflict {
+                        missing: disk.is_none(),
                     }
                 } else {
-                    let baseline = match choice {
-                        SaveChoice::Normal => snap.baseline,
-                        SaveChoice::KeepMine => note::read(&snap.path)?,
-                        SaveChoice::Recreate => None,
-                        SaveChoice::ConflictCopy => unreachable!(),
-                    };
-                    match note::atomic_replace(
-                        &snap.path,
-                        &bytes,
-                        baseline.as_ref(),
-                        &temp,
-                        &snap.root,
-                        snap.permissions,
-                    ) {
-                        Ok(version) => Ok(SaveDiskOutcome::Saved(version)),
-                        Err(WriteFailure::Changed) => {
-                            Ok(SaveDiskOutcome::Conflict { missing: false })
-                        }
-                        Err(WriteFailure::Missing) => {
-                            Ok(SaveDiskOutcome::Conflict { missing: true })
-                        }
-                        Err(WriteFailure::Io(error)) => Err(error.into()),
-                    }
-                };
+                    snap.write_disk(&bytes, temporary, choice, disk.as_ref())?
+                }
+            } else {
+                snap.write_disk(&bytes, temporary, choice, None)?
+            };
 
-            match disk_outcome? {
+            match disk_outcome {
                 SaveDiskOutcome::Saved(version) => {
                     let (update, clear_recovery) = {
                         let mut state = self.lock_state();
                         state.baseline = Some(version);
+                        if let Some(standalone) = &mut state.standalone {
+                            standalone.baseline_path.clone_from(&snap.path);
+                            state.pending_external = None;
+                        }
                         state.issue = DocumentIssue::None;
                         state.message.clear();
                         if state.document.revision() == snap.saved_revision {
@@ -851,10 +1035,7 @@ impl DocumentSession {
                     }
                     Ok(update)
                 }
-                SaveDiskOutcome::ConflictCopy {
-                    copy_relative,
-                    disk,
-                } => {
+                SaveDiskOutcome::ConflictCopy { copy_path, disk } => {
                     let (mut update, clear_recovery) = {
                         let mut state = self.lock_state();
                         if let Some(disk) = disk {
@@ -872,7 +1053,7 @@ impl DocumentSession {
                     if clear_recovery {
                         snap.recovery.clear()?;
                     }
-                    update.copy_path = Some(copy_relative);
+                    update.copy_path = Some(copy_path);
                     Ok(update)
                 }
                 SaveDiskOutcome::Conflict { missing } => {
@@ -965,6 +1146,23 @@ impl DocumentSession {
 impl DocumentSession {
     pub fn file_kind(&self) -> crate::FileKind {
         self.lock_state().file_kind().into()
+    }
+
+    pub fn is_standalone(&self) -> bool {
+        self.lock_state().is_standalone()
+    }
+
+    pub fn canonical_path(&self) -> String {
+        self.lock_state().path.to_string_lossy().into_owned()
+    }
+
+    pub fn parent_dir(&self) -> String {
+        self.lock_state()
+            .path
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
     }
 
     pub fn outline(&self) -> Result<DocumentOutline, CoreError> {
@@ -1088,19 +1286,17 @@ impl DocumentSession {
         self.write_checkpoint_unlocked()
     }
     pub fn refresh(&self) -> Result<DocumentUpdate, CoreError> {
+        let _io = self.is_standalone().then(|| self.lock_io());
         let mut state = self.lock_state();
-        let _ = note::note_path(&state.root, &state.relative)?;
-        if state.file_kind() == VaultFileKind::PlainText
-            && let Ok(meta) = fs::symlink_metadata(&state.path)
-            && meta.is_file()
-            && meta.len() > PLAIN_TEXT_MAX_BYTES
-        {
-            return Err(CoreError::failure("vault.file_too_large"));
-        }
-        let disk = note::read(&state.path)?;
+        let disk = state.read_current_disk()?;
         // 权限独立于正文版本，即使字节未变也要重新派生。
         state.read_only = State::read_only_reason(&state.path, disk.as_ref());
-        if note::same_version(state.baseline.as_ref(), disk.as_ref()) {
+        if state.baseline_matches_path()
+            && note::same_version(state.baseline.as_ref(), disk.as_ref())
+        {
+            if state.is_standalone() {
+                state.pending_external = None;
+            }
             // 回滚把删除的文件按原字节恢复后，干净的标签页必须退出 Missing，
             // 不能停留在“磁盘已删除”的旧状态。
             if disk.is_some()
@@ -1137,21 +1333,19 @@ impl DocumentSession {
         })
     }
     pub fn use_disk(&self) -> Result<DocumentUpdate, CoreError> {
+        let _io = self.is_standalone().then(|| self.lock_io());
         let mut state = self.lock_state();
-        let _ = note::note_path(&state.root, &state.relative)?;
-        if state.file_kind() == VaultFileKind::PlainText
-            && let Ok(meta) = fs::symlink_metadata(&state.path)
-            && meta.is_file()
-            && meta.len() > PLAIN_TEXT_MAX_BYTES
-        {
-            return Err(CoreError::failure("vault.file_too_large"));
+        let disk = state.read_current_disk()?;
+        if state.is_standalone() {
+            state.read_only = State::read_only_reason(&state.path, disk.as_ref());
         }
-        match note::read(&state.path)? {
+        match disk {
             Some(disk) => Ok(state.propose(disk)),
             None => state.conflict(true),
         }
     }
     pub fn accept_external(&self, revision: u64) -> Result<DocumentUpdate, CoreError> {
+        let _io = self.is_standalone().then(|| self.lock_io());
         let mut state = self.lock_state();
         if state.document.revision() != revision {
             return state.conflict(false);
@@ -1162,6 +1356,7 @@ impl DocumentSession {
         }
     }
     pub fn recover(&self, restore: bool) -> Result<DocumentUpdate, CoreError> {
+        let _io = self.is_standalone().then(|| self.lock_io());
         let mut state = self.lock_state();
         if restore {
             if state.read_only.is_some() {
@@ -1252,6 +1447,9 @@ mod tests {
         let fresh =
             pack_full_reading_model(&Document::new(&text).reading(false).unwrap(), revision);
         for method in [
+            "is_standalone",
+            "canonical_path",
+            "parent_dir",
             "initial",
             "snapshot",
             "outline",
@@ -1275,6 +1473,15 @@ mod tests {
         ] {
             poison(&session);
             match method {
+                "is_standalone" => assert!(!session.is_standalone()),
+                "canonical_path" => assert_eq!(
+                    PathBuf::from(session.canonical_path()),
+                    f.root.join("n.md").canonicalize().unwrap()
+                ),
+                "parent_dir" => assert_eq!(
+                    PathBuf::from(session.parent_dir()),
+                    f.root.canonicalize().unwrap()
+                ),
                 "initial" => {
                     session.initial().unwrap();
                 }

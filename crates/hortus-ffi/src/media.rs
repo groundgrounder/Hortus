@@ -60,6 +60,7 @@ pub(crate) fn blocks(
     root: &std::path::Path,
     note: &std::path::Path,
     resolver: &media::ImageResolver,
+    standalone: bool,
     width: f64,
     size: f64,
 ) -> Result<Vec<MediaBlock>, CoreError> {
@@ -168,7 +169,12 @@ pub(crate) fn blocks(
                     wire.image_alt.clone_from(&image.alt);
                     wire.image_wiki = image.wiki;
                     wire.image_width = image.width;
-                    match resolver.resolve(root, note, &image.target, image.wiki) {
+                    let path = if standalone {
+                        resolver.resolve_direct_only(root, note, &image.target, image.wiki)
+                    } else {
+                        resolver.resolve(root, note, &image.target, image.wiki)
+                    };
+                    match path {
                         media::ImagePath::Local(path) => {
                             wire.image_path = path.to_string_lossy().into()
                         }
@@ -206,6 +212,7 @@ impl DocumentSession {
                 &state.root,
                 std::path::Path::new(&state.relative),
                 &state.image_resolver,
+                state.is_standalone(),
                 width,
                 size,
             )
