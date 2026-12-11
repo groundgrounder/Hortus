@@ -211,23 +211,23 @@ Measured on the original [CC0 demo folder](fixtures/demo-vault/README.md); each 
 
 ## Install
 
-All `v1.2.1` packages and native SHA-256 digests are published on [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
+All `v1.2.2` packages and native SHA-256 digests are published on [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
 
-| Platform | Requirements | Packages (`v1.2.1`) |
+| Platform | Requirements | Packages (`v1.2.2`) |
 | --- | --- | --- |
-| **macOS** | macOS 26.0+, Apple Silicon | [`Hortus-1.2.1-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.2.1-arm64.tar.gz`][dl-mac-cli] |
-| **Linux** | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.2.1_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.2.1-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.2.1-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.2.1-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **Android** | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.2.1-android-arm64.apk`][dl-android] |
-| **iOS** | iOS or iPadOS 18.0+, `arm64` | [`Hortus-1.2.1-ios-arm64-unsigned.ipa`][dl-ios] |
+| **macOS** | macOS 26.0+, Apple Silicon | [`Hortus-1.2.2-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.2.2-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.2.2_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.2.2-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.2.2-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.2.2-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.2.2-android-arm64.apk`][dl-android] |
+| **iOS** | iOS or iPadOS 18.0+, `arm64` | [`Hortus-1.2.2-ios-arm64-unsigned.ipa`][dl-ios] |
 
-[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/Hortus-1.2.1-arm64.dmg
-[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-cli-1.2.1-arm64.tar.gz
-[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-linux_1.2.1_amd64.deb
-[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-linux-1.2.1-1.x86_64.rpm
-[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-linux-1.2.1-x86_64-linux.tar.gz
-[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/hortus-cli-1.2.1-x86_64-linux.tar.gz
-[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/Hortus-1.2.1-android-arm64.apk
-[dl-ios]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.1/Hortus-1.2.1-ios-arm64-unsigned.ipa
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/Hortus-1.2.2-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-cli-1.2.2-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-linux_1.2.2_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-linux-1.2.2-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-linux-1.2.2-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-cli-1.2.2-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/Hortus-1.2.2-android-arm64.apk
+[dl-ios]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/Hortus-1.2.2-ios-arm64-unsigned.ipa
 
 ### macOS
 

@@ -747,7 +747,7 @@
         }
       }
     } catch (_) {
-      // Offline or API rate-limited: keep valid static v1.2.1 / releases/latest links silently.
+      // Offline or API rate-limited: keep valid static v1.2.2 / releases/latest links silently.
     } finally {
       clearTimeout(timeoutId);
     }
