@@ -53,6 +53,7 @@ final class ApplicationWorkspace {
     var defaultVisible: [String: Bool] = ["left": true, "right": true, "bottom": false]
     var latestSize: [Region: CGFloat] = [.left: 260, .right: 250, .bottom: 230]
     @ObservationIgnored var core: WorkspaceCore?
+    /// 主窗展示请求发出后即视为存活，直到关窗。
     @ObservationIgnored var mainWindowPresented = false
     @ObservationIgnored var showMainWindow: (() -> Void)?
     @ObservationIgnored var showWindow: ((String) -> Void)?
@@ -102,7 +103,7 @@ final class ApplicationWorkspace {
             .sorted { $0.lastUsed > $1.lastUsed }
     }
     var hasLiveFolderWindow: Bool {
-        records.contains { !$0.closing && ($0.window != nil || $0.workspace.root != nil) }
+        mainWindowPresented || records.contains { !$0.closing && ($0.window != nil || $0.workspace.root != nil) }
     }
     var hasAnyOpenWindow: Bool {
         hasLiveFolderWindow || !standaloneRecords.isEmpty
@@ -714,13 +715,14 @@ final class ApplicationWorkspace {
             remember(record)
             await detach(record.workspace)
             record.window?.delegate = record.delegate?.forwarding
+            // close() 可以同步触发 AppKit 的最后一个窗口退出判定。
+            if record === initial { mainWindowPresented = false }
             record.window?.close()
             record.delegate = nil; record.focusGuard = nil
             if records.count == 1 {
                 // 仍有轻量窗存活时保留初始占位记录，避免 `initial` 越界。
                 record.window = nil
                 record.closing = false
-                mainWindowPresented = false
                 if let standalone = standaloneRecords.first {
                     activateStandalone(standalone)
                 }

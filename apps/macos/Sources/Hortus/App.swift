@@ -905,7 +905,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !(application?.hasAnyOpenWindow ?? false)
+    }
 
     func inspectWhenReady() {
         guard inspectionDeadline != nil, !inspectionStarted else { return }

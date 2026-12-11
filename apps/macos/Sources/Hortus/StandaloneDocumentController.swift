@@ -624,9 +624,10 @@ final class StandaloneDocumentController: Identifiable {
             return false
         }
         if let relativePath {
+            let target = application.owner(of: relativePath, from: folderRecord.workspace) ?? folderRecord
+            target.workspace.openNote(relativePath)
+            application.activate(target)
             await application.closeStandaloneAfterPromotion(self)
-            folderRecord.workspace.openNote(relativePath)
-            application.activate(folderRecord)
         } else {
             // 隐藏文件 / 超限 / 符号链接不在文件夹可见树内：保留轻量窗，确保关闭闸门完全解除不锁死编辑。
             closing = false

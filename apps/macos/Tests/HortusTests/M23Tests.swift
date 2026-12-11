@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import HortusApple
 import HortusCore
+import SwiftUI
 import Testing
 import UniformTypeIdentifiers
 @testable import Hortus
@@ -10,7 +11,12 @@ import UniformTypeIdentifiers
 struct M23Tests {
     final class CloseSpyWindow: NSWindow {
         var performCloseCount = 0
+        var didClose: (() -> Void)?
         override func performClose(_ sender: Any?) { performCloseCount += 1 }
+        override func close() {
+            super.close()
+            didClose?()
+        }
     }
 
     private func makeWindow() -> CloseSpyWindow {
@@ -771,6 +777,73 @@ struct M23Tests {
         let savedHidden = try String(contentsOf: hiddenFile, encoding: .utf8)
         #expect(savedHidden.contains("First hidden edit."))
         #expect(savedHidden.contains("Second hidden edit."))
+
+        await fixture.shutdown(application)
+    }
+
+    @Test func coldStandalonePromotionKeepsApplicationAliveUntilAllWindowsClose() async throws {
+        let sender = NSApplication.shared
+        let fixture = try M23Fixture()
+        defer { fixture.cleanup() }
+        let note = try fixture.writeFile("project/readme.md", "# Readme\n")
+        let otherNote = try fixture.writeFile("elsewhere/other.md", "# Other\n")
+        let application = try await fixture.makeApplication()
+        let delegate = AppDelegate()
+        delegate.application = application
+
+        await application.openExternalURLs([note])
+        let controller = try #require(application.standaloneRecords.first)
+        let standaloneWindow = makeWindow()
+        application.registerStandalone(standaloneWindow, controller: controller)
+        let folderRecord = application.initial
+        #expect(application.standaloneRecords.count == 1)
+        #expect(folderRecord.window == nil)
+        #expect(!application.mainWindowPresented)
+
+        var mainWindowRequests = 0
+        application.showMainWindow = { mainWindowRequests += 1 }
+        var closeCount = 0
+        standaloneWindow.didClose = {
+            closeCount += 1
+            #expect(!standaloneWindow.isVisible)
+            #expect(application.standaloneRecords.isEmpty)
+            #expect(mainWindowRequests == 1)
+            #expect(folderRecord.window == nil)
+            #expect(folderRecord.workspace.selected == "readme.md")
+            #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(sender))
+        }
+        #expect(await controller.openContainingFolder())
+        standaloneWindow.didClose = nil
+        #expect(closeCount == 1)
+
+        let folderWindow = makeWindow()
+        application.register(folderWindow, record: folderRecord)
+        try await settle { folderRecord.workspace.current?.document != nil }
+        #expect(folderRecord.workspace.current?.document != nil)
+        #expect(folderRecord.workspace.selected == "readme.md")
+
+        // 先关闭主窗，再关闭最后一个轻量窗；测试宿主继续运行以便检查退出判定。
+        await application.openExternalURLs([otherNote])
+        let otherController = try #require(application.standaloneRecords.first)
+        let otherWindow = makeWindow()
+        application.registerStandalone(otherWindow, controller: otherController)
+        application.requestClose(folderRecord)
+        try await settle { folderRecord.window == nil }
+        #expect(folderRecord.window == nil)
+        #expect(!application.mainWindowPresented)
+        application.requestCloseStandalone(otherController, terminateIfLast: false)
+        try await settle { otherController.window == nil }
+        #expect(otherController.window == nil)
+        #expect(delegate.applicationShouldTerminateAfterLastWindowClosed(sender))
+
+        // Dock 请求展示空主窗时也有窗口意图，哪怕根路径和窗口尚未赋值。
+        var reopenRequests = 0
+        delegate.presentInitialWindow = { reopenRequests += 1 }
+        #expect(delegate.applicationShouldHandleReopen(sender, hasVisibleWindows: false))
+        #expect(reopenRequests == 1)
+        #expect(folderRecord.window == nil)
+        #expect(folderRecord.workspace.root == nil)
+        #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(sender))
 
         await fixture.shutdown(application)
     }
