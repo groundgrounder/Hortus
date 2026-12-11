@@ -507,6 +507,52 @@ struct M22Tests {
         ))
         #expect(convergedCompact.aligned == nil)
         #expect(convergedCompact.compact == 152)
+
+        // 4. macOS 26 的 NSToolbarItemViewer 左右各包 4 pt 对称系统内边距（容器比内容宽 8 pt）时必须正常收敛，
+        // 而容器冻结宽留白或非对称偏斜仍被严格拦截
+        let macos26Aligned = try #require(ToolbarGeometry.computeValidatedOrigin(
+            leftShown: true,
+            tabsContainerFrame: CGRect(x: 268, y: 0, width: 1184, height: 52),
+            tabsContentFrame: CGRect(x: 272, y: 10, width: 1176, height: 33),
+            alignmentContainerFrame: CGRect(x: 208, y: 0, width: 68, height: 52),
+            alignmentContentFrame: CGRect(x: 212, y: 25, width: 60, height: 1),
+            leadingAnchorMaxX: 184
+        ))
+        #expect(macos26Aligned.aligned == 212)
+        #expect(macos26Aligned.compact == nil)
+
+        let macos26Compact = try #require(ToolbarGeometry.computeValidatedOrigin(
+            leftShown: false,
+            tabsContainerFrame: CGRect(x: 148, y: 0, width: 1448, height: 52),
+            tabsContentFrame: CGRect(x: 152, y: 10, width: 1440, height: 33),
+            alignmentContainerFrame: nil,
+            alignmentContentFrame: nil,
+            leadingAnchorMaxX: 136
+        ))
+        #expect(macos26Compact.aligned == nil)
+        #expect(macos26Compact.compact == 152)
+
+        // 容器停留在旧宽（1176）而内容已缩窄（786）-> 超出系统内边距上限，必须拒绝
+        let frozenWideContainer = ToolbarGeometry.computeValidatedOrigin(
+            leftShown: true,
+            tabsContainerFrame: CGRect(x: 272, y: 0, width: 1176, height: 52),
+            tabsContentFrame: CGRect(x: 467, y: 10, width: 786, height: 33),
+            alignmentContainerFrame: CGRect(x: 212, y: 0, width: 60, height: 52),
+            alignmentContentFrame: CGRect(x: 212, y: 25, width: 60, height: 1),
+            leadingAnchorMaxX: 184
+        )
+        #expect(frozenWideContainer == nil)
+
+        // 非对称偏斜（左 0 pt、右 8 pt）-> 必须拒绝
+        let asymmetricContainer = ToolbarGeometry.computeValidatedOrigin(
+            leftShown: true,
+            tabsContainerFrame: CGRect(x: 272, y: 0, width: 794, height: 52),
+            tabsContentFrame: CGRect(x: 272, y: 10, width: 786, height: 33),
+            alignmentContainerFrame: CGRect(x: 212, y: 0, width: 60, height: 52),
+            alignmentContentFrame: CGRect(x: 212, y: 25, width: 60, height: 1),
+            leadingAnchorMaxX: 184
+        )
+        #expect(asymmetricContainer == nil)
     }
 
     @Test func toolbarProbeResizeObserverLifecycleCleansUpWithoutLeak() throws {
@@ -598,10 +644,10 @@ struct M22Tests {
         let initial = try tabsMetrics()
         let baselineOrigin = geometry.alignedOrigin
         let baselineClearance = geometry.trailingClearance
-        #expect(abs(initial.viewerFrame.width - initial.itemFrame.width) <= 1.0)
-        #expect(abs(initial.viewerFrame.width - initial.expectedWidth) <= 1.0)
-        #expect(abs(initial.itemLocalMinX) <= 1.0)
-        #expect(abs(initial.viewerFrame.minX - 272) <= 1.0)
+        #expect(ToolbarGeometry.isContentConvergedInContainer(containerFrame: initial.viewerFrame, contentFrame: initial.itemFrame))
+        #expect(abs(initial.itemFrame.width - initial.expectedWidth) <= 1.0)
+        #expect(initial.itemLocalMinX >= -1.0)
+        #expect(abs(initial.itemFrame.minX - 272) <= 1.0)
 
         // 循环往返：1320 -> 1710 -> 1200 -> 1320 -> 900 -> 1710（全过程不增删任何工具栏项）
         for width: CGFloat in [1710, 1200, 1320, 900, 1710] {
@@ -610,10 +656,13 @@ struct M22Tests {
             window.setFrame(frame, display: true)
             try await settle()
             let sample = try tabsMetrics()
-            #expect(abs(sample.viewerFrame.width - sample.itemFrame.width) <= 1.0, "width=\(width) 容器与宿主宽必须一致")
-            #expect(abs(sample.viewerFrame.width - sample.expectedWidth) <= 1.0, "width=\(width) 容器宽必须同步到最新可用宽")
-            #expect(abs(sample.itemLocalMinX) <= 1.0, "width=\(width) 宿主视图不得相对容器溢出偏移")
-            #expect(abs(sample.viewerFrame.minX - 272) <= 1.0, "width=\(width) 标签条左沿不得漂移")
+            #expect(
+                ToolbarGeometry.isContentConvergedInContainer(containerFrame: sample.viewerFrame, contentFrame: sample.itemFrame),
+                "width=\(width) 容器与宿主必须对称收敛且无冻结/溢出"
+            )
+            #expect(abs(sample.itemFrame.width - sample.expectedWidth) <= 1.0, "width=\(width) 宿主宽必须同步到最新可用宽")
+            #expect(sample.itemLocalMinX >= -1.0, "width=\(width) 宿主视图不得相对容器左溢出")
+            #expect(abs(sample.itemFrame.minX - 272) <= 1.0, "width=\(width) 标签条左沿不得漂移")
             #expect(abs(geometry.alignedOrigin - baselineOrigin) <= 1.0, "width=\(width) alignedOrigin 零漂移")
             #expect(abs(geometry.trailingClearance - baselineClearance) <= 1.0, "width=\(width) trailingClearance 零漂移")
         }
@@ -625,8 +674,9 @@ struct M22Tests {
         let alignmentView = try #require(alignmentItem.view)
         #expect(alignmentView.frame.width >= ToolbarGeometry.minimumAlignmentSpacerWidth)
         let narrowLeftSample = try tabsMetrics()
-        #expect(abs(narrowLeftSample.viewerFrame.width - narrowLeftSample.itemFrame.width) <= 1.0)
-        #expect(narrowLeftSample.viewerFrame.maxX <= window.frame.width - state.rightWidth - ChromeMetrics.topbarHorizontalInset + 1.0)
+        #expect(ToolbarGeometry.isContentConvergedInContainer(containerFrame: narrowLeftSample.viewerFrame, contentFrame: narrowLeftSample.itemFrame))
+        #expect(abs(narrowLeftSample.itemFrame.width - narrowLeftSample.expectedWidth) <= 1.0)
+        #expect(narrowLeftSample.itemFrame.maxX <= window.frame.width - state.rightWidth - ChromeMetrics.topbarHorizontalInset + 1.0)
         #expect(abs(geometry.alignedOrigin - baselineOrigin) <= 1.0)
     }
 }

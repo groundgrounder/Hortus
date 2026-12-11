@@ -9,6 +9,9 @@ final class ToolbarGeometry {
     /// AppKit `NSToolbarItemViewer` 的最小容器宽度（macOS 27 实测 36 pt）；
     /// 让 `editor-alignment` 始终不低于该非零宽度，既消除零宽约束告警，也让极窄左侧栏下的右边界精确对齐。
     nonisolated static let minimumAlignmentSpacerWidth: CGFloat = 36
+    /// AppKit `NSToolbarItemViewer` 在不同 macOS 版本上可能包裹对称水平系统内边距
+    /// （macOS 27 实测 0 pt，macOS 26 实测左右各 4 pt / 合计 8 pt）。
+    nonisolated static let maxContainerHorizontalPadding: CGFloat = 16
     /// 首次实测提交前的保守安全起点，避免冷启动时双侧栏收起导致标签条占满整窗而触发工具栏溢出折叠。
     static let defaultAlignedOrigin: CGFloat = 216
     static let defaultCompactOrigin: CGFloat = 152
@@ -64,7 +67,25 @@ final class ToolbarGeometry {
         return clearance
     }
 
-    /// 基于真实 `NSToolbarItemViewer` 容器坐标校验并计算对齐起点；当宿主视图相对容器溢出或尚未收敛时返回 `nil` 拒绝写入。
+    /// 校验宿主视图是否对称落在 `NSToolbarItemViewer` 容器内部且未溢出：
+    /// 兼容 macOS 26 的 4+4 pt 与 macOS 27 的 0 pt 系统水平内边距，同时拦截容器冻结导致的负偏移溢出或超额留白。
+    nonisolated static func isContentConvergedInContainer(
+        containerFrame: CGRect,
+        contentFrame: CGRect,
+        tolerance: CGFloat = 1.0
+    ) -> Bool {
+        guard containerFrame.width > 0, contentFrame.width > 0 else { return false }
+        let leadingInset = contentFrame.minX - containerFrame.minX
+        let trailingInset = containerFrame.maxX - contentFrame.maxX
+        let totalPadding = containerFrame.width - contentFrame.width
+        return leadingInset >= -tolerance
+            && trailingInset >= -tolerance
+            && totalPadding >= -tolerance
+            && totalPadding <= maxContainerHorizontalPadding + tolerance
+            && abs(leadingInset - trailingInset) <= tolerance
+    }
+
+    /// 基于真实 `NSToolbarItemViewer` 容器与内容坐标校验并计算对齐起点；当宿主视图相对容器溢出或尚未收敛时返回 `nil` 拒绝写入。
     nonisolated static func computeValidatedOrigin(
         leftShown: Bool,
         tabsContainerFrame: CGRect,
@@ -74,11 +95,12 @@ final class ToolbarGeometry {
         leadingAnchorMaxX: CGFloat?,
         tolerance: CGFloat = 1.0
     ) -> ValidatedOrigin? {
-        guard tabsContainerFrame.width > 0,
-              tabsContentFrame.width > 0,
-              tabsContainerFrame.minX > 0,
-              abs(tabsContainerFrame.width - tabsContentFrame.width) <= tolerance,
-              abs(tabsContentFrame.minX - tabsContainerFrame.minX) <= tolerance else {
+        guard tabsContainerFrame.minX > 0,
+              isContentConvergedInContainer(
+                  containerFrame: tabsContainerFrame,
+                  contentFrame: tabsContentFrame,
+                  tolerance: tolerance
+              ) else {
             return nil
         }
         if leftShown {
@@ -91,7 +113,7 @@ final class ToolbarGeometry {
                   alignmentContent.maxX <= alignmentContainer.maxX + tolerance else {
                 return nil
             }
-            let origin = tabsContainerFrame.minX - alignmentContainer.width
+            let origin = tabsContentFrame.minX - alignmentContent.width
             guard origin > 0 else { return nil }
             if let anchorMaxX = leadingAnchorMaxX, origin < anchorMaxX - tolerance {
                 return nil
@@ -99,7 +121,7 @@ final class ToolbarGeometry {
             return ValidatedOrigin(aligned: origin, compact: nil)
         } else {
             guard alignmentContainerFrame == nil else { return nil }
-            let origin = tabsContainerFrame.minX
+            let origin = tabsContentFrame.minX
             guard origin > 0 else { return nil }
             if let anchorMaxX = leadingAnchorMaxX, origin < anchorMaxX - tolerance {
                 return nil
@@ -164,17 +186,23 @@ final class ToolbarGeometry {
             guard targetWidth > 0 else { continue }
             let clippedToOverflow = itemView.window == nil
             let isAlignment = identifier == "editor-alignment"
-            let widthMismatch: Bool
-            if isAlignment && targetWidth < minimumAlignmentSpacerWidth {
-                widthMismatch = container.frame.width < targetWidth - 0.5
-                    || abs(itemView.frame.width - targetWidth) > 0.5
+            let contentWidthMismatch = abs(itemView.frame.width - targetWidth) > 0.5
+                || (expectedWidth > 0 && abs(itemView.frame.width - expectedWidth) > 0.5)
+            let containerMismatch: Bool
+            if container === itemView {
+                containerMismatch = false
+            } else if isAlignment && targetWidth < minimumAlignmentSpacerWidth {
+                containerMismatch = container.bounds.width < itemView.frame.width - 0.5
+                    || itemView.frame.minX < -0.5
+                    || itemView.frame.maxX > container.bounds.maxX + 0.5
             } else {
-                widthMismatch = abs(container.frame.width - targetWidth) > 0.5
-                    || abs(itemView.frame.width - targetWidth) > 0.5
-                    || (expectedWidth > 0 && abs(container.frame.width - expectedWidth) > 0.5)
+                containerMismatch = !isContentConvergedInContainer(
+                    containerFrame: container.bounds,
+                    contentFrame: itemView.frame,
+                    tolerance: 0.5
+                )
             }
-            let originMismatch = isAlignment ? itemView.frame.minX < -0.5 : abs(itemView.frame.minX) > 0.5
-            guard clippedToOverflow || widthMismatch || originMismatch else { continue }
+            guard clippedToOverflow || contentWidthMismatch || containerMismatch else { continue }
 
             synchronized = true
             if clippedToOverflow { needsThemeToolbarPass = true }
@@ -431,7 +459,12 @@ struct ToolbarProbe: NSViewRepresentable {
                abs(toolbarRoot.frame.width - window.frame.width) > 1.0 {
                 needsFollowUp = true
             }
-            if expectedTabsWidth > 0, abs(tabsContainerFrame.width - expectedTabsWidth) > 1.0 {
+            if expectedTabsWidth > 0,
+               abs(tabsContentFrame.width - expectedTabsWidth) > 1.0
+                   || !ToolbarGeometry.isContentConvergedInContainer(
+                       containerFrame: tabsContainerFrame,
+                       contentFrame: tabsContentFrame
+                   ) {
                 needsFollowUp = true
             }
 
@@ -440,7 +473,7 @@ struct ToolbarProbe: NSViewRepresentable {
             let alignmentContainerFrame = alignmentContainer.flatMap { Self.rectInWindow($0, targetWindow: window) }
             let alignmentContentFrame = alignmentView.flatMap { Self.rectInWindow($0, targetWindow: window) }
             if leftShown, expectedAlignmentWidth > 0,
-               let actualAlignmentWidth = alignmentContainerFrame?.width,
+               let actualAlignmentWidth = alignmentContentFrame?.width,
                abs(actualAlignmentWidth - expectedAlignmentWidth) > 1.0 {
                 needsFollowUp = true
             }
