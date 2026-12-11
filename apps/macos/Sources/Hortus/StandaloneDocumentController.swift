@@ -152,7 +152,7 @@ final class StandaloneDocumentController: Identifiable {
     // MARK: - 文档绑定与原生窗口属性同步
 
     private func bindDocument() {
-        document.onStateChange = { [weak self] in
+        document.onMetadataChange = { [weak self] in
             guard let self else { return }
             self.syncMetadataFromDocument()
             self.syncWindowProperties()

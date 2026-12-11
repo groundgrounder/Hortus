@@ -84,6 +84,8 @@ final class NoteDocument {
     @ObservationIgnored var onReload: ((String) -> Void)?
     @ObservationIgnored var onClosing: (() -> Void)?
     @ObservationIgnored var onStateChange: (() -> Void)?
+    /// 轻量窗的路径、文件类别和保存状态同步独立于正文视图的状态回调。
+    @ObservationIgnored var onMetadataChange: (() -> Void)?
     @ObservationIgnored var onDiagramAvailabilityChange: (() -> Void)?
     @ObservationIgnored var onSaved: (() -> Void)?
     @ObservationIgnored var onOutlineReady: (() -> Void)?
@@ -261,9 +263,11 @@ final class NoteDocument {
                                 parentDir: io.session.parentDir())
     }
     private func applyStandaloneMetadata(kind: FileKind, canonicalPath: String, parentDir: String) {
-        if fileKind != kind { fileKind = kind }
-        if self.canonicalPath != canonicalPath { self.canonicalPath = canonicalPath }
-        if self.parentDir != parentDir { self.parentDir = parentDir }
+        guard fileKind != kind || self.canonicalPath != canonicalPath || self.parentDir != parentDir else { return }
+        fileKind = kind
+        self.canonicalPath = canonicalPath
+        self.parentDir = parentDir
+        onMetadataChange?()
     }
 
     /// 重命名后的路径迁移：正文、未保存状态与恢复稿保留，保存直达新路径。
@@ -323,6 +327,7 @@ final class NoteDocument {
                 issue = update.issue; message = update.message
             }
             onStateChange?()
+            onMetadataChange?()
             return
         }
         if external || update.copyPath != nil {
@@ -367,5 +372,6 @@ final class NoteDocument {
         onReload?(text)
         if let copy = update.copyPath { onCopy?(copy) }
         onStateChange?()
+        onMetadataChange?()
     }
 }

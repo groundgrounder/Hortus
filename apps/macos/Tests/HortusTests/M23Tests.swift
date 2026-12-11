@@ -848,6 +848,116 @@ struct M23Tests {
         await fixture.shutdown(application)
     }
 
+    @Test func mountedStandaloneEditorAndReaderKeepWindowMetadataInSync() async throws {
+        _ = NSApplication.shared
+        let fixture = try M23Fixture()
+        defer { fixture.cleanup() }
+        let source = try fixture.writeFile("first/note.md", "# First\n")
+        let editorRefresh = try fixture.writeFile("second/note.md", "# Editor refresh\n")
+        let editorUseDisk = try fixture.writeFile("third/note.md", "# Editor use disk\n")
+        let readerRefresh = try fixture.writeFile("fourth/note.md", "# Reader refresh\n")
+        let readerUseDisk = try fixture.writeFile("fifth/note.txt", "Reader use disk\n")
+        let link = fixture.directory.appendingPathComponent("alias")
+        let pendingLink = fixture.directory.appendingPathComponent("incoming")
+        let files = FileManager.default
+        try files.createSymbolicLink(at: link, withDestinationURL: source)
+
+        let application = try await fixture.makeApplication()
+        await application.openExternalURLs([link])
+        let controller = try #require(application.standaloneRecords.first)
+        let document = controller.document
+        // 单独验证文档回调，避免监听器先更新控制器而掩盖回归。
+        await controller.stopWatchingAndWait()
+        let window = makeWindow()
+        window.contentView = NSHostingView(rootView: StandaloneWindowRoot(application: application, controller: controller))
+        window.orderFront(nil)
+        defer { window.close() }
+
+        func retarget(to target: URL) throws {
+            try files.createSymbolicLink(at: pendingLink, withDestinationURL: target)
+            guard rename(pendingLink.path, link.path) == 0 else {
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+        }
+
+        func expectMetadata(at target: URL, sourceLocation: SourceLocation = #_sourceLocation) throws {
+            let canonical = try #require(StandalonePathFormatting.realPath(for: target.path), sourceLocation: sourceLocation)
+            #expect(document.canonicalPath == canonical, sourceLocation: sourceLocation)
+            #expect(controller.canonicalPath == canonical, sourceLocation: sourceLocation)
+            #expect(controller.parentDir == URL(fileURLWithPath: canonical).deletingLastPathComponent().path,
+                    sourceLocation: sourceLocation)
+            #expect(window.representedURL == URL(fileURLWithPath: canonical), sourceLocation: sourceLocation)
+        }
+
+        try await settle {
+            controller.window === window && document.viewOwner is NoteText.EditorCoordinator
+                && controller.textView?.window === window && controller.textView?.isEditable == true
+        }
+        let editor = try #require(document.viewOwner as? NoteText.EditorCoordinator)
+        let editorView = try #require(editor.view)
+        #expect(editorView.window === window)
+        try expectMetadata(at: source)
+
+        try retarget(to: editorRefresh)
+        document.refresh()
+        try await settle { document.text == "# Editor refresh\n" }
+        #expect(document.text == "# Editor refresh\n")
+        try expectMetadata(at: editorRefresh)
+
+        // 同一路径权限变化只走状态回调，编辑视图必须能够锁定并恢复。
+        try files.setAttributes([.posixPermissions: 0o444], ofItemAtPath: editorRefresh.path)
+        document.refresh()
+        try await settle { document.readOnlyReason != nil && !editorView.isEditable }
+        #expect(document.readOnlyReason != nil)
+        #expect(!editorView.isEditable)
+        try files.setAttributes([.posixPermissions: 0o644], ofItemAtPath: editorRefresh.path)
+        document.refresh()
+        try await settle { document.readOnlyReason == nil && editorView.isEditable }
+        #expect(document.readOnlyReason == nil)
+        #expect(editorView.isEditable)
+        #expect(document.viewOwner === editor)
+        #expect(document.onStateChange != nil)
+
+        editorView.insertText("Draft ", replacementRange: NSRange(location: 0, length: 0))
+        try await settle(timeoutMs: 500) { window.isDocumentEdited }
+        #expect(document.dirty)
+        #expect(window.isDocumentEdited)
+        try retarget(to: editorUseDisk)
+        await document.useDisk()
+        #expect(document.text == "# Editor use disk\n")
+        try expectMetadata(at: editorUseDisk)
+        #expect(!document.dirty)
+        try await settle { !window.isDocumentEdited }
+        #expect(!window.isDocumentEdited)
+
+        await controller.toggleCurrentView()
+        try await settle {
+            document.viewOwner is ReadingText.Coordinator
+                && controller.textView?.window === window && controller.textView?.isReading == true
+        }
+        let reader = try #require(document.viewOwner as? ReadingText.Coordinator)
+        #expect(reader.view?.window === window)
+        #expect(document.onStateChange == nil)
+        controller.toggleOutline()
+        #expect(controller.outlineVisible)
+
+        try retarget(to: readerRefresh)
+        document.refresh()
+        try await settle { document.text == "# Reader refresh\n" }
+        #expect(document.text == "# Reader refresh\n")
+        try expectMetadata(at: readerRefresh)
+
+        try retarget(to: readerUseDisk)
+        await document.useDisk()
+        #expect(document.text == "Reader use disk\n")
+        try expectMetadata(at: readerUseDisk)
+        #expect(document.viewOwner === reader)
+        #expect(!document.isMarkdown)
+        #expect(!controller.outlineVisible)
+
+        await fixture.shutdown(application)
+    }
+
     // MARK: - 测试夹具
 
     @MainActor
