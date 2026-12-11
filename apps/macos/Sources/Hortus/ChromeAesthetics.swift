@@ -23,6 +23,21 @@ enum ChromeMetrics {
     nonisolated static let controlRadius: CGFloat = 7.0
     /// 侧栏标签条内工具标签与 `+` 按钮统一视觉高度。
     nonisolated static let tabItemHeight: CGFloat = 26.0
+    /// 顶栏单层液态玻璃全胶囊标签高度（Safari 27 紧凑单行规范，28–30 pt）。
+    nonisolated static let topbarTabHeight: CGFloat = 29.0
+    /// 顶栏单标签居中胶囊最小/最大宽度。
+    nonisolated static let topbarSingleTabMinWidth: CGFloat = 180.0
+    nonisolated static let topbarSingleTabMaxWidth: CGFloat = 340.0
+    /// 顶栏多标签单项最小/最大宽度与间距。
+    nonisolated static let topbarMultiTabMinWidth: CGFloat = 104.0
+    nonisolated static let topbarMultiTabMaxWidth: CGFloat = 240.0
+    nonisolated static let topbarTabSpacing: CGFloat = 4.0
+    /// 顶栏标签条相对左右侧栏边缘的水平留白。
+    nonisolated static let topbarHorizontalInset: CGFloat = 12.0
+    /// 侧栏全宽胶囊分段条内边距。
+    nonisolated static let sidebarSegmentedPadding: CGFloat = 2.5
+    /// 侧栏树项与大纲项统一柔和胶囊圆角（适配 26 pt 行高）。
+    nonisolated static let sidebarRowRadius: CGFloat = 13.0
     /// 细描边线宽（增强对比度下略微加粗确保边界清晰）。
     nonisolated static func hairlineBorderWidth(increasedContrast: Bool) -> CGFloat {
         increasedContrast ? 1.0 : 0.5
@@ -110,6 +125,136 @@ enum ChromePalette {
             return Color.white.opacity(increasedContrast ? 0.24 : 0.08)
         }
         return Color.black.opacity(increasedContrast ? 0.22 : 0.065)
+    }
+
+    // MARK: - M22 macOS 27 贴边侧栏、全胶囊分段条与单层顶栏标签色板
+
+    /// 左右贴边贯通侧栏表面底色（与纯白/深炭正文形成柔和干净的层次差）。
+    nonisolated static func nsSidebarSurface(dark: Bool, increasedContrast: Bool) -> NSColor {
+        if dark {
+            return increasedContrast
+                ? NSColor(srgbRed: 0.157, green: 0.169, blue: 0.196, alpha: 1.0)
+                : NSColor(srgbRed: 0.137, green: 0.145, blue: 0.165, alpha: 1.0)
+        }
+        return increasedContrast
+            ? NSColor(srgbRed: 0.933, green: 0.941, blue: 0.961, alpha: 1.0)
+            : NSColor(srgbRed: 0.957, green: 0.961, blue: 0.973, alpha: 1.0)
+    }
+
+    nonisolated static func sidebarSurface(dark: Bool, increasedContrast: Bool) -> Color {
+        Color(nsColor: nsSidebarSurface(dark: dark, increasedContrast: increasedContrast))
+    }
+
+    /// 贴边底部面板表面底色。
+    nonisolated static func nsBottomPanelSurface(dark: Bool, increasedContrast: Bool) -> NSColor {
+        if dark {
+            return increasedContrast
+                ? NSColor(srgbRed: 0.078, green: 0.082, blue: 0.094, alpha: 1.0)
+                : NSColor(srgbRed: 0.090, green: 0.094, blue: 0.106, alpha: 1.0)
+        }
+        return increasedContrast
+            ? NSColor(srgbRed: 0.945, green: 0.949, blue: 0.965, alpha: 1.0)
+            : NSColor(srgbRed: 0.969, green: 0.973, blue: 0.980, alpha: 1.0)
+    }
+
+    nonisolated static func bottomPanelSurface(dark: Bool, increasedContrast: Bool) -> Color {
+        Color(nsColor: nsBottomPanelSurface(dark: dark, increasedContrast: increasedContrast))
+    }
+
+    /// 侧栏、底栏与拆分面板组的 0.5 pt（增强对比度 1.0 pt）主结构分隔线。
+    nonisolated static func nsChromeHairline(dark: Bool, increasedContrast: Bool) -> NSColor {
+        if dark {
+            return NSColor.white.withAlphaComponent(increasedContrast ? 0.32 : 0.12)
+        }
+        return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.28 : 0.11)
+    }
+
+    nonisolated static func chromeHairline(dark: Bool, increasedContrast: Bool) -> Color {
+        Color(nsColor: nsChromeHairline(dark: dark, increasedContrast: increasedContrast))
+    }
+
+    /// 中间正文列顶栏下方的极淡呼吸分隔线。
+    nonisolated static func topbarSeparator(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.24 : 0.08)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.22 : 0.08)
+    }
+
+    /// 侧栏与底栏全胶囊分段器外槽底色。
+    nonisolated static func segmentedTrackFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.12 : 0.068)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.10 : 0.055)
+    }
+
+    /// 侧栏与底栏全胶囊分段器激活项浮起表面底色。
+    nonisolated static func segmentedActiveFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.22 : 0.145)
+        }
+        return Color.white.opacity(increasedContrast ? 1.0 : 0.96)
+    }
+
+    /// 侧栏与底栏全胶囊分段器激活项微描边。
+    nonisolated static func segmentedActiveBorder(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.34 : 0.12)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.28 : 0.08)
+    }
+
+    /// 顶栏激活标签在增强对比度或降级表面下的柔和胶囊填充。
+    nonisolated static func topbarActiveTabFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.19 : 0.115)
+        }
+        return Color.white.opacity(increasedContrast ? 0.98 : 0.92)
+    }
+
+    /// 顶栏激活标签细腻描边（标准态极淡，增强对比度清晰可见）。
+    nonisolated static func topbarActiveTabBorder(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.42 : 0.14)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.34 : 0.10)
+    }
+
+    /// 顶栏非激活标签悬停态柔和胶囊底色。
+    nonisolated static func topbarTabHoverFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.13 : 0.065)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.10 : 0.048)
+    }
+
+    /// 相邻两个非激活顶栏标签间的极淡短竖线颜色。
+    nonisolated static func topbarTabSeparator(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.30 : 0.13)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.26 : 0.12)
+    }
+
+    /// AppKit 列表行（`FileTree`）与 `ChromePalette.rowSelectionFill` 同源的柔和强调色选中填充。
+    nonisolated static func nsRowSelectionFill(dark: Bool, increasedContrast: Bool) -> NSColor {
+        let alpha: CGFloat = increasedContrast ? 0.24 : (dark ? 0.18 : 0.13)
+        return NSColor.controlAccentColor.withAlphaComponent(alpha)
+    }
+
+    /// AppKit 列表行在增强对比度下的选中描边。
+    nonisolated static func nsRowSelectionBorder(dark: Bool, increasedContrast: Bool) -> NSColor {
+        guard increasedContrast else { return .clear }
+        return NSColor.controlAccentColor.withAlphaComponent(dark ? 0.78 : 0.72)
+    }
+
+    /// AppKit 列表行悬停态柔和底色。
+    nonisolated static func nsRowHoverFill(dark: Bool, increasedContrast: Bool) -> NSColor {
+        if dark {
+            return NSColor.white.withAlphaComponent(increasedContrast ? 0.12 : 0.055)
+        }
+        return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.10 : 0.048)
     }
 }
 
