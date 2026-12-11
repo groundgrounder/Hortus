@@ -9,6 +9,7 @@ use crate::core::model::HeadingItem;
 use crate::core::{
     CliOptions, FileKind, NotifyQueue, resolve_standalone_syntax_language, session_file_kind,
 };
+use crate::i18n::{Key, fmt1, localize_core_error, tr};
 use crate::knowledge::clear_box;
 use crate::reading::{PrepareReadingRequest, prepare_reading_note_bg};
 use crate::window::HortusWindow;
@@ -231,9 +232,7 @@ pub fn build_standalone_chrome(
 
     let open_folder_btn = gtk4::Button::builder()
         .icon_name("folder-open-symbolic")
-        .tooltip_text(crate::i18n::tr(
-            crate::i18n::Key::TooltipOpenContainingFolder,
-        ))
+        .tooltip_text(tr(Key::TooltipOpenContainingFolder))
         .action_name("win.open-containing-folder")
         .build();
     open_folder_btn.add_css_class("flat");
@@ -241,7 +240,7 @@ pub fn build_standalone_chrome(
 
     let outline_toggle = gtk4::ToggleButton::builder()
         .icon_name("view-list-symbolic")
-        .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipToggleOutline))
+        .tooltip_text(tr(Key::TooltipToggleOutline))
         .active(false)
         .build();
     outline_toggle.add_css_class("flat");
@@ -498,7 +497,7 @@ impl WindowInner {
                 ))
             })
             .await
-            .unwrap_or_else(|_| Err(crate::i18n::tr(crate::i18n::Key::ErrThread).into()));
+            .unwrap_or_else(|_| Err(tr(Key::ErrThread).into()));
 
             let Some(win) = weak.upgrade() else { return };
             let still_matches = win
@@ -591,21 +590,17 @@ impl WindowInner {
                                 )
                             })
                     };
-                    let localized_err = crate::i18n::localize_core_error(&err);
+                    let localized_err = localize_core_error(&err);
                     if let Some((edit_view, edit_buffer, reading_slot)) = widgets {
                         edit_view.set_editable(false);
-                        let msg =
-                            crate::i18n::fmt1(crate::i18n::Key::ReadNoteFailed, &localized_err);
+                        let msg = fmt1(Key::ReadNoteFailed, &localized_err);
                         edit_buffer.set_text(&msg);
                         clear_box(&reading_slot);
                         let err_lbl = gtk4::Label::new(Some(&msg));
                         err_lbl.set_margin_top(24);
                         reading_slot.append(&err_lbl);
                     }
-                    win.show_toast(&crate::i18n::fmt1(
-                        crate::i18n::Key::OpenNoteFailed,
-                        &localized_err,
-                    ));
+                    win.show_toast(&fmt1(Key::OpenNoteFailed, &localized_err));
                     #[cfg(feature = "automation")]
                     crate::automation::maybe_schedule_automation(&win);
                 }
@@ -653,6 +648,26 @@ impl WindowInner {
         let _ = self.maybe_refresh_tab(&path);
     }
 
+    fn resolve_containing_folder_target(&self) -> Option<(PathBuf, Option<String>)> {
+        let (display_path, parent_dir) = self
+            .state
+            .borrow()
+            .standalone
+            .as_ref()
+            .map(|c| (c.display_path.clone(), c.parent_dir.clone()))?;
+        let target_dir = if parent_dir.is_dir() {
+            parent_dir
+        } else if let Some(p) = display_path.parent().filter(|p| p.is_dir()) {
+            p.to_path_buf()
+        } else {
+            self.show_toast(&fmt1(Key::OpenFolderFailed, parent_dir.display()));
+            return None;
+        };
+        let dir = std::fs::canonicalize(&target_dir).unwrap_or(target_dir);
+        let rel = hortus_vault::resolve_vault_relative_path(&dir, &display_path);
+        Some((dir, rel))
+    }
+
     pub fn request_open_containing_folder(self: &Rc<Self>) {
         self.request_open_containing_folder_inner(true);
     }
@@ -661,11 +676,19 @@ impl WindowInner {
         if !self.is_standalone() || self.state.borrow().window_close_inflight {
             return;
         }
+        let Some((dir, visible_rel)) = self.resolve_containing_folder_target() else {
+            return;
+        };
+        if visible_rel.is_none() {
+            self.autosave_standalone_if_dirty();
+            let _ = self.open_containing_folder_target(dir, None);
+            return;
+        }
         self.flush_all_inline_editors(true);
         let (open_gen, all_tabs) = self.collect_close_tab_snapshots_for(|_| true);
         let (unsaved_jobs, immediate_failed) = self.build_unsaved_close_jobs(&all_tabs);
         if unsaved_jobs.is_empty() && immediate_failed.is_empty() {
-            self.finish_open_containing_folder();
+            let _ = self.open_containing_folder_target(dir, visible_rel);
             return;
         }
         self.run_close_gate_async(
@@ -678,42 +701,22 @@ impl WindowInner {
         );
     }
 
-    pub(crate) fn finish_open_containing_folder(self: &Rc<Self>) {
-        let info = {
-            let st = self.state.borrow();
-            let services = st.services.clone();
-            let ctx = st
-                .standalone
-                .as_ref()
-                .map(|c| (c.display_path.clone(), c.parent_dir.clone()));
-            services.zip(ctx)
-        };
-        let Some((services, (display_path, parent_dir))) = info else {
-            return;
+    fn open_containing_folder_target(
+        self: &Rc<Self>,
+        canonical_dir: PathBuf,
+        visible_rel: Option<String>,
+    ) -> bool {
+        let Some(services) = self.state.borrow().services.clone() else {
+            return false;
         };
         let Some(app) = self
             .window
             .application()
             .and_then(|a| a.downcast::<adw::Application>().ok())
         else {
-            self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastCannotOpenNewWindow));
-            return;
+            self.show_toast(tr(Key::ToastCannotOpenNewWindow));
+            return false;
         };
-        let target_dir = if parent_dir.is_dir() {
-            parent_dir
-        } else if let Some(p) = display_path.parent().filter(|p| p.is_dir()) {
-            p.to_path_buf()
-        } else {
-            self.show_toast(&crate::i18n::fmt1(
-                crate::i18n::Key::OpenFolderFailed,
-                parent_dir.display(),
-            ));
-            return;
-        };
-        let canonical_dir =
-            std::fs::canonicalize(&target_dir).unwrap_or_else(|_| target_dir.clone());
-        let visible_rel = hortus_vault::resolve_vault_relative_path(&canonical_dir, &display_path);
-
         if !services
             .windows
             .activate_folder_window(&canonical_dir, visible_rel.as_deref())
@@ -723,42 +726,49 @@ impl WindowInner {
                 open_notes: visible_rel.iter().cloned().collect(),
                 ..Default::default()
             };
-            let folder_win = HortusWindow::new_with_services(&app, opts, Some(services));
-            folder_win.present();
+            HortusWindow::new_with_services(&app, opts, Some(services)).present();
         }
-
         if visible_rel.is_some() {
             self.state.borrow_mut().close_approved = true;
             self.window.close();
+            true
         } else {
-            self.show_toast(crate::i18n::tr(
-                crate::i18n::Key::ToastOpenedFolderFileNotInTree,
-            ));
+            self.show_toast(tr(Key::ToastOpenedFolderFileNotInTree));
+            false
         }
+    }
+
+    pub(crate) fn finish_open_containing_folder(self: &Rc<Self>) -> bool {
+        let closed = self
+            .resolve_containing_folder_target()
+            .is_some_and(|(dir, rel)| self.open_containing_folder_target(dir, rel));
+        if !closed {
+            self.restore_tabs_after_non_closing_gate();
+        }
+        closed
     }
 
     /// 「打开文件…」菜单入口：支持 10 种扩展名过滤，选定文件后走统一路由器。
     pub fn prompt_open_file(self: &Rc<Self>) {
         let filter = gtk4::FileFilter::new();
-        filter.set_name(Some(crate::i18n::tr(
-            crate::i18n::Key::SupportedFilesFilter,
-        )));
+        filter.set_name(Some(tr(Key::SupportedFilesFilter)));
         for suffix in SUPPORTED_FILE_SUFFIXES {
             filter.add_suffix(suffix);
         }
         let filters = gio::ListStore::new::<gtk4::FileFilter>();
         filters.append(&filter);
         let dialog = gtk4::FileDialog::builder()
-            .title(crate::i18n::tr(crate::i18n::Key::SelectFileTitle))
+            .title(tr(Key::SelectFileTitle))
             .filters(&filters)
             .default_filter(&filter)
             .modal(true)
             .build();
         let weak = Rc::downgrade(self);
         dialog.open(Some(&self.window), gio::Cancellable::NONE, move |res| {
-            let Ok(file) = res else { return };
+            let (Ok(file), Some(win)) = (res, weak.upgrade()) else {
+                return;
+            };
             let Some(path) = file.path() else { return };
-            let Some(win) = weak.upgrade() else { return };
             let Some(app) = win
                 .window
                 .application()

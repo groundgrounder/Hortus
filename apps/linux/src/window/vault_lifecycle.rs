@@ -688,7 +688,7 @@ impl WindowInner {
                 self.window.close();
             }
             CloseGateAction::OpenContainingFolder => {
-                self.finish_open_containing_folder();
+                let _ = self.finish_open_containing_folder();
             }
             CloseGateAction::SwitchVault { path, services } => {
                 self.finish_open_vault_path(path, services);
@@ -701,6 +701,11 @@ impl WindowInner {
                 self.finish_close_target_tabs(open_gen, target_pages, saved_any);
             }
         }
+    }
+
+    pub(super) fn restore_tabs_after_non_closing_gate(self: &Rc<Self>) {
+        self.sync_tabs_from_sessions_after_close_gate();
+        self.unlock_tabs_after_window_close();
     }
 
     pub(super) fn unlock_tabs_after_window_close(&self) {
@@ -762,7 +767,7 @@ impl WindowInner {
                         win.complete_close_gate_action(act, false);
                     }
                 } else {
-                    win.unlock_tabs_after_window_close();
+                    win.restore_tabs_after_non_closing_gate();
                 }
             }
         });

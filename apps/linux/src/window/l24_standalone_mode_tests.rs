@@ -7,6 +7,7 @@
 use crate::core::{CliOptions, FileKind};
 use crate::editor::l19a_xtest_helper::GtkLogGuard;
 use crate::editor::live_preview::tests::run_on_gtk_test_thread;
+use crate::i18n::{Key, tr};
 use crate::platform::plain_text::PLAIN_TEXT_SYNTAX_TAG_NAMES;
 use crate::services::AppServices;
 use crate::window::HortusWindow;
@@ -95,22 +96,26 @@ fn wait_standalone_loaded(win: &HortusWindow) -> String {
     win.inner.active_tab_path().expect("standalone active tab")
 }
 
+fn route_targets(
+    app: &adw::Application,
+    services: &Arc<AppServices>,
+    targets: &[PathBuf],
+) -> crate::window::open_router::OpenRoutingReport {
+    route_open_targets(
+        app,
+        targets,
+        Some(Arc::clone(services)),
+        &CliOptions::default(),
+    )
+}
+
 fn open_single_standalone(
     app: &adw::Application,
     services: &Arc<AppServices>,
     path: &Path,
 ) -> (HortusWindow, String) {
-    let r = route_open_targets(
-        app,
-        &[path.to_path_buf()],
-        Some(Arc::clone(services)),
-        &CliOptions::default(),
-    );
-    let win = r
-        .opened_windows
-        .into_iter()
-        .next()
-        .expect("opened standalone");
+    let r = route_targets(app, services, &[path.to_path_buf()]);
+    let win = r.opened_windows.into_iter().next().expect("standalone");
     let key = wait_standalone_loaded(&win);
     (win, key)
 }
@@ -250,12 +255,7 @@ fn l24_02_unified_router_folder_hit_hidden_outside_dedup_and_multi_window() {
                 }));
 
                 // 1. 库内可见文件命中已开文件夹窗口并打开标签
-                let r1 = route_open_targets(
-                    app,
-                    &[vault_a.join("sub/note.md")],
-                    Some(Arc::clone(&services)),
-                    &CliOptions::default(),
-                );
+                let r1 = route_targets(app, &services, &[vault_a.join("sub/note.md")]);
                 assert!(matches!(
                     r1.outcomes.as_slice(),
                     [RouteOutcome::RoutedToFolder(_)]
@@ -276,14 +276,13 @@ fn l24_02_unified_router_folder_hit_hidden_outside_dedup_and_multi_window() {
                 );
 
                 // 2. 隐藏文件与隐藏目录文件进入独立轻量窗
-                let r2 = route_open_targets(
+                let r2 = route_targets(
                     app,
+                    &services,
                     &[
                         vault_a.join(".hidden.md"),
                         vault_a.join(".obsidian/app.json"),
                     ],
-                    Some(Arc::clone(&services)),
-                    &CliOptions::default(),
                 );
                 assert_eq!(r2.opened_windows.len(), 2);
                 assert!(r2.opened_windows.iter().all(|w| w.inner.is_standalone()));
@@ -297,22 +296,12 @@ fn l24_02_unified_router_folder_hit_hidden_outside_dedup_and_multi_window() {
                 );
 
                 // 3. 库外文件独立轻量窗；重复路由与符号链接同规范目标去重激活
-                let r3 = route_open_targets(
-                    app,
-                    std::slice::from_ref(&doc_md),
-                    Some(Arc::clone(&services)),
-                    &CliOptions::default(),
-                );
+                let r3 = route_targets(app, &services, std::slice::from_ref(&doc_md));
                 assert_eq!(r3.opened_windows.len(), 1);
                 let mut dup_targets: Vec<PathBuf> = vec![doc_md.clone()];
                 #[cfg(unix)]
                 dup_targets.push(doc_link);
-                let r3_dup = route_open_targets(
-                    app,
-                    &dup_targets,
-                    Some(Arc::clone(&services)),
-                    &CliOptions::default(),
-                );
+                let r3_dup = route_targets(app, &services, &dup_targets);
                 assert!(r3_dup.opened_windows.is_empty());
                 assert!(
                     r3_dup
@@ -322,19 +311,9 @@ fn l24_02_unified_router_folder_hit_hidden_outside_dedup_and_multi_window() {
                 );
 
                 // 4. 一次路由 2 个库外散落文件 -> 2 个独立轻量窗；不支持/缺失文件明确拒绝
-                let r4 = route_open_targets(
-                    app,
-                    &[multi_a, multi_b],
-                    Some(Arc::clone(&services)),
-                    &CliOptions::default(),
-                );
+                let r4 = route_targets(app, &services, &[multi_a, multi_b]);
                 assert_eq!(r4.opened_windows.len(), 2);
-                let r5 = route_open_targets(
-                    app,
-                    &[unsupported, other.join("missing.md")],
-                    Some(Arc::clone(&services)),
-                    &CliOptions::default(),
-                );
+                let r5 = route_targets(app, &services, &[unsupported, other.join("missing.md")]);
                 assert!(r5.opened_windows.is_empty() && r5.errors.len() == 2);
 
                 for w in r2
@@ -428,14 +407,7 @@ fn l24_03_default_edit_mode_rendering_hidden_symlink_readonly_and_chrome() {
                         .as_ref()
                         .is_some_and(|w| w.is_visible())
                 );
-                assert!(
-                    md_win
-                        .inner
-                        .standalone_chrome
-                        .outline_toggle
-                        .as_ref()
-                        .is_some_and(|w| w.is_visible())
-                );
+                assert!(outline_toggle_visible(&md_win));
                 assert_eq!(md_win.inner.window_title.title().as_str(), "guide.md");
                 assert_eq!(
                     md_win.inner.window_title.subtitle().as_str(),
@@ -490,28 +462,10 @@ fn l24_03_default_edit_mode_rendering_hidden_symlink_readonly_and_chrome() {
 
                 md_win.inner.switch_edit_mode();
                 pump_ms(100);
-                assert!(
-                    !md_win
-                        .inner
-                        .state
-                        .borrow()
-                        .tabs
-                        .get(&md_key)
-                        .unwrap()
-                        .editing
-                );
+                assert!(!with_tab(&md_win, &md_key, |t| t.editing));
                 md_win.inner.switch_edit_mode();
                 pump_ms(100);
-                assert!(
-                    md_win
-                        .inner
-                        .state
-                        .borrow()
-                        .tabs
-                        .get(&md_key)
-                        .unwrap()
-                        .editing
-                );
+                assert!(with_tab(&md_win, &md_key, |t| t.editing));
                 md_win.inner.toggle_source_mode();
                 pump_ms(80);
                 assert!(with_tab(&md_win, &md_key, |t| t.source_mode));
@@ -666,34 +620,20 @@ fn l24_04_external_watcher_zero_leak_session_layout_purity_and_folder_promotion(
 
                 std::fs::write(&sibling_path, "# Sibling Updated\n").unwrap();
                 pump_ms(450);
-                assert_eq!(
-                    win.inner
-                        .state
-                        .borrow()
-                        .tabs
-                        .get(&key)
-                        .unwrap()
-                        .edit_state
-                        .borrow()
-                        .refreshes,
-                    0
-                );
+                assert_eq!(with_tab(&win, &key, |t| t.edit_state.borrow().refreshes), 0);
 
                 std::fs::write(&note_path, "# External Update\n\nFresh content.\n").unwrap();
                 assert!(pump_until(2000, || {
-                    win.inner
-                        .state
-                        .borrow()
-                        .tabs
-                        .get(&key)
-                        .is_some_and(|t| t.edit_state.borrow().text.contains("Fresh content."))
+                    with_tab(&win, &key, |t| {
+                        t.edit_state.borrow().text.contains("Fresh content.")
+                    })
                 }));
 
                 append_text_in_tab(&win, &key, "Local unsaved line.\n");
                 pump_ms(80);
                 std::fs::write(&note_path, "# Conflicting Disk\n\nOther edit.\n").unwrap();
                 assert!(pump_until(2000, || {
-                    win.inner.state.borrow().tabs.get(&key).is_some_and(|t| {
+                    with_tab(&win, &key, |t| {
                         t.edit_state.borrow().issue == Some(DocumentIssue::Conflict)
                             && t.notice.is_visible()
                     })
@@ -739,18 +679,104 @@ fn l24_04_external_watcher_zero_leak_session_layout_purity_and_folder_promotion(
                 let promo_canon = std::fs::canonicalize(&promo_dir).unwrap();
                 assert!(services.windows.activate_folder_window(&promo_canon, None));
 
-                // 5. 隐藏文件升格：激活文件夹窗并克制提示，保留原轻量窗不丢内容
-                let (hidden_win, _) = open_single_standalone(app, &services, &secret);
+                // 5. 脏态隐藏文件升格：常规保存并激活文件夹窗、克制提示、保留轻量窗且编辑器不锁死
+                let (hidden_win, hidden_key) = open_single_standalone(app, &services, &secret);
+                append_text_in_tab(&hidden_win, &hidden_key, "stage1 = \"unsaved\"\n");
+                assert!(pump_until(2000, || {
+                    with_tab(&hidden_win, &hidden_key, |t| t.edit_state.borrow().dirty)
+                        && hidden_win.inner.window_title.title().contains('●')
+                }));
                 activate_win_action(&hidden_win.inner.window, "open-containing-folder");
-                pump_ms(160);
-                assert!(!hidden_win.inner.state.borrow().disposing);
-                assert_eq!(
-                    hidden_win.inner.state.borrow().last_toast.as_deref(),
-                    Some(crate::i18n::tr(
-                        crate::i18n::Key::ToastOpenedFolderFileNotInTree
-                    ))
+                {
+                    let st = hidden_win.inner.state.borrow();
+                    assert!(!st.disposing && st.last_alert_dialog.upgrade().is_none());
+                    assert_eq!(
+                        st.last_toast.as_deref(),
+                        Some(tr(Key::ToastOpenedFolderFileNotInTree))
+                    );
+                }
+                assert!(with_tab(&hidden_win, &hidden_key, |t| {
+                    !t.edit_state.borrow().close_inflight && t.edit_view.is_editable()
+                }));
+                assert!(pump_until(4000, || {
+                    with_tab(&hidden_win, &hidden_key, |t| {
+                        let e = t.edit_state.borrow();
+                        !e.dirty
+                            && !e.save_inflight
+                            && !e.close_inflight
+                            && t.edit_view.is_editable()
+                            && e.disk_stamp.is_some()
+                    }) && !hidden_win.inner.window_title.title().contains('●')
+                        && std::fs::read_to_string(&secret)
+                            .unwrap()
+                            .contains("stage1 = \"unsaved\"")
+                }));
+                // 升格后继续追加第二段文本并经 Ctrl+W 正常落盘关闭
+                append_text_in_tab(&hidden_win, &hidden_key, "stage2 = \"follow_up\"\n");
+                pump_ms(60);
+                assert!(with_tab(&hidden_win, &hidden_key, |t| {
+                    t.edit_state.borrow().dirty
+                }));
+                let weak_hidden = hidden_win.downgrade();
+                let hidden_gtk = hidden_win.inner.window.clone();
+                drop(hidden_win);
+                activate_win_action(&hidden_gtk, "close-tab");
+                drop(hidden_gtk);
+                assert!(pump_until(4000, || weak_hidden.strong_count() == 0));
+                let secret_disk = std::fs::read_to_string(&secret).unwrap();
+                assert!(
+                    secret_disk.contains("stage1 = \"unsaved\"")
+                        && secret_disk.contains("stage2 = \"follow_up\"")
                 );
-                close_and_assert_zero_leak(hidden_win);
+
+                // 6. 关闭闸门进入 finish_open_containing_folder 却未关闭时，纵深防御解锁并同步状态
+                let gate_dir = tmp.path().join("promo_gate");
+                std::fs::create_dir_all(&gate_dir).unwrap();
+                let gate_doc = gate_dir.join("gate_fallback.md");
+                std::fs::write(&gate_doc, "# Gate Fallback\n").unwrap();
+                let (gate_win, gate_key) = open_single_standalone(app, &services, &gate_doc);
+                append_text_in_tab(&gate_win, &gate_key, "\nSaved inside gate.\n");
+                assert!(pump_until(2000, || {
+                    with_tab(&gate_win, &gate_key, |t| t.edit_state.borrow().dirty)
+                        && gate_win.inner.window_title.title().contains('●')
+                }));
+                activate_win_action(&gate_win.inner.window, "open-containing-folder");
+                assert!(gate_win.inner.state.borrow().window_close_inflight);
+                assert!(with_tab(&gate_win, &gate_key, |t| {
+                    t.edit_state.borrow().close_inflight && !t.edit_view.is_editable()
+                }));
+                app.remove_window(&gate_win.inner.window);
+                assert!(pump_until(4000, || {
+                    !gate_win.inner.state.borrow().window_close_inflight
+                }));
+                {
+                    let st = gate_win.inner.state.borrow();
+                    assert!(!st.disposing);
+                    assert_eq!(
+                        st.last_toast.as_deref(),
+                        Some(tr(Key::ToastCannotOpenNewWindow))
+                    );
+                }
+                assert!(with_tab(&gate_win, &gate_key, |t| {
+                    let e = t.edit_state.borrow();
+                    !e.close_inflight
+                        && t.edit_view.is_editable()
+                        && !e.dirty
+                        && e.disk_stamp.is_some()
+                        && e.last_saved_stamp == e.disk_stamp
+                }));
+                assert!(!gate_win.inner.window_title.title().contains('●'));
+                assert!(
+                    std::fs::read_to_string(&gate_doc)
+                        .unwrap()
+                        .contains("Saved inside gate.")
+                );
+                append_text_in_tab(&gate_win, &gate_key, "After gate unlock.\n");
+                pump_ms(60);
+                assert!(with_tab(&gate_win, &gate_key, |t| {
+                    t.edit_state.borrow().dirty
+                }));
+                close_and_assert_zero_leak(gate_win);
                 for w in app.windows() {
                     w.close();
                 }

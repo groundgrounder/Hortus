@@ -19,6 +19,7 @@ use libadwaita as adw;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 impl WindowInner {
     pub fn update_tab_title(&self, path: &str) {
@@ -577,5 +578,69 @@ impl WindowInner {
                 win.ask_unsaved_close(&page_bg, &path_now, tab_id);
             }
         });
+    }
+
+    /// 关闭闸门未关闭窗口时，按 `DocumentSession` 真实持久化态同步 `EditState`、磁盘指纹、标题与通知条。
+    pub(super) fn sync_tabs_from_sessions_after_close_gate(self: &Rc<Self>) {
+        let targets = {
+            let st = self.state.borrow();
+            let fallback_root = st.vault_root().unwrap_or_default();
+            st.tabs
+                .iter()
+                .filter_map(|(path, tab)| {
+                    let session = tab.session.clone()?;
+                    let root = if tab.vault_root.is_empty() {
+                        fallback_root.clone()
+                    } else {
+                        tab.vault_root.clone()
+                    };
+                    Some((path.clone(), root, session, tab.edit_state.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        for (path, root, session, edit_state) in targets {
+            if edit_state.borrow().save_inflight {
+                continue;
+            }
+            let persisted = match session.initial() {
+                Ok(update) => {
+                    let clean = update.persistence == DocumentPersistence::Persisted
+                        && update.issue == DocumentIssue::None
+                        && !update.dirty
+                        && update.read_only_reason.is_none();
+                    let mut edit = edit_state.borrow_mut();
+                    apply_session_update_to_edit(&mut edit, &update);
+                    if clean {
+                        edit.checkpoint_failures = 0;
+                        edit.checkpoint_backoff_ticks = 0;
+                        edit.refresh_gen = edit.refresh_gen.wrapping_add(1);
+                        edit.last_saved_at = Some(Instant::now());
+                    }
+                    clean
+                }
+                Err(_) => {
+                    let clean = session.persistence() == DocumentPersistence::Persisted;
+                    let mut edit = edit_state.borrow_mut();
+                    edit.dirty = !clean;
+                    if clean {
+                        edit.issue = None;
+                        edit.message.clear();
+                        edit.refresh_gen = edit.refresh_gen.wrapping_add(1);
+                        edit.last_saved_at = Some(Instant::now());
+                    }
+                    clean
+                }
+            };
+            if persisted
+                && (!root.is_empty() || Path::new(&path).is_absolute())
+                && let Some(stamp) = read_disk_stamp(&root, &path)
+            {
+                let mut edit = edit_state.borrow_mut();
+                edit.disk_stamp = Some(stamp);
+                edit.last_saved_stamp = Some(stamp);
+            }
+            self.update_tab_title(&path);
+            self.update_tab_notice(&path);
+        }
     }
 }
