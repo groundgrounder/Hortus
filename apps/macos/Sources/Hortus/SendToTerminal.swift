@@ -179,7 +179,13 @@ enum SendToTerminalMenuState {
     }
 
     static func refresh() {
-        guard let workspace = (NSApp.delegate as? AppDelegate)?.application?.active?.workspace else { return }
+        guard let application = (NSApp.delegate as? AppDelegate)?.application else { return }
+        if application.activeStandalone != nil {
+            setEnabled(false, item: pathItem())
+            setEnabled(false, item: selectionItem())
+            return
+        }
+        guard let workspace = application.active?.workspace else { return }
         sync(workspace: workspace)
     }
 

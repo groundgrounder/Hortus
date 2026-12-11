@@ -49,7 +49,7 @@ enum CloseCommandRouter {
     static func target(for window: NSWindow?, in application: ApplicationWorkspace) -> Target {
         guard let window else { return .none }
         guard let record = application.records.first(where: { $0.window === window }) else {
-            // 设置、关于等辅助窗口只关自身，绝不回头动主窗口的标签。
+            // 设置、关于、独立轻量单文件窗口只关自身，绝不回头动文件夹窗口的标签。
             return .window(window)
         }
         if let selected = record.workspace.selected,
@@ -130,6 +130,7 @@ enum CloseMenuCommand: CaseIterable, Hashable {
         case .tab, .window:
             return application.hasKeyWindow || NSApp?.keyWindow != nil
         case .allTabs:
+            if application.activeStandalone != nil { return false }
             return !(application.active?.workspace ?? application.initial.workspace).tabs.isEmpty
         }
     }
@@ -146,9 +147,97 @@ enum CloseMenuCommand: CaseIterable, Hashable {
         case .tab:
             CloseCommandRouter.perform(in: application)
         case .allTabs:
+            guard application.activeStandalone == nil else { return }
             (application.active?.workspace ?? application.initial.workspace).closeAllTabs()
         case .window:
             NSApp.keyWindow?.performClose(nil)
+        }
+    }
+}
+
+/// 顶栏主菜单在不同窗口模式（文件夹模式 / 独立轻量单文件模式）下的启用态单一真源。
+@MainActor
+struct HortusCommandAvailability: Equatable {
+    let isStandalone: Bool
+    let canNewNote: Bool
+    let canNewFolder: Bool
+    let canCloseAllTabs: Bool
+    let canSave: Bool
+    let canAlignTableSource: Bool
+    let canQuickOpen: Bool
+    let canSearchNotes: Bool
+    let canToggleView: Bool
+    let isReading: Bool
+    let canToggleSourceMode: Bool
+    let isSourceMode: Bool
+    let canFocusDiagram: Bool
+    let canShowTerminal: Bool
+    let canClearTerminal: Bool
+    let canSendNotePathToTerminal: Bool
+    let canSendSelectionToTerminal: Bool
+    let canNewShell: Bool
+    let canNewAgent: Bool
+    let canNewAgentProfile: Bool
+    let canCustomAgentCommand: Bool
+    let canToggleLeftSidebar: Bool
+    let canToggleRightSidebar: Bool
+    let canToggleBottomPanel: Bool
+    let canResetLayout: Bool
+
+    init(application: ApplicationWorkspace) {
+        let workspace = application.active?.workspace ?? application.initial.workspace
+        if let standalone = application.activeStandalone {
+            isStandalone = true
+            canNewNote = false
+            canNewFolder = false
+            canCloseAllTabs = false
+            canSave = true
+            canAlignTableSource = standalone.canAlignTableSource
+            canQuickOpen = false
+            canSearchNotes = false
+            canToggleView = true
+            isReading = standalone.document.reading
+            canToggleSourceMode = standalone.canToggleSourceMode
+            isSourceMode = standalone.isCurrentSourceMode
+            canFocusDiagram = standalone.canFocusDiagram
+            canShowTerminal = false
+            canClearTerminal = false
+            canSendNotePathToTerminal = false
+            canSendSelectionToTerminal = false
+            canNewShell = false
+            canNewAgent = false
+            canNewAgentProfile = false
+            canCustomAgentCommand = false
+            canToggleLeftSidebar = false
+            canToggleRightSidebar = standalone.canToggleOutline
+            canToggleBottomPanel = false
+            canResetLayout = false
+        } else {
+            isStandalone = false
+            canNewNote = workspace.root != nil
+            canNewFolder = workspace.root != nil
+            canCloseAllTabs = !workspace.tabs.isEmpty
+            canSave = workspace.current?.document != nil
+            canAlignTableSource = workspace.canAlignTableSource
+            canQuickOpen = true
+            canSearchNotes = true
+            canToggleView = workspace.current?.document != nil
+            isReading = workspace.current?.document?.reading == true
+            canToggleSourceMode = workspace.canToggleSourceMode
+            isSourceMode = workspace.isCurrentSourceMode
+            canFocusDiagram = workspace.canFocusDiagram
+            canShowTerminal = true
+            canClearTerminal = workspace.currentTerminalSession?.state == .running
+            canSendNotePathToTerminal = workspace.current != nil
+            canSendSelectionToTerminal = workspace.current != nil
+            canNewShell = workspace.root != nil
+            canNewAgent = workspace.root != nil
+            canNewAgentProfile = workspace.root != nil
+            canCustomAgentCommand = workspace.root != nil
+            canToggleLeftSidebar = true
+            canToggleRightSidebar = true
+            canToggleBottomPanel = true
+            canResetLayout = true
         }
     }
 }
@@ -195,7 +284,10 @@ struct HortusApp: App {
         let open = openWindow
         let _ = delegate.application = application
         let _ = delegate.presentInitialWindow = { open(id: "main") }
-        // 所有窗口都由应用请求创建；首窗在启动完成时打开，附加窗按记录标识打开。
+        let _ = application.showMainWindow = { open(id: "main") }
+        let _ = application.showWindow = { id in open(id: "vault", value: id) }
+        let _ = application.showStandaloneWindow = { id in open(id: "standalone", value: id) }
+        // 所有窗口都由应用请求创建；首窗在启动完成时打开，附加窗与轻量单文件窗按记录标识打开。
         Window("Hortus", id: "main") {
             VaultWindowRoot(application: application, record: application.initial, delegate: delegate)
         }
@@ -215,6 +307,19 @@ struct HortusApp: App {
         .defaultSize(width: 1320, height: 840)
         .windowToolbarStyle(.unified(showsTitle: false))
 
+        WindowGroup("Hortus", id: "standalone", for: String.self) { $id in
+            if let controller = application.standaloneRecord(id) {
+                StandaloneWindowRoot(application: application, controller: controller)
+            }
+        }
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .defaultSize(
+            width: StandaloneToolbarLayout.defaultWindowWidth,
+            height: StandaloneToolbarLayout.defaultWindowHeight
+        )
+        .windowToolbarStyle(.unified(showsTitle: false))
+
         Settings {
             SettingsView(application: application)
         }
@@ -226,8 +331,10 @@ private struct HortusCommands: Commands {
     let delegate: AppDelegate
     private var workspace: Workspace { application.active?.workspace ?? application.initial.workspace }
     private var layout: Layout { application.active?.layout ?? application.initial.layout }
+    private var standalone: StandaloneDocumentController? { application.activeStandalone }
 
     var body: some Commands {
+        let availability = HortusCommandAvailability(application: application)
         CommandGroup(replacing: .appInfo) {
             Button("About Hortus") { delegate.showAboutPanel() }
         }
@@ -244,15 +351,26 @@ private struct HortusCommands: Commands {
             .keyboardShortcut("z", modifiers: [.command, .shift])
         }
         CommandGroup(replacing: .newItem) {
-            Button("New Note…") { workspace.requestNewNote() }.keyboardShortcut("n", modifiers: .command)
-                .disabled(workspace.root == nil)
-            Button("New Folder…") { workspace.requestNewFolder() }.keyboardShortcut("n", modifiers: [.command, .shift])
-                .disabled(workspace.root == nil)
-            Button("Open Folder…") { workspace.chooseFolder() }.keyboardShortcut("o", modifiers: .command)
+            Button("New Note…") {
+                guard standalone == nil else { return }
+                workspace.requestNewNote()
+            }
+            .keyboardShortcut("n", modifiers: .command)
+            .disabled(!availability.canNewNote)
+            Button("New Folder…") {
+                guard standalone == nil else { return }
+                workspace.requestNewFolder()
+            }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .disabled(!availability.canNewFolder)
+            Button("Open Folder…") { application.chooseFolder() }
+                .keyboardShortcut("o", modifiers: .command)
+            Button("Open File…") { application.chooseFiles() }
+                .keyboardShortcut("o", modifiers: [.shift, .command])
             Menu("Recent") {
-                if workspace.recent.isEmpty { Text("No recently opened folders") }
-                ForEach(workspace.recent) { recent in
-                    Button(recent.path) { Task { await workspace.openFolder(recent.path) } }
+                if application.recent.isEmpty { Text("No recently opened folders") }
+                ForEach(application.recent) { recent in
+                    Button(recent.path) { Task { await application.openFolder(recent.path) } }
                 }
             }
             Divider()
@@ -266,88 +384,170 @@ private struct HortusCommands: Commands {
                 .disabled(!CloseMenuCommand.window.isEnabled(application: application))
         }
         CommandGroup(after: .newItem) {
-            Button("Save") { workspace.saveCurrent() }.keyboardShortcut("s", modifiers: .command)
-                .disabled(workspace.current?.document == nil)
+            Button("Save") {
+                if let standalone {
+                    standalone.saveCurrent()
+                } else {
+                    workspace.saveCurrent()
+                }
+            }
+            .keyboardShortcut("s", modifiers: .command)
+            .disabled(!availability.canSave)
         }
         CommandGroup(after: .textEditing) {
             Button("Align Table Source") { NSApp.sendAction(#selector(DiagramTextView.alignTableSource(_:)), to: nil, from: nil) }
                 .keyboardShortcut("t", modifiers: [.shift, .option, .command])
-                .disabled(!workspace.canAlignTableSource)
+                .disabled(!availability.canAlignTableSource)
             Button("Find…") { EditorFind.perform(.showFindInterface) }.keyboardShortcut("f", modifiers: .command)
             Button("Find Next") { EditorFind.perform(.nextMatch) }.keyboardShortcut("g", modifiers: .command)
             Button("Find Previous") { EditorFind.perform(.previousMatch) }.keyboardShortcut("g", modifiers: [.shift, .command])
             Button("Find and Replace…") { EditorFind.perform(.showReplaceInterface) }
                 .keyboardShortcut(MenuShortcutSpec.findAndReplace.shortcut)
             Divider()
-            Button(L10n.string("Quick Open")) { workspace.presentQuickOpen() }
-                .keyboardShortcut("p", modifiers: .command)
-            Button(L10n.string("Search Notes")) { workspace.showSearchPanel() }
-                .keyboardShortcut("f", modifiers: [.shift, .command])
+            Button(L10n.string("Quick Open")) {
+                guard standalone == nil else { return }
+                workspace.presentQuickOpen()
+            }
+            .keyboardShortcut("p", modifiers: .command)
+            .disabled(!availability.canQuickOpen)
+            Button(L10n.string("Search Notes")) {
+                guard standalone == nil else { return }
+                workspace.showSearchPanel()
+            }
+            .keyboardShortcut("f", modifiers: [.shift, .command])
+            .disabled(!availability.canSearchNotes)
         }
         CommandGroup(after: .toolbar) {
-            Button(workspace.current?.document?.reading == true ? "Switch to Editing" : "Switch to Reading") { workspace.toggleView() }
-                .keyboardShortcut("e", modifiers: .command).disabled(workspace.current?.document == nil)
+            Button(availability.isReading ? "Switch to Editing" : "Switch to Reading") {
+                if let standalone {
+                    standalone.toggleView()
+                } else {
+                    workspace.toggleView()
+                }
+            }
+            .keyboardShortcut("e", modifiers: .command)
+            .disabled(!availability.canToggleView)
             Toggle(L10n.string("Source Mode"), isOn: Binding(
-                get: { workspace.isCurrentSourceMode },
-                set: { _ in workspace.toggleSourceMode() }
+                get: { availability.isSourceMode },
+                set: { _ in
+                    if let standalone {
+                        standalone.toggleSourceMode()
+                    } else {
+                        workspace.toggleSourceMode()
+                    }
+                }
             ))
             .keyboardShortcut("/", modifiers: .command)
-            .disabled(!workspace.canToggleSourceMode)
+            .disabled(!availability.canToggleSourceMode)
         }
         CommandMenu("View") {
-            Button(L10n.string("Focus Diagram")) { workspace.toggleFocusMode() }
-                .keyboardShortcut("d", modifiers: [.shift, .command])
+            Button(L10n.string("Focus Diagram")) {
+                if let standalone {
+                    standalone.toggleFocusMode()
+                } else {
+                    workspace.toggleFocusMode()
+                }
+            }
+            .keyboardShortcut("d", modifiers: [.shift, .command])
             Divider()
-            Button(L10n.string("Show Terminal")) { workspace.showTerminal() }
-                .keyboardShortcut("`", modifiers: .control)
-            Button(L10n.string("Clear Terminal")) { workspace.clearTerminal() }
-                .keyboardShortcut("k", modifiers: .command)
-                .disabled(workspace.currentTerminalSession?.state != .running)
+            Button(L10n.string("Show Terminal")) {
+                guard standalone == nil else { return }
+                workspace.showTerminal()
+            }
+            .keyboardShortcut("`", modifiers: .control)
+            .disabled(!availability.canShowTerminal)
+            Button(L10n.string("Clear Terminal")) {
+                guard standalone == nil else { return }
+                workspace.clearTerminal()
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .disabled(!availability.canClearTerminal)
             Divider()
-            Button(L10n.string("Send Note Path to Terminal")) { workspace.sendActiveNotePathToTerminal() }
-                .keyboardShortcut("l", modifiers: [.control, .command])
-                .disabled(workspace.current == nil)
-            Button(L10n.string("Send Selection to Terminal")) { workspace.sendCurrentSelectionToTerminal(window: NSApp.keyWindow) }
-                .keyboardShortcut("l", modifiers: [.control, .command, .shift])
-                .disabled(workspace.current == nil)
+            Button(L10n.string("Send Note Path to Terminal")) {
+                guard standalone == nil else { return }
+                workspace.sendActiveNotePathToTerminal()
+            }
+            .keyboardShortcut("l", modifiers: [.control, .command])
+            .disabled(!availability.canSendNotePathToTerminal)
+            Button(L10n.string("Send Selection to Terminal")) {
+                guard standalone == nil else { return }
+                workspace.sendCurrentSelectionToTerminal(window: NSApp.keyWindow)
+            }
+            .keyboardShortcut("l", modifiers: [.control, .command, .shift])
+            .disabled(!availability.canSendSelectionToTerminal)
             Divider()
-            Button(L10n.string("New Shell")) { workspace.addShell(to: layout.defaultTerminalGroupID) }
-                .keyboardShortcut("t", modifiers: .command)
-                .disabled(workspace.root == nil)
-            Button(L10n.string("New Agent")) { workspace.addAgent(to: layout.defaultTerminalGroupID) }
-                .keyboardShortcut("t", modifiers: [.command, .option])
-                .disabled(workspace.root == nil)
+            Button(L10n.string("New Shell")) {
+                guard standalone == nil else { return }
+                workspace.addShell(to: layout.defaultTerminalGroupID)
+            }
+            .keyboardShortcut("t", modifiers: .command)
+            .disabled(!availability.canNewShell)
+            Button(L10n.string("New Agent")) {
+                guard standalone == nil else { return }
+                workspace.addAgent(to: layout.defaultTerminalGroupID)
+            }
+            .keyboardShortcut("t", modifiers: [.command, .option])
+            .disabled(!availability.canNewAgent)
             if application.agentProfiles.count > 1 {
                 Menu(L10n.string("New Agent Profile")) {
                     ForEach(application.agentProfiles, id: \.id) { profile in
                         Button(profile.name) {
+                            guard standalone == nil else { return }
                             workspace.addAgent(to: layout.defaultTerminalGroupID,
                                                launchMode: .profile(id: profile.id, name: profile.name))
                         }
                     }
                 }
-                .disabled(workspace.root == nil)
+                .disabled(!availability.canNewAgentProfile)
             }
             Button(L10n.string("Custom Agent Command…")) {
+                guard standalone == nil else { return }
                 workspace.presentCustomAgentSheet(for: layout.defaultTerminalGroupID)
             }
-            .disabled(workspace.root == nil)
+            .disabled(!availability.canCustomAgentCommand)
             Divider()
             Button(L10n.string("Link Command Line Tool")) { workspace.installCLISymlinkFromMenu() }
             Button(L10n.string("Copy MCP Configuration")) { workspace.copyMCPConfigurationFromMenu() }
         }
         CommandMenu("Panels") {
-            Toggle("Left Sidebar", isOn: shown(.left)).keyboardShortcut("s", modifiers: [.control, .command])
-            Toggle("Right Sidebar", isOn: shown(.right)).keyboardShortcut("i", modifiers: [.option, .command])
-            Toggle("Bottom Panel", isOn: shown(.bottom)).keyboardShortcut("j", modifiers: .command)
+            Toggle("Left Sidebar", isOn: shown(.left))
+                .keyboardShortcut("s", modifiers: [.control, .command])
+                .disabled(!availability.canToggleLeftSidebar)
+            Toggle("Right Sidebar", isOn: rightSidebarShown())
+                .keyboardShortcut("i", modifiers: [.option, .command])
+                .disabled(!availability.canToggleRightSidebar)
+            Toggle("Bottom Panel", isOn: shown(.bottom))
+                .keyboardShortcut("j", modifiers: .command)
+                .disabled(!availability.canToggleBottomPanel)
             Divider()
-            Button("Reset Layout") { workspace.resetLayout() }
+            Button("Reset Layout") {
+                guard standalone == nil else { return }
+                workspace.resetLayout()
+            }
+            .disabled(!availability.canResetLayout)
         }
     }
 
     private func shown(_ region: Region) -> Binding<Bool> {
-        Binding(get: { layout.isShown(region) }, set: { shown in
+        Binding(get: { standalone == nil && layout.isShown(region) }, set: { shown in
+            guard standalone == nil else { return }
             if shown != layout.isShown(region) { workspace.toggleRegion(region) }
+        })
+    }
+
+    private func rightSidebarShown() -> Binding<Bool> {
+        Binding(get: {
+            if let standalone {
+                return standalone.outlineVisible && standalone.canToggleOutline
+            }
+            return layout.isShown(.right)
+        }, set: { shown in
+            if let standalone {
+                guard standalone.canToggleOutline else { return }
+                if shown != standalone.outlineVisible { standalone.toggleOutline() }
+            } else if shown != layout.isShown(.right) {
+                workspace.toggleRegion(.right)
+            }
         })
     }
 }
@@ -359,12 +559,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 显式自检只针对启动窗口；退出提示使用 ApplicationWorkspace.terminationHost。
     var inspectionWorkspace: Workspace? { application?.initial.workspace }
     var inspectionLayout: Layout? { application?.initial.layout }
-    /// SwiftUI 不重建 CommandMenu 的图块状态；菜单可用性跟随当前窗口的库，经防抖与弱引用缓存避免高频主菜单递归遍历。
+    /// SwiftUI 不重建 CommandMenu 的图块状态；菜单可用性跟随当前窗口的库或独立轻量窗，经防抖与弱引用缓存避免高频主菜单递归遍历。
     private func scheduleSyncFocusDiagramMenu() {
         FocusMenuState.scheduleSync { [weak self] in
-            guard let workspace = self?.application?.active?.workspace ?? self?.application?.initial.workspace else {
-                return false
+            guard let application = self?.application else { return false }
+            if let standalone = application.activeStandalone {
+                return standalone.canFocusDiagram
             }
+            let workspace = application.active?.workspace ?? application.initial.workspace
             return workspace.canFocusDiagram
         }
     }
@@ -372,6 +574,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let termination = TerminationGate()
     /// 用户已明确放弃未保存的正文；之后的 terminate 不再拦截。
     private var allowTermination = false
+    private var didFinishLaunching = false
+    private var launchDecided = false
+    private var pendingOpenURLs: [URL] = []
+    private var launchGraceItem: DispatchWorkItem?
     private var inspectionDeadline: DispatchWorkItem?
     private var inspectionStarted = false
     private var launchTime = ContinuousClock.now
@@ -510,24 +716,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         focusObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] note in
             nonisolated(unsafe) let object = note.object
             Task { @MainActor in
-                guard let window = object as? NSWindow,
-                      let workspace = self?.application?.records.first(where: { $0.window === window })?.workspace else { return }
-                await workspace.saveAllDocuments()
+                guard let window = object as? NSWindow, let application = self?.application else { return }
+                if let workspace = application.records.first(where: { $0.window === window })?.workspace {
+                    await workspace.saveAllDocuments()
+                } else if let standalone = application.standaloneRecords.first(where: { $0.window === window }) {
+                    await standalone.saveAllDocuments()
+                }
             }
         }
         toolbarFocusObserver = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
             // 观察者在主队列上回调；窗口对象只在主线程使用。
             nonisolated(unsafe) let object = note.object
             MainActor.assumeIsolated {
-                guard let self, let window = object as? NSWindow,
-                      let record = self.application?.records.first(where: { $0.window === window }) else { return }
-                if record.focusGuard == nil { record.focusGuard = ToolbarFocusGuard(window: window) }
+                guard let self, let window = object as? NSWindow, let application = self.application else { return }
+                if let record = application.records.first(where: { $0.window === window }) {
+                    if record.focusGuard == nil { record.focusGuard = ToolbarFocusGuard(window: window) }
+                } else if let standalone = application.standaloneRecords.first(where: { $0.window === window }) {
+                    if standalone.focusGuard == nil { standalone.focusGuard = ToolbarFocusGuard(window: window) }
+                }
             }
         }
-        presentInitialWindow?()
-        NSApp.activate()
-        application?.syncKeyWindow()
-        UndoMenuState.scheduleRefresh()
+        didFinishLaunching = true
+        let cliTargets = OpenTargetParser.parse(arguments: args)
+        let explicitFolderOrInspection = OpenTargetParser.hasExplicitFolderOrInspectionLaunch(arguments: args)
+        let queuedOpenURLs = pendingOpenURLs
+        pendingOpenURLs.removeAll()
+        if explicitFolderOrInspection {
+            launchFolderMode()
+            if !queuedOpenURLs.isEmpty, let application {
+                Task { @MainActor in
+                    _ = await application.openExternalURLs(queuedOpenURLs)
+                }
+            }
+        } else if !cliTargets.isEmpty || !queuedOpenURLs.isEmpty {
+            launchDecided = true
+            launchWithTargets(cliTargets + queuedOpenURLs)
+        } else {
+            // 为 Finder 冷启动紧随其后投递的 kAEOpenDocuments 预留极短窗口，避免先闪出空白主窗。
+            let grace = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.launchFolderMode()
+                }
+            }
+            launchGraceItem = grace
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: grace)
+        }
 
         var terminalFontInspection = false
         var sendToTerminalInspection = false
@@ -545,6 +778,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.inspectWhenReady() }
     }
 
+    func application(_ sender: NSApplication, open urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if !didFinishLaunching {
+            pendingOpenURLs.append(contentsOf: urls)
+            return
+        }
+        if !launchDecided {
+            launchGraceItem?.cancel()
+            launchGraceItem = nil
+            launchDecided = true
+            launchWithTargets(urls)
+            return
+        }
+        guard let application else { return }
+        Task { @MainActor [weak self] in
+            _ = await application.openExternalURLs(urls)
+            NSApp.activate()
+            application.syncKeyWindow()
+            UndoMenuState.scheduleRefresh()
+            self?.scheduleSyncFocusDiagramMenu()
+            SendToTerminalMenuState.scheduleRefresh()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !flag, let application, !application.hasAnyOpenWindow else { return true }
+        launchGraceItem?.cancel()
+        launchGraceItem = nil
+        launchDecided = true
+        application.mainWindowPresented = true
+        presentInitialWindow?()
+        NSApp.activate()
+        return true
+    }
+
+    private func launchFolderMode() {
+        guard !launchDecided else { return }
+        launchDecided = true
+        launchGraceItem?.cancel()
+        launchGraceItem = nil
+        application?.mainWindowPresented = true
+        presentInitialWindow?()
+        NSApp.activate()
+        application?.syncKeyWindow()
+        UndoMenuState.scheduleRefresh()
+    }
+
+    private func launchWithTargets(_ urls: [URL]) {
+        guard let application else { return }
+        let snapshotRequested = ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--snapshot=") }
+        Task { @MainActor [weak self] in
+            _ = await application.openExternalURLs(urls)
+            guard let self else { return }
+            if !application.hasAnyOpenWindow && !snapshotRequested {
+                NSApp.terminate(nil)
+                return
+            }
+            NSApp.activate()
+            application.syncKeyWindow()
+            UndoMenuState.scheduleRefresh()
+            self.scheduleSyncFocusDiagramMenu()
+            SendToTerminalMenuState.scheduleRefresh()
+            if snapshotRequested {
+                self.ready = true
+                self.inspectWhenReady()
+            }
+        }
+    }
+
     func applicationDidBecomeActive(_ notification: Notification) {
         application?.syncKeyWindow()
     }
@@ -554,8 +856,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let host = application.terminationHost
         // 用户已放弃未保存的正文时跳过文档阶段，但终端、监听与会话仍照常清理。
         let abandoned = allowTermination
+        let folderTitles = application.records.flatMap { record in
+            record.workspace.tabs.map { (record.workspace.root ?? record.id) + "/" + $0.path }
+        }
+        let standaloneTitles = application.standaloneRecords.map(\.displayPath)
         termination.begin(
-            documentTitles: application.records.flatMap { record in record.workspace.tabs.map { (record.workspace.root ?? record.id) + "/" + $0.path } },
+            documentTitles: folderTitles + standaloneTitles,
             documents: { completion in
                 if abandoned { completion([]) } else { application.prepareShutdown(completion: completion) }
             },
@@ -589,6 +895,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 group.enter()
                 record.workspace.abandonDocuments(paths) { group.leave() }
             }
+            for standalone in application.standaloneRecords where unsaved.contains(standalone.displayPath) {
+                group.enter()
+                standalone.abandonForShutdown { group.leave() }
+            }
             group.notify(queue: .main) { NSApp.terminate(nil) }
         case .cancel:
             break
@@ -598,7 +908,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func inspectWhenReady() {
-        guard inspectionDeadline != nil, !inspectionStarted, let workspace = inspectionWorkspace else { return }
+        guard inspectionDeadline != nil, !inspectionStarted else { return }
+        if let application, !application.isFolderSessionActive,
+           let standalone = application.standaloneRecords.first {
+            let windowReady = standalone.window?.isVisible == true && standalone.document.mountedTextView != nil
+            let diagramViews = NSApp.windows.compactMap(\.contentView).flatMap { DiagramInspection.textViews(in: $0) }
+            guard windowReady,
+                  !diagramViews.contains(where: \.diagramPending),
+                  launchTime.duration(to: .now) >= .seconds(1) else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.inspectWhenReady() }
+                return
+            }
+            inspectionStarted = true
+            inspectionDeadline?.cancel()
+            Task { await finishStandaloneInspection(standalone) }
+            return
+        }
+        guard let workspace = inspectionWorkspace else { return }
         var terminalFontInspection = false
         var sendToTerminalInspection = false
         #if DEBUG
@@ -628,6 +954,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         inspectionStarted = true
         inspectionDeadline?.cancel()
         Task { await finishInspection() }
+    }
+
+    private func finishStandaloneInspection(_ standalone: StandaloneDocumentController) async {
+        let args = ProcessInfo.processInfo.arguments
+        do {
+            if args.contains("--inspect-standalone-outline"), standalone.canToggleOutline {
+                standalone.outlineVisible = true
+                try await Task.sleep(for: .milliseconds(300))
+            }
+            if let sizeArg = args.first(where: { $0.hasPrefix("--inspect-window-size=") }),
+               let window = standalone.window {
+                let parts = String(sizeArg.dropFirst("--inspect-window-size=".count)).split(separator: "x")
+                if parts.count == 2, let width = Double(parts[0]), let height = Double(parts[1]) {
+                    window.setContentSize(NSSize(width: width, height: height))
+                    try await Task.sleep(for: .milliseconds(300))
+                }
+            }
+            standalone.window?.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            try await Task.sleep(for: .milliseconds(250))
+            if let arg = args.first(where: { $0.hasPrefix("--snapshot=") }) {
+                try await Self.snapshot(to: String(arg.dropFirst("--snapshot=".count)), window: standalone.window)
+            }
+            if args.contains("--inspect-hold-open") { return }
+            NSApp.terminate(nil)
+        } catch {
+            fputs("Hortus standalone inspection failed: \(error)\n", stderr)
+            exit(1)
+        }
     }
 
     private func finishInspection() async {

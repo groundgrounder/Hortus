@@ -26,10 +26,14 @@ final class WindowRecord: @MainActor Identifiable {
 @Observable @MainActor
 final class ApplicationWorkspace {
     var records: [WindowRecord] = []
+    var standaloneRecords: [StandaloneDocumentController] = []
     var contexts: [String: VaultContext] = [:]
     var recent: [VaultState] = []
     var activeID: String?
+    var keyStandaloneID: String?
     var hasKeyWindow = false
+    /// 只有真实激活文件夹会话（常规启动、打开文件夹、升格或 Dock 重开）后才允许持久化 `session.toml` 与 `layout.toml`。
+    private(set) var isFolderSessionActive = false
     var restorationDiagnostics: [String] = []
     /// 最新默认模板：只有静态工具、尺寸和终端占位；新窗口从这里实例化。
     private(set) var layoutTemplate: LayoutState?
@@ -49,14 +53,24 @@ final class ApplicationWorkspace {
     var defaultVisible: [String: Bool] = ["left": true, "right": true, "bottom": false]
     var latestSize: [Region: CGFloat] = [.left: 260, .right: 250, .bottom: 230]
     @ObservationIgnored var core: WorkspaceCore?
+    @ObservationIgnored var mainWindowPresented = false
+    @ObservationIgnored var showMainWindow: (() -> Void)?
     @ObservationIgnored var showWindow: ((String) -> Void)?
+    @ObservationIgnored var showStandaloneWindow: ((String) -> Void)?
+    /// 测试注入单文件打开错误提示回调；生产环境使用原生 `NSAlert`。
+    @ObservationIgnored var presentOpenAlert: (([(path: String, message: String)]) -> Void)?
+    @ObservationIgnored private var coreBootstrapped = false
+    @ObservationIgnored private var agentSessionsRecovered = false
+    @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
     @ObservationIgnored private var started = false
     @ObservationIgnored private var restoring = false
+    @ObservationIgnored private var layoutDirty = false
     @ObservationIgnored private var sessionTask: Task<Void, Never>?
     @ObservationIgnored private var layoutTask: Task<Void, Never>?
     @ObservationIgnored private let saves = DispatchQueue(label: "app.hortus.session")
     @ObservationIgnored private var opening: Task<Void, Never>?
     @ObservationIgnored private var inspectionLaunch = false
+    @ObservationIgnored private let openFilePanelDelegate = OpenFilePanelDelegate()
 
     init() {
         records = [WindowRecord(layout: Layout())]
@@ -67,8 +81,31 @@ final class ApplicationWorkspace {
     var initial: WindowRecord { records[0] }
     var active: WindowRecord? {
         let focused = activeID
-        if let window = NSApp.keyWindow, let record = records.first(where: { $0.window === window }) { return record }
+        if let window = NSApp?.keyWindow, let record = records.first(where: { $0.window === window }) { return record }
         return records.first { $0.id == focused } ?? records.first
+    }
+    var activeStandalone: StandaloneDocumentController? {
+        if let window = NSApp?.keyWindow {
+            if let standalone = standaloneRecords.first(where: { $0.window === window }) {
+                return standalone
+            }
+            if records.contains(where: { $0.window === window }) {
+                return nil
+            }
+        }
+        guard let keyStandaloneID else { return nil }
+        return standaloneRecords.first { $0.id == keyStandaloneID }
+    }
+    var liveFolderRecordsByRecency: [WindowRecord] {
+        records
+            .filter { !$0.closing && $0.workspace.root != nil }
+            .sorted { $0.lastUsed > $1.lastUsed }
+    }
+    var hasLiveFolderWindow: Bool {
+        records.contains { !$0.closing && ($0.window != nil || $0.workspace.root != nil) }
+    }
+    var hasAnyOpenWindow: Bool {
+        hasLiveFolderWindow || !standaloneRecords.isEmpty
     }
     /// 应用级未保存提示的唯一宿主：当前活跃窗口的库；提示本身不绑定具体窗口。
     var terminationHost: Workspace { active?.workspace ?? initial.workspace }
@@ -77,42 +114,105 @@ final class ApplicationWorkspace {
         records.first { $0.id == (id ?? bootstrapID) }
     }
 
+    func standaloneRecord(_ id: String?) -> StandaloneDocumentController? {
+        guard let id else { return nil }
+        return standaloneRecords.first { $0.id == id }
+    }
+
+    func existingStandaloneRecord(displayPath: String, canonicalPath: String?) -> StandaloneDocumentController? {
+        standaloneRecords.first { controller in
+            guard !controller.closing else { return false }
+            if controller.displayPath == displayPath { return true }
+            if let canonicalPath,
+               controller.canonicalPath == canonicalPath || controller.document.canonicalPath == canonicalPath {
+                return true
+            }
+            return false
+        }
+    }
+
+    func existingFolderWindow(matchingDirectory path: String) -> WindowRecord? {
+        let canonical = StandalonePathFormatting.realPath(for: path)
+            ?? URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        return mostRecentWindow(root: canonical)
+    }
+
+    /// 初始化共享内核与只读配置（不恢复文件夹窗口、不激活文件夹会话持久化、不写磁盘）。
+    func bootstrapCoreIfNeeded(core providedCore: WorkspaceCore? = nil) async {
+        if coreBootstrapped { return }
+        if let task = bootstrapTask {
+            await task.value
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let service: WorkspaceCore
+                if let existing = self.core {
+                    service = existing
+                } else if let providedCore {
+                    service = providedCore
+                } else {
+                    service = try await Task.detached { try WorkspaceCore() }.value
+                }
+                self.core = service
+                let values = try await Task.detached {
+                    (try service.layoutJson(), try service.sessionJson(), try service.fontSize(), try service.defaultView(), try service.terminalFont(), try? service.editableConfig())
+                }.value
+                self.fontSize = values.2; self.defaultView = values.3; self.terminalFont = values.4
+                if let editable = values.5 {
+                    self.agentProfiles = editable.agentProfiles
+                    self.agentDefaultProfile = editable.agentDefaultProfile
+                }
+                let session = try JSONDecoder().decode(SessionState.self, from: Data(values.1.utf8))
+                self.recent = session.recent
+                if let json = values.0 {
+                    let saved = try JSONDecoder().decode(LayoutState.self, from: Data(json.utf8))
+                    self.initial.layout.restore(saved)
+                    self.latestSize = self.initial.layout.size
+                    self.defaultVisible = Dictionary(uniqueKeysWithValues: self.initial.layout.visible.map { ($0.key.rawValue, $0.value) })
+                }
+                if let saved = session.default_visible, !saved.isEmpty { self.defaultVisible = saved }
+                // 读到的旧 layout 先在初始窗口里迁移，再把规范化结果作为新窗口模板。
+                self.layoutTemplate = self.initial.layout.persistedState
+                for region in Region.allCases {
+                    self.initial.layout.visible[region] = self.defaultVisible[region.rawValue] ?? (region != .bottom)
+                }
+                self.configure(self.initial)
+                self.coreBootstrapped = true
+            } catch {
+                self.initial.workspace.error = L10n.error(error)
+            }
+        }
+        bootstrapTask = task
+        await task.value
+        bootstrapTask = nil
+    }
+
+    private func recoverAgentSessionsIfNeeded() async {
+        guard !agentSessionsRecovered, let core else { return }
+        agentSessionsRecovered = true
+        recoveredSessions = Int((try? await Task.detached { try core.recoverAgentSessions() }.value) ?? 0)
+    }
+
     func start(arguments args: [String] = ProcessInfo.processInfo.arguments, core providedCore: WorkspaceCore? = nil) async {
-        guard !started else { return }
+        guard !started, !isFolderSessionActive else {
+            ready = true
+            return
+        }
         started = true
+        isFolderSessionActive = true
         restoring = true
         defer { restoring = false; ready = true; scheduleSessionSave() }
+        await bootstrapCoreIfNeeded(core: providedCore)
+        guard let core else { return }
+        await recoverAgentSessionsIfNeeded()
         do {
-            let service = try await Task.detached { try providedCore ?? WorkspaceCore() }.value
-            core = service
-            // 上次退出时仍是运行中的会话不能假装进程还受管理。
-            recoveredSessions = Int((try? await Task.detached { try service.recoverAgentSessions() }.value) ?? 0)
-            let values = try await Task.detached {
-                (try service.layoutJson(), try service.sessionJson(), try service.fontSize(), try service.defaultView(), try service.terminalFont(), try? service.editableConfig())
-            }.value
-            fontSize = values.2; defaultView = values.3; terminalFont = values.4
-            if let editable = values.5 {
-                agentProfiles = editable.agentProfiles
-                agentDefaultProfile = editable.agentDefaultProfile
-            }
-            let session = try JSONDecoder().decode(SessionState.self, from: Data(values.1.utf8))
-            recent = session.recent
-            if let json = values.0 {
-                let saved = try JSONDecoder().decode(LayoutState.self, from: Data(json.utf8))
-                initial.layout.restore(saved)
-                latestSize = initial.layout.size
-                defaultVisible = Dictionary(uniqueKeysWithValues: initial.layout.visible.map { ($0.key.rawValue, $0.value) })
-            }
-            if let saved = session.default_visible, !saved.isEmpty { defaultVisible = saved }
-            // 读到的旧 layout 先在初始窗口里迁移，再把规范化结果作为新窗口模板。
-            layoutTemplate = initial.layout.persistedState
-            for region in Region.allCases {
-                initial.layout.visible[region] = defaultVisible[region.rawValue] ?? (region != .bottom)
-            }
-            configure(initial)
+            let sessionJson = try await Task.detached { try core.sessionJson() }.value
+            let session = try JSONDecoder().decode(SessionState.self, from: Data(sessionJson.utf8))
             inspectionLaunch = !Self.shouldPersistSession(arguments: args, cacheOverride: ProcessInfo.processInfo.environment["HORTUS_CACHE_DIR"] != nil)
             if let arg = args.first(where: { $0.hasPrefix("--vault=") }) {
-                await openNow(String(arg.dropFirst("--vault=".count)), source: initial.workspace)
+                _ = await openNow(String(arg.dropFirst("--vault=".count)), source: initial.workspace)
             } else if !args.contains("--empty") {
                 let windows = session.windows ?? session.last_vault.map { path in
                     let old = session.recent.first { $0.path == path }
@@ -120,7 +220,7 @@ final class ApplicationWorkspace {
                                         selected: old?.selected, views: old?.views ?? [:], frame: nil)]
                 } ?? []
                 for (index, window) in windows.enumerated() {
-                    await openNow(window.path, source: index == 0 ? initial.workspace : nil, restoring: window)
+                    _ = await openNow(window.path, source: index == 0 ? initial.workspace : nil, restoring: window)
                 }
             }
         } catch { initial.workspace.error = L10n.error(error) }
@@ -162,19 +262,103 @@ final class ApplicationWorkspace {
 
     /// 所有打开请求串行化，规范化路径在创建句柄前去重，返回 root 后再确认。
     func openFolder(_ path: String, source: Workspace? = nil) async {
+        _ = await openFolderReturningRecord(path, source: source)
+    }
+
+    @discardableResult
+    func openFolderReturningRecord(_ path: String, source: Workspace? = nil) async -> WindowRecord? {
         let previous = opening
+        var opened: WindowRecord?
         let task = Task { [weak self] in
             await previous?.value
-            // 打开或激活另一窗口前完成原窗口的失焦保存，正文仍由原窗口持有。
-            await source?.saveAllDocuments()
-            await self?.openNow(path, source: source)
+            guard let self else { return }
+            opened = await self.openFolderInOpenQueue(path, source: source)
         }
         opening = task
         await task.value
+        return opened
     }
 
-    private func openNow(_ path: String, source: Workspace?, restoring state: WindowState? = nil) async {
-        guard let core else { return }
+    /// 供已处于 `opening` 串行队列中的 `OpenRouter` 调用，避免嵌套 await `opening` 死锁。
+    @discardableResult
+    func openFolderInOpenQueue(_ path: String, source: Workspace? = nil) async -> WindowRecord? {
+        await bootstrapCoreIfNeeded()
+        // 打开或激活另一窗口前完成原窗口的失焦保存，正文仍由原窗口持有。
+        await source?.saveAllDocuments()
+        return await openNow(path, source: source)
+    }
+
+    /// 统一路由入口：Finder、命令行、「打开文件…」与冲突副本全部串行经由 `OpenRouter`。
+    @discardableResult
+    func openExternalURLs(_ urls: [URL], presentAlerts: Bool = true) async -> [OpenRouteOutcome] {
+        let previous = opening
+        var outcomes: [OpenRouteOutcome] = []
+        let task = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            outcomes = await OpenRouter.route(urls: urls, in: self, presentAlerts: presentAlerts)
+        }
+        opening = task
+        await task.value
+        return outcomes
+    }
+
+    @discardableResult
+    func openExternalPath(_ path: String, presentAlerts: Bool = true) async -> OpenRouteOutcome {
+        let outcomes = await openExternalURLs([URL(fileURLWithPath: path)], presentAlerts: presentAlerts)
+        return outcomes.first ?? .failed(path: path, message: L10n.string("Operation failed"))
+    }
+
+    func chooseFiles() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.prompt = L10n.string("Open file")
+        panel.delegate = openFilePanelDelegate
+        panel.begin { [weak self] response in
+            guard response == .OK, !panel.urls.isEmpty else { return }
+            let urls = panel.urls
+            Task { await self?.openExternalURLs(urls) }
+        }
+    }
+
+    func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = L10n.string("Open folder")
+        panel.begin { [weak self] response in
+            guard response == .OK, let path = panel.url?.path else { return }
+            Task { await self?.openFolder(path) }
+        }
+    }
+
+    func presentOpenFailures(_ failures: [(path: String, message: String)]) {
+        guard !failures.isEmpty else { return }
+        if let presentOpenAlert {
+            presentOpenAlert(failures)
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L10n.string("Unable to Open File")
+        if failures.count == 1, let only = failures.first {
+            let name = StandalonePathFormatting.displayFileName(for: only.path)
+            alert.informativeText = "\(name)\n\(only.message)"
+        } else {
+            alert.informativeText = failures.prefix(5).map { failure in
+                let name = StandalonePathFormatting.displayFileName(for: failure.path)
+                return "• \(name): \(failure.message)"
+            }.joined(separator: "\n")
+        }
+        alert.addButton(withTitle: L10n.string("OK"))
+        alert.runModal()
+    }
+
+    private func openNow(_ path: String, source: Workspace?, restoring state: WindowState? = nil) async -> WindowRecord? {
+        guard let core else { return nil }
         do {
             let canonical = try await Task.detached {
                 let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
@@ -185,7 +369,7 @@ final class ApplicationWorkspace {
             }.value
             if state == nil, let record = mostRecentWindow(root: canonical) {
                 activate(record)
-                return
+                return record
             }
             let context: VaultContext
             if let old = contexts[canonical] { context = old }
@@ -200,11 +384,19 @@ final class ApplicationWorkspace {
                     contexts[root] = context
                 }
             }
-            if state == nil, let existing = mostRecentWindow(root: context.root) { activate(existing); return }
+            if state == nil, let existing = mostRecentWindow(root: context.root) {
+                activate(existing)
+                return existing
+            }
+            isFolderSessionActive = true
+            await recoverAgentSessionsIfNeeded()
             let record: WindowRecord
             let reused: Bool
             if let source, source.root == nil, let empty = records.first(where: { $0.workspace === source }) {
                 record = empty
+                reused = true
+            } else if source == nil, state == nil, initial.workspace.root == nil {
+                record = initial
                 reused = true
             } else {
                 record = WindowRecord(id: state?.id ?? UUID().uuidString, layout: makeLayout(saved: state?.layout))
@@ -231,20 +423,33 @@ final class ApplicationWorkspace {
             record.lastVisible = visibility(record)
             await record.workspace.attach(context, state: saved)
             if record.window == nil {
-                // 首个 Scene 已由 SwiftUI 创建；注册探针稍晚到达时不能再打开同一窗口。
-                if record !== initial { showWindow?(record.id) }
+                // 首个 Scene 已由 SwiftUI 创建时不再重复打开；纯轻量冷启动后再开文件夹则主动拉起 main 窗口。
+                if record !== initial {
+                    showWindow?(record.id)
+                } else if !mainWindowPresented {
+                    mainWindowPresented = true
+                    showMainWindow?()
+                }
+            } else {
+                restoreFrame(record)
+                activate(record)
             }
-            else { restoreFrame(record); activate(record) }
             remember(record)
             scheduleSessionSave()
+            return record
         } catch {
             // 每个失败库有自己的可见错误，后续有效窗口仍可恢复。
+            if !isFolderSessionActive && source == nil && state == nil {
+                presentOpenFailures([(path, L10n.error(error))])
+                return nil
+            }
             let target = source.flatMap { source in records.first { $0.workspace === source } } ?? {
                 let record = WindowRecord(layout: makeLayout())
                 configure(record); records.append(record); showWindow?(record.id)
                 return record
             }()
             target.workspace.error = "\(path): \(L10n.error(error))"
+            return nil
         }
     }
 
@@ -270,16 +475,72 @@ final class ApplicationWorkspace {
         }
     }
 
+    func registerStandaloneController(_ controller: StandaloneDocumentController) {
+        standaloneRecords.append(controller)
+        keyStandaloneID = controller.id
+        showStandaloneWindow?(controller.id)
+    }
+
+    func registerStandalone(_ window: NSWindow, controller: StandaloneDocumentController) {
+        guard controller.window !== window else { return }
+        controller.window = window
+        let delegate = StandaloneWindowDelegate(application: self, controller: controller, forwarding: window.delegate)
+        controller.delegate = delegate
+        window.delegate = delegate
+        window.minSize = NSSize(
+            width: StandaloneToolbarLayout.minimumWindowWidth,
+            height: StandaloneToolbarLayout.minimumWindowHeight
+        )
+        controller.syncWindowProperties()
+        if standaloneRecords.count > 1 {
+            let offset = standaloneRecords.count * 24
+            window.cascadeTopLeft(from: NSPoint(x: 72 + offset, y: Int(NSScreen.main?.visibleFrame.maxY ?? 900) - 40 - offset))
+        }
+        if controller.focusGuard == nil {
+            controller.focusGuard = ToolbarFocusGuard(window: window)
+        }
+        if keyStandaloneID == controller.id {
+            activateStandalone(controller)
+        }
+        syncKeyWindow()
+        controller.focusEditor()
+    }
+
+    func activateStandalone(_ controller: StandaloneDocumentController) {
+        becameActiveStandalone(controller)
+        controller.window?.makeKeyAndOrderFront(nil)
+        NSApp?.activate()
+        syncKeyWindow()
+    }
+
+    func becameActiveStandalone(_ controller: StandaloneDocumentController) {
+        keyStandaloneID = controller.id
+        syncKeyWindow()
+        controller.syncFocusDiagramMenu()
+    }
+
     func activate(_ record: WindowRecord) {
         becameActive(record)
         record.window?.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        NSApp?.activate()
         syncKeyWindow()
     }
 
     func syncKeyWindow() {
-        let hasKeyWindow = NSApp?.keyWindow != nil
+        let keyWindow = NSApp?.keyWindow
+        let hasKeyWindow = keyWindow != nil
         if self.hasKeyWindow != hasKeyWindow { self.hasKeyWindow = hasKeyWindow }
+        if let keyWindow {
+            if let standalone = standaloneRecords.first(where: { $0.window === keyWindow }) {
+                if keyStandaloneID != standalone.id { keyStandaloneID = standalone.id }
+            } else if records.contains(where: { $0.window === keyWindow }) {
+                if keyStandaloneID != nil { keyStandaloneID = nil }
+            }
+        }
+        if let currentStandaloneID = keyStandaloneID,
+           !standaloneRecords.contains(where: { $0.id == currentStandaloneID && !$0.closing }) {
+            keyStandaloneID = nil
+        }
     }
 
     /// 保存成功后只广播设置值；运行中的 shell/Agent 进程与会话保持原样。
@@ -290,6 +551,9 @@ final class ApplicationWorkspace {
         for record in records where !record.closing {
             record.workspace.applySettings(fontSize: fontSize, defaultView: defaultView, terminalFont: terminalFont)
         }
+        for standalone in standaloneRecords where !standalone.closing {
+            standalone.fontSize = fontSize
+        }
     }
 
     func applyAgentProfiles(_ profiles: [AgentProfileInfo], defaultProfile: String?) {
@@ -298,6 +562,7 @@ final class ApplicationWorkspace {
     }
 
     func becameActive(_ record: WindowRecord) {
+        keyStandaloneID = nil
         activeID = record.id
         activation += 1; record.lastUsed = activation
         remember(record, promote: true)
@@ -369,6 +634,8 @@ final class ApplicationWorkspace {
         }
         layoutTemplate = template
         remember(record, visibleWrite: changed)
+        guard isFolderSessionActive else { return }
+        layoutDirty = true
         scheduleLayoutSave()
         scheduleSessionSave()
     }
@@ -401,7 +668,7 @@ final class ApplicationWorkspace {
     /// 会话写入的唯一防抖入口（250ms）。布局变更经 layoutChanged 触发；
     /// Workspace 只在标签、选中项或阅读/编辑视图变化时单独触发，不在布局操作后重复调用。
     func scheduleSessionSave() {
-        guard !restoring, !inspectionLaunch else { return }
+        guard !restoring, !inspectionLaunch, isFolderSessionActive else { return }
         sessionTask?.cancel()
         sessionTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -410,7 +677,7 @@ final class ApplicationWorkspace {
     }
 
     func persistSession() async {
-        guard !inspectionLaunch, let core else { return }
+        guard !inspectionLaunch, isFolderSessionActive, let core else { return }
         do {
             let json = String(decoding: try JSONEncoder().encode(snapshot()), as: UTF8.self)
             try await save { try core.saveWindowSession(json: json) }
@@ -418,14 +685,15 @@ final class ApplicationWorkspace {
     }
 
     func scheduleLayoutSave() {
-        guard !restoring else { return }
+        guard !restoring, isFolderSessionActive else { return }
         layoutTask?.cancel()
         layoutTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-            guard let self, let core = self.core, let state = self.layoutTemplate else { return }
+            guard let self, self.isFolderSessionActive, let core = self.core, let state = self.layoutTemplate else { return }
             do {
                 let json = String(decoding: try JSONEncoder().encode(state), as: UTF8.self)
                 try await self.save { try core.saveLayout(json: json) }
+                self.layoutDirty = false
             } catch { self.active?.workspace.error = L10n.error(error) }
         }
     }
@@ -438,20 +706,68 @@ final class ApplicationWorkspace {
 
     func requestClose(_ record: WindowRecord) {
         guard !record.closing else { return }
-        if records.count == 1 { NSApp.terminate(nil); return }
+        if records.count == 1 && standaloneRecords.isEmpty { NSApp.terminate(nil); return }
         record.closing = true
         cancelTabDrags(in: record.workspace)
         Task {
             guard await record.workspace.prepareDocumentsForClose() == .ready else { record.closing = false; return }
             remember(record)
             await detach(record.workspace)
-            records.removeAll { $0 === record }
             record.window?.delegate = record.delegate?.forwarding
             record.window?.close()
             record.delegate = nil; record.focusGuard = nil
-            activeID = records.first?.id
+            if records.count == 1 {
+                // 仍有轻量窗存活时保留初始占位记录，避免 `initial` 越界。
+                record.window = nil
+                record.closing = false
+                mainWindowPresented = false
+                if let standalone = standaloneRecords.first {
+                    activateStandalone(standalone)
+                }
+            } else {
+                records.removeAll { $0 === record }
+                activeID = records.first?.id
+            }
             await persistSession()
         }
+    }
+
+    func requestCloseStandalone(_ controller: StandaloneDocumentController, terminateIfLast: Bool = true) {
+        guard !controller.closing else { return }
+        if terminateIfLast, standaloneRecords.count == 1, !hasLiveFolderWindow, NSApp?.isRunning == true {
+            NSApp.terminate(nil)
+            return
+        }
+        controller.closing = true
+        Task {
+            guard await controller.prepareDocumentForClose() == .ready else {
+                controller.closing = false
+                return
+            }
+            await finalizeStandaloneClose(controller)
+        }
+    }
+
+    /// 升格至文件夹标签后的轻量窗清理：文档已由升格闸门完成持久化，直接停止监听并安全关窗。
+    func closeStandaloneAfterPromotion(_ controller: StandaloneDocumentController) async {
+        controller.closing = true
+        await finalizeStandaloneClose(controller)
+    }
+
+    private func finalizeStandaloneClose(_ controller: StandaloneDocumentController) async {
+        controller.focusSession = nil
+        controller.document.stopForShutdown()
+        await controller.stopWatchingAndWait()
+        standaloneRecords.removeAll { $0 === controller }
+        controller.window?.delegate = controller.delegate?.forwarding
+        controller.window?.close()
+        controller.delegate = nil
+        controller.focusGuard = nil
+        controller.window = nil
+        if keyStandaloneID == controller.id {
+            keyStandaloneID = standaloneRecords.first?.id
+        }
+        syncKeyWindow()
     }
 
     func detach(_ workspace: Workspace) async {
@@ -476,6 +792,12 @@ final class ApplicationWorkspace {
                 collector.append(paths.map { root + "/" + $0 }); group.leave()
             }
         }
+        for standalone in standaloneRecords {
+            group.enter()
+            standalone.prepareShutdown { paths in
+                collector.append(paths); group.leave()
+            }
+        }
         Self.finishDocuments(group: group, collector: collector, completion: completion)
     }
 
@@ -488,10 +810,14 @@ final class ApplicationWorkspace {
         sessionTask?.cancel(); layoutTask?.cancel()
         tabDrags = [:]
         let core = core
-        let session = inspectionLaunch ? nil : try? JSONEncoder().encode(snapshot())
-        let layout = try? JSONEncoder().encode(layoutTemplate ?? initial.layout.persistedState)
+        let shouldPersistFolderState = isFolderSessionActive && !inspectionLaunch
+        let session = shouldPersistFolderState ? (try? JSONEncoder().encode(snapshot())) : nil
+        let layout = (isFolderSessionActive && layoutDirty)
+            ? (try? JSONEncoder().encode(layoutTemplate ?? initial.layout.persistedState))
+            : nil
         let group = DispatchGroup()
         for record in records { group.enter(); record.workspace.beginShutdownCleanup { group.leave() } }
+        for standalone in standaloneRecords { group.enter(); standalone.beginShutdownCleanup { group.leave() } }
         for context in contexts.values { group.enter(); context.close { group.leave() } }
         let delay = records.map { $0.workspace.shutdownDelayForInspection }.max() ?? 0
         Self.finishCleanup(group: group, queue: saves, core: core, session: session, layout: layout,
