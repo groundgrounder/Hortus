@@ -22,7 +22,12 @@ struct EditorTabsTests {
         window.orderFront(nil)
         defer { window.close() }
         try await settle(host)
-        #expect(width > 50 && width < 200)
+        // M22 单层胶囊标签条占满中间列可用宽度以居中单标签胶囊，绝不超出 maximumWidth。
+        #expect(width == 500)
+        let singleButton = try #require(tabButtons(in: host).first)
+        let singleButtonFrame = singleButton.convert(singleButton.bounds, to: host)
+        #expect(singleButtonFrame.width > 50 && singleButtonFrame.width < ChromeMetrics.topbarSingleTabMaxWidth)
+        #expect(abs(singleButtonFrame.midX - 250) < 24)
 
         workspace.selected = "long-note-title-11.md"
         workspace.tabs = (0..<12).map { NoteTab(path: "long-note-title-\($0).md", loading: false) }
@@ -45,7 +50,10 @@ struct EditorTabsTests {
 
         for tab in workspace.tabs.dropFirst() { workspace.closeTab(tab.path) }
         try await settle(host)
-        #expect(width > 50 && width < 250)
+        #expect(width == 500)
+        let remainingButton = try #require(tabButtons(in: host).first)
+        let remainingFrame = remainingButton.convert(remainingButton.bounds, to: host)
+        #expect(abs(remainingFrame.midX - 250) < 24)
         workspace.closeTab()
         try await settle(host)
         #expect(workspace.tabs.isEmpty)
@@ -60,5 +68,9 @@ struct EditorTabsTests {
 
     private func scrollViews(in view: NSView) -> [NSScrollView] {
         (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap { scrollViews(in: $0) }
+    }
+
+    private func tabButtons(in view: NSView) -> [TabDragButton.Button] {
+        (view as? TabDragButton.Button).map { [$0] } ?? view.subviews.flatMap { tabButtons(in: $0) }
     }
 }
