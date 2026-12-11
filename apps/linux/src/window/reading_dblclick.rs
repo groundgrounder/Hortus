@@ -7,7 +7,7 @@
 //! - 校验 `(note_path, reading_revision, surface_id)` 同版快照，彻底防止过时异步表面或快速切页错跳偏移；
 //! - 非源码模式下代码块与表格保持卡片折叠直接激活原位编辑，其余元素与源码/降级场景精准落光标并实测零跳动。
 
-use crate::core::{Utf16Mapper, is_markdown_path};
+use crate::core::Utf16Mapper;
 use crate::editor::code_block_editor::FencedCodeModel;
 use crate::window::mode_anchor::{
     EditAnchorMeasure, ModeSwitchAnchor, choose_edit_cursor_char,
@@ -311,7 +311,7 @@ impl WindowInner {
             tab.editing = true;
             tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
             let inline_cards_allowed = !tab.source_mode
-                && is_markdown_path(&req.note_path)
+                && tab.is_markdown()
                 && tab.live_preview.is_enabled()
                 && tab.edit_view.is_editable();
             (

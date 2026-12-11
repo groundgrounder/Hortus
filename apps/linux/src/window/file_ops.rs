@@ -738,13 +738,23 @@ impl WindowInner {
             let mut st = self.state.borrow_mut();
             for (old, new) in moved {
                 if let Some(mut tab) = st.tabs.remove(old) {
+                    let kind = crate::core::file_kind_for_path(new)
+                        .unwrap_or(crate::core::FileKind::Markdown);
+                    let lang = crate::core::syntax_language_for_path(new);
                     tab.path = new.clone();
+                    tab.file_kind = kind;
+                    tab.syntax_language = lang;
                     *tab.shared_path.borrow_mut() = new.clone();
-                    tab.edit_state.borrow_mut().path = new.clone();
+                    {
+                        let mut edit = tab.edit_state.borrow_mut();
+                        edit.path = new.clone();
+                        edit.file_kind = kind;
+                        edit.syntax_language = lang;
+                    }
                     tab.page.set_tooltip(new);
-                    let is_md = crate::core::is_markdown_path(new);
-                    crate::platform::plain_text::sync_edit_view_file_kind(
-                        new,
+                    let is_md = kind == crate::core::FileKind::Markdown;
+                    crate::platform::plain_text::sync_edit_view_for_kind(
+                        kind,
                         &tab.edit_view,
                         font_size,
                     );

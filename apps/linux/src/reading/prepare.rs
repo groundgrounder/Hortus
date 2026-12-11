@@ -199,6 +199,7 @@ pub struct PreparedReadingNote {
     pub path: String,
     pub is_mmd: bool,
     pub is_plain_text: bool,
+    pub syntax_language: Option<&'static str>,
     pub revision: u64,
     pub source_text: String,
     pub headings: Vec<HeadingItem>,
@@ -228,8 +229,17 @@ pub struct PrepareReadingRequest {
 
 /// 在后台线程准备整篇笔记的 Reading 数据：解码模型、渲染 Mermaid、排版公式、清洗/解码图片及解析嵌入。
 pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedReadingNote, String> {
-    let is_mmd = crate::core::is_mmd_path(&req.note_path);
-    let is_plain_text = crate::core::is_plain_text_path(&req.note_path);
+    let file_kind = crate::core::session_file_kind(&req.session);
+    let is_mmd = file_kind == crate::core::FileKind::Mermaid;
+    let is_plain_text = file_kind == crate::core::FileKind::PlainText;
+    let is_standalone = req.session.is_standalone();
+    let canonical = req.session.canonical_path();
+    let syntax_language = crate::core::effective_syntax_language(
+        &req.note_path,
+        is_standalone,
+        (!canonical.is_empty()).then_some(canonical.as_str()),
+        file_kind,
+    );
     if is_plain_text {
         let snapshot = req
             .session
@@ -239,6 +249,7 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
             path: req.note_path.clone(),
             is_mmd: false,
             is_plain_text: true,
+            syntax_language,
             revision: snapshot.revision,
             source_text: snapshot.text,
             headings: Vec::new(),
@@ -305,10 +316,13 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
     let mut ordinal = 0u32;
     let diagram_width = diagram_render_width(req.content_width);
     if is_mmd {
-        let collapsed = req
-            .core
-            .collapsed_nodes(req.vault_root.clone(), req.note_path.clone(), 1)
-            .unwrap_or_default();
+        let collapsed = if is_standalone {
+            Vec::new()
+        } else {
+            req.core
+                .collapsed_nodes(req.vault_root.clone(), req.note_path.clone(), 1)
+                .unwrap_or_default()
+        };
         match render_block_with_engine(
             &req.diagram_engine,
             &source_text,
@@ -360,10 +374,13 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
                 .unwrap_or((blk.source_start, blk.source_start + blk.source_length));
             let s_start = src_mapper.utf16_to_byte(u16_start as usize) as u64;
             let s_end = src_mapper.utf16_to_byte(u16_end as usize) as u64;
-            let collapsed = req
-                .core
-                .collapsed_nodes(req.vault_root.clone(), req.note_path.clone(), ordinal)
-                .unwrap_or_default();
+            let collapsed = if is_standalone {
+                Vec::new()
+            } else {
+                req.core
+                    .collapsed_nodes(req.vault_root.clone(), req.note_path.clone(), ordinal)
+                    .unwrap_or_default()
+            };
             match render_block_with_engine(
                 &req.diagram_engine,
                 &source_text,
@@ -457,6 +474,7 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
         path: req.note_path.clone(),
         is_mmd,
         is_plain_text: false,
+        syntax_language: None,
         revision: wire.revision,
         source_text,
         headings,

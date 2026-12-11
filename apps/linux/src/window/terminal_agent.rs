@@ -292,6 +292,11 @@ impl WindowInner {
     }
 
     pub fn sync_agent_profiles_menus(&self, cfg: &ConfigSnapshot) {
+        if self.is_standalone() {
+            self.primary_menu_button
+                .set_menu_model(Some(&crate::window::menu::build_standalone_primary_menu()));
+            return;
+        }
         self.primary_menu_button
             .set_menu_model(Some(&build_primary_menu(&cfg.agent_profiles)));
         let items: Vec<(String, String)> = cfg

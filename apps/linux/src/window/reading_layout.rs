@@ -4,7 +4,6 @@
 
 //! 阅读表面重排、真宽度校正、双链解析及阅读/编辑模式切换。
 
-use crate::core::is_mmd_path;
 use crate::knowledge::clear_box;
 use crate::platform::{READING_COLUMN_MAX_WIDTH, effective_reading_column_width};
 use crate::reading::{
@@ -48,15 +47,18 @@ impl WindowInner {
     ) -> (DiagramCollapseHandler, DiagramSceneHandler) {
         let weak_collapse = Rc::downgrade(self);
         let path_collapse = Rc::clone(shared_path);
+        let is_standalone = self.is_standalone();
         let on_collapse: DiagramCollapseHandler = Rc::new(move |ordinal, collapsed, new_scene| {
             let rel_now = path_collapse.borrow().clone();
-            let core_bg = Arc::clone(&core);
-            let vault_bg = vault_root.clone();
-            let rel_bg = rel_now.clone();
-            let collapsed_bg = collapsed.clone();
-            gio::spawn_blocking(move || {
-                let _ = core_bg.remember_diagram(vault_bg, rel_bg, ordinal, collapsed_bg);
-            });
+            if !is_standalone {
+                let core_bg = Arc::clone(&core);
+                let vault_bg = vault_root.clone();
+                let rel_bg = rel_now.clone();
+                let collapsed_bg = collapsed.clone();
+                gio::spawn_blocking(move || {
+                    let _ = core_bg.remember_diagram(vault_bg, rel_bg, ordinal, collapsed_bg);
+                });
+            }
             if let Some(win) = weak_collapse.upgrade()
                 && let Some(tab) = win.state.borrow_mut().tabs.get_mut(&rel_now)
                 && let Some(item) = tab
@@ -92,7 +94,7 @@ impl WindowInner {
         note_path: &str,
         vault_root: String,
         core: Arc<WorkspaceCore>,
-        handle: Arc<VaultHandle>,
+        handle: Option<Arc<VaultHandle>>,
         diagram_engine: Arc<DiagramEngine>,
         math_service: Arc<MathRenderService>,
     ) -> ReadingEnv {
@@ -164,6 +166,13 @@ impl WindowInner {
             .as_ref()
             .map(|s| s.config.snapshot().font_size)
             .unwrap_or(15.0);
+        let is_mmd = self
+            .state
+            .borrow()
+            .tabs
+            .get(note_path)
+            .map(|t| t.is_mmd())
+            .unwrap_or_else(|| crate::core::is_mmd_path(note_path));
         ReadingEnv {
             note_path: note_path.to_string(),
             shared_note_path: shared_path,
@@ -173,7 +182,7 @@ impl WindowInner {
             diagram_engine,
             math_service,
             font_size,
-            content_width: self.reading_content_width_for(is_mmd_path(note_path)),
+            content_width: self.reading_content_width_for(is_mmd),
             ancestors: vec![note_path.to_string()],
             parent_window: Some(self.window.clone().upcast()),
             scrolled,
@@ -200,6 +209,9 @@ impl WindowInner {
         raw_target: &str,
         heading: Option<String>,
     ) {
+        if self.is_standalone() {
+            return;
+        }
         let trimmed_target = raw_target.trim();
         let has_path_hint =
             raw_target.contains('/') || crate::core::is_supported_file_name(trimmed_target);
@@ -293,8 +305,8 @@ impl WindowInner {
         note_path: &str,
         restore_scroll: Option<ReadingScrollTarget>,
     ) {
-        let is_mmd = is_mmd_path(note_path);
-        let (tab_id, vault_open_gen, session, generation, reading_viewport) = {
+        let is_standalone = self.is_standalone();
+        let (tab_id, vault_open_gen, session, generation, reading_viewport, is_mmd, tab_root) = {
             let mut st = self.state.borrow_mut();
             let open_gen = st.vault_open_gen;
             let Some(tab) = st.tabs.get_mut(note_path) else {
@@ -307,12 +319,19 @@ impl WindowInner {
                 tab.session.clone(),
                 tab.reading_generation,
                 tab.reading_viewport.clone(),
+                tab.is_mmd(),
+                tab.vault_root.clone(),
             )
         };
         reading_viewport.set_max_content_width((!is_mmd).then_some(READING_COLUMN_MAX_WIDTH));
         let (services, vault_root, vault_handle) = {
             let st = self.state.borrow();
-            (st.services.clone(), st.vault_root(), st.vault_handle())
+            let root = if !tab_root.is_empty() {
+                Some(tab_root)
+            } else {
+                st.vault_root()
+            };
+            (st.services.clone(), root, st.vault_handle())
         };
         let (Some(services), Some(vault_root), Some(session)) = (services, vault_root, session)
         else {
@@ -361,9 +380,10 @@ impl WindowInner {
                 else {
                     return;
                 };
-                let Some(handle) = win.state.borrow().vault_handle() else {
+                let handle = win.state.borrow().vault_handle();
+                if !is_standalone && handle.is_none() {
                     return;
-                };
+                }
                 let env = win.make_reading_env(
                     &rel_now,
                     vault_root.clone(),
@@ -488,7 +508,7 @@ impl WindowInner {
                 let st = self.state.borrow();
                 st.tabs
                     .get(&path)
-                    .filter(|tab| is_mmd_path(&tab.path) == is_mmd)
+                    .filter(|tab| tab.is_mmd() == is_mmd)
                     .map(|tab| tab.reading_viewport.last_allocated_width())
             })
             .unwrap_or(0);

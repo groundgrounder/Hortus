@@ -4,7 +4,9 @@
 
 //! 每标签独立文档会话状态：增量编辑同步、世代防竞态与定时器管理。
 
-use crate::core::{Utf16Mapper, line_list_continuation};
+use crate::core::{
+    FileKind, Utf16Mapper, file_kind_for_path, line_list_continuation, syntax_language_for_path,
+};
 use crate::editor::save_sync::DiskStamp;
 use crate::platform::style::{shift_applied_runs_for_delete, shift_applied_runs_for_insert};
 use gtk4::glib;
@@ -17,6 +19,8 @@ use std::time::Instant;
 /// 每个编辑标签页与内核同步的状态；拆出后避免信号回调重入窗口状态借用。
 pub struct EditState {
     pub path: String,
+    pub file_kind: FileKind,
+    pub syntax_language: Option<&'static str>,
     pub text: String,
     /// 程序加载/重置正文时暂停把缓冲区变更发给内核。
     pub suppress: bool,
@@ -74,6 +78,8 @@ impl EditState {
     pub fn new(path: &str) -> Self {
         Self {
             path: path.to_string(),
+            file_kind: file_kind_for_path(path).unwrap_or(FileKind::Markdown),
+            syntax_language: syntax_language_for_path(path),
             text: String::new(),
             suppress: false,
             session_bound: false,
@@ -209,7 +215,7 @@ pub fn execute_native_list_return(
         let edit = edit_state.borrow();
         (
             edit.suppress || edit.is_edit_locked(),
-            crate::core::is_markdown_path(&edit.path),
+            edit.file_kind == FileKind::Markdown,
         )
     };
     if locked || !is_markdown || !view.is_editable() || !view.has_focus() {

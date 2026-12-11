@@ -29,6 +29,24 @@ impl WindowInner {
         self.window.add_action(&open_vault);
 
         let weak = Rc::downgrade(self);
+        let open_file = gio::SimpleAction::new("open-file", None);
+        open_file.connect_activate(move |_, _| {
+            if let Some(win) = weak.upgrade() {
+                win.send_command(WindowCommand::OpenFileDialog);
+            }
+        });
+        self.window.add_action(&open_file);
+
+        let weak = Rc::downgrade(self);
+        let open_containing = gio::SimpleAction::new("open-containing-folder", None);
+        open_containing.connect_activate(move |_, _| {
+            if let Some(win) = weak.upgrade() {
+                win.send_command(WindowCommand::OpenContainingFolder);
+            }
+        });
+        self.window.add_action(&open_containing);
+
+        let weak = Rc::downgrade(self);
         let toggle_left = gio::SimpleAction::new("toggle-left-sidebar", None);
         toggle_left.connect_activate(move |_, _| {
             if let Some(win) = weak.upgrade() {
@@ -42,6 +60,15 @@ impl WindowInner {
         let toggle_right = gio::SimpleAction::new("toggle-right-sidebar", None);
         toggle_right.connect_activate(move |_, _| {
             if let Some(win) = weak.upgrade() {
+                if win.is_standalone() {
+                    let is_md = win
+                        .active_tab_path()
+                        .and_then(|p| win.state.borrow().tabs.get(&p).map(|t| t.is_markdown()))
+                        .unwrap_or(false);
+                    if !is_md {
+                        return;
+                    }
+                }
                 let next = !win.right_split.shows_sidebar();
                 win.right_split.set_show_sidebar(next);
             }
@@ -503,6 +530,9 @@ impl WindowInner {
     }
 
     pub fn open_tag_from_reading(&self, tag: &str) {
+        if self.is_standalone() {
+            return;
+        }
         self.activate_static_tool(StaticToolKind::Tags);
         self.tags_panel.select_tag(tag);
     }
@@ -640,6 +670,9 @@ impl WindowInner {
     }
 
     pub fn load_saved_layout(self: &Rc<Self>) {
+        if self.is_standalone() {
+            return;
+        }
         let core = self
             .state
             .borrow()
@@ -672,6 +705,9 @@ impl WindowInner {
     }
 
     pub fn schedule_layout_save(self: &Rc<Self>) {
+        if self.is_standalone() {
+            return;
+        }
         {
             let mut st = self.state.borrow_mut();
             if st.disposing || st.suppressing_layout_save {
@@ -692,6 +728,9 @@ impl WindowInner {
     }
 
     pub fn persist_layout_now(&self) {
+        if self.is_standalone() {
+            return;
+        }
         let (core, left_w, right_w, bottom_height, bottom_visible, suppressing) = {
             let st = self.state.borrow();
             (
@@ -720,42 +759,5 @@ impl WindowInner {
                 let _ = core.save_layout(json);
             });
         }
-    }
-
-    pub fn sync_color_scheme_action_with_digests(
-        &self,
-        choice: ColorSchemeChoice,
-        digests: Option<&(String, String)>,
-    ) {
-        if let Some(action) = self
-            .window
-            .lookup_action("color-scheme")
-            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
-        {
-            action.set_state(&choice.as_str().to_variant());
-        }
-        if let Some(dlg) = self.state.borrow().settings_dialog.clone() {
-            dlg.sync_color_scheme_with_digests(
-                choice,
-                digests.map(|(before, after)| (before.as_str(), after.as_str())),
-            );
-        }
-    }
-
-    pub fn apply_color_scheme_and_sync(&self, choice: ColorSchemeChoice) {
-        apply_color_scheme(choice);
-        let core = self
-            .state
-            .borrow()
-            .services
-            .as_ref()
-            .map(|s| Arc::clone(&s.core));
-        let digests = if let Some(core) = core {
-            crate::services::ui_prefs::save_color_scheme_with_digests(&core, choice).ok()
-        } else {
-            let _ = crate::services::ui_prefs::save_color_scheme(choice);
-            None
-        };
-        self.sync_color_scheme_action_with_digests(choice, digests.as_ref());
     }
 }

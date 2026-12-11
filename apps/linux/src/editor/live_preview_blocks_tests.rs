@@ -1797,7 +1797,7 @@ fn live_preview_blocks_13_reading_vs_editing_quantitative_typography_parity() {
                 shared_note_path: Rc::new(RefCell::new("parity.md".into())),
                 vault_root: h.vault_root.clone(),
                 core: Arc::clone(&h.core),
-                handle: Arc::clone(&h.handle),
+                handle: Some(Arc::clone(&h.handle)),
                 diagram_engine: Arc::clone(&h.diagram_engine),
                 math_service: Arc::clone(&h.math_service),
                 font_size: 15.0,

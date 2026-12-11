@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 /// L2 截图场景：由 `--edit-knowledge-scene` 在截图前装配真实界面状态。
 #[cfg(feature = "automation")]
-pub const L2_SCENES: [&str; 22] = [
+pub const L2_SCENES: [&str; 23] = [
     "search-backlinks",
     "tags",
     "quick-open",
@@ -30,12 +30,14 @@ pub const L2_SCENES: [&str; 22] = [
     "l23-terminal-dark",
     "l23-terminal-code-light",
     "l23-settings-terminal-font",
+    "l24-standalone-outline",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CliOptions {
     pub vault: Option<PathBuf>,
     pub open_notes: Vec<String>,
+    pub open_targets: Vec<PathBuf>,
     pub width: Option<i32>,
     pub height: Option<i32>,
     pub color_scheme: Option<ColorSchemeChoice>,
@@ -164,8 +166,16 @@ impl CliOptions {
     {
         let mut options = Self::default();
         let mut iter = args.into_iter().map(Into::into).skip(1);
+        let mut positional_only = false;
         while let Some(arg) = iter.next() {
+            if positional_only {
+                options.open_targets.push(parse_open_target(&arg)?);
+                continue;
+            }
             match arg.as_str() {
+                "--" => {
+                    positional_only = true;
+                }
                 "--help" | "-h" => {
                     options.show_help = true;
                     return Ok(options);
@@ -367,7 +377,12 @@ impl CliOptions {
                     let value = iter.next().ok_or("--fuzz-media requires a directory")?;
                     options.fuzz_media = Some(PathBuf::from(value));
                 }
-                other => return Err(crate::i18n::fmt1(crate::i18n::Key::CliUnknownArg, other)),
+                other if other.starts_with('-') => {
+                    return Err(crate::i18n::fmt1(crate::i18n::Key::CliUnknownArg, other));
+                }
+                positional => {
+                    options.open_targets.push(parse_open_target(positional)?);
+                }
             }
         }
         Ok(options)
@@ -386,6 +401,65 @@ impl CliOptions {
         {
             crate::i18n::tr(crate::i18n::Key::CliUsageProd).to_string()
         }
+    }
+}
+
+/// 将 CLI 位置参数（普通相对/绝对路径或 `file://` URI）转为保留符号链接名的绝对路径。
+pub fn parse_open_target(raw: &str) -> Result<PathBuf, String> {
+    let path = if raw.starts_with("file://") {
+        decode_file_uri(raw)?
+    } else {
+        PathBuf::from(raw)
+    };
+    std::path::absolute(&path).map_err(|err| err.to_string())
+}
+
+/// 解码本地 `file://` URI（兼容 `file:///path`、`file://localhost/path` 与百分号编码 UTF-8）。
+pub fn decode_file_uri(uri: &str) -> Result<PathBuf, String> {
+    let rest = uri
+        .strip_prefix("file://")
+        .ok_or_else(|| crate::i18n::fmt1(crate::i18n::Key::CliUnknownArg, uri))?;
+    let encoded = if let Some(after_local) = rest.strip_prefix("localhost/") {
+        format!("/{after_local}")
+    } else if rest.starts_with('/') {
+        rest.to_string()
+    } else {
+        return Err(crate::i18n::fmt1(crate::i18n::Key::CliUnknownArg, uri));
+    };
+    let bytes = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = String::from_utf8(decoded)
+            .map_err(|_| crate::i18n::fmt1(crate::i18n::Key::CliUnknownArg, uri))?;
+        Ok(PathBuf::from(text))
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -416,13 +490,50 @@ mod tests {
             parsed.open_notes,
             vec!["Start here.md", "Learning/Study loop.md"]
         );
+        assert!(parsed.open_targets.is_empty());
         assert_eq!(parsed.width, Some(1280));
         assert_eq!(parsed.height, Some(820));
         assert_eq!(parsed.color_scheme, Some(ColorSchemeChoice::Dark));
 
         assert!(CliOptions::parse(["hortus-gtk", "--unknown"]).is_err());
+        assert!(CliOptions::parse(["hortus-gtk", "-x"]).is_err());
         assert!(CliOptions::parse(["hortus-gtk", "--width", "100"]).is_err());
         assert!(CliOptions::parse(["hortus-gtk", "--color-scheme", "sepia"]).is_err());
+    }
+
+    #[test]
+    fn cli_positional_targets_support_files_dirs_relative_uris_and_unique_instance() {
+        let cwd = std::env::current_dir().unwrap();
+        let parsed = CliOptions::parse([
+            "hortus-gtk",
+            "relative/note.md",
+            "file:///tmp/my%20notes/%E7%AC%94%E8%AE%B0.md",
+            "file://localhost/tmp/config.toml",
+            "/tmp/some-folder",
+            "--",
+            "-leading-dash.md",
+        ])
+        .unwrap();
+        assert_eq!(parsed.open_targets.len(), 5);
+        assert_eq!(parsed.open_targets[0], cwd.join("relative/note.md"));
+        assert_eq!(
+            parsed.open_targets[1],
+            PathBuf::from("/tmp/my notes/笔记.md")
+        );
+        assert_eq!(parsed.open_targets[2], PathBuf::from("/tmp/config.toml"));
+        assert_eq!(parsed.open_targets[3], PathBuf::from("/tmp/some-folder"));
+        assert_eq!(parsed.open_targets[4], cwd.join("-leading-dash.md"));
+        assert!(
+            !parsed.wants_non_unique(),
+            "positional targets alone must stay unique (HANDLES_OPEN) for single-instance routing"
+        );
+
+        let with_new_inst =
+            CliOptions::parse(["hortus-gtk", "--new-instance", "/tmp/a.md"]).unwrap();
+        assert!(with_new_inst.wants_non_unique());
+        assert_eq!(with_new_inst.open_targets, vec![PathBuf::from("/tmp/a.md")]);
+
+        assert!(CliOptions::parse(["hortus-gtk", "file://remote-host/share/a.md"]).is_err());
     }
 
     #[cfg(feature = "automation")]

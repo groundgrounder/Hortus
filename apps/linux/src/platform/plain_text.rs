@@ -5,7 +5,9 @@
 //! 知识库伴随纯文本文件（`.txt`/`.yaml`/`.yml`/`.toml`/`.json`/`.csv`/`.tsv`）的统一等宽排版、
 //! 轻量 OKLCH 词法高亮与 128 KiB / 16 KiB 单行性能降级护栏。
 
-use crate::core::{Utf16Mapper, is_plain_text_path, syntax_language_for_path};
+#[cfg(test)]
+use crate::core::syntax_language_for_path;
+use crate::core::{FileKind, Utf16Mapper};
 use crate::platform::style::{
     ThemeContext, apply_source_styles_diff_timed, palette_for_theme_with,
 };
@@ -60,12 +62,12 @@ pub fn exceeds_highlight_guardrail(text: &str) -> bool {
     false
 }
 
-/// 按文件路径与护栏规则计算伴随纯文本的轻量词法高亮区间：
-/// - `.yaml`/`.yml`/`.toml`/`.json` 在护栏内返回词法区间；
-/// - `.txt`/`.csv`/`.tsv` 保持纯净等宽正文色（返回空区间且 `degraded = false`）；
-/// - 超过 128 KiB 或单行超过 16 KiB 返回空区间且 `degraded = true`。
-pub fn compute_plain_text_highlights(text: &str, path: &str) -> PlainTextHighlightResult {
-    let Some(lang) = syntax_language_for_path(path) else {
+/// 按显式语法语言标签与护栏规则计算纯文本轻量词法高亮区间。
+pub fn compute_plain_text_highlights_for_lang(
+    text: &str,
+    lang: Option<&str>,
+) -> PlainTextHighlightResult {
+    let Some(lang) = lang else {
         return PlainTextHighlightResult {
             spans: Vec::new(),
             degraded: false,
@@ -87,6 +89,15 @@ pub fn compute_plain_text_highlights(text: &str, path: &str) -> PlainTextHighlig
         spans: highlight_code(text, Some(lang)),
         degraded: false,
     }
+}
+
+/// 按文件路径与护栏规则计算伴随纯文本的轻量词法高亮区间：
+/// - `.yaml`/`.yml`/`.toml`/`.json` 在护栏内返回词法区间；
+/// - `.txt`/`.csv`/`.tsv` 保持纯净等宽正文色（返回空区间且 `degraded = false`）；
+/// - 超过 128 KiB 或单行超过 16 KiB 返回空区间且 `degraded = true`。
+#[cfg(test)]
+pub fn compute_plain_text_highlights(text: &str, path: &str) -> PlainTextHighlightResult {
+    compute_plain_text_highlights_for_lang(text, syntax_language_for_path(path))
 }
 
 /// 在共享 `GtkTextTagTable` 中幂等注册词法高亮标签（应在 `find_match`/`find_current` 之前调用）。
@@ -175,11 +186,14 @@ pub fn clear_plain_text_syntax_tags(buffer: &gtk4::TextBuffer) {
     }
 }
 
-/// 为阅读态或编辑态 `GtkTextBuffer` 应用伴随纯文本轻量词法高亮（零 Undo 污染）。
+/// 为阅读态或编辑态 `GtkTextBuffer` 按显式语法语言标签应用纯文本轻量词法高亮（零 Undo 污染）。
 /// 返回是否触发了 128 KiB / 16 KiB 性能降级护栏。
-pub fn apply_plain_text_highlighting(buffer: &gtk4::TextBuffer, path: &str) -> bool {
+pub fn apply_plain_text_highlighting_for_lang(
+    buffer: &gtk4::TextBuffer,
+    lang: Option<&str>,
+) -> bool {
     clear_plain_text_syntax_tags(buffer);
-    if syntax_language_for_path(path).is_none() {
+    if lang.is_none() {
         return false;
     }
     let max_chars = buffer.char_count();
@@ -192,7 +206,7 @@ pub fn apply_plain_text_highlighting(buffer: &gtk4::TextBuffer, path: &str) -> b
     let start = buffer.start_iter();
     let end = buffer.end_iter();
     let text = buffer.text(&start, &end, false);
-    let result = compute_plain_text_highlights(&text, path);
+    let result = compute_plain_text_highlights_for_lang(&text, lang);
     if result.degraded || result.spans.is_empty() {
         return result.degraded;
     }
@@ -242,22 +256,29 @@ pub fn apply_plain_text_highlighting(buffer: &gtk4::TextBuffer, path: &str) -> b
     false
 }
 
-/// 统一应用编辑缓冲区样式：伴随纯文本走轻量 OKLCH 词法高亮，Markdown/Mermaid 走内核 `source_styles` 差分路径。
-/// 返回本次应用耗时（微秒）。
-pub fn apply_edit_buffer_styles(
-    path: &str,
+/// 为阅读态或编辑态 `GtkTextBuffer` 应用伴随纯文本轻量词法高亮（零 Undo 污染）。
+/// 返回是否触发了 128 KiB / 16 KiB 性能降级护栏。
+#[cfg(test)]
+pub fn apply_plain_text_highlighting(buffer: &gtk4::TextBuffer, path: &str) -> bool {
+    apply_plain_text_highlighting_for_lang(buffer, syntax_language_for_path(path))
+}
+
+/// 按显式文件类别与语法语言应用编辑缓冲区样式（兼容单文件隐藏配置与符号链接目标）。
+pub fn apply_edit_buffer_styles_for_kind(
+    file_kind: FileKind,
+    syntax_language: Option<&str>,
     buffer: &gtk4::TextBuffer,
     text: &str,
     packed_runs: &[u8],
     prev_runs: &mut Vec<(usize, usize, u32)>,
 ) -> u64 {
     let started = Instant::now();
-    if is_plain_text_path(path) {
+    if file_kind == FileKind::PlainText {
         if !prev_runs.is_empty() {
             let mapper = Utf16Mapper::new(text);
             let _ = apply_source_styles_diff_timed(buffer, &mapper, &[], prev_runs);
         }
-        let _ = apply_plain_text_highlighting(buffer, path);
+        let _ = apply_plain_text_highlighting_for_lang(buffer, syntax_language);
         started.elapsed().as_micros() as u64
     } else {
         clear_plain_text_syntax_tags(buffer);
@@ -269,16 +290,21 @@ pub fn apply_edit_buffer_styles(
 
 /// 校验当前文档版本与输入法组合态后应用编辑区样式，供节流重放与组合态结束后重放共享。
 pub fn apply_restyle_if_current(
-    path: &str,
+    _path: &str,
     buffer: &gtk4::TextBuffer,
     live_preview: &crate::editor::LivePreviewController,
     edit_state: &std::rc::Rc<std::cell::RefCell<crate::editor::EditState>>,
     expected_rev: u64,
     packed_runs: &[u8],
 ) -> Option<u64> {
-    let (text, revision) = {
+    let (text, revision, file_kind, syntax_language) = {
         let edit = edit_state.borrow();
-        (edit.text.clone(), edit.revision)
+        (
+            edit.text.clone(),
+            edit.revision,
+            edit.file_kind,
+            edit.syntax_language,
+        )
     };
     if expected_rev != revision {
         return None;
@@ -288,15 +314,22 @@ pub fn apply_restyle_if_current(
         return None;
     }
     let mut prev_runs = std::mem::take(&mut edit_state.borrow_mut().last_applied_runs);
-    let micros = apply_edit_buffer_styles(path, buffer, &text, packed_runs, &mut prev_runs);
+    let micros = apply_edit_buffer_styles_for_kind(
+        file_kind,
+        syntax_language,
+        buffer,
+        &text,
+        packed_runs,
+        &mut prev_runs,
+    );
     live_preview.set_runs(&prev_runs);
     edit_state.borrow_mut().last_applied_runs = prev_runs;
     Some(micros)
 }
 
-/// 同步编辑态 `TextView` 的文件类型排版类与行距（初始化及重命名改变扩展名时均适用）。
-pub fn sync_edit_view_file_kind(path: &str, view: &gtk4::TextView, font_size: f64) {
-    if is_plain_text_path(path) {
+/// 按显式文件类别同步编辑态 `TextView` 的排版类与行距。
+pub fn sync_edit_view_for_kind(file_kind: FileKind, view: &gtk4::TextView, font_size: f64) {
+    if file_kind == FileKind::PlainText {
         view.add_css_class("hortus-plain-text-view");
         view.set_pixels_above_lines(0);
     } else {
@@ -326,7 +359,8 @@ pub fn build_plain_text_line_anchors(text: &str) -> Vec<(u64, i32)> {
 mod tests {
     use super::*;
     use crate::core::{
-        FileKind, file_kind_for_path, is_markdown_path, is_mmd_path, is_supported_file_name,
+        FileKind, file_kind_for_path, is_markdown_path, is_mmd_path, is_plain_text_path,
+        is_supported_file_name,
     };
     use crate::platform::style::{DEFAULT_ACCENT_RGBA, contrast_ratio, create_edit_tag_table};
 

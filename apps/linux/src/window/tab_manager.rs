@@ -5,7 +5,7 @@
 //! 标签页创建、后台首屏加载、页面关闭销毁与活跃标签界面同步。
 
 use crate::core::model::HeadingItem;
-use crate::core::{is_markdown_path, is_mmd_path};
+use crate::core::{FileKind, file_kind_for_path, syntax_language_for_path};
 use crate::editor::live_preview_blocks_sync::{
     extract_edit_preview_from_reading, make_live_block_host_callbacks,
 };
@@ -13,7 +13,7 @@ use crate::editor::{
     EditState, FindBar, LinkCompletion, LivePreviewBlocksController, LivePreviewController,
 };
 use crate::knowledge::clear_box;
-use crate::platform::plain_text::{apply_edit_buffer_styles, sync_edit_view_file_kind};
+use crate::platform::plain_text::{apply_edit_buffer_styles_for_kind, sync_edit_view_for_kind};
 use crate::platform::style::create_edit_tag_table_for_font;
 use crate::platform::{
     HortusEditHost, HortusReadingViewport, READING_COLUMN_MAX_WIDTH, effective_reading_column_width,
@@ -64,282 +64,18 @@ impl WindowInner {
         let (Some(services), Some(vault_root)) = (services, vault_root) else {
             return;
         };
+        let file_kind = file_kind_for_path(relpath).unwrap_or(FileKind::Markdown);
+        let syntax_language = syntax_language_for_path(relpath);
+        let (tab_id, vault_open_gen, content_width) = self.create_note_tab_shell(
+            relpath,
+            &vault_root,
+            file_kind,
+            syntax_language,
+            vault_handle.as_ref(),
+            heading,
+            &services,
+        );
 
-        let content_stack = gtk4::Stack::new();
-        content_stack.set_hhomogeneous(false);
-        content_stack.set_vhomogeneous(false);
-        content_stack.set_vexpand(true);
-        content_stack.set_hexpand(true);
-
-        let reading_slot = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        reading_slot.set_vexpand(true);
-        reading_slot.set_hexpand(true);
-        let loading_lbl =
-            gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::RenderingReading)));
-        loading_lbl.add_css_class("dim-label");
-        loading_lbl.set_margin_top(36);
-        reading_slot.append(&loading_lbl);
-
-        let shared_path = Rc::new(RefCell::new(relpath.to_string()));
-        let is_mmd = is_mmd_path(relpath);
-        let reading_viewport = HortusReadingViewport::new();
-        reading_viewport.set_max_content_width((!is_mmd).then_some(READING_COLUMN_MAX_WIDTH));
-        reading_viewport.set_child(Some(&reading_slot));
-        {
-            let weak = Rc::downgrade(self);
-            let shared_vp = Rc::clone(&shared_path);
-            reading_viewport.connect_relayout_width(move |avail_w| {
-                if let Some(win) = weak.upgrade()
-                    && win.active_tab_path().as_deref() == Some(shared_vp.borrow().as_str())
-                {
-                    win.send_command(WindowCommand::RelayoutActiveTab(avail_w));
-                }
-            });
-        }
-        let reading_scrolled = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .vexpand(true)
-            .hexpand(true)
-            .child(&reading_viewport)
-            .build();
-        if let Some(vp) = reading_scrolled
-            .child()
-            .and_then(|c| c.downcast::<gtk4::Viewport>().ok())
-        {
-            vp.set_vscroll_policy(gtk4::ScrollablePolicy::Natural);
-        }
-        {
-            let weak = Rc::downgrade(self);
-            let shared_scroll = Rc::clone(&shared_path);
-            let last_upper = Rc::new(std::cell::Cell::new(0.0_f64));
-            let last_upper_chg = Rc::clone(&last_upper);
-            reading_scrolled
-                .vadjustment()
-                .connect_value_changed(move |adj| {
-                    let cur_upper = adj.upper();
-                    let prev_upper = last_upper_chg.get();
-                    last_upper_chg.set(cur_upper);
-                    let upper_shrank = prev_upper > 0.0 && cur_upper + 0.5 < prev_upper;
-                    let Some(win) = weak.upgrade() else { return };
-                    let Ok(st) = win.state.try_borrow() else {
-                        return;
-                    };
-                    if st.disposing {
-                        return;
-                    }
-                    let rel = shared_scroll.borrow().clone();
-                    if !upper_shrank
-                        && let Some(reading) = st.tabs.get(&rel).and_then(|t| t.reading.as_ref())
-                    {
-                        reading.notify_user_scroll();
-                    }
-                    drop(st);
-                    if win.active_tab_path().as_deref() == Some(rel.as_str()) {
-                        win.schedule_outline_highlight_sync();
-                    }
-                });
-            let scroll_ctrl =
-                gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
-            scroll_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            let weak_s = Rc::downgrade(self);
-            let shared_s = Rc::clone(&shared_path);
-            scroll_ctrl.connect_scroll(move |_, _, _| {
-                if let Some(win) = weak_s.upgrade()
-                    && let Ok(st) = win.state.try_borrow()
-                    && !st.disposing
-                    && let Some(reading) = st
-                        .tabs
-                        .get(shared_s.borrow().as_str())
-                        .and_then(|t| t.reading.as_ref())
-                {
-                    reading.notify_user_scroll();
-                }
-                glib::Propagation::Proceed
-            });
-            reading_scrolled.add_controller(scroll_ctrl);
-        }
-        content_stack.add_named(&reading_scrolled, Some("reading"));
-
-        let initial_font_size = services.config.snapshot().font_size;
-        let tag_table = create_edit_tag_table_for_font(initial_font_size);
-        let edit_buffer = gtk4::TextBuffer::new(Some(&tag_table));
-        edit_buffer.set_enable_undo(true);
-        edit_buffer.set_text(crate::i18n::tr(crate::i18n::Key::RenderingReading));
-        let initial_vp_w = self.reading_viewport_width_hint();
-        let (_, initial_side_offset) =
-            effective_reading_column_width(initial_vp_w, Some(READING_COLUMN_MAX_WIDTH));
-        let edit_view = gtk4::TextView::builder()
-            .buffer(&edit_buffer)
-            .editable(false)
-            .cursor_visible(true)
-            .wrap_mode(gtk4::WrapMode::WordChar)
-            .left_margin(initial_side_offset)
-            .right_margin(initial_side_offset)
-            .top_margin(crate::platform::typography::PAGE_TOP_MARGIN_PX)
-            .bottom_margin(crate::platform::typography::PAGE_BOTTOM_MARGIN_PX)
-            // 与阅读态共用统一 pixels_above_lines + pixels_below_lines(0)（首行由 first_line_no_top_pad 归零），
-            // 双态行距段距像素级一致，同时规避 GTK4 4.22 在 bottom_margin 命中含 invisible 字符行触发 GNOME/gtk#8346 闪退。
-            .pixels_above_lines(crate::platform::typography::unified_prose_above_px(
-                initial_font_size,
-                false,
-            ))
-            .pixels_below_lines(0)
-            .pixels_inside_wrap(2)
-            .vexpand(true)
-            .hexpand(true)
-            .build();
-        edit_view.add_css_class("hortus-note-view");
-        sync_edit_view_file_kind(relpath, &edit_view, initial_font_size);
-        let edit_scrolled = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::External)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .vexpand(true)
-            .hexpand(true)
-            .child(&edit_view)
-            .build();
-        {
-            let weak = Rc::downgrade(self);
-            let shared_scroll = Rc::clone(&shared_path);
-            edit_scrolled.vadjustment().connect_value_changed(move |_| {
-                if let Some(win) = weak.upgrade()
-                    && win.state.try_borrow().is_ok_and(|st| !st.disposing)
-                    && win.active_tab_path().as_deref() == Some(shared_scroll.borrow().as_str())
-                {
-                    win.schedule_outline_highlight_sync();
-                }
-            });
-        }
-        let edit_host = HortusEditHost::new();
-        edit_host.set_child(Some(&edit_scrolled));
-        edit_host.set_edit_view(Some(&edit_view));
-        let edit_overlay = gtk4::Overlay::new();
-        edit_overlay.set_vexpand(true);
-        edit_overlay.set_hexpand(true);
-        edit_overlay.set_child(Some(&edit_host));
-        let decoration_area = gtk4::DrawingArea::new();
-        decoration_area.set_can_target(false);
-        decoration_area.set_focusable(false);
-        decoration_area.set_hexpand(true);
-        decoration_area.set_vexpand(true);
-        edit_overlay.add_overlay(&decoration_area);
-        let live_preview = LivePreviewController::new();
-        live_preview.bind(&edit_view, &edit_buffer, &decoration_area, &edit_scrolled);
-        live_preview.refresh_typography(initial_font_size);
-        let live_preview_blocks = LivePreviewBlocksController::new();
-        live_preview_blocks.bind(&edit_view, &edit_buffer, &edit_scrolled, &live_preview);
-        live_preview_blocks.bind_host(&edit_host);
-        live_preview_blocks.bind_overlay(&edit_overlay);
-        let mode_anchor = crate::window::mode_anchor::EditAnchorGuard::new();
-        mode_anchor.bind_user_detectors(&edit_view, &edit_scrolled, &live_preview_blocks);
-        content_stack.add_named(&edit_overlay, Some("edit"));
-        content_stack.set_visible_child_name("reading");
-
-        let notice_label = gtk4::Label::new(None);
-        notice_label.set_wrap(true);
-        notice_label.set_xalign(0.0);
-        notice_label.set_hexpand(true);
-        let notice_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        notice_actions.set_halign(gtk4::Align::Start);
-        let notice_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        notice_row.add_css_class("hortus-notice");
-        notice_row.append(&notice_label);
-        notice_row.append(&notice_actions);
-        let notice = gtk4::Revealer::builder()
-            .transition_type(gtk4::RevealerTransitionType::SlideDown)
-            .reveal_child(false)
-            .visible(false)
-            .child(&notice_row)
-            .build();
-
-        let find = FindBar::new();
-        find.set_on_reveal_match(live_preview.reveal_match_callback());
-        find.set_on_before_mutate(Some(live_preview_blocks.before_find_mutate_callback()));
-        let page_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        page_wrap.append(&notice);
-        page_wrap.append(find.root());
-        page_wrap.append(&content_stack);
-
-        let tab_overlay = gtk4::Overlay::new();
-        tab_overlay.set_child(Some(&page_wrap));
-        let completion = LinkCompletion::new();
-        completion.set_enabled(is_markdown_path(relpath));
-        completion.bind(&edit_view, &edit_buffer, &tab_overlay);
-        {
-            let comp_check = completion.clone();
-            live_preview_blocks
-                .set_completion_popup_check(Some(Rc::new(move || comp_check.is_popup_visible())));
-            let comp_pre = completion.clone();
-            live_preview.add_preedit_listener(Rc::new(move |active| {
-                comp_pre.set_preedit_active(active);
-            }));
-        }
-        if let Some(ref handle) = vault_handle {
-            completion.set_handle(Arc::clone(handle));
-        }
-
-        let page = self.tab_view.append(&tab_overlay);
-        let file_title = Path::new(relpath)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(relpath);
-        page.set_title(file_title);
-        page.set_tooltip(relpath);
-
-        let tab_id = allocate_tab_id();
-        let vault_open_gen = {
-            let mut st = self.state.borrow_mut();
-            st.tabs.insert(
-                relpath.to_string(),
-                OpenNoteTab {
-                    tab_id,
-                    path: relpath.to_string(),
-                    shared_path,
-                    vault_root: vault_root.clone(),
-                    page: page.clone(),
-                    content_stack,
-                    reading_scrolled,
-                    reading_viewport,
-                    reading_slot,
-                    reading: None,
-                    prepared_diagrams: Vec::new(),
-                    layout_width: 0.0,
-                    reading_generation: 0,
-                    reading_revision: 0,
-                    surface_rebuilds: 0,
-                    in_place_relayouts: 0,
-                    edit_scroll_gen: 0,
-                    edit_host,
-                    edit_scrolled,
-                    edit_view,
-                    edit_buffer,
-                    text: String::new(),
-                    headings: Vec::new(),
-                    session: None,
-                    editing: false,
-                    source_mode: false,
-                    source_loaded: false,
-                    reading_loaded: false,
-                    pending_heading: heading,
-                    pending_scroll: None,
-                    notice,
-                    notice_label,
-                    notice_actions,
-                    find,
-                    completion,
-                    live_preview,
-                    live_preview_blocks,
-                    mode_anchor,
-                    edit_state: Rc::new(RefCell::new(EditState::new(relpath))),
-                },
-            );
-            st.vault_open_gen
-        };
-        self.tab_view.set_selected_page(&page);
-        self.center_stack.set_visible_child_name("tabs");
-        self.sync_active_tab_ui();
-
-        let content_width = self.reading_content_width_for(is_mmd);
         let font_size = services.config.snapshot().font_size;
         let dark = adw::StyleManager::default().is_dark();
         let main_thread = std::thread::current().id();
@@ -464,7 +200,301 @@ impl WindowInner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn install_loaded_tab(
+    pub(super) fn create_note_tab_shell(
+        self: &Rc<Self>,
+        relpath: &str,
+        vault_root: &str,
+        file_kind: FileKind,
+        syntax_language: Option<&'static str>,
+        vault_handle: Option<&Arc<hortus_ffi::VaultHandle>>,
+        heading: Option<String>,
+        services: &Arc<crate::services::AppServices>,
+    ) -> (u64, u64, f64) {
+        let is_standalone = self.is_standalone();
+        let is_mmd = file_kind == FileKind::Mermaid;
+        let content_stack = gtk4::Stack::new();
+        content_stack.set_hhomogeneous(false);
+        content_stack.set_vhomogeneous(false);
+        content_stack.set_vexpand(true);
+        content_stack.set_hexpand(true);
+
+        let reading_slot = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        reading_slot.set_vexpand(true);
+        reading_slot.set_hexpand(true);
+        let loading_lbl =
+            gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::RenderingReading)));
+        loading_lbl.add_css_class("dim-label");
+        loading_lbl.set_margin_top(36);
+        reading_slot.append(&loading_lbl);
+
+        let shared_path = Rc::new(RefCell::new(relpath.to_string()));
+        let reading_viewport = HortusReadingViewport::new();
+        reading_viewport.set_max_content_width((!is_mmd).then_some(READING_COLUMN_MAX_WIDTH));
+        reading_viewport.set_child(Some(&reading_slot));
+        {
+            let weak = Rc::downgrade(self);
+            let shared_vp = Rc::clone(&shared_path);
+            reading_viewport.connect_relayout_width(move |avail_w| {
+                if let Some(win) = weak.upgrade()
+                    && win.active_tab_path().as_deref() == Some(shared_vp.borrow().as_str())
+                {
+                    win.send_command(WindowCommand::RelayoutActiveTab(avail_w));
+                }
+            });
+        }
+        let reading_scrolled = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vexpand(true)
+            .hexpand(true)
+            .child(&reading_viewport)
+            .build();
+        if let Some(vp) = reading_scrolled
+            .child()
+            .and_then(|c| c.downcast::<gtk4::Viewport>().ok())
+        {
+            vp.set_vscroll_policy(gtk4::ScrollablePolicy::Natural);
+        }
+        {
+            let weak = Rc::downgrade(self);
+            let shared_scroll = Rc::clone(&shared_path);
+            let last_upper = Rc::new(std::cell::Cell::new(0.0_f64));
+            let last_upper_chg = Rc::clone(&last_upper);
+            reading_scrolled
+                .vadjustment()
+                .connect_value_changed(move |adj| {
+                    let cur_upper = adj.upper();
+                    let prev_upper = last_upper_chg.get();
+                    last_upper_chg.set(cur_upper);
+                    let upper_shrank = prev_upper > 0.0 && cur_upper + 0.5 < prev_upper;
+                    let Some(win) = weak.upgrade() else { return };
+                    let Ok(st) = win.state.try_borrow() else {
+                        return;
+                    };
+                    if st.disposing {
+                        return;
+                    }
+                    let rel = shared_scroll.borrow().clone();
+                    if !upper_shrank
+                        && let Some(reading) = st.tabs.get(&rel).and_then(|t| t.reading.as_ref())
+                    {
+                        reading.notify_user_scroll();
+                    }
+                    drop(st);
+                    if win.active_tab_path().as_deref() == Some(rel.as_str()) {
+                        win.schedule_outline_highlight_sync();
+                    }
+                });
+            let scroll_ctrl =
+                gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+            scroll_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let weak_s = Rc::downgrade(self);
+            let shared_s = Rc::clone(&shared_path);
+            scroll_ctrl.connect_scroll(move |_, _, _| {
+                if let Some(win) = weak_s.upgrade()
+                    && let Ok(st) = win.state.try_borrow()
+                    && !st.disposing
+                    && let Some(reading) = st
+                        .tabs
+                        .get(shared_s.borrow().as_str())
+                        .and_then(|t| t.reading.as_ref())
+                {
+                    reading.notify_user_scroll();
+                }
+                glib::Propagation::Proceed
+            });
+            reading_scrolled.add_controller(scroll_ctrl);
+        }
+        content_stack.add_named(&reading_scrolled, Some("reading"));
+
+        let initial_font_size = services.config.snapshot().font_size;
+        let tag_table = create_edit_tag_table_for_font(initial_font_size);
+        let edit_buffer = gtk4::TextBuffer::new(Some(&tag_table));
+        edit_buffer.set_enable_undo(true);
+        edit_buffer.set_text(crate::i18n::tr(crate::i18n::Key::RenderingReading));
+        let initial_vp_w = self.reading_viewport_width_hint();
+        let (_, initial_side_offset) =
+            effective_reading_column_width(initial_vp_w, Some(READING_COLUMN_MAX_WIDTH));
+        let edit_view = gtk4::TextView::builder()
+            .buffer(&edit_buffer)
+            .editable(false)
+            .cursor_visible(true)
+            .wrap_mode(gtk4::WrapMode::WordChar)
+            .left_margin(initial_side_offset)
+            .right_margin(initial_side_offset)
+            .top_margin(crate::platform::typography::PAGE_TOP_MARGIN_PX)
+            .bottom_margin(crate::platform::typography::PAGE_BOTTOM_MARGIN_PX)
+            // 与阅读态共用统一 pixels_above_lines + pixels_below_lines(0)（首行由 first_line_no_top_pad 归零），
+            // 双态行距段距像素级一致，同时规避 GTK4 4.22 在 bottom_margin 命中含 invisible 字符行触发 GNOME/gtk#8346 闪退。
+            .pixels_above_lines(crate::platform::typography::unified_prose_above_px(
+                initial_font_size,
+                false,
+            ))
+            .pixels_below_lines(0)
+            .pixels_inside_wrap(2)
+            .vexpand(true)
+            .hexpand(true)
+            .build();
+        edit_view.add_css_class("hortus-note-view");
+        sync_edit_view_for_kind(file_kind, &edit_view, initial_font_size);
+        let edit_scrolled = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::External)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vexpand(true)
+            .hexpand(true)
+            .child(&edit_view)
+            .build();
+        {
+            let weak = Rc::downgrade(self);
+            let shared_scroll = Rc::clone(&shared_path);
+            edit_scrolled.vadjustment().connect_value_changed(move |_| {
+                if let Some(win) = weak.upgrade()
+                    && win.state.try_borrow().is_ok_and(|st| !st.disposing)
+                    && win.active_tab_path().as_deref() == Some(shared_scroll.borrow().as_str())
+                {
+                    win.schedule_outline_highlight_sync();
+                }
+            });
+        }
+        let edit_host = HortusEditHost::new();
+        edit_host.set_child(Some(&edit_scrolled));
+        edit_host.set_edit_view(Some(&edit_view));
+        let edit_overlay = gtk4::Overlay::new();
+        edit_overlay.set_vexpand(true);
+        edit_overlay.set_hexpand(true);
+        edit_overlay.set_child(Some(&edit_host));
+        let decoration_area = gtk4::DrawingArea::new();
+        decoration_area.set_can_target(false);
+        decoration_area.set_focusable(false);
+        decoration_area.set_hexpand(true);
+        decoration_area.set_vexpand(true);
+        edit_overlay.add_overlay(&decoration_area);
+        let live_preview = LivePreviewController::new();
+        live_preview.bind(&edit_view, &edit_buffer, &decoration_area, &edit_scrolled);
+        live_preview.refresh_typography(initial_font_size);
+        let live_preview_blocks = LivePreviewBlocksController::new();
+        live_preview_blocks.bind(&edit_view, &edit_buffer, &edit_scrolled, &live_preview);
+        live_preview_blocks.bind_host(&edit_host);
+        live_preview_blocks.bind_overlay(&edit_overlay);
+        let mode_anchor = crate::window::mode_anchor::EditAnchorGuard::new();
+        mode_anchor.bind_user_detectors(&edit_view, &edit_scrolled, &live_preview_blocks);
+        content_stack.add_named(&edit_overlay, Some("edit"));
+        content_stack.set_visible_child_name("reading");
+
+        let notice_label = gtk4::Label::new(None);
+        notice_label.set_wrap(true);
+        notice_label.set_xalign(0.0);
+        notice_label.set_hexpand(true);
+        let notice_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        notice_actions.set_halign(gtk4::Align::Start);
+        let notice_row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        notice_row.add_css_class("hortus-notice");
+        notice_row.append(&notice_label);
+        notice_row.append(&notice_actions);
+        let notice = gtk4::Revealer::builder()
+            .transition_type(gtk4::RevealerTransitionType::SlideDown)
+            .reveal_child(false)
+            .visible(false)
+            .child(&notice_row)
+            .build();
+
+        let find = FindBar::new();
+        find.set_on_reveal_match(live_preview.reveal_match_callback());
+        find.set_on_before_mutate(Some(live_preview_blocks.before_find_mutate_callback()));
+        let page_wrap = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        page_wrap.append(&notice);
+        page_wrap.append(find.root());
+        page_wrap.append(&content_stack);
+
+        let tab_overlay = gtk4::Overlay::new();
+        tab_overlay.set_child(Some(&page_wrap));
+        let completion = LinkCompletion::new();
+        completion.set_enabled(file_kind == FileKind::Markdown && !is_standalone);
+        completion.bind(&edit_view, &edit_buffer, &tab_overlay);
+        {
+            let comp_check = completion.clone();
+            live_preview_blocks
+                .set_completion_popup_check(Some(Rc::new(move || comp_check.is_popup_visible())));
+            let comp_pre = completion.clone();
+            live_preview.add_preedit_listener(Rc::new(move |active| {
+                comp_pre.set_preedit_active(active);
+            }));
+        }
+        if !is_standalone && let Some(handle) = vault_handle {
+            completion.set_handle(Arc::clone(handle));
+        }
+
+        let page = self.tab_view.append(&tab_overlay);
+        let file_title = Path::new(relpath)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(relpath);
+        page.set_title(file_title);
+        page.set_tooltip(relpath);
+
+        let tab_id = allocate_tab_id();
+        let mut init_edit = EditState::new(relpath);
+        init_edit.file_kind = file_kind;
+        init_edit.syntax_language = syntax_language;
+        let vault_open_gen = {
+            let mut st = self.state.borrow_mut();
+            st.tabs.insert(
+                relpath.to_string(),
+                OpenNoteTab {
+                    tab_id,
+                    path: relpath.to_string(),
+                    shared_path,
+                    vault_root: vault_root.to_string(),
+                    file_kind,
+                    syntax_language,
+                    page: page.clone(),
+                    content_stack,
+                    reading_scrolled,
+                    reading_viewport,
+                    reading_slot,
+                    reading: None,
+                    prepared_diagrams: Vec::new(),
+                    layout_width: 0.0,
+                    reading_generation: 0,
+                    reading_revision: 0,
+                    surface_rebuilds: 0,
+                    in_place_relayouts: 0,
+                    edit_scroll_gen: 0,
+                    edit_host,
+                    edit_scrolled,
+                    edit_view,
+                    edit_buffer,
+                    text: String::new(),
+                    headings: Vec::new(),
+                    session: None,
+                    editing: false,
+                    source_mode: false,
+                    source_loaded: false,
+                    reading_loaded: false,
+                    pending_heading: heading,
+                    pending_scroll: None,
+                    notice,
+                    notice_label,
+                    notice_actions,
+                    find,
+                    completion,
+                    live_preview,
+                    live_preview_blocks,
+                    mode_anchor,
+                    edit_state: Rc::new(RefCell::new(init_edit)),
+                },
+            );
+            st.vault_open_gen
+        };
+        self.tab_view.set_selected_page(&page);
+        self.center_stack.set_visible_child_name("tabs");
+        self.sync_active_tab_ui();
+        let content_width = self.reading_content_width_for(is_mmd);
+        (tab_id, vault_open_gen, content_width)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn install_loaded_tab(
         self: &Rc<Self>,
         tab_id: u64,
         vault_open_gen: u64,
@@ -478,20 +508,32 @@ impl WindowInner {
         content_width: f64,
     ) {
         let (initial_issue, initial_message, initial_read_only, initial_dirty) = initial_meta;
-        let (services, vault_root, vault_handle) = {
+        let is_standalone = self.is_standalone();
+        let (services, vault_root, vault_handle, file_kind, syntax_language) = {
             let st = self.state.borrow();
-            (st.services.clone(), st.vault_root(), st.vault_handle())
+            let tab = st.tab_by_identity(tab_id, vault_open_gen, None);
+            let root = tab
+                .map(|t| t.vault_root.clone())
+                .filter(|r| !r.is_empty())
+                .or_else(|| st.vault_root());
+            let kind = tab
+                .map(|t| t.file_kind)
+                .unwrap_or_else(|| crate::core::session_file_kind(&session));
+            let lang = tab.and_then(|t| t.syntax_language);
+            (st.services.clone(), root, st.vault_handle(), kind, lang)
         };
-        let (Some(services), Some(vault_root), Some(handle)) = (services, vault_root, vault_handle)
-        else {
+        let (Some(services), Some(vault_root)) = (services, vault_root) else {
             return;
         };
+        if !is_standalone && vault_handle.is_none() {
+            return;
+        }
 
         let mut env = self.make_reading_env(
             rel,
             vault_root.clone(),
             Arc::clone(&services.core),
-            handle,
+            vault_handle,
             Arc::clone(&services.diagram_engine),
             Arc::clone(&services.math_service),
         );
@@ -535,6 +577,8 @@ impl WindowInner {
             let mut edit = edit_state.borrow_mut();
             edit.suppress = true;
             edit.session_bound = true;
+            edit.file_kind = file_kind;
+            edit.syntax_language = syntax_language;
             edit.text = text.clone();
             edit.revision = revision;
             edit.dirty = initial_dirty;
@@ -559,12 +603,18 @@ impl WindowInner {
         }
         edit_buffer.set_text(&text);
         let mut applied_runs = Vec::new();
-        let load_style_micros =
-            apply_edit_buffer_styles(rel, &edit_buffer, &text, packed_runs, &mut applied_runs);
+        let load_style_micros = apply_edit_buffer_styles_for_kind(
+            file_kind,
+            syntax_language,
+            &edit_buffer,
+            &text,
+            packed_runs,
+            &mut applied_runs,
+        );
         if detach_for_load {
             edit_view.set_buffer(Some(&edit_buffer));
         }
-        let enable_live = is_markdown_path(rel) && !source_mode;
+        let enable_live = file_kind == FileKind::Markdown && !source_mode;
         if enable_live {
             live_preview.set_inline_math(edit_inline_math);
             live_preview.set_runs(&applied_runs);
@@ -589,10 +639,14 @@ impl WindowInner {
         let (pending_heading, pending_scroll, viewport, old, edit_launch) = {
             let mut st = self.state.borrow_mut();
             let view_override = st.initial_tab_views.remove(rel);
-            let want_edit = match view_override.as_deref() {
-                Some("editing") => true,
-                Some("reading") => false,
-                _ => default_edit,
+            let want_edit = if is_standalone {
+                true
+            } else {
+                match view_override.as_deref() {
+                    Some("editing") => true,
+                    Some("reading") => false,
+                    _ => default_edit,
+                }
             };
             let Some(tab) = st.tab_by_identity_mut(tab_id, vault_open_gen, None) else {
                 return;
@@ -622,6 +676,7 @@ impl WindowInner {
                         tab.edit_host.clone(),
                         tab.edit_scrolled.clone(),
                         tab.edit_buffer.clone(),
+                        tab.live_preview_blocks.clone(),
                         tab.edit_scroll_gen,
                     ))
                 } else {
@@ -629,7 +684,7 @@ impl WindowInner {
                 },
             )
         };
-        if let Some((stack, host, edit_scrolled, edit_buffer, scroll_gen)) = edit_launch {
+        if let Some((stack, host, edit_scrolled, edit_buffer, blocks, scroll_gen)) = edit_launch {
             let sync_w = if host.width() > 0 {
                 host.width()
             } else if viewport.width() > 0 {
@@ -639,6 +694,7 @@ impl WindowInner {
             };
             host.sync_margins_for_width(sync_w);
             stack.set_visible_child_name("edit");
+            blocks.schedule_reposition();
             self.sync_active_tab_ui();
             if pending_heading.is_none() && pending_scroll.is_none() {
                 let _ = (&edit_buffer, &edit_scrolled);
@@ -683,114 +739,6 @@ impl WindowInner {
                     win.scroll_to_utf16_offset(&rel_h, offset);
                 }
             });
-        }
-    }
-
-    pub fn handle_tab_closed(self: &Rc<Self>, closed_page: &adw::TabPage) {
-        let mut removed = None;
-        {
-            let mut st = self.state.borrow_mut();
-            if let Some(key) = st
-                .tabs
-                .iter()
-                .find(|(_, tab)| &tab.page == closed_page)
-                .map(|(k, _)| k.clone())
-            {
-                removed = st.tabs.remove(&key);
-            }
-        }
-        if let Some(tab) = removed {
-            tab.edit_state.borrow_mut().cancel_timers();
-            tab.mode_anchor.cancel();
-            tab.reading_viewport.clear_timers();
-            tab.edit_host.clear_timers();
-            tab.find.teardown();
-            tab.completion.teardown();
-            tab.live_preview_blocks.teardown();
-            tab.live_preview.teardown();
-            if self.state.borrow().tabs.is_empty() {
-                self.center_stack.set_visible_child_name("empty");
-                self.sync_source_mode_ui();
-                self.render_outline_empty(crate::i18n::tr(crate::i18n::Key::NoNoteOpen));
-            } else {
-                self.sync_active_tab_ui();
-            }
-            self.persist_window_session();
-        }
-        self.sync_tab_overview_after_tab_closed();
-    }
-
-    pub fn active_tab_path(&self) -> Option<String> {
-        let page = self.tab_view.selected_page()?;
-        self.state
-            .borrow()
-            .tabs
-            .values()
-            .find(|t| t.page == page)
-            .map(|t| t.path.clone())
-    }
-
-    pub fn sync_active_tab_ui(self: &Rc<Self>) {
-        let active_path = self.active_tab_path();
-        let (inactive_blocks, inactive_lps): (
-            Vec<LivePreviewBlocksController>,
-            Vec<LivePreviewController>,
-        ) = {
-            let st = self.state.borrow();
-            let mut blks = Vec::new();
-            let mut lps = Vec::new();
-            for t in st.tabs.values() {
-                if active_path.as_deref() != Some(t.path.as_str()) {
-                    if t.live_preview_blocks.is_inline_editing() {
-                        blks.push(t.live_preview_blocks.clone());
-                    }
-                    if t.live_preview.is_preedit_active() {
-                        lps.push(t.live_preview.clone());
-                    }
-                }
-            }
-            (blks, lps)
-        };
-        for blk in inactive_blocks {
-            blk.commit_and_close_inline_editors(false);
-        }
-        for lp in inactive_lps {
-            lp.reset_preedit();
-        }
-        let Some(path) = active_path else {
-            self.sync_source_mode_ui();
-            self.render_outline_empty(crate::i18n::tr(crate::i18n::Key::NoNoteOpen));
-            return;
-        };
-        let (editing, headings, loaded) = {
-            let st = self.state.borrow();
-            if let Some(tab) = st.tabs.get(&path) {
-                (tab.editing, tab.headings.clone(), tab.source_loaded)
-            } else {
-                return;
-            }
-        };
-        self.sync_source_mode_ui();
-        self.mode_toggle_btn.set_icon_name(if editing {
-            "view-reveal-symbolic"
-        } else {
-            "document-edit-symbolic"
-        });
-        self.vault_tree.select_path(&path);
-        if loaded {
-            self.render_outline(&path, &headings);
-        } else {
-            self.render_outline_empty(crate::i18n::tr(crate::i18n::Key::ParsingOutline));
-        }
-        self.refresh_backlinks(false);
-        let completion = self
-            .state
-            .borrow()
-            .tabs
-            .get(&path)
-            .map(|tab| tab.completion.clone());
-        if !editing && let Some(completion) = completion {
-            completion.hide();
         }
     }
 }

@@ -46,6 +46,10 @@ impl WindowInner {
             title = format!("{title} !");
         }
         page.set_title(&title);
+        if self.is_standalone() {
+            self.window_title.set_title(&title);
+            self.window.set_title(Some(&title));
+        }
     }
 
     pub fn update_tab_notice(self: &Rc<Self>, path: &str) {
@@ -111,9 +115,20 @@ impl WindowInner {
             });
             actions.append(&btn);
         };
+        let display_name = if self.is_standalone() {
+            Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path)
+        } else {
+            path
+        };
         match issue {
             DocumentIssue::Conflict => {
-                label.set_text(&crate::i18n::fmt1(crate::i18n::Key::NoticeConflict, path));
+                label.set_text(&crate::i18n::fmt1(
+                    crate::i18n::Key::NoticeConflict,
+                    display_name,
+                ));
                 row.add_css_class("hortus-notice-warning");
                 add_button(
                     crate::i18n::tr(crate::i18n::Key::BtnKeepMine),
@@ -132,7 +147,10 @@ impl WindowInner {
                 );
             }
             DocumentIssue::Missing => {
-                label.set_text(&crate::i18n::fmt1(crate::i18n::Key::NoticeMissing, path));
+                label.set_text(&crate::i18n::fmt1(
+                    crate::i18n::Key::NoticeMissing,
+                    display_name,
+                ));
                 row.add_css_class("hortus-notice-error");
                 add_button(
                     crate::i18n::tr(crate::i18n::Key::BtnRecreate),
@@ -146,7 +164,10 @@ impl WindowInner {
                 );
             }
             DocumentIssue::Recovery => {
-                label.set_text(&crate::i18n::fmt1(crate::i18n::Key::NoticeRecovery, path));
+                label.set_text(&crate::i18n::fmt1(
+                    crate::i18n::Key::NoticeRecovery,
+                    display_name,
+                ));
                 row.add_css_class("hortus-notice-warning");
                 add_button(
                     crate::i18n::tr(crate::i18n::Key::BtnRestoreDraft),
@@ -163,7 +184,7 @@ impl WindowInner {
                 let detail = save_error_detail(&message);
                 label.set_text(&crate::i18n::fmt2(
                     crate::i18n::Key::NoticeSaveFailed,
-                    path,
+                    display_name,
                     detail,
                 ));
                 row.add_css_class("hortus-notice-error");
@@ -222,17 +243,21 @@ impl WindowInner {
                 vault_root,
             )
         };
-        let (save_temp, same_volume) = match self.save_temp_info(&vault_root, path) {
-            Ok(info) => info,
-            Err(reason) => {
-                let update = session.failed_save(reason);
-                {
-                    let mut edit = edit_state.borrow_mut();
-                    apply_session_update_to_edit(&mut edit, &update);
+        let (save_temp, same_volume) = if session.is_standalone() {
+            (PathBuf::new(), true)
+        } else {
+            match self.save_temp_info(&vault_root, path) {
+                Ok(info) => info,
+                Err(reason) => {
+                    let update = session.failed_save(reason);
+                    {
+                        let mut edit = edit_state.borrow_mut();
+                        apply_session_update_to_edit(&mut edit, &update);
+                    }
+                    self.update_tab_notice(path);
+                    self.update_tab_title(path);
+                    return;
                 }
-                self.update_tab_notice(path);
-                self.update_tab_title(path);
-                return;
             }
         };
         let (saved_text, saved_seq) = {
@@ -377,7 +402,7 @@ impl WindowInner {
         }
         self.update_tab_title(path);
         self.update_tab_notice(path);
-        if saved_clean {
+        if saved_clean && !self.is_standalone() {
             self.refresh_knowledge_after_write();
             self.notify_sibling_windows_written(&[path.to_string()]);
         }
@@ -393,6 +418,10 @@ impl WindowInner {
     }
 
     pub fn close_tab_by_path(&self, path: &str) {
+        if self.is_standalone() {
+            self.window.close();
+            return;
+        }
         let page = self
             .state
             .borrow()
@@ -485,7 +514,9 @@ impl WindowInner {
             } else {
                 win.state.borrow().vault_root().unwrap_or_default()
             };
-            let temp = if vault_root.is_empty() {
+            let temp = if session.is_standalone() {
+                Ok(PathBuf::new())
+            } else if vault_root.is_empty() {
                 Ok(std::env::temp_dir())
             } else {
                 win.save_temp_for(&vault_root, &path_bg)

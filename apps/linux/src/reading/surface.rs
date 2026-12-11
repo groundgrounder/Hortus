@@ -63,7 +63,7 @@ pub struct ReadingEnv {
     pub shared_note_path: Rc<RefCell<String>>,
     pub vault_root: String,
     pub core: Arc<WorkspaceCore>,
-    pub handle: Arc<VaultHandle>,
+    pub handle: Option<Arc<VaultHandle>>,
     pub diagram_engine: Arc<DiagramEngine>,
     pub math_service: Arc<MathRenderService>,
     pub font_size: f64,
@@ -282,7 +282,7 @@ pub struct ReadingSurfaceHandle {
 pub struct LinkDispatcher {
     spans: Rc<Vec<LinkSpan>>,
     callbacks: EmbedCallbacks,
-    handle: Arc<VaultHandle>,
+    handle: Option<Arc<VaultHandle>>,
     src_note: Rc<RefCell<String>>,
     open_tag: Rc<dyn Fn(String)>,
 }
@@ -310,9 +310,9 @@ impl LinkDispatcher {
             } => {
                 if let Some(p) = resolved_path {
                     (self.callbacks.on_open_note)(p.clone(), heading.clone());
-                } else {
+                } else if let Some(ref handle) = self.handle {
                     let src = self.src_note.borrow().clone();
-                    let res = self.handle.resolve_link(src, target.clone());
+                    let res = handle.resolve_link(src, target.clone());
                     if let Some(p) = res.resolved_path {
                         (self.callbacks.on_open_note)(p, heading.clone());
                     } else {
@@ -848,7 +848,7 @@ pub fn make_embed_body_builder() -> EmbedBodyBuilder {
             shared_note_path: Rc::new(RefCell::new(note_rel)),
             vault_root: req.vault_root.clone(),
             core: Arc::clone(&req.core),
-            handle: Arc::clone(&req.handle),
+            handle: Some(Arc::clone(&req.handle)),
             diagram_engine: Arc::clone(&req.diagram_engine),
             math_service: Arc::clone(&req.math_service),
             font_size: req.font_size,
@@ -970,7 +970,10 @@ pub fn build_reading_surface(
         );
         let buffer = gtk4::TextBuffer::new(Some(&table));
         buffer.set_text(&prepared.source_text);
-        let _ = crate::platform::plain_text::apply_plain_text_highlighting(&buffer, &prepared.path);
+        let _ = crate::platform::plain_text::apply_plain_text_highlighting_for_lang(
+            &buffer,
+            prepared.syntax_language,
+        );
         let view = gtk4::TextView::builder()
             .buffer(&buffer)
             .editable(false)
@@ -2474,7 +2477,7 @@ fn install_text_segment(
         let dispatcher = Rc::new(LinkDispatcher {
             spans: spans.clone(),
             callbacks: env.callbacks.clone(),
-            handle: Arc::clone(&env.handle),
+            handle: env.handle.clone(),
             src_note: Rc::clone(&env.shared_note_path),
             open_tag: env.on_open_tag.clone(),
         });

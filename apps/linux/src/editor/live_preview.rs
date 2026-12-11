@@ -5081,7 +5081,7 @@ pub(crate) mod tests {
                     shared_note_path: Rc::new(RefCell::new("Parity.md".into())),
                     vault_root: vault.to_string_lossy().into_owned(),
                     core,
-                    handle,
+                    handle: Some(handle),
                     diagram_engine,
                     math_service,
                     font_size: 15.0,

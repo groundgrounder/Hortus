@@ -13,6 +13,7 @@ use crate::window::state::RestoredTabsOverride;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -88,10 +89,78 @@ impl WindowBridge for WindowInnerBridge {
             .upgrade()
             .is_some_and(|w| !w.state.borrow().disposing)
     }
+
+    fn folder_vault_root(&self) -> Option<String> {
+        let win = self.weak.upgrade()?;
+        let st = win.state.borrow();
+        if st.disposing || st.standalone.is_some() {
+            return None;
+        }
+        st.vault_root().or_else(|| st.pending_vault_root.clone())
+    }
+
+    fn standalone_paths(&self) -> Option<(String, String)> {
+        let win = self.weak.upgrade()?;
+        let st = win.state.borrow();
+        if st.disposing {
+            return None;
+        }
+        st.standalone
+            .as_ref()
+            .map(|ctx| (ctx.canonical_path_str(), ctx.display_path_str()))
+    }
+
+    fn present_window(&self) {
+        if let Some(win) = self.weak.upgrade()
+            && !win.state.borrow().disposing
+        {
+            win.window.present();
+        }
+    }
+
+    fn open_vault_relative_note(&self, relpath: &str) -> bool {
+        let Some(win) = self.weak.upgrade() else {
+            return false;
+        };
+        let ready = {
+            let mut st = win.state.borrow_mut();
+            if st.disposing || st.standalone.is_some() {
+                return false;
+            }
+            if st.vault_ctx.is_some() && st.scan_complete {
+                true
+            } else {
+                if let Some(ref mut ov) = st.initial_tabs_override {
+                    if !ov.tabs.iter().any(|t| t == relpath) {
+                        ov.tabs.push(relpath.to_string());
+                    }
+                    ov.selected = Some(relpath.to_string());
+                } else if !st.pending_open_notes.iter().any(|p| p == relpath) {
+                    st.pending_open_notes.push(relpath.to_string());
+                }
+                false
+            }
+        };
+        if ready {
+            win.open_note_at(relpath, None);
+        }
+        true
+    }
+
+    fn show_toast_message(&self, message: &str) {
+        if let Some(win) = self.weak.upgrade()
+            && !win.state.borrow().disposing
+        {
+            win.show_toast(message);
+        }
+    }
 }
 
 impl WindowInner {
     pub fn build_session_entry(&self) -> Option<WindowSessionEntry> {
+        if self.is_standalone() {
+            return None;
+        }
         let vault_root = self.state.borrow().vault_root()?;
         let selected = self.active_tab_path();
         let n_pages = self.tab_view.n_pages();
@@ -164,7 +233,7 @@ impl WindowInner {
     }
 
     pub fn persist_window_session(&self) {
-        if self.options.has_automation_mode() {
+        if self.options.has_automation_mode() || self.is_standalone() {
             return;
         }
         let services = {
@@ -182,7 +251,7 @@ impl WindowInner {
     }
 
     pub fn persist_session_before_close(&self) {
-        if self.options.has_automation_mode() {
+        if self.options.has_automation_mode() || self.is_standalone() {
             return;
         }
         let services = self.state.borrow().services.clone();
@@ -239,23 +308,59 @@ pub fn write_session_entries_to_core(
     }
 }
 
+#[cfg(feature = "automation")]
 pub fn launch_initial_windows(app: &adw::Application, opts: CliOptions) {
+    let shared = RefCell::new(None);
+    launch_initial_windows_with_shared(app, opts, &shared);
+}
+
+pub fn launch_initial_windows_with_shared(
+    app: &adw::Application,
+    opts: CliOptions,
+    shared_services: &RefCell<Option<Arc<AppServices>>>,
+) {
     #[cfg(feature = "automation")]
     if opts.restore_session_json.is_some() {
         crate::automation::l3_terminal_agent::execute_session_restore_check(app, opts);
         return;
     }
 
+    if !opts.open_targets.is_empty() {
+        let existing = shared_services.borrow().clone();
+        let report = crate::window::open_router::route_open_targets(
+            app,
+            &opts.open_targets,
+            existing,
+            &opts,
+        );
+        if let Some(svcs) = report.services.as_ref() {
+            *shared_services.borrow_mut() = Some(Arc::clone(svcs));
+        }
+        crate::window::open_router::present_routing_errors(
+            app,
+            &report,
+            !opts.has_automation_mode(),
+        );
+        return;
+    }
+
     if opts.vault.is_some() || opts.has_automation_mode() {
-        let win = HortusWindow::new(app, opts);
+        let existing = shared_services.borrow().clone();
+        let win = HortusWindow::new_with_services(app, opts, existing);
         win.present();
         return;
     }
 
-    let Ok((services, _)) = AppServices::init_blocking() else {
-        let win = HortusWindow::new(app, opts);
-        win.present();
-        return;
+    let services = if let Some(existing) = shared_services.borrow().clone() {
+        existing
+    } else {
+        let Ok((svcs, _)) = AppServices::init_blocking() else {
+            let win = HortusWindow::new(app, opts);
+            win.present();
+            return;
+        };
+        *shared_services.borrow_mut() = Some(Arc::clone(&svcs));
+        svcs
     };
     services.ensure_dark_listener();
     services.config.ensure_monitor_and_css();

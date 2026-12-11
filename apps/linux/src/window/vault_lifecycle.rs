@@ -25,6 +25,7 @@ type TrackedCloseTab = (u64, String, u64, u64, Arc<hortus_ffi::DocumentSession>)
 
 pub(super) enum CloseGateAction {
     CloseWindow,
+    OpenContainingFolder,
     SwitchVault {
         path: PathBuf,
         services: Arc<AppServices>,
@@ -133,6 +134,10 @@ impl WindowInner {
         let mut jobs = Vec::new();
         let mut failed_paths = Vec::new();
         for item in all_tabs.iter().filter(|item| item.needs_save) {
+            if item.session.is_standalone() {
+                jobs.push((item.path.clone(), String::new(), Arc::clone(&item.session)));
+                continue;
+            }
             let temp = if item.vault_root.is_empty() {
                 Ok(std::env::temp_dir())
             } else {
@@ -188,17 +193,22 @@ impl WindowInner {
 
     pub fn initialize_services_async(self: &Rc<Self>) {
         let preloaded = self.state.borrow().services.clone();
+        let is_standalone = self.is_standalone();
         let weak = Rc::downgrade(self);
         glib::MainContext::default().spawn_local(async move {
             let init_res = if let Some(svcs) = preloaded {
-                gio::spawn_blocking(resolve_login_path)
-                    .await
-                    .map(|lp| (svcs, None, lp))
-                    .map_err(|_| crate::i18n::tr(crate::i18n::Key::ErrThread).to_string())
+                if is_standalone {
+                    Ok((svcs, None, None))
+                } else {
+                    gio::spawn_blocking(resolve_login_path)
+                        .await
+                        .map(|lp| (svcs, None, lp))
+                        .map_err(|_| crate::i18n::tr(crate::i18n::Key::ErrThread).to_string())
+                }
             } else {
-                gio::spawn_blocking(|| {
+                gio::spawn_blocking(move || {
                     let (svcs, warn) = AppServices::init_blocking()?;
-                    let lp = resolve_login_path();
+                    let lp = (!is_standalone).then(resolve_login_path).flatten();
                     Ok::<_, String>((svcs, warn, lp))
                 })
                 .await
@@ -213,10 +223,18 @@ impl WindowInner {
                 Ok((services, font_warning, login_path)) => {
                     services.ensure_dark_listener();
                     services.config.ensure_monitor_and_css();
-                    let reg_id = services.windows.allocate_id();
-                    services
-                        .windows
-                        .register(reg_id, WindowInnerBridge::new(Rc::downgrade(&win)));
+                    let reg_id = {
+                        let existing = win.state.borrow().window_reg_id;
+                        if let Some(id) = existing {
+                            id
+                        } else {
+                            let id = services.windows.allocate_id();
+                            services
+                                .windows
+                                .register(id, WindowInnerBridge::new(Rc::downgrade(&win)));
+                            id
+                        }
+                    };
                     let cfg_snap = services.config.snapshot();
                     let term_font = cfg_snap.terminal_font.clone();
                     {
@@ -225,6 +243,16 @@ impl WindowInner {
                         st.services = Some(Arc::clone(&services));
                         st.window_reg_id = Some(reg_id);
                         st.login_path = login_path;
+                    }
+                    if is_standalone {
+                        if let Some(warn) = font_warning {
+                            win.show_toast(&crate::i18n::fmt1(
+                                crate::i18n::Key::ToastKatexNotice,
+                                warn,
+                            ));
+                        }
+                        win.open_initial_standalone_file();
+                        return;
                     }
                     win.terminal_host.apply_font(term_font);
                     win.sync_agent_profiles_menus(&cfg_snap);
@@ -306,6 +334,7 @@ impl WindowInner {
             st.vault_open_gen = st.vault_open_gen.wrapping_add(1);
             st.scan_complete = false;
             st.scan_micros = 0;
+            st.pending_vault_root = Some(path.to_string_lossy().into_owned());
             (
                 st.vault_ctx.take(),
                 st.vault_sub_id.take(),
@@ -352,6 +381,7 @@ impl WindowInner {
                     let temp_dir = {
                         let mut st = win.state.borrow_mut();
                         st.vault_ctx = Some(Arc::clone(&ctx));
+                        st.pending_vault_root = None;
                         st.vault_sub_id = Some(sub_id);
                         st.temp_dir = resolved_temp;
                         st.temp_dir.clone()
@@ -417,63 +447,11 @@ impl WindowInner {
                     });
                 }
                 Err(err) => {
+                    win.state.borrow_mut().pending_vault_root = None;
                     win.show_toast(&crate::i18n::fmt1(crate::i18n::Key::OpenFolderFailed, err));
                 }
             }
         });
-    }
-
-    pub fn maybe_refresh_tab(self: &Rc<Self>, path: &str) -> bool {
-        let vault_root = {
-            let st = self.state.borrow();
-            match st.tabs.get(path) {
-                Some(tab) if !tab.vault_root.is_empty() => tab.vault_root.clone(),
-                Some(_) => st.vault_root().unwrap_or_default(),
-                None => return false,
-            }
-        };
-        let current = (!vault_root.is_empty())
-            .then(|| crate::editor::save_sync::read_disk_stamp(&vault_root, path))
-            .flatten();
-        self.maybe_refresh_tab_with_stamp(path, current, false)
-    }
-
-    pub fn maybe_refresh_tab_with_stamp(
-        self: &Rc<Self>,
-        path: &str,
-        current_stamp: Option<crate::editor::save_sync::DiskStamp>,
-        from_poll: bool,
-    ) -> bool {
-        let should_refresh = {
-            let st = self.state.borrow();
-            let Some(tab) = st.tabs.get(path) else {
-                return false;
-            };
-            if tab.session.is_none() || !tab.source_loaded {
-                return false;
-            }
-            let mut edit = tab.edit_state.borrow_mut();
-            let refresh = crate::editor::save_sync::should_refresh_for_stamp(
-                edit.save_inflight,
-                edit.last_saved_stamp,
-                current_stamp,
-            );
-            if !refresh {
-                if current_stamp.is_some() && edit.last_saved_stamp == current_stamp {
-                    edit.disk_stamp = current_stamp;
-                }
-                false
-            } else {
-                if from_poll {
-                    edit.poll_refreshes += 1;
-                }
-                true
-            }
-        };
-        if should_refresh {
-            self.refresh_document_tab(path);
-        }
-        should_refresh
     }
 
     pub fn start_disk_poll_timer(self: &Rc<Self>) {
@@ -674,6 +652,9 @@ impl WindowInner {
                         CloseGateAction::CloseWindow => {
                             let _ = win.handle_window_close_inner(false);
                         }
+                        CloseGateAction::OpenContainingFolder => {
+                            win.request_open_containing_folder_inner(false);
+                        }
                         CloseGateAction::SwitchVault { path, .. } => {
                             win.open_vault_path_inner(path, false);
                         }
@@ -705,6 +686,9 @@ impl WindowInner {
             CloseGateAction::CloseWindow => {
                 self.state.borrow_mut().close_approved = true;
                 self.window.close();
+            }
+            CloseGateAction::OpenContainingFolder => {
+                self.finish_open_containing_folder();
             }
             CloseGateAction::SwitchVault { path, services } => {
                 self.finish_open_vault_path(path, services);
@@ -747,7 +731,9 @@ impl WindowInner {
             CloseGateAction::CloseWindow => {
                 ("quit", crate::i18n::tr(crate::i18n::Key::BtnDiscardAndQuit))
             }
-            CloseGateAction::SwitchVault { .. } | CloseGateAction::CloseTabs { .. } => (
+            CloseGateAction::SwitchVault { .. }
+            | CloseGateAction::CloseTabs { .. }
+            | CloseGateAction::OpenContainingFolder => (
                 "discard",
                 crate::i18n::tr(crate::i18n::Key::BtnDiscardAndClose),
             ),

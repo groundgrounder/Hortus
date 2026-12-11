@@ -5,7 +5,6 @@
 //! 类 Typora 源码模式状态机、Capture 阶段 `Ctrl+/` 拦截（压制 GTK4 `GtkTextView::select-all`）
 //! 及顶栏源码模式按钮与主菜单状态同步。
 
-use crate::core::is_markdown_path;
 use crate::window::commands::WindowCommand;
 use crate::window::mode_anchor::{capture_source_mode_anchor, launch_source_mode_anchor_sync};
 use crate::window::shell::WindowInner;
@@ -59,18 +58,19 @@ impl WindowInner {
         let Some(path) = self.active_tab_path() else {
             return glib::Propagation::Proceed;
         };
-        if !is_markdown_path(&path) {
-            return glib::Propagation::Proceed;
-        }
-        let preedit_active = {
+        let (is_md, preedit_active) = {
             let st = self.state.borrow();
-            st.tabs.get(&path).is_some_and(|tab| {
-                tab.live_preview.is_preedit_active()
-                    || tab.edit_state.borrow().preedit_active
-                    || tab.live_preview_blocks.is_inline_preedit_active()
-            })
+            match st.tabs.get(&path) {
+                Some(tab) => (
+                    tab.is_markdown(),
+                    tab.live_preview.is_preedit_active()
+                        || tab.edit_state.borrow().preedit_active
+                        || tab.live_preview_blocks.is_inline_preedit_active(),
+                ),
+                None => return glib::Propagation::Proceed,
+            }
         };
-        if preedit_active {
+        if !is_md || preedit_active {
             return glib::Propagation::Proceed;
         }
         self.send_command(WindowCommand::ToggleSourceMode);
@@ -106,15 +106,14 @@ impl WindowInner {
         let Some(path) = self.active_tab_path() else {
             return;
         };
-        if !is_markdown_path(&path) {
-            return;
-        }
-
         let is_editing = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(&path) else {
                 return;
             };
+            if !tab.is_markdown() {
+                return;
+            }
             tab.editing
         };
 
@@ -255,7 +254,7 @@ impl WindowInner {
             let st = self.state.borrow();
             st.tabs
                 .get(&path)
-                .map(|tab| (tab.editing, tab.source_mode, is_markdown_path(&tab.path)))
+                .map(|tab| (tab.editing, tab.source_mode, tab.is_markdown()))
         });
 
         let (toggle_visible, action_enabled, action_checked) = match active_info {

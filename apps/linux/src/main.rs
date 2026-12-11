@@ -20,13 +20,19 @@ mod terminal;
 mod window;
 
 use crate::core::{APP_ID, CliOptions};
+use crate::services::AppServices;
 use gtk4::gio;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
 
 fn main() -> std::process::ExitCode {
     platform::fonts::mark_main_thread();
+    let argv0 = std::env::args()
+        .next()
+        .unwrap_or_else(|| "hortus-gtk".to_string());
     let options = match CliOptions::parse(std::env::args()) {
         Ok(opts) => opts,
         Err(err) => {
@@ -40,10 +46,12 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
 
-    let flags = if options.wants_non_unique() {
+    let wants_non_unique = options.wants_non_unique();
+    let initial_open_targets = options.open_targets.clone();
+    let flags = if wants_non_unique {
         gio::ApplicationFlags::NON_UNIQUE
     } else {
-        gio::ApplicationFlags::FLAGS_NONE
+        gio::ApplicationFlags::HANDLES_OPEN
     };
 
     let app = adw::Application::builder()
@@ -75,17 +83,65 @@ fn main() -> std::process::ExitCode {
     app.set_accels_for_action("win.send-path-to-terminal", &["<Control><Shift>l"]);
     app.set_accels_for_action("win.send-selection-to-terminal", &["<Control><Shift>k"]);
 
-    let options_cell = RefCell::new(Some(options));
-    app.connect_activate(move |app| {
-        platform::style::install_css();
-        let options = options_cell.borrow_mut().take();
-        if let Some(opts) = options {
-            window::session::launch_initial_windows(app, opts);
-        } else if let Some(win) = app.active_window() {
-            win.present();
-        }
-    });
+    let options_cell: Rc<RefCell<Option<CliOptions>>> = Rc::new(RefCell::new(Some(options)));
+    let shared_services: Rc<RefCell<Option<Arc<AppServices>>>> = Rc::new(RefCell::new(None));
 
-    app.run_with_args(&Vec::<String>::new());
+    {
+        let opts_act = Rc::clone(&options_cell);
+        let svcs_act = Rc::clone(&shared_services);
+        app.connect_activate(move |app| {
+            platform::style::install_css();
+            let options = opts_act.borrow_mut().take();
+            if let Some(opts) = options {
+                window::session::launch_initial_windows_with_shared(app, opts, &svcs_act);
+            } else if let Some(win) = app.active_window() {
+                win.present();
+            }
+        });
+    }
+    {
+        let opts_open = Rc::clone(&options_cell);
+        let svcs_open = Rc::clone(&shared_services);
+        app.connect_open(move |app, files, _hint| {
+            platform::style::install_css();
+            let opts_template = opts_open.borrow_mut().take().unwrap_or_default();
+            let targets: Vec<std::path::PathBuf> = files
+                .iter()
+                .filter_map(|file| {
+                    file.path()
+                        .or_else(|| core::cli::parse_open_target(file.uri().as_str()).ok())
+                })
+                .collect();
+            if targets.is_empty() {
+                if let Some(win) = app.active_window() {
+                    win.present();
+                }
+                return;
+            }
+            let existing = svcs_open.borrow().clone();
+            let report =
+                window::open_router::route_open_targets(app, &targets, existing, &opts_template);
+            if let Some(svcs) = report.services.as_ref() {
+                *svcs_open.borrow_mut() = Some(Arc::clone(svcs));
+            }
+            window::open_router::present_routing_errors(
+                app,
+                &report,
+                !opts_template.has_automation_mode(),
+            );
+        });
+    }
+
+    if wants_non_unique || initial_open_targets.is_empty() {
+        app.run_with_args(&Vec::<String>::new());
+    } else {
+        let mut gtk_args = Vec::with_capacity(initial_open_targets.len() + 2);
+        gtk_args.push(argv0);
+        gtk_args.push("--".to_string());
+        for target in initial_open_targets {
+            gtk_args.push(target.to_string_lossy().into_owned());
+        }
+        app.run_with_args(&gtk_args);
+    }
     std::process::ExitCode::SUCCESS
 }

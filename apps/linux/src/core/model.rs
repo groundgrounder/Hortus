@@ -200,6 +200,7 @@ pub fn is_supported_file_name(name: &str) -> bool {
     hortus_vault::is_supported_file(name)
 }
 
+#[cfg(test)]
 pub fn is_markdown_path(path: &str) -> bool {
     hortus_vault::file_kind(path) == Some(FileKind::Markdown)
 }
@@ -214,6 +215,50 @@ pub fn is_plain_text_path(path: &str) -> bool {
 
 pub fn syntax_language_for_path(path: &str) -> Option<&'static str> {
     hortus_vault::syntax_language(path)
+}
+
+pub fn standalone_syntax_language_for_path(
+    path: impl AsRef<std::path::Path>,
+) -> Option<&'static str> {
+    hortus_vault::standalone_syntax_language(path)
+}
+
+/// 轻量编辑模式下优先按显示路径后缀、再按规范路径后缀解析纯文本词法高亮语言，
+/// 确保 `.prettierrc.json`、`~/.config/hortus/config.toml` 与指向无后缀目标的符号链接均正确着色。
+pub fn resolve_standalone_syntax_language(
+    display_path: &str,
+    canonical_path: Option<&str>,
+) -> Option<&'static str> {
+    standalone_syntax_language_for_path(display_path)
+        .or_else(|| canonical_path.and_then(standalone_syntax_language_for_path))
+}
+
+pub fn file_kind_from_ffi(kind: hortus_ffi::FileKind) -> FileKind {
+    match kind {
+        hortus_ffi::FileKind::Markdown => FileKind::Markdown,
+        hortus_ffi::FileKind::Mermaid => FileKind::Mermaid,
+        hortus_ffi::FileKind::PlainText => FileKind::PlainText,
+    }
+}
+
+pub fn session_file_kind(session: &hortus_ffi::DocumentSession) -> FileKind {
+    file_kind_from_ffi(session.file_kind())
+}
+
+pub fn effective_syntax_language(
+    path: &str,
+    standalone: bool,
+    canonical_path: Option<&str>,
+    kind: FileKind,
+) -> Option<&'static str> {
+    if kind != FileKind::PlainText {
+        return None;
+    }
+    if standalone {
+        resolve_standalone_syntax_language(path, canonical_path)
+    } else {
+        syntax_language_for_path(path)
+    }
 }
 
 pub fn is_note_file_name(name: &str) -> bool {

@@ -12,7 +12,7 @@ use crate::editor::save_sync::{
     restore_edit_reload_anchor, use_disk_and_fetch_payload,
 };
 use crate::files::operations::short_error;
-use crate::platform::plain_text::apply_edit_buffer_styles;
+use crate::platform::plain_text::{apply_edit_buffer_styles_for_kind, sync_edit_view_for_kind};
 use crate::window::shell::WindowInner;
 use gtk4::gio;
 use gtk4::glib;
@@ -337,9 +337,29 @@ impl WindowInner {
             outline,
             disk_stamp,
         } = payload;
+        let (file_kind, syntax_language) = {
+            let actual_kind = crate::core::session_file_kind(session_id);
+            let canonical = session_id.canonical_path();
+            let actual_lang = crate::core::effective_syntax_language(
+                &path,
+                session_id.is_standalone(),
+                (!canonical.is_empty()).then_some(canonical.as_str()),
+                actual_kind,
+            );
+            (actual_kind, actual_lang)
+        };
+        let font_size = self
+            .state
+            .borrow()
+            .services
+            .as_ref()
+            .map(|s| s.config.snapshot().font_size)
+            .unwrap_or(15.0);
         {
             let mut edit = edit_state.borrow_mut();
             edit.suppress = true;
+            edit.file_kind = file_kind;
+            edit.syntax_language = syntax_language;
             edit.text = text.clone();
             edit.last_applied_runs.clear();
             edit.last_saved_stamp = None;
@@ -348,12 +368,14 @@ impl WindowInner {
                 edit.disk_stamp = disk_stamp;
             }
         }
+        sync_edit_view_for_kind(file_kind, &edit_view, font_size);
         live_preview_blocks.clear_blocks();
         live_preview.clear_inline_math();
         buffer.set_text(&text);
         let mut applied_runs = Vec::new();
-        let _ = apply_edit_buffer_styles(
-            &path,
+        let _ = apply_edit_buffer_styles_for_kind(
+            file_kind,
+            syntax_language,
             &buffer,
             &text,
             &styles.packed_runs,
@@ -375,14 +397,41 @@ impl WindowInner {
             .map(HeadingItem::from)
             .collect();
         let is_active = self.active_tab_path().as_deref() == Some(path.as_str());
-        if let Some(tab) =
-            self.state
-                .borrow_mut()
-                .tab_by_identity_mut(tab_id, vault_open_gen, Some(session_id))
         {
-            tab.text = text;
-            tab.headings = headings.clone();
-            tab.edit_state.borrow_mut().reading_reloads += 1;
+            let mut st = self.state.borrow_mut();
+            if session_id.is_standalone()
+                && let Some(ref mut ctx) = st.standalone
+            {
+                let canon = session_id.canonical_path();
+                if !canon.is_empty() {
+                    ctx.canonical_path = std::path::PathBuf::from(canon);
+                }
+                let parent = session_id.parent_dir();
+                if !parent.is_empty() {
+                    ctx.parent_dir = std::path::PathBuf::from(parent);
+                }
+                ctx.file_kind = file_kind;
+                ctx.syntax_language = syntax_language;
+            }
+            if let Some(tab) = st.tab_by_identity_mut(tab_id, vault_open_gen, Some(session_id)) {
+                if session_id.is_standalone() {
+                    let parent = session_id.parent_dir();
+                    if !parent.is_empty() {
+                        tab.vault_root = parent;
+                    }
+                }
+                tab.file_kind = file_kind;
+                tab.syntax_language = syntax_language;
+                tab.text = text;
+                tab.headings = headings.clone();
+                tab.live_preview
+                    .set_enabled(file_kind == crate::core::FileKind::Markdown && !tab.source_mode);
+                tab.edit_state.borrow_mut().reading_reloads += 1;
+            }
+        }
+        if self.is_standalone() {
+            self.sync_standalone_chrome_ui();
+            self.sync_source_mode_ui();
         }
         if is_active {
             self.render_outline(&path, &headings);
@@ -587,8 +636,69 @@ impl WindowInner {
         });
     }
 
+    pub fn maybe_refresh_tab(self: &Rc<Self>, path: &str) -> bool {
+        let vault_root = {
+            let st = self.state.borrow();
+            match st.tabs.get(path) {
+                Some(tab) if !tab.vault_root.is_empty() => tab.vault_root.clone(),
+                Some(_) => st.vault_root().unwrap_or_default(),
+                None => return false,
+            }
+        };
+        let current = (!vault_root.is_empty())
+            .then(|| read_disk_stamp(&vault_root, path))
+            .flatten();
+        self.maybe_refresh_tab_with_stamp(path, current, false)
+    }
+
+    pub fn maybe_refresh_tab_with_stamp(
+        self: &Rc<Self>,
+        path: &str,
+        current_stamp: Option<crate::editor::save_sync::DiskStamp>,
+        from_poll: bool,
+    ) -> bool {
+        let should_refresh = {
+            let st = self.state.borrow();
+            let Some(tab) = st.tabs.get(path) else {
+                return false;
+            };
+            if tab.session.is_none() || !tab.source_loaded {
+                return false;
+            }
+            let mut edit = tab.edit_state.borrow_mut();
+            let refresh = crate::editor::save_sync::should_refresh_for_stamp(
+                edit.save_inflight,
+                edit.last_saved_stamp,
+                current_stamp,
+            );
+            if !refresh {
+                if current_stamp.is_some() && edit.last_saved_stamp == current_stamp {
+                    edit.disk_stamp = current_stamp;
+                }
+                false
+            } else {
+                if from_poll {
+                    edit.poll_refreshes += 1;
+                }
+                true
+            }
+        };
+        if should_refresh {
+            self.refresh_document_tab(path);
+        }
+        should_refresh
+    }
+
     pub fn update_disk_stamp(&self, path: &str) {
-        let Some(root) = self.state.borrow().vault_root() else {
+        let root = {
+            let st = self.state.borrow();
+            st.tabs
+                .get(path)
+                .map(|t| t.vault_root.clone())
+                .filter(|r| !r.is_empty())
+                .or_else(|| st.vault_root())
+        };
+        let Some(root) = root else {
             return;
         };
         let stamp = read_disk_stamp(&root, path);

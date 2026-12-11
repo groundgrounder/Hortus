@@ -5,9 +5,7 @@
 //! 编辑缓冲区实时同步、列表续写、节流样式重放、自动保存、检查点与文内动作。
 
 use crate::core::model::HeadingItem;
-use crate::core::{
-    Utf16Mapper, is_markdown_path, normalize_line_endings, task_checkbox_char_toggle_at,
-};
+use crate::core::{Utf16Mapper, normalize_line_endings, task_checkbox_char_toggle_at};
 use crate::editor::save_sync::{finish_checkpoint_attempt, should_run_checkpoint};
 use crate::editor::session_controller::{
     EditCommitOutcome, commit_delete_to_session, commit_insert_to_session,
@@ -614,22 +612,20 @@ impl WindowInner {
     }
 
     pub fn perform_toggle_task_at(&self, path: &str, caret: usize) -> bool {
-        if !is_markdown_path(path) {
-            return false;
-        }
-        let (editing, editable, buffer, text) = {
+        let (is_md, editing, editable, buffer, text) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
                 return false;
             };
             (
+                tab.is_markdown(),
                 tab.editing,
                 tab.edit_view.is_editable(),
                 tab.edit_buffer.clone(),
                 tab.edit_state.borrow().text.clone(),
             )
         };
-        if !editing || !editable {
+        if !is_md || !editing || !editable {
             return false;
         }
         let Some((start_char, end_char, replacement)) = task_checkbox_char_toggle_at(&text, caret)
@@ -649,15 +645,16 @@ impl WindowInner {
         let Some(path) = self.active_tab_path() else {
             return;
         };
-        if !is_markdown_path(&path) {
-            return;
-        }
         let active_inline_blocks = {
             let st = self.state.borrow();
-            st.tabs
-                .get(&path)
-                .filter(|t| t.editing && t.live_preview_blocks.is_inline_editing())
-                .map(|t| t.live_preview_blocks.clone())
+            let Some(tab) = st.tabs.get(&path) else {
+                return;
+            };
+            if !tab.is_markdown() {
+                return;
+            }
+            (tab.editing && tab.live_preview_blocks.is_inline_editing())
+                .then(|| tab.live_preview_blocks.clone())
         };
         if let Some(blk) = active_inline_blocks {
             blk.commit_and_close_inline_editors(true);

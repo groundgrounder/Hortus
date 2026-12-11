@@ -625,7 +625,9 @@ pub fn assemble_reading_segments(
 
         if item.block.image_wiki && item.reason.starts_with("embed.") {
             let src_u16 = item.block.source_start;
-            if let Some(link) = find_link_at(&embed_links, src_u16) {
+            if let (Some(link), Some(handle)) =
+                (find_link_at(&embed_links, src_u16), env.handle.as_ref())
+            {
                 let embed_req = EmbedRequest {
                     source_path: env.note_path.clone(),
                     target: link.target.clone(),
@@ -636,7 +638,7 @@ pub fn assemble_reading_segments(
                     font_size: env.font_size,
                     dark: adw::StyleManager::default().is_dark(),
                     vault_root: env.vault_root.clone(),
-                    handle: Arc::clone(&env.handle),
+                    handle: Arc::clone(handle),
                     core: Arc::clone(&env.core),
                     diagram_engine: Arc::clone(&env.diagram_engine),
                     math_service: Arc::clone(&env.math_service),
@@ -1123,7 +1125,7 @@ pub fn make_diagram_callbacks(
     on_collapse_changed: Rc<dyn Fn(u32, Vec<String>, hortus_ffi::SceneData)>,
     on_scene_updated: Rc<dyn Fn(u32, hortus_ffi::SceneData)>,
 ) -> DiagramCallbacks {
-    let handle = Arc::clone(&env.handle);
+    let handle = env.handle.clone();
     let open_note = env.callbacks.on_open_note.clone();
     let export_cb = env.callbacks.on_export_diagram.clone();
     let focus_cb = env.callbacks.on_open_focus.clone();
@@ -1139,6 +1141,9 @@ pub fn make_diagram_callbacks(
         on_collapse_changed,
         on_scene_updated,
         on_open_link: Rc::new(move |target, heading| {
+            let Some(ref handle) = handle else {
+                return;
+            };
             let src = shared_link.borrow().clone();
             let res = handle.resolve_link(src, target);
             if let Some(resolved) = res.resolved_path {
@@ -1621,7 +1626,7 @@ mod tests {
                     note_path: "math.md".into(),
                     shared_note_path: Rc::new(std::cell::RefCell::new("math.md".into())),
                     vault_root,
-                    handle,
+                    handle: Some(handle),
                     core,
                     diagram_engine: engine,
                     math_service,

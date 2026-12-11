@@ -276,13 +276,17 @@ impl WindowInner {
                             .find(|d| d.scene.is_some())
                             .cloned()
                     });
-                (
-                    st.services.clone(),
-                    st.vault_root(),
-                    tab.text.clone(),
-                    crate::core::is_mmd_path(note_path),
-                    diag,
-                )
+                let root = if !tab.vault_root.is_empty() {
+                    Some(tab.vault_root.clone())
+                } else {
+                    st.vault_root()
+                };
+                let src = if tab.editing {
+                    tab.edit_state.borrow().text.clone()
+                } else {
+                    tab.text.clone()
+                };
+                (st.services.clone(), root, src, tab.is_mmd(), diag)
             })
         };
         let Some((services_slot, vault_slot, source, mmd, diagram)) = fields else {
@@ -306,6 +310,7 @@ impl WindowInner {
             scene,
             core: Arc::clone(&services.core),
             engine: Arc::clone(&services.diagram_engine),
+            persist_state: !self.is_standalone(),
         };
         let weak_collapse = Rc::downgrade(self);
         let weak_link = Rc::downgrade(self);

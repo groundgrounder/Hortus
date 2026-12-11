@@ -183,6 +183,8 @@ pub enum Key {
     TooltipToggleLeftSidebar,
     OpenFolderEllipsis,
     TooltipOpenFolder,
+    TooltipOpenContainingFolder,
+    TooltipToggleOutline,
     TooltipToggleEditMode,
     TooltipSourceMode,
     TooltipMainMenu,
@@ -203,6 +205,10 @@ pub enum Key {
     AboutThirdPartyNoticesSummary,
 
     MenuOpenFolder,
+    MenuOpenFile,
+    MenuOpenContainingFolder,
+    MenuSaveFile,
+    MenuToggleOutline,
     MenuNewWindow,
     MenuQuickOpen,
     MenuNewNote,
@@ -636,6 +642,15 @@ pub enum Key {
     TableAlignCenter,
     TableAlignRight,
     ErrVaultFileTooLarge,
+    SelectFileTitle,
+    SupportedFilesFilter,
+    ToastOpenedFolderFileNotInTree,
+    ErrUnsupportedFile,
+    ErrFileMissing,
+    ErrNotFile,
+    ErrPermissionDenied,
+    OpenFileErrorHeading,
+    OpenFileErrorCloseBtn,
 }
 
 fn pair(key: Key) -> (&'static str, &'static str) {
@@ -680,8 +695,8 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         ),
         Key::CliUnknownArg => ("Unknown option: {0}", "未知参数：{0}"),
         Key::CliUsageProd => (
-            "Usage: hortus-gtk [OPTIONS]\n  --vault <dir>              Open the specified folder on startup\n  --open <path>              Open a note by relative path (repeatable)\n  --width <px>               Initial window width\n  --height <px>              Initial window height\n  --color-scheme <mode>      Appearance: light | dark | system\n  --new-instance             Start an independent window instance\n  -h, --help                 Print help",
-            "用法：hortus-gtk [选项]\n  --vault <目录>             启动时直接打开指定文件夹\n  --open <相对路径>          初始打开指定笔记（可多次传入）\n  --width <像素>             指定窗口初始宽度\n  --height <像素>            指定窗口初始高度\n  --color-scheme <模式>      主题：light | dark | system\n  --new-instance             启动独立新进程实例\n  -h, --help                 显示帮助",
+            "Usage: hortus-gtk [OPTIONS] [PATH…]\n  --vault <dir>              Open the specified folder on startup\n  --open <path>              Open a note by relative path (repeatable)\n  --width <px>               Initial window width\n  --height <px>              Initial window height\n  --color-scheme <mode>      Appearance: light | dark | system\n  --new-instance             Start an independent window instance\n  -h, --help                 Print help",
+            "用法：hortus-gtk [选项] [路径…]\n  --vault <目录>             启动时直接打开指定文件夹\n  --open <相对路径>          初始打开指定笔记（可多次传入）\n  --width <像素>             指定窗口初始宽度\n  --height <像素>            指定窗口初始高度\n  --color-scheme <模式>      主题：light | dark | system\n  --new-instance             启动独立新进程实例\n  -h, --help                 显示帮助",
         ),
         #[cfg(feature = "automation")]
         Key::CliUsageAutoSuffix => (
@@ -695,6 +710,8 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         ),
         Key::OpenFolderEllipsis => ("Open Folder…", "打开文件夹…"),
         Key::TooltipOpenFolder => ("Open Folder (Ctrl+O)", "打开文件夹 (Ctrl+O)"),
+        Key::TooltipOpenContainingFolder => ("Open Containing Folder", "打开所在文件夹"),
+        Key::TooltipToggleOutline => ("Outline (Ctrl+Shift+I)", "大纲 (Ctrl+Shift+I)"),
         Key::TooltipToggleEditMode => ("Switch View (Ctrl+E)", "切换视图 (Ctrl+E)"),
         Key::TooltipSourceMode => ("Source Mode (Ctrl+/)", "源码模式 (Ctrl+/)"),
         Key::TooltipMainMenu => ("Main Menu", "主菜单"),
@@ -730,6 +747,10 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         ),
 
         Key::MenuOpenFolder => ("Open Folder…", "打开文件夹…"),
+        Key::MenuOpenFile => ("Open File…", "打开文件…"),
+        Key::MenuOpenContainingFolder => ("Open Containing Folder", "打开所在文件夹"),
+        Key::MenuSaveFile => ("Save", "保存"),
+        Key::MenuToggleOutline => ("Outline", "大纲"),
         Key::MenuNewWindow => ("New Window", "新建窗口"),
         Key::MenuQuickOpen => ("Quick Open", "快速打开"),
         Key::MenuNewNote => ("New Note", "新建笔记"),
@@ -1379,14 +1400,43 @@ fn pair(key: Key) -> (&'static str, &'static str) {
             "This text file exceeds the 4 MB size limit",
             "该文本文件超过 4 MB 大小限制",
         ),
+        Key::SelectFileTitle => ("Open File", "打开文件"),
+        Key::SupportedFilesFilter => ("Supported Text Files", "受支持的文本文件"),
+        Key::ToastOpenedFolderFileNotInTree => (
+            "Opened folder. This file stays open in its own window.",
+            "已打开所在文件夹，当前文件保留在此窗口。",
+        ),
+        Key::ErrUnsupportedFile => ("This file format is not supported", "暂不支持该文件格式"),
+        Key::ErrFileMissing => ("The file could not be found", "找不到该文件"),
+        Key::ErrNotFile => ("The selected path is not a file", "所选路径不是文件"),
+        Key::ErrPermissionDenied => (
+            "Permission denied when reading the file",
+            "没有读取该文件的权限",
+        ),
+        Key::OpenFileErrorHeading => ("Unable to Open File", "无法打开文件"),
+        Key::OpenFileErrorCloseBtn => ("Close", "关闭"),
     }
 }
 
-/// 将内核错误码（如 `vault.file_too_large`）映射为指定语言的用户友好提示。
+/// 将内核错误码（如 `vault.file_too_large`、`document.unsupported_file`）映射为指定语言的用户友好提示。
 pub fn localize_core_error_for(lang: Lang, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed == "vault.file_too_large" || trimmed.contains("vault.file_too_large") {
         tr_for(lang, Key::ErrVaultFileTooLarge).to_string()
+    } else if trimmed == "document.unsupported_file"
+        || trimmed.contains("document.unsupported_file")
+    {
+        tr_for(lang, Key::ErrUnsupportedFile).to_string()
+    } else if trimmed == "document.missing"
+        || trimmed.contains("document.missing")
+        || trimmed == "io.not_found"
+        || trimmed.contains("io.not_found")
+    {
+        tr_for(lang, Key::ErrFileMissing).to_string()
+    } else if trimmed == "document.not_file" || trimmed.contains("document.not_file") {
+        tr_for(lang, Key::ErrNotFile).to_string()
+    } else if trimmed == "io.permission_denied" || trimmed.contains("io.permission_denied") {
+        tr_for(lang, Key::ErrPermissionDenied).to_string()
     } else {
         raw.to_string()
     }
@@ -1428,6 +1478,8 @@ mod tests {
         Key::TooltipToggleLeftSidebar,
         Key::OpenFolderEllipsis,
         Key::TooltipOpenFolder,
+        Key::TooltipOpenContainingFolder,
+        Key::TooltipToggleOutline,
         Key::TooltipToggleEditMode,
         Key::TooltipSourceMode,
         Key::TooltipMainMenu,
@@ -1447,6 +1499,10 @@ mod tests {
         Key::AboutThirdPartyNoticesTitle,
         Key::AboutThirdPartyNoticesSummary,
         Key::MenuOpenFolder,
+        Key::MenuOpenFile,
+        Key::MenuOpenContainingFolder,
+        Key::MenuSaveFile,
+        Key::MenuToggleOutline,
         Key::MenuNewWindow,
         Key::MenuQuickOpen,
         Key::MenuNewNote,
@@ -1864,6 +1920,15 @@ mod tests {
         Key::TableAlignCenter,
         Key::TableAlignRight,
         Key::ErrVaultFileTooLarge,
+        Key::SelectFileTitle,
+        Key::SupportedFilesFilter,
+        Key::ToastOpenedFolderFileNotInTree,
+        Key::ErrUnsupportedFile,
+        Key::ErrFileMissing,
+        Key::ErrNotFile,
+        Key::ErrPermissionDenied,
+        Key::OpenFileErrorHeading,
+        Key::OpenFileErrorCloseBtn,
     ];
 
     #[test]

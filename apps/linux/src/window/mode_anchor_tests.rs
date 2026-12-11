@@ -110,7 +110,7 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                 shared_note_path: Rc::new(RefCell::new("long.md".into())),
                 vault_root: vault_root.clone(),
                 core: Arc::clone(&core),
-                handle: Arc::clone(&handle),
+                handle: Some(Arc::clone(&handle)),
                 diagram_engine: Arc::clone(&diagram_engine),
                 math_service: Arc::clone(&math_service),
                 font_size: 15.0,

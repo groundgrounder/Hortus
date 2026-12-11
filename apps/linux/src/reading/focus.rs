@@ -49,6 +49,7 @@ pub struct FocusRequest {
     pub scene: SceneData,
     pub core: Arc<WorkspaceCore>,
     pub engine: Arc<DiagramEngine>,
+    pub persist_state: bool,
 }
 
 #[derive(Clone)]
@@ -76,6 +77,7 @@ struct FocusState {
     hovered: Option<SceneHit>,
     core: Arc<WorkspaceCore>,
     engine: Arc<DiagramEngine>,
+    persist_state: bool,
     callbacks: FocusCallbacks,
     persist_source: Option<glib::SourceId>,
     rerender_gen: u64,
@@ -677,6 +679,7 @@ impl FocusController {
         let vault_bg = req.vault_root.clone();
         let note_bg = req.note_path.clone();
         let ordinal_bg = req.ordinal;
+        let persist_state = req.persist_state;
 
         let open_gen = {
             let next_gen = self.inner.open_gen_counter.get().wrapping_add(1).max(1);
@@ -704,6 +707,7 @@ impl FocusController {
                 hovered: None,
                 core: req.core,
                 engine: req.engine,
+                persist_state,
                 callbacks,
                 persist_source: None,
                 rerender_gen: 0,
@@ -729,6 +733,9 @@ impl FocusController {
         self.inner.drawing.queue_draw();
         self.inner.drawing.grab_focus();
 
+        if !persist_state {
+            return;
+        }
         // 异步读取历史专注视口参数，不阻塞 GTK 主线程。
         let weak = Rc::downgrade(&self.inner);
         glib::MainContext::default().spawn_local(async move {
@@ -1322,6 +1329,9 @@ impl FocusController {
     fn schedule_persist(inner: &Rc<FocusInner>) {
         let mut guard = inner.session.borrow_mut();
         let Some(st) = guard.as_mut() else { return };
+        if !st.persist_state {
+            return;
+        }
         if let Some(old) = st.persist_source.take() {
             old.remove();
         }
@@ -1344,6 +1354,9 @@ impl FocusController {
         let st = guard.as_mut()?;
         if let Some(src) = st.persist_source.take() {
             src.remove();
+        }
+        if !st.persist_state {
+            return None;
         }
         Some(PersistParams {
             core: Arc::clone(&st.core),
@@ -1472,6 +1485,7 @@ mod tests {
             scene,
             core,
             engine,
+            persist_state: true,
         }
     }
 
@@ -1692,6 +1706,7 @@ mod tests {
                         scene: scene_a,
                         core: Arc::clone(&core),
                         engine: Arc::clone(&engine),
+                        persist_state: true,
                     },
                     make_cbs(),
                 );
@@ -1708,6 +1723,7 @@ mod tests {
                         scene: scene_b,
                         core: Arc::clone(&core),
                         engine: Arc::clone(&engine),
+                        persist_state: true,
                     },
                     make_cbs(),
                 );

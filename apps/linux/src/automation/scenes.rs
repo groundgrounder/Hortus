@@ -506,6 +506,10 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         "l23-settings-terminal-font" => {
             win.open_settings_dialog(Some(crate::settings::SettingsPage::Terminal));
         }
+        "l24-standalone-outline" if win.is_standalone() => {
+            win.right_split.set_show_sidebar(true);
+            win.sync_standalone_chrome_ui();
+        }
         _ => {}
     }
 }

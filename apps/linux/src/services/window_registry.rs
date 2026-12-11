@@ -5,6 +5,7 @@
 use crate::services::config_service::ConfigSnapshot;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,6 +26,22 @@ pub trait WindowBridge {
     fn on_vault_renamed(&self, vault_root: &str, renames: &[(String, String)]);
     fn session_entry(&self) -> Option<WindowSessionEntry>;
     fn is_alive(&self) -> bool;
+
+    fn folder_vault_root(&self) -> Option<String> {
+        None
+    }
+
+    fn standalone_paths(&self) -> Option<(String, String)> {
+        None
+    }
+
+    fn present_window(&self) {}
+
+    fn open_vault_relative_note(&self, _relpath: &str) -> bool {
+        false
+    }
+
+    fn show_toast_message(&self, _message: &str) {}
 }
 
 struct WindowEntry {
@@ -150,6 +167,72 @@ impl WindowRegistry {
             .filter_map(|bridge| bridge.session_entry())
             .filter(|entry| !entry.is_automation)
             .collect()
+    }
+
+    fn live_bridges(&self) -> Vec<Rc<dyn WindowBridge>> {
+        WINDOW_ENTRIES.with(|list| {
+            let mut entries = list.borrow_mut();
+            entries.retain(|e| e.bridge.is_alive());
+            entries.iter().map(|e| Rc::clone(&e.bridge)).collect()
+        })
+    }
+
+    /// 激活已打开指定规范目录的文件夹窗口（可选打开库内相对路径笔记）。
+    pub fn activate_folder_window(&self, canonical_dir: &Path, relpath: Option<&str>) -> bool {
+        for bridge in self.live_bridges() {
+            if let Some(root) = bridge.folder_vault_root() {
+                let root_canon =
+                    std::fs::canonicalize(&root).unwrap_or_else(|_| PathBuf::from(&root));
+                if root_canon == canonical_dir {
+                    if let Some(rel) = relpath {
+                        let _ = bridge.open_vault_relative_note(rel);
+                    }
+                    bridge.present_window();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 若目标文件落在某个已打开文件夹窗口的可见树内，激活该文件夹窗口并打开对应标签页。
+    pub fn try_route_file_to_open_folder(&self, file_path: &Path) -> bool {
+        for bridge in self.live_bridges() {
+            let Some(root) = bridge.folder_vault_root() else {
+                continue;
+            };
+            if let Some(rel) =
+                hortus_vault::resolve_vault_relative_path(Path::new(&root), file_path)
+            {
+                let _ = bridge.open_vault_relative_note(&rel);
+                bridge.present_window();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 若目标规范文件或显示路径已由某个轻量窗口打开，直接激活该窗口去重。
+    pub fn activate_standalone_window(&self, canonical_path: &Path, display_path: &Path) -> bool {
+        for bridge in self.live_bridges() {
+            if let Some((canon, disp)) = bridge.standalone_paths()
+                && (Path::new(&canon) == canonical_path || Path::new(&disp) == display_path)
+            {
+                bridge.present_window();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 若存在存活窗口，将提示横幅投递到最新存活窗口。
+    pub fn show_toast_on_any_window(&self, message: &str) -> bool {
+        if let Some(bridge) = self.live_bridges().into_iter().last() {
+            bridge.show_toast_message(message);
+            true
+        } else {
+            false
+        }
     }
 
     #[cfg(feature = "automation")]

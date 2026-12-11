@@ -4,6 +4,7 @@
 
 //! 标签总览治理、标签页右键菜单与走统一未保存闸门的批量关闭逻辑。
 
+use crate::editor::{LivePreviewBlocksController, LivePreviewController};
 use crate::i18n::{Key, tr};
 use crate::window::commands::WindowCommand;
 use crate::window::shell::WindowInner;
@@ -72,10 +73,12 @@ impl WindowInner {
         let weak = Rc::downgrade(self);
         let close_tab = gio::SimpleAction::new("close-tab", None);
         close_tab.connect_activate(move |_, _| {
-            if let Some(win) = weak.upgrade()
-                && let Some(page) = win.tab_view.selected_page()
-            {
-                win.tab_view.close_page(&page);
+            if let Some(win) = weak.upgrade() {
+                if win.is_standalone() {
+                    win.window.close();
+                } else if let Some(page) = win.tab_view.selected_page() {
+                    win.tab_view.close_page(&page);
+                }
             }
         });
         self.window.add_action(&close_tab);
@@ -196,6 +199,10 @@ impl WindowInner {
         if self.state.borrow().disposing {
             return;
         }
+        if self.is_standalone() {
+            self.disable_folder_only_actions_for_standalone();
+            return;
+        }
         let n_pages = self.tab_view.n_pages();
         let overview_open = self.tab_overview.is_open();
         let has_menu_target = self.resolve_tab_menu_target().is_some();
@@ -254,6 +261,40 @@ impl WindowInner {
             self.close_tab_overview_before_last_page_close();
         }
         self.tab_view.close_page_finish(page, confirm);
+    }
+
+    pub fn handle_tab_closed(self: &Rc<Self>, closed_page: &adw::TabPage) {
+        let mut removed = None;
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(key) = st
+                .tabs
+                .iter()
+                .find(|(_, tab)| &tab.page == closed_page)
+                .map(|(k, _)| k.clone())
+            {
+                removed = st.tabs.remove(&key);
+            }
+        }
+        if let Some(tab) = removed {
+            tab.edit_state.borrow_mut().cancel_timers();
+            tab.mode_anchor.cancel();
+            tab.reading_viewport.clear_timers();
+            tab.edit_host.clear_timers();
+            tab.find.teardown();
+            tab.completion.teardown();
+            tab.live_preview_blocks.teardown();
+            tab.live_preview.teardown();
+            if self.state.borrow().tabs.is_empty() {
+                self.center_stack.set_visible_child_name("empty");
+                self.sync_source_mode_ui();
+                self.render_outline_empty(tr(Key::NoNoteOpen));
+            } else {
+                self.sync_active_tab_ui();
+            }
+            self.persist_window_session();
+        }
+        self.sync_tab_overview_after_tab_closed();
     }
 
     pub(crate) fn sync_tab_overview_after_tab_closed(&self) {
@@ -434,6 +475,84 @@ impl WindowInner {
 
         if saved_any {
             self.refresh_knowledge_after_write();
+        }
+    }
+
+    pub fn active_tab_path(&self) -> Option<String> {
+        let page = self.tab_view.selected_page()?;
+        self.state
+            .borrow()
+            .tabs
+            .values()
+            .find(|t| t.page == page)
+            .map(|t| t.path.clone())
+    }
+
+    pub fn sync_active_tab_ui(self: &Rc<Self>) {
+        let active_path = self.active_tab_path();
+        let (inactive_blocks, inactive_lps): (
+            Vec<LivePreviewBlocksController>,
+            Vec<LivePreviewController>,
+        ) = {
+            let st = self.state.borrow();
+            let mut blks = Vec::new();
+            let mut lps = Vec::new();
+            for t in st.tabs.values() {
+                if active_path.as_deref() != Some(t.path.as_str()) {
+                    if t.live_preview_blocks.is_inline_editing() {
+                        blks.push(t.live_preview_blocks.clone());
+                    }
+                    if t.live_preview.is_preedit_active() {
+                        lps.push(t.live_preview.clone());
+                    }
+                }
+            }
+            (blks, lps)
+        };
+        for blk in inactive_blocks {
+            blk.commit_and_close_inline_editors(false);
+        }
+        for lp in inactive_lps {
+            lp.reset_preedit();
+        }
+        let Some(path) = active_path else {
+            self.sync_source_mode_ui();
+            self.render_outline_empty(tr(Key::NoNoteOpen));
+            return;
+        };
+        let (editing, headings, loaded) = {
+            let st = self.state.borrow();
+            if let Some(tab) = st.tabs.get(&path) {
+                (tab.editing, tab.headings.clone(), tab.source_loaded)
+            } else {
+                return;
+            }
+        };
+        self.sync_source_mode_ui();
+        self.mode_toggle_btn.set_icon_name(if editing {
+            "view-reveal-symbolic"
+        } else {
+            "document-edit-symbolic"
+        });
+        if !self.is_standalone() {
+            self.vault_tree.select_path(&path);
+        }
+        if loaded {
+            self.render_outline(&path, &headings);
+        } else {
+            self.render_outline_empty(tr(Key::ParsingOutline));
+        }
+        if !self.is_standalone() {
+            self.refresh_backlinks(false);
+        }
+        let completion = self
+            .state
+            .borrow()
+            .tabs
+            .get(&path)
+            .map(|tab| tab.completion.clone());
+        if !editing && let Some(completion) = completion {
+            completion.hide();
         }
     }
 }

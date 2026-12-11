@@ -10,6 +10,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::graphene;
 use gtk4::prelude::*;
+use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -121,15 +122,23 @@ struct DragOrigin {
 
 impl WindowInner {
     pub fn current_sidebar_width(&self, region: PanelRegion) -> f64 {
-        let (split, widget, fallback) = match region {
+        let (split, widget, fallback): (&adw::OverlaySplitView, &gtk4::Widget, f64) = match region {
             PanelRegion::Left => (
                 &self.left_split,
-                self.tool_dock.region_widget(PanelRegion::Left),
+                self.tool_dock.region_widget(PanelRegion::Left).upcast_ref(),
                 self.state.borrow().left_sidebar_width,
             ),
             PanelRegion::Right => (
                 &self.right_split,
-                self.tool_dock.region_widget(PanelRegion::Right),
+                self.standalone_chrome
+                    .outline_pane
+                    .as_ref()
+                    .map(|b| b.upcast_ref::<gtk4::Widget>())
+                    .unwrap_or_else(|| {
+                        self.tool_dock
+                            .region_widget(PanelRegion::Right)
+                            .upcast_ref()
+                    }),
                 self.state.borrow().right_sidebar_width,
             ),
             PanelRegion::Bottom => return self.state.borrow().bottom_height,
@@ -271,7 +280,7 @@ impl WindowInner {
                     && !win.state.borrow().disposing
                 {
                     win.reapply_sidebar_widths();
-                    if split_view.shows_sidebar() {
+                    if split_view.shows_sidebar() && !win.is_standalone() {
                         win.flush_visible_static_tool(region);
                     }
                     win.schedule_layout_save();

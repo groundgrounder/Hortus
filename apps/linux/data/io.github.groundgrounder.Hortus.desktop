@@ -8,6 +8,7 @@ Comment[zh_CN]=阅读、编辑 Markdown 笔记并与终端 Agent 协作
 Exec=hortus-gtk %F
 Icon=io.github.groundgrounder.Hortus
 Terminal=false
+MimeType=text/markdown;text/x-markdown;text/plain;application/yaml;text/yaml;application/x-yaml;application/toml;text/x-toml;application/json;text/csv;text/tab-separated-values;
 Categories=Office;Utility;TextEditor;
 Keywords=Markdown;Notes;Mermaid;Terminal;Agent;
 Keywords[zh_CN]=Markdown;笔记;流程图;终端;Agent;

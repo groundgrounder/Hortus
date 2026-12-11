@@ -2,6 +2,7 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::core::FileKind;
 use crate::core::model::HeadingItem;
 use crate::editor::{
     EditState, FindBar, LinkCompletion, LivePreviewBlocksController, LivePreviewController,
@@ -33,6 +34,8 @@ pub struct OpenNoteTab {
     pub path: String,
     pub shared_path: Rc<RefCell<String>>,
     pub vault_root: String,
+    pub file_kind: FileKind,
+    pub syntax_language: Option<&'static str>,
     pub page: adw::TabPage,
     pub content_stack: gtk4::Stack,
     pub reading_scrolled: gtk4::ScrolledWindow,
@@ -76,6 +79,16 @@ pub struct OpenNoteTab {
     pub edit_state: Rc<RefCell<EditState>>,
 }
 
+impl OpenNoteTab {
+    pub fn is_markdown(&self) -> bool {
+        self.file_kind == FileKind::Markdown
+    }
+
+    pub fn is_mmd(&self) -> bool {
+        self.file_kind == FileKind::Mermaid
+    }
+}
+
 pub struct RestoredTabsOverride {
     pub tabs: Vec<String>,
     pub selected: Option<String>,
@@ -88,6 +101,8 @@ pub struct WindowState {
     pub self_keepalive: Option<Rc<crate::window::shell::WindowInner>>,
     pub services: Option<Arc<AppServices>>,
     pub vault_ctx: Option<Arc<VaultContext>>,
+    pub pending_vault_root: Option<String>,
+    pub standalone: Option<crate::window::standalone::StandaloneContext>,
     pub vault_sub_id: Option<u64>,
     pub vault_open_gen: u64,
     pub window_reg_id: Option<u64>,
@@ -215,6 +230,8 @@ impl WindowState {
             self_keepalive: None,
             services,
             vault_ctx: None,
+            pending_vault_root: None,
+            standalone: None,
             vault_sub_id: None,
             vault_open_gen: 0,
             window_reg_id: None,

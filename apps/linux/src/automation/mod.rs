@@ -31,6 +31,9 @@ pub fn maybe_schedule_automation(win: &Rc<WindowInner>) {
         if !st.pending_open_notes.is_empty() {
             return;
         }
+        if st.standalone.is_some() && st.tabs.is_empty() {
+            return;
+        }
         if !st
             .tabs
             .values()

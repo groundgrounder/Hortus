@@ -11,6 +11,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use std::rc::Rc;
+use std::sync::Arc;
 
 impl WindowInner {
     pub fn show_about_dialog(&self) {
@@ -83,6 +84,43 @@ impl WindowInner {
         });
         dialog.present(Some(&self.window));
     }
+
+    pub fn sync_color_scheme_action_with_digests(
+        &self,
+        choice: ColorSchemeChoice,
+        digests: Option<&(String, String)>,
+    ) {
+        if let Some(action) = self
+            .window
+            .lookup_action("color-scheme")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&choice.as_str().to_variant());
+        }
+        if let Some(dlg) = self.state.borrow().settings_dialog.clone() {
+            dlg.sync_color_scheme_with_digests(
+                choice,
+                digests.map(|(before, after)| (before.as_str(), after.as_str())),
+            );
+        }
+    }
+
+    pub fn apply_color_scheme_and_sync(&self, choice: ColorSchemeChoice) {
+        apply_color_scheme(choice);
+        let core = self
+            .state
+            .borrow()
+            .services
+            .as_ref()
+            .map(|s| Arc::clone(&s.core));
+        let digests = if let Some(core) = core {
+            crate::services::ui_prefs::save_color_scheme_with_digests(&core, choice).ok()
+        } else {
+            let _ = crate::services::ui_prefs::save_color_scheme(choice);
+            None
+        };
+        self.sync_color_scheme_action_with_digests(choice, digests.as_ref());
+    }
 }
 
 pub fn apply_color_scheme(choice: ColorSchemeChoice) {
@@ -110,6 +148,7 @@ pub fn build_primary_menu(
 
     let file_sec = gio::Menu::new();
     file_sec.append(Some(tr(Key::MenuOpenFolder)), Some("win.open-vault"));
+    file_sec.append(Some(tr(Key::MenuOpenFile)), Some("win.open-file"));
     file_sec.append(Some(tr(Key::MenuNewWindow)), Some("win.new-window"));
     file_sec.append(Some(tr(Key::MenuQuickOpen)), Some("win.quick-open"));
     file_sec.append(Some(tr(Key::MenuNewNote)), Some("win.new-note"));
@@ -222,4 +261,108 @@ pub fn build_primary_menu(
     about_sec.append(Some(tr(Key::MenuAbout)), Some("win.about"));
     menu.append_section(None, &about_sec);
     menu
+}
+
+/// 单文件轻量编辑窗口精简主菜单（严守单点聚焦与词表规范，不含文件夹专属入口）。
+pub fn build_standalone_primary_menu() -> gio::Menu {
+    use crate::i18n::{Key, tr};
+    let menu = gio::Menu::new();
+
+    let file_sec = gio::Menu::new();
+    file_sec.append(Some(tr(Key::MenuOpenFile)), Some("win.open-file"));
+    file_sec.append(
+        Some(tr(Key::MenuOpenContainingFolder)),
+        Some("win.open-containing-folder"),
+    );
+    file_sec.append(Some(tr(Key::MenuSaveFile)), Some("win.save-note"));
+    file_sec.append(Some(tr(Key::MenuCopyNoteText)), Some("win.copy-note-text"));
+    file_sec.append(Some(tr(Key::MenuFindInNote)), Some("win.find-in-note"));
+    file_sec.append(
+        Some(tr(Key::MenuReplaceInNote)),
+        Some("win.replace-in-note"),
+    );
+    file_sec.append(
+        Some(tr(Key::MenuToggleReadingEditing)),
+        Some("win.toggle-edit-mode"),
+    );
+    file_sec.append(
+        Some(tr(Key::MenuSourceMode)),
+        Some("win.toggle-source-mode"),
+    );
+    menu.append_section(None, &file_sec);
+
+    let view_sec = gio::Menu::new();
+    view_sec.append(Some(tr(Key::MenuFocusDiagram)), Some("win.focus-diagram"));
+    view_sec.append(
+        Some(tr(Key::MenuToggleOutline)),
+        Some("win.toggle-right-sidebar"),
+    );
+    view_sec.append(Some(tr(Key::MenuToggleTopBar)), Some("win.toggle-top-bar"));
+    view_sec.append(
+        Some(tr(Key::MenuToggleFullscreen)),
+        Some("win.toggle-fullscreen"),
+    );
+    menu.append_section(None, &view_sec);
+
+    let theme_sub = gio::Menu::new();
+    theme_sub.append(
+        Some(tr(Key::ThemeSystem)),
+        Some("win.color-scheme('system')"),
+    );
+    theme_sub.append(Some(tr(Key::ThemeLight)), Some("win.color-scheme('light')"));
+    theme_sub.append(Some(tr(Key::ThemeDark)), Some("win.color-scheme('dark')"));
+    menu.append_submenu(Some(tr(Key::MenuAppearance)), &theme_sub);
+
+    let app_sec = gio::Menu::new();
+    app_sec.append(Some(tr(Key::MenuSettings)), Some("win.open-settings"));
+    app_sec.append(Some(tr(Key::MenuAbout)), Some("win.about"));
+    menu.append_section(None, &app_sec);
+    menu
+}
+
+/// 组装文件夹模式的顶栏控件与侧栏绑定。
+pub fn build_folder_header_bar(
+    header_bar: &adw::HeaderBar,
+    source_mode_toggle: &gtk4::ToggleButton,
+    mode_toggle_btn: &gtk4::Button,
+    bottom_toggle: &gtk4::ToggleButton,
+    menu_button: &gtk4::MenuButton,
+) -> (gtk4::ToggleButton, gtk4::ToggleButton) {
+    let left_toggle = gtk4::ToggleButton::builder()
+        .icon_name("sidebar-show-symbolic")
+        .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipToggleLeftSidebar))
+        .active(true)
+        .build();
+    let open_vault_btn = gtk4::Button::builder()
+        .icon_name("folder-open-symbolic")
+        .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipOpenFolder))
+        .action_name("win.open-vault")
+        .build();
+    open_vault_btn.add_css_class("flat");
+    header_bar.pack_start(&left_toggle);
+    header_bar.pack_start(&open_vault_btn);
+
+    let right_toggle = gtk4::ToggleButton::builder()
+        .icon_name("sidebar-show-right-symbolic")
+        .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipToggleRightSidebar))
+        .active(true)
+        .build();
+    let overview_btn = gtk4::Button::builder()
+        .icon_name("view-grid-symbolic")
+        .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipTabOverview))
+        .action_name("win.toggle-tab-overview")
+        .build();
+
+    let header_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
+    header_sep.add_css_class("hortus-header-sep");
+    header_sep.set_valign(gtk4::Align::Center);
+
+    header_bar.pack_end(menu_button);
+    header_bar.pack_end(bottom_toggle);
+    header_bar.pack_end(&right_toggle);
+    header_bar.pack_end(&overview_btn);
+    header_bar.pack_end(&header_sep);
+    header_bar.pack_end(mode_toggle_btn);
+    header_bar.pack_end(source_mode_toggle);
+    (left_toggle, right_toggle)
 }
