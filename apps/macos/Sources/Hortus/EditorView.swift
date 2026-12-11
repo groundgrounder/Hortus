@@ -232,16 +232,8 @@ private struct EditorTabCapsule: View {
                             )
                     }
             } else {
-                Capsule()
-                    .fill(ChromePalette.topbarActiveTabFill(dark: dark, increasedContrast: false).opacity(dark ? 0.20 : 0.40))
+                Color.clear
                     .glassEffect(.regular, in: .capsule)
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(
-                                ChromePalette.topbarActiveTabBorder(dark: dark, increasedContrast: false),
-                                lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: false)
-                            )
-                    }
             }
         } else if state.isHovered {
             Capsule()

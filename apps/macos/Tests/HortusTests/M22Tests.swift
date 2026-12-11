@@ -353,4 +353,48 @@ struct M22Tests {
             }
         }
     }
+
+    // MARK: - 左右贴边侧栏 Finder 原生 `.sidebar` 材质封装测试
+
+    @Test func sidebarVisualEffectViewConfiguresFinderSidebarMaterial() throws {
+        _ = NSApplication.shared
+
+        // 1. 默认声明值严格对齐 Finder 原生侧栏材质契约
+        let representable = SidebarVisualEffectView()
+        #expect(representable.material == .sidebar)
+        #expect(representable.blendingMode == .behindWindow)
+        #expect(representable.state == .followsWindowActiveState)
+
+        // 2. configure 方法把任意初始 NSVisualEffectView 归一至 `.sidebar` + `.behindWindow` + `.followsWindowActiveState`
+        let rawEffectView = NSVisualEffectView()
+        rawEffectView.material = .windowBackground
+        rawEffectView.blendingMode = .withinWindow
+        rawEffectView.state = .inactive
+        SidebarVisualEffectView.configure(rawEffectView)
+        #expect(rawEffectView.material == .sidebar)
+        #expect(rawEffectView.blendingMode == .behindWindow)
+        #expect(rawEffectView.state == .followsWindowActiveState)
+
+        // 3. 真实挂载到 NSHostingView 后，子树中的 NSVisualEffectView 保持相同原生属性；增强对比度模式平滑回退不挂载透底视图
+        func firstVisualEffectView(in view: NSView) -> NSVisualEffectView? {
+            if let effect = view as? NSVisualEffectView { return effect }
+            for subview in view.subviews {
+                if let found = firstVisualEffectView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        let standardHost = NSHostingView(rootView: EdgeSidebarBackdrop(region: .left, dark: false, increasedContrast: false))
+        standardHost.frame = NSRect(x: 0, y: 0, width: 260, height: 600)
+        standardHost.layoutSubtreeIfNeeded()
+        let hostedEffect = try #require(firstVisualEffectView(in: standardHost))
+        #expect(hostedEffect.material == .sidebar)
+        #expect(hostedEffect.blendingMode == .behindWindow)
+        #expect(hostedEffect.state == .followsWindowActiveState)
+
+        let hcHost = NSHostingView(rootView: EdgeSidebarBackdrop(region: .right, dark: true, increasedContrast: true))
+        hcHost.frame = NSRect(x: 0, y: 0, width: 250, height: 600)
+        hcHost.layoutSubtreeIfNeeded()
+        #expect(firstVisualEffectView(in: hcHost) == nil, "增强对比度模式应平滑回退至高可读实底而非透底材质")
+    }
 }

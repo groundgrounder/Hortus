@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// 窗口骨架：macOS 27 贴边贯通侧栏 + 底部面板与紧凑单行 Safari 风格顶栏。
@@ -12,12 +13,12 @@ struct ShellView: View {
 
     var body: some View {
         ZStack {
+            editorBackdrop
             EditorView(insets: editorInsets)
             panels
             edgeDropZones
             QuickOpenOverlay()
         }
-        .background(Color(nsColor: .textBackgroundColor).ignoresSafeArea())
         .toolbar { toolbarItems }
         // 去掉标题与工具栏实体底栏，保持紧凑单行原生顶栏；全屏时整行隐藏，指针移到顶部再出现
         .toolbar(removing: .title)
@@ -61,6 +62,16 @@ struct ShellView: View {
     /// 正文列紧贴已展开的左右侧栏与底栏，无多余外边距裸缝。
     private var editorInsets: EdgeInsets {
         Self.editorInsets(for: layout)
+    }
+
+    /// 仅覆盖中间正文列（含其顶栏后方区域）的不透明正文背景，避免遮挡左右侧栏的 `.behindWindow` 采样；
+    /// 当左右侧栏收起时，`editorInsets.leading` / `.trailing` 归零，窗口仍被完整铺满且无透明漏底。
+    private var editorBackdrop: some View {
+        Color(nsColor: .textBackgroundColor)
+            .padding(.leading, editorInsets.leading)
+            .padding(.trailing, editorInsets.trailing)
+            .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
     }
 
     private var panels: some View {
@@ -254,19 +265,53 @@ struct ShellView: View {
     }
 }
 
-/// 左右贴边贯通侧栏背景与 0.5 pt 边缘分隔线。
-private struct EdgeSidebarBackdrop: View {
+/// 左右贴边侧栏的 Finder 同款原生 `.sidebar` 透底材质封装。
+struct SidebarVisualEffectView: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .sidebar
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+    var state: NSVisualEffectView.State = .followsWindowActiveState
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        Self.configure(view, material: material, blendingMode: blendingMode, state: state)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        Self.configure(nsView, material: material, blendingMode: blendingMode, state: state)
+    }
+
+    static func configure(
+        _ view: NSVisualEffectView,
+        material: NSVisualEffectView.Material = .sidebar,
+        blendingMode: NSVisualEffectView.BlendingMode = .behindWindow,
+        state: NSVisualEffectView.State = .followsWindowActiveState
+    ) {
+        if view.material != material { view.material = material }
+        if view.blendingMode != blendingMode { view.blendingMode = blendingMode }
+        if view.state != state { view.state = state }
+    }
+}
+
+/// 左右贴边贯通侧栏背景（标准态采用 Finder 同款原生 `.sidebar` 透底材质，增强对比度平滑回退高可读实底）与边缘分隔线。
+struct EdgeSidebarBackdrop: View {
     let region: Region
     let dark: Bool
     let increasedContrast: Bool
 
     var body: some View {
-        ChromePalette.sidebarSurface(dark: dark, increasedContrast: increasedContrast)
-            .overlay(alignment: region == .left ? .trailing : .leading) {
-                Rectangle()
-                    .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: increasedContrast))
-                    .frame(width: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast))
+        Group {
+            if increasedContrast {
+                ChromePalette.sidebarSurface(dark: dark, increasedContrast: true)
+            } else {
+                SidebarVisualEffectView()
             }
+        }
+        .overlay(alignment: region == .left ? .trailing : .leading) {
+            Rectangle()
+                .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: increasedContrast))
+                .frame(width: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast))
+        }
     }
 }
 
