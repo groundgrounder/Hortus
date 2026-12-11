@@ -41,5 +41,7 @@ mod l20b_chrome_focus_tests;
 mod l21_plain_text_tests;
 #[cfg(test)]
 mod l22_tab_overview_tests;
+#[cfg(test)]
+mod l23_monospace_terminal_tests;
 
 pub use shell::HortusWindow;

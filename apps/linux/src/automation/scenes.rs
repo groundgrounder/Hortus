@@ -437,12 +437,84 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
                 );
             }
         }
+        "l23-terminal-dark" => {
+            win.left_split.set_show_sidebar(false);
+            win.right_split.set_show_sidebar(false);
+            win.set_bottom_panel_revealed(true);
+            let paned_h = win.center_paned.height();
+            if paned_h > 460 {
+                win.center_paned.set_position(paned_h - 460);
+            }
+            win.terminal_host.apply_theme();
+            let weak = Rc::downgrade(win);
+            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(380), move || {
+                if let Some(w) = weak.upgrade()
+                    && let Some(tid) = w.terminal_host.tab_ids().first().copied()
+                {
+                    let cmd = concat!(
+                        "clear && printf '",
+                        "\\033[1;36m",
+                        "  █████╗  \\033[0m  Hortus Terminal Monospace Verification\\n",
+                        "\\033[1;36m",
+                        " ██╔══██╗ \\033[0m  Equal-length 22-char column check:\\n",
+                        "\\033[1;36m",
+                        " ███████║ \\033[0m  |0123456789012345678901|  (ruler)\\n",
+                        "\\033[1;36m",
+                        " ██╔══██║ \\033[0m  |Hortus Native CLI 1.21|  (22 chars)\\n",
+                        "\\033[1;36m",
+                        " ██║  ██║ \\033[0m  |iiiiiiiiiiiiWWWWWWWWWW|  (22 chars)\\n",
+                        "\\033[1;36m",
+                        " ╚═╝  ╚═╝ \\033[0m  |il1I O0 mW {} [] () =>|  (22 chars)\\n\\n",
+                        "\\033[32m ▄▀▄▀▄▀▄▀▄▀  ███  ▀▄▀  ███  ▄▀▄▀▄▀▄▀▄▀\\033[0m\\n\\n",
+                        "  Key         | Value               | 中文对齐说明\\n",
+                        "  ------------+---------------------+------------------\\n",
+                        "  Font        | True Monospace      | 等宽网格与方块端正\\n",
+                        "  Zoom        | Ctrl+= / - / 0      | 终端内快捷缩放\\n",
+                        "'\n"
+                    );
+                    let _ = w.terminal_host.feed_tab_command(tid, cmd);
+                }
+            });
+        }
+        "l23-terminal-code-light" => {
+            win.left_split.set_show_sidebar(true);
+            win.right_split.set_show_sidebar(false);
+            win.set_bottom_panel_revealed(true);
+            let paned_h = win.center_paned.height();
+            if paned_h > 340 {
+                win.center_paned.set_position(paned_h - 260);
+            }
+            win.terminal_host.apply_theme();
+            let weak = Rc::downgrade(win);
+            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(380), move || {
+                if let Some(w) = weak.upgrade()
+                    && let Some(tid) = w.terminal_host.tab_ids().first().copied()
+                {
+                    let cmd = concat!(
+                        "clear && printf '",
+                        "\\033[1;34m$ hortus check-monospace\\033[0m\\n",
+                        "  |01234567890123456789|  ruler\\n",
+                        "  |il1I O0 mW {} [] => |  glyphs\\n",
+                        "  |▀▄█ ▀▄█ ▀▄█ ▀▄█ ▀▄█ |  blocks\\n",
+                        "  |状态: 等宽字体一致  |  OK\\n",
+                        "'\n"
+                    );
+                    let _ = w.terminal_host.feed_tab_command(tid, cmd);
+                }
+            });
+        }
+        "l23-settings-terminal-font" => {
+            win.open_settings_dialog(Some(crate::settings::SettingsPage::Terminal));
+        }
         _ => {}
     }
 }
 
 pub fn capture_scene_pngs(win: &WindowInner, output_path: &Path) -> Result<Vec<PathBuf>, String> {
-    if win.options.edit_knowledge_scene.as_deref() == Some("terminal-theme") {
+    if matches!(
+        win.options.edit_knowledge_scene.as_deref(),
+        Some("terminal-theme" | "l23-terminal-dark" | "l23-terminal-code-light")
+    ) {
         for tid in win.terminal_host.tab_ids() {
             if let Some(snap) = win.terminal_host.tab_snapshot(tid) {
                 println!("HORTUS_TERMINAL_THEME_METRICS={snap}");
@@ -455,6 +527,18 @@ pub fn capture_scene_pngs(win: &WindowInner, output_path: &Path) -> Result<Vec<P
             "HORTUS_CODEBLOCK_THEME_METRICS={}",
             crate::render::code_block::format_contrast_report(ctx)
         );
+    }
+    if win.options.edit_knowledge_scene.as_deref() == Some("l23-settings-terminal-font") {
+        let own: gtk4::Window = win.window.clone().upcast();
+        for widget in gtk4::Window::list_toplevels() {
+            if let Ok(window) = widget.downcast::<gtk4::Window>()
+                && window != own
+                && window.is_visible()
+            {
+                capture_widget_png(&window, output_path)?;
+                return Ok(vec![output_path.to_path_buf()]);
+            }
+        }
     }
     win.capture_window_png(output_path)?;
     let mut saved = vec![output_path.to_path_buf()];
