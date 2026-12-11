@@ -677,7 +677,7 @@ pub(crate) const BASE_CSS: &str = r#"
 }
 
 .hortus-tool-tab.hortus-tool-tab-sidebar {
-    min-width: 0;
+    min-width: 16px;
     padding: 3px 5px;
 }
 
@@ -843,24 +843,62 @@ static CSS_INSTALL_ONCE: Once = Once::new();
 
 thread_local! {
     static DYNAMIC_FONT_PROVIDER: RefCell<Option<gtk4::CssProvider>> = const { RefCell::new(None) };
+    static CURRENT_CODE_MONOSPACE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-fn format_font_css(font_size_px: f64) -> String {
+fn escape_css_font_family(family: &str) -> String {
+    let mut out = String::with_capacity(family.len());
+    for ch in family.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 返回当前生效的已校验真等宽字体家族名（供代码块 / 行内代码 / 伴随纯文本 / 改动对比共享）。
+pub fn current_code_monospace_family() -> String {
+    CURRENT_CODE_MONOSPACE.with(|slot| {
+        if let Some(existing) = slot.borrow().as_ref() {
+            return existing.clone();
+        }
+        let resolved = crate::platform::monospace::resolve_terminal_font(None).code_family;
+        *slot.borrow_mut() = Some(resolved.clone());
+        resolved
+    })
+}
+
+pub fn format_typography_css(font_size_px: f64, mono_family: &str) -> String {
     let px = font_size_px.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
     let code_px = (px * 0.94).max(11.0);
     let table_px = (px * 0.93).max(11.0);
+    let escaped = escape_css_font_family(mono_family);
+    let mono_stack = if escaped.is_empty() || escaped.eq_ignore_ascii_case("monospace") {
+        "monospace".to_string()
+    } else {
+        format!("\"{escaped}\", monospace")
+    };
     format!(
-        ".hortus-note-view, .hortus-reading-view, .hortus-embedded-reading-view {{ font-size: {px:.1}px; }}\n.hortus-plain-text-view, .hortus-code-view, .hortus-note-view .hortus-code-view {{ font-size: {code_px:.1}px; }}\n.hortus-table-wrap, .hortus-note-view .hortus-table-wrap {{ font-size: {table_px:.1}px; }}\n"
+        ".hortus-note-view, .hortus-reading-view, .hortus-embedded-reading-view {{ font-size: {px:.1}px; }}\n\
+         .hortus-plain-text-view, .hortus-code-view, .hortus-note-view .hortus-code-view {{ font-size: {code_px:.1}px; }}\n\
+         .hortus-table-wrap, .hortus-note-view .hortus-table-wrap {{ font-size: {table_px:.1}px; }}\n\
+         .hortus-plain-text-view, .hortus-plain-text-view text, .hortus-code-view, .hortus-code-view text, .hortus-note-view .hortus-code-view, .hortus-note-view .hortus-code-view text, .hortus-code-lang, .hortus-diff-hunk-header, .hortus-diff-add, .hortus-diff-del, .hortus-diff-ctx, .hortus-fallback-code, .hortus-fallback-code text, .hortus-math-inline-fallback, .monospace {{ font-family: {mono_stack}; }}\n"
     )
 }
 
-/// 全局幂等安装基础 CSS 与可动态更新字号的 CSS Provider（G-08 修复）。
+/// 全局幂等安装基础 CSS 与可动态更新字号/真等宽字体栈的 CSS Provider（G-08 修复）。
 pub fn install_css() {
     CSS_INSTALL_ONCE.call_once(|| {
         let base_provider = gtk4::CssProvider::new();
         base_provider.load_from_string(BASE_CSS);
         let font_provider = gtk4::CssProvider::new();
-        font_provider.load_from_string(&format_font_css(15.0));
+        let initial_mono = current_code_monospace_family();
+        font_provider.load_from_string(&format_typography_css(15.0, &initial_mono));
 
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
@@ -880,14 +918,45 @@ pub fn install_css() {
     });
 }
 
-/// 实时刷新动态字号 `CssProvider`，不重复挂载全局样式表。
-pub fn update_editor_font_size_css(font_size_px: f64) {
+/// 实时刷新动态字号与真等宽字体栈 `CssProvider`，不重复挂载全局样式表。
+pub fn update_editor_typography_css(font_size_px: f64, mono_family: &str) {
+    let trimmed = mono_family.trim();
+    let effective = if trimmed.is_empty() {
+        crate::platform::monospace::resolve_terminal_font(None).code_family
+    } else {
+        trimmed.to_string()
+    };
+    CURRENT_CODE_MONOSPACE.with(|slot| {
+        *slot.borrow_mut() = Some(effective.clone());
+    });
     install_css();
     DYNAMIC_FONT_PROVIDER.with(|slot| {
         if let Some(provider) = slot.borrow().as_ref() {
-            provider.load_from_string(&format_font_css(font_size_px));
+            provider.load_from_string(&format_typography_css(font_size_px, &effective));
         }
     });
+}
+
+/// 实时刷新动态字号 `CssProvider`（保持当前已校验真等宽字体家族不变）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn update_editor_font_size_css(font_size_px: f64) {
+    let mono = current_code_monospace_family();
+    update_editor_typography_css(font_size_px, &mono);
+}
+
+/// 同步更新 `TextTagTable` 中行内代码、代码块与公式回退标签的真等宽字体家族。
+pub fn apply_tag_table_monospace_family(table: &gtk4::TextTagTable, family: &str) {
+    let trimmed = family.trim();
+    let effective = if trimmed.is_empty() {
+        "monospace"
+    } else {
+        trimmed
+    };
+    for name in ["code", "codeblock", "live_math_fallback"] {
+        if let Some(tag) = table.lookup(name) {
+            tag.set_family(Some(effective));
+        }
+    }
 }
 
 /// Adwaita 默认蓝色强调色回退（`#3584E4`），用于无显示上下文或未初始化状态。
@@ -1266,6 +1335,7 @@ pub fn create_tag_table_for_mode_with_font(
     };
 
     let table = gtk4::TextTagTable::new();
+    let mono_family = current_code_monospace_family();
 
     // 块级/引用容器标签必须先于行内高亮与链接标签加入，确保链接蓝、查找高亮等覆盖引用灰。
     table.add(
@@ -1295,7 +1365,7 @@ pub fn create_tag_table_for_mode_with_font(
     table.add(
         &gtk4::TextTag::builder()
             .name("codeblock")
-            .family("monospace")
+            .family(&mono_family)
             .scale(0.95)
             .build(),
     );
@@ -1414,7 +1484,7 @@ pub fn create_tag_table_for_mode_with_font(
     table.add(
         &gtk4::TextTag::builder()
             .name("code")
-            .family("monospace")
+            .family(&mono_family)
             .scale(0.94)
             .build(),
     );
@@ -1481,7 +1551,7 @@ pub fn create_tag_table_for_mode_with_font(
         table.add(
             &gtk4::TextTag::builder()
                 .name("live_math_fallback")
-                .family("monospace")
+                .family(&mono_family)
                 .scale(0.94)
                 .build(),
         );

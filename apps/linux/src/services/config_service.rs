@@ -4,7 +4,8 @@
 
 //! 配置快照管理、`config.toml` 目录监听防抖与跨窗口热重载广播。
 
-use crate::platform::style::update_editor_font_size_css;
+use crate::platform::monospace::resolve_terminal_font;
+use crate::platform::style::update_editor_typography_css;
 use crate::services::window_registry::WindowRegistry;
 use gtk4::gio;
 use gtk4::gio::prelude::*;
@@ -130,10 +131,11 @@ impl ConfigService {
             .clone()
     }
 
-    /// 主线程应用当前字号 CSS 并启动 `config.toml` 监听（幂等）。
+    /// 主线程应用当前字号与真等宽字体 CSS 并启动 `config.toml` 监听（幂等）。
     pub fn ensure_monitor_and_css(self: &Arc<Self>) {
         let snap = self.snapshot();
-        update_editor_font_size_css(snap.font_size);
+        let resolved_mono = resolve_terminal_font(snap.terminal_font.as_deref());
+        update_editor_typography_css(snap.font_size, &resolved_mono.code_family);
 
         let already = CONFIG_MONITOR.with(|slot| slot.borrow().is_some());
         if already || snap.config_path.is_empty() {
@@ -243,7 +245,8 @@ impl ConfigService {
             }
         };
         if changed {
-            update_editor_font_size_css(next.font_size);
+            let resolved_mono = resolve_terminal_font(next.terminal_font.as_deref());
+            update_editor_typography_css(next.font_size, &resolved_mono.code_family);
             self.windows.broadcast_config_changed(&next);
         }
     }

@@ -7,14 +7,20 @@
 //! 子进程退出非自动重启状态栏及进程组安全清理。
 
 use crate::core::PanelRegion;
+use crate::platform::monospace::{
+    ResolvedMonospaceFont, is_generic_monospace_alias, open_desktop_interface_settings,
+    resolve_terminal_font,
+};
 use crate::terminal::process::{
     build_terminal_env, is_pid_alive, signal_process_group, terminate_pids_async,
     user_shell_program,
 };
 use crate::terminal::sanitize::{sanitize_selection_for_terminal, shell_quote_relative_path};
 use crate::terminal::theme::{TerminalPalette, apply_vte_theme};
+use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
+#[cfg(feature = "automation")]
 use gtk4::pango;
 use gtk4::prelude::*;
 use std::cell::RefCell;
@@ -26,6 +32,57 @@ use std::time::Duration;
 use vte4::prelude::*;
 
 static NEXT_TERM_ID: AtomicU64 = AtomicU64::new(1);
+
+pub const TERMINAL_ZOOM_MIN: f64 = 0.5;
+pub const TERMINAL_ZOOM_MAX: f64 = 3.0;
+pub const TERMINAL_ZOOM_STEP: f64 = 0.1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalZoomAction {
+    ZoomIn,
+    ZoomOut,
+    Reset,
+}
+
+/// 识别终端内快捷缩放组合键：`Ctrl+=`/`Ctrl++`/`Ctrl+KP_Add`、`Ctrl+-`/`Ctrl+KP_Subtract`、`Ctrl+0`/`Ctrl+KP_0`。
+/// 显式放行 `Ctrl+Shift+_`（保留给 readline/emacs 撤销）及含 `Alt`/`Super`/`Meta`/`Hyper` 的组合键。
+pub fn classify_terminal_zoom_key(
+    key: gdk::Key,
+    mods: gdk::ModifierType,
+) -> Option<TerminalZoomAction> {
+    let forbidden = gdk::ModifierType::ALT_MASK
+        | gdk::ModifierType::SUPER_MASK
+        | gdk::ModifierType::META_MASK
+        | gdk::ModifierType::HYPER_MASK;
+    if !mods.contains(gdk::ModifierType::CONTROL_MASK) || mods.intersects(forbidden) {
+        return None;
+    }
+    match key {
+        gdk::Key::equal | gdk::Key::plus | gdk::Key::KP_Add => Some(TerminalZoomAction::ZoomIn),
+        gdk::Key::minus | gdk::Key::KP_Subtract => Some(TerminalZoomAction::ZoomOut),
+        gdk::Key::_0 | gdk::Key::KP_0 => Some(TerminalZoomAction::Reset),
+        _ => None,
+    }
+}
+
+pub fn next_terminal_font_scale(current: f64, action: TerminalZoomAction) -> f64 {
+    let base = if current.is_finite() && current > 0.0 {
+        current
+    } else {
+        1.0
+    };
+    let raw = match action {
+        TerminalZoomAction::ZoomIn => base + TERMINAL_ZOOM_STEP,
+        TerminalZoomAction::ZoomOut => base - TERMINAL_ZOOM_STEP,
+        TerminalZoomAction::Reset => 1.0,
+    };
+    ((raw * 100.0).round() / 100.0).clamp(TERMINAL_ZOOM_MIN, TERMINAL_ZOOM_MAX)
+}
+
+fn apply_terminal_zoom(vte: &vte4::Terminal, action: TerminalZoomAction) {
+    let next = next_terminal_font_scale(vte.font_scale(), action);
+    vte.set_font_scale(next);
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalKind {
@@ -84,10 +141,12 @@ enum PendingFeed {
 struct HostState {
     vault_root: Option<String>,
     terminal_font: Option<String>,
+    resolved_font: Option<ResolvedMonospaceFont>,
     tabs: HashMap<u64, TerminalTab>,
     last_active_id: Option<u64>,
     callbacks: Option<TerminalHostCallbacks>,
     theme_resync_source: Option<glib::SourceId>,
+    desktop_settings: Option<(gio::Settings, glib::SignalHandlerId)>,
     disposing: bool,
 }
 
@@ -97,8 +156,12 @@ struct TerminalHostInner {
 
 impl Drop for TerminalHostInner {
     fn drop(&mut self) {
-        if let Some(src) = self.state.borrow_mut().theme_resync_source.take() {
+        let mut st = self.state.borrow_mut();
+        if let Some(src) = st.theme_resync_source.take() {
             src.remove();
+        }
+        if let Some((settings, sig_id)) = st.desktop_settings.take() {
+            settings.disconnect(sig_id);
         }
     }
 }
@@ -116,11 +179,35 @@ impl Default for TerminalHost {
 
 impl TerminalHost {
     pub fn new() -> Self {
-        Self {
-            inner: Rc::new(TerminalHostInner {
-                state: RefCell::new(HostState::default()),
-            }),
-        }
+        let inner = Rc::new(TerminalHostInner {
+            state: RefCell::new(HostState::default()),
+        });
+        Self::install_desktop_font_listener(&inner);
+        Self { inner }
+    }
+
+    fn install_desktop_font_listener(inner: &Rc<TerminalHostInner>) {
+        let Some(settings) = open_desktop_interface_settings() else {
+            return;
+        };
+        let weak = Rc::downgrade(inner);
+        let sig_id = settings.connect_changed(Some("monospace-font-name"), move |_, _| {
+            let Some(this) = weak.upgrade() else { return };
+            let (disposing, cfg_font, should_follow) = {
+                let st = this.state.borrow();
+                let follow = st.terminal_font.as_deref().map(str::trim).is_none_or(|s| {
+                    s.is_empty()
+                        || is_generic_monospace_alias(s)
+                        || s.split_once(char::is_whitespace)
+                            .is_some_and(|(prefix, _)| is_generic_monospace_alias(prefix))
+                });
+                (st.disposing, st.terminal_font.clone(), follow)
+            };
+            if !disposing && should_follow {
+                Self::apply_font_inner(&this, cfg_font);
+            }
+        });
+        inner.state.borrow_mut().desktop_settings = Some((settings, sig_id));
     }
 
     pub fn set_callbacks(&self, callbacks: TerminalHostCallbacks) {
@@ -137,18 +224,23 @@ impl TerminalHost {
     }
 
     pub fn apply_font(&self, terminal_font: Option<String>) {
-        self.inner.state.borrow_mut().terminal_font = terminal_font.clone();
-        let desc = font_description_for(terminal_font.as_deref());
-        let vtes: Vec<vte4::Terminal> = self
-            .inner
-            .state
-            .borrow()
-            .tabs
-            .values()
-            .map(|t| t.vte.clone())
-            .collect();
+        Self::apply_font_inner(&self.inner, terminal_font);
+    }
+
+    fn apply_font_inner(inner: &Rc<TerminalHostInner>, terminal_font: Option<String>) {
+        let resolved = resolve_terminal_font(terminal_font.as_deref());
+        let vtes: Vec<vte4::Terminal> = {
+            let mut st = inner.state.borrow_mut();
+            st.terminal_font = terminal_font;
+            st.resolved_font = Some(resolved.clone());
+            st.tabs.values().map(|t| t.vte.clone()).collect()
+        };
         for vte in vtes {
-            vte.set_font(Some(&desc));
+            let prev_scale = vte.font_scale();
+            vte.set_font(Some(&resolved.desc));
+            if (vte.font_scale() - prev_scale).abs() > f64::EPSILON {
+                vte.set_font_scale(prev_scale);
+            }
         }
     }
 
@@ -497,6 +589,9 @@ impl TerminalHost {
             if let Some(src) = st.theme_resync_source.take() {
                 src.remove();
             }
+            if let Some((settings, sig_id)) = st.desktop_settings.take() {
+                settings.disconnect(sig_id);
+            }
         }
         self.close_all_tabs();
         self.inner.state.borrow_mut().callbacks = None;
@@ -568,8 +663,68 @@ impl TerminalHost {
         vte.set_scroll_on_keystroke(true);
         vte.set_allow_hyperlink(true);
 
-        let font_opt = inner.state.borrow().terminal_font.clone();
-        vte.set_font(Some(&font_description_for(font_opt.as_deref())));
+        let resolved = {
+            let mut st = inner.state.borrow_mut();
+            if let Some(ref existing) = st.resolved_font {
+                existing.clone()
+            } else {
+                let r = resolve_terminal_font(st.terminal_font.as_deref());
+                st.resolved_font = Some(r.clone());
+                r
+            }
+        };
+        vte.set_font(Some(&resolved.desc));
+
+        // 终端内快捷缩放（Capture 阶段防 shell/PTY 吞键，严格限定聚焦于该 VTE 控件时生效）
+        let zoom_key_ctrl = gtk4::EventControllerKey::new();
+        zoom_key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        {
+            let vte_weak = vte.downgrade();
+            zoom_key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+                let Some(vte_now) = vte_weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                if !vte_now.has_focus() {
+                    return glib::Propagation::Proceed;
+                }
+                if let Some(action) = classify_terminal_zoom_key(key, mods) {
+                    apply_terminal_zoom(&vte_now, action);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        vte.add_controller(zoom_key_ctrl);
+
+        // 终端内 Ctrl+滚轮缩放；未按 Ctrl 时 100% 透传给 VTE 滚动缓冲
+        let zoom_scroll_ctrl =
+            gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+        zoom_scroll_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        {
+            let vte_weak = vte.downgrade();
+            zoom_scroll_ctrl.connect_scroll(move |ec, _, dy| {
+                let mods = ec.current_event_state();
+                let forbidden = gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK
+                    | gdk::ModifierType::META_MASK
+                    | gdk::ModifierType::HYPER_MASK;
+                if !mods.contains(gdk::ModifierType::CONTROL_MASK) || mods.intersects(forbidden) {
+                    return glib::Propagation::Proceed;
+                }
+                let Some(vte_now) = vte_weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                if dy < 0.0 {
+                    apply_terminal_zoom(&vte_now, TerminalZoomAction::ZoomIn);
+                    return glib::Propagation::Stop;
+                } else if dy > 0.0 {
+                    apply_terminal_zoom(&vte_now, TerminalZoomAction::ZoomOut);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        vte.add_controller(zoom_scroll_ctrl);
 
         let focus_ctrl = gtk4::EventControllerFocus::new();
         {
@@ -949,6 +1104,19 @@ impl TerminalHost {
             .and_then(|f| f.family())
             .map(|s| s.to_string())
             .unwrap_or_default();
+        let resolved_ref = st.resolved_font.as_ref();
+        let font_size_pt = tab
+            .vte
+            .font()
+            .filter(|f| f.size() > 0)
+            .map(|f| f64::from(f.size()) / f64::from(pango::SCALE))
+            .or_else(|| resolved_ref.map(|r| r.size_pt))
+            .unwrap_or(crate::platform::monospace::DEFAULT_TERMINAL_SIZE_PT);
+        let font_scale = tab.vte.font_scale();
+        let font_is_monospace = resolved_ref.is_some_and(|r| r.is_monospace);
+        let font_fallback_used = resolved_ref.is_some_and(|r| r.fallback_reason.is_some());
+        let cell_width = tab.vte.char_width();
+        let cell_height = tab.vte.char_height();
         let container_bg =
             crate::terminal::theme::sample_mapped_surface_bg(tab.viewport.upcast_ref())
                 .unwrap_or(tab.last_palette.container_bg);
@@ -974,6 +1142,12 @@ impl TerminalHost {
             "working_dir": tab.working_dir,
             "pid": tab.child_pid,
             "font_family": font_family,
+            "font_size_pt": font_size_pt,
+            "font_scale": font_scale,
+            "font_is_monospace": font_is_monospace,
+            "font_fallback_used": font_fallback_used,
+            "cell_width": cell_width,
+            "cell_height": cell_height,
             "screen_text": screen_text,
             "title": tab.title,
             "has_focus": tab.vte.has_focus(),
@@ -1009,6 +1183,22 @@ impl TerminalHost {
     }
 }
 
+#[cfg(test)]
+impl TerminalHost {
+    pub(crate) fn tab_vte(&self, id: u64) -> Option<vte4::Terminal> {
+        self.inner
+            .state
+            .borrow()
+            .tabs
+            .get(&id)
+            .map(|t| t.vte.clone())
+    }
+
+    pub(crate) fn last_resolved_font(&self) -> Option<ResolvedMonospaceFont> {
+        self.inner.state.borrow().resolved_font.clone()
+    }
+}
+
 fn decode_wait_status(raw: i32) -> i32 {
     #[cfg(unix)]
     {
@@ -1033,23 +1223,6 @@ fn terminate_async_with_kill_fallback(pid: i32) {
             signal_process_group(pid, true);
         }
     });
-}
-
-fn font_description_for(terminal_font: Option<&str>) -> pango::FontDescription {
-    let mut desc = match terminal_font.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(spec) => {
-            let mut d = pango::FontDescription::from_string(spec);
-            if d.size() <= 0 {
-                d.set_size(11 * pango::SCALE);
-            }
-            d
-        }
-        None => pango::FontDescription::from_string("Monospace 11"),
-    };
-    if desc.family().is_none() {
-        desc.set_family("monospace");
-    }
-    desc
 }
 
 #[cfg(test)]

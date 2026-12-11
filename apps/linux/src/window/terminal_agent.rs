@@ -436,15 +436,34 @@ impl WindowInner {
     }
 
     pub fn apply_config_update(self: &Rc<Self>, cfg: &ConfigSnapshot) {
+        let resolved_mono =
+            crate::platform::monospace::resolve_terminal_font(cfg.terminal_font.as_deref());
+        crate::platform::style::update_editor_typography_css(
+            cfg.font_size,
+            &resolved_mono.code_family,
+        );
         self.terminal_host.apply_font(cfg.terminal_font.clone());
         self.sync_agent_profiles_menus(cfg);
-        let live_previews: Vec<_> = self
-            .state
-            .borrow()
-            .tabs
-            .values()
-            .map(|t| t.live_preview.clone())
-            .collect();
+        let (live_previews, tag_tables): (Vec<_>, Vec<_>) = {
+            let st = self.state.borrow();
+            let lps = st.tabs.values().map(|t| t.live_preview.clone()).collect();
+            let mut tables = Vec::new();
+            for tab in st.tabs.values() {
+                tables.push(tab.edit_buffer.tag_table());
+                if let Some(ref reading) = tab.reading {
+                    for (_, buf) in reading.text_views() {
+                        tables.push(buf.tag_table());
+                    }
+                }
+            }
+            (lps, tables)
+        };
+        for table in tag_tables {
+            crate::platform::style::apply_tag_table_monospace_family(
+                &table,
+                &resolved_mono.code_family,
+            );
+        }
         for lp in live_previews {
             lp.refresh_typography(cfg.font_size);
         }
