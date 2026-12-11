@@ -93,6 +93,17 @@ struct TabDragButton: NSViewRepresentable {
 
     /// AppKit 跟踪循环显式区别 mouse-up 与 Escape/失活；取消没有提交落点。
     final class Button: NSButton {
+        private static let windowButtons = NSHashTable<Button>.weakObjects()
+        private static let rightClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { event in
+            MainActor.assumeIsolated {
+                guard let window = event.window, let button = windowButtons.allObjects.first(where: {
+                    $0.window === window && !$0.isHiddenOrHasHiddenAncestor &&
+                        $0.visibleRect.contains($0.convert(event.locationInWindow, from: nil))
+                }) else { return event }
+                button.rightMouseDown(with: event)
+                return nil
+            }
+        }
         weak var workspace: Workspace?
         var path = ""
         override init(frame: NSRect) {
@@ -101,6 +112,18 @@ struct TabDragButton: NSViewRepresentable {
             target = self; action = #selector(open)
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                // 工具栏会在按钮接收事件前弹出自己的菜单。
+                Self.windowButtons.add(self)
+                _ = Self.rightClickMonitor
+            } else {
+                Self.windowButtons.remove(self)
+            }
+        }
+
         @objc private func open() { workspace?.openNote(path) }
 
         /// 右键菜单固定作用于被点击的标签；与胶囊外层的 SwiftUI `.contextMenu` 保持同组条目。
