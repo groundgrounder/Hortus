@@ -85,12 +85,11 @@ mod slot_imp {
                     } else {
                         full_h
                     };
-                    let clamped_min = if max_vh > 0 {
-                        min_h.max(20).min(max_vh).max(1)
-                    } else {
-                        min_h.max(20)
-                    };
-                    (clamped_min.min(clamped_nat), clamped_nat, -1, -1)
+                    // LiveBlockSlot 自身启用 Overflow::Hidden 并在 size_allocate 中以 full_h 分配子控件，
+                    // natural height 保持精确 clamped_nat，minimum height 封顶 20px，防止异步重排首帧在 idle 更新
+                    // min_overlay_size 之前触发 GtkTextViewChild 的 Allocation height too small 告警。
+                    let clamped_min = clamped_nat.clamp(1, 20);
+                    (clamped_min, clamped_nat, -1, -1)
                 }
             }
         }
