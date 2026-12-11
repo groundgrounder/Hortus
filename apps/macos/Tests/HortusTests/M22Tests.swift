@@ -397,4 +397,340 @@ struct M22Tests {
         hcHost.layoutSubtreeIfNeeded()
         #expect(firstVisualEffectView(in: hcHost) == nil, "增强对比度模式应平滑回退至高可读实底而非透底材质")
     }
+
+    // MARK: - 顶栏容器尺寸同步与窗口缩放回归测试
+
+    @Test func toolbarGeometryGuardsAgainstResizePollutionAndZeroWidthAlignment() throws {
+        // 1. editor-alignment 归零时保底非零宽度（对齐 NSToolbarItemViewer 最小容器宽 36 pt），同时扣除偏移守住标签条右边界
+        let tightSpan = ToolbarGeometry.computeTabsSpan(
+            toolbarWidth: 1320,
+            leftShown: true,
+            leftSidebarWidth: 180,
+            rightShown: true,
+            rightSidebarWidth: 250,
+            alignedOrigin: 212,
+            compactOrigin: 152,
+            measuredTrailingClearance: 156
+        )
+        #expect(tightSpan.alignmentWidth == 0)
+        #expect(ToolbarGeometry.effectiveAlignmentSpacerWidth(alignmentWidth: tightSpan.alignmentWidth) == ToolbarGeometry.minimumAlignmentSpacerWidth)
+        #expect(ToolbarGeometry.effectiveTabsWidth(for: tightSpan, leftShown: true) == tightSpan.availableWidth - ToolbarGeometry.minimumAlignmentSpacerWidth)
+
+        let normalSpan = ToolbarGeometry.computeTabsSpan(
+            toolbarWidth: 1320,
+            leftShown: true,
+            leftSidebarWidth: 260,
+            rightShown: true,
+            rightSidebarWidth: 250,
+            alignedOrigin: 212,
+            compactOrigin: 152,
+            measuredTrailingClearance: 156
+        )
+        #expect(normalSpan.alignmentWidth == 60)
+        #expect(ToolbarGeometry.effectiveAlignmentSpacerWidth(alignmentWidth: normalSpan.alignmentWidth) == 60)
+        #expect(ToolbarGeometry.effectiveTabsWidth(for: normalSpan, leftShown: true) == normalSpan.availableWidth)
+        #expect(ToolbarGeometry.effectiveTabsWidth(for: tightSpan, leftShown: false) == tightSpan.availableWidth)
+
+        // 2. computeValidatedTrailingClearance：已收敛时返回精确余量，瞬时改尺寸未提交时拒绝污染
+        let converged1320 = try #require(ToolbarGeometry.computeValidatedTrailingClearance(
+            windowWidth: 1320,
+            items: [
+                .init(id: "right-add", minX: 1184, maxX: 1224),
+                .init(id: "bottom-panel", minX: 1231, maxX: 1271),
+                .init(id: "right-panel", minX: 1271, maxX: 1316),
+            ]
+        ))
+        #expect(converged1320 == 156)
+
+        // 窗口已瞬时放大到 1710，但右侧按钮仍停在旧 1320 坐标 -> 必须返回 nil 拒绝把 clearance 算成 546
+        let staleGrow = ToolbarGeometry.computeValidatedTrailingClearance(
+            windowWidth: 1710,
+            items: [
+                .init(id: "right-add", minX: 1184, maxX: 1224),
+                .init(id: "bottom-panel", minX: 1231, maxX: 1271),
+                .init(id: "right-panel", minX: 1271, maxX: 1316),
+            ]
+        )
+        #expect(staleGrow == nil)
+
+        // 窗口已瞬时缩窄到 900，但右侧按钮仍停在旧 1710 坐标 -> 必须返回 nil
+        let staleShrink = ToolbarGeometry.computeValidatedTrailingClearance(
+            windowWidth: 900,
+            items: [
+                .init(id: "bottom-panel", minX: 1621, maxX: 1661),
+                .init(id: "right-panel", minX: 1661, maxX: 1706),
+            ]
+        )
+        #expect(staleShrink == nil)
+
+        // 3. computeValidatedOrigin：容器冻结导致内部宿主视图溢出时必须拒绝更新，避免永久右偏
+        let convergedAligned = try #require(ToolbarGeometry.computeValidatedOrigin(
+            leftShown: true,
+            tabsContainerFrame: CGRect(x: 272, y: 0, width: 1176, height: 52),
+            tabsContentFrame: CGRect(x: 272, y: 10, width: 1176, height: 33),
+            alignmentContainerFrame: CGRect(x: 212, y: 0, width: 60, height: 52),
+            alignmentContentFrame: CGRect(x: 212, y: 25, width: 60, height: 1),
+            leadingAnchorMaxX: 184
+        ))
+        #expect(convergedAligned.aligned == 212)
+        #expect(convergedAligned.compact == nil)
+
+        // 冻结场景：viewer 锁死 786，内部 itemView 宽 1176 居中溢出至 x = 77 -> 必须返回 nil
+        let frozenOverflow = ToolbarGeometry.computeValidatedOrigin(
+            leftShown: true,
+            tabsContainerFrame: CGRect(x: 272, y: 0, width: 786, height: 52),
+            tabsContentFrame: CGRect(x: 77, y: 10, width: 1176, height: 33),
+            alignmentContainerFrame: CGRect(x: 212, y: 0, width: 60, height: 52),
+            alignmentContentFrame: CGRect(x: 212, y: 25, width: 60, height: 1),
+            leadingAnchorMaxX: 184
+        )
+        #expect(frozenOverflow == nil)
+
+        // 左侧栏收起时的紧凑起点必须拒绝残留 editor-alignment 的过渡态，防止跨态污染
+        let staleCompactWhileAlignmentPresent = ToolbarGeometry.computeValidatedOrigin(
+            leftShown: false,
+            tabsContainerFrame: CGRect(x: 272, y: 0, width: 786, height: 52),
+            tabsContentFrame: CGRect(x: 272, y: 10, width: 786, height: 33),
+            alignmentContainerFrame: CGRect(x: 212, y: 0, width: 60, height: 52),
+            alignmentContentFrame: CGRect(x: 212, y: 25, width: 60, height: 1),
+            leadingAnchorMaxX: 136
+        )
+        #expect(staleCompactWhileAlignmentPresent == nil)
+
+        let convergedCompact = try #require(ToolbarGeometry.computeValidatedOrigin(
+            leftShown: false,
+            tabsContainerFrame: CGRect(x: 152, y: 0, width: 1440, height: 52),
+            tabsContentFrame: CGRect(x: 152, y: 10, width: 1440, height: 33),
+            alignmentContainerFrame: nil,
+            alignmentContentFrame: nil,
+            leadingAnchorMaxX: 136
+        ))
+        #expect(convergedCompact.aligned == nil)
+        #expect(convergedCompact.compact == 152)
+    }
+
+    @Test func toolbarProbeResizeObserverLifecycleCleansUpWithoutLeak() throws {
+        _ = NSApplication.shared
+        let geometry = ToolbarGeometry()
+        let window1 = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 1000, height: 600),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window1.isReleasedWhenClosed = false
+        let window2 = NSWindow(
+            contentRect: NSRect(x: 120, y: 120, width: 1100, height: 600),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window2.isReleasedWhenClosed = false
+        defer {
+            window1.close()
+            window2.close()
+        }
+
+        weak var weakProbe: ToolbarProbe.Probe?
+        autoreleasepool {
+            let probe = ToolbarProbe.Probe(geometry: geometry)
+            weakProbe = probe
+            #expect(probe.activeResizeObserverCount == 0)
+
+            window1.contentView?.addSubview(probe)
+            #expect(probe.activeResizeObserverCount == 2)
+
+            // 同一窗口重复回调不重复注册观察者
+            probe.viewDidMoveToWindow()
+            #expect(probe.activeResizeObserverCount == 2)
+
+            // 切换到另一窗口时旧观察者被清理并仅持有新窗口 2 个观察者
+            window2.contentView?.addSubview(probe)
+            #expect(probe.activeResizeObserverCount == 2)
+
+            // 移出视图树后观察者全部清理
+            probe.removeFromSuperview()
+            #expect(probe.activeResizeObserverCount == 0)
+        }
+        #expect(weakProbe == nil, "ToolbarProbe.Probe 移出窗口后不应因通知观察者产生循环引用泄漏")
+    }
+
+    @Test func realWindowToolbarContainerSyncsWidthAndOriginAcrossNarrowToMaximizeRoundTrip() async throws {
+        _ = NSApplication.shared
+
+        let state = M22bToolbarHarnessState()
+        let geometry = ToolbarGeometry()
+        let controller = NSHostingController(rootView: M22bToolbarHarnessView(state: state, geometry: geometry))
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.setFrame(NSRect(x: 80, y: 80, width: 1320, height: 640), display: true)
+        window.orderFront(nil)
+        defer { window.close() }
+
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(180))
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+        }
+
+        func tabsMetrics() throws -> (viewerFrame: CGRect, itemFrame: CGRect, itemLocalMinX: CGFloat, expectedWidth: CGFloat) {
+            let toolbar = try #require(window.toolbar)
+            let item = try #require(toolbar.items.first(where: { $0.itemIdentifier.rawValue == "editor-tabs" }))
+            let itemView = try #require(item.view)
+            let viewer = ToolbarGeometry.toolbarItemContainer(for: itemView)
+            let viewerFrame = viewer.convert(viewer.bounds, to: nil)
+            let itemFrame = itemView.convert(itemView.bounds, to: nil)
+            let span = ToolbarGeometry.computeTabsSpan(
+                toolbarWidth: window.frame.width,
+                leftShown: state.leftShown,
+                leftSidebarWidth: state.leftWidth,
+                rightShown: state.rightShown,
+                rightSidebarWidth: state.rightWidth,
+                alignedOrigin: geometry.alignedOrigin,
+                compactOrigin: geometry.compactOrigin,
+                measuredTrailingClearance: geometry.trailingClearance
+            )
+            let expected = ToolbarGeometry.effectiveTabsWidth(for: span, leftShown: state.leftShown)
+            return (viewerFrame, itemFrame, itemView.frame.minX, expected)
+        }
+
+        try await settle()
+        let initial = try tabsMetrics()
+        let baselineOrigin = geometry.alignedOrigin
+        let baselineClearance = geometry.trailingClearance
+        #expect(abs(initial.viewerFrame.width - initial.itemFrame.width) <= 1.0)
+        #expect(abs(initial.viewerFrame.width - initial.expectedWidth) <= 1.0)
+        #expect(abs(initial.itemLocalMinX) <= 1.0)
+        #expect(abs(initial.viewerFrame.minX - 272) <= 1.0)
+
+        // 循环往返：1320 -> 1710 -> 1200 -> 1320 -> 900 -> 1710（全过程不增删任何工具栏项）
+        for width: CGFloat in [1710, 1200, 1320, 900, 1710] {
+            var frame = window.frame
+            frame.size.width = width
+            window.setFrame(frame, display: true)
+            try await settle()
+            let sample = try tabsMetrics()
+            #expect(abs(sample.viewerFrame.width - sample.itemFrame.width) <= 1.0, "width=\(width) 容器与宿主宽必须一致")
+            #expect(abs(sample.viewerFrame.width - sample.expectedWidth) <= 1.0, "width=\(width) 容器宽必须同步到最新可用宽")
+            #expect(abs(sample.itemLocalMinX) <= 1.0, "width=\(width) 宿主视图不得相对容器溢出偏移")
+            #expect(abs(sample.viewerFrame.minX - 272) <= 1.0, "width=\(width) 标签条左沿不得漂移")
+            #expect(abs(geometry.alignedOrigin - baselineOrigin) <= 1.0, "width=\(width) alignedOrigin 零漂移")
+            #expect(abs(geometry.trailingClearance - baselineClearance) <= 1.0, "width=\(width) trailingClearance 零漂移")
+        }
+
+        // 左侧栏极窄（180 pt）使 alignmentWidth 低于最小容器宽时，editor-alignment 保持非零宽且标签条右边界绝不越界
+        state.leftWidth = 180
+        try await settle()
+        let alignmentItem = try #require(window.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "editor-alignment" }))
+        let alignmentView = try #require(alignmentItem.view)
+        #expect(alignmentView.frame.width >= ToolbarGeometry.minimumAlignmentSpacerWidth)
+        let narrowLeftSample = try tabsMetrics()
+        #expect(abs(narrowLeftSample.viewerFrame.width - narrowLeftSample.itemFrame.width) <= 1.0)
+        #expect(narrowLeftSample.viewerFrame.maxX <= window.frame.width - state.rightWidth - ChromeMetrics.topbarHorizontalInset + 1.0)
+        #expect(abs(geometry.alignedOrigin - baselineOrigin) <= 1.0)
+    }
+}
+
+@Observable @MainActor
+private final class M22bToolbarHarnessState {
+    var leftShown = true
+    var rightShown = true
+    var leftWidth: CGFloat = 260
+    var rightWidth: CGFloat = 250
+}
+
+private struct M22bToolbarHarnessView: View {
+    let state: M22bToolbarHarnessState
+    let geometry: ToolbarGeometry
+    @State private var toolbarWidth: CGFloat = 1320
+
+    private var span: ToolbarGeometry.TabsSpan {
+        ToolbarGeometry.computeTabsSpan(
+            toolbarWidth: toolbarWidth,
+            leftShown: state.leftShown,
+            leftSidebarWidth: state.leftWidth,
+            rightShown: state.rightShown,
+            rightSidebarWidth: state.rightWidth,
+            alignedOrigin: geometry.alignedOrigin,
+            compactOrigin: geometry.compactOrigin,
+            measuredTrailingClearance: geometry.trailingClearance
+        )
+    }
+
+    private var trigger: Int {
+        var hasher = Hasher()
+        hasher.combine(state.leftShown)
+        hasher.combine(state.rightShown)
+        hasher.combine(Int(state.leftWidth.rounded()))
+        hasher.combine(Int(state.rightWidth.rounded()))
+        hasher.combine(Int(toolbarWidth.rounded()))
+        hasher.combine(Int(span.availableWidth.rounded()))
+        hasher.combine(Int(span.alignmentWidth.rounded()))
+        return hasher.finalize()
+    }
+
+    var body: some View {
+        let currentSpan = span
+        let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(alignmentWidth: currentSpan.alignmentWidth)
+        let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(for: currentSpan, leftShown: state.leftShown)
+        Color.clear
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolbarWidth = $0 }
+            .toolbar {
+                ToolbarItem(id: "left-panel", placement: .navigation) {
+                    Button("Left") {}
+                }
+                if state.leftShown {
+                    ToolbarSpacer(.fixed, placement: .navigation)
+                    ToolbarItem(id: "left-add", placement: .navigation) {
+                        Button("+") {}
+                    }
+                    ToolbarItem(id: "editor-alignment", placement: .navigation) {
+                        Color.clear.frame(width: alignmentSpacerWidth, height: 1)
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                } else {
+                    ToolbarSpacer(.fixed, placement: .navigation)
+                }
+                ToolbarItem(id: "editor-tabs", placement: .navigation) {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: ChromeMetrics.topbarTabSpacing) {
+                            ForEach(0..<4, id: \.self) { index in
+                                Text("Tab \(index)")
+                                    .frame(width: min(240, max(104, (effectiveTabsWidth - 16) / 4)), height: ChromeMetrics.topbarTabHeight)
+                            }
+                        }
+                        .padding(.horizontal, 2)
+                        .padding(.vertical, 2)
+                        .frame(minWidth: effectiveTabsWidth, alignment: .center)
+                    }
+                    .scrollIndicators(.hidden)
+                    .frame(width: effectiveTabsWidth, height: ChromeMetrics.topbarTabHeight + 4)
+                    .background(
+                        ToolbarProbe(
+                            geometry: geometry,
+                            leftShown: state.leftShown,
+                            expectedTabsWidth: effectiveTabsWidth,
+                            expectedAlignmentWidth: state.leftShown ? alignmentSpacerWidth : 0,
+                            trigger: trigger
+                        )
+                    )
+                }
+                .sharedBackgroundVisibility(.hidden)
+                ToolbarSpacer(.flexible)
+                if state.rightShown {
+                    ToolbarItem(id: "right-add", placement: .primaryAction) {
+                        Button("+") {}
+                    }
+                    ToolbarSpacer(.fixed, placement: .primaryAction)
+                }
+                ToolbarItem(id: "bottom-panel", placement: .primaryAction) {
+                    Button("Bottom") {}
+                }
+                ToolbarItem(id: "right-panel", placement: .primaryAction) {
+                    Button("Right") {}
+                }
+            }
+            .toolbar(removing: .title)
+    }
 }
