@@ -2610,7 +2610,12 @@ impl LivePreviewBlocksController {
                     0
                 };
                 let safe_h = if max_overlay_height > 0 {
-                    max_overlay_height + 4
+                    let bound = if max_vh > 0 {
+                        max_vh.max(max_overlay_height)
+                    } else {
+                        max_overlay_height
+                    };
+                    bound + 4
                 } else {
                     0
                 };
@@ -2641,12 +2646,25 @@ impl LivePreviewBlocksController {
             st.viewport_w = width;
             st.viewport_h = height;
             let mut slot_changed = false;
+            let mut has_mounted = false;
             for blk in &st.blocks {
+                if blk.mounted && blk.folded {
+                    has_mounted = true;
+                }
                 if blk.slot.set_viewport_bounds(col_w, max_vw, max_vh) {
                     slot_changed = true;
                 }
                 if let Some(ref card) = blk.table_card {
                     card.set_target_width(col_w);
+                }
+            }
+            if let Some(host) = inner.host.upgrade() {
+                if has_mounted {
+                    let safe_w = (side_offset + col_w + 2).min(width);
+                    let safe_h = (max_vh + 4).min(height);
+                    host.set_min_overlay_size(safe_w, safe_h);
+                } else if st.blocks.is_empty() {
+                    host.set_min_overlay_size(0, 0);
                 }
             }
             (dims_changed || slot_changed) && !st.blocks.is_empty()
