@@ -170,17 +170,6 @@ val c = R.string.font_difference
 """,
         encoding="utf-8",
     )
-
-    # iOS
-    (root / "apps/ios/Hortus").mkdir(parents=True, exist_ok=True)
-    (root / "apps/ios/Hortus/IOSView.swift").write_text(
-        """
-import SwiftUI
-// 注释中文忽略
-let label = L10n.string("New Note")
-""",
-        encoding="utf-8",
-    )
     return glossary_file
 
 
@@ -196,6 +185,8 @@ class TestUICopyCheck(unittest.TestCase):
                 report["platforms"]["linux"]["excluded_automation_keys"],
                 ["CliUsageAutoSuffix"],
             )
+            self.assertNotIn("ios", report["platforms"])
+            self.assertNotIn("ios", report["violations_by_platform"])
 
     def test_negative_1_glossary_forbidden_and_diagnostic_leak(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -277,7 +268,7 @@ class TestUICopyCheck(unittest.TestCase):
             self.assertIn("forbidden_direction", rules)
             self.assertIn("menu_handwritten_shortcut", rules)
 
-    def test_negative_5_dead_keys_missing_ios_key_and_hardcoded_cn(self):
+    def test_negative_5_dead_keys_and_hardcoded_cn(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             glossary = write_clean_fixture(root)
@@ -292,14 +283,10 @@ class TestUICopyCheck(unittest.TestCase):
             }
             xc_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
-            # Missing key & hardcoded CN in iOS
-            ios_view = root / "apps/ios/Hortus/IOSView.swift"
-            ios_view.write_text(
-                """
-import SwiftUI
-let a = L10n.string("Missing On iOS")
-let b = Text("硬编码中文")
-""",
+            # Hardcoded CN in macOS prod source
+            mac_app = root / "apps/macos/Sources/Hortus/App.swift"
+            mac_app.write_text(
+                mac_app.read_text(encoding="utf-8") + '\nlet hardcodedLabel = "硬编码中文"\n',
                 encoding="utf-8",
             )
 
@@ -312,10 +299,14 @@ let b = Text("硬编码中文")
 
             report = CHECKER.run_check(root, glossary)
             self.assertFalse(report["passed"])
-            rules = {v["rule"] for v in report["violations"] if v["category"] == "coverage_and_hygiene"}
+            cov = [v for v in report["violations"] if v["category"] == "coverage_and_hygiene"]
+            rules = {v["rule"] for v in cov}
             self.assertIn("dead_l10n_key", rules)
-            self.assertIn("missing_l10n_key", rules)
             self.assertIn("hardcoded_cn_ui_string", rules)
+            hardcoded_platforms = {
+                v["platform"] for v in cov if v["rule"] == "hardcoded_cn_ui_string"
+            }
+            self.assertEqual(hardcoded_platforms, {"macos", "linux"})
 
     def test_negative_6_cli_exit_code_and_schema_empty_allowlist_reason(self):
         with tempfile.TemporaryDirectory() as tmp:

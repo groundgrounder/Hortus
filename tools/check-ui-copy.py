@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Cross-platform UI copy lint gate for Hortus (macOS / Linux / Android / iOS).
+"""Cross-platform UI copy lint gate for Hortus (macOS / Linux / Android).
 
 Reads tools/copy-glossary.json and enforces all five UI copy gate categories
 with zero external dependencies.
@@ -629,10 +629,9 @@ def check_macos(
     strings: dict[str, Any] = data.get("strings", {})
     menu_keys = extract_macos_menu_keys(root / "apps/macos/Sources/Hortus/App.swift")
 
-    # Build reference corpus across macOS prod, iOS prod, and shared HortusApple
+    # Build reference corpus across macOS prod and shared HortusApple
     ref_dirs = [
         root / "apps/macos/Sources",
-        root / "apps/ios/Hortus",
         root / "apps/apple/Sources",
     ]
     ref_corpus_parts: list[str] = []
@@ -660,7 +659,7 @@ def check_macos(
                 "macos",
                 key,
                 "dead_l10n_key",
-                f"Unreferenced macOS/iOS localization key: {key!r}",
+                f"Unreferenced macOS localization key: {key!r}",
                 file=rel_xc,
             )
 
@@ -865,71 +864,6 @@ def check_android(
     }
 
 
-def check_ios(
-    root: Path, glossary: dict[str, Any], violations: list[dict[str, Any]]
-) -> dict[str, Any]:
-    ios_dir = root / "apps/ios/Hortus"
-    xc_path = root / "apps/macos/Localizable.xcstrings"
-    xc_keys = set(json.loads(xc_path.read_text(encoding="utf-8")).get("strings", {}).keys())
-
-    swift_files = sorted(ios_dir.rglob("*.swift"))
-    l10n_refs = 0
-    ui_literals_checked = 0
-
-    ui_call_re = re.compile(
-        r'\b(?:Text|Button|Label|Section|ContentUnavailableView|navigationTitle|accessibilityLabel)\(\s*"((?:[^"\\]|\\.)*)"'
-    )
-    l10n_call_re = re.compile(r'L10n\.string\(\s*"((?:[^"\\]|\\.)*)"')
-
-    for fpath in swift_files:
-        rel = fpath.relative_to(root).as_posix()
-        text = fpath.read_text(encoding="utf-8", errors="ignore")
-        for lineno, line in enumerate(text.splitlines(), 1):
-            stripped = line.strip()
-            if stripped.startswith("//"):
-                continue
-            for m in l10n_call_re.finditer(line):
-                l10n_refs += 1
-                key = m.group(1)
-                if key not in xc_keys:
-                    add_violation(
-                        violations,
-                        "coverage_and_hygiene",
-                        "ios",
-                        key,
-                        "missing_l10n_key",
-                        f"iOS calls L10n.string({key!r}) which is missing from apps/macos/Localizable.xcstrings",
-                        file=rel,
-                        line=lineno,
-                    )
-            for m in ui_call_re.finditer(line):
-                lit = m.group(1)
-                # Ignore pure interpolations, URLs, symbols, or pure numbers
-                if not lit or "\\(" in lit or lit.startswith(("http", "github.com/", "#")) or re.fullmatch(r"[\d.%+\- ]+", lit):
-                    continue
-                ui_literals_checked += 1
-                check_entry(
-                    "ios",
-                    rel,
-                    f"{rel}:{lineno}",
-                    lit,
-                    lit if CN_CHAR_RE.search(lit) else "占位",
-                    glossary,
-                    set(),
-                    "apple",
-                    violations,
-                )
-
-    scanned_sources = check_hardcoded_cn_in_sources(
-        root, "ios", swift_files, "swift", glossary, violations
-    )
-    return {
-        "l10n_references_verified": l10n_refs,
-        "direct_ui_literals_checked": ui_literals_checked,
-        "source_files_scanned": scanned_sources,
-    }
-
-
 def run_check(root: Path, glossary_path: Path) -> dict[str, Any]:
     glossary = load_glossary(glossary_path)
     violations: list[dict[str, Any]] = []
@@ -939,11 +873,10 @@ def run_check(root: Path, glossary_path: Path) -> dict[str, Any]:
         "macos": check_macos(root, glossary, violations),
         "linux": check_linux(root, glossary, violations),
         "android": check_android(root, glossary, violations),
-        "ios": check_ios(root, glossary, violations),
     }
 
     by_category = {cat: 0 for cat in GATE_CATEGORIES}
-    by_platform = {"glossary": 0, "macos": 0, "linux": 0, "android": 0, "ios": 0}
+    by_platform = {"glossary": 0, "macos": 0, "linux": 0, "android": 0}
     for v in violations:
         by_category[v["category"]] = by_category.get(v["category"], 0) + 1
         by_platform[v["platform"]] = by_platform.get(v["platform"], 0) + 1
