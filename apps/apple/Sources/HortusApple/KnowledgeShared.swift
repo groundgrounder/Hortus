@@ -3,8 +3,6 @@ import HortusCore
 
 #if canImport(AppKit)
 import AppKit
-#elseif canImport(UIKit)
-import UIKit
 #endif
 
 public struct TagPanelRow: Identifiable, Sendable {

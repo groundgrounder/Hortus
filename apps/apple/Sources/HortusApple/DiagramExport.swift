@@ -163,7 +163,7 @@ public enum DiagramExport {
         try data.write(to: url, options: .atomic)
     }
 
-    /// 无弹窗落盘入口：验收脚本、macOS 右键菜单与 iOS 分享导出共用同一编码路径。
+    /// 无弹窗落盘入口：验收脚本与 macOS 右键菜单共用同一编码路径。
     public static func export(_ format: DiagramExportFormat, request: DiagramExportRequest,
                               to url: URL) async throws {
         switch format {

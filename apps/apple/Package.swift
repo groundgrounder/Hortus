@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "HortusApple",
-    platforms: [.macOS("26.0"), .iOS("18.0")],
+    platforms: [.macOS("26.0")],
     products: [
         .library(name: "HortusCore", targets: ["HortusCore"]),
         .library(name: "HortusApple", targets: ["HortusApple"]),
