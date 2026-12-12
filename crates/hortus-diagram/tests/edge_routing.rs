@@ -8,7 +8,9 @@ use hortus_diagram::{
 };
 use std::time::Instant;
 
-const ALL_WIDTHS: [f64; 7] = [120.0, 160.0, 240.0, 360.0, 480.0, 760.0, 1100.0];
+const ALL_WIDTHS: [f64; 9] = [
+    120.0, 160.0, 240.0, 360.0, 480.0, 700.0, 760.0, 900.0, 1100.0,
+];
 const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
 
 const LR_COMPONENTS: &str =
@@ -396,6 +398,10 @@ fn assert_safe(scene: &Scene, width: f64, context: &str) {
             }
             Primitive::LabelBackground { rect, .. } => {
                 assert!(
+                    rect.width > 0. && rect.height > 0.,
+                    "{context}: empty label"
+                );
+                assert!(
                     inside(Point {
                         x: rect.x,
                         y: rect.y
@@ -585,12 +591,6 @@ fn state_class_er_parallel_relations_stay_separated() {
         for width in ALL_WIDTHS {
             for theme in THEMES {
                 let scene = render(source, width, theme);
-                // 复合状态卡片在 120/160px 下的最小宽度超出画布（排版层既有限制，与布线
-                // 无关）；此时只核验坐标有限与非负。
-                if name == "state-composite" && width < 240.0 {
-                    assert!(scene.metrics.horizontal_overflow, "{name} w={width}");
-                    continue;
-                }
                 assert_safe(&scene, width, &format!("{name} w={width} {theme:?}"));
             }
         }
@@ -663,6 +663,15 @@ fn repeated_layout_keeps_paths_ports_and_labels() {
     for source in [
         LR_COMPONENTS,
         TD_ROADMAP,
+        STATE,
+        STATE_COMPOSITE,
+        CLASS,
+        CLASS_NAMESPACES,
+        ER,
+        C4,
+        ARCHITECTURE,
+        BLOCK,
+        REQUIREMENT,
         include_str!("../../../fixtures/mermaid/flowchart/subgraph-lr-edge-cases.mmd"),
     ] {
         let geometry = || {
@@ -679,4 +688,180 @@ fn repeated_layout_keeps_paths_ports_and_labels() {
             assert_eq!(geometry(), initial);
         }
     }
+}
+
+fn assert_symbols(scene: &Scene, gap: f64, loop_edge: Option<usize>, context: &str) {
+    let routes = paths(scene);
+    let mut ports: Vec<(&str, (bool, bool), Point)> = Vec::new();
+    let mut stub = f64::INFINITY;
+    let mut spacing = f64::INFINITY;
+    for path in &routes {
+        let p = &path.points;
+        let last = p.len() - 1;
+        let mut cards = Vec::new();
+        for (a, b) in [(p[0], p[1]), (p[last], p[last - 1])] {
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            stub = stub.min(dx.hypot(dy));
+            assert!(
+                dx.abs() < 0.01 || dy.abs() < 0.01,
+                "{context}: diagonal stub"
+            );
+            let vertical = dy.abs() > dx.abs();
+            let hit = scene
+                .hit_regions
+                .iter()
+                .filter(|hit| {
+                    !hit.node_id.contains("transition-")
+                        && !hit.node_id.contains("relation-")
+                        && contains_point(hit.rect, a, 0.5)
+                })
+                .min_by(|a, b| {
+                    (a.rect.width * a.rect.height).total_cmp(&(b.rect.width * b.rect.height))
+                })
+                .unwrap_or_else(|| panic!("{context}: detached {a:?}"));
+            let side = (vertical, if vertical { dy > 0. } else { dx > 0. });
+            for &(id, s, q) in &ports {
+                if id == hit.node_id && s == side {
+                    spacing = spacing.min((a.x - q.x).hypot(a.y - q.y));
+                }
+            }
+            cards.push(&hit.node_id);
+            ports.push((hit.node_id.as_str(), side, a));
+            let clearance = if vertical {
+                Rect {
+                    x: a.x - 6.,
+                    y: if dy > 0. { a.y } else { a.y - gap },
+                    width: 12.,
+                    height: gap,
+                }
+            } else {
+                Rect {
+                    x: if dx > 0. { a.x } else { a.x - gap },
+                    y: a.y - 6.,
+                    width: gap,
+                    height: 12.,
+                }
+            };
+            assert!(
+                labels(scene).iter().all(|(_, r)| !r.intersects(clearance)),
+                "{context}: symbol {a:?} covered"
+            );
+        }
+        if Some(path.edge) == loop_edge {
+            assert_eq!(cards[0], cards[1], "{context}: open loop");
+            assert!(
+                p.len() >= 4 && !same(p[0], p[last]),
+                "{context}: degenerate loop"
+            );
+        }
+    }
+    println!("{context} min_stub={stub:.2} min_spacing={spacing:.2} loop={loop_edge:?}");
+    assert!(
+        stub >= gap - 0.01 && spacing >= gap - 0.01,
+        "{context}: stub {stub}, spacing {spacing}"
+    );
+}
+
+#[test]
+fn all_widths_preserve_every_path_label_and_symbol() {
+    // 公开输入中按边编号列出每个胶囊的归属，基数各算一个，便签虚线也计入路径。
+    for (name, source, count, expected, gap, self_loop) in [
+        (
+            "lr",
+            LR_COMPONENTS,
+            10,
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..],
+            0.,
+            None,
+        ),
+        ("roadmap", TD_ROADMAP, 27, &[], 0., None),
+        ("subgraph", SUBGRAPHS, 6, &[], 0., None),
+        ("state", STATE, 8, &[1, 2, 3, 4, 5, 6], 12., Some(4)),
+        ("composite", STATE_COMPOSITE, 16, &[1, 2, 14], 12., None),
+        (
+            "class",
+            CLASS,
+            7,
+            &[0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 5, 6],
+            20.,
+            Some(6),
+        ),
+        (
+            "namespace",
+            CLASS_NAMESPACES,
+            5,
+            &[1, 2, 3, 4],
+            20.,
+            Some(4),
+        ),
+        ("er", ER, 6, &[0, 1, 2, 3, 4, 5], 20., Some(5)),
+        ("c4", C4, 9, &[0, 1, 2, 3, 4, 5, 6, 7, 8], 0., None),
+        ("architecture", ARCHITECTURE, 10, &[], 0., None),
+        ("block", BLOCK, 10, &[1, 3, 6, 8], 0., None),
+        (
+            "requirement",
+            REQUIREMENT,
+            9,
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+            0.,
+            None,
+        ),
+    ] {
+        // 流程图使用稳定 ID，其余公开样本按绘制序号编号。
+        let mut expected_ids: Vec<_> = match parse_diagram(source).unwrap() {
+            Diagram::Graph(g) => g.edges.iter().filter(|e| e.visible).map(|e| e.id).collect(),
+            _ => (0..count).collect(),
+        };
+        assert_eq!(expected_ids.len(), count);
+        let mut expected_owners: Vec<_> = expected.iter().map(|&i| expected_ids[i]).collect();
+        expected_ids.sort_unstable();
+        expected_owners.sort_unstable();
+        for width in ALL_WIDTHS {
+            for theme in THEMES {
+                let scene = render(source, width, theme);
+                let context = format!("matrix {name} {width} {theme:?}");
+                assert_safe(&scene, width, &context);
+                assert_clean(&scene, &context, true);
+                let mut ids: Vec<_> = paths(&scene).iter().map(|p| p.edge).collect();
+                ids.sort_unstable();
+                assert_eq!(ids, expected_ids, "{context}");
+                let mut owners: Vec<_> = labels(&scene).iter().map(|(e, _)| *e).collect();
+                owners.sort_unstable();
+                assert_eq!(owners, expected_owners, "{context}");
+                for (header, frame) in obstacles(&scene) {
+                    if header != frame {
+                        assert!(
+                            labels(&scene).iter().all(|(_, r)| !header.intersects(*r)),
+                            "{context}: container title"
+                        );
+                    }
+                }
+                if gap > 0. {
+                    assert_symbols(&scene, gap, self_loop, &context);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_relation_keeps_all_wrapped_text() {
+    let source =
+        "block-beta\ncolumns 1\na[\"输入\"]\nb[\"输出\"]\na -- \"处理完成后再提交\" --> b\n";
+    let scene = render(source, 136., Theme::Light);
+    assert_clean(&scene, "wrapped block", true);
+    assert_safe(&scene, 136., "wrapped block");
+    let pills = labels(&scene);
+    assert_eq!(pills.len(), 1);
+    let rect = pills[0].1;
+    let content: String = scene
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            Primitive::Text(t) if rect.contains(t.baseline) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(content, "处理完成后再提交");
 }
