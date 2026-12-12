@@ -50,7 +50,7 @@ struct MeasuredC4Boundary {
     header: TextLayout,
     header_h: f64,
     rows: Vec<MeasuredC4Row>,
-    row_gap: f64,
+    row_gaps: Vec<f64>,
     pad: f64,
 }
 
@@ -177,21 +177,8 @@ pub fn layout_c4(
     } else {
         18.0
     };
-    // 同一空隙可供两行的入边和出边同时使用。
-    let compact_gap = diagram
-        .relations
-        .iter()
-        .map(|rel| {
-            let text = edge_text(&relation_caption(rel), width, theme, fonts);
-            2. * pill_height(&text) + 30.
-        })
-        .fold(36., f64::max);
-    let row_gap = if has_rels {
-        if width < 320.0 {
-            compact_gap
-        } else {
-            (52.0 + 4.0 * diagram.relations.len().saturating_sub(4) as f64).min(84.0)
-        }
+    let default_row_gap = if has_rels {
+        (52.0 + 4.0 * diagram.relations.len().saturating_sub(4) as f64).min(84.0)
     } else {
         18.0
     };
@@ -205,13 +192,22 @@ pub fn layout_c4(
             inner_w,
             col_gap,
             0,
-            compact_gap,
+            width,
             theme,
             fonts,
             &mut min_font_px,
         );
         all_rows.extend(rows);
     }
+    let row_gaps = c4_row_gaps(
+        &all_rows,
+        diagram,
+        width,
+        inner_w,
+        default_row_gap,
+        theme,
+        fonts,
+    );
 
     let max_cols = all_rows.iter().map(|r| r.units.len()).max().unwrap_or(1);
 
@@ -227,7 +223,6 @@ pub fn layout_c4(
         min_font_px: &mut min_font_px,
     };
 
-    let total_rows = all_rows.len();
     for (row_idx, row) in all_rows.into_iter().enumerate() {
         let count = row.units.len();
         let total_w = row.col_w * count as f64 + row.gap * count.saturating_sub(1) as f64;
@@ -243,8 +238,8 @@ pub fn layout_c4(
             render_c4_unit(mu, rect, &mut ctx);
         }
         y += row.height;
-        if row_idx + 1 < total_rows {
-            y += row_gap;
+        if let Some(&gap) = row_gaps.get(row_idx) {
+            y += gap;
         }
     }
 
@@ -337,6 +332,115 @@ fn relation_label_gap(
         .fold(0.0, f64::max)
 }
 
+fn collect_c4_aliases<'a>(
+    unit: &MeasuredC4Unit,
+    diagram: &'a C4Diagram,
+    out: &mut HashSet<&'a str>,
+) {
+    match &unit.unit {
+        C4Unit::Element(idx) => {
+            out.insert(diagram.elements[*idx].alias.as_str());
+        }
+        C4Unit::Boundary(idx) => {
+            out.insert(diagram.boundaries[*idx].alias.as_str());
+            if let Some(b) = &unit.boundary {
+                for row in &b.rows {
+                    for child in &row.units {
+                        collect_c4_aliases(child, diagram, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 按相邻行实际跨越关系与标签宽高局部计算行距：极窄宽下避免单个最坏折行标签全局撑爆，
+/// 常规宽（≥220px）下若同行跨距内多个标签总宽超过行宽，则为该间隙预留两层标签纵向净空。
+fn c4_row_gaps(
+    rows: &[MeasuredC4Row],
+    diagram: &C4Diagram,
+    canvas_w: f64,
+    avail_w: f64,
+    default_gap: f64,
+    theme: DiagramTheme,
+    fonts: &mut dyn FontMetrics,
+) -> Vec<f64> {
+    let count = rows.len().saturating_sub(1);
+    if count == 0 {
+        return Vec::new();
+    }
+    if diagram.relations.is_empty() || avail_w >= 360.0 {
+        return vec![default_gap; count];
+    }
+    let row_sets: Vec<HashSet<&str>> = rows
+        .iter()
+        .map(|row| {
+            let mut set = HashSet::new();
+            for unit in &row.units {
+                collect_c4_aliases(unit, diagram, &mut set);
+            }
+            set
+        })
+        .collect();
+    let row_of =
+        |alias: &str| -> Option<usize> { row_sets.iter().position(|set| set.contains(alias)) };
+    (0..count)
+        .map(|gap_idx| {
+            let mut direct_count = 0usize;
+            let mut direct_max_h = 0.0_f64;
+            let mut direct_total_w = 0.0_f64;
+            let mut cross_count = 0usize;
+            let mut cross_max_h = 0.0_f64;
+            for rel in &diagram.relations {
+                let (Some(ra), Some(rb)) = (row_of(&rel.from), row_of(&rel.to)) else {
+                    continue;
+                };
+                let caption = relation_caption(rel);
+                let (w, h) = if caption.trim().is_empty() {
+                    (0.0, 0.0)
+                } else {
+                    let laid = edge_text(&caption, canvas_w, theme, fonts);
+                    (crate::uml::text_width(&laid) + 12.0, pill_height(&laid))
+                };
+                if ra == rb {
+                    // 同行关系若列间距放不下标签胶囊，其标签会落入该行紧邻的纵向通道。
+                    if ra == gap_idx && w > rows[ra].gap + 4.0 {
+                        direct_count += 1;
+                        direct_max_h = direct_max_h.max(h);
+                        direct_total_w += w + 8.0;
+                    }
+                    continue;
+                }
+                let (lo, hi) = (ra.min(rb), ra.max(rb));
+                if lo == gap_idx && hi == gap_idx + 1 {
+                    direct_count += 1;
+                    direct_max_h = direct_max_h.max(h);
+                    if w > 0.0 {
+                        direct_total_w += w + 8.0;
+                    }
+                } else if lo <= gap_idx && hi > gap_idx {
+                    cross_count += 1;
+                    cross_max_h = cross_max_h.max(h);
+                }
+            }
+            if direct_count == 0 && cross_count == 0 {
+                22.0
+            } else if direct_count == 0 {
+                (cross_max_h + 16.0).clamp(32.0, 46.0)
+            } else if direct_count == 1 {
+                (direct_max_h + 18.0).clamp(36.0, 56.0)
+            } else if canvas_w >= 220.0 && direct_total_w > avail_w * 0.78 {
+                let tiers = (direct_total_w / (avail_w * 0.78)).ceil().clamp(2.0, 3.0);
+                (tiers * direct_max_h + (tiers - 1.0) * 10.0 + 34.0)
+                    .max(default_gap)
+                    .min(118.0)
+            } else {
+                (direct_max_h + 28.0).clamp(48.0, 72.0)
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn measure_c4_rows(
     units: &[C4Unit],
@@ -345,7 +449,7 @@ fn measure_c4_rows(
     avail_w: f64,
     col_gap: f64,
     depth: usize,
-    compact_gap: f64,
+    canvas_w: f64,
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
     min_font_px: &mut f64,
@@ -402,7 +506,7 @@ fn measure_c4_rows(
                 children_by_boundary,
                 col_w,
                 depth,
-                compact_gap,
+                canvas_w,
                 theme,
                 fonts,
                 min_font_px,
@@ -427,7 +531,7 @@ fn measure_c4_unit(
     children_by_boundary: &HashMap<String, Vec<C4Unit>>,
     width: f64,
     depth: usize,
-    compact_gap: f64,
+    canvas_w: f64,
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
     min_font_px: &mut f64,
@@ -445,12 +549,11 @@ fn measure_c4_unit(
             } else {
                 18.0
             };
-            let row_gap = if has_rels && inner_w < 220.0 {
-                compact_gap
+            let bottom_chan = if has_rels {
+                if canvas_w < 200.0 { 26.0 } else { 44.0 }
             } else {
-                46.0
+                0.0
             };
-            let bottom_chan = if has_rels { 44.0 } else { 0.0 };
             let children = children_by_boundary
                 .get(&b.alias)
                 .map(Vec::as_slice)
@@ -462,16 +565,29 @@ fn measure_c4_unit(
                 inner_w,
                 col_gap,
                 depth + 1,
-                compact_gap,
+                canvas_w,
                 theme,
                 fonts,
                 min_font_px,
             );
+            let inner_default_gap = if has_rels && canvas_w >= 240.0 {
+                54.0
+            } else {
+                46.0
+            };
+            let row_gaps = c4_row_gaps(
+                &rows,
+                diagram,
+                canvas_w,
+                inner_w,
+                inner_default_gap,
+                theme,
+                fonts,
+            );
             let content_h: f64 = if rows.is_empty() {
                 36.0
             } else {
-                rows.iter().map(|r| r.height).sum::<f64>()
-                    + row_gap * rows.len().saturating_sub(1) as f64
+                rows.iter().map(|r| r.height).sum::<f64>() + row_gaps.iter().sum::<f64>()
             };
             let b_type = b
                 .boundary_type
@@ -497,7 +613,7 @@ fn measure_c4_unit(
                 card: None,
                 boundary: Some(MeasuredC4Boundary {
                     rows,
-                    row_gap,
+                    row_gaps,
                     pad,
                     header,
                     header_h,
@@ -725,7 +841,6 @@ fn render_c4_boundary(
 
     let mut cy = rect.y + layout.header_h + layout.pad;
     let inner_w = (rect.width - layout.pad * 2.0).max(24.0);
-    let total_rows = layout.rows.len();
     for (row_idx, row) in layout.rows.into_iter().enumerate() {
         let count = row.units.len();
         let total_w = row.col_w * count as f64 + row.gap * count.saturating_sub(1) as f64;
@@ -741,8 +856,8 @@ fn render_c4_boundary(
             render_c4_unit(child, child_rect, ctx);
         }
         cy += row.height;
-        if row_idx + 1 < total_rows {
-            cy += layout.row_gap;
+        if let Some(&gap) = layout.row_gaps.get(row_idx) {
+            cy += gap;
         }
     }
 }

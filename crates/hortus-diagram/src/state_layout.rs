@@ -218,14 +218,32 @@ impl Layout<'_> {
         let (ranks, count, accepted) = assign_ranks(&graph);
         let order = order_ranks(&graph, &ranks, count);
         let inner = (width - SIDE * 2.0).max(64.0);
-        let label_limit = (inner * if vertical { 0.39 } else { 0.25 }).clamp(50.0, 216.0);
+        let base_label_limit = (inner * if vertical { 0.39 } else { 0.25 }).clamp(50.0, 216.0);
+        let solo_narrow_limit = (width - 36.0).clamp(72.0, 124.0);
+        let pair_narrow_limit = ((width - 28.0) * 0.44).clamp(44.0, 80.0);
         let labels: Vec<_> = region
             .transitions
             .iter()
-            .map(|edge| {
+            .enumerate()
+            .map(|(idx, edge)| {
+                let is_parallel_pair = edge.from != edge.to
+                    && region.transitions.iter().enumerate().any(|(j, other)| {
+                        j != idx
+                            && ((other.from == edge.from && other.to == edge.to)
+                                || (other.from == edge.to && other.to == edge.from))
+                    });
+                let limit = if vertical && width < 220.0 {
+                    if is_parallel_pair || edge.from == edge.to || !accepted[idx] {
+                        pair_narrow_limit
+                    } else {
+                        solo_narrow_limit
+                    }
+                } else {
+                    base_label_limit
+                };
                 self.text(
                     edge.label.as_deref().unwrap_or(""),
-                    label_limit,
+                    limit,
                     TEXT_SIZE,
                     400,
                     self.theme.edge_label_text,
@@ -248,14 +266,29 @@ impl Layout<'_> {
             let slots =
                 requested.min(((inner + CELL_GAP) / (106.0 + CELL_GAP)).floor().max(1.0) as usize);
             let limit = ((inner + CELL_GAP) / slots as f64 - CELL_GAP).max(64.0);
+            let has_simple = rank
+                .iter()
+                .any(|&i| !matches!(region.nodes[i].kind, crate::state::StateKind::Composite(_)));
+            let composite_limit = if vertical && slots >= 2 && has_simple {
+                // 复合状态与简单叶子同行时，为复合容器保留更充裕的内部布线宽度（其余列按叶子最小宽度估算）。
+                let leaf_reserve = (slots - 1) as f64 * (84.0 + CELL_GAP);
+                (inner - leaf_reserve).max(limit)
+            } else {
+                limit
+            };
             for &index in rank {
                 let node = &region.nodes[index];
                 let key = format!("{prefix}state-{}", node.id);
-                cells[index] = Some(self.cell(node, &notes[index], key, limit, vertical)?);
+                let cell_limit = if matches!(node.kind, crate::state::StateKind::Composite(_)) {
+                    composite_limit
+                } else {
+                    limit
+                };
+                cells[index] = Some(self.cell(node, &notes[index], key, cell_limit, vertical)?);
             }
         }
         let cells: Vec<_> = cells.into_iter().flatten().collect();
-        let (rows, gap_x, mut gap_y) = if vertical {
+        let (rows, gap_x, default_gap_y) = if vertical {
             let rows = order
                 .into_iter()
                 .flat_map(|rank| {
@@ -276,22 +309,62 @@ impl Layout<'_> {
                 (tallest_label + 34.0).max(52.0),
             )
         };
-        // 单列中相反方向的转换与自环共用行间空白，按相邻标签高度留位。
-        if width < 2.0 * (widest_label + 2.0 * SIDE) && tallest_label > 0.0 {
-            let mut degree = vec![(0, 0); cells.len()];
-            for (edge, text) in region.transitions.iter().zip(&labels) {
-                if text.height > 0. {
-                    degree[edge.from].0 += 1;
-                    degree[edge.to].1 += 1;
+        // 按相邻行实际转换标签局部计算行距：无标签过渡（如 [*]->草稿、已归档->[*]）
+        // 不被双向并发转换的最坏折行标签撑爆，大幅抑制极窄宽总高膨胀。
+        let mut row_of_node = vec![0usize; cells.len()];
+        for (r, row) in rows.iter().enumerate() {
+            for col in row {
+                for &node_idx in col {
+                    row_of_node[node_idx] = r;
                 }
             }
-            if degree
-                .iter()
-                .any(|&(outgoing, incoming)| outgoing > 1 || incoming > 1)
-            {
-                gap_y = gap_y.max(28.0 + 2.0 * (tallest_label + 8.0));
-            }
         }
+        let row_gaps: Vec<f64> = (0..rows.len().saturating_sub(1))
+            .map(|gap_idx| {
+                if !vertical {
+                    return default_gap_y;
+                }
+                let mut direct_edges: Vec<(usize, usize, f64)> = Vec::new();
+                let mut direct_max_w = 0.0_f64;
+                let mut crossing_labeled = false;
+                for (edge, text) in region.transitions.iter().zip(&labels) {
+                    if text.height <= 0.0 || edge.from == edge.to {
+                        continue;
+                    }
+                    let (ra, rb) = (row_of_node[edge.from], row_of_node[edge.to]);
+                    let (lo, hi) = (ra.min(rb), ra.max(rb));
+                    if (lo == gap_idx && hi > gap_idx) || (hi == gap_idx + 1 && lo <= gap_idx) {
+                        direct_edges.push((edge.from, edge.to, text.height));
+                        direct_max_w = direct_max_w.max(text_width(text));
+                    } else if lo < gap_idx && hi > gap_idx + 1 {
+                        crossing_labeled = true;
+                    }
+                }
+                if direct_edges.is_empty() {
+                    return if crossing_labeled { 44.0 } else { 34.0 };
+                }
+                let shares_endpoint = direct_edges.iter().enumerate().any(|(i, &(a, b, _))| {
+                    direct_edges[i + 1..]
+                        .iter()
+                        .any(|&(c, d, _)| a == c || a == d || b == c || b == d)
+                });
+                let mut direct_heights: Vec<f64> =
+                    direct_edges.iter().map(|&(_, _, h)| h).collect();
+                direct_heights.sort_by(|a, b| b.total_cmp(a));
+                let tallest = direct_heights[0];
+                if direct_heights.len() == 1 {
+                    (tallest + 40.0).max(56.0)
+                } else if 2.0 * direct_max_w + 48.0 > inner || (shares_endpoint && inner < 320.0) {
+                    // 并行或共端分叉边在较窄区域内端口相邻，水平难以并排两个胶囊，
+                    // 须预留两层标签与两端 12px 端口净空。
+                    let second = direct_heights[1];
+                    let cap = if inner < 130.0 { 132.0 } else { 164.0 };
+                    (tallest + second + 52.0).clamp(76.0, cap)
+                } else {
+                    (tallest + 38.0).max(52.0)
+                }
+            })
+            .collect();
         // 标签可占用首尾的留白，长反馈边也有容器外侧通道。
         let end_pad = if vertical {
             SIDE
@@ -301,7 +374,8 @@ impl Layout<'_> {
         let (mut layer, positions) = place_cells(
             &rows,
             &cells,
-            (gap_x, gap_y),
+            gap_x,
+            &row_gaps,
             end_pad,
             (vertical, reverse),
             width,
@@ -314,9 +388,20 @@ impl Layout<'_> {
                 .filter(|edge| edge.from == edge.to)
                 .map(|edge| cells[edge.from].rect.width / 2.0 + 28.0)
                 .fold(0.0, f64::max);
-            layer.width = layer
-                .width
-                .max((2.0 * (widest_label + loop_room + 20.0)).min(width));
+            let max_card = cells.iter().map(|c| c.rect.width).fold(0.0_f64, f64::max);
+            let bypass_room = region
+                .transitions
+                .iter()
+                .zip(&labels)
+                .filter(|(edge, text)| {
+                    text.height > 0.0
+                        && edge.from != edge.to
+                        && row_of_node[edge.from].abs_diff(row_of_node[edge.to]) > 1
+                })
+                .map(|(_, text)| max_card / 2.0 + text_width(text) * 0.5 + 24.0)
+                .fold(0.0, f64::max);
+            let side_room = (widest_label + loop_room + 20.0).max(bypass_room + 20.0);
+            layer.width = layer.width.max((2.0 * side_room).min(width));
         }
         let dx = (layer.width - previous_width) / 2.0;
         let positions: Vec<_> = positions
@@ -550,7 +635,8 @@ fn row_widths(rows: &Rows, cells: &[node::Cell], gap: f64) -> Vec<f64> {
 fn place_cells(
     rows: &Rows,
     cells: &[node::Cell],
-    (gap_x, gap_y): (f64, f64),
+    gap_x: f64,
+    row_gaps: &[f64],
     end_pad: f64,
     (vertical, reverse): (bool, bool),
     available: f64,
@@ -565,7 +651,7 @@ fn place_cells(
     };
     let mut positions = vec![Point::default(); cells.len()];
     let mut top = end_pad;
-    for (row, row_width) in rows.iter().zip(row_widths) {
+    for (row_idx, (row, row_width)) in rows.iter().zip(row_widths).enumerate() {
         let row_height = row.iter().map(|col| column_height(col)).fold(0.0, f64::max);
         let mut x = (width - row_width) / 2.0;
         for column in row {
@@ -586,9 +672,12 @@ fn place_cells(
             }
             x += w + gap_x;
         }
-        top += row_height + gap_y;
+        top += row_height;
+        if let Some(&gap_y) = row_gaps.get(row_idx) {
+            top += gap_y;
+        }
     }
-    let height = top - gap_y + end_pad;
+    let height = top + end_pad;
     if vertical && reverse {
         for (point, cell) in positions.iter_mut().zip(cells) {
             point.y = height - point.y - cell.layer.height;

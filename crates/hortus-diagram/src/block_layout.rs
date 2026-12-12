@@ -31,7 +31,7 @@ struct MeasuredGrid {
     eff_cols: usize,
     col_w: f64,
     col_gap: f64,
-    row_gap: f64,
+    row_gaps: Vec<f64>,
     rows: Vec<MeasuredRow>,
     child_grids: HashMap<usize, MeasuredGrid>,
     total_height: f64,
@@ -55,7 +55,6 @@ pub fn layout_block(
     let theme = DiagramTheme::new(options.theme);
     let width = options.width;
     let side = if width < 220.0 { 18.0 } else { SIDE };
-    let has_edges = !diagram.edges.is_empty();
     let has_labeled_edge = diagram.edges.iter().any(|e| e.label.is_some());
     let top_pad = if has_labeled_edge && width >= 260.0 {
         side + 14.0
@@ -64,18 +63,13 @@ pub fn layout_block(
     };
     let inner_w = (width - 2.0 * side).max(72.0);
 
-    let label_height = diagram
-        .edges
-        .iter()
-        .filter_map(|e| e.label.as_deref())
-        .map(|label| pill_height(&edge_text(label, width, theme, fonts)))
-        .fold(0., f64::max);
     let grid = measure_grid(
         &diagram.items,
         diagram.columns,
         inner_w,
+        width,
         0,
-        has_edges.then_some(label_height),
+        &diagram.edges,
         theme,
         fonts,
     );
@@ -168,32 +162,38 @@ fn auto_columns(items: &[BlockItem]) -> usize {
     total_span.clamp(1, 3)
 }
 
+fn collect_item_ids<'a>(item: &'a BlockItem, out: &mut HashSet<&'a str>) {
+    match item {
+        BlockItem::Node(n) => {
+            out.insert(n.id.as_str());
+        }
+        BlockItem::Group(g) => {
+            out.insert(g.id.as_str());
+            for child in &g.items {
+                collect_item_ids(child, out);
+            }
+        }
+        BlockItem::Space { .. } => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn measure_grid(
     items: &[BlockItem],
     columns: Option<usize>,
     avail_w: f64,
+    canvas_w: f64,
     depth: usize,
-    edge_height: Option<f64>,
+    edges: &[BlockEdge],
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
 ) -> MeasuredGrid {
-    let has_edges = edge_height.is_some();
+    let has_edges = !edges.is_empty();
     let requested = columns.unwrap_or_else(|| auto_columns(items)).max(1);
     let col_gap = if avail_w < 240.0 {
         8.0
     } else if has_edges && depth == 0 {
         22.0
-    } else {
-        14.0
-    };
-    let row_gap = if let Some(h) = edge_height
-        && avail_w < 200.0
-    {
-        2. * h + 18.
-    } else if avail_w < 240.0 {
-        10.0
-    } else if has_edges && depth == 0 {
-        32.0
     } else {
         14.0
     };
@@ -217,6 +217,10 @@ fn measure_grid(
     let mut cur_col = 0usize;
 
     for (idx, item) in items.iter().enumerate() {
+        // 单列堆叠时忽略纯横向列占位空白，避免极窄屏产生空洞行。
+        if eff_cols == 1 && matches!(item, BlockItem::Space { .. }) {
+            continue;
+        }
         let raw_span = match item {
             BlockItem::Node(n) => n.span,
             BlockItem::Group(g) => g.span,
@@ -242,8 +246,9 @@ fn measure_grid(
                     &group.items,
                     group.columns,
                     inner,
+                    canvas_w,
                     depth + 1,
-                    None,
+                    edges,
                     theme,
                     fonts,
                 );
@@ -269,14 +274,87 @@ fn measure_grid(
         });
     }
 
+    // 窄宽按相邻行实际跨越边与标签高度局部计算行距，避免单个最坏标签撑爆全图。
+    let gap_count = rows.len().saturating_sub(1);
+    let row_gaps: Vec<f64> = if gap_count == 0 {
+        Vec::new()
+    } else if depth == 0 && has_edges && avail_w < 240.0 {
+        let row_sets: Vec<HashSet<&str>> = rows
+            .iter()
+            .map(|row| {
+                let mut set = HashSet::new();
+                for &(item_idx, _, _, _) in &row.items {
+                    collect_item_ids(&items[item_idx], &mut set);
+                }
+                set
+            })
+            .collect();
+        let row_of = |id: &str| row_sets.iter().position(|set| set.contains(id));
+        (0..gap_count)
+            .map(|gap_idx| {
+                let mut direct_labeled = 0usize;
+                let mut direct_max_h = 0.0_f64;
+                let mut crossing_labeled = 0usize;
+                for edge in edges {
+                    let Some(label) = edge
+                        .label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let (Some(ra), Some(rb)) = (row_of(&edge.from), row_of(&edge.to)) else {
+                        continue;
+                    };
+                    if ra == rb {
+                        // 同行带标签边在窄宽下可能绕至紧邻行间走廊，为其保留适度空间。
+                        if ra == gap_idx || ra == gap_idx + 1 {
+                            let h = pill_height(&edge_text(label, canvas_w, theme, fonts));
+                            direct_max_h = direct_max_h.max(h);
+                            direct_labeled += 1;
+                        }
+                        continue;
+                    }
+                    let (lo, hi) = (ra.min(rb), ra.max(rb));
+                    if lo == gap_idx && hi == gap_idx + 1 {
+                        let h = pill_height(&edge_text(label, canvas_w, theme, fonts));
+                        direct_max_h = direct_max_h.max(h);
+                        direct_labeled += 1;
+                    } else if lo <= gap_idx && hi > gap_idx {
+                        crossing_labeled += 1;
+                    }
+                }
+                if direct_labeled >= 2 {
+                    (direct_max_h + 24.0).clamp(36.0, 56.0)
+                } else if direct_labeled == 1 {
+                    (direct_max_h + 16.0).clamp(30.0, 46.0)
+                } else if crossing_labeled > 0 {
+                    24.0
+                } else {
+                    18.0
+                }
+            })
+            .collect()
+    } else {
+        let base_gap = if avail_w < 240.0 {
+            12.0
+        } else if has_edges && depth == 0 {
+            32.0
+        } else {
+            14.0
+        };
+        vec![base_gap; gap_count]
+    };
+
     let total_height: f64 =
-        rows.iter().map(|r| r.height).sum::<f64>() + row_gap * rows.len().saturating_sub(1) as f64;
+        rows.iter().map(|r| r.height).sum::<f64>() + row_gaps.iter().sum::<f64>();
 
     MeasuredGrid {
         eff_cols,
         col_w,
         col_gap,
-        row_gap,
+        row_gaps,
         rows,
         child_grids,
         total_height: total_height.max(44.0),
@@ -332,7 +410,7 @@ struct RenderCtx<'a> {
 
 fn render_grid(items: &[BlockItem], grid: &MeasuredGrid, x: f64, y: f64, ctx: &mut RenderCtx<'_>) {
     let mut row_y = y;
-    for row in &grid.rows {
+    for (row_idx, row) in grid.rows.iter().enumerate() {
         for &(item_idx, col_start, eff_span, _) in &row.items {
             let cell_x = x + col_start as f64 * (grid.col_w + grid.col_gap);
             let cell_w =
@@ -353,7 +431,7 @@ fn render_grid(items: &[BlockItem], grid: &MeasuredGrid, x: f64, y: f64, ctx: &m
                 }
             }
         }
-        row_y += row.height + grid.row_gap;
+        row_y += row.height + grid.row_gaps.get(row_idx).copied().unwrap_or(0.0);
     }
 }
 
