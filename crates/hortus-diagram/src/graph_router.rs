@@ -9,8 +9,11 @@ pub(crate) const PORT_SPAN_RATIO: f64 = 0.22;
 pub(crate) const MIN_PORT_GAP: f64 = 6.0;
 const PORT_GAP_MARGIN: f64 = 0.25;
 
+pub(crate) mod engine;
+pub(crate) mod label;
 mod route_grid;
 mod route_plan;
+use crate::geometry::segment_intersects;
 use route_grid::route_grid;
 use route_plan::{EdgeSide, Ends, compute_ends, plan_edges};
 
@@ -139,22 +142,12 @@ impl LabelSizes<'_> {
         size: (f64, f64),
     ) -> Option<Rect> {
         match self {
-            Self::SingleLine(widths) => crate::graph_layout::place_edge_label(
-                index,
-                widths[index]?,
-                paths,
-                nodes,
-                labels,
-                size.0,
-            ),
-            Self::Measured(sizes) => crate::graph_layout::place_sized_edge_label(
-                index,
-                sizes[index]?,
-                paths,
-                nodes,
-                labels,
-                size,
-            ),
+            Self::SingleLine(widths) => {
+                label::place_edge_label(index, widths[index]?, paths, nodes, labels, size.0)
+            }
+            Self::Measured(sizes) => {
+                label::place_sized_edge_label(index, sizes[index]?, paths, nodes, labels, size)
+            }
         }
     }
 }
@@ -607,14 +600,6 @@ fn orthogonal_cross(first: &[Point], second: &[Point]) -> bool {
             }
         })
     })
-}
-
-fn segment_intersects(a: Point, b: Point, r: Rect) -> bool {
-    if (a.x - b.x).abs() < 0.001 {
-        a.x > r.x && a.x < r.x + r.width && a.y.min(b.y) < r.y + r.height && a.y.max(b.y) > r.y
-    } else {
-        a.y > r.y && a.y < r.y + r.height && a.x.min(b.x) < r.x + r.width && a.x.max(b.x) > r.x
-    }
 }
 
 fn simplify(points: Vec<Point>) -> Vec<Point> {

@@ -10,13 +10,14 @@ use std::time::Instant;
 
 mod column;
 mod container;
-mod cross_route;
 mod place;
 mod rank;
 mod render;
 mod retain;
 mod scene;
 
+#[cfg(all(test, target_os = "macos"))]
+use crate::graph_router::label::marker_clearance;
 use column::column_tree_layout;
 use container::layout_container_graph;
 use place::{build_boxes, place_nodes};
@@ -26,20 +27,16 @@ use render::{LayoutState, assemble_scene};
 use retain::retain_positions;
 #[cfg(test)]
 use retain::vertical_bands;
-#[cfg(all(test, target_os = "macos"))]
-use scene::marker_clearance;
 use scene::{
     container_title_height, container_title_lines, count_edge_crossings, count_node_overlaps,
     push_dashed_outline, scene_content_bounds, translated_primitive, wrap_label,
 };
-pub(crate) use scene::{place_edge_label, place_sized_edge_label};
 
 const NODE_GAP: f64 = 28.0;
 const RANK_GAP_COMPACT: f64 = 28.0;
 const RANK_GAP_DENSE: f64 = 44.0;
 const EDGE_LABEL_SIZE: f64 = 13.6;
-const EDGE_LABEL_HEIGHT: f64 = 22.0;
-const EDGE_LABEL_SIDE_CLEARANCE: f64 = 7.0;
+const EDGE_LABEL_HEIGHT: f64 = crate::graph_router::label::EDGE_LABEL_HEIGHT;
 const LR_BAND_GAP: f64 = 48.0;
 
 /// 稀疏链保持紧凑步距；连边密集或节点多时保留较大层距，避免走线折点膨胀。

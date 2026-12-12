@@ -1,6 +1,5 @@
 //! 嵌套 subgraph 容器的自底向上递归布局、层次合成与跨容器边界连线路由。
 
-use super::cross_route::{CrossRouteInput, route_cross_boundary_edge};
 use super::*;
 use std::collections::HashSet;
 
@@ -549,106 +548,86 @@ fn compose_container_scene(
         .count();
     primitives.splice(insert_at..insert_at, container_primitives);
 
-    // 跨容器边界连线在全部容器合成至最终全局坐标后统一正交路由。
+    // 跨容器边界连线在全部容器合成至最终全局坐标后，交给共享正交布线引擎统一路由：
+    // 普通节点为卡片硬障碍，容器只对端点祖先开放，标题栏与已有标签为软障碍。
     let cross_edges: Vec<&crate::Edge> = graph
         .edges
         .iter()
-        .filter(|edge| edge.visible && is_cross_boundary_edge(graph, edge))
+        .filter(|edge| {
+            edge.visible
+                && is_cross_boundary_edge(graph, edge)
+                && global_rects.contains_key(&edge.from)
+                && global_rects.contains_key(&edge.to)
+        })
         .collect();
     if !cross_edges.is_empty() {
-        let mut existing_paths: Vec<Vec<Point>> = primitives
+        use crate::graph_router::engine::{
+            GeometricRequest, PortRule, RouteEdge, RouteNode, route_geometric,
+        };
+        let existing_paths: Vec<Vec<Point>> = primitives
             .iter()
             .filter_map(|p| match p {
                 Primitive::GraphPath { points, .. } => Some(points.clone()),
                 _ => None,
             })
             .collect();
-        let mut existing_labels: Vec<Rect> = primitives
+        let existing_labels: Vec<Rect> = primitives
             .iter()
             .filter_map(|p| match p {
                 Primitive::LabelBackground { rect, .. } => Some(*rect),
                 _ => None,
             })
             .collect();
-        let all_ordinary_rects: Vec<Rect> = graph
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.kind == crate::GraphNodeKind::Node)
-            .filter_map(|(i, _)| global_rects.get(&i).copied())
-            .collect();
-        let all_container_bounds: Vec<Rect> = graph
-            .containers
-            .iter()
-            .filter_map(|c| global_rects.get(&c.node_index).copied())
-            .collect();
-        let mut used_ports: HashMap<(usize, u8), usize> = HashMap::new();
-        let mut cross_edge_paths: Vec<(&crate::Edge, Vec<Point>)> = Vec::new();
-
-        for edge in cross_edges {
-            let (Some(&from_rect), Some(&to_rect)) =
-                (global_rects.get(&edge.from), global_rects.get(&edge.to))
-            else {
-                continue;
-            };
-            let mut allowed_containers: HashSet<usize> = graph
-                .node_ancestors(edge.from)
-                .into_iter()
-                .chain(graph.node_ancestors(edge.to))
-                .collect();
-            if let Some(c) = graph.container_at(edge.from) {
-                allowed_containers.insert(c);
+        let mut route_index: HashMap<usize, usize> = HashMap::new();
+        let mut route_nodes: Vec<RouteNode> = Vec::new();
+        for (index, node) in graph.nodes.iter().enumerate() {
+            if let Some(&rect) = global_rects.get(&index) {
+                route_index.insert(index, route_nodes.len());
+                route_nodes.push(RouteNode {
+                    rect,
+                    shape: node.shape,
+                    container: node.kind == crate::GraphNodeKind::Container,
+                });
             }
-            if let Some(c) = graph.container_at(edge.to) {
-                allowed_containers.insert(c);
-            }
-
-            let mut hard_obstacles: Vec<Rect> = Vec::new();
-            for (idx, node) in graph.nodes.iter().enumerate() {
-                if idx == edge.from || idx == edge.to {
-                    continue;
-                }
-                if node.kind == crate::GraphNodeKind::Node
-                    && let Some(&r) = global_rects.get(&idx)
-                {
-                    hard_obstacles.push(r);
-                }
-            }
-            for (c_idx, container) in graph.containers.iter().enumerate() {
-                if !allowed_containers.contains(&c_idx)
-                    && let Some(&r) = global_rects.get(&container.node_index)
-                {
-                    hard_obstacles.push(r);
-                }
-            }
-
-            let mut soft_obstacles = container_title_rects.clone();
-            soft_obstacles.extend(existing_labels.iter().copied());
-
-            let points = route_cross_boundary_edge(
-                &CrossRouteInput {
-                    from_id: edge.from,
-                    from_rect,
-                    from_shape: graph.nodes[edge.from].shape,
-                    to_id: edge.to,
-                    to_rect,
-                    to_shape: graph.nodes[edge.to].shape,
-                    hard_obstacles: &hard_obstacles,
-                    soft_obstacles: &soft_obstacles,
-                    container_bounds: &all_container_bounds,
-                    existing_paths: &existing_paths,
-                    canvas_width: options.width,
-                    canvas_height: outer.scene.height,
-                },
-                &mut used_ports,
-            );
-            existing_paths.push(points.clone());
-            cross_edge_paths.push((edge, points));
         }
+        let measured: Vec<Option<crate::Measurement>> = cross_edges
+            .iter()
+            .map(|edge| {
+                edge.label
+                    .as_deref()
+                    .map(str::trim_end)
+                    .filter(|label| !label.is_empty())
+                    .map(|label| fonts.measure(label, EDGE_LABEL_SIZE, 400))
+            })
+            .collect();
+        let route_edges: Vec<RouteEdge> = cross_edges
+            .iter()
+            .zip(&measured)
+            .map(|(edge, measured)| RouteEdge {
+                from: route_index[&edge.from],
+                to: route_index[&edge.to],
+                from_port: PortRule::Auto,
+                to_port: PortRule::Auto,
+                label: measured
+                    .as_ref()
+                    .map(|measured| (measured.width, EDGE_LABEL_HEIGHT)),
+            })
+            .collect();
+        let mut soft = container_title_rects.clone();
+        soft.extend(existing_labels.iter().copied());
+        let routed = route_geometric(&GeometricRequest {
+            canvas: (options.width, outer.scene.height),
+            nodes: &route_nodes,
+            soft: &soft,
+            existing_paths: &existing_paths,
+            existing_labels: &existing_labels,
+            edges: &route_edges,
+            port_gap: 12.0,
+            label_pads: &crate::graph_router::label::FLOWCHART_PADS,
+        });
 
-        // 先绘制全部跨边界连线，再放置避让标签胶囊。
-        let base_path_count = existing_paths.len() - cross_edge_paths.len();
-        for (edge, points) in &cross_edge_paths {
+        // 先绘制全部跨边界连线，再绘制避让标签胶囊。
+        for (edge, points) in cross_edges.iter().zip(&routed.paths) {
             primitives.push(Primitive::GraphPath {
                 edge_id: edge.id,
                 corner_radius: theme::EDGE_CORNER_RADIUS,
@@ -666,38 +645,11 @@ fn compose_container_scene(
                 },
             });
         }
-        let mut label_obstacles = all_ordinary_rects;
-        label_obstacles.extend(container_title_rects.iter().copied());
-        for (offset, (edge, points)) in cross_edge_paths.iter().enumerate() {
-            let Some(label) = &edge.label else {
+        for ((edge, measured), rect) in cross_edges.iter().zip(measured).zip(&routed.labels) {
+            let (Some(measured), Some(rect)) = (measured, rect) else {
                 continue;
             };
-            let label = label.trim_end();
-            if label.is_empty() {
-                continue;
-            }
-            let measured = fonts.measure(label, EDGE_LABEL_SIZE, 400);
-            let path_idx = base_path_count + offset;
-            let rect = place_sized_edge_label(
-                path_idx,
-                (measured.width, EDGE_LABEL_HEIGHT),
-                &existing_paths,
-                &label_obstacles,
-                &existing_labels,
-                (options.width, outer.scene.height),
-            )
-            .unwrap_or_else(|| {
-                let mid = points[points.len() / 2];
-                let w = (measured.width + theme::EDGE_LABEL_PAD_X_COMPACT * 2.0)
-                    .min((options.width - 8.0).max(20.0));
-                Rect {
-                    x: (mid.x - w / 2.0).clamp(4.0, (options.width - 4.0 - w).max(4.0)),
-                    y: (mid.y - EDGE_LABEL_HEIGHT / 2.0)
-                        .clamp(4.0, (outer.scene.height - 4.0 - EDGE_LABEL_HEIGHT).max(4.0)),
-                    width: w,
-                    height: EDGE_LABEL_HEIGHT,
-                }
-            });
+            let rect = *rect;
             theme.push_edge_label_pill(&mut primitives, edge.id, rect);
             let mut x = rect.x + (rect.width - measured.width).max(0.0) / 2.0;
             for run in measured.runs {
@@ -718,7 +670,6 @@ fn compose_container_scene(
                 }));
                 x += run.width;
             }
-            existing_labels.push(rect);
             min_font = min_font.min(EDGE_LABEL_SIZE);
         }
     }
