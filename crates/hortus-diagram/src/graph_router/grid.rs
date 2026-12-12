@@ -25,7 +25,7 @@ pub(super) const EXCURSION: f64 = 200_000.0;
 /// 贴着卡片边框（小于走廊净空）平行走线的每像素代价，避免连线贴卡像外框。
 const NEAR: f64 = 1.5;
 /// 走出两端短段包围盒（外扩 `DETOUR_SLACK`）的每像素额外代价，抑制绕画布空绕。
-const DETOUR: f64 = 8.0;
+pub(super) const DETOUR: f64 = 8.0;
 pub(super) const DETOUR_SLACK: f64 = 64.0;
 /// 单次 A* 的最大出堆次数；超出视为无路，交由外层回退。
 const MAX_POPS: usize = 250_000;
@@ -585,7 +585,7 @@ impl Grid {
                 && self.v_use[vertex - self.nx].has_compatible_other(owner, &self.owners)
                 && self.v_use[vertex].has_compatible_other(owner, &self.owners)
         } else {
-            let left = vertex % self.nx > 0;
+            let left = !vertex.is_multiple_of(self.nx);
             let right = vertex % self.nx + 1 < self.nx;
             let conflict = (left && self.h_use[vertex - 1].conflicts(owner, &self.owners))
                 || (right && self.h_use[vertex].conflicts(owner, &self.owners));
@@ -782,7 +782,7 @@ fn excursion(p: Point, q: Point, bound: Option<(f64, f64)>) -> f64 {
 }
 
 /// 正交线段落在包围盒外的长度。
-fn outside(p: Point, q: Point, area: Rect) -> f64 {
+pub(super) fn outside(p: Point, q: Point, area: Rect) -> f64 {
     let length = (p.x - q.x).abs() + (p.y - q.y).abs();
     let horizontal = (p.y - q.y).abs() < 0.001;
     let (fixed, lo, hi, a, b) = if horizontal {

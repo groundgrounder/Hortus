@@ -419,53 +419,56 @@ fn lr_components_with_long_labels_route_without_detours() {
     assert_eq!(graph.nodes.len(), 13);
     assert_eq!(graph.edges.len(), 10);
     assert!(graph.edges.iter().all(|edge| edge.label.is_some()));
-    for width in [700.0, 900.0] {
-        let mut fonts = DeterministicMetrics;
-        let options = LayoutOptions {
-            width,
-            ..LayoutOptions::default()
-        };
-        let started = Instant::now();
-        let result = layout_graph(&graph, &options, &mut fonts).unwrap();
-        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-        let context = format!("lr-components w={width}");
-        println!("{context}: layout {elapsed:.1}ms");
-        assert!(elapsed < 250.0, "{context}: layout took {elapsed:.1}ms");
-        assert_eq!(result.metrics.edge_crossings, 0, "{context}");
-        assert_clean(&result.scene, &context, false);
-        // 互不相连的分量纵向分块：任意两个分量的节点纵向区间互不交错。
-        let rect = |id: &str| {
-            result
-                .scene
-                .hit_regions
-                .iter()
-                .find(|hit| hit.node_id == id)
-                .unwrap()
-                .rect
-        };
-        let span = |ids: &[&str]| {
-            let top = ids.iter().map(|id| rect(id).y).fold(f64::MAX, f64::min);
-            let bottom = ids
-                .iter()
-                .map(|id| rect(id).y + rect(id).height)
-                .fold(f64::MIN, f64::max);
-            (top, bottom)
-        };
-        let blocks = [
-            span(&["A", "B", "C", "D"]),
-            span(&["E", "F", "G"]),
-            span(&["H", "I", "J"]),
-            span(&["K", "L", "M"]),
-        ];
-        for pair in blocks.windows(2) {
-            assert!(
-                pair[0].1 < pair[1].0,
-                "{context}: blocks interleave {blocks:?}"
-            );
+    for theme in THEMES {
+        for width in [700.0, 900.0] {
+            let mut fonts = DeterministicMetrics;
+            let options = LayoutOptions {
+                width,
+                theme,
+                ..LayoutOptions::default()
+            };
+            let started = Instant::now();
+            let result = layout_graph(&graph, &options, &mut fonts).unwrap();
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            let context = format!("lr-components w={width} {theme:?}");
+            println!("{context}: layout {elapsed:.1}ms");
+            assert!(elapsed < 250.0, "{context}: layout took {elapsed:.1}ms");
+            assert_eq!(result.metrics.edge_crossings, 0, "{context}");
+            assert_clean(&result.scene, &context, false);
+            // 互不相连的分量纵向分块：任意两个分量的节点纵向区间互不交错。
+            let rect = |id: &str| {
+                result
+                    .scene
+                    .hit_regions
+                    .iter()
+                    .find(|hit| hit.node_id == id)
+                    .unwrap()
+                    .rect
+            };
+            let span = |ids: &[&str]| {
+                let top = ids.iter().map(|id| rect(id).y).fold(f64::MAX, f64::min);
+                let bottom = ids
+                    .iter()
+                    .map(|id| rect(id).y + rect(id).height)
+                    .fold(f64::MIN, f64::max);
+                (top, bottom)
+            };
+            let blocks = [
+                span(&["A", "B", "C", "D"]),
+                span(&["E", "F", "G"]),
+                span(&["H", "I", "J"]),
+                span(&["K", "L", "M"]),
+            ];
+            for pair in blocks.windows(2) {
+                assert!(
+                    pair[0].1 < pair[1].0,
+                    "{context}: blocks interleave {blocks:?}"
+                );
+            }
+            // 汇点居中于两条上游支路之间。
+            let center = |id: &str| rect(id).y + rect(id).height / 2.0;
+            assert!((center("D") - (center("B") + center("C")) / 2.0).abs() < 1.0);
         }
-        // 汇点居中于两条上游支路之间。
-        let center = |id: &str| rect(id).y + rect(id).height / 2.0;
-        assert!((center("D") - (center("B") + center("C")) / 2.0).abs() < 1.0);
     }
 }
 
@@ -474,58 +477,61 @@ fn td_roadmap_lr_subgraphs_keep_cross_band_edges_in_corridors() {
     let Diagram::Graph(graph) = parse_diagram(TD_ROADMAP).unwrap() else {
         panic!("expected graph");
     };
-    for width in [700.0, 900.0] {
-        let mut fonts = DeterministicMetrics;
-        let options = LayoutOptions {
-            width,
-            ..LayoutOptions::default()
-        };
-        let started = Instant::now();
-        let result = layout_graph(&graph, &options, &mut fonts).unwrap();
-        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-        let context = format!("td-roadmap w={width}");
-        println!("{context}: layout {elapsed:.1}ms");
-        assert!(elapsed < 250.0, "{context}: layout took {elapsed:.1}ms");
-        assert_clean(&result.scene, &context, true);
-        let rect = |id: &str| {
-            result
-                .scene
-                .hit_regions
-                .iter()
-                .find(|hit| hit.node_id == id)
-                .unwrap()
-                .rect
-        };
-        // 卡片按折行后的列数分配宽度：不再压成细长竖条。
-        for hit in &result.scene.hit_regions {
-            if hit.node_id.starts_with('S') {
-                continue;
-            }
-            assert!(
-                hit.rect.width >= 80.0 && hit.rect.width >= hit.rect.height,
-                "{context}: squeezed card {} {:?}",
-                hit.node_id,
-                hit.rect
-            );
-        }
-        // 子图内的连线不得越过所在子图首带顶缘。
-        for (prefix, members) in [("P", 1..=14), ("Q", 1..=7)] {
-            let ids: Vec<String> = members.map(|i| format!("{prefix}{i}")).collect();
-            let top = ids.iter().map(|id| rect(id).y).fold(f64::MAX, f64::min);
-            for edge in &graph.edges {
-                let (from, to) = (&graph.nodes[edge.from].id, &graph.nodes[edge.to].id);
-                if !(from.starts_with(prefix) && to.starts_with(prefix)) {
+    for theme in THEMES {
+        for width in [700.0, 900.0] {
+            let mut fonts = DeterministicMetrics;
+            let options = LayoutOptions {
+                width,
+                theme,
+                ..LayoutOptions::default()
+            };
+            let started = Instant::now();
+            let result = layout_graph(&graph, &options, &mut fonts).unwrap();
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            let context = format!("td-roadmap w={width} {theme:?}");
+            println!("{context}: layout {elapsed:.1}ms");
+            assert!(elapsed < 250.0, "{context}: layout took {elapsed:.1}ms");
+            assert_clean(&result.scene, &context, true);
+            let rect = |id: &str| {
+                result
+                    .scene
+                    .hit_regions
+                    .iter()
+                    .find(|hit| hit.node_id == id)
+                    .unwrap()
+                    .rect
+            };
+            // 卡片按折行后的列数分配宽度：不再压成细长竖条。
+            for hit in &result.scene.hit_regions {
+                if hit.node_id.starts_with('S') {
                     continue;
                 }
-                let path = paths(&result.scene)
-                    .into_iter()
-                    .find(|path| path.edge == edge.id)
-                    .unwrap();
-                let highest = path.points.iter().map(|p| p.y).fold(f64::MAX, f64::min);
                 assert!(
-                    highest >= top - 0.5,
-                    "{context}: {from}->{to} climbs over the first band ({highest} < {top})"
+                    hit.rect.width >= 80.0 && hit.rect.width >= hit.rect.height,
+                    "{context}: squeezed card {} {:?}",
+                    hit.node_id,
+                    hit.rect
                 );
+            }
+            // 子图内的连线不得越过所在子图首带顶缘。
+            for (prefix, members) in [("P", 1..=14), ("Q", 1..=7)] {
+                let ids: Vec<String> = members.map(|i| format!("{prefix}{i}")).collect();
+                let top = ids.iter().map(|id| rect(id).y).fold(f64::MAX, f64::min);
+                for edge in &graph.edges {
+                    let (from, to) = (&graph.nodes[edge.from].id, &graph.nodes[edge.to].id);
+                    if !(from.starts_with(prefix) && to.starts_with(prefix)) {
+                        continue;
+                    }
+                    let path = paths(&result.scene)
+                        .into_iter()
+                        .find(|path| path.edge == edge.id)
+                        .unwrap();
+                    let highest = path.points.iter().map(|p| p.y).fold(f64::MAX, f64::min);
+                    assert!(
+                        highest >= top - 0.5,
+                        "{context}: {from}->{to} climbs over the first band ({highest} < {top})"
+                    );
+                }
             }
         }
     }
@@ -648,6 +654,29 @@ fn architecture_paths_follow_declared_ports() {
                     path.points
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn repeated_layout_keeps_paths_ports_and_labels() {
+    for source in [
+        LR_COMPONENTS,
+        TD_ROADMAP,
+        include_str!("../../../fixtures/mermaid/flowchart/subgraph-lr-edge-cases.mmd"),
+    ] {
+        let geometry = || {
+            let scene = render(source, 700., Theme::Light);
+            let routes = paths(&scene)
+                .into_iter()
+                .map(|p| (p.edge, p.points))
+                .collect::<Vec<_>>();
+            assert!(!routes.is_empty());
+            (routes, labels(&scene))
+        };
+        let initial = geometry();
+        for _ in 1..3 {
+            assert_eq!(geometry(), initial);
         }
     }
 }

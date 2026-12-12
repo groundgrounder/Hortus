@@ -177,26 +177,12 @@ pub(crate) fn route(
     previous: Option<&crate::PreviousGraph>,
 ) -> Result<Routes, LayoutError> {
     let mut seeds = if let Some(paths) = branch_routes(graph, nodes, width) {
-        let seeds: Vec<Option<Vec<Point>>> = paths
+        paths
             .into_iter()
             .map(|p| (!p.is_empty()).then_some(p))
-            .collect();
-        if seeds.iter().all(Option::is_some) {
-            return Ok(Routes {
-                paths: seeds.into_iter().map(Option::unwrap).collect(),
-                labels: vec![None; graph.edges.len()],
-            });
-        }
-        seeds
+            .collect()
     } else {
-        let seeds = retained_paths(graph, nodes, width, height, previous);
-        if seeds.iter().all(Option::is_some) {
-            return Ok(Routes {
-                paths: seeds.into_iter().map(Option::unwrap).collect(),
-                labels: vec![None; graph.edges.len()],
-            });
-        }
-        seeds
+        retained_paths(graph, nodes, width, height, previous)
     };
 
     let lr_bands = policy

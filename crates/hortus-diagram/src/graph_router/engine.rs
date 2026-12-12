@@ -207,13 +207,28 @@ struct Routed {
     points: Vec<Point>,
     cells: Vec<usize>,
     penalty: f64,
-    label_miss: bool,
     seeded: bool,
 }
 
-impl Routed {
-    fn extra(&self) -> f64 {
-        if self.label_miss { LABEL_MISS } else { 0.0 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Score {
+    invalid: bool,
+    bends: usize,
+    label_miss: bool,
+    conflict: f64,
+    total: f64,
+}
+
+impl Score {
+    fn improves(self, old: Self) -> bool {
+        if self.invalid || old.invalid {
+            return !self.invalid;
+        }
+        // 前一条边重布后，队列中后续边的冲突可能已消失。
+        // 只有确实缓解冲突且仍有标签空间时才值得增加折点。
+        old.conflict >= SOFT
+            && self.total + 0.5 < old.total
+            && (self.bends <= old.bends || (self.conflict < old.conflict && !self.label_miss))
     }
 }
 
@@ -221,6 +236,94 @@ struct Context<'a> {
     request: &'a GeometricRequest<'a>,
     ports: &'a [Vec<(Port, Port)>],
     label_obstacles: &'a [Rect],
+}
+
+// 在撤下自身占用和标签后，从实际折线重算。搜索代价不参与拆线决策。
+impl Context<'_> {
+    fn score(&self, grid: &Grid, index: usize, path: &Routed) -> Score {
+        let edge = &self.request.edges[index];
+        let points = &path.points;
+        if points.len() < 2 {
+            return Score {
+                invalid: true,
+                bends: 0,
+                label_miss: false,
+                conflict: f64::INFINITY,
+                total: f64::INFINITY,
+            };
+        }
+        let last = points.len() - 1;
+        let side = |a: Point, b: Point| {
+            let vertical = (a.x - b.x).abs() < 0.001;
+            PortSide::from_axis(vertical, if vertical { b.y > a.y } else { b.x > a.x })
+        };
+        let from = side(points[0], points[1]);
+        let to = side(points[last], points[last - 1]);
+        let fixed_wrong = |rule: PortRule, point: Point, side| {
+            rule.fixed_side().is_some_and(|s| {
+                s != side || rule.explicit_port().is_some_and(|p| p.point != point)
+            })
+        };
+        let nodes = self.request.nodes;
+        let invalid = fixed_wrong(edge.from_port, points[0], from)
+            || fixed_wrong(edge.to_port, points[last], to)
+            || nodes.iter().enumerate().any(|(i, node)| {
+                if i == edge.from
+                    || i == edge.to
+                    || (node.container
+                        && (contains(node.rect, nodes[edge.from].rect)
+                            || contains(node.rect, nodes[edge.to].rect)))
+                {
+                    return false;
+                }
+                points
+                    .windows(2)
+                    .any(|p| crate::geometry::segment_intersects(p[0], p[1], node.rect))
+            });
+        let (a, b) = self.ports[index][0];
+        let alternate = if (a.side, b.side) == (from, to) {
+            0.0
+        } else {
+            ALTERNATE_SIDE
+        };
+        let slack = if self.request.canvas.0 < 220.0 {
+            DETOUR_SLACK / 2.0
+        } else {
+            DETOUR_SLACK
+        };
+        let area = Rect {
+            x: points[0].x.min(points[last].x) - slack,
+            y: points[0].y.min(points[last].y) - slack,
+            width: (points[0].x - points[last].x).abs() + 2.0 * slack,
+            height: (points[0].y - points[last].y).abs() + 2.0 * slack,
+        };
+        let mut conflict = grid.path_penalty(&path.cells, grid.owner(index), edge.y_bounds);
+        let label_miss = edge.label.is_some_and(|size| {
+            !label_fits(
+                points,
+                size,
+                self.request.label_pads,
+                self.label_obstacles,
+                self.request.canvas,
+            )
+        });
+        if label_miss {
+            conflict += LABEL_MISS;
+        }
+        let mut total = alternate + (points.len() - 2) as f64 * super::grid::TURN;
+        for pair in points.windows(2) {
+            let (p, q) = (pair[0], pair[1]);
+            total += (p.x - q.x).abs() + (p.y - q.y).abs();
+            total += super::grid::outside(p, q, area) * super::grid::DETOUR;
+        }
+        Score {
+            invalid,
+            bends: points.len() - 2,
+            label_miss,
+            conflict,
+            total: total + conflict,
+        }
+    }
 }
 
 pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes {
@@ -279,17 +382,18 @@ pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes
         let Some(seed) = &edge.seed else {
             continue;
         };
-        let cells = grid.cells_of(seed);
+        let points = simplify(seed.clone());
+        let cells = grid.cells_of(&points);
         grid.occupy(&cells, index as u32, true);
         if let Some(rect) = edge.seed_label {
             grid.mark_label(rect, 1);
             reserved[index] = Some(rect);
         }
         routes[index] = Routed {
-            points: seed.clone(),
+            points,
             cells,
             penalty: 0.0,
-            label_miss: false,
+
             seeded: true,
         };
     }
@@ -319,18 +423,10 @@ pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes
         reserved[index] = rect;
     };
     let release = |grid: &mut Grid, reserved: &mut [Option<Rect>], index: usize| {
-        if let Some(rect) = reserved[index].take() {
-            grid.mark_label(rect, -1);
-        }
+        let rect = reserved[index].take()?;
+        grid.mark_label(rect, -1);
+        Some(rect)
     };
-
-    // 带标签的预路由种子若未指定标签位，也提前预留标签位供其余边避让。
-    for (index, edge) in edges.iter().enumerate() {
-        if routes[index].seeded && edge.label.is_some() && reserved[index].is_none() {
-            let points = routes[index].points.clone();
-            reserve(&mut grid, &mut reserved, index, &points);
-        }
-    }
 
     let mut order: Vec<usize> = (0..edges.len())
         .filter(|index| !routes[*index].seeded)
@@ -403,32 +499,37 @@ pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes
         routes[index] = routed;
     }
 
-    // 有界拆线重布：先在全部终线落定后重算冲突代价，再只针对仍有冲突的非种子边逐条重搜。
-    let refresh_penalties =
-        |grid: &mut Grid, routes: &mut [Routed], reserved: &[Option<Rect>]| {
-            for index in 0..edges.len() {
-                if routes[index].seeded {
-                    continue;
-                }
-                grid.occupy(&routes[index].cells, index as u32, false);
-                let own = reserved[index];
-                if let Some(rect) = own {
-                    grid.mark_label(rect, -1);
-                }
-                let owner = grid.owner(index);
-                routes[index].penalty =
-                    grid.path_penalty(&routes[index].cells, owner, edges[index].y_bounds)
-                        + routes[index].extra();
-                if let Some(rect) = own {
-                    grid.mark_label(rect, 1);
-                }
-                grid.occupy(&routes[index].cells, index as u32, true);
+    // 未绑定标签的种子没有独占位置。等所有端口落定后再预留，避免堵住其它边的短段。
+    for (index, edge) in edges.iter().enumerate() {
+        if routes[index].seeded && edge.label.is_some() && reserved[index].is_none() {
+            reserve(&mut grid, &mut reserved, index, &routes[index].points);
+        }
+    }
+
+    // 有界拆线重布：先在全部终线落定后重算冲突代价，再只针对仍有冲突的边（包括预路由）逐条重搜。
+    let refresh_penalties = |grid: &mut Grid, routes: &mut [Routed], reserved: &[Option<Rect>]| {
+        for index in 0..edges.len() {
+            grid.occupy(&routes[index].cells, index as u32, false);
+            let own = reserved[index];
+            if let Some(rect) = own {
+                grid.mark_label(rect, -1);
             }
-        };
+            let score = context.score(grid, index, &routes[index]);
+            routes[index].penalty = if score.invalid {
+                f64::INFINITY
+            } else {
+                score.conflict
+            };
+            if let Some(rect) = own {
+                grid.mark_label(rect, 1);
+            }
+            grid.occupy(&routes[index].cells, index as u32, true);
+        }
+    };
     refresh_penalties(&mut grid, &mut routes, &reserved);
     for _ in 0..REROUTE_ROUNDS {
         let mut conflicted: Vec<usize> = (0..edges.len())
-            .filter(|i| !routes[*i].seeded && routes[*i].penalty >= SOFT)
+            .filter(|i| routes[*i].penalty >= SOFT)
             .collect();
         if conflicted.is_empty() {
             break;
@@ -442,20 +543,18 @@ pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes
         let mut improved = false;
         for &index in conflicted.iter().take(REROUTE_EDGES) {
             grid.occupy(&routes[index].cells, index as u32, false);
-            release(&mut grid, &mut reserved, index);
-            let owner = grid.owner(index);
-            let current = grid.path_penalty(&routes[index].cells, owner, edges[index].y_bounds)
-                + routes[index].extra();
+            let old_label = release(&mut grid, &mut reserved, index);
+            let current = context.score(&grid, index, &routes[index]);
             let candidate = route_edge(&context, &grid, index, true, &mut scratch);
-            if candidate.penalty + 0.5 < current {
+            if context.score(&grid, index, &candidate).improves(current) {
                 routes[index] = candidate;
                 improved = true;
-            } else {
-                routes[index].penalty = current;
+                reserve(&mut grid, &mut reserved, index, &routes[index].points);
+            } else if let Some(rect) = old_label {
+                grid.mark_label(rect, 1);
+                reserved[index] = old_label;
             }
             grid.occupy(&routes[index].cells, index as u32, true);
-            let points = routes[index].points.clone();
-            reserve(&mut grid, &mut reserved, index, &points);
         }
         if !improved {
             break;
@@ -988,39 +1087,27 @@ fn route_edge(
             points.push(target.stub);
             points.push(target.point);
             let points = simplify(points);
-            // 带标签边优先选择能把标签平稳安放在所属折线旁的组合。
-            let label_miss = edge.label.is_some_and(|size| {
-                !label_fits(
-                    &points,
-                    size,
-                    request.label_pads,
-                    context.label_obstacles,
-                    request.canvas,
-                )
-            });
-            let total = cost
-                + if choice == 0 { 0.0 } else { ALTERNATE_SIDE }
-                + if label_miss { LABEL_MISS } else { 0.0 };
-            let penalty = (cost - base).max(0.0) + if label_miss { LABEL_MISS } else { 0.0 };
-            if best.as_ref().is_none_or(|(old, _)| total < *old) {
-                // 占用登记包含两端短段：端口点 -> 短段终点 -> 网格路径 -> 目标短段 -> 目标端口。
-                let mut occupied = Vec::with_capacity(cells.len() + 2);
-                occupied.push(grid.locate(source.point));
-                occupied.extend(cells.iter().copied());
-                occupied.push(grid.locate(target.point));
-                best = Some((
-                    total,
-                    Routed {
-                        points,
-                        cells: occupied,
-                        penalty,
-                        label_miss,
-                        seeded: false,
-                    },
-                ));
+            let routed = Routed {
+                cells: grid.cells_of(&points),
+                points,
+                ..Default::default()
+            };
+            let score = context.score(grid, index, &routed);
+            if score.invalid {
+                continue;
+            }
+            // 首次搜索沿用 A* 的候选顺序，重布时按完整折线比较所有可行解。
+            let rank = if exhaustive {
+                score.total
+            } else {
+                cost + if choice == 0 { 0.0 } else { ALTERNATE_SIDE }
+                    + if score.label_miss { LABEL_MISS } else { 0.0 }
+            };
+            if best.as_ref().is_none_or(|(old, _)| rank < *old) {
+                best = Some((rank, routed));
             }
             // 首选组合无实际冲突（仅贴近/微绕）即收口，避免无谓的换侧搜索。
-            if choice == 0 && penalty < SOFT && !exhaustive {
+            if !exhaustive && choice == 0 && cost - base < SOFT && !score.label_miss {
                 break;
             }
         }
@@ -1044,17 +1131,18 @@ fn route_edge(
             y: source.stub.y,
         }
     };
+    let points = simplify(vec![
+        source.point,
+        source.stub,
+        elbow,
+        target.stub,
+        target.point,
+    ]);
     Routed {
-        points: simplify(vec![
-            source.point,
-            source.stub,
-            elbow,
-            target.stub,
-            target.point,
-        ]),
-        cells: Vec::new(),
+        cells: grid.cells_of(&points),
+        points,
         penalty: HARD,
-        label_miss: false,
+
         seeded: false,
     }
 }
@@ -1105,13 +1193,8 @@ fn place_labels(
     let mut remaining = Vec::new();
     for index in order {
         let placed: Vec<Rect> = placed_entries.iter().map(|(_, rect)| *rect).collect();
-        let kept = request.edges[index]
-            .seed_label
-            .filter(|rect| label_still_clear(*rect, index, &all_paths, &obstacles, &placed))
-            .or_else(|| {
-                reserved[index]
-                    .filter(|rect| label_still_clear(*rect, index, &all_paths, &obstacles, &placed))
-            });
+        let kept = reserved[index]
+            .filter(|rect| label_still_clear(*rect, index, &all_paths, &obstacles, &placed));
         if let Some(rect) = kept {
             placed_entries.push((Some(index), rect));
             labels[index] = Some(rect);
@@ -1144,7 +1227,9 @@ fn place_labels(
             let Some(other) = placed_entries[pos].0 else {
                 continue;
             };
-            if request.edges[other].seed_label.is_some() {
+            if request.edges[other].seed_label.is_some()
+                && request.edges[other].seed_label == reserved[other]
+            {
                 continue;
             }
             let Some(other_size) = request.edges[other].label else {
@@ -1193,4 +1278,171 @@ fn place_labels(
         }
     }
     labels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+
+    #[test]
+    fn complete_score_counts_stubs_detours_and_hard_constraints() {
+        let node = |x, y| RouteNode {
+            rect: Rect {
+                x,
+                y,
+                width: 20.,
+                height: 20.,
+            },
+            shape: Shape::Rectangle,
+            container: false,
+            header: 0.,
+        };
+        let nodes = [node(10., 90.), node(210., 90.), node(110., 130.)];
+        let edges = [RouteEdge::simple(
+            0,
+            1,
+            PortRule::Fixed(PortSide::Right),
+            PortRule::Fixed(PortSide::Left),
+            None,
+        )];
+        let foreign = [vec![point(35., 80.), point(35., 105.)]];
+        let request = GeometricRequest {
+            canvas: (250., 230.),
+            nodes: &nodes,
+            soft: &[],
+            existing_paths: &foreign,
+            existing_labels: &[],
+            edges: &edges,
+            port_gap: 12.,
+            label_pads: &[],
+            extra_ys: &[60., 70., 140., 190.],
+        };
+        let metrics = Metrics {
+            margin: 6.,
+            stub: 10.,
+            gap: 10.,
+            lane: 7.,
+        };
+        let ports = plan_ports(&request, &[side_candidates(&nodes, &edges[0])], metrics);
+        let ctx = Context {
+            request: &request,
+            ports: &ports,
+            label_obstacles: &[],
+        };
+        let mut grid = Grid::new(&request, &ports, metrics);
+        let path = |grid: &Grid, points: Vec<Point>| Routed {
+            cells: grid.cells_of(&points),
+            points,
+            ..Default::default()
+        };
+        let a = point(30., 100.);
+        let b = point(210., 100.);
+        let old = path(&grid, vec![a, b]);
+        let clear = ctx.score(&grid, 0, &old);
+        let occupied = grid.cells_of(&foreign[0]);
+        grid.occupy(&occupied, Owner::FOREIGN_ID, true);
+        let crossing = ctx.score(&grid, 0, &old);
+        assert_eq!(crossing.total - clear.total, super::super::grid::CROSS);
+        assert!(!crossing.improves(clear));
+        let candidate = Routed {
+            seeded: true,
+            penalty: 123.,
+            ..old.clone()
+        };
+        assert_eq!(ctx.score(&grid, 0, &candidate), crossing);
+        assert!(!ctx.score(&grid, 0, &candidate).improves(crossing));
+
+        let bypass = |y| {
+            ctx.score(
+                &grid,
+                0,
+                &path(
+                    &grid,
+                    vec![
+                        a,
+                        point(50., 100.),
+                        point(50., y),
+                        point(190., y),
+                        point(190., 100.),
+                        b,
+                    ],
+                ),
+            )
+        };
+        let short = bypass(70.);
+        let long = bypass(190.);
+        assert!(!short.invalid && !long.invalid);
+        assert!(long.total > short.total && !long.improves(short));
+        let through = bypass(140.);
+        assert!(through.invalid && through.total < long.total && !through.improves(long));
+        let wrong = ctx.score(
+            &grid,
+            0,
+            &path(
+                &grid,
+                vec![a, point(30., 70.), point(190., 70.), point(190., 100.), b],
+            ),
+        );
+        assert!(wrong.invalid && wrong.total < long.total && !wrong.improves(long));
+    }
+
+    #[test]
+    fn blocked_seed_is_rerouted_but_clear_seed_is_stable() {
+        let nodes = [10., 110., 210.].map(|x| RouteNode {
+            rect: Rect {
+                x,
+                y: 90.,
+                width: 20.,
+                height: 20.,
+            },
+            shape: Shape::Rectangle,
+            container: false,
+            header: 0.,
+        });
+        let route = |seed| {
+            let mut edge = RouteEdge::simple(
+                0,
+                2,
+                PortRule::Fixed(PortSide::Right),
+                PortRule::Fixed(PortSide::Left),
+                None,
+            );
+            edge.seed = Some(seed);
+            route_geometric(&GeometricRequest {
+                canvas: (250., 200.),
+                nodes: &nodes,
+                soft: &[],
+                existing_paths: &[],
+                existing_labels: &[],
+                edges: &[edge],
+                port_gap: 12.,
+                label_pads: &[],
+                extra_ys: &[],
+            })
+            .paths
+            .remove(0)
+        };
+        let a = point(30., 100.);
+        let b = point(210., 100.);
+        let clear = vec![
+            a,
+            point(50., 100.),
+            point(50., 50.),
+            point(190., 50.),
+            point(190., 100.),
+            b,
+        ];
+        assert_eq!(route(clear.clone()), clear);
+        let changed = route(vec![a, b]);
+        assert!(changed.len() > 2);
+        assert!(
+            changed
+                .windows(2)
+                .all(|p| !crate::geometry::segment_intersects(p[0], p[1], nodes[1].rect))
+        );
+    }
 }

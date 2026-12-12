@@ -35,12 +35,8 @@ pub(crate) fn place_label(query: &LabelQuery<'_>) -> Option<Rect> {
     for &pad in query.pads {
         match best_candidate(query, pad, &STRICT) {
             Some((_, true, rect)) => return Some(rect),
-            Some(candidate) => {
-                if fallback.is_none() {
-                    fallback = Some(candidate);
-                }
-            }
-            None => {}
+            Some(candidate) if fallback.is_none() => fallback = Some(candidate),
+            _ => {}
         }
     }
     fallback.map(|(_, _, rect)| rect)

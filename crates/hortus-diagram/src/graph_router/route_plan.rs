@@ -418,6 +418,35 @@ pub(super) fn compute_ends(
             ),
         ));
     }
+    // 同列向右汇入时，长边须包住所有同向短边。将源短段延伸到
+    // 最内侧通道之外，避免等长的居中折线抢占后续边唯一的通道。
+    if lr_bands.is_some() {
+        for (index, edge) in graph.edges.iter().enumerate() {
+            if edge_sides[index] != (false, true, false, false) || !accepted[index] {
+                continue;
+            }
+            let ((source, stub), (target, end)) = ends[index];
+            let inner = port_groups[&group_key(edge.to, false, false, false)]
+                .iter()
+                .filter(|&&i| {
+                    let ((a, _), (b, _)) = ends[i];
+                    (a.x - source.x).abs() < 0.001
+                        && (a.y - source.y) * (target.y - a.y) > 0.0
+                        && (b.y - target.y) * (target.y - source.y) > 0.0
+                        && (b.y - a.y) * (target.y - source.y) > 0.0
+                })
+                .count();
+            let lane = stub.x + inner as f64 * super::grid::CLOSE_GAP;
+            if inner > 0
+                && lane <= end.x + 0.001
+                && nodes.iter().enumerate().all(|(i, (r, _))| {
+                    i == edge.from || !segment_intersects(stub, Point { x: lane, y: stub.y }, *r)
+                })
+            {
+                ends[index].0.1.x = lane;
+            }
+        }
+    }
     ends
 }
 

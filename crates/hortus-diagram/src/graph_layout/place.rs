@@ -142,13 +142,13 @@ pub(super) fn weak_components(graph: &Graph, count: usize) -> (Vec<usize>, usize
     let mut ids = vec![usize::MAX; count];
     let mut component = vec![0; count];
     let mut next = 0;
-    for node in 0..count {
+    for (node, slot) in component.iter_mut().enumerate() {
         let root = find(&mut parent, node);
         if ids[root] == usize::MAX {
             ids[root] = next;
             next += 1;
         }
-        component[node] = ids[root];
+        *slot = ids[root];
     }
     (component, next)
 }
