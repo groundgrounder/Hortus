@@ -86,7 +86,8 @@ impl Layout<'_> {
         let style = self.style(class);
         let card = self.theme.uml_card(style);
         let limit = limit.clamp(72.0, MAX_CARD);
-        let text_limit = (limit - 2.0 * uml::CARD_PAD).max(48.0);
+        let card_pad = if limit < 120.0 { 8.0 } else { uml::CARD_PAD };
+        let text_limit = (limit - 2.0 * card_pad).max(48.0);
         let stereotype = class
             .stereotype
             .as_ref()
@@ -139,7 +140,7 @@ impl Layout<'_> {
         for block in fields.iter().chain(methods.iter()) {
             natural = natural.max(text_width(block));
         }
-        let width = (natural + 2.0 * uml::CARD_PAD).clamp(MIN_CARD.min(limit), limit);
+        let width = (natural + 2.0 * card_pad).clamp(MIN_CARD.min(limit), limit);
         let mut y = 7.0;
         if stereotype_text.height > 0.0 {
             y += stereotype_text.height;
@@ -188,9 +189,9 @@ impl Layout<'_> {
             );
         }
         if stereotype_text.height > 0.0 {
-            layer.text(stereotype_text, uml::CARD_PAD, 7.0);
+            layer.text(stereotype_text, card_pad, 7.0);
         }
-        layer.text(name, uml::CARD_PAD, name_top);
+        layer.text(name, card_pad, name_top);
         let mut top = header;
         let mut first_section = true;
         for blocks in [&fields, &methods] {
@@ -210,7 +211,7 @@ impl Layout<'_> {
             first_section = false;
             top += 6.0;
             for block in blocks {
-                layer.text(block.clone(), uml::CARD_PAD, top);
+                layer.text(block.clone(), card_pad, top);
                 top += block.height + 2.0;
             }
             top += 4.0;
@@ -238,7 +239,8 @@ impl Layout<'_> {
                 notes: Vec::new(),
             };
         }
-        let space = limit - rect.width - NOTE_GAP;
+        let note_gap = if limit < 120.0 { 26.0 } else { NOTE_GAP };
+        let space = limit - rect.width - note_gap;
         let beside = space >= 96.0;
         let note_limit = if beside {
             space.min(168.0)
@@ -269,11 +271,11 @@ impl Layout<'_> {
             .iter()
             .map(|(_, _, _, _, height)| *height)
             .sum::<f64>()
-            + NOTE_GAP * prepared.len().saturating_sub(1) as f64;
+            + note_gap * prepared.len().saturating_sub(1) as f64;
         let (width, height, card_at) = if beside {
             let height = rect.height.max(note_height);
             (
-                rect.width + NOTE_GAP + note_width,
+                rect.width + note_gap + note_width,
                 height,
                 Point {
                     x: 0.0,
@@ -283,7 +285,7 @@ impl Layout<'_> {
         } else {
             (
                 rect.width.max(note_width),
-                rect.height + NOTE_GAP + note_height,
+                rect.height + note_gap + note_height,
                 Point {
                     x: ((rect.width.max(note_width)) - rect.width) / 2.0,
                     y: 0.0,
@@ -309,11 +311,11 @@ impl Layout<'_> {
         let mut y = if beside {
             (height - note_height) / 2.0
         } else {
-            card_rect.y + card_rect.height + NOTE_GAP
+            card_rect.y + card_rect.height + note_gap
         };
         for (index, note, text, note_width, note_height) in prepared {
             let x = if beside {
-                card_rect.x + card_rect.width + NOTE_GAP
+                card_rect.x + card_rect.width + note_gap
             } else {
                 (width - note_width) / 2.0
             };
@@ -340,7 +342,7 @@ impl Layout<'_> {
                 note.source_range.clone(),
             );
             note_rects.push((rect, note.source_range.clone(), format!("note-{index}")));
-            y += note_height + NOTE_GAP;
+            y += note_height + note_gap;
         }
         Cell {
             layer,
@@ -372,8 +374,22 @@ impl Layout<'_> {
         edge_id
     }
 
-    fn block(&mut self, members: &[usize], namespace: Option<usize>, width: f64) -> Block {
-        let margin = if namespace.is_some() { 16.0 } else { uml::SIDE };
+    fn block(
+        &mut self,
+        members: &[usize],
+        namespace: Option<usize>,
+        width: f64,
+        canvas_w: f64,
+    ) -> Block {
+        let narrow = canvas_w < 220.0;
+        let ns_pad = if narrow { 6.0 } else { NS_PAD };
+        let margin = if namespace.is_some() {
+            if narrow { 13.0 } else { 16.0 }
+        } else if narrow {
+            14.0
+        } else {
+            uml::SIDE
+        };
         let limit = (width - 2.0 * margin).clamp(72.0, MAX_CARD);
         let mut notes = vec![Vec::new(); self.diagram.classes.len()];
         for (index, note) in self.diagram.notes.iter().enumerate() {
@@ -430,6 +446,8 @@ impl Layout<'_> {
                 // 留两端基数与箭头的空间，折行关系名按实际行高撑开。
                 if has_cardinality {
                     2.0 * 40.0 + label_h.max(40.)
+                } else if narrow {
+                    (label_h + 32.).max(58.)
                 } else {
                     (label_h + 40.).max(74.)
                 }
@@ -464,12 +482,13 @@ impl Layout<'_> {
         });
         if let Some(text) = &heading {
             let header = NS_TOP.max(text.height + 12.);
+            let top_pad = if narrow { 8.0 } else { 12.0 };
             for position in &mut positions {
-                position.x += NS_PAD;
-                position.y += header + 12.;
+                position.x += ns_pad;
+                position.y += header + top_pad;
             }
-            width += 2.0 * NS_PAD;
-            height += header + 12. + NS_PAD;
+            width += 2.0 * ns_pad;
+            height += header + top_pad + ns_pad;
         }
         Block {
             members: members.to_vec(),
@@ -488,6 +507,7 @@ impl Layout<'_> {
         routes: &mut Routes,
         label_sizes: &[Option<(f64, f64)>],
         blocked: &[Rect],
+        cards: &[Rect],
         canvas: (f64, f64),
     ) -> Vec<Vec<(Rect, TextLayout)>> {
         let mut pills = Vec::new();
@@ -529,6 +549,7 @@ impl Layout<'_> {
             canvas,
             paths: &routes.paths,
             obstacles: blocked,
+            cards,
         }
         .pack(&pills);
         for (p, &rect) in pills.iter().zip(&packed) {
@@ -697,14 +718,23 @@ pub fn layout_class(
         return Err(LayoutError("Class diagram has no classes".into()));
     }
     let theme = DiagramTheme::new(options.theme);
+    let narrow = options.width < 220.0;
+    let label_limit = if narrow {
+        (options.width - 52.0).clamp(76.0, 116.0)
+    } else {
+        uml::EDGE_LABEL_LIMIT.min(options.width * 0.45)
+    };
     let mut layout = Layout {
         diagram,
         fonts,
         theme,
         next_path: 0,
-        label_limit: uml::EDGE_LABEL_LIMIT.min(options.width * 0.32),
+        label_limit,
     };
-    let inner = (options.width - 2.0 * uml::SIDE).max(options.width.min(132.0));
+    let outer_side = if narrow { 10.0 } else { uml::SIDE };
+    let ns_pad = if narrow { 6.0 } else { NS_PAD };
+    let block_gap = if narrow { 28.0 } else { BLOCK_GAP };
+    let inner = (options.width - 2.0 * outer_side).max(options.width.min(140.0));
     let (vertical, _) = uml::axes(diagram.direction);
     let mut groups: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
     if diagram.namespaces.is_empty() {
@@ -735,7 +765,7 @@ pub fn layout_class(
     }
     let count = groups.len().max(1);
     let block_width = if count > 1 && !vertical {
-        ((inner - BLOCK_GAP * (count - 1) as f64) / count as f64)
+        ((inner - block_gap * (count - 1) as f64) / count as f64)
             .max(168.0)
             .min(inner)
     } else {
@@ -744,23 +774,23 @@ pub fn layout_class(
     let mut blocks = Vec::new();
     for (namespace, members) in groups {
         let available = if namespace.is_some() {
-            (block_width - 2.0 * NS_PAD).max(72.0)
+            (block_width - 2.0 * ns_pad).max(72.0)
         } else {
             block_width
         };
-        blocks.push(layout.block(&members, namespace, available));
+        blocks.push(layout.block(&members, namespace, available, options.width));
     }
     let rows = |blocks: &[Block]| {
         let mut rows: Vec<Vec<usize>> = Vec::new();
         let mut row = Vec::new();
         let mut width = 0.0;
         for (index, block) in blocks.iter().enumerate() {
-            if width > 0.0 && width + BLOCK_GAP + block.width > inner {
+            if width > 0.0 && width + block_gap + block.width > inner {
                 rows.push(std::mem::take(&mut row));
                 width = 0.0;
             }
             width += if width > 0.0 {
-                BLOCK_GAP + block.width
+                block_gap + block.width
             } else {
                 block.width
             };
@@ -784,7 +814,7 @@ pub fn layout_class(
         .iter()
         .map(|row| {
             row.iter().map(|index| blocks[*index].width).sum::<f64>()
-                + BLOCK_GAP * row.len().saturating_sub(1) as f64
+                + block_gap * row.len().saturating_sub(1) as f64
         })
         .fold(0.0, f64::max);
     let content_height = rows
@@ -795,12 +825,12 @@ pub fn layout_class(
                 .fold(0.0, f64::max)
         })
         .sum::<f64>()
-        + BLOCK_GAP * rows.len().saturating_sub(1) as f64;
+        + block_gap * rows.len().saturating_sub(1) as f64;
     let mut offsets = vec![Point::default(); blocks.len()];
     let mut y = 0.0;
     for row in &rows {
         let width = row.iter().map(|index| blocks[*index].width).sum::<f64>()
-            + BLOCK_GAP * row.len().saturating_sub(1) as f64;
+            + block_gap * row.len().saturating_sub(1) as f64;
         let height = row
             .iter()
             .map(|index| blocks[*index].height)
@@ -808,9 +838,9 @@ pub fn layout_class(
         let mut x = (content_width - width) / 2.0;
         for index in row {
             offsets[*index] = Point { x, y };
-            x += blocks[*index].width + BLOCK_GAP;
+            x += blocks[*index].width + block_gap;
         }
-        y += height + BLOCK_GAP;
+        y += height + block_gap;
     }
     let title = layout.text(
         diagram.title.as_deref().unwrap_or(""),
@@ -885,7 +915,7 @@ pub fn layout_class(
             );
             namespace_containers.push((rect, header));
             let title = Rect {
-                x: rect.x + NS_PAD + 2.,
+                x: rect.x + ns_pad + 2.,
                 y: rect.y + 6.,
                 width: text_width(text),
                 height: text.height,
@@ -996,7 +1026,8 @@ pub fn layout_class(
         {
             layout.dotted(&mut edge_layer, path.clone(), range.clone());
         }
-        let mut blocked: Vec<_> = obstacles.iter().map(|(r, _)| *r).collect();
+        let card_rects: Vec<_> = obstacles.iter().map(|(r, _)| *r).collect();
+        let mut blocked: Vec<_> = card_rects.clone();
         blocked.extend(
             namespace_containers
                 .iter()
@@ -1008,6 +1039,7 @@ pub fn layout_class(
             &mut routes,
             &label_sizes,
             &blocked,
+            &card_rects,
             (scene.width, scene.height),
         );
         for (index, relation) in diagram.relations.iter().enumerate() {

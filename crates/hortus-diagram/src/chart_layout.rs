@@ -397,13 +397,18 @@ const EDGE_PILL_FONT: f64 = 10.6;
 const EDGE_PILL_H: f64 = 19.0;
 const EDGE_LINE: f64 = 14.0;
 
-/// 行距和最终胶囊使用同一套换行度量，避免长标签先被省略，再低估行间空间。
+/// 行距和最终胶囊使用同一套换行度量，单列极窄屏下居中在线上使用可读宽度，避免 0.28*width 压出单字残行。
 pub(crate) fn edge_text(
     text: &str,
     width: f64,
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
 ) -> TextLayout {
+    let limit = if width < 220.0 {
+        (width - 42.0).clamp(72.0, 118.0)
+    } else {
+        (width * 0.36).clamp(88.0, 168.0)
+    };
     wrap_multiline(
         text.trim(),
         Style {
@@ -411,7 +416,7 @@ pub(crate) fn edge_text(
             weight: 500,
             color: theme.edge_label_text,
         },
-        (width * 0.28).max(30.),
+        limit,
         EDGE_LINE,
         fonts,
     )
@@ -420,8 +425,8 @@ pub(crate) fn edge_text(
 pub(crate) fn pill_height(text: &TextLayout) -> f64 {
     text.height + EDGE_PILL_H - EDGE_LINE
 }
-/// 胶囊文字左右内边距。
-pub(crate) const EDGE_PILL_PAD: [f64; 1] = [6.0];
+/// 胶囊文字左右内边距（常规 6px，窄宽放不下时回退 3px）。
+pub(crate) const EDGE_PILL_PAD: [f64; 2] = [6.0, 3.0];
 
 /// 一条卡片类连线的统一描述：端点矩形索引、端口约束、线型与可选标签。
 pub(crate) struct CardEdge {
@@ -493,6 +498,7 @@ pub(crate) fn route_card_edges(
             port_gap,
             label_pads: &EDGE_PILL_PAD,
             extra_ys: &[],
+            center_vertical: true,
         },
         0.0,
         9.0,

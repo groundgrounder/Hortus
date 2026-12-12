@@ -4,7 +4,9 @@
 //! `classDiagram`、`erDiagram`、`C4`、`architecture`、`block`、`requirementDiagram`）
 //! 均通过本模块的 `route_geometric` 入口完成正交路由与边标签放置。
 
-use super::grid::{DETOUR_SLACK, Grid, HARD, Owner, SOFT, Scratch, Search, contains};
+use super::grid::{
+    DETOUR_SLACK, ENVELOPE_EXCURSION, EXCURSION, Grid, HARD, Owner, SOFT, Scratch, Search, contains,
+};
 use super::label::{
     LabelQuery, label_fits, label_still_clear, place_label_clean, place_label_relaxed,
     reserve_label,
@@ -13,13 +15,76 @@ use super::simplify;
 use crate::{Point, Rect, Shape};
 use std::collections::BTreeMap;
 
-/// 非首选端口组合的固定代价，避免为局部小阻塞轻易换侧。
-const ALTERNATE_SIDE: f64 = 60.0;
 /// 带标签边的候选路由找不到可放标签的直线段时的代价。
 const LABEL_MISS: f64 = 60_000.0;
 /// 拆线重布的轮数与每轮最多处理的冲突边数上限。
 const REROUTE_ROUNDS: usize = 2;
 const REROUTE_EDGES: usize = 8;
+
+/// 非首选端口组合的分层代价：避免局部软障诱发随意换侧，强抑制同侧 U 形外绕。
+fn side_penalty(primary: (PortSide, PortSide), actual: (PortSide, PortSide)) -> f64 {
+    if primary == actual {
+        return 0.0;
+    }
+    if actual.0 == actual.1 && primary.0 != primary.1 {
+        return 1_600.0;
+    }
+    if actual.0 == primary.0.opposite() || actual.1 == primary.1.opposite() {
+        return 1_800.0;
+    }
+    let changed = usize::from(actual.0 != primary.0) + usize::from(actual.1 != primary.1);
+    if changed == 1 { 320.0 } else { 900.0 }
+}
+
+/// 节点外包络纵向安全范围：显式跨带约束优先；否则对自动端口的竖直分离边禁止翻越源顶或目标底缘。
+fn effective_y_bounds(
+    nodes: &[RouteNode],
+    edge: &RouteEdge,
+    from_side: PortSide,
+    to_side: PortSide,
+) -> Option<(f64, f64, f64)> {
+    if let Some((top, bottom)) = edge.y_bounds {
+        return Some((top, bottom, EXCURSION));
+    }
+    if edge.from == edge.to
+        || !matches!(edge.from_port, PortRule::Auto)
+        || !matches!(edge.to_port, PortRule::Auto)
+    {
+        return None;
+    }
+    let from = nodes[edge.from].rect;
+    let to = nodes[edge.to].rect;
+    if contains(from, to) || contains(to, from) {
+        return None;
+    }
+    if to.y >= from.y + from.height + 4.0 {
+        let top = if from_side == PortSide::Top {
+            f64::NEG_INFINITY
+        } else {
+            from.y - 0.5
+        };
+        let bottom = if to_side == PortSide::Bottom {
+            f64::INFINITY
+        } else {
+            to.y + to.height + 0.5
+        };
+        Some((top, bottom, ENVELOPE_EXCURSION))
+    } else if from.y >= to.y + to.height + 4.0 {
+        let top = if to_side == PortSide::Top {
+            f64::NEG_INFINITY
+        } else {
+            to.y - 0.5
+        };
+        let bottom = if from_side == PortSide::Bottom {
+            f64::INFINITY
+        } else {
+            from.y + from.height + 0.5
+        };
+        Some((top, bottom, ENVELOPE_EXCURSION))
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PortSide {
@@ -180,6 +245,8 @@ pub(crate) struct GeometricRequest<'a> {
     pub label_pads: &'a [f64],
     /// 额外水平走廊泳道 Y 坐标（如横向流程多带折行的带间走廊）。
     pub extra_ys: &'a [f64],
+    /// 是否允许竖直无冲突线段优先将边标签居中在线上（卡片/UML/状态图为真，流程图为假）。
+    pub center_vertical: bool,
 }
 
 pub(crate) struct GeometricRoutes {
@@ -236,6 +303,7 @@ struct Context<'a> {
     request: &'a GeometricRequest<'a>,
     ports: &'a [Vec<(Port, Port)>],
     label_obstacles: &'a [Rect],
+    cards: &'a [Rect],
 }
 
 // 在撤下自身占用和标签后，从实际折线重算。搜索代价不参与拆线决策。
@@ -281,11 +349,7 @@ impl Context<'_> {
                     .any(|p| crate::geometry::segment_intersects(p[0], p[1], node.rect))
             });
         let (a, b) = self.ports[index][0];
-        let alternate = if (a.side, b.side) == (from, to) {
-            0.0
-        } else {
-            ALTERNATE_SIDE
-        };
+        let alternate = side_penalty((a.side, b.side), (from, to));
         let slack = if self.request.canvas.0 < 220.0 {
             DETOUR_SLACK / 2.0
         } else {
@@ -297,14 +361,17 @@ impl Context<'_> {
             width: (points[0].x - points[last].x).abs() + 2.0 * slack,
             height: (points[0].y - points[last].y).abs() + 2.0 * slack,
         };
-        let mut conflict = grid.path_penalty(&path.cells, grid.owner(index), edge.y_bounds);
+        let y_bounds = effective_y_bounds(nodes, edge, from, to);
+        let mut conflict = grid.path_penalty(&path.cells, grid.owner(index), y_bounds);
         let label_miss = edge.label.is_some_and(|size| {
             !label_fits(
                 points,
                 size,
                 self.request.label_pads,
                 self.label_obstacles,
+                self.cards,
                 self.request.canvas,
+                self.request.center_vertical,
             )
         });
         if label_miss {
@@ -336,21 +403,8 @@ pub(crate) fn route_with_clearance(
     clearance: f64,
     marker_length: f64,
 ) -> GeometricRoutes {
-    let mut soft: Vec<Rect> = request.soft.to_vec();
-    soft.extend(
-        request
-            .nodes
-            .iter()
-            .filter(|node| node.container && node.header > 0.0)
-            .map(|node| Rect {
-                height: node.header.min(node.rect.height),
-                ..node.rect
-            }),
-    );
-    let request = &GeometricRequest {
-        soft: &soft,
-        ..*request
-    };
+    // 拆分连线软障与标签障碍：容器全宽标头带仅作为标签禁区，连线只避让
+    // request.soft 中登记的实际标题文字框，避免跨容器顶边被整条标头带当成墙。
     let (width, height) = request.canvas;
     let narrow = width < 220.0;
     let metrics = Metrics {
@@ -389,17 +443,29 @@ pub(crate) fn route_with_clearance(
         let cells = grid.cells_of(path);
         grid.occupy(&cells, Owner::FOREIGN_ID, true);
     }
-    let mut label_obstacles: Vec<Rect> = request
+    let cards: Vec<Rect> = request
         .nodes
         .iter()
         .filter(|node| !node.container)
         .map(|node| node.rect)
         .collect();
+    let mut label_obstacles: Vec<Rect> = cards.clone();
     label_obstacles.extend(request.soft.iter().copied());
+    label_obstacles.extend(
+        request
+            .nodes
+            .iter()
+            .filter(|node| node.container && node.header > 0.0)
+            .map(|node| Rect {
+                height: node.header.min(node.rect.height),
+                ..node.rect
+            }),
+    );
     let context = Context {
         request,
         ports: &ports,
         label_obstacles: &label_obstacles,
+        cards: &cards,
     };
     let mut scratch = Scratch::default();
     let mut routes: Vec<Routed> = vec![Routed::default(); edges.len()];
@@ -442,8 +508,10 @@ pub(crate) fn route_with_clearance(
             size,
             request.label_pads,
             &label_obstacles,
+            &cards,
             &others,
             request.canvas,
+            request.center_vertical,
         );
         if let Some(rect) = rect {
             grid.mark_label(rect, 1);
@@ -594,11 +662,13 @@ pub(crate) fn route_with_clearance(
         .into_iter()
         .map(|routed| clamp_points(simplify(routed.points), width, height))
         .collect();
-    let mut labels = place_labels(request, &paths, &reserved);
-    if marker_length > 0. {
+    if marker_length > 0. || request.center_vertical {
         use super::packing::{Corridor, Pill, markers};
         let mut blocked = label_obstacles;
-        blocked.extend(markers(&paths, marker_length));
+        if marker_length > 0. {
+            blocked.extend(markers(&paths, marker_length));
+        }
+        let mut labels = place_labels(request, &paths, &reserved, &blocked, &cards);
         let pills: Vec<_> = edges
             .iter()
             .enumerate()
@@ -616,10 +686,11 @@ pub(crate) fn route_with_clearance(
             canvas: request.canvas,
             paths: &paths,
             obstacles: &blocked,
+            cards: &cards,
         };
         if pills.iter().any(|p| {
             p.preferred.is_none_or(|r| {
-                !label_still_clear(r, p.edge, &paths, &blocked, &[])
+                !label_still_clear(r, p.edge, &paths, &blocked, &cards, &[], request.canvas.0)
                     || pills.iter().any(|q| {
                         q.edge != p.edge && q.preferred.is_some_and(|other| r.intersects(other))
                     })
@@ -629,8 +700,11 @@ pub(crate) fn route_with_clearance(
                 labels[p.edge] = Some(r);
             }
         }
+        GeometricRoutes { paths, labels }
+    } else {
+        let labels = place_labels(request, &paths, &reserved, &label_obstacles, &cards);
+        GeometricRoutes { paths, labels }
     }
-    GeometricRoutes { paths, labels }
 }
 
 fn center(rect: Rect) -> Point {
@@ -862,6 +936,7 @@ fn plan_ports(
     let mut offsets = BTreeMap::<(usize, bool, usize), f64>::new();
     for (&(node, side_index), users) in &mut primary {
         let side = side_of(side_index);
+        let own = center(nodes[node].rect);
         users.sort_by(|a, b| {
             let (pa, pb) = (other_center(a.0, a.1), other_center(b.0, b.1));
             let (ka, kb) = if side.vertical() {
@@ -869,7 +944,23 @@ fn plan_ports(
             } else {
                 (pa.y, pb.y)
             };
-            ka.total_cmp(&kb).then(a.cmp(b))
+            if (ka - kb).abs() > 1.0 {
+                return ka.total_cmp(&kb);
+            }
+            // 同侧对端主轴对齐时，按嵌套顺序排槽：跨距更远的边占外侧、更近的边占内侧，
+            // 避免共享通道内同源/同汇的远近两条边相互交叉。
+            let (da, db, dir) = if side.vertical() {
+                ((pa.y - own.y).abs(), (pb.y - own.y).abs(), ka - own.x)
+            } else {
+                ((pa.x - own.x).abs(), (pb.x - own.x).abs(), ka - own.y)
+            };
+            if dir < -1.0 {
+                da.total_cmp(&db).then(a.cmp(b))
+            } else if dir > 1.0 {
+                db.total_cmp(&da).then(a.cmp(b))
+            } else {
+                ka.total_cmp(&kb).then(a.cmp(b))
+            }
         });
         let (spacing, span) = spacing_for(nodes[node].rect, side, users.len());
         let count = users.len();
@@ -904,6 +995,7 @@ fn plan_ports(
     let mut alternate_offsets = BTreeMap::<(usize, bool, usize), f64>::new();
     for (&(node, side_index), users) in &mut alternates {
         let side = side_of(side_index);
+        let own = center(nodes[node].rect);
         users.sort_by(|a, b| {
             let (pa, pb) = (other_center(a.0, a.1), other_center(b.0, b.1));
             let (ka, kb) = if side.vertical() {
@@ -911,7 +1003,23 @@ fn plan_ports(
             } else {
                 (pa.y, pb.y)
             };
-            ka.total_cmp(&kb).then(a.cmp(b))
+            if (ka - kb).abs() > 1.0 {
+                return ka.total_cmp(&kb);
+            }
+            // 同侧对端主轴对齐时，按嵌套顺序排槽：跨距更远的边占外侧、更近的边占内侧，
+            // 避免共享通道内同源/同汇的远近两条边相互交叉。
+            let (da, db, dir) = if side.vertical() {
+                ((pa.y - own.y).abs(), (pb.y - own.y).abs(), ka - own.x)
+            } else {
+                ((pa.x - own.x).abs(), (pb.x - own.x).abs(), ka - own.y)
+            };
+            if dir < -1.0 {
+                da.total_cmp(&db).then(a.cmp(b))
+            } else if dir > 1.0 {
+                db.total_cmp(&da).then(a.cmp(b))
+            } else {
+                ka.total_cmp(&kb).then(a.cmp(b))
+            }
         });
         let mut taken: Vec<f64> = primary
             .get(&(node, side_index))
@@ -1134,6 +1242,7 @@ fn route_edge(
             } else {
                 DETOUR_SLACK
             };
+            let y_bounds = effective_y_bounds(nodes, edge, source.side, target.side);
             let search = Search {
                 start,
                 start_axis: u8::from(source.side.vertical()),
@@ -1150,7 +1259,7 @@ fn route_edge(
                     width: (source.stub.x - target.stub.x).abs() + slack * 2.0,
                     height: (source.stub.y - target.stub.y).abs() + slack * 2.0,
                 },
-                y_bounds: edge.y_bounds,
+                y_bounds,
             };
             let Some((cost, base, cells)) = grid.astar(&search, scratch) else {
                 continue;
@@ -1169,11 +1278,12 @@ fn route_edge(
             if score.invalid {
                 continue;
             }
+            let primary = (ports[index][0].0.side, ports[index][0].1.side);
             // 首次搜索沿用 A* 的候选顺序，重布时按完整折线比较所有可行解。
             let rank = if exhaustive {
                 score.total
             } else {
-                cost + if choice == 0 { 0.0 } else { ALTERNATE_SIDE }
+                cost + side_penalty(primary, (source.side, target.side))
                     + if score.label_miss { LABEL_MISS } else { 0.0 }
             };
             if best.as_ref().is_none_or(|(old, _)| rank < *old) {
@@ -1232,16 +1342,11 @@ fn place_labels(
     request: &GeometricRequest<'_>,
     paths: &[Vec<Point>],
     reserved: &[Option<Rect>],
+    obstacles: &[Rect],
+    cards: &[Rect],
 ) -> Vec<Option<Rect>> {
     let mut all_paths = paths.to_vec();
     all_paths.extend(request.existing_paths.iter().cloned());
-    let mut obstacles: Vec<Rect> = request
-        .nodes
-        .iter()
-        .filter(|node| !node.container)
-        .map(|node| node.rect)
-        .collect();
-    obstacles.extend(request.soft.iter().copied());
     let mut placed_entries: Vec<(Option<usize>, Rect)> = request
         .existing_labels
         .iter()
@@ -1266,8 +1371,17 @@ fn place_labels(
     let mut remaining = Vec::new();
     for index in order {
         let placed: Vec<Rect> = placed_entries.iter().map(|(_, rect)| *rect).collect();
-        let kept = reserved[index]
-            .filter(|rect| label_still_clear(*rect, index, &all_paths, &obstacles, &placed));
+        let kept = reserved[index].filter(|rect| {
+            label_still_clear(
+                *rect,
+                index,
+                &all_paths,
+                obstacles,
+                cards,
+                &placed,
+                request.canvas.0,
+            )
+        });
         if let Some(rect) = kept {
             placed_entries.push((Some(index), rect));
             labels[index] = Some(rect);
@@ -1285,9 +1399,11 @@ fn place_labels(
             size,
             pads: request.label_pads,
             paths: &all_paths,
-            nodes: &obstacles,
+            nodes: obstacles,
+            cards,
             labels: &placed,
             canvas: request.canvas,
+            center_vertical: request.center_vertical,
         };
         if let Some(rect) = place_label_clean(&query) {
             placed_entries.push((Some(index), rect));
@@ -1319,9 +1435,11 @@ fn place_labels(
                 size,
                 pads: request.label_pads,
                 paths: &all_paths,
-                nodes: &obstacles,
+                nodes: obstacles,
+                cards,
                 labels: &without,
                 canvas: request.canvas,
+                center_vertical: request.center_vertical,
             }) else {
                 continue;
             };
@@ -1332,9 +1450,11 @@ fn place_labels(
                 size: other_size,
                 pads: request.label_pads,
                 paths: &all_paths,
-                nodes: &obstacles,
+                nodes: obstacles,
+                cards,
                 labels: &with_mine,
                 canvas: request.canvas,
+                center_vertical: request.center_vertical,
             }) {
                 placed_entries[pos].1 = moved;
                 labels[other] = Some(moved);
@@ -1393,6 +1513,7 @@ mod tests {
             port_gap: 12.,
             label_pads: &[],
             extra_ys: &[60., 70., 140., 190.],
+            center_vertical: false,
         };
         let metrics = Metrics {
             margin: 6.,
@@ -1410,6 +1531,7 @@ mod tests {
             request: &request,
             ports: &ports,
             label_obstacles: &[],
+            cards: &[],
         };
         let mut grid = Grid::new(&request, &ports, metrics);
         let path = |grid: &Grid, points: Vec<Point>| Routed {
@@ -1500,6 +1622,7 @@ mod tests {
                 port_gap: 12.,
                 label_pads: &[],
                 extra_ys: &[],
+                center_vertical: false,
             })
             .paths
             .remove(0)

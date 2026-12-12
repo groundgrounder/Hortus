@@ -167,6 +167,7 @@ fn route_structured(
             port_gap,
             label_pads: &label::FLOWCHART_PADS,
             extra_ys: &[],
+            center_vertical: true,
         },
         port_gap,
         port_gap,
@@ -309,6 +310,7 @@ pub(crate) fn route(
         port_gap: policy.port_gap,
         label_pads: &label::FLOWCHART_PADS,
         extra_ys: &corridor_ys,
+        center_vertical: false,
     });
     Ok(Routes {
         paths: routed.paths,

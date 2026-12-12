@@ -13,6 +13,8 @@ pub(crate) struct Corridor<'a> {
     pub canvas: (f64, f64),
     pub paths: &'a [Vec<Point>],
     pub obstacles: &'a [Rect],
+    /// 非容器卡片列表，用于归属视线不得穿卡检查。
+    pub cards: &'a [Rect],
 }
 
 fn transpose(r: Rect) -> Rect {
@@ -79,6 +81,16 @@ impl Corridor<'_> {
                 blocked.extend(path.windows(2).map(|p| bounds(p[0], p[1])));
             }
         }
+        let max_drift = if self.canvas.0 >= 240.0 {
+            super::label::REGULAR_MAX_DISTANCE
+        } else {
+            24.0
+        };
+        let gaps: &[f64] = if self.canvas.0 >= 240.0 {
+            &[3., 7., 12., 17.]
+        } else {
+            &[3., 7., 12., 17., 23.]
+        };
         for pair in self.paths[pill.edge].windows(2) {
             let seg = bounds(pair[0], pair[1]);
             let vertical = seg.height > seg.width;
@@ -90,13 +102,13 @@ impl Corridor<'_> {
                 (w, h, self.canvas.0, self.canvas.1)
             };
             let ideal = line.x + (line.width - width) * 0.5;
-            let low = (line.x - width - 29.).max(2.);
-            let high = (line.x + line.width + 29.).min(limit - width - 2.);
+            let low = (line.x - width - max_drift).max(2.);
+            let high = (line.x + line.width + max_drift).min(limit - width - 2.);
             if low > high || height + 4. > across {
                 continue;
             }
             let mut bands = vec![line.y - height * 0.5];
-            for gap in [3., 7., 12., 18., 24., 29.] {
+            for &gap in gaps {
                 bands.extend([line.y + gap, line.y - height - gap]);
             }
             for y in bands {
@@ -132,11 +144,18 @@ impl Corridor<'_> {
                                 .max(0.)
                                 .max(y - line.y)
                                 .max(line.y - y - height);
+                            if distance > max_drift + 0.01
+                                || !super::label::attribution_clear(
+                                    r, pill.edge, self.paths, self.cards,
+                                )
+                            {
+                                continue;
+                            }
                             let score = if let Some(p) = pill.endpoint {
                                 let d = (r.x + w * 0.5 - p.x).hypot(r.y + h * 0.5 - p.y);
                                 d + distance * 0.4
                             } else {
-                                distance * 2. + (x - ideal).abs() * 0.15
+                                distance * 2.5 + (x - ideal).abs() * 0.15
                                     - line.width.min(140.) * 0.15
                             };
                             candidates.push((score, r));
@@ -148,6 +167,8 @@ impl Corridor<'_> {
         }
         if let Some(r) = pill.preferred
             && !blocked.iter().any(|other| r.intersects(*other))
+            && super::label::distance_to_path(r, &self.paths[pill.edge]) <= max_drift + 0.01
+            && super::label::attribution_clear(r, pill.edge, self.paths, self.cards)
         {
             candidates.push((-100., r));
         }

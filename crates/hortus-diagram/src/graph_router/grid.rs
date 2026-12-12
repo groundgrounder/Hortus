@@ -19,9 +19,11 @@ pub(super) const CROSS: f64 = 4_000.0;
 pub(super) const OVERLAP: f64 = 40_000.0;
 pub(super) const CLOSE: f64 = 8_000.0;
 pub(super) const CLOSE_GAP: f64 = 4.0;
-pub(super) const LABEL_ZONE: f64 = 8_000.0;
+pub(super) const LABEL_ZONE: f64 = 650.0;
 pub(super) const HARD: f64 = 400_000.0;
 pub(super) const EXCURSION: f64 = 200_000.0;
+/// 节点外包络越界代价（强于单次交叉，弱于硬叠线，防止前向边翻越源顶或绕出目标底缘）。
+pub(super) const ENVELOPE_EXCURSION: f64 = 6_000.0;
 /// 贴着卡片边框（小于走廊净空）平行走线的每像素代价，避免连线贴卡像外框。
 const NEAR: f64 = 1.5;
 /// 走出两端短段包围盒（外扩 `DETOUR_SLACK`）的每像素额外代价，抑制绕画布空绕。
@@ -106,7 +108,8 @@ pub(super) struct Search {
     pub owner: Owner,
     pub allow_hard: bool,
     pub detour_box: Rect,
-    pub y_bounds: Option<(f64, f64)>,
+    /// `(top, bottom, penalty)`：越出 `[top, bottom]` 时施加 `penalty`。
+    pub y_bounds: Option<(f64, f64, f64)>,
 }
 
 /// A* 复用缓冲：以代次标记代替逐次清零。
@@ -221,11 +224,12 @@ impl Grid {
             .copied()
             .filter(|rect| !cards.iter().any(|card| contains(*card, *rect)))
             .collect();
+        let soft_pad = if width < 220.0 { 3.0 } else { 5.0 };
         for r in &soft {
-            push(&mut xs, r.x - 2.0, lo_x, hi_x);
-            push(&mut xs, r.x + r.width + 2.0, lo_x, hi_x);
-            push(&mut ys, r.y - 2.0, lo_y, hi_y);
-            push(&mut ys, r.y + r.height + 2.0, lo_y, hi_y);
+            push(&mut xs, r.x - soft_pad, lo_x, hi_x);
+            push(&mut xs, r.x + r.width + soft_pad, lo_x, hi_x);
+            push(&mut ys, r.y - soft_pad, lo_y, hi_y);
+            push(&mut ys, r.y + r.height + soft_pad, lo_y, hi_y);
         }
         for list in ports {
             for (a, b) in list {
@@ -469,7 +473,12 @@ impl Grid {
     }
 
     /// 已登记占用下，一条折线承受的交叉/叠线/软障碍/标签区代价（与 A* 计价一致）。
-    pub fn path_penalty(&self, cells: &[usize], owner: Owner, y_bounds: Option<(f64, f64)>) -> f64 {
+    pub fn path_penalty(
+        &self,
+        cells: &[usize],
+        owner: Owner,
+        y_bounds: Option<(f64, f64, f64)>,
+    ) -> f64 {
         let start = cells.first().copied();
         let goal = cells.last().copied();
         let mut penalty = 0.0;
@@ -770,12 +779,12 @@ pub(super) fn contains(outer: Rect, inner: Rect) -> bool {
         && inner.y + inner.height <= outer.y + outer.height + 0.5
 }
 
-fn excursion(p: Point, q: Point, bound: Option<(f64, f64)>) -> f64 {
-    let Some((top, bottom)) = bound else {
+fn excursion(p: Point, q: Point, bound: Option<(f64, f64, f64)>) -> f64 {
+    let Some((top, bottom, penalty)) = bound else {
         return 0.0;
     };
     if p.y.min(q.y) < top || p.y.max(q.y) > bottom {
-        EXCURSION
+        penalty
     } else {
         0.0
     }

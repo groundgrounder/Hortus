@@ -628,6 +628,7 @@ fn compose_container_scene(
             port_gap: 12.0,
             label_pads: &crate::graph_router::label::FLOWCHART_PADS,
             extra_ys: &[],
+            center_vertical: false,
         });
 
         // 先绘制全部跨边界连线，再绘制避让标签胶囊。
