@@ -24,8 +24,6 @@
   <a href="#linux"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-linux-dark.svg"><img alt="下载 Linux 版（DEB · RPM · Nix）" src="docs/images/btn-linux-light.svg" width="176" height="54"></picture></a>
   &nbsp;
   <a href="#android"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-android-dark.svg"><img alt="下载 Android 版（ARM64 · APK）" src="docs/images/btn-android-light.svg" width="176" height="54"></picture></a>
-  &nbsp;
-  <a href="#ios"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/btn-ios-dark.svg"><img alt="下载 iOS 版（Sideload · IPA）" src="docs/images/btn-ios-light.svg" width="176" height="54"></picture></a>
 </p>
 
 </div>
@@ -36,7 +34,7 @@
   <sub>同一张 81 节点 Mermaid 树形图在 700 px 宽度下：左为 Mermaid 默认布局，右为 Hortus 原生 Rust 分栏排版</sub>
 </p>
 
-Hortus 覆盖 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS**。四端共用一套 Rust 内核，不使用 WebView，可直接打开本地 Markdown 文件夹、现有 Obsidian 文件夹（自动忽略 `.obsidian`），或在 macOS 和 Linux 上直接打开单个文件独立编辑，在同一应用中提供阅读、编辑、22 类 Mermaid 图表和 AI Agent 终端协作。
+Hortus 覆盖 **macOS 26.0+**、**Linux（GTK4）** 和 **Android**。三端共用一套 Rust 内核，不使用 WebView，可直接打开本地 Markdown 文件夹、现有 Obsidian 文件夹（自动忽略 `.obsidian`），或在 macOS 和 Linux 上直接打开单个文件独立编辑，在同一应用中提供阅读、编辑、22 类 Mermaid 图表和 AI Agent 终端协作。
 
 ## 方案差异
 
@@ -49,7 +47,7 @@ Hortus 覆盖 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS**。
 | 大幅 Mermaid 图 | 整体缩成小字或横向滚动 | 原生支持 22 类 Mermaid 图型，Rust 引擎排版，大图按正文字号分栏 |
 | Agent 协作 | 额外打开终端或安装插件 | 文件夹根目录内置终端、多配置档启动、自带 `hortus` CLI 与只读 MCP |
 | 改动恢复 | 手动提交 Git 备份 | 启动前创建文件夹快照；校验摘要后按块、单文件或整场会话恢复 |
-| 运行形态 | 自带浏览器内核 | 四端使用各自系统框架绘制，共用一套 Rust 内核，不使用 WebView |
+| 运行形态 | 自带浏览器内核 | 三端使用各自系统框架绘制，共用一套 Rust 内核，不使用 WebView |
 | 文件夹边界 | 混入应用状态与配置 | 兼容现有 Obsidian 文件夹并自动忽略 `.obsidian`；应用设置存放在 `~/.config/hortus` |
 
 ## 笔记工作区
@@ -132,7 +130,7 @@ Hortus 在同一个标签页中提供阅读、编辑和本地知识图谱浏览�
   <sub>Rust 引擎原生渲染：嵌套子图、正交路由与 Mermaid v11 扩展节点形状</sub>
 </p>
 
-Hortus 内置 Rust 编写的 Mermaid 排版引擎，原生支持 22 类图型，四端应用与命令行输出同一套布局：
+Hortus 内置 Rust 编写的 Mermaid 排版引擎，原生支持 22 类图型，三端应用与命令行输出同一套布局：
 
 - **基础图型**：`mindmap`, `flowchart`, `sequenceDiagram`, `stateDiagram`, `classDiagram`, `erDiagram`。
 - **数据图型**：`pie`, `quadrantChart`, `xychart-beta`, `radar-beta`, `sankey-beta`, `treemap-beta`, `packet-beta`。
@@ -197,12 +195,11 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 
 
 ## 平台支持
 
-四端原生应用共用一套 Rust 内核与相同的 22 类 Mermaid 图型，均不依赖 WebView。
+三端原生应用共用一套 Rust 内核与相同的 22 类 Mermaid 图型，均不依赖 WebView。
 
 - **macOS**：基于 AppKit 和 SwiftUI，采用贴边半透明侧栏与单层液态玻璃顶栏，支持多窗口文件夹工作区、轻量单文件编辑、访达文件关联、工具标签停靠以及简体中文和英文界面。
 - **Linux**：基于 GTK4, libadwaita 和 VTE4，支持文件夹工作区、轻量单文件编辑、桌面文件关联、单实例路由、等宽字体选择器、Portal 文件对话框和 `fcitx5` 输入法。
 - **Android**：基于 Jetpack Compose 打开本地同步文件夹，支持阅读、编辑、内嵌卡片和知识图谱浏览，不申请 `INTERNET` 权限。
-- **iOS**：基于 SwiftUI, Core Text 和 Core Graphics 在 iPhone 和 iPad 上提供本地阅读、编辑、内嵌卡片、LaTeX 公式和 SVG 导出。
 
 ## 实测数据
 
@@ -237,7 +234,6 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 
 | **macOS** | macOS 26.0+，Apple 芯片 | [`Hortus-1.3.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.3.0-arm64.tar.gz`][dl-mac-cli] |
 | **Linux** | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.3.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.3.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.3.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.3.0-x86_64-linux.tar.gz`][dl-linux-cli] |
 | **Android** | Android 10+（API 29+），`arm64-v8a` | [`Hortus-1.3.0-android-arm64.apk`][dl-android] |
-| **iOS** | iOS 或 iPadOS 18.0+，`arm64` | [`Hortus-1.3.0-ios-arm64-unsigned.ipa`][dl-ios] |
 
 [dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-arm64.dmg
 [dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-cli-1.3.0-arm64.tar.gz
@@ -246,7 +242,6 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 
 [dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux-1.3.0-x86_64-linux.tar.gz
 [dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-cli-1.3.0-x86_64-linux.tar.gz
 [dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-android-arm64.apk
-[dl-ios]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-ios-arm64-unsigned.ipa
 
 ### macOS
 
@@ -278,18 +273,14 @@ nix profile add github:groundgrounder/Hortus
 
 安装签名 APK 后授权目录访问即可打开本地文件夹，应用不申请 `INTERNET` 权限。
 
-### iOS
-
-下载未签名 `.ipa` 后，通过 AltStore, SideStore 或 Sideloadly 使用个人 Apple ID 签名安装。
-
 ## 架构
 
-共享 Rust 工作区（`crates/`）负责目录监听、文件管理、Markdown 解析、内嵌展开、双链与标签索引、22 类 Mermaid 图型排版、RaTeX 公式排版、全文搜索、会话快照、配置读写以及离线 CLI 和 MCP 查询。四个原生应用（`apps/macos/`、`apps/linux/`、`apps/android/`、`apps/ios/`）直接调用各自的系统框架绘制，不使用 WebView。下图由 `hortus mermaid render` 生成。
+共享 Rust 工作区（`crates/`）负责目录监听、文件管理、Markdown 解析、内嵌展开、双链与标签索引、22 类 Mermaid 图型排版、RaTeX 公式排版、全文搜索、会话快照、配置读写以及离线 CLI 和 MCP 查询。三个原生应用（`apps/macos/`、`apps/linux/`、`apps/android/`）直接调用各自的系统框架绘制，不使用 WebView。下图由 `hortus mermaid render` 生成。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-zh-dark.png">
-    <img alt="Hortus 的四个原生应用共享同一套 Rust 内核" src="docs/images/architecture-zh-light.png" width="700">
+    <img alt="Hortus 的三个原生应用共享同一套 Rust 内核" src="docs/images/architecture-zh-light.png" width="700">
   </picture>
 </p>
 
@@ -300,7 +291,7 @@ nix profile add github:groundgrounder/Hortus
 flowchart TD
   app[Hortus]
   core[Rust 内核]
-  clients[四大原生端]
+  clients[三大原生端]
   app --> core
   app --> clients
   vault[文件夹：扫描、监听、文件管理、原子保存]
@@ -324,11 +315,9 @@ flowchart TD
   mac[macOS：AppKit、SwiftUI、TextKit 2、SwiftTerm]
   linux[Linux：GTK4、libadwaita、VTE4、Cairo/Pango]
   android[Android：Jetpack Compose、Canvas、UniFFI]
-  ios[iOS：SwiftUI、Core Text、Core Graphics]
   clients --> mac
   clients --> linux
   clients --> android
-  clients --> ios
 ```
 
 </details>
