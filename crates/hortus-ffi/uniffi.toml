@@ -11,6 +11,7 @@ android = true
 # 避开 Kotlin 对象析构方法与 Throwable.message 的保留成员。
 [crates.hortus_ffi.bindings.kotlin.rename]
 "VaultHandle.close" = "stop_watching"
+"StandaloneFileWatchHandle.close" = "stop_watching"
 "MathFailure.Parse.message" = "detail"
 "MathFailure.ResourceLimit.message" = "detail"
 "MathFailure.Panic.message" = "detail"
