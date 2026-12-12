@@ -1,8 +1,8 @@
 //! Mermaid `requirementDiagram`（需求追踪图）响应式布局引擎。
 
 use crate::chart_layout::{
-    CardEdge, balanced_rows, bounding_rect, count_overlaps, fit_text, make_hit_region,
-    primitives_overflow_x, push_centered_multiline, push_centered_runs, push_runs,
+    CardEdge, balanced_rows, bounding_rect, count_overlaps, edge_text, fit_text, make_hit_region,
+    pill_height, primitives_overflow_x, push_centered_multiline, push_centered_runs, push_runs,
     record_text_boxes, route_card_edges, unique_hit_id, wrap_multiline,
 };
 use crate::graph_router::engine::{PortRule, RouteNode};
@@ -102,7 +102,7 @@ pub fn layout_requirement(
 
     let theme = DiagramTheme::new(options.theme);
     let width = options.width;
-    let side = if width < 220.0 { 10.0 } else { SIDE };
+    let side = if width < 220.0 { 22.0 } else { SIDE };
     let has_rels = !diagram.relations.is_empty();
     let side_gutter = if has_rels && width >= 360.0 {
         14.0
@@ -173,7 +173,18 @@ pub fn layout_requirement(
         .floor()
         .max(1.0) as usize;
     let row_gap = if has_rels {
-        if width < 320.0 { 40.0 } else { 70.0 }
+        if width < 320.0 {
+            diagram
+                .relations
+                .iter()
+                .map(|rel| {
+                    let text = edge_text(rel.kind.label(), width, theme, fonts);
+                    2. * pill_height(&text) + 10.
+                })
+                .fold(40., f64::max)
+        } else {
+            70.0
+        }
     } else {
         16.0
     };

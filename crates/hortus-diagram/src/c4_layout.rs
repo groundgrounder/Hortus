@@ -1,11 +1,12 @@
 //! Mermaid `C4Context` / `C4Container` / `C4Component` / `C4Dynamic` / `C4Deployment`
 //! 响应式布局引擎。
 
-use crate::c4::{C4Boundary, C4Diagram, C4Element, C4ElementKind, C4RelDirection};
+use crate::c4::{C4Boundary, C4Diagram, C4Element, C4ElementKind, C4RelDirection, C4Relation};
 use crate::chart_layout::{
-    CardEdge, VectorIcon, balanced_rows, bounding_rect, count_overlaps, fit_text, make_hit_region,
-    primitives_overflow_x, push_centered_multiline, push_centered_runs, push_runs,
-    push_vector_icon, record_text_boxes, route_card_edges, unique_hit_id, wrap_multiline,
+    CardEdge, VectorIcon, balanced_rows, bounding_rect, count_overlaps, edge_text, fit_text,
+    make_hit_region, pill_height, primitives_overflow_x, push_centered_multiline,
+    push_centered_runs, push_runs, push_vector_icon, record_text_boxes, route_card_edges,
+    unique_hit_id, wrap_multiline,
 };
 use crate::graph_router::engine::{PortRule, RouteNode};
 use crate::shape::outline as shape_outline;
@@ -46,6 +47,8 @@ struct MeasuredC4Card {
 }
 
 struct MeasuredC4Boundary {
+    header: TextLayout,
+    header_h: f64,
     rows: Vec<MeasuredC4Row>,
     row_gap: f64,
     pad: f64,
@@ -83,7 +86,7 @@ pub fn layout_c4(
 
     let theme = DiagramTheme::new(options.theme);
     let width = options.width;
-    let side = if width < 220.0 { 10.0 } else { SIDE };
+    let side = if width < 220.0 { 18.0 } else { SIDE };
     let has_rels = !diagram.relations.is_empty();
     let outer_gutter = if has_rels && width >= 360.0 {
         14.0
@@ -136,7 +139,7 @@ pub fn layout_c4(
     let mut hit_regions = Vec::new();
     let mut placed_texts: Vec<Rect> = Vec::new();
     let mut used_ids: HashSet<String> = HashSet::new();
-    let mut alias_rects: HashMap<String, Rect> = HashMap::new();
+    let mut alias_rects: HashMap<String, (Rect, f64)> = HashMap::new();
     let mut min_font_px = f64::INFINITY;
     let mut y = side;
 
@@ -174,9 +177,18 @@ pub fn layout_c4(
     } else {
         18.0
     };
+    // 同一空隙可供两行的入边和出边同时使用。
+    let compact_gap = diagram
+        .relations
+        .iter()
+        .map(|rel| {
+            let text = edge_text(&relation_caption(rel), width, theme, fonts);
+            2. * pill_height(&text) + 30.
+        })
+        .fold(36., f64::max);
     let row_gap = if has_rels {
         if width < 320.0 {
-            36.0
+            compact_gap
         } else {
             (52.0 + 4.0 * diagram.relations.len().saturating_sub(4) as f64).min(84.0)
         }
@@ -193,6 +205,7 @@ pub fn layout_c4(
             inner_w,
             col_gap,
             0,
+            compact_gap,
             theme,
             fonts,
             &mut min_font_px,
@@ -279,6 +292,14 @@ pub fn layout_c4(
     })
 }
 
+fn relation_caption(rel: &C4Relation) -> String {
+    match (rel.label.as_str(), &rel.tech) {
+        ("", Some(t)) => format!("[{t}]"),
+        (l, Some(t)) => format!("{l} [{t}]"),
+        (l, None) => l.to_owned(),
+    }
+}
+
 /// 两端落在同一行内的带标签关系所需的列距：胶囊宽度加两端箭头与短段余量。
 fn relation_label_gap(
     units: &[C4Unit],
@@ -306,11 +327,7 @@ fn relation_label_gap(
             )
         })
         .map(|rel| {
-            let text = match (&rel.label[..], &rel.tech) {
-                ("", Some(t)) => format!("[{t}]"),
-                (l, Some(t)) => format!("{l} [{t}]"),
-                (l, None) => l.to_owned(),
-            };
+            let text = relation_caption(rel);
             if text.trim().is_empty() {
                 0.0
             } else {
@@ -328,6 +345,7 @@ fn measure_c4_rows(
     avail_w: f64,
     col_gap: f64,
     depth: usize,
+    compact_gap: f64,
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
     min_font_px: &mut f64,
@@ -384,6 +402,7 @@ fn measure_c4_rows(
                 children_by_boundary,
                 col_w,
                 depth,
+                compact_gap,
                 theme,
                 fonts,
                 min_font_px,
@@ -408,6 +427,7 @@ fn measure_c4_unit(
     children_by_boundary: &HashMap<String, Vec<C4Unit>>,
     width: f64,
     depth: usize,
+    compact_gap: f64,
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
     min_font_px: &mut f64,
@@ -425,12 +445,12 @@ fn measure_c4_unit(
             } else {
                 18.0
             };
-            let row_gap = if inner_w < 220.0 { 18.0 } else { 46.0 };
-            let bottom_chan = if !diagram.relations.is_empty() && inner_w >= 260.0 {
-                44.0
+            let row_gap = if has_rels && inner_w < 220.0 {
+                compact_gap
             } else {
-                0.0
+                46.0
             };
+            let bottom_chan = if has_rels { 44.0 } else { 0.0 };
             let children = children_by_boundary
                 .get(&b.alias)
                 .map(Vec::as_slice)
@@ -442,6 +462,7 @@ fn measure_c4_unit(
                 inner_w,
                 col_gap,
                 depth + 1,
+                compact_gap,
                 theme,
                 fonts,
                 min_font_px,
@@ -452,12 +473,35 @@ fn measure_c4_unit(
                 rows.iter().map(|r| r.height).sum::<f64>()
                     + row_gap * rows.len().saturating_sub(1) as f64
             };
-            let total_h = BOUNDARY_HEADER_H + pad + content_h + bottom_chan + pad;
+            let b_type = b
+                .boundary_type
+                .as_deref()
+                .unwrap_or_else(|| b.kind.default_type());
+            let display = crate::wikilink::display(&b.label);
+            let header = wrap_multiline(
+                &format!("{display}  [{b_type}]"),
+                Style {
+                    size: BOUNDARY_TITLE_SIZE,
+                    weight: 600,
+                    color: theme.container_title,
+                },
+                (width - 24.).max(16.),
+                17.,
+                fonts,
+            );
+            let header_h = BOUNDARY_HEADER_H.max(header.height + 12.);
+            let total_h = header_h + pad + content_h + bottom_chan + pad;
             MeasuredC4Unit {
                 unit: unit.clone(),
                 height: total_h,
                 card: None,
-                boundary: Some(MeasuredC4Boundary { rows, row_gap, pad }),
+                boundary: Some(MeasuredC4Boundary {
+                    rows,
+                    row_gap,
+                    pad,
+                    header,
+                    header_h,
+                }),
             }
         }
         C4Unit::Element(idx) => {
@@ -556,7 +600,7 @@ struct C4RenderCtx<'a> {
     hit_regions: &'a mut Vec<HitRegion>,
     placed_texts: &'a mut Vec<Rect>,
     used_ids: &'a mut HashSet<String>,
-    alias_rects: &'a mut HashMap<String, Rect>,
+    alias_rects: &'a mut HashMap<String, (Rect, f64)>,
     min_font_px: &'a mut f64,
 }
 
@@ -651,35 +695,23 @@ fn render_c4_boundary(
     });
 
     // 边界顶部左对齐标头
-    let b_type = boundary
-        .boundary_type
-        .as_deref()
-        .unwrap_or_else(|| boundary.kind.default_type());
-    let display = crate::wikilink::display(&boundary.label);
-    let header_label = format!("{display}  [{b_type}]");
-    let max_w = (rect.width - 24.0).max(16.0);
-    let m = fit_text(&header_label, BOUNDARY_TITLE_SIZE, 600, max_w, ctx.fonts);
-    if m.width > 0.0 {
-        let start_idx = ctx.primitives.len();
-        push_runs(
-            ctx.primitives,
-            m.runs,
-            rect.x + 12.0,
-            rect.y + BOUNDARY_HEADER_H * 0.5 + BOUNDARY_TITLE_SIZE * 0.34,
-            BOUNDARY_TITLE_SIZE,
-            600,
-            ctx.theme.container_title,
-        );
-        record_text_boxes(ctx.primitives, start_idx, ctx.placed_texts);
-        *ctx.min_font_px = (*ctx.min_font_px).min(BOUNDARY_TITLE_SIZE);
-    }
+    let mut header = layout.header;
+    translate(
+        &mut header.primitives,
+        rect.x + 12.,
+        rect.y + (layout.header_h - header.height) / 2.,
+    );
+    let start_idx = ctx.primitives.len();
+    ctx.primitives.extend(header.primitives);
+    record_text_boxes(ctx.primitives, start_idx, ctx.placed_texts);
+    *ctx.min_font_px = (*ctx.min_font_px).min(BOUNDARY_TITLE_SIZE);
 
     // 边界 HitRegion 仅覆盖顶部表头带，确保与内部卡片零重叠
     let header_rect = Rect {
         x: rect.x,
         y: rect.y,
         width: rect.width,
-        height: BOUNDARY_HEADER_H,
+        height: layout.header_h,
     };
     let node_id = unique_hit_id(ctx.used_ids, &boundary.alias);
     ctx.hit_regions.push(make_hit_region(
@@ -688,9 +720,10 @@ fn render_c4_boundary(
         header_rect,
         boundary.source_range.clone(),
     ));
-    ctx.alias_rects.insert(boundary.alias.clone(), rect);
+    ctx.alias_rects
+        .insert(boundary.alias.clone(), (rect, layout.header_h));
 
-    let mut cy = rect.y + BOUNDARY_HEADER_H + layout.pad;
+    let mut cy = rect.y + layout.header_h + layout.pad;
     let inner_w = (rect.width - layout.pad * 2.0).max(24.0);
     let total_rows = layout.rows.len();
     for (row_idx, row) in layout.rows.into_iter().enumerate() {
@@ -908,7 +941,7 @@ fn render_c4_element(
         rect,
         el.source_range.clone(),
     ));
-    ctx.alias_rects.insert(el.alias.clone(), rect);
+    ctx.alias_rects.insert(el.alias.clone(), (rect, 0.));
 }
 
 /// C4 关系统一交给共享正交布线引擎：边界作为容器（只对端点祖先开放），元素卡片
@@ -916,7 +949,7 @@ fn render_c4_element(
 #[allow(clippy::too_many_arguments)]
 fn render_c4_relations(
     diagram: &C4Diagram,
-    alias_rects: &HashMap<String, Rect>,
+    alias_rects: &HashMap<String, (Rect, f64)>,
     canvas_w: f64,
     canvas_h: f64,
     theme: DiagramTheme,
@@ -942,17 +975,13 @@ fn render_c4_relations(
         if index.contains_key(alias) {
             continue;
         }
-        if let Some(&rect) = alias_rects.get(alias) {
+        if let Some(&(rect, header)) = alias_rects.get(alias) {
             index.insert(alias, nodes.len());
             nodes.push(RouteNode {
                 rect,
                 shape: Shape::Rounded,
                 container: boundaries.contains(alias),
-                header: if boundaries.contains(alias) {
-                    BOUNDARY_HEADER_H
-                } else {
-                    0.0
-                },
+                header,
             });
         }
     }
@@ -963,11 +992,7 @@ fn render_c4_relations(
         .filter_map(|(edge_idx, rel)| {
             let from = *index.get(rel.from.as_str())?;
             let to = *index.get(rel.to.as_str())?;
-            let pill_text = match (&rel.label[..], &rel.tech) {
-                ("", Some(t)) => format!("[{t}]"),
-                (l, Some(t)) => format!("{l} [{t}]"),
-                (l, None) => l.to_owned(),
-            };
+            let pill_text = relation_caption(rel);
             let (start, end) = match rel.direction {
                 C4RelDirection::Bi => (Marker::Arrow, Marker::Arrow),
                 C4RelDirection::Back => (Marker::Arrow, Marker::None),

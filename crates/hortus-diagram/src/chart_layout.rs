@@ -395,6 +395,31 @@ pub(crate) fn record_text_boxes(primitives: &[Primitive], start_idx: usize, boxe
 /// 卡片类图型（C4 / architecture / block / requirement）边标签胶囊的字号与高度。
 const EDGE_PILL_FONT: f64 = 10.6;
 const EDGE_PILL_H: f64 = 19.0;
+const EDGE_LINE: f64 = 14.0;
+
+/// 行距和最终胶囊使用同一套换行度量，避免长标签先被省略，再低估行间空间。
+pub(crate) fn edge_text(
+    text: &str,
+    width: f64,
+    theme: DiagramTheme,
+    fonts: &mut dyn FontMetrics,
+) -> TextLayout {
+    wrap_multiline(
+        text.trim(),
+        Style {
+            size: EDGE_PILL_FONT,
+            weight: 500,
+            color: theme.edge_label_text,
+        },
+        (width * 0.28).max(30.),
+        EDGE_LINE,
+        fonts,
+    )
+}
+
+pub(crate) fn pill_height(text: &TextLayout) -> f64 {
+    text.height + EDGE_PILL_H - EDGE_LINE
+}
 /// 胶囊文字左右内边距。
 pub(crate) const EDGE_PILL_PAD: [f64; 1] = [6.0];
 
@@ -427,20 +452,18 @@ pub(crate) fn route_card_edges(
     fonts: &mut dyn FontMetrics,
     min_font_px: &mut f64,
 ) {
-    use crate::graph_router::engine::{GeometricRequest, RouteEdge, route_geometric};
+    use crate::graph_router::engine::{GeometricRequest, RouteEdge, route_with_clearance};
     if edges.is_empty() {
         return;
     }
-    let max_text_w = (canvas.0 - 24.0).max(24.0);
-    let measured: Vec<Option<Measurement>> = edges
+    let measured: Vec<Option<TextLayout>> = edges
         .iter()
         .map(|edge| {
             edge.label
                 .as_deref()
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
-                .map(|text| fit_text(text, EDGE_PILL_FONT, 500, max_text_w, fonts))
-                .filter(|m| m.width > 0.0)
+                .map(|text| edge_text(text, canvas.0, theme, fonts))
         })
         .collect();
     let route_edges: Vec<RouteEdge> = edges
@@ -452,22 +475,28 @@ pub(crate) fn route_card_edges(
                 edge.to,
                 edge.from_port,
                 edge.to_port,
-                measured.as_ref().map(|m| (m.width, EDGE_PILL_H)),
+                measured
+                    .as_ref()
+                    .map(|m| (max_text_width(&m.primitives), pill_height(m))),
             )
         })
         .collect();
     let soft = placed_texts.clone();
-    let routed = route_geometric(&GeometricRequest {
-        canvas,
-        nodes,
-        soft: &soft,
-        existing_paths: &[],
-        existing_labels: &[],
-        edges: &route_edges,
-        port_gap,
-        label_pads: &EDGE_PILL_PAD,
-        extra_ys: &[],
-    });
+    let routed = route_with_clearance(
+        &GeometricRequest {
+            canvas,
+            nodes,
+            soft: &soft,
+            existing_paths: &[],
+            existing_labels: &[],
+            edges: &route_edges,
+            port_gap,
+            label_pads: &EDGE_PILL_PAD,
+            extra_ys: &[],
+        },
+        0.0,
+        9.0,
+    );
     for (edge, points) in edges.iter().zip(&routed.paths) {
         primitives.push(Primitive::GraphPath {
             edge_id: edge.id,
@@ -488,18 +517,13 @@ pub(crate) fn route_card_edges(
             continue;
         };
         theme.push_edge_label_pill(primitives, edge.id, pill);
-        let baseline_y = pill.y + pill.height * 0.5 + EDGE_PILL_FONT * 0.34;
         let start_idx = primitives.len();
-        push_centered_runs(
+        push_centered_multiline(
             primitives,
-            measured,
-            pill.x + pill.width / 2.0,
-            baseline_y,
-            Style {
-                size: EDGE_PILL_FONT,
-                weight: 500,
-                color: theme.edge_label_text,
-            },
+            measured.primitives,
+            pill.x,
+            pill.y + (pill.height - measured.height) * 0.5,
+            pill.width,
         );
         record_text_boxes(primitives, start_idx, placed_texts);
         placed_texts.push(pill);

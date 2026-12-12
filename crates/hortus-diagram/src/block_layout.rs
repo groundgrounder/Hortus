@@ -2,9 +2,9 @@
 
 use crate::block::{BlockDiagram, BlockEdge, BlockGroup, BlockItem, BlockNode};
 use crate::chart_layout::{
-    CardEdge, bounding_rect, count_overlaps, fit_text, make_hit_region, primitives_overflow_x,
-    push_centered_multiline, push_runs, record_text_boxes, route_card_edges, unique_hit_id,
-    wrap_multiline,
+    CardEdge, bounding_rect, count_overlaps, edge_text, fit_text, make_hit_region, pill_height,
+    primitives_overflow_x, push_centered_multiline, push_runs, record_text_boxes, route_card_edges,
+    unique_hit_id, wrap_multiline,
 };
 use crate::graph_router::engine::{PortRule, RouteNode};
 use crate::shape::{details as shape_details, outline as shape_outline};
@@ -54,7 +54,7 @@ pub fn layout_block(
 
     let theme = DiagramTheme::new(options.theme);
     let width = options.width;
-    let side = if width < 220.0 { 10.0 } else { SIDE };
+    let side = if width < 220.0 { 18.0 } else { SIDE };
     let has_edges = !diagram.edges.is_empty();
     let has_labeled_edge = diagram.edges.iter().any(|e| e.label.is_some());
     let top_pad = if has_labeled_edge && width >= 260.0 {
@@ -64,12 +64,18 @@ pub fn layout_block(
     };
     let inner_w = (width - 2.0 * side).max(72.0);
 
+    let label_height = diagram
+        .edges
+        .iter()
+        .filter_map(|e| e.label.as_deref())
+        .map(|label| pill_height(&edge_text(label, width, theme, fonts)))
+        .fold(0., f64::max);
     let grid = measure_grid(
         &diagram.items,
         diagram.columns,
         inner_w,
         0,
-        has_edges,
+        has_edges.then_some(label_height),
         theme,
         fonts,
     );
@@ -167,10 +173,11 @@ fn measure_grid(
     columns: Option<usize>,
     avail_w: f64,
     depth: usize,
-    has_edges: bool,
+    edge_height: Option<f64>,
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
 ) -> MeasuredGrid {
+    let has_edges = edge_height.is_some();
     let requested = columns.unwrap_or_else(|| auto_columns(items)).max(1);
     let col_gap = if avail_w < 240.0 {
         8.0
@@ -179,7 +186,11 @@ fn measure_grid(
     } else {
         14.0
     };
-    let row_gap = if avail_w < 240.0 {
+    let row_gap = if let Some(h) = edge_height
+        && avail_w < 200.0
+    {
+        2. * h + 18.
+    } else if avail_w < 240.0 {
         10.0
     } else if has_edges && depth == 0 {
         32.0
@@ -232,7 +243,7 @@ fn measure_grid(
                     group.columns,
                     inner,
                     depth + 1,
-                    false,
+                    None,
                     theme,
                     fonts,
                 );
