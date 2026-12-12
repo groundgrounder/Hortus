@@ -61,7 +61,7 @@
         "Notes open in a centered column. Double-click or press ⌘E / Ctrl+E for Live Preview without shifting the page, edit code blocks and tables in place, or press ⌘/ / Ctrl+/ for Source Mode.",
       pillar2_title: "Companion plain-text files",
       pillar2_body:
-        "Open plain Markdown folders or existing Obsidian folders directly (ignoring .obsidian) while settings live in ~/.config/hortus. Desktop apps also edit companion .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files.",
+        "Open plain Markdown folders or existing Obsidian folders directly (ignoring .obsidian) while settings live in ~/.config/hortus. Desktop apps also edit companion .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files. On macOS and Linux, you can also open a single file directly for editing in its own window.",
       pillar3_title: "Single Rust core",
       pillar3_body:
         "Parsing, full-text search, link indexing, 22 Mermaid layouts, RaTeX math, and snapshots run in one Rust core. AppKit, GTK4, Jetpack Compose, and SwiftUI draw directly without a WebView.",
@@ -263,7 +263,7 @@
         "笔记默认排在居中列宽中，隐藏标记符和注释。双击或按 ⌘E / Ctrl+E 切入实时预览且画面位置不变，支持代码块和表格原地修改，按 ⌘/ / Ctrl+/ 切入源码模式。",
       pillar2_title: "伴随纯文本文件",
       pillar2_body:
-        "直接打开本地 Markdown 文件夹或现有 Obsidian 文件夹（自动忽略 .obsidian），应用设置存放在 ~/.config/hortus。桌面端另支持编辑 .txt、.yaml、.yml、.toml、.json、.csv 和 .tsv 文件。",
+        "直接打开本地 Markdown 文件夹或现有 Obsidian 文件夹（自动忽略 .obsidian），应用设置存放在 ~/.config/hortus。桌面端也支持编辑 .txt, .yaml, .yml, .toml, .json, .csv 和 .tsv 文件。在 macOS 和 Linux 上，还可以直接打开单个文件，在独立窗口中编辑。",
       pillar3_title: "单核原生架构",
       pillar3_body:
         "解析、全文搜索、双链索引、22 类 Mermaid 排版、RaTeX 公式和快照恢复均在同一套 Rust 内核中完成；四端分别由 AppKit, GTK4, Jetpack Compose 和 SwiftUI 绘制。",
@@ -747,7 +747,7 @@
         }
       }
     } catch (_) {
-      // Offline or API rate-limited: keep valid static v1.2.2 / releases/latest links silently.
+      // Offline or API rate-limited: keep valid static v1.3.0 / releases/latest links silently.
     } finally {
       clearTimeout(timeoutId);
     }

@@ -90,6 +90,7 @@ Hortus 在同一个标签页中提供阅读、编辑和本地知识图谱浏览�
 - macOS 和 Linux 支持打开并编辑文件夹中的 7 种伴随纯文本文件（`.txt`、`.yaml`、`.yml`、`.toml`、`.json`、`.csv`、`.tsv`）。这类文件采用等宽排版，YAML, TOML 和 JSON 支持词法高亮；快速打开和全文搜索收录这些文件，知识图谱不纳入这些文件。
 - 编辑支持 `[[` 双链补全和列表续写；重命名笔记或文件夹时，Hortus 会自动更新文件夹内的双链。
 - 保存时采用原子替换写入磁盘，保留文件权限；设置界面与 `~/.config/hortus/config.toml` 双向同步，写入时保留用户手动注释。
+- **单文件编辑**（macOS 和 Linux）。从系统打开文件，或在 Hortus 中选择「打开文件…」，即可编辑 `.md`, `.markdown`, `.mmd` 和 7 种纯文本格式（`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`），也支持隐藏文件夹内的文件和符号链接。每个文件默认在独立窗口中直接进入编辑视图，窗口没有侧栏和标签栏。如果文件在已打开文件夹的可见文件树中，Hortus 会在该窗口的标签页中打开它。在单文件窗口中选择「打开所在文件夹」，即可进入完整工作区。单文件编辑会保留已保存的文件夹会话和布局。
 
 ### 知识图谱
 
@@ -211,23 +212,23 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 
 
 ## 安装
 
-最新版本 `v1.2.2` 全部安装包及原生 SHA-256 摘要均发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
+最新版本 `v1.3.0` 全部安装包及原生 SHA-256 摘要均发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
 
-| 平台 | 系统要求 | 下载包（`v1.2.2`） |
+| 平台 | 系统要求 | 下载包（`v1.3.0`） |
 | --- | --- | --- |
-| **macOS** | macOS 26.0+，Apple 芯片 | [`Hortus-1.2.2-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.2.2-arm64.tar.gz`][dl-mac-cli] |
-| **Linux** | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.2.2_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.2.2-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.2.2-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.2.2-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **Android** | Android 10+（API 29+），`arm64-v8a` | [`Hortus-1.2.2-android-arm64.apk`][dl-android] |
-| **iOS** | iOS 或 iPadOS 18.0+，`arm64` | [`Hortus-1.2.2-ios-arm64-unsigned.ipa`][dl-ios] |
+| **macOS** | macOS 26.0+，Apple 芯片 | [`Hortus-1.3.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.3.0-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.3.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.3.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.3.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.3.0-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Android 10+（API 29+），`arm64-v8a` | [`Hortus-1.3.0-android-arm64.apk`][dl-android] |
+| **iOS** | iOS 或 iPadOS 18.0+，`arm64` | [`Hortus-1.3.0-ios-arm64-unsigned.ipa`][dl-ios] |
 
-[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/Hortus-1.2.2-arm64.dmg
-[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-cli-1.2.2-arm64.tar.gz
-[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-linux_1.2.2_amd64.deb
-[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-linux-1.2.2-1.x86_64.rpm
-[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-linux-1.2.2-x86_64-linux.tar.gz
-[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-cli-1.2.2-x86_64-linux.tar.gz
-[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/Hortus-1.2.2-android-arm64.apk
-[dl-ios]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/Hortus-1.2.2-ios-arm64-unsigned.ipa
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-cli-1.3.0-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux_1.3.0_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux-1.3.0-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux-1.3.0-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-cli-1.3.0-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-android-arm64.apk
+[dl-ios]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-ios-arm64-unsigned.ipa
 
 ### macOS
 

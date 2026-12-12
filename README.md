@@ -90,6 +90,7 @@ On macOS and Linux, double-click anywhere in reading view or press `⌘E` (`Ctrl
 - macOS and Linux open and edit 7 companion plain-text formats inside the folder (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`) in monospace, with syntax highlighting for YAML, TOML, and JSON. Quick Open and full-text search index these files, while the knowledge graph excludes them.
 - Editing supports `[[` wikilink completion and list continuation; renaming a note or folder automatically updates links across the folder.
 - Saving uses atomic file replacement while preserving permissions; the Settings window syncs two-way with `~/.config/hortus/config.toml` without stripping manual comments.
+- **Single-file editing** on macOS and Linux. Open a file from the system or choose **Open File…** to edit `.md`, `.markdown`, `.mmd`, or any of the 7 plain-text formats (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`), including files in hidden folders and symbolic links. Each file opens directly in editing view in its own window, with no sidebar or tab bar. A file visible in an already open folder opens in a tab there. In a single-file window, choose **Open Containing Folder** to open the full folder workspace. Single-file editing leaves saved folder sessions and layouts intact.
 
 ### Knowledge graph
 
@@ -211,23 +212,23 @@ Measured on the original [CC0 demo folder](fixtures/demo-vault/README.md); each 
 
 ## Install
 
-All `v1.2.2` packages and native SHA-256 digests are published on [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
+All `v1.3.0` packages and native SHA-256 digests are published on [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
 
-| Platform | Requirements | Packages (`v1.2.2`) |
+| Platform | Requirements | Packages (`v1.3.0`) |
 | --- | --- | --- |
-| **macOS** | macOS 26.0+, Apple Silicon | [`Hortus-1.2.2-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.2.2-arm64.tar.gz`][dl-mac-cli] |
-| **Linux** | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.2.2_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.2.2-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.2.2-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.2.2-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **Android** | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.2.2-android-arm64.apk`][dl-android] |
-| **iOS** | iOS or iPadOS 18.0+, `arm64` | [`Hortus-1.2.2-ios-arm64-unsigned.ipa`][dl-ios] |
+| **macOS** | macOS 26.0+, Apple Silicon | [`Hortus-1.3.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.3.0-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.3.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.3.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.3.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.3.0-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.3.0-android-arm64.apk`][dl-android] |
+| **iOS** | iOS or iPadOS 18.0+, `arm64` | [`Hortus-1.3.0-ios-arm64-unsigned.ipa`][dl-ios] |
 
-[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/Hortus-1.2.2-arm64.dmg
-[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-cli-1.2.2-arm64.tar.gz
-[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-linux_1.2.2_amd64.deb
-[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-linux-1.2.2-1.x86_64.rpm
-[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-linux-1.2.2-x86_64-linux.tar.gz
-[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/hortus-cli-1.2.2-x86_64-linux.tar.gz
-[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/Hortus-1.2.2-android-arm64.apk
-[dl-ios]: https://github.com/groundgrounder/Hortus/releases/download/v1.2.2/Hortus-1.2.2-ios-arm64-unsigned.ipa
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-cli-1.3.0-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux_1.3.0_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux-1.3.0-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux-1.3.0-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-cli-1.3.0-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-android-arm64.apk
+[dl-ios]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-ios-arm64-unsigned.ipa
 
 ### macOS
 
