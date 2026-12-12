@@ -28,7 +28,7 @@
       hero_badge: "One Rust Core · No WebView · 4 Platforms",
       hero_title: "Native offline Markdown app",
       hero_subtitle:
-        "One Rust core across macOS, Linux, Android, and iOS without a WebView, combining reading, editing, 22 Mermaid diagram types, a built-in terminal, and folder snapshots.",
+        "One Rust core across macOS, Linux, Android, and iOS without a WebView, combining folder workspaces, standalone single-file editing, 22 Mermaid diagram types, a built-in terminal, and folder snapshots.",
       hero_cta_download: "Download Hortus",
       hero_cta_download_os: "Download for {os}",
       hero_cta_github: "View on GitHub",
@@ -36,17 +36,22 @@
       hero_tabs_aria: "Workspace views",
       hero_tab_reading: "Reading (macOS)",
       hero_tab_editing: "Editing (macOS)",
+      hero_tab_standalone: "Single file (macOS)",
       hero_tab_linux: "Linux (GTK4)",
-      hero_hint: "Double-click any block or press ⌘E / Ctrl+E to edit in place.",
+      hero_hint: "Open a folder workspace or launch any single file directly from the system.",
 
       alt_hero_reading_light:
-        "Hortus macOS reading view in light appearance showing callouts, an aligned table, a code block, LaTeX math, and companion files in the folder tree",
+        "Hortus macOS reading view in light appearance with edge-to-edge translucent sidebars, single-layer Liquid Glass top bar, callouts, an aligned table, a code block, and LaTeX math",
       alt_hero_reading_dark:
-        "Hortus macOS reading view in dark appearance showing callouts, an aligned table, a code block, LaTeX math, and companion files in the folder tree",
+        "Hortus macOS reading view in dark appearance with edge-to-edge translucent sidebars, single-layer Liquid Glass top bar, callouts, an aligned table, a code block, and LaTeX math",
       alt_hero_editing_light:
         "Hortus macOS Live Preview editing in light appearance with Markdown source expanded at the cursor while callouts, tables, and code blocks render in place",
       alt_hero_editing_dark:
         "Hortus macOS Live Preview editing in dark appearance with Markdown source expanded at the cursor while callouts, tables, and code blocks render in place",
+      alt_hero_standalone_light:
+        "Hortus macOS standalone single-file editing window in light appearance without sidebars or tab bar, showing Live Preview and a native Mermaid flowchart",
+      alt_hero_standalone_dark:
+        "Hortus macOS standalone single-file editing window in dark appearance without sidebars or tab bar, showing Live Preview and a native Mermaid flowchart",
       alt_hero_linux_light:
         "Hortus Linux GTK4 and libadwaita workspace in light appearance with native Live Preview editing",
       alt_hero_linux_dark:
@@ -59,9 +64,9 @@
       pillar1_title: "Live Preview editing",
       pillar1_body:
         "Notes open in a centered column. Double-click or press ⌘E / Ctrl+E for Live Preview without shifting the page, edit code blocks and tables in place, or press ⌘/ / Ctrl+/ for Source Mode.",
-      pillar2_title: "Companion plain-text files",
+      pillar2_title: "Single-file mode",
       pillar2_body:
-        "Open plain Markdown folders or existing Obsidian folders directly (ignoring .obsidian) while settings live in ~/.config/hortus. Desktop apps also edit companion .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files. On macOS and Linux, you can also open a single file directly for editing in its own window.",
+        "Open Markdown folders, existing Obsidian folders (ignoring .obsidian), or individual files directly from Finder or Linux file managers. Desktop apps also edit .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files.",
       pillar3_title: "Single Rust core",
       pillar3_body:
         "Parsing, full-text search, link indexing, 22 Mermaid layouts, RaTeX math, and snapshots run in one Rust core. AppKit, GTK4, Jetpack Compose, and SwiftUI draw directly without a WebView.",
@@ -72,6 +77,10 @@
       cmp_caption: "How Hortus compares with typical web or Electron note apps",
       cmp_col_aspect: "Dimension",
       cmp_col_typical: "Typical web or Electron note app",
+      cmp_row0_k: "Opening model",
+      cmp_row0_a: "Usually requires opening a folder workspace first",
+      cmp_row0_b:
+        "Folder Mode and single-file editing coexist: open a folder for the full workspace, or open individual files directly from the system",
       cmp_row1_k: "Editing model",
       cmp_row1_a: "Plain editor or browser preview",
       cmp_row1_b:
@@ -230,7 +239,7 @@
       hero_badge: "单核 Rust · 无 WebView · 四端原生",
       hero_title: "本地原生 Markdown 笔记应用",
       hero_subtitle:
-        "四端共用一套 Rust 内核，不使用 WebView，支持 macOS, Linux, Android 和 iOS，集阅读、编辑、22 类 Mermaid 图表、内置终端与文件夹快照于一体。",
+        "四端共用一套 Rust 内核，不使用 WebView，支持 macOS, Linux, Android 和 iOS，集文件夹工作区、轻量单文件编辑、22 类 Mermaid 图表、内置终端与文件夹快照于一体。",
       hero_cta_download: "下载 Hortus",
       hero_cta_download_os: "下载 {os} 版",
       hero_cta_github: "查看 GitHub",
@@ -238,17 +247,22 @@
       hero_tabs_aria: "工作区视图切换",
       hero_tab_reading: "阅读（macOS）",
       hero_tab_editing: "编辑（macOS）",
+      hero_tab_standalone: "单文件（macOS）",
       hero_tab_linux: "Linux（GTK4）",
-      hero_hint: "双击任意位置或按 ⌘E / Ctrl+E 切入原位编辑。",
+      hero_hint: "可打开完整文件夹工作区，也可从系统直接打开单个文件独立编辑。",
 
       alt_hero_reading_light:
-        "Hortus macOS 浅色阅读视图，展示 Callout、列对齐表格、代码块、LaTeX 公式与含伴随纯文本文件的文件树",
+        "Hortus macOS 浅色阅读视图，展示贴边半透明侧栏、单层液态玻璃顶栏、Callout、列对齐表格、代码块与 LaTeX 公式",
       alt_hero_reading_dark:
-        "Hortus macOS 深色阅读视图，展示 Callout、列对齐表格、代码块、LaTeX 公式与含伴随纯文本文件的文件树",
+        "Hortus macOS 深色阅读视图，展示贴边半透明侧栏、单层液态玻璃顶栏、Callout、列对齐表格、代码块与 LaTeX 公式",
       alt_hero_editing_light:
         "Hortus macOS 浅色实时预览编辑，光标所在行展开源码，Callout、表格与代码块在原地渲染",
       alt_hero_editing_dark:
         "Hortus macOS 深色实时预览编辑，光标所在行展开源码，Callout、表格与代码块在原地渲染",
+      alt_hero_standalone_light:
+        "Hortus macOS 浅色轻量单文件编辑窗口，无侧栏与标签栏，展示实时预览与 Mermaid 流程图",
+      alt_hero_standalone_dark:
+        "Hortus macOS 深色轻量单文件编辑窗口，无侧栏与标签栏，展示实时预览与 Mermaid 流程图",
       alt_hero_linux_light:
         "Hortus Linux GTK4 与 libadwaita 浅色实时预览编辑工作区",
       alt_hero_linux_dark:
@@ -261,9 +275,9 @@
       pillar1_title: "实时预览编辑",
       pillar1_body:
         "笔记默认排在居中列宽中，隐藏标记符和注释。双击或按 ⌘E / Ctrl+E 切入实时预览且画面位置不变，支持代码块和表格原地修改，按 ⌘/ / Ctrl+/ 切入源码模式。",
-      pillar2_title: "伴随纯文本文件",
+      pillar2_title: "轻量单文件",
       pillar2_body:
-        "直接打开本地 Markdown 文件夹或现有 Obsidian 文件夹（自动忽略 .obsidian），应用设置存放在 ~/.config/hortus。桌面端也支持编辑 .txt, .yaml, .yml, .toml, .json, .csv 和 .tsv 文件。在 macOS 和 Linux 上，还可以直接打开单个文件，在独立窗口中编辑。",
+        "支持直接打开本地 Markdown 文件夹、现有 Obsidian 文件夹（自动忽略 .obsidian），或在 macOS 和 Linux 上从系统直接打开单个文件独立编辑。桌面端同时支持 .txt, .yaml, .yml, .toml, .json, .csv 和 .tsv 文件。",
       pillar3_title: "单核原生架构",
       pillar3_body:
         "解析、全文搜索、双链索引、22 类 Mermaid 排版、RaTeX 公式和快照恢复均在同一套 Rust 内核中完成；四端分别由 AppKit, GTK4, Jetpack Compose 和 SwiftUI 绘制。",
@@ -274,6 +288,10 @@
       cmp_caption: "Hortus 与常见 Web 或 Electron 笔记软件的方案差异",
       cmp_col_aspect: "维度",
       cmp_col_typical: "常见 Web 或 Electron 笔记软件",
+      cmp_row0_k: "打开方式",
+      cmp_row0_a: "通常需要先打开整个文件夹工作区",
+      cmp_row0_b:
+        "文件夹模式与单文件模式并存：打开文件夹走完整工作区，从系统打开单文件直接独立编辑",
       cmp_row1_k: "读写模式",
       cmp_row1_a: "纯编辑框或浏览器预览",
       cmp_row1_b: "默认居中阅读；双击或按 ⌘E / Ctrl+E 切入实时预览、代码块和表格编辑，按 ⌘/ / Ctrl+/ 切入源码模式",

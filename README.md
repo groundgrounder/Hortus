@@ -36,15 +36,16 @@
   <sub>The same 81-node Mermaid tree at 700 px: Mermaid default layout (left) beside Hortus native Rust columns (right)</sub>
 </p>
 
-Hortus runs on **macOS 26.0+**, **Linux (GTK4)**, **Android**, and **iOS**. All four apps share one Rust core without a WebView, opening plain Markdown folders or existing Obsidian folders directly (ignoring `.obsidian`) while combining reading, editing, 22 Mermaid diagram types, and built-in AI Agent terminal workflows.
+Hortus runs on **macOS 26.0+**, **Linux (GTK4)**, **Android**, and **iOS**. All four apps share one Rust core without a WebView, opening plain Markdown folders, existing Obsidian folders (ignoring `.obsidian`), or standalone single files on macOS and Linux while combining reading, editing, 22 Mermaid diagram types, and built-in AI Agent terminal workflows.
 
 ## Comparison
 
-Typical web or Electron note apps bundle a browser engine, shrink large Mermaid diagrams until labels become hard to read, and leave AI Agent workflows to external terminals and manual Git commits. Hortus puts reading, editing, diagram layout, a built-in terminal, and session snapshots in one app backed by a single Rust core.
+Typical web or Electron note apps bundle a browser engine, shrink large Mermaid diagrams until labels become hard to read, and leave AI Agent workflows to external terminals and manual Git commits. Hortus puts folder workspaces, lightweight single-file editing, diagram layout, a built-in terminal, and session snapshots in one app backed by a single Rust core.
 
 | Dimension | Typical web or Electron note app | Hortus |
 | --- | --- | --- |
-| Editing model | Plain editor or browser preview | Opens in a centered reading view; double-click or press `⌘E` / `Ctrl+E` for Live Preview, code block, and table editing, or `⌘/` / `Ctrl+/` for Source Mode |
+| Opening model | Usually requires opening a full folder workspace first | Folder Mode and single-file editing coexist: open a folder for the full workspace, or open individual files directly from the system |
+| Editing model | Plain editor or browser preview | Folder Mode opens in a centered reading view (double-click or press `⌘E` / `Ctrl+E` for Live Preview, code block, and table editing, or `⌘/` / `Ctrl+/` for Source Mode); single files open directly in editing view |
 | Large Mermaid diagrams | Shrunk down or scrolled sideways | 22 native Mermaid diagram types laid out in Rust; large trees wrap into columns at body text size |
 | Agent workflows | External terminal or plugin | Built-in terminal at the folder root, multi-profile launch, bundled `hortus` CLI, and read-only MCP |
 | Change recovery | Manual Git commits | Folder snapshot taken before launch; restore by block, file, or session after digest verification |
@@ -90,7 +91,24 @@ On macOS and Linux, double-click anywhere in reading view or press `⌘E` (`Ctrl
 - macOS and Linux open and edit 7 companion plain-text formats inside the folder (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`) in monospace, with syntax highlighting for YAML, TOML, and JSON. Quick Open and full-text search index these files, while the knowledge graph excludes them.
 - Editing supports `[[` wikilink completion and list continuation; renaming a note or folder automatically updates links across the folder.
 - Saving uses atomic file replacement while preserving permissions; the Settings window syncs two-way with `~/.config/hortus/config.toml` without stripping manual comments.
-- **Single-file editing** on macOS and Linux. Open a file from the system or choose **Open File…** to edit `.md`, `.markdown`, `.mmd`, or any of the 7 plain-text formats (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`), including files in hidden folders and symbolic links. Each file opens directly in editing view in its own window, with no sidebar or tab bar. A file visible in an already open folder opens in a tab there. In a single-file window, choose **Open Containing Folder** to open the full folder workspace. Single-file editing leaves saved folder sessions and layouts intact.
+
+### Single file
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-standalone-dark.png">
+    <img alt="Hortus macOS standalone single-file editing window without sidebars or tab bar, rendering Live Preview and a native Mermaid flowchart" src="docs/images/workspace-standalone-light.png" width="820">
+  </picture>
+  <br>
+  <sub>macOS standalone single-file window (no sidebar or tab bar, opening directly in editing view)</sub>
+</p>
+
+On macOS and Linux, Hortus opens and edits individual files outside Folder Mode without interfering with folder workspaces.
+
+- **Entry points**: both desktops register system file associations for Markdown (`.md`, `.markdown`), Mermaid (`.mmd`), and 7 plain-text formats (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`, up to 4 MB). Open files from Finder, Linux file managers, `hortus-gtk <path>`, or **Open File…** (`⇧⌘O` on macOS), including hidden directories (such as `~/.config/`) and symbolic links.
+- **Standalone window**: each file opens in its own window without a sidebar, tab bar, or terminal, starting directly in editing view (Live Preview for Markdown, direct monospace editing for plain text) while keeping `⌘E` / `Ctrl+E` for reading view and `⌘/` / `Ctrl+/` for Source Mode. In-place code block and table editing, Find and Replace, Mermaid Focus Mode, and an optional single-document Outline panel (collapsed by default for Markdown and hidden for other formats) all remain available.
+- **Folder routing**: when an opened file belongs to an already open folder window's visible tree, Hortus activates that folder window and opens the file in a tab instead. Clicking **Open Containing Folder** saves changes and opens the directory in Folder Mode.
+- **File saving**: external watching tracks only the active file without scanning the parent directory, and relative local images resolve directly. Saving uses isolated drafts and same-volume or cross-volume atomic replacement (preserving BOM, CRLF, permissions, and symlink targets) without altering saved Folder Mode sessions or layouts.
 
 ### Knowledge graph
 
@@ -181,8 +199,8 @@ Connect any MCP-compatible Agent over stdio:
 
 All four native apps share one Rust core and the same 22 Mermaid diagram types without a WebView.
 
-- **macOS**: uses AppKit and SwiftUI for a multi-window workspace with dockable tool tabs, system appearance support, and English and Simplified Chinese interfaces.
-- **Linux**: uses GTK4, libadwaita, and VTE4 for a desktop workspace with dockable tabs, Portal file dialogs, and `fcitx5` input.
+- **macOS**: built with AppKit and SwiftUI featuring edge-to-edge translucent sidebars and a single-layer Liquid Glass top bar, multi-window folder workspaces, standalone single-file editing, Finder file associations, dockable tool tabs, and English and Simplified Chinese interfaces.
+- **Linux**: built with GTK4, libadwaita, and VTE4 with folder workspaces, standalone single-file editing, desktop file associations, single-instance routing, a verified monospace font picker, Portal file dialogs, and `fcitx5` input.
 - **Android**: uses Jetpack Compose to open local synced folders for reading, editing, embeds, and knowledge graph browsing, requesting no `INTERNET` permission.
 - **iOS**: uses SwiftUI, Core Text, and Core Graphics on iPhone and iPad for local reading, editing, embeds, LaTeX math, and SVG export.
 

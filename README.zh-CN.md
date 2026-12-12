@@ -36,15 +36,16 @@
   <sub>同一张 81 节点 Mermaid 树形图在 700 px 宽度下：左为 Mermaid 默认布局，右为 Hortus 原生 Rust 分栏排版</sub>
 </p>
 
-Hortus 覆盖 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS**。四端共用一套 Rust 内核，不使用 WebView，可直接打开本地 Markdown 文件夹或现有 Obsidian 文件夹（自动忽略 `.obsidian`），在同一应用中提供阅读、编辑、22 类 Mermaid 图表和 AI Agent 终端协作。
+Hortus 覆盖 **macOS 26.0+**、**Linux（GTK4）**、**Android** 和 **iOS**。四端共用一套 Rust 内核，不使用 WebView，可直接打开本地 Markdown 文件夹、现有 Obsidian 文件夹（自动忽略 `.obsidian`），或在 macOS 和 Linux 上直接打开单个文件独立编辑，在同一应用中提供阅读、编辑、22 类 Mermaid 图表和 AI Agent 终端协作。
 
 ## 方案差异
 
-常见 Web 或 Electron 笔记软件内置浏览器内核，绘制大幅 Mermaid 图表时容易缩小文字或出现横向滚动，运行 AI Agent 时也需要额外打开终端并手动提交 Git 备份。Hortus 基于一套 Rust 原生内核，将笔记读写、大图排版、内置终端和会话快照整合在同一应用中。
+常见 Web 或 Electron 笔记软件内置浏览器内核，绘制大幅 Mermaid 图表时容易缩小文字或出现横向滚动，运行 AI Agent 时也需要额外打开终端并手动提交 Git 备份。Hortus 基于一套 Rust 原生内核，将文件夹工作区、轻量单文件编辑、大图排版、内置终端和会话快照整合在同一应用中。
 
 | 维度 | 常见 Web 或 Electron 笔记软件 | Hortus |
 | --- | --- | --- |
-| 读写模式 | 纯编辑框或浏览器预览 | 默认居中阅读；双击或按 `⌘E` / `Ctrl+E` 切入实时预览、代码块和表格编辑，按 `⌘/` / `Ctrl+/` 切入源码模式 |
+| 打开方式 | 通常需要先打开整个文件夹工作区 | 文件夹模式与单文件模式并存：打开文件夹走完整工作区，从系统打开单文件直接独立编辑 |
+| 读写模式 | 纯编辑框或浏览器预览 | 文件夹模式默认居中阅读，双击或按 `⌘E` / `Ctrl+E` 切入实时预览、代码块和表格编辑，按 `⌘/` / `Ctrl+/` 切入源码模式；单文件默认直接进入编辑视图 |
 | 大幅 Mermaid 图 | 整体缩成小字或横向滚动 | 原生支持 22 类 Mermaid 图型，Rust 引擎排版，大图按正文字号分栏 |
 | Agent 协作 | 额外打开终端或安装插件 | 文件夹根目录内置终端、多配置档启动、自带 `hortus` CLI 与只读 MCP |
 | 改动恢复 | 手动提交 Git 备份 | 启动前创建文件夹快照；校验摘要后按块、单文件或整场会话恢复 |
@@ -87,10 +88,27 @@ Hortus 在同一个标签页中提供阅读、编辑和本地知识图谱浏览�
 
 - 编辑视图与阅读视图共用同一套排版：光标所在行展开 Markdown 源码，公式、图片、Mermaid 图表和嵌入卡片继续在原地显示，YAML Frontmatter 收为单行。
 - 单击或双击代码块和表格单元格后，可以直接在原地修改内容；代码块支持实时词法高亮，表格支持格内编辑。编辑状态下，macOS 按 `⌘/`、Linux 按 `Ctrl+/` 可在实时预览与源码模式之间切换。
-- macOS 和 Linux 支持打开并编辑文件夹中的 7 种伴随纯文本文件（`.txt`、`.yaml`、`.yml`、`.toml`、`.json`、`.csv`、`.tsv`）。这类文件采用等宽排版，YAML, TOML 和 JSON 支持词法高亮；快速打开和全文搜索收录这些文件，知识图谱不纳入这些文件。
+- macOS 和 Linux 支持打开并编辑文件夹中的 7 种伴随纯文本文件（`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`）。这类文件采用等宽排版，YAML, TOML 和 JSON 支持词法高亮；快速打开和全文搜索收录这些文件，知识图谱不纳入这些文件。
 - 编辑支持 `[[` 双链补全和列表续写；重命名笔记或文件夹时，Hortus 会自动更新文件夹内的双链。
 - 保存时采用原子替换写入磁盘，保留文件权限；设置界面与 `~/.config/hortus/config.toml` 双向同步，写入时保留用户手动注释。
-- **单文件编辑**（macOS 和 Linux）。从系统打开文件，或在 Hortus 中选择「打开文件…」，即可编辑 `.md`, `.markdown`, `.mmd` 和 7 种纯文本格式（`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`），也支持隐藏文件夹内的文件和符号链接。每个文件默认在独立窗口中直接进入编辑视图，窗口没有侧栏和标签栏。如果文件在已打开文件夹的可见文件树中，Hortus 会在该窗口的标签页中打开它。在单文件窗口中选择「打开所在文件夹」，即可进入完整工作区。单文件编辑会保留已保存的文件夹会话和布局。
+
+### 单文件
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-standalone-dark.png">
+    <img alt="Hortus macOS 端轻量单文件编辑窗口，无侧栏与标签栏，直接展示实时预览编辑与 Mermaid 流程图" src="docs/images/workspace-standalone-light.png" width="820">
+  </picture>
+  <br>
+  <sub>macOS 轻量单文件编辑窗口（无侧栏、无标签栏，默认直接进入编辑视图）</sub>
+</p>
+
+在 macOS 和 Linux 上，Hortus 可以在文件夹模式之外直接打开并编辑单个文件，两种模式互不干扰。
+
+- **打开入口**：两平台均注册了 Markdown（`.md`, `.markdown`）、Mermaid（`.mmd`）及 7 种纯文本格式（`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`，纯文本上限 4 MB）的系统关联；可通过访达、Linux 文件管理器、`hortus-gtk <路径>` 或应用「打开文件…」菜单（macOS 为 `⇧⌘O`）直接打开，支持隐藏目录（如 `~/.config/`）和符号链接。
+- **独立窗口**：每个文件在无侧栏、无标签栏和无终端的独立窗口中默认直接进入编辑视图（Markdown 进入实时预览，纯文本直接编辑），仍可按 `⌘E` / `Ctrl+E` 切回阅读视图或按 `⌘/` / `Ctrl+/` 切入源码模式；保留代码块与表格原位编辑、查找替换、Mermaid 专注模式以及可选单文大纲（Markdown 默认折叠，其余格式隐藏）。
+- **协同路由**：若打开的文件位于已打开文件夹窗口的可见文件树中，应用会自动激活该文件夹窗口并在标签页中打开；点击单文件窗口中的「打开所在文件夹」，即可保存改动并切入完整文件夹工作区。
+- **文件保存**：单文件窗口只监测当前文件，不递归扫描父目录，相对路径本地图片直接解析；保存采用独立草稿与同卷或跨卷原子替换（保留 BOM, CRLF, 文件权限和符号链接指向），且不改写文件夹模式的会话与窗口布局。
 
 ### 知识图谱
 
@@ -116,10 +134,10 @@ Hortus 在同一个标签页中提供阅读、编辑和本地知识图谱浏览�
 
 Hortus 内置 Rust 编写的 Mermaid 排版引擎，原生支持 22 类图型，四端应用与命令行输出同一套布局：
 
-- **基础图型**：`mindmap`、`flowchart`、`sequenceDiagram`、`stateDiagram`、`classDiagram`、`erDiagram`。
-- **数据图型**：`pie`、`quadrantChart`、`xychart-beta`、`radar-beta`、`sankey-beta`、`treemap-beta`、`packet-beta`。
-- **计划图型**：`timeline`、`gantt`、`gitGraph`、`journey`、`kanban`。
-- **系统图型**：`block-beta`、`requirementDiagram`、`architecture-beta` 以及 C4 系列（`C4Context`、`C4Container`、`C4Component`、`C4Dynamic`、`C4Deployment`）。
+- **基础图型**：`mindmap`, `flowchart`, `sequenceDiagram`, `stateDiagram`, `classDiagram`, `erDiagram`。
+- **数据图型**：`pie`, `quadrantChart`, `xychart-beta`, `radar-beta`, `sankey-beta`, `treemap-beta`, `packet-beta`。
+- **计划图型**：`timeline`, `gantt`, `gitGraph`, `journey`, `kanban`。
+- **系统图型**：`block-beta`, `requirementDiagram`, `architecture-beta` 以及 C4 系列（`C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`）。
 
 绘制思维导图和树形流程图时，引擎按正文字号分栏排版，并记住分支的折叠状态。流程图支持最多 8 层嵌套 `subgraph`、跨子图边界连线以及 Mermaid v11 的 `@{ shape, label }` 节点形状语法。全部 22 类图型均支持 YAML Frontmatter（`title` 和 `config`）。遇到 `zenuml` 等暂未支持的图型时，界面直接显示源码。
 
@@ -135,7 +153,7 @@ Hortus 在桌面端提供内置终端、启动前文件夹快照、会话改动�
 
 macOS 按 `⌃\``、Linux 按 `Ctrl+J` 后，Hortus 会在当前文件夹根目录打开内置终端，自动注入 `HORTUS_VAULT` 环境变量，并将内置 `hortus` 命令加入 `PATH`。
 
-- 打开 **设置 → Agent** 后，应用无需执行外部程序即可扫描已安装的 CLI（`omp`、`codex`、`claude`、`gemini`、`opencode`、`aider`、`goose`），支持管理多套命名 `[[agent.profiles]]` 配置档或通过**自定义命令**弹窗临时启动。
+- 打开 **设置 → Agent** 后，应用无需执行外部程序即可扫描已安装的 CLI（`omp`, `codex`, `claude`, `gemini`, `opencode`, `aider`, `goose`），支持管理多套命名 `[[agent.profiles]]` 配置档或通过**自定义命令**弹窗临时启动。
 - 按 `⌃⌘L`（Linux 按 `Ctrl+Shift+L`）可发送当前笔记相对路径到终端，按 `⇧⌃⌘L`（Linux 按 `Ctrl+Shift+K`）可将选区经 bracketed paste 发送到终端，发送后不会自动按回车执行。
 
 ### 快照恢复
@@ -158,7 +176,7 @@ macOS 按 `⌃\``、Linux 按 `Ctrl+J` 后，Hortus 会在当前文件夹根目�
 
 macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 → Agent** 可直接软链至 `~/.local/bin/hortus`），Linux 桌面安装包同样内置同级 `hortus` 命令；GitHub Releases 中另提供各平台独立压缩包。
 
-`hortus` 命令行支持离线输出结构化 JSON，覆盖 `search`、`backlinks`、`links`、`tags`、`outline`、`orphans`、`broken-links`、`mermaid check`、`mermaid render` 和 `guide` 子命令。
+`hortus` 命令行支持离线输出结构化 JSON，覆盖 `search`, `backlinks`, `links`, `tags`, `outline`, `orphans`, `broken-links`, `mermaid check`, `mermaid render` 和 `guide` 子命令。
 
 ### MCP
 
@@ -175,14 +193,14 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 
 }
 ```
 
-`hortus mcp` 提供 9 个只读工具（`hortus_search`、`hortus_backlinks`、`hortus_links`、`hortus_tags`、`hortus_outline`、`hortus_orphans`、`hortus_broken_links`、`hortus_mermaid_check`、`hortus_guide`）以及 `hortus://guide` 资源，运行过程中不写盘、不联网。
+`hortus mcp` 提供 9 个只读工具（`hortus_search`, `hortus_backlinks`, `hortus_links`, `hortus_tags`, `hortus_outline`, `hortus_orphans`, `hortus_broken_links`, `hortus_mermaid_check`, `hortus_guide`）以及 `hortus://guide` 资源，运行过程中不写盘、不联网。
 
 ## 平台支持
 
 四端原生应用共用一套 Rust 内核与相同的 22 类 Mermaid 图型，均不依赖 WebView。
 
-- **macOS**：基于 AppKit 和 SwiftUI 提供多窗口工作区，支持工具标签停靠、跟随系统外观以及简体中文和英文界面。
-- **Linux**：基于 GTK4, libadwaita 和 VTE4 提供桌面工作区，支持标签停靠、Portal 文件对话框和 `fcitx5` 输入法。
+- **macOS**：基于 AppKit 和 SwiftUI，采用贴边半透明侧栏与单层液态玻璃顶栏，支持多窗口文件夹工作区、轻量单文件编辑、访达文件关联、工具标签停靠以及简体中文和英文界面。
+- **Linux**：基于 GTK4, libadwaita 和 VTE4，支持文件夹工作区、轻量单文件编辑、桌面文件关联、单实例路由、等宽字体选择器、Portal 文件对话框和 `fcitx5` 输入法。
 - **Android**：基于 Jetpack Compose 打开本地同步文件夹，支持阅读、编辑、内嵌卡片和知识图谱浏览，不申请 `INTERNET` 权限。
 - **iOS**：基于 SwiftUI, Core Text 和 Core Graphics 在 iPhone 和 iPad 上提供本地阅读、编辑、内嵌卡片、LaTeX 公式和 SVG 导出。
 

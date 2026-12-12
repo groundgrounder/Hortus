@@ -23,20 +23,20 @@
     })();
   </script>
   <title>Hortus: Native Markdown app</title>
-  <meta name="description" content="Hortus is an offline Markdown app for reading, editing, 22 Mermaid diagram types, and AI Agent terminal workflows on macOS, Linux, Android, and iOS. One Rust core, no WebView.">
+  <meta name="description" content="Hortus is an offline Markdown app for folder workspaces, single-file editing, 22 Mermaid diagram types, and AI Agent terminal workflows on macOS, Linux, Android, and iOS. One Rust core, no WebView.">
   <link rel="icon" type="image/svg+xml" href="assets/hortus-icon.svg">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Hortus">
   <meta property="og:title" content="Hortus: Native Markdown app">
-  <meta property="og:description" content="One Rust core, no WebView. Reading, in-place editing, 22 Mermaid diagram types, RaTeX math, built-in terminal, and folder snapshots on macOS, Linux, Android, and iOS.">
+  <meta property="og:description" content="One Rust core, no WebView. Folder workspaces, standalone single-file editing, 22 Mermaid diagram types, RaTeX math, built-in terminal, and folder snapshots on macOS, Linux, Android, and iOS.">
   <meta property="og:url" content="https://groundgrounder.github.io/Hortus/">
   <meta property="og:image" content="https://groundgrounder.github.io/Hortus/assets/og-preview.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Hortus: Native Markdown app">
-  <meta name="twitter:description" content="Offline Markdown app for reading, editing, 22 Mermaid diagram types, and AI Agent workflows on macOS, Linux, Android, and iOS. One Rust core, no WebView.">
+  <meta name="twitter:description" content="Offline Markdown app for folder workspaces, single-file editing, 22 Mermaid diagram types, and AI Agent workflows on macOS, Linux, Android, and iOS. One Rust core, no WebView.">
   <meta name="twitter:image" content="https://groundgrounder.github.io/Hortus/assets/og-preview.png">
 
   <link rel="stylesheet" href="styles.css">
@@ -94,7 +94,7 @@
         <div class="hero-copy">
           <p class="hero-badge" data-i18n="hero_badge">One Rust Core · No WebView · 4 Platforms</p>
           <h1 class="hero-title" id="main-heading" tabindex="-1" data-i18n="hero_title">Native offline Markdown app</h1>
-          <p class="hero-subtitle" data-i18n="hero_subtitle">One Rust core across macOS, Linux, Android, and iOS without a WebView, combining reading, editing, 22 Mermaid diagram types, a built-in terminal, and folder snapshots.</p>
+          <p class="hero-subtitle" data-i18n="hero_subtitle">One Rust core across macOS, Linux, Android, and iOS without a WebView, combining folder workspaces, standalone single-file editing, 22 Mermaid diagram types, a built-in terminal, and folder snapshots.</p>
           <div class="hero-actions">
             <a class="btn btn-primary" id="hero-download-btn" href="#download" data-i18n="hero_cta_download">Download Hortus</a>
             <a class="btn btn-secondary" href="https://github.com/groundgrounder/Hortus" target="_blank" rel="noopener noreferrer" data-i18n="hero_cta_github">View on GitHub</a>
@@ -107,20 +107,26 @@
             <div class="segmented-tabs" role="tablist" aria-label="Workspace views" data-i18n-aria="hero_tabs_aria" data-tabs="hero">
               <button type="button" role="tab" id="tab-hero-reading" aria-selected="true" data-i18n="hero_tab_reading">Reading (macOS)</button>
               <button type="button" role="tab" id="tab-hero-editing" aria-selected="false" tabindex="-1" data-i18n="hero_tab_editing">Editing (macOS)</button>
+              <button type="button" role="tab" id="tab-hero-standalone" aria-selected="false" tabindex="-1" data-i18n="hero_tab_standalone">Single file (macOS)</button>
               <button type="button" role="tab" id="tab-hero-linux" aria-selected="false" tabindex="-1" data-i18n="hero_tab_linux">Linux (GTK4)</button>
             </div>
-            <p class="showcase-hint" data-i18n="hero_hint">Double-click any block or press ⌘E / Ctrl+E to edit in place.</p>
+            <p class="showcase-hint" data-i18n="hero_hint">Open a folder workspace or launch any single file directly from the system.</p>
           </div>
 
           <div class="product-frame">
             <div class="panel-slot" role="tabpanel" id="panel-hero-reading" aria-labelledby="tab-hero-reading">
-              <img class="theme-light-only" src="assets/workspace-reading-light.webp" alt="Hortus macOS reading view in light appearance showing callouts, an aligned table, a code block, LaTeX math, and companion files in the folder tree" width="1600" height="1018" fetchpriority="high" data-i18n-alt="alt_hero_reading_light">
-              <img class="theme-dark-only" src="assets/workspace-reading-dark.webp" alt="Hortus macOS reading view in dark appearance showing callouts, an aligned table, a code block, LaTeX math, and companion files in the folder tree" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_reading_dark">
+              <img class="theme-light-only" src="assets/workspace-reading-light.webp" alt="Hortus macOS reading view in light appearance with edge-to-edge translucent sidebars, single-layer Liquid Glass top bar, callouts, an aligned table, a code block, and LaTeX math" width="1600" height="1018" fetchpriority="high" data-i18n-alt="alt_hero_reading_light">
+              <img class="theme-dark-only" src="assets/workspace-reading-dark.webp" alt="Hortus macOS reading view in dark appearance with edge-to-edge translucent sidebars, single-layer Liquid Glass top bar, callouts, an aligned table, a code block, and LaTeX math" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_reading_dark">
             </div>
 
             <div class="panel-slot" role="tabpanel" id="panel-hero-editing" aria-labelledby="tab-hero-editing" hidden>
               <img class="theme-light-only" src="assets/workspace-editing-light.webp" alt="Hortus macOS Live Preview editing in light appearance with Markdown source expanded at the cursor while callouts, tables, and code blocks render in place" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_editing_light">
               <img class="theme-dark-only" src="assets/workspace-editing-dark.webp" alt="Hortus macOS Live Preview editing in dark appearance with Markdown source expanded at the cursor while callouts, tables, and code blocks render in place" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_editing_dark">
+            </div>
+
+            <div class="panel-slot" role="tabpanel" id="panel-hero-standalone" aria-labelledby="tab-hero-standalone" hidden>
+              <img class="theme-light-only" src="assets/workspace-standalone-light.webp" alt="Hortus macOS standalone single-file editing window in light appearance without sidebars or tab bar, showing Live Preview and a native Mermaid flowchart" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_standalone_light">
+              <img class="theme-dark-only" src="assets/workspace-standalone-dark.webp" alt="Hortus macOS standalone single-file editing window in dark appearance without sidebars or tab bar, showing Live Preview and a native Mermaid flowchart" width="1600" height="1018" fetchpriority="low" decoding="async" data-i18n-alt="alt_hero_standalone_dark">
             </div>
 
             <div class="panel-slot" role="tabpanel" id="panel-hero-linux" aria-labelledby="tab-hero-linux" hidden>
@@ -154,8 +160,8 @@
             <div class="pillar-icon" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
             </div>
-            <h3 data-i18n="pillar2_title">Companion plain-text files</h3>
-            <p data-i18n="pillar2_body">Open plain Markdown folders or existing Obsidian folders directly (ignoring .obsidian) while settings live in ~/.config/hortus. Desktop apps also edit companion .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files. On macOS and Linux, you can also open a single file directly for editing in its own window.</p>
+            <h3 data-i18n="pillar2_title">Single-file mode</h3>
+            <p data-i18n="pillar2_body">Open Markdown folders, existing Obsidian folders (ignoring .obsidian), or individual files directly from Finder or Linux file managers. Desktop apps also edit .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files.</p>
           </article>
 
           <article class="pillar-card">
@@ -186,6 +192,11 @@
               </tr>
             </thead>
             <tbody>
+              <tr>
+                <th scope="row" data-i18n="cmp_row0_k">Opening model</th>
+                <td data-i18n="cmp_row0_a">Usually requires opening a folder workspace first</td>
+                <td data-i18n="cmp_row0_b">Folder Mode and single-file editing coexist: open a folder for the full workspace, or open individual files directly from the system</td>
+              </tr>
               <tr>
                 <th scope="row" data-i18n="cmp_row1_k">Editing model</th>
                 <td data-i18n="cmp_row1_a">Plain editor or browser preview</td>
