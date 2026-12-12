@@ -3,15 +3,14 @@
 
 use crate::c4::{C4Boundary, C4Diagram, C4Element, C4ElementKind, C4RelDirection};
 use crate::chart_layout::{
-    VectorIcon, balanced_rows, bounding_rect, count_overlaps, fit_text, make_hit_region,
-    primitives_overflow_x, push_centered_multiline, push_centered_runs, push_clamped_edge_label,
-    push_runs, push_vector_icon, record_text_boxes, unique_hit_id, wrap_multiline,
+    CardEdge, VectorIcon, balanced_rows, bounding_rect, count_overlaps, fit_text, make_hit_region,
+    primitives_overflow_x, push_centered_multiline, push_centered_runs, push_runs,
+    push_vector_icon, record_text_boxes, route_card_edges, unique_hit_id, wrap_multiline,
 };
+use crate::graph_router::engine::{PortRule, RouteNode};
 use crate::shape::outline as shape_outline;
 use crate::text::{Style, TextLayout, translate};
-use crate::theme::{
-    Accent, CARD_STROKE_WIDTH, CONTAINER_STROKE_WIDTH, DiagramTheme, EDGE_CORNER_RADIUS, EDGE_WIDTH,
-};
+use crate::theme::{Accent, CARD_STROKE_WIDTH, CONTAINER_STROKE_WIDTH, DiagramTheme};
 use crate::{
     EdgeLine, FontMetrics, HitRegion, LayoutError, LayoutOptions, Marker, Metrics, Point,
     Primitive, Rect, Scene, Shape,
@@ -48,7 +47,6 @@ struct MeasuredC4Card {
 
 struct MeasuredC4Boundary {
     rows: Vec<MeasuredC4Row>,
-    col_gap: f64,
     row_gap: f64,
     pad: f64,
 }
@@ -63,6 +61,8 @@ struct MeasuredC4Unit {
 struct MeasuredC4Row {
     units: Vec<MeasuredC4Unit>,
     col_w: f64,
+    /// 本行实际列距（同行带标签关系会撑开列距）。
+    gap: f64,
     height: f64,
 }
 
@@ -137,7 +137,6 @@ pub fn layout_c4(
     let mut placed_texts: Vec<Rect> = Vec::new();
     let mut used_ids: HashSet<String> = HashSet::new();
     let mut alias_rects: HashMap<String, Rect> = HashMap::new();
-    let mut card_obstacles: Vec<Rect> = Vec::new();
     let mut min_font_px = f64::INFINITY;
     let mut y = side;
 
@@ -167,9 +166,20 @@ pub fn layout_c4(
         y += h + 16.0;
     }
 
-    let col_gap = if inner_w < 260.0 { 10.0 } else { 18.0 };
+    // 有关系时列间与行间保留布线走廊：关系越多，行间泳道越多。
+    let col_gap = if inner_w < 260.0 {
+        10.0
+    } else if has_rels && inner_w >= 400.0 {
+        28.0
+    } else {
+        18.0
+    };
     let row_gap = if has_rels {
-        if width < 320.0 { 36.0 } else { 52.0 }
+        if width < 320.0 {
+            36.0
+        } else {
+            (52.0 + 4.0 * diagram.relations.len().saturating_sub(4) as f64).min(84.0)
+        }
     } else {
         18.0
     };
@@ -201,17 +211,16 @@ pub fn layout_c4(
         placed_texts: &mut placed_texts,
         used_ids: &mut used_ids,
         alias_rects: &mut alias_rects,
-        card_obstacles: &mut card_obstacles,
         min_font_px: &mut min_font_px,
     };
 
     let total_rows = all_rows.len();
     for (row_idx, row) in all_rows.into_iter().enumerate() {
         let count = row.units.len();
-        let total_w = row.col_w * count as f64 + col_gap * count.saturating_sub(1) as f64;
+        let total_w = row.col_w * count as f64 + row.gap * count.saturating_sub(1) as f64;
         let start_x = content_x + ((inner_w - total_w) / 2.0).max(0.0);
         for (i, mu) in row.units.into_iter().enumerate() {
-            let ux = start_x + i as f64 * (row.col_w + col_gap);
+            let ux = start_x + i as f64 * (row.col_w + row.gap);
             let rect = Rect {
                 x: ux,
                 y,
@@ -231,10 +240,8 @@ pub fn layout_c4(
     render_c4_relations(
         diagram,
         &alias_rects,
-        &card_obstacles,
         width,
         height,
-        side,
         theme,
         fonts,
         &mut primitives,
@@ -272,6 +279,47 @@ pub fn layout_c4(
     })
 }
 
+/// 两端落在同一行内的带标签关系所需的列距：胶囊宽度加两端箭头与短段余量。
+fn relation_label_gap(
+    units: &[C4Unit],
+    counts: &[usize],
+    diagram: &C4Diagram,
+    fonts: &mut dyn FontMetrics,
+) -> f64 {
+    let mut row_of: HashMap<&str, usize> = HashMap::new();
+    let mut cursor = 0;
+    for (row_idx, &count) in counts.iter().enumerate() {
+        for unit in &units[cursor..cursor + count] {
+            if let C4Unit::Element(index) = unit {
+                row_of.insert(diagram.elements[*index].alias.as_str(), row_idx);
+            }
+        }
+        cursor += count;
+    }
+    diagram
+        .relations
+        .iter()
+        .filter(|rel| {
+            matches!(
+                (row_of.get(rel.from.as_str()), row_of.get(rel.to.as_str())),
+                (Some(a), Some(b)) if a == b
+            )
+        })
+        .map(|rel| {
+            let text = match (&rel.label[..], &rel.tech) {
+                ("", Some(t)) => format!("[{t}]"),
+                (l, Some(t)) => format!("{l} [{t}]"),
+                (l, None) => l.to_owned(),
+            };
+            if text.trim().is_empty() {
+                0.0
+            } else {
+                fonts.measure(text.trim(), 10.6, 500).width + 12.0 + 36.0
+            }
+        })
+        .fold(0.0, f64::max)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn measure_c4_rows(
     units: &[C4Unit],
@@ -306,6 +354,17 @@ fn measure_c4_rows(
         max_cols.min(3)
     };
     let counts = balanced_rows(units.len(), max_cols);
+    let used_cols = counts.iter().copied().max().unwrap_or(1);
+    // 同一行内存在带标签关系时，在不减少实际列数且不压窄卡片的前提下撑开列距。
+    let label_gap = relation_label_gap(units, &counts, diagram, fonts).min(148.0);
+    let col_gap = if used_cols >= 2
+        && label_gap > col_gap
+        && (used_cols as f64) * min_unit_w + (used_cols - 1) as f64 * label_gap <= avail_w + 0.01
+    {
+        label_gap
+    } else {
+        col_gap
+    };
     let mut rows = Vec::new();
     let mut cursor = 0;
 
@@ -334,6 +393,7 @@ fn measure_c4_rows(
         rows.push(MeasuredC4Row {
             units: measured,
             col_w,
+            gap: col_gap,
             height: row_h,
         });
         cursor += count;
@@ -357,7 +417,14 @@ fn measure_c4_unit(
             let b = &diagram.boundaries[*idx];
             let pad = if width < 200.0 { 10.0 } else { 14.0 };
             let inner_w = (width - pad * 2.0).max(44.0);
-            let col_gap = if inner_w < 220.0 { 10.0 } else { 18.0 };
+            let has_rels = !diagram.relations.is_empty();
+            let col_gap = if inner_w < 220.0 {
+                10.0
+            } else if has_rels && inner_w >= 400.0 {
+                28.0
+            } else {
+                18.0
+            };
             let row_gap = if inner_w < 220.0 { 18.0 } else { 46.0 };
             let bottom_chan = if !diagram.relations.is_empty() && inner_w >= 260.0 {
                 44.0
@@ -390,12 +457,7 @@ fn measure_c4_unit(
                 unit: unit.clone(),
                 height: total_h,
                 card: None,
-                boundary: Some(MeasuredC4Boundary {
-                    rows,
-                    col_gap,
-                    row_gap,
-                    pad,
-                }),
+                boundary: Some(MeasuredC4Boundary { rows, row_gap, pad }),
             }
         }
         C4Unit::Element(idx) => {
@@ -495,7 +557,6 @@ struct C4RenderCtx<'a> {
     placed_texts: &'a mut Vec<Rect>,
     used_ids: &'a mut HashSet<String>,
     alias_rects: &'a mut HashMap<String, Rect>,
-    card_obstacles: &'a mut Vec<Rect>,
     min_font_px: &'a mut f64,
 }
 
@@ -634,10 +695,10 @@ fn render_c4_boundary(
     let total_rows = layout.rows.len();
     for (row_idx, row) in layout.rows.into_iter().enumerate() {
         let count = row.units.len();
-        let total_w = row.col_w * count as f64 + layout.col_gap * count.saturating_sub(1) as f64;
+        let total_w = row.col_w * count as f64 + row.gap * count.saturating_sub(1) as f64;
         let start_x = rect.x + layout.pad + ((inner_w - total_w) / 2.0).max(0.0);
         for (i, child) in row.units.into_iter().enumerate() {
-            let ux = start_x + i as f64 * (row.col_w + layout.col_gap);
+            let ux = start_x + i as f64 * (row.col_w + row.gap);
             let child_rect = Rect {
                 x: ux,
                 y: cy,
@@ -848,316 +909,95 @@ fn render_c4_element(
         el.source_range.clone(),
     ));
     ctx.alias_rects.insert(el.alias.clone(), rect);
-    ctx.card_obstacles.push(rect);
 }
 
+/// C4 关系统一交给共享正交布线引擎：边界作为容器（只对端点祖先开放），元素卡片
+/// 作为硬障碍，边界标题等文字作为软障碍。
 #[allow(clippy::too_many_arguments)]
 fn render_c4_relations(
     diagram: &C4Diagram,
     alias_rects: &HashMap<String, Rect>,
-    obstacles: &[Rect],
     canvas_w: f64,
     canvas_h: f64,
-    side: f64,
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
     primitives: &mut Vec<Primitive>,
     placed_texts: &mut Vec<Rect>,
     min_font_px: &mut f64,
 ) {
-    let pad = (side * 0.45).max(4.0);
-    let mut out_counts: HashMap<&str, usize> = HashMap::new();
-    let mut in_counts: HashMap<&str, usize> = HashMap::new();
-    for rel in &diagram.relations {
-        *out_counts.entry(rel.from.as_str()).or_insert(0) += 1;
-        *in_counts.entry(rel.to.as_str()).or_insert(0) += 1;
-    }
-    let mut out_seen: HashMap<&str, usize> = HashMap::new();
-    let mut in_seen: HashMap<&str, usize> = HashMap::new();
-    let mut pending_labels: Vec<(usize, String, Point)> = Vec::new();
-
-    for (edge_idx, rel) in diagram.relations.iter().enumerate() {
-        let (Some(&r1), Some(&r2)) = (
-            alias_rects.get(rel.from.as_str()),
-            alias_rects.get(rel.to.as_str()),
-        ) else {
+    let boundaries: HashSet<&str> = diagram
+        .boundaries
+        .iter()
+        .map(|b| b.alias.as_str())
+        .collect();
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut nodes: Vec<RouteNode> = Vec::new();
+    // 元素与边界按源码顺序登记，保证路由输入确定。
+    for alias in diagram
+        .elements
+        .iter()
+        .map(|el| el.alias.as_str())
+        .chain(diagram.boundaries.iter().map(|b| b.alias.as_str()))
+    {
+        if index.contains_key(alias) {
             continue;
-        };
-
-        let oi = *out_seen.entry(rel.from.as_str()).or_insert(0);
-        *out_seen.get_mut(rel.from.as_str()).unwrap() += 1;
-        let oc = out_counts[rel.from.as_str()].max(1);
-
-        let ii = *in_seen.entry(rel.to.as_str()).or_insert(0);
-        *in_seen.get_mut(rel.to.as_str()).unwrap() += 1;
-        let ic = in_counts[rel.to.as_str()].max(1);
-
-        let port_x = |r: Rect, idx: usize, total: usize| {
-            let frac = (idx as f64 + 1.0) / (total as f64 + 1.0);
-            r.x + r.width * (0.18 + 0.64 * frac)
-        };
-        let stagger = ((edge_idx % 3) as f64 - 1.0) * 6.0;
-
-        let pill_text = match (&rel.label[..], &rel.tech) {
-            ("", Some(t)) => format!("[{t}]"),
-            (l, Some(t)) => format!("{l} [{t}]"),
-            (l, None) => l.to_owned(),
-        };
-
-        let vertical_blocked = |a: Rect, b: Rect| -> bool {
-            let y_lo = (a.y + a.height).min(b.y + b.height) + 4.0;
-            let y_hi = a.y.max(b.y) - 4.0;
-            if y_hi <= y_lo {
-                return false;
-            }
-            let x_lo = a.x.min(b.x);
-            let x_hi = (a.x + a.width).max(b.x + b.width);
-            obstacles.iter().any(|o| {
-                *o != a
-                    && *o != b
-                    && o.y < y_hi
-                    && o.y + o.height > y_lo
-                    && o.x < x_hi
-                    && o.x + o.width > x_lo
-            })
-        };
-
-        let (points, anchor) = if (r1.y + r1.height + 6.0 < r2.y || r2.y + r2.height + 6.0 < r1.y)
-            && vertical_blocked(r1, r2)
-            && canvas_w >= 360.0
-        {
-            // 跨中间卡片的纵向连线：借外侧通道绕行，绝不穿卡
-            let x1 = port_x(r1, oi, oc);
-            let x2 = port_x(r2, ii, ic);
-            let go_right = (x1 + x2) / 2.0 >= canvas_w / 2.0;
-            let gutter_x = if go_right {
-                canvas_w - pad - 4.0
-            } else {
-                pad + 4.0
-            };
-            let going_down = r1.y < r2.y;
-            let (p1, c1_y, c2_y, p2) = if going_down {
-                (
-                    Point {
-                        x: x1,
-                        y: r1.y + r1.height,
-                    },
-                    r1.y + r1.height + 14.0,
-                    r2.y - 14.0,
-                    Point { x: x2, y: r2.y },
-                )
-            } else {
-                (
-                    Point { x: x1, y: r1.y },
-                    r1.y - 18.0,
-                    r2.y + r2.height + 18.0,
-                    Point {
-                        x: x2,
-                        y: r2.y + r2.height,
-                    },
-                )
-            };
-            let pts = vec![
-                p1,
-                Point { x: p1.x, y: c1_y },
-                Point {
-                    x: gutter_x,
-                    y: c1_y,
+        }
+        if let Some(&rect) = alias_rects.get(alias) {
+            index.insert(alias, nodes.len());
+            nodes.push(RouteNode {
+                rect,
+                shape: Shape::Rounded,
+                container: boundaries.contains(alias),
+                header: if boundaries.contains(alias) {
+                    BOUNDARY_HEADER_H
+                } else {
+                    0.0
                 },
-                Point {
-                    x: gutter_x,
-                    y: c2_y,
-                },
-                Point { x: p2.x, y: c2_y },
-                p2,
-            ];
-            (
-                pts,
-                Point {
-                    x: (p1.x + gutter_x) / 2.0,
-                    y: c1_y,
-                },
-            )
-        } else if r1.y + r1.height + 6.0 < r2.y {
-            let mut x2 = port_x(r2, ii, ic);
-            // 避免垂直落线穿过边界左上角标头文字
-            let band = Rect {
-                x: r2.x,
-                y: r2.y - 36.0,
-                width: r2.width,
-                height: 34.0,
-            };
-            let max_text_right = placed_texts
-                .iter()
-                .filter(|t| t.intersects(band))
-                .map(|t| t.x + t.width)
-                .fold(f64::NEG_INFINITY, f64::max);
-            if max_text_right.is_finite() && x2 <= max_text_right + 8.0 {
-                x2 = (max_text_right + 10.0).min(r2.x + r2.width - 10.0);
-            }
-            let p1 = Point {
-                x: port_x(r1, oi, oc),
-                y: r1.y + r1.height,
-            };
-            let p2 = Point { x: x2, y: r2.y };
-            let mid_y =
-                ((p1.y + p2.y) / 2.0 + stagger).clamp(p1.y + 10.0, (p2.y - 26.0).max(p1.y + 10.0));
-            let pts = if (p1.x - p2.x).abs() < 1.5 {
-                vec![p1, p2]
-            } else {
-                vec![
-                    p1,
-                    Point { x: p1.x, y: mid_y },
-                    Point { x: p2.x, y: mid_y },
-                    p2,
-                ]
-            };
-            (
-                pts,
-                Point {
-                    x: (p1.x + p2.x) / 2.0,
-                    y: mid_y,
-                },
-            )
-        } else if r2.y + r2.height + 6.0 < r1.y {
-            let p1 = Point {
-                x: port_x(r1, oi, oc),
-                y: r1.y,
-            };
-            let p2 = Point {
-                x: port_x(r2, ii, ic),
-                y: r2.y + r2.height,
-            };
-            let mid_y =
-                ((p1.y + p2.y) / 2.0 + stagger).clamp(p2.y + 10.0, (p1.y - 10.0).max(p2.y + 10.0));
-            let pts = if (p1.x - p2.x).abs() < 1.5 {
-                vec![p1, p2]
-            } else {
-                vec![
-                    p1,
-                    Point { x: p1.x, y: mid_y },
-                    Point { x: p2.x, y: mid_y },
-                    p2,
-                ]
-            };
-            (
-                pts,
-                Point {
-                    x: (p1.x + p2.x) / 2.0,
-                    y: mid_y,
-                },
-            )
-        } else if !pill_text.is_empty() && canvas_w >= 320.0 {
-            // 同行带标签关系：经卡片底部清晰通道连接，使胶囊标签完全落在空白区而不压盖卡片正文
-            let x1 = port_x(r1, oi, oc);
-            let x2 = port_x(r2, ii, ic);
-            let y1 = r1.y + r1.height;
-            let y2 = r2.y + r2.height;
-            let chan_y = (y1.max(y2) + 18.0 + (edge_idx % 2) as f64 * 16.0).min(canvas_h - pad);
-            let pts = vec![
-                Point { x: x1, y: y1 },
-                Point { x: x1, y: chan_y },
-                Point { x: x2, y: chan_y },
-                Point { x: x2, y: y2 },
-            ];
-            (
-                pts,
-                Point {
-                    x: (x1 + x2) / 2.0,
-                    y: chan_y,
-                },
-            )
-        } else if r1.x + r1.width + 4.0 < r2.x {
-            let y1 = r1.y + r1.height * 0.5 + stagger * 0.6;
-            let y2 = r2.y + r2.height * 0.5 + stagger * 0.6;
-            let p1 = Point {
-                x: r1.x + r1.width,
-                y: y1,
-            };
-            let p2 = Point { x: r2.x, y: y2 };
-            let mid_x = (p1.x + p2.x) / 2.0;
-            let pts = if (y1 - y2).abs() < 1.5 {
-                vec![p1, p2]
-            } else {
-                vec![p1, Point { x: mid_x, y: y1 }, Point { x: mid_x, y: y2 }, p2]
-            };
-            (
-                pts,
-                Point {
-                    x: mid_x,
-                    y: (y1 + y2) / 2.0 - 12.0,
-                },
-            )
-        } else {
-            let y1 = r1.y + r1.height * 0.5 + stagger * 0.6;
-            let y2 = r2.y + r2.height * 0.5 + stagger * 0.6;
-            let p1 = Point { x: r1.x, y: y1 };
-            let p2 = Point {
-                x: r2.x + r2.width,
-                y: y2,
-            };
-            let mid_x = (p1.x + p2.x) / 2.0;
-            let pts = if (y1 - y2).abs() < 1.5 {
-                vec![p1, p2]
-            } else {
-                vec![p1, Point { x: mid_x, y: y1 }, Point { x: mid_x, y: y2 }, p2]
-            };
-            (
-                pts,
-                Point {
-                    x: mid_x,
-                    y: (y1 + y2) / 2.0 - 12.0,
-                },
-            )
-        };
-
-        let clamped: Vec<Point> = points
-            .into_iter()
-            .map(|pt| Point {
-                x: pt.x.clamp(pad, (canvas_w - pad).max(pad)),
-                y: pt.y.clamp(pad, (canvas_h - pad).max(pad)),
-            })
-            .collect();
-
-        let (start_m, end_m) = match rel.direction {
-            C4RelDirection::Bi => (Marker::Arrow, Marker::Arrow),
-            C4RelDirection::Back => (Marker::Arrow, Marker::None),
-            _ => (Marker::None, Marker::Arrow),
-        };
-
-        primitives.push(Primitive::GraphPath {
-            edge_id: edge_idx,
-            corner_radius: EDGE_CORNER_RADIUS,
-            points: clamped,
-            source_range: rel.source_range.clone(),
-            label_range: (!rel.label.is_empty() || rel.tech.is_some())
-                .then(|| rel.source_range.clone()),
-            line: EdgeLine::Solid,
-            start: start_m,
-            end: end_m,
-            color: theme.edge,
-            width: EDGE_WIDTH,
-        });
-
-        if !pill_text.is_empty() {
-            pending_labels.push((edge_idx, pill_text, anchor));
+            });
         }
     }
-
-    for (edge_idx, pill_text, anchor) in pending_labels {
-        push_clamped_edge_label(
-            primitives,
-            placed_texts,
-            obstacles,
-            edge_idx,
-            &pill_text,
-            anchor,
-            canvas_w,
-            canvas_h,
-            pad,
-            theme,
-            fonts,
-            min_font_px,
-        );
-    }
+    let edges: Vec<CardEdge> = diagram
+        .relations
+        .iter()
+        .enumerate()
+        .filter_map(|(edge_idx, rel)| {
+            let from = *index.get(rel.from.as_str())?;
+            let to = *index.get(rel.to.as_str())?;
+            let pill_text = match (&rel.label[..], &rel.tech) {
+                ("", Some(t)) => format!("[{t}]"),
+                (l, Some(t)) => format!("{l} [{t}]"),
+                (l, None) => l.to_owned(),
+            };
+            let (start, end) = match rel.direction {
+                C4RelDirection::Bi => (Marker::Arrow, Marker::Arrow),
+                C4RelDirection::Back => (Marker::Arrow, Marker::None),
+                _ => (Marker::None, Marker::Arrow),
+            };
+            Some(CardEdge {
+                id: edge_idx,
+                from,
+                to,
+                from_port: PortRule::Auto,
+                to_port: PortRule::Auto,
+                label: (!pill_text.is_empty()).then_some(pill_text),
+                source_range: rel.source_range.clone(),
+                label_range: (!rel.label.is_empty() || rel.tech.is_some())
+                    .then(|| rel.source_range.clone()),
+                line: EdgeLine::Solid,
+                start,
+                end,
+            })
+        })
+        .collect();
+    route_card_edges(
+        primitives,
+        placed_texts,
+        &nodes,
+        &edges,
+        (canvas_w, canvas_h),
+        16.0,
+        theme,
+        fonts,
+        min_font_px,
+    );
 }

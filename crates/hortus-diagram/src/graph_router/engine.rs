@@ -1,30 +1,23 @@
-//! 几何级共享正交布线引擎。
+//! 统一几何级共享正交布线引擎。
 //!
-//! 输入与具体图型解耦：画布、节点矩形（卡片或容器）、软障碍、已有连线、边与端口
-//! 约束。容器只对两端点的祖先（几何包含端点）与端点自身开放，其余容器与全部卡片
-//! 都是硬障碍。走廊按经过边数生成平行泳道，A* 代价为长度 + 转折 + 软障碍 +
-//! 交叉/叠线惩罚；有界的拆线重布只针对仍有冲突的边。标签由共享放置器按真实
-//! 折线放置。
+//! 全部 8 类带节点连线的 Mermaid 图型（`flowchart` 含跨容器边、`stateDiagram`、
+//! `classDiagram`、`erDiagram`、`C4`、`architecture`、`block`、`requirementDiagram`）
+//! 均通过本模块的 `route_geometric` 入口完成正交路由与边标签放置。
 
-use super::label::{LabelQuery, place_label_relaxed};
+use super::grid::{DETOUR_SLACK, Grid, HARD, Owner, SOFT, Scratch, Search, contains};
+use super::label::{
+    LabelQuery, label_fits, label_still_clear, place_label_clean, place_label_relaxed,
+    reserve_label,
+};
 use super::simplify;
-use crate::geometry::segment_intersects;
 use crate::{Point, Rect, Shape};
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BTreeMap;
 
-const TURN: f64 = 24.0;
-const SOFT: f64 = 300.0;
-const CROSS: f64 = 900.0;
-const OVERLAP: f64 = 20_000.0;
-const HARD: f64 = 200_000.0;
 /// 非首选端口组合的固定代价，避免为局部小阻塞轻易换侧。
 const ALTERNATE_SIDE: f64 = 60.0;
-/// 单次 A* 的最大出堆次数；超出视为无路，转入回退。
-const MAX_POPS: usize = 250_000;
-/// 网格单元上限；超过时只保留走廊中线。
-const MAX_CELLS: usize = 240_000;
-/// 拆线重布的轮数与每轮边数上限。
+/// 带标签边的候选路由找不到可放标签的直线段时的代价。
+const LABEL_MISS: f64 = 60_000.0;
+/// 拆线重布的轮数与每轮最多处理的冲突边数上限。
 const REROUTE_ROUNDS: usize = 2;
 const REROUTE_EDGES: usize = 8;
 
@@ -37,12 +30,30 @@ pub(crate) enum PortSide {
 }
 
 impl PortSide {
-    fn vertical(self) -> bool {
+    pub fn from_axis(vertical: bool, positive: bool) -> Self {
+        match (vertical, positive) {
+            (true, false) => Self::Top,
+            (true, true) => Self::Bottom,
+            (false, false) => Self::Left,
+            (false, true) => Self::Right,
+        }
+    }
+
+    pub fn vertical(self) -> bool {
         matches!(self, Self::Top | Self::Bottom)
     }
 
-    fn positive(self) -> bool {
+    pub fn positive(self) -> bool {
         matches!(self, Self::Bottom | Self::Right)
+    }
+
+    fn opposite(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
     }
 
     fn index(self) -> usize {
@@ -55,38 +66,111 @@ impl PortSide {
     }
 }
 
-/// 端口约束分层：`Fixed` 为源码声明的硬端口；`Auto` 按相对位置推荐出入口，
-/// 被阻塞时只尝试面向对端的相邻侧，不做 180° 反向绕行。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// 端口约束分层：
+/// - `Fixed` / `FixedAt`：硬端口约束（`architecture` 源码 `L/R/T/B` 与 LR 容器 band 方向）；
+/// - `Preferred` / `PreferredAt`：软端口偏好，被阻塞时优先尝试面向对端的相邻侧；
+/// - `Auto`：按两端几何相对位置自动推荐出入口，不做 180° 反向绕行。
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum PortRule {
     Fixed(PortSide),
+    FixedAt {
+        side: PortSide,
+        point: Point,
+        stub: Point,
+    },
+    Preferred(PortSide),
+    PreferredAt {
+        side: PortSide,
+        point: Point,
+        stub: Point,
+    },
     Auto,
+}
+
+impl PortRule {
+    fn fixed_side(self) -> Option<PortSide> {
+        match self {
+            Self::Fixed(side) | Self::FixedAt { side, .. } => Some(side),
+            _ => None,
+        }
+    }
+
+    fn preferred_side(self) -> Option<PortSide> {
+        match self {
+            Self::Fixed(side)
+            | Self::FixedAt { side, .. }
+            | Self::Preferred(side)
+            | Self::PreferredAt { side, .. } => Some(side),
+            Self::Auto => None,
+        }
+    }
+
+    fn explicit_port(self) -> Option<Port> {
+        match self {
+            Self::FixedAt { side, point, stub } | Self::PreferredAt { side, point, stub } => {
+                Some(Port { side, point, stub })
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RouteNode {
     pub rect: Rect,
     pub shape: Shape,
-    /// 容器只对祖先/端点边开放，对其余边为硬障碍。
+    /// 容器只对两端点的祖先开放，对其余边为硬障碍。
     pub container: bool,
+    /// 容器顶部标题栏高度；标题栏作为软障碍，标签不得压盖。
+    pub header: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RouteEdge {
     pub from: usize,
     pub to: usize,
     pub from_port: PortRule,
     pub to_port: PortRule,
+    /// 允许无标签同源/同汇边共享干线（流程图非独立端口模式使用）。
+    pub allow_trunk: bool,
     /// 标签文字宽度与胶囊高度。
     pub label: Option<(f64, f64)>,
+    /// 跨行带边的纵向安全范围；越出范围时施加高额越界代价，杜绝翻越首带顶缘。
+    pub y_bounds: Option<(f64, f64)>,
+    /// 预路由种子（如 `previous` 保位、分支平面嵌入、平行边通道或侧边自环）。
+    pub seed: Option<Vec<Point>>,
+    /// 预路由种子已绑定的标签矩形（如侧边自环标签）。
+    pub seed_label: Option<Rect>,
+}
+
+impl RouteEdge {
+    pub fn simple(
+        from: usize,
+        to: usize,
+        from_port: PortRule,
+        to_port: PortRule,
+        label: Option<(f64, f64)>,
+    ) -> Self {
+        Self {
+            from,
+            to,
+            from_port,
+            to_port,
+            allow_trunk: false,
+            label,
+            y_bounds: None,
+            seed: None,
+            seed_label: None,
+        }
+    }
 }
 
 pub(crate) struct GeometricRequest<'a> {
     pub canvas: (f64, f64),
     pub nodes: &'a [RouteNode],
-    /// 标题栏等软障碍：可穿越但计入代价，标签不可压盖。
+    /// 标题栏、便签等软障碍：可穿越但计入代价，标签不可压盖。
     pub soft: &'a [Rect],
-    /// 已绘制的连线，视为不可共用的通道。
+    /// 已绘制的连线，视为不可共用的外部通道。
     pub existing_paths: &'a [Vec<Point>],
     pub existing_labels: &'a [Rect],
     pub edges: &'a [RouteEdge],
@@ -94,6 +178,8 @@ pub(crate) struct GeometricRequest<'a> {
     pub port_gap: f64,
     /// 标签胶囊按优先级尝试的水平内边距。
     pub label_pads: &'a [f64],
+    /// 额外水平走廊泳道 Y 坐标（如横向流程多带折行的带间走廊）。
+    pub extra_ys: &'a [f64],
 }
 
 pub(crate) struct GeometricRoutes {
@@ -102,27 +188,63 @@ pub(crate) struct GeometricRoutes {
 }
 
 #[derive(Clone, Copy)]
-struct Metrics {
-    margin: f64,
-    stub: f64,
-    gap: f64,
-    lane: f64,
+pub(super) struct Metrics {
+    pub margin: f64,
+    pub stub: f64,
+    pub gap: f64,
+    pub lane: f64,
 }
 
 #[derive(Clone, Copy)]
-struct Port {
-    side: PortSide,
-    point: Point,
-    stub: Point,
+pub(super) struct Port {
+    pub side: PortSide,
+    pub point: Point,
+    pub stub: Point,
+}
+
+#[derive(Clone, Default)]
+struct Routed {
+    points: Vec<Point>,
+    cells: Vec<usize>,
+    penalty: f64,
+    label_miss: bool,
+    seeded: bool,
+}
+
+impl Routed {
+    fn extra(&self) -> f64 {
+        if self.label_miss { LABEL_MISS } else { 0.0 }
+    }
+}
+
+struct Context<'a> {
+    request: &'a GeometricRequest<'a>,
+    ports: &'a [Vec<(Port, Port)>],
+    label_obstacles: &'a [Rect],
 }
 
 pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes {
+    let mut soft: Vec<Rect> = request.soft.to_vec();
+    soft.extend(
+        request
+            .nodes
+            .iter()
+            .filter(|node| node.container && node.header > 0.0)
+            .map(|node| Rect {
+                height: node.header.min(node.rect.height),
+                ..node.rect
+            }),
+    );
+    let request = &GeometricRequest {
+        soft: &soft,
+        ..*request
+    };
     let (width, height) = request.canvas;
     let narrow = width < 220.0;
     let metrics = Metrics {
         margin: if narrow { 3.0 } else { 6.0 },
         stub: if narrow { 4.0 } else { 10.0 },
-        gap: if narrow { 4.0 } else { 8.0 },
+        gap: if narrow { 4.0 } else { 10.0 },
         lane: if narrow { 4.0 } else { 7.0 },
     };
     let edges = request.edges;
@@ -134,14 +256,106 @@ pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes
     let mut grid = Grid::new(request, &ports, metrics);
     for path in request.existing_paths {
         let cells = grid.cells_of(path);
-        grid.occupy(&cells, Owner::FOREIGN, 1);
+        grid.occupy(&cells, Owner::FOREIGN_ID, true);
     }
-    let mut order: Vec<usize> = (0..edges.len()).collect();
+    let mut label_obstacles: Vec<Rect> = request
+        .nodes
+        .iter()
+        .filter(|node| !node.container)
+        .map(|node| node.rect)
+        .collect();
+    label_obstacles.extend(request.soft.iter().copied());
+    let context = Context {
+        request,
+        ports: &ports,
+        label_obstacles: &label_obstacles,
+    };
+    let mut scratch = Scratch::default();
+    let mut routes: Vec<Routed> = vec![Routed::default(); edges.len()];
+    let mut reserved: Vec<Option<Rect>> = vec![None; edges.len()];
+
+    // 先登记全部预路由种子（previous 保位、分支嵌入、平行边通道、侧边自环）及其标签。
+    for (index, edge) in edges.iter().enumerate() {
+        let Some(seed) = &edge.seed else {
+            continue;
+        };
+        let cells = grid.cells_of(seed);
+        grid.occupy(&cells, index as u32, true);
+        if let Some(rect) = edge.seed_label {
+            grid.mark_label(rect, 1);
+            reserved[index] = Some(rect);
+        }
+        routes[index] = Routed {
+            points: seed.clone(),
+            cells,
+            penalty: 0.0,
+            label_miss: false,
+            seeded: true,
+        };
+    }
+
+    let reserve = |grid: &mut Grid, reserved: &mut [Option<Rect>], index: usize, path: &[Point]| {
+        let Some(size) = edges[index].label else {
+            return;
+        };
+        let others: Vec<Rect> = reserved
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .filter_map(|(_, rect)| *rect)
+            .chain(request.existing_labels.iter().copied())
+            .collect();
+        let rect = reserve_label(
+            path,
+            size,
+            request.label_pads,
+            &label_obstacles,
+            &others,
+            request.canvas,
+        );
+        if let Some(rect) = rect {
+            grid.mark_label(rect, 1);
+        }
+        reserved[index] = rect;
+    };
+    let release = |grid: &mut Grid, reserved: &mut [Option<Rect>], index: usize| {
+        if let Some(rect) = reserved[index].take() {
+            grid.mark_label(rect, -1);
+        }
+    };
+
+    // 带标签的预路由种子若未指定标签位，也提前预留标签位供其余边避让。
+    for (index, edge) in edges.iter().enumerate() {
+        if routes[index].seeded && edge.label.is_some() && reserved[index].is_none() {
+            let points = routes[index].points.clone();
+            reserve(&mut grid, &mut reserved, index, &points);
+        }
+    }
+
+    let mut order: Vec<usize> = (0..edges.len())
+        .filter(|index| !routes[*index].seeded)
+        .collect();
+    let mut side_loads = BTreeMap::<(usize, usize), usize>::new();
+    for &index in &order {
+        let (from_side, to_side) = candidates[index][0];
+        *side_loads
+            .entry((edges[index].from, from_side.index()))
+            .or_default() += 1;
+        *side_loads
+            .entry((edges[index].to, to_side.index()))
+            .or_default() += 1;
+    }
+    let port_load = |i: usize| {
+        let (from_side, to_side) = candidates[i][0];
+        side_loads[&(edges[i].from, from_side.index())]
+            .max(side_loads[&(edges[i].to, to_side.index())])
+    };
     order.sort_by(|a, b| {
         let fixed = |i: usize| {
-            matches!(edges[i].from_port, PortRule::Fixed(_))
-                || matches!(edges[i].to_port, PortRule::Fixed(_))
+            edges[i].from_port.fixed_side().is_some() || edges[i].to_port.fixed_side().is_some()
         };
+        let labelled = |i: usize| edges[i].label.is_some();
+        let fan = |i: usize| port_load(i) >= 3;
         let distance = |i: usize| {
             let (from, to) = (
                 request.nodes[edges[i].from].rect,
@@ -150,21 +364,71 @@ pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes
             let (a, b) = (center(from), center(to));
             (a.x - b.x).abs() + (a.y - b.y).abs()
         };
+        let key_distance = |i: usize| {
+            if fan(i) {
+                // 多扇入/扇出组由外向内嵌套路由，外侧长边先占外泳道，避免截断内部通道。
+                -distance(i)
+            } else {
+                distance(i)
+            }
+        };
         fixed(*b)
             .cmp(&fixed(*a))
-            .then(distance(*a).total_cmp(&distance(*b)))
+            .then_with(|| labelled(*b).cmp(&labelled(*a)))
+            .then_with(|| fan(*a).cmp(&fan(*b)))
+            .then_with(|| key_distance(*a).total_cmp(&key_distance(*b)))
             .then(a.cmp(b))
     });
-    let mut routes: Vec<Routed> = vec![Routed::default(); edges.len()];
+
+    // 预先登记全部待路由边的首选端点短段，避免先布的边垂直穿过后布边的出入口。
+    let mut initial_stubs: Vec<Option<([usize; 2], [usize; 2])>> = vec![None; edges.len()];
     for &index in &order {
-        let routed = route_edge(request, &grid, &ports, index, false);
-        grid.occupy(&routed.cells, owner(index), 1);
+        if let Some(&(source, target)) = ports[index].first() {
+            let src = [grid.locate(source.point), grid.locate(source.stub)];
+            let dst = [grid.locate(target.stub), grid.locate(target.point)];
+            grid.occupy(&src, index as u32, true);
+            grid.occupy(&dst, index as u32, true);
+            initial_stubs[index] = Some((src, dst));
+        }
+    }
+
+    for &index in &order {
+        if let Some((src, dst)) = initial_stubs[index].take() {
+            grid.occupy(&src, index as u32, false);
+            grid.occupy(&dst, index as u32, false);
+        }
+        let routed = route_edge(&context, &grid, index, false, &mut scratch);
+        grid.occupy(&routed.cells, index as u32, true);
+        reserve(&mut grid, &mut reserved, index, &routed.points);
         routes[index] = routed;
     }
-    // 有界拆线重布：只针对仍有交叉、叠线或软障碍代价的边，逐条重搜并只接受改进。
+
+    // 有界拆线重布：先在全部终线落定后重算冲突代价，再只针对仍有冲突的非种子边逐条重搜。
+    let refresh_penalties =
+        |grid: &mut Grid, routes: &mut [Routed], reserved: &[Option<Rect>]| {
+            for index in 0..edges.len() {
+                if routes[index].seeded {
+                    continue;
+                }
+                grid.occupy(&routes[index].cells, index as u32, false);
+                let own = reserved[index];
+                if let Some(rect) = own {
+                    grid.mark_label(rect, -1);
+                }
+                let owner = grid.owner(index);
+                routes[index].penalty =
+                    grid.path_penalty(&routes[index].cells, owner, edges[index].y_bounds)
+                        + routes[index].extra();
+                if let Some(rect) = own {
+                    grid.mark_label(rect, 1);
+                }
+                grid.occupy(&routes[index].cells, index as u32, true);
+            }
+        };
+    refresh_penalties(&mut grid, &mut routes, &reserved);
     for _ in 0..REROUTE_ROUNDS {
         let mut conflicted: Vec<usize> = (0..edges.len())
-            .filter(|i| routes[*i].penalty > 0.5)
+            .filter(|i| !routes[*i].seeded && routes[*i].penalty >= SOFT)
             .collect();
         if conflicted.is_empty() {
             break;
@@ -177,33 +441,33 @@ pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes
         });
         let mut improved = false;
         for &index in conflicted.iter().take(REROUTE_EDGES) {
-            grid.occupy(&routes[index].cells, owner(index), -1);
-            let current = grid.path_penalty(&routes[index].cells, owner(index));
-            let candidate = route_edge(request, &grid, &ports, index, true);
+            grid.occupy(&routes[index].cells, index as u32, false);
+            release(&mut grid, &mut reserved, index);
+            let owner = grid.owner(index);
+            let current = grid.path_penalty(&routes[index].cells, owner, edges[index].y_bounds)
+                + routes[index].extra();
+            let candidate = route_edge(&context, &grid, index, true, &mut scratch);
             if candidate.penalty + 0.5 < current {
                 routes[index] = candidate;
                 improved = true;
             } else {
                 routes[index].penalty = current;
             }
-            grid.occupy(&routes[index].cells, owner(index), 1);
+            grid.occupy(&routes[index].cells, index as u32, true);
+            let points = routes[index].points.clone();
+            reserve(&mut grid, &mut reserved, index, &points);
         }
         if !improved {
             break;
         }
-        // 其它边的代价随占用变化，重新评估以决定下一轮对象。
-        for index in 0..edges.len() {
-            grid.occupy(&routes[index].cells, owner(index), -1);
-            routes[index].penalty = grid.path_penalty(&routes[index].cells, owner(index));
-            grid.occupy(&routes[index].cells, owner(index), 1);
-        }
+        refresh_penalties(&mut grid, &mut routes, &reserved);
     }
-    let paths: Vec<Vec<Point>> = routes.into_iter().map(|routed| routed.points).collect();
-    let paths: Vec<Vec<Point>> = paths
+
+    let paths: Vec<Vec<Point>> = routes
         .into_iter()
-        .map(|path| clamp_points(simplify(path), width, height))
+        .map(|routed| clamp_points(simplify(routed.points), width, height))
         .collect();
-    let labels = place_labels(request, &paths);
+    let labels = place_labels(request, &paths, &reserved);
     GeometricRoutes { paths, labels }
 }
 
@@ -214,19 +478,8 @@ fn center(rect: Rect) -> Point {
     }
 }
 
-fn contains(outer: Rect, inner: Rect) -> bool {
-    inner.x >= outer.x - 0.5
-        && inner.y >= outer.y - 0.5
-        && inner.x + inner.width <= outer.x + outer.width + 0.5
-        && inner.y + inner.height <= outer.y + outer.height + 0.5
-}
-
-fn owner(index: usize) -> Owner {
-    Owner { edge: index as u64 }
-}
-
-/// 按两端相对位置给出候选端口组合；首项为首选。硬端口只保留声明侧。
-fn side_candidates(nodes: &[RouteNode], edge: &RouteEdge) -> Vec<(PortSide, PortSide)> {
+/// 按两端相对位置给出自动端口候选组合；禁止 180° 反向绕行。
+fn auto_side_pairs(nodes: &[RouteNode], edge: &RouteEdge) -> Vec<(PortSide, PortSide)> {
     use PortSide::*;
     let from = nodes[edge.from].rect;
     let to = nodes[edge.to].rect;
@@ -237,7 +490,7 @@ fn side_candidates(nodes: &[RouteNode], edge: &RouteEdge) -> Vec<(PortSide, Port
     let above = to.y + to.height + 4.0 <= from.y;
     let right = to.x >= from.x + from.width + 4.0;
     let left = to.x + to.width + 4.0 <= from.x;
-    let pairs: Vec<(PortSide, PortSide)> = if edge.from == edge.to {
+    if edge.from == edge.to {
         vec![(Right, Top), (Right, Bottom), (Left, Top), (Bottom, Right)]
     } else if below || above {
         let (out, inn) = if below { (Bottom, Top) } else { (Top, Bottom) };
@@ -276,36 +529,74 @@ fn side_candidates(nodes: &[RouteNode], edge: &RouteEdge) -> Vec<(PortSide, Port
         vec![(Right, Right), (Bottom, Bottom), (Top, Top), (Right, Left)]
     } else {
         vec![(Left, Left), (Bottom, Bottom), (Top, Top), (Left, Right)]
-    };
+    }
+}
+
+/// 综合端口约束分层与几何位置生成候选端口组合（首项为首选，最多 4 组）。
+fn side_candidates(nodes: &[RouteNode], edge: &RouteEdge) -> Vec<(PortSide, PortSide)> {
+    let pairs = auto_side_pairs(nodes, edge);
     let mut result: Vec<(PortSide, PortSide)> = Vec::new();
-    let fixed_from = match edge.from_port {
-        PortRule::Fixed(side) => Some(side),
-        PortRule::Auto => None,
-    };
-    let fixed_to = match edge.to_port {
-        PortRule::Fixed(side) => Some(side),
-        PortRule::Auto => None,
-    };
     let mut push = |pair: (PortSide, PortSide)| {
         if !result.contains(&pair) {
             result.push(pair);
         }
     };
+    let fixed_from = edge.from_port.fixed_side();
+    let fixed_to = edge.to_port.fixed_side();
     match (fixed_from, fixed_to) {
-        (Some(f), Some(t)) => push((f, t)),
+        (Some(f), Some(t)) => {
+            push((f, t));
+        }
         (Some(f), None) => {
-            for (_, t) in &pairs {
-                push((f, *t));
+            if let Some(t) = edge.to_port.preferred_side() {
+                push((f, t));
+            }
+            for &(_, t) in &pairs {
+                push((f, t));
             }
         }
         (None, Some(t)) => {
-            for (f, _) in &pairs {
-                push((*f, t));
+            if let Some(f) = edge.from_port.preferred_side() {
+                push((f, t));
+            }
+            for &(f, _) in &pairs {
+                push((f, t));
             }
         }
         (None, None) => {
-            for pair in pairs {
-                push(pair);
+            if let (Some(f), Some(t)) = (
+                edge.from_port.preferred_side(),
+                edge.to_port.preferred_side(),
+            ) {
+                push((f, t));
+                // 仅补充不构成 180° 反向的合理备选组合。
+                for &(af, at) in &pairs {
+                    if af != f.opposite() && at != t.opposite() {
+                        push((af, at));
+                    }
+                }
+            } else if let Some(f) = edge.from_port.preferred_side() {
+                for &(_, t) in &pairs {
+                    push((f, t));
+                }
+                for &pair in &pairs {
+                    if pair.0 != f.opposite() {
+                        push(pair);
+                    }
+                }
+            } else if let Some(t) = edge.to_port.preferred_side() {
+                for &(f, _) in &pairs {
+                    push((f, t));
+                }
+                for &pair in &pairs {
+                    if pair.1 != t.opposite() {
+                        push(pair);
+                    }
+                }
+            } else {
+                for pair in pairs {
+                    push(pair);
+                }
             }
         }
     }
@@ -313,8 +604,10 @@ fn side_candidates(nodes: &[RouteNode], edge: &RouteEdge) -> Vec<(PortSide, Port
     result
 }
 
-/// 端口规划：首选侧按对端坐标排序后均分偏移；备选侧插在首选端口之间的空隙，
-/// 预先写入网格坐标，保证换侧时端口互不重合。
+/// 端口规划：
+/// - `FixedAt` / `PreferredAt` 在对应侧直接采用调用方精确坐标；
+/// - 其余首选侧按对端坐标排序后均分偏移；
+/// - 备选侧为每个使用者分配不与首选端口重合的独立槽位。
 fn plan_ports(
     request: &GeometricRequest<'_>,
     candidates: &[Vec<(PortSide, PortSide)>],
@@ -322,18 +615,56 @@ fn plan_ports(
 ) -> Vec<Vec<(Port, Port)>> {
     let nodes = request.nodes;
     let edges = request.edges;
-    // (node, side) -> [(edge, outgoing)]
+    let (width, height) = request.canvas;
+    let clamp_stub = |p: Point| Point {
+        x: p.x.clamp(
+            metrics.margin.min(width / 2.0),
+            (width - metrics.margin).max(width / 2.0),
+        ),
+        y: p.y.clamp(
+            metrics.margin.min(height / 2.0),
+            (height - metrics.margin).max(height / 2.0),
+        ),
+    };
+    let offset_of_point = |rect: Rect, side: PortSide, point: Point| {
+        if side.vertical() {
+            point.x - (rect.x + rect.width / 2.0)
+        } else {
+            point.y - (rect.y + rect.height / 2.0)
+        }
+    };
+
+    // (node, side) -> [(edge, outgoing)]（仅收集需要自动排布的首选端口）
     let mut primary = BTreeMap::<(usize, usize), Vec<(usize, bool)>>::new();
+    let mut explicit_taken = BTreeMap::<(usize, usize), Vec<f64>>::new();
     for (index, edge) in edges.iter().enumerate() {
         let (from_side, to_side) = candidates[index][0];
-        primary
-            .entry((edge.from, from_side.index()))
-            .or_default()
-            .push((index, true));
-        primary
-            .entry((edge.to, to_side.index()))
-            .or_default()
-            .push((index, false));
+        if let Some(port) = edge.from_port.explicit_port() {
+            explicit_taken
+                .entry((edge.from, port.side.index()))
+                .or_default()
+                .push(offset_of_point(
+                    nodes[edge.from].rect,
+                    port.side,
+                    port.point,
+                ));
+        } else {
+            primary
+                .entry((edge.from, from_side.index()))
+                .or_default()
+                .push((index, true));
+        }
+        if let Some(port) = edge.to_port.explicit_port() {
+            explicit_taken
+                .entry((edge.to, port.side.index()))
+                .or_default()
+                .push(offset_of_point(nodes[edge.to].rect, port.side, port.point));
+        } else {
+            primary
+                .entry((edge.to, to_side.index()))
+                .or_default()
+                .push((index, false));
+        }
     }
     let side_of = |index: usize| -> PortSide {
         [
@@ -351,7 +682,6 @@ fn plan_ports(
         };
         center(nodes[node].rect)
     };
-    let mut offsets = BTreeMap::<(usize, bool, usize), f64>::new();
     let spacing_for = |rect: Rect, side: PortSide, count: usize| -> (f64, f64) {
         let length = if side.vertical() {
             rect.width
@@ -366,6 +696,7 @@ fn plan_ports(
         };
         (spacing, span)
     };
+    let mut offsets = BTreeMap::<(usize, bool, usize), f64>::new();
     for (&(node, side_index), users) in &mut primary {
         let side = side_of(side_index);
         users.sort_by(|a, b| {
@@ -385,53 +716,120 @@ fn plan_ports(
             offsets.insert((edge, outgoing, side_index), offset);
         }
     }
-    let alternate_offset = |edge: usize, outgoing: bool, node: usize, side: PortSide| -> f64 {
-        let rect = nodes[node].rect;
-        let users = primary.get(&(node, side.index()));
-        let count = users.map_or(0, Vec::len);
-        let (spacing, span) = spacing_for(rect, side, count + 1);
-        if count == 0 {
-            return 0.0;
+
+    // 备选侧端口：同一 (节点, 侧) 的全部备选使用者依次占用不与首选端口重合的槽位。
+    let mut alternates = BTreeMap::<(usize, usize), Vec<(usize, bool)>>::new();
+    for (index, edge) in edges.iter().enumerate() {
+        let (primary_from, primary_to) = candidates[index][0];
+        for &(from_side, to_side) in &candidates[index][1..] {
+            if from_side != primary_from {
+                let users = alternates
+                    .entry((edge.from, from_side.index()))
+                    .or_default();
+                if !users.contains(&(index, true)) {
+                    users.push((index, true));
+                }
+            }
+            if to_side != primary_to {
+                let users = alternates.entry((edge.to, to_side.index())).or_default();
+                if !users.contains(&(index, false)) {
+                    users.push((index, false));
+                }
+            }
         }
-        // 按对端坐标插入首选端口序列，取相邻端口中点或序列外侧一个间距。
-        let key = |p: Point| if side.vertical() { p.x } else { p.y };
-        let mine = key(other_center(edge, outgoing));
-        let used: Vec<(f64, f64)> = users
+    }
+    let mut alternate_offsets = BTreeMap::<(usize, bool, usize), f64>::new();
+    for (&(node, side_index), users) in &mut alternates {
+        let side = side_of(side_index);
+        users.sort_by(|a, b| {
+            let (pa, pb) = (other_center(a.0, a.1), other_center(b.0, b.1));
+            let (ka, kb) = if side.vertical() {
+                (pa.x, pb.x)
+            } else {
+                (pa.y, pb.y)
+            };
+            ka.total_cmp(&kb).then(a.cmp(b))
+        });
+        let mut taken: Vec<f64> = primary
+            .get(&(node, side_index))
             .into_iter()
             .flatten()
-            .map(|(e, o)| (key(other_center(*e, *o)), offsets[&(*e, *o, side.index())]))
+            .map(|(e, o)| offsets[&(*e, *o, side_index)])
             .collect();
-        let after = used
-            .iter()
-            .position(|(k, _)| *k > mine)
-            .unwrap_or(used.len());
-        let value = if after == 0 {
-            used[0].1 - spacing.max(4.0)
-        } else if after == used.len() {
-            used[used.len() - 1].1 + spacing.max(4.0)
-        } else {
-            (used[after - 1].1 + used[after].1) / 2.0
-        };
-        value.clamp(-span - 2.0, span + 2.0)
-    };
+        if let Some(extra) = explicit_taken.get(&(node, side_index)) {
+            taken.extend_from_slice(extra);
+        }
+        let total = taken.len() + users.len();
+        let (spacing, span) = spacing_for(nodes[node].rect, side, total);
+        let spacing = spacing.max(4.0);
+        let mut slots = (0..).map(|k: i32| {
+            let step = f64::from(k.div_euclid(2) + k.rem_euclid(2));
+            if k % 2 == 1 {
+                step * spacing
+            } else {
+                -step * spacing
+            }
+        });
+        let mut assigned: Vec<f64> = Vec::new();
+        for &(edge, outgoing) in users.iter() {
+            let slot = slots
+                .by_ref()
+                .take(64)
+                .find(|offset| {
+                    offset.abs() <= span + 2.0
+                        && taken.iter().all(|t| (t - offset).abs() >= spacing * 0.6)
+                })
+                .unwrap_or_else(|| (assigned.len() as f64 + 1.0) * spacing.min(2.0));
+            assigned.push(slot);
+            alternate_offsets.insert((edge, outgoing, side_index), slot);
+        }
+    }
+
     let mut result = Vec::with_capacity(edges.len());
     for (index, edge) in edges.iter().enumerate() {
         let mut list = Vec::with_capacity(candidates[index].len());
         for (choice, &(from_side, to_side)) in candidates[index].iter().enumerate() {
-            let from_offset = offsets
-                .get(&(index, true, from_side.index()))
-                .copied()
-                .filter(|_| choice == 0 || candidates[index][0].0 == from_side)
-                .unwrap_or_else(|| alternate_offset(index, true, edge.from, from_side));
-            let to_offset = offsets
-                .get(&(index, false, to_side.index()))
-                .copied()
-                .filter(|_| choice == 0 || candidates[index][0].1 == to_side)
-                .unwrap_or_else(|| alternate_offset(index, false, edge.to, to_side));
-            list.push((
-                make_port(request, edge.from, from_side, from_offset, metrics),
-                make_port(request, edge.to, to_side, to_offset, metrics),
-            ));
+            let from_port = if let Some(mut explicit) = edge
+                .from_port
+                .explicit_port()
+                .filter(|port| port.side == from_side)
+            {
+                explicit.stub = clamp_stub(explicit.stub);
+                explicit
+            } else {
+                let offset = offsets
+                    .get(&(index, true, from_side.index()))
+                    .copied()
+                    .filter(|_| choice == 0 || candidates[index][0].0 == from_side)
+                    .unwrap_or_else(|| {
+                        alternate_offsets
+                            .get(&(index, true, from_side.index()))
+                            .copied()
+                            .unwrap_or(0.0)
+                    });
+                make_port(request, edge.from, from_side, offset, metrics)
+            };
+            let to_port = if let Some(mut explicit) = edge
+                .to_port
+                .explicit_port()
+                .filter(|port| port.side == to_side)
+            {
+                explicit.stub = clamp_stub(explicit.stub);
+                explicit
+            } else {
+                let offset = offsets
+                    .get(&(index, false, to_side.index()))
+                    .copied()
+                    .filter(|_| choice == 0 || candidates[index][0].1 == to_side)
+                    .unwrap_or_else(|| {
+                        alternate_offsets
+                            .get(&(index, false, to_side.index()))
+                            .copied()
+                            .unwrap_or(0.0)
+                    });
+                make_port(request, edge.to, to_side, offset, metrics)
+            };
+            list.push((from_port, to_port));
         }
         result.push(list);
     }
@@ -530,562 +928,99 @@ fn make_port(
     Port { side, point, stub }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Owner {
-    edge: u64,
-}
-
-impl Owner {
-    const FOREIGN: Self = Self {
-        edge: u64::MAX >> 8,
-    };
-}
-
-/// 网格段占用：以计数、编号和与平方和精确判断“是否只被同一条边占用”。
-#[derive(Clone, Copy)]
-struct Usage {
-    count: i64,
-    sum: i128,
-    squares: i128,
-}
-
-impl Usage {
-    const EMPTY: Self = Self {
-        count: 0,
-        sum: 0,
-        squares: 0,
-    };
-
-    fn add(&mut self, owner: Owner, delta: i64) {
-        let id = i128::from(owner.edge) + 1;
-        self.count += delta;
-        self.sum += id * i128::from(delta);
-        self.squares += id * id * i128::from(delta);
-    }
-
-    fn conflicts(self, owner: Owner) -> bool {
-        if self.count <= 0 {
-            return false;
-        }
-        let id = i128::from(owner.edge) + 1;
-        let count = i128::from(self.count);
-        // 仅当全部占用者都是自身时，和与平方和同时等于 count·id 与 count·id²。
-        !(self.sum == count * id && self.squares == count * id * id)
-    }
-}
-
-struct Grid {
-    xs: Vec<f64>,
-    ys: Vec<f64>,
-    nx: usize,
-    ny: usize,
-    /// 水平段 (x, y)->(x+1, y) 与竖直段 (x, y)->(x, y+1) 的硬障碍（卡片）。
-    h_card: Vec<bool>,
-    v_card: Vec<bool>,
-    /// 容器覆盖位图（前 64 个容器）。
-    h_box: Vec<u64>,
-    v_box: Vec<u64>,
-    h_soft: Vec<u16>,
-    v_soft: Vec<u16>,
-    h_use: Vec<Usage>,
-    v_use: Vec<Usage>,
-    containers: Vec<usize>,
-}
-
-impl Grid {
-    fn new(request: &GeometricRequest<'_>, ports: &[Vec<(Port, Port)>], metrics: Metrics) -> Self {
-        let (width, height) = request.canvas;
-        let lo_x = metrics.margin.min(width / 2.0);
-        let hi_x = (width - metrics.margin).max(width / 2.0);
-        let lo_y = metrics.margin.min(height / 2.0);
-        let hi_y = (height - metrics.margin).max(height / 2.0);
-        let mut xs = vec![lo_x, hi_x];
-        let mut ys = vec![lo_y, hi_y];
-        let push = |values: &mut Vec<f64>, value: f64, lo: f64, hi: f64| {
-            if value.is_finite() {
-                values.push(value.clamp(lo, hi));
-            }
-        };
-        for node in request.nodes {
-            let r = node.rect;
-            push(&mut xs, r.x - metrics.gap, lo_x, hi_x);
-            push(&mut xs, r.x + r.width + metrics.gap, lo_x, hi_x);
-            push(&mut ys, r.y - metrics.gap, lo_y, hi_y);
-            push(&mut ys, r.y + r.height + metrics.gap, lo_y, hi_y);
-            if !node.container {
-                push(&mut xs, r.x + r.width / 2.0, lo_x, hi_x);
-                push(&mut ys, r.y + r.height / 2.0, lo_y, hi_y);
-            }
-        }
-        for r in request.soft {
-            push(&mut xs, r.x - 2.0, lo_x, hi_x);
-            push(&mut xs, r.x + r.width + 2.0, lo_x, hi_x);
-            push(&mut ys, r.y - 2.0, lo_y, hi_y);
-            push(&mut ys, r.y + r.height + 2.0, lo_y, hi_y);
-        }
-        for list in ports {
-            for (a, b) in list {
-                for port in [a, b] {
-                    push(&mut xs, port.stub.x, lo_x, hi_x);
-                    push(&mut ys, port.stub.y, lo_y, hi_y);
-                }
-            }
-        }
-        for path in request.existing_paths {
-            for point in path {
-                push(&mut xs, point.x, lo_x, hi_x);
-                push(&mut ys, point.y, lo_y, hi_y);
-            }
-        }
-        sort_dedup(&mut xs);
-        sort_dedup(&mut ys);
-        // 走廊泳道：按边数在每段空隙内均分平行通道，让并行/跨行边各走独立线。
-        let mut lanes = request.edges.len().clamp(1, 4);
-        let (xs, ys) = loop {
-            let gx = with_lanes(&xs, lanes, metrics.lane);
-            let gy = with_lanes(&ys, lanes, metrics.lane);
-            if gx.len() * gy.len() <= MAX_CELLS || lanes == 1 {
-                break (gx, gy);
-            }
-            lanes -= 1;
-        };
-        let nx = xs.len();
-        let ny = ys.len();
-        let count = nx * ny;
-        let mut grid = Self {
-            h_card: vec![false; count],
-            v_card: vec![false; count],
-            h_box: vec![0; count],
-            v_box: vec![0; count],
-            h_soft: vec![0; count],
-            v_soft: vec![0; count],
-            h_use: vec![Usage::EMPTY; count],
-            v_use: vec![Usage::EMPTY; count],
-            containers: Vec::new(),
-            xs,
-            ys,
-            nx,
-            ny,
-        };
-        for (index, node) in request.nodes.iter().enumerate() {
-            if node.container {
-                let bit = grid.containers.len();
-                grid.containers.push(index);
-                if bit < 64 {
-                    grid.mark(node.rect, 0.0, |grid, i, horizontal| {
-                        if horizontal {
-                            grid.h_box[i] |= 1 << bit;
-                        } else {
-                            grid.v_box[i] |= 1 << bit;
-                        }
-                    });
-                }
-            } else {
-                grid.mark(node.rect, 2.0, |grid, i, horizontal| {
-                    if horizontal {
-                        grid.h_card[i] = true;
-                    } else {
-                        grid.v_card[i] = true;
-                    }
-                });
-            }
-        }
-        for rect in request.soft {
-            grid.mark(*rect, 0.0, |grid, i, horizontal| {
-                if horizontal {
-                    grid.h_soft[i] = grid.h_soft[i].saturating_add(1);
-                } else {
-                    grid.v_soft[i] = grid.v_soft[i].saturating_add(1);
-                }
-            });
-        }
-        grid
-    }
-
-    /// 标记与矩形（外扩 `inflate`）内部相交的网格段。
-    fn mark(&mut self, rect: Rect, inflate: f64, mut apply: impl FnMut(&mut Self, usize, bool)) {
-        let r = Rect {
-            x: rect.x - inflate,
-            y: rect.y - inflate,
-            width: rect.width + inflate * 2.0,
-            height: rect.height + inflate * 2.0,
-        };
-        let x0 = self.xs.partition_point(|x| *x < r.x).saturating_sub(1);
-        let x1 = self
-            .xs
-            .partition_point(|x| *x <= r.x + r.width)
-            .min(self.nx - 1);
-        let y0 = self.ys.partition_point(|y| *y < r.y).saturating_sub(1);
-        let y1 = self
-            .ys
-            .partition_point(|y| *y <= r.y + r.height)
-            .min(self.ny - 1);
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let i = y * self.nx + x;
-                if x + 1 < self.nx {
-                    let (a, b) = (
-                        Point {
-                            x: self.xs[x],
-                            y: self.ys[y],
-                        },
-                        Point {
-                            x: self.xs[x + 1],
-                            y: self.ys[y],
-                        },
-                    );
-                    if segment_intersects(a, b, r) {
-                        apply(self, i, true);
-                    }
-                }
-                if y + 1 < self.ny {
-                    let (a, b) = (
-                        Point {
-                            x: self.xs[x],
-                            y: self.ys[y],
-                        },
-                        Point {
-                            x: self.xs[x],
-                            y: self.ys[y + 1],
-                        },
-                    );
-                    if segment_intersects(a, b, r) {
-                        apply(self, i, false);
-                    }
-                }
-            }
-        }
-    }
-
-    fn locate(&self, point: Point) -> usize {
-        let find = |values: &[f64], value: f64| {
-            let pos = values.partition_point(|v| *v < value);
-            if pos == 0 {
-                0
-            } else if pos >= values.len() {
-                values.len() - 1
-            } else if (values[pos] - value).abs() < (value - values[pos - 1]).abs() {
-                pos
-            } else {
-                pos - 1
-            }
-        };
-        find(&self.ys, point.y) * self.nx + find(&self.xs, point.x)
-    }
-
-    fn point(&self, index: usize) -> Point {
-        Point {
-            x: self.xs[index % self.nx],
-            y: self.ys[index / self.nx],
-        }
-    }
-
-    /// 折线顶点序列（可不相邻，须同轴）展开为逐格步进。
-    fn steps(&self, cells: &[usize]) -> Vec<(usize, usize)> {
-        let mut steps = Vec::new();
-        for pair in cells.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if a == b {
-                continue;
-            }
-            let step = if a / self.nx == b / self.nx {
-                1
-            } else if a % self.nx == b % self.nx {
-                self.nx
-            } else {
-                continue;
-            };
-            let mut u = a;
-            while u != b {
-                let v = if b > a { u + step } else { u - step };
-                steps.push((u, v));
-                u = v;
-            }
-        }
-        steps
-    }
-
-    fn cells_of(&self, path: &[Point]) -> Vec<usize> {
-        path.iter().map(|point| self.locate(*point)).collect()
-    }
-
-    /// 登记（`delta = 1`）或撤销（`delta = -1`）一条折线经过的网格段。
-    fn occupy(&mut self, cells: &[usize], owner: Owner, delta: i64) {
-        for (u, v) in self.steps(cells) {
-            let segment = u.min(v);
-            if v.abs_diff(u) == 1 {
-                self.h_use[segment].add(owner, delta);
-            } else {
-                self.v_use[segment].add(owner, delta);
-            }
-        }
-    }
-
-    /// 已登记占用下，一条折线承受的交叉/叠线/软障碍代价（与 A* 计价一致）。
-    fn path_penalty(&self, cells: &[usize], owner: Owner) -> f64 {
-        let goal = cells.last().copied();
-        let mut penalty = 0.0;
-        for (u, v) in self.steps(cells) {
-            let segment = u.min(v);
-            let horizontal = v.abs_diff(u) == 1;
-            let (usage, soft) = if horizontal {
-                (self.h_use[segment], self.h_soft[segment])
-            } else {
-                (self.v_use[segment], self.v_soft[segment])
-            };
-            penalty += f64::from(soft) * SOFT;
-            if usage.conflicts(owner) {
-                penalty += OVERLAP;
-            }
-            if Some(v) != goal && self.crossed(v, horizontal, owner) {
-                penalty += CROSS;
-            }
-        }
-        penalty
-    }
-
-    fn crossed(&self, vertex: usize, horizontal: bool, owner: Owner) -> bool {
-        if horizontal {
-            let up = vertex >= self.nx && self.v_use[vertex - self.nx].conflicts(owner);
-            let down = vertex / self.nx + 1 < self.ny && self.v_use[vertex].conflicts(owner);
-            up || down
-        } else {
-            let left = vertex % self.nx > 0 && self.h_use[vertex - 1].conflicts(owner);
-            let right = vertex % self.nx + 1 < self.nx && self.h_use[vertex].conflicts(owner);
-            left || right
-        }
-    }
-
-    fn blocked(&self, segment: usize, horizontal: bool, exempt: u64) -> bool {
-        let (card, boxes) = if horizontal {
-            (self.h_card[segment], self.h_box[segment])
-        } else {
-            (self.v_card[segment], self.v_box[segment])
-        };
-        card || boxes & !exempt != 0
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn astar(
-        &self,
-        start: usize,
-        start_axis: u8,
-        goal: usize,
-        goal_axis: u8,
-        exempt: u64,
-        owner: Owner,
-        allow_hard: bool,
-    ) -> Option<(f64, f64, Vec<usize>)> {
-        #[derive(Clone, Copy)]
-        struct Item {
-            f: f64,
-            g: f64,
-            state: usize,
-        }
-        impl PartialEq for Item {
-            fn eq(&self, other: &Self) -> bool {
-                self.f.to_bits() == other.f.to_bits() && self.state == other.state
-            }
-        }
-        impl Eq for Item {}
-        impl PartialOrd for Item {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for Item {
-            fn cmp(&self, other: &Self) -> Ordering {
-                other
-                    .f
-                    .total_cmp(&self.f)
-                    .then_with(|| other.state.cmp(&self.state))
-            }
-        }
-        let count = self.nx * self.ny;
-        let goal_point = self.point(goal);
-        let heuristic = |index: usize| {
-            let p = self.point(index);
-            (p.x - goal_point.x).abs() + (p.y - goal_point.y).abs()
-        };
-        let mut dist = vec![f64::INFINITY; count * 2];
-        let mut base = vec![0.0f64; count * 2];
-        let mut prev = vec![usize::MAX; count * 2];
-        let mut heap = BinaryHeap::new();
-        let first = start * 2 + usize::from(start_axis);
-        dist[first] = 0.0;
-        heap.push(Item {
-            f: heuristic(start),
-            g: 0.0,
-            state: first,
-        });
-        let mut pops = 0usize;
-        let mut found = None;
-        while let Some(item) = heap.pop() {
-            if item.g > dist[item.state] + 1e-9 {
-                continue;
-            }
-            pops += 1;
-            if pops > MAX_POPS {
-                break;
-            }
-            let index = item.state / 2;
-            let axis = (item.state % 2) as u8;
-            if index == goal {
-                found = Some(item.state);
-                break;
-            }
-            let x = index % self.nx;
-            let y = index / self.nx;
-            let neighbours = [
-                (x > 0, index.wrapping_sub(1), 0u8, index.wrapping_sub(1)),
-                (x + 1 < self.nx, index + 1, 0u8, index),
-                (
-                    y > 0,
-                    index.wrapping_sub(self.nx),
-                    1u8,
-                    index.wrapping_sub(self.nx),
-                ),
-                (y + 1 < self.ny, index + self.nx, 1u8, index),
-            ];
-            for (valid, next, next_axis, segment) in neighbours {
-                if !valid {
-                    continue;
-                }
-                let horizontal = next_axis == 0;
-                let hard = self.blocked(segment, horizontal, exempt);
-                if hard && !allow_hard {
-                    continue;
-                }
-                let p = self.point(index);
-                let q = self.point(next);
-                let length = (p.x - q.x).abs() + (p.y - q.y).abs();
-                let mut turn = if axis != next_axis { TURN } else { 0.0 };
-                if next == goal && next_axis != goal_axis {
-                    turn += TURN;
-                }
-                let (usage, soft) = if horizontal {
-                    (self.h_use[segment], self.h_soft[segment])
-                } else {
-                    (self.v_use[segment], self.v_soft[segment])
-                };
-                let mut penalty = f64::from(soft) * SOFT;
-                if usage.conflicts(owner) {
-                    penalty += OVERLAP;
-                }
-                if next != goal && self.crossed(next, horizontal, owner) {
-                    penalty += CROSS;
-                }
-                if hard {
-                    penalty += HARD;
-                }
-                let g = item.g + length + turn + penalty;
-                let state = next * 2 + usize::from(next_axis);
-                if g + 1e-9 < dist[state] {
-                    dist[state] = g;
-                    base[state] = base[item.state] + length + turn;
-                    prev[state] = item.state;
-                    heap.push(Item {
-                        f: g + heuristic(next),
-                        g,
-                        state,
-                    });
-                }
-            }
-        }
-        let last = found?;
-        let mut cells = Vec::new();
-        let mut state = last;
-        loop {
-            cells.push(state / 2);
-            if state == first || prev[state] == usize::MAX {
-                break;
-            }
-            state = prev[state];
-        }
-        cells.reverse();
-        Some((dist[last], base[last], cells))
-    }
-}
-
-fn sort_dedup(values: &mut Vec<f64>) {
-    values.sort_by(f64::total_cmp);
-    values.dedup_by(|a, b| (*a - *b).abs() < 0.5);
-}
-
-fn with_lanes(values: &[f64], lanes: usize, spacing: f64) -> Vec<f64> {
-    let mut result = values.to_vec();
-    for pair in values.windows(2) {
-        let gap = pair[1] - pair[0];
-        let fit = ((gap / spacing).floor() as usize).saturating_sub(1);
-        let count = lanes.min(fit);
-        for k in 1..=count {
-            result.push(pair[0] + gap * k as f64 / (count + 1) as f64);
-        }
-    }
-    sort_dedup(&mut result);
-    result
-}
-
-#[derive(Clone, Default)]
-struct Routed {
-    points: Vec<Point>,
-    cells: Vec<usize>,
-    penalty: f64,
-}
-
 /// 一条边在全部候选端口组合中的最优路由：返回折线、网格顶点序列与冲突代价。
 /// `exhaustive` 为拆线重布时关闭“首选无冲突即收口”。
 fn route_edge(
-    request: &GeometricRequest<'_>,
+    context: &Context<'_>,
     grid: &Grid,
-    ports: &[Vec<(Port, Port)>],
     index: usize,
     exhaustive: bool,
+    scratch: &mut Scratch,
 ) -> Routed {
-    let edge = request.edges[index];
+    let request = context.request;
+    let ports = context.ports;
+    let edge = &request.edges[index];
     let nodes = request.nodes;
     let mut exempt = 0u64;
     for (bit, &node) in grid.containers.iter().enumerate().take(64) {
         let rect = nodes[node].rect;
-        if node == edge.from
-            || node == edge.to
-            || contains(rect, nodes[edge.from].rect)
-            || contains(rect, nodes[edge.to].rect)
+        // 只开放端点的祖先容器；作为端点的容器自身仍须从外侧绕行，除非另一端在其内部。
+        if (node != edge.from && contains(rect, nodes[edge.from].rect))
+            || (node != edge.to && contains(rect, nodes[edge.to].rect))
         {
             exempt |= 1 << bit;
         }
     }
-    let me = owner(index);
+    let owner = grid.owner(index);
     let mut best: Option<(f64, Routed)> = None;
     for allow_hard in [false, true] {
         for (choice, (source, target)) in ports[index].iter().enumerate() {
             let start = grid.locate(source.stub);
             let goal = grid.locate(target.stub);
-            let start_axis = u8::from(source.side.vertical());
-            let goal_axis = u8::from(target.side.vertical());
-            let Some((cost, base, cells)) =
-                grid.astar(start, start_axis, goal, goal_axis, exempt, me, allow_hard)
-            else {
+            let slack = if request.canvas.0 < 220.0 {
+                DETOUR_SLACK / 2.0
+            } else {
+                DETOUR_SLACK
+            };
+            let search = Search {
+                start,
+                start_axis: u8::from(source.side.vertical()),
+                start_back: grid.toward(start, source.side),
+                goal,
+                goal_axis: u8::from(target.side.vertical()),
+                goal_back: grid.toward(goal, target.side),
+                exempt,
+                owner,
+                allow_hard,
+                detour_box: Rect {
+                    x: source.stub.x.min(target.stub.x) - slack,
+                    y: source.stub.y.min(target.stub.y) - slack,
+                    width: (source.stub.x - target.stub.x).abs() + slack * 2.0,
+                    height: (source.stub.y - target.stub.y).abs() + slack * 2.0,
+                },
+                y_bounds: edge.y_bounds,
+            };
+            let Some((cost, base, cells)) = grid.astar(&search, scratch) else {
                 continue;
             };
-            let total = cost + if choice == 0 { 0.0 } else { ALTERNATE_SIDE };
-            let penalty = (cost - base).max(0.0);
             let mut points = vec![source.point, source.stub];
             points.extend(cells.iter().map(|cell| grid.point(*cell)));
             points.push(target.stub);
             points.push(target.point);
+            let points = simplify(points);
+            // 带标签边优先选择能把标签平稳安放在所属折线旁的组合。
+            let label_miss = edge.label.is_some_and(|size| {
+                !label_fits(
+                    &points,
+                    size,
+                    request.label_pads,
+                    context.label_obstacles,
+                    request.canvas,
+                )
+            });
+            let total = cost
+                + if choice == 0 { 0.0 } else { ALTERNATE_SIDE }
+                + if label_miss { LABEL_MISS } else { 0.0 };
+            let penalty = (cost - base).max(0.0) + if label_miss { LABEL_MISS } else { 0.0 };
             if best.as_ref().is_none_or(|(old, _)| total < *old) {
+                // 占用登记包含两端短段：端口点 -> 短段终点 -> 网格路径 -> 目标短段 -> 目标端口。
+                let mut occupied = Vec::with_capacity(cells.len() + 2);
+                occupied.push(grid.locate(source.point));
+                occupied.extend(cells.iter().copied());
+                occupied.push(grid.locate(target.point));
                 best = Some((
                     total,
                     Routed {
-                        points: simplify(points),
-                        cells,
+                        points,
+                        cells: occupied,
                         penalty,
+                        label_miss,
+                        seeded: false,
                     },
                 ));
             }
-            // 首选组合无冲突即收口，避免无谓的换侧搜索。
-            if choice == 0 && penalty < 0.5 && !exhaustive {
+            // 首选组合无实际冲突（仅贴近/微绕）即收口，避免无谓的换侧搜索。
+            if choice == 0 && penalty < SOFT && !exhaustive {
                 break;
             }
         }
@@ -1119,6 +1054,8 @@ fn route_edge(
         ]),
         cells: Vec::new(),
         penalty: HARD,
+        label_miss: false,
+        seeded: false,
     }
 }
 
@@ -1130,7 +1067,11 @@ fn clamp_points(mut points: Vec<Point>, width: f64, height: f64) -> Vec<Point> {
     points
 }
 
-fn place_labels(request: &GeometricRequest<'_>, paths: &[Vec<Point>]) -> Vec<Option<Rect>> {
+fn place_labels(
+    request: &GeometricRequest<'_>,
+    paths: &[Vec<Point>],
+    reserved: &[Option<Rect>],
+) -> Vec<Option<Rect>> {
     let mut all_paths = paths.to_vec();
     all_paths.extend(request.existing_paths.iter().cloned());
     let mut obstacles: Vec<Rect> = request
@@ -1140,7 +1081,12 @@ fn place_labels(request: &GeometricRequest<'_>, paths: &[Vec<Point>]) -> Vec<Opt
         .map(|node| node.rect)
         .collect();
     obstacles.extend(request.soft.iter().copied());
-    let mut placed: Vec<Rect> = request.existing_labels.to_vec();
+    let mut placed_entries: Vec<(Option<usize>, Rect)> = request
+        .existing_labels
+        .iter()
+        .copied()
+        .map(|rect| (None, rect))
+        .collect();
     let mut labels = vec![None; paths.len()];
     let mut order: Vec<usize> = (0..paths.len())
         .filter(|i| request.edges[*i].label.is_some() && paths[*i].len() >= 2)
@@ -1155,11 +1101,30 @@ fn place_labels(request: &GeometricRequest<'_>, paths: &[Vec<Point>]) -> Vec<Opt
         };
         length(*a).total_cmp(&length(*b)).then(a.cmp(b))
     });
+    // 两遍放置：先锁定全部仍清晰的预绑/预留标签位，避免失效的短边抢占另一条边的预留通道。
+    let mut remaining = Vec::new();
     for index in order {
+        let placed: Vec<Rect> = placed_entries.iter().map(|(_, rect)| *rect).collect();
+        let kept = request.edges[index]
+            .seed_label
+            .filter(|rect| label_still_clear(*rect, index, &all_paths, &obstacles, &placed))
+            .or_else(|| {
+                reserved[index]
+                    .filter(|rect| label_still_clear(*rect, index, &all_paths, &obstacles, &placed))
+            });
+        if let Some(rect) = kept {
+            placed_entries.push((Some(index), rect));
+            labels[index] = Some(rect);
+        } else {
+            remaining.push(index);
+        }
+    }
+    for index in remaining {
         let Some(size) = request.edges[index].label else {
             continue;
         };
-        let rect = place_label_relaxed(&LabelQuery {
+        let placed: Vec<Rect> = placed_entries.iter().map(|(_, rect)| *rect).collect();
+        let query = LabelQuery {
             index,
             size,
             pads: request.label_pads,
@@ -1167,9 +1132,65 @@ fn place_labels(request: &GeometricRequest<'_>, paths: &[Vec<Point>]) -> Vec<Opt
             nodes: &obstacles,
             labels: &placed,
             canvas: request.canvas,
-        });
-        placed.push(rect);
-        labels[index] = Some(rect);
+        };
+        if let Some(rect) = place_label_clean(&query) {
+            placed_entries.push((Some(index), rect));
+            labels[index] = Some(rect);
+            continue;
+        }
+        // 单步挪让：若仅因某条已放置标签挡住本边唯一清晰位置，且该标签有另一处无碰撞位，则交换安放。
+        let mut swapped = false;
+        for pos in 0..placed_entries.len() {
+            let Some(other) = placed_entries[pos].0 else {
+                continue;
+            };
+            if request.edges[other].seed_label.is_some() {
+                continue;
+            }
+            let Some(other_size) = request.edges[other].label else {
+                continue;
+            };
+            let without: Vec<Rect> = placed_entries
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != pos)
+                .map(|(_, (_, rect))| *rect)
+                .collect();
+            let Some(mine) = place_label_clean(&LabelQuery {
+                index,
+                size,
+                pads: request.label_pads,
+                paths: &all_paths,
+                nodes: &obstacles,
+                labels: &without,
+                canvas: request.canvas,
+            }) else {
+                continue;
+            };
+            let mut with_mine = without;
+            with_mine.push(mine);
+            if let Some(moved) = place_label_clean(&LabelQuery {
+                index: other,
+                size: other_size,
+                pads: request.label_pads,
+                paths: &all_paths,
+                nodes: &obstacles,
+                labels: &with_mine,
+                canvas: request.canvas,
+            }) {
+                placed_entries[pos].1 = moved;
+                labels[other] = Some(moved);
+                placed_entries.push((Some(index), mine));
+                labels[index] = Some(mine);
+                swapped = true;
+                break;
+            }
+        }
+        if !swapped {
+            let rect = place_label_relaxed(&query);
+            placed_entries.push((Some(index), rect));
+            labels[index] = Some(rect);
+        }
     }
     labels
 }

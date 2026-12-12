@@ -54,6 +54,11 @@ pub(super) fn assemble_scene(
     } else {
         let lr_bands = (container_members && graph.direction == Direction::LeftToRight)
             .then_some(groups.as_slice());
+        let row_bands = matches!(
+            graph.direction,
+            Direction::LeftToRight | Direction::RightToLeft
+        )
+        .then_some(groups.as_slice());
         crate::graph_router::route(
             graph,
             &boxes
@@ -64,6 +69,7 @@ pub(super) fn assemble_scene(
                 distinct_ports: false,
                 accepted: &accepted,
                 lr_bands,
+                row_bands,
                 port_gap: 12.0,
             },
             options.width,

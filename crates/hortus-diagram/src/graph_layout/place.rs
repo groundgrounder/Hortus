@@ -12,6 +12,7 @@ pub(super) fn place_nodes(
     available: f64,
     outer: f64,
     container_members: bool,
+    label_widths: &[Option<f64>],
 ) -> (f64, Vec<usize>) {
     let mut groups = vec![0; boxes.len()];
     if container_members && graph.direction == Direction::LeftToRight {
@@ -21,52 +22,7 @@ pub(super) fn place_nodes(
         graph.direction,
         Direction::LeftToRight | Direction::RightToLeft
     ) {
-        let weights: Vec<_> = order
-            .iter()
-            .map(|rank| {
-                rank.iter()
-                    .map(|node| boxes[*node].rect.width)
-                    .fold(0.0, f64::max)
-                    + 32.0
-            })
-            .collect();
-        let mut k = order.len().div_ceil(4).max(1);
-        let ranges = loop {
-            let ranges = crate::partition(&weights, k);
-            if ranges
-                .iter()
-                .all(|range| weights[range.clone()].iter().sum::<f64>() - 32.0 <= available + 0.01)
-                || k == order.len()
-            {
-                break ranges;
-            }
-            k += 1;
-        };
-        let mut y = outer;
-        for (group, range) in ranges.into_iter().enumerate() {
-            let total = weights[range.clone()].iter().sum::<f64>() - 32.0;
-            let mut x = outer + (available - total).max(0.0) / 2.0;
-            let indices: Vec<_> = if graph.direction == Direction::RightToLeft {
-                range.rev().collect()
-            } else {
-                range.collect()
-            };
-            let mut bottom = y;
-            for index in indices {
-                let mut node_y = y;
-                for node in &order[index] {
-                    boxes[*node].rect.x =
-                        x + (weights[index] - 32.0 - boxes[*node].rect.width) / 2.0;
-                    boxes[*node].rect.y = node_y;
-                    groups[*node] = group;
-                    node_y += boxes[*node].rect.height + 32.0;
-                }
-                bottom = bottom.max(node_y - 32.0);
-                x += weights[index];
-            }
-            y = bottom + 48.0;
-        }
-        return (y - 48.0 + outer, groups);
+        return place_horizontal(graph, order, ranks, boxes, available, outer, label_widths);
     }
     if available >= 240.0
         && let Some((height, bands)) = place_branches(graph, ranks, boxes, available)
@@ -158,6 +114,319 @@ pub(super) fn place_nodes(
         }
     }
     (y - rank_gap(graph) + outer, groups)
+}
+
+/// 普通 LR/RL 列距下限。
+const COLUMN_GAP: f64 = 32.0;
+/// 互不相连的弱连通分量之间的纵向间距。
+const COMPONENT_GAP: f64 = 40.0;
+/// 标签胶囊两侧为箭头与端点短段保留的余量。
+const LABEL_ARROW_ROOM: f64 = 28.0;
+
+/// 弱连通分量编号（含隐形排序边），按各分量首个节点的源码顺序编号。
+pub(super) fn weak_components(graph: &Graph, count: usize) -> (Vec<usize>, usize) {
+    let mut parent: Vec<usize> = (0..count).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for edge in &graph.edges {
+        let (a, b) = (find(&mut parent, edge.from), find(&mut parent, edge.to));
+        if a != b {
+            parent[a.max(b)] = a.min(b);
+        }
+    }
+    let mut ids = vec![usize::MAX; count];
+    let mut component = vec![0; count];
+    let mut next = 0;
+    for node in 0..count {
+        let root = find(&mut parent, node);
+        if ids[root] == usize::MAX {
+            ids[root] = next;
+            next += 1;
+        }
+        component[node] = ids[root];
+    }
+    (component, next)
+}
+
+/// 普通 LR/RL：各弱连通分量独立分列、折行并纵向堆叠，互不相连的链条绝不交错。
+fn place_horizontal(
+    graph: &Graph,
+    order: &[Vec<usize>],
+    ranks: &[usize],
+    boxes: &mut [BoxedNode],
+    available: f64,
+    outer: f64,
+    label_widths: &[Option<f64>],
+) -> (f64, Vec<usize>) {
+    let mut groups = vec![0; boxes.len()];
+    let (component, count) = weak_components(graph, boxes.len());
+    let mut y = outer;
+    let mut band_base = 0;
+    for id in 0..count {
+        let columns: Vec<Vec<usize>> = order
+            .iter()
+            .map(|rank| {
+                rank.iter()
+                    .copied()
+                    .filter(|node| component[*node] == id)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|rank| !rank.is_empty())
+            .collect();
+        if columns.is_empty() {
+            continue;
+        }
+        let (bottom, bands) = place_horizontal_component(
+            graph,
+            &columns,
+            ranks,
+            boxes,
+            available,
+            outer,
+            y,
+            label_widths,
+            &mut groups,
+            band_base,
+        );
+        band_base += bands;
+        y = bottom + COMPONENT_GAP;
+    }
+    (y - COMPONENT_GAP + outer, groups)
+}
+
+/// 相邻两列之间直接连边的最宽标签所需列距；单列放不下时由分带自然折行。
+fn column_gap(
+    graph: &Graph,
+    left: &[usize],
+    right: &[usize],
+    label_widths: &[Option<f64>],
+    available: f64,
+) -> f64 {
+    let widest = graph
+        .edges
+        .iter()
+        .zip(label_widths)
+        .filter(|(edge, _)| {
+            (left.contains(&edge.from) && right.contains(&edge.to))
+                || (left.contains(&edge.to) && right.contains(&edge.from))
+        })
+        .filter_map(|(_, width)| *width)
+        .fold(0.0, f64::max);
+    if widest <= 0.0 {
+        return COLUMN_GAP;
+    }
+    (widest + theme::EDGE_LABEL_PAD_X * 2.0 + LABEL_ARROW_ROOM)
+        .max(COLUMN_GAP)
+        .min((available * 0.5).max(COLUMN_GAP))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_horizontal_component(
+    graph: &Graph,
+    columns: &[Vec<usize>],
+    ranks: &[usize],
+    boxes: &mut [BoxedNode],
+    available: f64,
+    outer: f64,
+    top: f64,
+    label_widths: &[Option<f64>],
+    groups: &mut [usize],
+    band_base: usize,
+) -> (f64, usize) {
+    let widths: Vec<f64> = columns
+        .iter()
+        .map(|column| {
+            column
+                .iter()
+                .map(|node| boxes[*node].rect.width)
+                .fold(0.0, f64::max)
+        })
+        .collect();
+    // gaps[i] 为第 i 列与第 i+1 列之间的列距。
+    let gaps: Vec<f64> = (0..columns.len())
+        .map(|i| {
+            columns.get(i + 1).map_or(COLUMN_GAP, |next| {
+                column_gap(graph, &columns[i], next, label_widths, available)
+            })
+        })
+        .collect();
+    let weights: Vec<f64> = widths.iter().zip(&gaps).map(|(w, g)| w + g).collect();
+    let span = |range: &std::ops::Range<usize>| {
+        widths[range.clone()].iter().sum::<f64>()
+            + gaps[range.start..range.end.saturating_sub(1)]
+                .iter()
+                .sum::<f64>()
+    };
+    let mut k = columns.len().div_ceil(4).max(1);
+    let ranges = loop {
+        let ranges = crate::partition(&weights, k);
+        if ranges.iter().all(|range| span(range) <= available + 0.01) || k == columns.len() {
+            break ranges;
+        }
+        k += 1;
+    };
+    let band_of_column: Vec<usize> = {
+        let mut result = vec![0; columns.len()];
+        for (band, range) in ranges.iter().enumerate() {
+            for column in range.clone() {
+                result[column] = band;
+            }
+        }
+        result
+    };
+    let mut column_of = HashMap::new();
+    for (index, column) in columns.iter().enumerate() {
+        for node in column {
+            column_of.insert(*node, index);
+        }
+    }
+    let mut y = top;
+    let band_count = ranges.len();
+    for (band, range) in ranges.into_iter().enumerate() {
+        let total = span(&range);
+        let mut x = outer + (available - total).max(0.0) / 2.0;
+        let visual: Vec<usize> = if graph.direction == Direction::RightToLeft {
+            range.clone().rev().collect()
+        } else {
+            range.clone().collect()
+        };
+        for (position, &index) in visual.iter().enumerate() {
+            let mut node_y = y;
+            for node in &columns[index] {
+                boxes[*node].rect.x = x + (widths[index] - boxes[*node].rect.width) / 2.0;
+                boxes[*node].rect.y = node_y;
+                groups[*node] = band_base + band;
+                node_y += boxes[*node].rect.height + COLUMN_GAP;
+            }
+            if let Some(next) = visual.get(position + 1) {
+                x += widths[index] + gaps[index.min(*next)];
+            }
+        }
+        align_band_centers(graph, columns, &column_of, ranks, boxes, range.clone(), y);
+        let bottom = range
+            .clone()
+            .flat_map(|index| columns[index].iter())
+            .map(|node| boxes[*node].rect.y + boxes[*node].rect.height)
+            .fold(y, f64::max);
+        // 跨带边越多，带间走廊越宽，为每条跨带边留出独立水平泳道。
+        let crossing: Vec<usize> = graph
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| {
+                let (Some(a), Some(b)) = (column_of.get(&edge.from), column_of.get(&edge.to))
+                else {
+                    return false;
+                };
+                let (a, b) = (band_of_column[*a], band_of_column[*b]);
+                a.min(b) <= band && a.max(b) > band
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let labelled = crossing.iter().any(|index| label_widths[*index].is_some());
+        let gap = LR_BAND_GAP.max(
+            16.0 + 12.0 * crossing.len() as f64
+                + if labelled {
+                    EDGE_LABEL_HEIGHT + 8.0
+                } else {
+                    0.0
+                },
+        );
+        y = if band + 1 < band_count {
+            bottom + gap
+        } else {
+            bottom
+        };
+    }
+    (y, band_count)
+}
+
+/// band 内按列从左到右把子节点对齐到上游父节点中心，再把只连下游的源节点
+/// 反向对齐到其子节点中心；同列始终保持原次序且不重叠。
+fn align_band_centers(
+    graph: &Graph,
+    columns: &[Vec<usize>],
+    column_of: &HashMap<usize, usize>,
+    ranks: &[usize],
+    boxes: &mut [BoxedNode],
+    range: std::ops::Range<usize>,
+    top: f64,
+) {
+    let in_band = |node: usize| column_of.get(&node).is_some_and(|c| range.contains(c));
+    let center =
+        |boxes: &[BoxedNode], node: usize| boxes[node].rect.y + boxes[node].rect.height / 2.0;
+    for index in range.clone() {
+        let mut next_y = top;
+        for &node in &columns[index] {
+            let parents: Vec<f64> = graph
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.to == node
+                        && edge.from != node
+                        && in_band(edge.from)
+                        && column_of[&edge.from] < index
+                        && ranks[edge.from] <= ranks[node]
+                })
+                .map(|edge| center(boxes, edge.from))
+                .collect();
+            let desired = if parents.is_empty() {
+                boxes[node].rect.y
+            } else {
+                parents.iter().sum::<f64>() / parents.len() as f64 - boxes[node].rect.height / 2.0
+            };
+            boxes[node].rect.y = desired.max(next_y);
+            next_y = boxes[node].rect.y + boxes[node].rect.height + COLUMN_GAP;
+        }
+    }
+    for index in range.clone().rev() {
+        let column = &columns[index];
+        for (position, &node) in column.iter().enumerate() {
+            let has_parent = graph.edges.iter().any(|edge| {
+                edge.to == node
+                    && edge.from != node
+                    && in_band(edge.from)
+                    && column_of[&edge.from] < index
+            });
+            if has_parent {
+                continue;
+            }
+            let children: Vec<f64> = graph
+                .edges
+                .iter()
+                .filter(|edge| {
+                    edge.from == node
+                        && edge.to != node
+                        && in_band(edge.to)
+                        && column_of[&edge.to] > index
+                })
+                .map(|edge| center(boxes, edge.to))
+                .collect();
+            if children.is_empty() {
+                continue;
+            }
+            let height = boxes[node].rect.height;
+            let lower = if position == 0 {
+                top
+            } else {
+                let above = boxes[column[position - 1]].rect;
+                above.y + above.height + COLUMN_GAP
+            };
+            let upper = column.get(position + 1).map_or(f64::INFINITY, |below| {
+                boxes[*below].rect.y - COLUMN_GAP - height
+            });
+            if upper < lower {
+                continue;
+            }
+            let desired = children.iter().sum::<f64>() / children.len() as f64 - height / 2.0;
+            boxes[node].rect.y = desired.clamp(lower, upper);
+        }
+    }
 }
 
 /// 顶层 LR 容器的成员按宽度选择最少连续 band；所有 band 共用同一列起点。
@@ -402,6 +671,39 @@ pub(super) fn place_branches(
     Some((y - rank_gap(graph) + OUTER, groups))
 }
 
+/// LR 容器每带目标列数：总列数放得下时一行排完；否则以最宽单行标题（夹在
+/// 56–120px 舒适区间）为可读宽度，求出每带可容纳的列数，再均衡分到最少的带数。
+fn lr_container_columns(
+    graph: &Graph,
+    fonts: &mut dyn FontMetrics,
+    rank_count: usize,
+    visible_width: f64,
+) -> usize {
+    let rank_count = rank_count.max(1);
+    let natural = graph
+        .nodes
+        .iter()
+        .map(|node| {
+            let link = crate::wikilink::extract(&node.label);
+            let display = link
+                .as_ref()
+                .map_or(node.label.as_str(), |link| link.display.as_str());
+            let label = crate::text::label_parts(display);
+            let main = format!("{}{}", label.main, label.rest);
+            main.split('\n')
+                .map(|line| fonts.measure(line.trim(), 15.0, 500).width)
+                .fold(0.0, f64::max)
+        })
+        .fold(0.0, f64::max);
+    let readable = natural.clamp(56.0, 120.0);
+    let fit = (((visible_width + NODE_GAP) / (readable + 24.0 + NODE_GAP)).floor() as usize).max(1);
+    if rank_count <= fit {
+        return rank_count;
+    }
+    let rows = rank_count.div_ceil(fit);
+    rank_count.div_ceil(rows)
+}
+
 pub(super) fn build_boxes(
     graph: &Graph,
     fonts: &mut dyn FontMetrics,
@@ -411,6 +713,12 @@ pub(super) fn build_boxes(
     visible_width: f64,
 ) -> Vec<BoxedNode> {
     let mut boxes = Vec::with_capacity(graph.nodes.len());
+    let lr_container = container_members && graph.direction == Direction::LeftToRight;
+    let lr_columns = if lr_container {
+        lr_container_columns(graph, fonts, rank_count, visible_width)
+    } else {
+        rank_count.max(1)
+    };
     for node in &graph.nodes {
         let link = crate::wikilink::extract(&node.label);
         let display = link
@@ -425,8 +733,9 @@ pub(super) fn build_boxes(
         let narrow = visible_width < 240.0;
         let limit = if narrow {
             196.0_f64.min((visible_width - 16.0).max(24.0))
-        } else if horizontal && container_members && graph.direction == Direction::LeftToRight {
-            let columns = rank_count.max(1) as f64;
+        } else if horizontal && lr_container {
+            // 按折行后每带的目标列数分配可读宽度，而不是按总列数压扁卡片。
+            let columns = lr_columns as f64;
             (((visible_width - NODE_GAP * (columns - 1.0)) / columns) - 24.0).max(48.0)
         } else if horizontal {
             ((visible_width - 32.0 * 3.0) / 4.0 - 8.0).max(48.0)

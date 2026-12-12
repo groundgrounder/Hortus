@@ -1,20 +1,21 @@
 //! Mermaid `requirementDiagram`（需求追踪图）响应式布局引擎。
 
 use crate::chart_layout::{
-    balanced_rows, bounding_rect, count_overlaps, fit_text, make_hit_region, primitives_overflow_x,
-    push_centered_multiline, push_centered_runs, push_clamped_edge_label, push_runs,
-    record_text_boxes, unique_hit_id, wrap_multiline,
+    CardEdge, balanced_rows, bounding_rect, count_overlaps, fit_text, make_hit_region,
+    primitives_overflow_x, push_centered_multiline, push_centered_runs, push_runs,
+    record_text_boxes, route_card_edges, unique_hit_id, wrap_multiline,
 };
+use crate::graph_router::engine::{PortRule, RouteNode};
 use crate::requirement::{
     RequirementDiagram, RequirementElement, RequirementItem, RequirementKind, RequirementRelKind,
     RequirementRisk,
 };
 use crate::shape::outline as shape_outline;
 use crate::text::{Style, TextLayout, translate};
-use crate::theme::{Accent, CARD_STROKE_WIDTH, DiagramTheme, EDGE_CORNER_RADIUS, EDGE_WIDTH};
+use crate::theme::{Accent, CARD_STROKE_WIDTH, DiagramTheme};
 use crate::{
-    EdgeLine, FontMetrics, LayoutError, LayoutOptions, Marker, Metrics, Point, Primitive, Rect,
-    Scene, Shape,
+    EdgeLine, FontMetrics, LayoutError, LayoutOptions, Marker, Metrics, Primitive, Rect, Scene,
+    Shape,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -132,7 +133,6 @@ pub fn layout_requirement(
     let mut placed_texts: Vec<Rect> = Vec::new();
     let mut used_ids: HashSet<String> = HashSet::new();
     let mut card_rects: HashMap<String, (Rect, usize)> = HashMap::new(); // name -> (rect, visual_row)
-    let mut card_obstacles: Vec<Rect> = Vec::new();
     let mut min_font_px = f64::INFINITY;
     let mut y = side;
 
@@ -162,7 +162,13 @@ pub fn layout_requirement(
         y += h + 16.0;
     }
 
-    let col_gap = if inner_w < 260.0 { 8.0 } else { COL_GAP };
+    let col_gap = if inner_w < 260.0 {
+        8.0
+    } else if has_rels {
+        COL_GAP + 10.0
+    } else {
+        COL_GAP
+    };
     let max_cols = ((inner_w + col_gap) / (MIN_CARD_W + col_gap))
         .floor()
         .max(1.0) as usize;
@@ -219,7 +225,6 @@ pub fn layout_requirement(
                 &mut min_font_px,
             );
             card_rects.insert(name, (rect, row_idx));
-            card_obstacles.push(rect);
         }
 
         y += row_h;
@@ -233,11 +238,10 @@ pub fn layout_requirement(
     // 绘制需求追踪关系与圆角胶囊标签
     render_relations(
         diagram,
+        &nodes,
         &card_rects,
-        &card_obstacles,
         width,
         height,
-        side,
         theme,
         fonts,
         &mut primitives,
@@ -583,228 +587,78 @@ fn render_card(
     ));
 }
 
+/// 需求追踪关系交给共享正交布线引擎：多层跨行与同行多关系各走独立泳道，标签
+/// 按真实折线避让卡片、文字与其它连线。
 #[allow(clippy::too_many_arguments)]
 fn render_relations(
     diagram: &RequirementDiagram,
+    nodes_in_order: &[ReqNode<'_>],
     card_rects: &HashMap<String, (Rect, usize)>,
-    obstacles: &[Rect],
     canvas_w: f64,
     canvas_h: f64,
-    side: f64,
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
     primitives: &mut Vec<Primitive>,
     placed_texts: &mut Vec<Rect>,
     min_font_px: &mut f64,
 ) {
-    let pad = (side * 0.45).max(4.0);
-    // 统计各卡片的出入边数量以均分连接端口 X
-    let mut out_counts: HashMap<&str, usize> = HashMap::new();
-    let mut in_counts: HashMap<&str, usize> = HashMap::new();
-    for rel in &diagram.relations {
-        *out_counts.entry(rel.from.as_str()).or_insert(0) += 1;
-        *in_counts.entry(rel.to.as_str()).or_insert(0) += 1;
-    }
-    let mut out_seen: HashMap<&str, usize> = HashMap::new();
-    let mut in_seen: HashMap<&str, usize> = HashMap::new();
-    let mut pending_labels: Vec<(usize, &'static str, Point)> = Vec::new();
-
-    for (edge_idx, rel) in diagram.relations.iter().enumerate() {
-        let (Some(&(r1, row1)), Some(&(r2, row2))) = (
-            card_rects.get(rel.from.as_str()),
-            card_rects.get(rel.to.as_str()),
-        ) else {
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut nodes: Vec<RouteNode> = Vec::new();
+    for node in nodes_in_order {
+        let name = node.name();
+        if index.contains_key(name) {
             continue;
-        };
-
-        let oi = *out_seen.entry(rel.from.as_str()).or_insert(0);
-        *out_seen.get_mut(rel.from.as_str()).unwrap() += 1;
-        let oc = out_counts[rel.from.as_str()].max(1);
-
-        let ii = *in_seen.entry(rel.to.as_str()).or_insert(0);
-        *in_seen.get_mut(rel.to.as_str()).unwrap() += 1;
-        let ic = in_counts[rel.to.as_str()].max(1);
-
-        let port_x = |r: Rect, idx: usize, total: usize| {
-            let frac = (idx as f64 + 1.0) / (total as f64 + 1.0);
-            r.x + r.width * (0.18 + 0.64 * frac)
-        };
-
-        let x1 = port_x(r1, oi, oc);
-        let x2 = port_x(r2, ii, ic);
-        let stagger = ((edge_idx % 3) as f64 - 1.0) * 14.0;
-
-        let (points, anchor) = if row1 == row2 {
-            let y1 = r1.y + r1.height;
-            let y2 = r2.y + r2.height;
-            let chan_y = (y1.max(y2) + 18.0 + (edge_idx % 2) as f64 * 12.0).min(canvas_h - pad);
-            let pts = vec![
-                Point { x: x1, y: y1 },
-                Point { x: x1, y: chan_y },
-                Point { x: x2, y: chan_y },
-                Point { x: x2, y: y2 },
-            ];
-            (
-                pts,
-                Point {
-                    x: (x1 + x2) / 2.0,
-                    y: chan_y,
-                },
-            )
-        } else if row1.abs_diff(row2) > 1 && canvas_w >= 360.0 {
-            // 跨多层连线：先垂直步入清晰行间通道，再沿外侧安全通道绕行，绝不横穿同行或中间行卡片
-            let go_right = x1 >= canvas_w / 2.0;
-            let gutter_x = if go_right {
-                canvas_w - pad - 4.0 - (edge_idx % 2) as f64 * 5.0
+        }
+        if let Some(&(rect, _)) = card_rects.get(name) {
+            index.insert(name, nodes.len());
+            nodes.push(RouteNode {
+                rect,
+                shape: Shape::Rounded,
+                container: false,
+                header: 0.0,
+            });
+        }
+    }
+    let edges: Vec<CardEdge> = diagram
+        .relations
+        .iter()
+        .enumerate()
+        .filter_map(|(edge_idx, rel)| {
+            let line = match rel.kind {
+                RequirementRelKind::Traces
+                | RequirementRelKind::Derives
+                | RequirementRelKind::Verifies => EdgeLine::Dotted,
+                _ => EdgeLine::Solid,
+            };
+            let (start, end) = if rel.reversed {
+                (Marker::Arrow, Marker::None)
             } else {
-                pad + 4.0 + (edge_idx % 2) as f64 * 5.0
+                (Marker::None, Marker::Arrow)
             };
-            let going_down = r1.y < r2.y;
-            let (p1, c1_y, c2_y, p2) = if going_down {
-                (
-                    Point {
-                        x: x1,
-                        y: r1.y + r1.height,
-                    },
-                    r1.y + r1.height + 14.0 + (edge_idx % 2) as f64 * 6.0,
-                    r2.y - 14.0 - (edge_idx % 2) as f64 * 6.0,
-                    Point { x: x2, y: r2.y },
-                )
-            } else {
-                (
-                    Point { x: x1, y: r1.y },
-                    r1.y - 14.0 - (edge_idx % 2) as f64 * 6.0,
-                    r2.y + r2.height + 14.0 + (edge_idx % 2) as f64 * 6.0,
-                    Point {
-                        x: x2,
-                        y: r2.y + r2.height,
-                    },
-                )
-            };
-            let pts = vec![
-                p1,
-                Point { x: p1.x, y: c1_y },
-                Point {
-                    x: gutter_x,
-                    y: c1_y,
-                },
-                Point {
-                    x: gutter_x,
-                    y: c2_y,
-                },
-                Point { x: p2.x, y: c2_y },
-                p2,
-            ];
-            (
-                pts,
-                Point {
-                    x: gutter_x,
-                    y: (c1_y + c2_y) / 2.0,
-                },
-            )
-        } else if r1.y + r1.height < r2.y {
-            let p1 = Point {
-                x: x1,
-                y: r1.y + r1.height,
-            };
-            let p2 = Point { x: x2, y: r2.y };
-            let mid_y =
-                ((p1.y + p2.y) / 2.0 + stagger).clamp(p1.y + 14.0, (p2.y - 14.0).max(p1.y + 14.0));
-            let pts = if (p1.x - p2.x).abs() < 1.5 {
-                vec![p1, p2]
-            } else {
-                vec![
-                    p1,
-                    Point { x: p1.x, y: mid_y },
-                    Point { x: p2.x, y: mid_y },
-                    p2,
-                ]
-            };
-            (
-                pts,
-                Point {
-                    x: (p1.x + p2.x) / 2.0,
-                    y: mid_y,
-                },
-            )
-        } else {
-            let p1 = Point { x: x1, y: r1.y };
-            let p2 = Point {
-                x: x2,
-                y: r2.y + r2.height,
-            };
-            let mid_y =
-                ((p1.y + p2.y) / 2.0 + stagger).clamp(p2.y + 14.0, (p1.y - 14.0).max(p2.y + 14.0));
-            let pts = if (p1.x - p2.x).abs() < 1.5 {
-                vec![p1, p2]
-            } else {
-                vec![
-                    p1,
-                    Point { x: p1.x, y: mid_y },
-                    Point { x: p2.x, y: mid_y },
-                    p2,
-                ]
-            };
-            (
-                pts,
-                Point {
-                    x: (p1.x + p2.x) / 2.0,
-                    y: mid_y,
-                },
-            )
-        };
-
-        let clamped: Vec<Point> = points
-            .into_iter()
-            .map(|pt| Point {
-                x: pt.x.clamp(pad, (canvas_w - pad).max(pad)),
-                y: pt.y.clamp(pad, (canvas_h - pad).max(pad)),
+            Some(CardEdge {
+                id: edge_idx,
+                from: *index.get(rel.from.as_str())?,
+                to: *index.get(rel.to.as_str())?,
+                from_port: PortRule::Auto,
+                to_port: PortRule::Auto,
+                label: Some(rel.kind.label().to_owned()),
+                source_range: rel.source_range.clone(),
+                label_range: Some(rel.source_range.clone()),
+                line,
+                start,
+                end,
             })
-            .collect();
-
-        let line = match rel.kind {
-            RequirementRelKind::Traces
-            | RequirementRelKind::Derives
-            | RequirementRelKind::Verifies => EdgeLine::Dotted,
-            _ => EdgeLine::Solid,
-        };
-        let (start_m, end_m) = if rel.reversed {
-            (Marker::Arrow, Marker::None)
-        } else {
-            (Marker::None, Marker::Arrow)
-        };
-
-        primitives.push(Primitive::GraphPath {
-            edge_id: edge_idx,
-            corner_radius: EDGE_CORNER_RADIUS,
-            points: clamped,
-            source_range: rel.source_range.clone(),
-            label_range: Some(rel.source_range.clone()),
-            line,
-            start: start_m,
-            end: end_m,
-            color: theme.edge,
-            width: EDGE_WIDTH,
-        });
-
-        pending_labels.push((edge_idx, rel.kind.label(), anchor));
-    }
-
-    // 所有连线绘完后再统一绘制胶囊标签，防止后画连线压盖前画胶囊。
-    for (edge_idx, label, anchor) in pending_labels {
-        push_clamped_edge_label(
-            primitives,
-            placed_texts,
-            obstacles,
-            edge_idx,
-            label,
-            anchor,
-            canvas_w,
-            canvas_h,
-            pad,
-            theme,
-            fonts,
-            min_font_px,
-        );
-    }
+        })
+        .collect();
+    route_card_edges(
+        primitives,
+        placed_texts,
+        &nodes,
+        &edges,
+        (canvas_w, canvas_h),
+        16.0,
+        theme,
+        fonts,
+        min_font_px,
+    );
 }

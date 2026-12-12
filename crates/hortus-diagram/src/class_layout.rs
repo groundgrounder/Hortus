@@ -25,6 +25,15 @@ const NS_PAD: f64 = 10.0;
 const NS_TOP: f64 = 28.0;
 const BLOCK_GAP: f64 = 40.0;
 
+/// 基数胶囊避让所需的全图上下文。
+struct CardinalityContext<'a> {
+    index: usize,
+    paths: &'a [Vec<Point>],
+    labels: &'a [Option<Rect>],
+    cards: &'a [Rect],
+    size: (f64, f64),
+}
+
 struct Cell {
     layer: Layer,
     /// 卡片在 cell 内的矩形；类命中区域使用它。
@@ -436,6 +445,47 @@ impl Layout<'_> {
         for (cell, member) in cells.iter().zip(members) {
             sizes[*member] = cell.size();
         }
+        let mut label_w: f64 = 0.0;
+        let mut has_cardinality = false;
+        for relation in &self.diagram.relations {
+            if !(members.contains(&relation.from) && members.contains(&relation.to)) {
+                continue;
+            }
+            if let Some(label) = relation.label.as_deref().filter(|s| !s.is_empty()) {
+                let measured = self.text(
+                    label,
+                    uml::EDGE_LABEL_LIMIT,
+                    13.4,
+                    500,
+                    self.theme.edge_label_text,
+                    16.5,
+                );
+                label_w = label_w.max(text_width(&measured));
+            }
+            if relation
+                .from_cardinality
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+                || relation
+                    .to_cardinality
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty())
+            {
+                has_cardinality = true;
+            }
+        }
+        let label_gap = (
+            if label_w > 0.0 || has_cardinality {
+                (label_w + if has_cardinality { 40.0 } else { 24.0 }).clamp(56.0, 100.0)
+            } else {
+                0.0
+            },
+            if label_w > 0.0 || has_cardinality {
+                74.0
+            } else {
+                0.0
+            },
+        );
         let placement = uml::place_block(
             members,
             self.diagram
@@ -446,6 +496,7 @@ impl Layout<'_> {
             self.diagram.direction,
             width,
             margin,
+            label_gap,
         );
         let mut positions = placement.positions;
         let mut width = placement.width;
@@ -509,6 +560,8 @@ impl Layout<'_> {
         }
     }
 
+    /// 基数胶囊贴在端点旁：沿连线出射方向与垂直两侧对称搜索，避开全部卡片、标签、
+    /// 已放置的基数胶囊与其它连线；都不可行时逐级放宽并始终避开自身卡片。
     #[allow(clippy::too_many_arguments)]
     fn cardinality(
         &mut self,
@@ -519,6 +572,8 @@ impl Layout<'_> {
         text: &str,
         avoid: Option<Rect>,
         card: Rect,
+        context: &CardinalityContext<'_>,
+        placed: &mut Vec<Rect>,
     ) {
         if text.is_empty() {
             return;
@@ -531,27 +586,81 @@ impl Layout<'_> {
             x: -out.y,
             y: out.x,
         };
-        let place = |along: f64, side: f64| Rect {
-            x: port.x + out.x * along + perp.x * side,
-            y: port.y + out.y * along + perp.y * side - height / 2.0,
-            width,
-            height,
+        let horizontal = out.x.abs() > 0.5;
+        let half_along = if horizontal {
+            width / 2.0
+        } else {
+            height / 2.0
         };
-        let candidates = [
-            place(18.0, 7.0),
-            place(18.0, -(7.0 + width)),
-            place(18.0, 44.0),
-            place(18.0, -(44.0 + width)),
-            place(34.0, 7.0),
-            place(34.0, -(7.0 + width)),
-        ];
-        let fallback = candidates[4];
-        let rect = candidates
-            .into_iter()
-            .find(|rect| {
-                !rect.intersects(card) && avoid.is_none_or(|avoid| !rect.intersects(avoid))
+        let half_perp = if horizontal {
+            height / 2.0
+        } else {
+            width / 2.0
+        };
+        let place = |along: f64, sign: f64, gap: f64| {
+            let cx = port.x + out.x * (along + half_along) + perp.x * sign * (gap + half_perp);
+            let cy = port.y + out.y * (along + half_along) + perp.y * sign * (gap + half_perp);
+            Rect {
+                x: cx - width / 2.0,
+                y: cy - height / 2.0,
+                width,
+                height,
+            }
+        };
+        let mut candidates = Vec::with_capacity(56);
+        for along in [10.0, 16.0, 4.0, 2.0, 24.0] {
+            for gap in [5.0, 11.0, 18.0, 25.0] {
+                candidates.push(place(along, -1.0, gap));
+                candidates.push(place(along, 1.0, gap));
+            }
+        }
+        // 多边汇入同侧导致端点正前方拥挤时，补充贴近相邻卡片拐角外侧的候选位。
+        for along in [-half_along, -2.0 * half_along] {
+            for gap in [12.0, 18.0, 24.0, 28.0] {
+                candidates.push(place(along, -1.0, gap));
+                candidates.push(place(along, 1.0, gap));
+            }
+        }
+        let in_bounds = |rect: &Rect| {
+            rect.x >= 2.0
+                && rect.y >= 2.0
+                && rect.x + rect.width <= context.size.0 - 2.0
+                && rect.y + rect.height <= context.size.1 - 2.0
+        };
+        let no_cards_or_labels = |rect: &Rect| {
+            !context.cards.iter().any(|other| rect.intersects(*other))
+                && !context
+                    .labels
+                    .iter()
+                    .flatten()
+                    .any(|label| rect.intersects(*label))
+                && !placed.iter().any(|other| rect.intersects(*other))
+        };
+        let no_other_paths = |rect: &Rect| {
+            !context.paths.iter().enumerate().any(|(index, path)| {
+                index != context.index
+                    && path
+                        .windows(2)
+                        .any(|pair| crate::geometry::segment_intersects(pair[0], pair[1], *rect))
             })
-            .unwrap_or(fallback);
+        };
+        let rect = candidates
+            .iter()
+            .copied()
+            .find(|rect| in_bounds(rect) && no_cards_or_labels(rect) && no_other_paths(rect))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|rect| in_bounds(rect) && no_cards_or_labels(rect))
+            })
+            .or_else(|| {
+                candidates.iter().copied().find(|rect| {
+                    !rect.intersects(card) && avoid.is_none_or(|avoid| !rect.intersects(avoid))
+                })
+            })
+            .unwrap_or(candidates[0]);
+        placed.push(rect);
         self.theme
             .push_edge_label_pill(&mut layer.primitives, edge_id, rect);
         let y = rect.y + (rect.height - layout.height) / 2.0;
@@ -912,12 +1021,17 @@ pub fn layout_class(
         .iter()
         .map(|text| (text.height > 0.0).then(|| (text_width(text), text.height + 6.0)))
         .collect();
+    let namespace_containers: Vec<(Rect, f64)> = namespace_hits
+        .iter()
+        .map(|hit| (hit.rect, NS_TOP))
+        .collect();
     let routes = if graph.edges.is_empty() {
         None
     } else {
         Some(route_uml(
             &graph,
             &obstacles,
+            &namespace_containers,
             &accepted,
             (scene.width, scene.height),
             &label_sizes,
@@ -925,7 +1039,16 @@ pub fn layout_class(
     };
     let mut edge_layer = Layer::default();
     if let Some(routes) = routes {
+        let cards: Vec<Rect> = obstacles.iter().map(|(rect, _)| *rect).collect();
+        let mut placed_cardinalities: Vec<Rect> = Vec::new();
         for (index, relation) in diagram.relations.iter().enumerate() {
+            let context = CardinalityContext {
+                index,
+                paths: &routes.paths,
+                labels: &routes.labels,
+                cards: &cards,
+                size: (scene.width, scene.height),
+            };
             let points = routes.paths[index].clone();
             if points.len() < 2 {
                 continue;
@@ -956,6 +1079,8 @@ pub fn layout_class(
                         text,
                         label_rect,
                         obstacles[class_to_node[relation.from]].0,
+                        &context,
+                        &mut placed_cardinalities,
                     );
                 }
             }
@@ -970,6 +1095,8 @@ pub fn layout_class(
                         text,
                         label_rect,
                         obstacles[class_to_node[relation.to]].0,
+                        &context,
+                        &mut placed_cardinalities,
                     );
                 }
             }

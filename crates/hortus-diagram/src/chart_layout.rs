@@ -392,94 +392,119 @@ pub(crate) fn record_text_boxes(primitives: &[Primitive], start_idx: usize, boxe
     }
 }
 
-/// 在画布安全边界内放置带圆角胶囊底板的边标签，并自动避让已有文字与卡片障碍。
+/// 卡片类图型（C4 / architecture / block / requirement）边标签胶囊的字号与高度。
+const EDGE_PILL_FONT: f64 = 10.6;
+const EDGE_PILL_H: f64 = 19.0;
+/// 胶囊文字左右内边距。
+pub(crate) const EDGE_PILL_PAD: [f64; 1] = [6.0];
+
+/// 一条卡片类连线的统一描述：端点矩形索引、端口约束、线型与可选标签。
+pub(crate) struct CardEdge {
+    pub id: usize,
+    pub from: usize,
+    pub to: usize,
+    pub from_port: crate::graph_router::engine::PortRule,
+    pub to_port: crate::graph_router::engine::PortRule,
+    pub label: Option<String>,
+    pub source_range: std::ops::Range<usize>,
+    pub label_range: Option<std::ops::Range<usize>>,
+    pub line: crate::EdgeLine,
+    pub start: crate::Marker,
+    pub end: crate::Marker,
+}
+
+/// 卡片类图型共用：经共享正交布线引擎统一路由全部连线，先绘全部折线，再按真实
+/// 折线放置避让卡片、文字与其它连线的标签胶囊。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn push_clamped_edge_label(
+pub(crate) fn route_card_edges(
     primitives: &mut Vec<Primitive>,
     placed_texts: &mut Vec<Rect>,
-    obstacles: &[Rect],
-    edge_id: usize,
-    text: &str,
-    anchor: Point,
-    canvas_w: f64,
-    canvas_h: f64,
-    pad: f64,
+    nodes: &[crate::graph_router::engine::RouteNode],
+    edges: &[CardEdge],
+    canvas: (f64, f64),
+    port_gap: f64,
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
     min_font_px: &mut f64,
 ) {
-    if text.trim().is_empty() {
+    use crate::graph_router::engine::{GeometricRequest, RouteEdge, route_geometric};
+    if edges.is_empty() {
         return;
     }
-    let font_size = 10.6;
-    let max_text_w = (canvas_w - pad * 2.0 - 16.0).max(24.0);
-    let measured = fit_text(text, font_size, 500, max_text_w, fonts);
-    if measured.width <= 0.0 {
-        return;
+    let max_text_w = (canvas.0 - 24.0).max(24.0);
+    let measured: Vec<Option<Measurement>> = edges
+        .iter()
+        .map(|edge| {
+            edge.label
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| fit_text(text, EDGE_PILL_FONT, 500, max_text_w, fonts))
+                .filter(|m| m.width > 0.0)
+        })
+        .collect();
+    let route_edges: Vec<RouteEdge> = edges
+        .iter()
+        .zip(&measured)
+        .map(|(edge, measured)| {
+            RouteEdge::simple(
+                edge.from,
+                edge.to,
+                edge.from_port,
+                edge.to_port,
+                measured.as_ref().map(|m| (m.width, EDGE_PILL_H)),
+            )
+        })
+        .collect();
+    let soft = placed_texts.clone();
+    let routed = route_geometric(&GeometricRequest {
+        canvas,
+        nodes,
+        soft: &soft,
+        existing_paths: &[],
+        existing_labels: &[],
+        edges: &route_edges,
+        port_gap,
+        label_pads: &EDGE_PILL_PAD,
+        extra_ys: &[],
+    });
+    for (edge, points) in edges.iter().zip(&routed.paths) {
+        primitives.push(Primitive::GraphPath {
+            edge_id: edge.id,
+            corner_radius: crate::theme::EDGE_CORNER_RADIUS,
+            points: points.clone(),
+            source_range: edge.source_range.clone(),
+            label_range: edge.label_range.clone(),
+            line: edge.line,
+            start: edge.start,
+            end: edge.end,
+            color: theme.edge,
+            width: crate::theme::EDGE_WIDTH,
+        });
     }
-    let pill_w = (measured.width + 12.0).min((canvas_w - pad * 2.0).max(20.0));
-    let pill_h = 19.0;
-    let clamp_rect = |cx: f64, cy: f64| Rect {
-        x: (cx - pill_w / 2.0).clamp(pad, (canvas_w - pad - pill_w).max(pad)),
-        y: (cy - pill_h / 2.0).clamp(pad, (canvas_h - pad - pill_h).max(pad)),
-        width: pill_w,
-        height: pill_h,
-    };
-
-    let offsets: [(f64, f64); 11] = [
-        (0.0, 0.0),
-        (0.0, -22.0),
-        (0.0, 22.0),
-        (28.0, 0.0),
-        (-28.0, 0.0),
-        (0.0, -42.0),
-        (0.0, 42.0),
-        (56.0, -20.0),
-        (-56.0, -20.0),
-        (56.0, 20.0),
-        (-56.0, 20.0),
-    ];
-
-    let mut chosen: Option<Rect> = None;
-    for (dx, dy) in offsets {
-        let candidate = clamp_rect(anchor.x + dx, anchor.y + dy);
-        if !text_box_overlaps(placed_texts, candidate, 2.0)
-            && !obstacles.iter().any(|o| o.intersects(candidate))
-        {
-            chosen = Some(candidate);
-            break;
-        }
+    // 胶囊统一在全部连线之后绘制，防止后画连线压盖前画胶囊。
+    for ((edge, measured), pill) in edges.iter().zip(measured).zip(routed.labels) {
+        let (Some(measured), Some(pill)) = (measured, pill) else {
+            continue;
+        };
+        theme.push_edge_label_pill(primitives, edge.id, pill);
+        let baseline_y = pill.y + pill.height * 0.5 + EDGE_PILL_FONT * 0.34;
+        let start_idx = primitives.len();
+        push_centered_runs(
+            primitives,
+            measured,
+            pill.x + pill.width / 2.0,
+            baseline_y,
+            Style {
+                size: EDGE_PILL_FONT,
+                weight: 500,
+                color: theme.edge_label_text,
+            },
+        );
+        record_text_boxes(primitives, start_idx, placed_texts);
+        placed_texts.push(pill);
+        *min_font_px = (*min_font_px).min(EDGE_PILL_FONT);
     }
-    if chosen.is_none() {
-        for (dx, dy) in offsets {
-            let candidate = clamp_rect(anchor.x + dx, anchor.y + dy);
-            if !text_box_overlaps(placed_texts, candidate, 1.5) {
-                chosen = Some(candidate);
-                break;
-            }
-        }
-    }
-    let Some(pill) = chosen else {
-        return;
-    };
-
-    theme.push_edge_label_pill(primitives, edge_id, pill);
-    let baseline_y = pill.y + pill.height * 0.5 + font_size * 0.34;
-    let start_idx = primitives.len();
-    push_centered_runs(
-        primitives,
-        measured,
-        pill.x + pill.width / 2.0,
-        baseline_y,
-        Style {
-            size: font_size,
-            weight: 500,
-            color: theme.edge_label_text,
-        },
-    );
-    record_text_boxes(primitives, start_idx, placed_texts);
-    placed_texts.push(pill);
-    *min_font_px = (*min_font_px).min(font_size);
 }
 
 /// 纯基础几何图元绘制统一极简矢量小图标（严格落在 `rect` 内，零外部图标资源）。

@@ -1,4 +1,5 @@
-//! 基于节点外侧可见网格的确定性正交路由；已占用通道作为代价。
+//! 统一共享正交布线入口：将全部 8 类带连线 Mermaid 图型收口至单一几何布线引擎。
+use crate::geometry::segment_intersects;
 use crate::{Direction, Graph, LayoutError, Point, Rect, Shape};
 
 const CLEARANCE: f64 = 10.0;
@@ -10,51 +11,18 @@ pub(crate) const MIN_PORT_GAP: f64 = 6.0;
 const PORT_GAP_MARGIN: f64 = 0.25;
 
 pub(crate) mod engine;
+mod grid;
 pub(crate) mod label;
-mod route_grid;
 mod route_plan;
-use crate::geometry::segment_intersects;
-use route_grid::route_grid;
-use route_plan::{EdgeSide, Ends, compute_ends, plan_edges};
+
+use engine::{GeometricRequest, PortRule, PortSide, RouteEdge, RouteNode, route_geometric};
+use route_plan::{
+    band_corridors, clear_side_self_loops, compute_ends, fill_parallel_paths, plan_edges,
+};
 
 /// 同侧 `ports` 个端口保持最小间距所需的最短节点边长。
 pub(crate) fn min_port_side(ports: usize) -> f64 {
     ports.saturating_sub(1) as f64 * (MIN_PORT_GAP + PORT_GAP_MARGIN) / (2.0 * PORT_SPAN_RATIO)
-}
-
-#[derive(Clone, Copy)]
-struct ChannelOwner {
-    first: usize,
-    common_from: usize,
-    common_to: usize,
-    labelled: bool,
-}
-impl ChannelOwner {
-    const EMPTY: Self = Self {
-        first: usize::MAX,
-        common_from: usize::MAX,
-        common_to: usize::MAX,
-        labelled: false,
-    };
-    fn occupy(&mut self, index: usize, graph: &Graph) {
-        let edge = &graph.edges[index];
-        if self.first == usize::MAX {
-            *self = Self {
-                first: index,
-                common_from: edge.from,
-                common_to: edge.to,
-                labelled: edge.label.is_some(),
-            };
-        } else {
-            if self.common_from != edge.from {
-                self.common_from = usize::MAX;
-            }
-            if self.common_to != edge.to {
-                self.common_to = usize::MAX;
-            }
-            self.labelled |= edge.label.is_some();
-        }
-    }
 }
 
 pub(crate) struct Routes {
@@ -66,36 +34,30 @@ pub(crate) struct Routes {
 pub(crate) struct RoutePolicy<'a> {
     pub accepted: &'a [bool],
     pub lr_bands: Option<&'a [usize]>,
+    /// 横向流程（LR/RL）每个节点所在的物理行带；用于带间走廊泳道与跨带边的
+    /// 纵向越界约束（跨带边不得翻越源带顶缘或目标带底缘）。
+    pub row_bands: Option<&'a [usize]>,
     pub distinct_ports: bool,
     /// 同侧相邻端口的最小中心间距上限；UML 端点标记需要更大的净空。
     pub port_gap: f64,
 }
 
-/// 类图与 ER 图共用：端口间距按端点标记宽度放大。
+/// 类图与 ER 图共用：经统一几何布线引擎路由，`port_gap = 20.0` 保留菱形、
+/// 空心三角与鸦脚基数净空，命名空间容器仅对端点祖先开放。
 pub(crate) fn route_uml(
     graph: &Graph,
     nodes: &[(Rect, Shape)],
+    containers: &[(Rect, f64)],
     accepted: &[bool],
     size: (f64, f64),
     labels: &[Option<(f64, f64)>],
 ) -> Result<Routes, LayoutError> {
-    route_grid(
-        graph,
-        nodes,
-        RoutePolicy {
-            accepted,
-            lr_bands: None,
-            distinct_ports: true,
-            port_gap: 20.0,
-        },
-        size,
-        LabelSizes::Measured(labels),
-        &vec![None; graph.edges.len()],
-        None,
-    )
+    Ok(route_structured(
+        graph, nodes, containers, accepted, size, labels, 20.0, false,
+    ))
 }
 
-/// 状态已按区域分层，直接使用共享的障碍网格和多行标签尺寸。
+/// 状态图：经统一几何布线引擎路由，`port_gap = 12.0`，支持侧边自环与逆向转换分侧。
 pub(crate) fn route_state(
     graph: &Graph,
     nodes: &[(Rect, Shape)],
@@ -103,55 +65,108 @@ pub(crate) fn route_state(
     size: (f64, f64),
     labels: &[Option<(f64, f64)>],
 ) -> Result<Routes, LayoutError> {
-    route_grid(
+    Ok(route_structured(
         graph,
         nodes,
-        RoutePolicy {
-            accepted,
-            lr_bands: None,
-            distinct_ports: true,
-            port_gap: 12.0,
-        },
+        &[],
+        accepted,
         size,
-        LabelSizes::Measured(labels),
-        &vec![None; graph.edges.len()],
-        None,
-    )
+        labels,
+        12.0,
+        true,
+    ))
 }
 
-#[derive(Clone, Copy)]
-enum LabelSizes<'a> {
-    SingleLine(&'a [Option<f64>]),
-    Measured(&'a [Option<(f64, f64)>]),
-}
-
-impl LabelSizes<'_> {
-    fn has(self, index: usize) -> bool {
-        match self {
-            Self::SingleLine(labels) => labels[index].is_some(),
-            Self::Measured(labels) => labels[index].is_some(),
-        }
+#[allow(clippy::too_many_arguments)]
+fn route_structured(
+    graph: &Graph,
+    nodes: &[(Rect, Shape)],
+    containers: &[(Rect, f64)],
+    accepted: &[bool],
+    size: (f64, f64),
+    labels: &[Option<(f64, f64)>],
+    port_gap: f64,
+    lateral_backward: bool,
+) -> Routes {
+    let vertical = matches!(
+        graph.direction,
+        Direction::TopToBottom | Direction::BottomToTop
+    );
+    let (seeds, seed_labels) = clear_side_self_loops(graph, nodes, size, labels);
+    let mut route_nodes: Vec<RouteNode> = nodes
+        .iter()
+        .map(|&(rect, shape)| RouteNode {
+            rect,
+            shape,
+            container: false,
+            header: 0.0,
+        })
+        .collect();
+    for &(rect, header) in containers {
+        route_nodes.push(RouteNode {
+            rect,
+            shape: Shape::Rounded,
+            container: true,
+            header,
+        });
     }
-
-    fn place(
-        self,
-        index: usize,
-        paths: &[Vec<Point>],
-        nodes: &[Rect],
-        labels: &[Rect],
-        size: (f64, f64),
-    ) -> Option<Rect> {
-        match self {
-            Self::SingleLine(widths) => {
-                label::place_edge_label(index, widths[index]?, paths, nodes, labels, size.0)
+    let reverse_side = if vertical {
+        PortSide::Left
+    } else {
+        PortSide::Top
+    };
+    let route_edges: Vec<RouteEdge> = graph
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(index, edge)| {
+            let has_reverse_pair = edge.from != edge.to
+                && graph
+                    .edges
+                    .iter()
+                    .any(|other| other.from == edge.to && other.to == edge.from);
+            let use_lateral =
+                !accepted[index] && edge.from != edge.to && (has_reverse_pair || lateral_backward);
+            let (from_port, to_port) = if use_lateral {
+                (
+                    PortRule::Preferred(reverse_side),
+                    PortRule::Preferred(reverse_side),
+                )
+            } else {
+                (PortRule::Auto, PortRule::Auto)
+            };
+            RouteEdge {
+                from: edge.from,
+                to: edge.to,
+                from_port,
+                to_port,
+                allow_trunk: false,
+                label: labels[index],
+                y_bounds: None,
+                seed: seeds[index].clone(),
+                seed_label: seed_labels[index],
             }
-            Self::Measured(sizes) => {
-                label::place_sized_edge_label(index, sizes[index]?, paths, nodes, labels, size)
-            }
-        }
+        })
+        .collect();
+    let routed = route_geometric(&GeometricRequest {
+        canvas: size,
+        nodes: &route_nodes,
+        soft: &[],
+        existing_paths: &[],
+        existing_labels: &[],
+        edges: &route_edges,
+        port_gap,
+        label_pads: &label::FLOWCHART_PADS,
+        extra_ys: &[],
+    });
+    Routes {
+        paths: routed.paths,
+        labels: routed.labels,
     }
 }
 
+/// 流程图主入口：复用同源分支平面嵌入、`previous` 保位与 LR 容器平行边种子，
+/// 其余连线与边标签全部交由统一共享几何正交布线引擎完成。
 pub(crate) fn route(
     graph: &Graph,
     nodes: &[(Rect, Shape)],
@@ -161,132 +176,146 @@ pub(crate) fn route(
     label_widths: &[Option<f64>],
     previous: Option<&crate::PreviousGraph>,
 ) -> Result<Routes, LayoutError> {
-    // 同源前缀和同目的后缀共用总线；先重建该平面嵌入，避免局部旧通道形成交叉。
-    if let Some(paths) = branch_routes(graph, nodes, width) {
-        let seeds = paths
+    let mut seeds = if let Some(paths) = branch_routes(graph, nodes, width) {
+        let seeds: Vec<Option<Vec<Point>>> = paths
             .into_iter()
             .map(|p| (!p.is_empty()).then_some(p))
-            .collect::<Vec<_>>();
+            .collect();
         if seeds.iter().all(Option::is_some) {
             return Ok(Routes {
                 paths: seeds.into_iter().map(Option::unwrap).collect(),
                 labels: vec![None; graph.edges.len()],
             });
         }
-        return route_grid(
-            graph,
-            nodes,
-            policy,
-            (width, height),
-            LabelSizes::SingleLine(label_widths),
-            &seeds,
-            None,
-        );
-    }
-    let seeds = retained_paths(graph, nodes, width, height, previous);
-    if seeds.iter().all(Option::is_some) {
-        return Ok(Routes {
-            paths: seeds.into_iter().map(Option::unwrap).collect(),
-            labels: vec![None; graph.edges.len()],
-        });
-    }
-    let mut best = route_grid(
+        seeds
+    } else {
+        let seeds = retained_paths(graph, nodes, width, height, previous);
+        if seeds.iter().all(Option::is_some) {
+            return Ok(Routes {
+                paths: seeds.into_iter().map(Option::unwrap).collect(),
+                labels: vec![None; graph.edges.len()],
+            });
+        }
+        seeds
+    };
+
+    let lr_bands = policy
+        .lr_bands
+        .filter(|_| graph.direction == Direction::LeftToRight);
+    let vertical = matches!(
+        graph.direction,
+        Direction::TopToBottom | Direction::BottomToTop
+    );
+    let positive = matches!(
+        graph.direction,
+        Direction::TopToBottom | Direction::LeftToRight
+    );
+    let plan = plan_edges(
         graph,
         nodes,
-        policy,
-        (width, height),
-        LabelSizes::SingleLine(label_widths),
-        &seeds,
+        policy.accepted,
+        lr_bands,
+        vertical,
+        positive,
         None,
-    )?;
-    if nodes.len() <= 16 && graph.edges.len() <= 32 {
-        let mut score = route_conflicts(graph, &best.paths).0;
-        for _ in 0..3 {
-            let initial_score = score;
-            let conflicts = route_conflicts(graph, &best.paths).1;
-            // 只拆除冲突边；其它有效通道显式传回路由器，避免全图反复搜索。
-            for edge in conflicts.into_iter().rev().take(8) {
-                if score == 0 {
-                    break;
-                }
-                for side in 0..16 {
-                    let fixed = best
-                        .paths
-                        .iter()
-                        .enumerate()
-                        .map(|(i, path)| {
-                            (i != edge && label_widths[i].is_none()).then(|| path.clone())
-                        })
-                        .collect::<Vec<_>>();
-                    if let Ok(candidate) = route_grid(
-                        graph,
-                        nodes,
-                        policy,
-                        (width, height),
-                        LabelSizes::SingleLine(label_widths),
-                        &fixed,
-                        Some((edge, side)),
-                    ) {
-                        let next = route_conflicts(graph, &candidate.paths).0;
-                        if next < score {
-                            best = candidate;
-                            score = next;
-                        }
-                        if score == 0 {
-                            break;
-                        }
-                    }
-                }
+    );
+    let ends = compute_ends(
+        graph,
+        nodes,
+        policy.accepted,
+        lr_bands,
+        &plan,
+        policy.distinct_ports,
+        policy.port_gap,
+    );
+    fill_parallel_paths(
+        graph,
+        nodes,
+        &ends,
+        &plan.sides,
+        policy.accepted,
+        lr_bands,
+        &mut seeds,
+    );
+    let (corridor_ys, y_bounds) = band_corridors(graph, nodes, policy.row_bands);
+    let route_nodes: Vec<RouteNode> = nodes
+        .iter()
+        .map(|&(rect, shape)| RouteNode {
+            rect,
+            shape,
+            container: false,
+            header: 0.0,
+        })
+        .collect();
+    let route_edges: Vec<RouteEdge> = graph
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(index, edge)| {
+            let (a_vertical, a_positive, b_vertical, b_positive) = plan.sides[index];
+            let from_side = PortSide::from_axis(a_vertical, a_positive);
+            let to_side = PortSide::from_axis(b_vertical, b_positive);
+            let ((from_pt, from_stub), (to_pt, to_stub)) = ends[index];
+            let band_locked = lr_bands.is_some() && policy.accepted[index];
+            let (from_port, to_port) = if band_locked {
+                (
+                    PortRule::FixedAt {
+                        side: from_side,
+                        point: from_pt,
+                        stub: from_stub,
+                    },
+                    PortRule::FixedAt {
+                        side: to_side,
+                        point: to_pt,
+                        stub: to_stub,
+                    },
+                )
+            } else {
+                (
+                    PortRule::PreferredAt {
+                        side: from_side,
+                        point: from_pt,
+                        stub: from_stub,
+                    },
+                    PortRule::PreferredAt {
+                        side: to_side,
+                        point: to_pt,
+                        stub: to_stub,
+                    },
+                )
+            };
+            let allow_trunk = edge.label.is_none()
+                && plan.peer_counts[index] == 1
+                && lr_bands.is_none()
+                && !policy.distinct_ports;
+            RouteEdge {
+                from: edge.from,
+                to: edge.to,
+                from_port,
+                to_port,
+                allow_trunk,
+                label: label_widths[index].map(|w| (w, label::EDGE_LABEL_HEIGHT)),
+                y_bounds: y_bounds[index],
+                seed: seeds[index].clone(),
+                seed_label: None,
             }
-            if score == initial_score {
-                break;
-            }
-        }
-    }
-    if nodes.len() <= 16 && graph.edges.len() <= 32 && route_conflicts(graph, &best.paths).0 > 0 {
-        let conflicts = route_conflicts(graph, &best.paths).1;
-        let mut score = route_conflicts(graph, &best.paths).0;
-        for (i, edge) in conflicts.iter().take(6).enumerate() {
-            for other in conflicts.iter().skip(i + 1).take(6) {
-                for side in 0..16 {
-                    let fixed = best
-                        .paths
-                        .iter()
-                        .enumerate()
-                        .map(|(n, p)| {
-                            (n != *edge && n != *other && label_widths[n].is_none())
-                                .then(|| p.clone())
-                        })
-                        .collect::<Vec<_>>();
-                    if let Ok(candidate) = route_grid(
-                        graph,
-                        nodes,
-                        policy,
-                        (width, height),
-                        LabelSizes::SingleLine(label_widths),
-                        &fixed,
-                        Some((*edge, side)),
-                    ) {
-                        let next = route_conflicts(graph, &candidate.paths).0;
-                        if next < score {
-                            best = candidate;
-                            score = next;
-                        }
-                    }
-                    if score == 0 {
-                        break;
-                    }
-                }
-                if score == 0 {
-                    break;
-                }
-            }
-            if score == 0 {
-                break;
-            }
-        }
-    }
-    Ok(best)
+        })
+        .collect();
+    let routed = route_geometric(&GeometricRequest {
+        canvas: (width, height),
+        nodes: &route_nodes,
+        soft: &[],
+        existing_paths: &[],
+        existing_labels: &[],
+        edges: &route_edges,
+        port_gap: policy.port_gap,
+        label_pads: &label::FLOWCHART_PADS,
+        extra_ys: &corridor_ys,
+    });
+    Ok(Routes {
+        paths: routed.paths,
+        labels: routed.labels,
+    })
 }
 
 /// 旧通道只有在端点、真实轮廓和当前全部障碍仍有效时才能复用。
@@ -383,107 +412,6 @@ fn retained_paths(
             Some(points)
         })
         .collect()
-}
-
-fn route_conflicts(graph: &Graph, paths: &[Vec<Point>]) -> (usize, Vec<usize>) {
-    let mut score = 0;
-    let mut conflicts = Vec::new();
-    for (i, a) in paths.iter().enumerate() {
-        for (j, b) in paths.iter().enumerate().skip(i + 1) {
-            for a in a.windows(2) {
-                for b in b.windows(2) {
-                    let ah = (a[0].y - a[1].y).abs() < 0.001;
-                    let bh = (b[0].y - b[1].y).abs() < 0.001;
-                    if ah == bh {
-                        let overlap = if ah {
-                            (a[0].y - b[0].y).abs() < 0.001
-                                && a[0].x.min(a[1].x) < b[0].x.max(b[1].x) - 0.001
-                                && b[0].x.min(b[1].x) < a[0].x.max(a[1].x) - 0.001
-                        } else {
-                            (a[0].x - b[0].x).abs() < 0.001
-                                && a[0].y.min(a[1].y) < b[0].y.max(b[1].y) - 0.001
-                                && b[0].y.min(b[1].y) < a[0].y.max(a[1].y) - 0.001
-                        };
-                        let (first, second) = (&graph.edges[i], &graph.edges[j]);
-                        if overlap
-                            && (first.label.is_some()
-                                || second.label.is_some()
-                                || first.from != second.from && first.to != second.to
-                                || first.from == second.from && first.to == second.to)
-                        {
-                            score += 1000;
-                            for edge in [i, j] {
-                                if !conflicts.contains(&edge) {
-                                    conflicts.push(edge);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let (h, v) = if ah { (a, b) } else { (b, a) };
-                    if v[0].x > h[0].x.min(h[1].x) + 0.001
-                        && v[0].x < h[0].x.max(h[1].x) - 0.001
-                        && h[0].y > v[0].y.min(v[1].y) + 0.001
-                        && h[0].y < v[0].y.max(v[1].y) - 0.001
-                    {
-                        score += 1;
-                        for edge in [i, j] {
-                            if !conflicts.contains(&edge) {
-                                conflicts.push(edge);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (score, conflicts)
-}
-
-fn clear_label_port(
-    (rect, shape): (Rect, Shape),
-    original: (Point, Point),
-    labels: &[Rect],
-) -> (Point, Point) {
-    let clear = |(port, stub): (Point, Point)| {
-        !labels
-            .iter()
-            .any(|r| r.contains(stub) || segment_intersects(port, stub, *r))
-    };
-    if clear(original) {
-        return original;
-    }
-    for (vertical, positive) in [(true, false), (true, true), (false, false), (false, true)] {
-        let fixed = if vertical {
-            rect.x + rect.width / 2.0
-        } else {
-            rect.y + rect.height / 2.0
-        };
-        let port = crate::shape::port(shape, rect, vertical, fixed, positive);
-        let stub = if vertical {
-            Point {
-                x: fixed,
-                y: if positive {
-                    rect.y + rect.height + CLEARANCE
-                } else {
-                    rect.y - CLEARANCE
-                },
-            }
-        } else {
-            Point {
-                x: if positive {
-                    rect.x + rect.width + CLEARANCE
-                } else {
-                    rect.x - CLEARANCE
-                },
-                y: fixed,
-            }
-        };
-        if clear((port, stub)) {
-            return (port, stub);
-        }
-    }
-    original
 }
 
 /// 单分叉、多条完整链、单汇合的平面嵌入。输入和输出分别沿两侧，带内按端口次序留通道。
@@ -634,6 +562,51 @@ fn simplify(points: Vec<Point>) -> Vec<Point> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn route_conflicts(graph: &Graph, paths: &[Vec<Point>]) -> usize {
+        let mut score = 0;
+        for (i, a) in paths.iter().enumerate() {
+            for (j, b) in paths.iter().enumerate().skip(i + 1) {
+                for a in a.windows(2) {
+                    for b in b.windows(2) {
+                        let ah = (a[0].y - a[1].y).abs() < 0.001;
+                        let bh = (b[0].y - b[1].y).abs() < 0.001;
+                        if ah == bh {
+                            let overlap = if ah {
+                                (a[0].y - b[0].y).abs() < 0.001
+                                    && a[0].x.min(a[1].x) < b[0].x.max(b[1].x) - 0.001
+                                    && b[0].x.min(b[1].x) < a[0].x.max(a[1].x) - 0.001
+                            } else {
+                                (a[0].x - b[0].x).abs() < 0.001
+                                    && a[0].y.min(a[1].y) < b[0].y.max(b[1].y) - 0.001
+                                    && b[0].y.min(b[1].y) < a[0].y.max(a[1].y) - 0.001
+                            };
+                            let (first, second) = (&graph.edges[i], &graph.edges[j]);
+                            if overlap
+                                && (first.label.is_some()
+                                    || second.label.is_some()
+                                    || first.from != second.from && first.to != second.to
+                                    || first.from == second.from && first.to == second.to)
+                            {
+                                score += 1000;
+                            }
+                            continue;
+                        }
+                        let (h, v) = if ah { (a, b) } else { (b, a) };
+                        if v[0].x > h[0].x.min(h[1].x) + 0.001
+                            && v[0].x < h[0].x.max(h[1].x) - 0.001
+                            && h[0].y > v[0].y.min(v[1].y) + 0.001
+                            && h[0].y < v[0].y.max(v[1].y) - 0.001
+                        {
+                            score += 1;
+                        }
+                    }
+                }
+            }
+        }
+        score
+    }
+
     #[test]
     fn unchanged_fanout_channels_are_reusable() {
         let crate::Diagram::Graph(graph) = crate::parse_diagram(include_str!(
@@ -666,6 +639,7 @@ mod tests {
             graph.edges.len()
         );
     }
+
     #[test]
     fn fanout_edits_preserve_clear_channels() {
         let source = include_str!("../../../fixtures/mermaid/flowchart/fanout.mmd");
@@ -706,7 +680,7 @@ mod tests {
                     .iter()
                     .map(|edge| edge.points.clone())
                     .collect::<Vec<_>>();
-                let (score, _) = route_conflicts(&graph, &paths);
+                let score = route_conflicts(&graph, &paths);
                 assert_eq!(score, 0, "width={width} source={edited} paths={paths:?}");
             }
         }

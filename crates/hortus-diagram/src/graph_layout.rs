@@ -223,6 +223,15 @@ fn layout_graph_with_order(
     let order = order_override
         .map(<[Vec<usize>]>::to_vec)
         .unwrap_or_else(|| order_ranks(graph, &ranks, rank_count));
+    let label_widths: Vec<Option<f64>> = graph
+        .edges
+        .iter()
+        .map(|edge| {
+            edge.label
+                .as_ref()
+                .map(|label| fonts.measure(label.trim_end(), EDGE_LABEL_SIZE, 400).width)
+        })
+        .collect();
     let (mut height, mut groups) = place_nodes(
         graph,
         &order,
@@ -232,6 +241,7 @@ fn layout_graph_with_order(
         visible_width,
         outer,
         container_members,
+        &label_widths,
     );
     let mut column_paths = None;
     let mut column_stability = None;

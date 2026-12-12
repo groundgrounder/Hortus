@@ -2,18 +2,16 @@
 
 use crate::block::{BlockDiagram, BlockEdge, BlockGroup, BlockItem, BlockNode};
 use crate::chart_layout::{
-    bounding_rect, count_overlaps, fit_text, make_hit_region, primitives_overflow_x,
-    push_centered_multiline, push_clamped_edge_label, push_runs, record_text_boxes, unique_hit_id,
+    CardEdge, bounding_rect, count_overlaps, fit_text, make_hit_region, primitives_overflow_x,
+    push_centered_multiline, push_runs, record_text_boxes, route_card_edges, unique_hit_id,
     wrap_multiline,
 };
+use crate::graph_router::engine::{PortRule, RouteNode};
 use crate::shape::{details as shape_details, outline as shape_outline};
 use crate::text::Style;
-use crate::theme::{
-    Accent, CARD_STROKE_WIDTH, CONTAINER_STROKE_WIDTH, DiagramTheme, EDGE_CORNER_RADIUS, EDGE_WIDTH,
-};
+use crate::theme::{Accent, CARD_STROKE_WIDTH, CONTAINER_STROKE_WIDTH, DiagramTheme};
 use crate::{
-    FontMetrics, HitRegion, LayoutError, LayoutOptions, Metrics, Point, Primitive, Rect, Scene,
-    Shape,
+    FontMetrics, HitRegion, LayoutError, LayoutOptions, Metrics, Primitive, Rect, Scene, Shape,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -81,7 +79,6 @@ pub fn layout_block(
     let mut placed_texts: Vec<Rect> = Vec::new();
     let mut used_ids: HashSet<String> = HashSet::new();
     let mut node_rects: HashMap<String, (Rect, Shape)> = HashMap::new();
-    let mut card_obstacles: Vec<Rect> = Vec::new();
     let mut min_font_px = f64::INFINITY;
     let mut group_color_idx = 0usize;
 
@@ -93,7 +90,6 @@ pub fn layout_block(
         placed_texts: &mut placed_texts,
         used_ids: &mut used_ids,
         node_rects: &mut node_rects,
-        card_obstacles: &mut card_obstacles,
         min_font_px: &mut min_font_px,
         group_color_idx: &mut group_color_idx,
     };
@@ -104,12 +100,11 @@ pub fn layout_block(
 
     // 绘制块间连线与胶囊标签（路由走网格行/列间隙通道，避开卡片主体与已有文字）
     render_edges(
+        &diagram.items,
         &diagram.edges,
         &node_rects,
-        &card_obstacles,
         width,
         height,
-        side,
         theme,
         fonts,
         &mut primitives,
@@ -320,7 +315,6 @@ struct RenderCtx<'a> {
     placed_texts: &'a mut Vec<Rect>,
     used_ids: &'a mut HashSet<String>,
     node_rects: &'a mut HashMap<String, (Rect, Shape)>,
-    card_obstacles: &'a mut Vec<Rect>,
     min_font_px: &'a mut f64,
     group_color_idx: &'a mut usize,
 }
@@ -457,7 +451,6 @@ fn render_node(node: &BlockNode, rect: Rect, ctx: &mut RenderCtx<'_>) {
     ));
     ctx.node_rects
         .insert(node.id.clone(), (draw_rect, node.shape));
-    ctx.card_obstacles.push(draw_rect);
 }
 
 fn render_group(group: &BlockGroup, sub: &MeasuredGrid, rect: Rect, ctx: &mut RenderCtx<'_>) {
@@ -528,206 +521,88 @@ fn render_group(group: &BlockGroup, sub: &MeasuredGrid, rect: Rect, ctx: &mut Re
     );
 }
 
+/// 块间连线交给共享正交布线引擎：嵌套分组为容器（只对端点祖先开放），块为硬障碍，
+/// 跨列/跨行/跨分组连线绕开中间块体，标签不压块文字。
 #[allow(clippy::too_many_arguments)]
 fn render_edges(
+    items: &[BlockItem],
     edges: &[BlockEdge],
     node_rects: &HashMap<String, (Rect, Shape)>,
-    obstacles: &[Rect],
     canvas_w: f64,
     canvas_h: f64,
-    side: f64,
     theme: DiagramTheme,
     fonts: &mut dyn FontMetrics,
     primitives: &mut Vec<Primitive>,
     placed_texts: &mut Vec<Rect>,
     min_font_px: &mut f64,
 ) {
-    let pad = (side * 0.45).max(4.0);
-    let mut pending_labels: Vec<(usize, &str, Point)> = Vec::new();
-    for (edge_idx, edge) in edges.iter().enumerate() {
-        let (Some(&(r1, _)), Some(&(r2, _))) =
-            (node_rects.get(&edge.from), node_rects.get(&edge.to))
-        else {
-            continue;
-        };
-        let c1 = Point {
-            x: r1.x + r1.width / 2.0,
-            y: r1.y + r1.height / 2.0,
-        };
-        let c2 = Point {
-            x: r2.x + r2.width / 2.0,
-            y: r2.y + r2.height / 2.0,
-        };
-        let stagger = ((edge_idx % 3) as f64 - 1.0) * 4.5;
-
-        let (points, label_anchor) = if r1.y + r1.height + 2.0 < r2.y {
-            // 自上而下
-            let p1 = Point {
-                x: c1.x,
-                y: r1.y + r1.height,
-            };
-            let p2 = Point { x: c2.x, y: r2.y };
-            let mid_y =
-                ((p1.y + p2.y) / 2.0 + stagger).clamp(p1.y + 4.0, (p2.y - 4.0).max(p1.y + 4.0));
-            let pts = if (p1.x - p2.x).abs() < 1.5 {
-                vec![p1, p2]
-            } else {
-                vec![
-                    p1,
-                    Point { x: p1.x, y: mid_y },
-                    Point { x: p2.x, y: mid_y },
-                    p2,
-                ]
-            };
-            let anchor = Point {
-                x: (p1.x + p2.x) / 2.0,
-                y: mid_y,
-            };
-            (pts, anchor)
-        } else if r2.y + r2.height + 2.0 < r1.y {
-            // 底部连向顶部
-            let p1 = Point { x: c1.x, y: r1.y };
-            let p2 = Point {
-                x: c2.x,
-                y: r2.y + r2.height,
-            };
-            let mid_y =
-                ((p1.y + p2.y) / 2.0 + stagger).clamp(p2.y + 4.0, (p1.y - 4.0).max(p2.y + 4.0));
-            let pts = if (p1.x - p2.x).abs() < 1.5 {
-                vec![p1, p2]
-            } else {
-                vec![
-                    p1,
-                    Point { x: p1.x, y: mid_y },
-                    Point { x: p2.x, y: mid_y },
-                    p2,
-                ]
-            };
-            let anchor = Point {
-                x: (p1.x + p2.x) / 2.0,
-                y: mid_y,
-            };
-            (pts, anchor)
-        } else if r1.x + r1.width + 2.0 < r2.x {
-            // 同行左向右
-            let p1 = Point {
-                x: r1.x + r1.width,
-                y: c1.y,
-            };
-            let p2 = Point { x: r2.x, y: c2.y };
-            let mid_x =
-                ((p1.x + p2.x) / 2.0 + stagger).clamp(p1.x + 3.0, (p2.x - 3.0).max(p1.x + 3.0));
-            let pts = if (p1.y - p2.y).abs() < 1.5 {
-                vec![p1, p2]
-            } else {
-                vec![
-                    p1,
-                    Point { x: mid_x, y: p1.y },
-                    Point { x: mid_x, y: p2.y },
-                    p2,
-                ]
-            };
-            let anchor = Point {
-                x: mid_x,
-                y: (r1.y.min(r2.y) - 13.0).max(pad + 10.0),
-            };
-            (pts, anchor)
-        } else if r2.x + r2.width + 2.0 < r1.x {
-            // 同行右向左
-            let p1 = Point { x: r1.x, y: c1.y };
-            let p2 = Point {
-                x: r2.x + r2.width,
-                y: c2.y,
-            };
-            let mid_x =
-                ((p1.x + p2.x) / 2.0 + stagger).clamp(p2.x + 3.0, (p1.x - 3.0).max(p2.x + 3.0));
-            let pts = if (p1.y - p2.y).abs() < 1.5 {
-                vec![p1, p2]
-            } else {
-                vec![
-                    p1,
-                    Point { x: mid_x, y: p1.y },
-                    Point { x: mid_x, y: p2.y },
-                    p2,
-                ]
-            };
-            let anchor = Point {
-                x: mid_x,
-                y: (r1.y.min(r2.y) - 13.0).max(pad + 10.0),
-            };
-            (pts, anchor)
-        } else {
-            // 嵌套或重合边缘回退：外侧短弧
-            let p1 = Point {
-                x: r1.x + r1.width,
-                y: c1.y,
-            };
-            let p2 = Point {
-                x: r2.x + r2.width,
-                y: c2.y,
-            };
-            let channel_x = (p1.x.max(p2.x) + 12.0).min(canvas_w - pad);
-            let pts = vec![
-                p1,
-                Point {
-                    x: channel_x,
-                    y: p1.y,
-                },
-                Point {
-                    x: channel_x,
-                    y: p2.y,
-                },
-                p2,
-            ];
-            (
-                pts,
-                Point {
-                    x: channel_x,
-                    y: (p1.y + p2.y) / 2.0,
-                },
-            )
-        };
-
-        let clamped: Vec<Point> = points
-            .into_iter()
-            .map(|pt| Point {
-                x: pt.x.clamp(pad, (canvas_w - pad).max(pad)),
-                y: pt.y.clamp(pad, (canvas_h - pad).max(pad)),
-            })
-            .collect();
-
-        primitives.push(Primitive::GraphPath {
-            edge_id: edge_idx,
-            corner_radius: EDGE_CORNER_RADIUS,
-            points: clamped,
-            source_range: edge.source_range.clone(),
-            label_range: edge.label.as_ref().map(|_| edge.source_range.clone()),
-            line: edge.line,
-            start: edge.start,
-            end: edge.end,
-            color: theme.edge,
-            width: EDGE_WIDTH,
-        });
-
-        if let Some(label) = &edge.label {
-            pending_labels.push((edge_idx, label.as_str(), label_anchor));
+    fn collect<'a>(items: &'a [BlockItem], out: &mut Vec<(&'a str, Option<f64>)>) {
+        for item in items {
+            match item {
+                BlockItem::Node(node) => out.push((node.id.as_str(), None)),
+                BlockItem::Group(group) => {
+                    let show_header =
+                        group.title.is_some() || !group.id.starts_with("block-group-");
+                    out.push((
+                        group.id.as_str(),
+                        Some(if show_header { GROUP_HEADER_H } else { 0.0 }),
+                    ));
+                    collect(&group.items, out);
+                }
+                BlockItem::Space { .. } => {}
+            }
         }
     }
-
-    for (edge_idx, label, label_anchor) in pending_labels {
-        push_clamped_edge_label(
-            primitives,
-            placed_texts,
-            obstacles,
-            edge_idx,
-            label,
-            label_anchor,
-            canvas_w,
-            canvas_h,
-            pad,
-            theme,
-            fonts,
-            min_font_px,
-        );
+    let mut ids = Vec::new();
+    collect(items, &mut ids);
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut nodes: Vec<RouteNode> = Vec::new();
+    for (id, header) in ids {
+        if index.contains_key(id) {
+            continue;
+        }
+        if let Some(&(rect, shape)) = node_rects.get(id) {
+            index.insert(id, nodes.len());
+            nodes.push(RouteNode {
+                rect,
+                shape: if header.is_some() {
+                    Shape::Rounded
+                } else {
+                    shape
+                },
+                container: header.is_some(),
+                header: header.unwrap_or(0.0),
+            });
+        }
     }
+    let card_edges: Vec<CardEdge> = edges
+        .iter()
+        .enumerate()
+        .filter_map(|(edge_idx, edge)| {
+            Some(CardEdge {
+                id: edge_idx,
+                from: *index.get(edge.from.as_str())?,
+                to: *index.get(edge.to.as_str())?,
+                from_port: PortRule::Auto,
+                to_port: PortRule::Auto,
+                label: edge.label.clone(),
+                source_range: edge.source_range.clone(),
+                label_range: edge.label.as_ref().map(|_| edge.source_range.clone()),
+                line: edge.line,
+                start: edge.start,
+                end: edge.end,
+            })
+        })
+        .collect();
+    route_card_edges(
+        primitives,
+        placed_texts,
+        &nodes,
+        &card_edges,
+        (canvas_w, canvas_h),
+        14.0,
+        theme,
+        fonts,
+        min_font_px,
+    );
 }

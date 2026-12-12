@@ -391,6 +391,27 @@ pub fn layout_er(
         .iter()
         .map(|cell| (cell.layer.width, cell.layer.height))
         .collect();
+    let max_label_w = diagram
+        .relations
+        .iter()
+        .filter_map(|relation| relation.label.as_deref().filter(|s| !s.is_empty()))
+        .map(|label| {
+            let measured = layout.text(
+                label,
+                uml::EDGE_LABEL_LIMIT,
+                13.4,
+                500,
+                theme.edge_label_text,
+                16.5,
+            );
+            text_width(&measured)
+        })
+        .fold(0.0, f64::max);
+    let label_gap = if max_label_w > 0.0 {
+        ((max_label_w + 28.0).clamp(56.0, 96.0), 66.0)
+    } else {
+        (0.0, 0.0)
+    };
     let placement = uml::place_block(
         &entities,
         diagram
@@ -401,6 +422,7 @@ pub fn layout_er(
         diagram.direction,
         inner,
         uml::SIDE,
+        label_gap,
     );
     let title = layout.text(
         diagram.title.as_deref().unwrap_or(""),
@@ -487,6 +509,7 @@ pub fn layout_er(
         Some(route_uml(
             &graph,
             &obstacles,
+            &[],
             &accepted,
             (scene.width, scene.height),
             &label_sizes,

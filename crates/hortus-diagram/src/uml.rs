@@ -380,6 +380,7 @@ pub(crate) struct Placement {
     pub positions: Vec<Point>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn place_block(
     members: &[usize],
     edges: impl IntoIterator<Item = (usize, usize)>,
@@ -387,6 +388,7 @@ pub(crate) fn place_block(
     direction: Direction,
     width: f64,
     margin: f64,
+    label_gap: (f64, f64),
 ) -> Placement {
     let mut index = vec![usize::MAX; sizes.len()];
     for (local, &global) in members.iter().enumerate() {
@@ -425,6 +427,20 @@ pub(crate) fn place_block(
     let sizes_local: Vec<_> = members.iter().map(|&global| sizes[global]).collect();
     let inner = (width - 2.0 * margin).max(72.0);
     let (vertical, reverse) = axes(direction);
+    // 在不增加折行、不溢出可用宽度的前提下，按边标签/基数提示放宽列距与行距。
+    let fit_gap = |rows: &Rows, base: f64, wanted: f64| -> f64 {
+        if wanted <= base {
+            return base;
+        }
+        rows.iter()
+            .filter(|row| row.len() > 1)
+            .map(|row| {
+                let cols_w: f64 = row.iter().map(|col| column_width(col, &sizes_local)).sum();
+                ((inner - cols_w) / (row.len() - 1) as f64).floor()
+            })
+            .fold(wanted, f64::min)
+            .clamp(base, wanted)
+    };
     let (rows, gap_x, gap_y) = if vertical {
         let rows = pack(
             order
@@ -434,9 +450,14 @@ pub(crate) fn place_block(
             inner,
             CELL_GAP,
         );
-        (rows, CELL_GAP, 52.0)
+        let gap_x = fit_gap(&rows, CELL_GAP, label_gap.0);
+        let gap_y = 52.0_f64.max(label_gap.1);
+        (rows, gap_x, gap_y)
     } else {
-        (pack(order, &sizes_local, inner, 62.0), 62.0, 44.0)
+        let rows = pack(order, &sizes_local, inner, 62.0);
+        let gap_x = fit_gap(&rows, 62.0, label_gap.0);
+        let gap_y = 44.0_f64.max(label_gap.1);
+        (rows, gap_x, gap_y)
     };
     let (width, height, positions) = place_cells(
         &rows,

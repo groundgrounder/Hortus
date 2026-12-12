@@ -587,6 +587,7 @@ fn compose_container_scene(
                     rect,
                     shape: node.shape,
                     container: node.kind == crate::GraphNodeKind::Container,
+                    header: 0.0,
                 });
             }
         }
@@ -603,14 +604,16 @@ fn compose_container_scene(
         let route_edges: Vec<RouteEdge> = cross_edges
             .iter()
             .zip(&measured)
-            .map(|(edge, measured)| RouteEdge {
-                from: route_index[&edge.from],
-                to: route_index[&edge.to],
-                from_port: PortRule::Auto,
-                to_port: PortRule::Auto,
-                label: measured
-                    .as_ref()
-                    .map(|measured| (measured.width, EDGE_LABEL_HEIGHT)),
+            .map(|(edge, measured)| {
+                RouteEdge::simple(
+                    route_index[&edge.from],
+                    route_index[&edge.to],
+                    PortRule::Auto,
+                    PortRule::Auto,
+                    measured
+                        .as_ref()
+                        .map(|measured| (measured.width, EDGE_LABEL_HEIGHT)),
+                )
             })
             .collect();
         let mut soft = container_title_rects.clone();
@@ -624,6 +627,7 @@ fn compose_container_scene(
             edges: &route_edges,
             port_gap: 12.0,
             label_pads: &crate::graph_router::label::FLOWCHART_PADS,
+            extra_ys: &[],
         });
 
         // 先绘制全部跨边界连线，再绘制避让标签胶囊。

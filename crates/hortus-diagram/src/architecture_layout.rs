@@ -5,18 +5,17 @@ use crate::architecture::{
     ArchitectureJunction, ArchitecturePort, ArchitectureService,
 };
 use crate::chart_layout::{
-    VectorIcon, balanced_rows, bounding_rect, count_overlaps, fit_text, make_hit_region,
+    CardEdge, VectorIcon, balanced_rows, bounding_rect, count_overlaps, fit_text, make_hit_region,
     primitives_overflow_x, push_centered_multiline, push_runs, push_vector_icon, record_text_boxes,
-    unique_hit_id, wrap_multiline,
+    route_card_edges, unique_hit_id, wrap_multiline,
 };
+use crate::graph_router::engine::{PortRule, PortSide, RouteNode};
 use crate::shape::outline as shape_outline;
 use crate::text::Style;
-use crate::theme::{
-    Accent, CARD_STROKE_WIDTH, CONTAINER_STROKE_WIDTH, DiagramTheme, EDGE_CORNER_RADIUS, EDGE_WIDTH,
-};
+use crate::theme::{Accent, CARD_STROKE_WIDTH, CONTAINER_STROKE_WIDTH, DiagramTheme};
 use crate::{
-    EdgeLine, FontMetrics, HitRegion, LayoutError, LayoutOptions, Marker, Metrics, Point,
-    Primitive, Rect, Scene, Shape,
+    EdgeLine, FontMetrics, HitRegion, LayoutError, LayoutOptions, Marker, Metrics, Primitive, Rect,
+    Scene, Shape,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -238,9 +237,11 @@ pub fn layout_architecture(
         &node_group_map,
         width,
         height,
-        side,
         theme,
+        fonts,
         &mut primitives,
+        &mut placed_texts,
+        &mut min_font_px,
     );
 
     theme.prepend_canvas(&mut primitives, width, height);
@@ -701,6 +702,8 @@ fn render_junction(junc: &ArchitectureJunction, rect: Rect, ctx: &mut ArchRender
     ctx.node_rects.insert(junc.id.clone(), dot_rect);
 }
 
+/// 架构连线交给共享正交布线引擎：源码声明的 `L/R/T/B` 作为硬端口约束，分组
+/// 作为容器（只对端点祖先开放），服务与汇接点作为硬障碍。
 #[allow(clippy::too_many_arguments)]
 fn render_arch_edges(
     diagram: &ArchitectureDiagram,
@@ -708,160 +711,86 @@ fn render_arch_edges(
     node_group_map: &HashMap<String, String>,
     canvas_w: f64,
     canvas_h: f64,
-    side: f64,
     theme: DiagramTheme,
+    fonts: &mut dyn FontMetrics,
     primitives: &mut Vec<Primitive>,
+    placed_texts: &mut Vec<Rect>,
+    min_font_px: &mut f64,
 ) {
-    let pad = (side * 0.45).max(4.0);
-    let resolve_rect = |id: &str, use_group: bool| -> Option<Rect> {
-        if use_group
-            && let Some(gid) = node_group_map.get(id)
-            && let Some(&gr) = node_rects.get(gid)
-        {
-            return Some(gr);
-        }
-        node_rects.get(id).copied()
-    };
-
-    for (edge_idx, edge) in diagram.edges.iter().enumerate() {
-        let (Some(r1), Some(r2)) = (
-            resolve_rect(&edge.from, edge.from_group),
-            resolve_rect(&edge.to, edge.to_group),
-        ) else {
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut nodes: Vec<RouteNode> = Vec::new();
+    let ids = diagram
+        .groups
+        .iter()
+        .map(|g| (g.id.as_str(), true))
+        .chain(diagram.services.iter().map(|s| (s.id.as_str(), false)))
+        .chain(diagram.junctions.iter().map(|j| (j.id.as_str(), false)));
+    for (id, container) in ids {
+        if index.contains_key(id) {
             continue;
-        };
-
-        let offset = ((edge_idx % 3) as f64 - 1.0) * 4.0;
-        let p1 = port_point(r1, edge.from_port, offset);
-        let p2 = port_point(r2, edge.to_port, offset);
-        let raw_gap_x = if r1.x + r1.width < r2.x {
-            r2.x - (r1.x + r1.width)
-        } else if r2.x + r2.width < r1.x {
-            r1.x - (r2.x + r2.width)
-        } else {
-            28.0
-        };
-        let stub = if canvas_w < 300.0 {
-            6.0
-        } else {
-            (raw_gap_x * 0.35).clamp(7.0, 13.0)
-        };
-        let s1 = step_port(p1, edge.from_port, stub);
-        let s2 = step_port(p2, edge.to_port, stub);
-
-        let mut pts = vec![p1, s1];
-        let horiz_from = matches!(
-            edge.from_port,
-            ArchitecturePort::Left | ArchitecturePort::Right
-        );
-        let horiz_to = matches!(
-            edge.to_port,
-            ArchitecturePort::Left | ArchitecturePort::Right
-        );
-        let vertically_separated = r1.y + r1.height + 4.0 < r2.y || r2.y + r2.height + 4.0 < r1.y;
-
-        if horiz_from && horiz_to {
-            if vertically_separated {
-                // 跨行水平端口（如窄宽纵向堆叠分组间连线）：经两行间的安全水平通道折返，绝不横穿卡片
-                let mid_y = if r1.y + r1.height < r2.y {
-                    (r1.y + r1.height + r2.y) / 2.0 + offset * 0.5
-                } else {
-                    (r2.y + r2.height + r1.y) / 2.0 + offset * 0.5
-                };
-                pts.push(Point { x: s1.x, y: mid_y });
-                pts.push(Point { x: s2.x, y: mid_y });
-            } else if (s1.y - s2.y).abs() >= 1.5 {
-                let mid_x = (s1.x + s2.x) / 2.0 + offset * 0.5;
-                pts.push(Point { x: mid_x, y: s1.y });
-                pts.push(Point { x: mid_x, y: s2.y });
-            }
-        } else if !horiz_from && !horiz_to {
-            if (s1.x - s2.x).abs() >= 1.5 {
-                let mid_y = (s1.y + s2.y) / 2.0 + offset * 0.5;
-                pts.push(Point { x: s1.x, y: mid_y });
-                pts.push(Point { x: s2.x, y: mid_y });
-            }
-        } else if horiz_from {
-            pts.push(Point { x: s2.x, y: s1.y });
-        } else {
-            pts.push(Point { x: s1.x, y: s2.y });
         }
-
-        pts.push(s2);
-        pts.push(p2);
-
-        let clamped: Vec<Point> = pts
-            .into_iter()
-            .map(|pt| Point {
-                x: pt.x.clamp(pad, (canvas_w - pad).max(pad)),
-                y: pt.y.clamp(pad, (canvas_h - pad).max(pad)),
+        if let Some(&rect) = node_rects.get(id) {
+            index.insert(id, nodes.len());
+            nodes.push(RouteNode {
+                rect,
+                shape: Shape::Rounded,
+                container,
+                header: if container { GROUP_HEADER_H } else { 0.0 },
+            });
+        }
+    }
+    let resolve = |id: &str, use_group: bool| -> Option<usize> {
+        if use_group
+            && let Some(group) = node_group_map.get(id)
+            && let Some(&node) = index.get(group.as_str())
+        {
+            return Some(node);
+        }
+        index.get(id).copied()
+    };
+    let side = |port: ArchitecturePort| match port {
+        ArchitecturePort::Left => PortSide::Left,
+        ArchitecturePort::Right => PortSide::Right,
+        ArchitecturePort::Top => PortSide::Top,
+        ArchitecturePort::Bottom => PortSide::Bottom,
+    };
+    let edges: Vec<CardEdge> = diagram
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(edge_idx, edge)| {
+            let from = resolve(&edge.from, edge.from_group)?;
+            let to = resolve(&edge.to, edge.to_group)?;
+            let (start, end) = match edge.arrow {
+                ArchitectureArrow::None => (Marker::None, Marker::None),
+                ArchitectureArrow::Forward => (Marker::None, Marker::Arrow),
+                ArchitectureArrow::Backward => (Marker::Arrow, Marker::None),
+                ArchitectureArrow::Both => (Marker::Arrow, Marker::Arrow),
+            };
+            Some(CardEdge {
+                id: edge_idx,
+                from,
+                to,
+                from_port: PortRule::Fixed(side(edge.from_port)),
+                to_port: PortRule::Fixed(side(edge.to_port)),
+                label: None,
+                source_range: edge.source_range.clone(),
+                label_range: None,
+                line: EdgeLine::Solid,
+                start,
+                end,
             })
-            .collect();
-
-        let (start_m, end_m) = match edge.arrow {
-            ArchitectureArrow::None => (Marker::None, Marker::None),
-            ArchitectureArrow::Forward => (Marker::None, Marker::Arrow),
-            ArchitectureArrow::Backward => (Marker::Arrow, Marker::None),
-            ArchitectureArrow::Both => (Marker::Arrow, Marker::Arrow),
-        };
-
-        primitives.push(Primitive::GraphPath {
-            edge_id: edge_idx,
-            corner_radius: EDGE_CORNER_RADIUS,
-            points: clamped,
-            source_range: edge.source_range.clone(),
-            label_range: None,
-            line: EdgeLine::Solid,
-            start: start_m,
-            end: end_m,
-            color: theme.edge,
-            width: EDGE_WIDTH,
-        });
-    }
-}
-
-fn port_point(r: Rect, port: ArchitecturePort, offset: f64) -> Point {
-    let max_dx = (r.width * 0.22).max(0.0);
-    let max_dy = (r.height * 0.22).max(0.0);
-    let dx = offset.clamp(-max_dx, max_dx);
-    let dy = offset.clamp(-max_dy, max_dy);
-    match port {
-        ArchitecturePort::Left => Point {
-            x: r.x,
-            y: r.y + r.height / 2.0 + dy,
-        },
-        ArchitecturePort::Right => Point {
-            x: r.x + r.width,
-            y: r.y + r.height / 2.0 + dy,
-        },
-        ArchitecturePort::Top => Point {
-            x: r.x + r.width / 2.0 + dx,
-            y: r.y,
-        },
-        ArchitecturePort::Bottom => Point {
-            x: r.x + r.width / 2.0 + dx,
-            y: r.y + r.height,
-        },
-    }
-}
-
-fn step_port(p: Point, port: ArchitecturePort, dist: f64) -> Point {
-    match port {
-        ArchitecturePort::Left => Point {
-            x: p.x - dist,
-            y: p.y,
-        },
-        ArchitecturePort::Right => Point {
-            x: p.x + dist,
-            y: p.y,
-        },
-        ArchitecturePort::Top => Point {
-            x: p.x,
-            y: p.y - dist,
-        },
-        ArchitecturePort::Bottom => Point {
-            x: p.x,
-            y: p.y + dist,
-        },
-    }
+        })
+        .collect();
+    route_card_edges(
+        primitives,
+        placed_texts,
+        &nodes,
+        &edges,
+        (canvas_w, canvas_h),
+        10.0,
+        theme,
+        fonts,
+        min_font_px,
+    );
 }

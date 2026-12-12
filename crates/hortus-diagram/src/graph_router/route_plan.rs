@@ -206,31 +206,38 @@ pub(super) fn compute_ends(
     let peer_counts = &plan.peer_counts;
     let peer_slots = &plan.peer_slots;
     let mut port_groups = BTreeMap::<(usize, bool, bool, bool), Vec<usize>>::new();
+    // 独立端口模式下同侧出边与入边共用一组偏移，避免回边从入边端口原路折返而叠线。
+    let group_key = |node: usize, outgoing: bool, vertical: bool, positive: bool| {
+        (node, outgoing && !distinct_ports, vertical, positive)
+    };
     for (index, edge) in graph.edges.iter().enumerate() {
         let side = edge_sides[index];
         port_groups
-            .entry((edge.from, true, side.0, side.1))
+            .entry(group_key(edge.from, true, side.0, side.1))
             .or_default()
             .push(index);
         port_groups
-            .entry((edge.to, false, side.2, side.3))
+            .entry(group_key(edge.to, false, side.2, side.3))
             .or_default()
             .push(index);
     }
-    for (&(_, outgoing, is_vertical, _), incident) in &mut port_groups {
+    for (&(node, outgoing, is_vertical, _), incident) in &mut port_groups {
         incident.sort_by(|a, b| {
-            let first = &graph.edges[*a];
-            let second = &graph.edges[*b];
-            let first = if outgoing {
-                nodes[first.to].0
-            } else {
-                nodes[first.from].0
+            let other = |index: usize| {
+                let edge = &graph.edges[index];
+                // 合并组里按“另一端”排序：出边看目标，入边看源。
+                if edge.from == node && (outgoing || distinct_ports) && edge.to != node {
+                    nodes[edge.to].0
+                } else if edge.to == node && !outgoing && edge.from != node {
+                    nodes[edge.from].0
+                } else if outgoing {
+                    nodes[edge.to].0
+                } else {
+                    nodes[edge.from].0
+                }
             };
-            let second = if outgoing {
-                nodes[second.to].0
-            } else {
-                nodes[second.from].0
-            };
+            let first = other(*a);
+            let second = other(*b);
             let coordinate = |rect: Rect| {
                 if is_vertical {
                     rect.x + rect.width / 2.0
@@ -249,7 +256,7 @@ pub(super) fn compute_ends(
         } else {
             graph.edges[edge_index].to
         };
-        let incident = &port_groups[&(node_index, outgoing, is_vertical, is_positive)];
+        let incident = &port_groups[&group_key(node_index, outgoing, is_vertical, is_positive)];
         // LR 容器的汇点即使有三条以上无标签入边，也必须保留可分辨的端口。
         let lr_container_sink = lr_bands.is_some()
             && graph.direction == Direction::LeftToRight
@@ -412,4 +419,286 @@ pub(super) fn compute_ends(
         ));
     }
     ends
+}
+
+/// 横向流程的带间走廊：为每条走廊按跨带边数生成平行水平泳道，并给出每条
+/// 跨带边允许的纵向范围（正向跨带边不得高于源带顶缘或低于目标带底缘）。
+pub(super) fn band_corridors(
+    graph: &Graph,
+    nodes: &[(Rect, Shape)],
+    bands: Option<&[usize]>,
+) -> (Vec<f64>, Vec<Option<(f64, f64)>>) {
+    let mut bounds = vec![None; graph.edges.len()];
+    let Some(bands) = bands.filter(|bands| bands.len() == nodes.len()) else {
+        return (Vec::new(), bounds);
+    };
+    let count = bands.iter().copied().max().map_or(0, |max| max + 1);
+    let mut extents: Vec<Option<(f64, f64)>> = vec![None; count];
+    for ((rect, _), band) in nodes.iter().zip(bands) {
+        let extent = extents[*band].get_or_insert((rect.y, rect.y + rect.height));
+        extent.0 = extent.0.min(rect.y);
+        extent.1 = extent.1.max(rect.y + rect.height);
+    }
+    let mut ordered: Vec<(f64, f64)> = extents.iter().flatten().copied().collect();
+    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut lanes = Vec::new();
+    for pair in ordered.windows(2) {
+        let (top, bottom) = (pair[0].1, pair[1].0);
+        if bottom - top < 24.0 {
+            continue;
+        }
+        let middle = (top + bottom) / 2.0;
+        let crossing = graph
+            .edges
+            .iter()
+            .filter(|edge| {
+                let a = nodes[edge.from].0;
+                let b = nodes[edge.to].0;
+                let (ca, cb) = (a.y + a.height / 2.0, b.y + b.height / 2.0);
+                (ca < middle) != (cb < middle)
+            })
+            .count();
+        if crossing < 2 {
+            continue;
+        }
+        let lo = top + CLEARANCE + 4.0;
+        let hi = bottom - CLEARANCE - 4.0;
+        if hi <= lo {
+            continue;
+        }
+        let lane_count = crossing.min(((hi - lo) / 6.0) as usize + 1);
+        for k in 0..lane_count {
+            lanes.push(lo + (hi - lo) * (k as f64 + 0.5) / lane_count as f64);
+        }
+    }
+    for (index, edge) in graph.edges.iter().enumerate() {
+        let (from, to) = (bands[edge.from], bands[edge.to]);
+        if from == to {
+            continue;
+        }
+        if let (Some(source), Some(target)) = (extents[from], extents[to]) {
+            bounds[index] = Some(if source.0 < target.0 {
+                (source.0 - 0.5, target.1 + 0.5)
+            } else {
+                (target.0 - CLEARANCE - 0.5, source.1 + CLEARANCE + 0.5)
+            });
+        }
+    }
+    (lanes, bounds)
+}
+
+/// 同一对节点在 LR 容器内的重复边按 band 方向单独编排通道：端口顺序与
+/// 通道顺序一致，路径彼此平行、不交叉，再由共享网格为其它边让路。
+pub(super) fn fill_parallel_paths(
+    graph: &Graph,
+    nodes: &[(Rect, Shape)],
+    ends: &[Ends],
+    edge_sides: &[EdgeSide],
+    accepted: &[bool],
+    lr_bands: Option<&[usize]>,
+    seeds: &mut [Option<Vec<Point>>],
+) {
+    let mut placed = seeds.iter().flatten().cloned().collect::<Vec<_>>();
+    let mut parallel_groups = BTreeMap::<(usize, usize), Vec<usize>>::new();
+    for (index, edge) in graph.edges.iter().enumerate() {
+        if accepted[index] && lr_bands.is_some() && edge.from != edge.to && edge.label.is_none() {
+            parallel_groups
+                .entry((edge.from, edge.to))
+                .or_default()
+                .push(index);
+        }
+    }
+    for group in parallel_groups.values() {
+        if group.len() < 2 {
+            continue;
+        }
+        let (a_vertical, _, b_vertical, _) = edge_sides[group[0]];
+        if group.iter().any(|index| {
+            let (a, _, b, _) = edge_sides[*index];
+            a != a_vertical || b != b_vertical
+        }) {
+            continue;
+        }
+        let count = group.len();
+        let margin = 4.0;
+        let vertical = a_vertical && b_vertical;
+        let horizontal = !a_vertical && !b_vertical;
+        if !vertical && !horizontal {
+            continue;
+        }
+        let (first_source, _) = ends[group[0]].0;
+        let (first_target, _) = ends[group[0]].1;
+        let span = if vertical {
+            first_target.y - first_source.y
+        } else {
+            first_target.x - first_source.x
+        };
+        if span - margin * 2.0 < (count - 1) as f64 * 2.0 {
+            continue;
+        }
+        let mut paths = Vec::with_capacity(count);
+        for (slot, index) in group.iter().enumerate() {
+            let (source, _) = ends[*index].0;
+            let (target, _) = ends[*index].1;
+            let step = slot as f64 / (count - 1) as f64;
+            let path = if vertical {
+                let y = source.y + margin + step * (target.y - source.y - margin * 2.0);
+                simplify(vec![
+                    source,
+                    Point { x: source.x, y },
+                    Point { x: target.x, y },
+                    target,
+                ])
+            } else {
+                // 上方的入口先折向更靠近目标的一侧，通道次序与端口次序相反。
+                let x = target.x - margin - step * (target.x - source.x - margin * 2.0);
+                simplify(vec![
+                    source,
+                    Point { x, y: source.y },
+                    Point { x, y: target.y },
+                    target,
+                ])
+            };
+            paths.push((*index, path));
+        }
+        let clear = paths.iter().all(|(_, path)| {
+            path.windows(2).all(|pair| {
+                nodes.iter().enumerate().all(|(node, (rect, _))| {
+                    node == graph.edges[group[0]].from
+                        || node == graph.edges[group[0]].to
+                        || !segment_intersects(pair[0], pair[1], *rect)
+                })
+            }) && placed.iter().all(|other| !orthogonal_cross(path, other))
+        }) && paths.iter().enumerate().all(|(index, (_, path))| {
+            paths[index + 1..]
+                .iter()
+                .all(|(_, other)| !orthogonal_cross(path, other))
+        });
+        if !clear {
+            continue;
+        }
+        placed.extend(paths.iter().map(|(_, path)| path.clone()));
+        for (index, path) in paths {
+            seeds[index] = Some(path);
+        }
+    }
+}
+
+/// 自环优先沿空旷一侧闭合，并提前为其文字保留空间（避免挤入相邻卡片之间的窄缝）。
+pub(super) fn clear_side_self_loops(
+    graph: &Graph,
+    nodes: &[(Rect, Shape)],
+    size: (f64, f64),
+    labels: &[Option<(f64, f64)>],
+) -> (Vec<Option<Vec<Point>>>, Vec<Option<Rect>>) {
+    let obstacles: Vec<Rect> = nodes.iter().map(|(rect, _)| *rect).collect();
+    let mut seeds = vec![None; graph.edges.len()];
+    let mut seed_labels = vec![None; graph.edges.len()];
+    let mut protected: Vec<Rect> = Vec::new();
+    let mut paths: Vec<Vec<Point>> = vec![Vec::new(); graph.edges.len()];
+    for (index, edge) in graph
+        .edges
+        .iter()
+        .enumerate()
+        .filter(|(_, edge)| edge.from == edge.to)
+    {
+        let (rect, shape) = nodes[edge.from];
+        if rect.height < 18.0 {
+            continue;
+        }
+        // 比较左右两侧到最近邻卡或画布边缘的净空，更宽敞的一侧优先。
+        let clearance = |right: bool| -> f64 {
+            let canvas_room = if right {
+                size.0 - (rect.x + rect.width)
+            } else {
+                rect.x
+            };
+            obstacles
+                .iter()
+                .enumerate()
+                .filter(|(i, other)| {
+                    *i != edge.from
+                        && other.y < rect.y + rect.height + 8.0
+                        && other.y + other.height > rect.y - 8.0
+                })
+                .filter_map(|(_, other)| {
+                    let gap = if right {
+                        other.x - (rect.x + rect.width)
+                    } else {
+                        rect.x - (other.x + other.width)
+                    };
+                    (gap >= 0.0).then_some(gap)
+                })
+                .fold(canvas_room, f64::min)
+        };
+        let mut sides = [true, false];
+        if clearance(false) > clearance(true) + 4.0 {
+            sides.swap(0, 1);
+        }
+        for right in sides {
+            let source = crate::shape::port(shape, rect, false, rect.y + rect.height * 0.73, right);
+            let target = crate::shape::port(shape, rect, false, rect.y + rect.height * 0.27, right);
+            let x = if right {
+                rect.x + rect.width + 27.0
+            } else {
+                rect.x - 27.0
+            };
+            if x < 8.0 || x > size.0 - 8.0 {
+                continue;
+            }
+            let candidate = vec![
+                source,
+                Point { x, y: source.y },
+                Point { x, y: target.y },
+                target,
+            ];
+            let blocked = candidate.windows(2).any(|pair| {
+                obstacles
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != edge.from)
+                    .map(|(_, obstacle)| Rect {
+                        x: obstacle.x - 6.0,
+                        y: obstacle.y - 6.0,
+                        width: obstacle.width + 12.0,
+                        height: obstacle.height + 12.0,
+                    })
+                    .chain(protected.iter().copied())
+                    .any(|obstacle| segment_intersects(pair[0], pair[1], obstacle))
+            });
+            if blocked || paths.iter().any(|path| path == &candidate) {
+                continue;
+            }
+            paths[index] = candidate;
+            let side_label = labels[index].and_then(|(width, height)| {
+                let width = width + 4.0;
+                let label_rect = Rect {
+                    x: if right { x + 8.0 } else { x - width - 8.0 },
+                    y: rect.y + (rect.height - height) / 2.0,
+                    width,
+                    height,
+                };
+                (label_rect.x >= 4.0
+                    && label_rect.x + label_rect.width <= size.0 - 4.0
+                    && label_rect.y >= 4.0
+                    && label_rect.y + label_rect.height <= size.1 - 4.0
+                    && !obstacles
+                        .iter()
+                        .chain(protected.iter())
+                        .any(|other| label_rect.intersects(*other))
+                    && !paths.iter().any(|path| {
+                        path.windows(2)
+                            .any(|pair| segment_intersects(pair[0], pair[1], label_rect))
+                    }))
+                .then_some(label_rect)
+            });
+            if let Some(label_rect) = side_label {
+                protected.push(label_rect);
+                seed_labels[index] = Some(label_rect);
+            }
+            seeds[index] = Some(paths[index].clone());
+            break;
+        }
+    }
+    (seeds, seed_labels)
 }

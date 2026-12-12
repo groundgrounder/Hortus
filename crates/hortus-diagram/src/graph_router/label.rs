@@ -11,7 +11,7 @@ pub(crate) const EDGE_LABEL_HEIGHT: f64 = 22.0;
 /// 竖直段标签与线之间的额外净空。
 const EDGE_LABEL_SIDE_CLEARANCE: f64 = 7.0;
 /// 宽松模式下标签离所属边的最远偏移。
-const RELAXED_MAX_OFFSET: f64 = 44.0;
+const RELAXED_MAX_OFFSET: f64 = 38.0;
 
 /// 一次标签放置的全部输入。`size` 为文字宽度与胶囊高度；`pads` 为按优先级
 /// 尝试的水平内边距；`nodes` 中的矩形绝不可压盖。
@@ -28,43 +28,6 @@ pub(crate) struct LabelQuery<'a> {
 /// 流程图默认的两档内边距：优先 6px 呼吸感，放不下时回退 2px 紧凑胶囊。
 pub(crate) const FLOWCHART_PADS: [f64; 2] =
     [theme::EDGE_LABEL_PAD_X, theme::EDGE_LABEL_PAD_X_COMPACT];
-
-pub(crate) fn place_edge_label(
-    index: usize,
-    width: f64,
-    paths: &[Vec<Point>],
-    nodes: &[Rect],
-    labels: &[Rect],
-    canvas_width: f64,
-) -> Option<Rect> {
-    place_sized_edge_label(
-        index,
-        (width, EDGE_LABEL_HEIGHT),
-        paths,
-        nodes,
-        labels,
-        (canvas_width, f64::INFINITY),
-    )
-}
-
-pub(crate) fn place_sized_edge_label(
-    index: usize,
-    size: (f64, f64),
-    paths: &[Vec<Point>],
-    nodes: &[Rect],
-    labels: &[Rect],
-    canvas: (f64, f64),
-) -> Option<Rect> {
-    place_label(&LabelQuery {
-        index,
-        size,
-        pads: &FLOWCHART_PADS,
-        paths,
-        nodes,
-        labels,
-        canvas,
-    })
-}
 
 /// 严格模式：不压节点、不压其它标签、不跨其它边、避开所属边箭头。
 pub(crate) fn place_label(query: &LabelQuery<'_>) -> Option<Rect> {
@@ -83,19 +46,102 @@ pub(crate) fn place_label(query: &LabelQuery<'_>) -> Option<Rect> {
     fallback.map(|(_, _, rect)| rect)
 }
 
-/// 宽松模式永不失败：先走严格规则，再逐级扩大偏移、允许贴近其它边，最后
-/// 在所属折线中点附近夹紧到画布内。
-pub(crate) fn place_label_relaxed(query: &LabelQuery<'_>) -> Rect {
+/// 无碰撞模式：先走严格规则，再放宽偏移（仍要求不压节点、不压其它标签、不跨其它边）。
+pub(crate) fn place_label_clean(query: &LabelQuery<'_>) -> Option<Rect> {
     if let Some(rect) = place_label(query) {
+        return Some(rect);
+    }
+    let pad = query.pads.last().copied().unwrap_or(0.0);
+    best_candidate(query, pad, &WIDE).map(|(_, _, rect)| rect)
+}
+
+/// 宽松模式永不失败：先走严格与宽偏移规则，再允许贴近其它边，最后
+/// 在所属折线各段中点附近夹紧到画布内。
+pub(crate) fn place_label_relaxed(query: &LabelQuery<'_>) -> Rect {
+    if let Some(rect) = place_label_clean(query) {
         return rect;
     }
     let pad = query.pads.last().copied().unwrap_or(0.0);
-    for rules in [&WIDE, &LOOSE] {
-        if let Some((_, _, rect)) = best_candidate(query, pad, rules) {
-            return rect;
-        }
+    if let Some((_, _, rect)) = best_candidate(query, pad, &LOOSE) {
+        return rect;
     }
     clamped_midpoint(query, pad)
+}
+
+/// 路由阶段的标签可行性预判：只看所属折线、节点与软障碍，不看其它边。
+pub(crate) fn label_fits(
+    path: &[Point],
+    size: (f64, f64),
+    pads: &[f64],
+    nodes: &[Rect],
+    canvas: (f64, f64),
+) -> bool {
+    let paths = [path.to_vec()];
+    let query = LabelQuery {
+        index: 0,
+        size,
+        pads,
+        paths: &paths,
+        nodes,
+        labels: &[],
+        canvas,
+    };
+    let pad = pads.last().copied().unwrap_or(0.0);
+    best_candidate(&query, pad, &WIDE).is_some()
+}
+
+/// 路由阶段为带标签边预留标签位：优先按严格模式寻找清晰直线段，失败时再放宽。
+pub(crate) fn reserve_label(
+    path: &[Point],
+    size: (f64, f64),
+    pads: &[f64],
+    nodes: &[Rect],
+    labels: &[Rect],
+    canvas: (f64, f64),
+) -> Option<Rect> {
+    let paths = [path.to_vec()];
+    let query = LabelQuery {
+        index: 0,
+        size,
+        pads,
+        paths: &paths,
+        nodes,
+        labels,
+        canvas,
+    };
+    if let Some(rect) = place_label(&query) {
+        return Some(rect);
+    }
+    for &pad in pads {
+        if let Some((_, _, rect)) = best_candidate(&query, pad, &WIDE) {
+            return Some(rect);
+        }
+    }
+    None
+}
+
+/// 预留标签位在全部连线落定后是否仍然有效：不压节点、其它标签，不被其它边穿过。
+pub(crate) fn label_still_clear(
+    rect: Rect,
+    index: usize,
+    paths: &[Vec<Point>],
+    nodes: &[Rect],
+    labels: &[Rect],
+) -> bool {
+    let margin = Rect {
+        x: rect.x - 2.0,
+        y: rect.y - 2.0,
+        width: rect.width + 4.0,
+        height: rect.height + 4.0,
+    };
+    !nodes.iter().any(|node| rect.intersects(*node))
+        && !labels.iter().any(|label| margin.intersects(*label))
+        && !paths.iter().enumerate().any(|(other, path)| {
+            other != index
+                && path
+                    .windows(2)
+                    .any(|pair| segment_intersects(pair[0], pair[1], margin))
+        })
 }
 
 struct Rules {
@@ -253,20 +299,26 @@ fn clamped_midpoint(query: &LabelQuery<'_>, pad_x: f64) -> Rect {
     let (width, height) = query.size;
     let (canvas_width, canvas_height) = query.canvas;
     let path = &query.paths[query.index];
-    let longest = path
+    let mut segments: Vec<(f64, Point)> = path
         .windows(2)
-        .max_by(|a, b| {
-            let la = (a[1].x - a[0].x).abs() + (a[1].y - a[0].y).abs();
-            let lb = (b[1].x - b[0].x).abs() + (b[1].y - b[0].y).abs();
-            la.total_cmp(&lb)
+        .flat_map(|pair| {
+            let len = (pair[1].x - pair[0].x).abs() + (pair[1].y - pair[0].y).abs();
+            [0.5, 0.25, 0.75].into_iter().map(move |t| {
+                (
+                    len,
+                    Point {
+                        x: pair[0].x + (pair[1].x - pair[0].x) * t,
+                        y: pair[0].y + (pair[1].y - pair[0].y) * t,
+                    },
+                )
+            })
         })
-        .map_or(
-            path.first().copied().unwrap_or(Point { x: 0.0, y: 0.0 }),
-            |pair| Point {
-                x: (pair[0].x + pair[1].x) / 2.0,
-                y: (pair[0].y + pair[1].y) / 2.0,
-            },
-        );
+        .collect();
+    segments.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let longest = segments
+        .first()
+        .map(|(_, point)| *point)
+        .unwrap_or_else(|| path.first().copied().unwrap_or(Point { x: 0.0, y: 0.0 }));
     let w = (width + pad_x * 2.0).min((canvas_width - 8.0).max(8.0));
     let h = height.min((canvas_height - 8.0).max(8.0));
     let clamp = |center: Point| Rect {
@@ -275,24 +327,36 @@ fn clamped_midpoint(query: &LabelQuery<'_>, pad_x: f64) -> Rect {
         width: w,
         height: h,
     };
-    // 中点被占用时在近邻偏移中挑选不压节点和既有标签的位置。
-    for (dx, dy) in [
-        (0.0, 0.0),
-        (0.0, -h - 2.0),
-        (0.0, h + 2.0),
-        (w / 2.0 + 6.0, 0.0),
-        (-w / 2.0 - 6.0, 0.0),
-        (0.0, -2.0 * h - 4.0),
-        (0.0, 2.0 * h + 4.0),
-    ] {
-        let rect = clamp(Point {
-            x: longest.x + dx,
-            y: longest.y + dy,
-        });
-        if !query.nodes.iter().any(|node| rect.intersects(*node))
-            && !query.labels.iter().any(|label| rect.intersects(*label))
-        {
-            return rect;
+    let hits_other_path = |rect: Rect| {
+        query.paths.iter().enumerate().any(|(other, path)| {
+            other != query.index
+                && path
+                    .windows(2)
+                    .any(|pair| segment_intersects(pair[0], pair[1], rect))
+        })
+    };
+    // 先沿折线各段由近及远搜索：优先不压节点、其它标签与其它边，再放宽到不压节点与其它标签。
+    for avoid_paths in [true, false] {
+        for ring in 0..=6 {
+            let step = f64::from(ring) * 8.0;
+            let mut offsets = vec![(0.0, -step), (0.0, step), (step, 0.0), (-step, 0.0)];
+            if ring > 0 {
+                offsets.extend([(step, -step), (-step, -step), (step, step), (-step, step)]);
+            }
+            for &(_, anchor) in &segments {
+                for &(dx, dy) in &offsets {
+                    let rect = clamp(Point {
+                        x: anchor.x + dx,
+                        y: anchor.y + dy,
+                    });
+                    if !query.nodes.iter().any(|node| rect.intersects(*node))
+                        && !query.labels.iter().any(|label| rect.intersects(*label))
+                        && (!avoid_paths || !hits_other_path(rect))
+                    {
+                        return rect;
+                    }
+                }
+            }
         }
     }
     clamp(longest)
