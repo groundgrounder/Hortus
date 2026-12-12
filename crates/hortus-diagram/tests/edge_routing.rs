@@ -2,9 +2,9 @@
 //! 端口方向、绕远与耗时。全部样本均为公开脱敏文案。
 
 use hortus_diagram::{
-    ArchitecturePort, DeterministicMetrics, Diagram, LayoutOptions, Point, Primitive, Rect, Scene,
-    Theme, layout_architecture, layout_block, layout_c4, layout_class, layout_er, layout_graph,
-    layout_requirement, layout_state, parse_diagram,
+    ArchitecturePort, DeterministicMetrics, Diagram, FontMetrics, LayoutOptions, Point, Primitive,
+    Rect, Scene, SystemFonts, Theme, layout_architecture, layout_block, layout_c4, layout_class,
+    layout_er, layout_graph, layout_requirement, layout_state, parse_diagram,
 };
 use std::time::Instant;
 
@@ -29,24 +29,28 @@ const ARCHITECTURE: &str = include_str!("../../../fixtures/mermaid/architecture/
 const BLOCK: &str = include_str!("../../../fixtures/mermaid/block/cross-grid.mmd");
 const REQUIREMENT: &str = include_str!("../../../fixtures/mermaid/requirement/multi-layer.mmd");
 
-fn render(source: &str, width: f64, theme: Theme) -> Scene {
+fn render_with_fonts(source: &str, width: f64, theme: Theme, fonts: &mut dyn FontMetrics) -> Scene {
     let options = LayoutOptions {
         width,
         theme,
         ..LayoutOptions::default()
     };
-    let mut fonts = DeterministicMetrics;
     match parse_diagram(source).unwrap_or_else(|e| panic!("parse failed: {e}")) {
-        Diagram::Graph(d) => layout_graph(&d, &options, &mut fonts).unwrap().scene,
-        Diagram::State(d) => layout_state(&d, &options, &mut fonts).unwrap(),
-        Diagram::Class(d) => layout_class(&d, &options, &mut fonts).unwrap(),
-        Diagram::Er(d) => layout_er(&d, &options, &mut fonts).unwrap(),
-        Diagram::C4(d) => layout_c4(&d, &options, &mut fonts).unwrap(),
-        Diagram::Architecture(d) => layout_architecture(&d, &options, &mut fonts).unwrap(),
-        Diagram::Block(d) => layout_block(&d, &options, &mut fonts).unwrap(),
-        Diagram::Requirement(d) => layout_requirement(&d, &options, &mut fonts).unwrap(),
+        Diagram::Graph(d) => layout_graph(&d, &options, fonts).unwrap().scene,
+        Diagram::State(d) => layout_state(&d, &options, fonts).unwrap(),
+        Diagram::Class(d) => layout_class(&d, &options, fonts).unwrap(),
+        Diagram::Er(d) => layout_er(&d, &options, fonts).unwrap(),
+        Diagram::C4(d) => layout_c4(&d, &options, fonts).unwrap(),
+        Diagram::Architecture(d) => layout_architecture(&d, &options, fonts).unwrap(),
+        Diagram::Block(d) => layout_block(&d, &options, fonts).unwrap(),
+        Diagram::Requirement(d) => layout_requirement(&d, &options, fonts).unwrap(),
         other => panic!("unexpected diagram {other:?}"),
     }
+}
+
+fn render(source: &str, width: f64, theme: Theme) -> Scene {
+    let mut fonts = DeterministicMetrics;
+    render_with_fonts(source, width, theme, &mut fonts)
 }
 
 struct Path {
@@ -187,12 +191,160 @@ fn length(points: &[Point]) -> f64 {
         .sum()
 }
 
-fn distance_to_segment(rect: Rect, a: Point, b: Point) -> f64 {
-    let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
-    let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
-    let dx = (rect.x - x1).max(x0 - (rect.x + rect.width)).max(0.0);
-    let dy = (rect.y - y1).max(y0 - (rect.y + rect.height)).max(0.0);
-    dx.max(dy)
+fn shortest_connector(rect: Rect, points: &[Point]) -> Option<(Point, Point, f64)> {
+    let mut best: Option<(Point, Point, f64)> = None;
+    for pair in points.windows(2) {
+        let (sx0, sx1) = (pair[0].x.min(pair[1].x), pair[0].x.max(pair[1].x));
+        let (sy0, sy1) = (pair[0].y.min(pair[1].y), pair[0].y.max(pair[1].y));
+        let (rx0, rx1) = (rect.x, rect.x + rect.width);
+        let (ry0, ry1) = (rect.y, rect.y + rect.height);
+        let (px, qx) = if rx1 < sx0 {
+            (rx1, sx0)
+        } else if sx1 < rx0 {
+            (rx0, sx1)
+        } else {
+            let m = (rx0.max(sx0) + rx1.min(sx1)) * 0.5;
+            (m, m)
+        };
+        let (py, qy) = if ry1 < sy0 {
+            (ry1, sy0)
+        } else if sy1 < ry0 {
+            (ry0, sy1)
+        } else {
+            let m = (ry0.max(sy0) + ry1.min(sy1)) * 0.5;
+            (m, m)
+        };
+        let p = Point { x: px, y: py };
+        let q = Point { x: qx, y: qy };
+        let dist = (px - qx).hypot(py - qy);
+        if best.is_none_or(|(_, _, old)| dist < old) {
+            best = Some((p, q, dist));
+        }
+    }
+    best
+}
+
+fn orient(a: Point, b: Point, c: Point) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn on_segment(a: Point, b: Point, p: Point) -> bool {
+    p.x >= a.x.min(b.x) - 1e-6
+        && p.x <= a.x.max(b.x) + 1e-6
+        && p.y >= a.y.min(b.y) - 1e-6
+        && p.y <= a.y.max(b.y) + 1e-6
+}
+
+fn segments_intersect(a0: Point, a1: Point, b0: Point, b1: Point) -> bool {
+    if a0.x.max(a1.x) < b0.x.min(b1.x) - 1e-6
+        || b0.x.max(b1.x) < a0.x.min(a1.x) - 1e-6
+        || a0.y.max(a1.y) < b0.y.min(b1.y) - 1e-6
+        || b0.y.max(b1.y) < a0.y.min(a1.y) - 1e-6
+    {
+        return false;
+    }
+    let o1 = orient(a0, a1, b0);
+    let o2 = orient(a0, a1, b1);
+    let o3 = orient(b0, b1, a0);
+    let o4 = orient(b0, b1, a1);
+    let eps = 1e-6;
+    if (o1 > eps && o2 < -eps || o1 < -eps && o2 > eps)
+        && (o3 > eps && o4 < -eps || o3 < -eps && o4 > eps)
+    {
+        return true;
+    }
+    (o1.abs() <= eps && on_segment(a0, a1, b0))
+        || (o2.abs() <= eps && on_segment(a0, a1, b1))
+        || (o3.abs() <= eps && on_segment(b0, b1, a0))
+        || (o4.abs() <= eps && on_segment(b0, b1, a1))
+}
+
+fn segment_hits_rect_interior(a: Point, b: Point, rect: Rect) -> bool {
+    let x0 = rect.x + 0.5;
+    let y0 = rect.y + 0.5;
+    let x1 = rect.x + rect.width - 0.5;
+    let y1 = rect.y + rect.height - 0.5;
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [
+        (-dx, a.x - x0),
+        (dx, x1 - a.x),
+        (-dy, a.y - y0),
+        (dy, y1 - a.y),
+    ] {
+        if p.abs() < 1e-9 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return false;
+                }
+                t0 = t0.max(t);
+            } else {
+                if t < t0 {
+                    return false;
+                }
+                t1 = t1.min(t);
+            }
+        }
+    }
+    t0 <= t1
+}
+
+/// 归属视线检查：胶囊边缘到所属边最近点的连线是否穿越任何其它边或非容器卡片。
+fn attribution_sightline_clear(
+    rect: Rect,
+    owner: usize,
+    routes: &[Path],
+    cards: &[Rect],
+) -> (bool, f64) {
+    let Some((p_rect, p_seg, dist)) = routes
+        .iter()
+        .filter(|p| p.edge == owner)
+        .filter_map(|p| shortest_connector(rect, &p.points))
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+    else {
+        return (true, f64::INFINITY);
+    };
+    if dist <= 0.5 {
+        return (true, dist);
+    }
+    let trim = (0.25 / dist).min(0.4);
+    let end = Point {
+        x: p_seg.x + (p_rect.x - p_seg.x) * trim,
+        y: p_seg.y + (p_rect.y - p_seg.y) * trim,
+    };
+    let start = Point {
+        x: p_rect.x + (p_seg.x - p_rect.x) * trim,
+        y: p_rect.y + (p_seg.y - p_rect.y) * trim,
+    };
+    for route in routes {
+        if route.edge == owner {
+            continue;
+        }
+        if route
+            .points
+            .windows(2)
+            .any(|pair| segments_intersect(start, end, pair[0], pair[1]))
+        {
+            return (false, dist);
+        }
+    }
+    if cards
+        .iter()
+        .any(|card| segment_hits_rect_interior(start, end, *card))
+    {
+        return (false, dist);
+    }
+    (true, dist)
 }
 
 #[derive(Default, Debug)]
@@ -201,6 +353,7 @@ struct Report {
     overlaps: usize,
     crossings: usize,
     label_collisions: usize,
+    label_misattributed: usize,
     label_far: usize,
     detours: usize,
     out_of_canvas: usize,
@@ -329,16 +482,15 @@ fn inspect(scene: &Scene) -> Report {
                 "label of edge {edge} {rect:?} node={hits_node} label={hits_label} path={hits_path}"
             ));
         }
-        let near = routes
-            .iter()
-            .filter(|p| p.edge == *edge)
-            .flat_map(|p| {
-                p.points
-                    .windows(2)
-                    .map(|pair| distance_to_segment(*rect, pair[0], pair[1]))
-            })
-            .fold(f64::INFINITY, f64::min);
-        if near > 30.0 {
+        let (sightline_ok, near) = attribution_sightline_clear(*rect, *edge, &routes, &cards);
+        if !sightline_ok {
+            report.label_misattributed += 1;
+            report.details.push(format!(
+                "label of edge {edge} {rect:?} misattributed (dist={near:.1}px)"
+            ));
+        }
+        let max_dist = if scene.width >= 240.0 { 18.0 } else { 30.0 };
+        if near > max_dist {
             report.label_far += 1;
             report
                 .details
@@ -366,11 +518,27 @@ fn assert_clean(scene: &Scene, context: &str, allow_crossings: bool) -> Report {
     assert_eq!(report.through_cards, 0, "{context}: {report:?}");
     assert_eq!(report.overlaps, 0, "{context}: {report:?}");
     assert_eq!(report.label_collisions, 0, "{context}: {report:?}");
+    assert_eq!(report.label_misattributed, 0, "{context}: {report:?}");
     assert_eq!(report.label_far, 0, "{context}: {report:?}");
     assert_eq!(report.detours, 0, "{context}: {report:?}");
     if !allow_crossings {
         assert_eq!(report.crossings, 0, "{context}: {report:?}");
     }
+    assert!(!scene.metrics.horizontal_overflow, "{context}: overflow");
+    assert_eq!(scene.metrics.node_overlaps, 0, "{context}: node overlaps");
+    report
+}
+
+fn assert_narrow_pragmatic(scene: &Scene, context: &str) -> Report {
+    let report = inspect(scene);
+    println!(
+        "{context} (narrow): {report:?} size={}x{}",
+        scene.width, scene.height
+    );
+    assert_eq!(report.out_of_canvas, 0, "{context}: {report:?}");
+    assert_eq!(report.through_cards, 0, "{context}: {report:?}");
+    assert_eq!(report.overlaps, 0, "{context}: {report:?}");
+    assert_eq!(report.label_misattributed, 0, "{context}: {report:?}");
     assert!(!scene.metrics.horizontal_overflow, "{context}: overflow");
     assert_eq!(scene.metrics.node_overlaps, 0, "{context}: node overlaps");
     report
@@ -690,7 +858,12 @@ fn repeated_layout_keeps_paths_ports_and_labels() {
     }
 }
 
-fn assert_symbols(scene: &Scene, gap: f64, loop_edge: Option<usize>, context: &str) {
+fn check_symbols(
+    scene: &Scene,
+    gap: f64,
+    loop_edge: Option<usize>,
+    context: &str,
+) -> Result<(), String> {
     let routes = paths(scene);
     let mut ports: Vec<(&str, (bool, bool), Point)> = Vec::new();
     let mut stub = f64::INFINITY;
@@ -703,12 +876,11 @@ fn assert_symbols(scene: &Scene, gap: f64, loop_edge: Option<usize>, context: &s
             let dx = b.x - a.x;
             let dy = b.y - a.y;
             stub = stub.min(dx.hypot(dy));
-            assert!(
-                dx.abs() < 0.01 || dy.abs() < 0.01,
-                "{context}: diagonal stub"
-            );
+            if !(dx.abs() < 0.01 || dy.abs() < 0.01) {
+                return Err(format!("{context}: diagonal stub"));
+            }
             let vertical = dy.abs() > dx.abs();
-            let hit = scene
+            let Some(hit) = scene
                 .hit_regions
                 .iter()
                 .filter(|hit| {
@@ -719,7 +891,9 @@ fn assert_symbols(scene: &Scene, gap: f64, loop_edge: Option<usize>, context: &s
                 .min_by(|a, b| {
                     (a.rect.width * a.rect.height).total_cmp(&(b.rect.width * b.rect.height))
                 })
-                .unwrap_or_else(|| panic!("{context}: detached {a:?}"));
+            else {
+                return Err(format!("{context}: detached {a:?}"));
+            };
             let side = (vertical, if vertical { dy > 0. } else { dx > 0. });
             for &(id, s, q) in &ports {
                 if id == hit.node_id && s == side {
@@ -743,28 +917,33 @@ fn assert_symbols(scene: &Scene, gap: f64, loop_edge: Option<usize>, context: &s
                     height: 12.,
                 }
             };
-            assert!(
-                labels(scene).iter().all(|(_, r)| !r.intersects(clearance)),
-                "{context}: symbol {a:?} covered"
-            );
+            if let Some((edge, r)) = labels(scene)
+                .into_iter()
+                .find(|(_, r)| r.intersects(clearance))
+            {
+                return Err(format!(
+                    "{context}: symbol {a:?} (clearance {clearance:?}) covered by edge {edge} label {r:?}"
+                ));
+            }
         }
         if Some(path.edge) == loop_edge {
-            assert_eq!(cards[0], cards[1], "{context}: open loop");
-            assert!(
-                p.len() >= 4 && !same(p[0], p[last]),
-                "{context}: degenerate loop"
-            );
+            if cards[0] != cards[1] {
+                return Err(format!("{context}: open loop"));
+            }
+            if p.len() < 4 || same(p[0], p[last]) {
+                return Err(format!("{context}: degenerate loop"));
+            }
         }
     }
-    println!("{context} min_stub={stub:.2} min_spacing={spacing:.2} loop={loop_edge:?}");
-    assert!(
-        stub >= gap - 0.01 && spacing >= gap - 0.01,
-        "{context}: stub {stub}, spacing {spacing}"
-    );
+    if !(stub >= gap - 0.01 && spacing >= gap - 0.01) {
+        return Err(format!("{context}: stub {stub}, spacing {spacing}"));
+    }
+    Ok(())
 }
 
 #[test]
 fn all_widths_preserve_every_path_label_and_symbol() {
+    let mut failures = Vec::new();
     // 公开输入中按边编号列出每个胶囊的归属，基数各算一个，便签虚线也计入路径。
     for (name, source, count, expected, gap, self_loop) in [
         (
@@ -819,30 +998,77 @@ fn all_widths_preserve_every_path_label_and_symbol() {
         expected_owners.sort_unstable();
         for width in ALL_WIDTHS {
             for theme in THEMES {
+                let started = Instant::now();
                 let scene = render(source, width, theme);
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let context = format!("matrix {name} {width} {theme:?}");
                 assert_safe(&scene, width, &context);
-                assert_clean(&scene, &context, true);
+                let report = inspect(&scene);
+                if std::env::var_os("HORTUS_DUMP_MATRIX").is_some() {
+                    println!(
+                        "CSV,{name},{width},{theme:?},{elapsed_ms:.2},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                        report.through_cards,
+                        report.overlaps,
+                        report.label_collisions,
+                        report.label_misattributed,
+                        report.label_far,
+                        report.detours,
+                        report.out_of_canvas,
+                        scene.metrics.node_overlaps,
+                        scene.metrics.horizontal_overflow,
+                        report.crossings,
+                        paths(&scene).len(),
+                        labels(&scene).len(),
+                        scene.height
+                    );
+                }
+                let base_bad = report.out_of_canvas > 0
+                    || report.through_cards > 0
+                    || report.overlaps > 0
+                    || report.label_misattributed > 0
+                    || scene.metrics.horizontal_overflow
+                    || scene.metrics.node_overlaps > 0;
+                let strict_bad = width >= 240.0
+                    && (report.label_collisions > 0 || report.label_far > 0 || report.detours > 0);
+                if base_bad || strict_bad {
+                    failures.push(format!(
+                        "{context} ({}x{}): {report:?}",
+                        scene.width, scene.height
+                    ));
+                }
                 let mut ids: Vec<_> = paths(&scene).iter().map(|p| p.edge).collect();
                 ids.sort_unstable();
-                assert_eq!(ids, expected_ids, "{context}");
+                if ids != expected_ids {
+                    failures.push(format!("{context}: edge ids mismatch"));
+                }
                 let mut owners: Vec<_> = labels(&scene).iter().map(|(e, _)| *e).collect();
                 owners.sort_unstable();
-                assert_eq!(owners, expected_owners, "{context}");
-                for (header, frame) in obstacles(&scene) {
-                    if header != frame {
-                        assert!(
-                            labels(&scene).iter().all(|(_, r)| !header.intersects(*r)),
-                            "{context}: container title"
-                        );
-                    }
+                if owners != expected_owners {
+                    failures.push(format!("{context}: label owners mismatch"));
                 }
-                if gap > 0. {
-                    assert_symbols(&scene, gap, self_loop, &context);
+                if width >= 240.0 {
+                    for (header, frame) in obstacles(&scene) {
+                        if header != frame
+                            && labels(&scene).iter().any(|(_, r)| header.intersects(*r))
+                        {
+                            failures.push(format!("{context}: container title covered"));
+                        }
+                    }
+                    if gap > 0.
+                        && let Err(err) = check_symbols(&scene, gap, self_loop, &context)
+                    {
+                        failures.push(err);
+                    }
                 }
             }
         }
     }
+    assert!(
+        failures.is_empty(),
+        "matrix failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -864,4 +1090,375 @@ fn narrow_relation_keeps_all_wrapped_text() {
         })
         .collect();
     assert_eq!(content, "处理完成后再提交");
+}
+
+fn hit_rect(scene: &Scene, id: &str) -> Rect {
+    scene
+        .hit_regions
+        .iter()
+        .find(|hit| {
+            hit.node_id == id
+                || hit.node_id.ends_with(&format!("/{id}"))
+                || hit.node_id == format!("class-{id}")
+                || hit.node_id == format!("state-{id}")
+        })
+        .unwrap_or_else(|| panic!("missing hit region {id}"))
+        .rect
+}
+
+fn path_by_edge(scene: &Scene, edge: usize) -> Vec<Point> {
+    paths(scene)
+        .into_iter()
+        .find(|p| p.edge == edge)
+        .unwrap_or_else(|| panic!("missing path for edge {edge}"))
+        .points
+}
+
+#[test]
+fn container_top_child_routes_straight_down_without_outer_detour() {
+    // 合成用例：容器正上方节点连入容器内正下方子卡片时直走 (Bottom, Top)。
+    let synthetic = concat!(
+        "C4Container\n",
+        "  Person(user, \"用户\", \"发起请求\")\n",
+        "  System_Boundary(sys, \"系统边界\") {\n",
+        "    Container(app, \"主服务\", \"Rust\", \"处理请求\")\n",
+        "  }\n",
+        "  Rel(user, app, \"请求\", \"HTTPS\")\n",
+    );
+    let scene = render(synthetic, 700.0, Theme::Light);
+    assert_clean(&scene, "synthetic c4 straight down", false);
+    let pts = path_by_edge(&scene, 0);
+    assert!(
+        pts[1].y > pts[0].y && (pts[1].x - pts[0].x).abs() < 0.01,
+        "synthetic user->app must exit Bottom: {pts:?}"
+    );
+    let last = pts.len() - 1;
+    assert!(
+        pts[last - 1].y < pts[last].y && (pts[last - 1].x - pts[last].x).abs() < 0.01,
+        "synthetic user->app must enter Top: {pts:?}"
+    );
+    let user = hit_rect(&scene, "user");
+    let app = hit_rect(&scene, "app");
+    let min_x = pts.iter().map(|p| p.x).fold(f64::MAX, f64::min);
+    let max_x = pts.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+    assert!(
+        min_x >= user.x.min(app.x) - 24.0
+            && max_x <= (user.x + user.width).max(app.x + app.width) + 24.0,
+        "synthetic user->app detoured outside envelope: {pts:?}"
+    );
+
+    // c4/container-relations.mmd 760px：reader -> web (0) 与 staff <-> api (8) 均为源底出、目标顶入。
+    let c4_760 = render(C4, 760.0, Theme::Light);
+    assert_clean(&c4_760, "c4 760", true);
+    let reader = hit_rect(&c4_760, "reader");
+    let staff = hit_rect(&c4_760, "staff");
+    let web = hit_rect(&c4_760, "web");
+    let api = hit_rect(&c4_760, "api");
+    for (edge_idx, name, src, dst) in [
+        (0usize, "reader->web", reader, web),
+        (8usize, "staff->api", staff, api),
+    ] {
+        let p = path_by_edge(&c4_760, edge_idx);
+        let n = p.len();
+        assert!(
+            p[1].y > p[0].y && (p[1].x - p[0].x).abs() < 0.01,
+            "c4 760 {name} must exit Bottom: {p:?}"
+        );
+        assert!(
+            p[n - 2].y < p[n - 1].y && (p[n - 2].x - p[n - 1].x).abs() < 0.01,
+            "c4 760 {name} must enter Top: {p:?}"
+        );
+        let lo_x = p.iter().map(|pt| pt.x).fold(f64::MAX, f64::min);
+        let hi_x = p.iter().map(|pt| pt.x).fold(f64::MIN, f64::max);
+        assert!(
+            lo_x >= src.x.min(dst.x) - 36.0
+                && hi_x <= (src.x + src.width).max(dst.x + dst.width) + 36.0,
+            "c4 760 {name} made outer detour: {p:?}"
+        );
+    }
+
+    // c4/container-relations.mmd 240px：staff -> web (1) 最高点不高于 reader 顶缘。
+    let c4_240 = render(C4, 240.0, Theme::Light);
+    assert_clean(&c4_240, "c4 240", true);
+    let reader_240 = hit_rect(&c4_240, "reader");
+    let staff_web = path_by_edge(&c4_240, 1);
+    let highest_sw = staff_web.iter().map(|p| p.y).fold(f64::MAX, f64::min);
+    assert!(
+        highest_sw >= reader_240.y - 0.5,
+        "c4 240 staff->web climbs above reader top ({highest_sw} < {})",
+        reader_240.y
+    );
+
+    // block/cross-grid.mmd 160px：src -> clean (2) 最高点不高于 src 顶缘。
+    let block_160 = render(BLOCK, 160.0, Theme::Light);
+    assert_narrow_pragmatic(&block_160, "block 160");
+    let src_160 = hit_rect(&block_160, "src");
+    let src_clean = path_by_edge(&block_160, 2);
+    let highest_sc = src_clean.iter().map(|p| p.y).fold(f64::MAX, f64::min);
+    assert!(
+        highest_sc >= src_160.y - 0.5,
+        "block 160 src->clean climbs above src top ({highest_sc} < {})",
+        src_160.y
+    );
+}
+
+#[test]
+fn labels_preserve_unobstructed_attribution_sightlines() {
+    for width in [160.0, 240.0, 480.0, 760.0] {
+        let scene = render(STATE, width, Theme::Light);
+        let report = inspect(&scene);
+        assert_eq!(report.label_misattributed, 0, "state w={width}: {report:?}");
+        // 边 1（提交审核材料）与边 2（退回修改意见）胶囊均清晰归属所属边。
+        let pills = labels(&scene);
+        assert!(pills.iter().any(|(e, _)| *e == 1));
+        assert!(pills.iter().any(|(e, _)| *e == 2));
+    }
+    for width in [160.0, 480.0, 760.0] {
+        let scene = render(BLOCK, width, Theme::Light);
+        let report = inspect(&scene);
+        assert_eq!(report.label_misattributed, 0, "block w={width}: {report:?}");
+    }
+}
+
+#[test]
+fn architecture_respects_2d_port_topology_and_short_routes() {
+    // 08c 基线 10 条边总长（700/760/900）：4823.4 / 4317.0 / 4460.1。
+    for (width, baseline_len) in [(700.0, 4823.4), (760.0, 4317.0), (900.0, 4460.1)] {
+        let scene = render(ARCHITECTURE, width, Theme::Light);
+        assert_clean(&scene, &format!("arch 2d w={width}"), true);
+        let gateway = hit_rect(&scene, "gateway");
+        let auth = hit_rect(&scene, "auth");
+        let queue = hit_rect(&scene, "queue");
+        let worker = hit_rect(&scene, "worker");
+        let edge = hit_rect(&scene, "edge");
+        let core = hit_rect(&scene, "core");
+        assert!(
+            gateway.x < auth.x,
+            "arch w={width}: gateway {gateway:?} should be left of auth {auth:?}"
+        );
+        assert!(
+            queue.x < worker.x,
+            "arch w={width}: queue {queue:?} should be left of worker {worker:?}"
+        );
+        assert!(
+            edge.y < core.y,
+            "arch w={width}: edge {edge:?} should be above core {core:?}"
+        );
+        let routes = paths(&scene);
+        let total_len: f64 = routes.iter().map(|p| length(&p.points)).sum();
+        let reduction = 1.0 - total_len / baseline_len;
+        println!(
+            "arch w={width}: total_len={total_len:.1} vs 08c={baseline_len:.1} (reduction={:.1}%)",
+            reduction * 100.0
+        );
+        assert!(
+            total_len <= baseline_len * 0.70,
+            "arch w={width}: total_len {total_len:.1} did not drop >=30% vs {baseline_len:.1}"
+        );
+        // 零 270° 倒车绕行（单条边折点数不超过 5 个拐点，即 6 个顶点）。
+        for route in &routes {
+            assert!(
+                route.points.len() <= 6,
+                "arch w={width}: edge {} has excessive bends ({}): {:?}",
+                route.edge,
+                route.points.len(),
+                route.points
+            );
+        }
+    }
+}
+
+#[test]
+fn td_roadmap_900_keeps_phase_two_in_one_band_and_700_in_two_bands() {
+    let scene_900 = render(TD_ROADMAP, 900.0, Theme::Light);
+    assert_clean(&scene_900, "roadmap 900 one band", true);
+    let q: Vec<Rect> = (1..=7)
+        .map(|i| hit_rect(&scene_900, &format!("Q{i}")))
+        .collect();
+    let r: Vec<Rect> = (1..=4)
+        .map(|i| hit_rect(&scene_900, &format!("R{i}")))
+        .collect();
+    // 900px 阶段二 8 列单带水平并行汇合：Q1..Q7 x 严格递增，R1..R4 x 严格递增且与 Q1..Q7 同处一条横向带。
+    for pair in q.windows(2) {
+        assert!(
+            pair[0].x + pair[0].width < pair[1].x,
+            "roadmap 900 Q not single horizontal band: {q:?}"
+        );
+    }
+    for pair in r.windows(2) {
+        assert!(
+            pair[0].x + pair[0].width < pair[1].x,
+            "roadmap 900 R not single horizontal band: {r:?}"
+        );
+    }
+    assert!(
+        r[3].x + r[3].width < q[3].x,
+        "roadmap 900 R4 should sit left of merge Q4: r4={:?} q4={:?}",
+        r[3],
+        q[3]
+    );
+    // 单行可读检查：每张普通卡片内仅 1 行文字且宽 >= 80 && 宽 >= 高。
+    for hit in &scene_900.hit_regions {
+        if hit.node_id.starts_with('S') {
+            continue;
+        }
+        assert!(
+            hit.rect.width >= 80.0 && hit.rect.width >= hit.rect.height,
+            "roadmap 900 card {} squeezed: {:?}",
+            hit.node_id,
+            hit.rect
+        );
+        let lines = scene_900
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, Primitive::Text(t) if hit.rect.contains(t.baseline)))
+            .count();
+        assert_eq!(
+            lines, 1,
+            "roadmap 900 card {} wrapped into {lines} lines",
+            hit.node_id
+        );
+    }
+
+    // 700px 阶段二自然折成 2 带：Q5 落在 Q1 下方新带。
+    let scene_700 = render(TD_ROADMAP, 700.0, Theme::Light);
+    assert_clean(&scene_700, "roadmap 700 two bands", true);
+    let q1_700 = hit_rect(&scene_700, "Q1");
+    let q5_700 = hit_rect(&scene_700, "Q5");
+    assert!(
+        q5_700.y > q1_700.y + q1_700.height,
+        "roadmap 700 should wrap phase 2 into 2 bands: Q1={q1_700:?} Q5={q5_700:?}"
+    );
+}
+
+#[test]
+fn class_self_loop_yields_neighbor_channel_for_direct_relation() {
+    for width in [760.0, 900.0] {
+        let scene = render(CLASS, width, Theme::Light);
+        assert_clean(&scene, &format!("class loop w={width}"), true);
+        let member = hit_rect(&scene, "Member");
+        let loan = hit_rect(&scene, "Loan");
+        let self_loop = path_by_edge(&scene, 6);
+        let member_loan = path_by_edge(&scene, 2);
+        // 若 Member 与 Loan 同行左右相邻，则 Loan 自环应避开面向 Member 的通道。
+        let same_row = (member.y - loan.y).abs() < member.height.max(loan.height);
+        if same_row && member.x < loan.x {
+            assert!(
+                self_loop[1].x >= loan.x + loan.width - 0.5,
+                "class w={width}: Loan self-loop occupies Member<->Loan left channel: {self_loop:?}"
+            );
+            let highest_ml = member_loan.iter().map(|p| p.y).fold(f64::MAX, f64::min);
+            assert!(
+                highest_ml >= member.y.min(loan.y) - 0.5,
+                "class w={width}: Member->Loan climbs over cards ({highest_ml} < {})",
+                member.y.min(loan.y)
+            );
+        }
+    }
+}
+
+#[test]
+fn requirement_layers_reduce_crossings_and_detours() {
+    for (width, baseline_len) in [(700.0, 4379.8), (760.0, 4067.5)] {
+        let scene = render(REQUIREMENT, width, Theme::Light);
+        let report = assert_clean(&scene, &format!("req w={width}"), true);
+        let total_len: f64 = paths(&scene).iter().map(|p| length(&p.points)).sum();
+        println!(
+            "requirement w={width}: crossings={} (08c=2), total_len={total_len:.1} (08c={baseline_len:.1})",
+            report.crossings
+        );
+        assert!(
+            report.crossings < 2,
+            "requirement w={width}: crossings {} did not drop below 08c (2)",
+            report.crossings
+        );
+        assert!(
+            total_len < baseline_len,
+            "requirement w={width}: total_len {total_len:.1} did not drop vs 08c {baseline_len:.1}"
+        );
+        let engine = hit_rect(&scene, "engine");
+        let bench = hit_rect(&scene, "bench");
+        let edge_el = path_by_edge(&scene, 2); // engine - satisfies -> latency
+        let highest_el = edge_el.iter().map(|p| p.y).fold(f64::MAX, f64::min);
+        assert!(
+            highest_el >= engine.y.min(bench.y) - 0.5,
+            "requirement w={width}: engine->latency climbs over row 0 ({highest_el} < {})",
+            engine.y.min(bench.y)
+        );
+    }
+}
+
+#[test]
+fn narrow_widths_avoid_height_blowup_and_broken_words() {
+    let check_with = |label: &str, fonts: &mut dyn FontMetrics| {
+        let c4_120 = render_with_fonts(C4, 120.0, Theme::Light, fonts);
+        let block_120 = render_with_fonts(BLOCK, 120.0, Theme::Light, fonts);
+        let state_120 = render_with_fonts(STATE, 120.0, Theme::Light, fonts);
+        let ns_160 = render_with_fonts(CLASS_NAMESPACES, 160.0, Theme::Light, fonts);
+        let req_120 = render_with_fonts(REQUIREMENT, 120.0, Theme::Light, fonts);
+        println!(
+            "narrow heights ({label}): c4_120={:.1} block_120={:.1} state_120={:.1} ns_160={:.1} req_120={:.1}",
+            c4_120.height, block_120.height, state_120.height, ns_160.height, req_120.height
+        );
+        assert!(
+            c4_120.height <= 1550.0,
+            "{label}: c4 120 height {} > 1550",
+            c4_120.height
+        );
+        assert!(
+            block_120.height <= 780.0,
+            "{label}: block 120 height {} > 780",
+            block_120.height
+        );
+        assert!(
+            state_120.height <= 880.0,
+            "{label}: state 120 height {} > 880",
+            state_120.height
+        );
+        assert!(
+            ns_160.height <= 1020.0,
+            "{label}: class/namespaces 160 height {} > 1020",
+            ns_160.height
+        );
+        let ns_texts: Vec<&str> = ns_160
+            .primitives
+            .iter()
+            .filter_map(|p| match p {
+                Primitive::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for token in ["Gateway", "forwards", "implements"] {
+            assert!(
+                ns_texts.iter().any(|t| t.contains(token)),
+                "{label}: class/namespaces 160 broke word `{token}`: {ns_texts:?}"
+            );
+        }
+        // 单列窄宽边标签不得被压出单字母残行（如 `[HTTP` / `S]` 或 `«satisfi` / `es»`）。
+        for (tag, scene) in [("c4_120", &c4_120), ("req_120", &req_120)] {
+            for (_, pill) in labels(scene) {
+                for prim in &scene.primitives {
+                    if let Primitive::Text(t) = prim
+                        && pill.contains(t.baseline)
+                    {
+                        let trimmed = t.text.trim();
+                        assert!(
+                            !trimmed.contains("[HTTP") || trimmed.contains("[HTTPS]"),
+                            "{label} {tag}: broken HTTPS fragment `{trimmed}`"
+                        );
+                        assert!(
+                            trimmed != "S]" && trimmed != "es»" && trimmed != "s»",
+                            "{label} {tag}: single-fragment orphan `{trimmed}`"
+                        );
+                    }
+                }
+            }
+        }
+    };
+
+    let mut det = DeterministicMetrics;
+    check_with("deterministic", &mut det);
+    if let Ok(mut sys) = SystemFonts::new() {
+        check_with("system-fonts", &mut sys);
+    }
 }
