@@ -1161,7 +1161,7 @@ kbd {
   background: var(--bg-surface);
 }
 
-/* 6. Benchmarks + 4-Platform Download */
+/* 6. Benchmarks + 3-Platform Download */
 .benchmarks-box {
   margin-bottom: 40px;
   padding: 22px 24px;
@@ -1270,7 +1270,7 @@ kbd {
 
 .platforms-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
 }
 
@@ -1460,11 +1460,17 @@ kbd {
   .bench-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .platforms-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .agent-media-grid {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 900px) {
+  .platforms-grid {
+    grid-template-columns: 1fr;
+  }
+  .platform-extra {
+    min-height: 0;
   }
 }
 

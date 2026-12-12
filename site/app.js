@@ -25,10 +25,10 @@
       theme_to_dark: "Switch to dark theme",
       theme_to_light: "Switch to light theme",
 
-      hero_badge: "One Rust Core · No WebView · 4 Platforms",
+      hero_badge: "One Rust Core · No WebView · 3 Platforms",
       hero_title: "Native offline Markdown app",
       hero_subtitle:
-        "One Rust core across macOS, Linux, Android, and iOS without a WebView, combining folder workspaces, standalone single-file editing, 22 Mermaid diagram types, a built-in terminal, and folder snapshots.",
+        "One Rust core across macOS, Linux, and Android without a WebView, combining folder workspaces, standalone single-file editing, 22 Mermaid diagram types, a built-in terminal, and folder snapshots.",
       hero_cta_download: "Download Hortus",
       hero_cta_download_os: "Download for {os}",
       hero_cta_github: "View on GitHub",
@@ -69,7 +69,7 @@
         "Open Markdown folders, existing Obsidian folders (ignoring .obsidian), or individual files directly from Finder or Linux file managers. Desktop apps also edit .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files.",
       pillar3_title: "Single Rust core",
       pillar3_body:
-        "Parsing, full-text search, link indexing, 22 Mermaid layouts, RaTeX math, and snapshots run in one Rust core. AppKit, GTK4, Jetpack Compose, and SwiftUI draw directly without a WebView.",
+        "Parsing, full-text search, link indexing, 22 Mermaid layouts, RaTeX math, and snapshots run in one Rust core. AppKit, SwiftUI, GTK4, and Jetpack Compose draw directly without a WebView.",
       pillar4_title: "Knowledge graph",
       pillar4_body:
         "Follow [[wikilinks]] with heading anchors, render note and standalone .mmd embeds inline, track active headings in Outline, filter hierarchical #tags and backlinks, and run live full-text search.",
@@ -101,7 +101,7 @@
       mermaid_eyebrow: "Mermaid Diagrams",
       mermaid_title: "22 Mermaid diagram types laid out in Rust",
       mermaid_lead:
-        "All four apps and the CLI share one layout engine. Mindmaps and tree-shaped flowcharts wrap into columns at body text size instead of shrinking into unreadable strips.",
+        "All three apps and the CLI share one layout engine. Mindmaps and tree-shaped flowcharts wrap into columns at body text size instead of shrinking into unreadable strips.",
       slider_title: "Same 81-node tree at 700 px",
       slider_sub:
         "Drag or use ← / → keys to compare Mermaid’s default layout against Hortus columns.",
@@ -136,7 +136,7 @@
       alt_diag_flowchart: "Mermaid flowchart with nested subgraphs and Mermaid v11 node shapes",
       alt_diag_sequence: "Mermaid sequence diagram with alt and loop fragments",
       alt_diag_gantt: "Mermaid Gantt schedule diagram with milestones and sections",
-      alt_diag_architecture: "Mermaid architecture-beta diagram showing Rust core and four apps",
+      alt_diag_architecture: "Mermaid architecture-beta diagram showing Rust core and three apps",
 
       cat_core: "Core",
       cat_data: "Data",
@@ -175,7 +175,7 @@
       announce_copied: "Copied to clipboard",
 
       dl_eyebrow: "Download",
-      dl_title: "Four native platforms",
+      dl_title: "Three native platforms",
       dl_lead:
         "Distributed via GitHub Releases and Nix flake, with no browser engine, no telemetry, and no background sync daemon.",
       bench_title: "Measured performance",
@@ -213,11 +213,6 @@
       android_btn: "Download .apk",
       android_note: "Signed Release APK. Zero network permissions requested.",
 
-      ios_req: "iOS / iPadOS 18.0+ · arm64",
-      ios_desc: "SwiftUI with Core Text and Core Graphics on iPhone and iPad for local reading, editing, embeds, LaTeX math, and SVG export.",
-      ios_btn: "Download .ipa",
-      ios_note: "Unsigned sideloadable IPA via AltStore, SideStore, or Sideloadly.",
-
       footer_tagline: "Offline cross-platform Markdown app. One Rust core, no WebView.",
       footer_releases: "Releases",
       footer_issues: "Issues",
@@ -236,10 +231,10 @@
       theme_to_dark: "切换至深色主题",
       theme_to_light: "切换至浅色主题",
 
-      hero_badge: "单核 Rust · 无 WebView · 四端原生",
+      hero_badge: "单核 Rust · 无 WebView · 三端原生",
       hero_title: "本地原生 Markdown 笔记应用",
       hero_subtitle:
-        "四端共用一套 Rust 内核，不使用 WebView，支持 macOS, Linux, Android 和 iOS，集文件夹工作区、轻量单文件编辑、22 类 Mermaid 图表、内置终端与文件夹快照于一体。",
+        "三端共用一套 Rust 内核，不使用 WebView，支持 macOS, Linux 和 Android，集文件夹工作区、轻量单文件编辑、22 类 Mermaid 图表、内置终端与文件夹快照于一体。",
       hero_cta_download: "下载 Hortus",
       hero_cta_download_os: "下载 {os} 版",
       hero_cta_github: "查看 GitHub",
@@ -280,7 +275,7 @@
         "支持直接打开本地 Markdown 文件夹、现有 Obsidian 文件夹（自动忽略 .obsidian），或在 macOS 和 Linux 上从系统直接打开单个文件独立编辑。桌面端同时支持 .txt, .yaml, .yml, .toml, .json, .csv 和 .tsv 文件。",
       pillar3_title: "单核原生架构",
       pillar3_body:
-        "解析、全文搜索、双链索引、22 类 Mermaid 排版、RaTeX 公式和快照恢复均在同一套 Rust 内核中完成；四端分别由 AppKit, GTK4, Jetpack Compose 和 SwiftUI 绘制。",
+        "解析、全文搜索、双链索引、22 类 Mermaid 排版、RaTeX 公式和快照恢复均在同一套 Rust 内核中完成；三端分别由 AppKit, SwiftUI, GTK4 和 Jetpack Compose 绘制。",
       pillar4_title: "知识图谱",
       pillar4_body:
         "点击带标题锚点的 [[双链]]，在文中原地渲染笔记和独立 .mmd 嵌入卡片；侧栏提供随滚动高亮的大纲、层级 #标签、反链面板，以及快速打开和全文搜索。",
@@ -311,7 +306,7 @@
       mermaid_eyebrow: "Mermaid 图表",
       mermaid_title: "22 类 Mermaid 图型原生排版",
       mermaid_lead:
-        "四端应用与命令行共用同一套排版引擎。思维导图和树形流程图按正文字号自动分栏，不再把 80 节点大图缩成难以辨认的细条。",
+        "三端应用与命令行共用同一套排版引擎。思维导图和树形流程图按正文字号自动分栏，不再把 80 节点大图缩成难以辨认的细条。",
       slider_title: "同一张 81 节点树形图（700 px 宽）",
       slider_sub:
         "拖动滑块或按 ← / → 方向键，对比 Mermaid 默认布局与 Hortus 分栏排版。",
@@ -376,7 +371,7 @@
       announce_copied: "已复制到剪贴板",
 
       dl_eyebrow: "下载",
-      dl_title: "四端原生下载",
+      dl_title: "三端原生下载",
       dl_lead:
         "通过 GitHub Releases 和 Nix flake 分发，不包含浏览器内核，无遥测，无需后台同步服务。",
       bench_title: "实测数据",
@@ -413,11 +408,6 @@
       android_desc: "Jetpack Compose 本地同步文件夹读写应用，支持 22 类 Mermaid 图型，不申请 INTERNET 权限。",
       android_btn: "下载 .apk",
       android_note: "官方签名 Release APK，不申请网络权限。",
-
-      ios_req: "iOS / iPadOS 18.0+ · arm64",
-      ios_desc: "基于 SwiftUI, Core Text 和 Core Graphics，在 iPhone 与 iPad 上提供本地阅读、编辑、内嵌、LaTeX 公式与 SVG 导出。",
-      ios_btn: "下载 .ipa",
-      ios_note: "未签名侧载包，可通过 AltStore, SideStore 或 Sideloadly 签名安装。",
 
       footer_tagline: "离线跨平台 Markdown 笔记应用。一套 Rust 内核，不使用 WebView。",
       footer_releases: "发布记录",
@@ -689,9 +679,7 @@
     const ua = navigator.userAgent || "";
     const plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
     if (/Android/i.test(ua)) return { id: "android", label: "Android" };
-    if (/iPhone|iPad|iPod/i.test(ua) || (plat === "MacIntel" && navigator.maxTouchPoints > 1)) {
-      return { id: "ios", label: "iOS / iPadOS" };
-    }
+    if (/iPhone|iPad|iPod/i.test(ua) || (plat === "MacIntel" && navigator.maxTouchPoints > 1)) return null;
     if (/Mac/i.test(plat) || /Macintosh|Mac OS X/i.test(ua)) return { id: "macos", label: "macOS" };
     if (/Linux/i.test(plat) || /Linux/i.test(ua)) return { id: "linux", label: "Linux" };
     return null;
@@ -754,7 +742,6 @@
         ["dl-linux-tar", /^hortus-linux-.*-x86_64-linux\.tar\.gz$/i],
         ["dl-linux-cli", /^hortus-cli-.*-x86_64-linux\.tar\.gz$/i],
         ["dl-android-apk", /^Hortus-.*-android-arm64\.apk$/i],
-        ["dl-ios-ipa", /^Hortus-.*-ios-.*\.ipa$/i],
       ];
 
       for (const [id, pattern] of map) {
