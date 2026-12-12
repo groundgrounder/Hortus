@@ -18,7 +18,6 @@ python3 -B tools/check-public-tree.py
 - **macOS (Apple Silicon, macOS 26.0+, Xcode 27.1 / Swift 6.4):** `./tools/build-macos.sh`, `./tools/test-macos.sh`. Build with warnings treated as errors; output lands at `build/Hortus.app`.
 - **Linux (GTK4 / libadwaita / VTE4, `apps/linux/`):** `nix flake check` or `cargo test --manifest-path apps/linux/Cargo.toml`.
 - **Android (`arm64-v8a`, API 29+):** `./tools/build-android.sh`.
-- **iOS (`arm64`, iOS 18.0+):** `./tools/build-ios.sh --simulator`.
 
 Regression tools accept `--output`; defaults write under `target/reports/`.
 
@@ -44,7 +43,7 @@ Note folders hold user content only. Write inside a vault exclusively when savin
 ## Native boundaries
 
 - Native text controls own key handling, input methods, cursor, undo; Rust receives edits, returning semantic structure.
-- Rust lays out Mermaid diagrams; each platform only draws scenes so layouts match across all four clients or the CLI.
+- Rust lays out Mermaid diagrams; each platform only draws scenes so layouts match across all three clients or the CLI.
 - Keep RaTeX types encapsulated inside `hortus-math`; register bundled KaTeX fonts off the main thread, preserving OFL attribution.
 
 ## Runtime guardrails

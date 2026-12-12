@@ -51,20 +51,12 @@ jobs:
           if len(android_versions) != 1:
               raise SystemExit("Expected exactly one Android versionName")
 
-          # The iOS Xcode project sources its version from the app's Info.plist.
-          project = Path("apps/ios/Hortus.xcodeproj/project.pbxproj")
-          plist_paths = set(re.findall(r'^\s*INFOPLIST_FILE\s*=\s*"?([^";]+)"?;', project.read_text(), re.MULTILINE))
-          if len(plist_paths) != 1:
-              raise SystemExit("Expected a single iOS Info.plist across configurations")
-          ios_plist = project.parent.parent / plist_paths.pop()
-
           version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
           versions = {
               "Rust workspace": version,
               "macOS": read_plist_version("apps/macos/Info.plist"),
               "Linux": tomllib.loads(Path("apps/linux/Cargo.toml").read_text())["package"]["version"],
               "Android": android_versions[0],
-              "iOS": read_plist_version(ios_plist),
           }
           for platform, candidate in versions.items():
               print(f"{platform}: {candidate}")
@@ -217,70 +209,6 @@ jobs:
           print("PASS: Hortus.app launched and rendered demo-vault")
           PY
 
-  ios:
-    name: Build and audit unsigned iOS IPA
-    needs: verify-version
-    runs-on: xcode-27
-    timeout-minutes: 60
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
-      VERSION: ${{ needs.verify-version.outputs.version }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Prepare iOS Rust target and dependencies
-        run: |
-          rustup target add aarch64-apple-ios
-          cargo fetch --locked
-
-      - name: Build unsigned IPA
-        run: ./tools/build-ios.sh --ipa
-
-      - name: Check IPA dependencies, resources, paths, and versions
-        shell: bash
-        run: |
-          BUILD_NUMBER="$(git rev-list --count HEAD)"
-          export BUILD_NUMBER
-          python3 -B - <<'PY'
-          import os
-          import runpy
-          import zipfile
-          from pathlib import Path
-
-          ipa = Path("build/ios/Hortus-unsigned.ipa")
-          info = runpy.run_path("tools/check-ios-smoke.py")["audit_ipa"](ipa)
-          if info["short_version"] != os.environ["VERSION"] or info["build_version"] != os.environ["BUILD_NUMBER"]:
-              raise SystemExit("IPA version or build number does not match the release")
-
-          forbidden_paths = {b"/Users/", b"/private/var/folders/", b"/home/runner/"}
-          for variable in ("GITHUB_WORKSPACE", "RUNNER_TEMP", "HOME"):
-              if path := os.environ.get(variable):
-                  forbidden_paths.update((os.fsencode(path), os.fsencode(Path(path).resolve())))
-          web_frameworks = (b"/WebKit.framework/", b"/JavaScriptCore.framework/")
-          with zipfile.ZipFile(ipa) as archive:
-              for entry in archive.infolist():
-                  if entry.is_dir():
-                      continue
-                  contents = archive.read(entry)
-                  if any(path in contents for path in forbidden_paths):
-                      raise SystemExit(f"Local build path found in {entry.filename}")
-                  if any(framework in contents for framework in web_frameworks):
-                      raise SystemExit(f"Web framework reference found in {entry.filename}")
-          print(f"PASS: arm64 IPA {info['short_version']} ({info['build_version']})")
-          PY
-          mv build/ios/Hortus-unsigned.ipa "build/ios/Hortus-${VERSION}-ios-arm64-unsigned.ipa"
-
-      - name: Upload iOS package
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: hortus-ios-package
-          path: build/ios/Hortus-${{ env.VERSION }}-ios-arm64-unsigned.ipa
-          if-no-files-found: error
-
   linux-deb-and-tarball:
     needs: verify-version
     uses: ./.github/workflows/linux-packages.yml
@@ -427,7 +355,7 @@ jobs:
   publish-release:
     name: Create or update draft GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [verify-version, macos, macos-26-smoke, ios, linux-deb-and-tarball, linux-rpm, android]
+    needs: [verify-version, macos, macos-26-smoke, linux-deb-and-tarball, linux-rpm, android]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -453,7 +381,6 @@ jobs:
           expected = {
               f"Hortus-{version}-arm64.dmg",
               f"hortus-cli-{version}-arm64.tar.gz",
-              f"Hortus-{version}-ios-arm64-unsigned.ipa",
               f"hortus-linux_{version}_amd64.deb",
               f"hortus-linux-{version}-1.x86_64.rpm",
               f"hortus-linux-{version}-x86_64-linux.tar.gz",
@@ -463,14 +390,14 @@ jobs:
           files = [path for path in Path("artifacts").rglob("*") if path.is_file()]
           if any(path.suffix == ".sha256" for path in files):
               raise SystemExit("Release artifacts contain a standalone checksum file")
-          if len(files) != 8 or {path.name for path in files} != expected:
-              raise SystemExit(f"Expected exactly eight install packages; got {sorted(path.name for path in files)}")
+          if len(files) != 7 or {path.name for path in files} != expected:
+              raise SystemExit(f"Expected exactly seven install packages; got {sorted(path.name for path in files)}")
           Path("release").mkdir()
           for path in files:
               if path.stat().st_size == 0:
                   raise SystemExit(f"Empty release package: {path.name}")
               shutil.move(path, Path("release") / path.name)
-          print("PASS: eight install packages, zero standalone checksum files")
+          print("PASS: seven install packages, zero standalone checksum files")
           PY
 
       - name: Upload packages to a draft only
