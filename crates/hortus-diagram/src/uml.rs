@@ -425,37 +425,25 @@ pub(crate) fn place_block(
     let (ranks, count, _) = crate::graph_layout::assign_ranks(&graph);
     let order = crate::graph_layout::order_ranks(&graph, &ranks, count);
     let sizes_local: Vec<_> = members.iter().map(|&global| sizes[global]).collect();
+    let margin = margin.min(((width - 72.0) / 2.0).max(0.0));
     let inner = (width - 2.0 * margin).max(72.0);
     let (vertical, reverse) = axes(direction);
-    // 在不增加折行、不溢出可用宽度的前提下，按边标签/基数提示放宽列距与行距。
-    let fit_gap = |rows: &Rows, base: f64, wanted: f64| -> f64 {
-        if wanted <= base {
-            return base;
-        }
-        rows.iter()
-            .filter(|row| row.len() > 1)
-            .map(|row| {
-                let cols_w: f64 = row.iter().map(|col| column_width(col, &sizes_local)).sum();
-                ((inner - cols_w) / (row.len() - 1) as f64).floor()
-            })
-            .fold(wanted, f64::min)
-            .clamp(base, wanted)
-    };
+    // 折行前就计入关系名与基数所需的走廊，避免列数锁定后再压缩标签空间。
     let (rows, gap_x, gap_y) = if vertical {
+        let gap_x = CELL_GAP.max(label_gap.0);
         let rows = pack(
             order
                 .into_iter()
                 .flat_map(|rank| rank.into_iter().map(|node| vec![node])),
             &sizes_local,
             inner,
-            CELL_GAP,
+            gap_x,
         );
-        let gap_x = fit_gap(&rows, CELL_GAP, label_gap.0);
         let gap_y = 52.0_f64.max(label_gap.1);
         (rows, gap_x, gap_y)
     } else {
-        let rows = pack(order, &sizes_local, inner, 62.0);
-        let gap_x = fit_gap(&rows, 62.0, label_gap.0);
+        let gap_x = 62.0_f64.max(label_gap.0);
+        let rows = pack(order, &sizes_local, inner, gap_x);
         let gap_y = 44.0_f64.max(label_gap.1);
         (rows, gap_x, gap_y)
     };

@@ -215,6 +215,9 @@ fn best_candidate(query: &LabelQuery<'_>, pad_x: f64, rules: &Rules) -> Option<(
             if horizontal {
                 offsets.extend(rules.offsets_h.iter().map(|offset| (0.0, *offset)));
             } else {
+                if !rules.strict_score {
+                    offsets.push((0.0, 0.0));
+                }
                 for extra in rules.side_extra {
                     let side = width / 2.0 + pad_x + EDGE_LABEL_SIDE_CLEARANCE + extra;
                     offsets.push((side, 0.0));
@@ -246,7 +249,7 @@ fn best_candidate(query: &LabelQuery<'_>, pad_x: f64, rules: &Rules) -> Option<(
                 {
                     continue;
                 }
-                if !horizontal && segment_intersects(pair[0], pair[1], margin) {
+                if !horizontal && dx != 0.0 && segment_intersects(pair[0], pair[1], margin) {
                     continue;
                 }
                 if rules.avoid_marker
@@ -275,7 +278,7 @@ fn best_candidate(query: &LabelQuery<'_>, pad_x: f64, rules: &Rules) -> Option<(
                     let near = if horizontal {
                         offset
                     } else {
-                        offset - width / 2.0 - pad_x
+                        (offset - width / 2.0 - pad_x).max(0.0)
                     };
                     -length.min(160.0) * 0.5
                         + (fraction - 0.5).abs() * 30.0

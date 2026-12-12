@@ -217,7 +217,7 @@ impl Layout<'_> {
         let graph = routing_graph(region)?;
         let (ranks, count, accepted) = assign_ranks(&graph);
         let order = order_ranks(&graph, &ranks, count);
-        let inner = (width - SIDE * 2.0).max(72.0);
+        let inner = (width - SIDE * 2.0).max(64.0);
         let label_limit = (inner * if vertical { 0.39 } else { 0.25 }).clamp(50.0, 216.0);
         let labels: Vec<_> = region
             .transitions
@@ -247,7 +247,7 @@ impl Layout<'_> {
             let requested = if vertical { rank.len() } else { layers_per_row };
             let slots =
                 requested.min(((inner + CELL_GAP) / (106.0 + CELL_GAP)).floor().max(1.0) as usize);
-            let limit = ((inner + CELL_GAP) / slots as f64 - CELL_GAP).max(72.0);
+            let limit = ((inner + CELL_GAP) / slots as f64 - CELL_GAP).max(64.0);
             for &index in rank {
                 let node = &region.nodes[index];
                 let key = format!("{prefix}state-{}", node.id);
@@ -255,7 +255,7 @@ impl Layout<'_> {
             }
         }
         let cells: Vec<_> = cells.into_iter().flatten().collect();
-        let (rows, gap_x, gap_y) = if vertical {
+        let (rows, gap_x, mut gap_y) = if vertical {
             let rows = order
                 .into_iter()
                 .flat_map(|rank| {
@@ -267,7 +267,7 @@ impl Layout<'_> {
                     )
                 })
                 .collect();
-            (rows, CELL_GAP, (tallest_label + 28.0).max(46.0))
+            (rows, CELL_GAP, (tallest_label + 36.0).max(48.0))
         } else {
             let gap = (widest_label + 24.0).clamp(44.0, 115.0);
             (
@@ -276,14 +276,36 @@ impl Layout<'_> {
                 (tallest_label + 34.0).max(52.0),
             )
         };
+        // 单列中相反方向的转换与自环共用行间空白，按相邻标签高度留位。
+        if width < 2.0 * (widest_label + 2.0 * SIDE) && tallest_label > 0.0 {
+            let mut degree = vec![(0, 0); cells.len()];
+            for (edge, text) in region.transitions.iter().zip(&labels) {
+                if text.height > 0. {
+                    degree[edge.from].0 += 1;
+                    degree[edge.to].1 += 1;
+                }
+            }
+            if degree
+                .iter()
+                .any(|&(outgoing, incoming)| outgoing > 1 || incoming > 1)
+            {
+                gap_y = gap_y.max(28.0 + 2.0 * (tallest_label + 8.0));
+            }
+        }
         // 标签可占用首尾的留白，长反馈边也有容器外侧通道。
         let end_pad = if vertical {
             SIDE
         } else {
             SIDE + tallest_label / 2.0
         };
-        let (mut layer, positions) =
-            place_cells(&rows, &cells, (gap_x, gap_y), end_pad, (vertical, reverse));
+        let (mut layer, positions) = place_cells(
+            &rows,
+            &cells,
+            (gap_x, gap_y),
+            end_pad,
+            (vertical, reverse),
+            width,
+        );
         let previous_width = layer.width;
         if widest_label > 0.0 {
             let loop_room = region
@@ -350,13 +372,25 @@ impl Layout<'_> {
         let routes = if graph.edges.is_empty() {
             None
         } else {
-            Some(route_state(
+            // 子区域在外框内居中，借用两侧内边距走线，仍在框内保留描边净空。
+            let inset = if prefix.is_empty() { 0.0 } else { 10.0 };
+            for (rect, _) in &mut obstacles {
+                rect.x += inset;
+            }
+            let mut routes = route_state(
                 &graph,
                 &obstacles,
                 accepted,
-                (layer.width, layer.height),
+                (layer.width + inset * 2.0, layer.height),
                 &label_sizes,
-            )?)
+            )?;
+            for point in routes.paths.iter_mut().flatten() {
+                point.x -= inset;
+            }
+            for rect in routes.labels.iter_mut().flatten() {
+                rect.x -= inset;
+            }
+            Some(routes)
         };
         let mut edge_hits = Layer::default();
         if let Some(routes) = routes {
@@ -519,9 +553,12 @@ fn place_cells(
     (gap_x, gap_y): (f64, f64),
     end_pad: f64,
     (vertical, reverse): (bool, bool),
+    available: f64,
 ) -> (Layer, Vec<Point>) {
     let row_widths = row_widths(rows, cells, gap_x);
-    let width = row_widths.iter().copied().fold(0.0, f64::max) + 2.0 * SIDE;
+    // 子区域已含复合状态内边距，边栏只使用排完实际行后剩下的空间。
+    let content = row_widths.iter().copied().fold(0.0, f64::max);
+    let width = (content + 2.0 * SIDE).min(available).max(content);
     let column_height = |column: &[usize]| {
         column.iter().map(|&i| cells[i].layer.height).sum::<f64>()
             + CELL_GAP * column.len().saturating_sub(1) as f64

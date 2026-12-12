@@ -327,6 +327,15 @@ impl Context<'_> {
 }
 
 pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes {
+    route_with_clearance(request, 0.0, 0.0)
+}
+
+/// 共享网格入口。端点符号可以同时要求最短直线段和标签禁入的标记长度。
+pub(crate) fn route_with_clearance(
+    request: &GeometricRequest<'_>,
+    clearance: f64,
+    marker_length: f64,
+) -> GeometricRoutes {
     let mut soft: Vec<Rect> = request.soft.to_vec();
     soft.extend(
         request
@@ -346,7 +355,7 @@ pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes
     let narrow = width < 220.0;
     let metrics = Metrics {
         margin: if narrow { 3.0 } else { 6.0 },
-        stub: if narrow { 4.0 } else { 10.0 },
+        stub: clearance.max(if narrow { 4.0 } else { 10.0 }),
         gap: if narrow { 4.0 } else { 10.0 },
         lane: if narrow { 4.0 } else { 7.0 },
     };
@@ -355,7 +364,26 @@ pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes
         .iter()
         .map(|edge| side_candidates(request.nodes, edge))
         .collect();
-    let ports = plan_ports(request, &candidates, metrics);
+    let mut ports = plan_ports(request, &candidates, metrics, clearance);
+    if clearance > 0.0 {
+        for choices in &mut ports {
+            // 外侧泳道至少容纳一个符号和一条过路线。空间不足时优先走行间，
+            // 若没有更好的方向则保留原端口组合供网格避障。
+            let enough = |p: &Port| {
+                let room = match p.side {
+                    PortSide::Left => p.point.x,
+                    PortSide::Right => width - p.point.x,
+                    PortSide::Top => p.point.y,
+                    PortSide::Bottom => height - p.point.y,
+                };
+                (p.point.x - p.stub.x).hypot(p.point.y - p.stub.y) >= clearance - 0.01
+                    && room >= clearance + metrics.margin + metrics.lane
+            };
+            if choices.iter().any(|(a, b)| enough(a) && enough(b)) {
+                choices.retain(|(a, b)| enough(a) && enough(b));
+            }
+        }
+    }
     let mut grid = Grid::new(request, &ports, metrics);
     for path in request.existing_paths {
         let cells = grid.cells_of(path);
@@ -566,7 +594,42 @@ pub(crate) fn route_geometric(request: &GeometricRequest<'_>) -> GeometricRoutes
         .into_iter()
         .map(|routed| clamp_points(simplify(routed.points), width, height))
         .collect();
-    let labels = place_labels(request, &paths, &reserved);
+    let mut labels = place_labels(request, &paths, &reserved);
+    if marker_length > 0. {
+        use super::packing::{Corridor, Pill, markers};
+        let mut blocked = label_obstacles;
+        blocked.extend(markers(&paths, marker_length));
+        let pills: Vec<_> = edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let (w, h) = e.label?;
+                Some(Pill {
+                    edge: i,
+                    size: (w + 2. * request.label_pads.last()?, h),
+                    endpoint: None,
+                    preferred: labels[i],
+                })
+            })
+            .collect();
+        let corridor = Corridor {
+            canvas: request.canvas,
+            paths: &paths,
+            obstacles: &blocked,
+        };
+        if pills.iter().any(|p| {
+            p.preferred.is_none_or(|r| {
+                !label_still_clear(r, p.edge, &paths, &blocked, &[])
+                    || pills.iter().any(|q| {
+                        q.edge != p.edge && q.preferred.is_some_and(|other| r.intersects(other))
+                    })
+            })
+        }) {
+            for (p, r) in pills.iter().zip(corridor.pack(&pills)) {
+                labels[p.edge] = Some(r);
+            }
+        }
+    }
     GeometricRoutes { paths, labels }
 }
 
@@ -711,6 +774,7 @@ fn plan_ports(
     request: &GeometricRequest<'_>,
     candidates: &[Vec<(PortSide, PortSide)>],
     metrics: Metrics,
+    clearance: f64,
 ) -> Vec<Vec<(Port, Port)>> {
     let nodes = request.nodes;
     let edges = request.edges;
@@ -860,7 +924,16 @@ fn plan_ports(
         }
         let total = taken.len() + users.len();
         let (spacing, span) = spacing_for(nodes[node].rect, side, total);
-        let spacing = spacing.max(4.0);
+        let spacing = if clearance > 0. && span >= request.port_gap {
+            request.port_gap
+        } else {
+            spacing.max(4.0)
+        };
+        let min_spacing = if clearance > 0. {
+            spacing - 0.01
+        } else {
+            spacing * 0.6
+        };
         let mut slots = (0..).map(|k: i32| {
             let step = f64::from(k.div_euclid(2) + k.rem_euclid(2));
             if k % 2 == 1 {
@@ -876,7 +949,7 @@ fn plan_ports(
                 .take(64)
                 .find(|offset| {
                     offset.abs() <= span + 2.0
-                        && taken.iter().all(|t| (t - offset).abs() >= spacing * 0.6)
+                        && taken.iter().all(|t| (t - offset).abs() >= min_spacing)
                 })
                 .unwrap_or_else(|| (assigned.len() as f64 + 1.0) * spacing.min(2.0));
             assigned.push(slot);
@@ -1327,7 +1400,12 @@ mod tests {
             gap: 10.,
             lane: 7.,
         };
-        let ports = plan_ports(&request, &[side_candidates(&nodes, &edges[0])], metrics);
+        let ports = plan_ports(
+            &request,
+            &[side_candidates(&nodes, &edges[0])],
+            metrics,
+            0.0,
+        );
         let ctx = Context {
             request: &request,
             ports: &ports,

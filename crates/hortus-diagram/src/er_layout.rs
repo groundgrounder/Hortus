@@ -156,12 +156,20 @@ impl Layout<'_> {
             .fold(0.0, f64::max);
         let available_name =
             (limit - 2.0 * uml::CARD_PAD - key_width - 2.0 * COLUMN_GAP - 56.0).max(40.0);
-        let name_width = name_natural.min(available_name);
+        let stacked = limit < 2.0 * uml::CARD_PAD + key_width + 2.0 * COLUMN_GAP + 96.0;
+        let name_width = if stacked {
+            limit - 2.0 * uml::CARD_PAD
+        } else {
+            name_natural.min(available_name)
+        };
         let natural =
             text_width(&title).max(key_width + COLUMN_GAP + name_width + COLUMN_GAP + type_natural);
         let width = (natural + 2.0 * uml::CARD_PAD).clamp(MIN_CARD.min(limit), limit);
-        let type_limit =
-            (width - 2.0 * uml::CARD_PAD - key_width - 2.0 * COLUMN_GAP - name_width).max(56.0);
+        let type_limit = if stacked {
+            name_width
+        } else {
+            (width - 2.0 * uml::CARD_PAD - key_width - 2.0 * COLUMN_GAP - name_width).max(56.0)
+        };
         let name_layouts = entity
             .attributes
             .iter()
@@ -193,7 +201,14 @@ impl Layout<'_> {
         let row_heights: Vec<f64> = name_layouts
             .iter()
             .zip(&type_layouts)
-            .map(|(name, kind)| name.height.max(kind.height).max(ROW_LINE))
+            .zip(&key_badges)
+            .map(|((name, kind), badges)| {
+                if stacked {
+                    name.height + kind.height + badges.len() as f64 * (BADGE_HEIGHT + BADGE_GAP)
+                } else {
+                    name.height.max(kind.height).max(ROW_LINE)
+                }
+            })
             .collect();
         let mut y = 8.0 + title.height.max(20.0) + 8.0;
         let header = y;
@@ -246,9 +261,14 @@ impl Layout<'_> {
             {
                 let height = row_heights[index];
                 let mut bx = uml::CARD_PAD;
+                let mut row_y = top;
                 for (key, key_layout, badge_w) in badges {
                     let badge_style = self.theme.er_key_badge(*key);
-                    let badge_y = top + (height - BADGE_HEIGHT) / 2.0;
+                    let badge_y = if stacked {
+                        row_y
+                    } else {
+                        top + (height - BADGE_HEIGHT) / 2.0
+                    };
                     let badge_rect = Rect {
                         x: bx,
                         y: badge_y,
@@ -269,7 +289,17 @@ impl Layout<'_> {
                         badge_y,
                     );
                     layer.text(badge, 0.0, 0.0);
-                    bx += *badge_w + BADGE_GAP;
+                    if stacked {
+                        row_y += BADGE_HEIGHT + BADGE_GAP;
+                    } else {
+                        bx += *badge_w + BADGE_GAP;
+                    }
+                }
+                if stacked {
+                    layer.text(name.clone(), uml::CARD_PAD, row_y);
+                    layer.text(type_layout.clone(), uml::CARD_PAD, row_y + name.height);
+                    top += height + 3.0;
+                    continue;
                 }
                 let mut name = name.clone();
                 crate::text::translate(
@@ -379,7 +409,7 @@ pub fn layout_er(
         theme,
         next_path: 0,
     };
-    let inner = (options.width - 2.0 * uml::SIDE).max(72.0);
+    let inner = (options.width - 2.0 * uml::SIDE).max(options.width.min(132.0));
     let limit = (inner - 2.0 * uml::SIDE).clamp(72.0, MAX_CARD);
     let entities: Vec<usize> = (0..diagram.entities.len()).collect();
     let cells: Vec<_> = diagram
@@ -510,6 +540,11 @@ pub fn layout_er(
             &graph,
             &obstacles,
             &[],
+            &[Rect {
+                width: scene.width,
+                height: content_top,
+                ..Default::default()
+            }],
             &accepted,
             (scene.width, scene.height),
             &label_sizes,

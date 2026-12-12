@@ -13,6 +13,7 @@ const PORT_GAP_MARGIN: f64 = 0.25;
 pub(crate) mod engine;
 mod grid;
 pub(crate) mod label;
+pub(crate) mod packing;
 mod route_plan;
 
 use engine::{GeometricRequest, PortRule, PortSide, RouteEdge, RouteNode, route_geometric};
@@ -48,12 +49,13 @@ pub(crate) fn route_uml(
     graph: &Graph,
     nodes: &[(Rect, Shape)],
     containers: &[(Rect, f64)],
+    soft: &[Rect],
     accepted: &[bool],
     size: (f64, f64),
     labels: &[Option<(f64, f64)>],
 ) -> Result<Routes, LayoutError> {
     Ok(route_structured(
-        graph, nodes, containers, accepted, size, labels, 20.0, false,
+        graph, nodes, containers, soft, accepted, size, labels, 20.0, false,
     ))
 }
 
@@ -69,6 +71,7 @@ pub(crate) fn route_state(
         graph,
         nodes,
         &[],
+        &[],
         accepted,
         size,
         labels,
@@ -82,6 +85,7 @@ fn route_structured(
     graph: &Graph,
     nodes: &[(Rect, Shape)],
     containers: &[(Rect, f64)],
+    soft: &[Rect],
     accepted: &[bool],
     size: (f64, f64),
     labels: &[Option<(f64, f64)>],
@@ -92,7 +96,7 @@ fn route_structured(
         graph.direction,
         Direction::TopToBottom | Direction::BottomToTop
     );
-    let (seeds, seed_labels) = clear_side_self_loops(graph, nodes, size, labels);
+    let (seeds, seed_labels) = clear_side_self_loops(graph, nodes, size, labels, port_gap);
     let mut route_nodes: Vec<RouteNode> = nodes
         .iter()
         .map(|&(rect, shape)| RouteNode {
@@ -127,7 +131,11 @@ fn route_structured(
                     .any(|other| other.from == edge.to && other.to == edge.from);
             let use_lateral =
                 !accepted[index] && edge.from != edge.to && (has_reverse_pair || lateral_backward);
-            let (from_port, to_port) = if use_lateral {
+            let (from_port, to_port) = if let Some(path) = &seeds[index] {
+                let side = PortSide::from_axis(false, path[1].x > path[0].x);
+                let rule = |point, stub| PortRule::PreferredAt { side, point, stub };
+                (rule(path[0], path[1]), rule(path[3], path[2]))
+            } else if use_lateral {
                 (
                     PortRule::Preferred(reverse_side),
                     PortRule::Preferred(reverse_side),
@@ -148,17 +156,21 @@ fn route_structured(
             }
         })
         .collect();
-    let routed = route_geometric(&GeometricRequest {
-        canvas: size,
-        nodes: &route_nodes,
-        soft: &[],
-        existing_paths: &[],
-        existing_labels: &[],
-        edges: &route_edges,
+    let routed = engine::route_with_clearance(
+        &GeometricRequest {
+            canvas: size,
+            nodes: &route_nodes,
+            soft,
+            existing_paths: &[],
+            existing_labels: &[],
+            edges: &route_edges,
+            port_gap,
+            label_pads: &label::FLOWCHART_PADS,
+            extra_ys: &[],
+        },
         port_gap,
-        label_pads: &label::FLOWCHART_PADS,
-        extra_ys: &[],
-    });
+        port_gap,
+    );
     Routes {
         paths: routed.paths,
         labels: routed.labels,

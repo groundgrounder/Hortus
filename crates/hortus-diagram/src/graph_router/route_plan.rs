@@ -619,6 +619,7 @@ pub(super) fn clear_side_self_loops(
     nodes: &[(Rect, Shape)],
     size: (f64, f64),
     labels: &[Option<(f64, f64)>],
+    port_gap: f64,
 ) -> (Vec<Option<Vec<Point>>>, Vec<Option<Rect>>) {
     let obstacles: Vec<Rect> = nodes.iter().map(|(rect, _)| *rect).collect();
     let mut seeds = vec![None; graph.edges.len()];
@@ -665,8 +666,11 @@ pub(super) fn clear_side_self_loops(
             sides.swap(0, 1);
         }
         for right in sides {
-            let source = crate::shape::port(shape, rect, false, rect.y + rect.height * 0.73, right);
-            let target = crate::shape::port(shape, rect, false, rect.y + rect.height * 0.27, right);
+            // 两个回环端口之间给同侧的普通关系留一个完整符号槽。
+            let span = port_gap.min(rect.height * 0.32);
+            let middle = rect.y + rect.height * 0.5;
+            let source = crate::shape::port(shape, rect, false, middle + span, right);
+            let target = crate::shape::port(shape, rect, false, middle - span, right);
             let x = if right {
                 rect.x + rect.width + 27.0
             } else {

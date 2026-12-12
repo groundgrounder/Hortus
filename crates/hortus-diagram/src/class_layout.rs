@@ -1,7 +1,11 @@
 //! 类图的三段式卡片、命名空间分组与关系端点矢量。
 
 use crate::class::*;
-use crate::graph_router::route_uml;
+use crate::graph_router::{
+    Routes,
+    packing::{Corridor, Pill, markers},
+    route_uml,
+};
 use crate::text::TextLayout;
 use crate::theme::{self, DiagramTheme};
 use crate::uml::{self, Layer};
@@ -18,21 +22,12 @@ const MEMBER_SIZE: f64 = 13.2;
 const MEMBER_LINE: f64 = 17.5;
 const NOTE_SIZE: f64 = 13.0;
 const NOTE_LINE: f64 = 17.0;
-const NOTE_GAP: f64 = 15.0;
+const NOTE_GAP: f64 = 44.0;
 const MIN_CARD: f64 = 132.0;
 const MAX_CARD: f64 = 280.0;
 const NS_PAD: f64 = 10.0;
 const NS_TOP: f64 = 28.0;
 const BLOCK_GAP: f64 = 40.0;
-
-/// 基数胶囊避让所需的全图上下文。
-struct CardinalityContext<'a> {
-    index: usize,
-    paths: &'a [Vec<Point>],
-    labels: &'a [Option<Rect>],
-    cards: &'a [Rect],
-    size: (f64, f64),
-}
 
 struct Cell {
     layer: Layer,
@@ -52,6 +47,7 @@ struct Layout<'a> {
     fonts: &'a mut dyn FontMetrics,
     theme: DiagramTheme,
     next_path: usize,
+    label_limit: f64,
 }
 
 fn text_width(text: &TextLayout) -> f64 {
@@ -247,7 +243,7 @@ impl Layout<'_> {
         let note_limit = if beside {
             space.min(168.0)
         } else {
-            (limit - 2.0 * uml::CARD_PAD).clamp(80.0, 168.0)
+            (limit - 2.0 * uml::CARD_PAD).clamp(72.0, 168.0)
         };
         let mut prepared = Vec::new();
         for &(index, note) in notes {
@@ -327,58 +323,6 @@ impl Layout<'_> {
                 width: note_width,
                 height: note_height,
             };
-            let card_anchor = if beside {
-                Point {
-                    x: card_rect.x + card_rect.width,
-                    y: card_rect.y + card_rect.height * 0.62,
-                }
-            } else {
-                Point {
-                    x: card_rect.x + card_rect.width / 2.0,
-                    y: card_rect.y + card_rect.height,
-                }
-            };
-            let note_anchor = if beside {
-                Point {
-                    x: rect.x,
-                    y: rect.y + rect.height / 2.0,
-                }
-            } else {
-                Point {
-                    x: rect.x + rect.width / 2.0,
-                    y: rect.y,
-                }
-            };
-            let points = if beside {
-                let channel = (card_anchor.x + note_anchor.x) / 2.0;
-                vec![
-                    card_anchor,
-                    Point {
-                        x: channel,
-                        y: card_anchor.y,
-                    },
-                    Point {
-                        x: channel,
-                        y: note_anchor.y,
-                    },
-                    note_anchor,
-                ]
-            } else {
-                let channel = (card_anchor.y + note_anchor.y) / 2.0;
-                vec![
-                    card_anchor,
-                    Point {
-                        x: card_anchor.x,
-                        y: channel,
-                    },
-                    Point {
-                        x: note_anchor.x,
-                        y: channel,
-                    },
-                    note_anchor,
-                ]
-            };
-            self.dotted(&mut layer, points, note.source_range.clone());
             self.theme
                 .push_card_shadow(&mut layer.primitives, rect, Shape::Rounded);
             layer.shape(
@@ -429,7 +373,7 @@ impl Layout<'_> {
     }
 
     fn block(&mut self, members: &[usize], namespace: Option<usize>, width: f64) -> Block {
-        let margin = if namespace.is_some() { 10.0 } else { uml::SIDE };
+        let margin = if namespace.is_some() { 16.0 } else { uml::SIDE };
         let limit = (width - 2.0 * margin).clamp(72.0, MAX_CARD);
         let mut notes = vec![Vec::new(); self.diagram.classes.len()];
         for (index, note) in self.diagram.notes.iter().enumerate() {
@@ -446,6 +390,7 @@ impl Layout<'_> {
             sizes[*member] = cell.size();
         }
         let mut label_w: f64 = 0.0;
+        let mut label_h: f64 = 0.;
         let mut has_cardinality = false;
         for relation in &self.diagram.relations {
             if !(members.contains(&relation.from) && members.contains(&relation.to)) {
@@ -454,13 +399,14 @@ impl Layout<'_> {
             if let Some(label) = relation.label.as_deref().filter(|s| !s.is_empty()) {
                 let measured = self.text(
                     label,
-                    uml::EDGE_LABEL_LIMIT,
+                    self.label_limit,
                     13.4,
                     500,
                     self.theme.edge_label_text,
                     16.5,
                 );
                 label_w = label_w.max(text_width(&measured));
+                label_h = label_h.max(measured.height + 6.);
             }
             if relation
                 .from_cardinality
@@ -476,12 +422,17 @@ impl Layout<'_> {
         }
         let label_gap = (
             if label_w > 0.0 || has_cardinality {
-                (label_w + if has_cardinality { 40.0 } else { 24.0 }).clamp(56.0, 100.0)
+                (label_w + if has_cardinality { 64.0 } else { 24.0 }).clamp(56.0, 160.0)
             } else {
                 0.0
             },
             if label_w > 0.0 || has_cardinality {
-                74.0
+                // 留两端基数与箭头的空间，折行关系名按实际行高撑开。
+                if has_cardinality {
+                    2.0 * 40.0 + label_h.max(40.)
+                } else {
+                    (label_h + 40.).max(74.)
+                }
             } else {
                 0.0
             },
@@ -501,13 +452,24 @@ impl Layout<'_> {
         let mut positions = placement.positions;
         let mut width = placement.width;
         let mut height = placement.height;
-        if namespace.is_some() {
+        let heading = namespace.map(|index| {
+            self.text(
+                &self.diagram.namespaces[index].id,
+                (width - 4.).max(40.),
+                13.,
+                600,
+                self.theme.container_title,
+                16.,
+            )
+        });
+        if let Some(text) = &heading {
+            let header = NS_TOP.max(text.height + 12.);
             for position in &mut positions {
                 position.x += NS_PAD;
-                position.y += NS_TOP;
+                position.y += header + 12.;
             }
             width += 2.0 * NS_PAD;
-            height += NS_TOP + NS_PAD;
+            height += header + 12. + NS_PAD;
         }
         Block {
             members: members.to_vec(),
@@ -516,7 +478,69 @@ impl Layout<'_> {
             width,
             height,
             namespace,
+            heading,
         }
+    }
+
+    /// 关系名与端点基数同时分配。返回各边的基数位置，关系名写回路由。
+    fn place_relations(
+        &mut self,
+        routes: &mut Routes,
+        label_sizes: &[Option<(f64, f64)>],
+        blocked: &[Rect],
+        canvas: (f64, f64),
+    ) -> Vec<Vec<(Rect, TextLayout)>> {
+        let mut pills = Vec::new();
+        let mut ends = Vec::new();
+        for (edge, relation) in self.diagram.relations.iter().enumerate() {
+            let path = &routes.paths[edge];
+            if let Some((width, height)) = label_sizes[edge] {
+                pills.push(Pill {
+                    edge,
+                    size: (width + 4., height),
+                    preferred: routes.labels[edge],
+                    endpoint: None,
+                });
+            }
+            for (text, point) in [
+                (relation.from_cardinality.as_deref(), path.first()),
+                (relation.to_cardinality.as_deref(), path.last()),
+            ] {
+                if let (Some(text), Some(point)) = (text.filter(|s| !s.is_empty()), point) {
+                    let measured = self.text(
+                        text,
+                        (canvas.0 * 0.28).min(120.),
+                        13.4,
+                        500,
+                        self.theme.text_muted,
+                        16.,
+                    );
+                    pills.push(Pill {
+                        edge,
+                        size: (text_width(&measured) + 6., measured.height.max(16.) + 4.),
+                        endpoint: Some(*point),
+                        preferred: None,
+                    });
+                    ends.push((pills.len() - 1, measured));
+                }
+            }
+        }
+        let packed = Corridor {
+            canvas,
+            paths: &routes.paths,
+            obstacles: blocked,
+        }
+        .pack(&pills);
+        for (p, &rect) in pills.iter().zip(&packed) {
+            if p.endpoint.is_none() {
+                routes.labels[p.edge] = Some(rect);
+            }
+        }
+        let mut result = vec![Vec::new(); self.diagram.relations.len()];
+        for (i, text) in ends {
+            result[pills[i].edge].push((packed[i], text));
+        }
+        result
     }
 
     fn marker(&mut self, layer: &mut Layer, port: Point, out: Point, marker: ClassMarker) {
@@ -558,113 +582,6 @@ impl Layout<'_> {
                 );
             }
         }
-    }
-
-    /// 基数胶囊贴在端点旁：沿连线出射方向与垂直两侧对称搜索，避开全部卡片、标签、
-    /// 已放置的基数胶囊与其它连线；都不可行时逐级放宽并始终避开自身卡片。
-    #[allow(clippy::too_many_arguments)]
-    fn cardinality(
-        &mut self,
-        layer: &mut Layer,
-        edge_id: usize,
-        port: Point,
-        out: Point,
-        text: &str,
-        avoid: Option<Rect>,
-        card: Rect,
-        context: &CardinalityContext<'_>,
-        placed: &mut Vec<Rect>,
-    ) {
-        if text.is_empty() {
-            return;
-        }
-        let layout = self.text(text, 120.0, 13.4, 500, self.theme.text_muted, 16.0);
-        let text_w = text_width(&layout);
-        let width = text_w + 10.0;
-        let height = layout.height.max(16.0) + 4.0;
-        let perp = Point {
-            x: -out.y,
-            y: out.x,
-        };
-        let horizontal = out.x.abs() > 0.5;
-        let half_along = if horizontal {
-            width / 2.0
-        } else {
-            height / 2.0
-        };
-        let half_perp = if horizontal {
-            height / 2.0
-        } else {
-            width / 2.0
-        };
-        let place = |along: f64, sign: f64, gap: f64| {
-            let cx = port.x + out.x * (along + half_along) + perp.x * sign * (gap + half_perp);
-            let cy = port.y + out.y * (along + half_along) + perp.y * sign * (gap + half_perp);
-            Rect {
-                x: cx - width / 2.0,
-                y: cy - height / 2.0,
-                width,
-                height,
-            }
-        };
-        let mut candidates = Vec::with_capacity(56);
-        for along in [10.0, 16.0, 4.0, 2.0, 24.0] {
-            for gap in [5.0, 11.0, 18.0, 25.0] {
-                candidates.push(place(along, -1.0, gap));
-                candidates.push(place(along, 1.0, gap));
-            }
-        }
-        // 多边汇入同侧导致端点正前方拥挤时，补充贴近相邻卡片拐角外侧的候选位。
-        for along in [-half_along, -2.0 * half_along] {
-            for gap in [12.0, 18.0, 24.0, 28.0] {
-                candidates.push(place(along, -1.0, gap));
-                candidates.push(place(along, 1.0, gap));
-            }
-        }
-        let in_bounds = |rect: &Rect| {
-            rect.x >= 2.0
-                && rect.y >= 2.0
-                && rect.x + rect.width <= context.size.0 - 2.0
-                && rect.y + rect.height <= context.size.1 - 2.0
-        };
-        let no_cards_or_labels = |rect: &Rect| {
-            !context.cards.iter().any(|other| rect.intersects(*other))
-                && !context
-                    .labels
-                    .iter()
-                    .flatten()
-                    .any(|label| rect.intersects(*label))
-                && !placed.iter().any(|other| rect.intersects(*other))
-        };
-        let no_other_paths = |rect: &Rect| {
-            !context.paths.iter().enumerate().any(|(index, path)| {
-                index != context.index
-                    && path
-                        .windows(2)
-                        .any(|pair| crate::geometry::segment_intersects(pair[0], pair[1], *rect))
-            })
-        };
-        let rect = candidates
-            .iter()
-            .copied()
-            .find(|rect| in_bounds(rect) && no_cards_or_labels(rect) && no_other_paths(rect))
-            .or_else(|| {
-                candidates
-                    .iter()
-                    .copied()
-                    .find(|rect| in_bounds(rect) && no_cards_or_labels(rect))
-            })
-            .or_else(|| {
-                candidates.iter().copied().find(|rect| {
-                    !rect.intersects(card) && avoid.is_none_or(|avoid| !rect.intersects(avoid))
-                })
-            })
-            .unwrap_or(candidates[0]);
-        placed.push(rect);
-        self.theme
-            .push_edge_label_pill(&mut layer.primitives, edge_id, rect);
-        let y = rect.y + (rect.height - layout.height) / 2.0;
-        layer.text(layout, rect.x + (rect.width - text_w) / 2.0, y);
     }
 
     fn global_notes(&mut self, width: f64) -> Layer {
@@ -721,6 +638,7 @@ struct Block {
     width: f64,
     height: f64,
     namespace: Option<usize>,
+    heading: Option<TextLayout>,
 }
 
 fn endpoint(points: &[Point], at_start: bool) -> Option<(Point, Point)> {
@@ -784,8 +702,9 @@ pub fn layout_class(
         fonts,
         theme,
         next_path: 0,
+        label_limit: uml::EDGE_LABEL_LIMIT.min(options.width * 0.32),
     };
-    let inner = (options.width - 2.0 * uml::SIDE).max(72.0);
+    let inner = (options.width - 2.0 * uml::SIDE).max(options.width.min(132.0));
     let (vertical, _) = uml::axes(diagram.direction);
     let mut groups: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
     if diagram.namespaces.is_empty() {
@@ -825,7 +744,7 @@ pub fn layout_class(
     let mut blocks = Vec::new();
     for (namespace, members) in groups {
         let available = if namespace.is_some() {
-            (block_width - 2.0 * NS_PAD).max(120.0)
+            (block_width - 2.0 * NS_PAD).max(72.0)
         } else {
             block_width
         };
@@ -922,8 +841,25 @@ pub fn layout_class(
     scene.text(title, title_x, title_top);
     let x_offset = (options.width - content_width) / 2.0;
     let mut namespace_hits = Vec::new();
+    let mut namespace_containers = Vec::new();
+    let mut titles = Vec::new();
+    if content_top > 0. {
+        titles.push(Rect {
+            width: scene.width,
+            height: content_top,
+            ..Default::default()
+        });
+    }
+    if global_notes.height > 0. {
+        titles.push(Rect {
+            x: x_offset,
+            y: content_top + content_height + NOTE_GAP + 6.,
+            width: global_notes.width,
+            height: global_notes.height,
+        });
+    }
     for (block, offset) in blocks.iter().zip(&offsets) {
-        if let Some(namespace) = block.namespace {
+        if let (Some(namespace), Some(text)) = (block.namespace, &block.heading) {
             let rect = Rect {
                 x: x_offset + offset.x,
                 y: content_top + offset.y,
@@ -939,28 +875,23 @@ pub fn layout_class(
                 stroke: theme.container_stroke,
                 stroke_width: theme::CONTAINER_STROKE_WIDTH,
             });
+            let header = NS_TOP.max(text.height + 12.);
             DiagramTheme::push_card_header_band(
                 &mut scene.primitives,
                 rect,
-                NS_TOP,
+                header,
                 theme.container_header_fill,
                 theme.divider,
             );
-            let text = layout.text(
-                &diagram.namespaces[namespace].id,
-                (block.width - 2.0 * NS_PAD).max(40.0),
-                13.0,
-                600,
-                theme.container_title,
-                16.0,
-            );
-            let mut title_layer = Layer::default();
-            title_layer.text(
-                text,
-                x_offset + offset.x + NS_PAD + 2.0,
-                content_top + offset.y + 6.0,
-            );
-            scene.primitives.extend(title_layer.primitives);
+            namespace_containers.push((rect, header));
+            let title = Rect {
+                x: rect.x + NS_PAD + 2.,
+                y: rect.y + 6.,
+                width: text_width(text),
+                height: text.height,
+            };
+            titles.push(title);
+            scene.text(text.clone(), title.x, title.y);
             namespace_hits.push(HitRegion {
                 label: diagram.namespaces[namespace].id.clone(),
                 prefix: None,
@@ -993,15 +924,35 @@ pub fn layout_class(
                 diagram.classes[member].source_range.clone(),
             ));
             for (rect, range, id) in &cell.notes {
-                pending_notes.push((uml::offset_rect(*rect, at), range.clone(), id.clone()));
+                pending_notes.push((
+                    member,
+                    uml::offset_rect(*rect, at),
+                    range.clone(),
+                    id.clone(),
+                ));
             }
         }
     }
-    for (rect, range, id) in pending_notes {
+    for (_, rect, range, id) in pending_notes.iter().cloned() {
         obstacles.push((rect, Shape::Rounded));
         nodes.push((id, range));
     }
-    let graph = routing_graph(diagram, &nodes, &class_to_node);
+    let mut graph = routing_graph(diagram, &nodes, &class_to_node);
+    // 便签虚线也占用端口与通道，与关系边一起布线。
+    for (i, (member, _, range, _)) in pending_notes.iter().enumerate() {
+        graph.edges.push(Edge {
+            id: graph.edges.len(),
+            from: class_to_node[*member],
+            to: class_to_node.len() + i,
+            source_range: range.clone(),
+            connector_range: range.clone(),
+            label: None,
+            label_range: None,
+            connector: Default::default(),
+            visible: true,
+            container: None,
+        });
+    }
     let (_, _, accepted) = crate::graph_layout::assign_ranks(&graph);
     let labels: Vec<_> = diagram
         .relations
@@ -1009,7 +960,7 @@ pub fn layout_class(
         .map(|relation| {
             layout.text(
                 relation.label.as_deref().unwrap_or(""),
-                uml::EDGE_LABEL_LIMIT,
+                layout.label_limit,
                 13.4,
                 500,
                 theme.edge_label_text,
@@ -1017,14 +968,11 @@ pub fn layout_class(
             )
         })
         .collect();
-    let label_sizes: Vec<_> = labels
+    let mut label_sizes: Vec<_> = labels
         .iter()
         .map(|text| (text.height > 0.0).then(|| (text_width(text), text.height + 6.0)))
         .collect();
-    let namespace_containers: Vec<(Rect, f64)> = namespace_hits
-        .iter()
-        .map(|hit| (hit.rect, NS_TOP))
-        .collect();
+    label_sizes.resize(graph.edges.len(), None);
     let routes = if graph.edges.is_empty() {
         None
     } else {
@@ -1032,23 +980,37 @@ pub fn layout_class(
             &graph,
             &obstacles,
             &namespace_containers,
+            &titles,
             &accepted,
             (scene.width, scene.height),
             &label_sizes,
         )?)
     };
     let mut edge_layer = Layer::default();
-    if let Some(routes) = routes {
-        let cards: Vec<Rect> = obstacles.iter().map(|(rect, _)| *rect).collect();
-        let mut placed_cardinalities: Vec<Rect> = Vec::new();
+    if let Some(mut routes) = routes {
+        for (path, (_, _, range, _)) in routes
+            .paths
+            .iter()
+            .skip(diagram.relations.len())
+            .zip(&pending_notes)
+        {
+            layout.dotted(&mut edge_layer, path.clone(), range.clone());
+        }
+        let mut blocked: Vec<_> = obstacles.iter().map(|(r, _)| *r).collect();
+        blocked.extend(
+            namespace_containers
+                .iter()
+                .map(|&(r, height)| Rect { height, ..r }),
+        );
+        blocked.extend(titles);
+        blocked.extend(markers(&routes.paths, 20.0));
+        let mut ends = layout.place_relations(
+            &mut routes,
+            &label_sizes,
+            &blocked,
+            (scene.width, scene.height),
+        );
         for (index, relation) in diagram.relations.iter().enumerate() {
-            let context = CardinalityContext {
-                index,
-                paths: &routes.paths,
-                labels: &routes.labels,
-                cards: &cards,
-                size: (scene.width, scene.height),
-            };
             let points = routes.paths[index].clone();
             if points.len() < 2 {
                 continue;
@@ -1070,35 +1032,15 @@ pub fn layout_class(
             let label_rect = routes.labels[index];
             if let Some((port, out)) = endpoint(&points, true) {
                 layout.marker(&mut edge_layer, port, out, relation.start);
-                if let Some(text) = relation.from_cardinality.as_deref() {
-                    layout.cardinality(
-                        &mut edge_layer,
-                        edge_id,
-                        port,
-                        out,
-                        text,
-                        label_rect,
-                        obstacles[class_to_node[relation.from]].0,
-                        &context,
-                        &mut placed_cardinalities,
-                    );
-                }
             }
             if let Some((port, out)) = endpoint(&points, false) {
                 layout.marker(&mut edge_layer, port, out, relation.end);
-                if let Some(text) = relation.to_cardinality.as_deref() {
-                    layout.cardinality(
-                        &mut edge_layer,
-                        edge_id,
-                        port,
-                        out,
-                        text,
-                        label_rect,
-                        obstacles[class_to_node[relation.to]].0,
-                        &context,
-                        &mut placed_cardinalities,
-                    );
-                }
+            }
+            for (rect, text) in ends[index].drain(..) {
+                theme.push_edge_label_pill(&mut edge_layer.primitives, edge_id, rect);
+                let x = rect.x + (rect.width - text_width(&text)) * 0.5;
+                let y = rect.y + (rect.height - text.height) * 0.5;
+                edge_layer.text(text, x, y);
             }
             let hit_rect = label_rect.unwrap_or_else(|| uml::path_hit_rect(&points));
             if let Some(rect) = label_rect {
