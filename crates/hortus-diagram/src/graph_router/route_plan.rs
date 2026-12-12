@@ -661,8 +661,39 @@ pub(super) fn clear_side_self_loops(
                 })
                 .fold(canvas_room, f64::min)
         };
+        // 优先避开存在直连邻卡的一侧（避免自环堵住邻卡直连通道），无直连邻卡差异时再比空白宽度。
+        let direct_neighbors = |right: bool| -> usize {
+            graph
+                .edges
+                .iter()
+                .filter_map(|other| {
+                    if other.from == edge.from && other.to != edge.from {
+                        Some(other.to)
+                    } else if other.to == edge.from && other.from != edge.from {
+                        Some(other.from)
+                    } else {
+                        None
+                    }
+                })
+                .filter(|&nbr| {
+                    let other = obstacles[nbr];
+                    let same_row = other.y < rect.y + rect.height + 16.0
+                        && other.y + other.height > rect.y - 16.0;
+                    same_row
+                        && if right {
+                            other.x >= rect.x + rect.width - 2.0
+                        } else {
+                            other.x + other.width <= rect.x + 2.0
+                        }
+                })
+                .count()
+        };
+        let left_nbrs = direct_neighbors(false);
+        let right_nbrs = direct_neighbors(true);
         let mut sides = [true, false];
-        if clearance(false) > clearance(true) + 4.0 {
+        if right_nbrs > left_nbrs
+            || (right_nbrs == left_nbrs && clearance(false) > clearance(true) + 4.0)
+        {
             sides.swap(0, 1);
         }
         for right in sides {
@@ -671,12 +702,21 @@ pub(super) fn clear_side_self_loops(
             let middle = rect.y + rect.height * 0.5;
             let source = crate::shape::port(shape, rect, false, middle + span, right);
             let target = crate::shape::port(shape, rect, false, middle - span, right);
-            let x = if right {
-                rect.x + rect.width + 27.0
+            let canvas_room = if right {
+                size.0 - (rect.x + rect.width)
             } else {
-                rect.x - 27.0
+                rect.x
             };
-            if x < 8.0 || x > size.0 - 8.0 {
+            let reach = 27.0_f64.min((canvas_room - 5.0).max(port_gap + 0.5));
+            if reach < port_gap - 0.01 {
+                continue;
+            }
+            let x = if right {
+                rect.x + rect.width + reach
+            } else {
+                rect.x - reach
+            };
+            if x < 4.0 || x > size.0 - 4.0 {
                 continue;
             }
             let candidate = vec![

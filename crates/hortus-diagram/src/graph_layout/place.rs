@@ -451,12 +451,25 @@ fn place_lr_container_nodes(
                 .fold(0.0, f64::max)
         })
         .collect::<Vec<_>>();
+    // 单带在温和收窄列距（仍 >= 15px）即可排下时保持 1 带水平汇合，避免被一刀切折成多行蛇形。
+    let single_sum: f64 = widths.iter().sum();
+    let gaps = order.len().saturating_sub(1);
+    let col_gap = if gaps > 0 && single_sum + NODE_GAP * gaps as f64 <= available + 0.01 {
+        NODE_GAP
+    } else if gaps > 0
+        && available >= 320.0
+        && single_sum + LR_COMPACT_GAP * gaps as f64 <= available + 0.01
+    {
+        ((available - single_sum) / gaps as f64).clamp(LR_COMPACT_GAP, NODE_GAP)
+    } else {
+        NODE_GAP
+    };
     let weights = widths
         .iter()
-        .map(|width| width + NODE_GAP)
+        .map(|width| width + col_gap)
         .collect::<Vec<_>>();
     let band_width = |range: &std::ops::Range<usize>| {
-        widths[range.clone()].iter().sum::<f64>() + NODE_GAP * range.len().saturating_sub(1) as f64
+        widths[range.clone()].iter().sum::<f64>() + col_gap * range.len().saturating_sub(1) as f64
     };
     let mut band_count = 1usize;
     let ranges = loop {
@@ -483,7 +496,7 @@ fn place_lr_container_nodes(
                 groups[*node] = band;
                 node_y += boxes[*node].rect.height + NODE_GAP;
             }
-            x += widths[rank] + NODE_GAP;
+            x += widths[rank] + col_gap;
         }
 
         // 先按 rank 从左到右设定汇点的垂直中心，再在同一列内消解重叠。
@@ -671,14 +684,26 @@ pub(super) fn place_branches(
     Some((y - rank_gap(graph) + OUTER, groups))
 }
 
-/// LR 容器每带目标列数：总列数放得下时一行排完；否则以最宽单行标题（夹在
-/// 56–120px 舒适区间）为可读宽度，求出每带可容纳的列数，再均衡分到最少的带数。
-fn lr_container_columns(
+/// LR 容器单带温和收窄时的最小列距与最小水平内边距（保证单行可读、卡宽 >= 80px）。
+const LR_COMPACT_GAP: f64 = 15.0;
+const LR_COMPACT_PAD: f64 = 14.0;
+
+struct LrContainerPlan {
+    columns: usize,
+    h_pad: f64,
+    col_gap: f64,
+    min_card_w: f64,
+}
+
+/// LR 容器每带目标列数与间距：标准间距放得下时一行排完；若单行略超但在温和收窄
+/// 列距（>= 15px）与卡内边距（>= 14px，卡宽仍 >= 80px 且单行可读）后可排成 1 带，
+/// 优先保持 1 带水平并行汇合；否则按舒适宽度均衡分到最少的带数。
+fn lr_container_plan(
     graph: &Graph,
     fonts: &mut dyn FontMetrics,
     rank_count: usize,
     visible_width: f64,
-) -> usize {
+) -> LrContainerPlan {
     let rank_count = rank_count.max(1);
     let natural = graph
         .nodes
@@ -698,10 +723,38 @@ fn lr_container_columns(
     let readable = natural.clamp(56.0, 120.0);
     let fit = (((visible_width + NODE_GAP) / (readable + 24.0 + NODE_GAP)).floor() as usize).max(1);
     if rank_count <= fit {
-        return rank_count;
+        return LrContainerPlan {
+            columns: rank_count,
+            h_pad: 24.0,
+            col_gap: NODE_GAP,
+            min_card_w: 64.0,
+        };
+    }
+    if visible_width >= 320.0 && rank_count > 1 && natural <= 96.0 {
+        let min_card = (natural + LR_COMPACT_PAD).max(80.0);
+        let gaps = (rank_count - 1) as f64;
+        let min_total = rank_count as f64 * min_card + gaps * LR_COMPACT_GAP;
+        if min_total <= visible_width + 0.01 {
+            let slack = (visible_width - min_total).max(0.0);
+            let extra_gap = (slack / gaps).min(NODE_GAP - LR_COMPACT_GAP);
+            let col_gap = LR_COMPACT_GAP + extra_gap;
+            let rem = (slack - extra_gap * gaps).max(0.0);
+            let extra_pad = (rem / rank_count as f64).min(24.0 - LR_COMPACT_PAD);
+            return LrContainerPlan {
+                columns: rank_count,
+                h_pad: LR_COMPACT_PAD + extra_pad,
+                col_gap,
+                min_card_w: 80.0,
+            };
+        }
     }
     let rows = rank_count.div_ceil(fit);
-    rank_count.div_ceil(rows)
+    LrContainerPlan {
+        columns: rank_count.div_ceil(rows),
+        h_pad: 24.0,
+        col_gap: NODE_GAP,
+        min_card_w: 64.0,
+    }
 }
 
 pub(super) fn build_boxes(
@@ -714,11 +767,7 @@ pub(super) fn build_boxes(
 ) -> Vec<BoxedNode> {
     let mut boxes = Vec::with_capacity(graph.nodes.len());
     let lr_container = container_members && graph.direction == Direction::LeftToRight;
-    let lr_columns = if lr_container {
-        lr_container_columns(graph, fonts, rank_count, visible_width)
-    } else {
-        rank_count.max(1)
-    };
+    let lr_plan = lr_container.then(|| lr_container_plan(graph, fonts, rank_count, visible_width));
     for node in &graph.nodes {
         let link = crate::wikilink::extract(&node.label);
         let display = link
@@ -733,10 +782,10 @@ pub(super) fn build_boxes(
         let narrow = visible_width < 240.0;
         let limit = if narrow {
             196.0_f64.min((visible_width - 16.0).max(24.0))
-        } else if horizontal && lr_container {
+        } else if let Some(plan) = &lr_plan {
             // 按折行后每带的目标列数分配可读宽度，而不是按总列数压扁卡片。
-            let columns = lr_columns as f64;
-            (((visible_width - NODE_GAP * (columns - 1.0)) / columns) - 24.0).max(48.0)
+            let columns = plan.columns as f64;
+            (((visible_width - plan.col_gap * (columns - 1.0)) / columns) - plan.h_pad).max(48.0)
         } else if horizontal {
             ((visible_width - 32.0 * 3.0) / 4.0 - 8.0).max(48.0)
         } else {
@@ -775,8 +824,16 @@ pub(super) fn build_boxes(
             .iter()
             .map(|(_, _, _, size)| size + 5.0)
             .sum::<f64>();
-        let min_w = if narrow { 36.0 } else { 64.0 };
-        let h_pad = if narrow { 12.0 } else { 24.0 };
+        let min_w = if narrow {
+            36.0
+        } else {
+            lr_plan.as_ref().map_or(64.0, |p| p.min_card_w)
+        };
+        let h_pad = if narrow {
+            12.0
+        } else {
+            lr_plan.as_ref().map_or(24.0, |p| p.h_pad)
+        };
         let mut width = (content_width + h_pad).max(min_w);
         let mut height = if node.shape == Shape::Text {
             (content_height + 10.0).max(28.0)

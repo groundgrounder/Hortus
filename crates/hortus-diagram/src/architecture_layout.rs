@@ -5,7 +5,7 @@ use crate::architecture::{
     ArchitectureJunction, ArchitecturePort, ArchitectureService,
 };
 use crate::chart_layout::{
-    CardEdge, VectorIcon, balanced_rows, bounding_rect, count_overlaps, fit_text, make_hit_region,
+    CardEdge, VectorIcon, bounding_rect, count_overlaps, fit_text, make_hit_region,
     primitives_overflow_x, push_centered_multiline, push_runs, push_vector_icon, record_text_boxes,
     route_card_edges, unique_hit_id, wrap_multiline,
 };
@@ -43,14 +43,14 @@ struct MeasuredUnit {
 
 struct MeasuredGroup {
     rows: Vec<MeasuredArchRow>,
-    col_gap: f64,
     row_gap: f64,
     pad: f64,
 }
 
 struct MeasuredArchRow {
-    units: Vec<MeasuredUnit>,
-    col_w: f64,
+    /// 每个条目记录 `(unit, col_x_offset, col_width)`，支持稀疏 2D 网格对齐与紧凑汇接点列宽。
+    units: Vec<(MeasuredUnit, f64, f64)>,
+    total_w: f64,
     height: f64,
 }
 
@@ -177,7 +177,7 @@ pub fn layout_architecture(
     let top_row_gap = if inner_w < 260.0 {
         14.0
     } else if has_edges {
-        32.0
+        36.0
     } else {
         18.0
     };
@@ -185,6 +185,7 @@ pub fn layout_architecture(
         &top_units,
         diagram,
         &group_children,
+        &node_group_map,
         inner_w,
         top_col_gap,
         0,
@@ -209,15 +210,12 @@ pub fn layout_architecture(
     };
 
     for (row_idx, row) in top_rows.iter().enumerate() {
-        let count = row.units.len();
-        let total_w = row.col_w * count as f64 + top_col_gap * count.saturating_sub(1) as f64;
-        let start_x = content_x + ((inner_w - total_w) / 2.0).max(0.0);
-        for (i, mu) in row.units.iter().enumerate() {
-            let ux = start_x + i as f64 * (row.col_w + top_col_gap);
+        let start_x = content_x + ((inner_w - row.total_w) / 2.0).max(0.0);
+        for (mu, offset_x, col_w) in &row.units {
             let rect = Rect {
-                x: ux,
+                x: start_x + offset_x,
                 y,
-                width: row.col_w,
+                width: *col_w,
                 height: row.height,
             };
             render_unit(mu, rect, &mut ctx);
@@ -274,11 +272,230 @@ pub fn layout_architecture(
     })
 }
 
+fn unit_id<'a>(unit: &ArchUnit, diagram: &'a ArchitectureDiagram) -> &'a str {
+    match unit {
+        ArchUnit::Group(i) => &diagram.groups[*i].id,
+        ArchUnit::Service(i) => &diagram.services[*i].id,
+        ArchUnit::Junction(i) => &diagram.junctions[*i].id,
+    }
+}
+
+fn port_vec(port: ArchitecturePort) -> (i32, i32) {
+    match port {
+        ArchitecturePort::Left => (-1, 0),
+        ArchitecturePort::Right => (1, 0),
+        ArchitecturePort::Top => (0, -1),
+        ArchitecturePort::Bottom => (0, 1),
+    }
+}
+
+fn unit_min_width(unit: &ArchUnit, avail_w: f64, depth: usize) -> f64 {
+    match unit {
+        ArchUnit::Group(_) => {
+            if depth == 0 {
+                200.0
+            } else {
+                140.0
+            }
+        }
+        ArchUnit::Junction(_) => 44.0,
+        ArchUnit::Service(_) => {
+            if avail_w >= 420.0 {
+                92.0
+            } else if avail_w >= 220.0 {
+                84.0
+            } else {
+                64.0
+            }
+        }
+    }
+}
+
+/// 轻量 2D 相对坐标布局：根据 `L/R/T/B` 端口边确定本作用域内各单元的相对 `(col, row)`，
+/// 连通分量按拓扑相对位放置，多分量在可用宽度允许时同行平铺、否则竖向堆叠；
+/// 窄宽放不下完整列时保留左右次序响应式折行。
+fn plan_unit_grid(
+    units: &[ArchUnit],
+    diagram: &ArchitectureDiagram,
+    node_group_map: &HashMap<String, String>,
+    avail_w: f64,
+    col_gap: f64,
+    depth: usize,
+) -> Vec<(usize, usize, usize)> {
+    let n = units.len();
+    let id_to_local: HashMap<&str, usize> = units
+        .iter()
+        .enumerate()
+        .map(|(i, u)| (unit_id(u, diagram), i))
+        .collect();
+    let resolve_in_scope = |raw_id: &str, use_group: bool| -> Option<(usize, bool)> {
+        let mut cur = if use_group {
+            node_group_map
+                .get(raw_id)
+                .map(String::as_str)
+                .unwrap_or(raw_id)
+        } else {
+            raw_id
+        };
+        let mut direct = true;
+        for _ in 0..16 {
+            if let Some(&idx) = id_to_local.get(cur) {
+                return Some((idx, direct));
+            }
+            let parent = node_group_map.get(cur)?;
+            cur = parent.as_str();
+            direct = false;
+        }
+        None
+    };
+
+    // 汇总每对单元 (u, v) 的方向投票，直连边权重高于跨组投影边。
+    let mut votes: HashMap<(usize, usize), (i32, i32, i32)> = HashMap::new();
+    for edge in &diagram.edges {
+        let (Some((u, du)), Some((v, dv))) = (
+            resolve_in_scope(&edge.from, edge.from_group),
+            resolve_in_scope(&edge.to, edge.to_group),
+        ) else {
+            continue;
+        };
+        if u == v {
+            continue;
+        }
+        let fv = port_vec(edge.from_port);
+        let tv = port_vec(edge.to_port);
+        let dx = (fv.0 - tv.0).signum();
+        let dy = (fv.1 - tv.1).signum();
+        if dx == 0 && dy == 0 {
+            continue;
+        }
+        let w = if du && dv { 4 } else { 1 };
+        let entry = votes.entry((u, v)).or_insert((0, 0, 0));
+        entry.0 += dx * w;
+        entry.1 += dy * w;
+        entry.2 += w;
+        let rev = votes.entry((v, u)).or_insert((0, 0, 0));
+        rev.0 -= dx * w;
+        rev.1 -= dy * w;
+        rev.2 += w;
+    }
+
+    let mut adj: Vec<Vec<(usize, i32, i32, i32)>> = vec![Vec::new(); n];
+    for (&(u, v), &(sx, sy, weight)) in &votes {
+        let (dx, dy) = (sx.signum(), sy.signum());
+        if dx != 0 || dy != 0 {
+            adj[u].push((v, dx, dy, weight));
+        }
+    }
+    for list in &mut adj {
+        list.sort_by(|a, b| b.3.cmp(&a.3).then(a.0.cmp(&b.0)));
+    }
+
+    // 逐连通分量 BFS 分配 2D 整数网格坐标。
+    let mut visited = vec![false; n];
+    struct Comp {
+        members: Vec<(usize, usize, usize)>, // (unit_idx, col, row)
+        cols: usize,
+        rows: usize,
+        min_w: f64,
+    }
+    let mut comps: Vec<Comp> = Vec::new();
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut raw: Vec<(usize, i32, i32)> = vec![(start, 0, 0)];
+        let mut pos_map: HashMap<usize, (i32, i32)> = HashMap::new();
+        pos_map.insert(start, (0, 0));
+        let mut occupied: HashSet<(i32, i32)> = HashSet::new();
+        occupied.insert((0, 0));
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            let (ux, uy) = pos_map[&u];
+            for &(v, dx, dy, _) in &adj[u] {
+                if visited[v] {
+                    continue;
+                }
+                visited[v] = true;
+                let (mut cx, mut cy) = (ux + dx, uy + dy);
+                let step_x = if dx != 0 { dx } else { 0 };
+                let step_y = if dy != 0 {
+                    dy
+                } else if dx == 0 {
+                    1
+                } else {
+                    0
+                };
+                while occupied.contains(&(cx, cy)) {
+                    cx += step_x;
+                    cy += step_y;
+                }
+                occupied.insert((cx, cy));
+                pos_map.insert(v, (cx, cy));
+                raw.push((v, cx, cy));
+                queue.push_back(v);
+            }
+        }
+        let min_x = raw.iter().map(|t| t.1).min().unwrap_or(0);
+        let min_y = raw.iter().map(|t| t.2).min().unwrap_or(0);
+        let members: Vec<(usize, usize, usize)> = raw
+            .into_iter()
+            .map(|(idx, x, y)| (idx, (x - min_x) as usize, (y - min_y) as usize))
+            .collect();
+        let cols = members.iter().map(|t| t.1).max().unwrap_or(0) + 1;
+        let rows = members.iter().map(|t| t.2).max().unwrap_or(0) + 1;
+        let mut col_mins = vec![0.0_f64; cols];
+        for &(idx, c, _) in &members {
+            col_mins[c] = col_mins[c].max(unit_min_width(&units[idx], avail_w, depth));
+        }
+        let min_w = col_mins.iter().sum::<f64>() + col_gap * cols.saturating_sub(1) as f64;
+        comps.push(Comp {
+            members,
+            cols,
+            rows,
+            min_w,
+        });
+    }
+
+    // 多分量平铺：可用宽度容纳时水平并列，放不下时换行堆叠。
+    let mut placed: Vec<(usize, usize, usize)> = Vec::with_capacity(n);
+    let mut row_off = 0usize;
+    let mut col_off = 0usize;
+    let mut band_w = 0.0_f64;
+    let mut band_rows = 0usize;
+    for comp in comps {
+        let need = if col_off == 0 {
+            comp.min_w
+        } else {
+            band_w + col_gap + comp.min_w
+        };
+        if col_off > 0 && need > avail_w + 0.01 {
+            row_off += band_rows;
+            col_off = 0;
+            band_w = 0.0;
+            band_rows = 0;
+        }
+        for (idx, c, r) in comp.members {
+            placed.push((idx, col_off + c, row_off + r));
+        }
+        band_w = if col_off == 0 {
+            comp.min_w
+        } else {
+            band_w + col_gap + comp.min_w
+        };
+        col_off += comp.cols;
+        band_rows = band_rows.max(comp.rows);
+    }
+    placed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn measure_unit_rows(
     units: &[ArchUnit],
     diagram: &ArchitectureDiagram,
     group_children: &HashMap<String, Vec<ArchUnit>>,
+    node_group_map: &HashMap<String, String>,
     avail_w: f64,
     col_gap: f64,
     depth: usize,
@@ -288,59 +505,175 @@ fn measure_unit_rows(
     if units.is_empty() {
         return Vec::new();
     }
-    let has_group = units.iter().any(|u| matches!(u, ArchUnit::Group(_)));
-    let min_unit_w = if has_group {
-        if depth == 0 { 220.0 } else { 150.0 }
-    } else if depth > 0 {
-        128.0
-    } else if avail_w >= 420.0 {
-        118.0
-    } else if avail_w >= 220.0 {
-        92.0
-    } else {
-        64.0
-    };
-    let max_cols = ((avail_w + col_gap) / (min_unit_w + col_gap))
-        .floor()
-        .max(1.0) as usize;
-    let max_cols = if has_group && depth == 0 || depth > 0 {
-        max_cols.min(2)
-    } else {
-        max_cols.min(3)
-    };
-    let counts = balanced_rows(units.len(), max_cols);
-    let mut rows = Vec::new();
-    let mut cursor = 0;
+    let placed = plan_unit_grid(units, diagram, node_group_map, avail_w, col_gap, depth);
+    let num_cols = placed.iter().map(|t| t.1).max().unwrap_or(0) + 1;
+    let num_rows = placed.iter().map(|t| t.2).max().unwrap_or(0) + 1;
 
-    for count in counts {
-        let col_w = ((avail_w - col_gap * count.saturating_sub(1) as f64) / count as f64).max(36.0);
-        let mut measured = Vec::with_capacity(count);
-        for unit in &units[cursor..cursor + count] {
-            measured.push(measure_unit(
-                unit,
-                diagram,
-                group_children,
-                col_w,
-                depth,
-                theme,
-                fonts,
-            ));
+    let mut grid_rows: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_rows];
+    for &(idx, c, r) in &placed {
+        grid_rows[r].push((c, idx));
+    }
+    for row in &mut grid_rows {
+        row.sort_by_key(|&(c, idx)| (c, idx));
+    }
+
+    // 计算每一列所需的最小宽度与是否纯汇接点列。
+    let mut col_min_w = vec![0.0_f64; num_cols];
+    let mut col_only_junction = vec![true; num_cols];
+    for &(idx, c, _) in &placed {
+        col_min_w[c] = col_min_w[c].max(unit_min_width(&units[idx], avail_w, depth));
+        if !matches!(units[idx], ArchUnit::Junction(_)) {
+            col_only_junction[c] = false;
         }
-        let row_h = measured.iter().map(|m| m.height).fold(0.0_f64, f64::max);
-        rows.push(MeasuredArchRow {
-            units: measured,
-            col_w,
-            height: row_h,
-        });
-        cursor += count;
+    }
+    let grid_min_w = col_min_w.iter().sum::<f64>() + col_gap * num_cols.saturating_sub(1) as f64;
+
+    if grid_min_w <= avail_w + 0.01 {
+        // 整张 2D 网格可无折行排下：保留跨行精确列对齐，汇接点列保持紧凑宽度。
+        let junction_total: f64 = (0..num_cols)
+            .filter(|&c| col_only_junction[c] && col_min_w[c] > 0.0)
+            .map(|c| col_min_w[c])
+            .sum();
+        let flex_cols = (0..num_cols)
+            .filter(|&c| !col_only_junction[c] && col_min_w[c] > 0.0)
+            .count();
+        let gaps_total = col_gap * num_cols.saturating_sub(1) as f64;
+        let flex_w = if flex_cols > 0 {
+            ((avail_w - gaps_total - junction_total) / flex_cols as f64).max(48.0)
+        } else {
+            44.0
+        };
+        let col_widths: Vec<f64> = (0..num_cols)
+            .map(|c| {
+                if col_only_junction[c] {
+                    col_min_w[c].max(44.0)
+                } else {
+                    flex_w
+                }
+            })
+            .collect();
+        let mut col_xs = vec![0.0_f64; num_cols];
+        let mut cx = 0.0;
+        for c in 0..num_cols {
+            col_xs[c] = cx;
+            cx += col_widths[c] + col_gap;
+        }
+        let grid_total_w = col_widths.iter().sum::<f64>() + gaps_total;
+        let mut rows = Vec::new();
+        for row in grid_rows {
+            if row.is_empty() {
+                continue;
+            }
+            // 若该行单列居中且满宽，直接使用 avail_w；否则使用精确网格列偏移对齐上下行。
+            let full_grid_align = num_cols > 1;
+            let mut measured = Vec::with_capacity(row.len());
+            for (c, idx) in row {
+                let w = if full_grid_align {
+                    col_widths[c]
+                } else {
+                    avail_w
+                };
+                let ox = if full_grid_align { col_xs[c] } else { 0.0 };
+                measured.push((
+                    measure_unit(
+                        &units[idx],
+                        diagram,
+                        group_children,
+                        node_group_map,
+                        w,
+                        depth,
+                        theme,
+                        fonts,
+                    ),
+                    ox,
+                    w,
+                ));
+            }
+            let row_h = measured
+                .iter()
+                .map(|(m, _, _)| m.height)
+                .fold(0.0_f64, f64::max);
+            rows.push(MeasuredArchRow {
+                units: measured,
+                total_w: if full_grid_align {
+                    grid_total_w
+                } else {
+                    avail_w
+                },
+                height: row_h,
+            });
+        }
+        return rows;
+    }
+
+    // 窄宽响应式折行：按拓扑行序和行内左到右顺序将超宽行拆分为多条子行。
+    let mut rows = Vec::new();
+    for logical_row in grid_rows {
+        if logical_row.is_empty() {
+            continue;
+        }
+        let mut sub_rows: Vec<Vec<usize>> = Vec::new();
+        let mut cur: Vec<usize> = Vec::new();
+        let mut used = 0.0;
+        for (_, idx) in logical_row {
+            let w = unit_min_width(&units[idx], avail_w, depth);
+            let need = if cur.is_empty() {
+                w
+            } else {
+                used + col_gap + w
+            };
+            if !cur.is_empty() && need > avail_w + 0.01 {
+                sub_rows.push(std::mem::take(&mut cur));
+                used = 0.0;
+            }
+            used += if cur.is_empty() { w } else { col_gap + w };
+            cur.push(idx);
+        }
+        if !cur.is_empty() {
+            sub_rows.push(cur);
+        }
+        for sub in sub_rows {
+            let count = sub.len();
+            let col_w =
+                ((avail_w - col_gap * count.saturating_sub(1) as f64) / count as f64).max(36.0);
+            let mut measured = Vec::with_capacity(count);
+            for (i, idx) in sub.into_iter().enumerate() {
+                measured.push((
+                    measure_unit(
+                        &units[idx],
+                        diagram,
+                        group_children,
+                        node_group_map,
+                        col_w,
+                        depth,
+                        theme,
+                        fonts,
+                    ),
+                    i as f64 * (col_w + col_gap),
+                    col_w,
+                ));
+            }
+            let row_h = measured
+                .iter()
+                .map(|(m, _, _)| m.height)
+                .fold(0.0_f64, f64::max);
+            let total_w = col_w * count as f64 + col_gap * count.saturating_sub(1) as f64;
+            rows.push(MeasuredArchRow {
+                units: measured,
+                total_w,
+                height: row_h,
+            });
+        }
     }
     rows
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure_unit(
     unit: &ArchUnit,
     diagram: &ArchitectureDiagram,
     group_children: &HashMap<String, Vec<ArchUnit>>,
+    node_group_map: &HashMap<String, String>,
     width: f64,
     depth: usize,
     theme: DiagramTheme,
@@ -361,6 +694,7 @@ fn measure_unit(
                 children,
                 diagram,
                 group_children,
+                node_group_map,
                 inner_w,
                 col_gap,
                 depth + 1,
@@ -377,12 +711,7 @@ fn measure_unit(
             MeasuredUnit {
                 unit: unit.clone(),
                 height: total_h,
-                group_layout: Some(MeasuredGroup {
-                    rows,
-                    col_gap,
-                    row_gap,
-                    pad,
-                }),
+                group_layout: Some(MeasuredGroup { rows, row_gap, pad }),
             }
         }
         ArchUnit::Service(idx) => {
@@ -539,15 +868,12 @@ fn render_group(
     let mut cy = rect.y + GROUP_HEADER_H + layout.pad;
     let inner_w = (rect.width - layout.pad * 2.0).max(24.0);
     for (row_idx, row) in layout.rows.iter().enumerate() {
-        let count = row.units.len();
-        let total_w = row.col_w * count as f64 + layout.col_gap * count.saturating_sub(1) as f64;
-        let start_x = rect.x + layout.pad + ((inner_w - total_w) / 2.0).max(0.0);
-        for (i, child) in row.units.iter().enumerate() {
-            let ux = start_x + i as f64 * (row.col_w + layout.col_gap);
+        let start_x = rect.x + layout.pad + ((inner_w - row.total_w) / 2.0).max(0.0);
+        for (child, offset_x, col_w) in &row.units {
             let child_rect = Rect {
-                x: ux,
+                x: start_x + offset_x,
                 y: cy,
-                width: row.col_w,
+                width: *col_w,
                 height: row.height,
             };
             render_unit(child, child_rect, ctx);

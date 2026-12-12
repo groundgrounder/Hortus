@@ -31,7 +31,7 @@ const BODY_SIZE: f64 = 11.6;
 const BODY_LINE_H: f64 = 16.2;
 const BADGE_SIZE: f64 = 10.0;
 const BADGE_H: f64 = 18.0;
-const MIN_CARD_W: f64 = 200.0;
+const MIN_CARD_W: f64 = 180.0;
 const COL_GAP: f64 = 18.0;
 
 enum ReqNode<'a> {
@@ -126,7 +126,8 @@ pub fn layout_requirement(
         .map(|(i, n)| (n.name(), i))
         .collect();
 
-    let layers = assign_layers(&nodes, diagram, &name_to_idx);
+    let mut layers = assign_layers(&nodes, diagram, &name_to_idx);
+    order_layers(&mut layers, diagram, &name_to_idx);
 
     let mut primitives = Vec::new();
     let mut hit_regions = Vec::new();
@@ -172,22 +173,6 @@ pub fn layout_requirement(
     let max_cols = ((inner_w + col_gap) / (MIN_CARD_W + col_gap))
         .floor()
         .max(1.0) as usize;
-    let row_gap = if has_rels {
-        if width < 320.0 {
-            diagram
-                .relations
-                .iter()
-                .map(|rel| {
-                    let text = edge_text(rel.kind.label(), width, theme, fonts);
-                    2. * pill_height(&text) + 10.
-                })
-                .fold(40., f64::max)
-        } else {
-            70.0
-        }
-    } else {
-        16.0
-    };
 
     // 将每一拓扑层拆分为适配宽度的视觉行
     let mut visual_rows: Vec<Vec<usize>> = Vec::new();
@@ -199,6 +184,54 @@ pub fn layout_requirement(
             cursor += c;
         }
     }
+
+    // 窄宽按相邻行实际跨越边与标签高度局部计算行距，避免单个最坏折行标签全局撑爆无关行距。
+    let row_of_node: HashMap<usize, usize> = visual_rows
+        .iter()
+        .enumerate()
+        .flat_map(|(r, row)| row.iter().map(move |&idx| (idx, r)))
+        .collect();
+    let row_gaps: Vec<f64> = (0..visual_rows.len().saturating_sub(1))
+        .map(|row_idx| {
+            if !has_rels {
+                return 16.0;
+            }
+            if width >= 320.0 {
+                return 70.0;
+            }
+            let mut direct_count = 0usize;
+            let mut direct_max_h = 0.0_f64;
+            let mut cross_count = 0usize;
+            for rel in &diagram.relations {
+                let (Some(&a), Some(&b)) = (
+                    name_to_idx.get(rel.from.as_str()),
+                    name_to_idx.get(rel.to.as_str()),
+                ) else {
+                    continue;
+                };
+                let (Some(&ra), Some(&rb)) = (row_of_node.get(&a), row_of_node.get(&b)) else {
+                    continue;
+                };
+                let (lo, hi) = (ra.min(rb), ra.max(rb));
+                if lo == row_idx && hi == row_idx + 1 {
+                    let h = pill_height(&edge_text(rel.kind.label(), width, theme, fonts));
+                    direct_max_h = direct_max_h.max(h);
+                    direct_count += 1;
+                } else if lo <= row_idx && hi > row_idx {
+                    cross_count += 1;
+                }
+            }
+            if direct_count >= 2 {
+                (direct_max_h + 32.0).clamp(46.0, 68.0)
+            } else if direct_count == 1 {
+                (direct_max_h + 22.0).clamp(38.0, 56.0)
+            } else if cross_count > 0 {
+                34.0
+            } else {
+                22.0
+            }
+        })
+        .collect();
 
     let mut max_row_cols = 1usize;
     for (row_idx, row_nodes) in visual_rows.iter().enumerate() {
@@ -239,8 +272,8 @@ pub fn layout_requirement(
         }
 
         y += row_h;
-        if row_idx + 1 < visual_rows.len() {
-            y += row_gap;
+        if let Some(&gap) = row_gaps.get(row_idx) {
+            y += gap;
         }
     }
 
@@ -363,6 +396,180 @@ fn assign_layers(
         buckets[l].push(i);
     }
     buckets.into_iter().filter(|b| !b.is_empty()).collect()
+}
+
+/// 同层重心排序与小规模交叉最小化：按上下层连接关系调整每层内节点顺序，
+/// 减少跨列斜穿与外侧线束堆积。
+fn order_layers(
+    layers: &mut [Vec<usize>],
+    diagram: &RequirementDiagram,
+    name_to_idx: &HashMap<&str, usize>,
+) {
+    let n = layers.iter().map(Vec::len).sum::<usize>();
+    if layers.len() <= 1 || n == 0 {
+        return;
+    }
+    let mut layer_of = vec![0usize; n];
+    for (l, row) in layers.iter().enumerate() {
+        for &node in row {
+            layer_of[node] = l;
+        }
+    }
+    let edges: Vec<(usize, usize)> = diagram
+        .relations
+        .iter()
+        .filter_map(|rel| {
+            let a = *name_to_idx.get(rel.from.as_str())?;
+            let b = *name_to_idx.get(rel.to.as_str())?;
+            if a == b || layer_of[a] == layer_of[b] {
+                return None;
+            }
+            Some(if layer_of[a] < layer_of[b] {
+                (a, b)
+            } else {
+                (b, a)
+            })
+        })
+        .collect();
+    if edges.is_empty() {
+        return;
+    }
+
+    // 按居中行坐标（与实际水平居中卡片槽位等比）评估水平重心与跨层交叉。
+    let centered_positions = |rows: &[Vec<usize>]| -> Vec<f64> {
+        let mut pos = vec![0.0; n];
+        for row in rows {
+            let half = (row.len().saturating_sub(1) as f64) * 0.5;
+            for (i, &node) in row.iter().enumerate() {
+                pos[node] = i as f64 - half;
+            }
+        }
+        pos
+    };
+
+    // 四轮上下双向重心扫描。
+    for _ in 0..4 {
+        for l in 1..layers.len() {
+            let pos = centered_positions(layers);
+            let mut scored: Vec<(f64, usize)> = layers[l]
+                .iter()
+                .map(|&node| {
+                    let mut sum = 0.0;
+                    let mut cnt = 0usize;
+                    for &(u, v) in &edges {
+                        if v == node && layer_of[u] < l {
+                            sum += pos[u];
+                            cnt += 1;
+                        }
+                    }
+                    let score = if cnt > 0 { sum / cnt as f64 } else { pos[node] };
+                    (score, node)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            layers[l] = scored.into_iter().map(|(_, node)| node).collect();
+        }
+        for l in (0..layers.len() - 1).rev() {
+            let pos = centered_positions(layers);
+            let mut scored: Vec<(f64, usize)> = layers[l]
+                .iter()
+                .map(|&node| {
+                    let mut sum = 0.0;
+                    let mut cnt = 0usize;
+                    for &(u, v) in &edges {
+                        if u == node && layer_of[v] > l {
+                            sum += pos[v];
+                            cnt += 1;
+                        }
+                    }
+                    let score = if cnt > 0 { sum / cnt as f64 } else { pos[node] };
+                    (score, node)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            layers[l] = scored.into_iter().map(|(_, node)| node).collect();
+        }
+    }
+
+    // 有界枚举每层排列（节点数 <= 5、组合 <= 512），同时最小化跨层交叉与水平跨度。
+    let score_layout = |rows: &[Vec<usize>]| -> (usize, usize) {
+        let pos = centered_positions(rows);
+        let mut crossings = 0usize;
+        let mut span = 0.0_f64;
+        for (i, &(u1, v1)) in edges.iter().enumerate() {
+            let (x1a, y1a) = (pos[u1], layer_of[u1] as f64);
+            let (x1b, y1b) = (pos[v1], layer_of[v1] as f64);
+            span += (x1a - x1b).abs();
+            for &(u2, v2) in &edges[i + 1..] {
+                if u1 == u2 || u1 == v2 || v1 == u2 || v1 == v2 {
+                    continue;
+                }
+                let (x2a, y2a) = (pos[u2], layer_of[u2] as f64);
+                let (x2b, y2b) = (pos[v2], layer_of[v2] as f64);
+                if y1b <= y2a || y2b <= y1a {
+                    continue;
+                }
+                let o = |ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64| {
+                    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+                };
+                let o1 = o(x1a, y1a, x1b, y1b, x2a, y2a);
+                let o2 = o(x1a, y1a, x1b, y1b, x2b, y2b);
+                let o3 = o(x2a, y2a, x2b, y2b, x1a, y1a);
+                let o4 = o(x2a, y2a, x2b, y2b, x1b, y1b);
+                if (o1 > 1e-6 && o2 < -1e-6 || o1 < -1e-6 && o2 > 1e-6)
+                    && (o3 > 1e-6 && o4 < -1e-6 || o3 < -1e-6 && o4 > 1e-6)
+                {
+                    crossings += 1;
+                }
+            }
+        }
+        (crossings, (span * 1000.0).round() as usize)
+    };
+
+    let mut variants: Vec<(usize, Vec<Vec<usize>>)> = Vec::new();
+    let mut combos = 1usize;
+    for (l, row) in layers.iter().enumerate() {
+        if !(2..=5).contains(&row.len()) {
+            continue;
+        }
+        let mut perm = row.clone();
+        perm.sort_unstable();
+        let mut perms = Vec::new();
+        loop {
+            perms.push(perm.clone());
+            let Some(i) = (0..perm.len() - 1).rev().find(|&i| perm[i] < perm[i + 1]) else {
+                break;
+            };
+            let j = (i + 1..perm.len())
+                .rev()
+                .find(|&j| perm[j] > perm[i])
+                .unwrap();
+            perm.swap(i, j);
+            perm[i + 1..].reverse();
+        }
+        if combos.saturating_mul(perms.len()) > 512 {
+            break;
+        }
+        combos *= perms.len();
+        variants.push((l, perms));
+    }
+    if !variants.is_empty() {
+        let mut best = layers.to_vec();
+        let mut best_score = score_layout(&best);
+        let mut trial = layers.to_vec();
+        for mut choice in 0..combos {
+            for (l, perms) in &variants {
+                trial[*l] = perms[choice % perms.len()].clone();
+                choice /= perms.len();
+            }
+            let s = score_layout(&trial);
+            if s < best_score {
+                best_score = s;
+                best = trial.clone();
+            }
+        }
+        layers.clone_from_slice(&best);
+    }
 }
 
 fn prepare_card<'a>(
