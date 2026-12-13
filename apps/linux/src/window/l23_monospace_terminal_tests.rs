@@ -146,6 +146,20 @@ impl L23Harness {
         );
     }
 
+    fn note_code_tag_family(&self, rel: &str, tag_name: &str) -> Option<String> {
+        self.win
+            .inner
+            .state
+            .borrow()
+            .tabs
+            .get(rel)?
+            .edit_buffer
+            .tag_table()
+            .lookup(tag_name)?
+            .family()
+            .map(|s| s.to_string())
+    }
+
     fn close_and_assert_zero_leaks(self) {
         self.win.inner.state.borrow_mut().close_approved = true;
         let weak = self.win.downgrade();
@@ -390,7 +404,7 @@ fn l23_05_code_plain_text_diff_css_and_tag_table_sync_zero_regression() {
 
             // 1. CSS 生成与特殊字符转义 0 解析错误校验
             for test_fam in [first_mono.as_str(), "Quote \"Mono\" \\ Font"] {
-                let css = format_typography_css(15.0, test_fam);
+                let css = format_typography_css(15.0, None, test_fam);
                 for selector in [
                     ".hortus-plain-text-view",
                     ".hortus-code-view",
@@ -423,7 +437,8 @@ fn l23_05_code_plain_text_diff_css_and_tag_table_sync_zero_regression() {
                 );
             }
 
-            // 2. 打开真实 Markdown 笔记与伴随纯文本，验证 TextTagTable 初始与热更新同步及双态零退化
+            // 2. 打开真实 Markdown 笔记与伴随纯文本，验证 code_font 驱动 TextTagTable 初始与热更新同步、
+            //    terminal_font 变更不干扰代码标签及双态排版零退化
             let note_md = concat!(
                 "# Monospace Parity\n\n",
                 "Inline code `il1I O0 mW` inside prose paragraph.\n\n",
@@ -435,7 +450,7 @@ fn l23_05_code_plain_text_diff_css_and_tag_table_sync_zero_regression() {
             );
             let yaml_txt = "terminal:\n  font: \"monospace\"\n  aligned: true\n";
             let cfg_init = format!(
-                "font_size = 15\ndefault_view = \"reading\"\nterminal_font = \"{first_mono}\"\n"
+                "font_size = 15\ndefault_view = \"reading\"\ncode_font = \"{first_mono}\"\n"
             );
             let first_clone = first_mono.clone();
             let second_clone = second_mono.clone();
@@ -525,31 +540,48 @@ fn l23_05_code_plain_text_diff_css_and_tag_table_sync_zero_regression() {
                     h.win.inner.switch_edit_mode();
                     pump_ms(80);
 
-                    // 配置热更新切换真等宽家族：验证全部打开标签页 TextTagTable 实时刷新
+                    // 仅改 terminal_font 不得影响笔记 code / codeblock / live_math_fallback 标签
+                    let mut term_only_cfg = h.services.config.snapshot();
+                    term_only_cfg.terminal_font = Some(second_clone.clone());
+                    h.win.inner.apply_config_update(&term_only_cfg);
+                    pump_ms(80);
+                    for name in ["code", "codeblock", "live_math_fallback"] {
+                        assert_eq!(
+                            h.note_code_tag_family("Code.md", name).as_deref(),
+                            Some(first_clone.as_str()),
+                            "changing terminal_font must not alter edit tag {name}"
+                        );
+                    }
+
+                    // 配置热更新切换 code_font：验证全部打开标签页 TextTagTable 实时刷新
                     let mut next_cfg = h.services.config.snapshot();
-                    next_cfg.terminal_font = Some(second_clone.clone());
+                    next_cfg.code_font = Some(second_clone.clone());
                     h.win.inner.apply_config_update(&next_cfg);
                     pump_ms(100);
+                    for name in ["code", "codeblock", "live_math_fallback"] {
+                        assert_eq!(
+                            h.note_code_tag_family("Code.md", name).as_deref(),
+                            Some(second_clone.as_str()),
+                            "edit tag {name} should refresh to {second_clone:?}"
+                        );
+                    }
+                    if let Some(ref reading) = h
+                        .win
+                        .inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("Code.md")
+                        .unwrap()
+                        .reading
                     {
-                        let st = h.win.inner.state.borrow();
-                        let tab = st.tabs.get("Code.md").expect("Code.md tab");
-                        let edit_tbl = tab.edit_buffer.tag_table();
-                        for name in ["code", "codeblock", "live_math_fallback"] {
-                            assert_eq!(
-                                edit_tbl.lookup(name).unwrap().family().as_deref(),
-                                Some(second_clone.as_str()),
-                                "edit tag {name} should refresh to {second_clone:?}"
-                            );
-                        }
-                        if let Some(ref reading) = tab.reading {
-                            for (_, buf) in reading.text_views() {
-                                if let Some(tag) = buf.tag_table().lookup("code") {
-                                    assert_eq!(
-                                        tag.family().as_deref(),
-                                        Some(second_clone.as_str()),
-                                        "reading tag code should refresh to {second_clone:?}"
-                                    );
-                                }
+                        for (_, buf) in reading.text_views() {
+                            if let Some(tag) = buf.tag_table().lookup("code") {
+                                assert_eq!(
+                                    tag.family().as_deref(),
+                                    Some(second_clone.as_str()),
+                                    "reading tag code should refresh to {second_clone:?}"
+                                );
                             }
                         }
                     }
@@ -562,8 +594,8 @@ fn l23_05_code_plain_text_diff_css_and_tag_table_sync_zero_regression() {
                         Some(first_clone.as_str())
                     );
                     // 恢复默认等宽 CSS，避免影响后续顺序执行的用例
-                    let default_mono = crate::platform::monospace::resolve_terminal_font(None);
-                    update_editor_typography_css(15.0, &default_mono.code_family);
+                    let default_code = crate::platform::monospace::resolve_code_font(None);
+                    update_editor_typography_css(15.0, None, &default_code.code_family);
 
                     h.close_and_assert_zero_leaks();
                 },
@@ -640,14 +672,19 @@ fn l23_06_settings_terminal_font_selector_roundtrip_and_zero_leaks() {
                         );
                     }
 
-                    // 1. 选定具体真等宽字体并保存：验证预览同步、写盘保留注释、终端与代码块热刷新
+                    // 1. 选定具体真等宽终端字体并保存：验证预览同步、写盘保留注释、VTE 终端热刷新，
+                    //    且不改动笔记 code 标签（三项字体独立契约）
+                    let code_tag_before = h.note_code_tag_family("Note.md", "code");
                     let chosen_idx = items
                         .iter()
                         .enumerate()
                         .skip(1)
-                        .find(|(_, f)| f.eq_ignore_ascii_case("DejaVu Sans Mono"))
-                        .map(|(i, _)| i)
-                        .unwrap_or(1);
+                        .find(|(_, f)| {
+                            code_tag_before
+                                .as_deref()
+                                .is_none_or(|cur| !f.eq_ignore_ascii_case(cur))
+                        })
+                        .map_or(1, |(i, _)| i);
                     let chosen_family = items[chosen_idx].clone();
                     dlg.select_terminal_font_index(chosen_idx as u32);
                     pump_ms(40);
@@ -675,20 +712,11 @@ fn l23_06_settings_terminal_font_selector_roundtrip_and_zero_leaks() {
                         Some(chosen_family.as_str()),
                         "open VTE terminal should hot-refresh to selected family"
                     );
-                    {
-                        let st = h.win.inner.state.borrow();
-                        let tab = st.tabs.get("Note.md").unwrap();
-                        assert_eq!(
-                            tab.edit_buffer
-                                .tag_table()
-                                .lookup("code")
-                                .unwrap()
-                                .family()
-                                .as_deref(),
-                            Some(chosen_family.as_str()),
-                            "open note code tag should hot-refresh to selected family"
-                        );
-                    }
+                    assert_eq!(
+                        h.note_code_tag_family("Note.md", "code"),
+                        code_tag_before,
+                        "changing terminal_font must not alter note code tag"
+                    );
 
                     // 2. 未安装字体与非等宽字体均保留原值并显示清晰回退提示
                     dlg.set_terminal_font_spec("Menlo");

@@ -203,6 +203,29 @@ impl EmbedCard {
         self.root.queue_draw();
     }
 
+    /// 代码字体变更时原地同步嵌入卡片内部文本标签表与嵌套嵌入卡片的行内代码字体。
+    pub fn apply_code_font(&self, family: &str) {
+        let refs = self.refs.borrow();
+        for (view, buf) in &refs.text_views {
+            crate::platform::style::apply_tag_table_monospace_family(&buf.tag_table(), family);
+            view.queue_draw();
+            if let Some(parent) = view.parent() {
+                parent.queue_draw();
+            }
+        }
+        for card in &refs.code_cards {
+            crate::platform::style::apply_tag_table_monospace_family(
+                &card.buffer().tag_table(),
+                family,
+            );
+            card.text_view().queue_draw();
+        }
+        for nested in &refs.nested_embeds {
+            nested.apply_code_font(family);
+        }
+        self.root.queue_draw();
+    }
+
     #[cfg(test)]
     pub fn embedded_text_buffers(&self) -> Vec<gtk4::TextBuffer> {
         self.refs

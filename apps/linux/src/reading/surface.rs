@@ -368,6 +368,34 @@ impl ReadingSurfaceHandle {
         }
     }
 
+    /// 代码字体变更时同步刷新当前阅读表面所有文本段、代码块、表格单元格与嵌入卡片的代码字体标签。
+    pub fn apply_code_font(&self, family: &str) {
+        for seg in &self.segments {
+            match seg {
+                ReadingSegment::Text(t) => {
+                    crate::platform::style::apply_tag_table_monospace_family(
+                        &t.buffer.tag_table(),
+                        family,
+                    );
+                    t.view.queue_draw();
+                    if let Some(parent) = t.view.parent() {
+                        parent.queue_draw();
+                    }
+                }
+                ReadingSegment::CodeBlock { card, .. } => {
+                    crate::platform::style::apply_tag_table_monospace_family(
+                        &card.buffer().tag_table(),
+                        family,
+                    );
+                    card.text_view().queue_draw();
+                }
+                ReadingSegment::Table { table, .. } => table.apply_code_font(family),
+                ReadingSegment::Embed { embed, .. } => embed.apply_code_font(family),
+                _ => {}
+            }
+        }
+    }
+
     pub fn plain_text(&self) -> String {
         let mut parts = Vec::new();
         for seg in &self.segments {

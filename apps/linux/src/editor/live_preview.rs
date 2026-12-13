@@ -116,6 +116,7 @@ struct LivePreviewState {
     preedit_listeners: Vec<PreeditListener>,
     overlay_cache: CachedOverlayGeometry,
     overlay_resample_source: Option<glib::SourceId>,
+    typography_resample_source: Option<glib::SourceId>,
     runs: Vec<(usize, usize, u32)>,
     inline_math: Vec<EditInlineMathItem>,
     known_char_count: usize,
@@ -150,6 +151,7 @@ impl Default for LivePreviewState {
             preedit_listeners: Vec::new(),
             overlay_cache: CachedOverlayGeometry::default(),
             overlay_resample_source: None,
+            typography_resample_source: None,
             runs: Vec::new(),
             inline_math: Vec::new(),
             known_char_count: 0,
@@ -238,6 +240,9 @@ impl Drop for LivePreviewInner {
                 src.remove();
             }
             if let Some(src) = st.overlay_resample_source.take() {
+                src.remove();
+            }
+            if let Some(src) = st.typography_resample_source.take() {
                 src.remove();
             }
             st.preedit_listeners.clear();
@@ -939,10 +944,33 @@ impl LivePreviewController {
             .collect()
     }
 
-    /// 字号变更或初始化时同步更新编辑态标题段距、紧凑制表位、列表负值悬挂缩进与行内公式槽宽。
+    /// 字号或字体变更及初始化时同步更新编辑态标题段距、紧凑制表位、列表负值悬挂缩进与行内公式槽宽；
+    /// 并追加一次轻量 idle 重算以待 GTK4 CSS 字体级联生效后用新字体重新测量字宽与覆盖层胶囊坐标。
     pub fn refresh_typography(&self, font_size: f64) {
-        let (enabled, has_math) = {
+        Self::apply_typography_now(&self.inner, font_size);
+        {
             let mut st = self.inner.state.borrow_mut();
+            if let Some(old) = st.typography_resample_source.take() {
+                old.remove();
+            }
+            let weak = Rc::downgrade(&self.inner);
+            st.typography_resample_source = Some(glib::idle_add_local_once(move || {
+                let Some(inner) = weak.upgrade() else { return };
+                let (preedit, current_size) = {
+                    let mut st = inner.state.borrow_mut();
+                    st.typography_resample_source = None;
+                    (st.preedit_active, st.font_size)
+                };
+                if !preedit {
+                    Self::apply_typography_now(&inner, current_size);
+                }
+            }));
+        }
+    }
+
+    fn apply_typography_now(inner: &Rc<LivePreviewInner>, font_size: f64) {
+        let (enabled, has_math) = {
+            let mut st = inner.state.borrow_mut();
             st.font_size = font_size;
             st.prefix_width_cache.clear();
             st.max_cached_prefix_w = 0;
@@ -950,7 +978,7 @@ impl LivePreviewController {
             st.max_cached_math_w = 0;
             (st.enabled, !st.inline_math.is_empty())
         };
-        if let Some(view) = self.inner.view.upgrade() {
+        if let Some(view) = inner.view.upgrade() {
             apply_edit_tab_stops(&view, font_size);
             if view.has_css_class("hortus-plain-text-view") {
                 view.set_pixels_above_lines(0);
@@ -959,19 +987,19 @@ impl LivePreviewController {
             }
             view.set_pixels_below_lines(0);
         }
-        if let Some(buffer) = self.inner.buffer.upgrade() {
+        if let Some(buffer) = inner.buffer.upgrade() {
             apply_tag_table_typography(&buffer.tag_table(), false, font_size, false);
             sync_first_line_no_top_pad(&buffer);
-            if enabled && self.inner.state.borrow().folded_any {
+            if enabled && inner.state.borrow().folded_any {
                 let total_lines = buffer.line_count().max(1) as usize;
-                Self::refresh_hang_all_lines(&self.inner, &buffer, 0, total_lines - 1);
+                Self::refresh_hang_all_lines(inner, &buffer, 0, total_lines - 1);
                 if has_math {
-                    Self::refresh_inline_math_lines(&self.inner, &buffer);
+                    Self::refresh_inline_math_lines(inner, &buffer);
                 }
             }
         }
-        Self::invalidate_overlay_cache_inner(&self.inner, true);
-        Self::queue_draw_inner(&self.inner);
+        Self::invalidate_overlay_cache_inner(inner, true);
+        Self::queue_draw_inner(inner);
     }
 
     /// 供 `FindBar` 在跳转命中时临时展开命中所在行（含被隐藏的 URL/标记），关闭或移走后自动恢复。
@@ -1176,6 +1204,9 @@ impl LivePreviewController {
             src.remove();
         }
         if let Some(src) = st.overlay_resample_source.take() {
+            src.remove();
+        }
+        if let Some(src) = st.typography_resample_source.take() {
             src.remove();
         }
         st.preedit_active = false;

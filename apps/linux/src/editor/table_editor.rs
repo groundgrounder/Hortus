@@ -822,6 +822,46 @@ impl EditableTableCard {
         self.inner.cells.borrow_mut().clear();
     }
 
+    /// 同步更新编辑态表格内所有富文本单元格的 `code` / `codeblock` 等宽字体家族（无需切换视图）。
+    pub fn apply_code_font(&self, family: &str) {
+        let cells = self.inner.cells.borrow();
+        for row in cells.iter() {
+            for entry in row {
+                let mut child = entry.frame.first_child();
+                while let Some(widget) = child {
+                    if let Some(tv) = widget.downcast_ref::<gtk4::TextView>() {
+                        crate::platform::style::apply_tag_table_monospace_family(
+                            &tv.buffer().tag_table(),
+                            family,
+                        );
+                        tv.queue_draw();
+                    }
+                    child = widget.next_sibling();
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cell_code_tag_families(&self) -> Vec<Option<String>> {
+        let mut out = Vec::new();
+        let cells = self.inner.cells.borrow();
+        for row in cells.iter() {
+            for entry in row {
+                let mut child = entry.frame.first_child();
+                while let Some(widget) = child {
+                    if let Some(tv) = widget.downcast_ref::<gtk4::TextView>()
+                        && let Some(tag) = tv.buffer().tag_table().lookup("code")
+                    {
+                        out.push(tag.family().map(|s| s.to_string()));
+                    }
+                    child = widget.next_sibling();
+                }
+            }
+        }
+        out
+    }
+
     fn rebuild_grid_from_media(&self, media: &PreparedMedia) {
         let block = &media.block;
         let cols = block.columns.len().max(1);

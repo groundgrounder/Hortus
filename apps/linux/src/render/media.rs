@@ -791,6 +791,19 @@ impl TableBlock {
     pub fn cells(&self) -> &[ReadingTableCell] {
         &self.cells
     }
+
+    /// 同步更新阅读态富文本表格单元格内行内代码标签的代码等宽字体家族。
+    pub fn apply_code_font(&self, family: &str) {
+        for cell in &self.cells {
+            if let Some(tv) = cell.content.downcast_ref::<gtk4::TextView>() {
+                crate::platform::style::apply_tag_table_monospace_family(
+                    &tv.buffer().tag_table(),
+                    family,
+                );
+                tv.queue_draw();
+            }
+        }
+    }
 }
 
 /// 判断表格单元格是否包含双链或 Markdown 链接。

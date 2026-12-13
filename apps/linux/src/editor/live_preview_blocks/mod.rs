@@ -1614,6 +1614,42 @@ impl LivePreviewBlocksController {
         }
     }
 
+    /// 字号、正文字体或代码字体变更时，原地刷新已挂载编辑态表格/嵌入卡片/代码块并重新对齐块坐标。
+    pub fn refresh_typography(&self, font_size: f64, code_family: &str) {
+        let (table_cards, embed_cards, code_cards): (
+            Vec<EditableTableCard>,
+            Vec<EmbedCard>,
+            Vec<CodeBlockCard>,
+        ) = {
+            let mut st = self.inner.state.borrow_mut();
+            st.font_size = font_size;
+            (
+                st.blocks
+                    .iter()
+                    .filter_map(|b| b.table_card.clone())
+                    .collect(),
+                st.blocks
+                    .iter()
+                    .filter_map(|b| b.embed_card.clone())
+                    .collect(),
+                st.blocks
+                    .iter()
+                    .filter_map(|b| b.code_card.clone())
+                    .collect(),
+            )
+        };
+        for table in table_cards {
+            table.apply_code_font(code_family);
+        }
+        for embed in embed_cards {
+            embed.apply_code_font(code_family);
+        }
+        for code in code_cards {
+            code.text_view().queue_draw();
+        }
+        Self::schedule_reposition_inner(&self.inner);
+    }
+
     #[cfg(test)]
     pub fn code_cards(&self) -> Vec<CodeBlockCard> {
         self.inner

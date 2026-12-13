@@ -4,7 +4,8 @@
 
 //! 配置快照管理、`config.toml` 目录监听防抖与跨窗口热重载广播。
 
-use crate::platform::monospace::resolve_terminal_font;
+use crate::platform::body_font::resolve_body_font;
+use crate::platform::monospace::resolve_code_font;
 use crate::platform::style::update_editor_typography_css;
 use crate::services::window_registry::WindowRegistry;
 use gtk4::gio;
@@ -147,11 +148,16 @@ impl ConfigService {
             .clone()
     }
 
-    /// 主线程应用当前字号与真等宽字体 CSS 并启动 `config.toml` 监听（幂等）。
+    /// 主线程应用当前字号、正文字体与代码真等宽字体 CSS 并启动 `config.toml` 监听（幂等）。
     pub fn ensure_monitor_and_css(self: &Arc<Self>) {
         let snap = self.snapshot();
-        let resolved_mono = resolve_terminal_font(snap.terminal_font.as_deref());
-        update_editor_typography_css(snap.font_size, &resolved_mono.code_family);
+        let resolved_body = resolve_body_font(snap.body_font.as_deref());
+        let resolved_code = resolve_code_font(snap.code_font.as_deref());
+        update_editor_typography_css(
+            snap.font_size,
+            resolved_body.resolved_family.as_deref(),
+            &resolved_code.code_family,
+        );
 
         let already = CONFIG_MONITOR.with(|slot| slot.borrow().is_some());
         if already || snap.config_path.is_empty() {
@@ -261,8 +267,13 @@ impl ConfigService {
             }
         };
         if changed {
-            let resolved_mono = resolve_terminal_font(next.terminal_font.as_deref());
-            update_editor_typography_css(next.font_size, &resolved_mono.code_family);
+            let resolved_body = resolve_body_font(next.body_font.as_deref());
+            let resolved_code = resolve_code_font(next.code_font.as_deref());
+            update_editor_typography_css(
+                next.font_size,
+                resolved_body.resolved_family.as_deref(),
+                &resolved_code.code_family,
+            );
             self.windows.broadcast_config_changed(&next);
         }
     }
