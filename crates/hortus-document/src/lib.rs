@@ -2,6 +2,7 @@
 use std::io;
 mod attachments;
 pub mod embeds;
+pub mod format;
 pub mod markdown;
 pub mod math;
 pub mod media;
