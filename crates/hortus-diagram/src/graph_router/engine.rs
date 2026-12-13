@@ -602,7 +602,7 @@ pub(crate) fn route_with_clearance(
         }
     }
 
-    // 有界拆线重布：先在全部终线落定后重算冲突代价，再只针对仍有冲突的边（包括预路由）逐条重搜。
+    // 迭代重布：所有路径确定后重新计算冲突分数，仅对存在重叠的连线（含预布路线）逐一重寻路。
     let refresh_penalties = |grid: &mut Grid, routes: &mut [Routed], reserved: &[Option<Rect>]| {
         for index in 0..edges.len() {
             grid.occupy(&routes[index].cells, index as u32, false);
