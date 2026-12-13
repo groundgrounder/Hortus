@@ -119,6 +119,8 @@ fn settings_layout_and_session_round_trip_and_preserve_comments() {
         .save_settings(&Settings {
             font_size: 18.0,
             default_view: ViewMode::Reading,
+            body_font: None,
+            code_font: None,
             terminal_font: None,
         })
         .unwrap();
@@ -283,6 +285,8 @@ fn simultaneous_directories_use_new_state_and_leave_old_bytes_unchanged() {
         .save_settings(&Settings {
             font_size: 20.0,
             default_view: ViewMode::Reading,
+            body_font: None,
+            code_font: None,
             terminal_font: None,
         })
         .unwrap();
@@ -397,6 +401,8 @@ fn invalid_layout_or_settings_never_overwrite_good_state() {
             .save_settings(&Settings {
                 default_view: ViewMode::Reading,
                 font_size: f64::NAN,
+                body_font: None,
+                code_font: None,
                 terminal_font: None,
             })
             .is_err()
@@ -420,6 +426,8 @@ fn readers_only_observe_complete_atomic_replacements() {
                     .save_settings(&Settings {
                         default_view: ViewMode::Reading,
                         font_size: 15.0 + f64::from(i % 10),
+                        body_font: None,
+                        code_font: None,
                         terminal_font: None,
                     })
                     .unwrap();
@@ -714,6 +722,8 @@ fn agent_template_validates_structure_and_preserves_each_argument() {
         .save_settings(&Settings {
             font_size: 16.0,
             default_view: ViewMode::Editing,
+            body_font: None,
+            code_font: None,
             terminal_font: None,
         })
         .unwrap();
@@ -850,6 +860,8 @@ fn editable_config_round_trips_and_preserves_comments_unknown_keys_and_vaults() 
                 settings: Settings {
                     font_size: 22.0,
                     default_view: ViewMode::Editing,
+                    body_font: Some("JetBrainsMono Nerd Font Mono".into()),
+                    code_font: Some("JetBrainsMono Nerd Font Mono".into()),
                     terminal_font: Some("JetBrainsMono Nerd Font Mono".into()),
                 },
                 agent_command: Some("/bin/sh".into()),
@@ -907,6 +919,8 @@ fn editable_config_clearing_keeps_other_agent_keys_and_rejects_invalid_values() 
                 settings: Settings {
                     font_size: 15.0,
                     default_view: ViewMode::Reading,
+                    body_font: None,
+                    code_font: None,
                     terminal_font: None,
                 },
                 agent_command: None,
@@ -980,6 +994,8 @@ fn editable_config_clearing_keeps_other_agent_keys_and_rejects_invalid_values() 
                     settings: Settings {
                         font_size,
                         default_view: ViewMode::Reading,
+                        body_font: None,
+                        code_font: None,
                         terminal_font: None,
                     },
                     agent_command,
@@ -1011,6 +1027,8 @@ fn external_edits_are_not_overwritten_until_reloaded() {
         settings: Settings {
             font_size: 20.0,
             default_view: ViewMode::Editing,
+            body_font: Some("Menlo".into()),
+            code_font: Some("Menlo".into()),
             terminal_font: Some("Menlo".into()),
         },
         agent_command: None,
@@ -1164,4 +1182,75 @@ fn diagram_state_migrates_and_is_removed_with_the_note_tree() {
             .iter()
             .any(|state| state.note == "other.md")
     );
+}
+
+#[test]
+fn independent_font_validation_and_recovery() {
+    let root = TempDir::new().unwrap();
+    let store = store(&root);
+    let original = store.editable_config().unwrap();
+    assert_eq!(original.settings.body_font, None);
+    assert_eq!(original.settings.code_font, None);
+    let mut input = EditableConfigInput {
+        settings: original.settings,
+        agent_command: None,
+        agent_args: vec![],
+    };
+    for key in ["body_font", "code_font", "terminal_font"] {
+        let error = format!("config.{key}_invalid");
+        for bad in ["\0", "A\r", "\nB"] {
+            let mut settings = input.settings.clone();
+            let slot = match key {
+                "body_font" => &mut settings.body_font,
+                "code_font" => &mut settings.code_font,
+                _ => &mut settings.terminal_font,
+            };
+            *slot = Some(bad.into());
+            let bad_input = EditableConfigInput {
+                settings,
+                agent_command: None,
+                agent_args: vec![],
+            };
+            assert_eq!(
+                store.save_config(&bad_input, None).unwrap_err().to_string(),
+                error
+            );
+            assert_eq!(store.editable_config().unwrap().digest, original.digest);
+        }
+    }
+    for value in ["42", r#""bad\n""#, r#""\r""#, r#""\u0000""#] {
+        write_config(
+            &store,
+            &format!(
+                "font_size = 15.0\nbody_font = {value}\ncode_font = {value}\nterminal_font = {value}\n"
+            ),
+        );
+        let snapshot = store.editable_config().unwrap();
+        assert_eq!(snapshot.settings, input.settings);
+        assert_eq!(
+            snapshot.diagnostics,
+            [
+                "config.body_font_invalid",
+                "config.code_font_invalid",
+                "config.terminal_font_invalid"
+            ]
+        );
+    }
+    write_config(
+        &store,
+        "# top\nfont_size = 15.0\nbody_font = 'Old' # body\ncode_font = 'Mono'\nterminal_font = 'Term'\n",
+    );
+    store.save_settings(&input.settings).unwrap();
+    let loaded = store.settings().unwrap();
+    assert_eq!(loaded.body_font.as_deref(), Some("Old"));
+    assert_eq!(loaded.code_font.as_deref(), Some("Mono"));
+    input.settings.body_font = Some(" New ".into());
+    input.settings.code_font = Some(" \t".into());
+    input.settings.terminal_font = loaded.terminal_font;
+    let saved = store.save_config(&input, None).unwrap();
+    assert_eq!(saved.settings.code_font, None);
+    assert_eq!(saved.settings.terminal_font.as_deref(), Some("Term"));
+    let text = std::fs::read_to_string(saved.config_path).unwrap();
+    assert!(text.contains("body_font = \"New\" # body"));
+    assert!(!text.contains("code_font"));
 }

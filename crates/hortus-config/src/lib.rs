@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_CONFIG: &str = "# Hortus 通用设置；布局与会话分别保存在 layout.toml 和系统缓存目录。\n# 正文字号（单位：pt）。\nfont_size = 15.0\ndefault_view = \"reading\"\n\n# 终端等宽字体族；留空或删除跟随系统 SF Mono。\n# terminal_font = \"Menlo\"\n\n# Agent 启动模板（当前不启用）。command 是可执行文件；裸命令名按应用启动时的 PATH 查找。\n# args 的每个元素是一个 argv 元素，不做 shell 拆分；\"{guide}\" 会替换成完整的内置指南。\n# 含路径分隔符的 command 必须是绝对路径。\n# [agent]\n# command = \"codex\"\n# args = [\"{guide}\"]\n";
+pub const DEFAULT_CONFIG: &str = "# Hortus 通用设置；布局与会话分别保存在 layout.toml 和系统缓存目录。\n# 正文字号（单位：pt）。\nfont_size = 15.0\ndefault_view = \"reading\"\n\n# body_font = \"Serif\"\n# code_font = \"Monospace\"\n# 终端等宽字体族；留空或删除跟随系统 SF Mono。\n# terminal_font = \"Menlo\"\n\n# Agent 启动模板（当前不启用）。command 是可执行文件；裸命令名按应用启动时的 PATH 查找。\n# args 的每个元素是一个 argv 元素，不做 shell 拆分；\"{guide}\" 会替换成完整的内置指南。\n# 含路径分隔符的 command 必须是绝对路径。\n# [agent]\n# command = \"codex\"\n# args = [\"{guide}\"]\n";
 
 /// 内置 Agent 指南；CLI 与 FFI 共用同一份文本。
 pub const AGENT_GUIDE: &str = include_str!("../agent-guide.md");
@@ -156,6 +156,12 @@ pub struct Settings {
     pub font_size: f64,
     #[serde(default)]
     pub default_view: ViewMode,
+    /// 阅读和编辑正文，缺省跟随系统。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_font: Option<String>,
+    /// 行内代码、代码块、伴随纯文本与改动对比，缺省跟随系统等宽字体。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_font: Option<String>,
     /// 终端等宽字体族；缺省或空白表示跟随系统 SF Mono。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_font: Option<String>,
@@ -455,11 +461,14 @@ fn invalid_font_size(size: f64) -> bool {
     !size.is_finite() || !(9.0..=40.0).contains(&size)
 }
 
-fn normalized_terminal_font(value: Option<&str>) -> Option<String> {
-    value
+fn normalized_font(key: &str, value: Option<&str>) -> io::Result<Option<String>> {
+    if value.is_some_and(|name| name.contains(['\0', '\r', '\n'])) {
+        return Err(io::Error::other(format!("config.{key}_invalid")));
+    }
+    Ok(value
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned))
 }
 
 fn normalize_color_scheme(value: &str) -> io::Result<&'static str> {
@@ -798,7 +807,10 @@ impl Store {
 
     pub fn settings(&self) -> io::Result<Settings> {
         let mut settings: Settings = read_toml(&self.config_path())?;
-        settings.terminal_font = normalized_terminal_font(settings.terminal_font.as_deref());
+        settings.body_font = normalized_font("body_font", settings.body_font.as_deref())?;
+        settings.code_font = normalized_font("code_font", settings.code_font.as_deref())?;
+        settings.terminal_font =
+            normalized_font("terminal_font", settings.terminal_font.as_deref())?;
         if invalid_font_size(settings.font_size) {
             return Err(io::Error::other("config.font_size_invalid"));
         }
@@ -931,16 +943,19 @@ impl Store {
                 ViewMode::Reading
             }
         };
-        let terminal_font = match document.get("terminal_font") {
-            None => None,
-            Some(item) => match item.as_str() {
-                Some(value) => normalized_terminal_font(Some(value)),
-                None => {
-                    diagnostics.push("config.terminal_font_invalid".into());
-                    None
-                }
-            },
+        let mut read_font = |key: &str| {
+            let item = document.get(key)?;
+            if let Some(name) = item.as_str()
+                && let Ok(font) = normalized_font(key, Some(name))
+            {
+                return font;
+            }
+            diagnostics.push(format!("config.{key}_invalid"));
+            None
         };
+        let body_font = read_font("body_font");
+        let code_font = read_font("code_font");
+        let terminal_font = read_font("terminal_font");
         let mut agent_configured = false;
         let mut agent_command = None;
         let mut agent_args = Vec::new();
@@ -1076,6 +1091,8 @@ impl Store {
             settings: Settings {
                 font_size,
                 default_view,
+                body_font,
+                code_font,
                 terminal_font,
             },
             agent_configured,
@@ -1114,14 +1131,20 @@ impl Store {
         if invalid_font_size(input.settings.font_size) {
             return Err(io::Error::other("config.font_size_invalid"));
         }
-        let terminal_font = normalized_terminal_font(input.settings.terminal_font.as_deref());
-        if terminal_font
-            .as_deref()
-            .is_some_and(|font| font.contains('\0'))
-        {
-            return Err(io::Error::other("config.terminal_font_invalid"));
-        }
-
+        let fonts = [
+            (
+                "body_font",
+                normalized_font("body_font", input.settings.body_font.as_deref())?,
+            ),
+            (
+                "code_font",
+                normalized_font("code_font", input.settings.code_font.as_deref())?,
+            ),
+            (
+                "terminal_font",
+                normalized_font("terminal_font", input.settings.terminal_font.as_deref())?,
+            ),
+        ];
         let mut normalized_profiles = Vec::with_capacity(profiles.len());
         let mut seen_ids = BTreeSet::new();
         for profile in profiles {
@@ -1175,12 +1198,13 @@ impl Store {
                 ViewMode::Editing => "editing",
             }),
         );
-        match terminal_font {
-            Some(font) => set_value(&mut document, "terminal_font", toml_edit::Value::from(font)),
-            None => {
-                document.remove("terminal_font");
+        for (key, font) in fonts {
+            if let Some(font) = font {
+                set_value(&mut document, key, toml_edit::Value::from(font));
+            } else {
+                document.remove(key);
             }
-        };
+        }
 
         if !normalized_profiles.is_empty() {
             if document.get("agent").is_none() {
