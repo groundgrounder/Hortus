@@ -55,8 +55,14 @@ final class SettingsModel {
     var configPath = ""
     var digest: String?
     var diagnostics: [String] = []
+    var bodyFontFamilies: [String] = []
     var fontFamilies: [String] = []
+    var localizedFontNames: [String: String] = [:]
     var fontsLoading = true
+    #if DEBUG
+    var inspectionBodyFontPopoverPresented = false
+    var inspectionCodeFontPopoverPresented = false
+    #endif
     var loading = true
     var saving = false
     var statusMessage: String?
@@ -81,9 +87,23 @@ final class SettingsModel {
         agentArgs.contains { $0.contains("{guide}") }
     }
 
+    var bodyFontAvailability: FontAvailability {
+        AppFonts.bodyFontAvailability(family: bodyFont)
+    }
+
+    var codeFontAvailability: FontAvailability {
+        AppFonts.monospacedFontAvailability(family: codeFont)
+    }
+
+    var terminalFontAvailability: FontAvailability {
+        AppFonts.monospacedFontAvailability(family: terminalFont)
+    }
+
     var terminalFontUnavailable: Bool {
-        guard let terminalFont, !terminalFont.isEmpty else { return false }
-        return TerminalFonts.installedFont(family: terminalFont, size: 15) == nil
+        switch terminalFontAvailability {
+        case .notInstalled, .notMonospaced: true
+        case .systemDefault, .installed: false
+        }
     }
 
     var canSave: Bool {
@@ -107,7 +127,7 @@ final class SettingsModel {
             statusIsError = false
             conflict = false
         } catch {
-            statusMessage = L10n.error(error)
+            statusMessage = L10n.macError(error)
             statusIsError = true
             return
         }
@@ -280,17 +300,19 @@ final class SettingsModel {
             applyGuide(state)
         } catch {
             guideText = ""
-            guideMessage = L10n.error(error)
+            guideMessage = L10n.macError(error)
             guideMessageIsError = true
         }
     }
 
     func loadFonts() async {
-        guard fontsLoading || fontFamilies.isEmpty else { return }
-        let families = await Task.detached(priority: .userInitiated) {
-            TerminalFonts.monospacedFamilies()
+        guard fontsLoading || fontFamilies.isEmpty || bodyFontFamilies.isEmpty else { return }
+        let scanned = await Task.detached(priority: .userInitiated) {
+            AppFonts.availableFamiliesWithLocalizedNames()
         }.value
-        fontFamilies = families
+        bodyFontFamilies = scanned.body
+        fontFamilies = scanned.monospaced
+        localizedFontNames = scanned.localizedNames
         fontsLoading = false
     }
 
@@ -341,9 +363,9 @@ final class SettingsModel {
         let input = EditableConfigInputInfo(
             fontSize: fontSize,
             defaultView: defaultView == "editing" ? "editing" : "reading",
-            bodyFont: bodyFont?.trimmingCharacters(in: .whitespaces).isEmpty == false ? bodyFont : nil,
-            codeFont: codeFont?.trimmingCharacters(in: .whitespaces).isEmpty == false ? codeFont : nil,
-            terminalFont: terminalFont?.trimmingCharacters(in: .whitespaces).isEmpty == false ? terminalFont : nil,
+            bodyFont: Self.normalizedFontInput(bodyFont),
+            codeFont: Self.normalizedFontInput(codeFont),
+            terminalFont: Self.normalizedFontInput(terminalFont),
             agentCommand: agentCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : agentCommand,
             agentArgs: agentArgs
         )
@@ -364,6 +386,8 @@ final class SettingsModel {
             apply(info)
             application.applySettings(fontSize: info.fontSize,
                                       defaultView: info.defaultView,
+                                      bodyFont: info.bodyFont,
+                                      codeFont: info.codeFont,
                                       terminalFont: info.terminalFont)
             application.applyAgentProfiles(info.agentProfiles, defaultProfile: info.agentDefaultProfile)
             statusMessage = L10n.string("Settings saved")
@@ -373,10 +397,10 @@ final class SettingsModel {
         } catch {
             if Self.kind(of: error) == "config.externally_modified" {
                 conflict = true
-                statusMessage = L10n.errorKey("config.externally_modified")
+                statusMessage = L10n.macErrorKey("config.externally_modified")
                 statusIsError = true
             } else {
-                statusMessage = L10n.error(error)
+                statusMessage = L10n.macError(error)
                 statusIsError = true
             }
         }
@@ -393,7 +417,7 @@ final class SettingsModel {
             guideMessage = L10n.string("Guide saved")
             guideMessageIsError = false
         } catch {
-            guideMessage = L10n.error(error)
+            guideMessage = L10n.macError(error)
             guideMessageIsError = true
         }
     }
@@ -406,7 +430,7 @@ final class SettingsModel {
             guideMessage = L10n.string("Built-in guide restored")
             guideMessageIsError = false
         } catch {
-            guideMessage = L10n.error(error)
+            guideMessage = L10n.macError(error)
             guideMessageIsError = true
         }
     }
@@ -461,6 +485,12 @@ final class SettingsModel {
     func openConfigFile() {
         guard !configPath.isEmpty else { return }
         NSWorkspace.shared.open(URL(fileURLWithPath: configPath))
+    }
+
+    private static func normalizedFontInput(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private static func kind(of error: Error) -> String? {

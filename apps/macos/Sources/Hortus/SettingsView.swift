@@ -78,6 +78,26 @@ struct SettingsView: View {
 private struct GeneralSettingsView: View {
     @Bindable var model: SettingsModel
 
+    private var previewSize: CGFloat {
+        CGFloat(min(max(model.fontSize.isFinite ? model.fontSize : 15, 12), 18))
+    }
+
+    private var bodyPopoverBinding: Binding<Bool>? {
+        #if DEBUG
+        $model.inspectionBodyFontPopoverPresented
+        #else
+        nil
+        #endif
+    }
+
+    private var codePopoverBinding: Binding<Bool>? {
+        #if DEBUG
+        $model.inspectionCodeFontPopoverPresented
+        #else
+        nil
+        #endif
+    }
+
     var body: some View {
         Form {
             Section(L10n.string("Text")) {
@@ -105,6 +125,59 @@ private struct GeneralSettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .accessibilityLabel(L10n.string("Default view"))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    FontFamilyPicker(
+                        label: L10n.string("Body font"),
+                        selection: $model.bodyFont,
+                        families: model.bodyFontFamilies,
+                        localizedNames: model.localizedFontNames,
+                        defaultLabel: L10n.string("System Default (SF Pro)"),
+                        availability: model.bodyFontAvailability,
+                        loading: model.fontsLoading,
+                        accessibilityIdentifier: "settings-body-font-picker",
+                        externalPresented: bodyPopoverBinding
+                    )
+                    FontSamplePreview(
+                        text: L10n.string("The quick brown fox jumps over the lazy dog 0123456789"),
+                        font: AppFonts.bodySwiftUIFont(family: model.bodyFont, size: previewSize)
+                    )
+                    if model.bodyFontAvailability == .notInstalled {
+                        Label(L10n.string("This font is not installed; body text falls back to SF Pro."),
+                              systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    FontFamilyPicker(
+                        label: L10n.string("Code font"),
+                        selection: $model.codeFont,
+                        families: model.fontFamilies,
+                        localizedNames: model.localizedFontNames,
+                        defaultLabel: L10n.string("System Default (SF Mono)"),
+                        availability: model.codeFontAvailability,
+                        loading: model.fontsLoading,
+                        accessibilityIdentifier: "settings-code-font-picker",
+                        externalPresented: codePopoverBinding
+                    )
+                    FontSamplePreview(
+                        text: L10n.string("let count = 0123456789; // il1I O0 {} [] =>"),
+                        font: AppFonts.codeSwiftUIFont(family: model.codeFont, size: max(12, previewSize - 1))
+                    )
+                    if model.codeFontAvailability == .notInstalled {
+                        Label(L10n.string("This font is not installed; code falls back to SF Mono."),
+                              systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                    } else if model.codeFontAvailability == .notMonospaced {
+                        Label(L10n.string("This font is not monospaced; code falls back to SF Mono."),
+                              systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -113,6 +186,10 @@ private struct GeneralSettingsView: View {
 
 private struct TerminalSettingsView: View {
     @Bindable var model: SettingsModel
+
+    private var previewSize: CGFloat {
+        CGFloat(min(max(model.fontSize.isFinite ? model.fontSize : 15, 12), 18))
+    }
 
     var body: some View {
         Form {
@@ -123,20 +200,32 @@ private struct TerminalSettingsView: View {
                         Text(L10n.string("Reading installed fonts…")).foregroundStyle(.secondary)
                     }
                 }
-                Picker(L10n.string("Monospaced font"), selection: $model.terminalFont) {
-                    Text(L10n.string("System Default (SF Mono)")).tag(String?.none)
-                    ForEach(model.fontFamilies, id: \.self) { family in
-                        Text(family).tag(Optional(family))
+                VStack(alignment: .leading, spacing: 8) {
+                    FontFamilyPicker(
+                        label: L10n.string("Monospaced font"),
+                        selection: $model.terminalFont,
+                        families: model.fontFamilies,
+                        localizedNames: model.localizedFontNames,
+                        defaultLabel: L10n.string("System Default (SF Mono)"),
+                        availability: model.terminalFontAvailability,
+                        loading: model.fontsLoading,
+                        accessibilityIdentifier: "settings-terminal-font-picker"
+                    )
+                    FontSamplePreview(
+                        text: L10n.string("let count = 0123456789; // il1I O0 {} [] =>"),
+                        font: AppFonts.codeSwiftUIFont(family: model.terminalFont, size: max(12, previewSize - 1))
+                    )
+                    if model.terminalFontAvailability == .notInstalled {
+                        Label(L10n.string("This font is not installed; the terminal falls back to SF Mono."),
+                              systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                    } else if model.terminalFontAvailability == .notMonospaced {
+                        Label(L10n.string("This font is not monospaced; the terminal falls back to SF Mono."),
+                              systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
                     }
-                    if let current = model.terminalFont, !model.fontFamilies.contains(current) {
-                        Text(L10n.string("%@ (not installed)", current)).tag(Optional(current))
-                    }
-                }
-                .accessibilityLabel(L10n.string("Terminal Font"))
-                if model.terminalFontUnavailable {
-                    Label(L10n.string("This font is not installed; the terminal falls back to SF Mono."),
-                          systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
                 }
             }
         }
@@ -345,7 +434,7 @@ private struct AgentSettingsView: View {
     private func probeMessage(_ probe: AgentProbeInfo) -> String {
         guard let key = probe.error else { return L10n.string("Not available") }
         if key.contains("."), !key.contains(" ") {
-            return L10n.errorKey(key)
+            return L10n.macErrorKey(key)
         }
         return key
     }
@@ -428,7 +517,7 @@ private struct ConfigurationSettingsView: View {
             if !model.diagnostics.isEmpty {
                 Section(L10n.string("Diagnostics")) {
                     ForEach(model.diagnostics, id: \.self) { key in
-                        Label(L10n.errorKey(key), systemImage: "exclamationmark.triangle")
+                        Label(L10n.macErrorKey(key), systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
                     }
                 }

@@ -6928,6 +6928,230 @@
           }
         }
       }
+    },
+    "Body font": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Body font"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正文字体"
+          }
+        }
+      }
+    },
+    "Code font": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Code font"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代码字体"
+          }
+        }
+      }
+    },
+    "System Default (SF Pro)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System Default (SF Pro)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统默认（SF Pro）"
+          }
+        }
+      }
+    },
+    "%@ (not monospaced)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ (not monospaced)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（非等宽）"
+          }
+        }
+      }
+    },
+    "Search fonts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search fonts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索字体"
+          }
+        }
+      }
+    },
+    "No matching fonts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No matching fonts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无匹配字体"
+          }
+        }
+      }
+    },
+    "This font is not installed; body text falls back to SF Pro.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This font is not installed; body text falls back to SF Pro."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该字体未安装，正文回退到 SF Pro。"
+          }
+        }
+      }
+    },
+    "This font is not installed; code falls back to SF Mono.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This font is not installed; code falls back to SF Mono."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该字体未安装，代码回退到 SF Mono。"
+          }
+        }
+      }
+    },
+    "This font is not monospaced; code falls back to SF Mono.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This font is not monospaced; code falls back to SF Mono."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该字体非等宽，代码回退到 SF Mono。"
+          }
+        }
+      }
+    },
+    "This font is not monospaced; the terminal falls back to SF Mono.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This font is not monospaced; the terminal falls back to SF Mono."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该字体非等宽，终端回退到 SF Mono。"
+          }
+        }
+      }
+    },
+    "The body font name is invalid": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The body font name is invalid"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正文字体名称无效"
+          }
+        }
+      }
+    },
+    "The code font name is invalid": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The code font name is invalid"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代码字体名称无效"
+          }
+        }
+      }
+    },
+    "The quick brown fox jumps over the lazy dog 0123456789": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The quick brown fox jumps over the lazy dog 0123456789"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "春风拂过山谷，记下今日思绪。The quick brown fox 0123"
+          }
+        }
+      }
+    },
+    "let count = 0123456789; // il1I O0 {} [] =>": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "let count = 0123456789; // il1I O0 {} [] =>"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "let count = 0123456789; // il1I O0 {} [] 中文对齐"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

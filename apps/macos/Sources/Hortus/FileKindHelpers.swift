@@ -129,8 +129,8 @@ enum PlainTextStyling {
     }
 
     @MainActor
-    static func font(size: Double) -> NSFont {
-        NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    static func font(size: Double, codeFont: String? = nil) -> NSFont {
+        AppFonts.codeFont(family: codeFont, size: size, weight: .regular)
     }
 
     @MainActor
@@ -143,9 +143,9 @@ enum PlainTextStyling {
     }
 
     @MainActor
-    static func baseAttributes(fontSize: Double) -> [NSAttributedString.Key: Any] {
+    static func baseAttributes(fontSize: Double, codeFont: String? = nil) -> [NSAttributedString.Key: Any] {
         [
-            .font: font(size: fontSize),
+            .font: font(size: fontSize, codeFont: codeFont),
             .foregroundColor: CodeSyntaxPalette.dynamicBaseTextColor,
             .paragraphStyle: paragraphStyle(fontSize: fontSize),
         ]
@@ -172,6 +172,10 @@ extension L10n {
             return string("The selected item is not a file")
         case "document.unsupported_file":
             return string("This file format is not supported")
+        case "config.body_font_invalid":
+            return string("The body font name is invalid")
+        case "config.code_font_invalid":
+            return string("The code font name is invalid")
         default:
             return L10n.errorKey(key)
         }
