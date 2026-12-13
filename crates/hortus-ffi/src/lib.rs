@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex, RwLock};
 
 mod diagram;
 mod document;
+mod format;
 mod links;
 mod math;
 mod media;
 mod scene;
 pub use diagram::*;
 pub use document::*;
+pub use format::*;
 pub use links::*;
 pub use math::*;
 pub use scene::*;
