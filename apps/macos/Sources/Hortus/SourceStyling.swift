@@ -23,8 +23,13 @@ enum MacTypography {
         }
     }
 
-    /// 标题原生系统字体（保持系统无衬线字体与浅/深配色，不改 apps/apple）。
-    static func headingFont(for mask: UInt32, fontSize: Double) -> NSFont? {
+    /// 标题字体（统一经由 AppFonts 解析，保持浅/深配色，不改 apps/apple）。
+    static func headingFont(
+        for mask: UInt32,
+        fontSize: Double,
+        bodyFont: String? = nil,
+        codeFont: String? = nil
+    ) -> NSFont? {
         let styleMask = SourceStyleMask(rawValue: mask)
         let heading = styleMask.headingLevel
         guard heading > 0 else { return nil }
@@ -38,13 +43,10 @@ enum MacTypography {
         } else {
             weight = .semibold
         }
-        var font = code
-            ? NSFont.monospacedSystemFont(ofSize: size, weight: weight)
-            : NSFont.systemFont(ofSize: size, weight: weight)
-        if styleMask.contains(.emphasis) {
-            font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
-        }
-        return font
+        let italic = styleMask.contains(.emphasis)
+        return code
+            ? AppFonts.codeFont(family: codeFont, size: size, weight: weight, italic: italic)
+            : AppFonts.bodyFont(family: bodyFont, size: size, weight: weight, italic: italic)
     }
 
     /// 正文与列表行距：按字号自适应，15 pt 时 7 pt（约 1.55–1.6× 视觉行高）。
@@ -98,20 +100,21 @@ enum MacTypography {
         (8 * fontSize / 15).rounded()
     }
 
-    static func propertiesLineHeight(fontSize: Double) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: fontSize)
+    static func propertiesLineHeight(fontSize: Double, bodyFont: String? = nil) -> CGFloat {
+        let font = AppFonts.bodyFont(family: bodyFont, size: fontSize)
         return ceil(font.ascender - font.descender + font.leading) + codeBlockPadding(fontSize: fontSize)
     }
 
     static func calloutTitleAttributes(
         fontSize: Double,
+        bodyFont: String? = nil,
         kind: CalloutKind = .note,
         dark: Bool = false,
         increasedContrast: Bool = false
     ) -> [NSAttributedString.Key: Any] {
         _ = (dark, increasedContrast)
         return [
-            .font: NSFont.systemFont(ofSize: fontSize, weight: .semibold),
+            .font: AppFonts.bodyFont(family: bodyFont, size: fontSize, weight: .semibold),
             .foregroundColor: CalloutTheme.dynamicTitleColor(for: kind),
             .calloutTitleKind: kind.rawValue,
         ]
@@ -499,7 +502,8 @@ enum MacTypography {
 
         if contentLength == 0 {
             let updated = NSMutableAttributedString(attributedString: source)
-            updated.addAttributes([.font: NSFont.systemFont(ofSize: fontSize), .paragraphStyle: NSParagraphStyle.default],
+            let emptyFont = AppFonts.bodyFont(family: styling.bodyFontFamily, size: fontSize)
+            updated.addAttributes([.font: emptyFont, .paragraphStyle: NSParagraphStyle.default],
                                   range: NSRange(location: 0, length: updated.length))
             return updated
         }
@@ -524,7 +528,8 @@ enum MacTypography {
             let rawLine = documentText.substring(with: range)
             if MacTextUtilities.isEmptyQuoteLine(rawLine) {
                 let updated = NSMutableAttributedString(attributedString: source)
-                updated.addAttributes([.font: NSFont.systemFont(ofSize: fontSize), .paragraphStyle: NSParagraphStyle.default],
+                let emptyFont = AppFonts.bodyFont(family: styling.bodyFontFamily, size: fontSize)
+                updated.addAttributes([.font: emptyFont, .paragraphStyle: NSParagraphStyle.default],
                                       range: NSRange(location: 0, length: updated.length))
                 return updated
             }
@@ -946,6 +951,8 @@ final class SourceStyling {
     private let syntaxCache = CodeSyntaxCache()
     private var attributes: [UInt32: [NSAttributedString.Key: Any]] = [:]
     private var fontSize = 0.0
+    private(set) var bodyFontFamily: String?
+    private(set) var codeFontFamily: String?
     private var dark = false
     private var contrast = false
     private(set) var isReading = false
@@ -979,6 +986,7 @@ final class SourceStyling {
         plainTextCachedPath = nil; plainTextCachedText = nil
         plainTextSpans = []; plainTextDegraded = false; plainTextDirtyRange = nil
         runs = []; codeBlocks = []; calloutBlocks = []; syntaxCache.clear()
+        attributes = [:]; bodyFontFamily = nil; codeFontFamily = nil
         revision = .max; force = true; requiresFullInvalidation = true; again = false; pending = false
         openedAt = ProcessInfo.processInfo.systemUptime
         openMilliseconds = 0
@@ -1011,7 +1019,7 @@ final class SourceStyling {
         let result = NSMutableAttributedString(attributedString: source)
         let marked = view.compositionActive ? view.markedRange() : NSRange(location: NSNotFound, length: 0)
         if view.compositionActive && marked.location == NSNotFound { return result }
-        let base = PlainTextStyling.baseAttributes(fontSize: view.bodyFontSize)
+        let base = PlainTextStyling.baseAttributes(fontSize: view.bodyFontSize, codeFont: codeFontFamily ?? view.codeFontFamily)
         func applyBase(_ target: NSRange) {
             let blocked = marked.location == NSNotFound ? NSRange(location: 0, length: 0) : NSIntersectionRange(marked, target)
             if blocked.length == 0 {
@@ -1279,12 +1287,29 @@ final class SourceStyling {
         result.sort { $0.bodyRange.location < $1.bodyRange.location }
         codeBlocks = result
     }
-    func schedule(view: DiagramTextView, document: NoteDocument?, size: Double, force: Bool = false) {
+    func schedule(
+        view: DiagramTextView,
+        document: NoteDocument?,
+        size: Double,
+        bodyFont: String? = nil,
+        codeFont: String? = nil,
+        force: Bool = false
+    ) {
         guard let document, !view.compositionActive else { return }
         let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let contrast = view.increasedContrast
-        if fontSize != size || self.dark != dark || self.contrast != contrast || isReading != view.isReading {
-            fontSize = size; self.dark = dark; self.contrast = contrast; isReading = view.isReading; attributes = [:]; self.force = true
+        let resolvedBody = bodyFont ?? view.bodyFontFamily
+        let resolvedCode = codeFont ?? view.codeFontFamily
+        if fontSize != size || bodyFontFamily != resolvedBody || codeFontFamily != resolvedCode
+            || self.dark != dark || self.contrast != contrast || isReading != view.isReading {
+            fontSize = size
+            bodyFontFamily = resolvedBody
+            codeFontFamily = resolvedCode
+            self.dark = dark
+            self.contrast = contrast
+            isReading = view.isReading
+            attributes = [:]
+            self.force = true
             requiresFullInvalidation = true
         }
         if force { requiresFullInvalidation = true }
@@ -1657,7 +1682,8 @@ final class SourceStyling {
         guard !view.compositionActive, let storage = view.textStorage else { return false }
         if view.isPlainTextDocument {
             let effectiveSize = fontSize > 0 ? fontSize : view.bodyFontSize
-            let base = PlainTextStyling.baseAttributes(fontSize: effectiveSize)
+            let effectiveCodeFont = codeFontFamily ?? view.codeFontFamily
+            let base = PlainTextStyling.baseAttributes(fontSize: effectiveSize, codeFont: effectiveCodeFont)
             view.sourceTypingAttributes = base
             view.defaultParagraphStyle = base[.paragraphStyle] as? NSParagraphStyle
             view.typingAttributes = base
@@ -1706,6 +1732,12 @@ final class SourceStyling {
                     storage.setAttributes(base, range: NSRange(location: 0, length: storage.length))
                 }
                 storage.edited(.editedAttributes, range: invalidationRange, changeInLength: 0)
+            }
+            if fullInvalidate {
+                view.reconfigureVisibleFragments()
+                if let diagramStorage = view.diagramStorage {
+                    view.textLayoutManager?.invalidateLayout(for: diagramStorage.documentRange)
+                }
             }
             appliedCharacters += invalidationRange.length
             applications += 1
@@ -1785,8 +1817,14 @@ final class SourceStyling {
             invalidationRange = NSUnionRange(invalidationRange, follow)
         }
         view.diagramStorage?.performEditingTransaction {
-            if initial { storage.setAttributes(base, range: NSRange(location: 0, length: storage.length)) }
+            if initial || fullInvalidate { storage.setAttributes(base, range: NSRange(location: 0, length: storage.length)) }
             storage.edited(.editedAttributes, range: invalidationRange, changeInLength: 0)
+        }
+        if fullInvalidate {
+            view.reconfigureVisibleFragments()
+            if let diagramStorage = view.diagramStorage {
+                view.textLayoutManager?.invalidateLayout(for: diagramStorage.documentRange)
+            }
         }
         appliedCharacters += targetRange.length; applications += 1
         view.needsLayout = true; view.needsDisplay = true
@@ -1880,7 +1918,7 @@ final class SourceStyling {
             let m = SourceStyleMask(rawValue: maskValue)
             if m.contains(.calloutTitle) && !view.sourceMode {
                 let kind = calloutDescriptor(at: location)?.kind ?? .note
-                attrs.merge(MacTypography.calloutTitleAttributes(fontSize: fontSize, kind: kind, dark: dark, increasedContrast: hc)) { _, title in title }
+                attrs.merge(MacTypography.calloutTitleAttributes(fontSize: fontSize, bodyFont: bodyFontFamily, kind: kind, dark: dark, increasedContrast: hc)) { _, title in title }
             }
             if useInlinePills && !m.containsAny([.codeBlock, .fencedCode, .marker]) {
                 var pillMask = InlinePillMask()
@@ -1998,21 +2036,52 @@ final class SourceStyling {
         }
         return result
     }
-    func installReading(_ next: [SourceStyleRun], size: Double) {
+    func installReading(
+        _ next: [SourceStyleRun],
+        size: Double,
+        bodyFont: String? = nil,
+        codeFont: String? = nil
+    ) {
         fontSize = size
+        bodyFontFamily = bodyFont
+        codeFontFamily = codeFont
         isReading = true
         attributes = [:]
+        requiresFullInvalidation = true
         runs = zip(next, next.dropFirst()).allSatisfy { pair in pair.0.start <= pair.1.start }
             ? next : next.sorted { $0.start < $1.start }
     }
     func style(_ mask: UInt32) -> [NSAttributedString.Key: Any] {
         if let cached = attributes[mask] { return cached }
         var result = SourceStylePalette.attributes(for: mask, fontSize: fontSize, contrast: contrast)
-        if SourceStyleMask(rawValue: mask).contains(.calloutTitle) {
-            result.merge(MacTypography.calloutTitleAttributes(fontSize: fontSize)) { _, title in title }
+        let styleMask = SourceStyleMask(rawValue: mask)
+        if styleMask.contains(.calloutTitle) {
+            result.merge(MacTypography.calloutTitleAttributes(fontSize: fontSize, bodyFont: bodyFontFamily)) { _, title in title }
         }
-        if let headingFont = MacTypography.headingFont(for: mask, fontSize: fontSize) {
-            result[.font] = headingFont
+        let heading = styleMask.headingLevel
+        let isCode = styleMask.containsAny(.code)
+        let isItalic = styleMask.contains(.emphasis)
+        let resolvedSize = heading > 0 ? fontSize * MacTypography.headingScale(level: heading) : fontSize
+        let weight: NSFont.Weight
+        if isCode {
+            weight = .regular
+        } else if heading > 0 {
+            weight = (heading <= 2 || styleMask.contains(.strong)) ? .bold : .semibold
+        } else if styleMask.contains(.calloutTitle) {
+            weight = .semibold
+        } else if styleMask.contains(.strong) {
+            weight = .bold
+        } else {
+            weight = .regular
+        }
+        let resolvedFont = isCode
+            ? AppFonts.codeFont(family: codeFontFamily, size: resolvedSize, weight: weight, italic: isItalic)
+            : AppFonts.bodyFont(family: bodyFontFamily, size: resolvedSize, weight: weight, italic: isItalic)
+        result[.font] = resolvedFont
+        if isItalic && !AppFonts.hasItalicTrait(resolvedFont) {
+            result[.obliqueness] = 0.12
+        } else {
+            result.removeValue(forKey: .obliqueness)
         }
         result[.paragraphStyle] = MacTypography.paragraphStyle(for: mask, fontSize: fontSize)
         attributes[mask] = result

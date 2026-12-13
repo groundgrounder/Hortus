@@ -46,6 +46,8 @@ final class ApplicationWorkspace {
     var ready = false
     private(set) var recoveredSessions = 0
     var fontSize = 15.0
+    var bodyFont: String?
+    var codeFont: String?
     var terminalFont: String?
     var defaultView = "reading"
     var agentProfiles: [AgentProfileInfo] = []
@@ -158,10 +160,23 @@ final class ApplicationWorkspace {
                 }
                 self.core = service
                 let values = try await Task.detached {
-                    (try service.layoutJson(), try service.sessionJson(), try service.fontSize(), try service.defaultView(), try service.terminalFont(), try? service.editableConfig())
+                    (
+                        try service.layoutJson(),
+                        try service.sessionJson(),
+                        try service.fontSize(),
+                        try service.defaultView(),
+                        try service.bodyFont(),
+                        try service.codeFont(),
+                        try service.terminalFont(),
+                        try? service.editableConfig()
+                    )
                 }.value
-                self.fontSize = values.2; self.defaultView = values.3; self.terminalFont = values.4
-                if let editable = values.5 {
+                self.fontSize = values.2
+                self.defaultView = values.3
+                self.bodyFont = values.4
+                self.codeFont = values.5
+                self.terminalFont = values.6
+                if let editable = values.7 {
                     self.agentProfiles = editable.agentProfiles
                     self.agentDefaultProfile = editable.agentDefaultProfile
                 }
@@ -545,16 +560,34 @@ final class ApplicationWorkspace {
     }
 
     /// 保存成功后只广播设置值；运行中的 shell/Agent 进程与会话保持原样。
-    func applySettings(fontSize: Double, defaultView: String, terminalFont: String?) {
+    func applySettings(fontSize: Double, defaultView: String, bodyFont: String?, codeFont: String?, terminalFont: String?) {
         self.fontSize = fontSize
         self.defaultView = defaultView
+        self.bodyFont = bodyFont
+        self.codeFont = codeFont
         self.terminalFont = terminalFont
         for record in records where !record.closing {
-            record.workspace.applySettings(fontSize: fontSize, defaultView: defaultView, terminalFont: terminalFont)
+            record.workspace.applySettings(
+                fontSize: fontSize,
+                defaultView: defaultView,
+                bodyFont: bodyFont,
+                codeFont: codeFont,
+                terminalFont: terminalFont
+            )
         }
         for standalone in standaloneRecords where !standalone.closing {
-            standalone.fontSize = fontSize
+            standalone.applySettings(fontSize: fontSize, bodyFont: bodyFont, codeFont: codeFont)
         }
+    }
+
+    func applySettings(fontSize: Double, defaultView: String, terminalFont: String?) {
+        applySettings(
+            fontSize: fontSize,
+            defaultView: defaultView,
+            bodyFont: bodyFont,
+            codeFont: codeFont,
+            terminalFont: terminalFont
+        )
     }
 
     func applyAgentProfiles(_ profiles: [AgentProfileInfo], defaultProfile: String?) {

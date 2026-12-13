@@ -15,6 +15,8 @@ struct EmbedRequest: Sendable {
         let sizeBitPattern: UInt64
         let dark: Bool
         let knowledgeVersion: Int
+        let bodyFont: String?
+        let codeFont: String?
     }
 
     let source: String
@@ -31,11 +33,14 @@ struct EmbedRequest: Sendable {
     let service: DiagramService
     let mathService: MathService
     var knowledgeVersion: Int = 0
+    var bodyFont: String? = nil
+    var codeFont: String? = nil
 
     var reuseKey: ReuseKey {
         ReuseKey(source: source, target: target, heading: heading, alias: alias, ancestors: ancestors,
                  depth: depth, vault: vault, widthBucket: Int((width * 2).rounded()),
-                 sizeBitPattern: size.bitPattern, dark: dark, knowledgeVersion: knowledgeVersion)
+                 sizeBitPattern: size.bitPattern, dark: dark, knowledgeVersion: knowledgeVersion,
+                 bodyFont: bodyFont, codeFont: codeFont)
     }
 
     var maxDepth: Int { 3 }
@@ -470,7 +475,7 @@ final class EmbeddedNoteView: NSView {
         text.autoresizingMask = [.width]
         text.minSize = NSSize(width: 0, height: 0)
         text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        text.font = AppFonts.codeFont(family: request.codeFont, size: 12, weight: .regular)
         text.textContainerInset = NSSize(width: 6, height: 4)
         if let container = text.textContainer {
             container.widthTracksTextView = true
@@ -622,6 +627,9 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
         super.init(frame: CGRect(x: 0, y: 0, width: width, height: 1))
         textView.isReading = true
         textView.isEmbedded = true
+        textView.bodyFontSize = request.size
+        textView.bodyFontFamily = request.bodyFont
+        textView.codeFontFamily = request.codeFont
         textView.embeddedTerminalSelection = { [weak self] in self?.terminalSelection() }
         textView.isEditable = false
         textView.isSelectable = true
@@ -695,7 +703,7 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
                 }
             }
         }
-        styling.installReading(runs, size: request.size)
+        styling.installReading(runs, size: request.size, bodyFont: request.bodyFont, codeFont: request.codeFont)
         textView.textStorage?.setAttributedString(NSAttributedString(string: display as String, attributes: styling.style(0)))
         textView.sourceUTF16Length = display.length
         textView.onOpenLink = { [weak self] _, target, heading in
@@ -773,6 +781,7 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
             return NoteMedia(range: range, prepared: item)
         }
         textView.installMedia(items, width: available, size: request.size, vault: request.vault,
+                              bodyFont: request.bodyFont, codeFont: request.codeFont,
                               refresh: { [weak self] in self?.reload() }) { [weak self] item, media in
             self?.installEmbedCard(item, media: media)
         }
@@ -800,7 +809,8 @@ final class EmbeddedReadingView: NSView, @preconcurrency NSTextLayoutManagerDele
                                   ancestors: ancestors, depth: request.depth + 1, handle: request.handle,
                                   vault: request.vault, width: textView.layoutContentWidth, size: request.size,
                                   dark: request.dark, service: request.service, mathService: request.mathService,
-                                  knowledgeVersion: request.knowledgeVersion)
+                                  knowledgeVersion: request.knowledgeVersion,
+                                  bodyFont: request.bodyFont, codeFont: request.codeFont)
         if let existing = media.existingEmbed(matching: nested.reuseKey) {
             existing.onOpen = { [weak self] target, heading in self?.onOpenLink?(target, heading) }
             existing.onOpenLink = { [weak self] target, heading in self?.onOpenLink?(target, heading) }

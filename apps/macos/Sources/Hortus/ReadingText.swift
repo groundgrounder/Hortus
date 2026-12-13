@@ -31,6 +31,8 @@ struct ReadingText: NSViewRepresentable {
     var openLink: ((String, String?) -> Void)? = nil
     var openResolvedLink: ((String, String?) -> Void)? = nil
     var showTag: ((String) -> Void)? = nil
+    var bodyFont: String? = nil
+    var codeFont: String? = nil
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = DiagramScrollView()
@@ -60,6 +62,8 @@ struct ReadingText: NSViewRepresentable {
             let dark: Bool
             let increasedContrast: Bool
             let size: Double
+            let bodyFont: String?
+            let codeFont: String?
             let scrollerStyle: Int
             let forcedGeneration: UInt64
             let knowledgeVersion: Int
@@ -110,6 +114,8 @@ struct ReadingText: NSViewRepresentable {
         private var dark = false
         private var increasedContrast = false
         private var size = 0.0
+        private var bodyFont: String?
+        private var codeFont: String?
         private var scrollerStyle: NSScroller.Style?
         private var source = ""
         private var knowledge: KnowledgeMarkupInfo?
@@ -151,6 +157,8 @@ struct ReadingText: NSViewRepresentable {
             view.representedSyntaxLanguageOverride = input.document.plainTextSyntaxLanguage
             view.isStandaloneDocument = input.document.isStandalone
             view.bodyFontSize = input.fontSize
+            view.bodyFontFamily = input.bodyFont
+            view.codeFontFamily = input.codeFont
             view.updateColumnInset()
             view.sourceStyling = styling; view.textLayoutManager?.delegate = self
             view.setAccessibilityLabel(L10n.string("Note, Reading"))
@@ -229,7 +237,8 @@ struct ReadingText: NSViewRepresentable {
             }
             installScrollObserver(for: view)
             if tokenChanged, view.window != nil, view.hasSettledContentWidth { refresh(force: true) }
-            else if (changed || model?.revision != input.document.revision || size != input.fontSize),
+            else if (changed || model?.revision != input.document.revision || size != input.fontSize
+                     || bodyFont != input.bodyFont || codeFont != input.codeFont),
                view.window != nil, view.hasSettledContentWidth { refresh() }
             else if indexChanged, view.window != nil, view.hasSettledContentWidth { scheduleDebouncedRefresh() }
         }
@@ -293,6 +302,7 @@ struct ReadingText: NSViewRepresentable {
                 input?.document.onStateChange = nil; input?.document.viewOwner = nil
             }
             input = nil; model = nil; ranges = []; readingCodeSourceRanges = []; omittedOffsets = [:]; propertiesLabelDeltas = []; fallbacks = []; rendered = []; source = ""
+            bodyFont = nil; codeFont = nil
             preparedMath = []; knowledge = nil
             pendingInitialSource = nil; pendingAnchor = nil
             pendingRevealSource = nil; pendingRevealViewportOffset = nil
@@ -312,7 +322,8 @@ struct ReadingText: NSViewRepresentable {
             let hasLinks = !isPlainText && (staleText || sourceText.contains("[["))
             let version = hasLinks ? input.knowledgeVersion : 0
             let key = RefreshKey(revision: input.document.revision, width: width, dark: dark, increasedContrast: contrast,
-                                 size: input.fontSize, scrollerStyle: view.formulaScrollerStyle.rawValue, forcedGeneration: forcedGeneration, knowledgeVersion: version)
+                                 size: input.fontSize, bodyFont: input.bodyFont, codeFont: input.codeFont,
+                                 scrollerStyle: view.formulaScrollerStyle.rawValue, forcedGeneration: forcedGeneration, knowledgeVersion: version)
             if let inFlightKey {
                 guard key != inFlightKey, !refreshQueued else { return }
                 refreshQueued = true
@@ -327,7 +338,9 @@ struct ReadingText: NSViewRepresentable {
             pending = true; view.diagramPending = true
             let began = ProcessInfo.processInfo.systemUptime
             if firstRefreshStartedAt == 0 { firstRefreshStartedAt = began }
-            let themeChanged = self.dark != dark || self.increasedContrast != contrast || size != input.fontSize || scrollerStyle != view.formulaScrollerStyle
+            let themeChanged = self.dark != dark || self.increasedContrast != contrast
+                || size != input.fontSize || bodyFont != input.bodyFont || codeFont != input.codeFont
+                || scrollerStyle != view.formulaScrollerStyle
             let oldRendered = rendered
             let oldMath = size == input.fontSize ? preparedMath : []
             let oldTableMath = size == input.fontSize ? view.mediaBlocks.flatMap { $0.prepared.math.flatMap { $0 } } : []
@@ -454,7 +467,8 @@ struct ReadingText: NSViewRepresentable {
             }
             // 阅读模型的 text 是显示文本；源码、任务与知识偏移必须用同一修订的快照原文。
             let live = result.snapshot?.text ?? input.document.text
-            self.width = width; self.dark = dark; self.increasedContrast = view.increasedContrast; size = input.fontSize; source = live
+            self.width = width; self.dark = dark; self.increasedContrast = view.increasedContrast
+            size = input.fontSize; bodyFont = input.bodyFont; codeFont = input.codeFont; source = live
             input.document.adoptReadingText(live, revision: result.model.revision)
             scrollerStyle = view.formulaScrollerStyle
             let installStart = ProcessInfo.processInfo.systemUptime
@@ -475,6 +489,7 @@ struct ReadingText: NSViewRepresentable {
             }
             view.installMedia(items, width: width, size: input.fontSize, vault: input.vault,
                               knowledge: knowledge, knowledgeVersion: installedKnowledgeVersion,
+                              bodyFont: input.bodyFont, codeFont: input.codeFont,
                               onOpenLink: { [weak self] target, heading in self?.input?.openLink?(target, heading) },
                               onShowTag: { [weak self] tag in self?.input?.showTag?(tag) },
                               refresh: { [weak self] in self?.refresh(force: true) })
@@ -494,7 +509,8 @@ struct ReadingText: NSViewRepresentable {
                                            alias: link.alias, ancestors: [input.path], depth: 0,
                                            handle: handle, vault: input.vault, width: width, size: input.fontSize,
                                            dark: dark, service: input.service, mathService: input.mathService,
-                                           knowledgeVersion: installedKnowledgeVersion)
+                                           knowledgeVersion: installedKnowledgeVersion,
+                                           bodyFont: input.bodyFont, codeFont: input.codeFont)
                 media.installEmbed(request,
                     open: { [weak self] path, heading in self?.input?.openResolvedLink?(path, heading) },
                     showTag: { [weak self] tag in self?.input?.showTag?(tag) })
@@ -851,7 +867,7 @@ struct ReadingText: NSViewRepresentable {
                     suffix += 1
                 }
             }
-            styling.installReading(runs, size: input.fontSize)
+            styling.installReading(runs, size: input.fontSize, bodyFont: input.bodyFont, codeFont: input.codeFont)
             let readingCallouts: [CalloutBlockDescriptor] = {
                 guard !calloutTitleKinds.isEmpty else { return [] }
                 let dispNS = displayedText as NSString
@@ -1051,12 +1067,18 @@ struct ReadingText: NSViewRepresentable {
                 let replacementEnd = suffix > 0 ? nextRanges[nextRanges.count - suffix].location : textLength
                 let replacementText = (displayedText as NSString).substring(with: NSRange(location: replacementStart, length: replacementEnd - replacementStart))
                 let baseAttrs = isPlainTextDocument
-                    ? PlainTextStyling.baseAttributes(fontSize: input.fontSize)
+                    ? PlainTextStyling.baseAttributes(fontSize: input.fontSize, codeFont: input.codeFont)
                     : styling.style(0)
                 let replacement = NSMutableAttributedString(string: replacementText, attributes: baseAttrs)
                 // 存储只含显示文字；段落被原生视口请求时才附加同一套语义样式。
                 changedCharacters = replacement.length
                 view.diagramStorage?.performEditingTransaction { storage.replaceCharacters(in: NSRange(location: start, length: end - start), with: replacement) }
+                if themeChanged {
+                    view.reconfigureVisibleFragments()
+                    if let diagramStorage = view.diagramStorage {
+                        view.textLayoutManager?.invalidateLayout(for: diagramStorage.documentRange)
+                    }
+                }
             }
             view.invalidateInlineMath()
             phaseMilliseconds["swift_assembly_ms"] = assemblyMilliseconds

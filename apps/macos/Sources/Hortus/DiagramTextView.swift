@@ -81,6 +81,8 @@ struct NoteText: NSViewRepresentable {
     var openResolvedLink: ((String, String?) -> Void)? = nil
     var showTag: ((String) -> Void)? = nil
     var mathService: MathService = .shared
+    var bodyFont: String? = nil
+    var codeFont: String? = nil
     func makeCoordinator() -> Host { Host() }
     func makeNSView(context: Context) -> NSView {
         let container = NSView()
@@ -186,6 +188,8 @@ struct NoteText: NSViewRepresentable {
         private var lastDark = false
         private var lastIncreasedContrast = false
         private var lastFontSize = 0.0
+        private var lastBodyFont: String?
+        private var lastCodeFont: String?
         private var lastScrollerStyle: NSScroller.Style?
         private var suppress = false
         private var loading = false
@@ -256,7 +260,7 @@ struct NoteText: NSViewRepresentable {
             view?.clearAttachedContent()
             view?.editingCoordinator = nil
             input = nil; blocks = []; preparedMath = []
-            lastWidth = 0; lastFontSize = 0; lastIncreasedContrast = false
+            lastWidth = 0; lastFontSize = 0; lastBodyFont = nil; lastCodeFont = nil; lastIncreasedContrast = false
         }
 
         func update(_ input: NoteText) {
@@ -264,6 +268,9 @@ struct NoteText: NSViewRepresentable {
             let changed = self.input?.vault != input.vault
                 || self.input?.document !== input.document || (input.document == nil && self.input?.text != input.text)
             let tokenChanged = self.input?.refreshToken != input.refreshToken
+            let fontChanged = self.input?.fontSize != input.fontSize
+                || self.input?.bodyFont != input.bodyFont
+                || self.input?.codeFont != input.codeFont
             if changed {
                 view?.linkCompletion.close()
                 view?.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false)
@@ -290,15 +297,20 @@ struct NoteText: NSViewRepresentable {
             }
             if pathChanged && !changed { view.updateTypographyProjection(invalidate: true) }
             view.bodyFontSize = input.fontSize
+            view.bodyFontFamily = input.bodyFont
+            view.codeFontFamily = input.codeFont
             view.updateColumnInset()
             installScrollObserver(for: view)
             view.sourceStyling = styling
             view.representedDocument = input.document.map(ObjectIdentifier.init)
             view.delegate = self; view.textStorage?.delegate = self; view.textLayoutManager?.delegate = self
-            if changed {
+            if changed || fontChanged {
                 view.font = view.isPlainTextDocument
-                    ? PlainTextStyling.font(size: input.fontSize)
-                    : .systemFont(ofSize: input.fontSize)
+                    ? PlainTextStyling.font(size: input.fontSize, codeFont: input.codeFont)
+                    : AppFonts.bodyFont(family: input.bodyFont, size: input.fontSize)
+            }
+            if !changed && fontChanged && view.tableEditor.isActive {
+                view.tableEditor.refreshActiveCellStyle()
             }
             view.isEditable = input.document != nil && input.document?.readOnlyReason == nil && input.document?.issue != .recovery
                 && input.document?.knowledgeRenameLocked == false && !input.knowledgeLocked && !loading
@@ -375,7 +387,7 @@ struct NoteText: NSViewRepresentable {
                 styling.reset()
                 cancelPendingInitialAnchor()
                 generation += 1; task?.cancel(); blocks = []; preparedMath = []
-                lastWidth = 0; lastFontSize = 0; lastIncreasedContrast = false
+                lastWidth = 0; lastFontSize = 0; lastBodyFont = nil; lastCodeFont = nil; lastIncreasedContrast = false
                 suppressSelection = true; view.clearAttachedContent(); view.install([]); suppressSelection = false
                 syncPreparedDiagrams()
                 if let document = input.document {
@@ -401,9 +413,9 @@ struct NoteText: NSViewRepresentable {
                     }
                 } else { reload(input.text, preserve: false) }
             } else {
-                // 仅路径变化：保持正文、撤销栈、选区与滚动位置，只刷新依赖路径的解析结果。
-                scheduleStyles(force: pathChanged)
-                if pathChanged || tokenChanged { schedule(force: true) } else { schedule() }
+                // 仅路径或字体变化：保持正文、撤销栈、选区与滚动位置，刷新受影响样式与媒体缓存。
+                scheduleStyles(force: pathChanged || fontChanged)
+                if pathChanged || tokenChanged || fontChanged { schedule(force: true) } else { schedule() }
             }
         }
         private func reload(_ text: String, preserve: Bool) {
@@ -793,7 +805,14 @@ struct NoteText: NSViewRepresentable {
 
         func scheduleStyles(force: Bool = false) {
             guard !loading, let view, let input else { return }
-            styling.schedule(view: view, document: document, size: input.fontSize, force: force)
+            styling.schedule(
+                view: view,
+                document: document,
+                size: input.fontSize,
+                bodyFont: input.bodyFont,
+                codeFont: input.codeFont,
+                force: force
+            )
             updateUnresolvedLinks(input, in: view)
         }
 
@@ -849,7 +868,8 @@ struct NoteText: NSViewRepresentable {
                                            alias: link.alias, ancestors: [input.path], depth: 0,
                                            handle: handle, vault: input.vault, width: view.layoutContentWidth,
                                            size: input.fontSize, dark: dark, service: input.service,
-                                           mathService: input.mathService, knowledgeVersion: input.knowledgeVersion)
+                                           mathService: input.mathService, knowledgeVersion: input.knowledgeVersion,
+                                           bodyFont: input.bodyFont, codeFont: input.codeFont)
                 media.installEmbed(request,
                     open: { [weak self] path, heading in self?.input?.openResolvedLink?(path, heading) },
                     showTag: { [weak self] tag in self?.input?.showTag?(tag) })
@@ -1103,9 +1123,12 @@ struct NoteText: NSViewRepresentable {
             let dark = view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             let contrast = view.increasedContrast
             let fontSize = input.fontSize
+            let bodyFont = input.bodyFont
+            let codeFont = input.codeFont
             let scrollerStyle = view.formulaScrollerStyle
             guard force || abs(width - lastWidth) > 0.25 || dark != lastDark || contrast != lastIncreasedContrast
-                || fontSize != lastFontSize || scrollerStyle != lastScrollerStyle else { return }
+                || fontSize != lastFontSize || bodyFont != lastBodyFont || codeFont != lastCodeFont
+                || scrollerStyle != lastScrollerStyle else { return }
             let themeOrContrastChanged = dark != lastDark || contrast != lastIncreasedContrast
             let oldEditingMath = lastFontSize == fontSize ? preparedMath : []
             let oldTableMath = lastFontSize == fontSize ? view.mediaBlocks.flatMap { $0.prepared.math.flatMap { $0 } } : []
@@ -1113,7 +1136,7 @@ struct NoteText: NSViewRepresentable {
             DiagramInspection.recordScrollStability(event: "editing_refresh", view: view,
                                                      details: ["content_width": width])
             lastWidth = width; lastDark = dark; lastIncreasedContrast = contrast
-            lastFontSize = fontSize; lastScrollerStyle = scrollerStyle
+            lastFontSize = fontSize; lastBodyFont = bodyFont; lastCodeFont = codeFont; lastScrollerStyle = scrollerStyle
             generation += 1; let token = generation
             task?.cancel(); view.layoutCancellationCount += 1; view.diagramPending = true
             DiagramInspection.recordScrollStability(event: "editing_cancel", view: view)
@@ -1212,7 +1235,9 @@ struct NoteText: NSViewRepresentable {
                         syncPreparedDiagrams()
                         view.applySourceHighlight(caret: view.selectedRange().location)
                         view.installMedia(mediaItems,
-                            width: width, size: fontSize, vault: input.vault, refresh: { [weak self] in self?.schedule(force: true) })
+                            width: width, size: fontSize, vault: input.vault,
+                            bodyFont: input.bodyFont, codeFont: input.codeFont,
+                            refresh: { [weak self] in self?.schedule(force: true) })
                         installEditingEmbeds(in: view)
                         // 初次打开保持图投影；用户后续移动选择才展开。
                         if debounce { selectionChanged() }
@@ -1296,6 +1321,8 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     var quoteTail = true
     var isDark = false
     var bodyFontSize: Double = 15
+    var bodyFontFamily: String?
+    var codeFontFamily: String?
     var calloutCardStyle = false
     var calloutKind: CalloutKind = .note
     var calloutShowsIcon = false
@@ -1443,7 +1470,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
                 }
                 guard endX > startX + 0.5 else { return }
                 let font = (attr.attribute(.font, at: trimStart, effectiveRange: nil) as? NSFont)
-                    ?? NSFont.systemFont(ofSize: bodyFontSize)
+                    ?? AppFonts.bodyFont(family: bodyFontFamily, size: bodyFontSize)
                 let glyphTop = baselineY - font.ascender
                 let glyphHeight = max(1, font.ascender - font.descender)
                 for kind in drawOrder where pillMask.contains(kind) {
@@ -1487,7 +1514,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
                     endX = lineFragment.typographicBounds.width
                 }
                 let font = (attr.attribute(.font, at: runRange.location, effectiveRange: nil) as? NSFont)
-                    ?? NSFont.systemFont(ofSize: bodyFontSize)
+                    ?? AppFonts.bodyFont(family: bodyFontFamily, size: bodyFontSize)
                 let boxSize = TaskCheckboxTheme.boxSize(fontSize: Double(font.pointSize))
                 let glyphWidth = max(0, endX - startX)
                 let boxX = origin.x + lineFragment.typographicBounds.minX
@@ -1692,7 +1719,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
                 .applying(NSImage.SymbolConfiguration(paletteColors: [palette.title]))
             if let symbol = NSImage(systemSymbolName: calloutKind.symbolName, accessibilityDescription: nil)?
                 .withSymbolConfiguration(config) {
-                let titleFont = NSFont.systemFont(ofSize: bodyFontSize, weight: .semibold)
+                let titleFont = AppFonts.bodyFont(family: bodyFontFamily, size: bodyFontSize, weight: .semibold)
                 let baselineY = point.y + firstLine.typographicBounds.minY + firstLine.glyphOrigin.y
                 let capCenterY = baselineY - titleFont.capHeight * 0.5
                 let box = CGRect(
@@ -1787,10 +1814,10 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         guard stripRect.width > 12, stripRect.height > 4 else { return }
 
         let propSize = max(11, floor(bodyFontSize * 0.85 * 2) / 2)
-        let labelFont = NSFont.systemFont(ofSize: max(10.5, propSize - 0.5), weight: .medium)
-        let keyFont = NSFont.systemFont(ofSize: propSize, weight: .regular)
-        let valueFont = NSFont.systemFont(ofSize: propSize, weight: .regular)
-        let pillFont = NSFont.systemFont(ofSize: max(10.5, propSize - 0.5), weight: .medium)
+        let labelFont = AppFonts.bodyFont(family: bodyFontFamily, size: max(10.5, propSize - 0.5), weight: .medium)
+        let keyFont = AppFonts.bodyFont(family: bodyFontFamily, size: propSize, weight: .regular)
+        let valueFont = AppFonts.bodyFont(family: bodyFontFamily, size: propSize, weight: .regular)
+        let pillFont = AppFonts.bodyFont(family: bodyFontFamily, size: max(10.5, propSize - 0.5), weight: .medium)
 
         let labelColor = enhancedContrast ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor
         let keyColor = enhancedContrast
@@ -2008,7 +2035,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
 
             if let label = codeBlockLanguage, !label.isEmpty {
                 let fontSize = max(10, floor(codeBlockHeaderHeight * 0.42))
-                let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .medium)
+                let font = AppFonts.codeFont(family: codeFontFamily, size: fontSize, weight: .medium)
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: font,
                     .foregroundColor: NSColor.secondaryLabelColor,
@@ -2371,6 +2398,8 @@ final class DiagramTextView: NSTextView {
             : enclosingScrollView?.scrollerStyle ?? NSScroller.preferredScrollerStyle
     }
     var bodyFontSize: Double = 15
+    var bodyFontFamily: String?
+    var codeFontFamily: String?
 
     func updateColumnInset(availableWidth: CGFloat? = nil) {
         guard !isEmbedded else { return }
@@ -3437,6 +3466,8 @@ final class DiagramTextView: NSTextView {
         fragment.propertiesSummary = nil
         fragment.isDark = dark
         fragment.bodyFontSize = bodyFontSize
+        fragment.bodyFontFamily = bodyFontFamily
+        fragment.codeFontFamily = codeFontFamily
         fragment.calloutCardStyle = false
         fragment.calloutKind = .note
         fragment.calloutShowsIcon = false
@@ -3456,9 +3487,10 @@ final class DiagramTextView: NSTextView {
         fragment.quoteTail = true
         fragment.noticeWidth = layoutContentWidth
         fragment.enhancedContrast = increasedContrast
-        let bodyFont = sourceTypingAttributes?[.font] as? NSFont ?? font ?? NSFont.systemFont(ofSize: 15)
-        fragment.extraLineHeight = ceil(bodyFont.ascender - bodyFont.descender + bodyFont.leading)
-            + MacTypography.bodyLineSpacing(fontSize: Double(bodyFont.pointSize))
+        let resolvedBodyFont = AppFonts.bodyFont(family: bodyFontFamily, size: bodyFontSize)
+        let lineFont = sourceTypingAttributes?[.font] as? NSFont ?? font ?? resolvedBodyFont
+        fragment.extraLineHeight = ceil(lineFont.ascender - lineFont.descender + lineFont.leading)
+            + MacTypography.bodyLineSpacing(fontSize: Double(lineFont.pointSize))
         fragment.sourceMask = 0
         fragment.headingLevel = 0
         fragment.quoteTextIndent = MacTypography.quoteIndent(fontSize: bodyFontSize)
@@ -3477,9 +3509,9 @@ final class DiagramTextView: NSTextView {
                 let paragraph = NSMutableParagraphStyle()
                 paragraph.lineBreakMode = .byTruncatingTail
                 fragment.propertiesLine = NSAttributedString(string: properties,
-                    attributes: [.font: bodyFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: paragraph])
+                    attributes: [.font: resolvedBodyFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: paragraph])
                 fragment.propertiesSummary = FrontmatterSummary.parse(properties)
-                fragment.replacement = CGSize(width: layoutContentWidth, height: MacTypography.propertiesLineHeight(fontSize: bodyFontSize))
+                fragment.replacement = CGSize(width: layoutContentWidth, height: MacTypography.propertiesLineHeight(fontSize: bodyFontSize, bodyFont: bodyFontFamily))
                 return
             }
         }
@@ -3641,12 +3673,12 @@ final class DiagramTextView: NSTextView {
                     let prefix = (storage.string as NSString).substring(with: NSRange(location: offset, length: math.item.range.location - offset))
                     if !prefix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         fragment.replacementPrefix = NSAttributedString(string: prefix,
-                            attributes: [.font: bodyFont, .foregroundColor: NSColor.labelColor])
+                            attributes: [.font: resolvedBodyFont, .foregroundColor: NSColor.labelColor])
                     }
                 }
             } else if let block = collapsedEditingMathBlock(at: offset), let prefix = block.visiblePrefix {
                 fragment.replacementPrefix = NSAttributedString(string: prefix,
-                    attributes: [.font: bodyFont, .foregroundColor: NSColor.labelColor])
+                    attributes: [.font: resolvedBodyFont, .foregroundColor: NSColor.labelColor])
             }
             return
         }
@@ -3693,6 +3725,15 @@ final class DiagramTextView: NSTextView {
             if abs(frame.height - height) <= 0.5 { onDocumentHeightChange?() }
         }
     }
+    func reconfigureVisibleFragments() {
+        guard let manager = textLayoutManager, let content = manager.textContentManager else { return }
+        enumerateVisibleFragments { fragment in
+            if let fragment = fragment as? NoteLayoutFragment {
+                self.configure(fragment, at: content.offset(from: content.documentRange.location, to: fragment.rangeInElement.location))
+            }
+        }
+    }
+
     private func enumerateVisibleFragments(_ body: (NSTextLayoutFragment) -> Void) {
         guard let manager = textLayoutManager, let content = manager.textContentManager else { return }
         let viewport = manager.textViewportLayoutController.viewportRange

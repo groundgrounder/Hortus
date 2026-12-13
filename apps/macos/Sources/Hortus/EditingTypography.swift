@@ -390,7 +390,7 @@ extension DiagramTextView {
         }
         // The properties fragment has no visible glyphs in the native text element.
         if let properties = collapsedTypography.first(where: { $0.properties != nil }),
-           local.y >= 0, local.y < MacTypography.propertiesLineHeight(fontSize: bodyFontSize) {
+           local.y >= 0, local.y < MacTypography.propertiesLineHeight(fontSize: bodyFontSize, bodyFont: bodyFontFamily) {
             window?.makeFirstResponder(self)
             setSelectedRange(NSRange(location: properties.range.location, length: 0))
             return true

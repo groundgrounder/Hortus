@@ -78,6 +78,8 @@ final class StandaloneDocumentController: Identifiable {
     private(set) var parentDir: String
     let document: NoteDocument
     var fontSize: Double
+    var bodyFont: String?
+    var codeFont: String?
     /// 可选单文大纲抽屉（默认收起，仅 Markdown 可展开，纯内存态不落盘）。
     var outlineVisible = false
     var outlineWidth: CGFloat = 240
@@ -111,7 +113,9 @@ final class StandaloneDocumentController: Identifiable {
         canonicalPath: String,
         parentDir: String,
         document: NoteDocument,
-        fontSize: Double = 15.0
+        fontSize: Double = 15.0,
+        bodyFont: String? = nil,
+        codeFont: String? = nil
     ) {
         self.id = id
         self.application = application
@@ -121,8 +125,17 @@ final class StandaloneDocumentController: Identifiable {
         self.parentDir = parentDir
         self.document = document
         self.fontSize = fontSize
+        self.bodyFont = bodyFont
+        self.codeFont = codeFont
         bindDocument()
         startWatching()
+    }
+
+    /// 设置热生效：同步字号、正文字体与代码字体至单文件轻量窗。
+    func applySettings(fontSize: Double, bodyFont: String?, codeFont: String?) {
+        self.fontSize = fontSize
+        self.bodyFont = bodyFont
+        self.codeFont = codeFont
     }
 
     var displayFileName: String {

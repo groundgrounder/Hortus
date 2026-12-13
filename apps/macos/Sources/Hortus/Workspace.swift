@@ -88,10 +88,12 @@ final class Workspace {
     let terminals = TerminalController()
     let changes = ChangesModel()
     var fontSize = 15.0 {
-        didSet { terminals.update(fontSize: fontSize, terminalFont: terminalFont) }
+        didSet { if fontSize != oldValue { terminals.update(fontSize: fontSize, terminalFont: terminalFont) } }
     }
+    var bodyFont: String?
+    var codeFont: String?
     var terminalFont: String? {
-        didSet { terminals.update(fontSize: fontSize, terminalFont: terminalFont) }
+        didSet { if terminalFont != oldValue { terminals.update(fontSize: fontSize, terminalFont: terminalFont) } }
     }
     var defaultView = "reading"
     var scanMicros: UInt64 { context?.scanMicros ?? 0 }
@@ -155,15 +157,29 @@ final class Workspace {
         self.core = core
         self.layout = layout
         fontSize = application.fontSize
+        bodyFont = application.bodyFont
+        codeFont = application.codeFont
         terminalFont = application.terminalFont
         defaultView = application.defaultView
     }
 
-    /// 设置保存后的即时传播：字号与终端字体立即作用于此窗口，默认视图只影响后续打开的笔记。
-    func applySettings(fontSize: Double, defaultView: String, terminalFont: String?) {
+    /// 设置保存后的即时传播：字号、正文字体、代码字体与终端字体立即作用于此窗口，默认视图只影响后续打开的笔记。
+    func applySettings(fontSize: Double, defaultView: String, bodyFont: String?, codeFont: String?, terminalFont: String?) {
         self.fontSize = fontSize
+        self.bodyFont = bodyFont
+        self.codeFont = codeFont
         self.terminalFont = terminalFont
         self.defaultView = defaultView
+    }
+
+    func applySettings(fontSize: Double, defaultView: String, terminalFont: String?) {
+        applySettings(
+            fontSize: fontSize,
+            defaultView: defaultView,
+            bodyFont: bodyFont,
+            codeFont: codeFont,
+            terminalFont: terminalFont
+        )
     }
 
     func attach(_ context: VaultContext, state: VaultState?) async {

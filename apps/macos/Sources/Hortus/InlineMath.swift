@@ -11,6 +11,7 @@ final class InlineMathAttachment: NSTextAttachment {
     let naturalSize: CGSize
     let ascent: Double
     let descent: Double
+    let bodyAscent: Double
     let scrollerStyle: NSScroller.Style
     let scrollbarHeight: Double
     private let layoutBounds: CGRect
@@ -29,8 +30,9 @@ final class InlineMathAttachment: NSTextAttachment {
         }
         scrollbarHeight = naturalSize.width > availableWidth ? MathTypography.scrollbarHeight(style: scrollerStyle) : 0
         // 小公式可使用现有的 4 pt 行间空白，不为不足一行的上伸重复增高行距。
-        let bodyAscent = bodyAscent ?? NSFont.systemFont(ofSize: MathTypography.bodySize(size, mask: item.prepared.block.mask)).ascender
-        let layoutAscent = naturalSize.width <= availableWidth && ascent <= bodyAscent + 4 ? min(ascent, bodyAscent) : ascent
+        let resolvedBodyAscent = bodyAscent ?? Double(AppFonts.bodyFont(family: nil, size: MathTypography.bodySize(size, mask: item.prepared.block.mask)).ascender)
+        self.bodyAscent = resolvedBodyAscent
+        let layoutAscent = naturalSize.width <= availableWidth && ascent <= resolvedBodyAscent + 4 ? min(ascent, resolvedBodyAscent) : ascent
         layoutBounds = CGRect(x: 0, y: -descent - scrollbarHeight, width: min(naturalSize.width, availableWidth),
                               height: layoutAscent + descent + scrollbarHeight)
         super.init(data: nil, ofType: nil)
@@ -188,11 +190,16 @@ extension DiagramTextView {
         var ascents: [Double: Double] = [:]
         for item in items {
             let color = sourceStyling?.style(item.prepared.block.mask)[.foregroundColor] as? NSColor ?? .textColor
+            let fontSize = MathTypography.bodySize(size, mask: item.prepared.block.mask)
+            let expectedAscent = ascents[fontSize] ?? Double(AppFonts.bodyFont(family: bodyFontFamily, size: fontSize).ascender)
+            ascents[fontSize] = expectedAscent
             if let old = retained[item.identity], old.item.prepared.source == item.prepared.source,
                old.item.prepared.block.mask == item.prepared.block.mask,
                (old.item.prepared.math != nil) == (item.prepared.math != nil),
                old.item.prepared.reason == item.prepared.reason,
-               old.availableWidth == width, old.bodySize == size, old.foreground == color,
+               old.availableWidth == width, old.bodySize == size,
+               abs(old.bodyAscent - expectedAscent) <= 0.01,
+               old.foreground == color,
                old.scrollbarHeight == (old.wide ? scrollbarHeight : 0) {
                 removed.removeValue(forKey: item.identity)
                 let moved = old.item.range != item.range
@@ -202,11 +209,8 @@ extension DiagramTextView {
                 }
                 old.item = item; next[item.range.location] = old
             } else {
-                let fontSize = MathTypography.bodySize(size, mask: item.prepared.block.mask)
-                let ascent = ascents[fontSize] ?? NSFont.systemFont(ofSize: fontSize).ascender
-                ascents[fontSize] = ascent
                 next[item.range.location] = InlineMathAttachment(item, width: width, size: size, foreground: color,
-                    scrollerStyle: scrollerStyle, bodyAscent: ascent)
+                    scrollerStyle: scrollerStyle, bodyAscent: expectedAscent)
                 changed.append(item.range)
             }
         }

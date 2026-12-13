@@ -96,7 +96,10 @@ enum OpenTargetParser {
     /// 显式文件夹或自动化检查启动参数（仍走既有主窗启动流）。
     nonisolated static func hasExplicitFolderOrInspectionLaunch(arguments: [String]) -> Bool {
         arguments.dropFirst().contains { arg in
-            arg == "--empty"
+            #if DEBUG
+            if arg.hasPrefix("--settings-inspection=") { return true }
+            #endif
+            return arg == "--empty"
                 || arg.hasPrefix("--vault=")
                 || arg.hasPrefix("--note=")
                 || arg.hasPrefix("--reading-inspection=")
@@ -111,7 +114,6 @@ enum OpenTargetParser {
                 || arg.hasPrefix("--search-performance=")
                 || arg.hasPrefix("--multi-window-inspection=")
                 || arg.hasPrefix("--check-vault-lifecycle=")
-                || arg.hasPrefix("--settings-inspection=")
                 || arg.hasPrefix("--editor-command-inspection=")
                 || arg.hasPrefix("--tool-tabs-inspection=")
                 || arg.hasPrefix("--tool-label-inspection=")
@@ -258,7 +260,9 @@ enum OpenRouter {
                 canonicalPath: canonicalPath,
                 parentDir: parentDir,
                 document: document,
-                fontSize: application.fontSize
+                fontSize: application.fontSize,
+                bodyFont: application.bodyFont,
+                codeFont: application.codeFont
             )
             application.registerStandaloneController(controller)
             return .openedStandaloneWindow(controllerID: controller.id)

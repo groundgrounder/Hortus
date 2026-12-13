@@ -207,7 +207,7 @@ extension DiagramTextView {
         let leadingWhitespace = indentStart < cursor
             ? String(utf16CodeUnits: Array(chars[indentStart..<cursor]), count: cursor - indentStart)
             : ""
-        let font = NSFont.systemFont(ofSize: size)
+        let font = AppFonts.bodyFont(family: bodyFontFamily, size: size)
         let quoteIndentWidth = isQuote ? Double(MacTypography.quoteIndent(fontSize: size)) : 0
         if cursor == count {
             let indentWidth = leadingWhitespace.isEmpty
@@ -522,8 +522,15 @@ extension DiagramTextView {
         let storage = textStorage?.string as NSString?
         mathViews = items.filter { $0.prepared.block.block }.map { item in
             let prefixWidth: Double
-            if let storage {
-                prefixWidth = MathTypography.prefixWidth(in: storage, range: item.range, size: size)
+            if let storage, item.range.location <= storage.length, item.range.length <= storage.length - item.range.location {
+                let paragraph = storage.paragraphRange(for: item.range)
+                let prefix = storage.substring(with: NSRange(location: paragraph.location, length: item.range.location - paragraph.location))
+                if prefix.isEmpty {
+                    prefixWidth = 0
+                } else {
+                    let prefixFont = AppFonts.bodyFont(family: bodyFontFamily, size: size)
+                    prefixWidth = Double((prefix as NSString).size(withAttributes: [.font: prefixFont]).width)
+                }
             } else {
                 prefixWidth = 0
             }

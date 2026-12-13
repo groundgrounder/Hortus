@@ -402,6 +402,10 @@ struct ChangesPanel: View {
         }
     }
 
+    private var diffCodeFont: Font {
+        AppFonts.codeSwiftUIFont(family: workspace.codeFont, size: 10.5)
+    }
+
     @ViewBuilder private func detailBody(_ detail: ReviewEntryDetail, entry: ReviewEntryInfo) -> some View {
         if detail.large {
             note(L10n.string("Large file (line comparison unavailable)"))
@@ -426,7 +430,7 @@ struct ChangesPanel: View {
             }
             if detail.oldNoFinalNewline || detail.newNoFinalNewline {
                 Text(L10n.string("No newline at end of file"))
-                    .font(.system(size: 10.5, design: .monospaced))
+                    .font(diffCodeFont)
                     .foregroundStyle(.tertiary)
                     .padding(.leading, 72)
             }
@@ -445,7 +449,7 @@ struct ChangesPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Text("@@ -\(hunk.oldStart),\(hunk.oldCount) +\(hunk.newStart),\(hunk.newCount) @@")
-                    .font(.system(size: 10.5, design: .monospaced))
+                    .font(diffCodeFont)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
                 if model.canRevertHunks {
@@ -488,7 +492,7 @@ struct ChangesPanel: View {
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(.system(size: 10.5, design: .monospaced))
+        .font(diffCodeFont)
         .padding(.horizontal, 4)
         .padding(.vertical, 1)
         .background(tint.opacity(removed || added ? opacity : 0))

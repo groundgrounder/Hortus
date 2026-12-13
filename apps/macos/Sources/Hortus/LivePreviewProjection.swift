@@ -722,6 +722,7 @@ enum LivePreviewProjection {
         let projected = NSMutableAttributedString(attributedString: source)
         let calloutAttributes = MacTypography.calloutTitleAttributes(
             fontSize: fontSize,
+            bodyFont: styling.bodyFontFamily,
             kind: calloutKind,
             dark: dark,
             increasedContrast: increasedContrast

@@ -566,9 +566,12 @@ final class TableCellEditorTextView: NSTextView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configureStyle(fontSize: Double, isHeader: Bool, alignment: TableColumnAlignment) {
+    private var bodyFontFamily: String?
+
+    func configureStyle(fontSize: Double, bodyFont: String? = nil, isHeader: Bool, alignment: TableColumnAlignment) {
+        self.bodyFontFamily = bodyFont
         let weight: NSFont.Weight = isHeader ? .bold : .regular
-        let cellFont = NSFont.systemFont(ofSize: fontSize, weight: weight)
+        let cellFont = AppFonts.bodyFont(family: bodyFont, size: fontSize, weight: weight)
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 4
         paragraph.alignment = alignment.textAlignment
@@ -601,7 +604,7 @@ final class TableCellEditorTextView: NSTextView {
 
     func requiredHeight(forCellWidth width: CGFloat) -> CGFloat {
         guard let layout = layoutManager, let container = textContainer else {
-            return TableCanvas.minimumRowHeight(fontSize: Double(font?.pointSize ?? 15))
+            return TableCanvas.minimumRowHeight(fontSize: Double(font?.pointSize ?? 15), bodyFont: bodyFontFamily)
         }
         let contentWidth = max(1, width - textContainerInset.width * 2)
         if abs(container.containerSize.width - contentWidth) > 0.25 {
@@ -1204,7 +1207,7 @@ final class TableEditorController {
         let align = cell.column < current.model.alignments.count ? current.model.alignments[cell.column] : .left
         let content = current.model.cellSource(at: cell)
 
-        cellEditor.configureStyle(fontSize: host.bodyFontSize, isHeader: cell.row == 0, alignment: align)
+        cellEditor.configureStyle(fontSize: host.bodyFontSize, bodyFont: host.bodyFontFamily, isHeader: cell.row == 0, alignment: align)
         cellEditor.loadContent(content, selectAll: selectAll)
 
         let colWidth = cell.column < canvas.columns.count ? canvas.columns[cell.column] : 0
@@ -1787,6 +1790,28 @@ final class TableEditorController {
     }
 
     /// 后台 `installMedia` 复用并原地更新活动表格后调用：无缝重锚几何，保留焦点、草稿与 IME 状态。
+    /// 正文字体或字号热更新时，实时刷新当前激活的格内编辑器字体与行高。
+    func refreshActiveCellStyle() {
+        guard let current = session, let host, !cellEditor.isComposing else { return }
+        let cell = current.activeCell
+        let align = cell.column < current.model.alignments.count ? current.model.alignments[cell.column] : .left
+        let savedSelection = cellEditor.selectedRange()
+        cellEditor.configureStyle(fontSize: host.bodyFontSize, bodyFont: host.bodyFontFamily, isHeader: cell.row == 0, alignment: align)
+        let len = (cellEditor.string as NSString).length
+        let loc = min(savedSelection.location, len)
+        cellEditor.setSelectedRange(NSRange(location: loc, length: min(savedSelection.length, len - loc)))
+        if let mediaView = current.mediaView, let canvas = mediaView.tableCanvas {
+            let colWidth = cell.column < canvas.columns.count ? canvas.columns[cell.column] : 0
+            let baseHeight = canvas.baseRowHeight(at: cell.row)
+            let neededHeight = colWidth > 0 ? cellEditor.requiredHeight(forCellWidth: colWidth) : baseHeight
+            let targetMinHeight: CGFloat? = neededHeight > baseHeight + 0.5 ? neededHeight : nil
+            canvas.setActiveEditingCell(cell, minimumRowHeight: targetMinHeight)
+            mediaView.syncSizeFromTableCanvas(notifySizeChange: true)
+            cellEditor.frame = canvas.cellFrame(row: cell.row, column: cell.column)
+            repositionActionBar()
+        }
+    }
+
     func syncAfterMediaInstall(mediaRange: NSRange, mediaView: MediaView) {
         guard var current = session, let host, let storage = host.textStorage else { return }
         let wasFocused = host.window?.firstResponder === cellEditor
@@ -1821,7 +1846,7 @@ final class TableEditorController {
         // 只同步排版几何与基础样式，不覆盖用户正在输入的草稿与 IME markedText。
         if !cellEditor.isComposing {
             let savedSelection = cellEditor.selectedRange()
-            cellEditor.configureStyle(fontSize: host.bodyFontSize, isHeader: cell.row == 0, alignment: align)
+            cellEditor.configureStyle(fontSize: host.bodyFontSize, bodyFont: host.bodyFontFamily, isHeader: cell.row == 0, alignment: align)
             let len = (cellEditor.string as NSString).length
             let loc = min(savedSelection.location, len)
             cellEditor.setSelectedRange(NSRange(location: loc, length: min(savedSelection.length, len - loc)))

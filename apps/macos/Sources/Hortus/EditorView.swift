@@ -291,7 +291,9 @@ struct EditorView: View {
                                 knowledgeVersion: workspace.context?.knowledgeVersion ?? 0,
                                 openLink: { workspace.openLink(source: path, target: $0, heading: $1) },
                                 openResolvedLink: { workspace.openResolvedLink(path: $0, heading: $1) },
-                                showTag: { workspace.showTag($0) })
+                                showTag: { workspace.showTag($0) },
+                                bodyFont: workspace.bodyFont,
+                                codeFont: workspace.codeFont)
                 } else {
                 NoteText(text: readable?.text ?? "", path: readable?.path ?? "", vault: workspace.root ?? "", fontSize: workspace.fontSize,
                          service: workspace.diagrams, core: workspace.diagramCore, document: readable?.document,
@@ -306,7 +308,9 @@ struct EditorView: View {
                          knowledgeLocked: workspace.context?.knowledgeRewritePaths.contains(path) == true,
                          openLink: { workspace.openLink(source: path, target: $0, heading: $1) },
                          openResolvedLink: { workspace.openResolvedLink(path: $0, heading: $1) },
-                         showTag: { workspace.showTag($0) })
+                         showTag: { workspace.showTag($0) },
+                         bodyFont: workspace.bodyFont,
+                         codeFont: workspace.codeFont)
                 .opacity(readable == nil ? 0 : 1)
                 .allowsHitTesting(readable != nil)
                 .accessibilityHidden(readable == nil)

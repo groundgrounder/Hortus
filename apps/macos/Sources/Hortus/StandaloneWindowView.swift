@@ -137,7 +137,9 @@ struct StandaloneWindowView: View {
                         knowledgeVersion: 0,
                         openLink: { _, _ in },
                         openResolvedLink: { _, _ in },
-                        showTag: { _ in }
+                        showTag: { _ in },
+                        bodyFont: controller.bodyFont,
+                        codeFont: controller.codeFont
                     )
                 } else {
                     NoteText(
@@ -157,7 +159,9 @@ struct StandaloneWindowView: View {
                         knowledgeLocked: controller.preparingClose || controller.closing,
                         openLink: { _, _ in },
                         openResolvedLink: { _, _ in },
-                        showTag: { _ in }
+                        showTag: { _ in },
+                        bodyFont: controller.bodyFont,
+                        codeFont: controller.codeFont
                     )
                 }
                 if let session = controller.focusSession {

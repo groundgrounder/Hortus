@@ -90,6 +90,8 @@ final class TableCanvas: NSView {
     private var baseHeights: [CGFloat] = []
     private(set) var heights: [CGFloat] = []
     private var fontSize: Double = 15
+    private(set) var bodyFont: String?
+    private(set) var codeFont: String?
     private var increasedContrast: Bool = false
     private var cellLinks: [[TableCellLink]] = []
     private var cellTags: [[TableCellTag]] = []
@@ -105,20 +107,23 @@ final class TableCanvas: NSView {
     var onShowTag: ((String) -> Void)?
 
     init(_ block: MediaBlock, size: Double, math: [[PreparedMathBlock]], knowledge: KnowledgeMarkupInfo? = nil,
-         increasedContrast: Bool = false) {
+         increasedContrast: Bool = false, bodyFont: String? = nil, codeFont: String? = nil) {
         super.init(frame: .zero)
         setAccessibilityElement(true); setAccessibilityRole(.table)
-        update(block, size: size, math: math, knowledge: knowledge, increasedContrast: increasedContrast)
+        update(block, size: size, math: math, knowledge: knowledge, increasedContrast: increasedContrast,
+               bodyFont: bodyFont, codeFont: codeFont)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func update(_ block: MediaBlock, size: Double, math: [[PreparedMathBlock]], knowledge: KnowledgeMarkupInfo? = nil,
-                increasedContrast: Bool = false) {
+                increasedContrast: Bool = false, bodyFont: String? = nil, codeFont: String? = nil) {
         self.columns = block.columns
         self.fontSize = size
+        self.bodyFont = bodyFont
+        self.codeFont = codeFont
         self.increasedContrast = increasedContrast
         layoutCache.removeAll(keepingCapacity: true)
-        let styling = SourceStyling(); styling.installReading([], size: size)
+        let styling = SourceStyling(); styling.installReading([], size: size, bodyFont: bodyFont, codeFont: codeFont)
         var resolvedLookup: [String: Bool] = [:]
         if let links = knowledge?.links {
             for link in links where !link.inDiagram && !link.attachment {
@@ -201,7 +206,7 @@ final class TableCanvas: NSView {
         self.rawSources = sources
         self.cellLinks = allLinks
         self.cellTags = allTags
-        let minRowHeight = Self.minimumRowHeight(fontSize: size)
+        let minRowHeight = Self.minimumRowHeight(fontSize: size, bodyFont: bodyFont)
         self.baseHeights = (0..<Int(block.rows)).map { row in
             (0..<block.columns.count).map { column in
                 let text = texts[row * block.columns.count + column]
@@ -227,13 +232,13 @@ final class TableCanvas: NSView {
     }
 
     /// 统一单行与空行的最小行高，确保 `TableCanvas.update`、`applyOptimistic` 与格内编辑器测量同口径。
-    static func minimumRowHeight(fontSize: Double) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: fontSize)
+    static func minimumRowHeight(fontSize: Double, bodyFont: String? = nil) -> CGFloat {
+        let font = AppFonts.bodyFont(family: bodyFont, size: fontSize)
         return ceil(font.ascender - font.descender + font.leading) + 16
     }
 
     func baseRowHeight(at row: Int) -> CGFloat {
-        guard row >= 0, row < baseHeights.count else { return Self.minimumRowHeight(fontSize: fontSize) }
+        guard row >= 0, row < baseHeights.count else { return Self.minimumRowHeight(fontSize: fontSize, bodyFont: bodyFont) }
         return baseHeights[row]
     }
 
@@ -252,7 +257,7 @@ final class TableCanvas: NSView {
         let newRows = model.rowCount
         guard newCols > 0, newRows > 0 else { return }
 
-        let styling = SourceStyling(); styling.installReading([], size: fontSize)
+        let styling = SourceStyling(); styling.installReading([], size: fontSize, bodyFont: bodyFont, codeFont: codeFont)
         func styledPlain(_ source: String, row: Int, column: Int) -> NSAttributedString {
             let header: UInt32 = row == 0 ? 2 : 0
             let display = source.replacingOccurrences(of: "<br>", with: "\n")
@@ -303,7 +308,7 @@ final class TableCanvas: NSView {
         texts = nextTexts
         rawSources = nextSources
         layoutCache.removeAll(keepingCapacity: true)
-        let minRowHeight = Self.minimumRowHeight(fontSize: fontSize)
+        let minRowHeight = Self.minimumRowHeight(fontSize: fontSize, bodyFont: bodyFont)
         baseHeights = (0..<newRows).map { row in
             (0..<newCols).map { column in
                 let text = texts[row * newCols + column]
@@ -660,6 +665,7 @@ final class TableCanvas: NSView {
     }
 
     #if DEBUG
+    var inspectionAttributedTexts: [NSAttributedString] { texts }
     var inspectionLinks: [[(range: NSRange, target: String, heading: String?, broken: Bool)]] {
         cellLinks.map { links in
             links.map { ($0.range, $0.target, $0.heading, $0.broken) }
@@ -675,6 +681,8 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     let vault: String
     private(set) var renderWidth: Double
     private(set) var renderSize: Double
+    private(set) var renderBodyFont: String?
+    private(set) var renderCodeFont: String?
     private(set) var knowledgeVersion: Int
     private(set) var renderDark: Bool
     private(set) var renderIncreasedContrast: Bool
@@ -716,9 +724,12 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     init(_ prepared: PreparedMedia, width: Double, size: Double, vault: String,
          knowledge: KnowledgeMarkupInfo? = nil, knowledgeVersion: Int = 0,
          dark: Bool = false, increasedContrast: Bool = false,
-         scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle) {
+         scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle,
+         bodyFont: String? = nil, codeFont: String? = nil) {
         self.prepared = prepared; self.vault = vault
-        self.renderWidth = width; self.renderSize = size; self.knowledgeVersion = knowledgeVersion
+        self.renderWidth = width; self.renderSize = size
+        self.renderBodyFont = bodyFont; self.renderCodeFont = codeFont
+        self.knowledgeVersion = knowledgeVersion
         self.renderDark = dark; self.renderIncreasedContrast = increasedContrast
         self.renderScrollerStyle = scrollerStyle
         let block = prepared.block
@@ -727,7 +738,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
         var tableScrollbarHeight = 0.0
         if !block.columns.isEmpty {
             let canvas = TableCanvas(block, size: size, math: prepared.math, knowledge: knowledge,
-                                     increasedContrast: increasedContrast); table = canvas
+                                     increasedContrast: increasedContrast, bodyFont: bodyFont, codeFont: codeFont); table = canvas
             tableScrolls = canvas.frame.width > width + 0.5
             tableScrollbarHeight = tableScrolls ? MathTypography.scrollbarHeight(style: scrollerStyle) : 0
             preferredSize = CGSize(width: min(width, canvas.frame.width), height: canvas.frame.height + tableScrollbarHeight + 12)
@@ -774,8 +785,10 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
 
     func canReuse(for next: PreparedMedia, width: Double, size: Double, vault: String,
                   knowledgeVersion: Int, dark: Bool = false, increasedContrast: Bool = false,
-                  scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle) -> Bool {
-        guard self.vault == vault, abs(renderWidth - width) < 0.25, renderSize == size else { return false }
+                  scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle,
+                  bodyFont: String? = nil, codeFont: String? = nil) -> Bool {
+        guard self.vault == vault, abs(renderWidth - width) < 0.25, renderSize == size,
+              renderBodyFont == bodyFont, renderCodeFont == codeFont else { return false }
         guard prepared.reason == next.reason, prepared.version == next.version,
               prepared.imageSize == next.imageSize else { return false }
         let a = prepared.block, b = next.block
@@ -801,16 +814,20 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
                      knowledge: KnowledgeMarkupInfo? = nil, knowledgeVersion: Int = 0,
                      dark: Bool = false, increasedContrast: Bool = false,
                      scrollerStyle: NSScroller.Style = NSScroller.preferredScrollerStyle,
+                     bodyFont: String? = nil, codeFont: String? = nil,
                      notifySizeChange: Bool = false) {
         guard let canvas = tableCanvas, !next.block.columns.isEmpty else { return }
         self.prepared = next
         self.renderWidth = width
         self.renderSize = size
+        self.renderBodyFont = bodyFont
+        self.renderCodeFont = codeFont
         self.knowledgeVersion = knowledgeVersion
         self.renderDark = dark
         self.renderIncreasedContrast = increasedContrast
         self.renderScrollerStyle = scrollerStyle
-        canvas.update(next.block, size: size, math: next.math, knowledge: knowledge, increasedContrast: increasedContrast)
+        canvas.update(next.block, size: size, math: next.math, knowledge: knowledge,
+                      increasedContrast: increasedContrast, bodyFont: bodyFont, codeFont: codeFont)
         syncSizeFromTableCanvas(notifySizeChange: notifySizeChange)
     }
 
@@ -1155,6 +1172,7 @@ extension DiagramTextView {
 
     func installMedia(_ next: [NoteMedia], width: Double, size: Double, vault: String,
                       knowledge: KnowledgeMarkupInfo? = nil, knowledgeVersion: Int = 0,
+                      bodyFont: String? = nil, codeFont: String? = nil,
                       onOpenLink: ((String, String?) -> Void)? = nil,
                       onShowTag: ((String) -> Void)? = nil,
                       refresh: @escaping () -> Void,
@@ -1195,18 +1213,20 @@ extension DiagramTextView {
                 media = reusable.remove(at: activeIdx)
                 media.updateTable(item.prepared, width: width, size: size,
                                   knowledge: knowledge, knowledgeVersion: knowledgeVersion,
-                                  dark: dark, increasedContrast: contrast, scrollerStyle: scrollerStyle)
+                                  dark: dark, increasedContrast: contrast, scrollerStyle: scrollerStyle,
+                                  bodyFont: bodyFont, codeFont: codeFont)
                 syncedActiveTable = (item.range, media)
             } else if let matchIndex = reusable.firstIndex(where: {
                 $0 !== activeTableView && $0.canReuse(for: item.prepared, width: width, size: size, vault: vault,
                             knowledgeVersion: knowledgeVersion, dark: dark, increasedContrast: contrast,
-                            scrollerStyle: scrollerStyle)
+                            scrollerStyle: scrollerStyle, bodyFont: bodyFont, codeFont: codeFont)
             }) {
                 media = reusable.remove(at: matchIndex)
             } else {
                 media = MediaView(item.prepared, width: width, size: size, vault: vault,
                                   knowledge: knowledge, knowledgeVersion: knowledgeVersion,
-                                  dark: dark, increasedContrast: contrast, scrollerStyle: scrollerStyle)
+                                  dark: dark, increasedContrast: contrast, scrollerStyle: scrollerStyle,
+                                  bodyFont: bodyFont, codeFont: codeFont)
                 media.isHidden = true
                 addSubview(media)
             }
