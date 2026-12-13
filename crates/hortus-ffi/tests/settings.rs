@@ -178,3 +178,46 @@ fn editable_config_round_trip_and_guide_management() {
         "config.color_scheme_invalid"
     );
 }
+
+#[test]
+fn font_fields_survive_profile_edits() {
+    let root = tempfile::TempDir::new().unwrap();
+    let core = WorkspaceCore::in_directories(
+        root.path().join("config").to_string_lossy().into_owned(),
+        root.path().join("cache").to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    let mut data = input(16.0, "reading");
+    data.body_font = Some(" Serif ".into());
+    data.code_font = Some(" Mono ".into());
+    data.terminal_font = Some(" Term ".into());
+    let profile = hortus_ffi::AgentProfileInfo {
+        id: "local".into(),
+        name: "local".into(),
+        command: "sh".into(),
+        args: vec!["{guide}".into()],
+    };
+    let saved = core
+        .save_editable_config_with_profiles(data, vec![profile], Some("local".into()), None)
+        .unwrap();
+    assert_eq!(saved.body_font, core.body_font().unwrap());
+    assert_eq!(saved.code_font, core.code_font().unwrap());
+    assert_eq!(saved.terminal_font, core.terminal_font().unwrap());
+    assert_eq!(saved.agent_profiles.len(), 1);
+    let mut data = input(17.0, "editing");
+    data.code_font = saved.code_font;
+    data.body_font = Some("  ".into());
+    data.terminal_font = saved.terminal_font;
+    let edited = core
+        .save_editable_config_with_profiles(
+            data,
+            saved.agent_profiles,
+            saved.agent_default_profile,
+            Some(saved.digest),
+        )
+        .unwrap();
+    assert_eq!(edited.body_font, None);
+    assert_eq!(edited.code_font.as_deref(), Some("Mono"));
+    assert_eq!(edited.terminal_font.as_deref(), Some("Term"));
+    assert_eq!(edited.agent_profiles[0].id, "local");
+}
