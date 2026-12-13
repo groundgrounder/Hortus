@@ -174,6 +174,7 @@ struct M26Tests {
         workspace.toggleRegion(.left)
         let leftID = try #require(layout.groups(in: .left).flatMap { $0.tabs.compactMap(\ToolID.terminalID) }.first)
         #expect(layout.region(containing: .terminal(leftID)) == .left)
+        #expect(workspace.terminals.tab(leftID) != nil)
         #expect(layout.groups(in: .right).flatMap { $0.tabs.compactMap(\ToolID.terminalID) }.contains(originalID))
 
         let second = try Fixture()
@@ -185,6 +186,7 @@ struct M26Tests {
         rightWorkspace.toggleRegion(.right)
         let rightID = try #require(rightLayout.groups(in: .right).flatMap { $0.tabs.compactMap(\ToolID.terminalID) }.first)
         #expect(rightLayout.region(containing: .terminal(rightID)) == .right)
+        #expect(rightWorkspace.terminals.tab(rightID) != nil)
         #expect(rightLayout.groups(in: .left).flatMap { $0.tabs.compactMap(\ToolID.terminalID) }.count == 0)
         await fixture.shutdownCurrentWorkspace(workspace)
         await second.shutdownCurrentWorkspace(rightWorkspace)
@@ -204,6 +206,7 @@ struct M26Tests {
         #expect(layout.isShown(.bottom))
         #expect(layout.terminalIDs.count == 1)
         #expect(workspace.terminals.allTabs.isEmpty)
+        await fixture.shutdown(application)
     }
 
     private final class TrackingWindow: NSWindow {
@@ -224,19 +227,6 @@ struct M26Tests {
             makeKeyCount += 1
             super.makeKeyAndOrderFront(sender)
         }
-    }
-
-    private func makeWindow(title: String) -> NSWindow {
-        _ = NSApplication.shared
-        let window = NSWindow(
-            contentRect: NSRect(x: 60, y: 60, width: 920, height: 640),
-            styleMask: [.titled, .closable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = title
-        window.isReleasedWhenClosed = false
-        return window
     }
 
     @MainActor
