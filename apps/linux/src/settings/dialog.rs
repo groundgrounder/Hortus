@@ -6,16 +6,17 @@
 
 use crate::core::ColorSchemeChoice;
 use crate::i18n::{Key, fmt1, tr};
-use crate::platform::monospace::{
-    MonospaceFallbackReason, installed_monospace_families, resolve_terminal_font,
-};
+use crate::platform::body_font::{probe_font_catalog, resolve_body_font};
+use crate::platform::monospace::{resolve_code_font, resolve_terminal_font};
 use crate::services::AppServices;
 use crate::services::config_service::{FONT_SIZE_MAX, FONT_SIZE_MIN};
 use crate::services::mcp_helper::mcp_config_json_for_vault;
+use crate::settings::font_picker::{
+    FontOption, FontPickerRows, build_body_font_options, build_monospace_font_options,
+};
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
-use gtk4::pango;
 use gtk4::prelude::*;
 use hortus_ffi::{
     AgentGuideInfo, AgentProbeInfo, AgentProfileInfo, DiscoveredAgentInfo, EditableConfigInfo,
@@ -44,13 +45,6 @@ impl SettingsPage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum TerminalFontOption {
-    SystemDefault,
-    Installed(String),
-    CustomRetained(String),
-}
-
 struct SettingsState {
     services: Arc<AppServices>,
     login_path: Option<String>,
@@ -63,14 +57,20 @@ struct SettingsState {
     suppress_probe: bool,
     suppress_scheme: bool,
     suppress_profile_sync: bool,
+    suppress_body_font: bool,
+    suppress_code_font: bool,
     suppress_terminal_font: bool,
-    terminal_fonts_loaded: bool,
+    fonts_loaded: bool,
+    installed_body_families: Vec<String>,
     installed_mono_families: Vec<String>,
+    system_default_body: Option<String>,
     system_default_mono: Option<String>,
     body_font_value: Option<String>,
     code_font_value: Option<String>,
     terminal_font_value: Option<String>,
-    terminal_font_options: Vec<TerminalFontOption>,
+    body_font_options: Vec<FontOption>,
+    code_font_options: Vec<FontOption>,
+    terminal_font_options: Vec<FontOption>,
     guide_overridden: bool,
     discovered: Vec<Arc<DiscoveredAgentInfo>>,
     profiles: Vec<AgentProfileInfo>,
@@ -88,11 +88,10 @@ struct SettingsInner {
     font_spin: adw::SpinRow,
     default_view_combo: adw::ComboRow,
     scheme_combo: adw::ComboRow,
+    body_font_picker: FontPickerRows,
+    code_font_picker: FontPickerRows,
     config_path_row: adw::ActionRow,
-    terminal_font_combo: adw::ComboRow,
-    terminal_font_fallback_row: adw::PreferencesRow,
-    terminal_font_fallback_label: gtk4::Label,
-    terminal_font_preview_label: gtk4::Label,
+    terminal_font_picker: FontPickerRows,
     discovered_group: adw::PreferencesGroup,
     discovered_rows: RefCell<Vec<adw::ActionRow>>,
     profiles_group: adw::PreferencesGroup,
@@ -174,6 +173,21 @@ impl SettingsDialog {
         reading_group.add(&scheme_combo);
         appearance_page.add(&reading_group);
 
+        let fonts_group = adw::PreferencesGroup::builder()
+            .title(tr(Key::SettingsGroupFonts))
+            .build();
+        let body_font_picker = FontPickerRows::new(
+            tr(Key::SettingsBodyFont),
+            tr(Key::SettingsBodyFontPreviewSample),
+        );
+        body_font_picker.add_to_group(&fonts_group);
+        let code_font_picker = FontPickerRows::new(
+            tr(Key::SettingsCodeFont),
+            tr(Key::SettingsTerminalFontPreviewSample),
+        );
+        code_font_picker.add_to_group(&fonts_group);
+        appearance_page.add(&fonts_group);
+
         let config_group = adw::PreferencesGroup::builder()
             .title(tr(Key::SettingsGroupConfig))
             .build();
@@ -197,58 +211,11 @@ impl SettingsDialog {
         let term_group = adw::PreferencesGroup::builder()
             .title(tr(Key::SettingsGroupTerminal))
             .build();
-        let initial_font_items = gtk4::StringList::new(&[tr(Key::SettingsTerminalFontDefault)]);
-        let font_search_expr = gtk4::PropertyExpression::new(
-            gtk4::StringObject::static_type(),
-            gtk4::Expression::NONE,
-            "string",
+        let terminal_font_picker = FontPickerRows::new(
+            tr(Key::SettingsTerminalFont),
+            tr(Key::SettingsTerminalFontPreviewSample),
         );
-        let terminal_font_combo = adw::ComboRow::builder()
-            .title(tr(Key::SettingsTerminalFont))
-            .model(&initial_font_items)
-            .enable_search(true)
-            .use_subtitle(true)
-            .expression(&font_search_expr)
-            .build();
-        term_group.add(&terminal_font_combo);
-
-        let fallback_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        fallback_box.set_margin_top(8);
-        fallback_box.set_margin_bottom(8);
-        fallback_box.set_margin_start(12);
-        fallback_box.set_margin_end(12);
-        let fallback_icon = gtk4::Image::from_icon_name("dialog-warning-symbolic");
-        fallback_icon.add_css_class("warning");
-        fallback_icon.set_valign(gtk4::Align::Center);
-        let terminal_font_fallback_label = gtk4::Label::new(Some(""));
-        terminal_font_fallback_label.add_css_class("caption");
-        terminal_font_fallback_label.add_css_class("warning");
-        terminal_font_fallback_label.set_xalign(0.0);
-        terminal_font_fallback_label.set_wrap(true);
-        terminal_font_fallback_label.set_hexpand(true);
-        fallback_box.append(&fallback_icon);
-        fallback_box.append(&terminal_font_fallback_label);
-        let terminal_font_fallback_row = adw::PreferencesRow::new();
-        terminal_font_fallback_row.set_child(Some(&fallback_box));
-        terminal_font_fallback_row.set_activatable(false);
-        terminal_font_fallback_row.set_visible(false);
-        term_group.add(&terminal_font_fallback_row);
-
-        let preview_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        preview_box.set_margin_top(10);
-        preview_box.set_margin_bottom(10);
-        preview_box.set_margin_start(14);
-        preview_box.set_margin_end(14);
-        let terminal_font_preview_label =
-            gtk4::Label::new(Some(tr(Key::SettingsTerminalFontPreviewSample)));
-        terminal_font_preview_label.set_xalign(0.0);
-        terminal_font_preview_label.set_hexpand(true);
-        terminal_font_preview_label.set_ellipsize(pango::EllipsizeMode::End);
-        preview_box.append(&terminal_font_preview_label);
-        let terminal_font_preview_row = adw::PreferencesRow::new();
-        terminal_font_preview_row.set_child(Some(&preview_box));
-        terminal_font_preview_row.set_activatable(false);
-        term_group.add(&terminal_font_preview_row);
+        terminal_font_picker.add_to_group(&term_group);
 
         let save_row_term = Self::build_save_row();
         term_group.add(&save_row_term.0);
@@ -432,11 +399,10 @@ impl SettingsDialog {
             font_spin,
             default_view_combo,
             scheme_combo,
+            body_font_picker,
+            code_font_picker,
             config_path_row,
-            terminal_font_combo,
-            terminal_font_fallback_row,
-            terminal_font_fallback_label,
-            terminal_font_preview_label,
+            terminal_font_picker,
             discovered_group,
             discovered_rows: RefCell::new(Vec::new()),
             profiles_group,
@@ -462,14 +428,20 @@ impl SettingsDialog {
                 suppress_probe: false,
                 suppress_scheme: false,
                 suppress_profile_sync: false,
+                suppress_body_font: false,
+                suppress_code_font: false,
                 suppress_terminal_font: false,
-                terminal_fonts_loaded: false,
+                fonts_loaded: false,
+                installed_body_families: Vec::new(),
                 installed_mono_families: Vec::new(),
+                system_default_body: None,
                 system_default_mono: None,
                 body_font_value: None,
                 code_font_value: None,
                 terminal_font_value: None,
-                terminal_font_options: vec![TerminalFontOption::SystemDefault],
+                body_font_options: vec![FontOption::SystemDefault],
+                code_font_options: vec![FontOption::SystemDefault],
+                terminal_font_options: vec![FontOption::SystemDefault],
                 guide_overridden: false,
                 discovered: Vec::new(),
                 profiles: Vec::new(),
@@ -567,7 +539,54 @@ impl SettingsDialog {
         {
             let weak = Rc::downgrade(inner);
             inner
-                .terminal_font_combo
+                .body_font_picker
+                .combo
+                .connect_selected_notify(move |combo| {
+                    let Some(this) = weak.upgrade() else { return };
+                    let next_val = {
+                        let st = this.state.borrow();
+                        if st.suppress_body_font {
+                            return;
+                        }
+                        match st.body_font_options.get(combo.selected() as usize) {
+                            Some(FontOption::SystemDefault) | None => None,
+                            Some(FontOption::Installed(fam)) => Some(fam.clone()),
+                            Some(FontOption::CustomRetained(raw)) => Some(raw.clone()),
+                        }
+                    };
+                    this.state.borrow_mut().body_font_value = next_val;
+                    Self::update_body_font_feedback(&this);
+                });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner
+                .code_font_picker
+                .combo
+                .connect_selected_notify(move |combo| {
+                    let Some(this) = weak.upgrade() else { return };
+                    let next_val = {
+                        let st = this.state.borrow();
+                        if st.suppress_code_font {
+                            return;
+                        }
+                        match st.code_font_options.get(combo.selected() as usize) {
+                            Some(FontOption::SystemDefault) | None => None,
+                            Some(FontOption::Installed(fam)) => Some(fam.clone()),
+                            Some(FontOption::CustomRetained(raw)) => Some(raw.clone()),
+                        }
+                    };
+                    this.state.borrow_mut().code_font_value = next_val;
+                    Self::update_code_font_feedback(&this);
+                });
+        }
+
+        {
+            let weak = Rc::downgrade(inner);
+            inner
+                .terminal_font_picker
+                .combo
                 .connect_selected_notify(move |combo| {
                     let Some(this) = weak.upgrade() else { return };
                     let next_val = {
@@ -576,9 +595,9 @@ impl SettingsDialog {
                             return;
                         }
                         match st.terminal_font_options.get(combo.selected() as usize) {
-                            Some(TerminalFontOption::SystemDefault) | None => None,
-                            Some(TerminalFontOption::Installed(fam)) => Some(fam.clone()),
-                            Some(TerminalFontOption::CustomRetained(raw)) => Some(raw.clone()),
+                            Some(FontOption::SystemDefault) | None => None,
+                            Some(FontOption::Installed(fam)) => Some(fam.clone()),
+                            Some(FontOption::CustomRetained(raw)) => Some(raw.clone()),
                         }
                     };
                     this.state.borrow_mut().terminal_font_value = next_val;
@@ -962,6 +981,28 @@ impl SettingsDialog {
     }
 
     #[cfg(any(test, feature = "automation"))]
+    pub fn set_body_font_spec(&self, font: &str) {
+        let trimmed = font.trim();
+        self.inner.state.borrow_mut().body_font_value = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        Self::rebuild_body_font_combo(&self.inner);
+    }
+
+    #[cfg(any(test, feature = "automation"))]
+    pub fn set_code_font_spec(&self, font: &str) {
+        let trimmed = font.trim();
+        self.inner.state.borrow_mut().code_font_value = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        Self::rebuild_code_font_combo(&self.inner);
+    }
+
+    #[cfg(any(test, feature = "automation"))]
     pub fn set_terminal_font_spec(&self, font: &str) {
         let trimmed = font.trim();
         self.inner.state.borrow_mut().terminal_font_value = if trimmed.is_empty() {
@@ -973,64 +1014,128 @@ impl SettingsDialog {
     }
 
     #[cfg(test)]
+    pub(crate) fn fonts_loaded(&self) -> bool {
+        self.inner.state.borrow().fonts_loaded
+    }
+
+    #[cfg(test)]
     pub(crate) fn terminal_fonts_loaded(&self) -> bool {
-        self.inner.state.borrow().terminal_fonts_loaded
+        self.fonts_loaded()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_items(&self) -> Vec<String> {
+        self.inner.body_font_picker.items()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_selected_index(&self) -> u32 {
+        self.inner.body_font_picker.selected_index()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_selected_label(&self) -> Option<String> {
+        self.inner.body_font_picker.selected_label()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_body_font_index(&self, idx: u32) {
+        self.inner.body_font_picker.select_index(idx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_search_enabled(&self) -> bool {
+        self.inner.body_font_picker.is_search_enabled()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_fallback_visible(&self) -> bool {
+        self.inner.body_font_picker.fallback_visible()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_fallback_text(&self) -> String {
+        self.inner.body_font_picker.fallback_text()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn body_font_preview_family(&self) -> Option<String> {
+        self.inner.body_font_picker.preview_family()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_items(&self) -> Vec<String> {
+        self.inner.code_font_picker.items()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_selected_index(&self) -> u32 {
+        self.inner.code_font_picker.selected_index()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_selected_label(&self) -> Option<String> {
+        self.inner.code_font_picker.selected_label()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_code_font_index(&self, idx: u32) {
+        self.inner.code_font_picker.select_index(idx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_search_enabled(&self) -> bool {
+        self.inner.code_font_picker.is_search_enabled()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_fallback_visible(&self) -> bool {
+        self.inner.code_font_picker.fallback_visible()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_fallback_text(&self) -> String {
+        self.inner.code_font_picker.fallback_text()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_font_preview_family(&self) -> Option<String> {
+        self.inner.code_font_picker.preview_family()
     }
 
     #[cfg(test)]
     pub(crate) fn terminal_font_items(&self) -> Vec<String> {
-        let Some(model) = self
-            .inner
-            .terminal_font_combo
-            .model()
-            .and_downcast::<gtk4::StringList>()
-        else {
-            return Vec::new();
-        };
-        (0..model.n_items())
-            .filter_map(|i| model.string(i).map(|s| s.to_string()))
-            .collect()
+        self.inner.terminal_font_picker.items()
     }
 
     #[cfg(test)]
     pub(crate) fn terminal_font_selected_index(&self) -> u32 {
-        self.inner.terminal_font_combo.selected()
+        self.inner.terminal_font_picker.selected_index()
     }
 
     #[cfg(test)]
     pub(crate) fn terminal_font_selected_label(&self) -> Option<String> {
-        self.inner
-            .terminal_font_combo
-            .selected_item()
-            .and_downcast::<gtk4::StringObject>()
-            .map(|o| o.string().to_string())
+        self.inner.terminal_font_picker.selected_label()
     }
 
     #[cfg(test)]
     pub(crate) fn select_terminal_font_index(&self, idx: u32) {
-        self.inner.terminal_font_combo.set_selected(idx);
+        self.inner.terminal_font_picker.select_index(idx);
     }
 
     #[cfg(test)]
     pub(crate) fn terminal_font_fallback_visible(&self) -> bool {
-        self.inner.terminal_font_fallback_row.is_visible()
+        self.inner.terminal_font_picker.fallback_visible()
     }
 
     #[cfg(test)]
     pub(crate) fn terminal_font_fallback_text(&self) -> String {
-        self.inner.terminal_font_fallback_label.label().to_string()
+        self.inner.terminal_font_picker.fallback_text()
     }
 
     #[cfg(test)]
     pub(crate) fn terminal_font_preview_family(&self) -> Option<String> {
-        let attrs = self.inner.terminal_font_preview_label.attributes()?;
-        let iter = attrs.iterator();
-        for attr in iter.attrs() {
-            if let Some(fd) = attr.downcast_ref::<pango::AttrFontDesc>() {
-                return fd.desc().family().map(|s| s.to_string());
-            }
-        }
-        None
+        self.inner.terminal_font_picker.preview_family()
     }
 
     #[cfg(test)]
@@ -1083,33 +1188,78 @@ impl SettingsDialog {
     }
 
     fn reload_all(inner: &Rc<SettingsInner>) {
-        Self::load_monospace_fonts_async(inner);
+        Self::load_fonts_async(inner);
         Self::reload_config_async(inner);
         Self::reload_guide_async(inner);
         Self::discover_agents_async(inner);
     }
 
-    fn load_monospace_fonts_async(inner: &Rc<SettingsInner>) {
+    /// 后台单次异步扫描：复用同一 `PangoFT2FontMap` 一次完成正文字体、真等宽字体与系统默认家族解析。
+    fn load_fonts_async(inner: &Rc<SettingsInner>) {
         let weak = Rc::downgrade(inner);
         glib::MainContext::default().spawn_local(async move {
-            let res = gio::spawn_blocking(|| {
-                let families = installed_monospace_families();
-                let default_font = resolve_terminal_font(None);
-                (families, default_font.resolved_family)
-            })
-            .await
-            .ok();
-            let (Some(this), Some((families, default_family))) = (weak.upgrade(), res) else {
+            let res = gio::spawn_blocking(probe_font_catalog).await.ok();
+            let (Some(this), Some(catalog)) = (weak.upgrade(), res) else {
                 return;
             };
             {
                 let mut st = this.state.borrow_mut();
-                st.installed_mono_families = families;
-                st.system_default_mono = Some(default_family);
-                st.terminal_fonts_loaded = true;
+                st.installed_body_families = catalog.body_families;
+                st.installed_mono_families = catalog.mono_families;
+                st.system_default_body = catalog.default_body_family;
+                st.system_default_mono = Some(catalog.default_mono_family);
+                st.fonts_loaded = true;
             }
+            Self::rebuild_body_font_combo(&this);
+            Self::rebuild_code_font_combo(&this);
             Self::rebuild_terminal_font_combo(&this);
         });
+    }
+
+    fn rebuild_body_font_combo(inner: &Rc<SettingsInner>) {
+        let (installed, sys_default, current_val) = {
+            let st = inner.state.borrow();
+            (
+                st.installed_body_families.clone(),
+                st.system_default_body.clone(),
+                st.body_font_value.clone(),
+            )
+        };
+        let (labels, options, selected_idx) =
+            build_body_font_options(&installed, sys_default.as_deref(), current_val.as_deref());
+        {
+            let mut st = inner.state.borrow_mut();
+            st.body_font_options = options;
+            st.suppress_body_font = true;
+        }
+        inner.body_font_picker.apply_model(&labels, selected_idx);
+        inner.state.borrow_mut().suppress_body_font = false;
+        Self::update_body_font_feedback(inner);
+    }
+
+    fn rebuild_code_font_combo(inner: &Rc<SettingsInner>) {
+        let (installed, sys_default, current_val) = {
+            let st = inner.state.borrow();
+            (
+                st.installed_mono_families.clone(),
+                st.system_default_mono.clone(),
+                st.code_font_value.clone(),
+            )
+        };
+        let (labels, options, selected_idx) = build_monospace_font_options(
+            &installed,
+            sys_default.as_deref(),
+            current_val.as_deref(),
+            resolve_code_font,
+        );
+        {
+            let mut st = inner.state.borrow_mut();
+            st.code_font_options = options;
+            st.suppress_code_font = true;
+        }
+        inner.code_font_picker.apply_model(&labels, selected_idx);
+        inner.state.borrow_mut().suppress_code_font = false;
+        Self::update_code_font_feedback(inner);
     }
 
     fn rebuild_terminal_font_combo(inner: &Rc<SettingsInner>) {
@@ -1121,94 +1271,42 @@ impl SettingsDialog {
                 st.terminal_font_value.clone(),
             )
         };
-
-        let mut labels = Vec::with_capacity(installed.len() + 2);
-        let mut options = Vec::with_capacity(installed.len() + 2);
-
-        let default_label = match sys_default.as_deref() {
-            Some(fam) if !fam.is_empty() => fmt1(Key::SettingsTerminalFontDefaultNamed, fam),
-            _ => tr(Key::SettingsTerminalFontDefault).to_string(),
-        };
-        labels.push(default_label);
-        options.push(TerminalFontOption::SystemDefault);
-
-        for fam in &installed {
-            labels.push(fam.clone());
-            options.push(TerminalFontOption::Installed(fam.clone()));
-        }
-
-        let selected_idx: u32 = match current_val
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            None => 0,
-            Some(raw) => {
-                if let Some(pos) = installed
-                    .iter()
-                    .position(|f| f == raw)
-                    .or_else(|| installed.iter().position(|f| f.eq_ignore_ascii_case(raw)))
-                {
-                    (pos + 1) as u32
-                } else {
-                    let probe = resolve_terminal_font(Some(raw));
-                    let label = match probe.fallback_reason {
-                        Some(MonospaceFallbackReason::NotInstalled) => {
-                            fmt1(Key::SettingsTerminalFontNotInstalled, raw)
-                        }
-                        Some(MonospaceFallbackReason::NotMonospace) => {
-                            fmt1(Key::SettingsTerminalFontNotMonospace, raw)
-                        }
-                        None => raw.to_string(),
-                    };
-                    labels.push(label);
-                    options.push(TerminalFontOption::CustomRetained(raw.to_string()));
-                    (options.len() - 1) as u32
-                }
-            }
-        };
-
+        let (labels, options, selected_idx) = build_monospace_font_options(
+            &installed,
+            sys_default.as_deref(),
+            current_val.as_deref(),
+            resolve_terminal_font,
+        );
         {
             let mut st = inner.state.borrow_mut();
             st.terminal_font_options = options;
             st.suppress_terminal_font = true;
         }
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let model = gtk4::StringList::new(&refs);
-        inner.terminal_font_combo.set_model(Some(&model));
-        inner.terminal_font_combo.set_selected(selected_idx);
+        inner
+            .terminal_font_picker
+            .apply_model(&labels, selected_idx);
         inner.state.borrow_mut().suppress_terminal_font = false;
-
         Self::update_terminal_font_feedback(inner);
+    }
+
+    fn update_body_font_feedback(inner: &Rc<SettingsInner>) {
+        let current_val = inner.state.borrow().body_font_value.clone();
+        let resolved = resolve_body_font(current_val.as_deref());
+        inner.body_font_picker.apply_body_feedback(&resolved);
+    }
+
+    fn update_code_font_feedback(inner: &Rc<SettingsInner>) {
+        let current_val = inner.state.borrow().code_font_value.clone();
+        let resolved = resolve_code_font(current_val.as_deref());
+        inner.code_font_picker.apply_monospace_feedback(&resolved);
     }
 
     fn update_terminal_font_feedback(inner: &Rc<SettingsInner>) {
         let current_val = inner.state.borrow().terminal_font_value.clone();
         let resolved = resolve_terminal_font(current_val.as_deref());
-        match resolved.fallback_reason {
-            Some(MonospaceFallbackReason::NotInstalled) => {
-                inner.terminal_font_fallback_label.set_label(&fmt1(
-                    Key::SettingsTerminalFontMissingFallback,
-                    &resolved.resolved_family,
-                ));
-                inner.terminal_font_fallback_row.set_visible(true);
-            }
-            Some(MonospaceFallbackReason::NotMonospace) => {
-                inner.terminal_font_fallback_label.set_label(&fmt1(
-                    Key::SettingsTerminalFontNotMonoFallback,
-                    &resolved.resolved_family,
-                ));
-                inner.terminal_font_fallback_row.set_visible(true);
-            }
-            None => {
-                inner.terminal_font_fallback_row.set_visible(false);
-            }
-        }
-        let attrs = pango::AttrList::new();
-        attrs.insert(pango::AttrFontDesc::new(&resolved.desc));
         inner
-            .terminal_font_preview_label
-            .set_attributes(Some(&attrs));
+            .terminal_font_picker
+            .apply_monospace_feedback(&resolved);
     }
 
     fn reload_config_async(inner: &Rc<SettingsInner>) {
@@ -1260,14 +1358,29 @@ impl SettingsDialog {
         inner
             .default_view_combo
             .set_selected(if info.default_view == "editing" { 1 } else { 0 });
-        inner.state.borrow_mut().body_font_value = info.body_font.clone();
-        inner.state.borrow_mut().code_font_value = info.code_font.clone();
-        inner.state.borrow_mut().terminal_font_value = info
-            .terminal_font
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        {
+            let mut st = inner.state.borrow_mut();
+            st.body_font_value = info
+                .body_font
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            st.code_font_value = info
+                .code_font
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            st.terminal_font_value = info
+                .terminal_font
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        Self::rebuild_body_font_combo(inner);
+        Self::rebuild_code_font_combo(inner);
         Self::rebuild_terminal_font_combo(inner);
         Self::render_profiles(inner);
         if let Some(idx) = selected_idx {
@@ -1531,17 +1644,21 @@ impl SettingsDialog {
         } else {
             "reading".to_string()
         };
-        let terminal_font = inner
-            .state
-            .borrow()
-            .terminal_font_value
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let (profiles, default_profile) = {
+        let (body_font, code_font, terminal_font, profiles, default_profile) = {
             let st = inner.state.borrow();
-            (st.profiles.clone(), st.default_profile.clone())
+            let norm = |opt: &Option<String>| {
+                opt.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            (
+                norm(&st.body_font_value),
+                norm(&st.code_font_value),
+                norm(&st.terminal_font_value),
+                st.profiles.clone(),
+                st.default_profile.clone(),
+            )
         };
         let (agent_command, agent_args) = if profiles.is_empty() {
             let cmd = {
@@ -1556,8 +1673,8 @@ impl SettingsDialog {
             EditableConfigInputInfo {
                 font_size,
                 default_view,
-                body_font: inner.state.borrow().body_font_value.clone(),
-                code_font: inner.state.borrow().code_font_value.clone(),
+                body_font,
+                code_font,
                 terminal_font,
                 agent_command,
                 agent_args,
@@ -1667,6 +1784,14 @@ impl SettingsDialog {
 impl SettingsDialog {
     pub fn set_font_size(&self, size: f64) {
         self.inner.font_spin.set_value(size);
+    }
+
+    pub fn set_body_font(&self, font: &str) {
+        self.set_body_font_spec(font);
+    }
+
+    pub fn set_code_font(&self, font: &str) {
+        self.set_code_font_spec(font);
     }
 
     pub fn set_terminal_font(&self, font: &str) {
