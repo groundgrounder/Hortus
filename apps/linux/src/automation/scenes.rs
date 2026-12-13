@@ -513,6 +513,222 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
             win.right_split.set_show_sidebar(true);
             win.sync_standalone_chrome_ui();
         }
+        "l26-folder-live-preview-light" => {
+            win.left_split.set_show_sidebar(true);
+            win.right_split.set_show_sidebar(false);
+            win.set_bottom_panel_revealed(true);
+            let paned_h = win.center_paned.height();
+            if paned_h > 360 {
+                win.center_paned.set_position(paned_h - 210);
+            }
+            win.terminal_host.apply_theme();
+            let editing = win
+                .state
+                .borrow()
+                .tabs
+                .get(&win.active_tab_path().unwrap_or_default())
+                .is_some_and(|tab| tab.editing);
+            if !editing {
+                win.switch_edit_mode();
+            }
+            if let Some(path) = win.active_tab_path()
+                && let Some((buffer, view, blocks)) = win.state.borrow().tabs.get(&path).map(|t| {
+                    (
+                        t.edit_buffer.clone(),
+                        t.edit_view.clone(),
+                        t.live_preview_blocks.clone(),
+                    )
+                })
+            {
+                let full = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                let target_char = full
+                    .find("**")
+                    .map(|b| full[..b].chars().count() + 3)
+                    .unwrap_or(0);
+                let iter = buffer.iter_at_offset(target_char as i32);
+                buffer.place_cursor(&iter);
+                view.grab_focus();
+                blocks.reposition_now();
+                win.sync_format_toolbar_for_tab(&path, true);
+            }
+            let weak = Rc::downgrade(win);
+            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(320), move || {
+                if let Some(w) = weak.upgrade() {
+                    if let Some(tid) = w.terminal_host.tab_ids().first().copied() {
+                        let cmd = "export PS1='$ ' && clear && printf '\\033[1;34mhortus\\033[0m  workspace ready · Live Preview + Bottom Format Toolbar\\n'\n";
+                        let _ = w.terminal_host.feed_tab_command(tid, cmd);
+                    }
+                    if let Some(path) = w.active_tab_path() {
+                        w.sync_format_toolbar_for_tab(&path, true);
+                    }
+                }
+            });
+        }
+        "l26-folder-source-mode-dark" => {
+            win.left_split.set_show_sidebar(true);
+            win.right_split.set_show_sidebar(false);
+            win.set_bottom_panel_revealed(false);
+            let editing = win
+                .state
+                .borrow()
+                .tabs
+                .get(&win.active_tab_path().unwrap_or_default())
+                .is_some_and(|tab| tab.editing);
+            if !editing {
+                win.switch_edit_mode();
+            }
+            let is_source = win
+                .state
+                .borrow()
+                .tabs
+                .get(&win.active_tab_path().unwrap_or_default())
+                .is_some_and(|tab| tab.source_mode);
+            if !is_source {
+                win.toggle_source_mode();
+            }
+            if let Some(path) = win.active_tab_path()
+                && let Some((buffer, view)) = win
+                    .state
+                    .borrow()
+                    .tabs
+                    .get(&path)
+                    .map(|t| (t.edit_buffer.clone(), t.edit_view.clone()))
+            {
+                let full = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                let target_char = full
+                    .find("## ")
+                    .map(|b| full[..b].chars().count() + 4)
+                    .unwrap_or(0);
+                let iter = buffer.iter_at_offset(target_char as i32);
+                buffer.place_cursor(&iter);
+                view.grab_focus();
+                win.sync_format_toolbar_for_tab(&path, true);
+            }
+        }
+        "l26-standalone-narrow-overflow-light" if win.is_standalone() => {
+            win.right_split.set_show_sidebar(true);
+            win.sync_standalone_chrome_ui();
+            if let Some(path) = win.active_tab_path()
+                && let Some((buffer, view)) = win
+                    .state
+                    .borrow()
+                    .tabs
+                    .get(&path)
+                    .map(|t| (t.edit_buffer.clone(), t.edit_view.clone()))
+            {
+                let full = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                let target_char = full
+                    .find("**")
+                    .map(|b| full[..b].chars().count() + 3)
+                    .unwrap_or(0);
+                let iter = buffer.iter_at_offset(target_char as i32);
+                buffer.place_cursor(&iter);
+                view.grab_focus();
+                win.sync_format_toolbar_for_tab(&path, true);
+            }
+        }
+        "l26-table-cell-inline-editing" => {
+            win.left_split.set_show_sidebar(false);
+            win.right_split.set_show_sidebar(false);
+            win.set_bottom_panel_revealed(false);
+            let editing = win
+                .state
+                .borrow()
+                .tabs
+                .get(&win.active_tab_path().unwrap_or_default())
+                .is_some_and(|tab| tab.editing);
+            if !editing {
+                win.switch_edit_mode();
+            }
+            if let Some(path) = win.active_tab_path()
+                && let Some((buffer, view, blocks)) = win.state.borrow().tabs.get(&path).map(|t| {
+                    (
+                        t.edit_buffer.clone(),
+                        t.edit_view.clone(),
+                        t.live_preview_blocks.clone(),
+                    )
+                })
+            {
+                let start = buffer.start_iter();
+                buffer.place_cursor(&start);
+                view.grab_focus();
+                blocks.reposition_now();
+                let blocks_delayed = blocks.clone();
+                let weak_win = Rc::downgrade(win);
+                let path_owned = path.clone();
+                gtk4::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(260),
+                    move || {
+                        blocks_delayed.reposition_now();
+                        let _ = blocks_delayed.activate_table_cell_by_table_index(0, 1, 1);
+                        if let Some(tv) = blocks_delayed.active_table_text_view() {
+                            let buf = tv.buffer();
+                            let txt = buf
+                                .text(&buf.start_iter(), &buf.end_iter(), true)
+                                .to_string();
+                            if let Some(b) = txt.find("**") {
+                                let off = txt[..b].chars().count() + 3;
+                                let it = buf.iter_at_offset(off as i32);
+                                buf.place_cursor(&it);
+                            }
+                            tv.grab_focus();
+                        }
+                        if let Some(w) = weak_win.upgrade() {
+                            w.sync_format_toolbar_for_tab(&path_owned, true);
+                        }
+                        blocks_delayed.reposition_now();
+                    },
+                );
+            }
+        }
+        "l26-disabled-guard-in-code-block" => {
+            win.left_split.set_show_sidebar(false);
+            win.right_split.set_show_sidebar(false);
+            win.set_bottom_panel_revealed(false);
+            let editing = win
+                .state
+                .borrow()
+                .tabs
+                .get(&win.active_tab_path().unwrap_or_default())
+                .is_some_and(|tab| tab.editing);
+            if !editing {
+                win.switch_edit_mode();
+            }
+            if let Some(path) = win.active_tab_path()
+                && let Some((buffer, view, blocks)) = win.state.borrow().tabs.get(&path).map(|t| {
+                    (
+                        t.edit_buffer.clone(),
+                        t.edit_view.clone(),
+                        t.live_preview_blocks.clone(),
+                    )
+                })
+            {
+                let start = buffer.start_iter();
+                buffer.place_cursor(&start);
+                view.grab_focus();
+                blocks.reposition_now();
+                let blocks_delayed = blocks.clone();
+                let weak_win = Rc::downgrade(win);
+                let path_owned = path.clone();
+                gtk4::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(260),
+                    move || {
+                        blocks_delayed.reposition_now();
+                        let _ = blocks_delayed.activate_code_block_by_index(0, Some(6));
+                        if let Some(w) = weak_win.upgrade() {
+                            w.sync_format_toolbar_for_tab(&path_owned, true);
+                        }
+                        blocks_delayed.reposition_now();
+                    },
+                );
+            }
+        }
         _ => {}
     }
 }
