@@ -18,16 +18,35 @@ use crate::reading::{
 };
 use crate::render::embed::EmbedCallbacks;
 use crate::render::math::MathRenderService;
+use crate::window::audit_l17b_lifecycle_tests::{pump_ms, pump_until};
 use hortus_ffi::{DiagramEngine, WorkspaceCore};
 use std::sync::Arc;
 
-fn pump_gtk(iters: usize) {
-    let ctx = glib::MainContext::default();
-    for _ in 0..iters {
-        if !ctx.iteration(false) {
-            break;
-        }
-    }
+fn wait_reading_ready(read_scrolled: &gtk4::ScrolledWindow, surface: &ReadingSurfaceHandle) {
+    assert!(
+        pump_until(3000, || {
+            let vadj = read_scrolled.vadjustment();
+            read_scrolled.is_mapped()
+                && read_scrolled.width() > 0
+                && surface.content_box.height() > 0
+                && vadj.page_size() > 0.0
+                && vadj.upper() > vadj.page_size()
+        }),
+        "reading view should finish mapping and scrollable layout"
+    );
+}
+
+fn wait_edit_ready(edit_view: &gtk4::TextView, edit_scrolled: &gtk4::ScrolledWindow) {
+    assert!(
+        pump_until(3000, || {
+            let vadj = edit_scrolled.vadjustment();
+            edit_view.is_mapped()
+                && edit_view.width() > 0
+                && vadj.page_size() > 0.0
+                && vadj.upper() > vadj.page_size()
+        }),
+        "edit view should finish mapping and scrollable layout"
+    );
 }
 
 fn build_long_multiblock_doc() -> String {
@@ -186,7 +205,12 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                 .child(&stack)
                 .build();
             win.present();
-            pump_gtk(80);
+            assert!(
+                pump_until(3000, || win.is_mapped()),
+                "test window should be mapped"
+            );
+            wait_reading_ready(&read_scrolled, &surface);
+            pump_ms(40);
 
             let styles = session.source_styles(u64::MAX, true).unwrap();
             let mapper = Utf16Mapper::new(&md);
@@ -216,9 +240,10 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
             // 测试中段 (45%) 与接近底端 (80%) 双向保锚，误差 <= 12px
             for frac in [0.45_f64, 0.80_f64] {
                 stack.set_visible_child_name("reading");
-                pump_gtk(60);
+                wait_reading_ready(&read_scrolled, &surface);
+                pump_ms(40);
                 surface.scroll_fraction(frac);
-                pump_gtk(40);
+                pump_ms(40);
                 let r_anchor = capture_reading_anchor(&surface);
                 assert!(
                     r_anchor.source_utf16 > 0,
@@ -228,7 +253,8 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                 // Reading -> Editing
                 stack.set_visible_child_name("edit");
                 host.sync_margins_for_width(1100);
-                pump_gtk(60);
+                wait_edit_ready(&edit_view, &edit_scrolled);
+                pump_ms(40);
                 let anchor_char = mapper
                     .utf16_to_char(r_anchor.source_utf16 as usize)
                     .min(buffer.char_count().max(0) as usize);
@@ -247,9 +273,14 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                     deadline: Instant::now() + Duration::from_millis(450),
                 });
                 blocks.reposition_now();
-                pump_gtk(60);
+                assert!(
+                    pump_until(3000, || !blocks.has_pending_reposition()),
+                    "edit blocks reposition should settle"
+                );
+                wait_edit_ready(&edit_view, &edit_scrolled);
+                pump_ms(40);
                 assert!(guard.reapply_if_active(&edit_view, &buffer, &edit_scrolled));
-                pump_gtk(30);
+                pump_ms(40);
 
                 let edit_scroll = edit_scrolled.vadjustment().value();
                 let edit_screen_y = edit_char_doc_y(&edit_view, &buffer, anchor_char) - edit_scroll;
@@ -269,9 +300,10 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
                 let e_anchor =
                     capture_edit_anchor(&edit_view, &buffer, &edit_scrolled, &blocks, &md);
                 stack.set_visible_child_name("reading");
-                pump_gtk(60);
+                wait_reading_ready(&read_scrolled, &surface);
+                pump_ms(40);
                 surface.scroll_to_anchor(e_anchor);
-                pump_gtk(40);
+                pump_ms(40);
                 let r_scroll = read_scrolled.vadjustment().value();
                 let r_doc_y = surface.source_utf16_doc_y(e_anchor.source_utf16).unwrap();
                 let r_screen_y = r_doc_y - r_scroll;
@@ -289,15 +321,21 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
 
             // 顶边对齐验证：scroll == 0.0 -> TOP -> 0.0
             surface.scroll_fraction(0.0);
-            pump_gtk(20);
+            pump_ms(40);
             assert!(capture_reading_anchor(&surface).is_top());
 
             // 用户手动滚动立即释放保锚，绝不抢回滚动条
             stack.set_visible_child_name("edit");
             host.sync_margins_for_width(1100);
-            pump_gtk(60);
+            wait_edit_ready(&edit_view, &edit_scrolled);
+            pump_ms(40);
             blocks.reposition_now();
-            pump_gtk(40);
+            assert!(
+                pump_until(3000, || !blocks.has_pending_reposition()),
+                "edit blocks reposition should settle"
+            );
+            wait_edit_ready(&edit_view, &edit_scrolled);
+            pump_ms(40);
             let mid_char = buffer.char_count().max(1) as usize / 2;
             let cur_char = choose_edit_cursor_char(&buffer, &blocks, mid_char, false);
             buffer.place_cursor(&buffer.iter_at_offset(cur_char as i32));
@@ -325,13 +363,13 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
             );
             let manual_target = (anchored_scroll - 180.0).max(0.0);
             edit_scrolled.vadjustment().set_value(manual_target);
-            pump_gtk(20);
+            pump_ms(40);
             assert!(
                 !guard.is_active(),
                 "manual user scroll must immediately release EditAnchorGuard (anchored={anchored_scroll:.1}, target={manual_target:.1})"
             );
             blocks.reposition_now();
-            pump_gtk(20);
+            pump_ms(40);
             assert!(
                 (edit_scrolled.vadjustment().value() - manual_target).abs() <= 1.0,
                 "guard must never pull scroll back after manual scroll"
@@ -341,7 +379,7 @@ fn mode_anchor_01_bidirectional_zero_jump_and_manual_scroll_release() {
             live_preview.teardown();
             host.clear_timers();
             win.close();
-            pump_gtk(40);
+            pump_ms(40);
         },
     );
 }

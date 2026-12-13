@@ -12,6 +12,15 @@ if ! command -v xvfb-run >/dev/null 2>&1; then
   exit 127
 fi
 
+# 优先使用 --auto-display (-d -w 0)，交由 Xvfb -displayfd 阻塞分配真可用显示号，
+# 绕过残留的 .X*-lock / .tX*-lock；仅在外部旧版 xvfb-run 缺少该参数时回退 -a。
+xvfb_help="$(xvfb-run --help 2>&1 || true)"
+if [[ "$xvfb_help" == *"--auto-display"* ]]; then
+  xvfb_args=(-d -w 0 -s "-screen 0 1600x1000x24")
+else
+  xvfb_args=(-a -s "-screen 0 1600x1000x24")
+fi
+
 TMP_ISOLATION="$(mktemp -d "${TMPDIR:-/tmp}/hortus-linux-test.XXXXXX")"
 cleanup() {
   rm -rf "$TMP_ISOLATION"
@@ -46,7 +55,7 @@ if [[ "${1:-}" == "--exec" ]]; then
     echo "用法：$0 --exec <command> [args...]" >&2
     exit 2
   fi
-  xvfb-run -a -s "-screen 0 1600x1000x24" "$@"
+  xvfb-run "${xvfb_args[@]}" "$@"
   exit $?
 fi
 
@@ -110,4 +119,4 @@ elif [[ "$seen_sep" == "1" ]]; then
   cmd+=(-- "${libtest_args[@]}")
 fi
 
-xvfb-run -a -s "-screen 0 1600x1000x24" "${cmd[@]}"
+xvfb-run "${xvfb_args[@]}" "${cmd[@]}"
