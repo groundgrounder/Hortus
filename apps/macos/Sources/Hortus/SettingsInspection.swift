@@ -2,6 +2,7 @@
 import AppKit
 import CoreText
 import Darwin
+import ScreenCaptureKit
 
 /// 设置窗口自检通过这个桥读取 SwiftUI `Settings` 场景里的同一个模型。
 @MainActor
@@ -110,6 +111,12 @@ enum SettingsInspection {
             let window = try await openSettingsWindow(excluding: existing)
             try await wait { SettingsInspectionBridge.current != nil && SettingsInspectionBridge.current?.loading == false }
             let model = try require(SettingsInspectionBridge.current)
+
+            if let fontMedia = argument("settings-font-media", arguments) {
+                let prefix = argument("settings-font-prefix", arguments) ?? "font"
+                try await captureFontSettingsEvidence(window: window, model: model, mediaDirectory: fontMedia, prefix: prefix, output: output)
+                return
+            }
             var result: [String: Any] = [:]
             result["config_path"] = model.configPath
             result["settings_window_is_vault"] = window.delegate is VaultWindowDelegate
@@ -343,6 +350,101 @@ enum SettingsInspection {
             fputs("Hortus settings inspection failed at \(stage): \(error)\n", stderr)
             exit(1)
         }
+    }
+
+    private static func captureFontSettingsEvidence(
+        window: NSWindow,
+        model: SettingsModel,
+        mediaDirectory: String,
+        prefix: String,
+        output: String
+    ) async throws {
+        stage = "font settings wait fonts"
+        try await wait { !model.fontsLoading && !model.bodyFontFamilies.isEmpty && !model.fontFamilies.isEmpty }
+        let directory = URL(fileURLWithPath: mediaDirectory, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        // 1. 浅色设置 -> 通用页：正文字体、代码字体选择器与实时预览
+        stage = "font settings light general"
+        NSApp.appearance = NSAppearance(named: .aqua)
+        model.tab = .general
+        model.fontSize = 15
+        model.bodyFont = model.bodyFontFamilies.first { $0.caseInsensitiveCompare("Songti SC") == .orderedSame }
+            ?? model.bodyFontFamilies.first { $0.caseInsensitiveCompare("Georgia") == .orderedSame }
+        model.codeFont = model.fontFamilies.first { $0.caseInsensitiveCompare("Menlo") == .orderedSame }
+            ?? model.fontFamilies.first
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(350))
+        let generalPath = directory.appendingPathComponent("\(prefix)-settings-general-light.png").path
+        try await AppDelegate.snapshot(to: generalPath, window: window)
+
+        // 2. 深色设置 -> 通用页展开可搜索字体弹窗
+        stage = "font settings dark popover"
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        model.tab = .general
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(300))
+        model.inspectionBodyFontPopoverPresented = true
+        try await Task.sleep(for: .milliseconds(500))
+        let popoverPath = directory.appendingPathComponent("\(prefix)-settings-picker-popover-dark.png").path
+        try await snapshotWindowWithPopovers(to: popoverPath, baseWindow: window, dark: true)
+        model.inspectionBodyFontPopoverPresented = false
+        try await Task.sleep(for: .milliseconds(250))
+
+        // 3. 回退提示态：未安装正文字体 + 非等宽代码字体
+        stage = "font settings fallback warning"
+        NSApp.appearance = NSAppearance(named: .aqua)
+        model.tab = .general
+        model.bodyFont = "MissingSerifFont"
+        model.codeFont = "Georgia"
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(350))
+        let warningPath = directory.appendingPathComponent("\(prefix)-settings-fallback-warning.png").path
+        try await AppDelegate.snapshot(to: warningPath, window: window)
+
+        let summary: [String: Any] = [
+            "ok": true,
+            "screenshots": [generalPath, popoverPath, warningPath],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: URL(fileURLWithPath: output))
+        NSApp.terminate(nil)
+    }
+
+    private static func snapshotWindowWithPopovers(to path: String, baseWindow: NSWindow, dark: Bool) async throws {
+        _ = dark
+        let childWindows = (baseWindow.childWindows ?? []).filter(\.isVisible)
+        let targetWindow = NSApp.windows.first {
+            $0 !== baseWindow && $0.isVisible && (
+                String(describing: type(of: $0)).contains("Popover")
+                    || childWindows.contains($0)
+            )
+        } ?? baseWindow
+        let content = try await SCShareableContent.currentProcess
+        guard let source = content.windows.first(where: { $0.windowID == CGWindowID(targetWindow.windowNumber) }) else {
+            try await AppDelegate.snapshot(to: path, window: baseWindow)
+            return
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: source)
+        let scale = max(CGFloat(filter.pointPixelScale), baseWindow.backingScaleFactor, 2)
+        let baseSize = baseWindow.frame.size
+        let rect = filter.contentRect
+        let configuration = SCStreamConfiguration()
+        if rect.width > 0, rect.height > 0, rect.width < baseSize.width || rect.height < baseSize.height {
+            let ratio = rect.width / rect.height
+            let targetHeight = max(baseSize.height, rect.height) * scale
+            configuration.height = Int(targetHeight.rounded())
+            configuration.width = Int((targetHeight * ratio).rounded())
+        } else {
+            configuration.width = Int((rect.width * scale).rounded())
+            configuration.height = Int((rect.height * scale).rounded())
+        }
+        configuration.showsCursor = false
+        configuration.ignoreGlobalClipSingleWindow = true
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        let rep = NSBitmapImageRep(cgImage: image)
+        guard let data = rep.representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
+        try await Task.detached { try data.write(to: URL(fileURLWithPath: path)) }.value
     }
 }
 #endif
