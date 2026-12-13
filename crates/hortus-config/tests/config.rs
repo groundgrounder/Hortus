@@ -1238,7 +1238,7 @@ fn independent_font_validation_and_recovery() {
     }
     write_config(
         &store,
-        "# top\nfont_size = 15.0\nbody_font = 'Old' # body\ncode_font = 'Mono'\nterminal_font = 'Term'\n",
+        "# top\ncode_font = 'Mono' # code\nfont_size = 15.0\nbody_font = 'Old' # body\nterminal_font = 'Term'\n",
     );
     store.save_settings(&input.settings).unwrap();
     let loaded = store.settings().unwrap();
@@ -1253,4 +1253,5 @@ fn independent_font_validation_and_recovery() {
     let text = std::fs::read_to_string(saved.config_path).unwrap();
     assert!(text.contains("body_font = \"New\" # body"));
     assert!(!text.contains("code_font"));
+    assert!(text.starts_with("# top\n# code\nfont_size"), "{text}");
 }

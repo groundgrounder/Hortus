@@ -505,6 +505,46 @@ fn set_value(table: &mut toml_edit::Table, key: &str, value: toml_edit::Value) {
     table[key] = toml_edit::Item::Value(value);
 }
 
+// toml_edit 把文件头和独立注释附在后一个键上。删除字体时把注释移交给相邻键。
+fn remove_font(document: &mut toml_edit::DocumentMut, key: &str) {
+    let Some((name, item)) = document.get_key_value(key) else {
+        return;
+    };
+    let prefix = name
+        .leaf_decor()
+        .prefix()
+        .and_then(|s| s.as_str())
+        .unwrap_or_default();
+    let suffix = item
+        .as_value()
+        .and_then(|v| v.decor().suffix())
+        .and_then(|s| s.as_str())
+        .unwrap_or_default();
+    let mut comments = prefix.trim_end_matches([' ', '\t']).to_owned();
+    if suffix.contains('#') {
+        comments.push_str(suffix.trim_start());
+        comments.push('\n');
+    }
+    let next = document
+        .iter()
+        .skip_while(|(k, _)| *k != key)
+        .skip(1)
+        .find(|(_, v)| v.is_value())
+        .map(|(k, _)| k.to_owned());
+    document.remove(key);
+    if !comments.contains('#') {
+        return;
+    }
+    if let Some(mut name) = next.as_deref().and_then(|k| document.key_mut(k)) {
+        let decor = name.leaf_decor_mut();
+        comments.push_str(decor.prefix().and_then(|s| s.as_str()).unwrap_or_default());
+        decor.set_prefix(comments);
+    } else {
+        comments.push_str(document.trailing().as_str().unwrap_or_default());
+        document.set_trailing(comments);
+    }
+}
+
 fn set_array(table: &mut toml_edit::Table, key: &str, values: &[String]) {
     if table
         .get(key)
@@ -1202,7 +1242,7 @@ impl Store {
             if let Some(font) = font {
                 set_value(&mut document, key, toml_edit::Value::from(font));
             } else {
-                document.remove(key);
+                remove_font(&mut document, key);
             }
         }
 
