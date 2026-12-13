@@ -104,7 +104,9 @@ fn inline_toggles() {
     }
     let c = context("***text***", 5, 5);
     assert!(c.bold && c.italic);
-    assert!(!context("**text**", 4, 4).italic);
+    for pos in [1, 4, 7] {
+        assert!(!context("**text**", pos, pos).italic);
+    }
     for (a, b) in [(0, 10), (3, 7), (4, 4)] {
         assert_eq!(edit("***text***", a, b, Bold).0, "*text*");
         assert_eq!(edit("***text***", a, b, Italic).0, "**text**");

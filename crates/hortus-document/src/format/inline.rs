@@ -68,7 +68,7 @@ fn spans(line: &str) -> Vec<Span> {
             })
         }
     }
-    if line.contains("[[") || line.contains("==") {
+    if (line.contains("[[") && line.contains("]]")) || line.contains("==") {
         for (kind, inner) in markdown::analyze_bytes_with_math(line, true) {
             let action = match kind {
                 markdown::Kind::WikiLink => Wikilink,
@@ -85,8 +85,24 @@ fn spans(line: &str) -> Vec<Span> {
     spans
 }
 
-fn empty_pair(line: &str, pos: usize, action: FormatAction) -> Option<Range<usize>> {
+fn empty_pair(
+    line: &str,
+    pos: usize,
+    action: FormatAction,
+    spans: &[Span],
+) -> Option<Range<usize>> {
     let (left, right) = markers(action)?;
+    // 不能把粗体起止标记内的光标当成空斜体，也不能拆掉多反引号围栏。
+    if spans.iter().any(|span| {
+        matches!(
+            (action, span.action),
+            (Italic, Bold) | (InlineCode, InlineCode)
+        ) && span.outer.start < pos
+            && pos < span.outer.end
+            && (pos < span.inner.start || pos > span.inner.end)
+    }) {
+        return None;
+    }
     let before = line[..pos].strip_suffix(left)?;
     let after = line[pos..].strip_prefix(right)?;
     if matches!(action, Link | Wikilink) && before.ends_with('!')
@@ -130,7 +146,7 @@ impl Span {
 pub(super) fn context(line: &str, sel: Range<usize>, ctx: &mut FormatContext, first: bool) {
     let spans = spans(line);
     let active = |action| {
-        (sel.is_empty() && empty_pair(line, sel.start, action).is_some())
+        (sel.is_empty() && empty_pair(line, sel.start, action, &spans).is_some())
             || spans
                 .iter()
                 .any(|s| s.action == action && (s.contains(&sel) || s.matches(line, &sel)))
@@ -159,12 +175,13 @@ fn replace(line: &str, r: Range<usize>, body: &str, selected: Range<usize>) -> P
 }
 
 pub(super) fn toggle(line: &str, sel: Range<usize>, action: FormatAction) -> Patch {
+    let spans = spans(line);
     if sel.is_empty()
-        && let Some(r) = empty_pair(line, sel.start, action)
+        && let Some(r) = empty_pair(line, sel.start, action, &spans)
     {
         return replace(line, r, "", 0..0);
     }
-    if let Some(span) = spans(line)
+    if let Some(span) = spans
         .into_iter()
         .filter(|s| s.action == action && s.matches(line, &sel))
         .min_by_key(|s| s.outer.len())
