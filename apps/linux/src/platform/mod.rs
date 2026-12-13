@@ -5,6 +5,7 @@
 pub mod body_font;
 pub mod callout;
 pub mod fonts;
+pub mod format_icons;
 pub mod frontmatter;
 pub mod icons;
 pub mod list_markers;

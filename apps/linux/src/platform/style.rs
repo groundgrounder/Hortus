@@ -822,6 +822,127 @@ button.hortus-tool-action-btn,
     font-size: 0.84em;
 }
 
+.hortus-format-toolbar {
+    min-height: 36px;
+    background-color: @view_bg_color;
+    color: @view_fg_color;
+    border-top: 1px solid alpha(currentColor, 0.08);
+    padding: 4px 8px;
+}
+
+.hortus-format-toolbar-strip {
+    background-color: transparent;
+}
+
+menubutton.hortus-format-heading-btn,
+menubutton.hortus-format-more-btn {
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+}
+
+.hortus-format-btn,
+.hortus-format-heading-btn > button,
+.hortus-format-more-btn > button {
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0px;
+    margin: 0px;
+    border-radius: 6px;
+    border: 0px;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    outline: none;
+    color: alpha(@view_fg_color, 0.80);
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+.hortus-format-heading-btn > button {
+    min-width: 44px;
+    padding: 0px 4px;
+}
+
+.hortus-format-heading-label {
+    font-size: 0.86em;
+    font-weight: 600;
+}
+
+.hortus-format-btn:hover,
+.hortus-format-heading-btn > button:hover,
+.hortus-format-more-btn > button:hover {
+    background-color: alpha(currentColor, 0.07);
+    color: @view_fg_color;
+}
+
+.hortus-format-btn:active,
+.hortus-format-heading-btn > button:active,
+.hortus-format-more-btn > button:active {
+    background-color: alpha(currentColor, 0.12);
+}
+
+.hortus-format-btn.hortus-format-active,
+.hortus-format-btn:checked,
+.hortus-format-heading-btn.hortus-format-active > button {
+    background-color: alpha(@accent_bg_color, 0.16);
+    color: @accent_color;
+}
+
+.hortus-format-btn.hortus-format-active:hover,
+.hortus-format-btn:checked:hover,
+.hortus-format-heading-btn.hortus-format-active > button:hover {
+    background-color: alpha(@accent_bg_color, 0.22);
+    color: @accent_color;
+}
+
+.hortus-format-btn:disabled,
+.hortus-format-heading-btn:disabled > button,
+.hortus-format-heading-btn > button:disabled,
+.hortus-format-more-btn:disabled > button,
+.hortus-format-more-btn > button:disabled {
+    background-color: transparent;
+    color: @view_fg_color;
+    opacity: 0.34;
+}
+
+.hortus-format-sep {
+    min-width: 1px;
+    min-height: 16px;
+    margin: 5px 3px;
+    background-color: alpha(currentColor, 0.12);
+}
+
+.hortus-format-popover contents {
+    padding: 4px;
+}
+
+.hortus-format-menu-item {
+    min-height: 28px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-weight: 400;
+}
+
+.hortus-format-menu-item:hover {
+    background-color: alpha(currentColor, 0.06);
+}
+
+.hortus-format-menu-item.hortus-format-active {
+    color: @accent_color;
+    font-weight: 600;
+}
+
+.hortus-format-menu-item:disabled {
+    opacity: 0.45;
+}
+
+.hortus-format-menu-sep {
+    min-height: 1px;
+    margin: 4px 6px;
+    background-color: alpha(currentColor, 0.10);
+}
+
 @media (prefers-contrast: more) {
     .hortus-header-sep {
         background-color: alpha(currentColor, 0.35);
@@ -830,6 +951,20 @@ button.hortus-tool-action-btn,
     .hortus-tab-bar,
     .hortus-tool-strip {
         border-bottom: 1px solid alpha(currentColor, 0.28);
+    }
+
+    .hortus-format-toolbar {
+        border-top: 1px solid alpha(currentColor, 0.28);
+    }
+
+    .hortus-format-btn.hortus-format-active,
+    .hortus-format-btn:checked,
+    .hortus-format-heading-btn.hortus-format-active > button {
+        box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.55);
+    }
+
+    .hortus-format-sep {
+        background-color: alpha(currentColor, 0.32);
     }
 
     .hortus-mode-badge {

@@ -7,6 +7,7 @@ pub mod code_block_editor;
 mod code_block_editor_tests;
 pub mod completion;
 pub mod findbar;
+pub mod format_toolbar;
 #[cfg(test)]
 mod l19a_pointer_ime_tests;
 #[cfg(test)]
@@ -27,6 +28,7 @@ mod table_editor_tests;
 
 pub use completion::LinkCompletion;
 pub use findbar::FindBar;
+pub use format_toolbar::FormatToolbar;
 pub use live_preview::LivePreviewController;
 pub use live_preview_blocks::LivePreviewBlocksController;
 pub use session_controller::EditState;
