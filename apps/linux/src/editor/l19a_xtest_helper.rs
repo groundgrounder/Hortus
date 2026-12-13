@@ -73,6 +73,10 @@ pub(crate) struct XTestClient {
 
 impl XTestClient {
     pub(crate) fn connect() -> Self {
+        assert!(
+            crate::platform::style::ensure_virtual_screen_for_gtk_tests(),
+            "XTestClient requires an isolated Xvfb virtual screen; run via `./tools/test-linux.sh`"
+        );
         let display =
             std::env::var("DISPLAY").expect("XTestClient requires DISPLAY under xvfb-run");
         let display_num =

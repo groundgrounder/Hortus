@@ -1607,10 +1607,57 @@ pub fn create_tag_table() -> gtk4::TextTagTable {
 static GTK_INIT_RESULT: std::sync::OnceLock<(bool, std::thread::ThreadId)> =
     std::sync::OnceLock::new();
 
+#[cfg(test)]
+fn check_virtual_screen_env(
+    display: Option<&str>,
+    wayland_display: Option<&str>,
+    gdk_backend: Option<&str>,
+    virtual_screen: Option<&str>,
+    allow_real_display: Option<&str>,
+) -> Result<bool, String> {
+    let has_display = display.is_some_and(|v| !v.is_empty());
+    let has_wayland = wayland_display.is_some_and(|v| !v.is_empty());
+    if !has_display && !has_wayland {
+        // 纯无头构建环境（如 nix flake check 沙箱）：保持静默跳过，不报错。
+        return Ok(false);
+    }
+    if allow_real_display == Some("1") {
+        return Ok(true);
+    }
+    let backend = gdk_backend.unwrap_or("");
+    let vscreen = virtual_screen.unwrap_or("");
+    if has_wayland || backend != "x11" || vscreen != "1" {
+        return Err(format!(
+            "Refusing to initialize GTK4 / XTest on a real desktop session (DISPLAY={display:?}, WAYLAND_DISPLAY={wayland_display:?}, GDK_BACKEND={gdk_backend:?}, HORTUS_VIRTUAL_SCREEN={virtual_screen:?}). Run Linux tests inside the isolated Xvfb virtual screen via `./tools/test-linux.sh` (set HORTUS_ALLOW_REAL_DISPLAY=1 only for explicit manual debugging)."
+        ));
+    }
+    Ok(true)
+}
+
+/// 统一虚拟屏防呆护栏：仅允许纯无头跳过或经 `./tools/test-linux.sh` 隔离后的 Xvfb 虚拟屏初始化 GTK4 / XTest。
+#[cfg(test)]
+pub fn ensure_virtual_screen_for_gtk_tests() -> bool {
+    let display = std::env::var("DISPLAY").ok();
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+    let backend = std::env::var("GDK_BACKEND").ok();
+    let vscreen = std::env::var("HORTUS_VIRTUAL_SCREEN").ok();
+    let allow_real = std::env::var("HORTUS_ALLOW_REAL_DISPLAY").ok();
+    match check_virtual_screen_env(
+        display.as_deref(),
+        wayland.as_deref(),
+        backend.as_deref(),
+        vscreen.as_deref(),
+        allow_real.as_deref(),
+    ) {
+        Ok(ready) => ready,
+        Err(msg) => panic!("{msg}"),
+    }
+}
+
 /// 确保多线程 `cargo test` 下 GTK/libadwaita 仅尝试初始化一次，避免无显示环境或跨线程重复调用 `gtk_init_check`。
 #[cfg(test)]
 pub fn ensure_gtk_test_thread() -> bool {
-    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if !ensure_virtual_screen_for_gtk_tests() {
         return false;
     }
     let (ok, tid) = *GTK_INIT_RESULT.get_or_init(|| {
@@ -1624,6 +1671,45 @@ pub fn ensure_gtk_test_thread() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_screen_guard_rules_reject_real_desktop_and_allow_headless_or_xvfb() {
+        assert_eq!(
+            check_virtual_screen_env(None, None, None, None, None),
+            Ok(false)
+        );
+        assert_eq!(
+            check_virtual_screen_env(Some(""), Some(""), None, None, None),
+            Ok(false)
+        );
+        assert_eq!(
+            check_virtual_screen_env(Some(":99"), None, Some("x11"), Some("1"), None),
+            Ok(true)
+        );
+        assert_eq!(
+            check_virtual_screen_env(Some(":0"), Some("wayland-1"), None, None, Some("1")),
+            Ok(true)
+        );
+
+        let err_wayland = check_virtual_screen_env(
+            Some(":99"),
+            Some("wayland-fake"),
+            Some("x11"),
+            Some("1"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err_wayland.contains("./tools/test-linux.sh"));
+
+        let err_real_x11 =
+            check_virtual_screen_env(Some(":0"), None, Some("x11"), None, None).unwrap_err();
+        assert!(err_real_x11.contains("./tools/test-linux.sh"));
+
+        let err_wrong_backend =
+            check_virtual_screen_env(Some(":99"), None, Some("wayland"), Some("1"), None)
+                .unwrap_err();
+        assert!(err_wrong_backend.contains("./tools/test-linux.sh"));
+    }
 
     #[test]
     fn base_css_has_zero_parse_errors() {

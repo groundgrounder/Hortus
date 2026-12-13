@@ -3906,7 +3906,7 @@ pub(crate) mod tests {
     /// 将同一测试进程内全部 Live Preview GTK 单测串行派发至同一个常驻 GTK 主线程，
     /// 避免 `libtest` 为每个 `#[test]` 新建工作线程导致 `ensure_gtk_test_thread()` 跳过后续用例。
     pub(crate) fn run_on_gtk_test_thread(name: &'static str, f: impl FnOnce() + Send + 'static) {
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        if !crate::platform::style::ensure_virtual_screen_for_gtk_tests() {
             eprintln!("skipping {name}: headless environment without DISPLAY/WAYLAND_DISPLAY");
             return;
         }
