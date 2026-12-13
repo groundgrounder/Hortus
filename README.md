@@ -86,6 +86,8 @@ On macOS and Linux, double-click anywhere in reading view or press `⌘E` (`Ctrl
 
 - Editing shares the same typography as reading: the active line expands its Markdown source while formulas, images, Mermaid cards, and embeds remain rendered in place, and YAML frontmatter collapses to a single line.
 - Click or double-click code blocks and table cells to edit them in place; code blocks provide live syntax highlighting and tables offer in-cell editing. While editing, press `⌘/` on macOS or `Ctrl+/` on Linux to toggle between Live Preview and Source Mode.
+- On macOS and Linux, the native bottom format toolbar is available in Live Preview and Source Mode in both Folder Mode and single-file windows. It offers 25 actions in 5 groups, an overflow menu for narrow windows, single-step native undo, and inline formatting in table cells. Actions disable in protected regions and during input method composition. Use `⌘B` / `⌘I` on macOS or `Ctrl+B` / `Ctrl+I` on Linux for bold and italic.
+- In **Settings**, choose **Body Font**, **Code Font**, and **Terminal Font** independently. The searchable pickers provide live previews and verify that Code Font and Terminal Font selections are monospace. Changes apply immediately across all open windows. Switching between reading and editing keeps the scroll position steady, and font settings leave Mermaid and KaTeX unchanged.
 - macOS and Linux open and edit 7 companion plain-text formats inside the folder (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`) in monospace, with syntax highlighting for YAML, TOML, and JSON. Quick Open and full-text search index these files, while the knowledge graph excludes them.
 - Editing supports `[[` wikilink completion and list continuation; renaming a note or folder automatically updates links across the folder.
 - Saving uses atomic file replacement while preserving permissions; the Settings window syncs two-way with `~/.config/hortus/config.toml` without stripping manual comments.
@@ -137,7 +139,7 @@ Hortus includes a Rust Mermaid layout engine supporting 22 native diagram types 
 - **Planning**: `timeline`, `gantt`, `gitGraph`, `journey`, `kanban`.
 - **System**: `block-beta`, `requirementDiagram`, `architecture-beta`, and the C4 family (`C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`).
 
-For mindmaps and tree-shaped flowcharts, the engine wraps branches into columns at body text size and remembers folded branches. Flowcharts support up to 8 levels of nested `subgraph` blocks, links across container boundaries, and Mermaid v11 `@{ shape, label }` node shapes. All 22 types accept YAML frontmatter (`title` and `config`). Unsupported types such as `zenuml` remain visible as source.
+All 8 edge-based diagram types share one orthogonal routing and edge label placement engine. For mindmaps and tree-shaped flowcharts, the engine wraps branches into columns at body text size and remembers folded branches. Flowcharts support up to 8 levels of nested `subgraph` blocks, links across container boundaries, and Mermaid v11 `@{ shape, label }` node shapes. All 22 types accept YAML frontmatter (`title` and `config`). Unsupported types such as `zenuml` remain visible as source.
 
 - Click `[[wikilinks]]` in diagram nodes to follow them, or `⌘-click` to locate the source.
 - Focus Mode (`⇧⌘D` on macOS, `Ctrl+Shift+D` on Linux) provides 25%–400% vector zoom, panning, a minimap, and node search; its floating top bar hides automatically after inactivity on macOS and Linux.
@@ -198,7 +200,7 @@ Connect any MCP-compatible Agent over stdio:
 All three native apps share one Rust core and the same 22 Mermaid diagram types without a WebView.
 
 - **macOS**: built with AppKit and SwiftUI featuring edge-to-edge translucent sidebars and a single-layer Liquid Glass top bar, multi-window folder workspaces, standalone single-file editing, Finder file associations, dockable tool tabs, and English and Simplified Chinese interfaces.
-- **Linux**: built with GTK4, libadwaita, and VTE4 with folder workspaces, standalone single-file editing, desktop file associations, single-instance routing, a verified monospace font picker, Portal file dialogs, and `fcitx5` input.
+- **Linux**: built with GTK4, libadwaita, and VTE4 with folder workspaces, standalone single-file editing, desktop file associations, single-instance routing, independent Body, Code, and Terminal font pickers, Portal file dialogs, and `fcitx5` input.
 - **Android**: uses Jetpack Compose to open local synced folders for reading, editing, embeds, and knowledge graph browsing, requesting no `INTERNET` permission.
 
 ## Performance
@@ -227,21 +229,21 @@ Measured on the original [CC0 demo folder](fixtures/demo-vault/README.md); each 
 
 ## Install
 
-All `v1.3.0` packages and native SHA-256 digests are published on [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
+All `v1.4.0` packages and native SHA-256 digests are published on [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
 
-| Platform | Requirements | Packages (`v1.3.0`) |
+| Platform | Requirements | Packages (`v1.4.0`) |
 | --- | --- | --- |
-| **macOS** | macOS 26.0+, Apple Silicon | [`Hortus-1.3.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.3.0-arm64.tar.gz`][dl-mac-cli] |
-| **Linux** | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.3.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.3.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.3.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.3.0-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **Android** | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.3.0-android-arm64.apk`][dl-android] |
+| **macOS** | macOS 26.0+, Apple Silicon | [`Hortus-1.4.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.4.0-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.4.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.4.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.4.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.4.0-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.4.0-android-arm64.apk`][dl-android] |
 
-[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-arm64.dmg
-[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-cli-1.3.0-arm64.tar.gz
-[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux_1.3.0_amd64.deb
-[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux-1.3.0-1.x86_64.rpm
-[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux-1.3.0-x86_64-linux.tar.gz
-[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-cli-1.3.0-x86_64-linux.tar.gz
-[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-android-arm64.apk
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/Hortus-1.4.0-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-cli-1.4.0-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux_1.4.0_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux-1.4.0-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux-1.4.0-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-cli-1.4.0-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/Hortus-1.4.0-android-arm64.apk
 
 ### macOS
 

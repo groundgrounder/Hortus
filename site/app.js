@@ -63,7 +63,7 @@
         "Typical web or Electron note apps bundle a browser engine, shrink large Mermaid diagrams until labels become hard to read, and leave AI Agent workflows to external terminals and manual Git commits. Hortus puts them in one app backed by a single Rust core.",
       pillar1_title: "Live Preview editing",
       pillar1_body:
-        "Notes open in a centered column. Double-click or press ⌘E / Ctrl+E for Live Preview without shifting the page, edit code blocks and tables in place, or press ⌘/ / Ctrl+/ for Source Mode.",
+        "Double-click or press ⌘E / Ctrl+E for Live Preview without shifting the page. Edit code blocks and tables in place, or press ⌘/ / Ctrl+/ for Source Mode. On macOS and Linux, both modes offer a native bottom format toolbar and independent Body, Code, and Terminal font settings.",
       pillar2_title: "Single-file mode",
       pillar2_body:
         "Open Markdown folders, existing Obsidian folders (ignoring .obsidian), or individual files directly from Finder or Linux file managers. Desktop apps also edit .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files.",
@@ -269,7 +269,7 @@
         "常见 Web 或 Electron 笔记软件内置浏览器内核，绘制大幅 Mermaid 图表时会缩小文字或出现横向滚动，运行 AI Agent 时也需要额外打开终端并手动提交 Git 备份。Hortus 基于一套 Rust 原生内核，将读写、图表、终端和快照整合在同一应用中。",
       pillar1_title: "实时预览编辑",
       pillar1_body:
-        "笔记默认排在居中列宽中，隐藏标记符和注释。双击或按 ⌘E / Ctrl+E 切入实时预览且画面位置不变，支持代码块和表格原地修改，按 ⌘/ / Ctrl+/ 切入源码模式。",
+        "双击或按 ⌘E / Ctrl+E 进入实时预览，页面位置保持不变。可原地编辑代码块和表格，或按 ⌘/ / Ctrl+/ 切换到源码模式。在 macOS 和 Linux 上，两种模式均提供原生底部格式工具栏，正文、代码和终端字体可独立配置。",
       pillar2_title: "轻量单文件",
       pillar2_body:
         "支持直接打开本地 Markdown 文件夹、现有 Obsidian 文件夹（自动忽略 .obsidian），或在 macOS 和 Linux 上从系统直接打开单个文件独立编辑。桌面端同时支持 .txt, .yaml, .yml, .toml, .json, .csv 和 .tsv 文件。",
@@ -752,7 +752,7 @@
         }
       }
     } catch (_) {
-      // Offline or API rate-limited: keep valid static v1.3.0 / releases/latest links silently.
+      // Offline or API rate-limited: keep valid static v1.4.0 / releases/latest links silently.
     } finally {
       clearTimeout(timeoutId);
     }

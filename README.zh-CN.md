@@ -86,6 +86,8 @@ Hortus 在同一个标签页中提供阅读、编辑和本地知识图谱浏览�
 
 - 编辑视图与阅读视图共用同一套排版：光标所在行展开 Markdown 源码，公式、图片、Mermaid 图表和嵌入卡片继续在原地显示，YAML Frontmatter 收为单行。
 - 单击或双击代码块和表格单元格后，可以直接在原地修改内容；代码块支持实时词法高亮，表格支持格内编辑。编辑状态下，macOS 按 `⌘/`、Linux 按 `Ctrl+/` 可在实时预览与源码模式之间切换。
+- macOS 和 Linux 的实时预览与源码模式均提供原生底部格式工具栏，覆盖文件夹工作区与单文件轻量窗。工具栏分 5 组提供 25 项格式动作，窗口变窄时将部分动作收进溢出菜单，支持原生单步撤销与表格单元格内的行内格式。受保护区域和输入法组字期间自动禁用动作。macOS 可用 `⌘B` / `⌘I`，Linux 可用 `Ctrl+B` / `Ctrl+I` 切换粗体与斜体。
+- 在 **设置** 中可独立配置 **正文字体**、**代码字体**和 **终端字体**。字体选择器支持搜索和实时预览，并校验代码字体和终端字体是否等宽。选择后在所有已打开的窗口即时生效，阅读和编辑切换时保持滚动位置，且不影响 Mermaid 图表与 KaTeX 公式。
 - macOS 和 Linux 支持打开并编辑文件夹中的 7 种伴随纯文本文件（`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`）。这类文件采用等宽排版，YAML, TOML 和 JSON 支持词法高亮；快速打开和全文搜索收录这些文件，知识图谱不纳入这些文件。
 - 编辑支持 `[[` 双链补全和列表续写；重命名笔记或文件夹时，Hortus 会自动更新文件夹内的双链。
 - 保存时采用原子替换写入磁盘，保留文件权限；设置界面与 `~/.config/hortus/config.toml` 双向同步，写入时保留用户手动注释。
@@ -137,7 +139,7 @@ Hortus 内置 Rust 编写的 Mermaid 排版引擎，原生支持 22 类图型，
 - **计划图型**：`timeline`, `gantt`, `gitGraph`, `journey`, `kanban`。
 - **系统图型**：`block-beta`, `requirementDiagram`, `architecture-beta` 以及 C4 系列（`C4Context`, `C4Container`, `C4Component`, `C4Dynamic`, `C4Deployment`）。
 
-绘制思维导图和树形流程图时，引擎按正文字号分栏排版，并记住分支的折叠状态。流程图支持最多 8 层嵌套 `subgraph`、跨子图边界连线以及 Mermaid v11 的 `@{ shape, label }` 节点形状语法。全部 22 类图型均支持 YAML Frontmatter（`title` 和 `config`）。遇到 `zenuml` 等暂未支持的图型时，界面直接显示源码。
+全部 8 类连线图共享同一套正交布线和边标签排布引擎。绘制思维导图和树形流程图时，引擎按正文字号分栏排版，并记住分支的折叠状态。流程图支持最多 8 层嵌套 `subgraph`、跨子图边界连线以及 Mermaid v11 的 `@{ shape, label }` 节点形状语法。全部 22 类图型均支持 YAML Frontmatter（`title` 和 `config`）。遇到 `zenuml` 等暂未支持的图型时，界面直接显示源码。
 
 - 点击图表节点内的 `[[双链]]` 可直接跳转，按住 `⌘` 点击可定位源码。
 - 进入专注模式（macOS 按 `⇧⌘D`，Linux 按 `Ctrl+Shift+D`）后，界面提供 25%–400% 矢量缩放、平移、小地图和节点搜索；macOS 和 Linux 上的顶部悬浮栏会在静止后自动隐藏。
@@ -198,7 +200,7 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 
 三端原生应用共用一套 Rust 内核与相同的 22 类 Mermaid 图型，均不依赖 WebView。
 
 - **macOS**：基于 AppKit 和 SwiftUI，采用贴边半透明侧栏与单层液态玻璃顶栏，支持多窗口文件夹工作区、轻量单文件编辑、访达文件关联、工具标签停靠以及简体中文和英文界面。
-- **Linux**：基于 GTK4, libadwaita 和 VTE4，支持文件夹工作区、轻量单文件编辑、桌面文件关联、单实例路由、等宽字体选择器、Portal 文件对话框和 `fcitx5` 输入法。
+- **Linux**：基于 GTK4, libadwaita 和 VTE4，支持文件夹工作区、轻量单文件编辑、桌面文件关联、单实例路由、独立的正文、代码和终端字体选择器、Portal 文件对话框和 `fcitx5` 输入法。
 - **Android**：基于 Jetpack Compose 打开本地同步文件夹，支持阅读、编辑、内嵌卡片和知识图谱浏览，不申请 `INTERNET` 权限。
 
 ## 实测数据
@@ -227,21 +229,21 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 
 
 ## 安装
 
-最新版本 `v1.3.0` 全部安装包及原生 SHA-256 摘要均发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
+最新版本 `v1.4.0` 全部安装包及原生 SHA-256 摘要均发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
 
-| 平台 | 系统要求 | 下载包（`v1.3.0`） |
+| 平台 | 系统要求 | 下载包（`v1.4.0`） |
 | --- | --- | --- |
-| **macOS** | macOS 26.0+，Apple 芯片 | [`Hortus-1.3.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.3.0-arm64.tar.gz`][dl-mac-cli] |
-| **Linux** | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.3.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.3.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.3.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.3.0-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **Android** | Android 10+（API 29+），`arm64-v8a` | [`Hortus-1.3.0-android-arm64.apk`][dl-android] |
+| **macOS** | macOS 26.0+，Apple 芯片 | [`Hortus-1.4.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.4.0-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.4.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.4.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.4.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.4.0-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Android 10+（API 29+），`arm64-v8a` | [`Hortus-1.4.0-android-arm64.apk`][dl-android] |
 
-[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-arm64.dmg
-[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-cli-1.3.0-arm64.tar.gz
-[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux_1.3.0_amd64.deb
-[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux-1.3.0-1.x86_64.rpm
-[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-linux-1.3.0-x86_64-linux.tar.gz
-[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/hortus-cli-1.3.0-x86_64-linux.tar.gz
-[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.3.0/Hortus-1.3.0-android-arm64.apk
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/Hortus-1.4.0-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-cli-1.4.0-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux_1.4.0_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux-1.4.0-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux-1.4.0-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-cli-1.4.0-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/Hortus-1.4.0-android-arm64.apk
 
 ### macOS
 
