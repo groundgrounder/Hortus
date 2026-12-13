@@ -181,6 +181,19 @@ struct StandaloneWindowView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            if FormatToolbarPolicy.isVisible(
+                hasDocument: true,
+                isReading: document.reading,
+                isMarkdown: document.isMarkdown,
+                inFocusMode: controller.focusSession != nil
+            ) {
+                FormatToolbarView(
+                    state: document.formatToolbarState,
+                    isExternalLocked: controller.preparingClose || controller.closing
+                ) { action in
+                    _ = document.mountedTextView?.applyFormatAction(action)
+                }
+            }
             if let message = controller.noticeMessage {
                 Text(message)
                     .font(.callout)

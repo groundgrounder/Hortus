@@ -531,6 +531,8 @@ final class TableCellEditorTextView: NSTextView {
     var onRequestAlignTable: (() -> Void)?
     var onBuildTableMenuItems: (() -> [NSMenuItem])?
     var onCompositionChange: ((Bool) -> Void)?
+    var onSelectionChanged: (() -> Void)?
+    var onFormatAction: ((MarkdownFormatAction) -> Bool)?
 
     var suppressResignNotification = false
     private var settingMarked = false
@@ -673,6 +675,11 @@ final class TableCellEditorTextView: NSTextView {
         UndoMenuState.scheduleRefresh()
     }
 
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        onSelectionChanged?()
+    }
+
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         UndoMenuState.scheduleRefresh()
@@ -765,6 +772,20 @@ final class TableCellEditorTextView: NSTextView {
                event.charactersIgnoringModifiers?.lowercased() == "t" {
                 onRequestAlignTable?()
                 return true
+            }
+            if mods == .command,
+               window?.firstResponder === self,
+               isEditable,
+               let host = hostTextView, host.isEditable, !host.isReading, host.isMarkdownDocument,
+               let key = event.charactersIgnoringModifiers?.lowercased() {
+                if key == "b" {
+                    _ = onFormatAction?(.bold)
+                    return true
+                }
+                if key == "i" {
+                    _ = onFormatAction?(.italic)
+                    return true
+                }
             }
         }
         return super.performKeyEquivalent(with: event)
@@ -1137,6 +1158,12 @@ final class TableEditorController {
         cellEditor.onCompositionChange = { [weak self] marked in
             self?.host?.onCompositionState?(marked)
         }
+        cellEditor.onSelectionChanged = { [weak self] in
+            self?.handleCellSelectionChanged()
+        }
+        cellEditor.onFormatAction = { [weak self] action in
+            self?.applyInlineFormat(action) ?? false
+        }
         actionBar.onAction = { [weak self] action in
             self?.performAction(action)
         }
@@ -1244,6 +1271,7 @@ final class TableEditorController {
         actionBar.isHidden = false
         repositionActionBar()
         canvas.needsDisplay = true
+        host.editingCoordinator?.scheduleFormatContextRefresh(immediate: true)
     }
 
     private func ensureCellEditorFocused() {
@@ -1543,6 +1571,84 @@ final class TableEditorController {
             cellEditor.frame = canvas.cellFrame(row: current.activeCell.row, column: current.activeCell.column)
             repositionActionBar()
         }
+        host?.editingCoordinator?.scheduleFormatContextRefresh(immediate: false)
+    }
+
+    private func handleCellSelectionChanged() {
+        guard isActive, !isTransitioningCell, !isApplyingAtomicEdit else { return }
+        host?.editingCoordinator?.scheduleFormatContextRefresh(immediate: false)
+    }
+
+    /// 表格原位格内行内格式变换：仅放行 8 项行内格式，点击禁用块级项为安全空操作；
+    /// 通过 `shouldChangeText` + `storage.replaceCharacters` + `didChangeText` 原位改写单元格草稿，
+    /// 保留单步 `localUndoManager` 撤销与焦点不丢，绝不退出格内编辑或退回管道符源码。
+    @discardableResult
+    func applyInlineFormat(_ action: MarkdownFormatAction) -> Bool {
+        guard isActive,
+              let host,
+              host.isEditable,
+              !host.isReading,
+              host.isMarkdownDocument,
+              action.isInlineAction,
+              cellEditor.isEditable,
+              !cellEditor.isComposing,
+              !cellEditor.hasMarkedText(),
+              let storage = cellEditor.textStorage else {
+            return false
+        }
+        if let doc = host.editingCoordinator?.document,
+           doc.readOnlyReason != nil || doc.issue == .recovery || doc.knowledgeRenameLocked || doc.externalFormatLocked {
+            return false
+        }
+        let text = storage.string
+        let totalLength = storage.length
+        let currentSelection = cellEditor.selectedRange()
+        let selStart = min(max(0, currentSelection.location), totalLength)
+        let selEnd = min(max(selStart, NSMaxRange(currentSelection)), totalLength)
+        let edit = applyMarkdownFormat(
+            text: text,
+            selectionStart: UInt64(selStart),
+            selectionEnd: UInt64(selEnd),
+            action: action
+        )
+        guard edit.changed else {
+            ensureCellEditorFocused()
+            return false
+        }
+        let replaceStart = Int(edit.replaceStart)
+        let replaceLength = Int(edit.replaceLength)
+        guard replaceStart >= 0,
+              replaceLength >= 0,
+              replaceStart <= storage.length,
+              replaceLength <= storage.length - replaceStart else {
+            return false
+        }
+        let replaceRange = NSRange(location: replaceStart, length: replaceLength)
+        let wasEmpty = storage.length == 0
+        cellEditor.breakUndoCoalescing()
+        var applied = false
+        if cellEditor.shouldChangeText(in: replaceRange, replacementString: edit.replacement) {
+            storage.beginEditing()
+            storage.replaceCharacters(in: replaceRange, with: edit.replacement)
+            if wasEmpty, storage.length > 0 {
+                storage.setAttributes(cellEditor.typingAttributes, range: NSRange(location: 0, length: storage.length))
+            }
+            storage.endEditing()
+            cellEditor.didChangeText()
+            applied = true
+        }
+        cellEditor.breakUndoCoalescing()
+        guard applied else { return false }
+        cellEditor.localUndoManager.setActionName(action.localizedTitle)
+        let newTotal = storage.length
+        let newStart = min(max(0, Int(edit.selectionStart)), newTotal)
+        let newEnd = min(max(newStart, Int(edit.selectionEnd)), newTotal)
+        cellEditor.setSelectedRange(NSRange(location: newStart, length: newEnd - newStart))
+        handleDraftChanged()
+        ensureCellEditorFocused()
+        host.editingCoordinator?.scheduleFormatContextRefresh(immediate: true)
+        UndoMenuState.scheduleRefresh()
+        return true
     }
 
     private func handleFindPanel(_ sender: Any?) {
@@ -1780,6 +1886,7 @@ final class TableEditorController {
                 cellEditor.suppressResignNotification = false
                 isTransitioningCell = false
                 if wasFocused { ensureCellEditorFocused() }
+                host?.editingCoordinator?.scheduleFormatContextRefresh(immediate: true)
                 return (mediaView, newMediaRange)
             }
         }
@@ -1871,6 +1978,7 @@ final class TableEditorController {
         actionBar.isHidden = false
         repositionActionBar()
         canvas.needsDisplay = true
+        host.editingCoordinator?.scheduleFormatContextRefresh(immediate: true)
     }
 
     // MARK: - 退出与清理
@@ -1917,6 +2025,7 @@ final class TableEditorController {
             }
         }
         UndoMenuState.scheduleRefresh()
+        host.editingCoordinator?.scheduleFormatContextRefresh(immediate: true)
     }
 
     func tearDown() {
@@ -1930,5 +2039,6 @@ final class TableEditorController {
         cellEditor.suppressResignNotification = false
         actionBar.isHidden = true
         actionBar.removeFromSuperview()
+        host?.editingCoordinator?.scheduleFormatContextRefresh(immediate: true)
     }
 }

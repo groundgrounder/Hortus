@@ -201,6 +201,11 @@ struct NoteText: NSViewRepresentable {
         private var endLiveScrollObserver: NSObjectProtocol?
         private var userLiveScrolling = false
         private var outlineScrollTask: Task<Void, Never>?
+        private var formatContextTask: Task<Void, Never>?
+        private var formatContextGeneration = 0
+        #if DEBUG
+        private(set) var formatContextQueryCount = 0
+        #endif
         private struct PendingInitialAnchor {
             let location: Int
             let length: Int
@@ -241,6 +246,8 @@ struct NoteText: NSViewRepresentable {
             view?.finishComposition()
             task?.cancel(); task = nil; generation += 1
             outlineScrollTask?.cancel(); outlineScrollTask = nil
+            formatContextTask?.cancel(); formatContextTask = nil; formatContextGeneration &+= 1
+            document?.formatToolbarState.update(isComposing: false, isEditingTableCell: false)
             pendingListRefreshRange = nil
             knowledgeTask?.cancel()
             knowledgeKey = nil
@@ -302,6 +309,7 @@ struct NoteText: NSViewRepresentable {
             view.updateColumnInset()
             installScrollObserver(for: view)
             view.sourceStyling = styling
+            view.editingCoordinator = self
             view.representedDocument = input.document.map(ObjectIdentifier.init)
             view.delegate = self; view.textStorage?.delegate = self; view.textLayoutManager?.delegate = self
             if changed || fontChanged {
@@ -314,6 +322,8 @@ struct NoteText: NSViewRepresentable {
             }
             view.isEditable = input.document != nil && input.document?.readOnlyReason == nil && input.document?.issue != .recovery
                 && input.document?.knowledgeRenameLocked == false && !input.knowledgeLocked && !loading
+            input.document?.externalFormatLocked = input.knowledgeLocked
+            input.document?.syncFormatToolbarLocks()
             if !view.isEditable { view.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false) }
             view.setAccessibilityLabel(view.isEditable ? L10n.string("Note") : L10n.string("Note, read-only"))
             view.onWidthOrThemeChange = { [weak self] in
@@ -350,6 +360,7 @@ struct NoteText: NSViewRepresentable {
             view.onCompositionState = { [weak self, weak view] marked in
                 if marked { view?.linkCompletion.close() }
                 self?.document?.compositionChanged(marked)
+                self?.handleCompositionStateChanged(marked)
             }
             view.onLinkCompletionState = { [weak self] active in self?.document?.linkCompletionChanged(active) }
             view.onCommandLink = { [weak self] position in
@@ -379,6 +390,7 @@ struct NoteText: NSViewRepresentable {
                 guard let self, let view else { return }
                 view.isEditable = document?.readOnlyReason == nil && document?.issue != .recovery
                     && document?.knowledgeRenameLocked == false && self.input?.knowledgeLocked == false && !loading
+                document?.syncFormatToolbarLocks()
                 if !view.isEditable {
                     view.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false)
                 }
@@ -387,6 +399,8 @@ struct NoteText: NSViewRepresentable {
                 styling.reset()
                 cancelPendingInitialAnchor()
                 generation += 1; task?.cancel(); blocks = []; preparedMath = []
+                formatContextTask?.cancel(); formatContextTask = nil; formatContextGeneration &+= 1
+                input.document?.formatToolbarState.update(isComposing: false, isEditingTableCell: false)
                 lastWidth = 0; lastFontSize = 0; lastBodyFont = nil; lastCodeFont = nil; lastIncreasedContrast = false
                 suppressSelection = true; view.clearAttachedContent(); view.install([]); suppressSelection = false
                 syncPreparedDiagrams()
@@ -484,6 +498,7 @@ struct NoteText: NSViewRepresentable {
             }
             schedule(force: true)
             scheduleStyles(force: true)
+            scheduleFormatContextRefresh(immediate: true)
         }
         func didMoveToWindow() {
             guard let view, view.window != nil else { return }
@@ -547,6 +562,7 @@ struct NoteText: NSViewRepresentable {
             styling.invalidateTypography()
             document?.hasPreparedDiagrams = false
             view?.diagramPending = false
+            scheduleFormatContextRefresh(immediate: true)
         }
 
         func exitSourceModeRefresh(caret: NSRange, viewportOffset: CGFloat?) {
@@ -582,6 +598,7 @@ struct NoteText: NSViewRepresentable {
             }
             scheduleStyles(force: true)
             schedule(force: true)
+            scheduleFormatContextRefresh(immediate: true)
         }
         private func applyPendingInitialAnchorIfReady() {
             guard let anchor = pendingInitialAnchor, let view, !loading, !view.compositionActive,
@@ -678,6 +695,7 @@ struct NoteText: NSViewRepresentable {
                         }
                         view.applySourceHighlight(caret: location)
                         document?.updateActiveHeading(for: location)
+                        scheduleFormatContextRefresh(immediate: true)
                         appliedInitialAnchorOnce = true
                         #if DEBUG
                         initialAnchorApplyCount += 1
@@ -699,6 +717,7 @@ struct NoteText: NSViewRepresentable {
                 )
                 view.applySourceHighlight(caret: location)
                 document?.updateActiveHeading(for: location)
+                scheduleFormatContextRefresh(immediate: true)
                 appliedInitialAnchorOnce = true
                 #if DEBUG
                 initialAnchorApplyCount += 1
@@ -713,6 +732,7 @@ struct NoteText: NSViewRepresentable {
             )
             view.applySourceHighlight(caret: location)
             document?.updateActiveHeading(for: location)
+            scheduleFormatContextRefresh(immediate: true)
             appliedInitialAnchorOnce = true
             #if DEBUG
             initialAnchorApplyCount += 1
@@ -980,6 +1000,189 @@ struct NoteText: NSViewRepresentable {
             view.applySourceHighlight(caret: selections.first?.location ?? NSNotFound)
             if let caret = selections.first?.location, caret != NSNotFound {
                 document?.updateActiveHeading(for: caret)
+            }
+            scheduleFormatContextRefresh(immediate: false)
+        }
+
+        func selectionChangedFromFormatAction() {
+            selectionChanged()
+            scheduleFormatContextRefresh(immediate: true)
+        }
+
+        func handleCompositionStateChanged(_ marked: Bool) {
+            if marked {
+                formatContextTask?.cancel()
+                formatContextTask = nil
+                formatContextGeneration &+= 1
+                document?.formatToolbarState.update(isComposing: true)
+            } else {
+                document?.formatToolbarState.update(isComposing: false)
+                scheduleFormatContextRefresh(immediate: true)
+            }
+        }
+
+        /// 独立查询入口：用不可变值构造表格覆盖副本，规避 Swift 6.4 Release 优化器在异步闭包内
+        /// 条件就地改写 21 字节结构体尾部字段时的误删写（DSE）问题。
+        @inline(never)
+        private nonisolated static func queryFormatContext(
+            text: String,
+            selectionStart: UInt64,
+            selectionEnd: UInt64,
+            isTableCell: Bool
+        ) -> MarkdownFormatContext {
+            let raw = markdownFormatContext(
+                text: text,
+                selectionStart: selectionStart,
+                selectionEnd: selectionEnd
+            )
+            guard isTableCell else { return raw }
+            return MarkdownFormatContext(
+                headingLevel: raw.headingLevel,
+                bold: raw.bold,
+                italic: raw.italic,
+                strikethrough: raw.strikethrough,
+                highlight: raw.highlight,
+                inlineCode: raw.inlineCode,
+                inlineMath: raw.inlineMath,
+                link: raw.link,
+                wikilink: raw.wikilink,
+                unorderedList: raw.unorderedList,
+                orderedList: raw.orderedList,
+                taskList: raw.taskList,
+                blockquote: raw.blockquote,
+                callout: raw.callout,
+                codeBlock: false,
+                mathBlock: false,
+                table: true,
+                diagram: false,
+                frontmatter: false,
+                formattingDisabled: false,
+                blockFormattingDisabled: true
+            )
+        }
+
+        /// 后台合并防抖查询光标格式上下文：避免在主线程解析 1 MiB 长文拖慢切行预算，
+        /// IME 组合态期间完全冻结查询并即时禁用工具栏，结果回主线程前校验版本与选区防脏写。
+        func scheduleFormatContextRefresh(immediate: Bool = false) {
+            formatContextTask?.cancel()
+            formatContextTask = nil
+            formatContextGeneration &+= 1
+            guard let view, let document else { return }
+
+            let tableActive = !view.isReading && view.tableEditor.isActive
+            let composing = view.compositionActive || (tableActive && view.tableEditor.isComposing)
+            let locked = document.readOnlyReason != nil
+                || document.issue == .recovery
+                || document.knowledgeRenameLocked
+                || (input?.knowledgeLocked == true)
+                || loading
+                || !view.isEditable
+
+            document.formatToolbarState.update(
+                isComposing: composing,
+                isEditingTableCell: tableActive,
+                isReadOnlyOrLocked: locked
+            )
+
+            guard !loading, !composing, !view.isReading, view.isMarkdownDocument else {
+                if !view.isMarkdownDocument {
+                    document.formatToolbarState.update(context: .empty)
+                }
+                return
+            }
+
+            let token = formatContextGeneration
+            let expectedDocID = ObjectIdentifier(document)
+
+            formatContextTask = Task { @MainActor [weak self, weak view, weak document] in
+                if !immediate {
+                    do {
+                        try await Task.sleep(for: .milliseconds(40))
+                    } catch {
+                        return
+                    }
+                }
+                guard !Task.isCancelled,
+                      let self,
+                      let view,
+                      let document,
+                      self.formatContextGeneration == token,
+                      self.view === view,
+                      self.document === document,
+                      view.representedDocument == expectedDocID,
+                      !self.loading,
+                      !view.isReading,
+                      view.isMarkdownDocument else { return }
+
+                let isTableCell = view.tableEditor.isActive
+                let isComposingNow = view.compositionActive || (isTableCell && view.tableEditor.isComposing)
+                guard !isComposingNow else {
+                    document.formatToolbarState.update(isComposing: true)
+                    return
+                }
+
+                let snapshotText: String
+                let snapshotSelection: NSRange
+                let snapshotRevision = document.revision
+                let snapshotLength: Int
+                if isTableCell {
+                    snapshotText = view.tableEditor.cellEditor.string
+                    snapshotSelection = view.tableEditor.cellEditor.selectedRange()
+                    snapshotLength = (snapshotText as NSString).length
+                } else {
+                    snapshotText = view.textStorage?.string ?? view.string
+                    snapshotSelection = view.selectedRange()
+                    snapshotLength = (snapshotText as NSString).length
+                }
+                let selStart = UInt64(min(max(0, snapshotSelection.location), snapshotLength))
+                let selEnd = UInt64(min(max(Int(selStart), NSMaxRange(snapshotSelection)), snapshotLength))
+
+                #if DEBUG
+                self.formatContextQueryCount += 1
+                #endif
+
+                let computed = await Task.detached(priority: .userInitiated) {
+                    Self.queryFormatContext(
+                        text: snapshotText,
+                        selectionStart: selStart,
+                        selectionEnd: selEnd,
+                        isTableCell: isTableCell
+                    )
+                }.value
+
+                guard !Task.isCancelled,
+                      self.formatContextGeneration == token,
+                      self.view === view,
+                      self.document === document,
+                      view.representedDocument == expectedDocID,
+                      !self.loading,
+                      !view.isReading,
+                      view.isMarkdownDocument,
+                      !view.compositionActive else { return }
+
+                if isTableCell {
+                    guard view.tableEditor.isActive,
+                          !view.tableEditor.isComposing,
+                          view.tableEditor.cellEditor.selectedRange() == snapshotSelection,
+                          (view.tableEditor.cellEditor.string as NSString).length == snapshotLength else { return }
+                } else {
+                    guard !view.tableEditor.isActive,
+                          document.revision == snapshotRevision,
+                          view.selectedRange() == snapshotSelection else { return }
+                }
+
+                let lockedNow = document.readOnlyReason != nil
+                    || document.issue == .recovery
+                    || document.knowledgeRenameLocked
+                    || (self.input?.knowledgeLocked == true)
+                    || !view.isEditable
+
+                document.formatToolbarState.update(
+                    context: computed,
+                    isComposing: false,
+                    isEditingTableCell: isTableCell,
+                    isReadOnlyOrLocked: lockedNow
+                )
             }
         }
         private func installScrollObserver(for view: DiagramTextView) {
@@ -2761,6 +2964,80 @@ final class DiagramTextView: NSTextView {
 
     var isLivePreviewDocument: Bool {
         !isReading && !sourceMode && isMarkdownDocument
+    }
+
+    /// 执行共享 Rust 格式引擎的单步原子变换：不走 `insertText`（避免触发代码围栏自动扩围等输入钩子），
+    /// 走 `shouldChangeText` + `storage.replaceCharacters` + `didChangeText` 保障严格单步原生 Undo 与 Rust 镜像同步；
+    /// 当可视化表格原位编辑器激活时自动委派给格内行内格式链路。
+    @discardableResult
+    func applyFormatAction(_ action: MarkdownFormatAction) -> Bool {
+        if !isReading && tableEditor.isActive {
+            return tableEditor.applyInlineFormat(action)
+        }
+        guard isEditable,
+              !isReading,
+              isMarkdownDocument,
+              !compositionActive,
+              !hasMarkedText(),
+              let storage = textStorage else {
+            return false
+        }
+        if let doc = editingCoordinator?.document,
+           doc.readOnlyReason != nil || doc.issue == .recovery || doc.knowledgeRenameLocked || doc.externalFormatLocked {
+            return false
+        }
+        linkCompletion.close()
+        let text = storage.string
+        let totalLength = storage.length
+        let currentSelection = selectedRange()
+        let selStart = min(max(0, currentSelection.location), totalLength)
+        let selEnd = min(max(selStart, NSMaxRange(currentSelection)), totalLength)
+        let edit = applyMarkdownFormat(
+            text: text,
+            selectionStart: UInt64(selStart),
+            selectionEnd: UInt64(selEnd),
+            action: action
+        )
+        guard edit.changed else {
+            if window?.firstResponder !== self {
+                window?.makeFirstResponder(self)
+            }
+            return false
+        }
+        let replaceStart = Int(edit.replaceStart)
+        let replaceLength = Int(edit.replaceLength)
+        guard replaceStart >= 0,
+              replaceLength >= 0,
+              replaceStart <= storage.length,
+              replaceLength <= storage.length - replaceStart else {
+            return false
+        }
+        let replaceRange = NSRange(location: replaceStart, length: replaceLength)
+        editingCoordinator?.userDidInteract()
+        breakUndoCoalescing()
+        var applied = false
+        if shouldChangeText(in: replaceRange, replacementString: edit.replacement) {
+            storage.beginEditing()
+            storage.replaceCharacters(in: replaceRange, with: edit.replacement)
+            storage.endEditing()
+            didChangeText()
+            applied = true
+        }
+        breakUndoCoalescing()
+        guard applied else { return false }
+        undoManager?.setActionName(action.localizedTitle)
+        let newTotal = storage.length
+        let newStart = min(max(0, Int(edit.selectionStart)), newTotal)
+        let newEnd = min(max(newStart, Int(edit.selectionEnd)), newTotal)
+        let newSelection = NSRange(location: newStart, length: newEnd - newStart)
+        setSelectedRange(newSelection)
+        editingCoordinator?.selectionChangedFromFormatAction()
+        scrollRangeToVisible(newSelection)
+        UndoMenuState.scheduleRefresh()
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+        return true
     }
 
     func setSourceMode(_ enabled: Bool) {

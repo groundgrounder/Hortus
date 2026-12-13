@@ -346,6 +346,20 @@ struct EditorView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            if let document = readable?.document,
+               FormatToolbarPolicy.isVisible(
+                   hasDocument: true,
+                   isReading: document.reading,
+                   isMarkdown: document.isMarkdown,
+                   inFocusMode: workspace.focusSession != nil
+               ) {
+                FormatToolbarView(
+                    state: document.formatToolbarState,
+                    isExternalLocked: workspace.context?.knowledgeRewritePaths.contains(path) == true
+                ) { action in
+                    _ = document.mountedTextView?.applyFormatAction(action)
+                }
+            }
             if let message = workspace.knowledgeMessage {
                 Text(message).font(.callout).foregroundStyle(.secondary)
                     .padding(.horizontal, 12).padding(.vertical, 6)

@@ -297,13 +297,27 @@ extension DiagramTextView {
         if !editorActions.indent(in: self, backwards: true) { super.insertBacktab(sender) }
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.shift, .option, .command],
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods == [.shift, .option, .command],
            event.charactersIgnoringModifiers?.lowercased() == "t", isEditable,
            !isPlainTextDocument {
             alignTableSource(nil); return true
         }
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+        if mods == .command,
            event.charactersIgnoringModifiers == "\r", editorActions.toggleTask(in: self) { return true }
+        if mods == .command,
+           window?.firstResponder === self,
+           isEditable, !isReading, isMarkdownDocument, !compositionActive, !hasMarkedText(),
+           let key = event.charactersIgnoringModifiers?.lowercased() {
+            if key == "b" {
+                _ = applyFormatAction(.bold)
+                return true
+            }
+            if key == "i" {
+                _ = applyFormatAction(.italic)
+                return true
+            }
+        }
         return super.performKeyEquivalent(with: event)
     }
     /// 每次查找命令都重启监视：旧任务必须立刻退出，不能残留轮询或强引用正文。

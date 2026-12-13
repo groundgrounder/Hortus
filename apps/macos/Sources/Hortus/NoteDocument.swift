@@ -49,13 +49,19 @@ final class NoteDocument {
     var dirty: Bool
     /// 最新正文是否已安全落盘（笔记文件或恢复稿）。
     var persistence: DocumentPersistence
-    var readOnlyReason: String?
-    var issue: DocumentIssue
+    var readOnlyReason: String? { didSet { if readOnlyReason != oldValue { syncFormatToolbarLocks() } } }
+    var issue: DocumentIssue { didSet { if issue != oldValue { syncFormatToolbarLocks() } } }
     var message: String
     var saveMilliseconds = 0.0
     var reading = true
     /// 按标签页独立的类 Typora 源码模式开关（Markdown 笔记默认关闭；仅内存中随标签页保留）。
     var sourceMode = false
+    /// 每篇文档独立的底部格式工具栏状态（切换标签页不跨文档串态）。
+    let formatToolbarState = FormatToolbarState()
+    /// 外部锁定态（如批量重命名或单文件关闭准备期），同步映射到工具栏禁用态。
+    @ObservationIgnored var externalFormatLocked = false {
+        didSet { if externalFormatLocked != oldValue { syncFormatToolbarLocks() } }
+    }
     /// 当前正文视图是否已排版出可进入专注模式的图块；视图安装、更新和卸载时同步。
     var hasPreparedDiagrams = false {
         didSet { if hasPreparedDiagrams != oldValue { onDiagramAvailabilityChange?() } }
@@ -67,7 +73,7 @@ final class NoteDocument {
     /// 阅读态双击切入编辑态时的待激活落点目标（消费后立即清空）。
     var pendingEditingEntryTarget: EditingEntryTarget?
     var marked = false
-    var knowledgeRenameLocked = false
+    var knowledgeRenameLocked = false { didSet { if knowledgeRenameLocked != oldValue { syncFormatToolbarLocks() } } }
     @ObservationIgnored private var completingLink = false
     @ObservationIgnored weak var viewOwner: AnyObject?
     /// 当前挂载这篇文档的正文视图；由视图协调器在挂载时登记，生产代码不遍历窗口。
@@ -109,7 +115,14 @@ final class NoteDocument {
         issue = initial.issue; message = initial.message
         // 已确定以编辑模式打开时，先启动样式分析，与原生视图创建重叠。
         if prepareSourceStyles { initialSourceStyles = SourceStyling.request(io, since: .max, force: true) }
+        syncFormatToolbarLocks()
         scheduleOutline(delay: .zero)
+    }
+
+    func syncFormatToolbarLocks() {
+        formatToolbarState.update(
+            isReadOnlyOrLocked: readOnlyReason != nil || issue == .recovery || knowledgeRenameLocked || externalFormatLocked
+        )
     }
     /// 输入只重置一次性防抖任务；解析与 FFI 都在文档原有队列上运行。
     private func scheduleOutline(delay: Duration = .milliseconds(120)) {
@@ -170,6 +183,7 @@ final class NoteDocument {
     }
     func compositionChanged(_ marked: Bool) {
         self.marked = marked
+        formatToolbarState.update(isComposing: marked)
         if marked { autoSave?.cancel() }
         else { scheduleSave(); if refreshAgain { refresh() } }
     }
