@@ -101,6 +101,7 @@ impl LivePreviewBlocksController {
                 if let Some((card, r, c, src, align)) = switch_info {
                     card.activate_cell(r, c, &src, align);
                     Self::sync_action_bar_state(inner);
+                    Self::notify_format_context_changed(inner, true);
                     if let Some(y) = saved_vscroll {
                         Self::pin_outer_scroll(inner, y);
                     }
@@ -184,6 +185,7 @@ impl LivePreviewBlocksController {
             card.activate_cell(r, c, &src, align);
         }
         Self::sync_action_bar_state(inner);
+        Self::notify_format_context_changed(inner, true);
         if let Some(y) = saved_vscroll {
             Self::pin_outer_scroll(inner, y);
         }
@@ -457,6 +459,7 @@ impl LivePreviewBlocksController {
                 Self::pin_outer_scroll(inner, y);
             }
         }
+        Self::notify_format_context_changed(inner, true);
     }
 
     pub(super) fn handle_table_cell_key(
@@ -695,6 +698,7 @@ impl LivePreviewBlocksController {
         card.activate_cell(nr, nc, &next_src, next_align);
         Self::writeback_active_table_if_changed(inner);
         Self::sync_action_bar_state(inner);
+        Self::notify_format_context_changed(inner, true);
         if let Some(y) = saved_vscroll {
             Self::pin_outer_scroll(inner, y);
         }
@@ -885,7 +889,98 @@ impl LivePreviewBlocksController {
         };
         if matches_session {
             Self::schedule_table_idle_sync(inner, block_id, row, col);
+            Self::notify_format_context_changed(inner, false);
         }
+    }
+
+    pub(super) fn handle_table_cell_selection_changed(
+        inner: &Rc<LivePreviewBlocksInner>,
+        block_id: u64,
+        row: usize,
+        col: usize,
+    ) {
+        let matches_session = {
+            let st = inner.state.borrow();
+            st.table_session.as_ref().is_some_and(|s| {
+                s.block_id == block_id && s.active_row == row && s.active_col == col
+            })
+        };
+        if matches_session {
+            Self::notify_format_context_changed(inner, false);
+        }
+    }
+
+    pub(super) fn handle_table_cell_preedit_changed(
+        inner: &Rc<LivePreviewBlocksInner>,
+        block_id: u64,
+        row: usize,
+        col: usize,
+        _active: bool,
+    ) {
+        let matches_session = {
+            let st = inner.state.borrow();
+            st.table_session.as_ref().is_some_and(|s| {
+                s.block_id == block_id && s.active_row == row && s.active_col == col
+            })
+        };
+        if matches_session {
+            Self::notify_format_context_changed(inner, true);
+        }
+    }
+
+    pub(super) fn handle_table_cell_format_shortcut(
+        inner: &Rc<LivePreviewBlocksInner>,
+        block_id: u64,
+        row: usize,
+        col: usize,
+        action: hortus_ffi::MarkdownFormatAction,
+    ) -> bool {
+        let matches_session = {
+            let st = inner.state.borrow();
+            st.table_session.as_ref().is_some_and(|s| {
+                s.block_id == block_id && s.active_row == row && s.active_col == col
+            })
+        };
+        if !matches_session {
+            return false;
+        }
+        let cb = inner.on_format_shortcut.borrow().clone();
+        if let Some(cb) = cb {
+            cb(action)
+        } else {
+            Self::apply_inline_format_to_active_table_cell_inner(inner, action)
+        }
+    }
+
+    pub(super) fn apply_inline_format_to_active_table_cell_inner(
+        inner: &Rc<LivePreviewBlocksInner>,
+        action: hortus_ffi::MarkdownFormatAction,
+    ) -> bool {
+        if !crate::editor::format_toolbar::FormatToolbarState::is_inline_action(action) {
+            return false;
+        }
+        let Some(view) = inner.view.upgrade() else {
+            return false;
+        };
+        if !view.is_editable() {
+            return false;
+        }
+        let card = {
+            let st = inner.state.borrow();
+            let Some(sess) = st.table_session.as_ref() else {
+                return false;
+            };
+            st.blocks
+                .iter()
+                .find(|b| b.id == sess.block_id)
+                .and_then(|b| b.table_card.clone())
+        };
+        let Some(card) = card else {
+            return false;
+        };
+        let applied = card.apply_inline_format_to_active_cell(action);
+        Self::notify_format_context_changed(inner, true);
+        applied
     }
 
     fn schedule_table_idle_sync(
@@ -1004,7 +1099,9 @@ impl LivePreviewBlocksController {
                 let inside_popover = focus_widget
                     .as_ref()
                     .is_some_and(|w| w.ancestor(gtk4::Popover::static_type()).is_some());
-                !(inside_table || inside_bar || inside_popover)
+                let inside_format_toolbar =
+                    Self::is_focus_in_format_toolbar(&inner, focus_widget.as_ref());
+                !(inside_table || inside_bar || inside_popover || inside_format_toolbar)
             };
             if should_close {
                 Self::close_table_editor_inner(&inner, true, false);

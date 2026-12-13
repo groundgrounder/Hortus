@@ -54,6 +54,10 @@ pub use slot::LiveBlockSlot;
 type DiagramCollapseCallback = Rc<dyn Fn(u32, Vec<String>, hortus_ffi::SceneData)>;
 type DiagramSceneCallback = Rc<dyn Fn(u32, hortus_ffi::SceneData)>;
 type OwnedRangesCallback = Rc<dyn Fn(Vec<(usize, usize)>)>;
+type FormatWidgetCheckCb = Rc<dyn Fn(&gtk4::Widget) -> bool>;
+type FormatPopoverActiveCb = Rc<dyn Fn() -> bool>;
+type FormatContextChangedCb = Rc<dyn Fn(bool)>;
+type FormatShortcutCb = Rc<dyn Fn(hortus_ffi::MarkdownFormatAction) -> bool>;
 
 /// 供块级卡片复用宿主导航/导出/折叠持久化的弱引用回调集。
 #[derive(Clone, Default)]
@@ -254,6 +258,10 @@ struct LivePreviewBlocksInner {
     queue_overlay_draw_cb: RefCell<Option<Rc<dyn Fn()>>>,
     on_repositioned_cb: RefCell<Option<Rc<dyn Fn()>>>,
     is_completion_open_cb: RefCell<Option<Rc<dyn Fn() -> bool>>>,
+    format_toolbar_widget_check: RefCell<Option<FormatWidgetCheckCb>>,
+    format_toolbar_popover_active: RefCell<Option<FormatPopoverActiveCb>>,
+    on_format_context_changed: RefCell<Option<FormatContextChangedCb>>,
+    on_format_shortcut: RefCell<Option<FormatShortcutCb>>,
     state: RefCell<BlocksState>,
     handlers: RefCell<BlocksHandlers>,
     repositioning: Cell<bool>,
@@ -265,6 +273,10 @@ impl Drop for LivePreviewBlocksInner {
         self.handlers.borrow_mut().disconnect_all();
         *self.on_repositioned_cb.borrow_mut() = None;
         *self.is_completion_open_cb.borrow_mut() = None;
+        *self.format_toolbar_widget_check.borrow_mut() = None;
+        *self.format_toolbar_popover_active.borrow_mut() = None;
+        *self.on_format_context_changed.borrow_mut() = None;
+        *self.on_format_shortcut.borrow_mut() = None;
         let pop_to_close = self
             .state
             .borrow_mut()
@@ -411,6 +423,10 @@ impl LivePreviewBlocksController {
                 queue_overlay_draw_cb: RefCell::new(None),
                 on_repositioned_cb: RefCell::new(None),
                 is_completion_open_cb: RefCell::new(None),
+                format_toolbar_widget_check: RefCell::new(None),
+                format_toolbar_popover_active: RefCell::new(None),
+                on_format_context_changed: RefCell::new(None),
+                on_format_shortcut: RefCell::new(None),
                 state: RefCell::new(BlocksState::default()),
                 handlers: RefCell::new(BlocksHandlers::default()),
                 repositioning: Cell::new(false),
@@ -654,7 +670,6 @@ impl LivePreviewBlocksController {
         Self::close_table_editor_inner(&self.inner, true, return_focus_to_edit_view);
     }
 
-    #[cfg(any(test, feature = "automation"))]
     pub fn is_table_editing(&self) -> bool {
         self.inner.state.borrow().table_session.is_some()
     }
@@ -665,9 +680,154 @@ impl LivePreviewBlocksController {
         Self::close_code_editor_inner(&self.inner, true, return_focus_to_edit_view);
     }
 
-    #[cfg(any(test, feature = "automation"))]
     pub fn is_code_editing(&self) -> bool {
         self.inner.state.borrow().code_session.is_some()
+    }
+
+    /// 注册底部格式工具栏失焦保护回调（容器命中 + 弹出菜单状态），确保点击工具栏或溢出菜单不意外退格/退卡。
+    pub fn set_format_toolbar_guards(
+        &self,
+        contains_widget: Option<FormatWidgetCheckCb>,
+        popover_active: Option<FormatPopoverActiveCb>,
+    ) {
+        *self.inner.format_toolbar_widget_check.borrow_mut() = contains_widget;
+        *self.inner.format_toolbar_popover_active.borrow_mut() = popover_active;
+    }
+
+    /// 注册内层表格/代码块会话及选区/IME 变更回调，驱动底部格式工具栏实时刷新。
+    pub fn set_format_context_changed_callback(&self, cb: Option<FormatContextChangedCb>) {
+        *self.inner.on_format_context_changed.borrow_mut() = cb;
+    }
+
+    /// 注册活动表格单元格内 `Ctrl+B`/`Ctrl+I` 快捷格式化路由回调。
+    pub fn set_format_shortcut_callback(&self, cb: Option<FormatShortcutCb>) {
+        *self.inner.on_format_shortcut.borrow_mut() = cb;
+    }
+
+    fn is_focus_in_format_toolbar(
+        inner: &Rc<LivePreviewBlocksInner>,
+        focus_widget: Option<&gtk4::Widget>,
+    ) -> bool {
+        let in_widget = focus_widget.is_some_and(|w| {
+            inner
+                .format_toolbar_widget_check
+                .borrow()
+                .as_ref()
+                .is_some_and(|cb| cb(w))
+        });
+        let popover_open = inner
+            .format_toolbar_popover_active
+            .borrow()
+            .as_ref()
+            .is_some_and(|cb| cb());
+        in_widget || popover_open
+    }
+
+    fn notify_format_context_changed(inner: &Rc<LivePreviewBlocksInner>, immediate: bool) {
+        let cb = inner.on_format_context_changed.borrow().clone();
+        if let Some(cb) = cb {
+            cb(immediate);
+        }
+    }
+
+    /// 读取当前活动可视化表格单元格的坐标、原始文本与字符选区 `(row, col, text, sel_start, sel_end)`。
+    pub fn active_table_cell_snapshot(&self) -> Option<(usize, usize, String, usize, usize)> {
+        let card = {
+            let st = self.inner.state.borrow();
+            let sess = st.table_session.as_ref()?;
+            st.blocks
+                .iter()
+                .find(|b| b.id == sess.block_id)
+                .and_then(|b| b.table_card.clone())?
+        };
+        card.active_cell_text_and_selection()
+    }
+
+    /// 在当前活动表格单元格内原位执行行内格式变换并保持会话与焦点不失。
+    pub fn apply_inline_format_to_active_table_cell(
+        &self,
+        action: hortus_ffi::MarkdownFormatAction,
+    ) -> bool {
+        Self::apply_inline_format_to_active_table_cell_inner(&self.inner, action)
+    }
+
+    /// 若存在活动原位表格单元格或代码块编辑器，立即归还其键盘焦点并返回 `true`。
+    pub fn restore_active_inline_focus(&self) -> bool {
+        let target_tv = {
+            let st = self.inner.state.borrow();
+            if let Some(ref sess) = st.table_session {
+                st.blocks
+                    .iter()
+                    .find(|b| b.id == sess.block_id)
+                    .and_then(|b| b.table_card.as_ref())
+                    .and_then(EditableTableCard::active_text_view)
+            } else if let Some(ref sess) = st.code_session {
+                st.blocks
+                    .iter()
+                    .find(|b| b.id == sess.block_id)
+                    .and_then(|b| b.code_editor.as_ref())
+                    .map(|ed| ed.card().text_view().clone())
+            } else {
+                None
+            }
+        };
+        if let Some(tv) = target_tv {
+            tv.grab_focus();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 外层格式补丁将要覆盖 `[start_line, end_line]` 区间前，安全展开被触及的已折叠块并清理遮罩标签。
+    pub fn expand_folded_blocks_in_line_range(&self, start_line: usize, end_line: usize) {
+        let Some(buffer) = self.inner.buffer.upgrade() else {
+            return;
+        };
+        let hidden = self.inner.live_hidden.upgrade();
+        let masked = self.inner.live_masked.upgrade();
+        let mut changed = false;
+        let mut owned = Vec::new();
+        {
+            let mut st = self.inner.state.borrow_mut();
+            if !st.enabled {
+                return;
+            }
+            let collapsed_tag = st.collapsed_line_tag.clone();
+            let pad_tags = st.pad_tags.clone();
+            let max_line = buffer.line_count().max(1) as usize - 1;
+            for blk in &mut st.blocks {
+                if blk.folded && blk.first_line <= end_line && blk.last_line >= start_line {
+                    let c_first = blk.first_line.min(max_line);
+                    let c_last = blk.last_line.min(max_line);
+                    Self::clear_block_tags_on_range_with_tags(
+                        &buffer,
+                        hidden.as_ref(),
+                        masked.as_ref(),
+                        collapsed_tag.as_ref(),
+                        blk.applied_pad_px.and_then(|px| pad_tags.get(&px)),
+                        c_first,
+                        c_last,
+                    );
+                    blk.folded = false;
+                    blk.applied_pad_px = None;
+                    blk.dirty = true;
+                    if blk.mounted {
+                        blk.slot.set_visible(false);
+                        blk.last_pos = None;
+                    }
+                    changed = true;
+                }
+                if blk.folded {
+                    owned.push((blk.first_line, blk.last_line));
+                }
+            }
+        }
+        if changed {
+            Self::notify_owned_ranges(&self.inner, owned);
+            Self::queue_overlay_draw(&self.inner);
+            Self::schedule_reposition_inner(&self.inner);
+        }
     }
 
     /// 是否存在任意活动块级原位编辑器（表格或代码块）。
@@ -1911,6 +2071,10 @@ impl LivePreviewBlocksController {
         *self.inner.queue_overlay_draw_cb.borrow_mut() = None;
         *self.inner.on_repositioned_cb.borrow_mut() = None;
         *self.inner.is_completion_open_cb.borrow_mut() = None;
+        *self.inner.format_toolbar_widget_check.borrow_mut() = None;
+        *self.inner.format_toolbar_popover_active.borrow_mut() = None;
+        *self.inner.on_format_context_changed.borrow_mut() = None;
+        *self.inner.on_format_shortcut.borrow_mut() = None;
         self.inner.view.set(None);
         self.inner.buffer.set(None);
         self.inner.scrolled.set(None);
@@ -3129,7 +3293,10 @@ impl LivePreviewBlocksController {
                 let weak_key = Rc::downgrade(inner);
                 let weak_focus = Rc::downgrade(inner);
                 let weak_chg = Rc::downgrade(inner);
+                let weak_sel = Rc::downgrade(inner);
+                let weak_pre_chg = Rc::downgrade(inner);
                 let weak_pre = Rc::downgrade(inner);
+                let weak_fmt_sc = Rc::downgrade(inner);
                 let callbacks = TableCardCallbacks {
                     can_edit: Rc::new(move || {
                         weak_can
@@ -3162,11 +3329,26 @@ impl LivePreviewBlocksController {
                             Self::handle_table_cell_content_changed(&i, bid, row, col);
                         }
                     }),
+                    on_cell_selection_changed: Some(Rc::new(move |bid, row, col| {
+                        if let Some(i) = weak_sel.upgrade() {
+                            Self::handle_table_cell_selection_changed(&i, bid, row, col);
+                        }
+                    })),
+                    on_cell_preedit_changed: Some(Rc::new(move |bid, row, col, active| {
+                        if let Some(i) = weak_pre_chg.upgrade() {
+                            Self::handle_table_cell_preedit_changed(&i, bid, row, col, active);
+                        }
+                    })),
                     on_cell_preedit_ended: Rc::new(move |bid, row, col| {
                         if let Some(i) = weak_pre.upgrade() {
                             Self::handle_table_cell_preedit_ended(&i, bid, row, col);
                         }
                     }),
+                    on_cell_format_shortcut: Some(Rc::new(move |bid, row, col, action| {
+                        weak_fmt_sc.upgrade().is_some_and(|i| {
+                            Self::handle_table_cell_format_shortcut(&i, bid, row, col, action)
+                        })
+                    })),
                     on_open_link: host_cbs.on_open_link.clone(),
                     on_open_uri: host_cbs.on_open_uri.clone(),
                 };

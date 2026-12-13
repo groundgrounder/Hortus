@@ -9,6 +9,7 @@
 //! - `build_table_context_menu`：原生 `gtk4::Popover` 单元格右键菜单；
 //! - 全程仅持弱引用，`teardown()` 彻底清理全部回调与子控件，保证零循环引用。
 
+use crate::editor::format_toolbar::apply_format_to_buffer;
 use crate::editor::table_editor_model::{TableAction, TableAlign, TableEditorModel};
 use crate::i18n::{Key, tr};
 use crate::platform::icons::{TableIconKind, create_table_icon_image};
@@ -43,7 +44,10 @@ type CellRightClickedCb = Rc<dyn Fn(u64, usize, usize, gtk4::Widget, f64, f64)>;
 type CellKeyCb = Rc<dyn Fn(u64, usize, usize, TableCellKeyAction) -> bool>;
 type CellFocusOutCb = Rc<dyn Fn(u64, usize, usize)>;
 type CellChangedCb = Rc<dyn Fn(u64, usize, usize)>;
+type CellSelectionChangedCb = Rc<dyn Fn(u64, usize, usize)>;
+type CellPreeditChangedCb = Rc<dyn Fn(u64, usize, usize, bool)>;
 type CellPreeditEndedCb = Rc<dyn Fn(u64, usize, usize)>;
+type CellFormatShortcutCb = Rc<dyn Fn(u64, usize, usize, hortus_ffi::MarkdownFormatAction) -> bool>;
 type CanEditCb = Rc<dyn Fn() -> bool>;
 
 #[derive(Clone)]
@@ -54,7 +58,10 @@ pub struct TableCardCallbacks {
     pub on_cell_key: CellKeyCb,
     pub on_cell_focus_out: CellFocusOutCb,
     pub on_cell_changed: CellChangedCb,
+    pub on_cell_selection_changed: Option<CellSelectionChangedCb>,
+    pub on_cell_preedit_changed: Option<CellPreeditChangedCb>,
     pub on_cell_preedit_ended: CellPreeditEndedCb,
+    pub on_cell_format_shortcut: Option<CellFormatShortcutCb>,
     pub on_open_link: Option<LinkOpenCallback>,
     pub on_open_uri: Option<LinkOpenUriCallback>,
 }
@@ -265,6 +272,50 @@ impl EditableTableCard {
         Some((ed.row, ed.col, text))
     }
 
+    pub fn active_cell_text_and_selection(&self) -> Option<(usize, usize, String, usize, usize)> {
+        let active = self.inner.active_editor.borrow();
+        let ed = active.as_ref()?;
+        let text = ed
+            .buffer
+            .text(&ed.buffer.start_iter(), &ed.buffer.end_iter(), true)
+            .to_string();
+        let ins = ed
+            .buffer
+            .iter_at_mark(&ed.buffer.get_insert())
+            .offset()
+            .max(0) as usize;
+        let bound = ed
+            .buffer
+            .iter_at_mark(&ed.buffer.selection_bound())
+            .offset()
+            .max(0) as usize;
+        Some((ed.row, ed.col, text, ins.min(bound), ins.max(bound)))
+    }
+
+    /// 在当前活动表格单元格原位应用行内 Markdown 格式补丁（严格单步原生 Undo，不退格、不失焦）。
+    pub fn apply_inline_format_to_active_cell(
+        &self,
+        action: hortus_ffi::MarkdownFormatAction,
+    ) -> bool {
+        let (tv, buffer, preedit_active) = {
+            let active = self.inner.active_editor.borrow();
+            let Some(ed) = active.as_ref() else {
+                return false;
+            };
+            (
+                ed.text_view.clone(),
+                ed.buffer.clone(),
+                ed.preedit_active.get(),
+            )
+        };
+        if preedit_active || !tv.is_editable() {
+            return false;
+        }
+        let changed = apply_format_to_buffer(&buffer, action, None);
+        tv.grab_focus();
+        changed
+    }
+
     pub fn is_preedit_active(&self) -> bool {
         self.inner
             .active_editor
@@ -275,22 +326,34 @@ impl EditableTableCard {
 
     #[cfg(test)]
     pub fn set_preedit_active_for_test(&self, active: bool) {
-        let ended = {
+        let info = {
             let active_ed = self.inner.active_editor.borrow();
-            active_ed.as_ref().and_then(|ed| {
+            active_ed.as_ref().map(|ed| {
                 let was_active = ed.preedit_active.replace(active);
-                (was_active && !active).then_some((ed.row, ed.col))
+                (ed.row, ed.col, was_active)
             })
         };
-        if let Some((row, col)) = ended
-            && let Some(cb) = self
+        if let Some((row, col, was_active)) = info {
+            if let Some(cb) = self
                 .inner
                 .callbacks
                 .borrow()
                 .as_ref()
-                .map(|c| c.on_cell_preedit_ended.clone())
-        {
-            cb(self.inner.block_id, row, col);
+                .and_then(|c| c.on_cell_preedit_changed.clone())
+            {
+                cb(self.inner.block_id, row, col, active);
+            }
+            if was_active
+                && !active
+                && let Some(cb) = self
+                    .inner
+                    .callbacks
+                    .borrow()
+                    .as_ref()
+                    .map(|c| c.on_cell_preedit_ended.clone())
+            {
+                cb(self.inner.block_id, row, col);
+            }
         }
     }
 
@@ -365,27 +428,90 @@ impl EditableTableCard {
             let pre_flag = Rc::clone(&preedit_active);
             let weak_inner = Rc::downgrade(&self.inner);
             tv.connect_preedit_changed(move |_, preedit| {
-                let was_active = pre_flag.replace(!preedit.is_empty());
-                if was_active && preedit.is_empty() {
-                    let Some(inner) = weak_inner.upgrade() else {
-                        return;
-                    };
-                    let matches_active = inner
-                        .active_editor
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|ed| ed.row == row && ed.col == col);
-                    if !matches_active {
-                        return;
-                    }
-                    let cb = inner
+                let is_active = !preedit.is_empty();
+                let was_active = pre_flag.replace(is_active);
+                let Some(inner) = weak_inner.upgrade() else {
+                    return;
+                };
+                let matches_active = inner
+                    .active_editor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ed| ed.row == row && ed.col == col);
+                if !matches_active {
+                    return;
+                }
+                if was_active != is_active
+                    && let Some(cb) = inner
                         .callbacks
                         .borrow()
                         .as_ref()
-                        .map(|c| c.on_cell_preedit_ended.clone());
-                    if let Some(cb) = cb {
-                        cb(inner.block_id, row, col);
-                    }
+                        .and_then(|c| c.on_cell_preedit_changed.clone())
+                {
+                    cb(inner.block_id, row, col, is_active);
+                }
+                if was_active
+                    && !is_active
+                    && let Some(cb) = inner
+                        .callbacks
+                        .borrow()
+                        .as_ref()
+                        .map(|c| c.on_cell_preedit_ended.clone())
+                {
+                    cb(inner.block_id, row, col);
+                }
+            });
+        }
+
+        // 格内选区/光标变化监听：驱动底部工具栏上下文同步
+        {
+            let weak_inner = Rc::downgrade(&self.inner);
+            buffer.connect_mark_set(move |_, _, mark| {
+                if !matches!(mark.name().as_deref(), Some("insert" | "selection_bound")) {
+                    return;
+                }
+                let Some(inner) = weak_inner.upgrade() else {
+                    return;
+                };
+                let matches_active = inner
+                    .active_editor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ed| ed.row == row && ed.col == col);
+                if !matches_active {
+                    return;
+                }
+                if let Some(cb) = inner
+                    .callbacks
+                    .borrow()
+                    .as_ref()
+                    .and_then(|c| c.on_cell_selection_changed.clone())
+                {
+                    cb(inner.block_id, row, col);
+                }
+            });
+        }
+        {
+            let weak_inner = Rc::downgrade(&self.inner);
+            buffer.connect_cursor_position_notify(move |_| {
+                let Some(inner) = weak_inner.upgrade() else {
+                    return;
+                };
+                let matches_active = inner
+                    .active_editor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ed| ed.row == row && ed.col == col);
+                if !matches_active {
+                    return;
+                }
+                if let Some(cb) = inner
+                    .callbacks
+                    .borrow()
+                    .as_ref()
+                    .and_then(|c| c.on_cell_selection_changed.clone())
+                {
+                    cb(inner.block_id, row, col);
                 }
             });
         }
@@ -463,6 +589,27 @@ impl EditableTableCard {
                     return glib::Propagation::Stop;
                 }
 
+                // Ctrl+B / Ctrl+I（纯 CONTROL 修饰且非 IME 组字）走共享行内格式变换
+                if ctrl && !shift && !alt && !super_or_meta && !pre_flag.get() {
+                    let fmt_action = if matches!(keyval, gdk::Key::b | gdk::Key::B) {
+                        Some(hortus_ffi::MarkdownFormatAction::Bold)
+                    } else if matches!(keyval, gdk::Key::i | gdk::Key::I) {
+                        Some(hortus_ffi::MarkdownFormatAction::Italic)
+                    } else {
+                        None
+                    };
+                    if let Some(action) = fmt_action
+                        && let Some(cb) = inner
+                            .callbacks
+                            .borrow()
+                            .as_ref()
+                            .and_then(|c| c.on_cell_format_shortcut.clone())
+                        && cb(inner.block_id, row, col, action)
+                    {
+                        return glib::Propagation::Stop;
+                    }
+                }
+
                 // Ctrl+Z / Ctrl+Shift+Z 在当前格尚无本地未提交改动时透传给外层文档单步撤销/重做
                 if ctrl && !alt && !super_or_meta {
                     let is_z = matches!(keyval, gdk::Key::z | gdk::Key::Z);
@@ -538,7 +685,7 @@ impl EditableTableCard {
             let weak_inner = Rc::downgrade(&self.inner);
             let pre_leave = Rc::clone(&preedit_active);
             focus_ctrl.connect_leave(move |_| {
-                pre_leave.set(false);
+                let had_preedit = pre_leave.replace(false);
                 let Some(inner) = weak_inner.upgrade() else {
                     return;
                 };
@@ -549,6 +696,15 @@ impl EditableTableCard {
                     .is_some_and(|ed| ed.row == row && ed.col == col);
                 if !matches_active {
                     return;
+                }
+                if had_preedit
+                    && let Some(cb) = inner
+                        .callbacks
+                        .borrow()
+                        .as_ref()
+                        .and_then(|c| c.on_cell_preedit_changed.clone())
+                {
+                    cb(inner.block_id, row, col, false);
                 }
                 let cb = inner
                     .callbacks

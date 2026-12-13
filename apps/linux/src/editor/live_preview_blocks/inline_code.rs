@@ -132,6 +132,7 @@ impl LivePreviewBlocksController {
             });
         }
         editor.activate(cursor_char_offset);
+        Self::notify_format_context_changed(inner, true);
         if let Some(y) = saved_vscroll {
             Self::pin_outer_scroll(inner, y);
         }
@@ -358,6 +359,7 @@ impl LivePreviewBlocksController {
                 Self::pin_outer_scroll(inner, y);
             }
         }
+        Self::notify_format_context_changed(inner, true);
     }
 
     pub(super) fn handle_code_block_key(
@@ -485,7 +487,9 @@ impl LivePreviewBlocksController {
                 let inside_card = focus_widget
                     .as_ref()
                     .is_some_and(|w| editor.as_ref().is_some_and(|e| e.contains_widget(w)));
-                !inside_card
+                let inside_format_toolbar =
+                    Self::is_focus_in_format_toolbar(&inner, focus_widget.as_ref());
+                !(inside_card || inside_format_toolbar)
             };
             if should_close {
                 Self::close_code_editor_inner(&inner, true, false);

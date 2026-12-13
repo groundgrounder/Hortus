@@ -65,12 +65,18 @@ impl WindowInner {
             let comp_pre = completion.clone();
             live_preview.add_preedit_listener(Rc::new(move |active| {
                 comp_pre.set_preedit_active(active);
-                let replay_path = {
+                let (pre_path, replay_path) = {
                     let mut edit = edit_pre.borrow_mut();
                     edit.preedit_active = active;
-                    (!active && std::mem::take(&mut edit.pending_restyle_after_preedit))
-                        .then(|| edit.path.clone())
+                    let p = edit.path.clone();
+                    let replay = (!active
+                        && std::mem::take(&mut edit.pending_restyle_after_preedit))
+                    .then(|| p.clone());
+                    (p, replay)
                 };
+                if let Some(win) = weak_win.upgrade() {
+                    win.sync_format_toolbar_for_tab(&pre_path, true);
+                }
                 if let Some(path_now) = replay_path {
                     let weak_replay = weak_win.clone();
                     glib::idle_add_local_once(move || {
@@ -264,6 +270,7 @@ impl WindowInner {
         self.update_tab_title(path);
         self.schedule_restyle(path);
         crate::editor::live_preview_blocks_sync::schedule_edit_blocks_refresh(self, path, 380);
+        self.sync_format_toolbar_for_tab(path, false);
         self.schedule_autosave(path);
     }
 

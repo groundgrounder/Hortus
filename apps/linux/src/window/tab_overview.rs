@@ -285,6 +285,8 @@ impl WindowInner {
             tab.completion.teardown();
             tab.live_preview_blocks.teardown();
             tab.live_preview.teardown();
+            tab.format_toolbar_sync.borrow_mut().cancel();
+            tab.format_toolbar.teardown();
             if self.state.borrow().tabs.is_empty() {
                 self.center_stack.set_visible_child_name("empty");
                 self.sync_source_mode_ui();
@@ -554,5 +556,6 @@ impl WindowInner {
         if !editing && let Some(completion) = completion {
             completion.hide();
         }
+        self.sync_format_toolbar_for_tab(&path, true);
     }
 }

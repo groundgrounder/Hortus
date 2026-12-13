@@ -246,6 +246,7 @@ impl WindowInner {
         }
 
         self.sync_source_mode_ui();
+        self.sync_format_toolbar_for_tab(&path, true);
     }
 
     /// 同步顶栏源码模式开关按钮与主菜单 `win.toggle-source-mode` 勾选/可用态。

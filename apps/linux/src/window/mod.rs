@@ -6,6 +6,7 @@ pub mod actions;
 pub mod commands;
 pub mod edit_sync;
 pub mod file_ops;
+pub mod format_toolbar;
 pub mod menu;
 pub mod mode_anchor;
 pub mod open_router;
@@ -49,5 +50,9 @@ mod l23_monospace_terminal_tests;
 mod l24_standalone_mode_tests;
 #[cfg(test)]
 mod l25_custom_fonts_tests;
+#[cfg(test)]
+mod l26_format_toolbar_guards_tests;
+#[cfg(test)]
+mod l26_format_toolbar_tests;
 
 pub use shell::HortusWindow;

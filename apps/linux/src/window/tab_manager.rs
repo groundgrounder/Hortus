@@ -10,7 +10,8 @@ use crate::editor::live_preview_blocks_sync::{
     extract_edit_preview_from_reading, make_live_block_host_callbacks,
 };
 use crate::editor::{
-    EditState, FindBar, LinkCompletion, LivePreviewBlocksController, LivePreviewController,
+    EditState, FindBar, FormatToolbar, LinkCompletion, LivePreviewBlocksController,
+    LivePreviewController,
 };
 use crate::knowledge::clear_box;
 use crate::platform::plain_text::{apply_edit_buffer_styles_for_kind, sync_edit_view_for_kind};
@@ -376,9 +377,17 @@ impl WindowInner {
         live_preview_blocks.bind(&edit_view, &edit_buffer, &edit_scrolled, &live_preview);
         live_preview_blocks.bind_host(&edit_host);
         live_preview_blocks.bind_overlay(&edit_overlay);
+        let format_toolbar = FormatToolbar::new();
+        format_toolbar.set_visible_policy(false);
+        format_toolbar.sync_for_width(initial_vp_w);
+        let edit_pane = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        edit_pane.set_vexpand(true);
+        edit_pane.set_hexpand(true);
+        edit_pane.append(&edit_overlay);
+        edit_pane.append(format_toolbar.root());
         let mode_anchor = crate::window::mode_anchor::EditAnchorGuard::new();
         mode_anchor.bind_user_detectors(&edit_view, &edit_scrolled, &live_preview_blocks);
-        content_stack.add_named(&edit_overlay, Some("edit"));
+        content_stack.add_named(&edit_pane, Some("edit"));
         content_stack.set_visible_child_name("reading");
 
         let notice_label = gtk4::Label::new(None);
@@ -480,12 +489,17 @@ impl WindowInner {
                     completion,
                     live_preview,
                     live_preview_blocks,
+                    format_toolbar,
+                    format_toolbar_sync: Rc::new(RefCell::new(
+                        crate::window::format_toolbar::FormatToolbarSync::default(),
+                    )),
                     mode_anchor,
                     edit_state: Rc::new(RefCell::new(init_edit)),
                 },
             );
             st.vault_open_gen
         };
+        self.bind_format_toolbar_for_tab(relpath);
         self.tab_view.set_selected_page(&page);
         self.center_stack.set_visible_child_name("tabs");
         self.sync_active_tab_ui();
@@ -725,6 +739,7 @@ impl WindowInner {
         self.update_disk_stamp(rel);
         self.update_tab_notice(rel);
         self.update_tab_title(rel);
+        self.sync_format_toolbar_for_tab(rel, true);
         self.persist_window_session();
 
         if pending_heading.is_some() || pending_scroll.is_some() {

@@ -388,7 +388,7 @@ impl HortusWindow {
 
         let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
             adw::BreakpointConditionLengthType::MaxWidth,
-            819.0,
+            if is_standalone { 559.0 } else { 819.0 },
             adw::LengthUnit::Px,
         ));
         breakpoint.add_setter(&left_split, "collapsed", Some(&true.to_value()));
@@ -632,6 +632,7 @@ impl WindowInner {
                 .map(|win| win.handle_window_close())
                 .unwrap_or(glib::Propagation::Proceed)
         });
+        self.bind_format_toolbar_focus_sync();
     }
 
     pub fn teardown(&self) {
@@ -697,6 +698,8 @@ impl WindowInner {
             tab.completion.teardown();
             tab.live_preview_blocks.teardown();
             tab.live_preview.teardown();
+            tab.format_toolbar_sync.borrow_mut().cancel();
+            tab.format_toolbar.teardown();
         }
         self.focus.teardown();
         self.quick_open.close_if_open();

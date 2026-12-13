@@ -371,7 +371,7 @@ impl WindowInner {
             }
         };
         let update_links = update_links && (is_dir || !crate::core::is_plain_text_path(old_path));
-        self.state.borrow_mut().files_busy = true;
+        self.set_files_busy(true);
         let weak = Rc::downgrade(self);
         let old_path = old_path.to_string();
         let name_owned = trimmed_name.to_string();
@@ -461,7 +461,7 @@ impl WindowInner {
             })
             .await;
             let Some(win) = weak.upgrade() else { return };
-            win.state.borrow_mut().files_busy = false;
+            win.set_files_busy(false);
             if win.state.borrow().disposing || win.state.borrow().vault_open_gen != open_gen {
                 return;
             }
@@ -605,7 +605,7 @@ impl WindowInner {
                 return;
             }
         };
-        self.state.borrow_mut().files_busy = true;
+        self.set_files_busy(true);
         let weak = Rc::downgrade(self);
         let path_bg = path.to_string();
         let handle_bg = Arc::clone(&handle);
@@ -643,7 +643,7 @@ impl WindowInner {
             })
             .await;
             let Some(win) = weak.upgrade() else { return };
-            win.state.borrow_mut().files_busy = false;
+            win.set_files_busy(false);
             if win.state.borrow().disposing || win.state.borrow().vault_open_gen != open_gen {
                 return;
             }

@@ -5,7 +5,8 @@
 use crate::core::FileKind;
 use crate::core::model::HeadingItem;
 use crate::editor::{
-    EditState, FindBar, LinkCompletion, LivePreviewBlocksController, LivePreviewController,
+    EditState, FindBar, FormatToolbar, LinkCompletion, LivePreviewBlocksController,
+    LivePreviewController,
 };
 use crate::platform::{HortusEditHost, HortusReadingViewport};
 use crate::reading::ReadingSurfaceHandle;
@@ -75,6 +76,8 @@ pub struct OpenNoteTab {
     pub completion: LinkCompletion,
     pub live_preview: LivePreviewController,
     pub live_preview_blocks: LivePreviewBlocksController,
+    pub format_toolbar: FormatToolbar,
+    pub format_toolbar_sync: Rc<RefCell<crate::window::format_toolbar::FormatToolbarSync>>,
     pub mode_anchor: Rc<crate::window::mode_anchor::EditAnchorGuard>,
     pub edit_state: Rc<RefCell<EditState>>,
 }

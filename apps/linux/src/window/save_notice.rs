@@ -54,6 +54,7 @@ impl WindowInner {
     }
 
     pub fn update_tab_notice(self: &Rc<Self>, path: &str) {
+        self.sync_format_toolbar_for_tab(path, false);
         let (notice, label, actions, transition, edit_state) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(path) else {
