@@ -506,6 +506,9 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         "l23-settings-terminal-font" => {
             win.open_settings_dialog(Some(crate::settings::SettingsPage::Terminal));
         }
+        "l25-settings-appearance-fonts" => {
+            win.open_settings_dialog(Some(crate::settings::SettingsPage::Appearance));
+        }
         "l24-standalone-outline" if win.is_standalone() => {
             win.right_split.set_show_sidebar(true);
             win.sync_standalone_chrome_ui();
@@ -532,7 +535,10 @@ pub fn capture_scene_pngs(win: &WindowInner, output_path: &Path) -> Result<Vec<P
             crate::render::code_block::format_contrast_report(ctx)
         );
     }
-    if win.options.edit_knowledge_scene.as_deref() == Some("l23-settings-terminal-font") {
+    if matches!(
+        win.options.edit_knowledge_scene.as_deref(),
+        Some("l23-settings-terminal-font" | "l25-settings-appearance-fonts")
+    ) {
         let own: gtk4::Window = win.window.clone().upcast();
         for widget in gtk4::Window::list_toplevels() {
             if let Ok(window) = widget.downcast::<gtk4::Window>()

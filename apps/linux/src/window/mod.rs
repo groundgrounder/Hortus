@@ -47,5 +47,7 @@ mod l22_tab_overview_tests;
 mod l23_monospace_terminal_tests;
 #[cfg(test)]
 mod l24_standalone_mode_tests;
+#[cfg(test)]
+mod l25_custom_fonts_tests;
 
 pub use shell::HortusWindow;
