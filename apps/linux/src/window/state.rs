@@ -332,42 +332,43 @@ mod tests {
 
     #[test]
     fn f10_and_f17_tab_identity_loading_lock_and_mode_switch_session_persist() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let vault_a = tmp.path().join("vault-a");
-        std::fs::create_dir_all(&vault_a).unwrap();
-        std::fs::write(vault_a.join("doc.md"), "# Doc A\n\n- item\n").unwrap();
+        crate::platform::style::run_on_gtk_test_thread(
+            "f10_and_f17_tab_identity_loading_lock_and_mode_switch_session_persist",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault_a = tmp.path().join("vault-a");
+                std::fs::create_dir_all(&vault_a).unwrap();
+                std::fs::write(vault_a.join("doc.md"), "# Doc A\n\n- item\n").unwrap();
 
-        let core = hortus_ffi::WorkspaceCore::in_directories(
-            tmp.path().join("cfg").to_string_lossy().into_owned(),
-            tmp.path().join("cache").to_string_lossy().into_owned(),
-        )
-        .unwrap();
-        let services = crate::services::AppServices::init_for_test(core);
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let services = crate::services::AppServices::init_for_test(core);
 
-        let app = adw::Application::builder()
-            .application_id("org.hortus.test.L8TabIdentityAndLoadingLock")
-            .flags(gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        let passed = Rc::new(RefCell::new(false));
-        let passed_act = Rc::clone(&passed);
-        let vault_act = vault_a.clone();
-        let svcs_act = Arc::clone(&services);
+                let app = adw::Application::builder()
+                    .application_id("org.hortus.test.L8TabIdentityAndLoadingLock")
+                    .flags(gio::ApplicationFlags::NON_UNIQUE)
+                    .build();
+                let passed = Rc::new(RefCell::new(false));
+                let passed_act = Rc::clone(&passed);
+                let vault_act = vault_a.clone();
+                let svcs_act = Arc::clone(&services);
 
-        app.connect_activate(move |app| {
-            let opts = CliOptions {
-                vault: Some(vault_act.clone()),
-                ..Default::default()
-            };
-            let win = HortusWindow::new_with_services(app, opts, Some(Arc::clone(&svcs_act)));
-            win.present();
-            let inner = Rc::clone(&win.inner);
-            let app_done = app.clone();
-            let passed_done = Rc::clone(&passed_act);
-            let svcs_done = Arc::clone(&svcs_act);
-            glib::MainContext::default().spawn_local(async move {
+                app.connect_activate(move |app| {
+                    let opts = CliOptions {
+                        vault: Some(vault_act.clone()),
+                        ..Default::default()
+                    };
+                    let win =
+                        HortusWindow::new_with_services(app, opts, Some(Arc::clone(&svcs_act)));
+                    win.present();
+                    let inner = Rc::clone(&win.inner);
+                    let app_done = app.clone();
+                    let passed_done = Rc::clone(&passed_act);
+                    let svcs_done = Arc::clone(&svcs_act);
+                    glib::MainContext::default().spawn_local(async move {
                 let deadline = Instant::now() + Duration::from_secs(6);
                 while Instant::now() < deadline {
                     if inner.state.borrow().scan_complete {
@@ -530,11 +531,13 @@ mod tests {
                 inner.window.close();
                 glib::idle_add_local_once(move || app_done.quit());
             });
-        });
-        app.run_with_args(&Vec::<String>::new());
-        assert!(
-            *passed.borrow(),
-            "F10/F17 GTK window integration test must complete"
+                });
+                app.run_with_args(&Vec::<String>::new());
+                assert!(
+                    *passed.borrow(),
+                    "F10/F17 GTK window integration test must complete"
+                );
+            },
         );
     }
 }

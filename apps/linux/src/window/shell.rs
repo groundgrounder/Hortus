@@ -722,64 +722,71 @@ mod tests {
 
     #[test]
     fn window_teardown_breaks_reference_cycles() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            eprintln!("skipping HortusWindow test: GTK 初始化失败或非主线程");
-            return;
-        }
-        let app = adw::Application::builder()
-            .application_id("org.hortus.test.WindowTeardown")
-            .flags(gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        let weak_slot: Rc<RefCell<Option<std::rc::Weak<WindowInner>>>> =
-            Rc::new(RefCell::new(None));
-        let weak_slot_act = Rc::clone(&weak_slot);
-        app.connect_activate(move |app| {
-            let win = HortusWindow::new(app, CliOptions::default());
-            if let Ok((services, _)) = crate::services::AppServices::init_blocking() {
-                win.inner.state.borrow_mut().services = Some(services);
-            }
-            let weak = win.downgrade();
-            *weak_slot_act.borrow_mut() = Some(weak);
-            win.present();
-            win.inner.open_settings_dialog(None);
-            assert!(
-                win.inner.state.borrow().settings_dialog.is_some(),
-                "SettingsDialog should be tracked when opened"
-            );
-            let gtk_win = win.inner.window.clone();
-            drop(win);
-            let app_on_close = app.clone();
-            let app_timeout = app.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(3000), move || {
-                app_timeout.quit();
-            });
-            glib::idle_add_local_once(move || {
-                // libadwaita 1.9+ 的 AdwDialogHost 会拦截首次 close-request 先关闭活动 AdwDialog，
-                // 随后再次 close() 进入 handle_window_close() -> teardown() 并销毁主窗。
-                gtk_win.close();
-                let gtk_win_2 = gtk_win.clone();
-                let app_2 = app_on_close.clone();
-                glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
-                    if gtk_win_2.is_visible() {
-                        gtk_win_2.close();
+        crate::platform::style::run_on_gtk_test_thread(
+            "window_teardown_breaks_reference_cycles",
+            || {
+                let app = adw::Application::builder()
+                    .application_id("org.hortus.test.WindowTeardown")
+                    .flags(gio::ApplicationFlags::NON_UNIQUE)
+                    .build();
+                let weak_slot: Rc<RefCell<Option<std::rc::Weak<WindowInner>>>> =
+                    Rc::new(RefCell::new(None));
+                let weak_slot_act = Rc::clone(&weak_slot);
+                app.connect_activate(move |app| {
+                    let win = HortusWindow::new(app, CliOptions::default());
+                    if let Ok((services, _)) = crate::services::AppServices::init_blocking() {
+                        win.inner.state.borrow_mut().services = Some(services);
                     }
-                    if gtk_win_2.is_visible() {
-                        gtk_win_2.destroy();
-                    }
-                    glib::idle_add_local_once(move || app_2.quit());
+                    let weak = win.downgrade();
+                    *weak_slot_act.borrow_mut() = Some(weak);
+                    win.present();
+                    win.inner.open_settings_dialog(None);
+                    assert!(
+                        win.inner.state.borrow().settings_dialog.is_some(),
+                        "SettingsDialog should be tracked when opened"
+                    );
+                    let gtk_win = win.inner.window.clone();
+                    drop(win);
+                    let app_on_close = app.clone();
+                    let app_timeout = app.clone();
+                    glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(3000),
+                        move || {
+                            app_timeout.quit();
+                        },
+                    );
+                    glib::idle_add_local_once(move || {
+                        // libadwaita 1.9+ 的 AdwDialogHost 会拦截首次 close-request 先关闭活动 AdwDialog，
+                        // 随后再次 close() 进入 handle_window_close() -> teardown() 并销毁主窗。
+                        gtk_win.close();
+                        let gtk_win_2 = gtk_win.clone();
+                        let app_2 = app_on_close.clone();
+                        glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(350),
+                            move || {
+                                if gtk_win_2.is_visible() {
+                                    gtk_win_2.close();
+                                }
+                                if gtk_win_2.is_visible() {
+                                    gtk_win_2.destroy();
+                                }
+                                glib::idle_add_local_once(move || app_2.quit());
+                            },
+                        );
+                    });
                 });
-            });
-        });
-        app.run_with_args(&Vec::<String>::new());
-        let weak = weak_slot
-            .borrow()
-            .as_ref()
-            .expect("activate should construct HortusWindow")
-            .clone();
-        assert_eq!(
-            weak.strong_count(),
-            0,
-            "WindowInner remained strongly referenced after window.close()"
+                app.run_with_args(&Vec::<String>::new());
+                let weak = weak_slot
+                    .borrow()
+                    .as_ref()
+                    .expect("activate should construct HortusWindow")
+                    .clone();
+                assert_eq!(
+                    weak.strong_count(),
+                    0,
+                    "WindowInner remained strongly referenced after window.close()"
+                );
+            },
         );
     }
 }

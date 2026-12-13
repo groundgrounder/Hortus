@@ -754,6 +754,13 @@ fn line_matches_quote_kind(
     }
 }
 
+/// 判断两个 `cursor_locations` 矩形是否位于同一视觉行（容忍行内代码 `scale=0.94` 与自定义正文字体之间 1-4px 的基线/顶边高度差）。
+fn cursors_on_same_visual_line(a: &gtk4::gdk::Rectangle, b: &gtk4::gdk::Rectangle) -> bool {
+    let a_bot = a.y() + a.height().max(1);
+    let b_bot = b.y() + b.height().max(1);
+    a.y() < b_bot && b.y() < a_bot
+}
+
 fn sample_inline_code_pills_on_line(
     out: &mut Vec<CachedInlineCodePill>,
     view: &gtk4::TextView,
@@ -815,13 +822,14 @@ fn sample_inline_code_pills_on_line(
             let (c_start, _) = view.cursor_locations(Some(&s_it));
             let (c_end, _) = view.cursor_locations(Some(&e_it));
             // 快速路径：整段行内代码未折行（99% 场景），仅两次 cursor_locations 即得 Pango 精确可见像素边界
-            // （原生免疫同行 live_hidden/invisible(true) 导致的 iter_location 偏移漂移）。
-            if c_start.y() == c_end.y() && c_end.x() > c_start.x() {
+            // （原生免疫同行 live_hidden/invisible(true) 导致的 iter_location 偏移漂移，
+            //   并用垂直重叠判断同一视觉行，兼容自定义正文字体与缩放代码字体不同的顶边偏移）。
+            if cursors_on_same_visual_line(&c_start, &c_end) && c_end.x() > c_start.x() {
                 out.push(CachedInlineCodePill {
                     x0_buf: c_start.x(),
                     x1_buf: c_end.x(),
                     y_buf: c_start.y(),
-                    rect_h: f64::from(c_start.height().max(c_end.height())),
+                    rect_h: f64::from(c_start.height().max(1)),
                 });
                 continue;
             }
@@ -831,17 +839,19 @@ fn sample_inline_code_pills_on_line(
             while seg_s.offset() < end_off {
                 let (cs, _) = view.cursor_locations(Some(&seg_s));
                 let line_y = cs.y();
-                let mut seg_h = cs.height();
+                let mut seg_h = cs.height().max(1);
                 let mut last_same_x = cs.x();
                 let mut last_same_off = seg_s.offset();
                 let mut probe = seg_s;
                 let mut hit_same_line_end = false;
                 while probe.forward_char() {
                     let (cp, _) = view.cursor_locations(Some(&probe));
-                    if cp.y() != line_y {
+                    if !cursors_on_same_visual_line(&cs, &cp) {
                         break;
                     }
-                    seg_h = seg_h.max(cp.height());
+                    if probe.offset() < end_off {
+                        seg_h = seg_h.max(cp.height());
+                    }
                     last_same_x = cp.x();
                     last_same_off = probe.offset();
                     if probe.offset() >= end_off {

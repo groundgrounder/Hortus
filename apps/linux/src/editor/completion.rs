@@ -780,95 +780,99 @@ mod tests {
 
     #[test]
     fn link_completion_drops_without_reference_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let overlay = gtk4::Overlay::new();
-        let buffer = gtk4::TextBuffer::new(None);
-        let view = gtk4::TextView::with_buffer(&buffer);
-        overlay.set_child(Some(&view));
+        crate::platform::style::run_on_gtk_test_thread(
+            "link_completion_drops_without_reference_cycle",
+            || {
+                let overlay = gtk4::Overlay::new();
+                let buffer = gtk4::TextBuffer::new(None);
+                let view = gtk4::TextView::with_buffer(&buffer);
+                overlay.set_child(Some(&view));
 
-        let completion = LinkCompletion::new();
-        completion.bind(&view, &buffer, &overlay);
-        let weak = Rc::downgrade(&completion.inner);
-        assert_eq!(weak.strong_count(), 1);
-        completion.teardown();
-        drop(completion);
-        assert_eq!(weak.strong_count(), 0);
+                let completion = LinkCompletion::new();
+                completion.bind(&view, &buffer, &overlay);
+                let weak = Rc::downgrade(&completion.inner);
+                assert_eq!(weak.strong_count(), 1);
+                completion.teardown();
+                drop(completion);
+                assert_eq!(weak.strong_count(), 0);
+            },
+        );
     }
 
     #[test]
     fn embed_completion_preserves_exclamation_prefix() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let vault = tmp.path().join("vault");
-        std::fs::create_dir_all(&vault).unwrap();
-        std::fs::write(vault.join("Target.md"), "# Target\n").unwrap();
+        crate::platform::style::run_on_gtk_test_thread(
+            "embed_completion_preserves_exclamation_prefix",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Target.md"), "# Target\n").unwrap();
 
-        let core = hortus_ffi::WorkspaceCore::in_directories(
-            tmp.path().join("cfg").to_string_lossy().into_owned(),
-            tmp.path().join("cache").to_string_lossy().into_owned(),
-        )
-        .unwrap();
-        let handle = core
-            .open_vault(vault.to_string_lossy().into_owned())
-            .unwrap();
-        handle.update_search_index(vec!["Target.md".into()], vec![]);
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle = core
+                    .open_vault(vault.to_string_lossy().into_owned())
+                    .unwrap();
+                handle.update_search_index(vec!["Target.md".into()], vec![]);
 
-        let win = gtk4::Window::builder()
-            .default_width(480)
-            .default_height(240)
-            .build();
-        let overlay = gtk4::Overlay::new();
-        let buffer = gtk4::TextBuffer::new(None);
-        let view = gtk4::TextView::with_buffer(&buffer);
-        overlay.set_child(Some(&view));
-        win.set_child(Some(&overlay));
-        win.present();
-        view.grab_focus();
+                let win = gtk4::Window::builder()
+                    .default_width(480)
+                    .default_height(240)
+                    .build();
+                let overlay = gtk4::Overlay::new();
+                let buffer = gtk4::TextBuffer::new(None);
+                let view = gtk4::TextView::with_buffer(&buffer);
+                overlay.set_child(Some(&view));
+                win.set_child(Some(&overlay));
+                win.present();
+                view.grab_focus();
 
-        let ctx = glib::MainContext::default();
-        let ready_deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < ready_deadline {
-            if view.is_mapped() && view.has_focus() {
-                break;
-            }
-            ctx.iteration(false);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+                let ctx = glib::MainContext::default();
+                let ready_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < ready_deadline {
+                    if view.is_mapped() && view.has_focus() {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
 
-        let completion = LinkCompletion::new();
-        completion.set_handle(handle);
-        completion.bind(&view, &buffer, &overlay);
-        buffer.set_text("见 ![[Tar");
-        let end = buffer.end_iter();
-        buffer.place_cursor(&end);
-        LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
+                let completion = LinkCompletion::new();
+                completion.set_handle(handle);
+                completion.bind(&view, &buffer, &overlay);
+                buffer.set_text("见 ![[Tar");
+                let end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            if !completion.inner.state.borrow().items.is_empty() {
-                break;
-            }
-            ctx.iteration(false);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            !completion.inner.state.borrow().items.is_empty(),
-            "completion items should load for ![[Tar"
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if !completion.inner.state.borrow().items.is_empty() {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    !completion.inner.state.borrow().items.is_empty(),
+                    "completion items should load for ![[Tar"
+                );
+                LinkCompletion::accept_impl(&completion.inner);
+                let out = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert_eq!(out, "见 ![[Target]]");
+                completion.teardown();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            },
         );
-        LinkCompletion::accept_impl(&completion.inner);
-        let out = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        assert_eq!(out, "见 ![[Target]]");
-        completion.teardown();
-        win.close();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
     }
 
     #[test]
@@ -923,140 +927,144 @@ mod tests {
         assert_eq!(validate_completion_span("[[Tar|alias", 0, 11, false), None);
         assert_eq!(validate_completion_span("plain text", 0, 5, false), None);
 
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let vault = tmp.path().join("vault");
-        std::fs::create_dir_all(&vault).unwrap();
-        std::fs::write(vault.join("Target.md"), "# Target\n").unwrap();
+        crate::platform::style::run_on_gtk_test_thread(
+            "f12_span_validation_hide_timer_cancel_and_stale_cursor_never_deletes",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Target.md"), "# Target\n").unwrap();
 
-        let core = hortus_ffi::WorkspaceCore::in_directories(
-            tmp.path().join("cfg").to_string_lossy().into_owned(),
-            tmp.path().join("cache").to_string_lossy().into_owned(),
-        )
-        .unwrap();
-        let handle = core
-            .open_vault(vault.to_string_lossy().into_owned())
-            .unwrap();
-        handle.update_search_index(vec!["Target.md".into()], vec![]);
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let handle = core
+                    .open_vault(vault.to_string_lossy().into_owned())
+                    .unwrap();
+                handle.update_search_index(vec!["Target.md".into()], vec![]);
 
-        let win = gtk4::Window::builder()
-            .default_width(480)
-            .default_height(240)
-            .build();
-        let overlay = gtk4::Overlay::new();
-        let buffer = gtk4::TextBuffer::new(None);
-        let view = gtk4::TextView::with_buffer(&buffer);
-        overlay.set_child(Some(&view));
-        win.set_child(Some(&overlay));
-        win.present();
-        view.grab_focus();
+                let win = gtk4::Window::builder()
+                    .default_width(480)
+                    .default_height(240)
+                    .build();
+                let overlay = gtk4::Overlay::new();
+                let buffer = gtk4::TextBuffer::new(None);
+                let view = gtk4::TextView::with_buffer(&buffer);
+                overlay.set_child(Some(&view));
+                win.set_child(Some(&overlay));
+                win.present();
+                view.grab_focus();
 
-        let ctx = glib::MainContext::default();
-        let ready = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < ready {
-            if view.is_mapped() && view.has_focus() {
-                break;
-            }
-            ctx.iteration(false);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+                let ctx = glib::MainContext::default();
+                let ready = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < ready {
+                    if view.is_mapped() && view.has_focus() {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
 
-        let completion = LinkCompletion::new();
-        completion.set_handle(handle);
-        completion.bind(&view, &buffer, &overlay);
+                let completion = LinkCompletion::new();
+                completion.set_handle(handle);
+                completion.bind(&view, &buffer, &overlay);
 
-        // 2. hide_inner 必须同步取消 debounce_source 并递增 generation，迟到结果绝不重弹
-        buffer.set_text("[[Tar");
-        let end = buffer.end_iter();
-        buffer.place_cursor(&end);
-        LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
-        let gen_before = completion.inner.state.borrow().generation;
-        assert!(completion.inner.state.borrow().debounce_source.is_some());
-        completion.hide();
-        assert!(completion.inner.state.borrow().debounce_source.is_none());
-        assert_ne!(completion.inner.state.borrow().generation, gen_before);
-        let wait_hide = std::time::Instant::now() + Duration::from_millis(220);
-        while std::time::Instant::now() < wait_hide {
-            ctx.iteration(false);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            !completion.is_popup_visible(),
-            "hidden completion must not reappear from cancelled timer"
+                // 2. hide_inner 必须同步取消 debounce_source 并递增 generation，迟到结果绝不重弹
+                buffer.set_text("[[Tar");
+                let end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
+                let gen_before = completion.inner.state.borrow().generation;
+                assert!(completion.inner.state.borrow().debounce_source.is_some());
+                completion.hide();
+                assert!(completion.inner.state.borrow().debounce_source.is_none());
+                assert_ne!(completion.inner.state.borrow().generation, gen_before);
+                let wait_hide = std::time::Instant::now() + Duration::from_millis(220);
+                while std::time::Instant::now() < wait_hide {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    !completion.is_popup_visible(),
+                    "hidden completion must not reappear from cancelled timer"
+                );
+
+                // 3. 光标纯移动至同行后文立即隐藏，即使强行触发 accept_impl 也绝不删正文
+                buffer.set_text("[[Tar ordinary tail");
+                let at_five = buffer.iter_at_offset(5);
+                buffer.place_cursor(&at_five);
+                LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
+                let wait_pop = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < wait_pop {
+                    if completion.is_popup_visible()
+                        && !completion.inner.state.borrow().items.is_empty()
+                    {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(completion.is_popup_visible());
+
+                // 模拟鼠标点击同行后文（无 changed 信号，仅 cursor-position 通知）
+                let end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                assert!(
+                    !completion.is_popup_visible(),
+                    "moving cursor away from active [[ must hide completion immediately"
+                );
+
+                // 即使强行塞入过期 link_start 并调用 accept_impl，也不得删掉普通正文
+                {
+                    let mut st = completion.inner.state.borrow_mut();
+                    st.link_start = Some(0);
+                    st.expected_cursor_char = Some(5);
+                    st.items = vec![LinkCompletionInfo {
+                        path: "Target.md".into(),
+                        title: "Target".into(),
+                        insert_target: "Target".into(),
+                        matched_alias: None,
+                    }];
+                    st.selected = 0;
+                }
+                LinkCompletion::accept_impl(&completion.inner);
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    "[[Tar ordinary tail"
+                );
+
+                // 不可编辑视图同样拒绝接受
+                buffer.set_text("[[Tar");
+                let end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
+                let wait_ro = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < wait_ro {
+                    if !completion.inner.state.borrow().items.is_empty() {
+                        break;
+                    }
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                view.set_editable(false);
+                LinkCompletion::accept_impl(&completion.inner);
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    "[[Tar"
+                );
+
+                completion.teardown();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            },
         );
-
-        // 3. 光标纯移动至同行后文立即隐藏，即使强行触发 accept_impl 也绝不删正文
-        buffer.set_text("[[Tar ordinary tail");
-        let at_five = buffer.iter_at_offset(5);
-        buffer.place_cursor(&at_five);
-        LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
-        let wait_pop = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < wait_pop {
-            if completion.is_popup_visible() && !completion.inner.state.borrow().items.is_empty() {
-                break;
-            }
-            ctx.iteration(false);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(completion.is_popup_visible());
-
-        // 模拟鼠标点击同行后文（无 changed 信号，仅 cursor-position 通知）
-        let end = buffer.end_iter();
-        buffer.place_cursor(&end);
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        assert!(
-            !completion.is_popup_visible(),
-            "moving cursor away from active [[ must hide completion immediately"
-        );
-
-        // 即使强行塞入过期 link_start 并调用 accept_impl，也不得删掉普通正文
-        {
-            let mut st = completion.inner.state.borrow_mut();
-            st.link_start = Some(0);
-            st.expected_cursor_char = Some(5);
-            st.items = vec![LinkCompletionInfo {
-                path: "Target.md".into(),
-                title: "Target".into(),
-                insert_target: "Target".into(),
-                matched_alias: None,
-            }];
-            st.selected = 0;
-        }
-        LinkCompletion::accept_impl(&completion.inner);
-        assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
-            "[[Tar ordinary tail"
-        );
-
-        // 不可编辑视图同样拒绝接受
-        buffer.set_text("[[Tar");
-        let end = buffer.end_iter();
-        buffer.place_cursor(&end);
-        LinkCompletion::refresh_for_cursor(&completion.inner, &buffer);
-        let wait_ro = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < wait_ro {
-            if !completion.inner.state.borrow().items.is_empty() {
-                break;
-            }
-            ctx.iteration(false);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        view.set_editable(false);
-        LinkCompletion::accept_impl(&completion.inner);
-        assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
-            "[[Tar"
-        );
-
-        completion.teardown();
-        win.close();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
     }
 
     #[test]

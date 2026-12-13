@@ -1826,257 +1826,266 @@ mod tests {
 
     #[test]
     fn tool_dock_drops_without_reference_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let dock = ToolDock::new(dummy_static_widgets());
-        dock.apply_default_layout();
-        let _ = ToolDock::show_context_menu_for_tab(
-            &dock.inner,
-            DockTabId::Static(StaticToolKind::Changes),
+        crate::platform::style::run_on_gtk_test_thread(
+            "tool_dock_drops_without_reference_cycle",
+            || {
+                let dock = ToolDock::new(dummy_static_widgets());
+                dock.apply_default_layout();
+                let _ = ToolDock::show_context_menu_for_tab(
+                    &dock.inner,
+                    DockTabId::Static(StaticToolKind::Changes),
+                );
+                let weak = Rc::downgrade(&dock.inner);
+                assert_eq!(weak.strong_count(), 1);
+                dock.teardown();
+                drop(dock);
+                assert_eq!(weak.strong_count(), 0);
+            },
         );
-        let weak = Rc::downgrade(&dock.inner);
-        assert_eq!(weak.strong_count(), 1);
-        dock.teardown();
-        drop(dock);
-        assert_eq!(weak.strong_count(), 0);
     }
 
     #[test]
     fn tool_dock_transfer_preserves_widget_identity_and_auto_collapses() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let widgets = dummy_static_widgets();
-        let backlinks_ptr = widgets[&StaticToolKind::Backlinks].as_ptr();
-        let dock = ToolDock::new(widgets);
-        dock.apply_default_layout();
+        crate::platform::style::run_on_gtk_test_thread(
+            "tool_dock_transfer_preserves_widget_identity_and_auto_collapses",
+            || {
+                let widgets = dummy_static_widgets();
+                let backlinks_ptr = widgets[&StaticToolKind::Backlinks].as_ptr();
+                let dock = ToolDock::new(widgets);
+                dock.apply_default_layout();
 
-        let emptied_regions: Rc<RefCell<Vec<PanelRegion>>> = Rc::new(RefCell::new(Vec::new()));
-        let emptied_cb = Rc::clone(&emptied_regions);
-        dock.set_callbacks(DockCallbacks {
-            on_request_close_terminal: Rc::new(|_| {}),
-            on_region_emptied: Rc::new(move |r| emptied_cb.borrow_mut().push(r)),
-            on_region_reveal: Rc::new(|_| {}),
-            on_region_collapse: Rc::new(|_| {}),
-            on_terminal_selected: Rc::new(|_| {}),
-            on_terminal_moved: Rc::new(|_, _| {}),
-            on_static_tool_shown: Rc::new(|_| {}),
-            on_layout_changed: Rc::new(|| {}),
-        });
+                let emptied_regions: Rc<RefCell<Vec<PanelRegion>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+                let emptied_cb = Rc::clone(&emptied_regions);
+                dock.set_callbacks(DockCallbacks {
+                    on_request_close_terminal: Rc::new(|_| {}),
+                    on_region_emptied: Rc::new(move |r| emptied_cb.borrow_mut().push(r)),
+                    on_region_reveal: Rc::new(|_| {}),
+                    on_region_collapse: Rc::new(|_| {}),
+                    on_terminal_selected: Rc::new(|_| {}),
+                    on_terminal_moved: Rc::new(|_, _| {}),
+                    on_static_tool_shown: Rc::new(|_| {}),
+                    on_layout_changed: Rc::new(|| {}),
+                });
 
-        assert_eq!(
-            dock.static_tool_region(StaticToolKind::Backlinks),
-            Some(PanelRegion::Right)
-        );
-        dock.move_tab(
-            DockTabId::Static(StaticToolKind::Backlinks),
-            PanelRegion::Bottom,
-        );
-        assert_eq!(
-            dock.static_tool_region(StaticToolKind::Backlinks),
-            Some(PanelRegion::Bottom)
-        );
-        assert_eq!(dock.tab_count(PanelRegion::Bottom), 1);
+                assert_eq!(
+                    dock.static_tool_region(StaticToolKind::Backlinks),
+                    Some(PanelRegion::Right)
+                );
+                dock.move_tab(
+                    DockTabId::Static(StaticToolKind::Backlinks),
+                    PanelRegion::Bottom,
+                );
+                assert_eq!(
+                    dock.static_tool_region(StaticToolKind::Backlinks),
+                    Some(PanelRegion::Bottom)
+                );
+                assert_eq!(dock.tab_count(PanelRegion::Bottom), 1);
 
-        // 移动回去后清空 Bottom，必须触发 Bottom 自动收起回调。
-        dock.move_tab(
-            DockTabId::Static(StaticToolKind::Backlinks),
-            PanelRegion::Left,
-        );
-        assert_eq!(
-            dock.static_tool_region(StaticToolKind::Backlinks),
-            Some(PanelRegion::Left)
-        );
-        assert_eq!(dock.tab_count(PanelRegion::Bottom), 0);
-        assert_eq!(&*emptied_regions.borrow(), &[PanelRegion::Bottom]);
+                // 移动回去后清空 Bottom，必须触发 Bottom 自动收起回调。
+                dock.move_tab(
+                    DockTabId::Static(StaticToolKind::Backlinks),
+                    PanelRegion::Left,
+                );
+                assert_eq!(
+                    dock.static_tool_region(StaticToolKind::Backlinks),
+                    Some(PanelRegion::Left)
+                );
+                assert_eq!(dock.tab_count(PanelRegion::Bottom), 0);
+                assert_eq!(&*emptied_regions.borrow(), &[PanelRegion::Bottom]);
 
-        let page_child_ptr = dock.inner.state.borrow().entries
-            [&DockTabId::Static(StaticToolKind::Backlinks)]
-            .page
-            .child()
-            .as_ptr();
-        assert_eq!(page_child_ptr, backlinks_ptr);
+                let page_child_ptr = dock.inner.state.borrow().entries
+                    [&DockTabId::Static(StaticToolKind::Backlinks)]
+                    .page
+                    .child()
+                    .as_ptr();
+                assert_eq!(page_child_ptr, backlinks_ptr);
 
-        dock.teardown();
+                dock.teardown();
+            },
+        );
     }
 
     #[test]
     fn tool_dock_layout_state_roundtrip_excludes_dynamic_terminals() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let dock = ToolDock::new(dummy_static_widgets());
-        dock.apply_default_layout();
-        let term_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        dock.insert_terminal_tab(
-            99,
-            PanelRegion::Right,
-            term_box.upcast_ref(),
-            "Terminal 99",
-            "utilities-terminal-symbolic",
+        crate::platform::style::run_on_gtk_test_thread(
+            "tool_dock_layout_state_roundtrip_excludes_dynamic_terminals",
+            || {
+                let dock = ToolDock::new(dummy_static_widgets());
+                dock.apply_default_layout();
+                let term_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                dock.insert_terminal_tab(
+                    99,
+                    PanelRegion::Right,
+                    term_box.upcast_ref(),
+                    "Terminal 99",
+                    "utilities-terminal-symbolic",
+                );
+
+                let layout = dock.export_layout_state(300.0, false, 340.0, true, 260.0, false);
+                assert!(layout.validate().is_ok());
+                let json = serde_json::to_string(&layout).unwrap();
+                assert!(!json.contains("99"));
+                assert!(json.contains("\"terminal\""));
+                let applied = dock.apply_layout_state(&layout);
+                assert_eq!(applied.left_visible, Some(false));
+                assert_eq!(applied.right_visible, Some(true));
+                assert_eq!(applied.bottom_visible, Some(false));
+
+                let closed_count = Rc::new(Cell::new(0usize));
+                let closed_cb = Rc::clone(&closed_count);
+                dock.set_callbacks(DockCallbacks {
+                    on_request_close_terminal: Rc::new(move |_| {
+                        closed_cb.set(closed_cb.get() + 1);
+                    }),
+                    on_region_emptied: Rc::new(|_| {}),
+                    on_region_reveal: Rc::new(|_| {}),
+                    on_region_collapse: Rc::new(|_| {}),
+                    on_terminal_selected: Rc::new(|_| {}),
+                    on_terminal_moved: Rc::new(|_, _| {}),
+                    on_static_tool_shown: Rc::new(|_| {}),
+                    on_layout_changed: Rc::new(|| {}),
+                });
+                dock.close_terminal_tab(99);
+                assert_eq!(closed_count.get(), 1);
+                dock.teardown();
+            },
         );
-
-        let layout = dock.export_layout_state(300.0, false, 340.0, true, 260.0, false);
-        assert!(layout.validate().is_ok());
-        let json = serde_json::to_string(&layout).unwrap();
-        assert!(!json.contains("99"));
-        assert!(json.contains("\"terminal\""));
-        let applied = dock.apply_layout_state(&layout);
-        assert_eq!(applied.left_visible, Some(false));
-        assert_eq!(applied.right_visible, Some(true));
-        assert_eq!(applied.bottom_visible, Some(false));
-
-        let closed_count = Rc::new(Cell::new(0usize));
-        let closed_cb = Rc::clone(&closed_count);
-        dock.set_callbacks(DockCallbacks {
-            on_request_close_terminal: Rc::new(move |_| {
-                closed_cb.set(closed_cb.get() + 1);
-            }),
-            on_region_emptied: Rc::new(|_| {}),
-            on_region_reveal: Rc::new(|_| {}),
-            on_region_collapse: Rc::new(|_| {}),
-            on_terminal_selected: Rc::new(|_| {}),
-            on_terminal_moved: Rc::new(|_, _| {}),
-            on_static_tool_shown: Rc::new(|_| {}),
-            on_layout_changed: Rc::new(|| {}),
-        });
-        dock.close_terminal_tab(99);
-        assert_eq!(closed_count.get(), 1);
-        dock.teardown();
     }
 
     #[test]
     fn tool_dock_strip_chips_and_context_menu_all_tools() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let dock = ToolDock::new(dummy_static_widgets());
-        dock.apply_default_layout();
+        crate::platform::style::run_on_gtk_test_thread(
+            "tool_dock_strip_chips_and_context_menu_all_tools",
+            || {
+                let dock = ToolDock::new(dummy_static_widgets());
+                dock.apply_default_layout();
 
-        // 所有工具标签芯片均无内联 × 关闭按钮与悬停布局控制器，保持居中对称且悬停零位移
-        let st = dock.inner.state.borrow();
-        let files_entry = &st.entries[&DockTabId::Static(StaticToolKind::Files)];
-        let search_entry = &st.entries[&DockTabId::Static(StaticToolKind::Search)];
-        assert!(files_entry.chip.inner.selected.get());
-        assert!(files_entry.chip.widget().has_css_class("selected"));
-        assert!(!search_entry.chip.inner.selected.get());
-        assert!(!search_entry.chip.widget().has_css_class("selected"));
-        for entry in st.entries.values() {
-            assert!(!widget_has_button_descendant(
-                entry.chip.widget().upcast_ref()
-            ));
-            assert!(!widget_has_motion_controller(
-                entry.chip.widget().upcast_ref()
-            ));
-            assert_eq!(entry.chip.inner.center_box.halign(), gtk4::Align::Center);
-        }
-        assert!(
-            files_entry
-                .chip
-                .widget()
-                .has_css_class("hortus-tool-tab-sidebar")
-        );
-        drop(st);
-
-        // 全部 6 个静态工具右键菜单均包含其余两区移动项与关闭项
-        for kind in StaticToolKind::ALL {
-            let id = DockTabId::Static(kind);
-            let region = dock.static_tool_region(kind).expect("tool in layout");
-            let labels = dock.context_menu_labels_for(id);
-            assert!(labels.iter().any(|l| l == tr(Key::DockCloseTab)));
-            for target in PanelRegion::ALL {
-                let move_lbl = fmt1(Key::DockMoveTabTo, target.title());
-                if target == region {
-                    assert!(!labels.iter().any(|l| l == &move_lbl));
-                } else {
-                    assert!(labels.iter().any(|l| l == &move_lbl));
+                // 所有工具标签芯片均无内联 × 关闭按钮与悬停布局控制器，保持居中对称且悬停零位移
+                let st = dock.inner.state.borrow();
+                let files_entry = &st.entries[&DockTabId::Static(StaticToolKind::Files)];
+                let search_entry = &st.entries[&DockTabId::Static(StaticToolKind::Search)];
+                assert!(files_entry.chip.inner.selected.get());
+                assert!(files_entry.chip.widget().has_css_class("selected"));
+                assert!(!search_entry.chip.inner.selected.get());
+                assert!(!search_entry.chip.widget().has_css_class("selected"));
+                for entry in st.entries.values() {
+                    assert!(!widget_has_button_descendant(
+                        entry.chip.widget().upcast_ref()
+                    ));
+                    assert!(!widget_has_motion_controller(
+                        entry.chip.widget().upcast_ref()
+                    ));
+                    assert_eq!(entry.chip.inner.center_box.halign(), gtk4::Align::Center);
                 }
-            }
-        }
-
-        // D2 动态宽度分级：宽条带全文字，窄条带激活保留全文字、非激活折叠为仅图标（无省略号），极窄全图标
-        ToolDock::reconcile_strip_labels(&dock.inner, PanelRegion::Left, Some(520));
-        {
-            let st = dock.inner.state.borrow();
-            for tool in [
-                StaticToolKind::Files,
-                StaticToolKind::Search,
-                StaticToolKind::Tags,
-            ] {
-                let entry = &st.entries[&DockTabId::Static(tool)];
-                assert!(entry.chip.inner.label.is_visible());
-                assert_eq!(
-                    entry.chip.inner.label.ellipsize(),
-                    pango::EllipsizeMode::None
-                );
-            }
-        }
-        ToolDock::reconcile_strip_labels(&dock.inner, PanelRegion::Left, Some(180));
-        {
-            let st = dock.inner.state.borrow();
-            assert!(
-                st.entries[&DockTabId::Static(StaticToolKind::Files)]
-                    .chip
-                    .inner
-                    .label
-                    .is_visible()
-            );
-            assert!(
-                !st.entries[&DockTabId::Static(StaticToolKind::Search)]
-                    .chip
-                    .inner
-                    .label
-                    .is_visible()
-            );
-            assert!(
-                !st.entries[&DockTabId::Static(StaticToolKind::Tags)]
-                    .chip
-                    .inner
-                    .label
-                    .is_visible()
-            );
-        }
-        ToolDock::reconcile_strip_labels(&dock.inner, PanelRegion::Left, Some(90));
-        {
-            let st = dock.inner.state.borrow();
-            for tool in [
-                StaticToolKind::Files,
-                StaticToolKind::Search,
-                StaticToolKind::Tags,
-            ] {
                 assert!(
-                    !st.entries[&DockTabId::Static(tool)]
+                    files_entry
                         .chip
-                        .inner
-                        .label
-                        .is_visible()
+                        .widget()
+                        .has_css_class("hortus-tool-tab-sidebar")
                 );
-            }
-        }
+                drop(st);
 
-        // 移动到 Bottom 后芯片切换为底部紧凑模式（hexpand=false），移回 Right 恢复自适应（hexpand=true）
-        dock.move_tab(
-            DockTabId::Static(StaticToolKind::Changes),
-            PanelRegion::Bottom,
+                // 全部 6 个静态工具右键菜单均包含其余两区移动项与关闭项
+                for kind in StaticToolKind::ALL {
+                    let id = DockTabId::Static(kind);
+                    let region = dock.static_tool_region(kind).expect("tool in layout");
+                    let labels = dock.context_menu_labels_for(id);
+                    assert!(labels.iter().any(|l| l == tr(Key::DockCloseTab)));
+                    for target in PanelRegion::ALL {
+                        let move_lbl = fmt1(Key::DockMoveTabTo, target.title());
+                        if target == region {
+                            assert!(!labels.iter().any(|l| l == &move_lbl));
+                        } else {
+                            assert!(labels.iter().any(|l| l == &move_lbl));
+                        }
+                    }
+                }
+
+                // D2 动态宽度分级：宽条带全文字，窄条带激活保留全文字、非激活折叠为仅图标（无省略号），极窄全图标
+                ToolDock::reconcile_strip_labels(&dock.inner, PanelRegion::Left, Some(520));
+                {
+                    let st = dock.inner.state.borrow();
+                    for tool in [
+                        StaticToolKind::Files,
+                        StaticToolKind::Search,
+                        StaticToolKind::Tags,
+                    ] {
+                        let entry = &st.entries[&DockTabId::Static(tool)];
+                        assert!(entry.chip.inner.label.is_visible());
+                        assert_eq!(
+                            entry.chip.inner.label.ellipsize(),
+                            pango::EllipsizeMode::None
+                        );
+                    }
+                }
+                ToolDock::reconcile_strip_labels(&dock.inner, PanelRegion::Left, Some(180));
+                {
+                    let st = dock.inner.state.borrow();
+                    assert!(
+                        st.entries[&DockTabId::Static(StaticToolKind::Files)]
+                            .chip
+                            .inner
+                            .label
+                            .is_visible()
+                    );
+                    assert!(
+                        !st.entries[&DockTabId::Static(StaticToolKind::Search)]
+                            .chip
+                            .inner
+                            .label
+                            .is_visible()
+                    );
+                    assert!(
+                        !st.entries[&DockTabId::Static(StaticToolKind::Tags)]
+                            .chip
+                            .inner
+                            .label
+                            .is_visible()
+                    );
+                }
+                ToolDock::reconcile_strip_labels(&dock.inner, PanelRegion::Left, Some(90));
+                {
+                    let st = dock.inner.state.borrow();
+                    for tool in [
+                        StaticToolKind::Files,
+                        StaticToolKind::Search,
+                        StaticToolKind::Tags,
+                    ] {
+                        assert!(
+                            !st.entries[&DockTabId::Static(tool)]
+                                .chip
+                                .inner
+                                .label
+                                .is_visible()
+                        );
+                    }
+                }
+
+                // 移动到 Bottom 后芯片切换为底部紧凑模式（hexpand=false），移回 Right 恢复自适应（hexpand=true）
+                dock.move_tab(
+                    DockTabId::Static(StaticToolKind::Changes),
+                    PanelRegion::Bottom,
+                );
+                {
+                    let st = dock.inner.state.borrow();
+                    let chg = &st.entries[&DockTabId::Static(StaticToolKind::Changes)];
+                    assert!(!chg.chip.widget().hexpands());
+                    assert!(chg.chip.widget().has_css_class("hortus-tool-tab-bottom"));
+                }
+                dock.move_tab(
+                    DockTabId::Static(StaticToolKind::Changes),
+                    PanelRegion::Right,
+                );
+                {
+                    let st = dock.inner.state.borrow();
+                    let chg = &st.entries[&DockTabId::Static(StaticToolKind::Changes)];
+                    assert!(chg.chip.widget().hexpands());
+                    assert!(chg.chip.widget().has_css_class("hortus-tool-tab-sidebar"));
+                }
+                dock.teardown();
+            },
         );
-        {
-            let st = dock.inner.state.borrow();
-            let chg = &st.entries[&DockTabId::Static(StaticToolKind::Changes)];
-            assert!(!chg.chip.widget().hexpands());
-            assert!(chg.chip.widget().has_css_class("hortus-tool-tab-bottom"));
-        }
-        dock.move_tab(
-            DockTabId::Static(StaticToolKind::Changes),
-            PanelRegion::Right,
-        );
-        {
-            let st = dock.inner.state.borrow();
-            let chg = &st.entries[&DockTabId::Static(StaticToolKind::Changes)];
-            assert!(chg.chip.widget().hexpands());
-            assert!(chg.chip.widget().has_css_class("hortus-tool-tab-sidebar"));
-        }
-        dock.teardown();
     }
 
     #[test]

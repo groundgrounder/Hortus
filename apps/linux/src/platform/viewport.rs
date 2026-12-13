@@ -832,246 +832,258 @@ mod tests {
 
     #[test]
     fn viewport_measure_caps_min_width_and_tracks_allocations() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            eprintln!("skipping viewport test: GTK 初始化失败或非主线程");
-            return;
-        }
-        let vp = HortusReadingViewport::new();
-        assert_eq!(vp.max_content_width(), Some(READING_COLUMN_MAX_WIDTH));
-        let wide_child = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        wide_child.set_size_request(900, 120);
-        vp.set_child(Some(&wide_child));
+        crate::platform::style::run_on_gtk_test_thread(
+            "viewport_measure_caps_min_width_and_tracks_allocations",
+            || {
+                let vp = HortusReadingViewport::new();
+                assert_eq!(vp.max_content_width(), Some(READING_COLUMN_MAX_WIDTH));
+                let wide_child = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                wide_child.set_size_request(900, 120);
+                vp.set_child(Some(&wide_child));
 
-        let (min_w, nat_w, _, _) = vp.measure(gtk4::Orientation::Horizontal, -1);
-        assert!(min_w <= 240, "viewport min_w={min_w} exceeded 240");
-        assert!(nat_w >= min_w);
+                let (min_w, nat_w, _, _) = vp.measure(gtk4::Orientation::Horizontal, -1);
+                assert!(min_w <= 240, "viewport min_w={min_w} exceeded 240");
+                assert!(nat_w >= min_w);
 
-        // 1440px 宽屏普通笔记：居中截断至 920px，左右各留 260px
-        vp.allocate(1440, 800, -1, None);
-        assert_eq!(vp.last_allocated_width(), READING_COLUMN_MAX_WIDTH);
-        assert_eq!(wide_child.width(), READING_COLUMN_MAX_WIDTH);
-        let offset_clamped = wide_child
-            .compute_point(&vp, &gtk4::graphene::Point::new(0.0, 0.0))
-            .map(|pt| pt.x());
-        assert_eq!(offset_clamped, Some(260.0));
-        assert_eq!(vp.resize_alloc_count(), 1);
+                // 1440px 宽屏普通笔记：居中截断至 920px，左右各留 260px
+                let _ = vp.measure(gtk4::Orientation::Vertical, 1440);
+                vp.allocate(1440, 800, -1, None);
+                assert_eq!(vp.last_allocated_width(), READING_COLUMN_MAX_WIDTH);
+                assert_eq!(wide_child.width(), READING_COLUMN_MAX_WIDTH);
+                let offset_clamped = wide_child
+                    .compute_point(&vp, &gtk4::graphene::Point::new(0.0, 0.0))
+                    .map(|pt| pt.x());
+                assert_eq!(offset_clamped, Some(260.0));
+                assert_eq!(vp.resize_alloc_count(), 1);
 
-        // 独立 .mmd 模式（None）：铺满可用宽度（1440 - 88 = 1352）
-        vp.set_max_content_width(None);
-        assert_eq!(vp.max_content_width(), None);
-        vp.allocate(1440, 800, -1, None);
-        assert_eq!(vp.last_allocated_width(), 1440 - H_PADDING_WIDE * 2);
-        assert_eq!(wide_child.width(), 1440 - H_PADDING_WIDE * 2);
-        let offset_mmd = wide_child
-            .compute_point(&vp, &gtk4::graphene::Point::new(0.0, 0.0))
-            .map(|pt| pt.x());
-        assert_eq!(offset_mmd, Some(H_PADDING_WIDE as f32));
-        assert_eq!(vp.resize_alloc_count(), 2);
+                // 独立 .mmd 模式（None）：铺满可用宽度（1440 - 88 = 1352）
+                vp.set_max_content_width(None);
+                assert_eq!(vp.max_content_width(), None);
+                let _ = vp.measure(gtk4::Orientation::Horizontal, -1);
+                let _ = vp.measure(gtk4::Orientation::Vertical, 1440);
+                vp.allocate(1440, 800, -1, None);
+                assert_eq!(vp.last_allocated_width(), 1440 - H_PADDING_WIDE * 2);
+                assert_eq!(wide_child.width(), 1440 - H_PADDING_WIDE * 2);
+                let offset_mmd = wide_child
+                    .compute_point(&vp, &gtk4::graphene::Point::new(0.0, 0.0))
+                    .map(|pt| pt.x());
+                assert_eq!(offset_mmd, Some(H_PADDING_WIDE as f32));
+                assert_eq!(vp.resize_alloc_count(), 2);
 
-        // 切回 920px 限制并缩窄到 700px 窄屏（24px 留白）
-        vp.set_max_content_width(Some(READING_COLUMN_MAX_WIDTH));
-        vp.set_settled_width(920);
-        vp.allocate(700, 800, -1, None);
-        assert_eq!(vp.last_allocated_width(), 700 - H_PADDING_NARROW * 2);
-        assert_eq!(wide_child.width(), 700 - H_PADDING_NARROW * 2);
-        let offset_narrow = wide_child
-            .compute_point(&vp, &gtk4::graphene::Point::new(0.0, 0.0))
-            .map(|pt| pt.x());
-        assert_eq!(offset_narrow, Some(H_PADDING_NARROW as f32));
-        assert_eq!(vp.resize_alloc_count(), 3);
+                // 切回 920px 限制并缩窄到 700px 窄屏（24px 留白）
+                wide_child.set_size_request(240, 120);
+                vp.set_max_content_width(Some(READING_COLUMN_MAX_WIDTH));
+                vp.set_settled_width(920);
+                let _ = vp.measure(gtk4::Orientation::Horizontal, -1);
+                let _ = vp.measure(gtk4::Orientation::Vertical, 700);
+                vp.allocate(700, 800, -1, None);
+                assert_eq!(vp.last_allocated_width(), 700 - H_PADDING_NARROW * 2);
+                assert_eq!(wide_child.width(), 700 - H_PADDING_NARROW * 2);
+                let offset_narrow = wide_child
+                    .compute_point(&vp, &gtk4::graphene::Point::new(0.0, 0.0))
+                    .map(|pt| pt.x());
+                assert_eq!(offset_narrow, Some(H_PADDING_NARROW as f32));
+                assert_eq!(vp.resize_alloc_count(), 3);
 
-        vp.clear_timers();
-        vp.set_child(None::<&gtk4::Widget>);
+                vp.clear_timers();
+                vp.set_child(None::<&gtk4::Widget>);
+            },
+        );
     }
 
     #[test]
     fn edit_host_syncs_margins_and_preserves_zero_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            eprintln!("skipping edit host test: GTK 初始化失败或非主线程");
-            return;
-        }
-        let host = HortusEditHost::new();
-        let edit_view = gtk4::TextView::new();
-        let scrolled = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::External)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .child(&edit_view)
-            .build();
-        host.set_child(Some(&scrolled));
-        host.set_edit_view(Some(&edit_view));
+        crate::platform::style::run_on_gtk_test_thread(
+            "edit_host_syncs_margins_and_preserves_zero_cycle",
+            || {
+                let host = HortusEditHost::new();
+                let edit_view = gtk4::TextView::new();
+                let scrolled = gtk4::ScrolledWindow::builder()
+                    .hscrollbar_policy(gtk4::PolicyType::External)
+                    .vscrollbar_policy(gtk4::PolicyType::Automatic)
+                    .child(&edit_view)
+                    .build();
+                host.set_child(Some(&scrolled));
+                host.set_edit_view(Some(&edit_view));
 
-        let _ = host.measure(gtk4::Orientation::Horizontal, -1);
-        let _ = host.measure(gtk4::Orientation::Vertical, 1440);
-        host.allocate(1440, 800, -1, None);
-        let ctx = glib::MainContext::default();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        assert_eq!(edit_view.left_margin(), 260);
-        assert_eq!(edit_view.right_margin(), 260);
-        assert_eq!(
-            scrolled.width() - edit_view.left_margin() - edit_view.right_margin(),
-            READING_COLUMN_MAX_WIDTH
+                let _ = host.measure(gtk4::Orientation::Horizontal, -1);
+                let _ = host.measure(gtk4::Orientation::Vertical, 1440);
+                host.allocate(1440, 800, -1, None);
+                let ctx = glib::MainContext::default();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                assert_eq!(edit_view.left_margin(), 260);
+                assert_eq!(edit_view.right_margin(), 260);
+                assert_eq!(
+                    scrolled.width() - edit_view.left_margin() - edit_view.right_margin(),
+                    READING_COLUMN_MAX_WIDTH
+                );
+
+                let _ = host.measure(gtk4::Orientation::Horizontal, -1);
+                let _ = host.measure(gtk4::Orientation::Vertical, 700);
+                host.allocate(700, 800, -1, None);
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                assert_eq!(edit_view.left_margin(), H_PADDING_NARROW);
+                assert_eq!(edit_view.right_margin(), H_PADDING_NARROW);
+                assert_eq!(
+                    scrolled.width() - edit_view.left_margin() - edit_view.right_margin(),
+                    700 - H_PADDING_NARROW * 2
+                );
+
+                // 极窄平铺窗口：钳制 side_offset <= ((width - 120).max(0)) / 2，保证正文列宽 >= 120
+                let _ = host.measure(gtk4::Orientation::Horizontal, -1);
+                let _ = host.measure(gtk4::Orientation::Vertical, 140);
+                host.allocate(140, 800, -1, None);
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                assert!(edit_view.left_margin() <= (140 - 120) / 2);
+                assert_eq!(edit_view.left_margin(), edit_view.right_margin());
+                assert!(
+                    scrolled.width() - edit_view.left_margin() - edit_view.right_margin() >= 120
+                );
+
+                let weak_host = host.downgrade();
+                let weak_view = edit_view.downgrade();
+                host.clear_timers();
+                host.set_child(None::<&gtk4::Widget>);
+                scrolled.set_child(None::<&gtk4::Widget>);
+                drop(edit_view);
+                drop(scrolled);
+                drop(host);
+                assert!(weak_host.upgrade().is_none(), "HortusEditHost cycle leaked");
+                assert!(weak_view.upgrade().is_none(), "TextView cycle leaked");
+            },
         );
-
-        let _ = host.measure(gtk4::Orientation::Horizontal, -1);
-        let _ = host.measure(gtk4::Orientation::Vertical, 700);
-        host.allocate(700, 800, -1, None);
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        assert_eq!(edit_view.left_margin(), H_PADDING_NARROW);
-        assert_eq!(edit_view.right_margin(), H_PADDING_NARROW);
-        assert_eq!(
-            scrolled.width() - edit_view.left_margin() - edit_view.right_margin(),
-            700 - H_PADDING_NARROW * 2
-        );
-
-        // 极窄平铺窗口：钳制 side_offset <= ((width - 120).max(0)) / 2，保证正文列宽 >= 120
-        let _ = host.measure(gtk4::Orientation::Horizontal, -1);
-        let _ = host.measure(gtk4::Orientation::Vertical, 140);
-        host.allocate(140, 800, -1, None);
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        assert!(edit_view.left_margin() <= (140 - 120) / 2);
-        assert_eq!(edit_view.left_margin(), edit_view.right_margin());
-        assert!(scrolled.width() - edit_view.left_margin() - edit_view.right_margin() >= 120);
-
-        let weak_host = host.downgrade();
-        let weak_view = edit_view.downgrade();
-        host.clear_timers();
-        host.set_child(None::<&gtk4::Widget>);
-        scrolled.set_child(None::<&gtk4::Widget>);
-        drop(edit_view);
-        drop(scrolled);
-        drop(host);
-        assert!(weak_host.upgrade().is_none(), "HortusEditHost cycle leaked");
-        assert!(weak_view.upgrade().is_none(), "TextView cycle leaked");
     }
 
     #[test]
     fn edit_host_rejects_stale_width_and_keeps_hadj_zero_across_resizes_and_long_line() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let ctx = glib::MainContext::default();
-        let flush = || {
-            for _ in 0..8 {
-                while ctx.pending() {
-                    ctx.iteration(false);
+        crate::platform::style::run_on_gtk_test_thread(
+            "edit_host_rejects_stale_width_and_keeps_hadj_zero_across_resizes_and_long_line",
+            || {
+                let ctx = glib::MainContext::default();
+                let flush = || {
+                    for _ in 0..8 {
+                        while ctx.pending() {
+                            ctx.iteration(false);
+                        }
+                    }
+                };
+
+                let host = HortusEditHost::new();
+                let edit_view = gtk4::TextView::builder()
+                    .wrap_mode(gtk4::WrapMode::WordChar)
+                    .editable(true)
+                    .hexpand(true)
+                    .vexpand(true)
+                    .build();
+                let long_line = format!(
+                    "# Heading\n\nIntro paragraph.\n\n{}\n\nTail line.\n",
+                    "X".repeat(2000)
+                );
+                edit_view.buffer().set_text(&long_line);
+                let scrolled = gtk4::ScrolledWindow::builder()
+                    .hscrollbar_policy(gtk4::PolicyType::External)
+                    .vscrollbar_policy(gtk4::PolicyType::Automatic)
+                    .hexpand(true)
+                    .vexpand(true)
+                    .child(&edit_view)
+                    .build();
+                host.set_child(Some(&scrolled));
+                host.set_edit_view(Some(&edit_view));
+
+                let win = gtk4::Window::builder()
+                    .default_width(1440)
+                    .default_height(600)
+                    .child(&host)
+                    .build();
+                gtk4::prelude::WidgetExt::realize(&win);
+
+                // 模拟宽屏阅读 -> 快速切编辑 -> 窄窗分配 (1440 -> 640 -> 360 -> 1440)
+                for &target_w in &[1440, 640, 360, 1440] {
+                    let (min_w, _, _, _) = host.measure(gtk4::Orientation::Horizontal, -1);
+                    let _ = host.measure(gtk4::Orientation::Vertical, target_w);
+                    assert!(
+                        min_w <= target_w,
+                        "HortusEditHost min_w={min_w} exceeded target_w={target_w}"
+                    );
+                    host.allocate(target_w, 600, -1, None);
+                    flush();
+
+                    // 模拟来自旧阅读视口的过期宽度覆写：已有实宽时必须被拒绝
+                    host.sync_margins_for_width(1440);
+                    flush();
+
+                    let expected = expected_edit_side_offset(target_w);
+                    assert_eq!(edit_view.left_margin(), expected, "w={target_w}");
+                    assert_eq!(edit_view.right_margin(), expected, "w={target_w}");
+                    assert!(
+                        target_w - edit_view.left_margin() - edit_view.right_margin()
+                            <= READING_COLUMN_MAX_WIDTH
+                    );
+
+                    // 模拟恶意残留 460px 边距后以相同宽度重新 allocate：不得因等宽而跳过校正
+                    if target_w == 640 {
+                        edit_view.set_left_margin(460);
+                        edit_view.set_right_margin(460);
+                        let _ = host.measure(gtk4::Orientation::Horizontal, -1);
+                        let _ = host.measure(gtk4::Orientation::Vertical, 640);
+                        host.allocate(640, 600, -1, None);
+                        flush();
+                        assert_eq!(edit_view.left_margin(), expected);
+                        assert_eq!(edit_view.right_margin(), expected);
+                    }
+
+                    let hadj = scrolled.hadjustment();
+                    assert_eq!(hadj.value(), 0.0, "hadj value drifted at w={target_w}");
+                    if hadj.page_size() > 0.0 {
+                        assert!(
+                            hadj.upper() <= hadj.page_size() + 1.0,
+                            "hadj upper {} > page_size {} at w={target_w}",
+                            hadj.upper(),
+                            hadj.page_size()
+                        );
+                    }
+
+                    let start = edit_view.buffer().start_iter();
+                    edit_view.buffer().place_cursor(&start);
+                    let visible = edit_view.visible_rect();
+                    let loc = edit_view.iter_location(&start);
+                    if visible.width() > 0 && visible.height() > 0 {
+                        assert!(
+                            loc.x() >= visible.x() && loc.x() < visible.x() + visible.width(),
+                            "cursor x={} outside visible [{}, {}) at w={target_w}",
+                            loc.x(),
+                            visible.x(),
+                            visible.x() + visible.width()
+                        );
+                    }
                 }
-            }
-        };
 
-        let host = HortusEditHost::new();
-        let edit_view = gtk4::TextView::builder()
-            .wrap_mode(gtk4::WrapMode::WordChar)
-            .editable(true)
-            .hexpand(true)
-            .vexpand(true)
-            .build();
-        let long_line = format!(
-            "# Heading\n\nIntro paragraph.\n\n{}\n\nTail line.\n",
-            "X".repeat(2000)
-        );
-        edit_view.buffer().set_text(&long_line);
-        let scrolled = gtk4::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk4::PolicyType::External)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .hexpand(true)
-            .vexpand(true)
-            .child(&edit_view)
-            .build();
-        host.set_child(Some(&scrolled));
-        host.set_edit_view(Some(&edit_view));
-
-        let win = gtk4::Window::builder()
-            .default_width(1440)
-            .default_height(600)
-            .child(&host)
-            .build();
-        gtk4::prelude::WidgetExt::realize(&win);
-
-        // 模拟宽屏阅读 -> 快速切编辑 -> 窄窗分配 (1440 -> 640 -> 360 -> 1440)
-        for &target_w in &[1440, 640, 360, 1440] {
-            let (min_w, _, _, _) = host.measure(gtk4::Orientation::Horizontal, -1);
-            let _ = host.measure(gtk4::Orientation::Vertical, target_w);
-            assert!(
-                min_w <= target_w,
-                "HortusEditHost min_w={min_w} exceeded target_w={target_w}"
-            );
-            host.allocate(target_w, 600, -1, None);
-            flush();
-
-            // 模拟来自旧阅读视口的过期宽度覆写：已有实宽时必须被拒绝
-            host.sync_margins_for_width(1440);
-            flush();
-
-            let expected = expected_edit_side_offset(target_w);
-            assert_eq!(edit_view.left_margin(), expected, "w={target_w}");
-            assert_eq!(edit_view.right_margin(), expected, "w={target_w}");
-            assert!(
-                target_w - edit_view.left_margin() - edit_view.right_margin()
-                    <= READING_COLUMN_MAX_WIDTH
-            );
-
-            // 模拟恶意残留 460px 边距后以相同宽度重新 allocate：不得因等宽而跳过校正
-            if target_w == 640 {
-                edit_view.set_left_margin(460);
-                edit_view.set_right_margin(460);
-                let _ = host.measure(gtk4::Orientation::Horizontal, -1);
-                let _ = host.measure(gtk4::Orientation::Vertical, 640);
-                host.allocate(640, 600, -1, None);
+                let weak_host = host.downgrade();
+                let weak_scrolled = scrolled.downgrade();
+                let weak_view = edit_view.downgrade();
+                win.set_child(None::<&gtk4::Widget>);
+                win.destroy();
+                host.clear_timers();
+                host.set_child(None::<&gtk4::Widget>);
+                scrolled.set_child(None::<&gtk4::Widget>);
+                drop(edit_view);
+                drop(scrolled);
+                drop(host);
                 flush();
-                assert_eq!(edit_view.left_margin(), expected);
-                assert_eq!(edit_view.right_margin(), expected);
-            }
-
-            let hadj = scrolled.hadjustment();
-            assert_eq!(hadj.value(), 0.0, "hadj value drifted at w={target_w}");
-            if hadj.page_size() > 0.0 {
+                assert!(weak_host.upgrade().is_none(), "HortusEditHost cycle leaked");
                 assert!(
-                    hadj.upper() <= hadj.page_size() + 1.0,
-                    "hadj upper {} > page_size {} at w={target_w}",
-                    hadj.upper(),
-                    hadj.page_size()
+                    weak_scrolled.upgrade().is_none(),
+                    "ScrolledWindow cycle leaked"
                 );
-            }
-
-            let start = edit_view.buffer().start_iter();
-            edit_view.buffer().place_cursor(&start);
-            let visible = edit_view.visible_rect();
-            let loc = edit_view.iter_location(&start);
-            if visible.width() > 0 && visible.height() > 0 {
-                assert!(
-                    loc.x() >= visible.x() && loc.x() < visible.x() + visible.width(),
-                    "cursor x={} outside visible [{}, {}) at w={target_w}",
-                    loc.x(),
-                    visible.x(),
-                    visible.x() + visible.width()
-                );
-            }
-        }
-
-        let weak_host = host.downgrade();
-        let weak_scrolled = scrolled.downgrade();
-        let weak_view = edit_view.downgrade();
-        win.set_child(None::<&gtk4::Widget>);
-        win.destroy();
-        host.clear_timers();
-        host.set_child(None::<&gtk4::Widget>);
-        scrolled.set_child(None::<&gtk4::Widget>);
-        drop(edit_view);
-        drop(scrolled);
-        drop(host);
-        flush();
-        assert!(weak_host.upgrade().is_none(), "HortusEditHost cycle leaked");
-        assert!(
-            weak_scrolled.upgrade().is_none(),
-            "ScrolledWindow cycle leaked"
+                assert!(weak_view.upgrade().is_none(), "TextView cycle leaked");
+            },
         );
-        assert!(weak_view.upgrade().is_none(), "TextView cycle leaked");
     }
 
     #[test]

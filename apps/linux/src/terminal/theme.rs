@@ -446,202 +446,223 @@ mod tests {
 
     #[test]
     fn gtk_surface_probe_resolves_custom_css_theme_and_adwaita_light_dark() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        crate::platform::style::install_css();
-        let display = gdk::Display::default().expect("display");
-        let test_priority = gtk4::STYLE_PROVIDER_PRIORITY_USER + 1;
-        let test_provider = gtk4::CssProvider::new();
-        gtk4::style_context_add_provider_for_display(&display, &test_provider, test_priority);
+        crate::platform::style::run_on_gtk_test_thread(
+            "gtk_surface_probe_resolves_custom_css_theme_and_adwaita_light_dark",
+            || {
+                crate::platform::style::install_css();
+                let display = gdk::Display::default().expect("display");
+                let test_priority = gtk4::STYLE_PROVIDER_PRIORITY_USER + 1;
+                let test_provider = gtk4::CssProvider::new();
+                gtk4::style_context_add_provider_for_display(
+                    &display,
+                    &test_provider,
+                    test_priority,
+                );
 
-        let probe_with_css = |css: &str, fallback_dark: bool| -> (gdk::RGBA, gdk::RGBA) {
-            test_provider.load_from_string(css);
-            // 触发 GTK CSS 级联同步刷新（无窗口映射的单测下也立刻生效）
-            let fresh_win = gtk4::Window::new();
-            let fresh_vp = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            fresh_vp.add_css_class("hortus-terminal-surface");
-            fresh_vp.add_css_class("hortus-terminal-viewport");
-            let fresh_probe = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            fresh_probe.add_css_class("hortus-terminal-bg-probe");
-            fresh_vp.append(&fresh_probe);
-            fresh_win.set_child(Some(&fresh_vp));
-            gtk4::prelude::WidgetExt::realize(&fresh_win);
-            let colors = resolve_surface_colors(
-                fresh_vp.upcast_ref(),
-                fresh_probe.upcast_ref(),
-                fallback_dark,
-            );
-            fresh_win.destroy();
-            colors
-        };
+                let probe_with_css = |css: &str, fallback_dark: bool| -> (gdk::RGBA, gdk::RGBA) {
+                    test_provider.load_from_string(css);
+                    // 触发 GTK CSS 级联同步刷新（无窗口映射的单测下也立刻生效）
+                    let fresh_win = gtk4::Window::new();
+                    let fresh_vp = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                    fresh_vp.add_css_class("hortus-terminal-surface");
+                    fresh_vp.add_css_class("hortus-terminal-viewport");
+                    let fresh_probe = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                    fresh_probe.add_css_class("hortus-terminal-bg-probe");
+                    fresh_vp.append(&fresh_probe);
+                    fresh_win.set_child(Some(&fresh_vp));
+                    gtk4::prelude::WidgetExt::realize(&fresh_win);
+                    let colors = resolve_surface_colors(
+                        fresh_vp.upcast_ref(),
+                        fresh_probe.upcast_ref(),
+                        fallback_dark,
+                    );
+                    fresh_win.destroy();
+                    colors
+                };
 
-        // 1. 浅色主题变量覆写（等价原生 Adwaita Light / 自定义浅色主题）
-        let (light_bg, light_fg) = probe_with_css(
-            "@define-color view_bg_color #ffffff;\n@define-color view_fg_color #2e2e32;\n",
-            false,
+                // 1. 浅色主题变量覆写（等价原生 Adwaita Light / 自定义浅色主题）
+                let (light_bg, light_fg) = probe_with_css(
+                    "@define-color view_bg_color #ffffff;\n@define-color view_fg_color #2e2e32;\n",
+                    false,
+                );
+                assert!(!is_dark_color(&light_bg), "light bg should be light");
+                assert!(contrast_ratio(&light_fg, &light_bg) >= 4.5);
+
+                // 2. 深色主题变量覆写（Adwaita Dark #1e1e1e）
+                let (dark_bg, dark_fg) = probe_with_css(
+                    "@define-color view_bg_color #1e1e1e;\n@define-color view_fg_color #ffffff;\n",
+                    true,
+                );
+                assert!(is_dark_color(&dark_bg), "dark bg should be dark");
+                assert!(contrast_ratio(&dark_fg, &dark_bg) >= 4.5);
+                assert_ne!(dark_bg, light_bg);
+
+                // 3. 自定义主题覆写 @define-color view_bg_color / view_fg_color（Nord Polar Night）
+                let (nord_bg, nord_fg) = probe_with_css(
+                    "@define-color view_bg_color #2e3440;\n@define-color view_fg_color #eceff4;\n",
+                    false,
+                );
+                gtk4::style_context_remove_provider_for_display(&display, &test_provider);
+
+                let expected_nord_bg = rgb(0x2e, 0x34, 0x40);
+                assert!(
+                    TerminalPalette::max_channel_diff(&nord_bg, &expected_nord_bg) <= 1.0 / 255.0,
+                    "custom Nord bg mismatch: got {:?}, expected {:?}",
+                    nord_bg,
+                    expected_nord_bg
+                );
+                assert!(is_dark_color(&nord_bg));
+                assert!(contrast_ratio(&nord_fg, &nord_bg) >= 4.5);
+            },
         );
-        assert!(!is_dark_color(&light_bg), "light bg should be light");
-        assert!(contrast_ratio(&light_fg, &light_bg) >= 4.5);
-
-        // 2. 深色主题变量覆写（Adwaita Dark #1e1e1e）
-        let (dark_bg, dark_fg) = probe_with_css(
-            "@define-color view_bg_color #1e1e1e;\n@define-color view_fg_color #ffffff;\n",
-            true,
-        );
-        assert!(is_dark_color(&dark_bg), "dark bg should be dark");
-        assert!(contrast_ratio(&dark_fg, &dark_bg) >= 4.5);
-        assert_ne!(dark_bg, light_bg);
-
-        // 3. 自定义主题覆写 @define-color view_bg_color / view_fg_color（Nord Polar Night）
-        let (nord_bg, nord_fg) = probe_with_css(
-            "@define-color view_bg_color #2e3440;\n@define-color view_fg_color #eceff4;\n",
-            false,
-        );
-        gtk4::style_context_remove_provider_for_display(&display, &test_provider);
-
-        let expected_nord_bg = rgb(0x2e, 0x34, 0x40);
-        assert!(
-            TerminalPalette::max_channel_diff(&nord_bg, &expected_nord_bg) <= 1.0 / 255.0,
-            "custom Nord bg mismatch: got {:?}, expected {:?}",
-            nord_bg,
-            expected_nord_bg
-        );
-        assert!(is_dark_color(&nord_bg));
-        assert!(contrast_ratio(&nord_fg, &nord_bg) >= 4.5);
     }
 
     #[test]
     fn gtk_mapped_terminal_viewport_matches_vte_background_within_one_channel_step() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        crate::platform::style::install_css();
-        let app = adw::Application::builder()
-            .application_id("org.hortus.test.TerminalViewportBgMatch")
-            .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        let checked = std::rc::Rc::new(std::cell::Cell::new(false));
-        let checked_act = std::rc::Rc::clone(&checked);
+        crate::platform::style::run_on_gtk_test_thread(
+            "gtk_mapped_terminal_viewport_matches_vte_background_within_one_channel_step",
+            || {
+                crate::platform::style::install_css();
+                let app = adw::Application::builder()
+                    .application_id("org.hortus.test.TerminalViewportBgMatch")
+                    .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+                    .build();
+                let checked = std::rc::Rc::new(std::cell::Cell::new(false));
+                let checked_act = std::rc::Rc::clone(&checked);
 
-        app.connect_activate(move |app| {
-            let win = adw::ApplicationWindow::builder()
-                .application(app)
-                .default_width(480)
-                .default_height(240)
-                .build();
-            let viewport = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-            viewport.add_css_class("hortus-terminal-surface");
-            viewport.add_css_class("hortus-terminal-viewport");
-            let bg_probe = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            bg_probe.add_css_class("hortus-terminal-bg-probe");
-            let vte = vte4::Terminal::new();
-            vte.set_hexpand(true);
-            vte.set_vexpand(true);
-            viewport.append(&bg_probe);
-            viewport.append(&vte);
-            win.set_content(Some(&viewport));
-            win.present();
+                app.connect_activate(move |app| {
+                    let win = adw::ApplicationWindow::builder()
+                        .application(app)
+                        .default_width(480)
+                        .default_height(240)
+                        .build();
+                    let viewport = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+                    viewport.add_css_class("hortus-terminal-surface");
+                    viewport.add_css_class("hortus-terminal-viewport");
+                    let bg_probe = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+                    bg_probe.add_css_class("hortus-terminal-bg-probe");
+                    let vte = vte4::Terminal::new();
+                    vte.set_hexpand(true);
+                    vte.set_vexpand(true);
+                    viewport.append(&bg_probe);
+                    viewport.append(&vte);
+                    win.set_content(Some(&viewport));
+                    win.present();
 
-            let checked_done = std::rc::Rc::clone(&checked_act);
-            let app_done = app.clone();
-            let app_timeout = app.clone();
-            let win_done = win.clone();
-            gtk4::glib::timeout_add_local_once(std::time::Duration::from_secs(4), move || {
-                app_timeout.quit();
-            });
-            gtk4::glib::MainContext::default().spawn_local(async move {
-                let wait_painted = |vp: &gtk4::Box, w: &adw::ApplicationWindow| {
-                    let vp = vp.clone();
-                    let w = w.clone();
-                    async move {
-                        for _ in 0..30 {
-                            if let Some(c) = sample_mapped_surface_bg(vp.upcast_ref()) {
-                                return Some(c);
+                    let checked_done = std::rc::Rc::clone(&checked_act);
+                    let app_done = app.clone();
+                    let app_timeout = app.clone();
+                    let win_done = win.clone();
+                    gtk4::glib::timeout_add_local_once(
+                        std::time::Duration::from_secs(4),
+                        move || {
+                            app_timeout.quit();
+                        },
+                    );
+                    gtk4::glib::MainContext::default().spawn_local(async move {
+                        let wait_painted = |vp: &gtk4::Box, w: &adw::ApplicationWindow| {
+                            let vp = vp.clone();
+                            let w = w.clone();
+                            async move {
+                                for _ in 0..30 {
+                                    if let Some(c) = sample_mapped_surface_bg(vp.upcast_ref()) {
+                                        return Some(c);
+                                    }
+                                    w.queue_draw();
+                                    gtk4::glib::timeout_future(std::time::Duration::from_millis(
+                                        40,
+                                    ))
+                                    .await;
+                                }
+                                None
                             }
-                            w.queue_draw();
-                            gtk4::glib::timeout_future(std::time::Duration::from_millis(40)).await;
-                        }
-                        None
-                    }
-                };
+                        };
 
-                let Some(painted_live) = wait_painted(&viewport, &win_done).await else {
-                    win_done.close();
-                    app_done.quit();
-                    return;
-                };
-                let display = gdk::Display::default().expect("display");
-                let priority = gtk4::STYLE_PROVIDER_PRIORITY_USER + 1;
+                        let Some(painted_live) = wait_painted(&viewport, &win_done).await else {
+                            win_done.close();
+                            app_done.quit();
+                            return;
+                        };
+                        let display = gdk::Display::default().expect("display");
+                        let priority = gtk4::STYLE_PROVIDER_PRIORITY_USER + 1;
 
-                // 1. 当前实时主题（原生 Adwaita 或宿主自定义 GTK4 主题）容器背景与 VTE 零色差
-                let pal_live = apply_vte_theme(&vte, viewport.upcast_ref(), bg_probe.upcast_ref());
-                let live_diff = TerminalPalette::max_channel_diff(&pal_live.bg, &painted_live);
-                assert!(
-                    live_diff <= 1.0 / 255.0,
-                    "live terminal bg {:?} diverged from viewport bg {:?} by {live_diff}",
-                    pal_live.bg,
-                    painted_live
-                );
-                assert!(pal_live.fg_bg_contrast >= 4.5);
+                        // 1. 当前实时主题（原生 Adwaita 或宿主自定义 GTK4 主题）容器背景与 VTE 零色差
+                        let pal_live =
+                            apply_vte_theme(&vte, viewport.upcast_ref(), bg_probe.upcast_ref());
+                        let live_diff =
+                            TerminalPalette::max_channel_diff(&pal_live.bg, &painted_live);
+                        assert!(
+                            live_diff <= 1.0 / 255.0,
+                            "live terminal bg {:?} diverged from viewport bg {:?} by {live_diff}",
+                            pal_live.bg,
+                            painted_live
+                        );
+                        assert!(pal_live.fg_bg_contrast >= 4.5);
 
-                // 2. 自定义深色主题直接覆写 .hortus-terminal-surface（Catppuccin Mocha）
-                let custom = gtk4::CssProvider::new();
-                custom.load_from_string(
+                        // 2. 自定义深色主题直接覆写 .hortus-terminal-surface（Catppuccin Mocha）
+                        let custom = gtk4::CssProvider::new();
+                        custom.load_from_string(
                     ".hortus-terminal-surface { background-color: #1e1e2e; color: #cdd6f4; }\n",
                 );
-                gtk4::style_context_add_provider_for_display(&display, &custom, priority);
-                win_done.queue_draw();
-                gtk4::glib::timeout_future(std::time::Duration::from_millis(60)).await;
-                let painted_dark = wait_painted(&viewport, &win_done)
-                    .await
-                    .expect("mapped custom dark viewport should sample");
-                let pal_dark = apply_vte_theme(&vte, viewport.upcast_ref(), bg_probe.upcast_ref());
-                let expected_dark = rgb(0x1e, 0x1e, 0x2e);
-                assert!(
-                    TerminalPalette::max_channel_diff(&pal_dark.bg, &expected_dark) <= 1.0 / 255.0,
-                    "custom dark bg {:?} != {:?}",
-                    pal_dark.bg,
-                    expected_dark
-                );
-                assert!(
-                    TerminalPalette::max_channel_diff(&pal_dark.bg, &painted_dark) <= 1.0 / 255.0
-                );
-                assert!(pal_dark.is_dark);
-                assert!(pal_dark.fg_bg_contrast >= 4.5);
+                        gtk4::style_context_add_provider_for_display(&display, &custom, priority);
+                        win_done.queue_draw();
+                        gtk4::glib::timeout_future(std::time::Duration::from_millis(60)).await;
+                        let painted_dark = wait_painted(&viewport, &win_done)
+                            .await
+                            .expect("mapped custom dark viewport should sample");
+                        let pal_dark =
+                            apply_vte_theme(&vte, viewport.upcast_ref(), bg_probe.upcast_ref());
+                        let expected_dark = rgb(0x1e, 0x1e, 0x2e);
+                        assert!(
+                            TerminalPalette::max_channel_diff(&pal_dark.bg, &expected_dark)
+                                <= 1.0 / 255.0,
+                            "custom dark bg {:?} != {:?}",
+                            pal_dark.bg,
+                            expected_dark
+                        );
+                        assert!(
+                            TerminalPalette::max_channel_diff(&pal_dark.bg, &painted_dark)
+                                <= 1.0 / 255.0
+                        );
+                        assert!(pal_dark.is_dark);
+                        assert!(pal_dark.fg_bg_contrast >= 4.5);
 
-                // 3. 自定义浅色主题直接覆写 .hortus-terminal-surface（Catppuccin Latte）
-                custom.load_from_string(
+                        // 3. 自定义浅色主题直接覆写 .hortus-terminal-surface（Catppuccin Latte）
+                        custom.load_from_string(
                     ".hortus-terminal-surface { background-color: #eff1f5; color: #4c4f69; }\n",
                 );
-                win_done.queue_draw();
-                gtk4::glib::timeout_future(std::time::Duration::from_millis(60)).await;
-                let painted_light = wait_painted(&viewport, &win_done)
-                    .await
-                    .expect("mapped custom light viewport should sample");
-                let pal_light = apply_vte_theme(&vte, viewport.upcast_ref(), bg_probe.upcast_ref());
-                gtk4::style_context_remove_provider_for_display(&display, &custom);
-                let expected_light = rgb(0xef, 0xf1, 0xf5);
-                assert!(
-                    TerminalPalette::max_channel_diff(&pal_light.bg, &expected_light)
-                        <= 1.0 / 255.0,
-                    "custom light bg {:?} != {:?}",
-                    pal_light.bg,
-                    expected_light
-                );
-                assert!(
-                    TerminalPalette::max_channel_diff(&pal_light.bg, &painted_light) <= 1.0 / 255.0
-                );
-                assert!(!pal_light.is_dark);
-                assert!(pal_light.fg_bg_contrast >= 4.5);
+                        win_done.queue_draw();
+                        gtk4::glib::timeout_future(std::time::Duration::from_millis(60)).await;
+                        let painted_light = wait_painted(&viewport, &win_done)
+                            .await
+                            .expect("mapped custom light viewport should sample");
+                        let pal_light =
+                            apply_vte_theme(&vte, viewport.upcast_ref(), bg_probe.upcast_ref());
+                        gtk4::style_context_remove_provider_for_display(&display, &custom);
+                        let expected_light = rgb(0xef, 0xf1, 0xf5);
+                        assert!(
+                            TerminalPalette::max_channel_diff(&pal_light.bg, &expected_light)
+                                <= 1.0 / 255.0,
+                            "custom light bg {:?} != {:?}",
+                            pal_light.bg,
+                            expected_light
+                        );
+                        assert!(
+                            TerminalPalette::max_channel_diff(&pal_light.bg, &painted_light)
+                                <= 1.0 / 255.0
+                        );
+                        assert!(!pal_light.is_dark);
+                        assert!(pal_light.fg_bg_contrast >= 4.5);
 
-                checked_done.set(true);
-                win_done.close();
-                gtk4::glib::idle_add_local_once(move || app_done.quit());
-            });
-        });
+                        checked_done.set(true);
+                        win_done.close();
+                        gtk4::glib::idle_add_local_once(move || app_done.quit());
+                    });
+                });
 
-        app.run_with_args(&Vec::<String>::new());
-        assert!(checked.get(), "mapped viewport test callback did not run");
+                app.run_with_args(&Vec::<String>::new());
+                assert!(checked.get(), "mapped viewport test callback did not run");
+            },
+        );
     }
 }

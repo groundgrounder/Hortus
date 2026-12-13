@@ -413,14 +413,16 @@ mod tests {
 
     #[test]
     fn search_panel_drops_without_reference_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let panel = SearchPanel::new();
-        let weak = Rc::downgrade(&panel.inner);
-        assert_eq!(weak.strong_count(), 1);
-        drop(panel);
-        assert_eq!(weak.strong_count(), 0);
+        crate::platform::style::run_on_gtk_test_thread(
+            "search_panel_drops_without_reference_cycle",
+            || {
+                let panel = SearchPanel::new();
+                let weak = Rc::downgrade(&panel.inner);
+                assert_eq!(weak.strong_count(), 1);
+                drop(panel);
+                assert_eq!(weak.strong_count(), 0);
+            },
+        );
     }
 
     #[test]

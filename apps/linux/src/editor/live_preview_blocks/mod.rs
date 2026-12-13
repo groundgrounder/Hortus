@@ -2623,12 +2623,18 @@ impl LivePreviewBlocksController {
                 };
                 blk.slot.set_child_y_offset(child_y_off);
                 blk.slot.set_visible(true);
-                if !blk.mounted || !is_child_of_view(&view, &blk.slot) {
+                if is_child_of_view(&view, &blk.slot) {
+                    if !blk.mounted || blk.last_pos != Some((xpos, slot_y)) {
+                        view.move_overlay(&blk.slot, xpos, slot_y);
+                        blk.mounted = true;
+                        blk.last_pos = Some((xpos, slot_y));
+                    }
+                } else {
+                    if blk.slot.parent().is_some() {
+                        blk.slot.unparent();
+                    }
                     view.add_overlay(&blk.slot, xpos, slot_y);
                     blk.mounted = true;
-                    blk.last_pos = Some((xpos, slot_y));
-                } else if blk.last_pos != Some((xpos, slot_y)) {
-                    view.move_overlay(&blk.slot, xpos, slot_y);
                     blk.last_pos = Some((xpos, slot_y));
                 }
                 let clamped_h = if max_vh > 0 {
@@ -3904,11 +3910,17 @@ fn detach_overlay_container(
         drop(parent);
     }
     for blk in blocks.iter_mut() {
+        if blk.slot.parent().is_some() {
+            blk.slot.unparent();
+        }
         blk.mounted = false;
         blk.last_pos = None;
     }
     for slot in free_slots.drain(..) {
         slot.clear_child();
+        if slot.parent().is_some() {
+            slot.unparent();
+        }
     }
 }
 

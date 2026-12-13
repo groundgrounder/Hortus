@@ -1231,29 +1231,33 @@ mod tests {
 
     #[test]
     fn terminal_host_drops_without_reference_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let host = TerminalHost::new();
-        let weak = Rc::downgrade(&host.inner);
-        assert_eq!(weak.strong_count(), 1);
-        host.teardown();
-        drop(host);
-        assert_eq!(weak.strong_count(), 0);
+        crate::platform::style::run_on_gtk_test_thread(
+            "terminal_host_drops_without_reference_cycle",
+            || {
+                let host = TerminalHost::new();
+                let weak = Rc::downgrade(&host.inner);
+                assert_eq!(weak.strong_count(), 1);
+                host.teardown();
+                drop(host);
+                assert_eq!(weak.strong_count(), 0);
+            },
+        );
     }
 
     #[test]
     fn terminal_host_with_tabs_and_theme_sync_has_zero_reference_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        crate::platform::style::install_css();
-        let host = TerminalHost::new();
-        let weak = Rc::downgrade(&host.inner);
-        let (_id, _flag) = host.create_preparing_agent_tab_in_region(PanelRegion::Bottom);
-        host.apply_theme();
-        host.teardown();
-        drop(host);
-        assert_eq!(weak.strong_count(), 0);
+        crate::platform::style::run_on_gtk_test_thread(
+            "terminal_host_with_tabs_and_theme_sync_has_zero_reference_cycle",
+            || {
+                crate::platform::style::install_css();
+                let host = TerminalHost::new();
+                let weak = Rc::downgrade(&host.inner);
+                let (_id, _flag) = host.create_preparing_agent_tab_in_region(PanelRegion::Bottom);
+                host.apply_theme();
+                host.teardown();
+                drop(host);
+                assert_eq!(weak.strong_count(), 0);
+            },
+        );
     }
 }

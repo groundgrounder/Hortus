@@ -428,31 +428,32 @@ mod tests {
 
     #[test]
     fn bottom_panel_symbolic_icon_dimensions_and_toggle_widget() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            eprintln!("skipping BottomPanelSymbolicIcon test: GTK 初始化失败或非主线程");
-            return;
-        }
-        let icon = BottomPanelSymbolicIcon::new();
-        assert_eq!(icon.intrinsic_width(), 16);
-        assert_eq!(icon.intrinsic_height(), 16);
+        crate::platform::style::run_on_gtk_test_thread(
+            "bottom_panel_symbolic_icon_dimensions_and_toggle_widget",
+            || {
+                let icon = BottomPanelSymbolicIcon::new();
+                assert_eq!(icon.intrinsic_width(), 16);
+                assert_eq!(icon.intrinsic_height(), 16);
 
-        let toggle = create_bottom_panel_toggle("Toggle Bottom Panel");
-        assert!(!toggle.is_active());
-        assert!(toggle.has_css_class("image-button"));
-        assert!(toggle.icon_name().is_none());
-        let img = toggle
-            .child()
-            .and_downcast::<gtk4::Image>()
-            .expect("bottom toggle child should be gtk4::Image");
-        assert_eq!(img.pixel_size(), 16);
-        assert!(img.icon_name().is_none());
-        assert!(img.paintable().is_some());
+                let toggle = create_bottom_panel_toggle("Toggle Bottom Panel");
+                assert!(!toggle.is_active());
+                assert!(toggle.has_css_class("image-button"));
+                assert!(toggle.icon_name().is_none());
+                let img = toggle
+                    .child()
+                    .and_downcast::<gtk4::Image>()
+                    .expect("bottom toggle child should be gtk4::Image");
+                assert_eq!(img.pixel_size(), 16);
+                assert!(img.icon_name().is_none());
+                assert!(img.paintable().is_some());
 
-        // 验证 snapshot_symbolic 与 snapshot 兜底绘制路径不崩溃
-        let snapshot = gtk4::Snapshot::new();
-        let fg = gdk::RGBA::new(0.2, 0.2, 0.2, 1.0);
-        icon.snapshot_symbolic(snapshot.upcast_ref::<gdk::Snapshot>(), 16.0, 16.0, &[fg]);
-        icon.snapshot(snapshot.upcast_ref::<gdk::Snapshot>(), 16.0, 16.0);
-        assert!(snapshot.to_node().is_some());
+                // 验证 snapshot_symbolic 与 snapshot 兜底绘制路径不崩溃
+                let snapshot = gtk4::Snapshot::new();
+                let fg = gdk::RGBA::new(0.2, 0.2, 0.2, 1.0);
+                icon.snapshot_symbolic(snapshot.upcast_ref::<gdk::Snapshot>(), 16.0, 16.0, &[fg]);
+                icon.snapshot(snapshot.upcast_ref::<gdk::Snapshot>(), 16.0, 16.0);
+                assert!(snapshot.to_node().is_some());
+            },
+        );
     }
 }

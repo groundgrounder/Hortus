@@ -251,21 +251,23 @@ mod tests {
 
     #[test]
     fn custom_agent_dialog_drops_without_reference_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = tmp.path().join("cfg");
-        let cache = tmp.path().join("cache");
-        let core = WorkspaceCore::in_directories(
-            cfg.to_string_lossy().into_owned(),
-            cache.to_string_lossy().into_owned(),
-        )
-        .unwrap();
-        let dlg = CustomAgentDialog::new(core, Rc::new(|_| {}));
-        let weak = Rc::downgrade(&dlg.inner);
-        assert_eq!(weak.strong_count(), 1);
-        drop(dlg);
-        assert_eq!(weak.strong_count(), 0);
+        crate::platform::style::run_on_gtk_test_thread(
+            "custom_agent_dialog_drops_without_reference_cycle",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let cfg = tmp.path().join("cfg");
+                let cache = tmp.path().join("cache");
+                let core = WorkspaceCore::in_directories(
+                    cfg.to_string_lossy().into_owned(),
+                    cache.to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let dlg = CustomAgentDialog::new(core, Rc::new(|_| {}));
+                let weak = Rc::downgrade(&dlg.inner);
+                assert_eq!(weak.strong_count(), 1);
+                drop(dlg);
+                assert_eq!(weak.strong_count(), 0);
+            },
+        );
     }
 }

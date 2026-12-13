@@ -980,8 +980,8 @@ impl SettingsDialog {
         self.inner.scheme_combo.set_selected(target);
     }
 
-    #[cfg(any(test, feature = "automation"))]
-    pub fn set_body_font_spec(&self, font: &str) {
+    #[cfg(test)]
+    pub(crate) fn set_body_font_spec(&self, font: &str) {
         let trimmed = font.trim();
         self.inner.state.borrow_mut().body_font_value = if trimmed.is_empty() {
             None
@@ -991,8 +991,8 @@ impl SettingsDialog {
         Self::rebuild_body_font_combo(&self.inner);
     }
 
-    #[cfg(any(test, feature = "automation"))]
-    pub fn set_code_font_spec(&self, font: &str) {
+    #[cfg(test)]
+    pub(crate) fn set_code_font_spec(&self, font: &str) {
         let trimmed = font.trim();
         self.inner.state.borrow_mut().code_font_value = if trimmed.is_empty() {
             None
@@ -1786,14 +1786,6 @@ impl SettingsDialog {
         self.inner.font_spin.set_value(size);
     }
 
-    pub fn set_body_font(&self, font: &str) {
-        self.set_body_font_spec(font);
-    }
-
-    pub fn set_code_font(&self, font: &str) {
-        self.set_code_font_spec(font);
-    }
-
     pub fn set_terminal_font(&self, font: &str) {
         self.set_terminal_font_spec(font);
     }
@@ -1924,39 +1916,41 @@ mod tests {
 
     #[test]
     fn settings_dialog_drops_without_reference_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let cfg = tmp.path().join("cfg");
-        let cache = tmp.path().join("cache");
-        let core = WorkspaceCore::in_directories(
-            cfg.to_string_lossy().into_owned(),
-            cache.to_string_lossy().into_owned(),
-        )
-        .unwrap();
-        let windows = Arc::new(WindowRegistry::new());
-        let config = ConfigService::new(Arc::clone(&core), Arc::clone(&windows));
-        let services = Arc::new(AppServices {
-            core,
-            diagram_engine: hortus_ffi::DiagramEngine::new().unwrap(),
-            math_service: Arc::new(crate::render::math::MathRenderService::new()),
-            vaults: Arc::new(VaultRegistry::new()),
-            windows,
-            config,
-        });
-        let dlg = SettingsDialog::new(
-            services,
-            None,
-            ColorSchemeChoice::System,
-            Rc::new(|_| {}),
-            Rc::new(|_| None),
-            Rc::new(|| None),
+        crate::platform::style::run_on_gtk_test_thread(
+            "settings_dialog_drops_without_reference_cycle",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let cfg = tmp.path().join("cfg");
+                let cache = tmp.path().join("cache");
+                let core = WorkspaceCore::in_directories(
+                    cfg.to_string_lossy().into_owned(),
+                    cache.to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let windows = Arc::new(WindowRegistry::new());
+                let config = ConfigService::new(Arc::clone(&core), Arc::clone(&windows));
+                let services = Arc::new(AppServices {
+                    core,
+                    diagram_engine: hortus_ffi::DiagramEngine::new().unwrap(),
+                    math_service: Arc::new(crate::render::math::MathRenderService::new()),
+                    vaults: Arc::new(VaultRegistry::new()),
+                    windows,
+                    config,
+                });
+                let dlg = SettingsDialog::new(
+                    services,
+                    None,
+                    ColorSchemeChoice::System,
+                    Rc::new(|_| {}),
+                    Rc::new(|_| None),
+                    Rc::new(|| None),
+                );
+                let weak = Rc::downgrade(&dlg.inner);
+                assert_eq!(weak.strong_count(), 1);
+                drop(dlg);
+                assert_eq!(weak.strong_count(), 0);
+            },
         );
-        let weak = Rc::downgrade(&dlg.inner);
-        assert_eq!(weak.strong_count(), 1);
-        drop(dlg);
-        assert_eq!(weak.strong_count(), 0);
     }
 
     fn make_test_services(tmp: &tempfile::TempDir) -> Arc<AppServices> {
@@ -1995,142 +1989,150 @@ mod tests {
 
     #[test]
     fn add_profile_migrates_legacy_agent_config_without_data_loss() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let services = make_test_services(&tmp);
-        let cfg_path =
-            std::path::PathBuf::from(services.core.editable_config().unwrap().config_path);
-        std::fs::write(
+        crate::platform::style::run_on_gtk_test_thread(
+            "add_profile_migrates_legacy_agent_config_without_data_loss",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let services = make_test_services(&tmp);
+                let cfg_path =
+                    std::path::PathBuf::from(services.core.editable_config().unwrap().config_path);
+                std::fs::write(
             &cfg_path,
             "font_size = 15.0\ndefault_view = \"reading\"\n\n[agent]\ncommand = \"/usr/local/bin/claude\"\nargs = [\"--print\", \"{guide}\"]\n",
         )
         .unwrap();
 
-        let dlg = SettingsDialog::new(
-            Arc::clone(&services),
-            None,
-            ColorSchemeChoice::System,
-            Rc::new(|_| {}),
-            Rc::new(|_| None),
-            Rc::new(|| None),
-        );
-        assert!(
-            pump_until(2000, || !dlg.inner.state.borrow().digest.is_empty()),
-            "settings dialog should load initial config"
-        );
-        assert_eq!(dlg.inner.command_entry.text(), "/usr/local/bin/claude");
-        assert!(dlg.inner.state.borrow().profiles.is_empty());
+                let dlg = SettingsDialog::new(
+                    Arc::clone(&services),
+                    None,
+                    ColorSchemeChoice::System,
+                    Rc::new(|_| {}),
+                    Rc::new(|_| None),
+                    Rc::new(|| None),
+                );
+                assert!(
+                    pump_until(2000, || !dlg.inner.state.borrow().digest.is_empty()),
+                    "settings dialog should load initial config"
+                );
+                assert_eq!(dlg.inner.command_entry.text(), "/usr/local/bin/claude");
+                assert!(dlg.inner.state.borrow().profiles.is_empty());
 
-        SettingsDialog::add_profile_impl(&dlg.inner);
+                SettingsDialog::add_profile_impl(&dlg.inner);
 
-        {
-            let st = dlg.inner.state.borrow();
-            assert_eq!(st.profiles.len(), 2);
-            assert_eq!(st.profiles[0].id, "default");
-            assert_eq!(st.profiles[0].name, "claude");
-            assert_eq!(st.profiles[0].command, "/usr/local/bin/claude");
-            assert_eq!(st.profiles[0].args, vec!["--print", "{guide}"]);
-            assert_eq!(st.default_profile.as_deref(), Some("default"));
-            assert_eq!(st.selected_profile, Some(1));
-        }
+                {
+                    let st = dlg.inner.state.borrow();
+                    assert_eq!(st.profiles.len(), 2);
+                    assert_eq!(st.profiles[0].id, "default");
+                    assert_eq!(st.profiles[0].name, "claude");
+                    assert_eq!(st.profiles[0].command, "/usr/local/bin/claude");
+                    assert_eq!(st.profiles[0].args, vec!["--print", "{guide}"]);
+                    assert_eq!(st.default_profile.as_deref(), Some("default"));
+                    assert_eq!(st.selected_profile, Some(1));
+                }
 
-        // 填写第二个配置档并保存，验证原默认配置档完整保留
-        dlg.inner.profile_name_entry.set_text("Codex");
-        dlg.inner.command_entry.set_text("codex");
-        dlg.inner.args_buffer.set_text("{guide}");
-        SettingsDialog::save_config_impl(&dlg.inner, false);
-        assert!(
-            pump_until(2500, || {
-                services
-                    .core
-                    .editable_config()
-                    .is_ok_and(|c| c.agent_profiles.len() == 2)
-            }),
-            "saving migrated profiles should persist both profiles"
+                // 填写第二个配置档并保存，验证原默认配置档完整保留
+                dlg.inner.profile_name_entry.set_text("Codex");
+                dlg.inner.command_entry.set_text("codex");
+                dlg.inner.args_buffer.set_text("{guide}");
+                SettingsDialog::save_config_impl(&dlg.inner, false);
+                assert!(
+                    pump_until(2500, || {
+                        services
+                            .core
+                            .editable_config()
+                            .is_ok_and(|c| c.agent_profiles.len() == 2)
+                    }),
+                    "saving migrated profiles should persist both profiles"
+                );
+                let saved = services.core.editable_config().unwrap();
+                assert_eq!(saved.agent_default_profile.as_deref(), Some("default"));
+                assert_eq!(saved.agent_profiles[0].id, "default");
+                assert_eq!(saved.agent_profiles[0].command, "/usr/local/bin/claude");
+                assert_eq!(saved.agent_profiles[0].args, vec!["--print", "{guide}"]);
+                assert_eq!(saved.agent_profiles[1].command, "codex");
+            },
         );
-        let saved = services.core.editable_config().unwrap();
-        assert_eq!(saved.agent_default_profile.as_deref(), Some("default"));
-        assert_eq!(saved.agent_profiles[0].id, "default");
-        assert_eq!(saved.agent_profiles[0].command, "/usr/local/bin/claude");
-        assert_eq!(saved.agent_profiles[0].args, vec!["--print", "{guide}"]);
-        assert_eq!(saved.agent_profiles[1].command, "codex");
     }
 
     #[test]
     fn color_scheme_switch_preserves_external_conflict_and_allows_clean_saves() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let services = make_test_services(&tmp);
-        let core_scheme = Arc::clone(&services.core);
-        let dlg = SettingsDialog::new(
-            Arc::clone(&services),
-            None,
-            ColorSchemeChoice::System,
-            Rc::new(|_| {}),
-            Rc::new(move |choice| {
-                crate::services::ui_prefs::save_color_scheme_with_digests(&core_scheme, choice).ok()
-            }),
-            Rc::new(|| None),
-        );
-        assert!(
-            pump_until(2000, || !dlg.inner.state.borrow().digest.is_empty()),
-            "settings dialog should load initial config"
-        );
+        crate::platform::style::run_on_gtk_test_thread(
+            "color_scheme_switch_preserves_external_conflict_and_allows_clean_saves",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let services = make_test_services(&tmp);
+                let core_scheme = Arc::clone(&services.core);
+                let dlg = SettingsDialog::new(
+                    Arc::clone(&services),
+                    None,
+                    ColorSchemeChoice::System,
+                    Rc::new(|_| {}),
+                    Rc::new(move |choice| {
+                        crate::services::ui_prefs::save_color_scheme_with_digests(
+                            &core_scheme,
+                            choice,
+                        )
+                        .ok()
+                    }),
+                    Rc::new(|| None),
+                );
+                assert!(
+                    pump_until(2000, || !dlg.inner.state.borrow().digest.is_empty()),
+                    "settings dialog should load initial config"
+                );
 
-        // (c) 无外部改动时连续切换主题两次再点保存，应正常保存且无冲突
-        dlg.select_color_scheme(ColorSchemeChoice::Dark);
-        dlg.select_color_scheme(ColorSchemeChoice::Light);
-        dlg.inner.font_spin.set_value(17.0);
-        SettingsDialog::save_config_impl(&dlg.inner, false);
-        assert!(
-            pump_until(2500, || {
-                services
-                    .core
-                    .editable_config()
-                    .is_ok_and(|c| (c.font_size - 17.0).abs() < 0.01)
-            }),
-            "clean save after repeated scheme switches should succeed"
-        );
-        assert!(!dlg.inner.state.borrow().last_conflict);
-        assert_eq!(services.core.color_scheme().unwrap(), "light");
+                // (c) 无外部改动时连续切换主题两次再点保存，应正常保存且无冲突
+                dlg.select_color_scheme(ColorSchemeChoice::Dark);
+                dlg.select_color_scheme(ColorSchemeChoice::Light);
+                dlg.inner.font_spin.set_value(17.0);
+                SettingsDialog::save_config_impl(&dlg.inner, false);
+                assert!(
+                    pump_until(2500, || {
+                        services
+                            .core
+                            .editable_config()
+                            .is_ok_and(|c| (c.font_size - 17.0).abs() < 0.01)
+                    }),
+                    "clean save after repeated scheme switches should succeed"
+                );
+                assert!(!dlg.inner.state.borrow().last_conflict);
+                assert_eq!(services.core.color_scheme().unwrap(), "light");
 
-        // (b) 外部修改 config.toml 为配置 B -> 窗内切主题 + 主菜单切主题 -> 点保存，必须触发冲突并保留配置 B
-        let cfg_path =
-            std::path::PathBuf::from(services.core.editable_config().unwrap().config_path);
-        let raw = std::fs::read_to_string(&cfg_path).unwrap();
-        let external_b = raw.replace("font_size = 17", "font_size = 19");
-        assert_ne!(raw, external_b);
-        std::fs::write(&cfg_path, &external_b).unwrap();
+                // (b) 外部修改 config.toml 为配置 B -> 窗内切主题 + 主菜单切主题 -> 点保存，必须触发冲突并保留配置 B
+                let cfg_path =
+                    std::path::PathBuf::from(services.core.editable_config().unwrap().config_path);
+                let raw = std::fs::read_to_string(&cfg_path).unwrap();
+                let external_b = raw.replace("font_size = 17", "font_size = 19");
+                assert_ne!(raw, external_b);
+                std::fs::write(&cfg_path, &external_b).unwrap();
 
-        // 1) 窗内切主题
-        dlg.select_color_scheme(ColorSchemeChoice::Dark);
-        // 2) 模拟主菜单切主题
-        let menu_digests = crate::services::ui_prefs::save_color_scheme_with_digests(
-            &services.core,
-            ColorSchemeChoice::System,
-        )
-        .ok();
-        dlg.sync_color_scheme_with_digests(
-            ColorSchemeChoice::System,
-            menu_digests.as_ref().map(|(b, a)| (b.as_str(), a.as_str())),
-        );
+                // 1) 窗内切主题
+                dlg.select_color_scheme(ColorSchemeChoice::Dark);
+                // 2) 模拟主菜单切主题
+                let menu_digests = crate::services::ui_prefs::save_color_scheme_with_digests(
+                    &services.core,
+                    ColorSchemeChoice::System,
+                )
+                .ok();
+                dlg.sync_color_scheme_with_digests(
+                    ColorSchemeChoice::System,
+                    menu_digests.as_ref().map(|(b, a)| (b.as_str(), a.as_str())),
+                );
 
-        dlg.inner.font_spin.set_value(15.0);
-        SettingsDialog::save_config_impl(&dlg.inner, false);
-        assert!(
-            pump_until(2500, || dlg.inner.state.borrow().last_conflict),
-            "external modification before scheme switch must still trigger conflict"
+                dlg.inner.font_spin.set_value(15.0);
+                SettingsDialog::save_config_impl(&dlg.inner, false);
+                assert!(
+                    pump_until(2500, || dlg.inner.state.borrow().last_conflict),
+                    "external modification before scheme switch must still trigger conflict"
+                );
+                let on_disk = services.core.editable_config().unwrap();
+                assert!(
+                    (on_disk.font_size - 19.0).abs() < 0.01,
+                    "external config B must remain intact on disk, got {}",
+                    on_disk.font_size
+                );
+                dlg.force_close();
+            },
         );
-        let on_disk = services.core.editable_config().unwrap();
-        assert!(
-            (on_disk.font_size - 19.0).abs() < 0.01,
-            "external config B must remain intact on disk, got {}",
-            on_disk.font_size
-        );
-        dlg.force_close();
     }
 }

@@ -369,16 +369,17 @@ mod tests {
 
     #[test]
     fn inline_error_fallback_uses_baseline_alignment() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            eprintln!("skipping GTK fallback baseline test: GTK 初始化失败或非主线程");
-            return;
-        }
-        let widget =
-            build_math_fallback_widget("\\unknowninlinecmd{x}", "公式语法错误", false, 0.0);
-        assert!(widget.has_css_class("hortus-math-inline-fallback"));
-        assert!(matches!(
-            widget.valign(),
-            gtk4::Align::Baseline | gtk4::Align::BaselineFill
-        ));
+        crate::platform::style::run_on_gtk_test_thread(
+            "inline_error_fallback_uses_baseline_alignment",
+            || {
+                let widget =
+                    build_math_fallback_widget("\\unknowninlinecmd{x}", "公式语法错误", false, 0.0);
+                assert!(widget.has_css_class("hortus-math-inline-fallback"));
+                assert!(matches!(
+                    widget.valign(),
+                    gtk4::Align::Baseline | gtk4::Align::BaselineFill
+                ));
+            },
+        );
     }
 }

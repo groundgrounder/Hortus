@@ -394,14 +394,16 @@ mod tests {
 
     #[test]
     fn quick_open_drops_without_reference_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let quick = QuickOpen::new();
-        let weak = Rc::downgrade(&quick.inner);
-        assert_eq!(weak.strong_count(), 1);
-        drop(quick);
-        assert_eq!(weak.strong_count(), 0);
+        crate::platform::style::run_on_gtk_test_thread(
+            "quick_open_drops_without_reference_cycle",
+            || {
+                let quick = QuickOpen::new();
+                let weak = Rc::downgrade(&quick.inner);
+                assert_eq!(weak.strong_count(), 1);
+                drop(quick);
+                assert_eq!(weak.strong_count(), 0);
+            },
+        );
     }
 
     #[test]

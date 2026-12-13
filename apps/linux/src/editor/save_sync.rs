@@ -851,82 +851,85 @@ mod tests {
 
     #[test]
     fn f16_reload_anchor_preserves_selection_direction_and_cancels_on_user_move() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let buffer = gtk4::TextBuffer::new(None);
-        let long_text: String = (0..120).map(|i| format!("line-{i:03} content\n")).collect();
-        buffer.set_text(&long_text);
-        let view = gtk4::TextView::with_buffer(&buffer);
-        let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
-        let win = gtk4::Window::builder()
-            .default_width(480)
-            .default_height(240)
-            .child(&scrolled)
-            .build();
-        win.present();
-        let ctx = glib::MainContext::default();
-        let ready = std::time::Instant::now() + std::time::Duration::from_millis(400);
-        while std::time::Instant::now() < ready {
-            ctx.iteration(false);
-            if scrolled.vadjustment().upper() > scrolled.vadjustment().page_size() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        crate::platform::style::run_on_gtk_test_thread(
+            "f16_reload_anchor_preserves_selection_direction_and_cancels_on_user_move",
+            || {
+                let buffer = gtk4::TextBuffer::new(None);
+                let long_text: String =
+                    (0..120).map(|i| format!("line-{i:03} content\n")).collect();
+                buffer.set_text(&long_text);
+                let view = gtk4::TextView::with_buffer(&buffer);
+                let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+                let win = gtk4::Window::builder()
+                    .default_width(480)
+                    .default_height(240)
+                    .child(&scrolled)
+                    .build();
+                win.present();
+                let ctx = glib::MainContext::default();
+                let ready = std::time::Instant::now() + std::time::Duration::from_millis(400);
+                while std::time::Instant::now() < ready {
+                    ctx.iteration(false);
+                    if scrolled.vadjustment().upper() > scrolled.vadjustment().page_size() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
 
-        // 反向选区（insert < selection_bound）
-        let ins = buffer.iter_at_offset(5);
-        let bnd = buffer.iter_at_offset(14);
-        buffer.select_range(&ins, &bnd);
-        let adj = scrolled.vadjustment();
-        let max = (adj.upper() - adj.page_size()).max(0.0);
-        if max > 0.0 {
-            adj.set_value(max * 0.5);
-        }
+                // 反向选区（insert < selection_bound）
+                let ins = buffer.iter_at_offset(5);
+                let bnd = buffer.iter_at_offset(14);
+                buffer.select_range(&ins, &bnd);
+                let adj = scrolled.vadjustment();
+                let max = (adj.upper() - adj.page_size()).max(0.0);
+                if max > 0.0 {
+                    adj.set_value(max * 0.5);
+                }
 
-        let anchor = capture_edit_reload_anchor(true, None, true, &scrolled, &buffer);
-        assert_eq!(anchor.cursor_offset, Some(5));
-        assert_eq!(anchor.selection_bound_offset, Some(14));
+                let anchor = capture_edit_reload_anchor(true, None, true, &scrolled, &buffer);
+                assert_eq!(anchor.cursor_offset, Some(5));
+                assert_eq!(anchor.selection_bound_offset, Some(14));
 
-        // 模拟重载重置缓冲并恢复锚点，验证选区方向保持一致
-        let edit_state = Rc::new(RefCell::new(EditState::new("anchor.md")));
-        buffer.set_text(&long_text);
-        adj.set_value(0.0);
-        restore_edit_reload_anchor(anchor, &edit_state, &scrolled, &buffer);
-        assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).offset(), 5);
-        assert_eq!(buffer.iter_at_mark(&buffer.selection_bound()).offset(), 14);
+                // 模拟重载重置缓冲并恢复锚点，验证选区方向保持一致
+                let edit_state = Rc::new(RefCell::new(EditState::new("anchor.md")));
+                buffer.set_text(&long_text);
+                adj.set_value(0.0);
+                restore_edit_reload_anchor(anchor, &edit_state, &scrolled, &buffer);
+                assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).offset(), 5);
+                assert_eq!(buffer.iter_at_mark(&buffer.selection_bound()).offset(), 14);
 
-        // idle 执行前模拟用户手动移动光标，必须取消旧滚动恢复
-        let moved = buffer.iter_at_offset(20);
-        buffer.place_cursor(&moved);
-        let scroll_before_idle = adj.value();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        assert!(
-            (adj.value() - scroll_before_idle).abs() <= 2.0,
-            "user cursor move before idle must cancel reload scroll restore"
+                // idle 执行前模拟用户手动移动光标，必须取消旧滚动恢复
+                let moved = buffer.iter_at_offset(20);
+                buffer.place_cursor(&moved);
+                let scroll_before_idle = adj.value();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                assert!(
+                    (adj.value() - scroll_before_idle).abs() <= 2.0,
+                    "user cursor move before idle must cancel reload scroll restore"
+                );
+
+                // 布局稳定时，idle 执行前用户手动滚动也必须取消旧滚动恢复
+                if max > 40.0 {
+                    adj.set_value(0.0);
+                    restore_edit_reload_anchor(anchor, &edit_state, &scrolled, &buffer);
+                    adj.set_value(max * 0.85);
+                    let user_scroll = adj.value();
+                    while ctx.pending() {
+                        ctx.iteration(false);
+                    }
+                    assert!(
+                        (adj.value() - user_scroll).abs() <= 2.0,
+                        "user manual scroll before idle must cancel reload scroll restore"
+                    );
+                }
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            },
         );
-
-        // 布局稳定时，idle 执行前用户手动滚动也必须取消旧滚动恢复
-        if max > 40.0 {
-            adj.set_value(0.0);
-            restore_edit_reload_anchor(anchor, &edit_state, &scrolled, &buffer);
-            adj.set_value(max * 0.85);
-            let user_scroll = adj.value();
-            while ctx.pending() {
-                ctx.iteration(false);
-            }
-            assert!(
-                (adj.value() - user_scroll).abs() <= 2.0,
-                "user manual scroll before idle must cancel reload scroll restore"
-            );
-        }
-        win.close();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
     }
 
     #[test]

@@ -808,91 +808,94 @@ mod tests {
 
     #[test]
     fn one_mib_styles_apply_linearly_under_200ms() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            eprintln!("skipping style timing test: GTK 初始化失败或非主线程");
-            return;
-        }
-        let unit = "这是用于线性样式映射压力测试的段落，包含 **粗体**、`代码`、[链接](https://example.org) 与 #demo 标签。\n\n";
-        let mut text = String::with_capacity(1024 * 1024 + unit.len());
-        while text.len() < 1024 * 1024 {
-            text.push_str(unit);
-        }
-        let packed = synthetic_packed_runs(&text);
-        let table = create_tag_table();
-        let buffer = gtk4::TextBuffer::new(Some(&table));
-        buffer.set_text(&text);
-        let mapper = Utf16Mapper::new(&text);
-        let started = Instant::now();
-        let (plan_micros, tag_micros) = apply_source_styles_timed(&buffer, &mapper, &packed);
-        let total = started.elapsed().as_micros() as u64;
-        eprintln!(
-            "1 MiB styles: runs={} plan={plan_micros}us tags={tag_micros}us total={total}us",
-            packed.len() / 20
+        crate::platform::style::run_on_gtk_test_thread(
+            "one_mib_styles_apply_linearly_under_200ms",
+            || {
+                let unit = "这是用于线性样式映射压力测试的段落，包含 **粗体**、`代码`、[链接](https://example.org) 与 #demo 标签。\n\n";
+                let mut text = String::with_capacity(1024 * 1024 + unit.len());
+                while text.len() < 1024 * 1024 {
+                    text.push_str(unit);
+                }
+                let packed = synthetic_packed_runs(&text);
+                let table = create_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_text(&text);
+                let mapper = Utf16Mapper::new(&text);
+                let started = Instant::now();
+                let (plan_micros, tag_micros) =
+                    apply_source_styles_timed(&buffer, &mapper, &packed);
+                let total = started.elapsed().as_micros() as u64;
+                eprintln!(
+                    "1 MiB styles: runs={} plan={plan_micros}us tags={tag_micros}us total={total}us",
+                    packed.len() / 20
+                );
+                assert!(total < 400_000, "style application took {total}us");
+            },
         );
-        assert!(total < 400_000, "style application took {total}us");
     }
 
     #[test]
     fn heading_masks_apply_exact_levels_and_monotonic_scales() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            eprintln!("skipping heading style test: GTK 初始化失败或非主线程");
-            return;
-        }
-        use crate::platform::style::create_edit_tag_table;
+        crate::platform::style::run_on_gtk_test_thread(
+            "heading_masks_apply_exact_levels_and_monotonic_scales",
+            || {
+                use crate::platform::style::create_edit_tag_table;
 
-        let text = "# H1\n## H2\n### H3\n#### H4\n##### H5\n###### H6\n";
-        let mut packed = Vec::new();
-        let mut offset_u16 = 0u64;
-        for (idx, line) in text.split_inclusive('\n').enumerate() {
-            let len_u16 = line.encode_utf16().count() as u64;
-            let level = (idx as u32) + 1;
-            let mask = level << 24;
-            packed.extend_from_slice(&offset_u16.to_le_bytes());
-            packed.extend_from_slice(&len_u16.to_le_bytes());
-            packed.extend_from_slice(&mask.to_le_bytes());
-            offset_u16 += len_u16;
-        }
+                let text = "# H1\n## H2\n### H3\n#### H4\n##### H5\n###### H6\n";
+                let mut packed = Vec::new();
+                let mut offset_u16 = 0u64;
+                for (idx, line) in text.split_inclusive('\n').enumerate() {
+                    let len_u16 = line.encode_utf16().count() as u64;
+                    let level = (idx as u32) + 1;
+                    let mask = level << 24;
+                    packed.extend_from_slice(&offset_u16.to_le_bytes());
+                    packed.extend_from_slice(&len_u16.to_le_bytes());
+                    packed.extend_from_slice(&mask.to_le_bytes());
+                    offset_u16 += len_u16;
+                }
 
-        let table = create_edit_tag_table();
-        let buffer = gtk4::TextBuffer::new(Some(&table));
-        buffer.set_text(text);
-        apply_source_styles(&buffer, text, &packed);
+                let table = create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_text(text);
+                apply_source_styles(&buffer, text, &packed);
 
-        let scales: Vec<f64> = (1u8..=6)
-            .map(|lvl| table.lookup(&format!("h{lvl}")).unwrap().scale())
-            .collect();
-        assert!(scales[0] > scales[1]);
-        assert!(scales[1] > scales[2]);
-        assert!(scales[2] > scales[3]);
-        assert!(scales[3] > scales[4]);
-        assert!(scales[4] > 1.0);
+                let scales: Vec<f64> = (1u8..=6)
+                    .map(|lvl| table.lookup(&format!("h{lvl}")).unwrap().scale())
+                    .collect();
+                assert!(scales[0] > scales[1]);
+                assert!(scales[1] > scales[2]);
+                assert!(scales[2] > scales[3]);
+                assert!(scales[3] > scales[4]);
+                assert!(scales[4] > 1.0);
 
-        let mut char_cursor = 0i32;
-        for (idx, line) in text.split_inclusive('\n').enumerate() {
-            let expected_lvl = (idx as u8) + 1;
-            let iter = buffer.iter_at_offset(char_cursor);
-            for lvl in 1u8..=6 {
-                let tag = table.lookup(&format!("h{lvl}")).unwrap();
-                assert_eq!(
-                    iter.has_tag(&tag),
-                    lvl == expected_lvl,
-                    "line {expected_lvl} unexpected h{lvl} tag state"
-                );
-            }
-            char_cursor += line.chars().count() as i32;
-        }
+                let mut char_cursor = 0i32;
+                for (idx, line) in text.split_inclusive('\n').enumerate() {
+                    let expected_lvl = (idx as u8) + 1;
+                    let iter = buffer.iter_at_offset(char_cursor);
+                    for lvl in 1u8..=6 {
+                        let tag = table.lookup(&format!("h{lvl}")).unwrap();
+                        assert_eq!(
+                            iter.has_tag(&tag),
+                            lvl == expected_lvl,
+                            "line {expected_lvl} unexpected h{lvl} tag state"
+                        );
+                    }
+                    char_cursor += line.chars().count() as i32;
+                }
 
-        // 同样验证直接调用 apply_mask_tags_cached 时 H1..H6 下标无错位
-        let buffer2 = gtk4::TextBuffer::new(Some(&table));
-        buffer2.set_text("abcdef");
-        let tags = MaskTagSet::new(&table);
-        for lvl in 1u32..=6 {
-            let s = buffer2.iter_at_offset((lvl - 1) as i32);
-            let e = buffer2.iter_at_offset(lvl as i32);
-            apply_mask_tags_cached(&buffer2, &tags, &s, &e, lvl << 24);
-            let expected_tag = table.lookup(&format!("h{lvl}")).unwrap();
-            assert!(s.has_tag(&expected_tag), "cached h{lvl} missing");
-        }
+                // 同样验证直接调用 apply_mask_tags_cached 时 H1..H6 下标无错位
+                let buffer2 = gtk4::TextBuffer::new(Some(&table));
+                buffer2.set_text("abcdef");
+                let tags = MaskTagSet::new(&table);
+                for lvl in 1u32..=6 {
+                    let s = buffer2.iter_at_offset((lvl - 1) as i32);
+                    let e = buffer2.iter_at_offset(lvl as i32);
+                    apply_mask_tags_cached(&buffer2, &tags, &s, &e, lvl << 24);
+                    let expected_tag = table.lookup(&format!("h{lvl}")).unwrap();
+                    assert!(s.has_tag(&expected_tag), "cached h{lvl} missing");
+                }
+            },
+        );
     }
 
     fn encode_run(buf: &mut Vec<u8>, start_u16: u64, len_u16: u64, mask: u32) {
@@ -903,193 +906,204 @@ mod tests {
 
     #[test]
     fn source_styles_and_find_tags_preserve_native_undo_stack() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        use crate::platform::style::create_edit_tag_table;
+        crate::platform::style::run_on_gtk_test_thread(
+            "source_styles_and_find_tags_preserve_native_undo_stack",
+            || {
+                use crate::platform::style::create_edit_tag_table;
 
-        let table = create_edit_tag_table();
-        let buffer = gtk4::TextBuffer::new(Some(&table));
-        buffer.set_enable_undo(true);
-        buffer.set_text("# Title\n\nBody\n");
-        buffer.set_enable_undo(false);
-        buffer.set_enable_undo(true);
+                let table = create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_enable_undo(true);
+                buffer.set_text("# Title\n\nBody\n");
+                buffer.set_enable_undo(false);
+                buffer.set_enable_undo(true);
 
-        buffer.begin_user_action();
-        let mut end = buffer.end_iter();
-        buffer.insert(&mut end, "Added line\n");
-        buffer.end_user_action();
-        assert!(buffer.can_undo(), "user edit must populate undo stack");
+                buffer.begin_user_action();
+                let mut end = buffer.end_iter();
+                buffer.insert(&mut end, "Added line\n");
+                buffer.end_user_action();
+                assert!(buffer.can_undo(), "user edit must populate undo stack");
 
-        let text = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        let mapper = Utf16Mapper::new(&text);
-        let mut packed = Vec::new();
-        encode_run(&mut packed, 0, 2, (1u32 << 24) | 1);
-        encode_run(&mut packed, 2, 6, 1u32 << 24);
-        let mut prev_runs = Vec::new();
-        let _ = apply_source_styles_diff_timed(&buffer, &mapper, &packed, &mut prev_runs);
-        let _ = apply_source_styles_timed(&buffer, &mapper, &packed);
+                let text = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                let mapper = Utf16Mapper::new(&text);
+                let mut packed = Vec::new();
+                encode_run(&mut packed, 0, 2, (1u32 << 24) | 1);
+                encode_run(&mut packed, 2, 6, 1u32 << 24);
+                let mut prev_runs = Vec::new();
+                let _ = apply_source_styles_diff_timed(&buffer, &mapper, &packed, &mut prev_runs);
+                let _ = apply_source_styles_timed(&buffer, &mapper, &packed);
 
-        let s = buffer.iter_at_offset(9);
-        let e = buffer.iter_at_offset(13);
-        buffer.apply_tag_by_name("find_match", &s, &e);
-        assert!(
-            buffer.can_undo(),
-            "source style replay and find highlights must never clear undo stack"
+                let s = buffer.iter_at_offset(9);
+                let e = buffer.iter_at_offset(13);
+                buffer.apply_tag_by_name("find_match", &s, &e);
+                assert!(
+                    buffer.can_undo(),
+                    "source style replay and find highlights must never clear undo stack"
+                );
+
+                buffer.undo();
+                let after_undo = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert_eq!(after_undo, "# Title\n\nBody\n");
+                assert!(buffer.can_redo());
+
+                buffer.redo();
+                let after_redo = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert_eq!(after_redo, "# Title\n\nBody\nAdded line\n");
+            },
         );
-
-        buffer.undo();
-        let after_undo = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        assert_eq!(after_undo, "# Title\n\nBody\n");
-        assert!(buffer.can_redo());
-
-        buffer.redo();
-        let after_redo = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        assert_eq!(after_redo, "# Title\n\nBody\nAdded line\n");
     }
 
     #[test]
     fn diff_styles_clears_removed_heading_marker_completely() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        use crate::platform::style::create_edit_tag_table;
+        crate::platform::style::run_on_gtk_test_thread(
+            "diff_styles_clears_removed_heading_marker_completely",
+            || {
+                use crate::platform::style::create_edit_tag_table;
 
-        let table = create_edit_tag_table();
-        let buffer = gtk4::TextBuffer::new(Some(&table));
-        let initial = "# Heading\n\nBody\n";
-        buffer.set_text(initial);
+                let table = create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                let initial = "# Heading\n\nBody\n";
+                buffer.set_text(initial);
 
-        let mut packed = Vec::new();
-        encode_run(&mut packed, 0, 2, (1u32 << 24) | 1);
-        encode_run(&mut packed, 2, 8, 1u32 << 24);
+                let mut packed = Vec::new();
+                encode_run(&mut packed, 0, 2, (1u32 << 24) | 1);
+                encode_run(&mut packed, 2, 8, 1u32 << 24);
 
-        let mut prev_runs = Vec::new();
-        let mapper1 = Utf16Mapper::new(initial);
-        let _ = apply_source_styles_diff_timed(&buffer, &mapper1, &packed, &mut prev_runs);
-        let h1 = table.lookup("h1").unwrap();
-        let marker = table.lookup("marker").unwrap();
-        assert!(buffer.iter_at_offset(0).has_tag(&h1));
-        assert!(buffer.iter_at_offset(0).has_tag(&marker));
-        assert!(buffer.iter_at_offset(3).has_tag(&h1));
+                let mut prev_runs = Vec::new();
+                let mapper1 = Utf16Mapper::new(initial);
+                let _ = apply_source_styles_diff_timed(&buffer, &mapper1, &packed, &mut prev_runs);
+                let h1 = table.lookup("h1").unwrap();
+                let marker = table.lookup("marker").unwrap();
+                assert!(buffer.iter_at_offset(0).has_tag(&h1));
+                assert!(buffer.iter_at_offset(0).has_tag(&marker));
+                assert!(buffer.iter_at_offset(3).has_tag(&h1));
 
-        let mut s = buffer.iter_at_offset(0);
-        let mut e = buffer.iter_at_offset(2);
-        buffer.delete(&mut s, &mut e);
-        shift_applied_runs_for_delete(&mut prev_runs, 0, 2);
+                let mut s = buffer.iter_at_offset(0);
+                let mut e = buffer.iter_at_offset(2);
+                buffer.delete(&mut s, &mut e);
+                shift_applied_runs_for_delete(&mut prev_runs, 0, 2);
 
-        let after_text = "Heading\n\nBody\n";
-        let mapper2 = Utf16Mapper::new(after_text);
-        let _ = apply_source_styles_diff_timed(&buffer, &mapper2, &[], &mut prev_runs);
+                let after_text = "Heading\n\nBody\n";
+                let mapper2 = Utf16Mapper::new(after_text);
+                let _ = apply_source_styles_diff_timed(&buffer, &mapper2, &[], &mut prev_runs);
 
-        for off in 0..7 {
-            let it = buffer.iter_at_offset(off);
-            assert!(!it.has_tag(&h1), "stale h1 tag remained at offset {off}");
-            assert!(
-                !it.has_tag(&marker),
-                "stale marker tag remained at offset {off}"
-            );
-        }
+                for off in 0..7 {
+                    let it = buffer.iter_at_offset(off);
+                    assert!(!it.has_tag(&h1), "stale h1 tag remained at offset {off}");
+                    assert!(
+                        !it.has_tag(&marker),
+                        "stale marker tag remained at offset {off}"
+                    );
+                }
+            },
+        );
     }
 
     #[test]
     fn diff_styles_does_not_touch_unchanged_first_paragraph_or_find_tags() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        use crate::platform::style::create_edit_tag_table;
-        use std::cell::Cell;
-        use std::rc::Rc;
+        crate::platform::style::run_on_gtk_test_thread(
+            "diff_styles_does_not_touch_unchanged_first_paragraph_or_find_tags",
+            || {
+                use crate::platform::style::create_edit_tag_table;
+                use std::cell::Cell;
+                use std::rc::Rc;
 
-        let table = create_edit_tag_table();
-        let buffer = gtk4::TextBuffer::new(Some(&table));
-        let mut text = String::new();
-        let mut packed1 = Vec::new();
-        let mut u16_pos = 0u64;
-        for idx in 1..=200 {
-            let para = format!("## Para {idx}\n\nBody line {idx} with **bold** target.\n\n");
-            let head_len = format!("## Para {idx}\n").encode_utf16().count() as u64;
-            encode_run(&mut packed1, u16_pos, 3, (2u32 << 24) | 1);
-            encode_run(&mut packed1, u16_pos + 3, head_len - 3, 2u32 << 24);
-            let bold_rel = para.find("**bold**").unwrap();
-            let bold_u16 = para[..bold_rel].encode_utf16().count() as u64;
-            encode_run(&mut packed1, u16_pos + bold_u16, 8, 2);
-            u16_pos += para.encode_utf16().count() as u64;
-            text.push_str(&para);
-        }
-        let p1_end = text.find("## Para 2").unwrap() as i32;
-        buffer.set_text(&text);
-
-        let mut prev_runs = Vec::new();
-        let mapper1 = Utf16Mapper::new(&text);
-        let _ = apply_source_styles_diff_timed(&buffer, &mapper1, &packed1, &mut prev_runs);
-
-        // 在第 1 段打上查找高亮标签，确认差量重放绝不清除或触碰第 1 段
-        let fm_start = buffer.iter_at_offset(15);
-        let fm_end = buffer.iter_at_offset(20);
-        let fc_start = buffer.iter_at_offset(21);
-        let fc_end = buffer.iter_at_offset(27);
-        buffer.apply_tag_by_name("find_match", &fm_start, &fm_end);
-        buffer.apply_tag_by_name("find_current", &fc_start, &fc_end);
-
-        let p1_tag_mutations = Rc::new(Cell::new(0u32));
-        {
-            let m = Rc::clone(&p1_tag_mutations);
-            buffer.connect_apply_tag(move |_, _, s, e| {
-                if s.offset() < p1_end && e.offset() > 0 {
-                    m.set(m.get() + 1);
+                let table = create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                let mut text = String::new();
+                let mut packed1 = Vec::new();
+                let mut u16_pos = 0u64;
+                for idx in 1..=200 {
+                    let para =
+                        format!("## Para {idx}\n\nBody line {idx} with **bold** target.\n\n");
+                    let head_len = format!("## Para {idx}\n").encode_utf16().count() as u64;
+                    encode_run(&mut packed1, u16_pos, 3, (2u32 << 24) | 1);
+                    encode_run(&mut packed1, u16_pos + 3, head_len - 3, 2u32 << 24);
+                    let bold_rel = para.find("**bold**").unwrap();
+                    let bold_u16 = para[..bold_rel].encode_utf16().count() as u64;
+                    encode_run(&mut packed1, u16_pos + bold_u16, 8, 2);
+                    u16_pos += para.encode_utf16().count() as u64;
+                    text.push_str(&para);
                 }
-            });
-        }
-        {
-            let m = Rc::clone(&p1_tag_mutations);
-            buffer.connect_remove_tag(move |_, _, s, e| {
-                if s.offset() < p1_end && e.offset() > 0 {
-                    m.set(m.get() + 1);
+                let p1_end = text.find("## Para 2").unwrap() as i32;
+                buffer.set_text(&text);
+
+                let mut prev_runs = Vec::new();
+                let mapper1 = Utf16Mapper::new(&text);
+                let _ = apply_source_styles_diff_timed(&buffer, &mapper1, &packed1, &mut prev_runs);
+
+                // 在第 1 段打上查找高亮标签，确认差量重放绝不清除或触碰第 1 段
+                let fm_start = buffer.iter_at_offset(15);
+                let fm_end = buffer.iter_at_offset(20);
+                let fc_start = buffer.iter_at_offset(21);
+                let fc_end = buffer.iter_at_offset(27);
+                buffer.apply_tag_by_name("find_match", &fm_start, &fm_end);
+                buffer.apply_tag_by_name("find_current", &fc_start, &fc_end);
+
+                let p1_tag_mutations = Rc::new(Cell::new(0u32));
+                {
+                    let m = Rc::clone(&p1_tag_mutations);
+                    buffer.connect_apply_tag(move |_, _, s, e| {
+                        if s.offset() < p1_end && e.offset() > 0 {
+                            m.set(m.get() + 1);
+                        }
+                    });
                 }
-            });
-        }
+                {
+                    let m = Rc::clone(&p1_tag_mutations);
+                    buffer.connect_remove_tag(move |_, _, s, e| {
+                        if s.offset() < p1_end && e.offset() > 0 {
+                            m.set(m.get() + 1);
+                        }
+                    });
+                }
 
-        // 编辑第 200 段末尾，追加一段 **tail**
-        let insert_char_pos = buffer.char_count() as usize;
-        let tail = "**tail**\n";
-        let mut end = buffer.end_iter();
-        buffer.insert(&mut end, tail);
-        shift_applied_runs_for_insert(&mut prev_runs, insert_char_pos, tail.chars().count());
-        let mut packed2 = packed1;
-        encode_run(&mut packed2, u16_pos, 8, 2);
-        text.push_str(tail);
+                // 编辑第 200 段末尾，追加一段 **tail**
+                let insert_char_pos = buffer.char_count() as usize;
+                let tail = "**tail**\n";
+                let mut end = buffer.end_iter();
+                buffer.insert(&mut end, tail);
+                shift_applied_runs_for_insert(
+                    &mut prev_runs,
+                    insert_char_pos,
+                    tail.chars().count(),
+                );
+                let mut packed2 = packed1;
+                encode_run(&mut packed2, u16_pos, 8, 2);
+                text.push_str(tail);
 
-        let mapper2 = Utf16Mapper::new(&text);
-        let _ = apply_source_styles_diff_timed(&buffer, &mapper2, &packed2, &mut prev_runs);
+                let mapper2 = Utf16Mapper::new(&text);
+                let _ = apply_source_styles_diff_timed(&buffer, &mapper2, &packed2, &mut prev_runs);
 
-        assert_eq!(
-            p1_tag_mutations.get(),
-            0,
-            "editing paragraph 200 must not apply or remove any tag in paragraph 1"
-        );
-        let find_match = table.lookup("find_match").unwrap();
-        let find_current = table.lookup("find_current").unwrap();
-        assert!(
-            buffer.iter_at_offset(16).has_tag(&find_match),
-            "find_match tag must survive source style diff"
-        );
-        assert!(
-            buffer.iter_at_offset(22).has_tag(&find_current),
-            "find_current tag must survive source style diff"
-        );
-        let strong = table.lookup("strong").unwrap();
-        assert!(
-            buffer
-                .iter_at_offset(insert_char_pos as i32 + 2)
-                .has_tag(&strong),
-            "new strong run at paragraph 200 must be styled"
+                assert_eq!(
+                    p1_tag_mutations.get(),
+                    0,
+                    "editing paragraph 200 must not apply or remove any tag in paragraph 1"
+                );
+                let find_match = table.lookup("find_match").unwrap();
+                let find_current = table.lookup("find_current").unwrap();
+                assert!(
+                    buffer.iter_at_offset(16).has_tag(&find_match),
+                    "find_match tag must survive source style diff"
+                );
+                assert!(
+                    buffer.iter_at_offset(22).has_tag(&find_current),
+                    "find_current tag must survive source style diff"
+                );
+                let strong = table.lookup("strong").unwrap();
+                assert!(
+                    buffer
+                        .iter_at_offset(insert_char_pos as i32 + 2)
+                        .has_tag(&strong),
+                    "new strong run at paragraph 200 must be styled"
+                );
+            },
         );
     }
 }

@@ -696,7 +696,14 @@ pub(crate) const BASE_CSS: &str = r#"
     font-weight: 600;
 }
 
-.hortus-tool-action-btn,
+menubutton.hortus-tool-action-btn {
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    margin: 0;
+}
+
+button.hortus-tool-action-btn,
 .hortus-tool-action-btn > button,
 .hortus-tool-action-btn button {
     min-width: 24px;
@@ -1713,9 +1720,9 @@ pub fn ensure_virtual_screen_for_gtk_tests() -> bool {
     }
 }
 
-/// 确保多线程 `cargo test` 下 GTK/libadwaita 仅尝试初始化一次，避免无显示环境或跨线程重复调用 `gtk_init_check`。
+/// 确保常驻 GTK 测试工作线程上 GTK/libadwaita 仅初始化一次。
 #[cfg(test)]
-pub fn ensure_gtk_test_thread() -> bool {
+fn ensure_gtk_test_thread() -> bool {
     if !ensure_virtual_screen_for_gtk_tests() {
         return false;
     }
@@ -1725,6 +1732,62 @@ pub fn ensure_gtk_test_thread() -> bool {
         (adw_ok, std::thread::current().id())
     });
     ok && (gtk4::is_initialized_main_thread() || tid == std::thread::current().id())
+}
+
+#[cfg(test)]
+type GtkTestJob = (
+    Box<dyn FnOnce() + Send + 'static>,
+    std::sync::mpsc::SyncSender<std::thread::Result<()>>,
+);
+
+/// 将同一测试进程内全部 GTK 单测串行派发至同一个常驻 GTK 主线程，
+/// 避免 `libtest` 为每个 `#[test]` 新建工作线程导致后续用例被跳过。
+#[cfg(test)]
+pub(crate) fn run_on_gtk_test_thread(name: &'static str, f: impl FnOnce() + Send + 'static) {
+    if !ensure_virtual_screen_for_gtk_tests() {
+        eprintln!("skipping {name}: headless environment without DISPLAY/WAYLAND_DISPLAY");
+        return;
+    }
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<GtkTestJob>>> =
+        std::sync::OnceLock::new();
+    if WORKER.get().is_none() && gtk4::is_initialized_main_thread() {
+        f();
+        eprintln!("PASS [non-skipped]: {name}");
+        return;
+    }
+    let tx_opt = WORKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<GtkTestJob>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        std::thread::Builder::new()
+            .name("hortus-live-preview-gtk-test".into())
+            .spawn(move || {
+                let ok = ensure_gtk_test_thread();
+                let _ = ready_tx.send(ok);
+                if !ok {
+                    return;
+                }
+                while let Ok((job, done_tx)) = rx.recv() {
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    let _ = done_tx.send(res);
+                }
+            })
+            .ok()?;
+        if ready_rx.recv().ok() == Some(true) {
+            Some(tx)
+        } else {
+            None
+        }
+    });
+    let tx = tx_opt
+        .as_ref()
+        .unwrap_or_else(|| panic!("GTK test worker failed to initialize for {name}"));
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    tx.send((Box::new(f), done_tx))
+        .expect("GTK test worker channel closed");
+    match done_rx.recv().expect("GTK test worker dropped") {
+        Ok(()) => eprintln!("PASS [non-skipped]: {name}"),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 #[cfg(test)]
@@ -1772,26 +1835,25 @@ mod tests {
 
     #[test]
     fn base_css_has_zero_parse_errors() {
-        if !ensure_gtk_test_thread() {
-            return;
-        }
-        let provider = gtk4::CssProvider::new();
-        let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
-        let errors_cb = std::rc::Rc::clone(&errors);
-        provider.connect_parsing_error(move |_, section, err| {
-            errors_cb.borrow_mut().push(format!(
-                "{}:{} - {}",
-                section.start_location().lines() + 1,
-                section.start_location().line_chars() + 1,
-                err
-            ));
+        run_on_gtk_test_thread("base_css_has_zero_parse_errors", || {
+            let provider = gtk4::CssProvider::new();
+            let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            let errors_cb = std::rc::Rc::clone(&errors);
+            provider.connect_parsing_error(move |_, section, err| {
+                errors_cb.borrow_mut().push(format!(
+                    "{}:{} - {}",
+                    section.start_location().lines() + 1,
+                    section.start_location().line_chars() + 1,
+                    err
+                ));
+            });
+            provider.load_from_string(BASE_CSS);
+            assert!(
+                errors.borrow().is_empty(),
+                "BASE_CSS parse errors: {:?}",
+                errors.borrow()
+            );
         });
-        provider.load_from_string(BASE_CSS);
-        assert!(
-            errors.borrow().is_empty(),
-            "BASE_CSS parse errors: {:?}",
-            errors.borrow()
-        );
     }
 
     #[test]
@@ -1874,242 +1936,246 @@ mod tests {
         }
 
         // 3. 通用别名与含引号/反斜杠/控制字符的特殊字体名均由 CssProvider 零报错解析
-        if !ensure_gtk_test_thread() {
-            return;
-        }
-        for (body_opt, code_fam) in [
-            (None, "DejaVu Sans Mono"),
-            (Some("Noto Serif CJK SC"), "DejaVu Sans Mono"),
-            (Some("serif"), "monospace"),
-            (Some("sans-serif"), "Quote \"Mono\" \\ Font"),
-            (Some("system-ui"), "DejaVu Sans Mono"),
-            (
-                Some("Body \"Quote\" \\ \n\tName"),
-                "Code \"Quote\" \\ \rName",
-            ),
-        ] {
-            let css = format_typography_css(15.0, body_opt, code_fam);
-            let provider = gtk4::CssProvider::new();
-            let errs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
-            let errs_cb = std::rc::Rc::clone(&errs);
-            provider.connect_parsing_error(move |_, sec, err| {
-                errs_cb.borrow_mut().push(format!(
-                    "{}:{} - {}",
-                    sec.start_location().lines() + 1,
-                    sec.start_location().line_chars() + 1,
-                    err
-                ));
-            });
-            provider.load_from_string(&css);
-            assert!(
-                errs.borrow().is_empty(),
-                "typography CSS parse errors for body={body_opt:?}, code={code_fam:?}: {:?}",
-                errs.borrow()
-            );
-        }
+        crate::editor::live_preview::tests::run_on_gtk_test_thread(
+            "l25_format_typography_css_body_optional_priority_and_zero_parse_errors",
+            || {
+                for (body_opt, code_fam) in [
+                    (None, "DejaVu Sans Mono"),
+                    (Some("Noto Serif CJK SC"), "DejaVu Sans Mono"),
+                    (Some("serif"), "monospace"),
+                    (Some("sans-serif"), "Quote \"Mono\" \\ Font"),
+                    (Some("system-ui"), "DejaVu Sans Mono"),
+                    (
+                        Some("Body \"Quote\" \\ \n\tName"),
+                        "Code \"Quote\" \\ \rName",
+                    ),
+                ] {
+                    let css = format_typography_css(15.0, body_opt, code_fam);
+                    let provider = gtk4::CssProvider::new();
+                    let errs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+                    let errs_cb = std::rc::Rc::clone(&errs);
+                    provider.connect_parsing_error(move |_, sec, err| {
+                        errs_cb.borrow_mut().push(format!(
+                            "{}:{} - {}",
+                            sec.start_location().lines() + 1,
+                            sec.start_location().line_chars() + 1,
+                            err
+                        ));
+                    });
+                    provider.load_from_string(&css);
+                    assert!(
+                        errs.borrow().is_empty(),
+                        "typography CSS parse errors for body={body_opt:?}, code={code_fam:?}: {:?}",
+                        errs.borrow()
+                    );
+                }
+            },
+        );
     }
 
     #[test]
     fn tag_table_switches_between_light_and_dark_themes() {
-        if !ensure_gtk_test_thread() {
-            return;
-        }
-        let table = create_tag_table_for_theme(false);
-        let light_link = table.lookup("link").unwrap().foreground_rgba().unwrap();
-        let light_callout_title = table
-            .lookup("callout_title_note")
-            .unwrap()
-            .foreground_rgba()
-            .unwrap();
-        assert!(
-            table
-                .lookup("callout_block")
+        run_on_gtk_test_thread("tag_table_switches_between_light_and_dark_themes", || {
+            let table = create_tag_table_for_theme(false);
+            let light_link = table.lookup("link").unwrap().foreground_rgba().unwrap();
+            let light_callout_title = table
+                .lookup("callout_title_note")
                 .unwrap()
-                .paragraph_background_rgba()
-                .is_none(),
-            "callout_block must not carry rectangular paragraph_background_rgba"
-        );
-        apply_tag_table_theme(&table, true);
-        let dark_link = table.lookup("link").unwrap().foreground_rgba().unwrap();
-        let dark_callout_title = table
-            .lookup("callout_title_note")
-            .unwrap()
-            .foreground_rgba()
-            .unwrap();
-        assert_ne!(light_link, dark_link);
-        assert_ne!(light_callout_title, dark_callout_title);
-        assert_eq!(dark_link, palette_for_theme(true).link);
+                .foreground_rgba()
+                .unwrap();
+            assert!(
+                table
+                    .lookup("callout_block")
+                    .unwrap()
+                    .paragraph_background_rgba()
+                    .is_none(),
+                "callout_block must not carry rectangular paragraph_background_rgba"
+            );
+            apply_tag_table_theme(&table, true);
+            let dark_link = table.lookup("link").unwrap().foreground_rgba().unwrap();
+            let dark_callout_title = table
+                .lookup("callout_title_note")
+                .unwrap()
+                .foreground_rgba()
+                .unwrap();
+            assert_ne!(light_link, dark_link);
+            assert_ne!(light_callout_title, dark_callout_title);
+            assert_eq!(dark_link, palette_for_theme(true).link);
+        });
     }
 
     #[test]
     fn link_priority_beats_quote_and_callout_and_edit_clears_margins() {
-        if !ensure_gtk_test_thread() {
-            return;
-        }
-        for is_dark in [false, true] {
-            let read_tbl = create_tag_table_for_mode(is_dark, true);
-            let edit_tbl = create_tag_table_for_mode(is_dark, false);
+        run_on_gtk_test_thread(
+            "link_priority_beats_quote_and_callout_and_edit_clears_margins",
+            || {
+                for is_dark in [false, true] {
+                    let read_tbl = create_tag_table_for_mode(is_dark, true);
+                    let edit_tbl = create_tag_table_for_mode(is_dark, false);
 
-            for tbl in [&read_tbl, &edit_tbl] {
-                let link = tbl.lookup("link").unwrap();
-                let unresolved = tbl.lookup("unresolved_link").unwrap();
-                let quote = tbl.lookup("quote").unwrap();
-                let quote_block = tbl.lookup("quote_block").unwrap();
-                let callout_block = tbl.lookup("callout_block").unwrap();
-                assert!(link.priority() > quote.priority());
-                assert!(link.priority() > quote_block.priority());
-                assert!(link.priority() > callout_block.priority());
-                assert!(unresolved.priority() > quote_block.priority());
-                assert!(unresolved.priority() > callout_block.priority());
-            }
+                    for tbl in [&read_tbl, &edit_tbl] {
+                        let link = tbl.lookup("link").unwrap();
+                        let unresolved = tbl.lookup("unresolved_link").unwrap();
+                        let quote = tbl.lookup("quote").unwrap();
+                        let quote_block = tbl.lookup("quote_block").unwrap();
+                        let callout_block = tbl.lookup("callout_block").unwrap();
+                        assert!(link.priority() > quote.priority());
+                        assert!(link.priority() > quote_block.priority());
+                        assert!(link.priority() > callout_block.priority());
+                        assert!(unresolved.priority() > quote_block.priority());
+                        assert!(unresolved.priority() > callout_block.priority());
+                    }
 
-            let read_callout = read_tbl.lookup("callout_block").unwrap();
-            let read_quote = read_tbl.lookup("quote_block").unwrap();
-            assert!(read_callout.property::<bool>("left-margin-set"));
-            assert_eq!(read_callout.left_margin(), 16);
-            assert_eq!(read_callout.right_margin(), 12);
-            assert_eq!(read_callout.pixels_above_lines(), 8);
-            assert_eq!(read_callout.pixels_below_lines(), 0);
-            assert!(read_quote.property::<bool>("left-margin-set"));
-            assert_eq!(read_quote.left_margin(), 18);
-            assert_eq!(read_quote.pixels_above_lines(), 8);
-            assert_eq!(read_quote.pixels_below_lines(), 0);
+                    let read_callout = read_tbl.lookup("callout_block").unwrap();
+                    let read_quote = read_tbl.lookup("quote_block").unwrap();
+                    assert!(read_callout.property::<bool>("left-margin-set"));
+                    assert_eq!(read_callout.left_margin(), 16);
+                    assert_eq!(read_callout.right_margin(), 12);
+                    assert_eq!(read_callout.pixels_above_lines(), 8);
+                    assert_eq!(read_callout.pixels_below_lines(), 0);
+                    assert!(read_quote.property::<bool>("left-margin-set"));
+                    assert_eq!(read_quote.left_margin(), 18);
+                    assert_eq!(read_quote.pixels_above_lines(), 8);
+                    assert_eq!(read_quote.pixels_below_lines(), 0);
 
-            let edit_callout = edit_tbl.lookup("callout_block").unwrap();
-            let edit_quote = edit_tbl.lookup("quote_block").unwrap();
-            assert!(edit_callout.property::<bool>("left-margin-set"));
-            assert!(edit_callout.property::<bool>("right-margin-set"));
-            assert!(edit_callout.is_accumulative_margin());
-            assert_eq!(edit_callout.left_margin(), 16);
-            assert_eq!(edit_callout.right_margin(), 12);
-            assert_eq!(edit_callout.pixels_above_lines(), 8);
-            assert_eq!(edit_callout.pixels_below_lines(), 0);
-            assert!(edit_quote.property::<bool>("left-margin-set"));
-            assert!(edit_quote.is_accumulative_margin());
-            assert_eq!(edit_quote.left_margin(), 18);
-            assert_eq!(edit_quote.pixels_above_lines(), 8);
-            assert_eq!(edit_quote.pixels_below_lines(), 0);
-            let edit_first = edit_tbl.lookup("first_line_no_top_pad").unwrap();
-            assert!(!edit_first.property::<bool>("left-margin-set"));
-            assert!(!edit_first.property::<bool>("right-margin-set"));
-            assert!(edit_first.priority() > edit_tbl.lookup("h1").unwrap().priority());
-            // 升级 F03 护栏：编辑态全表凡启用 left/right_margin 的标签必须同时 accumulative_margin == true
-            edit_tbl.foreach(|tag| {
-                let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
-                if tag.property::<bool>("left-margin-set")
-                    || tag.property::<bool>("right-margin-set")
-                {
-                    assert!(
-                        tag.is_accumulative_margin(),
-                        "F03 violation: edit tag '{name}' set non-accumulative margin"
-                    );
+                    let edit_callout = edit_tbl.lookup("callout_block").unwrap();
+                    let edit_quote = edit_tbl.lookup("quote_block").unwrap();
+                    assert!(edit_callout.property::<bool>("left-margin-set"));
+                    assert!(edit_callout.property::<bool>("right-margin-set"));
+                    assert!(edit_callout.is_accumulative_margin());
+                    assert_eq!(edit_callout.left_margin(), 16);
+                    assert_eq!(edit_callout.right_margin(), 12);
+                    assert_eq!(edit_callout.pixels_above_lines(), 8);
+                    assert_eq!(edit_callout.pixels_below_lines(), 0);
+                    assert!(edit_quote.property::<bool>("left-margin-set"));
+                    assert!(edit_quote.is_accumulative_margin());
+                    assert_eq!(edit_quote.left_margin(), 18);
+                    assert_eq!(edit_quote.pixels_above_lines(), 8);
+                    assert_eq!(edit_quote.pixels_below_lines(), 0);
+                    let edit_first = edit_tbl.lookup("first_line_no_top_pad").unwrap();
+                    assert!(!edit_first.property::<bool>("left-margin-set"));
+                    assert!(!edit_first.property::<bool>("right-margin-set"));
+                    assert!(edit_first.priority() > edit_tbl.lookup("h1").unwrap().priority());
+                    // 升级 F03 护栏：编辑态全表凡启用 left/right_margin 的标签必须同时 accumulative_margin == true
+                    edit_tbl.foreach(|tag| {
+                        let name = tag.name().map(|n| n.to_string()).unwrap_or_default();
+                        if tag.property::<bool>("left-margin-set")
+                            || tag.property::<bool>("right-margin-set")
+                        {
+                            assert!(
+                                tag.is_accumulative_margin(),
+                                "F03 violation: edit tag '{name}' set non-accumulative margin"
+                            );
+                        }
+                    });
                 }
-            });
-        }
+            },
+        );
     }
 
     #[test]
     fn accent_and_high_contrast_drive_tag_table_sync_and_keep_find_distinct() {
-        if !ensure_gtk_test_thread() {
-            return;
-        }
-        let blue = gdk::RGBA::new(0.208, 0.518, 0.894, 1.0);
-        let orange = gdk::RGBA::new(0.902, 0.380, 0.0, 1.0);
-        let table = create_tag_table_for_mode(true, false);
+        run_on_gtk_test_thread(
+            "accent_and_high_contrast_drive_tag_table_sync_and_keep_find_distinct",
+            || {
+                let blue = gdk::RGBA::new(0.208, 0.518, 0.894, 1.0);
+                let orange = gdk::RGBA::new(0.902, 0.380, 0.0, 1.0);
+                let table = create_tag_table_for_mode(true, false);
 
-        apply_tag_table_theme_with(&table, true, blue, false);
-        let link_blue = table.lookup("link").unwrap().foreground_rgba().unwrap();
-        assert_eq!(
-            table.lookup("link").unwrap().underline(),
-            pango::Underline::None,
-            "standard mode links should omit heavy default underline"
-        );
-        assert!(
-            table
-                .lookup("callout_block")
-                .unwrap()
-                .paragraph_background_rgba()
-                .is_none(),
-            "callout_block uses rounded Cairo card instead of rectangular paragraph background"
-        );
-        let task_blue = table.lookup("task").unwrap().foreground_rgba().unwrap();
-        let codeblock_bg = table
-            .lookup("codeblock")
-            .unwrap()
-            .paragraph_background_rgba()
-            .unwrap();
-        assert!(codeblock_bg.alpha() > 0.0);
+                apply_tag_table_theme_with(&table, true, blue, false);
+                let link_blue = table.lookup("link").unwrap().foreground_rgba().unwrap();
+                assert_eq!(
+                    table.lookup("link").unwrap().underline(),
+                    pango::Underline::None,
+                    "standard mode links should omit heavy default underline"
+                );
+                assert!(
+                    table
+                        .lookup("callout_block")
+                        .unwrap()
+                        .paragraph_background_rgba()
+                        .is_none(),
+                    "callout_block uses rounded Cairo card instead of rectangular paragraph background"
+                );
+                let task_blue = table.lookup("task").unwrap().foreground_rgba().unwrap();
+                let codeblock_bg = table
+                    .lookup("codeblock")
+                    .unwrap()
+                    .paragraph_background_rgba()
+                    .unwrap();
+                assert!(codeblock_bg.alpha() > 0.0);
 
-        apply_tag_table_theme_with(&table, true, orange, false);
-        let link_orange = table.lookup("link").unwrap().foreground_rgba().unwrap();
-        let task_orange = table.lookup("task").unwrap().foreground_rgba().unwrap();
-        let unresolved = table
-            .lookup("unresolved_link")
-            .unwrap()
-            .foreground_rgba()
-            .unwrap();
-        let find_match = table
-            .lookup("find_match")
-            .unwrap()
-            .background_rgba()
-            .unwrap();
-        let find_current = table
-            .lookup("find_current")
-            .unwrap()
-            .background_rgba()
-            .unwrap();
+                apply_tag_table_theme_with(&table, true, orange, false);
+                let link_orange = table.lookup("link").unwrap().foreground_rgba().unwrap();
+                let task_orange = table.lookup("task").unwrap().foreground_rgba().unwrap();
+                let unresolved = table
+                    .lookup("unresolved_link")
+                    .unwrap()
+                    .foreground_rgba()
+                    .unwrap();
+                let find_match = table
+                    .lookup("find_match")
+                    .unwrap()
+                    .background_rgba()
+                    .unwrap();
+                let find_current = table
+                    .lookup("find_current")
+                    .unwrap()
+                    .background_rgba()
+                    .unwrap();
 
-        assert_ne!(link_blue, link_orange);
-        assert_ne!(task_blue, task_orange);
-        assert_ne!(link_orange, unresolved);
-        assert_ne!(find_match, find_current);
+                assert_ne!(link_blue, link_orange);
+                assert_ne!(task_blue, task_orange);
+                assert_ne!(link_orange, unresolved);
+                assert_ne!(find_match, find_current);
 
-        let dark_bg = gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0);
-        assert!(contrast_ratio(&link_orange, &dark_bg) >= 4.5);
+                let dark_bg = gdk::RGBA::new(30.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0);
+                assert!(contrast_ratio(&link_orange, &dark_bg) >= 4.5);
 
-        apply_tag_table_theme_with(&table, true, blue, true);
-        let link_hc = table.lookup("link").unwrap().foreground_rgba().unwrap();
-        assert!(contrast_ratio(&link_hc, &dark_bg) >= 6.5);
-        assert_eq!(
-            table.lookup("link").unwrap().underline(),
-            pango::Underline::Single,
-            "high contrast mode must restore crisp link underline"
-        );
-        assert_eq!(
-            table.lookup("unresolved_link").unwrap().underline(),
-            pango::Underline::Single
+                apply_tag_table_theme_with(&table, true, blue, true);
+                let link_hc = table.lookup("link").unwrap().foreground_rgba().unwrap();
+                assert!(contrast_ratio(&link_hc, &dark_bg) >= 6.5);
+                assert_eq!(
+                    table.lookup("link").unwrap().underline(),
+                    pango::Underline::Single,
+                    "high contrast mode must restore crisp link underline"
+                );
+                assert_eq!(
+                    table.lookup("unresolved_link").unwrap().underline(),
+                    pango::Underline::Single
+                );
+            },
         );
     }
 
     #[test]
     fn edit_codeblock_contrast_and_zero_margins_hold() {
-        if !ensure_gtk_test_thread() {
-            return;
-        }
-        let dark = palette_for_theme_with(true, DEFAULT_ACCENT_RGBA, false);
-        let dark_hc = palette_for_theme_with(true, DEFAULT_ACCENT_RGBA, true);
-        let light = palette_for_theme_with(false, DEFAULT_ACCENT_RGBA, false);
-        let light_hc = palette_for_theme_with(false, DEFAULT_ACCENT_RGBA, true);
+        run_on_gtk_test_thread("edit_codeblock_contrast_and_zero_margins_hold", || {
+            let dark = palette_for_theme_with(true, DEFAULT_ACCENT_RGBA, false);
+            let dark_hc = palette_for_theme_with(true, DEFAULT_ACCENT_RGBA, true);
+            let light = palette_for_theme_with(false, DEFAULT_ACCENT_RGBA, false);
+            let light_hc = palette_for_theme_with(false, DEFAULT_ACCENT_RGBA, true);
 
-        assert!((0.085..=0.10).contains(&dark.codeblock_bg.alpha()));
-        assert!(dark_hc.codeblock_bg.alpha() > dark.codeblock_bg.alpha());
-        assert!((0.055..=0.068).contains(&light.codeblock_bg.alpha()));
-        assert!(light_hc.codeblock_bg.alpha() > light.codeblock_bg.alpha());
+            assert!((0.085..=0.10).contains(&dark.codeblock_bg.alpha()));
+            assert!(dark_hc.codeblock_bg.alpha() > dark.codeblock_bg.alpha());
+            assert!((0.055..=0.068).contains(&light.codeblock_bg.alpha()));
+            assert!(light_hc.codeblock_bg.alpha() > light.codeblock_bg.alpha());
 
-        for is_dark in [false, true] {
-            let edit_tbl = create_tag_table_for_mode(is_dark, false);
-            let cb = edit_tbl.lookup("codeblock").unwrap();
-            let inline = edit_tbl.lookup("code").unwrap();
-            assert!((cb.scale() - 0.95).abs() < 1e-6);
-            assert!((inline.scale() - 0.94).abs() < 1e-6);
-            assert!(
-                inline.background_rgba().is_none(),
-                "inline code uses compact Cairo pill instead of full line-height background_rgba"
-            );
-            assert!(!cb.property::<bool>("left-margin-set"));
-            assert!(!cb.property::<bool>("right-margin-set"));
-            assert!(!inline.property::<bool>("left-margin-set"));
-            assert!(!inline.property::<bool>("right-margin-set"));
-        }
+            for is_dark in [false, true] {
+                let edit_tbl = create_tag_table_for_mode(is_dark, false);
+                let cb = edit_tbl.lookup("codeblock").unwrap();
+                let inline = edit_tbl.lookup("code").unwrap();
+                assert!((cb.scale() - 0.95).abs() < 1e-6);
+                assert!((inline.scale() - 0.94).abs() < 1e-6);
+                assert!(
+                    inline.background_rgba().is_none(),
+                    "inline code uses compact Cairo pill instead of full line-height background_rgba"
+                );
+                assert!(!cb.property::<bool>("left-margin-set"));
+                assert!(!cb.property::<bool>("right-margin-set"));
+                assert!(!inline.property::<bool>("left-margin-set"));
+                assert!(!inline.property::<bool>("right-margin-set"));
+            }
+        });
     }
 }

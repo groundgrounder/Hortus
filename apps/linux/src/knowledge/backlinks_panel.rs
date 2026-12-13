@@ -259,38 +259,42 @@ mod tests {
 
     #[test]
     fn backlinks_panel_drops_without_reference_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let panel = BacklinksPanel::new();
-        let weak = Rc::downgrade(&panel.inner);
-        assert_eq!(weak.strong_count(), 1);
-        drop(panel);
-        assert_eq!(weak.strong_count(), 0);
+        crate::platform::style::run_on_gtk_test_thread(
+            "backlinks_panel_drops_without_reference_cycle",
+            || {
+                let panel = BacklinksPanel::new();
+                let weak = Rc::downgrade(&panel.inner);
+                assert_eq!(weak.strong_count(), 1);
+                drop(panel);
+                assert_eq!(weak.strong_count(), 0);
+            },
+        );
     }
 
     #[test]
     fn same_path_refresh_keeps_existing_rows_until_async_result_arrives() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let panel = BacklinksPanel::new();
-        panel.inner.state.borrow_mut().path = Some("a.md".into());
-        panel.inner.list.append(&gtk4::Label::new(Some("existing")));
-        assert!(panel.inner.list.first_child().is_some());
+        crate::platform::style::run_on_gtk_test_thread(
+            "same_path_refresh_keeps_existing_rows_until_async_result_arrives",
+            || {
+                let panel = BacklinksPanel::new();
+                panel.inner.state.borrow_mut().path = Some("a.md".into());
+                panel.inner.list.append(&gtk4::Label::new(Some("existing")));
+                assert!(panel.inner.list.first_child().is_some());
 
-        // 同一路径触发刷新时（无 handle 提前返回前）不应预先清空列表
-        panel.update(Some("a.md".into()), true);
-        assert!(
-            panel.inner.list.first_child().is_some(),
-            "same-path refresh must not clear list synchronously"
-        );
+                // 同一路径触发刷新时（无 handle 提前返回前）不应预先清空列表
+                panel.update(Some("a.md".into()), true);
+                assert!(
+                    panel.inner.list.first_child().is_some(),
+                    "same-path refresh must not clear list synchronously"
+                );
 
-        // 切换到其他路径时才立即清空旧列表
-        panel.update(Some("b.md".into()), true);
-        assert!(
-            panel.inner.list.first_child().is_none(),
-            "path switch should clear stale rows"
+                // 切换到其他路径时才立即清空旧列表
+                panel.update(Some("b.md".into()), true);
+                assert!(
+                    panel.inner.list.first_child().is_none(),
+                    "path switch should clear stale rows"
+                );
+            },
         );
     }
 }

@@ -1002,158 +1002,162 @@ mod tests {
 
     #[test]
     fn find_bar_drops_without_reference_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let find = FindBar::new();
-        let weak = Rc::downgrade(&find.inner);
-        assert_eq!(weak.strong_count(), 1);
-        find.teardown();
-        drop(find);
-        assert_eq!(weak.strong_count(), 0);
+        crate::platform::style::run_on_gtk_test_thread(
+            "find_bar_drops_without_reference_cycle",
+            || {
+                let find = FindBar::new();
+                let weak = Rc::downgrade(&find.inner);
+                assert_eq!(weak.strong_count(), 1);
+                find.teardown();
+                drop(find);
+                assert_eq!(weak.strong_count(), 0);
+            },
+        );
     }
 
     #[test]
     fn f14_edit_does_not_steal_scroll_rebind_clears_tags_and_replace_all_uncapped() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let table = crate::platform::style::create_edit_tag_table();
-        let buffer = gtk4::TextBuffer::new(Some(&table));
-        buffer.set_enable_undo(true);
-        let mut lines = String::from("NEEDLE at line 0\n");
-        for i in 1..140 {
-            lines.push_str(&format!("filler line {i:03} content here\n"));
-        }
-        buffer.set_text(&lines);
-        let view = gtk4::TextView::with_buffer(&buffer);
-        view.set_editable(true);
-        let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
-        let find = FindBar::new();
-        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        root_box.append(find.root());
-        root_box.append(&scrolled);
-        scrolled.set_vexpand(true);
-        let win = gtk4::Window::builder()
-            .default_width(520)
-            .default_height(220)
-            .child(&root_box)
-            .build();
-        win.present();
-
-        let ctx = glib::MainContext::default();
-        let ready = std::time::Instant::now() + Duration::from_millis(500);
-        while std::time::Instant::now() < ready {
-            ctx.iteration(false);
-            if scrolled.vadjustment().upper() > scrolled.vadjustment().page_size() + 200.0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        // 1. 打开查找定位第 1 行后手动滚到底部编辑：90ms 重算绝不把视口拉回顶部
-        find.bind(&view, &buffer, true);
-        find.open(true);
-        find.set_query("NEEDLE");
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        let adj = scrolled.vadjustment();
-        let bottom = (adj.upper() - adj.page_size()).max(0.0);
-        adj.set_value(bottom);
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        let scroll_at_bottom = adj.value();
-        assert!(scroll_at_bottom > 100.0, "should be scrolled near bottom");
-
-        // 在文末新增同 query 匹配，等待 90ms 重算完成
-        let mut end = buffer.end_iter();
-        buffer.insert(&mut end, "bottom edit NEEDLE\n");
-        let wait_recompute = std::time::Instant::now() + Duration::from_millis(200);
-        while std::time::Instant::now() < wait_recompute {
-            ctx.iteration(false);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            adj.value() >= scroll_at_bottom - 40.0,
-            "background recompute on edit must not jump viewport back to top match (before={scroll_at_bottom}, after={})",
-            adj.value()
-        );
-        assert_eq!(find.inner.state.borrow().matches.len(), 2);
-
-        // 2. 90ms 重算前文末追加的新匹配，立即 replace_all 也必须全量替换不漏项
-        let mut end = buffer.end_iter();
-        buffer.insert(&mut end, "tail NEEDLE immediate");
-        find.set_replacement("DONE");
-        find.replace_all();
-        let after_immediate = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        assert!(!after_immediate.contains("NEEDLE"));
-        assert_eq!(after_immediate.matches("DONE").count(), 3);
-
-        // 3. 超过 MAX_HIGHLIGHTS（4000）的匹配量：replace_all 仍全量替换且支持一步撤销
-        let total = MAX_HIGHLIGHTS + 25;
-        let mut many = String::with_capacity(total * 5);
-        for i in 0..total {
-            many.push_str("tok");
-            many.push(if i % 10 == 9 { '\n' } else { ' ' });
-        }
-        buffer.set_text(&many);
-        find.set_query("tok");
-        find.set_replacement("ok");
-        find.replace_all();
-        let after_many = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        assert_eq!(after_many.matches("tok").count(), 0);
-        assert_eq!(after_many.matches("ok").count(), total);
-        buffer.undo();
-        let after_undo = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        assert_eq!(after_undo.matches("tok").count(), total);
-
-        // 4. 只读视图禁止替换
-        view.set_editable(false);
-        find.set_query("tok");
-        find.set_replacement("BLOCKED");
-        find.replace_current();
-        find.replace_all();
-        let after_ro = buffer
-            .text(&buffer.start_iter(), &buffer.end_iter(), true)
-            .to_string();
-        assert_eq!(after_ro.matches("BLOCKED").count(), 0);
-        assert_eq!(after_ro.matches("tok").count(), total);
-
-        // 5. 重绑或解绑必须清理旧缓冲区全部查找标签
-        let find_match_tag = table.lookup("find_match").unwrap();
-        let find_cur_tag = table.lookup("find_current").unwrap();
-        let has_any_find_tag = |buf: &gtk4::TextBuffer| {
-            let mut it = buf.start_iter();
-            loop {
-                if it.has_tag(&find_match_tag) || it.has_tag(&find_cur_tag) {
-                    return true;
+        crate::platform::style::run_on_gtk_test_thread(
+            "f14_edit_does_not_steal_scroll_rebind_clears_tags_and_replace_all_uncapped",
+            || {
+                let table = crate::platform::style::create_edit_tag_table();
+                let buffer = gtk4::TextBuffer::new(Some(&table));
+                buffer.set_enable_undo(true);
+                let mut lines = String::from("NEEDLE at line 0\n");
+                for i in 1..140 {
+                    lines.push_str(&format!("filler line {i:03} content here\n"));
                 }
-                if !it.forward_to_tag_toggle(None::<&gtk4::TextTag>) {
-                    return false;
-                }
-            }
-        };
-        assert!(has_any_find_tag(&buffer));
-        find.unbind_and_clear();
-        assert!(
-            !has_any_find_tag(&buffer),
-            "unbind_and_clear must remove old find tags"
-        );
-        assert!(!find.has_targets());
+                buffer.set_text(&lines);
+                let view = gtk4::TextView::with_buffer(&buffer);
+                view.set_editable(true);
+                let scrolled = gtk4::ScrolledWindow::builder().child(&view).build();
+                let find = FindBar::new();
+                let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                root_box.append(find.root());
+                root_box.append(&scrolled);
+                scrolled.set_vexpand(true);
+                let win = gtk4::Window::builder()
+                    .default_width(520)
+                    .default_height(220)
+                    .child(&root_box)
+                    .build();
+                win.present();
 
-        find.teardown();
-        win.close();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
+                let ctx = glib::MainContext::default();
+                let ready = std::time::Instant::now() + Duration::from_millis(500);
+                while std::time::Instant::now() < ready {
+                    ctx.iteration(false);
+                    if scrolled.vadjustment().upper() > scrolled.vadjustment().page_size() + 200.0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+
+                // 1. 打开查找定位第 1 行后手动滚到底部编辑：90ms 重算绝不把视口拉回顶部
+                find.bind(&view, &buffer, true);
+                find.open(true);
+                find.set_query("NEEDLE");
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                let adj = scrolled.vadjustment();
+                let bottom = (adj.upper() - adj.page_size()).max(0.0);
+                adj.set_value(bottom);
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                let scroll_at_bottom = adj.value();
+                assert!(scroll_at_bottom > 100.0, "should be scrolled near bottom");
+
+                // 在文末新增同 query 匹配，等待 90ms 重算完成
+                let mut end = buffer.end_iter();
+                buffer.insert(&mut end, "bottom edit NEEDLE\n");
+                let wait_recompute = std::time::Instant::now() + Duration::from_millis(200);
+                while std::time::Instant::now() < wait_recompute {
+                    ctx.iteration(false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    adj.value() >= scroll_at_bottom - 40.0,
+                    "background recompute on edit must not jump viewport back to top match (before={scroll_at_bottom}, after={})",
+                    adj.value()
+                );
+                assert_eq!(find.inner.state.borrow().matches.len(), 2);
+
+                // 2. 90ms 重算前文末追加的新匹配，立即 replace_all 也必须全量替换不漏项
+                let mut end = buffer.end_iter();
+                buffer.insert(&mut end, "tail NEEDLE immediate");
+                find.set_replacement("DONE");
+                find.replace_all();
+                let after_immediate = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert!(!after_immediate.contains("NEEDLE"));
+                assert_eq!(after_immediate.matches("DONE").count(), 3);
+
+                // 3. 超过 MAX_HIGHLIGHTS（4000）的匹配量：replace_all 仍全量替换且支持一步撤销
+                let total = MAX_HIGHLIGHTS + 25;
+                let mut many = String::with_capacity(total * 5);
+                for i in 0..total {
+                    many.push_str("tok");
+                    many.push(if i % 10 == 9 { '\n' } else { ' ' });
+                }
+                buffer.set_text(&many);
+                find.set_query("tok");
+                find.set_replacement("ok");
+                find.replace_all();
+                let after_many = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert_eq!(after_many.matches("tok").count(), 0);
+                assert_eq!(after_many.matches("ok").count(), total);
+                buffer.undo();
+                let after_undo = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert_eq!(after_undo.matches("tok").count(), total);
+
+                // 4. 只读视图禁止替换
+                view.set_editable(false);
+                find.set_query("tok");
+                find.set_replacement("BLOCKED");
+                find.replace_current();
+                find.replace_all();
+                let after_ro = buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), true)
+                    .to_string();
+                assert_eq!(after_ro.matches("BLOCKED").count(), 0);
+                assert_eq!(after_ro.matches("tok").count(), total);
+
+                // 5. 重绑或解绑必须清理旧缓冲区全部查找标签
+                let find_match_tag = table.lookup("find_match").unwrap();
+                let find_cur_tag = table.lookup("find_current").unwrap();
+                let has_any_find_tag = |buf: &gtk4::TextBuffer| {
+                    let mut it = buf.start_iter();
+                    loop {
+                        if it.has_tag(&find_match_tag) || it.has_tag(&find_cur_tag) {
+                            return true;
+                        }
+                        if !it.forward_to_tag_toggle(None::<&gtk4::TextTag>) {
+                            return false;
+                        }
+                    }
+                };
+                assert!(has_any_find_tag(&buffer));
+                find.unbind_and_clear();
+                assert!(
+                    !has_any_find_tag(&buffer),
+                    "unbind_and_clear must remove old find tags"
+                );
+                assert!(!find.has_targets());
+
+                find.teardown();
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            },
+        );
     }
 
     #[test]

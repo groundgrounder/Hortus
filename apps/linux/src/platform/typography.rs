@@ -206,12 +206,22 @@ pub fn sync_first_line_no_top_pad(buffer: &gtk4::TextBuffer) {
         let buf_end = buffer.end_iter();
         buffer.remove_tag(&tag, &line0_end, &buf_end);
     }
-    if line0_end.offset() > start.offset() {
-        buffer.apply_tag(&tag, &start, &line0_end);
+    let apply_end = if line0_end.offset() > start.offset() {
+        Some(line0_end)
     } else if !line0_end.is_end() {
         let mut next = start;
         let _ = next.forward_char();
-        buffer.apply_tag(&tag, &start, &next);
+        Some(next)
+    } else {
+        None
+    };
+    if let Some(end_it) = apply_end {
+        let mut check = start;
+        let already_covered = check.has_tag(&tag)
+            && (!check.forward_to_tag_toggle(Some(&tag)) || check.offset() >= end_it.offset());
+        if !already_covered {
+            buffer.apply_tag(&tag, &start, &end_it);
+        }
     }
 }
 

@@ -536,85 +536,104 @@ mod tests {
 
     #[test]
     fn sidebar_resize_handles_apply_drag_reset_and_preserve_zero_cycle() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            eprintln!("skipping sidebar resize GTK test: GTK 初始化失败或非主线程");
-            return;
-        }
-        let app = adw::Application::builder()
-            .application_id("org.hortus.test.SidebarResize")
-            .flags(gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        let weak_slot: Rc<RefCell<Option<std::rc::Weak<WindowInner>>>> =
-            Rc::new(RefCell::new(None));
-        let metrics_ok = Rc::new(Cell::new(false));
-        let weak_act = Rc::clone(&weak_slot);
-        let ok_act = Rc::clone(&metrics_ok);
-        app.connect_activate(move |app| {
-            let win = crate::window::HortusWindow::new(
-                app,
-                CliOptions {
-                    width: Some(1280),
-                    height: Some(800),
-                    ..Default::default()
-                },
-            );
-            *weak_act.borrow_mut() = Some(win.downgrade());
-            let inner = Rc::clone(&win.inner);
-            drop(win);
-            inner.window.present();
+        crate::platform::style::run_on_gtk_test_thread(
+            "sidebar_resize_handles_apply_drag_reset_and_preserve_zero_cycle",
+            || {
+                let app = adw::Application::builder()
+                    .application_id("org.hortus.test.SidebarResize")
+                    .flags(gio::ApplicationFlags::NON_UNIQUE)
+                    .build();
+                let weak_slot: Rc<RefCell<Option<std::rc::Weak<WindowInner>>>> =
+                    Rc::new(RefCell::new(None));
+                let metrics_ok = Rc::new(Cell::new(false));
+                let weak_act = Rc::clone(&weak_slot);
+                let ok_act = Rc::clone(&metrics_ok);
+                app.connect_activate(move |app| {
+                    let win = crate::window::HortusWindow::new(
+                        app,
+                        CliOptions {
+                            width: Some(1280),
+                            height: Some(800),
+                            ..Default::default()
+                        },
+                    );
+                    *weak_act.borrow_mut() = Some(win.downgrade());
+                    let inner = Rc::clone(&win.inner);
+                    drop(win);
+                    inner.window.present();
 
-            assert!((inner.left_split.min_sidebar_width() - 180.0).abs() < 0.01);
-            assert!((inner.left_split.max_sidebar_width() - 480.0).abs() < 0.01);
-            assert!((inner.right_split.min_sidebar_width() - 180.0).abs() < 0.01);
-            assert!((inner.right_split.max_sidebar_width() - 480.0).abs() < 0.01);
-            assert_eq!(inner.left_resize_handle.halign(), gtk4::Align::End);
-            assert_eq!(inner.right_resize_handle.halign(), gtk4::Align::Start);
-            assert_eq!(inner.left_resize_handle.width_request(), 6);
-            assert_eq!(inner.right_resize_handle.width_request(), 6);
-            assert!(inner.left_resize_handle.cursor().is_some());
-            assert!(inner.right_resize_handle.cursor().is_some());
+                    assert!((inner.left_split.min_sidebar_width() - 180.0).abs() < 0.01);
+                    assert!((inner.left_split.max_sidebar_width() - 480.0).abs() < 0.01);
+                    assert!((inner.right_split.min_sidebar_width() - 180.0).abs() < 0.01);
+                    assert!((inner.right_split.max_sidebar_width() - 480.0).abs() < 0.01);
+                    assert_eq!(inner.left_resize_handle.halign(), gtk4::Align::End);
+                    assert_eq!(inner.right_resize_handle.halign(), gtk4::Align::Start);
+                    assert_eq!(inner.left_resize_handle.width_request(), 6);
+                    assert_eq!(inner.right_resize_handle.width_request(), 6);
+                    assert!(inner.left_resize_handle.cursor().is_some());
+                    assert!(inner.right_resize_handle.cursor().is_some());
 
-            let inner_step = Rc::clone(&inner);
-            let ok_step = Rc::clone(&ok_act);
-            let app_done = app.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
-                inner_step.apply_sidebar_widths(260.0, 220.0);
-                glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
-                    let left_before = inner_step.current_sidebar_width(PanelRegion::Left);
-                    let right_before = inner_step.current_sidebar_width(PanelRegion::Right);
-                    let dragged_left =
-                        inner_step.simulate_sidebar_drag_window_delta(PanelRegion::Left, 120.0);
+                    let inner_step = Rc::clone(&inner);
+                    let ok_step = Rc::clone(&ok_act);
+                    let app_done = app.clone();
                     glib::timeout_add_local_once(
                         std::time::Duration::from_millis(120),
                         move || {
-                            let left_after = inner_step.current_sidebar_width(PanelRegion::Left);
-                            let right_after = inner_step.current_sidebar_width(PanelRegion::Right);
-                            inner_step.reset_sidebar_width(PanelRegion::Left);
-                            let reset_left = inner_step.state.borrow().left_sidebar_width;
-                            let pass = dragged_left
-                                && (left_before - 260.0).abs() <= 4.0
-                                && (right_before - 220.0).abs() <= 4.0
-                                && (left_after - 380.0).abs() <= 4.0
-                                && (right_after - right_before).abs() <= 4.0
-                                && (reset_left - DEFAULT_SIDEBAR_WIDTH).abs() <= 0.1;
-                            ok_step.set(pass);
-                            inner_step.window.close();
-                            glib::idle_add_local_once(move || app_done.quit());
+                            inner_step.apply_sidebar_widths(260.0, 220.0);
+                            glib::timeout_add_local_once(
+                                std::time::Duration::from_millis(120),
+                                move || {
+                                    let left_before =
+                                        inner_step.current_sidebar_width(PanelRegion::Left);
+                                    let right_before =
+                                        inner_step.current_sidebar_width(PanelRegion::Right);
+                                    let dragged_left = inner_step
+                                        .simulate_sidebar_drag_window_delta(
+                                            PanelRegion::Left,
+                                            120.0,
+                                        );
+                                    glib::timeout_add_local_once(
+                                        std::time::Duration::from_millis(120),
+                                        move || {
+                                            let left_after =
+                                                inner_step.current_sidebar_width(PanelRegion::Left);
+                                            let right_after = inner_step
+                                                .current_sidebar_width(PanelRegion::Right);
+                                            inner_step.reset_sidebar_width(PanelRegion::Left);
+                                            let reset_left =
+                                                inner_step.state.borrow().left_sidebar_width;
+                                            let pass = dragged_left
+                                                && (left_before - 260.0).abs() <= 4.0
+                                                && (right_before - 220.0).abs() <= 4.0
+                                                && (left_after - 380.0).abs() <= 4.0
+                                                && (right_after - right_before).abs() <= 4.0
+                                                && (reset_left - DEFAULT_SIDEBAR_WIDTH).abs()
+                                                    <= 0.1;
+                                            ok_step.set(pass);
+                                            inner_step.window.close();
+                                            glib::idle_add_local_once(move || app_done.quit());
+                                        },
+                                    );
+                                },
+                            );
+                        },
+                    );
+                    let app_to = app.clone();
+                    glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(4000),
+                        move || {
+                            app_to.quit();
                         },
                     );
                 });
-            });
-            let app_to = app.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(4000), move || {
-                app_to.quit();
-            });
-        });
-        app.run_with_args(&Vec::<String>::new());
-        assert!(
-            metrics_ok.get(),
-            "sidebar resize GTK integration check failed"
+                app.run_with_args(&Vec::<String>::new());
+                assert!(
+                    metrics_ok.get(),
+                    "sidebar resize GTK integration check failed"
+                );
+                let weak = weak_slot.borrow().as_ref().expect("window").clone();
+                assert_eq!(weak.strong_count(), 0);
+            },
         );
-        let weak = weak_slot.borrow().as_ref().expect("window").clone();
-        assert_eq!(weak.strong_count(), 0);
     }
 }

@@ -703,61 +703,64 @@ mod tests {
 
     #[test]
     fn code_block_card_supports_theme_refresh_scroll_passthrough_and_zero_cycles() {
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let code = "def next_step(question: str) -> str:\n    return f\"Try {question}\"  # comment with very long tail to verify WrapMode::None horizontal scrolling behavior\n";
-        let card = build_code_block_card(code, Some("python".into()), 10, 120, Rc::new(|_, _| {}));
-        assert_eq!(card.language(), Some("python"));
-        assert_eq!(card.code_text(), code);
-        assert_eq!(card.text_view().wrap_mode(), gtk4::WrapMode::None);
-        assert!(!card.text_view().is_editable());
-        assert_eq!(
-            card.hscroll().hscrollbar_policy(),
-            gtk4::PolicyType::Automatic
-        );
-        assert_eq!(card.hscroll().vscrollbar_policy(), gtk4::PolicyType::Never);
+        crate::platform::style::run_on_gtk_test_thread(
+            "code_block_card_supports_theme_refresh_scroll_passthrough_and_zero_cycles",
+            || {
+                let code = "def next_step(question: str) -> str:\n    return f\"Try {question}\"  # comment with very long tail to verify WrapMode::None horizontal scrolling behavior\n";
+                let card =
+                    build_code_block_card(code, Some("python".into()), 10, 120, Rc::new(|_, _| {}));
+                assert_eq!(card.language(), Some("python"));
+                assert_eq!(card.code_text(), code);
+                assert_eq!(card.text_view().wrap_mode(), gtk4::WrapMode::None);
+                assert!(!card.text_view().is_editable());
+                assert_eq!(
+                    card.hscroll().hscrollbar_policy(),
+                    gtk4::PolicyType::Automatic
+                );
+                assert_eq!(card.hscroll().vscrollbar_policy(), gtk4::PolicyType::Never);
 
-        let table = card.buffer().tag_table();
-        let kw_tag = table.lookup("syn_keyword").expect("syn_keyword missing");
-        assert!(card.buffer().start_iter().has_tag(&kw_tag));
-        assert!(table.lookup("find_match").is_some());
-        assert!(table.lookup("find_current").is_some());
+                let table = card.buffer().tag_table();
+                let kw_tag = table.lookup("syn_keyword").expect("syn_keyword missing");
+                assert!(card.buffer().start_iter().has_tag(&kw_tag));
+                assert!(table.lookup("find_match").is_some());
+                assert!(table.lookup("find_current").is_some());
 
-        // 切换暗色/亮色主题同步刷新语法色
-        card.apply_theme(ThemeContext {
-            is_dark: false,
-            high_contrast: false,
-            accent: DEFAULT_ACCENT_RGBA,
-        });
-        let light_kw = kw_tag.foreground_rgba().unwrap();
-        card.apply_theme(ThemeContext {
-            is_dark: true,
-            high_contrast: false,
-            accent: DEFAULT_ACCENT_RGBA,
-        });
-        let dark_kw = kw_tag.foreground_rgba().unwrap();
-        assert_ne!(light_kw, dark_kw);
+                // 切换暗色/亮色主题同步刷新语法色
+                card.apply_theme(ThemeContext {
+                    is_dark: false,
+                    high_contrast: false,
+                    accent: DEFAULT_ACCENT_RGBA,
+                });
+                let light_kw = kw_tag.foreground_rgba().unwrap();
+                card.apply_theme(ThemeContext {
+                    is_dark: true,
+                    high_contrast: false,
+                    accent: DEFAULT_ACCENT_RGBA,
+                });
+                let dark_kw = kw_tag.foreground_rgba().unwrap();
+                assert_ne!(light_kw, dark_kw);
 
-        // 无语言标注的代码块卡片也能干净销毁、零循环引用
-        let plain_card = build_code_block_card("echo hi", None, 0, 7, Rc::new(|_, _| {}));
-        assert_eq!(plain_card.language(), None);
+                // 无语言标注的代码块卡片也能干净销毁、零循环引用
+                let plain_card = build_code_block_card("echo hi", None, 0, 7, Rc::new(|_, _| {}));
+                assert_eq!(plain_card.language(), None);
 
-        let root_weak = card.widget().downgrade();
-        let plain_weak = plain_card.widget().downgrade();
-        drop(card);
-        drop(plain_card);
-        let ctx = glib::MainContext::default();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        assert!(
-            root_weak.upgrade().is_none(),
-            "CodeBlockCard leaked reference cycle"
-        );
-        assert!(
-            plain_weak.upgrade().is_none(),
-            "Unlabeled CodeBlockCard leaked reference cycle"
+                let root_weak = card.widget().downgrade();
+                let plain_weak = plain_card.widget().downgrade();
+                drop(card);
+                drop(plain_card);
+                let ctx = glib::MainContext::default();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                assert!(
+                    root_weak.upgrade().is_none(),
+                    "CodeBlockCard leaked reference cycle"
+                );
+                assert!(
+                    plain_weak.upgrade().is_none(),
+                    "Unlabeled CodeBlockCard leaked reference cycle"
+                );
+            },
         );
     }
 

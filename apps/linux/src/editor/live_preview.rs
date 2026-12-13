@@ -3922,73 +3922,11 @@ pub(crate) mod tests {
     use crate::core::{Utf16Mapper, task_checkbox_char_toggle_at};
     use crate::editor::{FindBar, LinkCompletion};
     use crate::platform::HortusEditHost;
+    pub(crate) use crate::platform::style::run_on_gtk_test_thread;
     use crate::platform::style::{
         apply_source_styles_diff_timed, create_edit_tag_table, create_tag_table_for_mode,
-        ensure_gtk_test_thread,
     };
-    use std::sync::{OnceLock, mpsc};
     use std::time::{Duration, Instant};
-
-    type GtkTestJob = (
-        Box<dyn FnOnce() + Send + 'static>,
-        mpsc::SyncSender<std::thread::Result<()>>,
-    );
-
-    /// 将同一测试进程内全部 Live Preview GTK 单测串行派发至同一个常驻 GTK 主线程，
-    /// 避免 `libtest` 为每个 `#[test]` 新建工作线程导致 `ensure_gtk_test_thread()` 跳过后续用例。
-    pub(crate) fn run_on_gtk_test_thread(name: &'static str, f: impl FnOnce() + Send + 'static) {
-        if !crate::platform::style::ensure_virtual_screen_for_gtk_tests() {
-            eprintln!("skipping {name}: headless environment without DISPLAY/WAYLAND_DISPLAY");
-            return;
-        }
-        static WORKER: OnceLock<Option<mpsc::Sender<GtkTestJob>>> = OnceLock::new();
-        if WORKER.get().is_none() && gtk4::is_initialized_main_thread() {
-            f();
-            eprintln!("PASS [non-skipped]: {name}");
-            return;
-        }
-        if WORKER.get().is_none() && gtk4::is_initialized() && !gtk4::is_initialized_main_thread() {
-            // 若同进程内更早的非 Live Preview 测试已在一次性 libtest 线程初始化过 GTK，避免跨线程崩溃。
-            if !ensure_gtk_test_thread() {
-                eprintln!("skipping {name}: GTK already bound to another libtest thread");
-                return;
-            }
-        }
-        let tx_opt = WORKER.get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<GtkTestJob>();
-            let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
-            std::thread::Builder::new()
-                .name("hortus-live-preview-gtk-test".into())
-                .spawn(move || {
-                    let ok = ensure_gtk_test_thread();
-                    let _ = ready_tx.send(ok);
-                    if !ok {
-                        return;
-                    }
-                    while let Ok((job, done_tx)) = rx.recv() {
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-                        let _ = done_tx.send(res);
-                    }
-                })
-                .ok()?;
-            if ready_rx.recv().ok() == Some(true) {
-                Some(tx)
-            } else {
-                None
-            }
-        });
-        let Some(tx) = tx_opt else {
-            eprintln!("skipping {name}: GTK worker failed to initialize");
-            return;
-        };
-        let (done_tx, done_rx) = mpsc::sync_channel(1);
-        tx.send((Box::new(f), done_tx))
-            .expect("GTK test worker channel closed");
-        match done_rx.recv().expect("GTK test worker dropped") {
-            Ok(()) => eprintln!("PASS [non-skipped]: {name}"),
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
-    }
 
     /// 使用真实 Rust 内核 `DocumentSession::source_styles` 计算整篇文档的字符级 runs。
     fn kernel_runs_for_markdown(filename: &str, content: &str) -> Vec<(usize, usize, u32)> {
@@ -4601,8 +4539,12 @@ pub(crate) mod tests {
                     "active line must not fold while preedit_active == true"
                 );
 
-                // preedit 结束后恢复正常按行折叠
+                // preedit 结束后经主循环空闲同步恢复正常按行折叠（对齐 F-IME1 异步防重入）
                 ctrl.set_preedit_active(false);
+                let ctx = glib::MainContext::default();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
                 let (_, vis_l1_after, _) = line_visible_and_masked_text(&buffer, 1);
                 assert_eq!(vis_l1_after, "粗体行");
                 ctrl.teardown();
@@ -4914,11 +4856,12 @@ pub(crate) mod tests {
                     let b = full_now.find(needle).unwrap();
                     let content_off = full_now[..b].chars().count() as i32;
                     let content_it = buffer.iter_at_offset(content_off);
-                    let content_rect = view.iter_location(&content_it);
+                    // 使用 cursor_locations 免疫 GTK4 4.22 行首 invisible(true) 字符导致的 iter_location 横向漂移
+                    let (content_rect, _) = view.cursor_locations(Some(&content_it));
                     let mut scan = content_it;
                     let mut wrapped_x = None;
                     while !scan.ends_line() && scan.forward_char() {
-                        let r = view.iter_location(&scan);
+                        let (r, _) = view.cursor_locations(Some(&scan));
                         if r.y() > content_rect.y() + 4 {
                             wrapped_x = Some(r.x());
                             break;

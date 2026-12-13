@@ -553,168 +553,174 @@ mod tests {
             true
         ));
 
-        if !crate::platform::style::ensure_gtk_test_thread() {
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let vault = tmp.path().join("vault");
-        std::fs::create_dir_all(&vault).unwrap();
-        std::fs::write(vault.join("edit.md"), "- item").unwrap();
+        crate::platform::style::run_on_gtk_test_thread(
+            "f15_and_f16_native_return_single_undo_plain_lf_and_crlf_paste_gtk",
+            || {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("edit.md"), "- item").unwrap();
 
-        let core = hortus_ffi::WorkspaceCore::in_directories(
-            tmp.path().join("cfg").to_string_lossy().into_owned(),
-            tmp.path().join("cache").to_string_lossy().into_owned(),
-        )
-        .unwrap();
-        let root = vault.to_string_lossy().into_owned();
-        let session = core.open_document(root.clone(), "edit.md".into()).unwrap();
+                let core = hortus_ffi::WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let root = vault.to_string_lossy().into_owned();
+                let session = core.open_document(root.clone(), "edit.md".into()).unwrap();
 
-        let buffer = gtk4::TextBuffer::new(None);
-        buffer.set_enable_undo(true);
-        let view = gtk4::TextView::with_buffer(&buffer);
-        view.set_editable(true);
-        let child_view = gtk4::TextView::new();
-        let container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        container.append(&view);
-        container.append(&child_view);
-        let win = gtk4::Window::builder()
-            .default_width(320)
-            .default_height(200)
-            .child(&container)
-            .build();
-        win.present();
-        let ctx = glib::MainContext::default();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
+                let buffer = gtk4::TextBuffer::new(None);
+                buffer.set_enable_undo(true);
+                let view = gtk4::TextView::with_buffer(&buffer);
+                view.set_editable(true);
+                let child_view = gtk4::TextView::new();
+                let container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                container.append(&view);
+                container.append(&child_view);
+                let win = gtk4::Window::builder()
+                    .default_width(320)
+                    .default_height(200)
+                    .child(&container)
+                    .build();
+                win.present();
+                let ctx = glib::MainContext::default();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
 
-        let edit_state = Rc::new(RefCell::new(EditState::new("edit.md")));
-        {
-            let mut edit = edit_state.borrow_mut();
-            edit.session_bound = true;
-            edit.suppress = true;
-            edit.text = "- item".into();
-        }
-        buffer.set_text("- item");
-        edit_state.borrow_mut().suppress = false;
+                let edit_state = Rc::new(RefCell::new(EditState::new("edit.md")));
+                {
+                    let mut edit = edit_state.borrow_mut();
+                    edit.session_bound = true;
+                    edit.suppress = true;
+                    edit.text = "- item".into();
+                }
+                buffer.set_text("- item");
+                edit_state.borrow_mut().suppress = false;
 
-        let es_ins = Rc::clone(&edit_state);
-        let sess_ins = std::sync::Arc::clone(&session);
-        buffer.connect_insert_text(move |buf, loc, text| {
-            if text.is_empty() || es_ins.borrow().suppress {
-                return;
-            }
-            if text.contains('\r') {
-                let normalized = normalize_line_endings(text);
-                buf.stop_signal_emission_by_name("insert-text");
-                buf.insert(loc, &normalized);
-                return;
-            }
-            let _ =
-                commit_insert_to_session(&mut es_ins.borrow_mut(), &sess_ins, loc.offset(), text);
-        });
-        let es_del = Rc::clone(&edit_state);
-        let sess_del = std::sync::Arc::clone(&session);
-        buffer.connect_delete_range(move |_, s, e| {
-            let _ = commit_delete_to_session(
-                &mut es_del.borrow_mut(),
-                &sess_del,
-                s.offset(),
-                e.offset(),
-            );
-        });
+                let es_ins = Rc::clone(&edit_state);
+                let sess_ins = std::sync::Arc::clone(&session);
+                buffer.connect_insert_text(move |buf, loc, text| {
+                    if text.is_empty() || es_ins.borrow().suppress {
+                        return;
+                    }
+                    if text.contains('\r') {
+                        let normalized = normalize_line_endings(text);
+                        buf.stop_signal_emission_by_name("insert-text");
+                        buf.insert(loc, &normalized);
+                        return;
+                    }
+                    let _ = commit_insert_to_session(
+                        &mut es_ins.borrow_mut(),
+                        &sess_ins,
+                        loc.offset(),
+                        text,
+                    );
+                });
+                let es_del = Rc::clone(&edit_state);
+                let sess_del = std::sync::Arc::clone(&session);
+                buffer.connect_delete_range(move |_, s, e| {
+                    let _ = commit_delete_to_session(
+                        &mut es_del.borrow_mut(),
+                        &sess_del,
+                        s.offset(),
+                        e.offset(),
+                    );
+                });
 
-        // 1. 粘贴单 "\n" 绝不误触发列表续写
-        let mut end = buffer.end_iter();
-        buffer.place_cursor(&end);
-        buffer.begin_user_action();
-        buffer.insert(&mut end, "\n");
-        buffer.end_user_action();
-        assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
-            "- item\n"
+                // 1. 粘贴单 "\n" 绝不误触发列表续写
+                let mut end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                buffer.begin_user_action();
+                buffer.insert(&mut end, "\n");
+                buffer.end_user_action();
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    "- item\n"
+                );
+                // 撤销再重做还原 "\n" 也绝不触发续写
+                buffer.undo();
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    "- item"
+                );
+                buffer.redo();
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    "- item\n"
+                );
+                buffer.undo();
+
+                // 2. F04 防御：焦点不在外层 edit_view（如在子编辑器）时严禁截获回车改写外层列表
+                let end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                child_view.grab_focus();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                assert!(!view.has_focus());
+                assert!(
+                    !execute_native_list_return(&view, &buffer, &edit_state),
+                    "F04: execute_native_list_return must return false when outer view does not hold focus"
+                );
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    "- item"
+                );
+
+                // 2b. 聚焦外层 edit_view 时原生回车续写与换行处于同一撤销动作，单次 undo 无残留
+                view.grab_focus();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                assert!(view.has_focus());
+                let end = buffer.end_iter();
+                buffer.place_cursor(&end);
+                assert!(execute_native_list_return(&view, &buffer, &edit_state));
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    "- item\n- "
+                );
+                assert_eq!(session.snapshot().unwrap().text, "- item\n- ");
+                buffer.undo();
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    "- item"
+                );
+                assert_eq!(session.snapshot().unwrap().text, "- item");
+
+                // 3. F16：粘贴含 CRLF 与 emoji 文本，内存/缓冲/会话/落盘重开完全一致且无多余 \r
+                let mut end = buffer.end_iter();
+                buffer.begin_user_action();
+                buffer.insert(&mut end, "\r\nline2😀\r\nline3");
+                buffer.end_user_action();
+                let expected = "- item\nline2😀\nline3";
+                assert_eq!(
+                    buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
+                    expected
+                );
+                assert_eq!(edit_state.borrow().text, expected);
+                assert_eq!(session.snapshot().unwrap().text, expected);
+                assert!(!expected.contains('\r'));
+
+                // 后续在 emoji 后继续插入验证偏移完全对齐
+                let mut end = buffer.end_iter();
+                buffer.insert(&mut end, "!");
+                assert_eq!(session.snapshot().unwrap().text, format!("{expected}!"));
+
+                let save_temp = tmp.path().join("save-tmp");
+                std::fs::create_dir_all(&save_temp).unwrap();
+                let _ = session
+                    .save(save_temp.to_string_lossy().into_owned(), SaveChoice::Normal)
+                    .unwrap();
+                let reopened = core.open_document(root, "edit.md".into()).unwrap();
+                assert_eq!(reopened.snapshot().unwrap().text, format!("{expected}!"));
+                win.close();
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+            },
         );
-        // 撤销再重做还原 "\n" 也绝不触发续写
-        buffer.undo();
-        assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
-            "- item"
-        );
-        buffer.redo();
-        assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
-            "- item\n"
-        );
-        buffer.undo();
-
-        // 2. F04 防御：焦点不在外层 edit_view（如在子编辑器）时严禁截获回车改写外层列表
-        let end = buffer.end_iter();
-        buffer.place_cursor(&end);
-        child_view.grab_focus();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        assert!(!view.has_focus());
-        assert!(
-            !execute_native_list_return(&view, &buffer, &edit_state),
-            "F04: execute_native_list_return must return false when outer view does not hold focus"
-        );
-        assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
-            "- item"
-        );
-
-        // 2b. 聚焦外层 edit_view 时原生回车续写与换行处于同一撤销动作，单次 undo 无残留
-        view.grab_focus();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
-        assert!(view.has_focus());
-        let end = buffer.end_iter();
-        buffer.place_cursor(&end);
-        assert!(execute_native_list_return(&view, &buffer, &edit_state));
-        assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
-            "- item\n- "
-        );
-        assert_eq!(session.snapshot().unwrap().text, "- item\n- ");
-        buffer.undo();
-        assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
-            "- item"
-        );
-        assert_eq!(session.snapshot().unwrap().text, "- item");
-
-        // 3. F16：粘贴含 CRLF 与 emoji 文本，内存/缓冲/会话/落盘重开完全一致且无多余 \r
-        let mut end = buffer.end_iter();
-        buffer.begin_user_action();
-        buffer.insert(&mut end, "\r\nline2😀\r\nline3");
-        buffer.end_user_action();
-        let expected = "- item\nline2😀\nline3";
-        assert_eq!(
-            buffer.text(&buffer.start_iter(), &buffer.end_iter(), true),
-            expected
-        );
-        assert_eq!(edit_state.borrow().text, expected);
-        assert_eq!(session.snapshot().unwrap().text, expected);
-        assert!(!expected.contains('\r'));
-
-        // 后续在 emoji 后继续插入验证偏移完全对齐
-        let mut end = buffer.end_iter();
-        buffer.insert(&mut end, "!");
-        assert_eq!(session.snapshot().unwrap().text, format!("{expected}!"));
-
-        let save_temp = tmp.path().join("save-tmp");
-        std::fs::create_dir_all(&save_temp).unwrap();
-        let _ = session
-            .save(save_temp.to_string_lossy().into_owned(), SaveChoice::Normal)
-            .unwrap();
-        let reopened = core.open_document(root, "edit.md".into()).unwrap();
-        assert_eq!(reopened.snapshot().unwrap().text, format!("{expected}!"));
-        win.close();
-        while ctx.pending() {
-            ctx.iteration(false);
-        }
     }
 
     #[test]
