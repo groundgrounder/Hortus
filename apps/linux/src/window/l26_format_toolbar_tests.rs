@@ -7,8 +7,9 @@
 
 use crate::core::{FileKind, Utf16Mapper, file_kind_for_path};
 use crate::editor::format_toolbar::{
-    ALL_FORMAT_ACTIONS, ALL_TOP_LEVEL_CONTROLS, FORMAT_TOOLBAR_HEIGHT_PX, FormatToolbarControl,
-    FormatToolbarLayout, FormatToolbarPolicy, FormatToolbarState, HEADING_MENU_ACTIONS,
+    ALL_FORMAT_ACTIONS, ALL_TOP_LEVEL_CONTROLS, FORMAT_TOOLBAR_HEIGHT_PX, FormatToolbar,
+    FormatToolbarControl, FormatToolbarLayout, FormatToolbarPolicy, FormatToolbarState,
+    HEADING_MENU_ACTIONS,
 };
 use crate::editor::l19a_xtest_helper::GtkLogGuard;
 use crate::editor::live_preview::tests::run_on_gtk_test_thread;
@@ -16,6 +17,7 @@ use crate::window::HortusWindow;
 use crate::window::audit_l17b_lifecycle_tests::{TestWindowHarness, pump_ms, pump_until};
 use gtk4::prelude::*;
 use hortus_ffi::{MarkdownFormatAction, SaveChoice};
+use libadwaita as adw;
 
 pub(super) fn set_selection_chars(buf: &gtk4::TextBuffer, start: usize, end: usize) {
     let s = buf.iter_at_offset(start as i32);
@@ -43,6 +45,27 @@ pub(super) fn wait_toolbar_context(
             pred(&cur)
         }),
         "format toolbar context did not converge for {rel}"
+    );
+}
+
+/// 真实窗口缩放：按宿主实际分配宽逐步逼近目标，驱动 `size_allocate -> on_width_changed` 收敛。
+fn resize_toolbar_host_to(window: &adw::ApplicationWindow, tb: &FormatToolbar, target: i32) {
+    let mut win_w = window.width().max(720);
+    for _ in 0..6 {
+        let host_w = tb.host_allocated_width();
+        if host_w == target {
+            return;
+        }
+        win_w += target - host_w;
+        window.set_default_size(win_w, window.height());
+        if pump_until(800, || tb.host_allocated_width() == target) {
+            return;
+        }
+    }
+    panic!(
+        "format toolbar host did not converge to {target}px (window {}px, host {}px)",
+        window.width(),
+        tb.host_allocated_width()
     );
 }
 
@@ -212,6 +235,48 @@ fn l26_a1_visibility_policy_responsive_layout_and_real_window_geometry() {
                 assert!(!tb.current_partition().has_overflow());
                 assert!(!tb.is_more_button_visible());
                 assert!(tb.is_action_button_visible(MarkdownFormatAction::Table));
+
+                // 3b. 真实窗口缩放临界宽回归：宿主宽落在全显临界下方 1–15px 盲区时，
+                // 真实 size_allocate -> on_width_changed 必须及时收折，外盒实测零超宽裁切。
+                let full_w = FormatToolbarLayout::estimate_width(&ALL_TOP_LEVEL_CONTROLS, false);
+                let padding = FormatToolbar::horizontal_padding_px();
+                assert_eq!(full_w, 608, "full-fit estimated width drifted");
+                assert_eq!(padding, 16, "toolbar horizontal padding drifted");
+                for target in [full_w - 8, full_w - padding] {
+                    resize_toolbar_host_to(&h.win.inner.window, &tb, target);
+                    assert_eq!(tb.host_allocated_width(), target);
+                    assert!(
+                        tb.current_partition().has_overflow(),
+                        "host {target}px inside [{}, {}] blind spot must collapse into overflow",
+                        full_w - padding,
+                        full_w - 1
+                    );
+                    assert!(tb.is_more_button_visible());
+                    assert!(!tb.is_action_button_visible(MarkdownFormatAction::Diagram));
+                    assert!(
+                        tb.bar_box_min_width() <= target,
+                        "bar box measured {}px exceeds host {target}px",
+                        tb.bar_box_min_width()
+                    );
+                    assert!(
+                        tb.strip_allocated_width() + padding <= target,
+                        "strip {}px + padding {padding}px exceeds host {target}px",
+                        tb.strip_allocated_width()
+                    );
+                }
+
+                // 放宽回充裕宽度后恢复 5 组全显，且外盒与条带仍零超宽
+                resize_toolbar_host_to(&h.win.inner.window, &tb, 900);
+                assert!(!tb.current_partition().has_overflow());
+                assert!(!tb.is_more_button_visible());
+                assert!(tb.is_action_button_visible(MarkdownFormatAction::Diagram));
+                assert!(tb.bar_box_min_width() <= tb.host_allocated_width());
+                assert!(tb.strip_allocated_width() + padding <= tb.host_allocated_width());
+                assert_eq!(
+                    tb.bar_box_min_width(),
+                    tb.strip_min_width() + padding,
+                    "bar box measure must include the {padding}px horizontal padding"
+                );
 
                 // Mermaid 专注浮层开启时隐藏，关闭后恢复
                 h.win.inner.open_focus_mode("note.md", 1);

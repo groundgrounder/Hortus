@@ -6,9 +6,9 @@
 
 use super::model::{
     ALL_TOP_LEVEL_CONTROLS, FORMAT_TOOLBAR_BUTTON_SIZE_PX, FORMAT_TOOLBAR_HEIGHT_PX,
-    FORMAT_TOOLBAR_HORIZONTAL_PADDING_PX, FormatToolbarControl, FormatToolbarGroup,
-    FormatToolbarLayout, FormatToolbarPartition, FormatToolbarState, HEADING_MENU_ACTIONS,
-    action_label_key, action_tooltip_key, heading_action_badge,
+    FormatToolbarControl, FormatToolbarGroup, FormatToolbarLayout, FormatToolbarPartition,
+    FormatToolbarState, HEADING_MENU_ACTIONS, action_label_key, action_tooltip_key,
+    heading_action_badge,
 };
 use crate::i18n::{Key, tr};
 use crate::platform::format_icons::{
@@ -278,7 +278,7 @@ struct MenuRowEntry {
 
 struct FormatToolbarInner {
     host: FormatToolbarHost,
-    strip_box: gtk4::Box,
+    bar_box: gtk4::Box,
     heading_btn: gtk4::MenuButton,
     heading_label: gtk4::Label,
     heading_popover: gtk4::Popover,
@@ -542,13 +542,14 @@ impl FormatToolbar {
             let weak_w = weak.clone();
             host.connect_width_changed(Some(Rc::new(move |w| {
                 if let Some(inner) = weak_w.upgrade() {
+                    // `w` 为宿主外盒总分配宽，与 `sync_for_width` 走同一换算路径
                     Self::apply_width_inner(&inner, w);
                 }
             })));
 
             FormatToolbarInner {
                 host,
-                strip_box,
+                bar_box,
                 heading_btn,
                 heading_label,
                 heading_popover,
@@ -695,17 +696,19 @@ impl FormatToolbar {
         *inner.popover_restore_source.borrow_mut() = Some(src);
     }
 
-    fn apply_width_inner(inner: &Rc<FormatToolbarInner>, content_width: i32) {
-        let mut total_budget = content_width.saturating_add(FORMAT_TOOLBAR_HORIZONTAL_PADDING_PX);
+    /// 以宿主外盒总宽（含 `.hortus-format-toolbar` 左右内边距）为唯一换算口径收折分区：
+    /// 窗口真实缩放回调与 `sync_for_width` 共用此入口，临界宽下不再多算内边距而漏收折被硬裁切。
+    fn apply_width_inner(inner: &Rc<FormatToolbarInner>, host_width: i32) {
+        let mut total_budget = host_width;
         let mut chosen = FormatToolbarLayout::compute(total_budget);
         Self::apply_visibility_only(inner, &chosen);
-        // 极端系统字体缩放下按真实 GTK4 测宽逐档收折，确保条带绝不超出宿主内容宽
+        // 极端系统字体缩放下按含内边距的外盒真实 GTK4 测宽逐档收折，确保整条绝不超出宿主分配宽
         for _ in 0..ALL_TOP_LEVEL_CONTROLS.len() {
-            let (min_w, _, _, _) = inner.strip_box.measure(gtk4::Orientation::Horizontal, -1);
-            if min_w <= content_width || chosen.visible.is_empty() {
+            let (min_w, _, _, _) = inner.bar_box.measure(gtk4::Orientation::Horizontal, -1);
+            if min_w <= host_width || chosen.visible.is_empty() {
                 break;
             }
-            let step = (min_w - content_width).max(FORMAT_TOOLBAR_BUTTON_SIZE_PX);
+            let step = (min_w - host_width).max(FORMAT_TOOLBAR_BUTTON_SIZE_PX);
             total_budget = total_budget.saturating_sub(step);
             let narrower = FormatToolbarLayout::compute(total_budget);
             if narrower == chosen {
@@ -892,8 +895,7 @@ impl FormatToolbar {
 
     pub fn sync_for_width(&self, width: i32) {
         if width > 0 {
-            let content_w = width.saturating_sub(FORMAT_TOOLBAR_HORIZONTAL_PADDING_PX);
-            Self::apply_width_inner(&self.inner, content_w);
+            Self::apply_width_inner(&self.inner, width);
         }
     }
 
@@ -1107,7 +1109,36 @@ impl FormatToolbar {
 
     #[cfg(test)]
     pub fn strip_allocated_width(&self) -> i32 {
-        self.inner.strip_box.width()
+        self.inner
+            .bar_box
+            .first_child()
+            .map(|strip| strip.width())
+            .unwrap_or(0)
+    }
+
+    /// 工具栏外盒 CSS 左右内边距合计（`.hortus-format-toolbar` 的 `padding: 4px 8px`）。
+    #[cfg(test)]
+    pub fn horizontal_padding_px() -> i32 {
+        super::model::FORMAT_TOOLBAR_HORIZONTAL_PADDING_PX
+    }
+
+    /// 外盒 `.hortus-format-toolbar` 真实最小宽（含 CSS 内边距，GTK4 实测）。
+    #[cfg(test)]
+    pub fn bar_box_min_width(&self) -> i32 {
+        self.inner
+            .bar_box
+            .measure(gtk4::Orientation::Horizontal, -1)
+            .0
+    }
+
+    /// 条带 `.hortus-format-toolbar-strip` 真实最小宽（不含外盒内边距，GTK4 实测）。
+    #[cfg(test)]
+    pub fn strip_min_width(&self) -> i32 {
+        self.inner
+            .bar_box
+            .first_child()
+            .map(|strip| strip.measure(gtk4::Orientation::Horizontal, -1).0)
+            .unwrap_or(0)
     }
 
     #[cfg(test)]
