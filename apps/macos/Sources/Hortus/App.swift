@@ -3,6 +3,43 @@ import Darwin
 import ScreenCaptureKit
 import CoreGraphics
 
+/// 启动时 LaunchServices 投递的 AppleEvent 类型。Finder 打开文件时，AppKit
+/// 会在 `applicationWillFinishLaunching` 期间保留这个事件，随后再调用
+/// `application(_:open:)` 传入文件 URL。
+enum LaunchEventKind: Equatable {
+    case openApplication
+    case openDocuments
+    case other
+
+    @MainActor
+    static func current() -> LaunchEventKind {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent else { return .other }
+        switch UInt32(event.eventID) {
+        case UInt32(kAEOpenApplication): return .openApplication
+        case UInt32(kAEOpenDocuments): return .openDocuments
+        default: return .other
+        }
+    }
+}
+
+enum LaunchDisposition: Equatable {
+    case openFolder
+    case openDocuments
+    case waitForOpenDocuments
+
+    static func decide(
+        event: LaunchEventKind,
+        hasExplicitFolderTarget: Bool,
+        hasCommandLineTargets: Bool,
+        hasQueuedDocuments: Bool
+    ) -> LaunchDisposition {
+        if hasExplicitFolderTarget { return .openFolder }
+        if hasCommandLineTargets || hasQueuedDocuments { return .openDocuments }
+        if event == .openDocuments { return .waitForOpenDocuments }
+        return .openFolder
+    }
+}
+
 @MainActor
 enum UndoCommandRouter {
     private static func target(in window: NSWindow?, forRedo: Bool) -> NSTextView? {
@@ -295,6 +332,7 @@ struct HortusApp: App {
         .restorationBehavior(.disabled)
         .defaultSize(width: 1320, height: 840)
         .windowToolbarStyle(.unified(showsTitle: false))
+        .handlesExternalEvents(matching: [])
         .commands { HortusCommands(application: application, delegate: delegate) }
 
         WindowGroup("Hortus", id: "vault", for: String.self) { $id in
@@ -306,6 +344,7 @@ struct HortusApp: App {
         .restorationBehavior(.disabled)
         .defaultSize(width: 1320, height: 840)
         .windowToolbarStyle(.unified(showsTitle: false))
+        .handlesExternalEvents(matching: [])
 
         WindowGroup("Hortus", id: "standalone", for: String.self) { $id in
             if let controller = application.standaloneRecord(id) {
@@ -319,6 +358,7 @@ struct HortusApp: App {
             height: StandaloneToolbarLayout.defaultWindowHeight
         )
         .windowToolbarStyle(.unified(showsTitle: false))
+        .handlesExternalEvents(matching: [])
 
         Settings {
             SettingsView(application: application)
@@ -577,7 +617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var didFinishLaunching = false
     private var launchDecided = false
     private var pendingOpenURLs: [URL] = []
-    private var launchGraceItem: DispatchWorkItem?
+    private var launchEvent: LaunchEventKind = .other
     private var inspectionDeadline: DispatchWorkItem?
     private var inspectionStarted = false
     private var launchTime = ContinuousClock.now
@@ -678,6 +718,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ])
     }
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        launchEvent = LaunchEventKind.current()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
         NSApp.setActivationPolicy(.regular)
@@ -741,25 +785,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let explicitFolderOrInspection = OpenTargetParser.hasExplicitFolderOrInspectionLaunch(arguments: args)
         let queuedOpenURLs = pendingOpenURLs
         pendingOpenURLs.removeAll()
-        if explicitFolderOrInspection {
+        let disposition = LaunchDisposition.decide(
+            event: launchEvent,
+            hasExplicitFolderTarget: explicitFolderOrInspection,
+            hasCommandLineTargets: !cliTargets.isEmpty,
+            hasQueuedDocuments: !queuedOpenURLs.isEmpty
+        )
+        switch disposition {
+        case .openFolder:
             launchFolderMode()
             if !queuedOpenURLs.isEmpty, let application {
                 Task { @MainActor in
                     _ = await application.openExternalURLs(queuedOpenURLs)
                 }
             }
-        } else if !cliTargets.isEmpty || !queuedOpenURLs.isEmpty {
+        case .openDocuments:
             launchDecided = true
             launchWithTargets(cliTargets + queuedOpenURLs)
-        } else {
-            // 为 Finder 冷启动紧随其后投递的 kAEOpenDocuments 预留极短窗口，避免先闪出空白主窗。
-            let grace = DispatchWorkItem { [weak self] in
-                MainActor.assumeIsolated {
-                    self?.launchFolderMode()
-                }
-            }
-            launchGraceItem = grace
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: grace)
+        case .waitForOpenDocuments:
+            // Finder 的 open documents 事件稍后通过 application(_:open:) 到达。
+            // 在回调到达前不创建主窗，避免恢复文件夹会话或抬高旧窗口。
+            break
         }
 
         var terminalFontInspection = false
@@ -785,8 +831,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if !launchDecided {
-            launchGraceItem?.cancel()
-            launchGraceItem = nil
             launchDecided = true
             launchWithTargets(urls)
             return
@@ -794,7 +838,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let application else { return }
         Task { @MainActor [weak self] in
             _ = await application.openExternalURLs(urls)
-            NSApp.activate()
             application.syncKeyWindow()
             UndoMenuState.scheduleRefresh()
             self?.scheduleSyncFocusDiagramMenu()
@@ -804,8 +847,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard !flag, let application, !application.hasAnyOpenWindow else { return true }
-        launchGraceItem?.cancel()
-        launchGraceItem = nil
         launchDecided = true
         application.mainWindowPresented = true
         presentInitialWindow?()
@@ -816,8 +857,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func launchFolderMode() {
         guard !launchDecided else { return }
         launchDecided = true
-        launchGraceItem?.cancel()
-        launchGraceItem = nil
         application?.mainWindowPresented = true
         presentInitialWindow?()
         NSApp.activate()
@@ -835,7 +874,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.terminate(nil)
                 return
             }
-            NSApp.activate()
             application.syncKeyWindow()
             UndoMenuState.scheduleRefresh()
             self.scheduleSyncFocusDiagramMenu()

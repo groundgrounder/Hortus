@@ -228,6 +228,17 @@ final class Workspace {
         return tab
     }
 
+    /// 在指定区域新建终端。区域按钮的补位不能经过默认终端组，
+    /// 因为默认组可能已经被用户拖到另一侧栏。
+    @discardableResult
+    func addShell(in region: Region) -> TerminalTab? {
+        guard root != nil, let layout, let tab = terminals.createShell() else { return nil }
+        layout.add(.terminal(tab.id), in: region)
+        layout.reveal(.terminal(tab.id))
+        terminals.focusSoon()
+        return tab
+    }
+
     @discardableResult
     func addAgent(to groupID: UUID? = nil, launchMode: AgentLaunchMode = .defaultProfile) -> TerminalTab? {
         guard root != nil, let layout, let tab = terminals.createAgent(launchMode: launchMode) else { return nil }
@@ -333,7 +344,7 @@ final class Workspace {
         }
         if layout.availableGroups(in: region).isEmpty {
             if region == .bottom {
-                if let tab = addShell(to: nil) {
+                if let tab = addShell(in: .bottom) {
                     layout.reveal(.terminal(tab.id))
                 } else {
                     _ = layout.ensureGroup(in: .bottom)
