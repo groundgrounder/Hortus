@@ -32,6 +32,8 @@ pub struct ConfigSnapshot {
     pub config_path: String,
     pub font_size: f64,
     pub default_view: String,
+    pub body_font: Option<String>,
+    pub code_font: Option<String>,
     pub terminal_font: Option<String>,
     pub agent_configured: bool,
     pub agent_command: Option<String>,
@@ -46,6 +48,8 @@ impl Default for ConfigSnapshot {
             config_path: String::new(),
             font_size: 15.0,
             default_view: "reading".to_string(),
+            body_font: None,
+            code_font: None,
             terminal_font: None,
             agent_configured: false,
             agent_command: None,
@@ -72,6 +76,18 @@ impl From<&EditableConfigInfo> for ConfigSnapshot {
             } else {
                 "reading".to_string()
             },
+            body_font: info
+                .body_font
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            code_font: info
+                .code_font
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             terminal_font: info
                 .terminal_font
                 .as_deref()

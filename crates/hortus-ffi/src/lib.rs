@@ -239,6 +239,8 @@ pub struct EditableConfigInfo {
     pub digest: String,
     pub font_size: f64,
     pub default_view: String,
+    pub body_font: Option<String>,
+    pub code_font: Option<String>,
     pub terminal_font: Option<String>,
     pub agent_configured: bool,
     pub agent_command: Option<String>,
@@ -252,6 +254,8 @@ pub struct EditableConfigInfo {
 pub struct EditableConfigInputInfo {
     pub font_size: f64,
     pub default_view: String,
+    pub body_font: Option<String>,
+    pub code_font: Option<String>,
     pub terminal_font: Option<String>,
     pub agent_command: Option<String>,
     pub agent_args: Vec<String>,
@@ -642,6 +646,8 @@ fn editable_config_info(config: hortus_config::EditableConfig) -> EditableConfig
             hortus_config::ViewMode::Editing => "editing",
         }
         .into(),
+        body_font: config.settings.body_font,
+        code_font: config.settings.code_font,
         terminal_font: config.settings.terminal_font,
         agent_configured: config.agent_configured,
         agent_command: config.agent_command,
@@ -781,6 +787,24 @@ impl WorkspaceCore {
             .font_size)
     }
 
+    pub fn body_font(&self) -> Result<Option<String>, CoreError> {
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .settings()?
+            .body_font)
+    }
+
+    pub fn code_font(&self) -> Result<Option<String>, CoreError> {
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .settings()?
+            .code_font)
+    }
+
     pub fn terminal_font(&self) -> Result<Option<String>, CoreError> {
         Ok(self
             .store
@@ -820,6 +844,8 @@ impl WorkspaceCore {
                     settings: hortus_config::Settings {
                         font_size: input.font_size,
                         default_view,
+                        body_font: input.body_font,
+                        code_font: input.code_font,
                         terminal_font: input.terminal_font,
                     },
                     agent_command: input.agent_command,
@@ -861,6 +887,8 @@ impl WorkspaceCore {
                     settings: hortus_config::Settings {
                         font_size: input.font_size,
                         default_view,
+                        body_font: input.body_font,
+                        code_font: input.code_font,
                         terminal_font: input.terminal_font,
                     },
                     agent_command: input.agent_command,

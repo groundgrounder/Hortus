@@ -33,6 +33,8 @@ final class SettingsModel {
     var tab: Tab = .general
     var fontSize = 15.0
     var defaultView = "reading"
+    var bodyFont: String?
+    var codeFont: String?
     var terminalFont: String?
     var agentCommand = ""
     var agentArgs: [String] = []
@@ -297,6 +299,8 @@ final class SettingsModel {
         digest = info.digest
         fontSize = info.fontSize
         defaultView = info.defaultView
+        bodyFont = info.bodyFont
+        codeFont = info.codeFont
         terminalFont = info.terminalFont
         agentProfiles = info.agentProfiles.map {
             EditableAgentProfile(id: $0.id, name: $0.name, command: $0.command, args: $0.args)
@@ -337,6 +341,8 @@ final class SettingsModel {
         let input = EditableConfigInputInfo(
             fontSize: fontSize,
             defaultView: defaultView == "editing" ? "editing" : "reading",
+            bodyFont: bodyFont?.trimmingCharacters(in: .whitespaces).isEmpty == false ? bodyFont : nil,
+            codeFont: codeFont?.trimmingCharacters(in: .whitespaces).isEmpty == false ? codeFont : nil,
             terminalFont: terminalFont?.trimmingCharacters(in: .whitespaces).isEmpty == false ? terminalFont : nil,
             agentCommand: agentCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : agentCommand,
             agentArgs: agentArgs

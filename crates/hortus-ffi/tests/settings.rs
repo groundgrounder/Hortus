@@ -6,6 +6,8 @@ fn input(font_size: f64, default_view: &str) -> EditableConfigInputInfo {
     EditableConfigInputInfo {
         font_size,
         default_view: default_view.into(),
+        body_font: None,
+        code_font: None,
         terminal_font: None,
         agent_command: None,
         agent_args: vec![],
@@ -59,6 +61,8 @@ fn editable_config_round_trip_and_guide_management() {
             EditableConfigInputInfo {
                 font_size: 19.0,
                 default_view: "editing".into(),
+                body_font: Some(" Serif ".into()),
+                code_font: Some(" Mono ".into()),
                 terminal_font: Some("Menlo".into()),
                 agent_command: Some("/bin/sh".into()),
                 agent_args: vec!["{guide}".into()],
@@ -68,6 +72,12 @@ fn editable_config_round_trip_and_guide_management() {
         .unwrap();
     assert_eq!(saved.font_size, 19.0);
     assert_eq!(saved.default_view, "editing");
+    assert_eq!(before.body_font, None);
+    assert_eq!(before.code_font, None);
+    assert_eq!(saved.body_font.as_deref(), Some("Serif"));
+    assert_eq!(saved.code_font.as_deref(), Some("Mono"));
+    assert_eq!(core.body_font().unwrap(), saved.body_font);
+    assert_eq!(core.code_font().unwrap(), saved.code_font);
     assert_eq!(saved.terminal_font.as_deref(), Some("Menlo"));
     assert_eq!(core.terminal_font().unwrap().as_deref(), Some("Menlo"));
     let text = fs::read_to_string(&path).unwrap();

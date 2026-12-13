@@ -906,6 +906,8 @@ async fn run_suite(
             EditableConfigInputInfo {
                 font_size: 15.0,
                 default_view: "reading".into(),
+                body_font: cur.body_font,
+                code_font: cur.code_font,
                 terminal_font: cur.terminal_font,
                 agent_command: Some(mock_agent.clone()),
                 agent_args: vec!["{guide}".into()],
@@ -1309,6 +1311,8 @@ async fn run_suite(
             EditableConfigInputInfo {
                 font_size: cur.font_size,
                 default_view: cur.default_view,
+                body_font: cur.body_font,
+                code_font: cur.code_font,
                 terminal_font: cur.terminal_font,
                 agent_command: Some(mock_agent.clone()),
                 agent_args: vec!["--sleep".into(), "{guide}".into()],
@@ -1385,6 +1389,8 @@ async fn run_suite(
             EditableConfigInputInfo {
                 font_size: cur.font_size,
                 default_view: cur.default_view,
+                body_font: cur.body_font,
+                code_font: cur.code_font,
                 terminal_font: cur.terminal_font,
                 agent_command: Some(mock_agent.clone()),
                 agent_args: vec!["{guide}".into()],
@@ -1616,6 +1622,8 @@ async fn run_suite(
             EditableConfigInputInfo {
                 font_size: cur.font_size,
                 default_view: cur.default_view,
+                body_font: cur.body_font,
+                code_font: cur.code_font,
                 terminal_font: cur.terminal_font,
                 agent_command: Some(mock_agent.clone()),
                 agent_args: vec!["{guide}".into()],

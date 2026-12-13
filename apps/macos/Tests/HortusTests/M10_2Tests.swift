@@ -37,6 +37,8 @@ struct M10_2Tests {
         let input = EditableConfigInputInfo(
             fontSize: before.fontSize,
             defaultView: before.defaultView,
+            bodyFont: before.bodyFont,
+            codeFont: before.codeFont,
             terminalFont: before.terminalFont,
             agentCommand: nil,
             agentArgs: []

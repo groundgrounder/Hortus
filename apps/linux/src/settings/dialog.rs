@@ -67,6 +67,8 @@ struct SettingsState {
     terminal_fonts_loaded: bool,
     installed_mono_families: Vec<String>,
     system_default_mono: Option<String>,
+    body_font_value: Option<String>,
+    code_font_value: Option<String>,
     terminal_font_value: Option<String>,
     terminal_font_options: Vec<TerminalFontOption>,
     guide_overridden: bool,
@@ -464,6 +466,8 @@ impl SettingsDialog {
                 terminal_fonts_loaded: false,
                 installed_mono_families: Vec::new(),
                 system_default_mono: None,
+                body_font_value: None,
+                code_font_value: None,
                 terminal_font_value: None,
                 terminal_font_options: vec![TerminalFontOption::SystemDefault],
                 guide_overridden: false,
@@ -1256,6 +1260,8 @@ impl SettingsDialog {
         inner
             .default_view_combo
             .set_selected(if info.default_view == "editing" { 1 } else { 0 });
+        inner.state.borrow_mut().body_font_value = info.body_font.clone();
+        inner.state.borrow_mut().code_font_value = info.code_font.clone();
         inner.state.borrow_mut().terminal_font_value = info
             .terminal_font
             .as_deref()
@@ -1550,6 +1556,8 @@ impl SettingsDialog {
             EditableConfigInputInfo {
                 font_size,
                 default_view,
+                body_font: inner.state.borrow().body_font_value.clone(),
+                code_font: inner.state.borrow().code_font_value.clone(),
                 terminal_font,
                 agent_command,
                 agent_args,
