@@ -202,19 +202,42 @@ pub fn open_desktop_interface_settings() -> Option<gio::Settings> {
     Some(gio::Settings::new("org.gnome.desktop.interface"))
 }
 
-/// 使用独立隔离 `PangoFT2FontMap`（不触碰 Cairo 全局字体状态）与桌面设置解析最终终端及代码真等宽字体。
+pub(crate) fn with_font_enum_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = ENUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+/// 使用独立隔离 `PangoFT2FontMap`（不触碰 Cairo 全局字体状态）与桌面设置解析最终终端真等宽字体。
 pub fn resolve_terminal_font(configured: Option<&str>) -> ResolvedMonospaceFont {
     let font_map = pangocairo::new_probe_font_map();
     let desktop = read_desktop_monospace_font_name();
     resolve_terminal_font_with(&font_map, desktop.as_deref(), configured)
 }
 
+/// 使用独立隔离 `PangoFT2FontMap` 与双层真等宽校验解析代码/纯文本/改动对比专用等宽字体（与 `terminal_font` 彻底独立）。
+pub fn resolve_code_font(configured: Option<&str>) -> ResolvedMonospaceFont {
+    let font_map = pangocairo::new_probe_font_map();
+    let desktop = read_desktop_monospace_font_name();
+    resolve_code_font_with(&font_map, desktop.as_deref(), configured)
+}
+
+/// 可注入 `FontMap` 与桌面 `monospace-font-name` 字符串的代码等宽字体解析器。
+pub fn resolve_code_font_with(
+    font_map: &pango::FontMap,
+    desktop_font_name: Option<&str>,
+    configured: Option<&str>,
+) -> ResolvedMonospaceFont {
+    resolve_terminal_font_with(font_map, desktop_font_name, configured)
+}
+
 /// 枚举本机已安装的全部真等宽字体家族名（去重、排除 `KaTeX_*` 与虚拟别名、
 /// 经双层真等宽校验、按大小写不敏感字典序排序），供设置页后台线程安全调用。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn installed_monospace_families() -> Vec<String> {
-    let _guard = ENUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let font_map = pangocairo::new_probe_font_map();
-    installed_monospace_families_in(&font_map)
+    with_font_enum_lock(|| {
+        let font_map = pangocairo::new_probe_font_map();
+        installed_monospace_families_in(&font_map)
+    })
 }
 
 /// 在指定 `FontMap` 中枚举已安装真等宽字体家族（可测试注入）。
@@ -1110,5 +1133,58 @@ mod tests {
 
         // 缺失 schema 的防御性探测绝不 panic
         let _ = read_desktop_monospace_font_name();
+    }
+
+    #[test]
+    fn l25_code_font_resolution_enforces_true_monospace_and_fallbacks() {
+        let _ = crate::platform::fonts::ensure_katex_fonts_registered_sync();
+        let font_map = pangocairo::new_probe_font_map();
+        let mono_list = installed_monospace_families_in(&font_map);
+        assert!(!mono_list.is_empty());
+        let sample_mono = mono_list
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case("DejaVu Sans Mono"))
+            .unwrap_or(&mono_list[0])
+            .clone();
+
+        let r_default = resolve_code_font_with(&font_map, None, None);
+        assert!(r_default.is_monospace);
+        assert_eq!(r_default.fallback_reason, None);
+        assert!(!is_excluded_katex_family(&r_default.code_family));
+
+        let r_hit = resolve_code_font_with(&font_map, None, Some(&sample_mono));
+        assert_eq!(r_hit.code_family, sample_mono);
+        assert_eq!(r_hit.fallback_reason, None);
+        assert!(r_hit.is_monospace);
+
+        let r_missing = resolve_code_font_with(&font_map, None, Some("__MissingCodeFont__"));
+        assert_eq!(
+            r_missing.fallback_reason,
+            Some(MonospaceFallbackReason::NotInstalled)
+        );
+        assert!(r_missing.is_monospace);
+
+        for bad in ["sans-serif", "KaTeX_Typewriter", "KaTeX_Main"] {
+            let r_bad = resolve_code_font_with(&font_map, None, Some(bad));
+            assert_eq!(
+                r_bad.fallback_reason,
+                Some(MonospaceFallbackReason::NotMonospace),
+                "{bad:?} should be rejected as non-monospace for code_font"
+            );
+            assert!(r_bad.is_monospace);
+        }
+
+        let installed_all = collect_installed_families(&font_map);
+        for prop in ["DejaVu Sans", "Noto Sans", "Noto Sans CJK SC"] {
+            if find_installed_family(&installed_all, prop).is_some() {
+                let r_prop = resolve_code_font_with(&font_map, None, Some(prop));
+                assert_eq!(
+                    r_prop.fallback_reason,
+                    Some(MonospaceFallbackReason::NotMonospace),
+                    "proportional {prop:?} must be rejected for code_font"
+                );
+                assert!(r_prop.is_monospace);
+            }
+        }
     }
 }

@@ -2,6 +2,7 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod body_font;
 pub mod callout;
 pub mod fonts;
 pub mod frontmatter;
