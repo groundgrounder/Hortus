@@ -25,6 +25,9 @@ enum EditingInspection {
         if mode == "content-aesthetics-snapshots" {
             return try await contentAestheticsSnapshots(workspace: workspace, document: document, arguments: arguments)
         }
+        if mode == "format-toolbar-snapshots" {
+            return try await formatToolbarSnapshots(workspace: workspace, document: document, arguments: arguments)
+        }
         if document.reading { await workspace.toggleCurrentView() }
         for _ in 0..<500 {
             if DiagramInspection.current(document: workspace.current?.document)?.isReading == false { break }
@@ -1597,6 +1600,142 @@ enum EditingInspection {
             ])
         }
         return ["captures": evidence]
+    }
+
+    private static func formatToolbarSnapshots(
+        workspace: Workspace,
+        document: NoteDocument,
+        arguments: [String]
+    ) async throws -> [String: Any] {
+        let dirPrefix = "--format-toolbar-snapshots-dir="
+        guard let output = arguments.first(where: { $0.hasPrefix(dirPrefix) })?.dropFirst(dirPrefix.count),
+              !output.isEmpty else { throw CocoaError(.coderValueNotFound) }
+        let directory = URL(fileURLWithPath: String(output), isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        if document.reading { await workspace.toggleCurrentView() }
+        try await wait {
+            guard let v = DiagramInspection.current(document: document) else { return false }
+            return !v.isReading && v.isEditable && v.sourceStyling?.pending == false && !v.diagramPending
+        }
+        let view = try await DiagramInspection.settled(document: document)
+        guard let window = view.window else { throw CocoaError(.coderValueNotFound) }
+        let previousAppearance = NSApp.appearance
+        defer { NSApp.appearance = previousAppearance }
+
+        func applyAppearance(dark: Bool) async throws {
+            NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.appearance = NSApp.appearance
+            window.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(120))
+        }
+
+        func placeCaret(on needle: String, select: Bool = false) throws -> NSRange {
+            let ns = view.string as NSString
+            let found = ns.range(of: needle)
+            guard found.location != NSNotFound else { throw CocoaError(.coderValueNotFound) }
+            let target = select ? found : NSRange(location: found.location + min(2, found.length), length: 0)
+            window.makeFirstResponder(view)
+            view.setSelectedRange(target)
+            view.editingCoordinator?.selectionChangedFromFormatAction()
+            view.scrollRangeToVisible(target)
+            view.layoutSubtreeIfNeeded()
+            return target
+        }
+
+        var captures: [[String: Any]] = []
+
+        // 1. 浅色文件夹窗：实时预览 + 底部终端面板展开 + 粗体激活态
+        window.setContentSize(NSSize(width: 1280, height: 820))
+        workspace.layout?.visible[.left] = true
+        workspace.layout?.visible[.right] = true
+        workspace.showTerminal()
+        try await applyAppearance(dark: false)
+        if document.sourceMode { await workspace.toggleCurrentSourceMode() }
+        try await wait { !view.sourceMode && view.sourceStyling?.pending == false && !view.diagramPending }
+        try await Task.sleep(for: .milliseconds(250))
+        _ = try placeCaret(on: "原生实时预览", select: false)
+        try await wait { document.formatToolbarState.context.bold }
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        try await AppDelegate.snapshot(
+            to: directory.appendingPathComponent("m25-folder-live-preview-light.png").path,
+            window: window
+        )
+        captures.append(["name": "m25-folder-live-preview-light", "scale": window.backingScaleFactor])
+
+        // 2. 深色文件夹窗：源码模式 + 标题激活态
+        workspace.layout?.visible[.bottom] = false
+        try await applyAppearance(dark: true)
+        if !document.sourceMode { await workspace.toggleCurrentSourceMode() }
+        try await wait { view.sourceMode && view.sourceStyling?.pending == false }
+        _ = try placeCaret(on: "格式与排版演示", select: false)
+        try await wait { document.formatToolbarState.context.headingLevel == 2 }
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        try await AppDelegate.snapshot(
+            to: directory.appendingPathComponent("m25-folder-source-mode-dark.png").path,
+            window: window
+        )
+        captures.append(["name": "m25-folder-source-mode-dark", "scale": window.backingScaleFactor])
+
+        // 3. 实时预览下可视化表格单元格原位编辑态（行内启用、块级禁用）
+        window.setContentSize(NSSize(width: 1240, height: 800))
+        workspace.layout?.visible[.bottom] = false
+        try await applyAppearance(dark: false)
+        if document.sourceMode { await workspace.toggleCurrentSourceMode() }
+        try await wait {
+            !view.sourceMode && view.sourceStyling?.pending == false && !view.diagramPending
+                && view.mediaViews.contains { $0.tableCanvas != nil }
+        }
+        view.setSelectedRange(NSRange(location: view.sourceUTF16Length, length: 0))
+        view.editingCoordinator?.mediaSelectionChanged()
+        view.layoutSubtreeIfNeeded()
+        guard let media = view.mediaViews.first(where: { $0.tableCanvas != nil }),
+              let canvas = media.tableCanvas else { throw CocoaError(.coderValueNotFound) }
+        let cellRect = canvas.cellFrame(row: 1, column: 1)
+        view.tableEditor.beginEditing(
+            mediaView: media,
+            row: 1,
+            column: 1,
+            clickPointInCanvas: CGPoint(x: cellRect.midX, y: cellRect.midY)
+        )
+        let cellEditor = view.tableEditor.cellEditor
+        let cellNS = cellEditor.string as NSString
+        let boldSpan = cellNS.range(of: "核心能力")
+        if boldSpan.location != NSNotFound {
+            cellEditor.setSelectedRange(NSRange(location: boldSpan.location + 1, length: 0))
+        }
+        try await wait {
+            let s = document.formatToolbarState
+            return s.isEditingTableCell && s.context.blockFormattingDisabled && !s.context.formattingDisabled
+        }
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        try await AppDelegate.snapshot(
+            to: directory.appendingPathComponent("m25-table-cell-inline-editing.png").path,
+            window: window
+        )
+        captures.append(["name": "m25-table-cell-inline-editing", "scale": window.backingScaleFactor])
+
+        // 4. 光标位于围栏代码块内：全部按钮受保护禁用态
+        view.tableEditor.endSession(commit: false, moveCaretTo: nil, restoreFocus: true)
+        try await Task.sleep(for: .milliseconds(80))
+        _ = try placeCaret(on: "let summary = \"ready\"", select: false)
+        try await wait { document.formatToolbarState.context.formattingDisabled }
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        try await AppDelegate.snapshot(
+            to: directory.appendingPathComponent("m25-disabled-guard-in-code-block.png").path,
+            window: window
+        )
+        captures.append(["name": "m25-disabled-guard-in-code-block", "scale": window.backingScaleFactor])
+
+        return ["captures": captures]
     }
 
     private static func wait(_ predicate: () -> Bool) async throws {
