@@ -327,6 +327,8 @@ pub fn build_standalone_primary_menu() -> gio::Menu {
 /// 组装文件夹模式的顶栏控件与侧栏绑定。
 pub fn build_folder_header_bar(
     header_bar: &adw::HeaderBar,
+    left_add_btn: &gtk4::MenuButton,
+    right_add_btn: &gtk4::MenuButton,
     source_mode_toggle: &gtk4::ToggleButton,
     mode_toggle_btn: &gtk4::Button,
     bottom_toggle: &gtk4::ToggleButton,
@@ -343,18 +345,21 @@ pub fn build_folder_header_bar(
         .action_name("win.open-vault")
         .build();
     open_vault_btn.add_css_class("flat");
+    let overview_btn = gtk4::Button::builder()
+        .icon_name("view-grid-symbolic")
+        .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipTabOverview))
+        .action_name("win.toggle-tab-overview")
+        .build();
+    overview_btn.add_css_class("flat");
     header_bar.pack_start(&left_toggle);
+    header_bar.pack_start(left_add_btn);
     header_bar.pack_start(&open_vault_btn);
+    header_bar.pack_start(&overview_btn);
 
     let right_toggle = gtk4::ToggleButton::builder()
         .icon_name("sidebar-show-right-symbolic")
         .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipToggleRightSidebar))
         .active(true)
-        .build();
-    let overview_btn = gtk4::Button::builder()
-        .icon_name("view-grid-symbolic")
-        .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipTabOverview))
-        .action_name("win.toggle-tab-overview")
         .build();
 
     let header_sep = gtk4::Separator::new(gtk4::Orientation::Vertical);
@@ -363,8 +368,8 @@ pub fn build_folder_header_bar(
 
     header_bar.pack_end(menu_button);
     header_bar.pack_end(bottom_toggle);
+    header_bar.pack_end(right_add_btn);
     header_bar.pack_end(&right_toggle);
-    header_bar.pack_end(&overview_btn);
     header_bar.pack_end(&header_sep);
     header_bar.pack_end(mode_toggle_btn);
     header_bar.pack_end(source_mode_toggle);

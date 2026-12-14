@@ -195,15 +195,6 @@ impl HortusWindow {
         let bottom_toggle = crate::platform::icons::create_bottom_panel_toggle(crate::i18n::tr(
             crate::i18n::Key::TooltipToggleBottomPanel,
         ));
-        let folder_toggles = (!is_standalone).then(|| {
-            build_folder_header_bar(
-                &header_bar,
-                &source_mode_toggle,
-                &mode_toggle_btn,
-                &bottom_toggle,
-                &menu_button,
-            )
-        });
         toolbar_view.add_top_bar(&header_bar);
 
         #[cfg(feature = "automation")]
@@ -272,14 +263,29 @@ impl HortusWindow {
                 StaticToolKind::Changes,
                 changes_panel.root().clone().upcast(),
             ),
-            (
-                StaticToolKind::Agent,
-                agent_panel.root().clone().upcast(),
-            ),
+            (StaticToolKind::Agent, agent_panel.root().clone().upcast()),
         ]);
 
         let tool_dock = ToolDock::new(static_widgets);
         tool_dock.apply_default_layout();
+
+        let folder_toggles = (!is_standalone).then(|| {
+            let left_add_btn = tool_dock
+                .sidebar_add_button(PanelRegion::Left)
+                .expect("left sidebar add button");
+            let right_add_btn = tool_dock
+                .sidebar_add_button(PanelRegion::Right)
+                .expect("right sidebar add button");
+            build_folder_header_bar(
+                &header_bar,
+                &left_add_btn,
+                &right_add_btn,
+                &source_mode_toggle,
+                &mode_toggle_btn,
+                &bottom_toggle,
+                &menu_button,
+            )
+        });
 
         // 中央阅读/编辑标签区
         let tab_view = adw::TabView::new();

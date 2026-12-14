@@ -170,10 +170,7 @@ fn measure_strip_chips(
     inner: &Rc<WindowInner>,
     region: PanelRegion,
 ) -> (f32, Vec<StripChipMetrics>) {
-    let strip = inner
-        .tool_dock
-        .strip_bar_widget(region)
-        .expect("strip bar");
+    let strip = inner.tool_dock.strip_bar_widget(region).expect("strip bar");
     let scroll = strip
         .first_child()
         .and_downcast::<gtk4::ScrolledWindow>()
@@ -321,7 +318,51 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
         || {
             let log_guard = GtkLogGuard::install();
             run_isolated_window("org.hortus.test.L20bHeader", 1320, 840, |win| {
-                // 1. 左侧打开文件夹按钮为纯图标 flat 按钮（无文本 label）
+                // 1. 左侧顶栏控件（自左向右 4 枚）：left_toggle -> left_add_btn (+) -> open_vault_btn -> overview_btn
+                let mut left_toggles = Vec::new();
+                find_descendants_matching(
+                    win.inner.header_bar.upcast_ref(),
+                    &|w| {
+                        w.downcast_ref::<gtk4::ToggleButton>().is_some_and(|b| {
+                            b.icon_name().as_deref() == Some("sidebar-show-symbolic")
+                        })
+                    },
+                    &mut left_toggles,
+                );
+                assert_eq!(
+                    left_toggles.len(),
+                    1,
+                    "header bar should have exactly one left sidebar toggle"
+                );
+                let left_toggle = left_toggles[0]
+                    .clone()
+                    .downcast::<gtk4::ToggleButton>()
+                    .unwrap();
+
+                let left_add_btn = win
+                    .inner
+                    .tool_dock
+                    .sidebar_add_button(PanelRegion::Left)
+                    .expect("left sidebar add button");
+                assert_eq!(
+                    win.inner.tool_dock.add_button_widget(PanelRegion::Left),
+                    Some(left_add_btn.clone())
+                );
+                assert!(
+                    left_add_btn.is_ancestor(&win.inner.header_bar),
+                    "left_add_btn must be mounted in header_bar"
+                );
+                assert_eq!(
+                    left_add_btn.icon_name().as_deref(),
+                    Some("list-add-symbolic")
+                );
+                assert_eq!(
+                    left_add_btn.tooltip_text().as_deref(),
+                    Some(tr(Key::DockAddLeftTooltip))
+                );
+                assert!(left_add_btn.has_css_class("flat"));
+                assert!(!left_add_btn.has_css_class("hortus-tool-action-btn"));
+
                 let mut open_btns = Vec::new();
                 find_descendants_matching(
                     win.inner.header_bar.upcast_ref(),
@@ -352,6 +393,48 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 );
                 assert!(open_btn.has_css_class("flat"));
 
+                let mut overview_btns = Vec::new();
+                find_descendants_matching(
+                    win.inner.header_bar.upcast_ref(),
+                    &|w| {
+                        w.downcast_ref::<gtk4::Button>().is_some_and(|b| {
+                            b.action_name().as_deref() == Some("win.toggle-tab-overview")
+                        })
+                    },
+                    &mut overview_btns,
+                );
+                assert_eq!(overview_btns.len(), 1);
+                let overview_btn = overview_btns[0].clone().downcast::<gtk4::Button>().unwrap();
+                assert_eq!(
+                    overview_btn.icon_name().as_deref(),
+                    Some("view-grid-symbolic")
+                );
+                assert_eq!(
+                    overview_btn.tooltip_text().as_deref(),
+                    Some(tr(Key::TooltipTabOverview))
+                );
+
+                let header_mid = win.inner.header_bar.width() as f32 * 0.5;
+                let left_toggle_b = left_toggle
+                    .compute_bounds(&win.inner.header_bar)
+                    .expect("left_toggle bounds");
+                let left_add_b = left_add_btn
+                    .compute_bounds(&win.inner.header_bar)
+                    .expect("left_add_btn bounds");
+                let open_b = open_btn
+                    .compute_bounds(&win.inner.header_bar)
+                    .expect("open_vault_btn bounds");
+                let overview_b = overview_btn
+                    .compute_bounds(&win.inner.header_bar)
+                    .expect("overview_btn bounds");
+                assert!(
+                    left_toggle_b.x() + left_toggle_b.width() <= left_add_b.x() + 0.5
+                        && left_add_b.x() + left_add_b.width() <= open_b.x() + 0.5
+                        && open_b.x() + open_b.width() <= overview_b.x() + 0.5
+                        && overview_b.x() + overview_b.width() < header_mid,
+                    "left header icons must be ordered left-to-right on left half (mid={header_mid}): toggle={left_toggle_b:?} add={left_add_b:?} open={open_b:?} overview={overview_b:?}"
+                );
+
                 // 空状态页主按钮文案保持不变
                 let mut empty_open_btns = Vec::new();
                 find_descendants_matching(
@@ -373,7 +456,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     Some(tr(Key::OpenFolderEllipsis))
                 );
 
-                // 2. 右侧存在 .hortus-header-sep 分组分割线，且位于文档模式组与工作区面板组之间
+                // 2. 右侧存在 .hortus-header-sep 分组分割线，位于文档模式组与右侧工作区面板组之间，主菜单 ☰ 保持最右
                 let mut seps = Vec::new();
                 find_descendants_matching(
                     win.inner.header_bar.upcast_ref(),
@@ -387,42 +470,255 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 );
                 let sep = &seps[0];
 
-                let mut overview_btns = Vec::new();
+                let mut right_toggles = Vec::new();
                 find_descendants_matching(
                     win.inner.header_bar.upcast_ref(),
                     &|w| {
-                        w.downcast_ref::<gtk4::Button>().is_some_and(|b| {
-                            b.action_name().as_deref() == Some("win.toggle-tab-overview")
+                        w.downcast_ref::<gtk4::ToggleButton>().is_some_and(|b| {
+                            b.icon_name().as_deref() == Some("sidebar-show-right-symbolic")
                         })
                     },
-                    &mut overview_btns,
+                    &mut right_toggles,
                 );
-                assert_eq!(overview_btns.len(), 1);
+                assert_eq!(
+                    right_toggles.len(),
+                    1,
+                    "header bar should have exactly one right sidebar toggle"
+                );
+                let right_toggle = right_toggles[0]
+                    .clone()
+                    .downcast::<gtk4::ToggleButton>()
+                    .unwrap();
 
-                let mode_bounds = win
+                let right_add_btn = win
+                    .inner
+                    .tool_dock
+                    .sidebar_add_button(PanelRegion::Right)
+                    .expect("right sidebar add button");
+                assert_eq!(
+                    win.inner.tool_dock.add_button_widget(PanelRegion::Right),
+                    Some(right_add_btn.clone())
+                );
+                assert!(
+                    right_add_btn.is_ancestor(&win.inner.header_bar),
+                    "right_add_btn must be mounted in header_bar"
+                );
+                assert_eq!(
+                    right_add_btn.icon_name().as_deref(),
+                    Some("list-add-symbolic")
+                );
+                assert_eq!(
+                    right_add_btn.tooltip_text().as_deref(),
+                    Some(tr(Key::DockAddRightTooltip))
+                );
+                assert!(right_add_btn.has_css_class("flat"));
+                assert!(!right_add_btn.has_css_class("hortus-tool-action-btn"));
+                assert!(
+                    win.inner
+                        .tool_dock
+                        .sidebar_add_button(PanelRegion::Bottom)
+                        .is_none(),
+                    "bottom add button must remain in bottom strip, not sidebar_add_button"
+                );
+
+                let mode_b = win
                     .inner
                     .mode_toggle_btn
                     .compute_bounds(&win.inner.header_bar)
                     .expect("mode_toggle_btn bounds");
-                let sep_bounds = sep
+                let sep_b = sep
                     .compute_bounds(&win.inner.header_bar)
                     .expect("header_sep bounds");
-                let overview_bounds = overview_btns[0]
+                let right_toggle_b = right_toggle
                     .compute_bounds(&win.inner.header_bar)
-                    .expect("overview_btn bounds");
+                    .expect("right_toggle bounds");
+                let right_add_b = right_add_btn
+                    .compute_bounds(&win.inner.header_bar)
+                    .expect("right_add_btn bounds");
+                let bottom_b = win
+                    .inner
+                    .bottom_toggle
+                    .compute_bounds(&win.inner.header_bar)
+                    .expect("bottom_toggle bounds");
+                let menu_b = win
+                    .inner
+                    .primary_menu_button
+                    .compute_bounds(&win.inner.header_bar)
+                    .expect("primary_menu_button bounds");
                 assert!(
-                    mode_bounds.x() + mode_bounds.width() <= sep_bounds.x() + 0.5
-                        && sep_bounds.x() + sep_bounds.width() <= overview_bounds.x() + 0.5,
-                    "header separator must sit between document mode group and workspace panel group: mode=({}, {}), sep=({}, {}), overview=({}, {})",
-                    mode_bounds.x(),
-                    mode_bounds.width(),
-                    sep_bounds.x(),
-                    sep_bounds.width(),
-                    overview_bounds.x(),
-                    overview_bounds.width()
+                    mode_b.x() > header_mid
+                        && mode_b.x() + mode_b.width() <= sep_b.x() + 0.5
+                        && sep_b.x() + sep_b.width() <= right_toggle_b.x() + 0.5
+                        && right_toggle_b.x() + right_toggle_b.width() <= right_add_b.x() + 0.5
+                        && right_add_b.x() + right_add_b.width() <= bottom_b.x() + 0.5
+                        && bottom_b.x() + bottom_b.width() <= menu_b.x() + 0.5,
+                    "right header icons must follow [mode | right_toggle right_add bottom menu] on right half (mid={header_mid}): mode={mode_b:?} sep={sep_b:?} right_toggle={right_toggle_b:?} right_add={right_add_b:?} bottom={bottom_b:?} menu={menu_b:?}"
                 );
 
-                // 3. 顶栏不渲染冗余 .hortus-mode-badge，切换编辑态与源码态时按钮图标与开关语义完好
+                // 3. 左右侧栏 strip_bar 不再包含 +（list-add-symbolic）；底栏 strip_bar 仍保留 + 与折叠按钮
+                for region in [PanelRegion::Left, PanelRegion::Right] {
+                    let strip = win
+                        .inner
+                        .tool_dock
+                        .strip_bar_widget(region)
+                        .expect("sidebar strip bar");
+                    let mut strip_add_btns = Vec::new();
+                    find_descendants_matching(
+                        strip.upcast_ref(),
+                        &|w| {
+                            w.downcast_ref::<gtk4::MenuButton>().is_some_and(|b| {
+                                b.icon_name().as_deref() == Some("list-add-symbolic")
+                            })
+                        },
+                        &mut strip_add_btns,
+                    );
+                    assert!(
+                        strip_add_btns.is_empty(),
+                        "{region:?} strip_bar must not contain list-add-symbolic MenuButton"
+                    );
+                }
+
+                let bottom_strip = win
+                    .inner
+                    .tool_dock
+                    .strip_bar_widget(PanelRegion::Bottom)
+                    .expect("bottom strip bar");
+                let mut bottom_add_btns = Vec::new();
+                find_descendants_matching(
+                    bottom_strip.upcast_ref(),
+                    &|w| {
+                        w.downcast_ref::<gtk4::MenuButton>()
+                            .is_some_and(|b| b.icon_name().as_deref() == Some("list-add-symbolic"))
+                    },
+                    &mut bottom_add_btns,
+                );
+                assert_eq!(
+                    bottom_add_btns.len(),
+                    1,
+                    "bottom strip_bar must retain its list-add-symbolic MenuButton"
+                );
+                let bottom_add_btn = bottom_add_btns[0]
+                    .clone()
+                    .downcast::<gtk4::MenuButton>()
+                    .unwrap();
+                assert!(bottom_add_btn.has_css_class("hortus-tool-action-btn"));
+                assert_eq!(
+                    bottom_add_btn.tooltip_text().as_deref(),
+                    Some(tr(Key::DockAddTooltip))
+                );
+                let mut bottom_collapse_btns = Vec::new();
+                find_descendants_matching(
+                    bottom_strip.upcast_ref(),
+                    &|w| {
+                        w.downcast_ref::<gtk4::Button>().is_some_and(|b| {
+                            b.widget_name() == "hortus-bottom-collapse"
+                                && b.icon_name().as_deref() == Some("pan-down-symbolic")
+                        })
+                    },
+                    &mut bottom_collapse_btns,
+                );
+                assert_eq!(
+                    bottom_collapse_btns.len(),
+                    1,
+                    "bottom strip_bar must retain its collapse button"
+                );
+                assert!(
+                    PanelRegion::ALL
+                        .iter()
+                        .all(|r| win.inner.tool_dock.region_has_add_button(*r)),
+                    "all regions must keep their live add MenuButton mounted"
+                );
+
+                // 4. 弹出顶栏左/右 + 菜单并验证菜单项与 win.dock-add-tool / win.dock-new-shell 动作生效
+                for region in [PanelRegion::Left, PanelRegion::Right] {
+                    let labels = win.inner.tool_dock.add_menu_labels(region);
+                    assert!(
+                        labels.iter().any(|l| l == tr(Key::DockNewTerminal)),
+                        "{region:?} add menu should list New Terminal: {labels:?}"
+                    );
+                    assert!(
+                        labels.iter().any(|l| l == tr(Key::MenuLaunchAgent)),
+                        "{region:?} add menu should list Launch Agent: {labels:?}"
+                    );
+                    assert!(
+                        labels
+                            .iter()
+                            .any(|l| l.contains(StaticToolKind::Outline.title())),
+                        "{region:?} add menu should list Outline tool: {labels:?}"
+                    );
+                    assert!(win.inner.tool_dock.popup_add_menu(region));
+                    pump_ms(60);
+                    let btn = win
+                        .inner
+                        .tool_dock
+                        .sidebar_add_button(region)
+                        .expect("sidebar add button");
+                    assert!(
+                        btn.popover().is_some_and(|p| p.is_visible()),
+                        "{region:?} header add button popover should open"
+                    );
+                    win.inner.tool_dock.popdown_add_menu(region);
+                    pump_ms(40);
+                }
+
+                // 通过顶栏左 + 菜单动作把 Outline 移至左侧再移回右侧
+                let _ = gtk4::prelude::WidgetExt::activate_action(
+                    &win.inner.window,
+                    "win.dock-add-tool",
+                    Some(&"left:outline".to_variant()),
+                );
+                assert!(
+                    pump_until(2000, || {
+                        win.inner
+                            .tool_dock
+                            .static_tool_region(StaticToolKind::Outline)
+                            == Some(PanelRegion::Left)
+                    }),
+                    "win.dock-add-tool should move Outline to Left"
+                );
+                let _ = gtk4::prelude::WidgetExt::activate_action(
+                    &win.inner.window,
+                    "win.dock-add-tool",
+                    Some(&"right:outline".to_variant()),
+                );
+                assert!(
+                    pump_until(2000, || {
+                        win.inner
+                            .tool_dock
+                            .static_tool_region(StaticToolKind::Outline)
+                            == Some(PanelRegion::Right)
+                    }),
+                    "win.dock-add-tool should restore Outline to Right"
+                );
+
+                // 通过顶栏右 + 菜单动作在右侧新建终端再关闭回收
+                let _ = gtk4::prelude::WidgetExt::activate_action(
+                    &win.inner.window,
+                    "win.dock-new-shell",
+                    Some(&"right".to_variant()),
+                );
+                assert!(
+                    pump_until(3000, || {
+                        matches!(
+                            win.inner.tool_dock.active_tab_in_region(PanelRegion::Right),
+                            Some(crate::dock::DockTabId::Terminal(_))
+                        ) && win
+                            .inner
+                            .terminal_host
+                            .last_active_tab_id()
+                            .and_then(|id| win.inner.terminal_host.tab_region(id))
+                            == Some(PanelRegion::Right)
+                    }),
+                    "win.dock-new-shell('right') should open a terminal tab in Right"
+                );
+                if let Some(crate::dock::DockTabId::Terminal(term_id)) =
+                    win.inner.tool_dock.active_tab_in_region(PanelRegion::Right)
+                {
+                    win.inner.tool_dock.close_terminal_tab(term_id);
+                }
+                pump_ms(80);
+
+                // 5. 顶栏不渲染冗余 .hortus-mode-badge，切换编辑态与源码态时按钮图标与开关语义完好
                 let mut mode_badges = Vec::new();
                 find_descendants_matching(
                     win.inner.header_bar.upcast_ref(),
@@ -453,6 +749,79 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 assert!(win.inner.source_mode_toggle.is_visible());
                 assert!(win.inner.source_mode_toggle.is_active());
 
+                // 6. 单文件轻量模式下顶栏不得挂载 left_add_btn、right_add_btn 与 overview_btn
+                let solo_tmp = tempfile::tempdir().unwrap();
+                let solo_file = solo_tmp.path().join("Solo.md");
+                std::fs::write(&solo_file, "# Solo\n\nStandalone check.\n").unwrap();
+                let solo_target =
+                    hortus_vault::note::resolve_standalone_path(&solo_file).expect("resolve solo");
+                let app = win
+                    .inner
+                    .window
+                    .application()
+                    .and_downcast::<adw::Application>()
+                    .expect("adw application");
+                let services = win.inner.state.borrow().services.clone();
+                let solo_win = HortusWindow::new_standalone(
+                    &app,
+                    solo_target,
+                    CliOptions::default(),
+                    services,
+                );
+                solo_win.present();
+                pump_ms(120);
+
+                let mut solo_add_btns = Vec::new();
+                find_descendants_matching(
+                    solo_win.inner.header_bar.upcast_ref(),
+                    &|w| {
+                        w.downcast_ref::<gtk4::MenuButton>()
+                            .is_some_and(|b| b.icon_name().as_deref() == Some("list-add-symbolic"))
+                    },
+                    &mut solo_add_btns,
+                );
+                assert!(
+                    solo_add_btns.is_empty(),
+                    "standalone header bar must not mount left/right + add buttons"
+                );
+                assert!(
+                    solo_win
+                        .inner
+                        .tool_dock
+                        .sidebar_add_button(PanelRegion::Left)
+                        .expect("left add")
+                        .parent()
+                        .is_none(),
+                    "standalone left_add_btn must stay unparented"
+                );
+                assert!(
+                    solo_win
+                        .inner
+                        .tool_dock
+                        .sidebar_add_button(PanelRegion::Right)
+                        .expect("right add")
+                        .parent()
+                        .is_none(),
+                    "standalone right_add_btn must stay unparented"
+                );
+                let mut solo_overview_btns = Vec::new();
+                find_descendants_matching(
+                    solo_win.inner.header_bar.upcast_ref(),
+                    &|w| {
+                        w.downcast_ref::<gtk4::Button>().is_some_and(|b| {
+                            b.action_name().as_deref() == Some("win.toggle-tab-overview")
+                                || b.icon_name().as_deref() == Some("view-grid-symbolic")
+                        })
+                    },
+                    &mut solo_overview_btns,
+                );
+                assert!(
+                    solo_overview_btns.is_empty(),
+                    "standalone header bar must not mount overview_btn"
+                );
+
+                close_test_window(solo_win);
+                drop(solo_tmp);
                 close_test_window(win);
             });
             log_guard.assert_zero_warnings(
@@ -613,8 +982,7 @@ fn l20b_03_three_column_top_baseline_alignment_and_balanced_strips() {
                 assert_default_strips("1320x840", &win.inner);
 
                 // 右侧栏拉宽至 380px 后 4 枚芯片全部恢复完整文字标签。
-                win.inner
-                    .apply_sidebar_widths(DEFAULT_SIDEBAR_WIDTH, 380.0);
+                win.inner.apply_sidebar_widths(DEFAULT_SIDEBAR_WIDTH, 380.0);
                 assert!(
                     pump_until(2000, || {
                         let (_, chips) = measure_strip_chips(&win.inner, PanelRegion::Right);
@@ -632,8 +1000,7 @@ fn l20b_03_three_column_top_baseline_alignment_and_balanced_strips() {
                 assert!(
                     pump_until(2000, || {
                         let (_, chips) = measure_strip_chips(&win.inner, PanelRegion::Right);
-                        chips.len() == 4
-                            && chips.iter().filter(|c| c.label_visible).count() == 1
+                        chips.len() == 4 && chips.iter().filter(|c| c.label_visible).count() == 1
                     }),
                     "restoring 280px right sidebar should collapse non-active labels: {:?}",
                     measure_strip_chips(&win.inner, PanelRegion::Right).1

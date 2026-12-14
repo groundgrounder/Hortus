@@ -249,6 +249,8 @@ pub enum Key {
 
     // 工具标签栏
     DockAddTooltip,
+    DockAddLeftTooltip,
+    DockAddRightTooltip,
     DockCollapseBottomTooltip,
     DockEmptyLabel,
     DockNewTerminal,
@@ -930,6 +932,8 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::MenuAbout => ("About Hortus", "关于 Hortus"),
 
         Key::DockAddTooltip => ("Add tool or terminal", "添加工具或新建终端"),
+        Key::DockAddLeftTooltip => ("Add to Left Sidebar", "向左侧栏添加工具"),
+        Key::DockAddRightTooltip => ("Add to Right Sidebar", "向右侧栏添加工具"),
         Key::DockCollapseBottomTooltip => ("Hide bottom panel (Ctrl+J)", "收起底部面板 (Ctrl+J)"),
         Key::DockEmptyLabel => ("No tools here", "此区域暂无工具"),
         Key::DockNewTerminal => ("New Terminal", "新建终端"),
@@ -1890,6 +1894,8 @@ mod tests {
         Key::ThemeDark,
         Key::MenuAbout,
         Key::DockAddTooltip,
+        Key::DockAddLeftTooltip,
+        Key::DockAddRightTooltip,
         Key::DockCollapseBottomTooltip,
         Key::DockEmptyLabel,
         Key::DockNewTerminal,

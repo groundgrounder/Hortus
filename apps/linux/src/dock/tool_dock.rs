@@ -250,7 +250,7 @@ impl ToolDock {
         tab_view.set_hexpand(true);
         tab_view.remove_shortcuts(adw::TabViewShortcuts::ALL_SHORTCUTS);
 
-        // 原生 GTK4 动态宽度单层工具标签条：[ tabs_host (hexpand=true) | + | (Bottom) v ]
+        // 原生 GTK4 动态宽度单层工具标签条：左右侧栏仅放标签芯片（+ 挂载至主窗口顶栏），底栏保留 [ tabs_host | + | v ]
         let strip_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         strip_bar.add_css_class("hortus-tool-strip");
         strip_bar.set_widget_name(&format!("hortus-tool-strip-{}", region.id()));
@@ -271,20 +271,28 @@ impl ToolDock {
         strip_scroll.set_child(Some(&tabs_box));
 
         let add_menu = gio::Menu::new();
+        let add_tooltip = match region {
+            PanelRegion::Left => tr(Key::DockAddLeftTooltip),
+            PanelRegion::Right => tr(Key::DockAddRightTooltip),
+            PanelRegion::Bottom => tr(Key::DockAddTooltip),
+        };
         let add_btn = gtk4::MenuButton::builder()
             .icon_name("list-add-symbolic")
-            .tooltip_text(tr(Key::DockAddTooltip))
+            .tooltip_text(add_tooltip)
             .menu_model(&add_menu)
-            .valign(gtk4::Align::Center)
             .build();
         add_btn.add_css_class("flat");
-        add_btn.add_css_class("hortus-tool-action-btn");
 
-        let end_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
-        end_actions.set_valign(gtk4::Align::Center);
-        end_actions.append(&add_btn);
+        strip_bar.append(&strip_scroll);
 
         let collapse_btn = if region == PanelRegion::Bottom {
+            add_btn.set_valign(gtk4::Align::Center);
+            add_btn.add_css_class("hortus-tool-action-btn");
+
+            let end_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+            end_actions.set_valign(gtk4::Align::Center);
+            end_actions.append(&add_btn);
+
             let btn = gtk4::Button::builder()
                 .icon_name("pan-down-symbolic")
                 .tooltip_text(tr(Key::DockCollapseBottomTooltip))
@@ -294,13 +302,11 @@ impl ToolDock {
             btn.add_css_class("hortus-tool-action-btn");
             btn.set_widget_name("hortus-bottom-collapse");
             end_actions.append(&btn);
+            strip_bar.append(&end_actions);
             Some(btn)
         } else {
             None
         };
-
-        strip_bar.append(&strip_scroll);
-        strip_bar.append(&end_actions);
 
         let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         empty_box.set_valign(gtk4::Align::Center);
@@ -913,6 +919,16 @@ impl ToolDock {
         &self.inner.regions[&region].root
     }
 
+    /// 返回左右侧栏供主窗口顶栏挂载的 `+` 添加工具菜单按钮（底栏 `+` 仍留驻底栏标签条）。
+    pub fn sidebar_add_button(&self, region: PanelRegion) -> Option<gtk4::MenuButton> {
+        match region {
+            PanelRegion::Left | PanelRegion::Right => {
+                self.inner.regions.get(&region).map(|rw| rw.add_btn.clone())
+            }
+            PanelRegion::Bottom => None,
+        }
+    }
+
     pub fn apply_default_layout(&self) {
         self.inner.state.borrow_mut().suppress_callbacks = true;
         for kind in StaticToolKind::ALL {
@@ -1494,6 +1510,7 @@ impl ToolDock {
             st.static_widgets.clear();
         }
         for rw in self.inner.regions.values() {
+            rw.add_btn.popdown();
             rw.add_menu.remove_all();
         }
     }
@@ -1516,7 +1533,7 @@ impl ToolDock {
             .collect()
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn region_has_add_button(&self, region: PanelRegion) -> bool {
         self.inner.regions.get(&region).is_some_and(|rw| {
             rw.add_btn.property::<bool>("visible")
@@ -1537,7 +1554,7 @@ impl ToolDock {
         count_strips_in_widget(rw.root.upcast_ref::<gtk4::Widget>())
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn add_menu_labels(&self, region: PanelRegion) -> Vec<String> {
         Self::rebuild_add_menus(&self.inner);
         let Some(rw) = self.inner.regions.get(&region) else {
@@ -1658,7 +1675,7 @@ impl ToolDock {
         })
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn popup_add_menu(&self, region: PanelRegion) -> bool {
         Self::rebuild_add_menus(&self.inner);
         let Some(rw) = self.inner.regions.get(&region) else {
@@ -1668,14 +1685,14 @@ impl ToolDock {
         true
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn popdown_add_menu(&self, region: PanelRegion) {
         if let Some(rw) = self.inner.regions.get(&region) {
             rw.add_btn.popdown();
         }
     }
 
-    #[cfg(feature = "automation")]
+    #[cfg(any(test, feature = "automation"))]
     pub fn add_button_widget(&self, region: PanelRegion) -> Option<gtk4::MenuButton> {
         self.inner.regions.get(&region).map(|rw| rw.add_btn.clone())
     }
