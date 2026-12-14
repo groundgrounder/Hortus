@@ -839,33 +839,34 @@ button.hortus-tool-action-btn,
 }
 
 .hortus-agent-topbar {
-    min-height: 34px;
-    padding: 3px 5px;
+    min-height: 40px;
+    padding: 6px 12px;
     border-bottom: 1px solid alpha(currentColor, 0.06);
 }
 
 dropdown.hortus-agent-profile-combo,
 dropdown.hortus-agent-profile-combo > button,
 dropdown.flat.hortus-agent-profile-combo > button {
-    min-height: 24px;
+    min-height: 28px;
     min-width: 0px;
 }
 
 dropdown.hortus-agent-profile-combo > button,
 dropdown.flat.hortus-agent-profile-combo > button {
-    padding: 1px 4px;
-    border-radius: 6px;
+    padding: 3px 6px;
+    border-radius: 7px;
     border: none;
     background-color: transparent;
     background-image: none;
     box-shadow: none;
     font-size: 0.88em;
     font-weight: 600;
+    transition: background-color 120ms ease;
 }
 
 dropdown.hortus-agent-profile-combo > button:hover,
 dropdown.flat.hortus-agent-profile-combo > button:hover {
-    background-color: alpha(currentColor, 0.06);
+    background-color: alpha(currentColor, 0.065);
 }
 
 .hortus-agent-status-dot {
@@ -900,15 +901,22 @@ dropdown.flat.hortus-agent-profile-combo > button:hover {
     color: alpha(@window_fg_color, 0.58);
 }
 
+menubutton.hortus-agent-topbar-btn {
+    min-width: 0px;
+    min-height: 0px;
+    padding: 0px;
+    margin: 0px;
+}
+
 button.hortus-agent-topbar-btn,
 button.flat.hortus-agent-topbar-btn,
 menubutton.hortus-agent-topbar-btn > button,
 menubutton.flat.hortus-agent-topbar-btn > button {
-    min-width: 22px;
-    min-height: 22px;
-    padding: 1px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0px;
     margin: 0px;
-    border-radius: 6px;
+    border-radius: 7px;
     opacity: 0.72;
     transition: opacity 120ms ease, background-color 120ms ease;
 }
@@ -921,11 +929,26 @@ menubutton.flat.hortus-agent-topbar-btn > button:hover {
     background-color: alpha(currentColor, 0.07);
 }
 
-.hortus-agent-user-card {
+.hortus-agent-more-popover contents {
+    padding: 4px;
+}
+
+.hortus-agent-more-menu-item {
+    min-height: 30px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-weight: 400;
+}
+
+.hortus-agent-more-menu-item:hover {
     background-color: alpha(currentColor, 0.065);
+}
+
+.hortus-agent-user-card {
+    background-color: alpha(currentColor, 0.055);
     border: none;
-    border-radius: 10px;
-    padding: 8px 11px;
+    border-radius: 12px;
+    padding: 10px 13px;
 }
 
 .hortus-agent-user-context-row {
@@ -945,7 +968,7 @@ menubutton.flat.hortus-agent-topbar-btn > button:hover {
     background-color: transparent;
     border: none;
     border-radius: 0px;
-    padding: 2px 2px 6px 2px;
+    padding: 2px 0px 6px 0px;
 }
 
 .hortus-agent-assistant-text,
@@ -994,15 +1017,15 @@ menubutton.flat.hortus-agent-topbar-btn > button:hover {
 }
 
 .hortus-agent-card-footer {
-    margin-top: 2px;
+    margin-top: 8px;
     padding-top: 0px;
     border-top: none;
 }
 
 .hortus-agent-card-action-btn {
-    min-width: 24px;
-    min-height: 24px;
-    padding: 2px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0px;
     border-radius: 6px;
     opacity: 0.56;
     transition: opacity 120ms ease, background-color 120ms ease;
@@ -1175,21 +1198,21 @@ button.hortus-agent-trace-group-toggle:hover {
 }
 
 .hortus-agent-composer {
-    padding: 4px 6px 8px 6px;
+    padding: 6px 12px 12px 12px;
 }
 
 .hortus-agent-composer-card {
-    border-radius: 12px;
-    border: 1px solid alpha(currentColor, 0.08);
-    background-color: alpha(currentColor, 0.05);
-    padding: 6px 6px 6px 6px;
+    border-radius: 14px;
+    border: 1px solid alpha(currentColor, 0.09);
+    background-color: alpha(currentColor, 0.045);
+    padding: 10px 12px 8px 12px;
     transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .hortus-agent-composer-card:focus-within {
-    border-color: alpha(@accent_color, 0.45);
-    box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.22);
-    background-color: alpha(currentColor, 0.05);
+    border-color: alpha(@accent_color, 0.50);
+    box-shadow: none;
+    background-color: alpha(currentColor, 0.045);
 }
 
 .hortus-agent-context-chips-flow {
@@ -1252,7 +1275,7 @@ textview.inline > text:backdrop {
 }
 
 .hortus-agent-composer-controls {
-    margin-top: 4px;
+    margin-top: 8px;
 }
 
 button.hortus-agent-context-add-btn {

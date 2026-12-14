@@ -1561,6 +1561,9 @@ pub fn build_inline_markdown_body(
                 image.widget().set_size_request(-1, -1);
             }
             ReadingSegment::Text(t) => {
+                // Agent 内联富回复与下方代码块/表格/细线过程条共享同一左侧基线。
+                t.view.set_left_margin(0);
+                t.view.set_right_margin(0);
                 if let Some(family) = code_font_family {
                     crate::platform::style::apply_tag_table_monospace_family(
                         &t.buffer.tag_table(),
@@ -2705,13 +2708,16 @@ fn install_text_segment(
         sync_first_line_no_top_pad(&buffer);
     }
 
+    let is_agent_inline =
+        embedded && env.note_path == crate::agent::message_renderer::VIRTUAL_AGENT_DOC_ID;
+    let h_margin = if embedded && !is_agent_inline { 4 } else { 0 };
     let text_view = gtk4::TextView::builder()
         .buffer(&buffer)
         .editable(false)
         .cursor_visible(false)
         .wrap_mode(gtk4::WrapMode::WordChar)
-        .left_margin(if embedded { 4 } else { 0 })
-        .right_margin(if embedded { 4 } else { 0 })
+        .left_margin(h_margin)
+        .right_margin(h_margin)
         .top_margin(if embedded { 2 } else { 0 })
         .bottom_margin(if embedded { 2 } else { 0 })
         .pixels_above_lines(unified_prose_above_px(env.font_size, embedded))

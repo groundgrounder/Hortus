@@ -38,7 +38,7 @@ impl UserMessageCard {
     }
 
     pub fn new_with_context(text: &str, context_badges: &[String]) -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         root.add_css_class("hortus-agent-user-card");
         root.set_hexpand(true);
 
@@ -148,6 +148,7 @@ impl AssistantMessageCard {
         meta_label.add_css_class("caption");
         meta_label.add_css_class("dim-label");
         meta_label.set_xalign(0.0);
+        meta_label.set_valign(gtk4::Align::Center);
         meta_label.set_hexpand(true);
         meta_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
@@ -155,6 +156,7 @@ impl AssistantMessageCard {
             .icon_name("insert-text-symbolic")
             .tooltip_text(tr(Key::AgentCardInsertAtCursorTooltip))
             .halign(gtk4::Align::End)
+            .valign(gtk4::Align::Center)
             .build();
         insert_btn.add_css_class("flat");
         insert_btn.add_css_class("hortus-agent-card-action-btn");
@@ -163,6 +165,7 @@ impl AssistantMessageCard {
             .icon_name("edit-copy-symbolic")
             .tooltip_text(tr(Key::AgentCardCopyReplyTooltip))
             .halign(gtk4::Align::End)
+            .valign(gtk4::Align::Center)
             .build();
         copy_btn.add_css_class("flat");
         copy_btn.add_css_class("hortus-agent-card-action-btn");

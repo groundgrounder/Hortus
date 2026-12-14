@@ -179,14 +179,27 @@ struct AgentPanelInner {
     status_box: gtk4::Box,
     status_dot: gtk4::Box,
     phase_hint: gtk4::Label,
+    #[cfg_attr(not(test), allow(dead_code))]
+    topbar_actions: gtk4::Box,
+    #[cfg_attr(not(test), allow(dead_code))]
+    more_btn: gtk4::MenuButton,
+    more_popover: gtk4::Popover,
+    #[cfg_attr(not(test), allow(dead_code))]
+    menu_changes_btn: gtk4::Button,
+    #[cfg_attr(not(test), allow(dead_code))]
+    menu_terminal_btn: gtk4::Button,
+    #[cfg_attr(not(test), allow(dead_code))]
+    menu_settings_btn: gtk4::Button,
     error_revealer: gtk4::Revealer,
     error_label: gtk4::Label,
     scroll: gtk4::ScrolledWindow,
     messages_box: gtk4::Box,
-    welcome_label: gtk4::Label,
+    welcome_box: gtk4::Box,
     add_note_btn: gtk4::Button,
     add_selection_btn: gtk4::Button,
     context_chips_flow: gtk4::FlowBox,
+    #[cfg_attr(not(test), allow(dead_code))]
+    input_scroll: gtk4::ScrolledWindow,
     input_view: gtk4::TextView,
     placeholder_label: gtk4::Label,
     ime_preediting: Cell<bool>,
@@ -227,8 +240,8 @@ impl AgentPanel {
         root.set_vexpand(true);
         root.set_hexpand(true);
 
-        // 单行紧凑顶栏（总高约 34px）：左侧扁平配置档选择 + 极克制状态小圆点（瞬态附短提示），右侧紧凑图标按钮。
-        let topbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+        // 单行舒展顶栏（min-height 40px）：左侧配置档选择 + 按需语义状态点，右侧 3 枚标准图标按钮。
+        let topbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         topbar.add_css_class("hortus-agent-topbar");
 
         let profile_combo = gtk4::DropDown::from_strings(&[]);
@@ -236,6 +249,7 @@ impl AgentPanel {
         profile_combo.add_css_class("hortus-agent-profile-combo");
         profile_combo.set_hexpand(false);
         profile_combo.set_valign(gtk4::Align::Center);
+        profile_combo.set_tooltip_text(Some(tr(Key::AgentPanelStatusIdle)));
         install_ellipsized_dropdown_factory(&profile_combo, 1, 16);
 
         let status_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
@@ -249,6 +263,7 @@ impl AgentPanel {
         status_dot.add_css_class("hortus-agent-dot-idle");
         status_dot.set_valign(gtk4::Align::Center);
         status_dot.set_halign(gtk4::Align::Center);
+        status_dot.set_visible(false);
 
         let phase_hint = gtk4::Label::new(None);
         phase_hint.add_css_class("hortus-agent-phase-hint");
@@ -262,8 +277,9 @@ impl AgentPanel {
         status_box.append(&status_dot);
         status_box.append(&phase_hint);
 
-        let actions_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 1);
-        actions_box.set_valign(gtk4::Align::Center);
+        let topbar_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        topbar_actions.add_css_class("hortus-agent-topbar-actions");
+        topbar_actions.set_valign(gtk4::Align::Center);
 
         let new_session_btn = gtk4::Button::builder()
             .icon_name("document-new-symbolic")
@@ -283,30 +299,43 @@ impl AgentPanel {
         history_btn.add_css_class("flat");
         history_btn.add_css_class("hortus-agent-topbar-btn");
 
-        let changes_btn = gtk4::Button::builder()
-            .icon_name("document-edit-symbolic")
-            .tooltip_text(tr(Key::AgentPanelOpenChangesTooltip))
+        let more_popover = gtk4::Popover::new();
+        more_popover.add_css_class("hortus-agent-more-popover");
+        more_popover.set_autohide(true);
+        more_popover.set_has_arrow(true);
+
+        let more_menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let menu_changes_btn = build_agent_more_menu_item(
+            "document-edit-symbolic",
+            tr(Key::AgentPanelOpenChangesTooltip),
+        );
+        let menu_terminal_btn = build_agent_more_menu_item(
+            "utilities-terminal-symbolic",
+            tr(Key::AgentPanelOpenTerminalTooltip),
+        );
+        let menu_settings_btn =
+            build_agent_more_menu_item("system-run-symbolic", tr(Key::AgentPanelAgentSettingsMenu));
+        more_menu_box.append(&menu_changes_btn);
+        more_menu_box.append(&menu_terminal_btn);
+        more_menu_box.append(&menu_settings_btn);
+        more_popover.set_child(Some(&more_menu_box));
+
+        let more_btn = gtk4::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text(tr(Key::AgentPanelMoreActionsTooltip))
+            .popover(&more_popover)
             .valign(gtk4::Align::Center)
             .build();
-        changes_btn.add_css_class("flat");
-        changes_btn.add_css_class("hortus-agent-topbar-btn");
+        more_btn.add_css_class("flat");
+        more_btn.add_css_class("hortus-agent-topbar-btn");
 
-        let terminal_btn = gtk4::Button::builder()
-            .icon_name("utilities-terminal-symbolic")
-            .tooltip_text(tr(Key::AgentPanelOpenTerminalTooltip))
-            .valign(gtk4::Align::Center)
-            .build();
-        terminal_btn.add_css_class("flat");
-        terminal_btn.add_css_class("hortus-agent-topbar-btn");
-
-        actions_box.append(&new_session_btn);
-        actions_box.append(&history_btn);
-        actions_box.append(&changes_btn);
-        actions_box.append(&terminal_btn);
+        topbar_actions.append(&new_session_btn);
+        topbar_actions.append(&history_btn);
+        topbar_actions.append(&more_btn);
 
         topbar.append(&profile_combo);
         topbar.append(&status_box);
-        topbar.append(&actions_box);
+        topbar.append(&topbar_actions);
 
         root.append(&topbar);
 
@@ -368,17 +397,35 @@ impl AgentPanel {
             .vexpand(true)
             .hexpand(true)
             .build();
-        let messages_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        messages_box.set_margin_top(10);
-        messages_box.set_margin_bottom(10);
-        messages_box.set_margin_start(10);
-        messages_box.set_margin_end(10);
+        let messages_box = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        messages_box.set_margin_top(12);
+        messages_box.set_margin_bottom(16);
+        messages_box.set_margin_start(14);
+        messages_box.set_margin_end(14);
+        messages_box.set_vexpand(true);
+        messages_box.set_valign(gtk4::Align::Fill);
+
+        let welcome_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        welcome_box.add_css_class("hortus-agent-welcome");
+        welcome_box.set_vexpand(true);
+        welcome_box.set_valign(gtk4::Align::Center);
+        welcome_box.set_halign(gtk4::Align::Center);
+
+        let welcome_icon = gtk4::Image::from_icon_name("system-run-symbolic");
+        welcome_icon.set_pixel_size(28);
+        welcome_icon.set_opacity(0.34);
+
         let welcome_label = gtk4::Label::new(Some(tr(Key::AgentPanelWelcomeHint)));
         welcome_label.add_css_class("dim-label");
         welcome_label.set_wrap(true);
-        welcome_label.set_margin_top(16);
+        welcome_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        welcome_label.set_justify(gtk4::Justification::Center);
+        welcome_label.set_max_width_chars(28);
         welcome_label.set_halign(gtk4::Align::Center);
-        messages_box.append(&welcome_label);
+
+        welcome_box.append(&welcome_icon);
+        welcome_box.append(&welcome_label);
+        messages_box.append(&welcome_box);
         scroll.set_child(Some(&messages_box));
 
         // 零布局侵入宽度探测层：监听右侧栏缩放（180px–480px）并防抖触发已渲染富消息重排。
@@ -426,7 +473,7 @@ impl AgentPanel {
         let input_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(32)
+            .min_content_height(44)
             .max_content_height(140)
             .propagate_natural_height(true)
             .child(&input_view)
@@ -448,7 +495,7 @@ impl AgentPanel {
         input_overlay.add_overlay(&placeholder_label);
         input_overlay.set_measure_overlay(&placeholder_label, false);
 
-        let controls_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let controls_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         controls_row.add_css_class("hortus-agent-composer-controls");
         controls_row.set_hexpand(true);
 
@@ -458,27 +505,21 @@ impl AgentPanel {
         left_tools.set_homogeneous(false);
         left_tools.set_min_children_per_line(1);
         left_tools.set_max_children_per_line(2);
-        left_tools.set_column_spacing(2);
-        left_tools.set_row_spacing(2);
+        left_tools.set_column_spacing(6);
+        left_tools.set_row_spacing(4);
         left_tools.set_halign(gtk4::Align::Start);
         left_tools.set_valign(gtk4::Align::Center);
         left_tools.set_hexpand(true);
 
-        let add_note_btn = gtk4::Button::builder()
-            .label(tr(Key::AgentContextAddNoteBtn))
-            .tooltip_text(tr(Key::AgentContextAddNoteTooltip))
-            .halign(gtk4::Align::Start)
-            .build();
-        add_note_btn.add_css_class("flat");
-        add_note_btn.add_css_class("hortus-agent-context-add-btn");
+        let add_note_btn = build_compact_context_add_btn(
+            tr(Key::AgentContextAddNoteBtn),
+            tr(Key::AgentContextAddNoteTooltip),
+        );
 
-        let add_selection_btn = gtk4::Button::builder()
-            .label(tr(Key::AgentContextAddSelectionBtn))
-            .tooltip_text(tr(Key::AgentContextAddSelectionTooltip))
-            .halign(gtk4::Align::Start)
-            .build();
-        add_selection_btn.add_css_class("flat");
-        add_selection_btn.add_css_class("hortus-agent-context-add-btn");
+        let add_selection_btn = build_compact_context_add_btn(
+            tr(Key::AgentContextAddSelectionBtn),
+            tr(Key::AgentContextAddSelectionTooltip),
+        );
 
         let perm_combo = gtk4::DropDown::from_strings(&[
             tr(Key::AgentPanelPermAsk),
@@ -504,7 +545,7 @@ impl AgentPanel {
         }
 
         // 左侧仅保留上下文附加按钮，权限选择与发送收口到右下角动作组。
-        let right_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let right_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         right_actions.add_css_class("hortus-agent-composer-right-actions");
         right_actions.set_halign(gtk4::Align::End);
         right_actions.set_valign(gtk4::Align::End);
@@ -547,14 +588,21 @@ impl AgentPanel {
             status_box,
             status_dot,
             phase_hint,
+            topbar_actions,
+            more_btn,
+            more_popover: more_popover.clone(),
+            menu_changes_btn: menu_changes_btn.clone(),
+            menu_terminal_btn: menu_terminal_btn.clone(),
+            menu_settings_btn: menu_settings_btn.clone(),
             error_revealer,
             error_label,
             scroll,
             messages_box,
-            welcome_label,
+            welcome_box,
             add_note_btn,
             add_selection_btn,
             context_chips_flow,
+            input_scroll,
             input_view,
             placeholder_label,
             ime_preediting: Cell::new(false),
@@ -605,7 +653,11 @@ impl AgentPanel {
         });
 
         let weak_chg = Rc::downgrade(&panel.inner);
-        changes_btn.connect_clicked(move |_| {
+        let pop_chg = more_popover.downgrade();
+        menu_changes_btn.connect_clicked(move |_| {
+            if let Some(pop) = pop_chg.upgrade() {
+                pop.popdown();
+            }
             if let Some(inner) = weak_chg.upgrade() {
                 let cb = inner
                     .state
@@ -620,7 +672,11 @@ impl AgentPanel {
         });
 
         let weak_term = Rc::downgrade(&panel.inner);
-        terminal_btn.connect_clicked(move |_| {
+        let pop_term = more_popover.downgrade();
+        menu_terminal_btn.connect_clicked(move |_| {
+            if let Some(pop) = pop_term.upgrade() {
+                pop.popdown();
+            }
             if let Some(inner) = weak_term.upgrade() {
                 let cb = inner
                     .state
@@ -628,6 +684,25 @@ impl AgentPanel {
                     .callbacks
                     .as_ref()
                     .map(|c| Rc::clone(&c.on_open_terminal_fallback));
+                if let Some(cb) = cb {
+                    cb();
+                }
+            }
+        });
+
+        let weak_menu_settings = Rc::downgrade(&panel.inner);
+        let pop_settings = more_popover.downgrade();
+        menu_settings_btn.connect_clicked(move |_| {
+            if let Some(pop) = pop_settings.upgrade() {
+                pop.popdown();
+            }
+            if let Some(inner) = weak_menu_settings.upgrade() {
+                let cb = inner
+                    .state
+                    .borrow()
+                    .callbacks
+                    .as_ref()
+                    .map(|c| Rc::clone(&c.on_open_settings));
                 if let Some(cb) = cb {
                     cb();
                 }
@@ -1043,6 +1118,7 @@ impl AgentPanel {
         self.clear_conversation_cards();
         self.clear_context_chips();
         self.clear_error_banner();
+        self.inner.more_popover.popdown();
         self.inner.history_popover.clear_for_vault_switch();
         self.sync_phase_ui();
         self.sync_stack_page();
@@ -1069,6 +1145,7 @@ impl AgentPanel {
         }
         self.clear_conversation_cards();
         self.clear_context_chips();
+        self.inner.more_popover.popdown();
         self.inner.history_popover.teardown();
         let mut st = self.inner.state.borrow_mut();
         st.callbacks = None;
@@ -2034,7 +2111,7 @@ impl AgentPanel {
         let mut st = self.inner.state.borrow_mut();
         if !st.has_messages {
             st.has_messages = true;
-            self.inner.welcome_label.set_visible(false);
+            self.inner.welcome_box.set_visible(false);
         }
     }
 
@@ -2079,8 +2156,8 @@ impl AgentPanel {
             card.clear_callbacks();
         }
         clear_box(&self.inner.messages_box);
-        self.inner.welcome_label.set_visible(true);
-        self.inner.messages_box.append(&self.inner.welcome_label);
+        self.inner.welcome_box.set_visible(true);
+        self.inner.messages_box.append(&self.inner.welcome_box);
         self.inner.auto_scroll.set(true);
     }
 
@@ -2113,42 +2190,61 @@ impl AgentPanel {
                     .filter(|s| !s.is_empty()),
             )
         };
-        let (label_key, dot_cls, show_hint) = match phase {
-            PanelSessionPhase::Idle => (Key::AgentPanelStatusIdle, "hortus-agent-dot-idle", false),
+        let (label_key, dot_cls, show_dot, show_hint) = match phase {
+            PanelSessionPhase::Idle => (
+                Key::AgentPanelStatusIdle,
+                "hortus-agent-dot-idle",
+                false,
+                false,
+            ),
             PanelSessionPhase::Snapshotting => (
                 Key::AgentPanelStatusSnapshotting,
                 "hortus-agent-dot-running",
+                true,
                 true,
             ),
             PanelSessionPhase::Connecting => (
                 Key::AgentPanelStatusConnecting,
                 "hortus-agent-dot-running",
                 true,
+                true,
             ),
-            PanelSessionPhase::Ready => {
-                (Key::AgentPanelStatusReady, "hortus-agent-dot-ready", false)
-            }
+            PanelSessionPhase::Ready => (
+                Key::AgentPanelStatusReady,
+                "hortus-agent-dot-ready",
+                false,
+                false,
+            ),
             PanelSessionPhase::Running => (
                 Key::AgentPanelStatusRunning,
                 "hortus-agent-dot-running",
+                true,
                 true,
             ),
             PanelSessionPhase::AwaitingApproval => (
                 Key::AgentPanelStatusAwaitingApproval,
                 "hortus-agent-dot-warn",
                 true,
+                true,
             ),
             PanelSessionPhase::Cancelling => (
                 Key::AgentPanelStatusCancelling,
                 "hortus-agent-dot-warn",
                 true,
+                true,
             ),
-            PanelSessionPhase::Exited => {
-                (Key::AgentPanelStatusExited, "hortus-agent-dot-idle", false)
-            }
-            PanelSessionPhase::Failed => {
-                (Key::AgentPanelStatusFailed, "hortus-agent-dot-err", true)
-            }
+            PanelSessionPhase::Exited => (
+                Key::AgentPanelStatusExited,
+                "hortus-agent-dot-idle",
+                true,
+                true,
+            ),
+            PanelSessionPhase::Failed => (
+                Key::AgentPanelStatusFailed,
+                "hortus-agent-dot-err",
+                true,
+                true,
+            ),
         };
         let phase_text = tr(label_key);
         for cls in [
@@ -2161,6 +2257,7 @@ impl AgentPanel {
             self.inner.status_dot.remove_css_class(cls);
         }
         self.inner.status_dot.add_css_class(dot_cls);
+        self.inner.status_dot.set_visible(show_dot);
 
         self.inner.phase_hint.set_text(phase_text);
         self.inner.phase_hint.set_visible(show_hint);
@@ -2170,6 +2267,7 @@ impl AgentPanel {
             None => phase_text.to_string(),
         };
         self.inner.status_box.set_tooltip_text(Some(&tooltip));
+        self.inner.profile_combo.set_tooltip_text(Some(&tooltip));
         self.sync_composer_input_state();
     }
 
@@ -2384,6 +2482,56 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
+    pub fn status_dot_visible(&self) -> bool {
+        self.inner.status_dot.is_visible()
+    }
+
+    #[cfg(test)]
+    pub fn status_box(&self) -> &gtk4::Box {
+        &self.inner.status_box
+    }
+
+    #[cfg(test)]
+    pub fn profile_combo(&self) -> &gtk4::DropDown {
+        &self.inner.profile_combo
+    }
+
+    #[cfg(test)]
+    pub fn topbar_actions_box(&self) -> &gtk4::Box {
+        &self.inner.topbar_actions
+    }
+
+    #[cfg(test)]
+    pub fn more_menu_button(&self) -> &gtk4::MenuButton {
+        &self.inner.more_btn
+    }
+
+    #[cfg(test)]
+    pub fn more_menu_buttons(&self) -> (&gtk4::Button, &gtk4::Button, &gtk4::Button) {
+        (
+            &self.inner.menu_changes_btn,
+            &self.inner.menu_terminal_btn,
+            &self.inner.menu_settings_btn,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn input_scroll(&self) -> &gtk4::ScrolledWindow {
+        &self.inner.input_scroll
+    }
+
+    #[cfg(test)]
+    pub fn welcome_box(&self) -> &gtk4::Box {
+        &self.inner.welcome_box
+    }
+
+    #[cfg(test)]
+    pub fn set_phase_for_test(&self, phase: PanelSessionPhase) {
+        self.inner.state.borrow_mut().phase = phase;
+        self.sync_phase_ui();
+    }
+
+    #[cfg(test)]
     pub fn set_permission_mode_for_test(&self, mode: PermissionMode) {
         let idx = match mode {
             PermissionMode::Interactive => 0,
@@ -2489,6 +2637,37 @@ impl AgentPanel {
     pub fn perm_combo(&self) -> &gtk4::DropDown {
         &self.inner.perm_combo
     }
+}
+
+fn build_compact_context_add_btn(label_text: &str, tooltip: &str) -> gtk4::Button {
+    let label = gtk4::Label::new(Some(label_text));
+    label.set_single_line_mode(true);
+    label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    label.set_width_chars(2);
+    let btn = gtk4::Button::builder()
+        .child(&label)
+        .tooltip_text(tooltip)
+        .halign(gtk4::Align::Start)
+        .build();
+    btn.add_css_class("flat");
+    btn.add_css_class("hortus-agent-context-add-btn");
+    btn
+}
+
+fn build_agent_more_menu_item(icon_name: &str, label_text: &str) -> gtk4::Button {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let icon = gtk4::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(14);
+    let label = gtk4::Label::new(Some(label_text));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    row.append(&icon);
+    row.append(&label);
+    let btn = gtk4::Button::builder().child(&row).build();
+    btn.add_css_class("flat");
+    btn.add_css_class("hortus-agent-more-menu-item");
+    btn.set_hexpand(true);
+    btn
 }
 
 fn install_ellipsized_dropdown_factory(dropdown: &gtk4::DropDown, min_chars: i32, max_chars: i32) {

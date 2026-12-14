@@ -2502,3 +2502,533 @@ fn l27b_v3_a3_capture_light_dark_evidence() {
         });
     });
 }
+
+#[test]
+fn l27b_v4_a1_topbar_three_actions_more_menu_and_on_demand_status_dot() {
+    run_on_gtk_test_thread(
+        "l27b_v4_a1_topbar_three_actions_more_menu_and_on_demand_status_dot",
+        || {
+            run_app("org.hortus.test.L27bV4A1", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Alpha.md"), "# Alpha\n\nBody.\n").unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![demo_acp_profile("acp-v4-a1", "Demo Agent")],
+                    "acp-v4-a1",
+                    (1240, 800),
+                );
+                pump_ms(100);
+
+                // 1. 校验新增图标在当前主题中真实存在。
+                let display = gtk4::gdk::Display::default().expect("gdk display");
+                let theme = gtk4::IconTheme::for_display(&display);
+                for icon_name in [
+                    "view-more-symbolic",
+                    "system-run-symbolic",
+                    "document-new-symbolic",
+                    "document-open-recent-symbolic",
+                    "document-edit-symbolic",
+                    "utilities-terminal-symbolic",
+                ] {
+                    assert!(
+                        theme.has_icon(icon_name),
+                        "expected symbolic icon `{icon_name}` to exist in icon theme"
+                    );
+                }
+
+                let panel = &win.inner.agent_panel;
+
+                // 2. 顶栏右侧动作组严格收敛为 3 枚按钮（新建、历史、⋯ 更多操作）。
+                let actions = visible_direct_children(panel.topbar_actions_box());
+                assert_eq!(
+                    actions.len(),
+                    3,
+                    "topbar right actions must contain strictly 3 buttons (new, history, more)"
+                );
+                assert!(
+                    actions[0].downcast_ref::<gtk4::Button>().is_some(),
+                    "first topbar action must be New Session Button"
+                );
+                assert!(
+                    actions[1].downcast_ref::<gtk4::MenuButton>().is_some(),
+                    "second topbar action must be History MenuButton"
+                );
+                let more_btn = actions[2]
+                    .downcast_ref::<gtk4::MenuButton>()
+                    .expect("third topbar action must be More MenuButton");
+                assert_eq!(
+                    more_btn.icon_name().as_deref(),
+                    Some("view-more-symbolic"),
+                    "more button must use view-more-symbolic"
+                );
+                assert_eq!(
+                    panel.more_menu_button().icon_name().as_deref(),
+                    Some("view-more-symbolic")
+                );
+
+                // 3. 空闲态 status_dot 不可见；各瞬态与异常态可见；Ready 态恢复隐藏且保留 tooltip 模型信息。
+                assert_eq!(panel.phase(), PanelSessionPhase::Idle);
+                assert!(
+                    !panel.status_dot_visible(),
+                    "status_dot must be hidden in Idle phase"
+                );
+                assert!(!panel.phase_hint_visible());
+
+                for active_phase in [
+                    PanelSessionPhase::Snapshotting,
+                    PanelSessionPhase::Connecting,
+                    PanelSessionPhase::Running,
+                    PanelSessionPhase::AwaitingApproval,
+                    PanelSessionPhase::Cancelling,
+                    PanelSessionPhase::Failed,
+                    PanelSessionPhase::Exited,
+                ] {
+                    panel.set_phase_for_test(active_phase);
+                    assert!(
+                        panel.status_dot_visible(),
+                        "status_dot must be visible in {active_phase:?} phase"
+                    );
+                    assert!(
+                        panel.phase_hint_visible(),
+                        "phase_hint must be visible in {active_phase:?} phase"
+                    );
+                }
+                panel.set_phase_for_test(PanelSessionPhase::Idle);
+                assert!(!panel.status_dot_visible());
+
+                // 真实 mock 会话流转：Running 显示圆点 -> Ready 隐藏圆点且 status_box 与 profile_combo tooltip 均含模型名。
+                let (transport, peer) = make_acp_mock("sess-v4-a1", "demo-model-v4");
+                panel.set_runtime_factory(MockRuntimeFactory::new([transport]));
+                assert!(panel.submit_prompt_text("Check phase dot".into()));
+                let _ = peer.expect_call("initialize");
+                let _ = peer.expect_call("session/new");
+                let prompt = peer.expect_call("session/prompt");
+                assert!(
+                    pump_until(3000, || panel.phase() == PanelSessionPhase::Running),
+                    "session should enter Running phase"
+                );
+                assert!(
+                    panel.status_dot_visible(),
+                    "status_dot must be visible while Running"
+                );
+
+                peer.approval(json!("req-v4-dot"), "tool-dot", "Inspect Alpha.md");
+                assert!(pump_until(3000, || {
+                    panel.phase() == PanelSessionPhase::AwaitingApproval
+                }));
+                assert!(
+                    panel.status_dot_visible(),
+                    "status_dot must be visible while AwaitingApproval"
+                );
+                panel.approval_cards()[0].trigger_option(0);
+                let _ = peer.next_outbound();
+                peer.text("Done.");
+                peer.finish(&prompt, "demo-model-v4", 40, 20);
+                assert!(pump_until(4000, || {
+                    panel.phase() == PanelSessionPhase::Ready
+                }));
+                assert!(
+                    !panel.status_dot_visible(),
+                    "status_dot must be hidden in Ready phase"
+                );
+                assert!(
+                    !panel.phase_hint_visible(),
+                    "phase_hint must be hidden in Ready phase"
+                );
+                let status_tip = panel
+                    .status_box()
+                    .tooltip_text()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let combo_tip = panel
+                    .profile_combo()
+                    .tooltip_text()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                assert!(
+                    status_tip.contains("demo-model-v4") && combo_tip.contains("demo-model-v4"),
+                    "status_box ({status_tip:?}) and profile_combo ({combo_tip:?}) tooltips must keep confirmed model name"
+                );
+
+                // 4. 校验 ⋯ 更多菜单的 3 条回调（查看改动 / 在终端打开 / Agent 设置）独立可触发且点击后自动收起。
+                let standalone = crate::agent::AgentPanel::new();
+                let changes_hits = Rc::new(std::cell::Cell::new(0usize));
+                let terminal_hits = Rc::new(std::cell::Cell::new(0usize));
+                let settings_hits = Rc::new(std::cell::Cell::new(0usize));
+                standalone.set_callbacks(crate::agent::AgentPanelCallbacks {
+                    on_open_settings: {
+                        let c = Rc::clone(&settings_hits);
+                        Rc::new(move || c.set(c.get() + 1))
+                    },
+                    on_open_changes: {
+                        let c = Rc::clone(&changes_hits);
+                        Rc::new(move || c.set(c.get() + 1))
+                    },
+                    on_open_terminal_fallback: {
+                        let c = Rc::clone(&terminal_hits);
+                        Rc::new(move || c.set(c.get() + 1))
+                    },
+                    on_changes_dirty: Rc::new(|| {}),
+                    on_turn_settled: Rc::new(|| {}),
+                    on_toast: Rc::new(|_| {}),
+                    on_open_note: Rc::new(|_, _| {}),
+                    on_open_tag: Rc::new(|_| {}),
+                    on_open_external: Rc::new(|_| {}),
+                    on_export_diagram: Rc::new(|_, _| {}),
+                    on_query_active_note: Rc::new(|| None),
+                    on_query_active_selection: Rc::new(|| None),
+                    on_insert_reply: Rc::new(|_| {}),
+                });
+                let (btn_changes, btn_terminal, btn_settings) = standalone.more_menu_buttons();
+                btn_changes.emit_clicked();
+                btn_terminal.emit_clicked();
+                btn_settings.emit_clicked();
+                assert_eq!(
+                    changes_hits.get(),
+                    1,
+                    "more menu must trigger on_open_changes"
+                );
+                assert_eq!(
+                    terminal_hits.get(),
+                    1,
+                    "more menu must trigger on_open_terminal_fallback"
+                );
+                assert_eq!(
+                    settings_hits.get(),
+                    1,
+                    "more menu must trigger on_open_settings"
+                );
+                let weak_standalone = standalone.downgrade();
+                standalone.teardown();
+                drop(standalone);
+                assert_eq!(
+                    weak_standalone.strong_count(),
+                    0,
+                    "standalone AgentPanel with more menu must drop with zero leaks"
+                );
+
+                // 同时在主窗验证 ⋯ 菜单「查看改动」与「在终端打开」真实联动窗口。
+                let (win_changes_btn, win_terminal_btn, _win_settings_btn) =
+                    panel.more_menu_buttons();
+                win_changes_btn.emit_clicked();
+                assert!(
+                    pump_until(2000, || {
+                        win.inner.is_static_tool_visible(StaticToolKind::Changes)
+                    }),
+                    "more menu Open Changes must activate Changes panel"
+                );
+                win_terminal_btn.emit_clicked();
+                assert!(
+                    pump_until(3000, || {
+                        win.inner
+                            .terminal_host
+                            .last_active_tab_id()
+                            .and_then(|id| win.inner.terminal_host.tab_region(id))
+                            .is_some()
+                    }),
+                    "more menu Open in Terminal must open a terminal tab"
+                );
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[test]
+fn l27b_v4_a2_spacing_left_alignment_welcome_state_and_180px_narrow_floor() {
+    run_on_gtk_test_thread(
+        "l27b_v4_a2_spacing_left_alignment_welcome_state_and_180px_narrow_floor",
+        || {
+            run_app("org.hortus.test.L27bV4A2", |app| {
+                apply_color_scheme(ColorSchemeChoice::Light);
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Alpha.md"), "# Alpha\n\nBody.\n").unwrap();
+                std::fs::write(vault.join("Target.md"), "# Target\n").unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![demo_acp_profile("acp-v4-a2", "Demo Agent")],
+                    "acp-v4-a2",
+                    (1240, 800),
+                );
+                open_and_wait_note(&win, "Alpha.md");
+                pump_ms(120);
+
+                let panel = &win.inner.agent_panel;
+
+                // 1. 空会话居中欢迎区：初始可见且垂直/水平居中、包含 system-run-symbolic 图标与欢迎文案。
+                let welcome = panel.welcome_box();
+                assert!(
+                    welcome.is_visible(),
+                    "empty session must show centered welcome container"
+                );
+                assert!(welcome.vexpands(), "welcome_box must set vexpand(true)");
+                assert_eq!(welcome.valign(), gtk4::Align::Center);
+                assert_eq!(welcome.halign(), gtk4::Align::Center);
+                let first_welcome_child = welcome
+                    .first_child()
+                    .and_downcast::<gtk4::Image>()
+                    .expect("welcome_box should start with symbolic icon");
+                assert_eq!(
+                    first_welcome_child.icon_name().as_deref(),
+                    Some("system-run-symbolic")
+                );
+                assert_eq!(first_welcome_child.pixel_size(), 28);
+
+                // 2. 输入框最小高度 >= 44 且权限选择器仍稳居右下紧邻发送按钮。
+                assert!(
+                    panel.input_scroll().min_content_height() >= 44,
+                    "input_scroll min_content_height must be >= 44 (got {})",
+                    panel.input_scroll().min_content_height()
+                );
+                let root_widget: gtk4::Widget = panel.root().clone().upcast();
+                let perm_rect = panel
+                    .perm_combo()
+                    .compute_bounds(&root_widget)
+                    .expect("perm bounds");
+                let send_rect = panel
+                    .send_stop_button()
+                    .compute_bounds(&root_widget)
+                    .expect("send bounds");
+                let gap = send_rect.x() - (perm_rect.x() + perm_rect.width());
+                assert!(
+                    (0.0..=12.0).contains(&gap),
+                    "perm_combo must stay directly left of send button (gap={gap})"
+                );
+
+                // 3. 发送后隐藏欢迎区；富回复内嵌入式阅读 TextView 左右边距均为 0 且保持 inline && !view，并与代码块左缘对齐。
+                let (transport, peer) = make_acp_mock("sess-v4-a2", "demo-model-v4");
+                panel.set_runtime_factory(MockRuntimeFactory::new([transport]));
+                assert!(panel.submit_prompt_text("Check left baseline".into()));
+                assert!(
+                    !panel.welcome_box().is_visible(),
+                    "welcome_box must hide once user sends a message"
+                );
+                let _ = peer.expect_call("initialize");
+                let _ = peer.expect_call("session/new");
+                let prompt = peer.expect_call("session/prompt");
+                peer.text(rich_sample_markdown());
+                peer.finish(&prompt, "demo-model-v4", 120, 60);
+                assert!(pump_until(5000, || {
+                    panel
+                        .assistant_cards()
+                        .first()
+                        .is_some_and(|c| c.is_rich_rendered())
+                }));
+                pump_ms(120);
+
+                let card = panel.assistant_cards()[0].clone();
+                let surface = card.rendered_surface().expect("mounted inline surface");
+                let embedded: Vec<_> = surface
+                    .text_views()
+                    .into_iter()
+                    .filter(|(v, _)| v.has_css_class("hortus-embedded-reading-view"))
+                    .collect();
+                assert!(!embedded.is_empty());
+                for (view, _) in &embedded {
+                    assert_transparent_inline(view, "v4 agent embedded prose");
+                    assert_eq!(
+                        view.left_margin(),
+                        0,
+                        "agent embedded reading TextView must set left_margin == 0"
+                    );
+                    assert_eq!(
+                        view.right_margin(),
+                        0,
+                        "agent embedded reading TextView must set right_margin == 0"
+                    );
+                }
+
+                // 验证正文 TextView 与代码块卡片左缘对齐在同一左侧基线上（<= 1px）。
+                let text_bounds = embedded[0]
+                    .0
+                    .compute_bounds(card.root())
+                    .expect("text view bounds");
+                let code_bounds = surface.code_block_cards()[0]
+                    .widget()
+                    .compute_bounds(card.root())
+                    .expect("code block bounds");
+                assert!(
+                    (text_bounds.x() - code_bounds.x()).abs() <= 1.0,
+                    "prose left ({}) must align with code card left ({})",
+                    text_bounds.x(),
+                    code_bounds.x()
+                );
+
+                // 4. 18px 字号下 AgentPanel 最小自然宽度仍严格 <= 180px。
+                let mut cfg = win
+                    .inner
+                    .state
+                    .borrow()
+                    .services
+                    .as_ref()
+                    .unwrap()
+                    .config
+                    .snapshot();
+                cfg.font_size = 18.0;
+                win.inner.apply_config_update(&cfg);
+                pump_ms(180);
+                let (min_w, _, _, _) = panel.root().measure(gtk4::Orientation::Horizontal, -1);
+                assert!(
+                    min_w <= MIN_SIDEBAR_WIDTH as i32,
+                    "AgentPanel min natural width at 18px font must remain <= 180px (got {min_w})"
+                );
+
+                // 5. 新建会话后欢迎区恢复可见。
+                panel.new_session();
+                pump_ms(60);
+                assert!(
+                    panel.welcome_box().is_visible(),
+                    "new_session must restore centered welcome_box"
+                );
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[cfg(feature = "automation")]
+#[test]
+fn l27b_v4_a3_capture_light_dark_evidence() {
+    run_on_gtk_test_thread("l27b_v4_a3_capture_light_dark_evidence", || {
+        run_app("org.hortus.test.L27bV4A3", |app| {
+            apply_color_scheme(ColorSchemeChoice::Light);
+            let tmp = tempfile::tempdir().unwrap();
+            let vault = tmp.path().join("demo-notes");
+            std::fs::create_dir_all(&vault).unwrap();
+            std::fs::write(
+                vault.join("Overview.md"),
+                concat!(
+                    "# Hortus Native Workspace\n\n",
+                    "Hortus keeps local Markdown notes fast and self-contained with native rendering.\n\n",
+                    "## Highlights\n\n",
+                    "- Native reading and editing without WebView\n",
+                    "- Inline math $f(x) = \\sum_{k=0}^{n} a_k x^k$ and local Mermaid graphs\n",
+                    "- Cross-links such as [[DesignNotes]] and #architecture\n\n",
+                    "```rust\n",
+                    "pub fn clamp_sidebar(width: f64) -> f64 {\n",
+                    "    width.clamp(180.0, 480.0)\n",
+                    "}\n",
+                    "```\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                vault.join("DesignNotes.md"),
+                "# Design Notes\n\nNative GTK4 + libadwaita components for #architecture.\n",
+            )
+            .unwrap();
+
+            let out_dir = std::env::var("HORTUS_L27B_V4_EVIDENCE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| tmp.path().join("screenshots"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let (_core, win) = open_window_with_vault(
+                app,
+                &tmp.path().join("cfg"),
+                &tmp.path().join("data"),
+                &vault,
+                vec![demo_acp_profile("acp-v4-a3", "Demo Agent")],
+                "acp-v4-a3",
+                (1400, 1020),
+            );
+            win.inner.apply_sidebar_widths(220.0, 420.0);
+            open_and_wait_note(&win, "Overview.md");
+            pump_ms(150);
+
+            let (transport, peer) = make_acp_mock("sess-v4-a3", "demo-model-v4");
+            win.inner
+                .agent_panel
+                .set_runtime_factory(MockRuntimeFactory::new([transport]));
+            win.inner.agent_panel.add_note_button().emit_clicked();
+            assert!(
+                win.inner
+                    .agent_panel
+                    .submit_prompt_text("Summarize this note with a diagram and table.".into())
+            );
+            let _ = peer.expect_call("initialize");
+            let _ = peer.expect_call("session/new");
+            let prompt = peer.expect_call("session/prompt");
+            peer.text(rich_sample_markdown());
+            peer.finish(&prompt, "demo-model-v4", 300, 150);
+            assert!(pump_until(5000, || {
+                win.inner
+                    .agent_panel
+                    .assistant_cards()
+                    .first()
+                    .is_some_and(|c| c.is_rich_rendered())
+            }));
+            win.inner
+                .agent_panel
+                .input_view()
+                .buffer()
+                .set_text("Summarize the open note into three action items for tomorrow's review.");
+            pump_ms(260);
+
+            // 01: 浅色终版精修截图
+            let p1 = out_dir.join("01-agent-panel-light.png");
+            let (w1, h1, rgba1) =
+                crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p1))
+                    .expect("capture 01-agent-panel-light.png");
+            let (luma1, var1) = mean_luminance_and_variance(&rgba1);
+            assert!(w1 >= 1000 && h1 >= 700, "unexpected size {w1}x{h1}");
+            assert!(
+                var1 > 80.0,
+                "light agent screenshot appears blank (var={var1})"
+            );
+
+            // 02: 深色终版精修截图
+            let card = win.inner.agent_panel.assistant_cards()[0].clone();
+            let gen_dark = card.current_render_generation();
+            apply_color_scheme(ColorSchemeChoice::Dark);
+            assert!(pump_until(4000, || {
+                card.current_render_generation() > gen_dark && card.is_rich_rendered()
+            }));
+            pump_ms(260);
+            let p2 = out_dir.join("02-agent-panel-dark.png");
+            let (w2, h2, rgba2) =
+                crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p2))
+                    .expect("capture 02-agent-panel-dark.png");
+            let (luma2, var2) = mean_luminance_and_variance(&rgba2);
+            assert!(w2 >= 1000 && h2 >= 700, "unexpected size {w2}x{h2}");
+            assert!(
+                var2 > 40.0,
+                "dark agent screenshot appears blank (var={var2})"
+            );
+            assert!(
+                luma1 - luma2 > 60.0,
+                "expected light luma ({luma1:.1}) significantly brighter than dark ({luma2:.1})"
+            );
+
+            for p in [&p1, &p2] {
+                let meta = std::fs::metadata(p).expect("screenshot exists");
+                assert!(
+                    meta.len() > 10_000,
+                    "screenshot {} too small ({} bytes)",
+                    p.display(),
+                    meta.len()
+                );
+            }
+
+            apply_color_scheme(ColorSchemeChoice::Light);
+            pump_ms(120);
+            close_window_and_verify_zero_leaks(win);
+        });
+    });
+}
