@@ -144,6 +144,10 @@ impl WindowInner {
         let weak_ag_dirty = Rc::downgrade(self);
         let weak_ag_settled = Rc::downgrade(self);
         let weak_ag_toast = Rc::downgrade(self);
+        let weak_ag_note = Rc::downgrade(self);
+        let weak_ag_tag = Rc::downgrade(self);
+        let weak_ag_ext = Rc::downgrade(self);
+        let weak_ag_exp = Rc::downgrade(self);
         self.agent_panel.set_callbacks(AgentPanelCallbacks {
             on_open_settings: Rc::new(move || {
                 if let Some(win) = weak_ag_settings.upgrade() {
@@ -174,6 +178,34 @@ impl WindowInner {
             on_toast: Rc::new(move |msg: String| {
                 if let Some(win) = weak_ag_toast.upgrade() {
                     win.show_toast(&msg);
+                }
+            }),
+            on_open_note: Rc::new(move |target: String, heading: Option<String>| {
+                if let Some(win) = weak_ag_note.upgrade() {
+                    win.send_command(WindowCommand::ResolveWikilink {
+                        source_note: crate::agent::message_renderer::VIRTUAL_AGENT_DOC_ID
+                            .to_string(),
+                        raw_target: target,
+                        heading,
+                    });
+                }
+            }),
+            on_open_tag: Rc::new(move |tag: String| {
+                if let Some(win) = weak_ag_tag.upgrade() {
+                    win.send_command(WindowCommand::OpenTagFromReading(tag));
+                }
+            }),
+            on_open_external: Rc::new(move |url: String| {
+                if let Some(win) = weak_ag_ext.upgrade()
+                    && (url.starts_with("http://") || url.starts_with("https://"))
+                {
+                    let launcher = gtk4::UriLauncher::new(&url);
+                    launcher.launch(Some(&win.window), gio::Cancellable::NONE, |_| {});
+                }
+            }),
+            on_export_diagram: Rc::new(move |kind, meta| {
+                if let Some(win) = weak_ag_exp.upgrade() {
+                    win.prompt_and_export_diagram(kind, meta);
                 }
             }),
         });
@@ -493,6 +525,8 @@ impl WindowInner {
             &resolved_code.code_family,
         );
         self.terminal_host.apply_font(cfg.terminal_font.clone());
+        self.agent_panel
+            .apply_typography(cfg.font_size, &resolved_code.code_family);
         self.sync_agent_profiles_menus(cfg);
         let (live_previews, live_blocks, edit_tables, readings) = {
             let st = self.state.borrow();

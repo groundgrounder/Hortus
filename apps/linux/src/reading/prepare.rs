@@ -10,15 +10,18 @@ use crate::render::diagram::{RenderedDiagram, format_diagram_failure, render_blo
 use crate::render::diagram_card::diagram_render_width;
 use crate::render::embed::{EmbedRequest, PreparedEmbed, prepare_embed_bg};
 use crate::render::math::{MathRenderService, PreparedMathBlock};
-use crate::render::media::{PreparedMedia, prepare_media_blocks_bg};
+use crate::render::media::{
+    LocalMediaBlock, LocalMediaRun, LocalTableCell, PreparedMedia, prepare_media_blocks_bg,
+};
 use hortus_ffi::{
-    DiagramEngine, DiagramIdentity, DocumentSession, KnowledgeMarkupInfo, ReadingModel,
-    ResolvedLinkInfo, VaultHandle, WorkspaceCore,
+    DiagramEngine, DiagramIdentity, DocumentSession, KnowledgeMarkupInfo, MathBlock, MathStyle,
+    ReadingModel, ResolvedLinkInfo, VaultHandle, WorkspaceCore,
 };
 #[cfg(feature = "automation")]
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::ThreadId;
 
 #[derive(Clone, Debug)]
@@ -484,6 +487,341 @@ pub fn prepare_reading_note_bg(req: &PrepareReadingRequest) -> Result<PreparedRe
         media: prepared_media,
         knowledge,
         embeds,
+        prepared_off_main_thread: std::thread::current().id() != req.main_thread,
+    })
+}
+
+static INLINE_TABLE_FONTS: OnceLock<Mutex<Option<hortus_diagram::SystemFonts>>> = OnceLock::new();
+
+pub struct PreparedInlineMarkdown {
+    pub source_text: String,
+    pub model: DecodedReadingModel,
+    pub diagrams: Vec<RenderedDiagram>,
+    pub math: Vec<PreparedMathBlock>,
+    pub media: Vec<PreparedMedia>,
+    pub knowledge: Option<KnowledgeMarkupInfo>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub prepared_off_main_thread: bool,
+}
+
+pub struct PrepareInlineMarkdownRequest {
+    pub markdown: String,
+    pub virtual_doc_id: String,
+    pub vault_root: Option<String>,
+    pub handle: Option<Arc<VaultHandle>>,
+    pub diagram_engine: Arc<DiagramEngine>,
+    pub math_service: Arc<MathRenderService>,
+    pub content_width: f64,
+    pub font_size: f64,
+    pub dark: bool,
+    pub request_generation: u64,
+    pub main_thread: ThreadId,
+}
+
+fn decode_document_reading_model(raw: &hortus_document::reading::Model) -> DecodedReadingModel {
+    let text_bytes: usize = raw.blocks.iter().map(|b| b.content.text.len()).sum();
+    let run_count: usize = raw.blocks.iter().map(|b| b.content.runs.len()).sum();
+    let mut text = String::with_capacity(text_bytes);
+    let mut blocks = Vec::with_capacity(raw.blocks.len());
+    let mut runs = Vec::with_capacity(run_count);
+    let mut display_offset = 0u64;
+
+    for block in &raw.blocks {
+        let display_length = block.content.display_len() as u64;
+        let run_start = runs.len();
+        for run in &block.content.runs {
+            runs.push(DecodedRun {
+                start: run.display.start as u64,
+                length: run.display.len() as u64,
+                source_start: run.source.start as u64,
+                source_length: run.source.len() as u64,
+                mask: run.mask,
+            });
+        }
+        blocks.push(DecodedBlock {
+            id: block.id,
+            source_start: block.source.start as u64,
+            source_length: block.source.len() as u64,
+            display_start: display_offset,
+            display_length,
+            run_start,
+            run_len: block.content.runs.len(),
+            diagram: block.content.diagram,
+        });
+        text.push_str(&block.content.text);
+        display_offset += display_length;
+    }
+
+    DecodedReadingModel { text, blocks, runs }
+}
+
+fn extract_inline_math_blocks(raw: &hortus_document::reading::Model) -> Vec<MathBlock> {
+    let mut out = Vec::new();
+    let mut display_offset = 0usize;
+    for block in &raw.blocks {
+        for item in &block.content.math {
+            out.push(MathBlock {
+                mask: item.mask,
+                block_id: block.id,
+                source_start: (block.source.start + item.source.start) as u64,
+                source_length: item.source.len() as u64,
+                display_start: (display_offset + item.display.start) as u64,
+                display_length: item.display.len() as u64,
+                display_source: item.display_source.clone(),
+                latex: item.latex.clone(),
+                style: match item.style {
+                    hortus_document::math::Style::Display => MathStyle::Display,
+                    hortus_document::math::Style::Text => MathStyle::Text,
+                },
+                block: item.block,
+            });
+        }
+        display_offset += block.content.display_len();
+    }
+    out
+}
+
+fn extract_inline_media_blocks(
+    raw: &hortus_document::reading::Model,
+    vault_root: Option<&str>,
+    virtual_doc_id: &str,
+    content_width: f64,
+    font_size: f64,
+) -> Vec<LocalMediaBlock> {
+    let mut out = Vec::new();
+    if raw.blocks.iter().all(|b| b.content.media.is_empty()) {
+        return out;
+    }
+    let width = content_width.max(160.0);
+    let vault_non_empty = vault_root.map(str::trim).filter(|s| !s.is_empty());
+    let mut display_offset = 0usize;
+
+    for block in &raw.blocks {
+        for item in &block.content.media {
+            let mut wire = LocalMediaBlock {
+                block_id: block.id,
+                source_start: (block.source.start + item.source.start) as u64,
+                source_length: item.source.len() as u64,
+                display_start: (display_offset + item.display.start) as u64,
+                display_length: item.display.len() as u64,
+                columns: Vec::new(),
+                alignments: Vec::new(),
+                cells: Vec::new(),
+                rows: 0,
+                image_target: String::new(),
+                image_alt: String::new(),
+                image_path: String::new(),
+                image_reason: String::new(),
+                image_wiki: false,
+                image_width: None,
+            };
+            match &item.kind {
+                hortus_document::media::Kind::Table(table) => {
+                    let layout = {
+                        let cache = INLINE_TABLE_FONTS.get_or_init(|| Mutex::new(None));
+                        let mut guard = cache.lock().unwrap_or_else(|poisoned| {
+                            let mut g = poisoned.into_inner();
+                            *g = None;
+                            cache.clear_poison();
+                            g
+                        });
+                        if guard.is_none() {
+                            *guard = hortus_diagram::SystemFonts::new().ok();
+                        }
+                        if let Some(fonts) = guard.as_mut() {
+                            table.layout(width, font_size, fonts)
+                        } else {
+                            table.layout(width, font_size, &mut hortus_diagram::DeterministicMetrics)
+                        }
+                    };
+                    wire.columns = layout.widths;
+                    wire.alignments = table
+                        .alignments
+                        .iter()
+                        .map(|align| match align {
+                            hortus_document::media::Align::Left => 0,
+                            hortus_document::media::Align::Center => 1,
+                            hortus_document::media::Align::Right => 2,
+                        })
+                        .collect();
+                    wire.rows = table.rows.len() as u64;
+                    for row in &table.rows {
+                        for col in 0..table.alignments.len() {
+                            wire.cells.push(row.get(col).map_or_else(
+                                || LocalTableCell {
+                                    source: String::new(),
+                                    text: String::new(),
+                                    runs: Vec::new(),
+                                    math: Vec::new(),
+                                },
+                                |cell| LocalTableCell {
+                                    source: cell.source.clone(),
+                                    text: cell.text.clone(),
+                                    runs: cell
+                                        .runs
+                                        .iter()
+                                        .map(|r| LocalMediaRun {
+                                            start: r.display.start as u64,
+                                            length: r.display.len() as u64,
+                                            mask: r.mask,
+                                        })
+                                        .collect(),
+                                    math: cell
+                                        .math
+                                        .iter()
+                                        .map(|f| MathBlock {
+                                            mask: f.mask,
+                                            block_id: block.id,
+                                            source_start: f.source.start as u64,
+                                            source_length: f.source.len() as u64,
+                                            display_start: f.display.start as u64,
+                                            display_length: f.display.len() as u64,
+                                            display_source: f.display_source.clone(),
+                                            latex: f.latex.clone(),
+                                            style: MathStyle::Text,
+                                            block: false,
+                                        })
+                                        .collect(),
+                                },
+                            ));
+                        }
+                    }
+                }
+                hortus_document::media::Kind::Image(image) => {
+                    wire.image_target.clone_from(&image.target);
+                    wire.image_alt.clone_from(&image.alt);
+                    wire.image_wiki = image.wiki;
+                    wire.image_width = image.width;
+                    if let Some(root) = vault_non_empty {
+                        match hortus_document::media::resolve_image(
+                            Path::new(root),
+                            Path::new(virtual_doc_id),
+                            &image.target,
+                            image.wiki,
+                        ) {
+                            hortus_document::media::ImagePath::Local(path) => {
+                                wire.image_path = path.to_string_lossy().into_owned();
+                            }
+                            hortus_document::media::ImagePath::Rejected(reason) => {
+                                wire.image_reason = reason.to_string();
+                            }
+                        }
+                    } else {
+                        let lower = image.target.to_ascii_lowercase();
+                        wire.image_reason = if lower.starts_with("http:")
+                            || lower.starts_with("https:")
+                            || image.target.starts_with("//")
+                        {
+                            "image.remote".to_string()
+                        } else {
+                            "image.missing".to_string()
+                        };
+                    }
+                }
+            }
+            out.push(wire);
+        }
+        display_offset += block.content.display_len();
+    }
+    out
+}
+
+/// 在后台线程纯内存准备内联 Markdown 片段的 Reading 数据（零临时文件、零 WebView），
+/// 供 Agent 助手回复等内联容器直接消费。
+pub fn prepare_inline_markdown_bg(
+    req: &PrepareInlineMarkdownRequest,
+) -> Result<PreparedInlineMarkdown, String> {
+    let mut doc = hortus_document::Document::new(&req.markdown);
+    let raw_model = doc.reading(false).map_err(|e| e.to_string())?;
+    let model = decode_document_reading_model(&raw_model);
+    let math_blocks = extract_inline_math_blocks(&raw_model);
+    let media_blocks = extract_inline_media_blocks(
+        &raw_model,
+        req.vault_root.as_deref(),
+        &req.virtual_doc_id,
+        req.content_width,
+        req.font_size,
+    );
+
+    let knowledge = req
+        .handle
+        .as_ref()
+        .map(|h| h.knowledge_markup(req.virtual_doc_id.clone(), req.markdown.clone()));
+
+    let mermaid_spans = hortus_diagram::mermaid_blocks(&req.markdown);
+    let src_mapper = Utf16Mapper::new(&req.markdown);
+    let diagram_width = diagram_render_width(req.content_width);
+    let mut diagrams = Vec::new();
+    let mut ordinal = 0u32;
+    for blk in &model.blocks {
+        if !blk.diagram {
+            continue;
+        }
+        ordinal += 1;
+        let (s_start, s_end) = mermaid_spans
+            .get((ordinal - 1) as usize)
+            .map(|mb| (mb.fence_range.start as u64, mb.fence_range.end as u64))
+            .unwrap_or_else(|| {
+                (
+                    src_mapper.utf16_to_byte(blk.source_start as usize) as u64,
+                    src_mapper.utf16_to_byte((blk.source_start + blk.source_length) as usize) as u64,
+                )
+            });
+        match render_block_with_engine(
+            &req.diagram_engine,
+            &req.markdown,
+            false,
+            diagram_width,
+            &[],
+            DiagramIdentity {
+                document: req.virtual_doc_id.clone(),
+                block: ordinal,
+                revision: req.request_generation.max(1),
+                dark: req.dark,
+                font_generation: req.font_size.to_bits(),
+                request_generation: req.request_generation.max(1),
+            },
+            None,
+        ) {
+            Ok(scene) => diagrams.push(RenderedDiagram {
+                ordinal,
+                source_start: s_start,
+                source_end: s_end,
+                previous: scene.previous.clone(),
+                scene: Some(scene),
+                failure: None,
+                collapsed: Vec::new(),
+            }),
+            Err(err) => diagrams.push(RenderedDiagram {
+                ordinal,
+                source_start: s_start,
+                source_end: s_end,
+                previous: None,
+                scene: None,
+                failure: Some(format_diagram_failure(&err)),
+                collapsed: Vec::new(),
+            }),
+        }
+    }
+
+    let prepared_math = if !math_blocks.is_empty() {
+        req.math_service
+            .prepare_blocks(&math_blocks, req.font_size, false)
+    } else {
+        Vec::new()
+    };
+
+    let vault_root_str = req.vault_root.as_deref().unwrap_or("");
+    let prepared_media =
+        prepare_media_blocks_bg(&media_blocks, vault_root_str, req.font_size, &req.math_service);
+
+    Ok(PreparedInlineMarkdown {
+        source_text: req.markdown.clone(),
+        model,
+        diagrams,
+        math: prepared_math,
+        media: prepared_media,
+        knowledge,
         prepared_off_main_thread: std::thread::current().id() != req.main_thread,
     })
 }

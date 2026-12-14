@@ -12,5 +12,11 @@ pub use focus::FocusSnapshot;
 pub use focus::{FocusCallbacks, FocusController, FocusRequest};
 #[cfg(feature = "automation")]
 pub use prepare::NoteReadingStats;
-pub use prepare::{PrepareReadingRequest, PreparedReadingNote, prepare_reading_note_bg};
-pub use surface::{ReadingEnv, ReadingSurfaceHandle, build_reading_surface};
+pub use prepare::{
+    PrepareInlineMarkdownRequest, PrepareReadingRequest, PreparedInlineMarkdown,
+    PreparedReadingNote, prepare_inline_markdown_bg, prepare_reading_note_bg,
+};
+pub use surface::{
+    InlineMarkdownSurface, ReadingEnv, ReadingSurfaceHandle, build_inline_markdown_body,
+    build_reading_surface,
+};

@@ -8,6 +8,7 @@ pub mod custom_dialog;
 pub mod diff_view;
 pub mod history_popover;
 pub mod launcher;
+pub mod message_renderer;
 pub mod panel;
 pub mod protocol_bridge;
 pub mod session_controller;

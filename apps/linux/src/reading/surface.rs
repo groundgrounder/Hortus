@@ -30,7 +30,7 @@ use crate::reading::assemble::{
 };
 #[cfg(feature = "automation")]
 use crate::reading::prepare::NoteReadingStats;
-use crate::reading::prepare::PreparedReadingNote;
+use crate::reading::prepare::{PreparedInlineMarkdown, PreparedReadingNote};
 use crate::render::code_block::CodeBlockCard;
 use crate::render::diagram::RenderedDiagram;
 use crate::render::diagram_card::{DiagramCard, build_diagram_card};
@@ -1217,6 +1217,356 @@ pub fn build_embedded_note_body(
         hr_separators,
         nested_embeds,
         link_hit_checks,
+    }
+}
+
+/// 内联富 Markdown 渲染表面句柄（供 Agent 回复气泡等嵌入式容器复用原生阅读组件），
+/// 支持主题热同步、代码字体更新、窄栏宽度重排与关闭解环。
+#[derive(Clone)]
+pub struct InlineMarkdownSurface {
+    root: gtk4::Box,
+    segments: Rc<RefCell<Vec<ReadingSegment>>>,
+}
+
+impl InlineMarkdownSurface {
+    pub fn root(&self) -> &gtk4::Box {
+        &self.root
+    }
+
+    pub fn has_diagrams(&self) -> bool {
+        self.segments
+            .borrow()
+            .iter()
+            .any(|seg| matches!(seg, ReadingSegment::Diagram { .. }))
+    }
+
+    pub fn apply_theme(&self, ctx: ThemeContext) {
+        for seg in self.segments.borrow().iter() {
+            match seg {
+                ReadingSegment::CodeBlock { card, .. } => {
+                    card.apply_theme(ctx);
+                    card.text_view().queue_draw();
+                }
+                ReadingSegment::Text(t) => {
+                    crate::platform::style::apply_tag_table_theme(
+                        &t.buffer.tag_table(),
+                        ctx.is_dark,
+                    );
+                    queue_draw_widget_tree(t.view.upcast_ref());
+                    if let Some(parent) = t.view.parent() {
+                        parent.queue_draw();
+                    }
+                }
+                ReadingSegment::Table { table, .. } => {
+                    for cell in table.cells() {
+                        if let Some(tv) = cell.content.downcast_ref::<gtk4::TextView>() {
+                            crate::platform::style::apply_tag_table_theme(
+                                &tv.buffer().tag_table(),
+                                ctx.is_dark,
+                            );
+                        }
+                    }
+                    queue_draw_widget_tree(table.widget());
+                }
+                ReadingSegment::DisplayMath { math, .. } => {
+                    queue_draw_widget_tree(math.widget());
+                }
+                ReadingSegment::Hr { separator, .. } => {
+                    if ctx.high_contrast {
+                        separator.add_css_class("hortus-reading-hr-hc");
+                    } else {
+                        separator.remove_css_class("hortus-reading-hr-hc");
+                    }
+                }
+                ReadingSegment::Embed { embed, .. } => embed.apply_theme(ctx),
+                ReadingSegment::Diagram { card, .. } => {
+                    queue_draw_widget_tree(card.widget());
+                }
+                ReadingSegment::Image { image, .. } => {
+                    image.widget().queue_draw();
+                }
+            }
+        }
+    }
+
+    pub fn apply_code_font(&self, family: &str) {
+        for seg in self.segments.borrow().iter() {
+            match seg {
+                ReadingSegment::Text(t) => {
+                    crate::platform::style::apply_tag_table_monospace_family(
+                        &t.buffer.tag_table(),
+                        family,
+                    );
+                    t.view.queue_draw();
+                    if let Some(parent) = t.view.parent() {
+                        parent.queue_draw();
+                    }
+                }
+                ReadingSegment::CodeBlock { card, .. } => {
+                    crate::platform::style::apply_tag_table_monospace_family(
+                        &card.buffer().tag_table(),
+                        family,
+                    );
+                    card.text_view().queue_draw();
+                }
+                ReadingSegment::Table { table, .. } => table.apply_code_font(family),
+                ReadingSegment::Embed { embed, .. } => embed.apply_code_font(family),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn relayout_to_width(&self, avail_w: f64) {
+        let rounded_w = avail_w.round().max(120.0) as i32;
+        for seg in self.segments.borrow().iter() {
+            match seg {
+                ReadingSegment::Text(t) => {
+                    if let Some(ref layout) = t.list_layout
+                        && (rounded_w - layout.last_avail_w.get()).abs() >= 4
+                    {
+                        apply_reading_list_layout(&t.view, &t.buffer, layout, avail_w);
+                    }
+                }
+                ReadingSegment::Diagram { card, .. } => card.relayout_to_width(avail_w),
+                ReadingSegment::Embed { embed, .. } => embed.relayout_to_width(avail_w),
+                _ => {}
+            }
+        }
+    }
+
+    /// 显式拆除全部子控件与分段引用，配合外层卡片销毁确保零 `Rc` 引用环。
+    pub fn teardown(&self) {
+        self.segments.borrow_mut().clear();
+        crate::knowledge::widgets::clear_box(&self.root);
+    }
+
+    #[cfg(test)]
+    pub fn code_block_cards(&self) -> Vec<CodeBlockCard> {
+        self.segments
+            .borrow()
+            .iter()
+            .filter_map(|seg| match seg {
+                ReadingSegment::CodeBlock { card, .. } => Some(card.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn diagram_count(&self) -> usize {
+        self.segments
+            .borrow()
+            .iter()
+            .filter(|seg| matches!(seg, ReadingSegment::Diagram { .. }))
+            .count()
+    }
+
+    #[cfg(test)]
+    pub fn display_math_count(&self) -> usize {
+        self.segments
+            .borrow()
+            .iter()
+            .filter(|seg| matches!(seg, ReadingSegment::DisplayMath { .. }))
+            .count()
+    }
+
+    #[cfg(test)]
+    pub fn table_count(&self) -> usize {
+        self.segments
+            .borrow()
+            .iter()
+            .filter(|seg| matches!(seg, ReadingSegment::Table { .. }))
+            .count()
+    }
+
+    #[cfg(test)]
+    pub fn text_segment_count(&self) -> usize {
+        self.segments
+            .borrow()
+            .iter()
+            .filter(|seg| matches!(seg, ReadingSegment::Text(_)))
+            .count()
+    }
+
+    #[cfg(test)]
+    pub fn text_views(&self) -> Vec<(gtk4::TextView, gtk4::TextBuffer)> {
+        self.segments
+            .borrow()
+            .iter()
+            .filter_map(|seg| match seg {
+                ReadingSegment::Text(t) => Some((t.view.clone(), t.buffer.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn click_wikilink(&self, label: &str) -> Option<(String, Option<String>)> {
+        for seg in self.segments.borrow().iter() {
+            let ReadingSegment::Text(t) = seg else {
+                continue;
+            };
+            let text = t
+                .buffer
+                .slice(&t.buffer.start_iter(), &t.buffer.end_iter(), true)
+                .to_string();
+            let Some(byte) = text.find(label) else {
+                continue;
+            };
+            let char_off = text[..byte].chars().count() as i32;
+            let Some(span) = t
+                .link_spans
+                .iter()
+                .find(|s| char_off >= s.char_start && char_off < s.char_end)
+            else {
+                continue;
+            };
+            let LinkAction::Wiki {
+                target, heading, ..
+            } = span.action.clone()
+            else {
+                continue;
+            };
+            let iter = t.buffer.iter_at_offset(char_off);
+            let rect = t.view.iter_location(&iter);
+            let (wx, wy) = t.view.buffer_to_window_coords(
+                gtk4::TextWindowType::Widget,
+                rect.x() + 2,
+                rect.y() + rect.height().max(1) / 2,
+            );
+            if let Some(ref dispatcher) = t.link_dispatcher {
+                dispatcher.activate_at_point(&t.view, f64::from(wx), f64::from(wy));
+            }
+            return Some((target, heading));
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub fn click_tag(&self, tag_name: &str) -> bool {
+        let needle = tag_name.trim_start_matches('#');
+        for seg in self.segments.borrow().iter() {
+            let ReadingSegment::Text(t) = seg else {
+                continue;
+            };
+            let Some(span) = t.link_spans.iter().find(|s| match &s.action {
+                LinkAction::Tag(tag) => tag.eq_ignore_ascii_case(needle) || tag == needle,
+                _ => false,
+            }) else {
+                continue;
+            };
+            let iter = t.buffer.iter_at_offset(span.char_start);
+            let rect = t.view.iter_location(&iter);
+            let (wx, wy) = t.view.buffer_to_window_coords(
+                gtk4::TextWindowType::Widget,
+                rect.x() + 2,
+                rect.y() + rect.height().max(1) / 2,
+            );
+            if let Some(ref dispatcher) = t.link_dispatcher {
+                return dispatcher.activate_at_point(&t.view, f64::from(wx), f64::from(wy));
+            }
+        }
+        false
+    }
+}
+
+fn queue_draw_widget_tree(widget: &gtk4::Widget) {
+    widget.queue_draw();
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        queue_draw_widget_tree(&c);
+        child = c.next_sibling();
+    }
+}
+
+/// 在 GTK 主线程复用原生阅读管线构造内联 Markdown 富文本表面（零临时文件、零 WebView），
+/// 并收紧块级横向滚动容器最小宽度以兼容 180px 窄右侧栏。
+pub fn build_inline_markdown_body(
+    prepared: &PreparedInlineMarkdown,
+    env: &ReadingEnv,
+    code_font_family: Option<&str>,
+) -> InlineMarkdownSurface {
+    let empty_embeds: HashMap<usize, PreparedEmbed> = HashMap::new();
+    let embed_builder = make_embed_body_builder();
+    let assembled = assemble_reading_segments(
+        &prepared.model,
+        &prepared.source_text,
+        prepared.knowledge.as_ref(),
+        &prepared.diagrams,
+        &prepared.math,
+        &prepared.media,
+        &empty_embeds,
+        env,
+        Rc::new(|_, _, _| {}),
+        Rc::new(|_, _| {}),
+        &embed_builder,
+    );
+
+    let body_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    body_box.add_css_class("hortus-agent-rich-body");
+    body_box.set_hexpand(true);
+    body_box.set_halign(gtk4::Align::Fill);
+
+    let segments = mount_assembled_segments(&body_box, assembled, env, true, None);
+    for seg in &segments {
+        match seg {
+            ReadingSegment::CodeBlock { card, .. } => {
+                if let Some(scroll) = card
+                    .text_view()
+                    .ancestor(gtk4::ScrolledWindow::static_type())
+                    .and_downcast::<gtk4::ScrolledWindow>()
+                {
+                    scroll.set_min_content_width(80);
+                }
+                if let Some(family) = code_font_family {
+                    crate::platform::style::apply_tag_table_monospace_family(
+                        &card.buffer().tag_table(),
+                        family,
+                    );
+                }
+            }
+            ReadingSegment::Table { table, .. } => {
+                if let Some(scroll) = table.widget().downcast_ref::<gtk4::ScrolledWindow>() {
+                    scroll.set_min_content_width(80);
+                }
+                if let Some(family) = code_font_family {
+                    table.apply_code_font(family);
+                }
+            }
+            ReadingSegment::DisplayMath { math, .. } => {
+                if let Some(scroll) = math.widget().downcast_ref::<gtk4::ScrolledWindow>() {
+                    scroll.set_min_content_width(80);
+                } else {
+                    math.widget().set_size_request(-1, -1);
+                }
+            }
+            ReadingSegment::Diagram { card, .. } => {
+                if let Some(overlay) = card.widget().downcast_ref::<gtk4::Overlay>()
+                    && let Some(scroll) = overlay.child().and_downcast::<gtk4::ScrolledWindow>()
+                {
+                    scroll.set_min_content_width(80);
+                } else {
+                    card.widget().set_size_request(-1, -1);
+                }
+            }
+            ReadingSegment::Image { image, .. } => {
+                image.widget().set_size_request(-1, -1);
+            }
+            ReadingSegment::Text(t) => {
+                if let Some(family) = code_font_family {
+                    crate::platform::style::apply_tag_table_monospace_family(
+                        &t.buffer.tag_table(),
+                        family,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    InlineMarkdownSurface {
+        root: body_box,
+        segments: Rc::new(RefCell::new(segments)),
     }
 }
 

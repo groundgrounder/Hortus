@@ -256,9 +256,19 @@ impl WindowInner {
                     }
                     win.terminal_host.apply_font(term_font);
                     win.sync_agent_profiles_menus(&cfg_snap);
+                    let resolved_code =
+                        crate::platform::monospace::resolve_code_font(cfg_snap.code_font.as_deref());
+                    win.agent_panel.set_render_services(
+                        Arc::clone(&services.diagram_engine),
+                        Arc::clone(&services.math_service),
+                        cfg_snap.font_size,
+                        resolved_code.code_family,
+                        Some(win.window.upcast_ref()),
+                    );
                     win.agent_panel.set_vault_context(
                         Arc::clone(&services.core),
                         win.state.borrow().vault_root(),
+                        win.state.borrow().vault_handle(),
                         win.state.borrow().login_path.clone(),
                     );
                     win.load_saved_layout();
@@ -402,6 +412,7 @@ impl WindowInner {
                     win.agent_panel.set_vault_context(
                         Arc::clone(&services.core),
                         Some(ctx.root.clone()),
+                        Some(Arc::clone(&ctx.handle)),
                         win.state.borrow().login_path.clone(),
                     );
 

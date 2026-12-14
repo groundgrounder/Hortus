@@ -6,6 +6,9 @@
 //! 默认折叠的思考过程、就地更新的工具调用卡片，以及按钮驱动的权限审批卡片。
 
 use crate::i18n::{Key, fmt1, fmt2, tr};
+use crate::knowledge::widgets::clear_box;
+use crate::platform::style::ThemeContext;
+use crate::reading::InlineMarkdownSurface;
 use gtk4::prelude::*;
 use hortus_agent::{
     ApprovalDecision, ApprovalDisposition, ApprovalId, ApprovalOptionKind, ApprovalRequest,
@@ -56,8 +59,9 @@ impl UserMessageCard {
 
 /// 助手回复卡片。
 ///
-/// `body_container` 作为独立容器预留给后续 `L27b` 替换为原生 `ReadingSurface`
-/// （Markdown / KaTeX / Mermaid 富渲染），当前 `L27a` 内置只读可选 `TextView` 增量流式追加。
+/// 流式输出阶段使用轻量只读 `TextView` 增量追加；轮次收敛后后台纯内存准备
+/// `InlineMarkdownSurface` 并原位原子替换 `body_container` 子节点，同时保留完整 `raw_text`
+/// 供复制与插入光标处使用。
 #[derive(Clone)]
 pub struct AssistantMessageCard {
     root: gtk4::Box,
@@ -66,6 +70,10 @@ pub struct AssistantMessageCard {
     raw_text: Rc<RefCell<String>>,
     meta_label: gtk4::Label,
     on_copied: CopiedCallbackSlot,
+    rendered_surface: Rc<RefCell<Option<InlineMarkdownSurface>>>,
+    render_gen: Rc<Cell<u64>>,
+    rendered_dark: Rc<Cell<Option<bool>>>,
+    rendered_font_size: Rc<Cell<Option<f64>>>,
 }
 
 impl AssistantMessageCard {
@@ -86,7 +94,8 @@ impl AssistantMessageCard {
         let buffer = text_view.buffer();
         body_container.append(&text_view);
 
-        let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        footer.add_css_class("hortus-agent-card-footer");
         footer.set_hexpand(true);
 
         let meta_label = gtk4::Label::new(None);
@@ -130,6 +139,10 @@ impl AssistantMessageCard {
             raw_text,
             meta_label,
             on_copied: on_copied_slot,
+            rendered_surface: Rc::new(RefCell::new(None)),
+            render_gen: Rc::new(Cell::new(0)),
+            rendered_dark: Rc::new(Cell::new(None)),
+            rendered_font_size: Rc::new(Cell::new(None)),
         }
     }
 
@@ -137,10 +150,71 @@ impl AssistantMessageCard {
         &self.root
     }
 
-    /// 供后续 `L27b` 接入富渲染容器时直接替换正文子节点。
     #[allow(dead_code)]
     pub fn body_container(&self) -> &gtk4::Box {
         &self.body_container
+    }
+
+    pub fn raw_text(&self) -> String {
+        self.raw_text.borrow().clone()
+    }
+
+    pub fn next_render_generation(&self) -> u64 {
+        let next = self.render_gen.get().wrapping_add(1);
+        self.render_gen.set(next);
+        next
+    }
+
+    pub fn current_render_generation(&self) -> u64 {
+        self.render_gen.get()
+    }
+
+    pub fn is_rich_rendered(&self) -> bool {
+        self.rendered_surface.borrow().is_some()
+    }
+
+    pub fn mount_rendered_surface(
+        &self,
+        surface: InlineMarkdownSurface,
+        dark: bool,
+        font_size: f64,
+    ) {
+        if let Some(old) = self.rendered_surface.borrow_mut().take() {
+            old.teardown();
+        }
+        clear_box(&self.body_container);
+        self.body_container.append(surface.root());
+        *self.rendered_surface.borrow_mut() = Some(surface);
+        self.rendered_dark.set(Some(dark));
+        self.rendered_font_size.set(Some(font_size));
+    }
+
+    /// 原位热同步富渲染内容配色；若包含 Mermaid 图表且浅/深外观发生变化，返回 `true` 提示后台重绘图表。
+    pub fn apply_theme(&self, ctx: ThemeContext) -> bool {
+        let surface = self.rendered_surface.borrow().clone();
+        let Some(surface) = surface else {
+            return false;
+        };
+        surface.apply_theme(ctx);
+        let dark_changed = self.rendered_dark.get() != Some(ctx.is_dark);
+        if surface.has_diagrams() && dark_changed {
+            true
+        } else {
+            self.rendered_dark.set(Some(ctx.is_dark));
+            false
+        }
+    }
+
+    pub fn apply_code_font(&self, family: &str) {
+        if let Some(surface) = self.rendered_surface.borrow().clone() {
+            surface.apply_code_font(family);
+        }
+    }
+
+    pub fn relayout_to_width(&self, avail_w: f64) {
+        if let Some(surface) = self.rendered_surface.borrow().clone() {
+            surface.relayout_to_width(avail_w);
+        }
     }
 
     pub fn append_delta(&self, delta: &str) {
@@ -159,12 +233,17 @@ impl AssistantMessageCard {
     }
 
     pub fn clear_callbacks(&self) {
+        self.render_gen.set(self.render_gen.get().wrapping_add(1));
         self.on_copied.borrow_mut().take();
+        if let Some(surface) = self.rendered_surface.borrow_mut().take() {
+            surface.teardown();
+        }
+        clear_box(&self.body_container);
     }
 
     #[cfg(test)]
-    pub fn raw_text(&self) -> String {
-        self.raw_text.borrow().clone()
+    pub fn rendered_surface(&self) -> Option<InlineMarkdownSurface> {
+        self.rendered_surface.borrow().clone()
     }
 
     #[cfg(test)]

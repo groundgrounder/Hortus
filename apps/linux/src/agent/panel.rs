@@ -10,6 +10,10 @@ use crate::agent::cards::{
     ApprovalCard, AssistantMessageCard, ThoughtCard, ToolCard, UserMessageCard, format_turn_meta,
 };
 use crate::agent::history_popover::{HistoryPopover, short_session_id};
+use crate::agent::message_renderer::{
+    AgentLinkCallbacks, AgentRenderContext, effective_agent_render_width,
+    spawn_render_assistant_markdown,
+};
 use crate::agent::protocol_bridge::{
     ProcessRuntimeFactory, RuntimeFactory, is_structured_profile, localize_runtime_error,
     parse_profile_adapter,
@@ -20,6 +24,9 @@ use crate::agent::session_controller::{
 };
 use crate::i18n::{Key, fmt1, localize_core_error, tr};
 use crate::knowledge::widgets::clear_box;
+use crate::platform::style::ThemeContext;
+use crate::render::diagram::{DiagramExportKind, DiagramExportMeta};
+use crate::render::math::MathRenderService;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -28,8 +35,9 @@ use hortus_agent::{
     TurnId, TurnStatus, TurnUsage,
 };
 use hortus_config::AgentProfile;
-use hortus_ffi::WorkspaceCore;
+use hortus_ffi::{DiagramEngine, VaultHandle, WorkspaceCore};
 use hortus_history::SessionRecord;
+use libadwaita as adw;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -46,11 +54,24 @@ pub struct AgentPanelCallbacks {
     pub on_changes_dirty: Rc<dyn Fn()>,
     pub on_turn_settled: Rc<dyn Fn()>,
     pub on_toast: Rc<dyn Fn(String)>,
+    pub on_open_note: Rc<dyn Fn(String, Option<String>)>,
+    pub on_open_tag: Rc<dyn Fn(String)>,
+    pub on_open_external: Rc<dyn Fn(String)>,
+    pub on_export_diagram: Rc<dyn Fn(DiagramExportKind, DiagramExportMeta)>,
 }
 
 struct AgentPanelState {
     core: Option<Arc<WorkspaceCore>>,
     vault_root: Option<String>,
+    handle: Option<Arc<VaultHandle>>,
+    diagram_engine: Option<Arc<DiagramEngine>>,
+    math_service: Option<Arc<MathRenderService>>,
+    font_size: f64,
+    code_font_family: String,
+    parent_window: Option<glib::WeakRef<gtk4::Window>>,
+    style_handlers: Vec<glib::SignalHandlerId>,
+    resize_relayout_source: Option<glib::SourceId>,
+    last_panel_width: i32,
     login_path: Option<String>,
     runtime_factory: Arc<dyn RuntimeFactory>,
     structured_profiles: Vec<AgentProfile>,
@@ -83,6 +104,15 @@ impl Default for AgentPanelState {
         Self {
             core: None,
             vault_root: None,
+            handle: None,
+            diagram_engine: None,
+            math_service: None,
+            font_size: 15.0,
+            code_font_family: String::new(),
+            parent_window: None,
+            style_handlers: Vec::new(),
+            resize_relayout_source: None,
+            last_panel_width: 0,
             login_path: None,
             runtime_factory: Arc::new(ProcessRuntimeFactory),
             structured_profiles: Vec::new(),
@@ -304,6 +334,19 @@ impl AgentPanel {
         messages_box.append(&welcome_label);
         scroll.set_child(Some(&messages_box));
 
+        // 零布局侵入宽度探测层：监听右侧栏缩放（180px–480px）并防抖触发已渲染富消息重排。
+        let scroll_overlay = gtk4::Overlay::new();
+        scroll_overlay.set_vexpand(true);
+        scroll_overlay.set_hexpand(true);
+        scroll_overlay.set_child(Some(&scroll));
+        let width_probe = gtk4::DrawingArea::new();
+        width_probe.set_can_target(false);
+        width_probe.set_focusable(false);
+        width_probe.set_hexpand(true);
+        width_probe.set_vexpand(true);
+        scroll_overlay.add_overlay(&width_probe);
+        scroll_overlay.set_measure_overlay(&width_probe, false);
+
         // 底部输入区
         let composer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         composer.add_css_class("hortus-agent-composer");
@@ -347,7 +390,7 @@ impl AgentPanel {
         composer.append(&controls_row);
 
         chat_page.append(&error_revealer);
-        chat_page.append(&scroll);
+        chat_page.append(&scroll_overlay);
         chat_page.append(&composer);
 
         stack.add_named(&no_vault_page, Some("no_vault"));
@@ -544,6 +587,68 @@ impl AgentPanel {
         });
         panel.inner.input_view.add_controller(key_ctrl);
 
+        // 宽度缩放探测：防抖触发已渲染助手卡片内的列表缩排与 Mermaid 图表重排。
+        {
+            let weak_resize = Rc::downgrade(&panel.inner);
+            width_probe.connect_resize(move |_, width, _| {
+                if width <= 0 {
+                    return;
+                }
+                let Some(inner) = weak_resize.upgrade() else {
+                    return;
+                };
+                {
+                    let mut st = inner.state.borrow_mut();
+                    if (width - st.last_panel_width).abs() < 6 {
+                        return;
+                    }
+                    st.last_panel_width = width;
+                    if let Some(old) = st.resize_relayout_source.take() {
+                        old.remove();
+                    }
+                }
+                let weak_timer = Rc::downgrade(&inner);
+                let src = glib::timeout_add_local_once(Duration::from_millis(45), move || {
+                    let Some(inner) = weak_timer.upgrade() else {
+                        return;
+                    };
+                    inner.state.borrow_mut().resize_relayout_source = None;
+                    let panel_w = inner.scroll.width().max(width);
+                    (AgentPanel { inner }).relayout_rendered_cards(panel_w);
+                });
+                inner.state.borrow_mut().resize_relayout_source = Some(src);
+            });
+        }
+
+        // 浅/深色、高对比度与强调色热同步（句柄在 teardown 时显式断开，避免全局对象悬垂监听）。
+        {
+            let style_mgr = adw::StyleManager::default();
+            let weak_dark = Rc::downgrade(&panel.inner);
+            let h_dark = style_mgr.connect_dark_notify(move |_| {
+                if let Some(inner) = weak_dark.upgrade() {
+                    (AgentPanel { inner }).apply_theme(ThemeContext::current());
+                }
+            });
+            let weak_hc = Rc::downgrade(&panel.inner);
+            let h_hc = style_mgr.connect_high_contrast_notify(move |_| {
+                if let Some(inner) = weak_hc.upgrade() {
+                    (AgentPanel { inner }).apply_theme(ThemeContext::current());
+                }
+            });
+            let weak_accent = Rc::downgrade(&panel.inner);
+            let h_accent = style_mgr.connect_accent_color_rgba_notify(move |_| {
+                if let Some(inner) = weak_accent.upgrade() {
+                    (AgentPanel { inner }).apply_theme(ThemeContext::current());
+                }
+            });
+            panel
+                .inner
+                .state
+                .borrow_mut()
+                .style_handlers
+                .extend([h_dark, h_hc, h_accent]);
+        }
+
         panel
     }
 
@@ -560,20 +665,105 @@ impl AgentPanel {
         self.inner.state.borrow_mut().runtime_factory = factory;
     }
 
+    pub fn set_render_services(
+        &self,
+        diagram_engine: Arc<DiagramEngine>,
+        math_service: Arc<MathRenderService>,
+        font_size: f64,
+        code_font_family: String,
+        parent_window: Option<&gtk4::Window>,
+    ) {
+        let mut st = self.inner.state.borrow_mut();
+        st.diagram_engine = Some(diagram_engine);
+        st.math_service = Some(math_service);
+        st.font_size = font_size;
+        st.code_font_family = code_font_family;
+        st.parent_window = parent_window.map(|w| {
+            let weak = glib::WeakRef::new();
+            weak.set(Some(w));
+            weak
+        });
+    }
+
     pub fn set_vault_context(
         &self,
         core: Arc<WorkspaceCore>,
         vault_root: Option<String>,
+        handle: Option<Arc<VaultHandle>>,
         login_path: Option<String>,
     ) {
         {
             let mut st = self.inner.state.borrow_mut();
             st.core = Some(Arc::clone(&core));
             st.vault_root = vault_root.clone();
+            st.handle = handle;
             st.login_path = login_path;
         }
         self.inner.history_popover.set_context(core, vault_root);
         self.sync_stack_page();
+    }
+
+    /// 主题切换时原位刷新已渲染消息配色，并对含 Mermaid 图表的卡片触发后台重绘。
+    pub fn apply_theme(&self, ctx: ThemeContext) {
+        let cards: Vec<((TurnId, ItemId), AssistantMessageCard)> = {
+            let st = self.inner.state.borrow();
+            st.assistant_order
+                .iter()
+                .filter_map(|k| st.assistant_cards.get(k).map(|c| (*k, c.clone())))
+                .collect()
+        };
+        let mut rerender_keys = Vec::new();
+        for (key, card) in cards {
+            if card.apply_theme(ctx) {
+                rerender_keys.push(key);
+            }
+        }
+        for key in rerender_keys {
+            self.schedule_rich_render_for_key(key);
+        }
+    }
+
+    /// 配置变更时同步刷新已有富渲染卡片的代码等宽字体与正文字号。
+    pub fn apply_typography(&self, font_size: f64, code_font_family: &str) {
+        let (size_changed, keys, cards) = {
+            let mut st = self.inner.state.borrow_mut();
+            let changed = (st.font_size - font_size).abs() > 0.1;
+            st.font_size = font_size;
+            st.code_font_family = code_font_family.to_string();
+            let list: Vec<((TurnId, ItemId), AssistantMessageCard)> = st
+                .assistant_order
+                .iter()
+                .filter_map(|k| st.assistant_cards.get(k).map(|c| (*k, c.clone())))
+                .collect();
+            let keys: Vec<(TurnId, ItemId)> = list
+                .iter()
+                .filter(|(_, c)| c.is_rich_rendered())
+                .map(|(k, _)| *k)
+                .collect();
+            (changed, keys, list)
+        };
+        for (_, card) in cards {
+            card.apply_code_font(code_font_family);
+        }
+        if size_changed {
+            for key in keys {
+                self.schedule_rich_render_for_key(key);
+            }
+        }
+    }
+
+    pub fn relayout_rendered_cards(&self, panel_width: i32) {
+        let avail_w = effective_agent_render_width(panel_width);
+        let cards: Vec<AssistantMessageCard> = {
+            let st = self.inner.state.borrow();
+            st.assistant_order
+                .iter()
+                .filter_map(|k| st.assistant_cards.get(k).cloned())
+                .collect()
+        };
+        for card in cards {
+            card.relayout_to_width(avail_w);
+        }
     }
 
     pub fn set_profiles(&self, profiles: Vec<AgentProfile>, default_profile: Option<String>) {
@@ -635,6 +825,10 @@ impl AgentPanel {
         {
             let mut st = self.inner.state.borrow_mut();
             st.vault_root = None;
+            st.handle = None;
+            if let Some(src) = st.resize_relayout_source.take() {
+                src.remove();
+            }
             st.phase = PanelSessionPhase::Idle;
             st.session_model = None;
             st.turn_usage = None;
@@ -654,12 +848,32 @@ impl AgentPanel {
     /// 窗口关闭/销毁时非阻塞终止后台会话线程并解除全部回调与引用环。
     pub fn teardown(&self) {
         self.close_active_session_internal();
+        let (handlers, resize_src) = {
+            let mut st = self.inner.state.borrow_mut();
+            (
+                std::mem::take(&mut st.style_handlers),
+                st.resize_relayout_source.take(),
+            )
+        };
+        if let Some(src) = resize_src {
+            src.remove();
+        }
+        if !handlers.is_empty() {
+            let style_mgr = adw::StyleManager::default();
+            for id in handlers {
+                style_mgr.disconnect(id);
+            }
+        }
         self.clear_conversation_cards();
         self.inner.history_popover.teardown();
         let mut st = self.inner.state.borrow_mut();
         st.callbacks = None;
         st.core = None;
         st.vault_root = None;
+        st.handle = None;
+        st.diagram_engine = None;
+        st.math_service = None;
+        st.parent_window = None;
         st.phase = PanelSessionPhase::Idle;
     }
 
@@ -1110,7 +1324,7 @@ impl AgentPanel {
                 usage,
                 resolved_model,
             } => {
-                let (effective_model, effective_usage, target_card) = {
+                let (effective_model, effective_usage, target_card, turn_keys) = {
                     let mut st = self.inner.state.borrow_mut();
                     if let Some(ref m) = resolved_model {
                         st.session_model = Some(m.clone());
@@ -1122,9 +1336,15 @@ impl AgentPanel {
                         .get(&turn)
                         .and_then(|k| st.assistant_cards.get(k))
                         .cloned();
+                    let keys: Vec<(TurnId, ItemId)> = st
+                        .assistant_order
+                        .iter()
+                        .copied()
+                        .filter(|(t, _)| *t == turn)
+                        .collect();
                     st.active_turn = None;
                     st.phase = PanelSessionPhase::Ready;
-                    (model, merged_usage, card)
+                    (model, merged_usage, card, keys)
                 };
                 self.update_model_label(effective_model.as_ref());
                 let meta = format_turn_meta(
@@ -1142,6 +1362,9 @@ impl AgentPanel {
                     note.set_xalign(0.0);
                     self.inner.messages_box.append(&note);
                 }
+                for key in turn_keys {
+                    self.schedule_rich_render_for_key(key);
+                }
                 self.sync_phase_ui();
                 self.scroll_to_bottom_if_sticky();
                 self.emit_turn_settled();
@@ -1150,24 +1373,158 @@ impl AgentPanel {
                 self.show_error_banner(&localize_runtime_error(&err));
             }
             AgentEvent::Exited(_) => {
-                let unresolved: Vec<ApprovalCard> = {
+                let (unresolved, unrendered_keys): (Vec<ApprovalCard>, Vec<(TurnId, ItemId)>) = {
                     let mut st = self.inner.state.borrow_mut();
                     st.active_client = None;
                     st.active_turn = None;
                     st.phase = PanelSessionPhase::Exited;
-                    st.approval_cards
+                    let pending_approvals = st
+                        .approval_cards
                         .values()
                         .filter(|c| !c.is_resolved())
                         .cloned()
-                        .collect()
+                        .collect();
+                    let pending_render = st
+                        .assistant_order
+                        .iter()
+                        .copied()
+                        .filter(|k| {
+                            st.assistant_cards
+                                .get(k)
+                                .is_some_and(|c| !c.is_rich_rendered() && !c.raw_text().trim().is_empty())
+                        })
+                        .collect();
+                    (pending_approvals, pending_render)
                 };
                 for card in unresolved {
                     card.mark_resolved(ApprovalDisposition::Cancelled);
+                }
+                for key in unrendered_keys {
+                    self.schedule_rich_render_for_key(key);
                 }
                 self.sync_phase_ui();
                 self.emit_turn_settled();
             }
         }
+    }
+
+    fn schedule_rich_render_for_key(&self, key: (TurnId, ItemId)) {
+        let (card, ctx) = {
+            let st = self.inner.state.borrow();
+            let Some(card) = st.assistant_cards.get(&key).cloned() else {
+                return;
+            };
+            let (Some(core), Some(diagram_engine), Some(math_service)) = (
+                st.core.clone(),
+                st.diagram_engine.clone(),
+                st.math_service.clone(),
+            ) else {
+                return;
+            };
+            let ctx = AgentRenderContext {
+                core,
+                vault_root: st.vault_root.clone(),
+                handle: st.handle.clone(),
+                diagram_engine,
+                math_service,
+                font_size: st.font_size,
+                code_font_family: st.code_font_family.clone(),
+                content_width: effective_agent_render_width(
+                    self.inner.scroll.width().max(st.last_panel_width),
+                ),
+                dark: adw::StyleManager::default().is_dark(),
+                parent_window: st
+                    .parent_window
+                    .as_ref()
+                    .and_then(glib::WeakRef::upgrade),
+            };
+            (card, ctx)
+        };
+        let markdown = card.raw_text();
+        if markdown.trim().is_empty() {
+            return;
+        }
+        let gen_token = card.next_render_generation();
+        let weak_panel = Rc::downgrade(&self.inner);
+        let weak_note = Rc::downgrade(&self.inner);
+        let weak_tag = Rc::downgrade(&self.inner);
+        let weak_ext = Rc::downgrade(&self.inner);
+        let weak_exp = Rc::downgrade(&self.inner);
+        let links = AgentLinkCallbacks {
+            on_open_note: Rc::new(move |target, heading| {
+                if let Some(inner) = weak_note.upgrade() {
+                    let cb = inner
+                        .state
+                        .borrow()
+                        .callbacks
+                        .as_ref()
+                        .map(|c| Rc::clone(&c.on_open_note));
+                    if let Some(cb) = cb {
+                        cb(target, heading);
+                    }
+                }
+            }),
+            on_open_tag: Rc::new(move |tag| {
+                if let Some(inner) = weak_tag.upgrade() {
+                    let cb = inner
+                        .state
+                        .borrow()
+                        .callbacks
+                        .as_ref()
+                        .map(|c| Rc::clone(&c.on_open_tag));
+                    if let Some(cb) = cb {
+                        cb(tag);
+                    }
+                }
+            }),
+            on_open_external: Rc::new(move |url| {
+                if let Some(inner) = weak_ext.upgrade() {
+                    let cb = inner
+                        .state
+                        .borrow()
+                        .callbacks
+                        .as_ref()
+                        .map(|c| Rc::clone(&c.on_open_external));
+                    if let Some(cb) = cb {
+                        cb(url);
+                    }
+                }
+            }),
+            on_export_diagram: Rc::new(move |kind, meta| {
+                if let Some(inner) = weak_exp.upgrade() {
+                    let cb = inner
+                        .state
+                        .borrow()
+                        .callbacks
+                        .as_ref()
+                        .map(|c| Rc::clone(&c.on_export_diagram));
+                    if let Some(cb) = cb {
+                        cb(kind, meta);
+                    }
+                }
+            }),
+        };
+        let card_check = card.clone();
+        let weak_check = weak_panel.clone();
+        let card_mount = card;
+        spawn_render_assistant_markdown(
+            markdown,
+            ctx,
+            links,
+            gen_token,
+            move |expected| {
+                weak_check.upgrade().is_some_and(|inner| {
+                    inner.state.borrow().assistant_cards.contains_key(&key)
+                        && card_check.current_render_generation() == expected
+                })
+            },
+            move |surface, dark, font_size| {
+                card_mount.mount_rendered_surface(surface, dark, font_size);
+                if let Some(inner) = weak_panel.upgrade() {
+                    (AgentPanel { inner }).scroll_to_bottom_if_sticky();
+                }
+            },
+        );
     }
 
     fn send_approval_decision(&self, id: ApprovalId, decision: ApprovalDecision) {
@@ -1501,6 +1858,15 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
+    pub fn assistant_cards(&self) -> Vec<AssistantMessageCard> {
+        let st = self.inner.state.borrow();
+        st.assistant_order
+            .iter()
+            .filter_map(|k| st.assistant_cards.get(k).cloned())
+            .collect()
+    }
+
+    #[cfg(test)]
     pub fn thought_cards(&self) -> Vec<ThoughtCard> {
         let st = self.inner.state.borrow();
         st.thought_order
@@ -1631,8 +1997,13 @@ mod tests {
                     on_changes_dirty: Rc::new(|| {}),
                     on_turn_settled: Rc::new(|| {}),
                     on_toast: Rc::new(|_| {}),
+                    on_open_note: Rc::new(|_, _| {}),
+                    on_open_tag: Rc::new(|_| {}),
+                    on_open_external: Rc::new(|_| {}),
+                    on_export_diagram: Rc::new(|_, _| {}),
                 });
                 panel.teardown();
+                assert!(panel.assistant_cards().is_empty());
                 assert_eq!(panel.strong_count(), 1);
                 drop(panel);
                 assert_eq!(
