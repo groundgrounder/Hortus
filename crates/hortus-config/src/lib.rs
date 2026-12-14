@@ -317,12 +317,44 @@ pub struct AgentLaunch {
 }
 
 /// 单个命名 Agent 配置档；对应 `config.toml` 中的 `[[agent.profiles]]`。
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AgentProfile {
     pub id: String,
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_unset: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<AgentProxyConfig>,
+}
+
+impl AgentProfile {
+    /// When a key appears in both TOML fields, the explicit removal takes precedence.
+    pub fn environment_overrides(
+        &self,
+    ) -> BTreeMap<std::ffi::OsString, Option<std::ffi::OsString>> {
+        self.env
+            .iter()
+            .map(|(key, value)| (key.into(), Some(value.into())))
+            .chain(self.env_unset.iter().map(|key| (key.into(), None)))
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AgentProxyConfig {
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 /// 自定义命令启动 Agent 的内核规格；多行指南写入缓存只读文件并通过环境变量注入。
@@ -442,10 +474,18 @@ pub struct GuideState {
 
 /// 与 `agent_launch` 一致的结构校验；不解析可执行文件，也不读取指南。
 fn validate_agent_template(command: &str, args: &[String]) -> Result<(), &'static str> {
+    validate_agent_command(command, args, true)
+}
+
+fn validate_agent_command(
+    command: &str,
+    args: &[String],
+    needs_guide: bool,
+) -> Result<(), &'static str> {
     if command.trim().is_empty() {
         return Err("agent.command_missing");
     }
-    if args.is_empty() || !args.iter().any(|argument| argument.contains("{guide}")) {
+    if needs_guide && !args.iter().any(|argument| argument.contains("{guide}")) {
         return Err("agent.guide_missing");
     }
     if command.contains('\0') || args.iter().any(|argument| argument.contains('\0')) {
@@ -496,13 +536,17 @@ fn resolve_custom_agent_shell(env_shell: Option<&str>) -> String {
         .unwrap_or_else(|| FALLBACK_SHELL.to_string())
 }
 
-fn set_value(table: &mut toml_edit::Table, key: &str, value: toml_edit::Value) {
+fn set_value(table: &mut dyn toml_edit::TableLike, key: &str, value: toml_edit::Value) {
     let mut value = value;
     // 沿用旧值的空白与行尾注释；只替换值本身。索引赋值保留键前缀里的独立注释。
-    if let Some(old) = table.get(key).and_then(toml_edit::Item::as_value) {
-        *value.decor_mut() = old.decor().clone();
+    if let Some(item) = table.get_mut(key) {
+        if let Some(old) = item.as_value() {
+            *value.decor_mut() = old.decor().clone();
+        }
+        *item = toml_edit::Item::Value(value);
+    } else {
+        table.insert(key, toml_edit::Item::Value(value));
     }
-    table[key] = toml_edit::Item::Value(value);
 }
 
 // toml_edit 把文件头和独立注释附在后一个键上。删除字体时把注释移交给相邻键。
@@ -581,6 +625,67 @@ fn set_profile_position(table: &mut toml_edit::Table, position: usize) {
     }
 }
 
+fn update_profile_extensions(entry: &mut toml_edit::Table, profile: &AgentProfile) {
+    fn set_optional(table: &mut dyn toml_edit::TableLike, key: &str, value: Option<&str>) {
+        if table.get(key).and_then(toml_edit::Item::as_str) == value {
+            return;
+        }
+        if let Some(value) = value {
+            set_value(table, key, toml_edit::Value::from(value));
+        } else {
+            table.remove(key);
+        }
+    }
+
+    fn subtable<'a>(
+        entry: &'a mut toml_edit::Table,
+        key: &str,
+    ) -> &'a mut dyn toml_edit::TableLike {
+        if !entry.get(key).is_some_and(toml_edit::Item::is_table_like) {
+            entry[key] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        entry[key].as_table_like_mut().unwrap()
+    }
+
+    let previous = RawProfileExtensions::from_table(entry).into_profile(&mut Vec::new());
+    set_optional(entry, "adapter", profile.adapter.as_deref());
+    set_optional(entry, "home_mode", profile.home_mode.as_deref());
+    if previous.env_unset != profile.env_unset {
+        if profile.env_unset.is_empty() {
+            entry.remove("env_unset");
+        } else {
+            set_array(entry, "env_unset", &profile.env_unset);
+        }
+    }
+    if previous.env != profile.env {
+        if profile.env.is_empty() {
+            entry.remove("env");
+        } else {
+            let env = subtable(entry, "env");
+            for key in previous
+                .env
+                .keys()
+                .filter(|key| !profile.env.contains_key(*key))
+            {
+                env.remove(key);
+            }
+            for (key, value) in &profile.env {
+                set_optional(env, key, Some(value));
+            }
+        }
+    }
+    if previous.proxy != profile.proxy {
+        if let Some(proxy) = &profile.proxy {
+            let table = subtable(entry, "proxy");
+            set_optional(table, "mode", Some(&proxy.mode));
+            set_optional(table, "url", proxy.url.as_deref());
+            set_optional(table, "profile", proxy.profile.as_deref());
+        } else {
+            entry.remove("proxy");
+        }
+    }
+}
+
 fn update_agent_profiles(table: &mut toml_edit::Table, profiles: &[AgentProfile]) {
     fn profile_id(entry: &toml_edit::Table) -> Option<&str> {
         entry
@@ -622,6 +727,7 @@ fn update_agent_profiles(table: &mut toml_edit::Table, profiles: &[AgentProfile]
             }
         }
         set_array(&mut entry, "args", &profile.args);
+        update_profile_extensions(&mut entry, profile);
         if reordered && let Some(&position) = positions.get(index).or_else(|| positions.last()) {
             set_profile_position(&mut entry, position);
         }
@@ -656,6 +762,87 @@ struct RawAgentProfile {
     command: Option<String>,
     #[serde(default)]
     args: Option<Vec<String>>,
+    #[serde(flatten)]
+    _extensions: RawProfileExtensions,
+}
+
+// Terminal-only callers continue to accept profiles with malformed structured fields.
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum ProfileField<T> {
+    Value(T),
+    Invalid(serde::de::IgnoredAny),
+    #[serde(skip)]
+    #[default]
+    Missing,
+}
+
+impl<T> ProfileField<T> {
+    fn read(self, diagnostics: &mut Vec<String>, key: &str) -> Option<T> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Invalid(_) => {
+                diagnostics.push(key.into());
+                None
+            }
+            Self::Missing => None,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawProfileExtensions {
+    adapter: ProfileField<String>,
+    home_mode: ProfileField<String>,
+    env: ProfileField<BTreeMap<String, String>>,
+    env_unset: ProfileField<Vec<String>>,
+    proxy: ProfileField<AgentProxyConfig>,
+}
+
+impl RawProfileExtensions {
+    fn from_table(table: &toml_edit::Table) -> Self {
+        use serde::de::IntoDeserializer;
+        let value = toml_edit::Value::InlineTable(table.clone().into_inline_table());
+        Self::deserialize(value.into_deserializer()).unwrap_or_default()
+    }
+
+    fn into_profile(self, diagnostics: &mut Vec<String>) -> AgentProfile {
+        let adapter = self.adapter.read(diagnostics, "agent.adapter_invalid");
+        let home_mode = self.home_mode.read(diagnostics, "agent.home_mode_invalid");
+        let proxy = self.proxy.read(diagnostics, "agent.proxy_invalid");
+        if adapter
+            .as_deref()
+            .is_some_and(|value| !matches!(value, "acp" | "codex"))
+        {
+            diagnostics.push("agent.adapter_invalid".into());
+        }
+        if home_mode.as_deref().is_some_and(|value| value != "native") {
+            diagnostics.push("agent.home_mode_invalid".into());
+        }
+        if proxy.as_ref().is_some_and(|proxy| {
+            !matches!(
+                proxy.mode.as_str(),
+                "follow" | "force_proxy" | "force_direct"
+            )
+        }) {
+            diagnostics.push("agent.proxy_mode_invalid".into());
+        }
+        AgentProfile {
+            adapter,
+            home_mode,
+            env: self
+                .env
+                .read(diagnostics, "agent.env_invalid")
+                .unwrap_or_default(),
+            env_unset: self
+                .env_unset
+                .read(diagnostics, "agent.env_unset_invalid")
+                .unwrap_or_default(),
+            proxy,
+            ..AgentProfile::default()
+        }
+    }
 }
 
 /// 有效指南：`<config>/agent-guide.md` 整篇覆盖内置文本，读取失败不静默回退。
@@ -924,7 +1111,7 @@ impl Store {
             .parse::<toml_edit::DocumentMut>()
             .map_err(|_| io::Error::other("config.invalid_toml"))?;
         set_value(
-            &mut document,
+            document.as_table_mut(),
             "color_scheme",
             toml_edit::Value::from(normalized),
         );
@@ -1075,7 +1262,14 @@ impl Store {
                                     {
                                         diagnostics.push("agent.profile_invalid".into());
                                     }
-                                    if let Err(key) = validate_agent_template(&command, &args) {
+                                    let extensions =
+                                        RawProfileExtensions::from_table(profile_table)
+                                            .into_profile(&mut diagnostics);
+                                    if let Err(key) = validate_agent_command(
+                                        &command,
+                                        &args,
+                                        extensions.adapter.is_none(),
+                                    ) {
                                         diagnostics.push(key.into());
                                     }
                                     agent_profiles.push(AgentProfile {
@@ -1083,6 +1277,7 @@ impl Store {
                                         name,
                                         command,
                                         args,
+                                        ..extensions
                                     });
                                 }
                             }
@@ -1199,12 +1394,13 @@ impl Store {
             {
                 return Err(io::Error::other("agent.profile_invalid"));
             }
-            validate_agent_template(&command, &profile.args).map_err(io::Error::other)?;
+            validate_agent_command(&command, &profile.args, profile.adapter.is_none())
+                .map_err(io::Error::other)?;
             normalized_profiles.push(AgentProfile {
                 id,
                 name,
                 command,
-                args: profile.args.clone(),
+                ..profile.clone()
             });
         }
 
@@ -1226,12 +1422,12 @@ impl Store {
             .parse::<toml_edit::DocumentMut>()
             .map_err(|_| io::Error::other("config.invalid_toml"))?;
         set_value(
-            &mut document,
+            document.as_table_mut(),
             "font_size",
             toml_edit::Value::from(input.settings.font_size),
         );
         set_value(
-            &mut document,
+            document.as_table_mut(),
             "default_view",
             toml_edit::Value::from(match input.settings.default_view {
                 ViewMode::Reading => "reading",
@@ -1240,7 +1436,7 @@ impl Store {
         );
         for (key, font) in fonts {
             if let Some(font) = font {
-                set_value(&mut document, key, toml_edit::Value::from(font));
+                set_value(document.as_table_mut(), key, toml_edit::Value::from(font));
             } else {
                 remove_font(&mut document, key);
             }
@@ -2422,12 +2618,14 @@ mod tests {
                 name: "Codex".into(),
                 command: codex.to_string_lossy().into_owned(),
                 args: vec!["{guide}".into()],
+                ..AgentProfile::default()
             },
             AgentProfile {
                 id: "claude".into(),
                 name: "Claude Code".into(),
                 command: claude.to_string_lossy().into_owned(),
                 args: vec!["--append-system-prompt".into(), "{guide}".into()],
+                ..AgentProfile::default()
             },
         ];
         let saved = store
@@ -2571,6 +2769,7 @@ path = "/tmp/example"
             name: "New".into(),
             command: "new-agent".into(),
             args: vec!["{guide}".into()],
+            ..AgentProfile::default()
         });
         let saved = save(saved, &profiles);
         assert_eq!(

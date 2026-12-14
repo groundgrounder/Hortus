@@ -221,3 +221,71 @@ fn font_fields_survive_profile_edits() {
     assert_eq!(edited.terminal_font.as_deref(), Some("Term"));
     assert_eq!(edited.agent_profiles[0].id, "local");
 }
+
+#[test]
+fn saving_terminal_profiles_preserves_structured_fields_by_id() {
+    let root = tempfile::TempDir::new().unwrap();
+    let config = root.path().join("config");
+    let core = WorkspaceCore::in_directories(
+        config.to_string_lossy().into_owned(),
+        root.path().join("cache").to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    let path = config.join("config.toml");
+    fs::write(
+        &path,
+        r#"
+font_size = 15.0
+[[agent.profiles]]
+id = 'legacy'
+name = 'Legacy'
+command = 'sh'
+args = ['{guide}']
+
+[[agent.profiles]]
+id = 'structured'
+name = 'Old name'
+command = 'generic-cli'
+args = ['app-server']
+adapter = 'codex' # keep adapter comment
+home_mode = 'native'
+env_unset = ['REMOVE']
+[agent.profiles.env]
+NO_COLOR = '1'
+[agent.profiles.proxy]
+mode = 'force_direct'
+profile = 'example'
+"#,
+    )
+    .unwrap();
+    let before = core.editable_config().unwrap();
+    let mut profiles = before.agent_profiles;
+    profiles[1].name = "New name".into();
+    profiles.swap(0, 1);
+    let saved = core
+        .save_editable_config_with_profiles(
+            input(16.0, "reading"),
+            profiles,
+            Some("structured".into()),
+            Some(before.digest),
+        )
+        .unwrap();
+    assert_eq!(saved.agent_profiles[0].name, "New name");
+    let text = fs::read_to_string(path).unwrap();
+    let profiles = text.split("[[agent.profiles]]").skip(1).collect::<Vec<_>>();
+    assert_eq!(profiles.len(), 2);
+    let structured = profiles[0];
+    assert!(structured.contains("id = 'structured'"));
+    for field in [
+        "adapter = 'codex' # keep adapter comment",
+        "home_mode = 'native'",
+        "env_unset = ['REMOVE']",
+        "NO_COLOR = '1'",
+        "mode = 'force_direct'",
+        "profile = 'example'",
+    ] {
+        assert!(structured.contains(field), "{field}");
+    }
+    assert!(profiles[1].contains("id = 'legacy'"));
+    assert!(!profiles[1].contains("adapter"));
+}

@@ -136,6 +136,8 @@ fn write_session(
         stats,
         exit_code: None,
         error: None,
+        adapter: None,
+        external_session_id: None,
     };
     fs::write(
         directory.join("session.json"),

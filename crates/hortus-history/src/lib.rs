@@ -114,6 +114,10 @@ pub struct SessionRecord {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_session_id: Option<String>,
 }
 
 pub struct HistoryStore {
@@ -171,6 +175,8 @@ impl HistoryStore {
             stats: None,
             exit_code: None,
             error: None,
+            adapter: None,
+            external_session_id: None,
         };
         self.write_record(&record)?;
         let started = Instant::now();
@@ -227,13 +233,38 @@ impl HistoryStore {
 
     /// 只有完整快照发布出的 `ready` 才能进入 `running`；迟到的 running 不改终态。
     pub fn mark_running(&self, id: &str) -> io::Result<SessionRecord> {
-        let record = self.record(id)?;
-        if record.state != SessionState::Ready {
-            return Ok(record);
-        }
         self.update(id, |record| {
+            if record.state != SessionState::Ready {
+                return Ok(false);
+            }
             record.state = SessionState::Running;
             record.started_at_ms = Some(now_ms());
+            Ok(true)
+        })
+    }
+
+    /// Bind a protocol session only after its local snapshot is usable.
+    pub fn bind_external_session(
+        &self,
+        id: &str,
+        adapter: &str,
+        external_session_id: &str,
+    ) -> io::Result<SessionRecord> {
+        if adapter.trim().is_empty() || external_session_id.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "history.invalid_binding",
+            ));
+        }
+        self.update(id, |record| {
+            if !matches!(record.state, SessionState::Ready | SessionState::Running)
+                || !self.snapshot_complete(record)
+            {
+                return Err(io::Error::other("history.session_not_bindable"));
+            }
+            record.adapter = Some(adapter.to_owned());
+            record.external_session_id = Some(external_session_id.to_owned());
+            Ok(true)
         })
     }
 
@@ -244,14 +275,14 @@ impl HistoryStore {
         state: SessionState,
         exit_code: Option<i32>,
     ) -> io::Result<SessionRecord> {
-        let record = self.record(id)?;
-        if record.state.is_terminal() {
-            return Ok(record);
-        }
         self.update(id, |record| {
+            if record.state.is_terminal() {
+                return Ok(false);
+            }
             record.state = state;
             record.exit_code = exit_code;
             record.ended_at_ms = Some(now_ms());
+            Ok(true)
         })
     }
 
@@ -260,34 +291,27 @@ impl HistoryStore {
     pub fn recover(&self) -> io::Result<u64> {
         let mut recovered = 0;
         for record in self.list(None)? {
-            match record.state {
-                SessionState::Running if self.snapshot_complete(&record) => {
-                    self.update(&record.id, |record| {
-                        record.state = SessionState::Interrupted;
-                        record.ended_at_ms = Some(now_ms());
-                    })?;
-                    recovered += 1;
-                }
-                SessionState::Preparing | SessionState::Running => {
-                    self.mark_failed(&record)?;
-                }
-                // 已发布的 ready 也必须仍有完整清单，否则不能冒充可用会话。
-                SessionState::Ready if !self.snapshot_complete(&record) => {
-                    self.mark_failed(&record)?;
-                }
-                _ => {}
+            if record.state.is_terminal() {
+                continue;
             }
+            self.update(&record.id, |record| {
+                match record.state {
+                    SessionState::Running if self.snapshot_complete(record) => {
+                        record.state = SessionState::Interrupted;
+                        recovered += 1;
+                    }
+                    SessionState::Ready if self.snapshot_complete(record) => return Ok(false),
+                    SessionState::Preparing | SessionState::Running | SessionState::Ready => {
+                        record.state = SessionState::Failed;
+                        record.error = Some("history.incomplete_session".into());
+                    }
+                    _ => return Ok(false),
+                }
+                record.ended_at_ms = Some(now_ms());
+                Ok(true)
+            })?;
         }
         Ok(recovered)
-    }
-
-    fn mark_failed(&self, record: &SessionRecord) -> io::Result<()> {
-        self.update(&record.id, |record| {
-            record.state = SessionState::Failed;
-            record.ended_at_ms = Some(now_ms());
-            record.error = Some("history.incomplete_session".into());
-        })?;
-        Ok(())
     }
 
     /// 完整快照必须同时具备统计、快照目录与条目数一致的清单。
@@ -346,11 +370,15 @@ impl HistoryStore {
     fn update(
         &self,
         id: &str,
-        change: impl FnOnce(&mut SessionRecord),
+        change: impl FnOnce(&mut SessionRecord) -> io::Result<bool>,
     ) -> io::Result<SessionRecord> {
+        // Lock the session directory so independent stores serialize read/modify/write.
+        let directory = fs::File::open(self.session_directory(id)?)?;
+        directory.lock()?;
         let mut record = self.record(id)?;
-        change(&mut record);
-        self.write_record(&record)?;
+        if change(&mut record)? {
+            self.write_record(&record)?;
+        }
         Ok(record)
     }
 
@@ -458,6 +486,64 @@ impl Default for Cancellation {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn external_binding_preserves_legacy_records_and_rejects_terminal_or_unusable_sessions() {
+        let _serial = TEST_SERIAL.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("vault")).unwrap();
+        let store = HistoryStore::new(root.path().join("data"));
+        let session = store.begin(&root.path().join("vault"), None).unwrap();
+        let path = store
+            .session_directory(&session.id)
+            .unwrap()
+            .join("session.json");
+        let legacy = fs::read_to_string(&path).unwrap();
+        assert!(!legacy.contains("external_session_id"));
+        assert!(!legacy.contains("adapter"));
+        assert_eq!(store.record(&session.id).unwrap().adapter, None);
+        assert_eq!(store.record(&session.id).unwrap().external_session_id, None);
+
+        for (adapter, id) in [(" ", "external"), ("acp", "\t")] {
+            assert_eq!(
+                store
+                    .bind_external_session(&session.id, adapter, id)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        let bound = store
+            .bind_external_session(&session.id, "acp", "external-1")
+            .unwrap();
+        assert_eq!(bound.adapter.as_deref(), Some("acp"));
+        assert_eq!(bound.external_session_id.as_deref(), Some("external-1"));
+        assert_eq!(store.record(&session.id).unwrap(), bound);
+        store.mark_running(&session.id).unwrap();
+        let running = store
+            .bind_external_session(&session.id, "codex", "external-2")
+            .unwrap();
+        assert_eq!(running.state, SessionState::Running);
+        store
+            .finish(&session.id, SessionState::Exited, Some(0))
+            .unwrap();
+        let terminal = fs::read(&path).unwrap();
+        assert!(
+            store
+                .bind_external_session(&session.id, "acp", "external-3")
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), terminal);
+
+        let incomplete = store.begin(&root.path().join("vault"), None).unwrap();
+        fs::remove_file(store.manifest_path(&incomplete.id).unwrap()).unwrap();
+        assert!(
+            store
+                .bind_external_session(&incomplete.id, "acp", "external-4")
+                .is_err()
+        );
+    }
+
     use super::*;
     use std::ffi::OsStr;
     use std::sync::atomic::AtomicUsize;

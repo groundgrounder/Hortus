@@ -1255,3 +1255,119 @@ fn independent_font_validation_and_recovery() {
     assert!(!text.contains("code_font"));
     assert!(text.starts_with("# top\n# code\nfont_size"), "{text}");
 }
+
+#[test]
+fn structured_agent_profiles_round_trip_with_legacy_profiles_and_comments() {
+    let root = TempDir::new().unwrap();
+    let store = store(&root);
+    write_config(
+        &store,
+        r#"# Agent settings
+font_size = 15.0
+[[agent.profiles]]
+id = 'legacy'
+name = 'Terminal'
+command = '/bin/sh'
+args = ['{guide}']
+
+[[agent.profiles]]
+id = 'protocol'
+name = 'Structured'
+command = 'generic-cli'
+args = ['app-server', '--stdio']
+adapter = 'codex' # adapter comment
+home_mode = 'native'
+env_unset = ['DROP', 'BOTH']
+[agent.profiles.env] # environment comment
+KEEP = 'old' # value comment
+BOTH = 'shadowed'
+[agent.profiles.proxy] # proxy comment
+mode = 'follow'
+"#,
+    );
+    let config = store.editable_config().unwrap();
+    assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
+    let mut profiles = config.agent_profiles;
+    assert_eq!(profiles[0].adapter, None);
+    assert_eq!(profiles[0].home_mode, None);
+    assert!(profiles[0].env.is_empty());
+    assert!(profiles[0].env_unset.is_empty());
+    assert_eq!(profiles[0].proxy, None);
+    let structured = &mut profiles[1];
+    assert_eq!(structured.adapter.as_deref(), Some("codex"));
+    assert_eq!(structured.home_mode.as_deref(), Some("native"));
+    let environment = structured.environment_overrides();
+    assert_eq!(
+        environment[&std::ffi::OsString::from("KEEP")],
+        Some("old".into())
+    );
+    assert_eq!(environment[&std::ffi::OsString::from("DROP")], None);
+    assert_eq!(environment[&std::ffi::OsString::from("BOTH")], None);
+    structured.env.insert("KEEP".into(), "new".into());
+    structured.proxy = Some(AgentProxyConfig {
+        mode: "force_proxy".into(),
+        url: Some("http://localhost:8080".into()),
+        profile: Some("example".into()),
+    });
+    profiles.swap(0, 1);
+    let saved = store
+        .save_config_with_profiles(
+            &EditableConfigInput {
+                settings: config.settings,
+                agent_command: None,
+                agent_args: vec![],
+            },
+            &profiles,
+            Some("protocol"),
+            Some(&config.digest),
+        )
+        .unwrap();
+    assert!(saved.diagnostics.is_empty(), "{:?}", saved.diagnostics);
+    assert_eq!(saved.agent_profiles, profiles);
+    let text = fs::read_to_string(&saved.config_path).unwrap();
+    for comment in [
+        "# adapter comment",
+        "# environment comment",
+        "# value comment",
+        "# proxy comment",
+    ] {
+        assert!(text.contains(comment), "{text}");
+    }
+    assert_eq!(text.matches("adapter =").count(), 1);
+}
+
+#[test]
+fn invalid_protocol_fields_leave_other_profiles_and_settings_available() {
+    let root = TempDir::new().unwrap();
+    let store = store(&root);
+    write_config(
+        &store,
+        r#"font_size = 19.0
+[[agent.profiles]]
+id = 'bad'
+name = 'Bad'
+command = 'generic-cli'
+args = []
+adapter = 'unknown'
+proxy = { mode = 'unknown' }
+
+[[agent.profiles]]
+id = 'good'
+name = 'Good'
+command = '/bin/sh'
+args = ['{guide}']
+"#,
+    );
+    let config = store.editable_config().unwrap();
+    assert_eq!(config.settings.font_size, 19.0);
+    assert_eq!(config.agent_profiles.len(), 2);
+    assert_eq!(
+        config.diagnostics,
+        ["agent.adapter_invalid", "agent.proxy_mode_invalid"]
+    );
+    assert!(
+        store
+            .agent_launch_for_profile_with_paths(Some("good"), None)
+            .is_ok()
+    );
+}

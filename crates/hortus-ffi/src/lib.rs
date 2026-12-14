@@ -871,35 +871,42 @@ impl WorkspaceCore {
             "editing" => hortus_config::ViewMode::Editing,
             _ => return Err(CoreError::failure("config.default_view_invalid")),
         };
+        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let current = store.editable_config()?;
         let profiles: Vec<hortus_config::AgentProfile> = agent_profiles
             .into_iter()
-            .map(|profile| hortus_config::AgentProfile {
-                id: profile.id,
-                name: profile.name,
-                command: profile.command,
-                args: profile.args,
+            .map(|profile| {
+                let existing = current
+                    .agent_profiles
+                    .iter()
+                    .find(|entry| entry.id == profile.id.trim())
+                    .cloned()
+                    .unwrap_or_default();
+                hortus_config::AgentProfile {
+                    id: profile.id,
+                    name: profile.name,
+                    command: profile.command,
+                    args: profile.args,
+                    ..existing
+                }
             })
             .collect();
-        let saved = self
-            .store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .save_config_with_profiles(
-                &hortus_config::EditableConfigInput {
-                    settings: hortus_config::Settings {
-                        font_size: input.font_size,
-                        default_view,
-                        body_font: input.body_font,
-                        code_font: input.code_font,
-                        terminal_font: input.terminal_font,
-                    },
-                    agent_command: input.agent_command,
-                    agent_args: input.agent_args,
+        let saved = store.save_config_with_profiles(
+            &hortus_config::EditableConfigInput {
+                settings: hortus_config::Settings {
+                    font_size: input.font_size,
+                    default_view,
+                    body_font: input.body_font,
+                    code_font: input.code_font,
+                    terminal_font: input.terminal_font,
                 },
-                &profiles,
-                agent_default_profile.as_deref(),
-                expected_digest.as_deref(),
-            )?;
+                agent_command: input.agent_command,
+                agent_args: input.agent_args,
+            },
+            &profiles,
+            agent_default_profile.as_deref(),
+            expected_digest.as_deref().or(Some(current.digest.as_str())),
+        )?;
         Ok(editable_config_info(saved))
     }
 
