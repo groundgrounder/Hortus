@@ -1,0 +1,1423 @@
+// Hortus - Linux GTK4 + libadwaita 原生界面
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! L27b 离线确定性 Mock 集成回归测试（覆盖 A1 内存级原生富文本渲染与零临时文件、
+//! A2 主题/字体/180px 窄侧栏热同步、A3 上下文芯片去重/拼装/边界提示、
+//! A4 插入光标处三路径与单步原生撤销、A5 富渲染卡片与芯片切库/关窗零泄露、
+//! A6 公开演示库浅/深视觉截图自证）。
+
+use crate::agent::context_chips::ContextChip;
+use crate::agent::protocol_bridge::RuntimeFactory;
+use crate::agent::session_controller::{PanelSessionPhase, live_agent_session_threads};
+use crate::core::{CliOptions, ColorSchemeChoice, PanelRegion, StaticToolKind};
+use crate::editor::l19a_xtest_helper::GtkLogGuard;
+use crate::platform::style::run_on_gtk_test_thread;
+use crate::services::AppServices;
+use crate::window::HortusWindow;
+use crate::window::actions::apply_color_scheme;
+use crate::window::audit_l17b_lifecycle_tests::{pump_ms, pump_until};
+use crate::window::sidebar_resize::MIN_SIDEBAR_WIDTH;
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
+use hortus_agent::{
+    AgentRuntime, ExitOutcome, RuntimeResult, SessionConfig, Timeouts, Transport, TransportEvent,
+};
+use hortus_config::{AgentProfile, AgentProxyConfig, EditableConfigInput};
+use hortus_ffi::WorkspaceCore;
+use libadwaita as adw;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(6);
+
+struct MockAcpTransport {
+    inbound: mpsc::Receiver<TransportEvent>,
+    inject: mpsc::Sender<TransportEvent>,
+    outbound: mpsc::Sender<Value>,
+    session_id: String,
+    model_id: String,
+}
+
+struct MockAcpPeer {
+    inbound: mpsc::Sender<TransportEvent>,
+    outbound: mpsc::Receiver<Value>,
+    session_id: String,
+}
+
+fn frame_line(value: Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec(&value).expect("serialize frame");
+    bytes.push(b'\n');
+    bytes
+}
+
+fn make_acp_mock(session_id: &str, model_id: &str) -> (MockAcpTransport, MockAcpPeer) {
+    let (inject, inbound) = mpsc::channel();
+    let (outbound, output) = mpsc::channel();
+    (
+        MockAcpTransport {
+            inbound,
+            inject: inject.clone(),
+            outbound,
+            session_id: session_id.to_string(),
+            model_id: model_id.to_string(),
+        },
+        MockAcpPeer {
+            inbound: inject,
+            outbound: output,
+            session_id: session_id.to_string(),
+        },
+    )
+}
+
+impl Transport for MockAcpTransport {
+    fn send(&mut self, line: Vec<u8>) -> RuntimeResult<()> {
+        let frame: Value = serde_json::from_slice(&line).expect("valid json frame");
+        let _ = self.outbound.send(frame.clone());
+        let method = frame["method"].as_str().unwrap_or_default();
+        let reply = match method {
+            "initialize" => Some(json!({
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "loadSession": true,
+                        "sessionCapabilities": { "resume": {}, "close": {} },
+                        "mcpCapabilities": { "http": false }
+                    }
+                }
+            })),
+            "session/new" => Some(json!({
+                "result": {
+                    "sessionId": self.session_id,
+                    "models": { "currentModelId": self.model_id }
+                }
+            })),
+            "session/close" => Some(json!({ "result": {} })),
+            _ => None,
+        };
+        if let Some(mut reply) = reply {
+            reply["id"] = frame["id"].clone();
+            reply["jsonrpc"] = json!("2.0");
+            let _ = self
+                .inject
+                .send(TransportEvent::Bytes(frame_line(reply)));
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, timeout: Duration) -> RuntimeResult<Option<TransportEvent>> {
+        match self.inbound.recv_timeout(timeout) {
+            Ok(ev) => Ok(Some(ev)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Some(TransportEvent::Eof)),
+        }
+    }
+
+    fn shutdown(&mut self, _: &Timeouts) -> RuntimeResult<ExitOutcome> {
+        Ok(ExitOutcome {
+            code: Some(0),
+            group_reaped: true,
+            ..ExitOutcome::default()
+        })
+    }
+}
+
+impl MockAcpPeer {
+    fn send_frame(&self, value: Value) {
+        self.inbound
+            .send(TransportEvent::Bytes(frame_line(value)))
+            .expect("inject frame");
+    }
+
+    fn expect_call(&self, method: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        let ctx = glib::MainContext::default();
+        while Instant::now() < deadline {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            if let Ok(frame) = self.outbound.try_recv() {
+                assert_eq!(
+                    frame["method"], method,
+                    "expected outbound method {method}, got {frame}"
+                );
+                return frame;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for outbound method {method}");
+    }
+
+    fn update(&self, update: Value) {
+        self.send_frame(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": self.session_id, "update": update }
+        }));
+    }
+
+    fn thought(&self, text: &str) {
+        self.update(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": { "type": "text", "text": text }
+        }));
+    }
+
+    fn tool(&self, id: &str, title: &str, kind: &str, status: &str, output: &str) {
+        self.update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "title": title,
+            "kind": kind,
+            "status": status,
+            "content": [{ "type": "content", "content": { "type": "text", "text": output } }]
+        }));
+    }
+
+    fn text(&self, text: &str) {
+        self.update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": text }
+        }));
+    }
+
+    fn finish(&self, prompt: &Value, model_id: &str, inp: u64, out: u64) {
+        self.send_frame(json!({
+            "jsonrpc": "2.0",
+            "id": prompt["id"],
+            "result": {
+                "stopReason": "end_turn",
+                "modelId": model_id,
+                "usage": { "inputTokens": inp, "outputTokens": out }
+            }
+        }));
+    }
+}
+
+struct MockRuntimeFactory {
+    transports: Arc<Mutex<VecDeque<MockAcpTransport>>>,
+}
+
+impl MockRuntimeFactory {
+    fn new(transports: impl IntoIterator<Item = MockAcpTransport>) -> Arc<Self> {
+        Arc::new(Self {
+            transports: Arc::new(Mutex::new(transports.into_iter().collect())),
+        })
+    }
+}
+
+impl RuntimeFactory for MockRuntimeFactory {
+    fn build(&self) -> AgentRuntime {
+        let transports = Arc::clone(&self.transports);
+        AgentRuntime::with_transport_factory(move |_cfg: &SessionConfig| {
+            let mock = transports
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("expected scripted mock transport");
+            Ok(Box::new(mock) as Box<dyn Transport>)
+        })
+    }
+}
+
+fn demo_acp_profile(id: &str, name: &str) -> AgentProfile {
+    AgentProfile {
+        id: id.into(),
+        name: name.into(),
+        command: "demo-agent".into(),
+        args: vec!["acp".into(), "--stdio".into()],
+        adapter: Some("acp".into()),
+        home_mode: Some("native".into()),
+        env: BTreeMap::new(),
+        env_unset: Vec::new(),
+        proxy: Some(AgentProxyConfig {
+            mode: "follow".into(),
+            url: None,
+            profile: None,
+        }),
+    }
+}
+
+fn configure_profiles(core: &Arc<WorkspaceCore>, profiles: Vec<AgentProfile>, default_id: &str) {
+    let full = core.editable_config_full().expect("editable_config_full");
+    let input = EditableConfigInput {
+        settings: full.settings,
+        agent_command: full.agent_command,
+        agent_args: full.agent_args,
+    };
+    core.save_editable_config_full(
+        input,
+        profiles,
+        Some(default_id.into()),
+        Some(full.digest),
+    )
+    .expect("save_editable_config_full");
+}
+
+fn run_app(app_id: &str, body: impl FnOnce(&adw::Application) + 'static) {
+    let app = adw::Application::builder()
+        .application_id(app_id)
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    let body_slot = std::cell::RefCell::new(Some(body));
+    let panic_slot: std::rc::Rc<std::cell::RefCell<Option<Box<dyn std::any::Any + Send>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let panic_cb = std::rc::Rc::clone(&panic_slot);
+    app.connect_activate(move |app| {
+        crate::platform::style::install_css();
+        let Some(f) = body_slot.borrow_mut().take() else {
+            return;
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f(app);
+        }));
+        if let Err(payload) = res {
+            *panic_cb.borrow_mut() = Some(payload);
+        }
+        app.quit();
+    });
+    let _ = app.run_with_args(&Vec::<String>::new());
+    if let Some(payload) = panic_slot.borrow_mut().take() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn open_window_with_vault(
+    app: &adw::Application,
+    cfg_dir: &Path,
+    data_dir: &Path,
+    vault_dir: &Path,
+    profiles: Vec<AgentProfile>,
+    default_id: &str,
+    size: (i32, i32),
+) -> (Arc<WorkspaceCore>, HortusWindow) {
+    let (width, height) = size;
+    let core = WorkspaceCore::in_directories_with_data(
+        cfg_dir.to_string_lossy().into_owned(),
+        data_dir.join("cache").to_string_lossy().into_owned(),
+        data_dir.to_string_lossy().into_owned(),
+    )
+    .expect("workspace core");
+    configure_profiles(&core, profiles, default_id);
+    let services = AppServices::init_for_test(Arc::clone(&core));
+    let win = HortusWindow::new_with_services(
+        app,
+        CliOptions {
+            width: Some(width),
+            height: Some(height),
+            ..CliOptions::default()
+        },
+        Some(services),
+    );
+    win.present();
+    win.inner.open_vault_path(vault_dir.to_path_buf());
+    assert!(
+        pump_until(5000, || {
+            win.inner.state.borrow().scan_complete
+                && win.inner.agent_panel.visible_stack_page() == "chat"
+        }),
+        "vault scan and agent panel initialization should converge"
+    );
+    win.inner.activate_static_tool(StaticToolKind::Agent);
+    pump_ms(80);
+    (core, win)
+}
+
+fn open_and_wait_note(win: &HortusWindow, relpath: &str) {
+    win.inner.open_note_at(relpath, None);
+    assert!(
+        pump_until(5000, || {
+            win.inner
+                .state
+                .borrow()
+                .tabs
+                .get(relpath)
+                .is_some_and(|t| t.source_loaded && t.reading_loaded)
+        }),
+        "note {relpath} should load"
+    );
+}
+
+fn close_window_and_verify_zero_leaks(win: HortusWindow) {
+    let win_weak = win.downgrade();
+    let panel_weak = win.inner.agent_panel.downgrade();
+    win.inner.state.borrow_mut().close_approved = true;
+    let gtk_win = win.inner.window.clone();
+    drop(win);
+    gtk_win.close();
+    drop(gtk_win);
+    assert!(
+        pump_until(5000, || live_agent_session_threads() == 0),
+        "all agent session threads must exit cleanly"
+    );
+    pump_ms(120);
+    assert_eq!(
+        win_weak.strong_count(),
+        0,
+        "WindowInner leaked strong reference after close"
+    );
+    assert_eq!(
+        panel_weak.strong_count(),
+        0,
+        "AgentPanel leaked strong reference after close"
+    );
+}
+
+fn collect_tree_paths(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(path.clone());
+            }
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
+    out.sort();
+    out
+}
+
+fn has_descendant_css_class(widget: &gtk4::Widget, class_name: &str) -> bool {
+    if widget.has_css_class(class_name) {
+        return true;
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if has_descendant_css_class(&c, class_name) {
+            return true;
+        }
+        child = c.next_sibling();
+    }
+    false
+}
+
+fn rich_sample_markdown() -> &'static str {
+    concat!(
+        "## Native Pipeline Summary\n\n",
+        "- Direct memory parsing for [[Target]] and #architecture\n",
+        "- Inline math $E = mc^2$ with **bold** and `inline_code`\n\n",
+        "```rust\n",
+        "fn render_native(width: f64) -> f64 {\n",
+        "    width.clamp(180.0, 480.0)\n",
+        "}\n",
+        "```\n\n",
+        "$$\n",
+        "\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n",
+        "$$\n\n",
+        "```mermaid\n",
+        "flowchart LR\n",
+        "  Input[Markdown] --> Core[Rust Core]\n",
+        "  Core --> UI[GTK4 Native]\n",
+        "```\n\n",
+        "| Component | Engine | Status |\n",
+        "| --- | --- | ---: |\n",
+        "| Math | RaTeX | Ready |\n",
+        "| Diagrams | Mermaid | Ready |\n"
+    )
+}
+
+#[test]
+fn l27b_a1_in_memory_rich_rendering_blocks_wikilink_and_zero_temp_files() {
+    run_on_gtk_test_thread(
+        "l27b_a1_in_memory_rich_rendering_blocks_wikilink_and_zero_temp_files",
+        || {
+            run_app("org.hortus.test.L27bA1", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Alpha.md"), "# Alpha\n\nIntro note.\n").unwrap();
+                std::fs::write(
+                    vault.join("Target.md"),
+                    "# Target\n\nTagged #architecture for navigation check.\n",
+                )
+                .unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![demo_acp_profile("acp-demo", "Demo Agent")],
+                    "acp-demo",
+                    (1240, 800),
+                );
+                open_and_wait_note(&win, "Alpha.md");
+
+                // 核验所有新增与既有关键图标在当前主题中真实可用。
+                let display = gtk4::gdk::Display::default().expect("gdk display");
+                let theme = gtk4::IconTheme::for_display(&display);
+                for icon_name in [
+                    "insert-text-symbolic",
+                    "edit-copy-symbolic",
+                    "text-x-generic-symbolic",
+                    "edit-select-all-symbolic",
+                    "window-close-symbolic",
+                ] {
+                    assert!(
+                        theme.has_icon(icon_name),
+                        "expected symbolic icon `{icon_name}` to exist in icon theme"
+                    );
+                }
+
+                let (transport, peer) = make_acp_mock("sess-a1", "demo-model-v1");
+                win.inner
+                    .agent_panel
+                    .set_runtime_factory(MockRuntimeFactory::new([transport]));
+
+                let vault_before = collect_tree_paths(&vault);
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Render full rich sample".into())
+                );
+                let _ = peer.expect_call("initialize");
+                let _ = peer.expect_call("session/new");
+                let prompt = peer.expect_call("session/prompt");
+
+                let md = rich_sample_markdown();
+                let split_at = md.len() / 2;
+                peer.text(&md[..split_at]);
+                assert!(pump_until(3000, || {
+                    win.inner.agent_panel.assistant_cards().len() == 1
+                }));
+                let card = win.inner.agent_panel.assistant_cards()[0].clone();
+                assert!(
+                    !card.is_rich_rendered(),
+                    "streaming turn should stay on lightweight TextView before TurnFinished"
+                );
+                peer.text(&md[split_at..]);
+                peer.finish(&prompt, "demo-model-v1", 210, 95);
+
+                assert!(
+                    pump_until(5000, || {
+                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                            && card.is_rich_rendered()
+                    }),
+                    "TurnFinished must mount native InlineMarkdownSurface"
+                );
+                assert_eq!(card.raw_text(), md);
+
+                let surface = card.rendered_surface().expect("mounted surface");
+                assert_eq!(surface.code_block_cards().len(), 1);
+                assert!(
+                    surface.code_block_cards()[0]
+                        .code_text()
+                        .contains("render_native")
+                );
+                assert_eq!(surface.display_math_count(), 1);
+                assert_eq!(surface.diagram_count(), 1);
+                assert_eq!(surface.table_count(), 1);
+                assert!(surface.text_segment_count() >= 1);
+
+                let body_root: gtk4::Widget = card.body_container().clone().upcast();
+                assert!(has_descendant_css_class(&body_root, "hortus-code-card"));
+                assert!(has_descendant_css_class(&body_root, "hortus-diagram-card"));
+                assert!(has_descendant_css_class(&body_root, "hortus-math-block"));
+                assert!(has_descendant_css_class(&body_root, "hortus-table-wrap"));
+
+                // 点击回复内 [[Target]] 直接路由到主窗打开 Target.md。
+                assert!(surface.click_wikilink("Target").is_some());
+                assert!(
+                    pump_until(4000, || {
+                        win.inner.active_tab_path().as_deref() == Some("Target.md")
+                    }),
+                    "clicking [[Target]] in assistant reply must open Target.md"
+                );
+
+                // 点击 #architecture 路由到标签面板。
+                assert!(surface.click_tag("architecture"));
+                assert!(
+                    pump_until(3000, || {
+                        win.inner.is_static_tool_visible(StaticToolKind::Tags)
+                    }),
+                    "clicking #architecture in assistant reply must reveal Tags panel"
+                );
+
+                // 验证库内零临时文件写入且测试隔离目录下无虚拟文档落盘。
+                assert_eq!(
+                    collect_tree_paths(&vault),
+                    vault_before,
+                    "in-memory rendering must never write temp files into vault"
+                );
+                assert!(
+                    !collect_tree_paths(tmp.path())
+                        .iter()
+                        .any(|p| p.contains("__agent_msg__")),
+                    "virtual agent document must never touch disk"
+                );
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[test]
+fn l27b_a2_theme_typography_and_narrow_sidebar_hot_sync() {
+    run_on_gtk_test_thread(
+        "l27b_a2_theme_typography_and_narrow_sidebar_hot_sync",
+        || {
+            run_app("org.hortus.test.L27bA2", |app| {
+                apply_color_scheme(ColorSchemeChoice::Light);
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Alpha.md"), "# Alpha\n\nBody.\n").unwrap();
+                std::fs::write(vault.join("Target.md"), "# Target\n").unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![demo_acp_profile("acp-theme", "Demo Agent")],
+                    "acp-theme",
+                    (1240, 800),
+                );
+                open_and_wait_note(&win, "Alpha.md");
+
+                let (transport, peer) = make_acp_mock("sess-a2", "demo-model-v2");
+                win.inner
+                    .agent_panel
+                    .set_runtime_factory(MockRuntimeFactory::new([transport]));
+
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Render for theme sync".into())
+                );
+                let _ = peer.expect_call("initialize");
+                let _ = peer.expect_call("session/new");
+                let prompt = peer.expect_call("session/prompt");
+                peer.text(rich_sample_markdown());
+                peer.finish(&prompt, "demo-model-v2", 100, 80);
+
+                assert!(pump_until(5000, || {
+                    win.inner
+                        .agent_panel
+                        .assistant_cards()
+                        .first()
+                        .is_some_and(|c| c.is_rich_rendered())
+                }));
+                let card = win.inner.agent_panel.assistant_cards()[0].clone();
+                let light_kw_rgba = card
+                    .rendered_surface()
+                    .unwrap()
+                    .code_block_cards()[0]
+                    .buffer()
+                    .tag_table()
+                    .lookup("syn_keyword")
+                    .and_then(|t| t.foreground_rgba())
+                    .expect("light keyword color");
+
+                let log_guard = GtkLogGuard::install();
+
+                // 1. 浅色 -> 深色 -> 浅色热同步，验证代码高亮配色更新且图表后台重绘完成。
+                let gen_before_dark = card.current_render_generation();
+                apply_color_scheme(ColorSchemeChoice::Dark);
+                assert!(
+                    pump_until(4000, || {
+                        card.current_render_generation() > gen_before_dark && card.is_rich_rendered()
+                    }),
+                    "dark switch should trigger background diagram rerender"
+                );
+                pump_ms(120);
+                let dark_kw_rgba = card
+                    .rendered_surface()
+                    .unwrap()
+                    .code_block_cards()[0]
+                    .buffer()
+                    .tag_table()
+                    .lookup("syn_keyword")
+                    .and_then(|t| t.foreground_rgba())
+                    .expect("dark keyword color");
+                assert_ne!(
+                    light_kw_rgba, dark_kw_rgba,
+                    "code block syntax palette must update on light/dark theme switch"
+                );
+
+                // 2. 更新正文字号与代码字体，验证热刷新生效。
+                let gen_before_font = card.current_render_generation();
+                let mut cfg = win
+                    .inner
+                    .state
+                    .borrow()
+                    .services
+                    .as_ref()
+                    .unwrap()
+                    .config
+                    .snapshot();
+                cfg.font_size = 18.0;
+                cfg.code_font = Some("DejaVu Sans Mono".into());
+                win.inner.apply_config_update(&cfg);
+                assert!(
+                    pump_until(4000, || {
+                        card.current_render_generation() > gen_before_font && card.is_rich_rendered()
+                    }),
+                    "font size update should re-render rich assistant cards"
+                );
+                pump_ms(100);
+                let updated_family = card
+                    .rendered_surface()
+                    .unwrap()
+                    .text_views()
+                    .first()
+                    .and_then(|(_, buf)| buf.tag_table().lookup("code"))
+                    .and_then(|t| t.family())
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                assert!(
+                    !updated_family.is_empty(),
+                    "inline code tag family should be updated after config change"
+                );
+
+                // 3. 验证 AgentPanel 及富渲染卡片本身最小宽度 <= 180px，且在 400px -> 280px -> 180px 缩放时不抬高最小宽度。
+                let (panel_min_w, _, _, _) = win
+                    .inner
+                    .agent_panel
+                    .root()
+                    .measure(gtk4::Orientation::Horizontal, -1);
+                let (card_min_w, _, _, _) =
+                    card.root().measure(gtk4::Orientation::Horizontal, -1);
+                assert!(
+                    panel_min_w <= MIN_SIDEBAR_WIDTH as i32,
+                    "AgentPanel with rich cards and 18px font must keep min_width <= 180px (got {panel_min_w})"
+                );
+                assert!(
+                    card_min_w <= MIN_SIDEBAR_WIDTH as i32,
+                    "rich AssistantMessageCard must keep min_width <= 180px (got {card_min_w})"
+                );
+                // 将预存的 ChangesPanel 移出右侧栏后，右侧栏（Outline + Backlinks + 富渲染 Agent）应实际缩至 180px。
+                win.inner.tool_dock.move_tab(
+                    crate::dock::DockTabId::Static(StaticToolKind::Changes),
+                    PanelRegion::Bottom,
+                );
+                win.inner.tool_dock.activate_static_tool(StaticToolKind::Agent);
+                pump_ms(80);
+                for target_w in [400.0, 280.0, 220.0, MIN_SIDEBAR_WIDTH] {
+                    win.inner.apply_sidebar_widths(240.0, target_w);
+                    pump_ms(140);
+                }
+                let actual_right_w = win.inner.current_sidebar_width(PanelRegion::Right);
+                assert!(
+                    actual_right_w <= MIN_SIDEBAR_WIDTH + 6.0,
+                    "rich assistant cards must not block shrinking right sidebar to 180px (got {actual_right_w})"
+                );
+
+                apply_color_scheme(ColorSchemeChoice::Light);
+                pump_ms(120);
+                log_guard.assert_zero_warnings("l27b_a2 theme/font/width hot sync");
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[test]
+fn l27b_a3_context_chips_dedup_prompt_composition_and_boundaries() {
+    run_on_gtk_test_thread(
+        "l27b_a3_context_chips_dedup_prompt_composition_and_boundaries",
+        || {
+            run_app("org.hortus.test.L27bA3", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(
+                    vault.join("Alpha.md"),
+                    "# Alpha\n\nFirst selected line.\nSecond selected line.\n",
+                )
+                .unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![demo_acp_profile("acp-chips", "Demo Agent")],
+                    "acp-chips",
+                    (1200, 780),
+                );
+
+                // 边界 1：未打开笔记点击 + 当前笔记 / + 当前选区，安全提示不崩溃。
+                win.inner.agent_panel.add_note_button().emit_clicked();
+                assert!(win.inner.agent_panel.context_chips().is_empty());
+                assert!(win.inner.state.borrow().last_toast.is_some());
+
+                win.inner.agent_panel.add_selection_button().emit_clicked();
+                assert!(win.inner.agent_panel.context_chips().is_empty());
+
+                // 打开 Alpha.md 后：无选区点击 + 当前选区安全提示。
+                open_and_wait_note(&win, "Alpha.md");
+                win.inner.agent_panel.add_selection_button().emit_clicked();
+                assert!(win.inner.agent_panel.context_chips().is_empty());
+
+                // 重复点击 + 当前笔记自动去重。
+                win.inner.agent_panel.add_note_button().emit_clicked();
+                win.inner.agent_panel.add_note_button().emit_clicked();
+                assert_eq!(
+                    win.inner.agent_panel.context_chips(),
+                    vec![ContextChip::ActiveNote {
+                        relpath: "Alpha.md".into(),
+                    }]
+                );
+
+                // 切到编辑态并选中一段文本 -> 添加选区芯片 -> 改选区再点替换最新选区。
+                win.inner.switch_edit_mode();
+                pump_ms(60);
+                {
+                    let st = win.inner.state.borrow();
+                    let buf = &st.tabs.get("Alpha.md").unwrap().edit_buffer;
+                    let s = buf.iter_at_offset(9);
+                    let e = buf.iter_at_offset(29);
+                    buf.select_range(&s, &e);
+                }
+                win.inner.agent_panel.add_selection_button().emit_clicked();
+                assert_eq!(win.inner.agent_panel.context_chips().len(), 2);
+
+                {
+                    let st = win.inner.state.borrow();
+                    let buf = &st.tabs.get("Alpha.md").unwrap().edit_buffer;
+                    let s = buf.iter_at_offset(30);
+                    let e = buf.iter_at_offset(51);
+                    buf.select_range(&s, &e);
+                }
+                win.inner.agent_panel.add_selection_button().emit_clicked();
+                assert_eq!(win.inner.agent_panel.context_chips().len(), 2);
+                assert!(matches!(
+                    &win.inner.agent_panel.context_chips()[1],
+                    ContextChip::Selection {
+                        source_path: Some(p),
+                        text
+                    } if p == "Alpha.md" && text.contains("Second selected line")
+                ));
+
+                // 移除笔记芯片并重新添加。
+                win.inner.agent_panel.remove_context_chip(0);
+                assert_eq!(win.inner.agent_panel.context_chips().len(), 1);
+                win.inner.agent_panel.add_note_button().emit_clicked();
+                assert_eq!(win.inner.agent_panel.context_chips().len(), 2);
+
+                // 发送消息：核验 Mock 实际收到的 TurnInput.text 包含相对路径与选区正文，
+                // 用户气泡仅展示紧凑上下文徽标与用户正文，发送后芯片自动清空。
+                let (transport, peer) = make_acp_mock("sess-a3", "demo-model-v3");
+                win.inner
+                    .agent_panel
+                    .set_runtime_factory(MockRuntimeFactory::new([transport]));
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Summarize this excerpt.".into())
+                );
+                assert!(
+                    win.inner.agent_panel.context_chips().is_empty(),
+                    "context chips must auto-clear after submit"
+                );
+                let user_cards = win.inner.agent_panel.user_cards();
+                assert_eq!(user_cards.len(), 1);
+                assert_eq!(user_cards[0].text(), "Summarize this excerpt.");
+                assert!(
+                    !user_cards[0].text().contains("[Context]"),
+                    "user bubble must not dump raw prompt wrapper"
+                );
+                assert_eq!(user_cards[0].context_badges().len(), 2);
+                assert!(
+                    user_cards[0]
+                        .context_badges()
+                        .iter()
+                        .any(|b| b == "Alpha.md")
+                );
+
+                let _ = peer.expect_call("initialize");
+                let _ = peer.expect_call("session/new");
+                let prompt_frame = peer.expect_call("session/prompt");
+                let sent_text = prompt_frame["params"]["prompt"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default();
+                assert!(sent_text.contains("Alpha.md"), "sent={sent_text}");
+                assert!(
+                    sent_text.contains("Second selected line"),
+                    "sent={sent_text}"
+                );
+                assert!(
+                    sent_text.contains("Summarize this excerpt."),
+                    "sent={sent_text}"
+                );
+
+                peer.text("Done.");
+                peer.finish(&prompt_frame, "demo-model-v3", 40, 12);
+                assert!(pump_until(4000, || {
+                    win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                }));
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[test]
+fn l27b_a4_insert_at_cursor_modes_single_step_undo_and_guards() {
+    run_on_gtk_test_thread(
+        "l27b_a4_insert_at_cursor_modes_single_step_undo_and_guards",
+        || {
+            run_app("org.hortus.test.L27bA4", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                let original = "# Draft\n\nBefore After\n";
+                std::fs::write(vault.join("Draft.md"), original).unwrap();
+                std::fs::write(vault.join("Flow.mmd"), "flowchart LR\n  A --> B\n").unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![demo_acp_profile("acp-insert", "Demo Agent")],
+                    "acp-insert",
+                    (1200, 780),
+                );
+
+                // 守卫 1：无打开笔记拒插。
+                assert!(!win.inner.insert_text_at_active_editor_cursor("snippet"));
+
+                // 守卫 2：.mmd 文件拒插。
+                open_and_wait_note(&win, "Flow.mmd");
+                assert!(!win.inner.insert_text_at_active_editor_cursor("snippet"));
+                assert_eq!(
+                    win.inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("Flow.mmd")
+                        .unwrap()
+                        .edit_state
+                        .borrow()
+                        .text,
+                    "flowchart LR\n  A --> B\n"
+                );
+
+                // 生成一条带富 Markdown 的助手回复卡片。
+                let (transport, peer) = make_acp_mock("sess-a4", "demo-model-v4");
+                win.inner
+                    .agent_panel
+                    .set_runtime_factory(MockRuntimeFactory::new([transport]));
+                let reply_md = "**Inserted** `fn ok()`\n- item";
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Provide snippet".into())
+                );
+                let _ = peer.expect_call("initialize");
+                let _ = peer.expect_call("session/new");
+                let prompt = peer.expect_call("session/prompt");
+                peer.text(reply_md);
+                peer.finish(&prompt, "demo-model-v4", 30, 15);
+                assert!(pump_until(5000, || {
+                    win.inner
+                        .agent_panel
+                        .assistant_cards()
+                        .first()
+                        .is_some_and(|c| c.is_rich_rendered())
+                }));
+                let card = win.inner.agent_panel.assistant_cards()[0].clone();
+
+                // 打开 Draft.md 并验证守卫 3：锁定/只读态拒插。
+                open_and_wait_note(&win, "Draft.md");
+                {
+                    let st = win.inner.state.borrow();
+                    st.tabs
+                        .get("Draft.md")
+                        .unwrap()
+                        .edit_state
+                        .borrow_mut()
+                        .read_only_reason = Some("readonly.no_write_permission".into());
+                }
+                assert!(!win.inner.insert_text_at_active_editor_cursor(reply_md));
+                {
+                    let st = win.inner.state.borrow();
+                    st.tabs
+                        .get("Draft.md")
+                        .unwrap()
+                        .edit_state
+                        .borrow_mut()
+                        .read_only_reason = None;
+                }
+
+                // 路径 1：编辑态光标中段插入 + 单步 undo() 100% 还原。
+                win.inner.switch_edit_mode();
+                pump_ms(60);
+                {
+                    let st = win.inner.state.borrow();
+                    let buf = &st.tabs.get("Draft.md").unwrap().edit_buffer;
+                    let mid = buf.iter_at_offset(16); // right after "Before "
+                    buf.place_cursor(&mid);
+                }
+                card.trigger_insert();
+                pump_ms(60);
+                let expected_mid = format!("# Draft\n\nBefore {reply_md}After\n");
+                {
+                    let st = win.inner.state.borrow();
+                    let tab = st.tabs.get("Draft.md").unwrap();
+                    let buf_text = tab
+                        .edit_buffer
+                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .to_string();
+                    assert_eq!(buf_text, expected_mid);
+                    assert!(tab.edit_state.borrow().dirty);
+                    let sess_text = tab.session.as_ref().unwrap().snapshot().unwrap().text;
+                    assert_eq!(sess_text, expected_mid);
+                    assert!(tab.edit_buffer.can_undo());
+                    tab.edit_buffer.undo();
+                }
+                pump_ms(60);
+                {
+                    let st = win.inner.state.borrow();
+                    let tab = st.tabs.get("Draft.md").unwrap();
+                    let buf_text = tab
+                        .edit_buffer
+                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .to_string();
+                    assert_eq!(
+                        buf_text, original,
+                        "single undo must restore 100% of original text after mid-cursor insert"
+                    );
+                    assert_eq!(
+                        tab.session.as_ref().unwrap().snapshot().unwrap().text,
+                        original
+                    );
+                }
+
+                // 路径 2：编辑态带选区替换 + 单步 undo() 100% 还原。
+                {
+                    let st = win.inner.state.borrow();
+                    let buf = &st.tabs.get("Draft.md").unwrap().edit_buffer;
+                    let s = buf.iter_at_offset(9);
+                    let e = buf.iter_at_offset(15); // "Before"
+                    buf.select_range(&s, &e);
+                }
+                card.trigger_insert();
+                pump_ms(60);
+                let expected_rep = format!("# Draft\n\n{reply_md} After\n");
+                {
+                    let st = win.inner.state.borrow();
+                    let tab = st.tabs.get("Draft.md").unwrap();
+                    let buf_text = tab
+                        .edit_buffer
+                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .to_string();
+                    assert_eq!(buf_text, expected_rep);
+                    assert_eq!(
+                        tab.session.as_ref().unwrap().snapshot().unwrap().text,
+                        expected_rep
+                    );
+                    tab.edit_buffer.undo();
+                }
+                pump_ms(60);
+                {
+                    let st = win.inner.state.borrow();
+                    let tab = st.tabs.get("Draft.md").unwrap();
+                    let buf_text = tab
+                        .edit_buffer
+                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .to_string();
+                    assert_eq!(
+                        buf_text, original,
+                        "single undo must restore 100% of original text after selection replace"
+                    );
+                    assert_eq!(
+                        tab.session.as_ref().unwrap().snapshot().unwrap().text,
+                        original
+                    );
+                }
+
+                // 路径 3：阅读态点击「插入光标处」自动切入编辑态并插入 + 单步 undo() 100% 还原。
+                win.inner.switch_edit_mode();
+                pump_ms(80);
+                assert!(!win.inner.state.borrow().tabs.get("Draft.md").unwrap().editing);
+                card.trigger_insert();
+                pump_ms(80);
+                {
+                    let st = win.inner.state.borrow();
+                    let tab = st.tabs.get("Draft.md").unwrap();
+                    assert!(
+                        tab.editing,
+                        "inserting from reading mode must switch active tab to edit mode"
+                    );
+                    let buf_text = tab
+                        .edit_buffer
+                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .to_string();
+                    assert!(buf_text.contains(reply_md));
+                    assert_eq!(
+                        tab.session.as_ref().unwrap().snapshot().unwrap().text,
+                        buf_text
+                    );
+                    tab.edit_buffer.undo();
+                }
+                pump_ms(60);
+                {
+                    let st = win.inner.state.borrow();
+                    let tab = st.tabs.get("Draft.md").unwrap();
+                    let buf_text = tab
+                        .edit_buffer
+                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .to_string();
+                    assert_eq!(
+                        buf_text, original,
+                        "single undo must restore 100% of original text after reading-mode insert"
+                    );
+                    assert_eq!(
+                        tab.session.as_ref().unwrap().snapshot().unwrap().text,
+                        original
+                    );
+                }
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[test]
+fn l27b_a5_rich_cards_and_chips_vault_switch_and_close_zero_leaks() {
+    run_on_gtk_test_thread(
+        "l27b_a5_rich_cards_and_chips_vault_switch_and_close_zero_leaks",
+        || {
+            run_app("org.hortus.test.L27bA5", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault_a = tmp.path().join("vault-a");
+                let vault_b = tmp.path().join("vault-b");
+                std::fs::create_dir_all(&vault_a).unwrap();
+                std::fs::create_dir_all(&vault_b).unwrap();
+                std::fs::write(vault_a.join("Alpha.md"), "# Alpha\n\nSelectable body.\n").unwrap();
+                std::fs::write(vault_a.join("Target.md"), "# Target\n").unwrap();
+                std::fs::write(vault_b.join("Beta.md"), "# Beta\n\nSecond folder.\n").unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault_a,
+                    vec![demo_acp_profile("acp-leak", "Demo Agent")],
+                    "acp-leak",
+                    (1200, 780),
+                );
+                open_and_wait_note(&win, "Alpha.md");
+
+                let (t1, p1) = make_acp_mock("sess-a5-1", "demo-model-a5");
+                let (t2, p2) = make_acp_mock("sess-a5-2", "demo-model-a5");
+                win.inner
+                    .agent_panel
+                    .set_runtime_factory(MockRuntimeFactory::new([t1, t2]));
+
+                // 附加笔记与选区芯片 + 生成完整富渲染卡片。
+                win.inner.agent_panel.add_note_button().emit_clicked();
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Generate rich reply".into())
+                );
+                let _ = p1.expect_call("initialize");
+                let _ = p1.expect_call("session/new");
+                let pr1 = p1.expect_call("session/prompt");
+                p1.thought("Planning native layout...");
+                p1.tool("call-1", "Read Alpha.md", "read", "completed", "{\"ok\":true}");
+                p1.text(rich_sample_markdown());
+                p1.finish(&pr1, "demo-model-a5", 150, 90);
+                assert!(pump_until(5000, || {
+                    win.inner
+                        .agent_panel
+                        .assistant_cards()
+                        .first()
+                        .is_some_and(|c| c.is_rich_rendered())
+                }));
+                win.inner.agent_panel.add_note_button().emit_clicked();
+                assert_eq!(win.inner.agent_panel.context_chips().len(), 1);
+
+                // 切换文件夹：旧会话线程清零、富渲染卡片与芯片全部拆除。
+                win.inner.open_vault_path(vault_b);
+                assert!(
+                    pump_until(5000, || {
+                        win.inner.state.borrow().scan_complete
+                            && live_agent_session_threads() == 0
+                            && win.inner.agent_panel.assistant_cards().is_empty()
+                            && win.inner.agent_panel.context_chips().is_empty()
+                    }),
+                    "vault switch must close session thread and clear rich cards + context chips"
+                );
+
+                // 在新文件夹内再渲染一轮富文本并附加芯片，随后直接关窗检验零泄露。
+                open_and_wait_note(&win, "Beta.md");
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Second vault reply".into())
+                );
+                let _ = p2.expect_call("initialize");
+                let _ = p2.expect_call("session/new");
+                let pr2 = p2.expect_call("session/prompt");
+                p2.text(rich_sample_markdown());
+                p2.finish(&pr2, "demo-model-a5", 120, 70);
+                assert!(pump_until(5000, || {
+                    win.inner
+                        .agent_panel
+                        .assistant_cards()
+                        .first()
+                        .is_some_and(|c| c.is_rich_rendered())
+                }));
+                win.inner.agent_panel.add_note_button().emit_clicked();
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[cfg(feature = "automation")]
+fn mean_luminance_and_variance(rgba: &[u8]) -> (f64, f64) {
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    for px in rgba.chunks_exact(4).step_by(7) {
+        let luma = 0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]);
+        sum += luma;
+        sum_sq += luma * luma;
+        count += 1;
+    }
+    let n = count.max(1) as f64;
+    let mean = sum / n;
+    let var = (sum_sq / n - mean * mean).max(0.0);
+    (mean, var)
+}
+
+#[cfg(feature = "automation")]
+#[test]
+fn l27b_a6_capture_public_demo_screenshots_light_and_dark() {
+    run_on_gtk_test_thread(
+        "l27b_a6_capture_public_demo_screenshots_light_and_dark",
+        || {
+            run_app("org.hortus.test.L27bA6", |app| {
+                apply_color_scheme(ColorSchemeChoice::Light);
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("demo-notes");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(
+                    vault.join("Overview.md"),
+                    concat!(
+                        "# Hortus Native Workspace\n\n",
+                        "Hortus keeps local Markdown notes fast and self-contained with native rendering.\n\n",
+                        "## Highlights\n\n",
+                        "- Native reading and editing without WebView\n",
+                        "- Inline math $f(x) = \\sum_{k=0}^{n} a_k x^k$ and local Mermaid graphs\n",
+                        "- Cross-links such as [[DesignNotes]] and #architecture\n\n",
+                        "```rust\n",
+                        "pub fn clamp_sidebar(width: f64) -> f64 {\n",
+                        "    width.clamp(180.0, 480.0)\n",
+                        "}\n",
+                        "```\n"
+                    ),
+                )
+                .unwrap();
+                std::fs::write(
+                    vault.join("DesignNotes.md"),
+                    "# Design Notes\n\nNative GTK4 + libadwaita components for #architecture.\n",
+                )
+                .unwrap();
+
+                let out_dir = std::env::var("HORTUS_L27B_EVIDENCE_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| tmp.path().join("screenshots"));
+                std::fs::create_dir_all(&out_dir).unwrap();
+
+                let profiles = vec![
+                    AgentProfile {
+                        id: "acp-assistant".into(),
+                        name: "ACP Assistant".into(),
+                        command: "example-acp".into(),
+                        args: vec!["acp".into(), "--stdio".into()],
+                        adapter: Some("acp".into()),
+                        home_mode: Some("native".into()),
+                        env: BTreeMap::new(),
+                        env_unset: Vec::new(),
+                        proxy: Some(AgentProxyConfig {
+                            mode: "follow".into(),
+                            url: None,
+                            profile: None,
+                        }),
+                    },
+                    AgentProfile {
+                        id: "codex-assistant".into(),
+                        name: "Codex App Server".into(),
+                        command: "codex".into(),
+                        args: vec!["app-server".into(), "--stdio".into()],
+                        adapter: Some("codex".into()),
+                        home_mode: Some("native".into()),
+                        env: BTreeMap::new(),
+                        env_unset: Vec::new(),
+                        proxy: Some(AgentProxyConfig {
+                            mode: "force_direct".into(),
+                            url: None,
+                            profile: None,
+                        }),
+                    },
+                ];
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    profiles,
+                    "acp-assistant",
+                    (1400, 1020),
+                );
+                win.inner.apply_sidebar_widths(220.0, 420.0);
+                open_and_wait_note(&win, "Overview.md");
+                pump_ms(150);
+
+                let (transport, peer) = make_acp_mock("sess-demo", "native-demo-1.5");
+                win.inner
+                    .agent_panel
+                    .set_runtime_factory(MockRuntimeFactory::new([transport]));
+
+                win.inner.agent_panel.add_note_button().emit_clicked();
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Summarize this note with a diagram and table.".into())
+                );
+                let _ = peer.expect_call("initialize");
+                let _ = peer.expect_call("session/new");
+                let prompt = peer.expect_call("session/prompt");
+                peer.thought("Reviewing Overview.md structure and local references.");
+                peer.tool(
+                    "t-1",
+                    "Read Overview.md",
+                    "read",
+                    "completed",
+                    "{\"lines\": 14, \"links\": [\"DesignNotes\"]}",
+                );
+                let demo_reply = concat!(
+                    "### Native Pipeline\n\n",
+                    "- Links [[DesignNotes]] under #architecture, $O(n \\log n)$\n\n",
+                    "```rust\n",
+                    "fn clamp_w(w: f64) -> f64 {\n",
+                    "    w.clamp(180.0, 480.0)\n",
+                    "}\n",
+                    "```\n\n",
+                    "$$\n",
+                    "E = \\sum_{i=1}^{n} w_i x_i\n",
+                    "$$\n\n",
+                    "```mermaid\n",
+                    "flowchart TD\n",
+                    "  Doc[Markdown] --> AST[Document AST]\n",
+                    "  Doc --> Math[RaTeX Math]\n",
+                    "```\n\n",
+                    "| Layer | Renderer |\n",
+                    "| --- | --- |\n",
+                    "| Math | RaTeX |\n",
+                    "| Graph | Native Scene |\n"
+                );
+                peer.text(demo_reply);
+                peer.finish(&prompt, "native-demo-1.5", 340, 165);
+                assert!(pump_until(5000, || {
+                    win.inner
+                        .agent_panel
+                        .assistant_cards()
+                        .first()
+                        .is_some_and(|c| c.is_rich_rendered())
+                }));
+                // 再附加一枚当前笔记芯片以便截图中完整呈现输入区上下文芯片栏。
+                win.inner.agent_panel.add_note_button().emit_clicked();
+                pump_ms(260);
+
+                // 01: Agent 面板浅色截图
+                let p1 = out_dir.join("01-agent-panel-light.png");
+                let (w1, h1, rgba1) =
+                    crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p1))
+                        .expect("capture 01-agent-panel-light.png");
+                let (luma1, var1) = mean_luminance_and_variance(&rgba1);
+                assert!(w1 >= 1000 && h1 >= 700, "unexpected size {w1}x{h1}");
+                assert!(var1 > 80.0, "light agent screenshot appears blank (var={var1})");
+
+                // 02: Agent 面板深色截图
+                let card = win.inner.agent_panel.assistant_cards()[0].clone();
+                let gen_dark = card.current_render_generation();
+                apply_color_scheme(ColorSchemeChoice::Dark);
+                assert!(pump_until(4000, || {
+                    card.current_render_generation() > gen_dark && card.is_rich_rendered()
+                }));
+                pump_ms(260);
+                let p2 = out_dir.join("02-agent-panel-dark.png");
+                let (w2, h2, rgba2) =
+                    crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p2))
+                        .expect("capture 02-agent-panel-dark.png");
+                let (luma2, var2) = mean_luminance_and_variance(&rgba2);
+                assert!(w2 >= 1000 && h2 >= 700, "unexpected size {w2}x{h2}");
+                assert!(var2 > 40.0, "dark agent screenshot appears blank (var={var2})");
+                assert!(
+                    luma1 - luma2 > 60.0,
+                    "expected light luma ({luma1:.1}) significantly brighter than dark ({luma2:.1})"
+                );
+
+                // 04: 设置 -> Agent 深色截图
+                win.inner
+                    .open_settings_dialog(Some(crate::settings::SettingsPage::Agent));
+                pump_ms(280);
+                let p4 = out_dir.join("04-settings-agent-dark.png");
+                let (w4, h4, rgba4) =
+                    crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p4))
+                        .expect("capture 04-settings-agent-dark.png");
+                let (luma4, var4) = mean_luminance_and_variance(&rgba4);
+                assert!(w4 >= 1000 && h4 >= 700, "unexpected size {w4}x{h4}");
+                assert!(var4 > 40.0, "dark settings screenshot appears blank (var={var4})");
+
+                // 03: 设置 -> Agent 浅色截图
+                apply_color_scheme(ColorSchemeChoice::Light);
+                pump_ms(280);
+                let p3 = out_dir.join("03-settings-agent-light.png");
+                let (w3, h3, rgba3) =
+                    crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p3))
+                        .expect("capture 03-settings-agent-light.png");
+                let (luma3, var3) = mean_luminance_and_variance(&rgba3);
+                assert!(w3 >= 1000 && h3 >= 700, "unexpected size {w3}x{h3}");
+                assert!(var3 > 80.0, "light settings screenshot appears blank (var={var3})");
+                assert!(
+                    luma3 - luma4 > 60.0,
+                    "expected light settings luma ({luma3:.1}) brighter than dark ({luma4:.1})"
+                );
+
+                for p in [&p1, &p2, &p3, &p4] {
+                    let meta = std::fs::metadata(p).expect("screenshot exists");
+                    assert!(
+                        meta.len() > 10_000,
+                        "screenshot {} too small ({} bytes)",
+                        p.display(),
+                        meta.len()
+                    );
+                }
+
+                // 清理设置弹窗并验证关窗零泄露。
+                let dlg = win.inner.state.borrow_mut().settings_dialog.take();
+                if let Some(dlg) = dlg {
+                    dlg.force_close();
+                }
+                pump_ms(120);
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
