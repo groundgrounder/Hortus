@@ -22,7 +22,8 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{
-    AgentRuntime, ExitOutcome, RuntimeResult, SessionConfig, Timeouts, Transport, TransportEvent,
+    AgentRuntime, ApprovalDisposition, ExitOutcome, PermissionMode, RuntimeResult, SessionConfig,
+    Timeouts, Transport, TransportEvent,
 };
 use hortus_config::{AgentProfile, AgentProxyConfig, EditableConfigInput};
 use hortus_ffi::WorkspaceCore;
@@ -102,9 +103,7 @@ impl Transport for MockAcpTransport {
         if let Some(mut reply) = reply {
             reply["id"] = frame["id"].clone();
             reply["jsonrpc"] = json!("2.0");
-            let _ = self
-                .inject
-                .send(TransportEvent::Bytes(frame_line(reply)));
+            let _ = self.inject.send(TransportEvent::Bytes(frame_line(reply)));
         }
         Ok(())
     }
@@ -168,14 +167,51 @@ impl MockAcpPeer {
     }
 
     fn tool(&self, id: &str, title: &str, kind: &str, status: &str, output: &str) {
+        let structured = if output.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str::<Value>(output).unwrap_or_else(|_| json!(output))
+        };
         self.update(json!({
             "sessionUpdate": "tool_call_update",
             "toolCallId": id,
             "title": title,
             "kind": kind,
             "status": status,
-            "content": [{ "type": "content", "content": { "type": "text", "text": output } }]
+            "rawOutput": { "structuredContent": structured }
         }));
+    }
+
+    fn approval(&self, id: Value, item: &str, title: &str) {
+        self.send_frame(json!({
+            "jsonrpc": "2.0",
+            "method": "session/request_permission",
+            "id": id,
+            "params": {
+                "sessionId": self.session_id,
+                "toolCall": { "toolCallId": item, "title": title },
+                "options": [
+                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow Once" },
+                    { "optionId": "allow-always", "kind": "allow_always", "name": "Always Allow" },
+                    { "optionId": "deny", "kind": "reject_once", "name": "Deny" }
+                ]
+            }
+        }));
+    }
+
+    fn next_outbound(&self) -> Value {
+        let deadline = Instant::now() + WAIT;
+        let ctx = glib::MainContext::default();
+        while Instant::now() < deadline {
+            while ctx.pending() {
+                ctx.iteration(false);
+            }
+            if let Ok(frame) = self.outbound.try_recv() {
+                return frame;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for outbound frame");
     }
 
     fn text(&self, text: &str) {
@@ -242,6 +278,61 @@ fn demo_acp_profile(id: &str, name: &str) -> AgentProfile {
     }
 }
 
+fn demo_codex_profile(id: &str, name: &str) -> AgentProfile {
+    AgentProfile {
+        id: id.into(),
+        name: name.into(),
+        command: "codex".into(),
+        args: vec!["app-server".into(), "--stdio".into()],
+        adapter: Some("codex".into()),
+        home_mode: Some("native".into()),
+        env: BTreeMap::new(),
+        env_unset: Vec::new(),
+        proxy: Some(AgentProxyConfig {
+            mode: "follow".into(),
+            url: None,
+            profile: None,
+        }),
+    }
+}
+
+fn visible_direct_children(container: &gtk4::Box) -> Vec<gtk4::Widget> {
+    let mut out = Vec::new();
+    let mut child = container.first_child();
+    while let Some(c) = child {
+        if c.is_visible() {
+            out.push(c.clone());
+        }
+        child = c.next_sibling();
+    }
+    out
+}
+
+fn find_button_by_action_and_target(
+    root: &gtk4::Widget,
+    action: &str,
+    target_str: &str,
+) -> Option<gtk4::Button> {
+    if let Some(btn) = root.downcast_ref::<gtk4::Button>()
+        && btn.action_name().as_deref() == Some(action)
+        && btn
+            .action_target_value()
+            .and_then(|v| v.str().map(str::to_string))
+            .as_deref()
+            == Some(target_str)
+    {
+        return Some(btn.clone());
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_button_by_action_and_target(&c, action, target_str) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
 fn configure_profiles(core: &Arc<WorkspaceCore>, profiles: Vec<AgentProfile>, default_id: &str) {
     let full = core.editable_config_full().expect("editable_config_full");
     let input = EditableConfigInput {
@@ -249,13 +340,8 @@ fn configure_profiles(core: &Arc<WorkspaceCore>, profiles: Vec<AgentProfile>, de
         agent_command: full.agent_command,
         agent_args: full.agent_args,
     };
-    core.save_editable_config_full(
-        input,
-        profiles,
-        Some(default_id.into()),
-        Some(full.digest),
-    )
-    .expect("save_editable_config_full");
+    core.save_editable_config_full(input, profiles, Some(default_id.into()), Some(full.digest))
+        .expect("save_editable_config_full");
 }
 
 fn run_app(app_id: &str, body: impl FnOnce(&adw::Application) + 'static) {
@@ -461,6 +547,8 @@ fn l27b_a1_in_memory_rich_rendering_blocks_wikilink_and_zero_temp_files() {
                     "text-x-generic-symbolic",
                     "edit-select-all-symbolic",
                     "window-close-symbolic",
+                    "pan-end-symbolic",
+                    "pan-down-symbolic",
                 ] {
                     assert!(
                         theme.has_icon(icon_name),
@@ -609,10 +697,7 @@ fn l27b_a2_theme_typography_and_narrow_sidebar_hot_sync() {
                         .is_some_and(|c| c.is_rich_rendered())
                 }));
                 let card = win.inner.agent_panel.assistant_cards()[0].clone();
-                let light_kw_rgba = card
-                    .rendered_surface()
-                    .unwrap()
-                    .code_block_cards()[0]
+                let light_kw_rgba = card.rendered_surface().unwrap().code_block_cards()[0]
                     .buffer()
                     .tag_table()
                     .lookup("syn_keyword")
@@ -626,15 +711,13 @@ fn l27b_a2_theme_typography_and_narrow_sidebar_hot_sync() {
                 apply_color_scheme(ColorSchemeChoice::Dark);
                 assert!(
                     pump_until(4000, || {
-                        card.current_render_generation() > gen_before_dark && card.is_rich_rendered()
+                        card.current_render_generation() > gen_before_dark
+                            && card.is_rich_rendered()
                     }),
                     "dark switch should trigger background diagram rerender"
                 );
                 pump_ms(120);
-                let dark_kw_rgba = card
-                    .rendered_surface()
-                    .unwrap()
-                    .code_block_cards()[0]
+                let dark_kw_rgba = card.rendered_surface().unwrap().code_block_cards()[0]
                     .buffer()
                     .tag_table()
                     .lookup("syn_keyword")
@@ -661,7 +744,8 @@ fn l27b_a2_theme_typography_and_narrow_sidebar_hot_sync() {
                 win.inner.apply_config_update(&cfg);
                 assert!(
                     pump_until(4000, || {
-                        card.current_render_generation() > gen_before_font && card.is_rich_rendered()
+                        card.current_render_generation() > gen_before_font
+                            && card.is_rich_rendered()
                     }),
                     "font size update should re-render rich assistant cards"
                 );
@@ -686,8 +770,7 @@ fn l27b_a2_theme_typography_and_narrow_sidebar_hot_sync() {
                     .agent_panel
                     .root()
                     .measure(gtk4::Orientation::Horizontal, -1);
-                let (card_min_w, _, _, _) =
-                    card.root().measure(gtk4::Orientation::Horizontal, -1);
+                let (card_min_w, _, _, _) = card.root().measure(gtk4::Orientation::Horizontal, -1);
                 assert!(
                     panel_min_w <= MIN_SIDEBAR_WIDTH as i32,
                     "AgentPanel with rich cards and 18px font must keep min_width <= 180px (got {panel_min_w})"
@@ -701,7 +784,9 @@ fn l27b_a2_theme_typography_and_narrow_sidebar_hot_sync() {
                     crate::dock::DockTabId::Static(StaticToolKind::Changes),
                     PanelRegion::Bottom,
                 );
-                win.inner.tool_dock.activate_static_tool(StaticToolKind::Agent);
+                win.inner
+                    .tool_dock
+                    .activate_static_tool(StaticToolKind::Agent);
                 pump_ms(80);
                 for target_w in [400.0, 280.0, 220.0, MIN_SIDEBAR_WIDTH] {
                     win.inner.apply_sidebar_widths(240.0, target_w);
@@ -971,7 +1056,11 @@ fn l27b_a4_insert_at_cursor_modes_single_step_undo_and_guards() {
                     let tab = st.tabs.get("Draft.md").unwrap();
                     let buf_text = tab
                         .edit_buffer
-                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .text(
+                            &tab.edit_buffer.start_iter(),
+                            &tab.edit_buffer.end_iter(),
+                            true,
+                        )
                         .to_string();
                     assert_eq!(buf_text, expected_mid);
                     assert!(tab.edit_state.borrow().dirty);
@@ -986,7 +1075,11 @@ fn l27b_a4_insert_at_cursor_modes_single_step_undo_and_guards() {
                     let tab = st.tabs.get("Draft.md").unwrap();
                     let buf_text = tab
                         .edit_buffer
-                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .text(
+                            &tab.edit_buffer.start_iter(),
+                            &tab.edit_buffer.end_iter(),
+                            true,
+                        )
                         .to_string();
                     assert_eq!(
                         buf_text, original,
@@ -1014,7 +1107,11 @@ fn l27b_a4_insert_at_cursor_modes_single_step_undo_and_guards() {
                     let tab = st.tabs.get("Draft.md").unwrap();
                     let buf_text = tab
                         .edit_buffer
-                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .text(
+                            &tab.edit_buffer.start_iter(),
+                            &tab.edit_buffer.end_iter(),
+                            true,
+                        )
                         .to_string();
                     assert_eq!(buf_text, expected_rep);
                     assert_eq!(
@@ -1029,7 +1126,11 @@ fn l27b_a4_insert_at_cursor_modes_single_step_undo_and_guards() {
                     let tab = st.tabs.get("Draft.md").unwrap();
                     let buf_text = tab
                         .edit_buffer
-                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .text(
+                            &tab.edit_buffer.start_iter(),
+                            &tab.edit_buffer.end_iter(),
+                            true,
+                        )
                         .to_string();
                     assert_eq!(
                         buf_text, original,
@@ -1044,7 +1145,15 @@ fn l27b_a4_insert_at_cursor_modes_single_step_undo_and_guards() {
                 // 路径 3：阅读态点击「插入光标处」自动切入编辑态并插入 + 单步 undo() 100% 还原。
                 win.inner.switch_edit_mode();
                 pump_ms(80);
-                assert!(!win.inner.state.borrow().tabs.get("Draft.md").unwrap().editing);
+                assert!(
+                    !win.inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("Draft.md")
+                        .unwrap()
+                        .editing
+                );
                 card.trigger_insert();
                 pump_ms(80);
                 {
@@ -1056,7 +1165,11 @@ fn l27b_a4_insert_at_cursor_modes_single_step_undo_and_guards() {
                     );
                     let buf_text = tab
                         .edit_buffer
-                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .text(
+                            &tab.edit_buffer.start_iter(),
+                            &tab.edit_buffer.end_iter(),
+                            true,
+                        )
                         .to_string();
                     assert!(buf_text.contains(reply_md));
                     assert_eq!(
@@ -1071,7 +1184,11 @@ fn l27b_a4_insert_at_cursor_modes_single_step_undo_and_guards() {
                     let tab = st.tabs.get("Draft.md").unwrap();
                     let buf_text = tab
                         .edit_buffer
-                        .text(&tab.edit_buffer.start_iter(), &tab.edit_buffer.end_iter(), true)
+                        .text(
+                            &tab.edit_buffer.start_iter(),
+                            &tab.edit_buffer.end_iter(),
+                            true,
+                        )
                         .to_string();
                     assert_eq!(
                         buf_text, original,
@@ -1132,7 +1249,13 @@ fn l27b_a5_rich_cards_and_chips_vault_switch_and_close_zero_leaks() {
                 let _ = p1.expect_call("session/new");
                 let pr1 = p1.expect_call("session/prompt");
                 p1.thought("Planning native layout...");
-                p1.tool("call-1", "Read Alpha.md", "read", "completed", "{\"ok\":true}");
+                p1.tool(
+                    "call-1",
+                    "Read Alpha.md",
+                    "read",
+                    "completed",
+                    "{\"ok\":true}",
+                );
                 p1.text(rich_sample_markdown());
                 p1.finish(&pr1, "demo-model-a5", 150, 90);
                 assert!(pump_until(5000, || {
@@ -1184,13 +1307,443 @@ fn l27b_a5_rich_cards_and_chips_vault_switch_and_close_zero_leaks() {
     );
 }
 
+#[test]
+fn l27b_v2_a1_a2_strict_acp_timeline_segmentation_and_trace_group_collapse() {
+    run_on_gtk_test_thread(
+        "l27b_v2_a1_a2_strict_acp_timeline_segmentation_and_trace_group_collapse",
+        || {
+            run_app("org.hortus.test.L27bV2A1A2", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Overview.md"), "# Overview\n\nPrimary note.\n").unwrap();
+                std::fs::write(vault.join("DesignNotes.md"), "# Design Notes\n\nRef.\n").unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![demo_acp_profile("acp-timeline", "ACP Assistant")],
+                    "acp-timeline",
+                    (1240, 820),
+                );
+                open_and_wait_note(&win, "Overview.md");
+
+                let (transport, peer) = make_acp_mock("sess-v2-a1", "acp-timeline-v2");
+                win.inner
+                    .agent_panel
+                    .set_runtime_factory(MockRuntimeFactory::new([transport]));
+
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Check both notes and summarize.".into())
+                );
+                let _ = peer.expect_call("initialize");
+                let _ = peer.expect_call("session/new");
+                let prompt = peer.expect_call("session/prompt");
+
+                // 真实 ACP 场景：不带 itemId（固定映射到同一 agent_message_chunk / agent_thought_chunk），
+                // 按序发送：前置正文 -> 思考 1 -> 工具 1 -> 工具 2 -> 思考 2 -> 最终正文。
+                peer.text("Let me inspect **Overview.md** first.");
+                assert!(pump_until(3000, || {
+                    win.inner.agent_panel.assistant_cards().len() == 1
+                }));
+
+                peer.thought("Planning to read Overview.md and DesignNotes.md.");
+                peer.tool("t-1", "Read Overview.md", "read", "in_progress", "");
+                peer.tool(
+                    "t-1",
+                    "Read Overview.md",
+                    "read",
+                    "completed",
+                    "{\"lines\": 3, \"note\": \"Overview.md\"}",
+                );
+                peer.tool(
+                    "t-2",
+                    "Read DesignNotes.md",
+                    "read",
+                    "completed",
+                    "{\"lines\": 3, \"note\": \"DesignNotes.md\"}",
+                );
+                peer.thought("Both notes align; ready to answer.");
+
+                assert!(
+                    pump_until(3000, || {
+                        win.inner.agent_panel.thought_cards().len() == 2
+                            && win.inner.agent_panel.tool_cards().len() == 2
+                    }),
+                    "interleaved thoughts and tools should create distinct trace entries"
+                );
+                let groups_mid = win.inner.agent_panel.trace_groups();
+                assert_eq!(groups_mid.len(), 1);
+                assert_eq!(groups_mid[0].item_count(), 4);
+                assert!(groups_mid[0].is_grouped());
+
+                // 后续最终正文使用同一固定 agent_message_chunk，必须新建卡片追加到过程组下方，绝不倒灌旧卡片。
+                peer.text(
+                    "## Final Summary\n\nVerified [[DesignNotes]] cleanly.\n\n```rust\nfn ok() -> bool { true }\n```\n",
+                );
+                peer.finish(&prompt, "acp-timeline-v2", 180, 75);
+
+                assert!(
+                    pump_until(5000, || {
+                        let cards = win.inner.agent_panel.assistant_cards();
+                        win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                            && cards.len() == 2
+                            && cards[0].is_rich_rendered()
+                            && cards[1].is_rich_rendered()
+                    }),
+                    "both pre-tool and final assistant segments must exist separately and finish rich rendering"
+                );
+
+                // A1：核验前/后正文内容零串灌，且 messages_box 实际子控件顺序严格为：
+                // 用户消息 -> 前置正文 -> 思考/工具过程组 -> 最终正文
+                let users = win.inner.agent_panel.user_cards();
+                let assistants = win.inner.agent_panel.assistant_cards();
+                let groups = win.inner.agent_panel.trace_groups();
+                assert_eq!(users.len(), 1);
+                assert_eq!(assistants.len(), 2);
+                assert_eq!(groups.len(), 1);
+                assert!(assistants[0].raw_text().contains("Overview.md"));
+                assert!(!assistants[0].raw_text().contains("Final Summary"));
+                assert!(assistants[1].raw_text().contains("Final Summary"));
+                assert!(!assistants[1].raw_text().contains("Let me inspect"));
+                assert!(assistants[1].meta_text().contains("acp-timeline-v2"));
+
+                let children = visible_direct_children(win.inner.agent_panel.messages_box());
+                assert_eq!(
+                    children.len(),
+                    4,
+                    "expected [user, pre-text, trace-group, final-reply] in messages_box"
+                );
+                assert_eq!(&children[0], users[0].root().upcast_ref::<gtk4::Widget>());
+                assert_eq!(
+                    &children[1],
+                    assistants[0].root().upcast_ref::<gtk4::Widget>()
+                );
+                assert_eq!(&children[2], groups[0].root().upcast_ref::<gtk4::Widget>());
+                assert_eq!(
+                    &children[3],
+                    assistants[1].root().upcast_ref::<gtk4::Widget>()
+                );
+
+                // A2：核验无重卡片外框、多步过程默认折叠为单行小字摘要、点开可展开且单条可展开看输出。
+                assert!(
+                    !groups[0].is_expanded(),
+                    "multi-step trace group must auto-collapse once final text arrives"
+                );
+                assert!(
+                    groups[0].summary_text().contains('4'),
+                    "collapsed trace summary should report 4 steps, got {}",
+                    groups[0].summary_text()
+                );
+                groups[0].trigger_toggle();
+                assert!(
+                    groups[0].is_expanded(),
+                    "clicking trace group header must expand all trace rows"
+                );
+
+                let thoughts = win.inner.agent_panel.thought_cards();
+                let tools = win.inner.agent_panel.tool_cards();
+                assert_eq!(thoughts.len(), 2);
+                assert_eq!(tools.len(), 2);
+                for th in &thoughts {
+                    assert!(th.root().has_css_class("hortus-agent-trace-row"));
+                    assert!(!th.root().has_css_class("hortus-agent-thought-card"));
+                    assert!(!th.is_expanded());
+                }
+                for tl in &tools {
+                    assert!(tl.root().has_css_class("hortus-agent-trace-row"));
+                    assert!(!tl.root().has_css_class("hortus-agent-tool-card"));
+                    assert!(!tl.is_expanded());
+                }
+                thoughts[0].set_expanded(true);
+                assert!(thoughts[0].is_expanded());
+                assert!(thoughts[0].text().contains("Overview.md"));
+                tools[0].set_expanded(true);
+                assert!(tools[0].is_expanded());
+                assert!(tools[0].output_text().contains("Overview.md"));
+                assert_eq!(tools[0].status(), "completed");
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[test]
+fn l27b_v2_a3_approval_collapse_and_auto_approve_zero_residue() {
+    run_on_gtk_test_thread(
+        "l27b_v2_a3_approval_collapse_and_auto_approve_zero_residue",
+        || {
+            run_app("org.hortus.test.L27bV2A3", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Note.md"), "# Note\n").unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![demo_acp_profile("acp-approve", "ACP Assistant")],
+                    "acp-approve",
+                    (1200, 780),
+                );
+
+                let (t1, p1) = make_acp_mock("sess-v2-a3-int", "m-int");
+                let (t2, p2) = make_acp_mock("sess-v2-a3-auto", "m-auto");
+                win.inner
+                    .agent_panel
+                    .set_runtime_factory(MockRuntimeFactory::new([t1, t2]));
+
+                // 1. Interactive 模式：待确认态显按钮，决断收到 ApprovalResolved 后立即隐藏按钮行并坍缩为单行态。
+                win.inner
+                    .agent_panel
+                    .set_permission_mode_for_test(PermissionMode::Interactive);
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Run interactive write".into())
+                );
+                let _ = p1.expect_call("initialize");
+                let _ = p1.expect_call("session/new");
+                let pr1 = p1.expect_call("session/prompt");
+
+                p1.approval(json!("req-int-1"), "tool-w1", "Write Note.md");
+                assert!(pump_until(3000, || {
+                    win.inner.agent_panel.phase() == PanelSessionPhase::AwaitingApproval
+                        && win.inner.agent_panel.approval_cards().len() == 1
+                }));
+                let card = win.inner.agent_panel.approval_cards()[0].clone();
+                assert!(card.actions_visible(), "pending approval must show buttons");
+                assert!(card.root().has_css_class("hortus-agent-approval-card"));
+
+                card.trigger_option(0);
+                let _resp = p1.next_outbound();
+                assert!(pump_until(3000, || {
+                    card.disposition() == Some(ApprovalDisposition::Allowed)
+                        && win.inner.agent_panel.phase() == PanelSessionPhase::Running
+                }));
+                assert!(
+                    !card.actions_visible(),
+                    "resolved approval must immediately hide actions_row"
+                );
+                assert!(
+                    card.is_resolved_compact(),
+                    "resolved approval must collapse to compact single-line state"
+                );
+                p1.text("Saved Note.md.");
+                p1.finish(&pr1, "m-int", 40, 20);
+                assert!(pump_until(3000, || {
+                    win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                }));
+
+                // 2. AutoApprove 模式：自动放行不向消息流残留带按钮的审批卡片。
+                win.inner.agent_panel.new_session();
+                win.inner
+                    .agent_panel
+                    .set_permission_mode_for_test(PermissionMode::AutoApprove);
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Run auto-approved tool".into())
+                );
+                let _ = p2.expect_call("initialize");
+                let _ = p2.expect_call("session/new");
+                let pr2 = p2.expect_call("session/prompt");
+
+                p2.approval(json!("req-auto-1"), "tool-a1", "Run ls -la");
+                let auto_resp = p2.next_outbound();
+                assert_eq!(auto_resp["id"], json!("req-auto-1"));
+                p2.tool(
+                    "tool-a1",
+                    "Run ls -la",
+                    "execute",
+                    "completed",
+                    "{\"ok\":true}",
+                );
+                p2.text("Auto-approved command completed.");
+                p2.finish(&pr2, "m-auto", 30, 15);
+
+                assert!(pump_until(4000, || {
+                    win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                        && win
+                            .inner
+                            .agent_panel
+                            .assistant_cards()
+                            .first()
+                            .is_some_and(|c| c.is_rich_rendered())
+                }));
+
+                let visible_children =
+                    visible_direct_children(win.inner.agent_panel.messages_box());
+                assert!(
+                    !visible_children.iter().any(|w| {
+                        w.has_css_class("hortus-agent-approval-card")
+                            || w.has_css_class("hortus-agent-approval-resolved")
+                    }),
+                    "AutoApprove mode must not leave approval cards in visible messages_box"
+                );
+                for c in win.inner.agent_panel.approval_cards() {
+                    assert!(!c.actions_visible());
+                    assert!(!c.root().is_visible());
+                    assert_eq!(c.disposition(), Some(ApprovalDisposition::Allowed));
+                }
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[test]
+fn l27b_v2_a4_structured_launch_routing_empty_dock_and_terminal_fallback() {
+    run_on_gtk_test_thread(
+        "l27b_v2_a4_structured_launch_routing_empty_dock_and_terminal_fallback",
+        || {
+            run_app("org.hortus.test.L27bV2A4", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Hello.md"), "# Hello\n").unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![
+                        demo_acp_profile("acp-default", "ACP Assistant"),
+                        demo_codex_profile("codex-alt", "Codex App Server"),
+                    ],
+                    "acp-default",
+                    (1240, 800),
+                );
+
+                // 0. 校验输入区占位提示与空闲态无冗余状态文字。
+                assert!(win.inner.agent_panel.placeholder_visible());
+                assert!(!win.inner.agent_panel.phase_hint_visible());
+                win.inner
+                    .agent_panel
+                    .input_view()
+                    .buffer()
+                    .set_text("hello");
+                assert!(!win.inner.agent_panel.placeholder_visible());
+                win.inner.agent_panel.input_view().buffer().set_text("");
+                assert!(win.inner.agent_panel.placeholder_visible());
+
+                // 1. 清空右侧停靠区 -> 触发空态按钮（win.dock-add-tool "right:agent"）直接挂载原生 Agent 面板且零弹窗。
+                for kind in [
+                    StaticToolKind::Outline,
+                    StaticToolKind::Backlinks,
+                    StaticToolKind::Changes,
+                    StaticToolKind::Agent,
+                ] {
+                    win.inner
+                        .tool_dock
+                        .close_tab(crate::dock::DockTabId::Static(kind));
+                }
+                pump_ms(60);
+                assert_eq!(win.inner.tool_dock.tab_count(PanelRegion::Right), 0);
+                let right_region = win.inner.tool_dock.region_widget(PanelRegion::Right);
+                let empty_agent_btn = find_button_by_action_and_target(
+                    right_region.upcast_ref(),
+                    "win.dock-add-tool",
+                    "right:agent",
+                )
+                .expect("empty dock region must expose native Agent panel button");
+                empty_agent_btn.emit_clicked();
+                assert!(
+                    pump_until(2000, || {
+                        win.inner.is_static_tool_visible(StaticToolKind::Agent)
+                    }),
+                    "empty dock Agent button should open native AgentPanel"
+                );
+                assert_eq!(win.inner.state.borrow().last_alert, None);
+
+                // 2. 结构化配置档下触发 win.launch-agent / win.launch-agent-profile / win.dock-launch-agent
+                // 全部直达原生 AgentPanel 并切换对应配置档，绝不弹出 {guide} 告警。
+                win.inner.right_split.set_show_sidebar(false);
+                pump_ms(40);
+                gio::prelude::ActionGroupExt::activate_action(
+                    &win.inner.window,
+                    "launch-agent",
+                    None,
+                );
+                assert!(
+                    pump_until(2000, || {
+                        win.inner.is_static_tool_visible(StaticToolKind::Agent)
+                            && win.inner.agent_panel.selected_profile_id().as_deref()
+                                == Some("acp-default")
+                    }),
+                    "win.launch-agent should open AgentPanel with default structured profile"
+                );
+                assert_eq!(win.inner.state.borrow().last_alert, None);
+
+                gio::prelude::ActionGroupExt::activate_action(
+                    &win.inner.window,
+                    "launch-agent-profile",
+                    Some(&"codex-alt".to_variant()),
+                );
+                assert!(
+                    pump_until(2000, || {
+                        win.inner.agent_panel.selected_profile_id().as_deref() == Some("codex-alt")
+                    }),
+                    "win.launch-agent-profile should switch AgentPanel to target structured profile"
+                );
+                assert_eq!(win.inner.state.borrow().last_alert, None);
+
+                gio::prelude::ActionGroupExt::activate_action(
+                    &win.inner.window,
+                    "dock-launch-agent",
+                    Some(&"left".to_variant()),
+                );
+                assert!(
+                    pump_until(2000, || {
+                        win.inner
+                            .tool_dock
+                            .static_tool_region(StaticToolKind::Agent)
+                            == Some(PanelRegion::Left)
+                            && win.inner.agent_panel.selected_profile_id().as_deref()
+                                == Some("acp-default")
+                    }),
+                    "win.dock-launch-agent('left') should open AgentPanel in requested region"
+                );
+                assert_eq!(win.inner.state.borrow().last_alert, None);
+
+                // 3. 「在终端打开」兜底入口防回环：仅有结构化档时直接打开干净交互式终端且零告警。
+                assert_eq!(win.inner.terminal_host.last_active_tab_id(), None);
+                win.inner.open_agent_terminal_fallback();
+                assert!(
+                    pump_until(3000, || {
+                        win.inner
+                            .terminal_host
+                            .last_active_tab_id()
+                            .and_then(|id| win.inner.terminal_host.tab_region(id))
+                            .is_some()
+                    }),
+                    "terminal fallback must open a real terminal tab instead of looping or alerting"
+                );
+                assert_eq!(win.inner.state.borrow().last_alert, None);
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
 #[cfg(feature = "automation")]
 fn mean_luminance_and_variance(rgba: &[u8]) -> (f64, f64) {
     let mut sum = 0.0f64;
     let mut sum_sq = 0.0f64;
     let mut count = 0usize;
     for px in rgba.chunks_exact(4).step_by(7) {
-        let luma = 0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]);
+        let luma =
+            0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]);
         sum += luma;
         sum_sq += luma * luma;
         count += 1;
@@ -1288,10 +1841,11 @@ fn l27b_a6_capture_public_demo_screenshots_light_and_dark() {
                 open_and_wait_note(&win, "Overview.md");
                 pump_ms(150);
 
-                let (transport, peer) = make_acp_mock("sess-demo", "native-demo-1.5");
+                let (t1, peer) = make_acp_mock("sess-demo", "native-demo-1.5");
+                let (t2, peer2) = make_acp_mock("sess-demo-trace", "native-demo-1.5");
                 win.inner
                     .agent_panel
-                    .set_runtime_factory(MockRuntimeFactory::new([transport]));
+                    .set_runtime_factory(MockRuntimeFactory::new([t1, t2]));
 
                 win.inner.agent_panel.add_note_button().emit_clicked();
                 assert!(
@@ -1310,8 +1864,14 @@ fn l27b_a6_capture_public_demo_screenshots_light_and_dark() {
                     "completed",
                     "{\"lines\": 14, \"links\": [\"DesignNotes\"]}",
                 );
+                peer.tool(
+                    "t-2",
+                    "Read DesignNotes.md",
+                    "read",
+                    "completed",
+                    "{\"lines\": 3, \"tags\": [\"architecture\"]}",
+                );
                 let demo_reply = concat!(
-                    "### Native Pipeline\n\n",
                     "- Links [[DesignNotes]] under #architecture, $O(n \\log n)$\n\n",
                     "```rust\n",
                     "fn clamp_w(w: f64) -> f64 {\n",
@@ -1322,9 +1882,8 @@ fn l27b_a6_capture_public_demo_screenshots_light_and_dark() {
                     "E = \\sum_{i=1}^{n} w_i x_i\n",
                     "$$\n\n",
                     "```mermaid\n",
-                    "flowchart TD\n",
-                    "  Doc[Markdown] --> AST[Document AST]\n",
-                    "  Doc --> Math[RaTeX Math]\n",
+                    "flowchart LR\n",
+                    "  Doc[Markdown] --> UI[GTK4 Native]\n",
                     "```\n\n",
                     "| Layer | Renderer |\n",
                     "| --- | --- |\n",
@@ -1340,20 +1899,23 @@ fn l27b_a6_capture_public_demo_screenshots_light_and_dark() {
                         .first()
                         .is_some_and(|c| c.is_rich_rendered())
                 }));
-                // 再附加一枚当前笔记芯片以便截图中完整呈现输入区上下文芯片栏。
+                // 再附加一枚当前笔记芯片以便截图中完整呈现统一圆角输入卡片与占位文案。
                 win.inner.agent_panel.add_note_button().emit_clicked();
                 pump_ms(260);
 
-                // 01: Agent 面板浅色截图
+                // 01: Agent 面板重构后浅色完整截图
                 let p1 = out_dir.join("01-agent-panel-light.png");
                 let (w1, h1, rgba1) =
                     crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p1))
                         .expect("capture 01-agent-panel-light.png");
                 let (luma1, var1) = mean_luminance_and_variance(&rgba1);
                 assert!(w1 >= 1000 && h1 >= 700, "unexpected size {w1}x{h1}");
-                assert!(var1 > 80.0, "light agent screenshot appears blank (var={var1})");
+                assert!(
+                    var1 > 80.0,
+                    "light agent screenshot appears blank (var={var1})"
+                );
 
-                // 02: Agent 面板深色截图
+                // 02: Agent 面板重构后深色完整截图
                 let card = win.inner.agent_panel.assistant_cards()[0].clone();
                 let gen_dark = card.current_render_generation();
                 apply_color_scheme(ColorSchemeChoice::Dark);
@@ -1367,40 +1929,90 @@ fn l27b_a6_capture_public_demo_screenshots_light_and_dark() {
                         .expect("capture 02-agent-panel-dark.png");
                 let (luma2, var2) = mean_luminance_and_variance(&rgba2);
                 assert!(w2 >= 1000 && h2 >= 700, "unexpected size {w2}x{h2}");
-                assert!(var2 > 40.0, "dark agent screenshot appears blank (var={var2})");
+                assert!(
+                    var2 > 40.0,
+                    "dark agent screenshot appears blank (var={var2})"
+                );
                 assert!(
                     luma1 - luma2 > 60.0,
                     "expected light luma ({luma1:.1}) significantly brighter than dark ({luma2:.1})"
                 );
 
-                // 04: 设置 -> Agent 深色截图
+                // 03: 深色交互态截图（多步折叠过程条展开态 + 单条工具展开输出 + 已决断单行审批 + 待确认审批 + 占位输入提示）
+                win.inner.agent_panel.new_session();
                 win.inner
-                    .open_settings_dialog(Some(crate::settings::SettingsPage::Agent));
-                pump_ms(280);
-                let p4 = out_dir.join("04-settings-agent-dark.png");
-                let (w4, h4, rgba4) =
-                    crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p4))
-                        .expect("capture 04-settings-agent-dark.png");
-                let (luma4, var4) = mean_luminance_and_variance(&rgba4);
-                assert!(w4 >= 1000 && h4 >= 700, "unexpected size {w4}x{h4}");
-                assert!(var4 > 40.0, "dark settings screenshot appears blank (var={var4})");
+                    .agent_panel
+                    .set_permission_mode_for_test(PermissionMode::Interactive);
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Audit Overview.md and update DesignNotes.md.".into())
+                );
+                let _ = peer2.expect_call("initialize");
+                let _ = peer2.expect_call("session/new");
+                let _prompt2 = peer2.expect_call("session/prompt");
+                peer2.thought(
+                    "Checking Overview.md references and verifying section links in DesignNotes.md.",
+                );
+                peer2.tool(
+                    "t-a",
+                    "Read Overview.md",
+                    "read",
+                    "completed",
+                    "{\"lines\": 14, \"links\": [\"DesignNotes\"]}",
+                );
+                peer2.tool(
+                    "t-b",
+                    "Read DesignNotes.md",
+                    "read",
+                    "completed",
+                    "{\"lines\": 3, \"tags\": [\"architecture\"]}",
+                );
+                assert!(pump_until(3000, || {
+                    win.inner.agent_panel.trace_groups().len() == 1
+                        && win.inner.agent_panel.tool_cards().len() == 2
+                }));
 
-                // 03: 设置 -> Agent 浅色截图
-                apply_color_scheme(ColorSchemeChoice::Light);
+                // 第 1 条审批已允许并收口为极简单行；第 2 条保持待确认态以展示克制按钮布局。
+                peer2.approval(json!("req-demo-1"), "t-c", "Write DesignNotes.md");
+                assert!(pump_until(3000, || {
+                    win.inner.agent_panel.approval_cards().len() == 1
+                }));
+                let resolved_card = win.inner.agent_panel.approval_cards()[0].clone();
+                resolved_card.trigger_option(0);
+                let _ = peer2.next_outbound();
+                assert!(pump_until(3000, || {
+                    resolved_card.disposition() == Some(ApprovalDisposition::Allowed)
+                        && !resolved_card.actions_visible()
+                }));
+
+                peer2.approval(
+                    json!("req-demo-2"),
+                    "t-d",
+                    "Update heading index in Overview.md",
+                );
+                assert!(pump_until(3000, || {
+                    win.inner.agent_panel.approval_cards().len() == 2
+                        && win.inner.agent_panel.phase() == PanelSessionPhase::AwaitingApproval
+                }));
+
+                // 展开多步过程组并展开首条工具行输出，清晰展示极细左引导线与嵌套小字输出。
+                win.inner.agent_panel.trace_groups()[0].set_expanded(true);
+                win.inner.agent_panel.tool_cards()[0].set_expanded(true);
                 pump_ms(280);
-                let p3 = out_dir.join("03-settings-agent-light.png");
+
+                let p3 = out_dir.join("03-agent-panel-trace-and-approval-dark.png");
                 let (w3, h3, rgba3) =
                     crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p3))
-                        .expect("capture 03-settings-agent-light.png");
-                let (luma3, var3) = mean_luminance_and_variance(&rgba3);
+                        .expect("capture 03-agent-panel-trace-and-approval-dark.png");
+                let (_luma3, var3) = mean_luminance_and_variance(&rgba3);
                 assert!(w3 >= 1000 && h3 >= 700, "unexpected size {w3}x{h3}");
-                assert!(var3 > 80.0, "light settings screenshot appears blank (var={var3})");
                 assert!(
-                    luma3 - luma4 > 60.0,
-                    "expected light settings luma ({luma3:.1}) brighter than dark ({luma4:.1})"
+                    var3 > 40.0,
+                    "trace-and-approval dark screenshot appears blank (var={var3})"
                 );
 
-                for p in [&p1, &p2, &p3, &p4] {
+                for p in [&p1, &p2, &p3] {
                     let meta = std::fs::metadata(p).expect("screenshot exists");
                     assert!(
                         meta.len() > 10_000,
@@ -1410,11 +2022,7 @@ fn l27b_a6_capture_public_demo_screenshots_light_and_dark() {
                     );
                 }
 
-                // 清理设置弹窗并验证关窗零泄露。
-                let dlg = win.inner.state.borrow_mut().settings_dialog.take();
-                if let Some(dlg) = dlg {
-                    dlg.force_close();
-                }
+                apply_color_scheme(ColorSchemeChoice::Light);
                 pump_ms(120);
                 close_window_and_verify_zero_leaks(win);
             });

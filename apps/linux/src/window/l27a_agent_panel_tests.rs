@@ -411,13 +411,8 @@ fn configure_profiles(core: &Arc<WorkspaceCore>, profiles: Vec<AgentProfile>, de
         agent_command: full.agent_command,
         agent_args: full.agent_args,
     };
-    core.save_editable_config_full(
-        input,
-        profiles,
-        Some(default_id.into()),
-        Some(full.digest),
-    )
-    .expect("save_editable_config_full");
+    core.save_editable_config_full(input, profiles, Some(default_id.into()), Some(full.digest))
+        .expect("save_editable_config_full");
 }
 
 fn collect_label_texts(widget: &gtk4::Widget, out: &mut Vec<String>) {
@@ -690,7 +685,11 @@ fn l27a_a4_snapshot_hard_gate_blocks_spawn_on_failure_and_cancel() {
                     resumed_model: "m".into(),
                 });
                 factory.push_transport(mock_unused);
-                assert!(win.inner.agent_panel.submit_prompt_text("Cancel immediately".into()));
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Cancel immediately".into())
+                );
                 win.inner.agent_panel.stop_or_cancel();
                 assert_eq!(win.inner.agent_panel.phase(), PanelSessionPhase::Idle);
                 assert!(
@@ -744,6 +743,20 @@ fn l27a_a5_streaming_cards_history_binding_and_changes_panel_linkage() {
                     "note.md should finish loading"
                 );
 
+                let fake_cli_dir = tmp.path().join("fake-cli");
+                std::fs::create_dir_all(&fake_cli_dir).expect("fake_cli_dir");
+                let fake_hortus = fake_cli_dir.join("hortus");
+                std::fs::write(&fake_hortus, "#!/bin/sh\nexit 0\n").expect("write fake hortus");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&fake_hortus, std::fs::Permissions::from_mode(0o755))
+                        .expect("chmod fake hortus");
+                }
+                win.inner
+                    .agent_panel
+                    .set_hortus_cli_command_for_test(fake_hortus.to_string_lossy().into_owned());
+
                 let (mock, peer) = make_mock(MockHandshake::Acp {
                     session_id: "acp-session-a5-1234".into(),
                     model_id: "confirmed-acp-v1".into(),
@@ -776,11 +789,21 @@ fn l27a_a5_streaming_cards_history_binding_and_changes_panel_linkage() {
                 assert_eq!(cfg.env.get(&OsString::from("UNSET_ME")), Some(&None));
                 assert!(cfg.env.contains_key(&OsString::from("PATH")));
                 assert_eq!(cfg.mcp.len(), 1);
-                let McpServer::Stdio { name, args, .. } = &cfg.mcp[0];
+                let McpServer::Stdio {
+                    name,
+                    command,
+                    args,
+                    ..
+                } = &cfg.mcp[0];
                 assert_eq!(name, "hortus");
+                assert_eq!(command, &fake_hortus);
+                assert!(command.is_absolute());
                 assert_eq!(args[0], OsString::from("mcp"));
                 assert_eq!(args[1], OsString::from("--vault"));
-                assert_eq!(args[2], OsString::from(vault_dir.to_string_lossy().as_ref()));
+                assert_eq!(
+                    args[2],
+                    OsString::from(vault_dir.to_string_lossy().as_ref())
+                );
 
                 // 校验 HistoryStore 已绑定 adapter + external_session_id 且处于 running。
                 let vault_str = vault_dir.to_string_lossy().into_owned();
@@ -859,8 +882,15 @@ fn l27a_a5_streaming_cards_history_binding_and_changes_panel_linkage() {
                 );
 
                 let thoughts = win.inner.agent_panel.thought_cards();
-                assert_eq!(thoughts.len(), 1, "single ThoughtCard for contiguous thought");
-                assert!(!thoughts[0].is_expanded(), "ThoughtCard must default collapsed");
+                assert_eq!(
+                    thoughts.len(),
+                    1,
+                    "single ThoughtCard for contiguous thought"
+                );
+                assert!(
+                    !thoughts[0].is_expanded(),
+                    "ThoughtCard must default collapsed"
+                );
                 assert_eq!(thoughts[0].text(), "Checking note.md");
                 thoughts[0].set_expanded(true);
                 assert!(thoughts[0].is_expanded());
@@ -982,6 +1012,7 @@ fn l27a_a6_native_approval_card_allow_and_deny_paths() {
             let card1 = win.inner.agent_panel.approval_cards()[0].clone();
             assert_eq!(card1.button_labels(), vec!["Allow", "Deny"]);
             assert!(card1.any_button_sensitive());
+            assert!(card1.actions_visible());
 
             card1.trigger_option(0);
             card1.trigger_option(1); // 重复点击必须被忽略
@@ -1006,6 +1037,10 @@ fn l27a_a6_native_approval_card_allow_and_deny_paths() {
                 }),
                 "first approval card should resolve to Allowed and return to Running"
             );
+            assert!(
+                !card1.actions_visible() && card1.is_resolved_compact(),
+                "resolved approval card must immediately hide action buttons and switch to compact state"
+            );
 
             // 2. 拒绝路径
             peer.acp_approval(json!("req-deny"), "tool-2", "Delete file");
@@ -1017,6 +1052,7 @@ fn l27a_a6_native_approval_card_allow_and_deny_paths() {
                 "second approval card should render"
             );
             let card2 = win.inner.agent_panel.approval_cards()[1].clone();
+            assert!(card2.actions_visible());
             card2.trigger_option(1);
             assert!(!card2.any_button_sensitive());
 
@@ -1035,6 +1071,10 @@ fn l27a_a6_native_approval_card_allow_and_deny_paths() {
                         && win.inner.agent_panel.phase() == PanelSessionPhase::Running
                 }),
                 "second approval card should resolve to Denied"
+            );
+            assert!(
+                !card2.actions_visible() && card2.is_resolved_compact(),
+                "denied approval card must hide action buttons and switch to compact state"
             );
 
             peer.acp_text("Handled approvals.");
@@ -1236,8 +1276,7 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_with_new_snapshot() {
                 assert!(
                     pump_until(3000, || {
                         win.inner.agent_panel.phase() == PanelSessionPhase::Ready
-                            && win.inner.agent_panel.confirmed_model_text()
-                                == "codex-confirmed-v1"
+                            && win.inner.agent_panel.confirmed_model_text() == "codex-confirmed-v1"
                     }),
                     "Codex session should converge to Ready"
                 );
@@ -1277,9 +1316,8 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
     run_on_gtk_test_thread(
         "l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles",
         || {
-            let weak_win_slot: std::rc::Rc<
-                std::cell::RefCell<Option<std::rc::Weak<WindowInner>>>,
-            > = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let weak_win_slot: std::rc::Rc<std::cell::RefCell<Option<std::rc::Weak<WindowInner>>>> =
+                std::rc::Rc::new(std::cell::RefCell::new(None));
             let weak_panel_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
             let weak_win_cb = std::rc::Rc::clone(&weak_win_slot);
             let weak_panel_cb = std::rc::Rc::clone(&weak_panel_slot);
