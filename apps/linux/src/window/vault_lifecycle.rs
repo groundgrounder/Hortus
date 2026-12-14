@@ -256,6 +256,11 @@ impl WindowInner {
                     }
                     win.terminal_host.apply_font(term_font);
                     win.sync_agent_profiles_menus(&cfg_snap);
+                    win.agent_panel.set_vault_context(
+                        Arc::clone(&services.core),
+                        win.state.borrow().vault_root(),
+                        win.state.borrow().login_path.clone(),
+                    );
                     win.load_saved_layout();
                     if let Some(warn) = font_warning {
                         win.show_toast(&crate::i18n::fmt1(
@@ -328,6 +333,7 @@ impl WindowInner {
 
     fn finish_open_vault_path(self: &Rc<Self>, path: PathBuf, services: Arc<AppServices>) {
         self.force_close_all_tabs();
+        self.agent_panel.reset_for_vault_switch();
 
         let (old_ctx, old_sub_id, open_gen) = {
             let mut st = self.state.borrow_mut();
@@ -392,6 +398,11 @@ impl WindowInner {
                         Arc::clone(&services.core),
                         Some(ctx.root.clone()),
                         temp_dir,
+                    );
+                    win.agent_panel.set_vault_context(
+                        Arc::clone(&services.core),
+                        Some(ctx.root.clone()),
+                        win.state.borrow().login_path.clone(),
                     );
 
                     let weak_ui = Rc::downgrade(&win);

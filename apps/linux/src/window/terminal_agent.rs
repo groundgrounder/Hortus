@@ -5,10 +5,10 @@
 //! 窗口级终端、Agent 启动闸门、「本次会话改动」面板、统一工具区回调与设置对话框协调。
 
 use crate::agent::{
-    AgentLaunchCallbacks, AgentLaunchTarget, ChangesCallbacks, CustomAgentDialog,
-    launch_agent_with_snapshot_gate,
+    AgentLaunchCallbacks, AgentLaunchTarget, AgentPanelCallbacks, ChangesCallbacks,
+    CustomAgentDialog, launch_agent_with_snapshot_gate,
 };
-use crate::core::PanelRegion;
+use crate::core::{PanelRegion, StaticToolKind};
 use crate::dock::DockCallbacks;
 use crate::services::ConfigSnapshot;
 use crate::settings::{SettingsDialog, SettingsPage};
@@ -136,6 +136,46 @@ impl WindowInner {
                 }
             }),
             parent_window: Rc::new(move || weak_win.upgrade().map(|w| w.window.clone())),
+        });
+
+        let weak_ag_settings = Rc::downgrade(self);
+        let weak_ag_changes = Rc::downgrade(self);
+        let weak_ag_term = Rc::downgrade(self);
+        let weak_ag_dirty = Rc::downgrade(self);
+        let weak_ag_settled = Rc::downgrade(self);
+        let weak_ag_toast = Rc::downgrade(self);
+        self.agent_panel.set_callbacks(AgentPanelCallbacks {
+            on_open_settings: Rc::new(move || {
+                if let Some(win) = weak_ag_settings.upgrade() {
+                    win.send_command(WindowCommand::OpenSettings(Some(SettingsPage::Agent)));
+                }
+            }),
+            on_open_changes: Rc::new(move || {
+                if let Some(win) = weak_ag_changes.upgrade() {
+                    win.activate_static_tool(StaticToolKind::Changes);
+                }
+            }),
+            on_open_terminal_fallback: Rc::new(move || {
+                if let Some(win) = weak_ag_term.upgrade() {
+                    win.send_command(WindowCommand::LaunchAgent);
+                }
+            }),
+            on_changes_dirty: Rc::new(move || {
+                if let Some(win) = weak_ag_dirty.upgrade() {
+                    win.changes_panel.refresh();
+                }
+            }),
+            on_turn_settled: Rc::new(move || {
+                if let Some(win) = weak_ag_settled.upgrade() {
+                    win.changes_panel.refresh();
+                    win.refresh_vault_tabs_and_broadcast();
+                }
+            }),
+            on_toast: Rc::new(move |msg: String| {
+                if let Some(win) = weak_ag_toast.upgrade() {
+                    win.show_toast(&msg);
+                }
+            }),
         });
     }
 
@@ -305,6 +345,10 @@ impl WindowInner {
             .map(|p| (p.id.clone(), p.name.clone()))
             .collect();
         self.tool_dock.set_agent_profiles(items);
+        self.agent_panel.set_profiles(
+            cfg.agent_profiles_full.clone(),
+            cfg.agent_default_profile.clone(),
+        );
     }
 
     fn launch_agent_target_in_region(

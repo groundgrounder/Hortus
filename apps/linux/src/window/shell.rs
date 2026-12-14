@@ -4,7 +4,7 @@
 
 //! 主窗口外壳、关闭解环（C-01/C-02/C-03）、库切换与关闭保护。
 
-use crate::agent::ChangesPanel;
+use crate::agent::{AgentPanel, ChangesPanel};
 use crate::core::{CliOptions, CommandQueue, PanelRegion, StaticToolKind};
 use crate::dock::ToolDock;
 use crate::files::VaultTree;
@@ -79,6 +79,7 @@ pub struct WindowInner {
     pub tool_dock: ToolDock,
     pub terminal_host: TerminalHost,
     pub changes_panel: ChangesPanel,
+    pub agent_panel: AgentPanel,
     pub search_panel: SearchPanel,
     pub tags_panel: TagsPanel,
     pub backlinks_panel: BacklinksPanel,
@@ -250,6 +251,7 @@ impl HortusWindow {
 
         let backlinks_panel = BacklinksPanel::new();
         let changes_panel = ChangesPanel::new();
+        let agent_panel = AgentPanel::new();
         let terminal_host = TerminalHost::new();
 
         let dock_outline_widget: gtk4::Widget = if is_standalone {
@@ -272,7 +274,7 @@ impl HortusWindow {
             ),
             (
                 StaticToolKind::Agent,
-                gtk4::Box::new(gtk4::Orientation::Vertical, 0).upcast(),
+                agent_panel.root().clone().upcast(),
             ),
         ]);
 
@@ -479,6 +481,7 @@ impl HortusWindow {
             tool_dock,
             terminal_host,
             changes_panel,
+            agent_panel,
             search_panel,
             tags_panel,
             backlinks_panel,
@@ -708,6 +711,7 @@ impl WindowInner {
         self.focus.teardown();
         self.quick_open.close_if_open();
         self.tool_dock.teardown();
+        self.agent_panel.teardown();
         self.terminal_host.teardown();
         self.vault_tree.clear();
         drop(keepalive);

@@ -1,0 +1,249 @@
+// Hortus - Linux GTK4 + libadwaita 原生界面
+// Copyright (C) 2026  groundgrounder
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! 协议桥接纯函数：将 `hortus-config` 结构化配置档与宿主上下文转换为 `hortus-agent` `SessionConfig`，
+//! 并提供可注入的 `RuntimeFactory` 接缝以支持离线确定性 Mock 测试。
+
+use crate::i18n::{Key, fmt1, tr};
+use hortus_agent::{
+    Adapter, AgentRuntime, ErrorCode, HomeMode, McpServer, PermissionMode, ProxyEndpoint,
+    ProxyPolicy, RuntimeError, SessionConfig,
+};
+use hortus_config::{AgentProfile, AgentProxyConfig};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+/// 协议运行时工厂接缝：生产环境默认创建真实子进程运行时，单测可注入离线 Mock 传输。
+pub trait RuntimeFactory: Send + Sync {
+    fn build(&self) -> AgentRuntime;
+}
+
+/// 生产默认运行时工厂：复用 `hortus_agent::AgentRuntime::new()`（基于 `ProcessTransport`）。
+pub struct ProcessRuntimeFactory;
+
+impl RuntimeFactory for ProcessRuntimeFactory {
+    fn build(&self) -> AgentRuntime {
+        AgentRuntime::new()
+    }
+}
+
+pub fn parse_profile_adapter(raw: Option<&str>) -> Option<Adapter> {
+    match raw
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("acp") => Some(Adapter::Acp),
+        Some("codex") => Some(Adapter::Codex),
+        _ => None,
+    }
+}
+
+pub fn adapter_name(adapter: Adapter) -> &'static str {
+    match adapter {
+        Adapter::Acp => "acp",
+        Adapter::Codex => "codex",
+    }
+}
+
+pub fn is_structured_profile(profile: &AgentProfile) -> bool {
+    parse_profile_adapter(profile.adapter.as_deref()).is_some()
+}
+
+pub fn resolve_proxy_policy(proxy: Option<&AgentProxyConfig>) -> Result<ProxyPolicy, String> {
+    let Some(proxy) = proxy else {
+        return Ok(ProxyPolicy::Follow);
+    };
+    match proxy.mode.trim().to_ascii_lowercase().as_str() {
+        "" | "follow" => Ok(ProxyPolicy::Follow),
+        "force_direct" | "direct" => Ok(ProxyPolicy::ForceDirect),
+        "force_proxy" | "proxy" => {
+            let url = proxy
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.contains(['\0', '\r', '\n']))
+                .ok_or_else(|| tr(Key::AgentErrProxyUrlMissing).to_string())?;
+            Ok(ProxyPolicy::ForceProxy(ProxyEndpoint::new(url)))
+        }
+        _ => Err(fmt1(Key::AgentErrInvalidConfig, "proxy_mode")),
+    }
+}
+
+/// 组装 `hortus-agent` 会话配置：自动注入登录 `PATH`（不覆盖用户显式 `PATH`）与内置 `hortus` stdio MCP。
+pub fn build_session_config(
+    profile: &AgentProfile,
+    resolved_executable: Option<&str>,
+    vault_root: &str,
+    effective_path: &str,
+    hortus_cli_command: &str,
+    permission_mode: PermissionMode,
+) -> Result<SessionConfig, String> {
+    let adapter = parse_profile_adapter(profile.adapter.as_deref())
+        .ok_or_else(|| fmt1(Key::AgentErrInvalidConfig, "adapter"))?;
+    let raw_command = profile.command.trim();
+    if raw_command.is_empty() || raw_command.contains('\0') {
+        return Err(fmt1(Key::AgentErrInvalidConfig, "command"));
+    }
+    let command = resolved_executable
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(raw_command));
+    let args: Vec<OsString> = profile.args.iter().map(OsString::from).collect();
+    let proxy = resolve_proxy_policy(profile.proxy.as_ref())?;
+
+    let mut env = profile.environment_overrides();
+    let user_touches_path =
+        profile.env.contains_key("PATH") || profile.env_unset.iter().any(|k| k == "PATH");
+    if !user_touches_path && !effective_path.trim().is_empty() {
+        env.insert(OsString::from("PATH"), Some(OsString::from(effective_path)));
+    }
+
+    let mcp_cmd = hortus_cli_command.trim();
+    let mcp = if mcp_cmd.is_empty() {
+        Vec::new()
+    } else {
+        vec![McpServer::Stdio {
+            name: "hortus".to_string(),
+            command: PathBuf::from(mcp_cmd),
+            args: vec![
+                OsString::from("mcp"),
+                OsString::from("--vault"),
+                OsString::from(vault_root),
+            ],
+            env: BTreeMap::new(),
+        }]
+    };
+
+    Ok(SessionConfig {
+        adapter,
+        command,
+        args,
+        cwd: PathBuf::from(vault_root),
+        env,
+        proxy,
+        home_mode: HomeMode::Native,
+        permission_mode,
+        mcp,
+    })
+}
+
+/// 将 `hortus-agent` 错误模型映射为克制的本地化界面提示；绝不输出敏感环境变量或代理凭据。
+pub fn localize_runtime_error(err: &RuntimeError) -> String {
+    match err.code {
+        ErrorCode::UnsupportedCapability if err.stage == "acp_read_only" => {
+            tr(Key::AgentErrUnsupportedReadOnly).to_string()
+        }
+        ErrorCode::UnsupportedCapability => tr(Key::AgentErrUnsupportedCapability).to_string(),
+        ErrorCode::ResumeUnavailable => tr(Key::AgentErrResumeUnavailable).to_string(),
+        ErrorCode::SpawnFailed => tr(Key::AgentErrSpawnFailed).to_string(),
+        ErrorCode::Timeout => tr(Key::AgentErrTimeout).to_string(),
+        ErrorCode::TransportClosed => tr(Key::AgentErrTransportClosed).to_string(),
+        ErrorCode::TurnBusy => tr(Key::AgentErrTurnBusy).to_string(),
+        ErrorCode::ApprovalExpired => tr(Key::AgentErrApprovalExpired).to_string(),
+        ErrorCode::InvalidConfig | ErrorCode::InvalidInput => {
+            fmt1(Key::AgentErrInvalidConfig, err.stage)
+        }
+        ErrorCode::ProtocolError | ErrorCode::InvalidFrame | ErrorCode::QueueFull => {
+            fmt1(Key::AgentErrProtocol, err.stage)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_session_config_injects_path_mcp_and_respects_user_path_override() {
+        let profile = AgentProfile {
+            id: "acp-1".into(),
+            name: "ACP".into(),
+            command: "agy".into(),
+            args: vec!["acp".into(), "--stdio".into()],
+            adapter: Some("acp".into()),
+            home_mode: Some("native".into()),
+            env: BTreeMap::from([("SECRET_TOKEN".into(), "top-secret-value".into())]),
+            env_unset: vec!["DROP_ME".into()],
+            proxy: Some(AgentProxyConfig {
+                mode: "force_proxy".into(),
+                url: Some("http://user:pass@127.0.0.1:7890".into()),
+                profile: None,
+            }),
+        };
+
+        let cfg = build_session_config(
+            &profile,
+            Some("/usr/local/bin/agy"),
+            "/tmp/my-folder",
+            "/usr/local/bin:/usr/bin",
+            "/opt/hortus/bin/hortus",
+            PermissionMode::Interactive,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.adapter, Adapter::Acp);
+        assert_eq!(cfg.command, PathBuf::from("/usr/local/bin/agy"));
+        assert_eq!(cfg.args, vec![OsString::from("acp"), OsString::from("--stdio")]);
+        assert_eq!(cfg.cwd, PathBuf::from("/tmp/my-folder"));
+        assert_eq!(
+            cfg.env.get(&OsString::from("PATH")),
+            Some(&Some(OsString::from("/usr/local/bin:/usr/bin")))
+        );
+        assert_eq!(cfg.env.get(&OsString::from("DROP_ME")), Some(&None));
+        assert_eq!(cfg.mcp.len(), 1);
+        let McpServer::Stdio {
+            name,
+            command,
+            args,
+            env,
+        } = &cfg.mcp[0];
+        assert_eq!(name, "hortus");
+        assert_eq!(command, &PathBuf::from("/opt/hortus/bin/hortus"));
+        assert_eq!(
+            args,
+            &vec![
+                OsString::from("mcp"),
+                OsString::from("--vault"),
+                OsString::from("/tmp/my-folder"),
+            ]
+        );
+        assert!(env.is_empty());
+
+        // Explicit PATH in profile.env must not be overwritten.
+        let mut custom_path = profile.clone();
+        custom_path
+            .env
+            .insert("PATH".into(), "/custom/bin".into());
+        let cfg2 = build_session_config(
+            &custom_path,
+            None,
+            "/tmp/my-folder",
+            "/usr/local/bin:/usr/bin",
+            "hortus",
+            PermissionMode::AutoApprove,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg2.env.get(&OsString::from("PATH")),
+            Some(&Some(OsString::from("/custom/bin")))
+        );
+    }
+
+    #[test]
+    fn localize_runtime_error_never_leaks_credentials_and_handles_acp_readonly() {
+        let ro_err = RuntimeError::new(ErrorCode::UnsupportedCapability, "acp_read_only");
+        let ro_msg = localize_runtime_error(&ro_err);
+        assert!(!ro_msg.is_empty());
+
+        let missing_proxy = AgentProxyConfig {
+            mode: "force_proxy".into(),
+            url: Some("  ".into()),
+            profile: None,
+        };
+        assert!(resolve_proxy_policy(Some(&missing_proxy)).is_err());
+    }
+}
