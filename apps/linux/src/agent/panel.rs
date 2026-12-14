@@ -278,6 +278,7 @@ impl AgentPanel {
 
         // 内容区 Stack：未打开文件夹 / 无结构化配置档 / 正常对话
         let stack = gtk4::Stack::new();
+        stack.set_hhomogeneous(false);
         stack.set_vexpand(true);
         stack.set_hexpand(true);
 
@@ -616,22 +617,31 @@ impl AgentPanel {
             }
         });
 
-        // 智能吸底：用户向上滚动暂停自动贴底，滚回底部（24px 内）自动恢复。
+        // 智能吸底：用户向上滚动暂停自动贴底，滚回底部（24px 内）自动恢复；内容增高时保持贴底。
+        let vadj = panel.inner.scroll.vadjustment();
         let weak_scroll = Rc::downgrade(&panel.inner);
-        panel
-            .inner
-            .scroll
-            .vadjustment()
-            .connect_value_changed(move |adj| {
-                let Some(inner) = weak_scroll.upgrade() else {
-                    return;
-                };
-                if inner.suppressing_scroll.get() {
-                    return;
-                }
-                let at_bottom = adj.value() + adj.page_size() >= adj.upper() - 24.0;
-                inner.auto_scroll.set(at_bottom);
-            });
+        vadj.connect_value_changed(move |adj| {
+            let Some(inner) = weak_scroll.upgrade() else {
+                return;
+            };
+            if inner.suppressing_scroll.get() {
+                return;
+            }
+            let at_bottom = adj.value() + adj.page_size() >= adj.upper() - 24.0;
+            inner.auto_scroll.set(at_bottom);
+        });
+        let weak_upper = Rc::downgrade(&panel.inner);
+        vadj.connect_upper_notify(move |_| {
+            if let Some(inner) = weak_upper.upgrade() {
+                (AgentPanel { inner }).scroll_to_bottom_if_sticky();
+            }
+        });
+        let weak_page = Rc::downgrade(&panel.inner);
+        vadj.connect_page_size_notify(move |_| {
+            if let Some(inner) = weak_page.upgrade() {
+                (AgentPanel { inner }).scroll_to_bottom_if_sticky();
+            }
+        });
 
         // IME 安全 Enter 发送 / Shift+Enter 换行（绝不拦截 Ctrl+Enter / Alt+Enter / Super+Enter）。
         let ime_preediting = Rc::new(Cell::new(false));

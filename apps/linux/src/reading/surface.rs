@@ -1541,10 +1541,18 @@ pub fn build_inline_markdown_body(
                 }
             }
             ReadingSegment::Diagram { card, .. } => {
-                if let Some(overlay) = card.widget().downcast_ref::<gtk4::Overlay>()
-                    && let Some(scroll) = overlay.child().and_downcast::<gtk4::ScrolledWindow>()
-                {
-                    scroll.set_min_content_width(80);
+                if let Some(overlay) = card.widget().downcast_ref::<gtk4::Overlay>() {
+                    if let Some(scroll) = overlay.child().and_downcast::<gtk4::ScrolledWindow>() {
+                        scroll.set_min_content_width(80);
+                    }
+                    let mut child = overlay.first_child();
+                    while let Some(c) = child {
+                        if c.has_css_class("hortus-diagram-tools") {
+                            c.set_margin_top(4);
+                            c.set_margin_end(4);
+                        }
+                        child = c.next_sibling();
+                    }
                 } else {
                     card.widget().set_size_request(-1, -1);
                 }
