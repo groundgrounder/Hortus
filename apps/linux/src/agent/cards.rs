@@ -290,7 +290,15 @@ impl ToolCard {
         text_view.set_hexpand(true);
         text_view.add_css_class("hortus-agent-tool-output");
         let buffer = text_view.buffer();
-        expander.set_child(Some(&text_view));
+        // 大体积工具返回（数百行 JSON）限高滚动，避免撑爆对话流高度。
+        let output_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .max_content_height(220)
+            .propagate_natural_height(true)
+            .child(&text_view)
+            .build();
+        expander.set_child(Some(&output_scroll));
         root.append(&expander);
 
         let card = Self {
@@ -356,6 +364,14 @@ impl ToolCard {
     }
 }
 
+/// 将审批按钮包入 `FlowBoxChild` 并关闭子项焦点，避免窄侧栏下抢占键盘焦点。
+fn append_approval_flow_button(flow: &gtk4::FlowBox, btn: &gtk4::Button, index: i32) {
+    flow.append(btn);
+    if let Some(child) = flow.child_at_index(index) {
+        child.set_focusable(false);
+    }
+}
+
 /// 权限审批卡片：根据引擎上报的 `ApprovalOption` 动态渲染原生按钮，
 /// 点击后立即禁用防止重复提交，并在收到终态事件后锁定状态徽章。
 #[derive(Clone)]
@@ -399,31 +415,68 @@ impl ApprovalCard {
         header.append(&status_badge);
         root.append(&header);
 
-        let actions_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let actions_row = gtk4::FlowBox::new();
+        actions_row.set_selection_mode(gtk4::SelectionMode::None);
+        // GTK4 的 FlowBoxChild 已无 activatable 属性，改在容器上关闭单击激活。
+        actions_row.set_activate_on_single_click(false);
+        actions_row.set_homogeneous(false);
+        actions_row.set_min_children_per_line(1);
+        actions_row.set_max_children_per_line(4);
+        actions_row.set_column_spacing(6);
+        actions_row.set_row_spacing(6);
         actions_row.set_hexpand(true);
 
         let submitted_or_resolved = Rc::new(Cell::new(false));
         let disposition = Rc::new(Cell::new(None));
         let on_decide_slot: DecideCallbackSlot = Rc::new(RefCell::new(Some(on_decide)));
 
-        let mut built_buttons = Vec::with_capacity(request.options.len());
-        let mut highlighted_allow = false;
-        for opt in &request.options {
-            let btn = gtk4::Button::with_label(&opt.label);
-            match opt.kind {
-                ApprovalOptionKind::AllowOnce | ApprovalOptionKind::AllowAlways
-                    if !highlighted_allow =>
-                {
-                    btn.add_css_class("suggested-action");
-                    highlighted_allow = true;
+        // 空选项请求回退到三枚本地化标准按钮，避免审批卡片无法继续。
+        let fallback = [
+            (Key::AgentCardApprovalAllowOnce, ApprovalDecision::AllowOnce),
+            (
+                Key::AgentCardApprovalAllowAlways,
+                ApprovalDecision::AllowAlways,
+            ),
+            (Key::AgentCardApprovalDeny, ApprovalDecision::Deny),
+        ];
+        let decisions: Vec<ApprovalDecision> = if request.options.is_empty() {
+            fallback.iter().map(|(_, decision)| *decision).collect()
+        } else {
+            (0..request.options.len())
+                .map(ApprovalDecision::Select)
+                .collect()
+        };
+        let mut built_buttons = Vec::with_capacity(decisions.len());
+        if request.options.is_empty() {
+            for (idx, (key, _)) in fallback.iter().enumerate() {
+                let btn = gtk4::Button::with_label(tr(*key));
+                match idx {
+                    0 => btn.add_css_class("suggested-action"),
+                    2 => btn.add_css_class("destructive-action"),
+                    _ => {}
                 }
-                ApprovalOptionKind::RejectOnce | ApprovalOptionKind::RejectAlways => {
-                    btn.add_css_class("destructive-action");
-                }
-                _ => {}
+                append_approval_flow_button(&actions_row, &btn, built_buttons.len() as i32);
+                built_buttons.push(btn);
             }
-            actions_row.append(&btn);
-            built_buttons.push(btn);
+        } else {
+            let mut highlighted_allow = false;
+            for opt in &request.options {
+                let btn = gtk4::Button::with_label(&opt.label);
+                match opt.kind {
+                    ApprovalOptionKind::AllowOnce | ApprovalOptionKind::AllowAlways
+                        if !highlighted_allow =>
+                    {
+                        btn.add_css_class("suggested-action");
+                        highlighted_allow = true;
+                    }
+                    ApprovalOptionKind::RejectOnce | ApprovalOptionKind::RejectAlways => {
+                        btn.add_css_class("destructive-action");
+                    }
+                    _ => {}
+                }
+                append_approval_flow_button(&actions_row, &btn, built_buttons.len() as i32);
+                built_buttons.push(btn);
+            }
         }
         let weak_buttons: Rc<Vec<gtk4::glib::WeakRef<gtk4::Button>>> = Rc::new(
             built_buttons
@@ -437,10 +490,12 @@ impl ApprovalCard {
         );
 
         let approval_id = request.id;
+        let decisions = Rc::new(decisions);
         for (idx, btn) in built_buttons.iter().enumerate() {
             let flag = Rc::clone(&submitted_or_resolved);
             let all_btns = Rc::clone(&weak_buttons);
             let cb_slot = Rc::clone(&on_decide_slot);
+            let decision = decisions[idx];
             btn.connect_clicked(move |_| {
                 if flag.replace(true) {
                     return;
@@ -452,7 +507,7 @@ impl ApprovalCard {
                 }
                 let cb = cb_slot.borrow().clone();
                 if let Some(cb) = cb {
-                    cb(approval_id, ApprovalDecision::Select(idx));
+                    cb(approval_id, decision);
                 }
             });
         }
@@ -647,6 +702,105 @@ mod tests {
 
         let cancelled = format_turn_meta(None, None, TurnStatus::Cancelled);
         assert!(!cancelled.is_empty());
+    }
+
+    #[test]
+    fn cards_cap_tool_output_and_fallback_approval_options() {
+        crate::platform::style::run_on_gtk_test_thread(
+            "cards_cap_tool_output_and_fallback_approval_options",
+            || {
+                let tool = ToolCard::new(&ToolUpdate {
+                    turn: hortus_agent::TurnId(2),
+                    item: hortus_agent::ItemId(3),
+                    kind: Some("read".into()),
+                    title: Some("Read note".into()),
+                    status: Some("completed".into()),
+                    structured_content: vec![hortus_agent::StructuredContent(
+                        (0..400)
+                            .map(|i| format!("\"line-{i}\""))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    )],
+                });
+                let expander = tool
+                    .root()
+                    .first_child()
+                    .and_downcast::<gtk4::Expander>()
+                    .expect("tool card should start with an expander");
+                let scrolled = expander
+                    .child()
+                    .and_downcast::<gtk4::ScrolledWindow>()
+                    .expect("tool output should live in a scrolled window");
+                assert_eq!(scrolled.hscrollbar_policy(), gtk4::PolicyType::Never);
+                assert_eq!(scrolled.vscrollbar_policy(), gtk4::PolicyType::Automatic);
+                assert_eq!(scrolled.max_content_height(), 220);
+                assert!(scrolled.propagates_natural_height());
+                assert!(
+                    scrolled
+                        .child()
+                        .is_some_and(|child| child.is::<gtk4::TextView>()),
+                    "scrolled window should wrap the read-only output view"
+                );
+                assert!(tool.output_text().contains("line-399"));
+
+                let expected = [
+                    (
+                        tr(Key::AgentCardApprovalAllowOnce),
+                        ApprovalDecision::AllowOnce,
+                    ),
+                    (
+                        tr(Key::AgentCardApprovalAllowAlways),
+                        ApprovalDecision::AllowAlways,
+                    ),
+                    (tr(Key::AgentCardApprovalDeny), ApprovalDecision::Deny),
+                ];
+                for (index, (label, decision)) in expected.iter().enumerate() {
+                    let decisions = Rc::new(RefCell::new(Vec::new()));
+                    let dec_clone = Rc::clone(&decisions);
+                    let approval = ApprovalCard::new(
+                        &ApprovalRequest {
+                            id: ApprovalId(11),
+                            turn: hortus_agent::TurnId(1),
+                            item: None,
+                            title: None,
+                            options: vec![],
+                        },
+                        Rc::new(move |id, d| dec_clone.borrow_mut().push((id, d))),
+                    );
+                    let flow = approval
+                        .root()
+                        .last_child()
+                        .and_downcast::<gtk4::FlowBox>()
+                        .expect("approval card should use a FlowBox for its buttons");
+                    assert_eq!(flow.selection_mode(), gtk4::SelectionMode::None);
+                    assert!(!flow.is_homogeneous());
+                    assert_eq!(flow.min_children_per_line(), 1);
+                    assert_eq!(flow.max_children_per_line(), 4);
+                    assert_eq!(flow.column_spacing(), 6);
+                    assert_eq!(flow.row_spacing(), 6);
+                    assert_eq!(
+                        approval.button_labels(),
+                        expected
+                            .iter()
+                            .map(|(label, _)| label.to_string())
+                            .collect::<Vec<_>>(),
+                        "empty options should fall back to localized standard buttons"
+                    );
+                    assert_eq!(approval.button_labels()[index], *label);
+                    for child_idx in 0..3 {
+                        let child = flow.child_at_index(child_idx).expect("flow child");
+                        assert!(!child.is_focusable(), "flow child should not steal focus");
+                    }
+
+                    approval.trigger_option(index);
+                    assert_eq!(
+                        decisions.borrow().as_slice(),
+                        &[(ApprovalId(11), *decision)]
+                    );
+                    assert!(!approval.any_button_sensitive());
+                }
+            },
+        );
     }
 
     #[test]
