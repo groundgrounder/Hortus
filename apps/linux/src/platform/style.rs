@@ -1205,7 +1205,7 @@ button.hortus-agent-trace-group-toggle:hover {
     border-radius: 14px;
     border: 1px solid alpha(currentColor, 0.09);
     background-color: alpha(currentColor, 0.045);
-    padding: 10px 12px 8px 12px;
+    padding: 8px 12px 7px 12px;
     transition: border-color 140ms ease, background-color 140ms ease;
 }
 
@@ -1241,11 +1241,16 @@ button.hortus-agent-trace-group-toggle:hover {
     opacity: 1.0;
 }
 
-.hortus-agent-input-view,
+.hortus-agent-input-view {
+    background-color: transparent;
+    color: @window_fg_color;
+    padding: 4px 2px 2px 2px;
+}
+
 .hortus-agent-input-view text {
     background-color: transparent;
     color: @window_fg_color;
-    padding: 2px 2px;
+    padding: 0px;
 }
 
 /* 跨主题兜底：用户级样式表可能把 textview.inline 之外的视图重新涂底，
@@ -1269,13 +1274,27 @@ textview.inline > text:backdrop {
     box-shadow: none;
 }
 
+/* 避免 libadwaita 默认纵向滚动条 slider（min-height: 40px）把单行输入区硬撑高至 ~58px */
+.hortus-agent-input-scroll scrollbar.vertical,
+.hortus-agent-input-scroll scrollbar.vertical trough {
+    min-height: 0px;
+    margin: 0px;
+    padding: 0px;
+}
+
+.hortus-agent-input-scroll scrollbar.vertical slider {
+    min-height: 14px;
+    border-width: 2px;
+    margin: 0px;
+}
+
 .hortus-agent-input-placeholder {
     color: alpha(@window_fg_color, 0.44);
-    padding: 2px 3px;
+    padding: 4px 2px 2px 3px;
 }
 
 .hortus-agent-composer-controls {
-    margin-top: 8px;
+    margin-top: 4px;
 }
 
 button.hortus-agent-context-add-btn {

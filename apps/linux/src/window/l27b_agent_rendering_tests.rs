@@ -2787,12 +2787,87 @@ fn l27b_v4_a2_spacing_left_alignment_welcome_state_and_180px_narrow_floor() {
                 );
                 assert_eq!(first_welcome_child.pixel_size(), 28);
 
-                // 2. 输入框最小高度 >= 44 且权限选择器仍稳居右下紧邻发送按钮。
+                // 2. 输入框最小高度收敛在 28..=32（保持 max_content_height == 140 自动增高）、
+                //    保持 inline && !view 零黑框、占位文字与首行光标垂直重合，且权限选择器稳居右下紧邻发送按钮。
+                let min_h = panel.input_scroll().min_content_height();
                 assert!(
-                    panel.input_scroll().min_content_height() >= 44,
-                    "input_scroll min_content_height must be >= 44 (got {})",
-                    panel.input_scroll().min_content_height()
+                    (28..=32).contains(&min_h),
+                    "input_scroll min_content_height must be in 28..=32 (got {min_h})"
                 );
+                assert_eq!(
+                    panel.input_scroll().max_content_height(),
+                    140,
+                    "input_scroll max_content_height must stay 140"
+                );
+                assert_transparent_inline(panel.input_view(), "l28 agent composer input_view");
+                let input_overlay = panel
+                    .input_scroll()
+                    .parent()
+                    .expect("input_scroll parent should be input_overlay");
+                let composer_card = input_overlay
+                    .parent()
+                    .expect("input_overlay parent should be composer_card");
+                let card_h = composer_card.height();
+                let card_bounds = composer_card
+                    .compute_bounds(panel.root())
+                    .expect("composer_card bounds");
+                let scroll_h = panel.input_scroll().height();
+                let start_iter = panel.input_view().buffer().start_iter();
+                let iter_rect = panel.input_view().iter_location(&start_iter);
+                let (_wx, caret_wy) = panel.input_view().buffer_to_window_coords(
+                    gtk4::TextWindowType::Widget,
+                    iter_rect.x(),
+                    iter_rect.y(),
+                );
+                let view_bounds = panel
+                    .input_view()
+                    .compute_bounds(&input_overlay)
+                    .expect("input_view bounds");
+                let ph_bounds = panel
+                    .placeholder_label()
+                    .compute_bounds(&input_overlay)
+                    .expect("placeholder bounds");
+                let (_ph_ox, ph_oy) = panel.placeholder_label().layout_offsets();
+                let caret_y = view_bounds.y() + caret_wy as f32;
+                let placeholder_y = ph_bounds.y() + ph_oy as f32;
+                eprintln!(
+                    "L28 composer metrics: card_h={card_h} card_bounds_h={:.1} input_scroll_h={scroll_h} iter_h={} caret_y={caret_y:.1} placeholder_y={placeholder_y:.1}",
+                    card_bounds.height(),
+                    iter_rect.height(),
+                );
+                assert!(
+                    (28..=36).contains(&scroll_h),
+                    "empty/single-line input_scroll height should stay compact near min_content_height=30 (got {scroll_h})"
+                );
+                assert!(
+                    (74.0..=88.0).contains(&card_bounds.height()),
+                    "empty/single-line composer card height should be compact (~78-84px, got {:.1})",
+                    card_bounds.height()
+                );
+                assert!(
+                    (caret_y - placeholder_y).abs() <= 2.5,
+                    "first-line caret ({caret_y:.1}) and placeholder ({placeholder_y:.1}) should align vertically"
+                );
+                // 多行输入平滑增高，清空后回落紧凑高度并恢复占位提示。
+                panel
+                    .input_view()
+                    .buffer()
+                    .set_text("Line 1\nLine 2\nLine 3\nLine 4");
+                pump_ms(60);
+                let multi_scroll_h = panel.input_scroll().height();
+                assert!(
+                    multi_scroll_h > scroll_h + 24 && multi_scroll_h <= 144,
+                    "multi-line input should grow smoothly up to max_content_height=140 (single={scroll_h}, multi={multi_scroll_h})"
+                );
+                assert!(!panel.placeholder_visible());
+                panel.input_view().buffer().set_text("");
+                pump_ms(60);
+                assert!(
+                    (28..=36).contains(&panel.input_scroll().height()),
+                    "clearing input should restore compact height (got {})",
+                    panel.input_scroll().height()
+                );
+                assert!(panel.placeholder_visible());
                 let root_widget: gtk4::Widget = panel.root().clone().upcast();
                 let perm_rect = panel
                     .perm_combo()
@@ -3010,6 +3085,140 @@ fn l27b_v4_a3_capture_light_dark_evidence() {
             assert!(
                 var2 > 40.0,
                 "dark agent screenshot appears blank (var={var2})"
+            );
+            assert!(
+                luma1 - luma2 > 60.0,
+                "expected light luma ({luma1:.1}) significantly brighter than dark ({luma2:.1})"
+            );
+
+            for p in [&p1, &p2] {
+                let meta = std::fs::metadata(p).expect("screenshot exists");
+                assert!(
+                    meta.len() > 10_000,
+                    "screenshot {} too small ({} bytes)",
+                    p.display(),
+                    meta.len()
+                );
+            }
+
+            apply_color_scheme(ColorSchemeChoice::Light);
+            pump_ms(120);
+            close_window_and_verify_zero_leaks(win);
+        });
+    });
+}
+
+#[cfg(feature = "automation")]
+#[test]
+fn l28_a3_capture_headerbar_and_agent_light_dark() {
+    run_on_gtk_test_thread("l28_a3_capture_headerbar_and_agent_light_dark", || {
+        run_app("org.hortus.test.L28A3", |app| {
+            apply_color_scheme(ColorSchemeChoice::Light);
+            let tmp = tempfile::tempdir().unwrap();
+            let vault = tmp.path().join("demo-notes");
+            std::fs::create_dir_all(&vault).unwrap();
+            std::fs::write(
+                vault.join("Overview.md"),
+                concat!(
+                    "# Hortus Native Workspace\n\n",
+                    "Hortus keeps local Markdown notes fast and self-contained with native rendering.\n\n",
+                    "## Highlights\n\n",
+                    "- Native reading and editing without WebView\n",
+                    "- Inline math $f(x) = \\sum_{k=0}^{n} a_k x^k$ and local Mermaid graphs\n",
+                    "- Cross-links such as [[DesignNotes]] and #architecture\n\n",
+                    "```rust\n",
+                    "pub fn clamp_sidebar(width: f64) -> f64 {\n",
+                    "    width.clamp(180.0, 480.0)\n",
+                    "}\n",
+                    "```\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                vault.join("DesignNotes.md"),
+                "# Design Notes\n\nNative GTK4 + libadwaita components for #architecture.\n",
+            )
+            .unwrap();
+
+            let out_dir = std::env::var("HORTUS_L28_EVIDENCE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| tmp.path().join("screenshots"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let (_core, win) = open_window_with_vault(
+                app,
+                &tmp.path().join("cfg"),
+                &tmp.path().join("data"),
+                &vault,
+                vec![demo_acp_profile("acp-l28-a3", "Demo Agent")],
+                "acp-l28-a3",
+                (1400, 1020),
+            );
+            win.inner.apply_sidebar_widths(220.0, 420.0);
+            open_and_wait_note(&win, "Overview.md");
+            pump_ms(150);
+
+            let (transport, peer) = make_acp_mock("sess-l28-a3", "demo-model-l28");
+            win.inner
+                .agent_panel
+                .set_runtime_factory(MockRuntimeFactory::new([transport]));
+            win.inner.agent_panel.add_note_button().emit_clicked();
+            assert!(
+                win.inner
+                    .agent_panel
+                    .submit_prompt_text("Summarize this note with a diagram and table.".into())
+            );
+            let _ = peer.expect_call("initialize");
+            let _ = peer.expect_call("session/new");
+            let prompt = peer.expect_call("session/prompt");
+            peer.text(rich_sample_markdown());
+            peer.finish(&prompt, "demo-model-l28", 300, 150);
+            assert!(pump_until(5000, || {
+                win.inner
+                    .agent_panel
+                    .assistant_cards()
+                    .first()
+                    .is_some_and(|c| c.is_rich_rendered())
+            }));
+            // 单行输入文本，清晰展示紧凑单行输入卡片高度与文字垂直居中效果
+            win.inner
+                .agent_panel
+                .input_view()
+                .buffer()
+                .set_text("Summarize this note in three bullets.");
+            pump_ms(260);
+
+            // 01: 浅色完整窗口截图（对称顶栏 + 清爽侧栏标签条 + 紧凑 Agent 输入框）
+            let p1 = out_dir.join("01-headerbar-and-agent-light.png");
+            let (w1, h1, rgba1) =
+                crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p1))
+                    .expect("capture 01-headerbar-and-agent-light.png");
+            let (luma1, var1) = mean_luminance_and_variance(&rgba1);
+            assert!(w1 >= 1000 && h1 >= 700, "unexpected size {w1}x{h1}");
+            assert!(
+                var1 > 80.0,
+                "light L28 screenshot appears blank (var={var1})"
+            );
+
+            // 02: 深色完整窗口截图
+            let card = win.inner.agent_panel.assistant_cards()[0].clone();
+            let gen_dark = card.current_render_generation();
+            apply_color_scheme(ColorSchemeChoice::Dark);
+            assert!(pump_until(4000, || {
+                card.current_render_generation() > gen_dark && card.is_rich_rendered()
+            }));
+            pump_ms(260);
+            let p2 = out_dir.join("02-headerbar-and-agent-dark.png");
+            let (w2, h2, rgba2) =
+                crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p2))
+                    .expect("capture 02-headerbar-and-agent-dark.png");
+            let (luma2, var2) = mean_luminance_and_variance(&rgba2);
+            assert!(w2 >= 1000 && h2 >= 700, "unexpected size {w2}x{h2}");
+            assert!(
+                var2 > 40.0,
+                "dark L28 screenshot appears blank (var={var2})"
             );
             assert!(
                 luma1 - luma2 > 60.0,

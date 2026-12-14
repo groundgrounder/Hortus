@@ -473,7 +473,7 @@ impl AgentPanel {
         let input_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(44)
+            .min_content_height(30)
             .max_content_height(140)
             .propagate_natural_height(true)
             .child(&input_view)
@@ -2631,6 +2631,11 @@ impl AgentPanel {
     #[cfg(test)]
     pub fn input_view(&self) -> &gtk4::TextView {
         &self.inner.input_view
+    }
+
+    #[cfg(test)]
+    pub fn placeholder_label(&self) -> &gtk4::Label {
+        &self.inner.placeholder_label
     }
 
     #[cfg(test)]
