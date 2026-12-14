@@ -789,23 +789,18 @@ impl TraceGroup {
     }
 }
 
-/// 将审批按钮包入 `FlowBoxChild` 并关闭子项焦点，避免窄侧栏下抢占键盘焦点。
-fn append_approval_flow_button(flow: &gtk4::FlowBox, btn: &gtk4::Button, index: i32) {
-    flow.append(btn);
-    if let Some(child) = flow.child_at_index(index) {
-        child.set_focusable(false);
-    }
-}
-
-/// 权限审批卡片：待确认态展示轻柔提示与紧凑按钮（仅一枚主动作高亮），
-/// 点击后立即禁用，并在收到终态事件后立刻隐藏按钮行并坍缩为极简一行小字状态记录。
+/// 权限审批行：待确认态采用与思考/工具过程一致的无卡片左侧细引导线、等宽命令小字
+/// 与单行极简动作条（左 `✓`/`×` 图标按钮 + 右按需 `Always allow` 扁平小字）；
+/// 点击后立即禁用，并在收到终态事件后立刻隐藏动作条、移除左细线并坍缩为单行状态记录。
 #[derive(Clone)]
 pub struct ApprovalCard {
     root: gtk4::Box,
     title_label: gtk4::Label,
     status_label: gtk4::Label,
-    actions_row: gtk4::FlowBox,
+    actions_row: gtk4::Box,
     buttons: Rc<Vec<gtk4::Button>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    option_labels: Rc<Vec<String>>,
     submitted_or_resolved: Rc<Cell<bool>>,
     user_interacted: Rc<Cell<bool>>,
     disposition: Rc<Cell<Option<ApprovalDisposition>>>,
@@ -817,7 +812,7 @@ impl ApprovalCard {
         request: &ApprovalRequest,
         on_decide: Rc<dyn Fn(ApprovalId, ApprovalDecision)>,
     ) -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         root.add_css_class("hortus-agent-approval-card");
         root.set_hexpand(true);
 
@@ -830,31 +825,26 @@ impl ApprovalCard {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| tr(Key::AgentCardApprovalTitle));
         let title_label = gtk4::Label::new(Some(title_text));
-        title_label.add_css_class("hortus-agent-approval-title");
+        title_label.add_css_class("hortus-agent-approval-command");
         title_label.set_xalign(0.0);
         title_label.set_hexpand(true);
         title_label.set_wrap(true);
         title_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         title_label.set_tooltip_text(Some(title_text));
 
+        // 待确认态隐藏 Pending 标签，仅在决断收口后展现终态小字。
         let status_label = gtk4::Label::new(Some(tr(Key::AgentCardApprovalPending)));
-        status_label.add_css_class("hortus-agent-approval-status-pending");
         status_label.set_single_line_mode(true);
-        status_label.set_valign(gtk4::Align::Start);
+        status_label.set_valign(gtk4::Align::Center);
+        status_label.set_visible(false);
 
         header.append(&title_label);
         header.append(&status_label);
         root.append(&header);
 
-        let actions_row = gtk4::FlowBox::new();
-        actions_row.set_selection_mode(gtk4::SelectionMode::None);
-        // GTK4 的 FlowBoxChild 已无 activatable 属性，改在容器上关闭单击激活。
-        actions_row.set_activate_on_single_click(false);
-        actions_row.set_homogeneous(false);
-        actions_row.set_min_children_per_line(1);
-        actions_row.set_max_children_per_line(4);
-        actions_row.set_column_spacing(6);
-        actions_row.set_row_spacing(6);
+        let actions_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        actions_row.add_css_class("hortus-agent-approval-actions");
+        actions_row.set_margin_top(2);
         actions_row.set_hexpand(true);
 
         let submitted_or_resolved = Rc::new(Cell::new(false));
@@ -862,56 +852,138 @@ impl ApprovalCard {
         let disposition = Rc::new(Cell::new(None));
         let on_decide_slot: DecideCallbackSlot = Rc::new(RefCell::new(Some(on_decide)));
 
-        // 空选项请求回退到三枚本地化标准按钮，避免审批卡片无法继续。
-        let fallback = [
-            (Key::AgentCardApprovalAllowOnce, ApprovalDecision::AllowOnce),
-            (
-                Key::AgentCardApprovalAllowAlways,
-                ApprovalDecision::AllowAlways,
-            ),
-            (Key::AgentCardApprovalDeny, ApprovalDecision::Deny),
-        ];
-        let decisions: Vec<ApprovalDecision> = if request.options.is_empty() {
-            fallback.iter().map(|(_, decision)| *decision).collect()
+        struct OptionSpec {
+            kind: ApprovalOptionKind,
+            label: String,
+            decision: ApprovalDecision,
+        }
+
+        // 空选项请求回退到三枚本地化标准语义选项（左 ✓/× + 右 Always Allow）。
+        let specs: Vec<OptionSpec> = if request.options.is_empty() {
+            vec![
+                OptionSpec {
+                    kind: ApprovalOptionKind::AllowOnce,
+                    label: tr(Key::AgentCardApprovalAllowOnce).to_string(),
+                    decision: ApprovalDecision::AllowOnce,
+                },
+                OptionSpec {
+                    kind: ApprovalOptionKind::AllowAlways,
+                    label: tr(Key::AgentCardApprovalAllowAlways).to_string(),
+                    decision: ApprovalDecision::AllowAlways,
+                },
+                OptionSpec {
+                    kind: ApprovalOptionKind::RejectOnce,
+                    label: tr(Key::AgentCardApprovalDeny).to_string(),
+                    decision: ApprovalDecision::Deny,
+                },
+            ]
         } else {
-            (0..request.options.len())
-                .map(ApprovalDecision::Select)
+            request
+                .options
+                .iter()
+                .enumerate()
+                .map(|(idx, opt)| OptionSpec {
+                    kind: opt.kind,
+                    label: opt.label.clone(),
+                    decision: ApprovalDecision::Select(idx),
+                })
                 .collect()
         };
-        let mut built_buttons = Vec::with_capacity(decisions.len());
-        if request.options.is_empty() {
-            for (idx, (key, _)) in fallback.iter().enumerate() {
-                let btn = gtk4::Button::with_label(tr(*key));
-                btn.add_css_class("hortus-agent-approval-btn");
-                match idx {
-                    0 => btn.add_css_class("suggested-action"),
-                    2 => btn.add_css_class("hortus-agent-approval-deny-btn"),
-                    _ => {}
-                }
-                append_approval_flow_button(&actions_row, &btn, built_buttons.len() as i32);
-                built_buttons.push(btn);
-            }
-        } else {
-            let mut highlighted_allow = false;
-            for opt in &request.options {
-                let btn = gtk4::Button::with_label(&opt.label);
-                btn.add_css_class("hortus-agent-approval-btn");
-                match opt.kind {
-                    ApprovalOptionKind::AllowOnce | ApprovalOptionKind::AllowAlways
-                        if !highlighted_allow =>
-                    {
-                        btn.add_css_class("suggested-action");
-                        highlighted_allow = true;
-                    }
-                    ApprovalOptionKind::RejectOnce | ApprovalOptionKind::RejectAlways => {
-                        btn.add_css_class("hortus-agent-approval-deny-btn");
-                    }
-                    _ => {}
-                }
-                append_approval_flow_button(&actions_row, &btn, built_buttons.len() as i32);
-                built_buttons.push(btn);
-            }
+
+        let allow_idx = specs
+            .iter()
+            .position(|spec| spec.kind == ApprovalOptionKind::AllowOnce)
+            .or_else(|| {
+                specs
+                    .iter()
+                    .position(|spec| spec.kind == ApprovalOptionKind::AllowAlways)
+            });
+        let deny_idx = specs
+            .iter()
+            .position(|spec| spec.kind == ApprovalOptionKind::RejectOnce)
+            .or_else(|| {
+                specs
+                    .iter()
+                    .position(|spec| spec.kind == ApprovalOptionKind::RejectAlways)
+            });
+        let always_idx = specs
+            .iter()
+            .enumerate()
+            .find(|(idx, spec)| {
+                spec.kind == ApprovalOptionKind::AllowAlways && Some(*idx) != allow_idx
+            })
+            .map(|(idx, _)| idx);
+
+        let option_labels: Vec<String> = specs.iter().map(|spec| spec.label.clone()).collect();
+        let mut built_buttons = Vec::with_capacity(specs.len());
+        for (idx, spec) in specs.iter().enumerate() {
+            let btn = if Some(idx) == allow_idx {
+                let tooltip = if spec.label.trim().is_empty() {
+                    tr(Key::AgentCardApprovalAllowOnce)
+                } else {
+                    spec.label.as_str()
+                };
+                let b = gtk4::Button::builder()
+                    .icon_name("object-select-symbolic")
+                    .tooltip_text(tooltip)
+                    .valign(gtk4::Align::Center)
+                    .build();
+                b.add_css_class("flat");
+                b.add_css_class("hortus-agent-approval-icon-btn");
+                b.add_css_class("hortus-agent-approval-allow-btn");
+                b
+            } else if Some(idx) == deny_idx {
+                let tooltip = if spec.label.trim().is_empty() {
+                    tr(Key::AgentCardApprovalDeny)
+                } else {
+                    spec.label.as_str()
+                };
+                let b = gtk4::Button::builder()
+                    .icon_name("window-close-symbolic")
+                    .tooltip_text(tooltip)
+                    .valign(gtk4::Align::Center)
+                    .build();
+                b.add_css_class("flat");
+                b.add_css_class("hortus-agent-approval-icon-btn");
+                b.add_css_class("hortus-agent-approval-deny-btn");
+                b
+            } else if Some(idx) == always_idx {
+                let text = if spec.label.trim().is_empty() {
+                    tr(Key::AgentCardApprovalAllowAlways)
+                } else {
+                    spec.label.as_str()
+                };
+                let lbl = gtk4::Label::new(Some(text));
+                lbl.set_single_line_mode(true);
+                lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                let b = gtk4::Button::builder()
+                    .tooltip_text(text)
+                    .valign(gtk4::Align::Center)
+                    .build();
+                b.set_child(Some(&lbl));
+                b.add_css_class("flat");
+                b.add_css_class("hortus-agent-approval-always-btn");
+                b
+            } else {
+                // 低频选项（如 RejectAlways）仅在内部索引向量留槽兼容契约，不挂载到可见动作条。
+                gtk4::Button::with_label(&spec.label)
+            };
+            built_buttons.push(btn);
         }
+
+        if let Some(idx) = allow_idx {
+            actions_row.append(&built_buttons[idx]);
+        }
+        if let Some(idx) = deny_idx {
+            actions_row.append(&built_buttons[idx]);
+        }
+        if let Some(idx) = always_idx {
+            let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            spacer.set_hexpand(true);
+            actions_row.append(&spacer);
+            actions_row.append(&built_buttons[idx]);
+        }
+
         let weak_buttons: Rc<Vec<gtk4::glib::WeakRef<gtk4::Button>>> = Rc::new(
             built_buttons
                 .iter()
@@ -924,13 +996,12 @@ impl ApprovalCard {
         );
 
         let approval_id = request.id;
-        let decisions = Rc::new(decisions);
         for (idx, btn) in built_buttons.iter().enumerate() {
             let flag = Rc::clone(&submitted_or_resolved);
             let interacted = Rc::clone(&user_interacted);
             let all_btns = Rc::clone(&weak_buttons);
             let cb_slot = Rc::clone(&on_decide_slot);
-            let decision = decisions[idx];
+            let decision = specs[idx].decision;
             btn.connect_clicked(move |_| {
                 if flag.replace(true) {
                     return;
@@ -948,7 +1019,7 @@ impl ApprovalCard {
             });
         }
 
-        if !built_buttons.is_empty() {
+        if allow_idx.is_some() || deny_idx.is_some() || always_idx.is_some() {
             root.append(&actions_row);
         }
 
@@ -958,6 +1029,7 @@ impl ApprovalCard {
             status_label,
             actions_row,
             buttons: Rc::new(built_buttons),
+            option_labels: Rc::new(option_labels),
             submitted_or_resolved,
             user_interacted,
             disposition,
@@ -979,12 +1051,12 @@ impl ApprovalCard {
         for btn in self.buttons.iter() {
             btn.set_sensitive(false);
         }
-        // 决断后立即隐藏整个按钮行，并将卡片坍缩为极简单行小字记录。
+        // 决断后立即隐藏动作条、移除待确认左细线，恢复终态小字并坍缩为单行状态记录。
         self.actions_row.set_visible(false);
         self.root.remove_css_class("hortus-agent-approval-card");
         self.root.add_css_class("hortus-agent-approval-resolved");
         self.title_label
-            .remove_css_class("hortus-agent-approval-title");
+            .remove_css_class("hortus-agent-approval-command");
         self.title_label
             .add_css_class("hortus-agent-approval-resolved-title");
         self.title_label.set_wrap(false);
@@ -993,7 +1065,6 @@ impl ApprovalCard {
             .set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
         for cls in [
-            "hortus-agent-approval-status-pending",
             "hortus-agent-approval-status-done",
             "hortus-agent-approval-status-err",
             "hortus-agent-approval-status-muted",
@@ -1021,6 +1092,7 @@ impl ApprovalCard {
         self.status_label.set_text(&text);
         self.status_label.add_css_class(cls);
         self.status_label.set_valign(gtk4::Align::Center);
+        self.status_label.set_visible(true);
         self.on_decide.borrow_mut().take();
     }
 
@@ -1038,16 +1110,46 @@ impl ApprovalCard {
     }
 
     #[cfg(test)]
+    pub fn status_visible(&self) -> bool {
+        self.status_label.is_visible()
+    }
+
+    #[cfg(test)]
+    pub fn title_label(&self) -> &gtk4::Label {
+        &self.title_label
+    }
+
+    #[cfg(test)]
+    pub fn actions_row(&self) -> &gtk4::Box {
+        &self.actions_row
+    }
+
+    #[cfg(test)]
+    pub fn visible_action_buttons(&self) -> Vec<gtk4::Button> {
+        let mut out = Vec::new();
+        let mut child = self.actions_row.first_child();
+        while let Some(c) = child {
+            if c.is_visible()
+                && let Ok(btn) = c.clone().downcast::<gtk4::Button>()
+            {
+                out.push(btn);
+            }
+            child = c.next_sibling();
+        }
+        out
+    }
+
+    #[cfg(test)]
     pub fn is_resolved_compact(&self) -> bool {
-        !self.actions_row.is_visible() && self.root.has_css_class("hortus-agent-approval-resolved")
+        !self.actions_row.is_visible()
+            && !self.root.has_css_class("hortus-agent-approval-card")
+            && self.root.has_css_class("hortus-agent-approval-resolved")
+            && self.status_label.is_visible()
     }
 
     #[cfg(test)]
     pub fn button_labels(&self) -> Vec<String> {
-        self.buttons
-            .iter()
-            .map(|b| b.label().map(|s| s.to_string()).unwrap_or_default())
-            .collect()
+        (*self.option_labels).clone()
     }
 
     #[cfg(test)]
@@ -1239,17 +1341,65 @@ mod tests {
                         },
                         Rc::new(move |id, d| dec_clone.borrow_mut().push((id, d))),
                     );
-                    let flow = approval
+                    assert!(approval.root().has_css_class("hortus-agent-approval-card"));
+                    assert!(
+                        !approval.status_visible(),
+                        "pending approval must hide status_label (no orange Pending badge)"
+                    );
+                    assert!(
+                        approval
+                            .title_label()
+                            .has_css_class("hortus-agent-approval-command"),
+                        "pending approval title must use monospace command style"
+                    );
+                    let row = approval
                         .root()
                         .last_child()
-                        .and_downcast::<gtk4::FlowBox>()
-                        .expect("approval card should use a FlowBox for its buttons");
-                    assert_eq!(flow.selection_mode(), gtk4::SelectionMode::None);
-                    assert!(!flow.is_homogeneous());
-                    assert_eq!(flow.min_children_per_line(), 1);
-                    assert_eq!(flow.max_children_per_line(), 4);
-                    assert_eq!(flow.column_spacing(), 6);
-                    assert_eq!(flow.row_spacing(), 6);
+                        .and_downcast::<gtk4::Box>()
+                        .expect(
+                            "approval card should use a horizontal Box for its minimal action bar",
+                        );
+                    assert_eq!(row.orientation(), gtk4::Orientation::Horizontal);
+                    assert_eq!(row.spacing(), 4);
+                    assert_eq!(row.margin_top(), 2);
+                    assert!(row.hexpands());
+                    let visible_btns = approval.visible_action_buttons();
+                    assert_eq!(
+                        visible_btns.len(),
+                        3,
+                        "empty fallback request should display ✓, ×, and Always Allow"
+                    );
+                    assert_eq!(
+                        visible_btns[0].icon_name().as_deref(),
+                        Some("object-select-symbolic")
+                    );
+                    assert!(visible_btns[0].has_css_class("flat"));
+                    assert!(visible_btns[0].has_css_class("hortus-agent-approval-icon-btn"));
+                    assert!(visible_btns[0].has_css_class("hortus-agent-approval-allow-btn"));
+                    assert_eq!(
+                        visible_btns[0].tooltip_text().as_deref(),
+                        Some(tr(Key::AgentCardApprovalAllowOnce))
+                    );
+                    assert_eq!(
+                        visible_btns[1].icon_name().as_deref(),
+                        Some("window-close-symbolic")
+                    );
+                    assert!(visible_btns[1].has_css_class("flat"));
+                    assert!(visible_btns[1].has_css_class("hortus-agent-approval-icon-btn"));
+                    assert!(visible_btns[1].has_css_class("hortus-agent-approval-deny-btn"));
+                    assert_eq!(
+                        visible_btns[1].tooltip_text().as_deref(),
+                        Some(tr(Key::AgentCardApprovalDeny))
+                    );
+                    let always_lbl = visible_btns[2]
+                        .child()
+                        .and_downcast::<gtk4::Label>()
+                        .expect("Always Allow button should wrap an ellipsizable Label");
+                    assert_eq!(always_lbl.text(), tr(Key::AgentCardApprovalAllowAlways));
+                    assert!(always_lbl.is_single_line_mode());
+                    assert_eq!(always_lbl.ellipsize(), gtk4::pango::EllipsizeMode::End);
+                    assert!(visible_btns[2].has_css_class("flat"));
+                    assert!(visible_btns[2].has_css_class("hortus-agent-approval-always-btn"));
                     assert_eq!(
                         approval.button_labels(),
                         expected
@@ -1259,10 +1409,6 @@ mod tests {
                         "empty options should fall back to localized standard buttons"
                     );
                     assert_eq!(approval.button_labels()[index], *label);
-                    for child_idx in 0..3 {
-                        let child = flow.child_at_index(child_idx).expect("flow child");
-                        assert!(!child.is_focusable(), "flow child should not steal focus");
-                    }
 
                     approval.trigger_option(index);
                     assert_eq!(
@@ -1346,6 +1492,12 @@ mod tests {
                     Rc::new(move |id, d| dec_clone.borrow_mut().push((id, d))),
                 );
                 assert_eq!(approval.button_labels(), vec!["Allow", "Deny"]);
+                assert!(!approval.status_visible());
+                assert_eq!(
+                    approval.visible_action_buttons().len(),
+                    2,
+                    "2-option request without AllowAlways must only render ✓ and ×"
+                );
                 assert!(approval.any_button_sensitive());
                 approval.trigger_option(0);
                 approval.trigger_option(1);
@@ -1357,6 +1509,7 @@ mod tests {
                 approval.mark_resolved(ApprovalDisposition::Allowed);
                 assert_eq!(approval.disposition(), Some(ApprovalDisposition::Allowed));
                 assert!(!approval.actions_visible());
+                assert!(approval.status_visible());
                 assert!(approval.is_resolved_compact());
 
                 // TraceGroup 多步骤归组与折叠/展开行为校验
@@ -1391,6 +1544,192 @@ mod tests {
                 assert!(
                     group.is_expanded(),
                     "clicking trace group header must expand"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn approval_card_minimal_inline_four_and_two_options_contracts() {
+        crate::platform::style::run_on_gtk_test_thread(
+            "approval_card_minimal_inline_four_and_two_options_contracts",
+            || {
+                let display = gtk4::gdk::Display::default().expect("gdk display");
+                let theme = gtk4::IconTheme::for_display(&display);
+                assert!(
+                    theme.has_icon("object-select-symbolic"),
+                    "object-select-symbolic icon must exist in icon theme"
+                );
+                assert!(
+                    theme.has_icon("window-close-symbolic"),
+                    "window-close-symbolic icon must exist in icon theme"
+                );
+
+                let four_options = vec![
+                    hortus_agent::ApprovalOption {
+                        kind: ApprovalOptionKind::AllowOnce,
+                        label: "Allow once".into(),
+                    },
+                    hortus_agent::ApprovalOption {
+                        kind: ApprovalOptionKind::AllowAlways,
+                        label: "Always allow".into(),
+                    },
+                    hortus_agent::ApprovalOption {
+                        kind: ApprovalOptionKind::RejectOnce,
+                        label: "Reject".into(),
+                    },
+                    hortus_agent::ApprovalOption {
+                        kind: ApprovalOptionKind::RejectAlways,
+                        label: "Always reject".into(),
+                    },
+                ];
+
+                // 逐一验证点击可见 ✓（index 0）、×（index 2）、Always allow（index 1）
+                // 以及内部保留槽位 trigger_option(3) 均派发正确决策并即时锁定全部按钮。
+                for (click_target, expected_idx) in [
+                    (Some(0usize), 0usize),
+                    (Some(1usize), 2usize),
+                    (Some(2usize), 1usize),
+                    (None, 3usize),
+                ] {
+                    let decisions = Rc::new(RefCell::new(Vec::new()));
+                    let dec_clone = Rc::clone(&decisions);
+                    let cmd = "echo \"approval test\" && date -u +\"%Y-%m-%dT%H:%M:%SZ\"";
+                    let card = ApprovalCard::new(
+                        &ApprovalRequest {
+                            id: ApprovalId(42),
+                            turn: hortus_agent::TurnId(1),
+                            item: None,
+                            title: Some(cmd.into()),
+                            options: four_options.clone(),
+                        },
+                        Rc::new(move |id, d| dec_clone.borrow_mut().push((id, d))),
+                    );
+
+                    assert!(card.root().has_css_class("hortus-agent-approval-card"));
+                    assert!(!card.root().has_css_class("hortus-agent-approval-resolved"));
+                    assert!(!card.status_visible());
+                    assert!(
+                        card.title_label()
+                            .has_css_class("hortus-agent-approval-command")
+                    );
+                    assert_eq!(card.title_label().tooltip_text().as_deref(), Some(cmd));
+                    assert!(card.title_label().wraps());
+
+                    assert_eq!(
+                        card.button_labels(),
+                        vec!["Allow once", "Always allow", "Reject", "Always reject"]
+                    );
+                    let visible = card.visible_action_buttons();
+                    assert_eq!(
+                        visible.len(),
+                        3,
+                        "4-option request must only show ✓, ×, and Always allow (never Always reject)"
+                    );
+                    assert_eq!(
+                        visible[0].icon_name().as_deref(),
+                        Some("object-select-symbolic")
+                    );
+                    assert_eq!(visible[0].tooltip_text().as_deref(), Some("Allow once"));
+                    assert_eq!(
+                        visible[1].icon_name().as_deref(),
+                        Some("window-close-symbolic")
+                    );
+                    assert_eq!(visible[1].tooltip_text().as_deref(), Some("Reject"));
+                    let always_lbl = visible[2]
+                        .child()
+                        .and_downcast::<gtk4::Label>()
+                        .expect("Always allow label");
+                    assert_eq!(always_lbl.text(), "Always allow");
+                    assert!(always_lbl.is_single_line_mode());
+                    assert_eq!(always_lbl.ellipsize(), gtk4::pango::EllipsizeMode::End);
+
+                    // 确认中间存在弹性空白 spacer
+                    let mut row_children = Vec::new();
+                    let mut ch = card.actions_row().first_child();
+                    while let Some(c) = ch {
+                        row_children.push(c.clone());
+                        ch = c.next_sibling();
+                    }
+                    assert_eq!(row_children.len(), 4);
+                    assert!(
+                        row_children[2].hexpands() && !row_children[2].is::<gtk4::Button>(),
+                        "spacer between × and Always allow must expand horizontally"
+                    );
+
+                    if let Some(vis_idx) = click_target {
+                        visible[vis_idx].emit_clicked();
+                    } else {
+                        card.trigger_option(expected_idx);
+                    }
+                    // 重复点击必须被忽略
+                    visible[0].emit_clicked();
+                    visible[1].emit_clicked();
+                    visible[2].emit_clicked();
+                    assert!(!card.any_button_sensitive());
+                    assert_eq!(
+                        decisions.borrow().as_slice(),
+                        &[(ApprovalId(42), ApprovalDecision::Select(expected_idx))]
+                    );
+
+                    let disp = if expected_idx == 2 || expected_idx == 3 {
+                        ApprovalDisposition::Denied
+                    } else {
+                        ApprovalDisposition::Allowed
+                    };
+                    card.mark_resolved(disp);
+                    assert!(!card.actions_visible());
+                    assert!(card.status_visible());
+                    assert!(card.is_resolved_compact());
+                    assert!(
+                        !card
+                            .title_label()
+                            .has_css_class("hortus-agent-approval-command")
+                    );
+                    assert!(
+                        card.title_label()
+                            .has_css_class("hortus-agent-approval-resolved-title")
+                    );
+                    assert!(card.title_label().is_single_line_mode());
+                    assert_eq!(
+                        card.title_label().ellipsize(),
+                        gtk4::pango::EllipsizeMode::End
+                    );
+                }
+
+                // 仅含 AllowAlways + RejectAlways 时的回退：✓ 绑定 AllowAlways、× 绑定 RejectAlways，不重复挂载右侧 Always allow。
+                let decisions = Rc::new(RefCell::new(Vec::new()));
+                let dec_clone = Rc::clone(&decisions);
+                let fallback_kind_card = ApprovalCard::new(
+                    &ApprovalRequest {
+                        id: ApprovalId(43),
+                        turn: hortus_agent::TurnId(1),
+                        item: None,
+                        title: Some("Run check".into()),
+                        options: vec![
+                            hortus_agent::ApprovalOption {
+                                kind: ApprovalOptionKind::AllowAlways,
+                                label: "Always allow".into(),
+                            },
+                            hortus_agent::ApprovalOption {
+                                kind: ApprovalOptionKind::RejectAlways,
+                                label: "Always reject".into(),
+                            },
+                        ],
+                    },
+                    Rc::new(move |id, d| dec_clone.borrow_mut().push((id, d))),
+                );
+                let vis = fallback_kind_card.visible_action_buttons();
+                assert_eq!(vis.len(), 2);
+                assert_eq!(
+                    vis[0].icon_name().as_deref(),
+                    Some("object-select-symbolic")
+                );
+                assert_eq!(vis[1].icon_name().as_deref(), Some("window-close-symbolic"));
+                vis[0].emit_clicked();
+                assert_eq!(
+                    decisions.borrow().as_slice(),
+                    &[(ApprovalId(43), ApprovalDecision::Select(0))]
                 );
             },
         );

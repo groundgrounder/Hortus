@@ -201,6 +201,40 @@ impl MockAcpPeer {
         }));
     }
 
+    fn approval_four_options(&self, id: Value, item: &str, title: &str) {
+        self.send_frame(json!({
+            "jsonrpc": "2.0",
+            "method": "session/request_permission",
+            "id": id,
+            "params": {
+                "sessionId": self.session_id,
+                "toolCall": { "toolCallId": item, "title": title },
+                "options": [
+                    { "optionId": "allow-once", "kind": "allow_once", "name": "Allow once" },
+                    { "optionId": "allow-always", "kind": "allow_always", "name": "Always allow" },
+                    { "optionId": "reject-once", "kind": "reject_once", "name": "Reject" },
+                    { "optionId": "reject-always", "kind": "reject_always", "name": "Always reject" }
+                ]
+            }
+        }));
+    }
+
+    fn approval_two_options(&self, id: Value, item: &str, title: &str) {
+        self.send_frame(json!({
+            "jsonrpc": "2.0",
+            "method": "session/request_permission",
+            "id": id,
+            "params": {
+                "sessionId": self.session_id,
+                "toolCall": { "toolCallId": item, "title": title },
+                "options": [
+                    { "optionId": "allow", "kind": "allow_once", "name": "Allow" },
+                    { "optionId": "deny", "kind": "reject_once", "name": "Deny" }
+                ]
+            }
+        }));
+    }
+
     fn next_outbound(&self) -> Value {
         let deadline = Instant::now() + WAIT;
         let ctx = glib::MainContext::default();
@@ -1523,6 +1557,15 @@ fn l27b_v2_a3_approval_collapse_and_auto_approve_zero_residue() {
                 let card = win.inner.agent_panel.approval_cards()[0].clone();
                 assert!(card.actions_visible(), "pending approval must show buttons");
                 assert!(card.root().has_css_class("hortus-agent-approval-card"));
+                assert!(
+                    !card.status_visible(),
+                    "pending approval must hide Pending status badge"
+                );
+                assert!(
+                    card.title_label()
+                        .has_css_class("hortus-agent-approval-command")
+                );
+                assert_eq!(card.visible_action_buttons().len(), 3);
 
                 card.trigger_option(0);
                 let _resp = p1.next_outbound();
@@ -1533,6 +1576,10 @@ fn l27b_v2_a3_approval_collapse_and_auto_approve_zero_residue() {
                 assert!(
                     !card.actions_visible(),
                     "resolved approval must immediately hide actions_row"
+                );
+                assert!(
+                    card.status_visible(),
+                    "resolved approval must reveal final disposition label"
                 );
                 assert!(
                     card.is_resolved_compact(),
@@ -3234,6 +3281,378 @@ fn l28_a3_capture_headerbar_and_agent_light_dark() {
                     meta.len()
                 );
             }
+
+            apply_color_scheme(ColorSchemeChoice::Light);
+            pump_ms(120);
+            close_window_and_verify_zero_leaks(win);
+        });
+    });
+}
+
+#[test]
+fn l28_v2_a1_minimal_inline_approval_four_and_two_options_and_narrow_width() {
+    run_on_gtk_test_thread(
+        "l28_v2_a1_minimal_inline_approval_four_and_two_options_and_narrow_width",
+        || {
+            run_app("org.hortus.test.L28V2A1", |app| {
+                apply_color_scheme(ColorSchemeChoice::Dark);
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Overview.md"), "# Overview\n\nBody.\n").unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![demo_acp_profile("acp-l28-v2-a1", "Demo Agent")],
+                    "acp-l28-v2-a1",
+                    (1320, 860),
+                );
+                open_and_wait_note(&win, "Overview.md");
+                win.inner.tool_dock.move_tab(
+                    crate::dock::DockTabId::Static(StaticToolKind::Changes),
+                    PanelRegion::Bottom,
+                );
+                win.inner
+                    .tool_dock
+                    .activate_static_tool(StaticToolKind::Agent);
+                win.inner.apply_sidebar_widths(220.0, 380.0);
+                pump_ms(120);
+
+                let (transport, peer) = make_acp_mock("sess-l28-v2-a1", "demo-model-l28-v2");
+                win.inner
+                    .agent_panel
+                    .set_runtime_factory(MockRuntimeFactory::new([transport]));
+                win.inner
+                    .agent_panel
+                    .set_permission_mode_for_test(PermissionMode::Interactive);
+
+                assert!(
+                    win.inner
+                        .agent_panel
+                        .submit_prompt_text("Run approval command checks".into())
+                );
+                let _ = peer.expect_call("initialize");
+                let _ = peer.expect_call("session/new");
+                let prompt = peer.expect_call("session/prompt");
+
+                // 1. 4 选项请求：仅显示左 ✓/× + 右 Always allow（绝无 Always reject），单行不折行，18px 下保持 <= 180px。
+                let cmd = "echo \"approval test\" && date -u +\"%Y-%m-%dT%H:%M:%SZ\"";
+                peer.approval_four_options(json!("req-4-allow"), "tool-1", cmd);
+                assert!(pump_until(3000, || {
+                    win.inner.agent_panel.phase() == PanelSessionPhase::AwaitingApproval
+                        && win.inner.agent_panel.approval_cards().len() == 1
+                }));
+                pump_ms(100);
+
+                let card1 = win.inner.agent_panel.approval_cards()[0].clone();
+                assert!(card1.root().has_css_class("hortus-agent-approval-card"));
+                assert!(!card1.status_visible());
+                assert!(
+                    card1
+                        .title_label()
+                        .has_css_class("hortus-agent-approval-command")
+                );
+                assert_eq!(
+                    card1.button_labels(),
+                    vec!["Allow once", "Always allow", "Reject", "Always reject"]
+                );
+                let btns1 = card1.visible_action_buttons();
+                assert_eq!(
+                    btns1.len(),
+                    3,
+                    "4-option approval must render only ✓, ×, and Always allow"
+                );
+                assert_eq!(
+                    btns1[0].icon_name().as_deref(),
+                    Some("object-select-symbolic")
+                );
+                assert_eq!(
+                    btns1[1].icon_name().as_deref(),
+                    Some("window-close-symbolic")
+                );
+                let always_lbl1 = btns1[2]
+                    .child()
+                    .and_downcast::<gtk4::Label>()
+                    .expect("Always allow label");
+                assert_eq!(always_lbl1.text(), "Always allow");
+
+                // 校验单行排布：✓ 与 × 位于左侧，Always allow 位于右侧，三枚控件同一水平行零折行。
+                let row_w: gtk4::Widget = card1.actions_row().clone().upcast();
+                let b_allow = btns1[0].compute_bounds(&row_w).expect("allow bounds");
+                let b_deny = btns1[1].compute_bounds(&row_w).expect("deny bounds");
+                let b_always = btns1[2].compute_bounds(&row_w).expect("always bounds");
+                assert!(
+                    b_deny.x() > b_allow.x() + b_allow.width() - 1.0,
+                    "× must sit right of ✓: allow={b_allow:?} deny={b_deny:?}"
+                );
+                assert!(
+                    b_always.x() > b_deny.x() + b_deny.width() + 20.0,
+                    "Always allow must be pushed to the right side: deny={b_deny:?} always={b_always:?}"
+                );
+                assert!(
+                    (b_allow.y() - b_deny.y()).abs() <= 4.0
+                        && (b_allow.y() - b_always.y()).abs() <= 4.0,
+                    "✓, ×, Always allow must stay on a single horizontal line: allow={b_allow:?} deny={b_deny:?} always={b_always:?}"
+                );
+
+                // 18px 正文字号下待确认 4 选项审批块本身最小宽度（含消息流左右 28px 外边距）严格 <= 180px，
+                // 绝不因 Always allow 按钮撑破窄侧栏下限。
+                let mut cfg = win
+                    .inner
+                    .state
+                    .borrow()
+                    .services
+                    .as_ref()
+                    .unwrap()
+                    .config
+                    .snapshot();
+                cfg.font_size = 18.0;
+                win.inner.apply_config_update(&cfg);
+                pump_ms(140);
+                let (card_min_w, _, _, _) = card1.root().measure(gtk4::Orientation::Horizontal, -1);
+                assert!(
+                    card_min_w + 28 <= MIN_SIDEBAR_WIDTH as i32,
+                    "pending 4-option ApprovalCard (+ 28px messages margins) at 18px must stay <= 180px (got card_min_w={card_min_w})"
+                );
+                let (row_min_w, _, _, _) = card1
+                    .actions_row()
+                    .measure(gtk4::Orientation::Horizontal, -1);
+                assert!(
+                    row_min_w + 44 <= MIN_SIDEBAR_WIDTH as i32,
+                    "minimal approval action row at 18px must stay narrow-safe (got row_min_w={row_min_w})"
+                );
+                cfg.font_size = 15.0;
+                win.inner.apply_config_update(&cfg);
+                pump_ms(80);
+
+                // 点击 ✓ -> 派发 allow-once 并收口为单行态
+                btns1[0].emit_clicked();
+                assert!(!card1.any_button_sensitive());
+                let resp1 = peer.next_outbound();
+                assert_eq!(
+                    resp1["result"]["outcome"]["optionId"],
+                    json!("allow-once"),
+                    "clicking ✓ must select allow-once"
+                );
+                assert!(pump_until(3000, || {
+                    card1.disposition() == Some(ApprovalDisposition::Allowed)
+                        && card1.is_resolved_compact()
+                }));
+
+                // 2. 点击 × -> 派发 reject-once 并收口为 Denied 单行态
+                peer.approval_four_options(json!("req-4-reject"), "tool-2", "rm -rf /tmp/demo");
+                assert!(pump_until(3000, || {
+                    win.inner.agent_panel.approval_cards().len() == 2
+                }));
+                let card2 = win.inner.agent_panel.approval_cards()[1].clone();
+                let btns2 = card2.visible_action_buttons();
+                assert_eq!(btns2.len(), 3);
+                btns2[1].emit_clicked();
+                assert!(!card2.any_button_sensitive());
+                let resp2 = peer.next_outbound();
+                assert_eq!(
+                    resp2["result"]["outcome"]["optionId"],
+                    json!("reject-once"),
+                    "clicking × must select reject-once"
+                );
+                assert!(pump_until(3000, || {
+                    card2.disposition() == Some(ApprovalDisposition::Denied)
+                        && card2.is_resolved_compact()
+                }));
+
+                // 3. 点击 Always allow -> 派发 allow-always 并收口为 Allowed 单行态
+                peer.approval_four_options(json!("req-4-always"), "tool-3", "git status -sb");
+                assert!(pump_until(3000, || {
+                    win.inner.agent_panel.approval_cards().len() == 3
+                }));
+                let card3 = win.inner.agent_panel.approval_cards()[2].clone();
+                let btns3 = card3.visible_action_buttons();
+                assert_eq!(btns3.len(), 3);
+                btns3[2].emit_clicked();
+                assert!(!card3.any_button_sensitive());
+                let resp3 = peer.next_outbound();
+                assert_eq!(
+                    resp3["result"]["outcome"]["optionId"],
+                    json!("allow-always"),
+                    "clicking Always allow must select allow-always"
+                );
+                assert!(pump_until(3000, || {
+                    card3.disposition() == Some(ApprovalDisposition::Allowed)
+                        && card3.is_resolved_compact()
+                }));
+
+                // 4. 2 选项请求（Allow / Deny，不含 AllowAlways）：右侧无 Always allow 按钮。
+                peer.approval_two_options(json!("req-2-only"), "tool-4", "Read Overview.md");
+                assert!(pump_until(3000, || {
+                    win.inner.agent_panel.approval_cards().len() == 4
+                }));
+                let card4 = win.inner.agent_panel.approval_cards()[3].clone();
+                let btns4 = card4.visible_action_buttons();
+                assert_eq!(
+                    btns4.len(),
+                    2,
+                    "2-option approval without AllowAlways must only render ✓ and ×"
+                );
+                assert!(!card4.status_visible());
+                btns4[0].emit_clicked();
+                let resp4 = peer.next_outbound();
+                assert_eq!(resp4["result"]["outcome"]["optionId"], json!("allow"));
+                assert!(pump_until(3000, || {
+                    card4.disposition() == Some(ApprovalDisposition::Allowed)
+                        && card4.is_resolved_compact()
+                }));
+
+                peer.text("All approval checks passed.");
+                peer.finish(&prompt, "demo-model-l28-v2", 80, 30);
+                assert!(pump_until(4000, || {
+                    win.inner.agent_panel.phase() == PanelSessionPhase::Ready
+                }));
+
+                // 收口后含 4 条历史审批记录，18px 下整面板最小宽仍严格 <= 180px。
+                cfg.font_size = 18.0;
+                win.inner.apply_config_update(&cfg);
+                pump_ms(120);
+                let (panel_min_w, _, _, _) = win
+                    .inner
+                    .agent_panel
+                    .root()
+                    .measure(gtk4::Orientation::Horizontal, -1);
+                assert!(
+                    panel_min_w <= MIN_SIDEBAR_WIDTH as i32,
+                    "AgentPanel with resolved approvals at 18px must stay <= 180px (got {panel_min_w})"
+                );
+
+                apply_color_scheme(ColorSchemeChoice::Light);
+                pump_ms(120);
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[cfg(feature = "automation")]
+#[test]
+fn l28_v2_a2_capture_minimal_approval_dark() {
+    run_on_gtk_test_thread("l28_v2_a2_capture_minimal_approval_dark", || {
+        run_app("org.hortus.test.L28V2A2", |app| {
+            apply_color_scheme(ColorSchemeChoice::Dark);
+            let tmp = tempfile::tempdir().unwrap();
+            let vault = tmp.path().join("demo-notes");
+            std::fs::create_dir_all(&vault).unwrap();
+            std::fs::write(
+                vault.join("Overview.md"),
+                concat!(
+                    "# Hortus Native Workspace\n\n",
+                    "Hortus keeps local Markdown notes fast and self-contained with native rendering.\n\n",
+                    "## Highlights\n\n",
+                    "- Native reading and editing without WebView\n",
+                    "- Inline math $f(x) = \\sum_{k=0}^{n} a_k x^k$ and local Mermaid graphs\n",
+                    "- Cross-links such as [[DesignNotes]] and #architecture\n\n",
+                    "```rust\n",
+                    "pub fn clamp_sidebar(width: f64) -> f64 {\n",
+                    "    width.clamp(180.0, 480.0)\n",
+                    "}\n",
+                    "```\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                vault.join("DesignNotes.md"),
+                "# Design Notes\n\nNative GTK4 + libadwaita components for #architecture.\n",
+            )
+            .unwrap();
+
+            let out_dir = std::env::var("HORTUS_L28_V2_EVIDENCE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| tmp.path().join("screenshots"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let (_core, win) = open_window_with_vault(
+                app,
+                &tmp.path().join("cfg"),
+                &tmp.path().join("data"),
+                &vault,
+                vec![demo_acp_profile("acp-l28-v2", "Demo Agent")],
+                "acp-l28-v2",
+                (1400, 1020),
+            );
+            win.inner.apply_sidebar_widths(220.0, 420.0);
+            open_and_wait_note(&win, "Overview.md");
+            pump_ms(160);
+
+            let (transport, peer) = make_acp_mock("sess-l28-v2-shot", "demo-model-l28-v2");
+            win.inner
+                .agent_panel
+                .set_runtime_factory(MockRuntimeFactory::new([transport]));
+            win.inner
+                .agent_panel
+                .set_permission_mode_for_test(PermissionMode::Interactive);
+
+            assert!(
+                win.inner.agent_panel.submit_prompt_text(
+                    "Run the approval check command and report UTC time.".into()
+                )
+            );
+            let _ = peer.expect_call("initialize");
+            let _ = peer.expect_call("session/new");
+            let _prompt = peer.expect_call("session/prompt");
+
+            peer.thought("Checking Overview.md before running the verification command.");
+            peer.tool(
+                "t-overview",
+                "Read Overview.md",
+                "read",
+                "completed",
+                "{\"lines\": 14, \"links\": [\"DesignNotes\"]}",
+            );
+            peer.approval_four_options(
+                json!("req-l28-v2-shot"),
+                "t-cmd",
+                "echo \"approval test\" && date -u +\"%Y-%m-%dT%H:%M:%SZ\"",
+            );
+            assert!(pump_until(4000, || {
+                win.inner.agent_panel.phase() == PanelSessionPhase::AwaitingApproval
+                    && win.inner.agent_panel.trace_groups().len() == 1
+                    && win.inner.agent_panel.approval_cards().len() == 1
+            }));
+            pump_ms(280);
+
+            let group = &win.inner.agent_panel.trace_groups()[0];
+            assert!(group.is_grouped(), "2 steps must be grouped");
+            assert!(
+                !group.is_expanded(),
+                "trace group above pending approval must be collapsed to single-line summary"
+            );
+            let card = &win.inner.agent_panel.approval_cards()[0];
+            assert!(!card.status_visible());
+            assert_eq!(card.visible_action_buttons().len(), 3);
+
+            let p = out_dir.join("01-approval-minimal-dark.png");
+            let (w, h, rgba) =
+                crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p))
+                    .expect("capture 01-approval-minimal-dark.png");
+            let (luma, var) = mean_luminance_and_variance(&rgba);
+            assert!(w >= 1000 && h >= 700, "unexpected size {w}x{h}");
+            assert!(
+                var > 40.0,
+                "dark minimal approval screenshot appears blank (var={var})"
+            );
+            assert!(
+                luma < 110.0,
+                "expected dark theme luminance < 110 (got {luma:.1})"
+            );
+            let meta = std::fs::metadata(&p).expect("screenshot exists");
+            assert!(
+                meta.len() > 10_000,
+                "screenshot {} too small ({} bytes)",
+                p.display(),
+                meta.len()
+            );
 
             apply_color_scheme(ColorSchemeChoice::Light);
             pump_ms(120);

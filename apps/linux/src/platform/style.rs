@@ -1141,32 +1141,110 @@ button.hortus-agent-trace-group-toggle:hover {
 }
 
 .hortus-agent-approval-card {
-    background-color: alpha(@warning_bg_color, 0.08);
-    border: 1px solid alpha(@warning_color, 0.28);
-    border-radius: 10px;
-    padding: 8px 10px;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    border: none;
+    border-left: 1.5px solid alpha(@accent_color, 0.55);
+    border-radius: 0px;
+    margin-left: 5px;
+    padding: 2px 0px 2px 9px;
 }
 
-.hortus-agent-approval-title {
-    font-size: 0.90em;
-    font-weight: 500;
-}
-
-.hortus-agent-approval-btn {
-    min-height: 26px;
-    padding: 2px 10px;
-    border-radius: 7px;
+.hortus-agent-approval-command {
+    font-family: monospace;
     font-size: 0.84em;
+    line-height: 1.42;
+    color: alpha(@window_fg_color, 0.88);
 }
 
-.hortus-agent-approval-deny-btn {
-    color: alpha(@error_color, 0.90);
+button.hortus-agent-approval-icon-btn,
+button.flat.hortus-agent-approval-icon-btn {
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0px;
+    margin: 0px;
+    border-radius: 6px;
+    border: none;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    -gtk-icon-size: 14px;
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+button.hortus-agent-approval-allow-btn,
+button.flat.hortus-agent-approval-allow-btn {
+    color: alpha(@accent_color, 0.88);
+}
+
+button.hortus-agent-approval-allow-btn:hover,
+button.flat.hortus-agent-approval-allow-btn:hover {
+    color: @accent_color;
+    background-color: alpha(@accent_bg_color, 0.14);
+}
+
+button.hortus-agent-approval-allow-btn:active,
+button.flat.hortus-agent-approval-allow-btn:active {
+    background-color: alpha(@accent_bg_color, 0.22);
+}
+
+button.hortus-agent-approval-deny-btn,
+button.flat.hortus-agent-approval-deny-btn {
+    color: alpha(@window_fg_color, 0.60);
+}
+
+button.hortus-agent-approval-deny-btn:hover,
+button.flat.hortus-agent-approval-deny-btn:hover {
+    color: alpha(@error_color, 0.92);
+    background-color: alpha(@error_color, 0.12);
+}
+
+button.hortus-agent-approval-deny-btn:active,
+button.flat.hortus-agent-approval-deny-btn:active {
+    background-color: alpha(@error_color, 0.18);
+}
+
+button.hortus-agent-approval-always-btn,
+button.flat.hortus-agent-approval-always-btn {
+    min-width: 0px;
+    min-height: 24px;
+    padding: 1px 6px;
+    margin: 0px;
+    border-radius: 6px;
+    border: none;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    color: alpha(@window_fg_color, 0.56);
+    font-size: 0.80em;
+    font-weight: 400;
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+button.hortus-agent-approval-always-btn:hover,
+button.flat.hortus-agent-approval-always-btn:hover {
+    background-color: alpha(currentColor, 0.065);
+    color: alpha(@window_fg_color, 0.90);
+}
+
+button.hortus-agent-approval-always-btn:active,
+button.flat.hortus-agent-approval-always-btn:active {
+    background-color: alpha(currentColor, 0.11);
+}
+
+button.hortus-agent-approval-icon-btn:disabled,
+button.flat.hortus-agent-approval-icon-btn:disabled,
+button.hortus-agent-approval-always-btn:disabled,
+button.flat.hortus-agent-approval-always-btn:disabled {
+    opacity: 0.40;
 }
 
 .hortus-agent-approval-resolved {
     background-color: transparent;
     border: none;
     border-radius: 0px;
+    margin-left: 0px;
     padding: 1px 4px 1px 2px;
     min-height: 22px;
 }
@@ -1174,12 +1252,6 @@ button.hortus-agent-trace-group-toggle:hover {
 .hortus-agent-approval-resolved-title {
     font-size: 0.84em;
     color: alpha(@window_fg_color, 0.62);
-}
-
-.hortus-agent-approval-status-pending {
-    font-size: 0.78em;
-    font-weight: 500;
-    color: @warning_color;
 }
 
 .hortus-agent-approval-status-done {
@@ -1528,6 +1600,10 @@ menubutton.hortus-format-more-btn {
 
     .hortus-agent-trace-body {
         border-left: 1.5px solid alpha(currentColor, 0.34);
+    }
+
+    .hortus-agent-approval-card {
+        border-left: 1.5px solid alpha(@accent_color, 0.85);
     }
 }
 "#;
@@ -2538,6 +2614,23 @@ mod tests {
                 errors.borrow().is_empty(),
                 "BASE_CSS parse errors: {:?}",
                 errors.borrow()
+            );
+            let approval_start = BASE_CSS
+                .find(".hortus-agent-approval-card {")
+                .expect("approval pending rule must exist");
+            let approval_end = approval_start
+                + BASE_CSS[approval_start..]
+                    .find('}')
+                    .expect("approval pending rule closing brace");
+            let approval_rule = &BASE_CSS[approval_start..approval_end];
+            assert!(approval_rule.contains("background-color: transparent;"));
+            assert!(approval_rule.contains("border: none;"));
+            assert!(approval_rule.contains("border-left: 1.5px solid alpha(@accent_color, 0.55);"));
+            assert!(approval_rule.contains("border-radius: 0px;"));
+            assert!(
+                !approval_rule.contains("@warning_bg_color")
+                    && !approval_rule.contains("@warning_color"),
+                "pending approval rule must not carry orange/yellow card fill or border"
             );
         });
     }
