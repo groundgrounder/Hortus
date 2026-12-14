@@ -80,6 +80,7 @@ fn main() -> std::process::ExitCode {
     app.set_accels_for_action("win.toggle-fullscreen", &["F11"]);
     app.set_accels_for_action("win.new-window", &["<Control><Shift>n"]);
     app.set_accels_for_action("win.open-settings", &["<Control>comma"]);
+    app.set_accels_for_action("win.open-agent-panel", &["<Control><Shift>a"]);
     app.set_accels_for_action("win.send-path-to-terminal", &["<Control><Shift>l"]);
     app.set_accels_for_action("win.send-selection-to-terminal", &["<Control><Shift>k"]);
 

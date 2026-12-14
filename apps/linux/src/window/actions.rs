@@ -351,6 +351,20 @@ impl WindowInner {
         self.window.add_action(&open_settings);
 
         let weak = Rc::downgrade(self);
+        let open_agent_panel = gio::SimpleAction::new("open-agent-panel", None);
+        if self.is_standalone() {
+            open_agent_panel.set_enabled(false);
+        }
+        open_agent_panel.connect_activate(move |_, _| {
+            if let Some(win) = weak.upgrade()
+                && !win.is_standalone()
+            {
+                win.send_command(WindowCommand::OpenAgentPanel);
+            }
+        });
+        self.window.add_action(&open_agent_panel);
+
+        let weak = Rc::downgrade(self);
         let launch_agent = gio::SimpleAction::new("launch-agent", None);
         launch_agent.connect_activate(move |_, _| {
             if let Some(win) = weak.upgrade() {

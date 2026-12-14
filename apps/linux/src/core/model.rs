@@ -80,16 +80,18 @@ pub enum StaticToolKind {
     Outline,
     Backlinks,
     Changes,
+    Agent,
 }
 
 impl StaticToolKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Files,
         Self::Search,
         Self::Tags,
         Self::Outline,
         Self::Backlinks,
         Self::Changes,
+        Self::Agent,
     ];
 
     pub fn id(self) -> &'static str {
@@ -100,6 +102,7 @@ impl StaticToolKind {
             Self::Outline => "outline",
             Self::Backlinks => "backlinks",
             Self::Changes => "changes",
+            Self::Agent => "agent",
         }
     }
 
@@ -111,6 +114,7 @@ impl StaticToolKind {
             "outline" => Some(Self::Outline),
             "backlinks" => Some(Self::Backlinks),
             "changes" => Some(Self::Changes),
+            "agent" => Some(Self::Agent),
             _ => None,
         }
     }
@@ -123,6 +127,7 @@ impl StaticToolKind {
             Self::Outline => tr(Key::ToolOutline),
             Self::Backlinks => tr(Key::ToolBacklinks),
             Self::Changes => tr(Key::ToolChanges),
+            Self::Agent => tr(Key::ToolAgent),
         }
     }
 
@@ -134,13 +139,14 @@ impl StaticToolKind {
             Self::Outline => "view-list-symbolic",
             Self::Backlinks => "insert-link-symbolic",
             Self::Changes => "document-edit-symbolic",
+            Self::Agent => "system-run-symbolic",
         }
     }
 
     pub fn default_region(self) -> PanelRegion {
         match self {
             Self::Files | Self::Search | Self::Tags => PanelRegion::Left,
-            Self::Outline | Self::Backlinks | Self::Changes => PanelRegion::Right,
+            Self::Outline | Self::Backlinks | Self::Changes | Self::Agent => PanelRegion::Right,
         }
     }
 }
@@ -308,5 +314,6 @@ mod tests {
         }
         assert_eq!(StaticToolKind::Files.default_region(), PanelRegion::Left);
         assert_eq!(StaticToolKind::Outline.default_region(), PanelRegion::Right);
+        assert_eq!(StaticToolKind::Agent.default_region(), PanelRegion::Right);
     }
 }

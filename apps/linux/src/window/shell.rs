@@ -270,6 +270,10 @@ impl HortusWindow {
                 StaticToolKind::Changes,
                 changes_panel.root().clone().upcast(),
             ),
+            (
+                StaticToolKind::Agent,
+                gtk4::Box::new(gtk4::Orientation::Vertical, 0).upcast(),
+            ),
         ]);
 
         let tool_dock = ToolDock::new(static_widgets);

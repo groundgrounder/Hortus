@@ -162,6 +162,7 @@ pub enum Key {
     ToolOutline,
     ToolBacklinks,
     ToolChanges,
+    ToolAgent,
 
     // CLI
     CliUnsupportedColorScheme,
@@ -226,6 +227,7 @@ pub enum Key {
     MenuCloseAllTabs,
     MenuCloseTabOverview,
     MenuNewTerminalBottom,
+    MenuOpenAgentPanel,
     MenuLaunchAgent,
     MenuSendPathToTerminal,
     MenuSendSelectionToTerminal,
@@ -687,6 +689,29 @@ pub enum Key {
     FormatTable,
     FormatDiagram,
     FormatHorizontalRule,
+
+    // Agent 结构化配置档设置
+    SettingsProfileModeTitle,
+    SettingsProfileModeTerminal,
+    SettingsProfileModeAcp,
+    SettingsProfileModeCodex,
+    SettingsStructuredPresetsTitle,
+    SettingsPresetAntigravity,
+    SettingsPresetOmp,
+    SettingsPresetCodex,
+    SettingsAgentArgsStructuredLabel,
+    SettingsProxyModeTitle,
+    SettingsProxyFollow,
+    SettingsProxyDirect,
+    SettingsProxyCustom,
+    SettingsProxyUrlTitle,
+    SettingsEnvGroupTitle,
+    SettingsEnvOverridesLabel,
+    SettingsEnvUnsetLabel,
+    SettingsProbeAdapterInvalid,
+    SettingsValidationEnvInvalid,
+    SettingsValidationEnvUnsetInvalid,
+    SettingsValidationProxyUrlMissing,
 }
 
 fn pair(key: Key) -> (&'static str, &'static str) {
@@ -700,6 +725,7 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::ToolOutline => ("Outline", "大纲"),
         Key::ToolBacklinks => ("Backlinks", "反链"),
         Key::ToolChanges => ("Changes", "改动"),
+        Key::ToolAgent => ("Agent", "Agent"),
 
         Key::CliUnsupportedColorScheme => (
             "Unsupported color scheme: {0} (use light|dark|system)",
@@ -1488,6 +1514,47 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::FormatTable => ("Table", "表格"),
         Key::FormatDiagram => ("Diagram", "图表"),
         Key::FormatHorizontalRule => ("Horizontal Rule", "分隔线"),
+
+        Key::MenuOpenAgentPanel => ("Agent Panel", "Agent 面板"),
+        Key::SettingsProfileModeTitle => ("Mode", "模式"),
+        Key::SettingsProfileModeTerminal => ("Terminal", "终端"),
+        Key::SettingsProfileModeAcp => ("ACP", "ACP"),
+        Key::SettingsProfileModeCodex => ("Codex", "Codex"),
+        Key::SettingsStructuredPresetsTitle => ("Structured Presets", "结构化预设"),
+        Key::SettingsPresetAntigravity => ("Antigravity CLI", "Antigravity CLI"),
+        Key::SettingsPresetOmp => ("OMP", "OMP"),
+        Key::SettingsPresetCodex => ("Codex", "Codex"),
+        Key::SettingsAgentArgsStructuredLabel => (
+            "Arguments (one per line)",
+            "参数（每行一项）",
+        ),
+        Key::SettingsProxyModeTitle => ("Proxy", "代理"),
+        Key::SettingsProxyFollow => ("Follow Environment", "跟随环境"),
+        Key::SettingsProxyDirect => ("Direct", "直连"),
+        Key::SettingsProxyCustom => ("Custom Proxy", "指定代理"),
+        Key::SettingsProxyUrlTitle => ("Proxy URL", "代理地址"),
+        Key::SettingsEnvGroupTitle => ("Advanced Environment", "高级环境"),
+        Key::SettingsEnvOverridesLabel => (
+            "Environment Overrides (one KEY=VALUE per line)",
+            "覆盖变量（每行一项 KEY=VALUE）",
+        ),
+        Key::SettingsEnvUnsetLabel => (
+            "Remove Variables (one name per line)",
+            "移除变量（每行一个变量名）",
+        ),
+        Key::SettingsProbeAdapterInvalid => ("Unsupported protocol adapter", "不支持的协议适配器"),
+        Key::SettingsValidationEnvInvalid => (
+            "Invalid environment entry on line {0}. Use KEY=VALUE with a non-empty key.",
+            "第 {0} 行环境变量格式无效，请使用非空键的 KEY=VALUE。",
+        ),
+        Key::SettingsValidationEnvUnsetInvalid => (
+            "Invalid variable name to remove on line {0}.",
+            "第 {0} 行移除变量名无效。",
+        ),
+        Key::SettingsValidationProxyUrlMissing => (
+            "Enter a valid proxy URL when custom proxy is selected.",
+            "选择指定代理时，请输入有效的代理地址。",
+        ),
     }
 }
 
@@ -1534,6 +1601,7 @@ mod tests {
         Key::ToolOutline,
         Key::ToolBacklinks,
         Key::ToolChanges,
+        Key::ToolAgent,
         Key::CliUnsupportedColorScheme,
         Key::CliMissingVaultArg,
         Key::CliMissingOpenArg,
@@ -1593,6 +1661,7 @@ mod tests {
         Key::MenuCloseAllTabs,
         Key::MenuCloseTabOverview,
         Key::MenuNewTerminalBottom,
+        Key::MenuOpenAgentPanel,
         Key::MenuLaunchAgent,
         Key::MenuSendPathToTerminal,
         Key::MenuSendSelectionToTerminal,
@@ -2032,6 +2101,27 @@ mod tests {
         Key::FormatTable,
         Key::FormatDiagram,
         Key::FormatHorizontalRule,
+        Key::SettingsProfileModeTitle,
+        Key::SettingsProfileModeTerminal,
+        Key::SettingsProfileModeAcp,
+        Key::SettingsProfileModeCodex,
+        Key::SettingsStructuredPresetsTitle,
+        Key::SettingsPresetAntigravity,
+        Key::SettingsPresetOmp,
+        Key::SettingsPresetCodex,
+        Key::SettingsAgentArgsStructuredLabel,
+        Key::SettingsProxyModeTitle,
+        Key::SettingsProxyFollow,
+        Key::SettingsProxyDirect,
+        Key::SettingsProxyCustom,
+        Key::SettingsProxyUrlTitle,
+        Key::SettingsEnvGroupTitle,
+        Key::SettingsEnvOverridesLabel,
+        Key::SettingsEnvUnsetLabel,
+        Key::SettingsProbeAdapterInvalid,
+        Key::SettingsValidationEnvInvalid,
+        Key::SettingsValidationEnvUnsetInvalid,
+        Key::SettingsValidationProxyUrlMissing,
     ];
 
     #[test]

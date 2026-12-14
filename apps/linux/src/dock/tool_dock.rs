@@ -2139,4 +2139,132 @@ mod tests {
             },
         );
     }
+
+    #[test]
+    fn l27a_a2_agent_tool_dock_icon_move_roundtrip_and_legacy_layout_recovery() {
+        crate::platform::style::run_on_gtk_test_thread(
+            "l27a_a2_agent_tool_dock_icon_move_roundtrip_and_legacy_layout_recovery",
+            || {
+                let display = gtk4::gdk::Display::default().expect("xvfb display");
+                let icon_theme = gtk4::IconTheme::for_display(&display);
+                assert!(
+                    icon_theme.has_icon(StaticToolKind::Agent.icon_name()),
+                    "Agent tool icon {:?} must exist in Adwaita icon theme",
+                    StaticToolKind::Agent.icon_name()
+                );
+
+                let dock = ToolDock::new(dummy_static_widgets());
+                dock.apply_default_layout();
+                assert_eq!(
+                    dock.static_tool_region(StaticToolKind::Agent),
+                    Some(PanelRegion::Right)
+                );
+                assert_eq!(
+                    dock.active_tab_in_region(PanelRegion::Right),
+                    Some(DockTabId::Static(StaticToolKind::Outline))
+                );
+
+                // Move Agent to Left and Bottom and roundtrip layout.
+                dock.move_tab(DockTabId::Static(StaticToolKind::Agent), PanelRegion::Left);
+                assert_eq!(
+                    dock.static_tool_region(StaticToolKind::Agent),
+                    Some(PanelRegion::Left)
+                );
+                let layout_left = dock.export_layout_state(280.0, true, 280.0, true, 240.0, false);
+                assert!(layout_left.validate().is_ok());
+
+                dock.move_tab(
+                    DockTabId::Static(StaticToolKind::Agent),
+                    PanelRegion::Bottom,
+                );
+                assert_eq!(
+                    dock.static_tool_region(StaticToolKind::Agent),
+                    Some(PanelRegion::Bottom)
+                );
+                let layout_bottom = dock.export_layout_state(280.0, true, 280.0, true, 240.0, true);
+                assert!(layout_bottom.validate().is_ok());
+                dock.apply_layout_state(&layout_bottom);
+                assert_eq!(
+                    dock.static_tool_region(StaticToolKind::Agent),
+                    Some(PanelRegion::Bottom)
+                );
+
+                // Load a 1.4.0 legacy layout without "agent", then activate Agent.
+                let legacy_layout = LayoutState {
+                    regions: BTreeMap::from([
+                        (
+                            "left".into(),
+                            RegionLayout {
+                                groups: vec![PanelGroup {
+                                    id: "left-main".into(),
+                                    tabs: vec!["files".into(), "search".into(), "tags".into()],
+                                    selected: "files".into(),
+                                }],
+                                visible: Some(true),
+                                size: 260.0,
+                            },
+                        ),
+                        (
+                            "right".into(),
+                            RegionLayout {
+                                groups: vec![PanelGroup {
+                                    id: "right-main".into(),
+                                    tabs: vec![
+                                        "outline".into(),
+                                        "backlinks".into(),
+                                        "changes".into(),
+                                    ],
+                                    selected: "outline".into(),
+                                }],
+                                visible: Some(false),
+                                size: 280.0,
+                            },
+                        ),
+                        (
+                            "bottom".into(),
+                            RegionLayout {
+                                groups: vec![PanelGroup {
+                                    id: "bottom-main".into(),
+                                    tabs: vec!["terminal".into()],
+                                    selected: "terminal".into(),
+                                }],
+                                visible: Some(false),
+                                size: 240.0,
+                            },
+                        ),
+                    ]),
+                };
+                assert!(legacy_layout.validate().is_ok());
+                let applied = dock.apply_layout_state(&legacy_layout);
+                assert_eq!(applied.right_visible, Some(false));
+                assert_eq!(dock.static_tool_region(StaticToolKind::Agent), None);
+
+                let revealed: Rc<RefCell<Vec<PanelRegion>>> = Rc::new(RefCell::new(Vec::new()));
+                let revealed_cb = Rc::clone(&revealed);
+                dock.set_callbacks(DockCallbacks {
+                    on_request_close_terminal: Rc::new(|_| {}),
+                    on_region_emptied: Rc::new(|_| {}),
+                    on_region_reveal: Rc::new(move |region| revealed_cb.borrow_mut().push(region)),
+                    on_region_collapse: Rc::new(|_| {}),
+                    on_terminal_selected: Rc::new(|_| {}),
+                    on_terminal_moved: Rc::new(|_, _| {}),
+                    on_static_tool_shown: Rc::new(|_| {}),
+                    on_layout_changed: Rc::new(|| {}),
+                });
+
+                dock.activate_static_tool(StaticToolKind::Agent);
+                assert_eq!(
+                    dock.static_tool_region(StaticToolKind::Agent),
+                    Some(PanelRegion::Right)
+                );
+                assert_eq!(
+                    dock.active_tab_in_region(PanelRegion::Right),
+                    Some(DockTabId::Static(StaticToolKind::Agent))
+                );
+                assert_eq!(&*revealed.borrow(), &[PanelRegion::Right]);
+
+                dock.teardown();
+            },
+        );
+    }
 }

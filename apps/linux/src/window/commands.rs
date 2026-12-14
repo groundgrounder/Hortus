@@ -63,6 +63,7 @@ pub enum WindowCommand {
     ApplyColorScheme(ColorSchemeChoice),
     NewWindow,
     OpenSettings(Option<SettingsPage>),
+    OpenAgentPanel,
     LaunchAgent,
     LaunchAgentProfile(String),
     OpenCustomAgentDialog(Option<PanelRegion>),
@@ -139,6 +140,11 @@ impl WindowInner {
             WindowCommand::ApplyColorScheme(scheme) => self.apply_color_scheme_and_sync(scheme),
             WindowCommand::NewWindow => self.open_new_window(),
             WindowCommand::OpenSettings(page) => self.open_settings_dialog(page),
+            WindowCommand::OpenAgentPanel => {
+                if !self.is_standalone() {
+                    self.activate_static_tool(StaticToolKind::Agent);
+                }
+            }
             WindowCommand::LaunchAgent => self.launch_agent_action(),
             WindowCommand::LaunchAgentProfile(id) => self.launch_agent_profile_action(&id),
             WindowCommand::OpenCustomAgentDialog(reg) => self.open_custom_agent_dialog(reg),

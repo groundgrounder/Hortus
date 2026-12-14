@@ -11,7 +11,8 @@ use crate::services::window_registry::WindowRegistry;
 use gtk4::gio;
 use gtk4::gio::prelude::*;
 use gtk4::glib;
-use hortus_ffi::{EditableConfigInfo, WorkspaceCore};
+use hortus_config::{AgentProfile, EditableConfig, ViewMode};
+use hortus_ffi::WorkspaceCore;
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -40,6 +41,7 @@ pub struct ConfigSnapshot {
     pub agent_command: Option<String>,
     pub agent_args: Vec<String>,
     pub agent_profiles: Vec<AgentProfileSummary>,
+    pub agent_profiles_full: Vec<AgentProfile>,
     pub agent_default_profile: Option<String>,
 }
 
@@ -56,40 +58,43 @@ impl Default for ConfigSnapshot {
             agent_command: None,
             agent_args: Vec::new(),
             agent_profiles: Vec::new(),
+            agent_profiles_full: Vec::new(),
             agent_default_profile: None,
         }
     }
 }
 
-impl From<&EditableConfigInfo> for ConfigSnapshot {
-    fn from(info: &EditableConfigInfo) -> Self {
+impl From<&EditableConfig> for ConfigSnapshot {
+    fn from(info: &EditableConfig) -> Self {
         Self {
             config_path: info.config_path.clone(),
-            font_size: if info.font_size.is_finite()
-                && (FONT_SIZE_MIN..=FONT_SIZE_MAX).contains(&info.font_size)
+            font_size: if info.settings.font_size.is_finite()
+                && (FONT_SIZE_MIN..=FONT_SIZE_MAX).contains(&info.settings.font_size)
             {
-                info.font_size
+                info.settings.font_size
             } else {
                 15.0
             },
-            default_view: if info.default_view == "editing" {
-                "editing".to_string()
-            } else {
-                "reading".to_string()
+            default_view: match info.settings.default_view {
+                ViewMode::Editing => "editing".to_string(),
+                ViewMode::Reading => "reading".to_string(),
             },
             body_font: info
+                .settings
                 .body_font
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             code_font: info
+                .settings
                 .code_font
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
             terminal_font: info
+                .settings
                 .terminal_font
                 .as_deref()
                 .map(str::trim)
@@ -108,6 +113,7 @@ impl From<&EditableConfigInfo> for ConfigSnapshot {
                     args: p.args.clone(),
                 })
                 .collect(),
+            agent_profiles_full: info.agent_profiles.clone(),
             agent_default_profile: info.agent_default_profile.clone(),
         }
     }
@@ -131,7 +137,7 @@ pub struct ConfigService {
 impl ConfigService {
     pub fn new(core: Arc<WorkspaceCore>, windows: Arc<WindowRegistry>) -> Arc<Self> {
         let initial = core
-            .editable_config()
+            .editable_config_full()
             .map(|info| ConfigSnapshot::from(&info))
             .unwrap_or_default();
         Arc::new(Self {
@@ -237,7 +243,7 @@ impl ConfigService {
         let svc_weak = Arc::downgrade(self);
         let core = Arc::clone(&self.core);
         glib::MainContext::default().spawn_local(async move {
-            let loaded = gio::spawn_blocking(move || core.editable_config())
+            let loaded = gio::spawn_blocking(move || core.editable_config_full())
                 .await
                 .ok()
                 .and_then(Result::ok);
@@ -247,15 +253,15 @@ impl ConfigService {
             let Some(svc) = svc_weak.upgrade() else {
                 return;
             };
-            svc.apply_info_if_changed(&info, false);
+            svc.apply_full_if_changed(&info, false);
         });
     }
 
-    pub fn apply_saved(&self, info: &EditableConfigInfo) {
-        self.apply_info_if_changed(info, true);
+    pub fn apply_saved_full(&self, info: &EditableConfig) {
+        self.apply_full_if_changed(info, true);
     }
 
-    fn apply_info_if_changed(&self, info: &EditableConfigInfo, force_broadcast: bool) {
+    fn apply_full_if_changed(&self, info: &EditableConfig, force_broadcast: bool) {
         let next = ConfigSnapshot::from(info);
         let changed = {
             let mut guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());

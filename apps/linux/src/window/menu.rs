@@ -176,6 +176,10 @@ pub fn build_primary_menu(
 
     let agent_sec = gio::Menu::new();
     agent_sec.append(
+        Some(tr(Key::MenuOpenAgentPanel)),
+        Some("win.open-agent-panel"),
+    );
+    agent_sec.append(
         Some(tr(Key::MenuNewTerminalBottom)),
         Some("win.dock-new-shell('bottom')"),
     );
