@@ -12,6 +12,7 @@ use crate::services::AppServices;
 use crate::window::HortusWindow;
 use crate::window::audit_l17b_lifecycle_tests::{pump_ms, pump_until};
 use crate::window::shell::WindowInner;
+use crate::window::sidebar_resize::DEFAULT_SIDEBAR_WIDTH;
 use gtk4::gio;
 use gtk4::prelude::*;
 use hortus_ffi::WorkspaceCore;
@@ -151,6 +152,166 @@ fn measure_three_column_bottom_ys(inner: &Rc<WindowInner>) -> (f32, f32, f32) {
         cb.y() + cb.height(),
         rb.y() + rb.height(),
     )
+}
+
+#[derive(Debug)]
+struct StripChipMetrics {
+    text: String,
+    label_visible: bool,
+    label_width: i32,
+    x: f32,
+    width: f32,
+    tooltip: Option<String>,
+    selected: bool,
+}
+
+/// 读取指定侧栏标签条的可见宽度与每枚芯片的名称、标签、几何范围与提示文本。
+fn measure_strip_chips(
+    inner: &Rc<WindowInner>,
+    region: PanelRegion,
+) -> (f32, Vec<StripChipMetrics>) {
+    let strip = inner
+        .tool_dock
+        .strip_bar_widget(region)
+        .expect("strip bar");
+    let scroll = strip
+        .first_child()
+        .and_downcast::<gtk4::ScrolledWindow>()
+        .expect("first child of strip bar should be ScrolledWindow");
+    let scroll_w = scroll.width() as f32;
+    let mut tabs_boxes = Vec::new();
+    find_descendants_matching(
+        strip.upcast_ref(),
+        &|w| w.has_css_class("hortus-tool-tabs-box"),
+        &mut tabs_boxes,
+    );
+    assert_eq!(tabs_boxes.len(), 1);
+    let mut chips = Vec::new();
+    let mut c = tabs_boxes[0].first_child();
+    while let Some(chip) = c {
+        let bounds = chip.compute_bounds(&scroll).expect("chip bounds");
+        let mut lbls = Vec::new();
+        find_descendants_matching(&chip, &|w| w.is::<gtk4::Label>(), &mut lbls);
+        let label = lbls[0].clone().downcast::<gtk4::Label>().unwrap();
+        chips.push(StripChipMetrics {
+            text: label.text().to_string(),
+            label_visible: label.is_visible(),
+            label_width: label.width(),
+            x: bounds.x(),
+            width: bounds.width(),
+            tooltip: chip.tooltip_text().map(|t| t.to_string()),
+            selected: chip.has_css_class("selected"),
+        });
+        c = chip.next_sibling();
+    }
+    (scroll_w, chips)
+}
+
+fn assert_chips_within_strip(
+    tag: &str,
+    region: PanelRegion,
+    scroll_w: f32,
+    chips: &[StripChipMetrics],
+) {
+    for chip in chips {
+        assert!(
+            chip.x >= -0.5 && chip.x + chip.width <= scroll_w + 0.5,
+            "{tag}: chip `{}` overflows strip in {region:?}: x={} w={} scroll_w={scroll_w}",
+            chip.text,
+            chip.x,
+            chip.width
+        );
+    }
+    for pair in chips.windows(2) {
+        assert!(
+            pair[0].x + pair[0].width <= pair[1].x + 0.5,
+            "{tag}: chips overlap or cross in {region:?}: `{}` ends at {}, `{}` starts at {}",
+            pair[0].text,
+            pair[0].x + pair[0].width,
+            pair[1].text,
+            pair[1].x
+        );
+    }
+}
+
+/// 默认 280px 侧栏：左栏 3 枚芯片全展；右栏 4 枚芯片零溢出，激活项 `Outline`
+/// 保留完整标签，其余 3 项响应式收起为图标并保留悬停提示。
+fn assert_default_strips(tag: &str, inner: &Rc<WindowInner>) {
+    let (left_w, left) = measure_strip_chips(inner, PanelRegion::Left);
+    assert_eq!(
+        left.len(),
+        3,
+        "{tag}: expected 3 chips in Left, got {left:?}"
+    );
+    assert_chips_within_strip(tag, PanelRegion::Left, left_w, &left);
+    assert!(
+        left.iter().all(|c| c.label_visible && c.label_width > 0),
+        "{tag}: default 280px sidebar in Left should show all 3 labels: {left:?}"
+    );
+
+    let (right_w, right) = measure_strip_chips(inner, PanelRegion::Right);
+    assert_eq!(
+        right.len(),
+        4,
+        "{tag}: expected 4 chips in Right, got {right:?}"
+    );
+    assert_chips_within_strip(tag, PanelRegion::Right, right_w, &right);
+    let outline_title = tr(Key::ToolOutline);
+    let active = right
+        .iter()
+        .find(|c| c.text == outline_title)
+        .unwrap_or_else(|| panic!("{tag}: missing Outline chip in Right: {right:?}"));
+    assert!(
+        active.selected,
+        "{tag}: Outline should be the active chip: {right:?}"
+    );
+    assert!(
+        active.label_visible && active.label_width > 0,
+        "{tag}: active Outline chip should keep its full label: {right:?}"
+    );
+    let collapsed: Vec<&StripChipMetrics> =
+        right.iter().filter(|c| c.text != outline_title).collect();
+    assert_eq!(
+        collapsed.len(),
+        3,
+        "{tag}: expected 3 collapsed chips in Right, got {collapsed:?}"
+    );
+    for chip in collapsed {
+        assert!(
+            !chip.label_visible,
+            "{tag}: chip `{}` should collapse to an icon at 280px: {right:?}",
+            chip.text
+        );
+        assert!(
+            chip.width >= 20.0,
+            "{tag}: collapsed chip `{}` should stay compact but visible, w={}",
+            chip.text,
+            chip.width
+        );
+        assert!(
+            chip.tooltip
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()),
+            "{tag}: collapsed chip `{}` should expose a tooltip: {right:?}",
+            chip.text
+        );
+    }
+    eprintln!("L20b strips ({tag}): left={left:?} right={right:?}");
+}
+
+fn assert_right_strip_expanded(tag: &str, inner: &Rc<WindowInner>) {
+    let (right_w, right) = measure_strip_chips(inner, PanelRegion::Right);
+    assert_eq!(
+        right.len(),
+        4,
+        "{tag}: expected 4 chips in Right, got {right:?}"
+    );
+    assert_chips_within_strip(tag, PanelRegion::Right, right_w, &right);
+    assert!(
+        right.iter().all(|c| c.label_visible && c.label_width > 0),
+        "{tag}: widened right sidebar should show all 4 full labels: {right:?}"
+    );
+    eprintln!("L20b strips ({tag}): right={right:?}");
 }
 
 #[test]
@@ -448,59 +609,35 @@ fn l20b_03_three_column_top_baseline_alignment_and_balanced_strips() {
                     "three-column top baseline mismatch (2 tabs): left={ly2:.2}, center={cy2:.2}, right={ry2:.2}, diff={max_diff2:.2}"
                 );
 
-                // 检查默认 1320px 与 1280px 宽下左/右侧栏 ToolTabStrip 芯片标签均衡且无省略号/裁切/横向溢出
-                let assert_balanced_strips = |inner: &Rc<WindowInner>, tag: &str| {
-                    for region in [PanelRegion::Left, PanelRegion::Right] {
-                        let strip = inner.tool_dock.strip_bar_widget(region).unwrap();
-                        let scroll = strip
-                            .first_child()
-                            .and_downcast::<gtk4::ScrolledWindow>()
-                            .expect("first child of strip bar should be ScrolledWindow");
-                        let scroll_w = scroll.width() as f32;
-                        let mut tabs_boxes = Vec::new();
-                        find_descendants_matching(
-                            strip.upcast_ref(),
-                            &|w| w.has_css_class("hortus-tool-tabs-box"),
-                            &mut tabs_boxes,
-                        );
-                        assert_eq!(tabs_boxes.len(), 1);
-                        let mut chips = Vec::new();
-                        let mut c = tabs_boxes[0].first_child();
-                        while let Some(chip) = c {
-                            chips.push(chip.clone());
-                            c = chip.next_sibling();
-                        }
-                        assert_eq!(chips.len(), 3, "{tag}: expected 3 chips in {region:?}");
-                        let mut vis_summary = Vec::new();
-                        for chip in &chips {
-                            let bounds = chip.compute_bounds(&scroll).expect("chip bounds");
-                            assert!(
-                                bounds.x() >= -0.5 && bounds.x() + bounds.width() <= scroll_w + 0.5,
-                                "{tag}: chip overflows strip in {region:?}: x={} w={} scroll_w={scroll_w}",
-                                bounds.x(),
-                                bounds.width()
-                            );
-                            let mut lbls = Vec::new();
-                            find_descendants_matching(chip, &|w| w.is::<gtk4::Label>(), &mut lbls);
-                            let l = lbls[0].clone().downcast::<gtk4::Label>().unwrap();
-                            vis_summary.push((
-                                l.text().to_string(),
-                                l.is_visible(),
-                                l.width(),
-                                bounds.width().round() as i32,
-                            ));
-                        }
-                        eprintln!(
-                            "L20b strip ({tag}, {region:?}, strip_w={}, scroll_w={scroll_w:.0}): {vis_summary:?}",
-                            strip.width()
-                        );
-                        assert!(
-                            vis_summary.iter().all(|(_, vis, lw, _)| *vis && *lw > 0),
-                            "{tag}: default 280px sidebar in {region:?} should show all 3 labels without collapsing prematurely: {vis_summary:?}"
-                        );
-                    }
-                };
-                assert_balanced_strips(&win.inner, "1320x840");
+                // 默认 280px 右侧栏：4 枚芯片零溢出/零重叠，激活项保留标签，其余折叠为图标。
+                assert_default_strips("1320x840", &win.inner);
+
+                // 右侧栏拉宽至 380px 后 4 枚芯片全部恢复完整文字标签。
+                win.inner
+                    .apply_sidebar_widths(DEFAULT_SIDEBAR_WIDTH, 380.0);
+                assert!(
+                    pump_until(2000, || {
+                        let (_, chips) = measure_strip_chips(&win.inner, PanelRegion::Right);
+                        chips.len() == 4
+                            && chips.iter().all(|c| c.label_visible && c.label_width > 0)
+                    }),
+                    "widening right sidebar to 380px should expand all 4 chip labels: {:?}",
+                    measure_strip_chips(&win.inner, PanelRegion::Right).1
+                );
+                assert_right_strip_expanded("right@380", &win.inner);
+
+                // 恢复默认 280px 并等待响应式折叠回归后再缩窗。
+                win.inner
+                    .apply_sidebar_widths(DEFAULT_SIDEBAR_WIDTH, DEFAULT_SIDEBAR_WIDTH);
+                assert!(
+                    pump_until(2000, || {
+                        let (_, chips) = measure_strip_chips(&win.inner, PanelRegion::Right);
+                        chips.len() == 4
+                            && chips.iter().filter(|c| c.label_visible).count() == 1
+                    }),
+                    "restoring 280px right sidebar should collapse non-active labels: {:?}",
+                    measure_strip_chips(&win.inner, PanelRegion::Right).1
+                );
 
                 // 缩至 1280x800 复检三栏顶线对齐与标签均衡
                 win.inner.window.set_default_size(1280, 800);
@@ -517,7 +654,7 @@ fn l20b_03_three_column_top_baseline_alignment_and_balanced_strips() {
                     max_diff3 <= 1.0,
                     "three-column top baseline mismatch (1280x800): left={ly3:.2}, center={cy3:.2}, right={ry3:.2}, diff={max_diff3:.2}"
                 );
-                assert_balanced_strips(&win.inner, "1280x800");
+                assert_default_strips("1280x800", &win.inner);
 
                 mgr.set_color_scheme(adw::ColorScheme::Default);
                 close_test_window(win);
