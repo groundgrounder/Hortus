@@ -10,7 +10,38 @@ use std::path::PathBuf;
 
 const DEFAULT_VAULT_PLACEHOLDER: &str = "/path/to/folder";
 
-/// 解析 `hortus` 可执行文件路径：优先同级 / `HORTUS_CLI_DIR`，其次 `PATH`，否则回退 `"hortus"`。
+/// 解析磁盘上真实存在的 `hortus` 可执行文件绝对路径：优先同级 / `HORTUS_CLI_DIR`，其次 `PATH`；
+/// 未找到真实可执行文件时返回 `None`（避免向 ACP / Codex 挂载必败的空壳 MCP）。
+pub fn resolve_existing_hortus_cli_command_with(
+    cli_dir: Option<PathBuf>,
+    path_env: Option<&OsStr>,
+) -> Option<String> {
+    if let Some(dir) = cli_dir {
+        let candidate = dir.join("hortus");
+        if is_executable_file(&candidate) {
+            let resolved = if candidate.is_absolute() {
+                candidate
+            } else {
+                std::fs::canonicalize(&candidate).unwrap_or(candidate)
+            };
+            return Some(resolved.to_string_lossy().into_owned());
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join("hortus");
+            if is_executable_file(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 解析 `hortus` 可执行文件路径：优先同级 / `HORTUS_CLI_DIR`，其次 `PATH`，否则回退 `"hortus"`（供设置页复制 MCP 配置片段用）。
 pub fn resolve_hortus_cli_command() -> String {
     resolve_hortus_cli_command_with(
         discover_hortus_cli_dir(),
@@ -22,24 +53,8 @@ pub fn resolve_hortus_cli_command_with(
     cli_dir: Option<PathBuf>,
     path_env: Option<&OsStr>,
 ) -> String {
-    if let Some(dir) = cli_dir {
-        let candidate = dir.join("hortus");
-        if is_executable_file(&candidate) {
-            return candidate.to_string_lossy().into_owned();
-        }
-    }
-    if let Some(paths) = path_env {
-        for dir in std::env::split_paths(paths) {
-            if !dir.is_absolute() {
-                continue;
-            }
-            let candidate = dir.join("hortus");
-            if is_executable_file(&candidate) {
-                return candidate.to_string_lossy().into_owned();
-            }
-        }
-    }
-    "hortus".to_string()
+    resolve_existing_hortus_cli_command_with(cli_dir, path_env)
+        .unwrap_or_else(|| "hortus".to_string())
 }
 
 /// 生成与 macOS `M10-2` 一致的标准 MCP JSON 配置。
@@ -87,7 +102,8 @@ mod tests {
         }
 
         // 1. 优先同级目录
-        let cmd1 = resolve_hortus_cli_command_with(Some(sibling_dir), Some(path_dir.as_os_str()));
+        let cmd1 =
+            resolve_hortus_cli_command_with(Some(sibling_dir.clone()), Some(path_dir.as_os_str()));
         assert_eq!(cmd1, sibling_bin.to_string_lossy());
 
         // 2. 其次 PATH
@@ -97,6 +113,45 @@ mod tests {
         // 3. 回退 "hortus"
         let cmd3 = resolve_hortus_cli_command_with(None, None);
         assert_eq!(cmd3, "hortus");
+
+        // 4. 严格存在性校验：存在真实可执行文件返回 Some(绝对路径)，缺失或不可执行返回 None
+        assert_eq!(
+            resolve_existing_hortus_cli_command_with(
+                Some(sibling_dir.clone()),
+                Some(path_dir.as_os_str())
+            ),
+            Some(sibling_bin.to_string_lossy().into_owned())
+        );
+        assert_eq!(
+            resolve_existing_hortus_cli_command_with(None, Some(path_dir.as_os_str())),
+            Some(path_bin.to_string_lossy().into_owned())
+        );
+        let empty_dir = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty_dir).expect("mkdir empty");
+        assert_eq!(
+            resolve_existing_hortus_cli_command_with(
+                Some(empty_dir.clone()),
+                Some(empty_dir.as_os_str())
+            ),
+            None
+        );
+        let non_exec_dir = tmp.path().join("non-exec");
+        std::fs::create_dir_all(&non_exec_dir).expect("mkdir non-exec");
+        let non_exec_bin = non_exec_dir.join("hortus");
+        std::fs::write(&non_exec_bin, "#!/bin/sh\n").expect("write non-exec");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&non_exec_bin, std::fs::Permissions::from_mode(0o644));
+            assert_eq!(
+                resolve_existing_hortus_cli_command_with(
+                    Some(non_exec_dir.clone()),
+                    Some(non_exec_dir.as_os_str())
+                ),
+                None
+            );
+        }
+        assert_eq!(resolve_existing_hortus_cli_command_with(None, None), None);
     }
 
     #[test]

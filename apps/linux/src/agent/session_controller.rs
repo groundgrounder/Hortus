@@ -69,28 +69,12 @@ impl PanelSessionPhase {
 
 #[derive(Clone, Debug)]
 pub enum ControllerEvent {
-    SnapshotReady {
-        gen_id: u64,
-    },
-    SnapshotFailed {
-        gen_id: u64,
-        error: String,
-    },
-    SnapshotCancelled {
-        gen_id: u64,
-    },
-    ConnectFailed {
-        gen_id: u64,
-        error: String,
-    },
-    Agent {
-        gen_id: u64,
-        event: AgentEvent,
-    },
-    CommandError {
-        gen_id: u64,
-        error: String,
-    },
+    SnapshotReady { gen_id: u64 },
+    SnapshotFailed { gen_id: u64, error: String },
+    SnapshotCancelled { gen_id: u64 },
+    ConnectFailed { gen_id: u64, error: String },
+    Agent { gen_id: u64, event: AgentEvent },
+    CommandError { gen_id: u64, error: String },
 }
 
 enum ActorCmd {
@@ -286,6 +270,22 @@ pub fn spawn_session_actor(
     (client, queue)
 }
 
+fn resolve_session_hortus_cli_command(
+    explicit: &str,
+    cli_dir: Option<std::path::PathBuf>,
+    effective_path: &str,
+) -> String {
+    let trimmed = explicit.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    crate::services::mcp_helper::resolve_existing_hortus_cli_command_with(
+        cli_dir,
+        Some(std::ffi::OsStr::new(effective_path)),
+    )
+    .unwrap_or_default()
+}
+
 fn run_session_actor(
     req: SessionStartRequest,
     cmd_rx: mpsc::Receiver<ActorCmd>,
@@ -313,8 +313,7 @@ fn run_session_actor(
 
     let local_session_id = match snapshot_res {
         Ok(record)
-            if record.state == HistorySessionState::Ready
-                && !stop_flag.load(Ordering::Acquire) =>
+            if record.state == HistorySessionState::Ready && !stop_flag.load(Ordering::Acquire) =>
         {
             record.id
         }
@@ -369,11 +368,11 @@ fn run_session_actor(
             req.login_path.clone(),
         )
         .executable;
-    let hortus_cli_command = if req.hortus_cli_command.trim().is_empty() {
-        crate::services::mcp_helper::resolve_hortus_cli_command()
-    } else {
-        req.hortus_cli_command.clone()
-    };
+    let hortus_cli_command = resolve_session_hortus_cli_command(
+        &req.hortus_cli_command,
+        crate::terminal::process::discover_hortus_cli_dir(),
+        &effective_path,
+    );
     let config = match build_session_config(
         &req.profile,
         probed_exec.as_deref(),
@@ -498,9 +497,9 @@ fn run_session_actor(
                 }
             }
             let code = exit_outcome.and_then(|o| o.code);
-            let _ = req
-                .core
-                .mark_agent_session(local_session_id.clone(), "exited".to_string(), code);
+            let _ =
+                req.core
+                    .mark_agent_session(local_session_id.clone(), "exited".to_string(), code);
             break;
         }
 
@@ -618,5 +617,88 @@ mod tests {
         );
         coalescer.flush_all(&mut |e| out.push(e));
         assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn session_mcp_omits_hortus_when_binary_missing_and_mounts_abs_path_when_present() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let empty_dir = tmp.path().join("empty");
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&empty_dir).expect("mkdir empty");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let hortus_bin = bin_dir.join("hortus");
+        std::fs::write(&hortus_bin, "#!/bin/sh\nexit 0\n").expect("write stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hortus_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+
+        let profile = AgentProfile {
+            id: "acp-mcp".into(),
+            name: "ACP".into(),
+            command: "demo-acp".into(),
+            args: vec!["acp".into()],
+            adapter: Some("acp".into()),
+            home_mode: Some("native".into()),
+            ..AgentProfile::default()
+        };
+
+        // 1. 磁盘与 PATH 均无真实可执行 hortus：不挂载空壳 MCP
+        let missing_cmd = resolve_session_hortus_cli_command(
+            "",
+            Some(empty_dir.clone()),
+            &empty_dir.to_string_lossy(),
+        );
+        assert!(missing_cmd.is_empty(), "missing hortus must resolve empty");
+        let cfg_missing = build_session_config(
+            &profile,
+            None,
+            "/tmp/demo-vault",
+            &empty_dir.to_string_lossy(),
+            &missing_cmd,
+            PermissionMode::Interactive,
+        )
+        .expect("build config without mcp");
+        assert!(
+            cfg_missing.mcp.is_empty(),
+            "missing hortus binary must omit hortus MCP server"
+        );
+
+        // 2. 通过 cli_dir 找到真实可执行 hortus：使用绝对路径挂载 stdio MCP
+        let found_dir_cmd = resolve_session_hortus_cli_command(
+            "",
+            Some(bin_dir.clone()),
+            &empty_dir.to_string_lossy(),
+        );
+        assert_eq!(found_dir_cmd, hortus_bin.to_string_lossy());
+        let cfg_found = build_session_config(
+            &profile,
+            None,
+            "/tmp/demo-vault",
+            &empty_dir.to_string_lossy(),
+            &found_dir_cmd,
+            PermissionMode::Interactive,
+        )
+        .expect("build config with mcp");
+        assert_eq!(cfg_found.mcp.len(), 1);
+        let hortus_agent::McpServer::Stdio { name, command, .. } = &cfg_found.mcp[0];
+        assert_eq!(name, "hortus");
+        assert_eq!(command, &hortus_bin);
+        assert!(command.is_absolute());
+
+        // 3. cli_dir 为空但 effective_path 含真实可执行 hortus：同样解析出绝对路径
+        let found_path_cmd =
+            resolve_session_hortus_cli_command("", None, &bin_dir.to_string_lossy());
+        assert_eq!(found_path_cmd, hortus_bin.to_string_lossy());
+
+        // 4. 测试显式注入优先
+        let explicit_cmd = resolve_session_hortus_cli_command(
+            &hortus_bin.to_string_lossy(),
+            None,
+            &empty_dir.to_string_lossy(),
+        );
+        assert_eq!(explicit_cmd, hortus_bin.to_string_lossy());
     }
 }

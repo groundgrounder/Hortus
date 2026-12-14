@@ -129,14 +129,12 @@
               hicolor-icon-theme
             ];
 
-            gappsWrapperArgs = [
-              "--set-default"
-              "HORTUS_KATEX_FONTS_DIR"
-              "${placeholder "out"}/share/hortus/fonts/KaTeX"
-              "--set-default"
-              "HORTUS_CLI_DIR"
-              "${self.packages.${system}.hortus-cli}/bin"
-            ];
+            preFixup = ''
+              gappsWrapperArgs+=(
+                --set-default HORTUS_KATEX_FONTS_DIR "$out/share/hortus/fonts/KaTeX"
+                --set-default HORTUS_CLI_DIR "${self.packages.${system}.hortus-cli}/bin"
+              )
+            '';
 
             preBuild = remapRustFlags;
             preCheck = ''
