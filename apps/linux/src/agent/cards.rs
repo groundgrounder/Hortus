@@ -18,29 +18,68 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 type CopiedCallbackSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type InsertCallbackSlot = Rc<RefCell<Option<Rc<dyn Fn(String)>>>>;
 type DecideCallbackSlot = Rc<RefCell<Option<Rc<dyn Fn(ApprovalId, ApprovalDecision)>>>>;
 
-/// 用户消息卡片。
+/// 用户消息卡片（顶部可选展示紧凑上下文徽标，正文本体仅呈现用户输入而不倾倒提示词模板）。
 #[derive(Clone)]
 pub struct UserMessageCard {
     root: gtk4::Box,
+    #[cfg_attr(not(test), allow(dead_code))]
+    body_label: gtk4::Label,
+    #[cfg_attr(not(test), allow(dead_code))]
+    context_badges: Vec<String>,
 }
 
 impl UserMessageCard {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(text: &str) -> Self {
-        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        Self::new_with_context(text, &[])
+    }
+
+    pub fn new_with_context(text: &str, context_badges: &[String]) -> Self {
+        let root = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         root.add_css_class("hortus-agent-user-card");
         root.set_hexpand(true);
 
-        let label = gtk4::Label::new(Some(text));
-        label.set_xalign(0.0);
-        label.set_wrap(true);
-        label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        label.set_selectable(true);
-        label.set_hexpand(true);
-        root.append(&label);
+        if !context_badges.is_empty() {
+            let badges_flow = gtk4::FlowBox::new();
+            badges_flow.add_css_class("hortus-agent-user-context-row");
+            badges_flow.set_selection_mode(gtk4::SelectionMode::None);
+            badges_flow.set_activate_on_single_click(false);
+            badges_flow.set_homogeneous(false);
+            badges_flow.set_min_children_per_line(1);
+            badges_flow.set_max_children_per_line(6);
+            badges_flow.set_column_spacing(4);
+            badges_flow.set_row_spacing(4);
+            badges_flow.set_hexpand(true);
+            for (idx, badge) in context_badges.iter().enumerate() {
+                let lbl = gtk4::Label::new(Some(badge));
+                lbl.add_css_class("hortus-agent-user-context-badge");
+                lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                lbl.set_max_width_chars(20);
+                lbl.set_tooltip_text(Some(badge));
+                badges_flow.append(&lbl);
+                if let Some(child) = badges_flow.child_at_index(idx as i32) {
+                    child.set_focusable(false);
+                }
+            }
+            root.append(&badges_flow);
+        }
 
-        Self { root }
+        let body_label = gtk4::Label::new(Some(text));
+        body_label.set_xalign(0.0);
+        body_label.set_wrap(true);
+        body_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        body_label.set_selectable(true);
+        body_label.set_hexpand(true);
+        root.append(&body_label);
+
+        Self {
+            root,
+            body_label,
+            context_badges: context_badges.to_vec(),
+        }
     }
 
     pub fn root(&self) -> &gtk4::Box {
@@ -49,11 +88,12 @@ impl UserMessageCard {
 
     #[cfg(test)]
     pub fn text(&self) -> String {
-        self.root
-            .first_child()
-            .and_downcast::<gtk4::Label>()
-            .map(|l| l.text().to_string())
-            .unwrap_or_default()
+        self.body_label.text().to_string()
+    }
+
+    #[cfg(test)]
+    pub fn context_badges(&self) -> &[String] {
+        &self.context_badges
     }
 }
 
@@ -69,7 +109,10 @@ pub struct AssistantMessageCard {
     buffer: gtk4::TextBuffer,
     raw_text: Rc<RefCell<String>>,
     meta_label: gtk4::Label,
+    #[cfg_attr(not(test), allow(dead_code))]
+    insert_btn: gtk4::Button,
     on_copied: CopiedCallbackSlot,
+    on_insert: InsertCallbackSlot,
     rendered_surface: Rc<RefCell<Option<InlineMarkdownSurface>>>,
     render_gen: Rc<Cell<u64>>,
     rendered_dark: Rc<Cell<Option<bool>>>,
@@ -77,7 +120,7 @@ pub struct AssistantMessageCard {
 }
 
 impl AssistantMessageCard {
-    pub fn new(on_copied: Rc<dyn Fn()>) -> Self {
+    pub fn new(on_copied: Rc<dyn Fn()>, on_insert: Rc<dyn Fn(String)>) -> Self {
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         root.add_css_class("hortus-agent-assistant-card");
         root.set_hexpand(true);
@@ -106,27 +149,51 @@ impl AssistantMessageCard {
         meta_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         meta_label.set_visible(false);
 
+        let insert_btn = gtk4::Button::builder()
+            .icon_name("insert-text-symbolic")
+            .tooltip_text(tr(Key::AgentCardInsertAtCursorTooltip))
+            .halign(gtk4::Align::End)
+            .build();
+        insert_btn.add_css_class("flat");
+        insert_btn.add_css_class("hortus-agent-card-action-btn");
+
         let copy_btn = gtk4::Button::builder()
             .icon_name("edit-copy-symbolic")
             .tooltip_text(tr(Key::AgentCardCopyReplyTooltip))
             .halign(gtk4::Align::End)
             .build();
         copy_btn.add_css_class("flat");
+        copy_btn.add_css_class("hortus-agent-card-action-btn");
 
         let raw_text = Rc::new(RefCell::new(String::new()));
         let on_copied_slot: CopiedCallbackSlot = Rc::new(RefCell::new(Some(on_copied)));
-        let raw_copy = Rc::clone(&raw_text);
-        let cb_copy = Rc::clone(&on_copied_slot);
-        copy_btn.connect_clicked(move |btn| {
-            let text = raw_copy.borrow().clone();
-            btn.display().clipboard().set_text(&text);
-            let cb = cb_copy.borrow().clone();
-            if let Some(cb) = cb {
-                cb();
-            }
-        });
+        let on_insert_slot: InsertCallbackSlot = Rc::new(RefCell::new(Some(on_insert)));
+        {
+            let raw_copy = Rc::clone(&raw_text);
+            let cb_copy = Rc::clone(&on_copied_slot);
+            copy_btn.connect_clicked(move |btn| {
+                let text = raw_copy.borrow().clone();
+                btn.display().clipboard().set_text(&text);
+                let cb = cb_copy.borrow().clone();
+                if let Some(cb) = cb {
+                    cb();
+                }
+            });
+        }
+        {
+            let raw_ins = Rc::clone(&raw_text);
+            let cb_ins = Rc::clone(&on_insert_slot);
+            insert_btn.connect_clicked(move |_| {
+                let text = raw_ins.borrow().clone();
+                let cb = cb_ins.borrow().clone();
+                if let Some(cb) = cb {
+                    cb(text);
+                }
+            });
+        }
 
         footer.append(&meta_label);
+        footer.append(&insert_btn);
         footer.append(&copy_btn);
 
         root.append(&body_container);
@@ -138,7 +205,9 @@ impl AssistantMessageCard {
             buffer,
             raw_text,
             meta_label,
+            insert_btn,
             on_copied: on_copied_slot,
+            on_insert: on_insert_slot,
             rendered_surface: Rc::new(RefCell::new(None)),
             render_gen: Rc::new(Cell::new(0)),
             rendered_dark: Rc::new(Cell::new(None)),
@@ -235,10 +304,21 @@ impl AssistantMessageCard {
     pub fn clear_callbacks(&self) {
         self.render_gen.set(self.render_gen.get().wrapping_add(1));
         self.on_copied.borrow_mut().take();
+        self.on_insert.borrow_mut().take();
         if let Some(surface) = self.rendered_surface.borrow_mut().take() {
             surface.teardown();
         }
         clear_box(&self.body_container);
+    }
+
+    #[cfg(test)]
+    pub fn trigger_insert(&self) {
+        self.insert_btn.emit_clicked();
+    }
+
+    #[cfg(test)]
+    pub fn insert_button(&self) -> &gtk4::Button {
+        &self.insert_btn
     }
 
     #[cfg(test)]
@@ -887,10 +967,12 @@ mod tests {
         crate::platform::style::run_on_gtk_test_thread(
             "cards_render_thought_collapsed_tool_inplace_and_approval_once",
             || {
-                let user = UserMessageCard::new("hello");
+                let user = UserMessageCard::new_with_context("hello", &["Alpha.md".into()]);
                 assert_eq!(user.text(), "hello");
+                assert_eq!(user.context_badges(), &["Alpha.md"]);
+                assert_eq!(UserMessageCard::new("plain").text(), "plain");
 
-                let assistant = AssistantMessageCard::new(Rc::new(|| {}));
+                let assistant = AssistantMessageCard::new(Rc::new(|| {}), Rc::new(|_| {}));
                 assistant.append_delta("part 1 ");
                 assistant.append_delta("part 2");
                 assistant.set_turn_meta("model-x");

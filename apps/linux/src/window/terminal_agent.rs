@@ -148,6 +148,9 @@ impl WindowInner {
         let weak_ag_tag = Rc::downgrade(self);
         let weak_ag_ext = Rc::downgrade(self);
         let weak_ag_exp = Rc::downgrade(self);
+        let weak_ag_query_note = Rc::downgrade(self);
+        let weak_ag_query_sel = Rc::downgrade(self);
+        let weak_ag_insert = Rc::downgrade(self);
         self.agent_panel.set_callbacks(AgentPanelCallbacks {
             on_open_settings: Rc::new(move || {
                 if let Some(win) = weak_ag_settings.upgrade() {
@@ -206,6 +209,21 @@ impl WindowInner {
             on_export_diagram: Rc::new(move |kind, meta| {
                 if let Some(win) = weak_ag_exp.upgrade() {
                     win.prompt_and_export_diagram(kind, meta);
+                }
+            }),
+            on_query_active_note: Rc::new(move || {
+                weak_ag_query_note
+                    .upgrade()
+                    .and_then(|win| win.active_tab_path())
+            }),
+            on_query_active_selection: Rc::new(move || {
+                let win = weak_ag_query_sel.upgrade()?;
+                let text = win.active_note_selection()?;
+                Some((win.active_tab_path(), text))
+            }),
+            on_insert_reply: Rc::new(move |raw_md: String| {
+                if let Some(win) = weak_ag_insert.upgrade() {
+                    let _ = win.insert_text_at_active_editor_cursor(&raw_md);
                 }
             }),
         });

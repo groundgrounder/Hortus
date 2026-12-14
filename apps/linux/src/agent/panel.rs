@@ -9,6 +9,10 @@
 use crate::agent::cards::{
     ApprovalCard, AssistantMessageCard, ThoughtCard, ToolCard, UserMessageCard, format_turn_meta,
 };
+use crate::agent::context_chips::{
+    ContextChip, add_active_note_chip, add_selection_chip, chip_compact_label, chip_icon_name,
+    chip_tooltip, compose_prompt_with_context,
+};
 use crate::agent::history_popover::{HistoryPopover, short_session_id};
 use crate::agent::message_renderer::{
     AgentLinkCallbacks, AgentRenderContext, effective_agent_render_width,
@@ -58,6 +62,9 @@ pub struct AgentPanelCallbacks {
     pub on_open_tag: Rc<dyn Fn(String)>,
     pub on_open_external: Rc<dyn Fn(String)>,
     pub on_export_diagram: Rc<dyn Fn(DiagramExportKind, DiagramExportMeta)>,
+    pub on_query_active_note: Rc<dyn Fn() -> Option<String>>,
+    pub on_query_active_selection: Rc<dyn Fn() -> Option<(Option<String>, String)>>,
+    pub on_insert_reply: Rc<dyn Fn(String)>,
 }
 
 struct AgentPanelState {
@@ -96,6 +103,7 @@ struct AgentPanelState {
     tool_order: Vec<(TurnId, ItemId)>,
     approval_cards: HashMap<ApprovalId, ApprovalCard>,
     approval_order: Vec<ApprovalId>,
+    context_chips: Vec<ContextChip>,
     last_error: Option<String>,
 }
 
@@ -137,6 +145,7 @@ impl Default for AgentPanelState {
             tool_order: Vec::new(),
             approval_cards: HashMap::new(),
             approval_order: Vec::new(),
+            context_chips: Vec::new(),
             last_error: None,
         }
     }
@@ -153,6 +162,9 @@ struct AgentPanelInner {
     scroll: gtk4::ScrolledWindow,
     messages_box: gtk4::Box,
     welcome_label: gtk4::Label,
+    add_note_btn: gtk4::Button,
+    add_selection_btn: gtk4::Button,
+    context_chips_flow: gtk4::FlowBox,
     input_view: gtk4::TextView,
     perm_combo: gtk4::DropDown,
     send_stop_btn: gtk4::Button,
@@ -347,9 +359,60 @@ impl AgentPanel {
         scroll_overlay.add_overlay(&width_probe);
         scroll_overlay.set_measure_overlay(&width_probe, false);
 
-        // 底部输入区
+        // 底部输入区：顶部紧凑上下文芯片条 + 输入框 + 权限/发送行
         let composer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         composer.add_css_class("hortus-agent-composer");
+
+        let context_bar = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        context_bar.add_css_class("hortus-agent-context-bar");
+
+        let context_actions = gtk4::FlowBox::new();
+        context_actions.set_selection_mode(gtk4::SelectionMode::None);
+        context_actions.set_activate_on_single_click(false);
+        context_actions.set_homogeneous(false);
+        context_actions.set_min_children_per_line(1);
+        context_actions.set_max_children_per_line(4);
+        context_actions.set_column_spacing(4);
+        context_actions.set_row_spacing(4);
+        context_actions.set_hexpand(true);
+
+        let add_note_btn = gtk4::Button::builder()
+            .label(tr(Key::AgentContextAddNoteBtn))
+            .tooltip_text(tr(Key::AgentContextAddNoteTooltip))
+            .build();
+        add_note_btn.add_css_class("flat");
+        add_note_btn.add_css_class("hortus-agent-context-add-btn");
+
+        let add_selection_btn = gtk4::Button::builder()
+            .label(tr(Key::AgentContextAddSelectionBtn))
+            .tooltip_text(tr(Key::AgentContextAddSelectionTooltip))
+            .build();
+        add_selection_btn.add_css_class("flat");
+        add_selection_btn.add_css_class("hortus-agent-context-add-btn");
+
+        context_actions.append(&add_note_btn);
+        if let Some(child) = context_actions.child_at_index(0) {
+            child.set_focusable(false);
+        }
+        context_actions.append(&add_selection_btn);
+        if let Some(child) = context_actions.child_at_index(1) {
+            child.set_focusable(false);
+        }
+
+        let context_chips_flow = gtk4::FlowBox::new();
+        context_chips_flow.add_css_class("hortus-agent-context-chips-flow");
+        context_chips_flow.set_selection_mode(gtk4::SelectionMode::None);
+        context_chips_flow.set_activate_on_single_click(false);
+        context_chips_flow.set_homogeneous(false);
+        context_chips_flow.set_min_children_per_line(1);
+        context_chips_flow.set_max_children_per_line(6);
+        context_chips_flow.set_column_spacing(4);
+        context_chips_flow.set_row_spacing(4);
+        context_chips_flow.set_hexpand(true);
+        context_chips_flow.set_visible(false);
+
+        context_bar.append(&context_actions);
+        context_bar.append(&context_chips_flow);
 
         let input_view = gtk4::TextView::new();
         input_view.set_wrap_mode(gtk4::WrapMode::WordChar);
@@ -386,6 +449,7 @@ impl AgentPanel {
         controls_row.append(&perm_combo);
         controls_row.append(&send_stop_btn);
 
+        composer.append(&context_bar);
         composer.append(&input_frame);
         composer.append(&controls_row);
 
@@ -411,6 +475,9 @@ impl AgentPanel {
             scroll,
             messages_box,
             welcome_label,
+            add_note_btn,
+            add_selection_btn,
+            context_chips_flow,
             input_view,
             perm_combo,
             send_stop_btn,
@@ -532,6 +599,20 @@ impl AgentPanel {
                 this.stop_or_cancel();
             } else {
                 this.submit_from_composer();
+            }
+        });
+
+        let weak_add_note = Rc::downgrade(&panel.inner);
+        panel.inner.add_note_btn.connect_clicked(move |_| {
+            if let Some(inner) = weak_add_note.upgrade() {
+                let _ = (AgentPanel { inner }).attach_active_note_from_window();
+            }
+        });
+
+        let weak_add_sel = Rc::downgrade(&panel.inner);
+        panel.inner.add_selection_btn.connect_clicked(move |_| {
+            if let Some(inner) = weak_add_sel.upgrade() {
+                let _ = (AgentPanel { inner }).attach_active_selection_from_window();
             }
         });
 
@@ -835,6 +916,7 @@ impl AgentPanel {
             st.last_error = None;
         }
         self.clear_conversation_cards();
+        self.clear_context_chips();
         self.clear_error_banner();
         self.inner.model_label.set_text("");
         if let Some(bar) = self.inner.model_label.parent() {
@@ -865,6 +947,7 @@ impl AgentPanel {
             }
         }
         self.clear_conversation_cards();
+        self.clear_context_chips();
         self.inner.history_popover.teardown();
         let mut st = self.inner.state.borrow_mut();
         st.callbacks = None;
@@ -880,6 +963,7 @@ impl AgentPanel {
     pub fn new_session(&self) {
         self.close_active_session_internal();
         self.clear_conversation_cards();
+        self.clear_context_chips();
         self.clear_error_banner();
         {
             let mut st = self.inner.state.borrow_mut();
@@ -919,16 +1003,129 @@ impl AgentPanel {
         }
     }
 
+    pub fn attach_active_note_from_window(&self) -> bool {
+        let cb = self
+            .inner
+            .state
+            .borrow()
+            .callbacks
+            .as_ref()
+            .map(|c| Rc::clone(&c.on_query_active_note));
+        let Some(relpath) = cb.and_then(|f| f()) else {
+            self.emit_toast(tr(Key::ToastNoNoteOpen));
+            return false;
+        };
+        let added = add_active_note_chip(&mut self.inner.state.borrow_mut().context_chips, relpath);
+        if added {
+            self.rebuild_context_chips_ui();
+        }
+        added
+    }
+
+    pub fn attach_active_selection_from_window(&self) -> bool {
+        let cb = self
+            .inner
+            .state
+            .borrow()
+            .callbacks
+            .as_ref()
+            .map(|c| Rc::clone(&c.on_query_active_selection));
+        let Some((source_path, text)) = cb.and_then(|f| f()) else {
+            self.emit_toast(tr(Key::AgentContextNoSelectionToast));
+            return false;
+        };
+        if text.trim().is_empty() {
+            self.emit_toast(tr(Key::AgentContextNoSelectionToast));
+            return false;
+        }
+        let changed = add_selection_chip(
+            &mut self.inner.state.borrow_mut().context_chips,
+            source_path,
+            text,
+        );
+        if changed {
+            self.rebuild_context_chips_ui();
+        }
+        changed
+    }
+
+    pub fn remove_context_chip(&self, index: usize) {
+        let removed = {
+            let mut st = self.inner.state.borrow_mut();
+            if index < st.context_chips.len() {
+                st.context_chips.remove(index);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.rebuild_context_chips_ui();
+        }
+    }
+
+    pub fn clear_context_chips(&self) {
+        self.inner.state.borrow_mut().context_chips.clear();
+        self.rebuild_context_chips_ui();
+    }
+
+    fn rebuild_context_chips_ui(&self) {
+        let flow = &self.inner.context_chips_flow;
+        while let Some(child) = flow.first_child() {
+            flow.remove(&child);
+        }
+        let chips = self.inner.state.borrow().context_chips.clone();
+        if chips.is_empty() {
+            flow.set_visible(false);
+            return;
+        }
+        for (idx, chip) in chips.iter().enumerate() {
+            let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+            pill.add_css_class("hortus-agent-context-chip");
+            pill.set_tooltip_text(Some(&chip_tooltip(chip)));
+
+            let icon = gtk4::Image::from_icon_name(chip_icon_name(chip));
+            icon.set_pixel_size(12);
+
+            let label = gtk4::Label::new(Some(&chip_compact_label(chip)));
+            label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            label.set_max_width_chars(18);
+
+            let remove_btn = gtk4::Button::builder()
+                .icon_name("window-close-symbolic")
+                .tooltip_text(tr(Key::AgentContextRemoveChipTooltip))
+                .build();
+            remove_btn.add_css_class("flat");
+            remove_btn.add_css_class("hortus-agent-chip-remove-btn");
+            let weak_rem = Rc::downgrade(&self.inner);
+            remove_btn.connect_clicked(move |_| {
+                if let Some(inner) = weak_rem.upgrade() {
+                    (AgentPanel { inner }).remove_context_chip(idx);
+                }
+            });
+
+            pill.append(&icon);
+            pill.append(&label);
+            pill.append(&remove_btn);
+            flow.append(&pill);
+            if let Some(child) = flow.child_at_index(idx as i32) {
+                child.set_focusable(false);
+            }
+        }
+        flow.set_visible(true);
+    }
+
     pub fn submit_prompt_text(&self, text: String) -> bool {
         if text.trim().is_empty() {
             return false;
         }
-        let (phase, has_vault, existing_ready) = {
+        let (phase, has_vault, existing_ready, chips) = {
             let st = self.inner.state.borrow();
             (
                 st.phase,
                 st.core.is_some() && st.vault_root.is_some(),
                 st.phase == PanelSessionPhase::Ready && st.active_client.is_some(),
+                st.context_chips.clone(),
             )
         };
         if !has_vault {
@@ -940,15 +1137,17 @@ impl AgentPanel {
         }
 
         self.clear_error_banner();
+        let wire_prompt = compose_prompt_with_context(&chips, &text);
+        let context_badges: Vec<String> = chips.iter().map(chip_compact_label).collect();
 
         if existing_ready {
-            self.append_user_card(&text);
+            self.append_user_card(&text, &context_badges);
             let sent = {
                 let mut st = self.inner.state.borrow_mut();
                 let ok = st
                     .active_client
                     .as_ref()
-                    .is_some_and(|client| client.submit(text));
+                    .is_some_and(|client| client.submit(wire_prompt));
                 if ok {
                     st.phase = PanelSessionPhase::Running;
                 }
@@ -959,6 +1158,7 @@ impl AgentPanel {
                 self.show_error_banner(tr(Key::AgentErrTransportClosed));
                 return false;
             }
+            self.clear_context_chips();
             return true;
         }
 
@@ -967,8 +1167,9 @@ impl AgentPanel {
             return false;
         };
 
-        self.append_user_card(&text);
-        self.start_session_actor(profile, None, Some(text));
+        self.append_user_card(&text, &context_badges);
+        self.clear_context_chips();
+        self.start_session_actor(profile, None, Some(wire_prompt));
         true
     }
 
@@ -1023,6 +1224,7 @@ impl AgentPanel {
         self.inner.state.borrow_mut().suppress_profile_combo = false;
 
         self.clear_conversation_cards();
+        self.clear_context_chips();
         self.clear_error_banner();
         self.emit_toast(&fmt1(
             Key::AgentHistoryResumingToast,
@@ -1253,13 +1455,29 @@ impl AgentPanel {
                 let card = if let Some(card) = existing {
                     card
                 } else {
-                    let weak = Rc::downgrade(&self.inner);
-                    let created = AssistantMessageCard::new(Rc::new(move || {
-                        if let Some(inner) = weak.upgrade() {
-                            (AgentPanel { inner })
-                                .emit_toast(tr(Key::AgentCardCopiedReplyToast));
-                        }
-                    }));
+                    let weak_copy = Rc::downgrade(&self.inner);
+                    let weak_ins = Rc::downgrade(&self.inner);
+                    let created = AssistantMessageCard::new(
+                        Rc::new(move || {
+                            if let Some(inner) = weak_copy.upgrade() {
+                                (AgentPanel { inner })
+                                    .emit_toast(tr(Key::AgentCardCopiedReplyToast));
+                            }
+                        }),
+                        Rc::new(move |raw_md| {
+                            if let Some(inner) = weak_ins.upgrade() {
+                                let cb = inner
+                                    .state
+                                    .borrow()
+                                    .callbacks
+                                    .as_ref()
+                                    .map(|c| Rc::clone(&c.on_insert_reply));
+                                if let Some(cb) = cb {
+                                    cb(raw_md);
+                                }
+                            }
+                        }),
+                    );
                     {
                         let mut st = self.inner.state.borrow_mut();
                         st.assistant_cards.insert(key, created.clone());
@@ -1569,9 +1787,9 @@ impl AgentPanel {
         }
     }
 
-    fn append_user_card(&self, text: &str) {
+    fn append_user_card(&self, text: &str, context_badges: &[String]) {
         self.ensure_messages_started();
-        let card = UserMessageCard::new(text);
+        let card = UserMessageCard::new_with_context(text, context_badges);
         self.inner.state.borrow_mut().user_cards.push(card.clone());
         self.inner.messages_box.append(card.root());
         self.inner.auto_scroll.set(true);
@@ -1848,6 +2066,26 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
+    pub fn user_cards(&self) -> Vec<UserMessageCard> {
+        self.inner.state.borrow().user_cards.clone()
+    }
+
+    #[cfg(test)]
+    pub fn context_chips(&self) -> Vec<ContextChip> {
+        self.inner.state.borrow().context_chips.clone()
+    }
+
+    #[cfg(test)]
+    pub fn add_note_button(&self) -> &gtk4::Button {
+        &self.inner.add_note_btn
+    }
+
+    #[cfg(test)]
+    pub fn add_selection_button(&self) -> &gtk4::Button {
+        &self.inner.add_selection_btn
+    }
+
+    #[cfg(test)]
     pub fn assistant_cards_snapshot(&self) -> Vec<(String, String)> {
         let st = self.inner.state.borrow();
         st.assistant_order
@@ -2001,7 +2239,13 @@ mod tests {
                     on_open_tag: Rc::new(|_| {}),
                     on_open_external: Rc::new(|_| {}),
                     on_export_diagram: Rc::new(|_, _| {}),
+                    on_query_active_note: Rc::new(|| None),
+                    on_query_active_selection: Rc::new(|| None),
+                    on_insert_reply: Rc::new(|_| {}),
                 });
+                assert!(panel.context_chips().is_empty());
+                assert!(panel.user_cards().is_empty());
+                let _ = (panel.add_note_button(), panel.add_selection_button());
                 panel.teardown();
                 assert!(panel.assistant_cards().is_empty());
                 assert_eq!(panel.strong_count(), 1);

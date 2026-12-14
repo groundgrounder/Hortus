@@ -4,6 +4,7 @@
 
 pub mod cards;
 pub mod changes_panel;
+pub mod context_chips;
 pub mod custom_dialog;
 pub mod diff_view;
 pub mod history_popover;

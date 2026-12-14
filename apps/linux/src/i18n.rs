@@ -773,6 +773,18 @@ pub enum Key {
     AgentErrProxyUrlMissing,
     AgentErrNoProfileSelected,
     AgentDismissTooltip,
+    AgentCardInsertAtCursorTooltip,
+    AgentInsertSuccessToast,
+    AgentInsertUnsupportedMmdToast,
+    AgentInsertLockedToast,
+    AgentInsertNotReadyToast,
+    AgentContextAddNoteBtn,
+    AgentContextAddNoteTooltip,
+    AgentContextAddSelectionBtn,
+    AgentContextAddSelectionTooltip,
+    AgentContextChipSelectionLabel,
+    AgentContextRemoveChipTooltip,
+    AgentContextNoSelectionToast,
 }
 
 fn pair(key: Key) -> (&'static str, &'static str) {
@@ -1724,6 +1736,27 @@ fn pair(key: Key) -> (&'static str, &'static str) {
             "请先选择结构化 Agent 配置档。",
         ),
         Key::AgentDismissTooltip => ("Dismiss", "关闭提示"),
+        Key::AgentCardInsertAtCursorTooltip => ("Insert at Cursor", "插入光标处"),
+        Key::AgentInsertSuccessToast => ("Inserted into current note", "已插入当前笔记"),
+        Key::AgentInsertUnsupportedMmdToast => (
+            "Cannot insert text into a diagram file",
+            "无法向图表文件插入正文",
+        ),
+        Key::AgentInsertLockedToast => (
+            "Current note cannot be edited right now",
+            "当前笔记暂不可编辑",
+        ),
+        Key::AgentInsertNotReadyToast => ("Current note is still loading", "当前笔记正在加载"),
+        Key::AgentContextAddNoteBtn => ("+ Current Note", "+ 当前笔记"),
+        Key::AgentContextAddNoteTooltip => ("Attach active note path", "附加当前笔记路径"),
+        Key::AgentContextAddSelectionBtn => ("+ Selection", "+ 当前选区"),
+        Key::AgentContextAddSelectionTooltip => ("Attach selected text", "附加当前选中文本"),
+        Key::AgentContextChipSelectionLabel => ("Selection ({0} chars)", "选区（{0} 字）"),
+        Key::AgentContextRemoveChipTooltip => ("Remove context", "移除上下文"),
+        Key::AgentContextNoSelectionToast => (
+            "Select text in a note first",
+            "请先在笔记中选中文本",
+        ),
     }
 }
 
@@ -2350,6 +2383,18 @@ mod tests {
         Key::AgentErrProxyUrlMissing,
         Key::AgentErrNoProfileSelected,
         Key::AgentDismissTooltip,
+        Key::AgentCardInsertAtCursorTooltip,
+        Key::AgentInsertSuccessToast,
+        Key::AgentInsertUnsupportedMmdToast,
+        Key::AgentInsertLockedToast,
+        Key::AgentInsertNotReadyToast,
+        Key::AgentContextAddNoteBtn,
+        Key::AgentContextAddNoteTooltip,
+        Key::AgentContextAddSelectionBtn,
+        Key::AgentContextAddSelectionTooltip,
+        Key::AgentContextChipSelectionLabel,
+        Key::AgentContextRemoveChipTooltip,
+        Key::AgentContextNoSelectionToast,
     ];
 
     #[test]

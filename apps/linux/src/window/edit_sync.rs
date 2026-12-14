@@ -700,6 +700,89 @@ impl WindowInner {
         buffer.insert(&mut s_it, &patch.replacement);
         buffer.end_user_action();
     }
+
+    /// 将 Agent 回复等 Markdown 正文插入当前活动笔记光标处（若有选区则原子替换选区）：
+    /// - 无打开笔记、`.mmd` 图表文件、加载未就绪或只读/锁定态安全拒插并弹提示；
+    /// - 阅读态自动切入编辑态，实时预览有活动内嵌编辑器时先提交退出；
+    /// - 全部删选+插入包裹于单次 `begin_user_action` / `end_user_action`，确保单次 `Ctrl+Z` 完整撤销。
+    pub fn insert_text_at_active_editor_cursor(self: &Rc<Self>, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let Some(path) = self.active_tab_path() else {
+            self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastNoNoteOpen));
+            return false;
+        };
+        let (is_mmd, source_loaded, locked, editing) = {
+            let st = self.state.borrow();
+            let Some(tab) = st.tabs.get(&path) else {
+                self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastNoNoteOpen));
+                return false;
+            };
+            let edit = tab.edit_state.borrow();
+            (
+                tab.is_mmd(),
+                tab.source_loaded,
+                edit.is_edit_locked() || !edit.session_bound,
+                tab.editing,
+            )
+        };
+        if is_mmd {
+            self.show_toast(crate::i18n::tr(
+                crate::i18n::Key::AgentInsertUnsupportedMmdToast,
+            ));
+            return false;
+        }
+        if !source_loaded {
+            self.show_toast(crate::i18n::tr(crate::i18n::Key::AgentInsertNotReadyToast));
+            return false;
+        }
+        if locked {
+            self.show_toast(crate::i18n::tr(crate::i18n::Key::AgentInsertLockedToast));
+            return false;
+        }
+        if !editing {
+            self.switch_edit_mode();
+        }
+        let (active_inline_blocks, live_preview, edit_view, edit_buffer, still_locked) = {
+            let st = self.state.borrow();
+            let Some(tab) = st.tabs.get(&path) else {
+                return false;
+            };
+            let edit = tab.edit_state.borrow();
+            let blk = (tab.editing && tab.live_preview_blocks.is_inline_editing())
+                .then(|| tab.live_preview_blocks.clone());
+            (
+                blk,
+                tab.live_preview.clone(),
+                tab.edit_view.clone(),
+                tab.edit_buffer.clone(),
+                !tab.editing || edit.is_edit_locked() || !tab.edit_view.is_editable(),
+            )
+        };
+        if still_locked {
+            self.show_toast(crate::i18n::tr(crate::i18n::Key::AgentInsertLockedToast));
+            return false;
+        }
+        live_preview.reset_preedit();
+        if let Some(blk) = active_inline_blocks {
+            blk.commit_and_close_inline_editors(true);
+        }
+
+        let normalized = normalize_line_endings(text);
+        edit_buffer.begin_user_action();
+        if let Some((mut sel_start, mut sel_end)) = edit_buffer.selection_bounds() {
+            edit_buffer.delete(&mut sel_start, &mut sel_end);
+        }
+        let mut cursor = edit_buffer.iter_at_mark(&edit_buffer.get_insert());
+        edit_buffer.insert(&mut cursor, &normalized);
+        edit_buffer.end_user_action();
+
+        edit_view.scroll_mark_onscreen(&edit_buffer.get_insert());
+        edit_view.grab_focus();
+        self.show_toast(crate::i18n::tr(crate::i18n::Key::AgentInsertSuccessToast));
+        true
+    }
 }
 
 fn schedule_note_edited(

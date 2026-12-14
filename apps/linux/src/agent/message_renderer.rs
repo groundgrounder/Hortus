@@ -319,11 +319,22 @@ mod tests {
                 assert!(surface.text_segment_count() >= 1);
                 assert!(!surface.text_views().is_empty());
 
-                let card = crate::agent::cards::AssistantMessageCard::new(Rc::new(|| {}));
+                let inserted: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+                let ins_cb = Rc::clone(&inserted);
+                let card = crate::agent::cards::AssistantMessageCard::new(
+                    Rc::new(|| {}),
+                    Rc::new(move |raw| ins_cb.borrow_mut().push(raw)),
+                );
                 card.append_delta(md);
                 card.mount_rendered_surface(surface, false, 15.0);
                 assert!(card.is_rich_rendered());
                 assert!(card.body_container().first_child().is_some());
+                assert_eq!(
+                    card.insert_button().icon_name().as_deref(),
+                    Some("insert-text-symbolic")
+                );
+                card.trigger_insert();
+                assert_eq!(inserted.borrow().as_slice(), &[md.to_string()]);
 
                 let mounted = card.rendered_surface().expect("mounted surface");
                 assert!(mounted.click_wikilink("Target").is_some());
