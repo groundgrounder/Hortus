@@ -1662,4 +1662,237 @@ impl WorkspaceCore {
             .unwrap_or_else(|error| error.into_inner())
             .save_color_scheme_with_digests(&scheme)?)
     }
+
+    /// 读取完整设置与结构化 Agent 配置档（仅供 Rust 侧使用，不改变 UniFFI 导出）。
+    pub fn editable_config_full(&self) -> Result<hortus_config::EditableConfig, CoreError> {
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .editable_config()?)
+    }
+
+    /// 原地保存完整设置与结构化 Agent 配置档（仅供 Rust 侧使用，不改变 UniFFI 导出）。
+    pub fn save_editable_config_full(
+        &self,
+        input: hortus_config::EditableConfigInput,
+        profiles: Vec<hortus_config::AgentProfile>,
+        default_profile: Option<String>,
+        expected_digest: Option<String>,
+    ) -> Result<hortus_config::EditableConfig, CoreError> {
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .save_config_with_profiles(
+                &input,
+                &profiles,
+                default_profile.as_deref(),
+                expected_digest.as_deref(),
+            )?)
+    }
+
+    /// 静态探测终端或结构化 Agent 配置档可执行性（仅供 Rust 侧使用，不改变 UniFFI 导出）。
+    pub fn probe_agent_profile_with_path(
+        &self,
+        command: String,
+        args: Vec<String>,
+        adapter: Option<String>,
+        login_path: Option<String>,
+    ) -> hortus_config::AgentCommandStatus {
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .probe_agent_profile_with_paths(
+                &command,
+                &args,
+                adapter.as_deref(),
+                login_path.as_deref().map(std::ffi::OsStr::new),
+            )
+    }
+
+    /// 可取消的全库快照启动：仅在锁内校验库并提取数据根，快照过程在锁外执行（仅供 Rust 侧使用）。
+    pub fn begin_agent_session_cancellable(
+        &self,
+        vault: String,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<hortus_history::SessionRecord, CoreError> {
+        let data = {
+            let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+            store.validate_vault(std::path::Path::new(&vault))?;
+            store.data_root().to_path_buf()
+        };
+        let history = history::HistoryStore::new(data);
+        Ok(history.begin(std::path::Path::new(&vault), Some(cancel.as_ref()))?)
+    }
+
+    /// 绑定协议侧外部会话标识到本地快照记录（仅供 Rust 侧使用，不改变 UniFFI 导出）。
+    pub fn bind_agent_session_external(
+        &self,
+        id: String,
+        adapter: String,
+        external_session_id: String,
+    ) -> Result<hortus_history::SessionRecord, CoreError> {
+        let data = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .data_root()
+            .to_path_buf();
+        Ok(history::HistoryStore::new(data).bind_external_session(
+            &id,
+            &adapter,
+            &external_session_id,
+        )?)
+    }
+
+    /// 读取包含 `adapter` 与 `external_session_id` 的全量会话历史记录（仅供 Rust 侧使用）。
+    pub fn list_agent_sessions_full(
+        &self,
+        vault: Option<String>,
+    ) -> Result<Vec<hortus_history::SessionRecord>, CoreError> {
+        let data = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .data_root()
+            .to_path_buf();
+        let canonical = vault
+            .map(|vault| {
+                std::fs::canonicalize(vault)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .map_err(CoreError::from)
+            })
+            .transpose()?;
+        Ok(history::HistoryStore::new(data).list(canonical.as_deref())?)
+    }
+}
+
+#[cfg(test)]
+mod rust_only_workspace_core_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    fn test_core(root: &tempfile::TempDir) -> WorkspaceCore {
+        let store = Store::open(Directories {
+            config: root.path().join("config"),
+            cache: root.path().join("cache"),
+            data: root.path().join("data"),
+        })
+        .unwrap();
+        WorkspaceCore {
+            store: Mutex::new(store),
+        }
+    }
+
+    #[test]
+    fn editable_config_full_roundtrips_structured_profiles_and_probe() {
+        let root = tempfile::TempDir::new().unwrap();
+        let core = test_core(&root);
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let cli = bin.join("mock-acp");
+        fs::write(&cli, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let initial = core.editable_config_full().unwrap();
+        let profiles = vec![
+            hortus_config::AgentProfile {
+                id: "acp-1".into(),
+                name: "ACP CLI".into(),
+                command: "mock-acp".into(),
+                args: vec!["acp".into(), "--stdio".into()],
+                adapter: Some("acp".into()),
+                home_mode: Some("native".into()),
+                env: BTreeMap::from([("NO_COLOR".into(), "1".into())]),
+                env_unset: vec!["DROP_ME".into()],
+                proxy: Some(hortus_config::AgentProxyConfig {
+                    mode: "force_proxy".into(),
+                    url: Some("http://127.0.0.1:7890".into()),
+                    profile: None,
+                }),
+            },
+            hortus_config::AgentProfile {
+                id: "term-1".into(),
+                name: "Terminal".into(),
+                command: "/bin/sh".into(),
+                args: vec!["{guide}".into()],
+                ..Default::default()
+            },
+        ];
+        let saved = core
+            .save_editable_config_full(
+                hortus_config::EditableConfigInput {
+                    settings: initial.settings,
+                    agent_command: None,
+                    agent_args: vec![],
+                },
+                profiles.clone(),
+                Some("acp-1".into()),
+                Some(initial.digest),
+            )
+            .unwrap();
+        assert!(saved.diagnostics.is_empty(), "{:?}", saved.diagnostics);
+        assert_eq!(saved.agent_profiles, profiles);
+        assert_eq!(saved.agent_default_profile.as_deref(), Some("acp-1"));
+
+        let reloaded = core.editable_config_full().unwrap();
+        assert_eq!(reloaded.agent_profiles, profiles);
+
+        let probed = core.probe_agent_profile_with_path(
+            "mock-acp".into(),
+            vec!["acp".into(), "--stdio".into()],
+            Some("acp".into()),
+            Some(bin.to_string_lossy().into_owned()),
+        );
+        assert!(probed.available);
+        assert_eq!(probed.error, None);
+
+        let invalid = core.probe_agent_profile_with_path(
+            "mock-acp".into(),
+            vec!["--stdio".into()],
+            Some("bad-adapter".into()),
+            Some(bin.to_string_lossy().into_owned()),
+        );
+        assert!(!invalid.available);
+        assert_eq!(invalid.error.as_deref(), Some("agent.adapter_invalid"));
+    }
+
+    #[test]
+    fn cancellable_snapshot_and_external_session_binding_roundtrip() {
+        let root = tempfile::TempDir::new().unwrap();
+        let core = test_core(&root);
+        let vault = root.path().join("vault");
+        fs::create_dir(&vault).unwrap();
+        fs::write(vault.join("note.md"), "# Hello\n").unwrap();
+        let vault_str = vault.to_string_lossy().into_owned();
+
+        // Pre-cancelled snapshot fails and leaves no usable session.
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let err = core
+            .begin_agent_session_cancellable(vault_str.clone(), cancelled)
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        // Normal snapshot reaches Ready, binds external id, and appears in list_agent_sessions_full.
+        let ok_cancel = Arc::new(AtomicBool::new(false));
+        let record = core
+            .begin_agent_session_cancellable(vault_str.clone(), ok_cancel)
+            .unwrap();
+        assert_eq!(record.state, hortus_history::SessionState::Ready);
+
+        let bound = core
+            .bind_agent_session_external(record.id.clone(), "acp".into(), "ext-session-42".into())
+            .unwrap();
+        assert_eq!(bound.adapter.as_deref(), Some("acp"));
+        assert_eq!(bound.external_session_id.as_deref(), Some("ext-session-42"));
+
+        let list = core.list_agent_sessions_full(Some(vault_str)).unwrap();
+        let found = list.iter().find(|s| s.id == record.id).unwrap();
+        assert_eq!(found.adapter.as_deref(), Some("acp"));
+        assert_eq!(found.external_session_id.as_deref(), Some("ext-session-42"));
+    }
 }

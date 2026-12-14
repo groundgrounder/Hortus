@@ -205,6 +205,7 @@ impl LayoutState {
             "backlinks",
             "terminal",
             "changes",
+            "agent",
         ];
         let mut seen = BTreeSet::new();
         let mut ids = BTreeSet::new();
@@ -1529,8 +1530,34 @@ impl Store {
         args: &[String],
         login_path: Option<&std::ffi::OsStr>,
     ) -> AgentCommandStatus {
+        self.probe_agent_profile_with_paths(command, args, None, login_path)
+    }
+
+    /// 静态探测终端或结构化 Agent 配置档：`adapter` 为 `Some("acp" | "codex")` 时不强制 `{guide}`。
+    pub fn probe_agent_profile_with_paths(
+        &self,
+        command: &str,
+        args: &[String],
+        adapter: Option<&str>,
+        login_path: Option<&std::ffi::OsStr>,
+    ) -> AgentCommandStatus {
+        let needs_guide = match adapter {
+            None => true,
+            Some(raw) => {
+                let normalized = raw.trim().to_ascii_lowercase();
+                if matches!(normalized.as_str(), "acp" | "codex") {
+                    false
+                } else {
+                    return AgentCommandStatus {
+                        available: false,
+                        executable: None,
+                        error: Some("agent.adapter_invalid".into()),
+                    };
+                }
+            }
+        };
         let command = command.trim();
-        if let Err(key) = validate_agent_template(command, args) {
+        if let Err(key) = validate_agent_command(command, args, needs_guide) {
             return AgentCommandStatus {
                 available: false,
                 executable: None,
@@ -3077,5 +3104,136 @@ font_size = 17.0
         if Path::new("/bin/sh").exists() {
             assert_eq!(resolve_custom_agent_shell(Some("/bin/sh")), "/bin/sh");
         }
+    }
+
+    #[test]
+    fn layout_validate_accepts_agent_and_rejects_duplicate_agent() {
+        let mut regions = BTreeMap::new();
+        regions.insert(
+            "left".into(),
+            RegionLayout {
+                groups: vec![PanelGroup {
+                    id: "left-main".into(),
+                    tabs: vec!["files".into(), "search".into(), "tags".into()],
+                    selected: "files".into(),
+                }],
+                visible: None,
+                size: 260.0,
+            },
+        );
+        regions.insert(
+            "right".into(),
+            RegionLayout {
+                groups: vec![PanelGroup {
+                    id: "right-main".into(),
+                    tabs: vec![
+                        "outline".into(),
+                        "backlinks".into(),
+                        "changes".into(),
+                        "agent".into(),
+                    ],
+                    selected: "outline".into(),
+                }],
+                visible: None,
+                size: 280.0,
+            },
+        );
+        regions.insert(
+            "bottom".into(),
+            RegionLayout {
+                groups: vec![PanelGroup {
+                    id: "bottom-main".into(),
+                    tabs: vec!["terminal".into()],
+                    selected: "terminal".into(),
+                }],
+                visible: None,
+                size: 240.0,
+            },
+        );
+        let state = LayoutState { regions };
+        assert!(state.validate().is_ok());
+
+        let mut dup = state.clone();
+        dup.regions.get_mut("bottom").unwrap().groups[0]
+            .tabs
+            .push("agent".into());
+        assert_eq!(
+            dup.validate().unwrap_err().to_string(),
+            "config.layout_invalid_view"
+        );
+    }
+
+    #[test]
+    fn probe_agent_profile_handles_structured_and_terminal_modes() {
+        let root = tempfile::TempDir::new().unwrap();
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let tool = bin.join("structured-cli");
+        make_executable(&tool);
+        let store = diagram_store(&root);
+
+        // Structured ACP / Codex profiles do not require `{guide}`.
+        for adapter in ["acp", "ACP", " codex "] {
+            let status = store.probe_agent_profile_with_paths(
+                "structured-cli",
+                &["acp".into(), "--stdio".into()],
+                Some(adapter),
+                Some(bin.as_os_str()),
+            );
+            assert!(
+                status.available,
+                "adapter={adapter:?} err={:?}",
+                status.error
+            );
+            assert_eq!(status.executable.as_deref(), Some(resolved(&tool).as_str()));
+            assert_eq!(status.error, None);
+        }
+
+        // Structured profiles still validate command emptiness, NUL, and relative slash paths.
+        let rel = store.probe_agent_profile_with_paths(
+            "relative/structured-cli",
+            &["--stdio".into()],
+            Some("acp"),
+            Some(bin.as_os_str()),
+        );
+        assert!(!rel.available);
+        assert_eq!(rel.error.as_deref(), Some("agent.command_not_absolute"));
+
+        // Invalid adapter values are rejected.
+        for bad in ["", "   ", "unknown"] {
+            let status = store.probe_agent_profile_with_paths(
+                "structured-cli",
+                &["--stdio".into()],
+                Some(bad),
+                Some(bin.as_os_str()),
+            );
+            assert!(!status.available);
+            assert_eq!(status.error.as_deref(), Some("agent.adapter_invalid"));
+        }
+
+        // Terminal profiles (adapter = None) still require `{guide}`.
+        let terminal_missing = store.probe_agent_profile_with_paths(
+            "structured-cli",
+            &["--stdio".into()],
+            None,
+            Some(bin.as_os_str()),
+        );
+        assert!(!terminal_missing.available);
+        assert_eq!(
+            terminal_missing.error.as_deref(),
+            Some("agent.guide_missing")
+        );
+
+        let terminal_ok = store.probe_agent_profile_with_paths(
+            "structured-cli",
+            &["{guide}".into()],
+            None,
+            Some(bin.as_os_str()),
+        );
+        assert!(terminal_ok.available);
+        assert_eq!(
+            terminal_ok.executable.as_deref(),
+            Some(resolved(&tool).as_str())
+        );
     }
 }
