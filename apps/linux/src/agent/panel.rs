@@ -161,18 +161,28 @@ impl AgentPanel {
         root.set_vexpand(true);
         root.set_hexpand(true);
 
-        // 顶栏：结构化配置档选择 + 新建会话 + 历史恢复 + 改动面板 + 终端降级
-        let topbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        // 顶栏（紧凑双行，适配 180px 窄右侧栏）：第 1 行配置档选择，第 2 行状态徽标 + 工具按钮。
+        let topbar = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         topbar.add_css_class("hortus-agent-topbar");
 
         let profile_combo = gtk4::DropDown::from_strings(&[]);
         profile_combo.set_hexpand(true);
+        install_ellipsized_dropdown_factory(&profile_combo);
+
+        let actions_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        let phase_badge = gtk4::Label::new(Some(tr(Key::AgentPanelStatusIdle)));
+        phase_badge.add_css_class("hortus-agent-badge-muted");
+        phase_badge.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+        let top_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        top_spacer.set_hexpand(true);
 
         let new_session_btn = gtk4::Button::builder()
             .icon_name("document-new-symbolic")
             .tooltip_text(tr(Key::AgentPanelNewSessionTooltip))
             .build();
         new_session_btn.add_css_class("flat");
+        new_session_btn.add_css_class("hortus-tool-action-btn");
 
         let history_popover = HistoryPopover::new();
         let history_btn = gtk4::MenuButton::builder()
@@ -181,40 +191,44 @@ impl AgentPanel {
             .popover(history_popover.popover())
             .build();
         history_btn.add_css_class("flat");
+        history_btn.add_css_class("hortus-tool-action-btn");
 
         let changes_btn = gtk4::Button::builder()
             .icon_name("document-edit-symbolic")
             .tooltip_text(tr(Key::AgentPanelOpenChangesTooltip))
             .build();
         changes_btn.add_css_class("flat");
+        changes_btn.add_css_class("hortus-tool-action-btn");
 
         let terminal_btn = gtk4::Button::builder()
             .icon_name("utilities-terminal-symbolic")
             .tooltip_text(tr(Key::AgentPanelOpenTerminalTooltip))
             .build();
         terminal_btn.add_css_class("flat");
+        terminal_btn.add_css_class("hortus-tool-action-btn");
+
+        actions_row.append(&phase_badge);
+        actions_row.append(&top_spacer);
+        actions_row.append(&new_session_btn);
+        actions_row.append(&history_btn);
+        actions_row.append(&changes_btn);
+        actions_row.append(&terminal_btn);
 
         topbar.append(&profile_combo);
-        topbar.append(&new_session_btn);
-        topbar.append(&history_btn);
-        topbar.append(&changes_btn);
-        topbar.append(&terminal_btn);
+        topbar.append(&actions_row);
 
-        // 状态栏：当前会话阶段 + 引擎真实确认模型
+        // 状态栏：引擎真实确认模型（无模型时隐藏，避免多余空白）
         let statusbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         statusbar.add_css_class("hortus-agent-statusbar");
-
-        let phase_badge = gtk4::Label::new(Some(tr(Key::AgentPanelStatusIdle)));
-        phase_badge.add_css_class("hortus-agent-badge-muted");
+        statusbar.set_visible(false);
 
         let model_label = gtk4::Label::new(None);
         model_label.add_css_class("caption");
         model_label.add_css_class("dim-label");
         model_label.set_hexpand(true);
-        model_label.set_xalign(1.0);
+        model_label.set_xalign(0.0);
         model_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-        statusbar.append(&phase_badge);
         statusbar.append(&model_label);
 
         root.append(&topbar);
@@ -232,7 +246,7 @@ impl AgentPanel {
             None,
         );
 
-        let no_profile_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let no_profile_actions = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         no_profile_actions.set_halign(gtk4::Align::Center);
         let open_settings_btn = gtk4::Button::with_label(tr(Key::AgentPanelOpenSettingsBtn));
         open_settings_btn.add_css_class("suggested-action");
@@ -317,9 +331,8 @@ impl AgentPanel {
             tr(Key::AgentPanelPermReadOnly),
         ]);
         perm_combo.set_selected(0);
-
-        let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
+        perm_combo.set_hexpand(true);
+        install_ellipsized_dropdown_factory(&perm_combo);
 
         let send_stop_btn = gtk4::Button::builder()
             .icon_name("go-up-symbolic")
@@ -328,7 +341,6 @@ impl AgentPanel {
         send_stop_btn.add_css_class("suggested-action");
 
         controls_row.append(&perm_combo);
-        controls_row.append(&spacer);
         controls_row.append(&send_stop_btn);
 
         composer.append(&input_frame);
@@ -631,6 +643,9 @@ impl AgentPanel {
         self.clear_conversation_cards();
         self.clear_error_banner();
         self.inner.model_label.set_text("");
+        if let Some(bar) = self.inner.model_label.parent() {
+            bar.set_visible(false);
+        }
         self.inner.history_popover.clear_for_vault_switch();
         self.sync_phase_ui();
         self.sync_stack_page();
@@ -660,6 +675,9 @@ impl AgentPanel {
             st.last_error = None;
         }
         self.inner.model_label.set_text("");
+        if let Some(bar) = self.inner.model_label.parent() {
+            bar.set_visible(false);
+        }
         self.sync_phase_ui();
     }
 
@@ -860,6 +878,9 @@ impl AgentPanel {
             )
         };
         self.inner.model_label.set_text("");
+        if let Some(bar) = self.inner.model_label.parent() {
+            bar.set_visible(false);
+        }
         self.sync_phase_ui();
 
         let permission_mode = self.selected_permission_mode();
@@ -1316,6 +1337,9 @@ impl AgentPanel {
             && !m.0.trim().is_empty()
         {
             self.inner.model_label.set_text(m.0.trim());
+            if let Some(bar) = self.inner.model_label.parent() {
+                bar.set_visible(true);
+            }
         }
     }
 
@@ -1519,6 +1543,34 @@ impl AgentPanel {
     }
 }
 
+fn install_ellipsized_dropdown_factory(dropdown: &gtk4::DropDown) {
+    let factory = gtk4::SignalListItemFactory::new();
+    factory.connect_setup(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let label = gtk4::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        label.set_width_chars(4);
+        item.set_child(Some(&label));
+    });
+    factory.connect_bind(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let text = item
+            .item()
+            .and_downcast::<gtk4::StringObject>()
+            .map(|s| s.string().to_string())
+            .unwrap_or_default();
+        if let Some(label) = item.child().and_downcast::<gtk4::Label>() {
+            label.set_text(&text);
+        }
+    });
+    dropdown.set_factory(Some(&factory));
+}
+
 fn build_empty_state_page(
     icon_name: &str,
     title: &str,
@@ -1528,8 +1580,8 @@ fn build_empty_state_page(
     let page = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     page.set_valign(gtk4::Align::Center);
     page.set_halign(gtk4::Align::Center);
-    page.set_margin_start(16);
-    page.set_margin_end(16);
+    page.set_margin_start(12);
+    page.set_margin_end(12);
     page.set_vexpand(true);
 
     let icon = gtk4::Image::from_icon_name(icon_name);
@@ -1539,11 +1591,13 @@ fn build_empty_state_page(
     let title_lbl = gtk4::Label::new(Some(title));
     title_lbl.add_css_class("heading");
     title_lbl.set_wrap(true);
+    title_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
     title_lbl.set_justify(gtk4::Justification::Center);
 
     let hint_lbl = gtk4::Label::new(Some(hint));
     hint_lbl.add_css_class("dim-label");
     hint_lbl.set_wrap(true);
+    hint_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
     hint_lbl.set_justify(gtk4::Justification::Center);
 
     page.append(&icon);
