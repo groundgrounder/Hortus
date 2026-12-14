@@ -240,7 +240,6 @@ impl HistoryPopover {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn records(&self) -> Vec<SessionRecord> {
         self.inner.state.borrow().records.clone()
     }

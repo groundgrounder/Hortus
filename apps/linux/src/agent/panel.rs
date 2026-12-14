@@ -544,7 +544,6 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn set_runtime_factory(&self, factory: Arc<dyn RuntimeFactory>) {
         self.inner.state.borrow_mut().runtime_factory = factory;
     }
@@ -1437,19 +1436,16 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn last_error(&self) -> Option<String> {
         self.inner.state.borrow().last_error.clone()
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn confirmed_model_text(&self) -> String {
         self.inner.model_label.text().to_string()
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn set_permission_mode_for_test(&self, mode: PermissionMode) {
         let idx = match mode {
             PermissionMode::Interactive => 0,
@@ -1460,7 +1456,6 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn user_card_texts(&self) -> Vec<String> {
         self.inner
             .state
@@ -1472,7 +1467,6 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn assistant_cards_snapshot(&self) -> Vec<(String, String)> {
         let st = self.inner.state.borrow();
         st.assistant_order
@@ -1483,7 +1477,6 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn thought_cards(&self) -> Vec<ThoughtCard> {
         let st = self.inner.state.borrow();
         st.thought_order
@@ -1493,7 +1486,6 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn tool_cards(&self) -> Vec<ToolCard> {
         let st = self.inner.state.borrow();
         st.tool_order
@@ -1503,7 +1495,6 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn approval_cards(&self) -> Vec<ApprovalCard> {
         let st = self.inner.state.borrow();
         st.approval_order
@@ -1513,19 +1504,16 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn history_popover(&self) -> &HistoryPopover {
         &self.inner.history_popover
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn send_stop_button(&self) -> &gtk4::Button {
         &self.inner.send_stop_btn
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub fn input_view(&self) -> &gtk4::TextView {
         &self.inner.input_view
     }

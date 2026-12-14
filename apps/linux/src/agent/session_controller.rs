@@ -37,7 +37,6 @@ impl Drop for SessionThreadGuard {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 pub fn live_agent_session_threads() -> usize {
     LIVE_AGENT_SESSION_THREADS.load(Ordering::Acquire)
 }

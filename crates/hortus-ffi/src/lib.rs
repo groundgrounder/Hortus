@@ -1651,6 +1651,21 @@ impl VaultHandle {
 }
 
 impl WorkspaceCore {
+    /// 以显式隔离的 config/cache/data 目录构造内核实例（仅供 Rust 侧使用，不改变 UniFFI 导出）。
+    pub fn in_directories_with_data(
+        config: String,
+        cache: String,
+        data: String,
+    ) -> Result<Arc<Self>, CoreError> {
+        Ok(Arc::new(Self {
+            store: Mutex::new(Store::open(Directories {
+                config: config.into(),
+                cache: cache.into(),
+                data: data.into(),
+            })?),
+        }))
+    }
+
     /// 原地更新顶层外观配色并返回写前/写后摘要，在单次配置锁内原子完成（仅供 Rust 侧使用，不改变 UniFFI 导出）。
     pub fn save_color_scheme_with_digests(
         &self,
