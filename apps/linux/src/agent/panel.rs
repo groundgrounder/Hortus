@@ -7,7 +7,8 @@
 //! 权限审批卡片、智能吸底滚动、IME 安全多行输入区以及与 `ChangesPanel`/标签页的联动。
 
 use crate::agent::cards::{
-    ApprovalCard, AssistantMessageCard, ThoughtCard, ToolCard, UserMessageCard, format_turn_meta,
+    ApprovalCard, AssistantMessageCard, ThoughtCard, ToolCard, TraceGroup, UserMessageCard,
+    format_turn_meta,
 };
 use crate::agent::context_chips::{
     ContextChip, add_active_note_chip, add_selection_chip, chip_compact_label, chip_icon_name,
@@ -50,6 +51,8 @@ use std::time::{Duration, Instant};
 
 const CHANGES_DIRTY_THROTTLE: Duration = Duration::from_millis(1000);
 
+type SegmentKey = (TurnId, ItemId, u64);
+
 #[derive(Clone)]
 pub struct AgentPanelCallbacks {
     pub on_open_settings: Rc<dyn Fn()>,
@@ -87,24 +90,33 @@ struct AgentPanelState {
     callbacks: Option<AgentPanelCallbacks>,
     phase: PanelSessionPhase,
     session_gen: u64,
+    session_permission_mode: PermissionMode,
     active_client: Option<ActiveSessionClient>,
     active_turn: Option<TurnId>,
     session_model: Option<ModelId>,
     turn_usage: Option<TurnUsage>,
     last_changes_notify: Option<Instant>,
     has_messages: bool,
+    next_seg_id: u64,
+    active_text_seg: Option<SegmentKey>,
+    active_thought_seg: Option<SegmentKey>,
+    active_trace_group: Option<TraceGroup>,
+    trace_groups: Vec<TraceGroup>,
     user_cards: Vec<UserMessageCard>,
-    assistant_cards: HashMap<(TurnId, ItemId), AssistantMessageCard>,
-    assistant_order: Vec<(TurnId, ItemId)>,
-    last_assistant_by_turn: HashMap<TurnId, (TurnId, ItemId)>,
-    thought_cards: HashMap<(TurnId, ItemId), ThoughtCard>,
-    thought_order: Vec<(TurnId, ItemId)>,
+    assistant_cards: HashMap<SegmentKey, AssistantMessageCard>,
+    assistant_order: Vec<SegmentKey>,
+    last_assistant_by_turn: HashMap<TurnId, SegmentKey>,
+    thought_cards: HashMap<SegmentKey, ThoughtCard>,
+    thought_order: Vec<SegmentKey>,
     tool_cards: HashMap<(TurnId, ItemId), ToolCard>,
     tool_order: Vec<(TurnId, ItemId)>,
+    tool_groups: HashMap<(TurnId, ItemId), TraceGroup>,
     approval_cards: HashMap<ApprovalId, ApprovalCard>,
     approval_order: Vec<ApprovalId>,
     context_chips: Vec<ContextChip>,
     last_error: Option<String>,
+    #[cfg(test)]
+    hortus_cli_command_override: Option<String>,
 }
 
 impl Default for AgentPanelState {
@@ -129,12 +141,18 @@ impl Default for AgentPanelState {
             callbacks: None,
             phase: PanelSessionPhase::Idle,
             session_gen: 0,
+            session_permission_mode: PermissionMode::Interactive,
             active_client: None,
             active_turn: None,
             session_model: None,
             turn_usage: None,
             last_changes_notify: None,
             has_messages: false,
+            next_seg_id: 1,
+            active_text_seg: None,
+            active_thought_seg: None,
+            active_trace_group: None,
+            trace_groups: Vec::new(),
             user_cards: Vec::new(),
             assistant_cards: HashMap::new(),
             assistant_order: Vec::new(),
@@ -143,10 +161,13 @@ impl Default for AgentPanelState {
             thought_order: Vec::new(),
             tool_cards: HashMap::new(),
             tool_order: Vec::new(),
+            tool_groups: HashMap::new(),
             approval_cards: HashMap::new(),
             approval_order: Vec::new(),
             context_chips: Vec::new(),
             last_error: None,
+            #[cfg(test)]
+            hortus_cli_command_override: None,
         }
     }
 }
@@ -155,8 +176,9 @@ struct AgentPanelInner {
     root: gtk4::Box,
     stack: gtk4::Stack,
     profile_combo: gtk4::DropDown,
-    phase_badge: gtk4::Label,
-    model_label: gtk4::Label,
+    status_box: gtk4::Box,
+    status_dot: gtk4::Box,
+    phase_hint: gtk4::Label,
     error_revealer: gtk4::Revealer,
     error_label: gtk4::Label,
     scroll: gtk4::ScrolledWindow,
@@ -166,6 +188,8 @@ struct AgentPanelInner {
     add_selection_btn: gtk4::Button,
     context_chips_flow: gtk4::FlowBox,
     input_view: gtk4::TextView,
+    placeholder_label: gtk4::Label,
+    ime_preediting: Cell<bool>,
     perm_combo: gtk4::DropDown,
     send_stop_btn: gtk4::Button,
     history_popover: HistoryPopover,
@@ -203,78 +227,88 @@ impl AgentPanel {
         root.set_vexpand(true);
         root.set_hexpand(true);
 
-        // 顶栏（紧凑双行，适配 180px 窄右侧栏）：第 1 行配置档选择，第 2 行状态徽标 + 工具按钮。
-        let topbar = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        // 单行紧凑顶栏（总高约 34px）：左侧扁平配置档选择 + 极克制状态小圆点（瞬态附短提示），右侧紧凑图标按钮。
+        let topbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
         topbar.add_css_class("hortus-agent-topbar");
 
         let profile_combo = gtk4::DropDown::from_strings(&[]);
-        profile_combo.set_hexpand(true);
-        install_ellipsized_dropdown_factory(&profile_combo);
+        profile_combo.add_css_class("flat");
+        profile_combo.add_css_class("hortus-agent-profile-combo");
+        profile_combo.set_hexpand(false);
+        profile_combo.set_valign(gtk4::Align::Center);
+        install_ellipsized_dropdown_factory(&profile_combo, 1, 16);
 
-        let actions_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
-        let phase_badge = gtk4::Label::new(Some(tr(Key::AgentPanelStatusIdle)));
-        phase_badge.add_css_class("hortus-agent-badge-muted");
-        phase_badge.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let status_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        status_box.set_valign(gtk4::Align::Center);
+        status_box.set_halign(gtk4::Align::Fill);
+        status_box.set_hexpand(true);
+        status_box.set_tooltip_text(Some(tr(Key::AgentPanelStatusIdle)));
 
-        let top_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        top_spacer.set_hexpand(true);
+        let status_dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        status_dot.add_css_class("hortus-agent-status-dot");
+        status_dot.add_css_class("hortus-agent-dot-idle");
+        status_dot.set_valign(gtk4::Align::Center);
+        status_dot.set_halign(gtk4::Align::Center);
+
+        let phase_hint = gtk4::Label::new(None);
+        phase_hint.add_css_class("hortus-agent-phase-hint");
+        phase_hint.set_single_line_mode(true);
+        phase_hint.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        phase_hint.set_width_chars(0);
+        phase_hint.set_xalign(0.0);
+        phase_hint.set_hexpand(true);
+        phase_hint.set_visible(false);
+
+        status_box.append(&status_dot);
+        status_box.append(&phase_hint);
+
+        let actions_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 1);
+        actions_box.set_valign(gtk4::Align::Center);
 
         let new_session_btn = gtk4::Button::builder()
             .icon_name("document-new-symbolic")
             .tooltip_text(tr(Key::AgentPanelNewSessionTooltip))
+            .valign(gtk4::Align::Center)
             .build();
         new_session_btn.add_css_class("flat");
-        new_session_btn.add_css_class("hortus-tool-action-btn");
+        new_session_btn.add_css_class("hortus-agent-topbar-btn");
 
         let history_popover = HistoryPopover::new();
         let history_btn = gtk4::MenuButton::builder()
             .icon_name("document-open-recent-symbolic")
             .tooltip_text(tr(Key::AgentPanelHistoryTooltip))
             .popover(history_popover.popover())
+            .valign(gtk4::Align::Center)
             .build();
         history_btn.add_css_class("flat");
-        history_btn.add_css_class("hortus-tool-action-btn");
+        history_btn.add_css_class("hortus-agent-topbar-btn");
 
         let changes_btn = gtk4::Button::builder()
             .icon_name("document-edit-symbolic")
             .tooltip_text(tr(Key::AgentPanelOpenChangesTooltip))
+            .valign(gtk4::Align::Center)
             .build();
         changes_btn.add_css_class("flat");
-        changes_btn.add_css_class("hortus-tool-action-btn");
+        changes_btn.add_css_class("hortus-agent-topbar-btn");
 
         let terminal_btn = gtk4::Button::builder()
             .icon_name("utilities-terminal-symbolic")
             .tooltip_text(tr(Key::AgentPanelOpenTerminalTooltip))
+            .valign(gtk4::Align::Center)
             .build();
         terminal_btn.add_css_class("flat");
-        terminal_btn.add_css_class("hortus-tool-action-btn");
+        terminal_btn.add_css_class("hortus-agent-topbar-btn");
 
-        actions_row.append(&phase_badge);
-        actions_row.append(&top_spacer);
-        actions_row.append(&new_session_btn);
-        actions_row.append(&history_btn);
-        actions_row.append(&changes_btn);
-        actions_row.append(&terminal_btn);
+        actions_box.append(&new_session_btn);
+        actions_box.append(&history_btn);
+        actions_box.append(&changes_btn);
+        actions_box.append(&terminal_btn);
 
         topbar.append(&profile_combo);
-        topbar.append(&actions_row);
-
-        // 状态栏：引擎真实确认模型（无模型时隐藏，避免多余空白）
-        let statusbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        statusbar.add_css_class("hortus-agent-statusbar");
-        statusbar.set_visible(false);
-
-        let model_label = gtk4::Label::new(None);
-        model_label.add_css_class("caption");
-        model_label.add_css_class("dim-label");
-        model_label.set_hexpand(true);
-        model_label.set_xalign(0.0);
-        model_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-
-        statusbar.append(&model_label);
+        topbar.append(&status_box);
+        topbar.append(&actions_box);
 
         root.append(&topbar);
-        root.append(&statusbar);
 
         // 内容区 Stack：未打开文件夹 / 无结构化配置档 / 正常对话
         let stack = gtk4::Stack::new();
@@ -334,11 +368,11 @@ impl AgentPanel {
             .vexpand(true)
             .hexpand(true)
             .build();
-        let messages_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        messages_box.set_margin_top(8);
-        messages_box.set_margin_bottom(8);
-        messages_box.set_margin_start(8);
-        messages_box.set_margin_end(8);
+        let messages_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        messages_box.set_margin_top(10);
+        messages_box.set_margin_bottom(10);
+        messages_box.set_margin_start(10);
+        messages_box.set_margin_end(10);
         let welcome_label = gtk4::Label::new(Some(tr(Key::AgentPanelWelcomeHint)));
         welcome_label.add_css_class("dim-label");
         welcome_label.set_wrap(true);
@@ -360,45 +394,13 @@ impl AgentPanel {
         scroll_overlay.add_overlay(&width_probe);
         scroll_overlay.set_measure_overlay(&width_probe, false);
 
-        // 底部输入区：顶部紧凑上下文芯片条 + 输入框 + 权限/发送行
-        let composer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        // 底部统一圆角输入卡片：按需上下文芯片行 + 透明多行输入区（带叠加占位提示）+ 内置紧凑底行
+        let composer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         composer.add_css_class("hortus-agent-composer");
 
-        let context_bar = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        context_bar.add_css_class("hortus-agent-context-bar");
-
-        let context_actions = gtk4::FlowBox::new();
-        context_actions.set_selection_mode(gtk4::SelectionMode::None);
-        context_actions.set_activate_on_single_click(false);
-        context_actions.set_homogeneous(false);
-        context_actions.set_min_children_per_line(1);
-        context_actions.set_max_children_per_line(4);
-        context_actions.set_column_spacing(4);
-        context_actions.set_row_spacing(4);
-        context_actions.set_hexpand(true);
-
-        let add_note_btn = gtk4::Button::builder()
-            .label(tr(Key::AgentContextAddNoteBtn))
-            .tooltip_text(tr(Key::AgentContextAddNoteTooltip))
-            .build();
-        add_note_btn.add_css_class("flat");
-        add_note_btn.add_css_class("hortus-agent-context-add-btn");
-
-        let add_selection_btn = gtk4::Button::builder()
-            .label(tr(Key::AgentContextAddSelectionBtn))
-            .tooltip_text(tr(Key::AgentContextAddSelectionTooltip))
-            .build();
-        add_selection_btn.add_css_class("flat");
-        add_selection_btn.add_css_class("hortus-agent-context-add-btn");
-
-        context_actions.append(&add_note_btn);
-        if let Some(child) = context_actions.child_at_index(0) {
-            child.set_focusable(false);
-        }
-        context_actions.append(&add_selection_btn);
-        if let Some(child) = context_actions.child_at_index(1) {
-            child.set_focusable(false);
-        }
+        let composer_card = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        composer_card.add_css_class("hortus-agent-composer-card");
+        composer_card.set_hexpand(true);
 
         let context_chips_flow = gtk4::FlowBox::new();
         context_chips_flow.add_css_class("hortus-agent-context-chips-flow");
@@ -409,11 +411,9 @@ impl AgentPanel {
         context_chips_flow.set_max_children_per_line(6);
         context_chips_flow.set_column_spacing(4);
         context_chips_flow.set_row_spacing(4);
+        context_chips_flow.set_halign(gtk4::Align::Start);
         context_chips_flow.set_hexpand(true);
         context_chips_flow.set_visible(false);
-
-        context_bar.append(&context_actions);
-        context_bar.append(&context_chips_flow);
 
         let input_view = gtk4::TextView::new();
         input_view.set_wrap_mode(gtk4::WrapMode::WordChar);
@@ -422,37 +422,98 @@ impl AgentPanel {
         let input_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .min_content_height(52)
+            .min_content_height(32)
             .max_content_height(140)
             .propagate_natural_height(true)
             .child(&input_view)
             .build();
-        let input_frame = gtk4::Frame::new(None);
-        input_frame.add_css_class("hortus-agent-input-frame");
-        input_frame.set_child(Some(&input_scroll));
 
-        let controls_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let placeholder_label = gtk4::Label::new(Some(tr(Key::AgentPanelInputPlaceholder)));
+        placeholder_label.add_css_class("hortus-agent-input-placeholder");
+        placeholder_label.set_can_target(false);
+        placeholder_label.set_focusable(false);
+        placeholder_label.set_halign(gtk4::Align::Start);
+        placeholder_label.set_valign(gtk4::Align::Start);
+        placeholder_label.set_xalign(0.0);
+        placeholder_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+        let input_overlay = gtk4::Overlay::new();
+        input_overlay.set_hexpand(true);
+        input_overlay.set_child(Some(&input_scroll));
+        input_overlay.add_overlay(&placeholder_label);
+        input_overlay.set_measure_overlay(&placeholder_label, false);
+
+        let controls_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        controls_row.add_css_class("hortus-agent-composer-controls");
+        controls_row.set_hexpand(true);
+
+        let left_tools = gtk4::FlowBox::new();
+        left_tools.set_selection_mode(gtk4::SelectionMode::None);
+        left_tools.set_activate_on_single_click(false);
+        left_tools.set_homogeneous(false);
+        left_tools.set_min_children_per_line(1);
+        left_tools.set_max_children_per_line(3);
+        left_tools.set_column_spacing(2);
+        left_tools.set_row_spacing(2);
+        left_tools.set_halign(gtk4::Align::Start);
+        left_tools.set_valign(gtk4::Align::Center);
+        left_tools.set_hexpand(true);
+
+        let add_note_btn = gtk4::Button::builder()
+            .label(tr(Key::AgentContextAddNoteBtn))
+            .tooltip_text(tr(Key::AgentContextAddNoteTooltip))
+            .halign(gtk4::Align::Start)
+            .build();
+        add_note_btn.add_css_class("flat");
+        add_note_btn.add_css_class("hortus-agent-context-add-btn");
+
+        let add_selection_btn = gtk4::Button::builder()
+            .label(tr(Key::AgentContextAddSelectionBtn))
+            .tooltip_text(tr(Key::AgentContextAddSelectionTooltip))
+            .halign(gtk4::Align::Start)
+            .build();
+        add_selection_btn.add_css_class("flat");
+        add_selection_btn.add_css_class("hortus-agent-context-add-btn");
+
         let perm_combo = gtk4::DropDown::from_strings(&[
             tr(Key::AgentPanelPermAsk),
             tr(Key::AgentPanelPermAuto),
             tr(Key::AgentPanelPermReadOnly),
         ]);
         perm_combo.set_selected(0);
-        perm_combo.set_hexpand(true);
-        install_ellipsized_dropdown_factory(&perm_combo);
+        perm_combo.set_hexpand(false);
+        perm_combo.set_halign(gtk4::Align::Start);
+        perm_combo.set_valign(gtk4::Align::Center);
+        perm_combo.set_tooltip_text(Some(tr(Key::AgentPanelPermTooltip)));
+        perm_combo.add_css_class("flat");
+        perm_combo.add_css_class("hortus-agent-perm-combo");
+        install_ellipsized_dropdown_factory(&perm_combo, 2, 10);
+
+        left_tools.append(&add_note_btn);
+        left_tools.append(&add_selection_btn);
+        left_tools.append(&perm_combo);
+        for idx in 0..3 {
+            if let Some(child) = left_tools.child_at_index(idx) {
+                child.set_focusable(false);
+                child.set_halign(gtk4::Align::Start);
+            }
+        }
 
         let send_stop_btn = gtk4::Button::builder()
             .icon_name("go-up-symbolic")
             .tooltip_text(tr(Key::AgentPanelSendTooltip))
+            .valign(gtk4::Align::End)
             .build();
-        send_stop_btn.add_css_class("suggested-action");
+        send_stop_btn.add_css_class("hortus-agent-send-btn");
+        send_stop_btn.add_css_class("hortus-agent-send-idle");
 
-        controls_row.append(&perm_combo);
+        controls_row.append(&left_tools);
         controls_row.append(&send_stop_btn);
 
-        composer.append(&context_bar);
-        composer.append(&input_frame);
-        composer.append(&controls_row);
+        composer_card.append(&context_chips_flow);
+        composer_card.append(&input_overlay);
+        composer_card.append(&controls_row);
+        composer.append(&composer_card);
 
         chat_page.append(&error_revealer);
         chat_page.append(&scroll_overlay);
@@ -469,8 +530,9 @@ impl AgentPanel {
             root,
             stack,
             profile_combo,
-            phase_badge,
-            model_label,
+            status_box,
+            status_dot,
+            phase_hint,
             error_revealer,
             error_label,
             scroll,
@@ -480,6 +542,8 @@ impl AgentPanel {
             add_selection_btn,
             context_chips_flow,
             input_view,
+            placeholder_label,
+            ime_preediting: Cell::new(false),
             perm_combo,
             send_stop_btn,
             history_popover,
@@ -492,11 +556,14 @@ impl AgentPanel {
 
         // 绑定所有控件信号（仅捕获 Weak，防止任何循环引用）。
         let weak_resume = Rc::downgrade(&panel.inner);
-        panel.inner.history_popover.set_on_resume(Rc::new(move |rec| {
-            if let Some(inner) = weak_resume.upgrade() {
-                (AgentPanel { inner }).resume_session(rec);
-            }
-        }));
+        panel
+            .inner
+            .history_popover
+            .set_on_resume(Rc::new(move |rec| {
+                if let Some(inner) = weak_resume.upgrade() {
+                    (AgentPanel { inner }).resume_session(rec);
+                }
+            }));
 
         let weak_prof = Rc::downgrade(&panel.inner);
         panel
@@ -643,25 +710,40 @@ impl AgentPanel {
             }
         });
 
-        // IME 安全 Enter 发送 / Shift+Enter 换行（绝不拦截 Ctrl+Enter / Alt+Enter / Super+Enter）。
-        let ime_preediting = Rc::new(Cell::new(false));
-        let ime_flag = Rc::clone(&ime_preediting);
-        panel
-            .inner
-            .input_view
-            .connect_preedit_changed(move |_, preedit| {
-                ime_flag.set(!preedit.is_empty());
+        // IME 安全 Enter 发送 / Shift+Enter 换行（绝不拦截 Ctrl+Enter / Alt+Enter / Super+Enter），
+        // 同时实时同步占位提示文案与发送按钮视觉强调态。
+        {
+            let weak_buf = Rc::downgrade(&panel.inner);
+            panel.inner.input_view.buffer().connect_changed(move |_| {
+                if let Some(inner) = weak_buf.upgrade() {
+                    (AgentPanel { inner }).sync_composer_input_state();
+                }
             });
+        }
+        {
+            let weak_ime = Rc::downgrade(&panel.inner);
+            panel
+                .inner
+                .input_view
+                .connect_preedit_changed(move |_, preedit| {
+                    if let Some(inner) = weak_ime.upgrade() {
+                        inner.ime_preediting.set(!preedit.is_empty());
+                        (AgentPanel { inner }).sync_composer_input_state();
+                    }
+                });
+        }
 
         let key_ctrl = gtk4::EventControllerKey::new();
         key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let weak_key = Rc::downgrade(&panel.inner);
-        let ime_check = Rc::clone(&ime_preediting);
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
                 return glib::Propagation::Proceed;
             }
-            if ime_check.get() {
+            let Some(inner) = weak_key.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if inner.ime_preediting.get() {
                 return glib::Propagation::Proceed;
             }
             let block_mods = gdk::ModifierType::SHIFT_MASK
@@ -671,9 +753,7 @@ impl AgentPanel {
             if mods.intersects(block_mods) {
                 return glib::Propagation::Proceed;
             }
-            if let Some(inner) = weak_key.upgrade() {
-                (AgentPanel { inner }).submit_from_composer();
-            }
+            (AgentPanel { inner }).submit_from_composer();
             glib::Propagation::Stop
         });
         panel.inner.input_view.add_controller(key_ctrl);
@@ -796,7 +876,7 @@ impl AgentPanel {
 
     /// 主题切换时原位刷新已渲染消息配色，并对含 Mermaid 图表的卡片触发后台重绘。
     pub fn apply_theme(&self, ctx: ThemeContext) {
-        let cards: Vec<((TurnId, ItemId), AssistantMessageCard)> = {
+        let cards: Vec<(SegmentKey, AssistantMessageCard)> = {
             let st = self.inner.state.borrow();
             st.assistant_order
                 .iter()
@@ -821,12 +901,12 @@ impl AgentPanel {
             let changed = (st.font_size - font_size).abs() > 0.1;
             st.font_size = font_size;
             st.code_font_family = code_font_family.to_string();
-            let list: Vec<((TurnId, ItemId), AssistantMessageCard)> = st
+            let list: Vec<(SegmentKey, AssistantMessageCard)> = st
                 .assistant_order
                 .iter()
                 .filter_map(|k| st.assistant_cards.get(k).map(|c| (*k, c.clone())))
                 .collect();
-            let keys: Vec<(TurnId, ItemId)> = list
+            let keys: Vec<SegmentKey> = list
                 .iter()
                 .filter(|(_, c)| c.is_rich_rendered())
                 .map(|(k, _)| *k)
@@ -858,25 +938,20 @@ impl AgentPanel {
     }
 
     pub fn set_profiles(&self, profiles: Vec<AgentProfile>, default_profile: Option<String>) {
-        let filtered: Vec<AgentProfile> = profiles
-            .into_iter()
-            .filter(is_structured_profile)
-            .collect();
+        let filtered: Vec<AgentProfile> =
+            profiles.into_iter().filter(is_structured_profile).collect();
         let selected_idx = {
             let mut st = self.inner.state.borrow_mut();
             st.structured_profiles = filtered;
-            let keep = st.selected_profile_id.as_deref().and_then(|cur| {
-                st.structured_profiles
-                    .iter()
-                    .position(|p| p.id == cur)
-            });
+            let keep = st
+                .selected_profile_id
+                .as_deref()
+                .and_then(|cur| st.structured_profiles.iter().position(|p| p.id == cur));
             let idx = keep
                 .or_else(|| {
-                    default_profile.as_deref().and_then(|def| {
-                        st.structured_profiles
-                            .iter()
-                            .position(|p| p.id == def)
-                    })
+                    default_profile
+                        .as_deref()
+                        .and_then(|def| st.structured_profiles.iter().position(|p| p.id == def))
                 })
                 .or_else(|| (!st.structured_profiles.is_empty()).then_some(0));
             st.selected_profile_id = idx
@@ -910,6 +985,32 @@ impl AgentPanel {
         self.sync_stack_page();
     }
 
+    /// 按配置档 ID 选中对应的结构化配置档（用于从菜单/快捷入口直达指定结构化 Agent）。
+    pub fn select_profile_by_id(&self, profile_id: &str) -> bool {
+        let target = profile_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let idx = {
+            let mut st = self.inner.state.borrow_mut();
+            let Some(pos) = st.structured_profiles.iter().position(|p| p.id == target) else {
+                return false;
+            };
+            st.selected_profile_id = Some(st.structured_profiles[pos].id.clone());
+            st.suppress_profile_combo = true;
+            pos
+        };
+        self.inner.profile_combo.set_selected(idx as u32);
+        self.inner.state.borrow_mut().suppress_profile_combo = false;
+        true
+    }
+
+    pub fn focus_input(&self) {
+        if self.inner.stack.visible_child_name().as_deref() == Some("chat") {
+            self.inner.input_view.grab_focus();
+        }
+    }
+
     /// 切换文件夹前主动关闭活跃会话并清空当前对话状态，避免跨库写入或线程泄漏。
     pub fn reset_for_vault_switch(&self) {
         self.close_active_session_internal();
@@ -928,10 +1029,6 @@ impl AgentPanel {
         self.clear_conversation_cards();
         self.clear_context_chips();
         self.clear_error_banner();
-        self.inner.model_label.set_text("");
-        if let Some(bar) = self.inner.model_label.parent() {
-            bar.set_visible(false);
-        }
         self.inner.history_popover.clear_for_vault_switch();
         self.sync_phase_ui();
         self.sync_stack_page();
@@ -981,10 +1078,6 @@ impl AgentPanel {
             st.session_model = None;
             st.turn_usage = None;
             st.last_error = None;
-        }
-        self.inner.model_label.set_text("");
-        if let Some(bar) = self.inner.model_label.parent() {
-            bar.set_visible(false);
         }
         self.sync_phase_ui();
     }
@@ -1210,7 +1303,9 @@ impl AgentPanel {
                         .enumerate()
                         .find(|(_, p)| p.id == id)
                 })
-                .filter(|(_, p)| parse_profile_adapter(p.adapter.as_deref()) == Some(target_adapter));
+                .filter(|(_, p)| {
+                    parse_profile_adapter(p.adapter.as_deref()) == Some(target_adapter)
+                });
             cur_matches
                 .or_else(|| {
                     st.structured_profiles.iter().enumerate().find(|(_, p)| {
@@ -1284,32 +1379,34 @@ impl AgentPanel {
         initial_prompt: Option<String>,
     ) {
         self.close_active_session_internal();
-        let (gen_id, core, vault_root, login_path, runtime_factory) = {
+        let permission_mode = self.selected_permission_mode();
+        let (gen_id, core, vault_root, login_path, runtime_factory, hortus_cli_command) = {
             let mut st = self.inner.state.borrow_mut();
             let (Some(core), Some(vault_root)) = (st.core.clone(), st.vault_root.clone()) else {
                 return;
             };
             st.session_gen = st.session_gen.wrapping_add(1);
             st.phase = PanelSessionPhase::Snapshotting;
+            st.session_permission_mode = permission_mode;
             st.active_turn = None;
             st.session_model = None;
             st.turn_usage = None;
             st.last_changes_notify = None;
+            #[cfg(test)]
+            let cli_override = st.hortus_cli_command_override.clone().unwrap_or_default();
+            #[cfg(not(test))]
+            let cli_override = String::new();
             (
                 st.session_gen,
                 core,
                 vault_root,
                 st.login_path.clone(),
                 Arc::clone(&st.runtime_factory),
+                cli_override,
             )
         };
-        self.inner.model_label.set_text("");
-        if let Some(bar) = self.inner.model_label.parent() {
-            bar.set_visible(false);
-        }
         self.sync_phase_ui();
 
-        let permission_mode = self.selected_permission_mode();
         let (client, queue) = spawn_session_actor(SessionStartRequest {
             gen_id,
             core,
@@ -1320,7 +1417,7 @@ impl AgentPanel {
             permission_mode,
             resume_external_id,
             initial_prompt,
-            hortus_cli_command: String::new(),
+            hortus_cli_command,
         });
         self.inner.state.borrow_mut().active_client = Some(client);
 
@@ -1406,14 +1503,16 @@ impl AgentPanel {
                     .or(identity.model.session_confirmed);
                 {
                     let mut st = self.inner.state.borrow_mut();
-                    st.session_model = confirmed_model.clone();
+                    st.session_model = confirmed_model;
                     st.phase = PanelSessionPhase::Ready;
                 }
-                self.update_model_label(confirmed_model.as_ref());
                 self.sync_phase_ui();
                 self.emit_changes_dirty();
             }
             AgentEvent::TurnStarted { turn } => {
+                self.seal_open_text_segment();
+                self.seal_open_thought_segment();
+                self.finalize_active_trace_group();
                 {
                     let mut st = self.inner.state.borrow_mut();
                     st.active_turn = Some(turn);
@@ -1423,48 +1522,85 @@ impl AgentPanel {
                 self.sync_phase_ui();
             }
             AgentEvent::ThoughtDelta { turn, item, text } => {
+                if text.is_empty() {
+                    return;
+                }
                 self.ensure_messages_started();
-                let card = {
+                self.seal_open_text_segment();
+                let existing = {
+                    let st = self.inner.state.borrow();
+                    st.active_thought_seg
+                        .filter(|(t, i, _)| *t == turn && *i == item)
+                        .and_then(|key| st.thought_cards.get(&key).cloned())
+                };
+                let card = if let Some(card) = existing {
+                    card
+                } else {
+                    let created = ThoughtCard::new();
+                    let group = self.ensure_active_trace_group();
+                    group.append_item(
+                        created.root().upcast_ref(),
+                        Some(tr(Key::AgentCardThinkingTitle)),
+                    );
                     let mut st = self.inner.state.borrow_mut();
-                    if let Some(existing) = st.thought_cards.get(&(turn, item)) {
-                        existing.clone()
-                    } else {
-                        let created = ThoughtCard::new();
-                        st.thought_cards.insert((turn, item), created.clone());
-                        st.thought_order.push((turn, item));
-                        drop(st);
-                        self.inner.messages_box.append(created.root());
-                        created
-                    }
+                    let seg = st.next_seg_id;
+                    st.next_seg_id = seg.wrapping_add(1);
+                    let key = (turn, item, seg);
+                    st.thought_cards.insert(key, created.clone());
+                    st.thought_order.push(key);
+                    st.active_thought_seg = Some(key);
+                    created
                 };
                 card.append_delta(&text);
                 self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::ToolUpdated(update) => {
                 self.ensure_messages_started();
+                self.seal_open_text_segment();
+                self.seal_open_thought_segment();
                 let key = (update.turn, update.item);
-                let existing = self.inner.state.borrow().tool_cards.get(&key).cloned();
-                if let Some(card) = existing {
+                let existing = {
+                    let st = self.inner.state.borrow();
+                    st.tool_cards
+                        .get(&key)
+                        .cloned()
+                        .map(|card| (card, st.tool_groups.get(&key).cloned()))
+                };
+                if let Some((card, group)) = existing {
                     card.apply_update(&update);
+                    if let Some(group) = group {
+                        group.update_live_title(&card.current_title());
+                    }
                 } else {
                     let created = ToolCard::new(&update);
-                    {
-                        let mut st = self.inner.state.borrow_mut();
-                        st.tool_cards.insert(key, created.clone());
-                        st.tool_order.push(key);
-                    }
-                    self.inner.messages_box.append(created.root());
+                    let title = created.current_title();
+                    let group = self.ensure_active_trace_group();
+                    group.append_item(created.root().upcast_ref(), Some(&title));
+                    let mut st = self.inner.state.borrow_mut();
+                    st.tool_cards.insert(key, created);
+                    st.tool_order.push(key);
+                    st.tool_groups.insert(key, group);
                 }
                 self.scroll_to_bottom_if_sticky();
                 self.emit_changes_dirty_throttled();
             }
             AgentEvent::TextDelta { turn, item, text } => {
+                if text.is_empty() {
+                    return;
+                }
                 self.ensure_messages_started();
-                let key = (turn, item);
-                let existing = self.inner.state.borrow().assistant_cards.get(&key).cloned();
+                self.seal_open_thought_segment();
+                self.finalize_active_trace_group();
+                let existing = {
+                    let st = self.inner.state.borrow();
+                    st.active_text_seg
+                        .filter(|(t, i, _)| *t == turn && *i == item)
+                        .and_then(|key| st.assistant_cards.get(&key).cloned())
+                };
                 let card = if let Some(card) = existing {
                     card
                 } else {
+                    self.seal_open_text_segment();
                     let weak_copy = Rc::downgrade(&self.inner);
                     let weak_ins = Rc::downgrade(&self.inner);
                     let created = AssistantMessageCard::new(
@@ -1490,9 +1626,13 @@ impl AgentPanel {
                     );
                     {
                         let mut st = self.inner.state.borrow_mut();
+                        let seg = st.next_seg_id;
+                        st.next_seg_id = seg.wrapping_add(1);
+                        let key = (turn, item, seg);
                         st.assistant_cards.insert(key, created.clone());
                         st.assistant_order.push(key);
                         st.last_assistant_by_turn.insert(turn, key);
+                        st.active_text_seg = Some(key);
                     }
                     self.inner.messages_box.append(created.root());
                     created
@@ -1502,6 +1642,8 @@ impl AgentPanel {
             }
             AgentEvent::ApprovalRequested(req) => {
                 self.ensure_messages_started();
+                self.seal_open_text_segment();
+                self.seal_open_thought_segment();
                 let weak = Rc::downgrade(&self.inner);
                 let card = ApprovalCard::new(
                     &req,
@@ -1511,20 +1653,52 @@ impl AgentPanel {
                         }
                     }),
                 );
-                {
+                let is_auto = self.inner.state.borrow().session_permission_mode
+                    == PermissionMode::AutoApprove;
+                if is_auto {
+                    card.root().set_visible(false);
                     let mut st = self.inner.state.borrow_mut();
-                    st.approval_cards.insert(req.id, card.clone());
+                    st.approval_cards.insert(req.id, card);
                     st.approval_order.push(req.id);
-                    st.phase = PanelSessionPhase::AwaitingApproval;
+                } else {
+                    self.finalize_active_trace_group();
+                    {
+                        let mut st = self.inner.state.borrow_mut();
+                        st.approval_cards.insert(req.id, card.clone());
+                        st.approval_order.push(req.id);
+                        st.phase = PanelSessionPhase::AwaitingApproval;
+                    }
+                    self.inner.messages_box.append(card.root());
+                    self.sync_phase_ui();
+                    self.scroll_to_bottom_if_sticky();
                 }
-                self.inner.messages_box.append(card.root());
-                self.sync_phase_ui();
-                self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::ApprovalResolved { id, disposition } => {
-                let card = self.inner.state.borrow().approval_cards.get(&id).cloned();
+                let (card, is_auto) = {
+                    let st = self.inner.state.borrow();
+                    (
+                        st.approval_cards.get(&id).cloned(),
+                        st.session_permission_mode == PermissionMode::AutoApprove,
+                    )
+                };
                 if let Some(card) = card {
                     card.mark_resolved(disposition);
+                    if is_auto
+                        && disposition == ApprovalDisposition::Allowed
+                        && !card.user_interacted()
+                    {
+                        card.root().set_visible(false);
+                        if card.root().parent().as_ref()
+                            == Some(self.inner.messages_box.upcast_ref::<gtk4::Widget>())
+                        {
+                            self.inner.messages_box.remove(card.root());
+                        }
+                    } else if card.root().parent().is_none() {
+                        self.finalize_active_trace_group();
+                        card.root().set_visible(true);
+                        self.inner.messages_box.append(card.root());
+                        self.scroll_to_bottom_if_sticky();
+                    }
                 }
                 let should_resume_running = {
                     let mut st = self.inner.state.borrow_mut();
@@ -1552,8 +1726,11 @@ impl AgentPanel {
                 usage,
                 resolved_model,
             } => {
+                self.seal_open_thought_segment();
+                self.finalize_active_trace_group();
                 let (effective_model, effective_usage, target_card, turn_keys) = {
                     let mut st = self.inner.state.borrow_mut();
+                    st.active_text_seg = None;
                     if let Some(ref m) = resolved_model {
                         st.session_model = Some(m.clone());
                     }
@@ -1564,22 +1741,25 @@ impl AgentPanel {
                         .get(&turn)
                         .and_then(|k| st.assistant_cards.get(k))
                         .cloned();
-                    let keys: Vec<(TurnId, ItemId)> = st
+                    let keys: Vec<SegmentKey> = st
                         .assistant_order
                         .iter()
                         .copied()
-                        .filter(|(t, _)| *t == turn)
+                        .filter(|k @ (t, _, _)| {
+                            *t == turn
+                                && st.assistant_cards.get(k).is_some_and(|c| {
+                                    !c.is_rich_rendered()
+                                        && c.current_render_generation() == 0
+                                        && !c.raw_text().trim().is_empty()
+                                })
+                        })
                         .collect();
                     st.active_turn = None;
                     st.phase = PanelSessionPhase::Ready;
                     (model, merged_usage, card, keys)
                 };
-                self.update_model_label(effective_model.as_ref());
-                let meta = format_turn_meta(
-                    effective_model.as_ref(),
-                    effective_usage.as_ref(),
-                    status,
-                );
+                let meta =
+                    format_turn_meta(effective_model.as_ref(), effective_usage.as_ref(), status);
                 if let Some(card) = target_card {
                     card.set_turn_meta(&meta);
                 } else if !meta.is_empty() && status != TurnStatus::Completed {
@@ -1601,8 +1781,11 @@ impl AgentPanel {
                 self.show_error_banner(&localize_runtime_error(&err));
             }
             AgentEvent::Exited(_) => {
-                let (unresolved, unrendered_keys): (Vec<ApprovalCard>, Vec<(TurnId, ItemId)>) = {
+                self.seal_open_thought_segment();
+                self.finalize_active_trace_group();
+                let (unresolved, unrendered_keys): (Vec<ApprovalCard>, Vec<SegmentKey>) = {
                     let mut st = self.inner.state.borrow_mut();
+                    st.active_text_seg = None;
                     st.active_client = None;
                     st.active_turn = None;
                     st.phase = PanelSessionPhase::Exited;
@@ -1617,9 +1800,11 @@ impl AgentPanel {
                         .iter()
                         .copied()
                         .filter(|k| {
-                            st.assistant_cards
-                                .get(k)
-                                .is_some_and(|c| !c.is_rich_rendered() && !c.raw_text().trim().is_empty())
+                            st.assistant_cards.get(k).is_some_and(|c| {
+                                !c.is_rich_rendered()
+                                    && c.current_render_generation() == 0
+                                    && !c.raw_text().trim().is_empty()
+                            })
                         })
                         .collect();
                     (pending_approvals, pending_render)
@@ -1636,7 +1821,52 @@ impl AgentPanel {
         }
     }
 
-    fn schedule_rich_render_for_key(&self, key: (TurnId, ItemId)) {
+    fn seal_open_text_segment(&self) {
+        let sealed_key = self.inner.state.borrow_mut().active_text_seg.take();
+        if let Some(key) = sealed_key {
+            let should_render = self
+                .inner
+                .state
+                .borrow()
+                .assistant_cards
+                .get(&key)
+                .is_some_and(|c| {
+                    !c.is_rich_rendered()
+                        && c.current_render_generation() == 0
+                        && !c.raw_text().trim().is_empty()
+                });
+            if should_render {
+                self.schedule_rich_render_for_key(key);
+            }
+        }
+    }
+
+    fn seal_open_thought_segment(&self) {
+        self.inner.state.borrow_mut().active_thought_seg = None;
+    }
+
+    fn finalize_active_trace_group(&self) {
+        let group = self.inner.state.borrow_mut().active_trace_group.take();
+        if let Some(group) = group {
+            group.finalize();
+        }
+    }
+
+    fn ensure_active_trace_group(&self) -> TraceGroup {
+        if let Some(existing) = self.inner.state.borrow().active_trace_group.clone() {
+            return existing;
+        }
+        let created = TraceGroup::new();
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.active_trace_group = Some(created.clone());
+            st.trace_groups.push(created.clone());
+        }
+        self.inner.messages_box.append(created.root());
+        created
+    }
+
+    fn schedule_rich_render_for_key(&self, key: SegmentKey) {
         let (card, ctx) = {
             let st = self.inner.state.borrow();
             let Some(card) = st.assistant_cards.get(&key).cloned() else {
@@ -1661,10 +1891,7 @@ impl AgentPanel {
                     self.inner.scroll.width().max(st.last_panel_width),
                 ),
                 dark: adw::StyleManager::default().is_dark(),
-                parent_window: st
-                    .parent_window
-                    .as_ref()
-                    .and_then(glib::WeakRef::upgrade),
+                parent_window: st.parent_window.as_ref().and_then(glib::WeakRef::upgrade),
             };
             (card, ctx)
         };
@@ -1799,6 +2026,9 @@ impl AgentPanel {
 
     fn append_user_card(&self, text: &str, context_badges: &[String]) {
         self.ensure_messages_started();
+        self.seal_open_text_segment();
+        self.seal_open_thought_segment();
+        self.finalize_active_trace_group();
         let card = UserMessageCard::new_with_context(text, context_badges);
         self.inner.state.borrow_mut().user_cards.push(card.clone());
         self.inner.messages_box.append(card.root());
@@ -1810,6 +2040,10 @@ impl AgentPanel {
         let (assistants, approvals) = {
             let mut st = self.inner.state.borrow_mut();
             st.has_messages = false;
+            st.active_text_seg = None;
+            st.active_thought_seg = None;
+            st.active_trace_group = None;
+            st.trace_groups.clear();
             st.user_cards.clear();
             st.assistant_order.clear();
             st.last_assistant_by_turn.clear();
@@ -1817,6 +2051,7 @@ impl AgentPanel {
             st.thought_order.clear();
             st.tool_cards.clear();
             st.tool_order.clear();
+            st.tool_groups.clear();
             st.approval_order.clear();
             (
                 std::mem::take(&mut st.assistant_cards),
@@ -1854,44 +2089,86 @@ impl AgentPanel {
     }
 
     fn sync_phase_ui(&self) {
-        let phase = self.inner.state.borrow().phase;
-        let (label_key, badge_cls) = match phase {
-            PanelSessionPhase::Idle => (Key::AgentPanelStatusIdle, "hortus-agent-badge-muted"),
+        let (phase, model_opt) = {
+            let st = self.inner.state.borrow();
+            (
+                st.phase,
+                st.session_model
+                    .as_ref()
+                    .map(|m| m.0.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            )
+        };
+        let (label_key, dot_cls, show_hint) = match phase {
+            PanelSessionPhase::Idle => (Key::AgentPanelStatusIdle, "hortus-agent-dot-idle", false),
             PanelSessionPhase::Snapshotting => (
                 Key::AgentPanelStatusSnapshotting,
-                "hortus-agent-badge-warn",
+                "hortus-agent-dot-running",
+                true,
             ),
-            PanelSessionPhase::Connecting => {
-                (Key::AgentPanelStatusConnecting, "hortus-agent-badge-warn")
+            PanelSessionPhase::Connecting => (
+                Key::AgentPanelStatusConnecting,
+                "hortus-agent-dot-running",
+                true,
+            ),
+            PanelSessionPhase::Ready => {
+                (Key::AgentPanelStatusReady, "hortus-agent-dot-ready", false)
             }
-            PanelSessionPhase::Ready => (Key::AgentPanelStatusReady, "hortus-agent-badge-ok"),
-            PanelSessionPhase::Running => {
-                (Key::AgentPanelStatusRunning, "hortus-agent-badge-ok")
-            }
+            PanelSessionPhase::Running => (
+                Key::AgentPanelStatusRunning,
+                "hortus-agent-dot-running",
+                true,
+            ),
             PanelSessionPhase::AwaitingApproval => (
                 Key::AgentPanelStatusAwaitingApproval,
-                "hortus-agent-badge-warn",
+                "hortus-agent-dot-warn",
+                true,
             ),
-            PanelSessionPhase::Cancelling => {
-                (Key::AgentPanelStatusCancelling, "hortus-agent-badge-warn")
-            }
+            PanelSessionPhase::Cancelling => (
+                Key::AgentPanelStatusCancelling,
+                "hortus-agent-dot-warn",
+                true,
+            ),
             PanelSessionPhase::Exited => {
-                (Key::AgentPanelStatusExited, "hortus-agent-badge-muted")
+                (Key::AgentPanelStatusExited, "hortus-agent-dot-idle", false)
             }
-            PanelSessionPhase::Failed => (Key::AgentPanelStatusFailed, "hortus-agent-badge-err"),
+            PanelSessionPhase::Failed => {
+                (Key::AgentPanelStatusFailed, "hortus-agent-dot-err", true)
+            }
         };
-        self.inner.phase_badge.set_text(tr(label_key));
+        let phase_text = tr(label_key);
         for cls in [
-            "hortus-agent-badge-muted",
-            "hortus-agent-badge-ok",
-            "hortus-agent-badge-warn",
-            "hortus-agent-badge-err",
+            "hortus-agent-dot-idle",
+            "hortus-agent-dot-ready",
+            "hortus-agent-dot-running",
+            "hortus-agent-dot-warn",
+            "hortus-agent-dot-err",
         ] {
-            self.inner.phase_badge.remove_css_class(cls);
+            self.inner.status_dot.remove_css_class(cls);
         }
-        self.inner.phase_badge.add_css_class(badge_cls);
+        self.inner.status_dot.add_css_class(dot_cls);
 
-        let busy = phase.is_busy();
+        self.inner.phase_hint.set_text(phase_text);
+        self.inner.phase_hint.set_visible(show_hint);
+
+        let tooltip = match model_opt {
+            Some(model) => format!("{phase_text} · {model}"),
+            None => phase_text.to_string(),
+        };
+        self.inner.status_box.set_tooltip_text(Some(&tooltip));
+        self.sync_composer_input_state();
+    }
+
+    fn sync_composer_input_state(&self) {
+        let buf = self.inner.input_view.buffer();
+        let (start, end) = buf.bounds();
+        let text = buf.text(&start, &end, true);
+        let has_any_char = !text.is_empty();
+        let has_non_ws = !text.trim().is_empty();
+        let show_placeholder = !has_any_char && !self.inner.ime_preediting.get();
+        self.inner.placeholder_label.set_visible(show_placeholder);
+
+        let busy = self.inner.state.borrow().phase.is_busy();
         if busy {
             self.inner
                 .send_stop_btn
@@ -1904,7 +2181,8 @@ impl AgentPanel {
                 .remove_css_class("suggested-action");
             self.inner
                 .send_stop_btn
-                .add_css_class("destructive-action");
+                .remove_css_class("hortus-agent-send-idle");
+            self.inner.send_stop_btn.add_css_class("destructive-action");
         } else {
             self.inner.send_stop_btn.set_icon_name("go-up-symbolic");
             self.inner
@@ -1913,17 +2191,18 @@ impl AgentPanel {
             self.inner
                 .send_stop_btn
                 .remove_css_class("destructive-action");
-            self.inner.send_stop_btn.add_css_class("suggested-action");
-        }
-    }
-
-    fn update_model_label(&self, model: Option<&ModelId>) {
-        if let Some(m) = model
-            && !m.0.trim().is_empty()
-        {
-            self.inner.model_label.set_text(m.0.trim());
-            if let Some(bar) = self.inner.model_label.parent() {
-                bar.set_visible(true);
+            if has_non_ws {
+                self.inner
+                    .send_stop_btn
+                    .remove_css_class("hortus-agent-send-idle");
+                self.inner.send_stop_btn.add_css_class("suggested-action");
+            } else {
+                self.inner
+                    .send_stop_btn
+                    .remove_css_class("suggested-action");
+                self.inner
+                    .send_stop_btn
+                    .add_css_class("hortus-agent-send-idle");
             }
         }
     }
@@ -2051,7 +2330,43 @@ impl AgentPanel {
 
     #[cfg(test)]
     pub fn confirmed_model_text(&self) -> String {
-        self.inner.model_label.text().to_string()
+        self.inner
+            .state
+            .borrow()
+            .session_model
+            .as_ref()
+            .map(|m| m.0.trim().to_string())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn selected_profile_id(&self) -> Option<String> {
+        self.inner.state.borrow().selected_profile_id.clone()
+    }
+
+    #[cfg(test)]
+    pub fn set_hortus_cli_command_for_test(&self, cmd: String) {
+        self.inner.state.borrow_mut().hortus_cli_command_override = Some(cmd);
+    }
+
+    #[cfg(test)]
+    pub fn trace_groups(&self) -> Vec<TraceGroup> {
+        self.inner.state.borrow().trace_groups.clone()
+    }
+
+    #[cfg(test)]
+    pub fn messages_box(&self) -> &gtk4::Box {
+        &self.inner.messages_box
+    }
+
+    #[cfg(test)]
+    pub fn placeholder_visible(&self) -> bool {
+        self.inner.placeholder_label.is_visible()
+    }
+
+    #[cfg(test)]
+    pub fn phase_hint_visible(&self) -> bool {
+        self.inner.phase_hint.is_visible()
     }
 
     #[cfg(test)]
@@ -2157,16 +2472,18 @@ impl AgentPanel {
     }
 }
 
-fn install_ellipsized_dropdown_factory(dropdown: &gtk4::DropDown) {
+fn install_ellipsized_dropdown_factory(dropdown: &gtk4::DropDown, min_chars: i32, max_chars: i32) {
     let factory = gtk4::SignalListItemFactory::new();
-    factory.connect_setup(|_, obj| {
+    factory.connect_setup(move |_, obj| {
         let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
             return;
         };
         let label = gtk4::Label::new(None);
         label.set_xalign(0.0);
+        label.set_single_line_mode(true);
         label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        label.set_width_chars(4);
+        label.set_width_chars(min_chars);
+        label.set_max_width_chars(max_chars);
         item.set_child(Some(&label));
     });
     factory.connect_bind(|_, obj| {
@@ -2183,6 +2500,32 @@ fn install_ellipsized_dropdown_factory(dropdown: &gtk4::DropDown) {
         }
     });
     dropdown.set_factory(Some(&factory));
+
+    // 弹出列表项使用完整文字，避免被按钮侧的紧凑省略宽度截断。
+    let list_factory = gtk4::SignalListItemFactory::new();
+    list_factory.connect_setup(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let label = gtk4::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_single_line_mode(true);
+        item.set_child(Some(&label));
+    });
+    list_factory.connect_bind(|_, obj| {
+        let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let text = item
+            .item()
+            .and_downcast::<gtk4::StringObject>()
+            .map(|s| s.string().to_string())
+            .unwrap_or_default();
+        if let Some(label) = item.child().and_downcast::<gtk4::Label>() {
+            label.set_text(&text);
+        }
+    });
+    dropdown.set_list_factory(Some(&list_factory));
 }
 
 fn build_empty_state_page(
