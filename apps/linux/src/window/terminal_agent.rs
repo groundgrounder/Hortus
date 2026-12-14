@@ -25,6 +25,33 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
+fn resolve_profile_from_snapshot<'a>(
+    snap: &'a ConfigSnapshot,
+    target: &AgentLaunchTarget,
+) -> Option<&'a hortus_config::AgentProfile> {
+    match target {
+        AgentLaunchTarget::DefaultProfile => {
+            if let Some(def_id) = snap
+                .agent_default_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                snap.agent_profiles_full
+                    .iter()
+                    .find(|p| p.id == def_id)
+                    .or_else(|| snap.agent_profiles_full.first())
+            } else {
+                snap.agent_profiles_full.first()
+            }
+        }
+        AgentLaunchTarget::Profile { id, .. } => {
+            snap.agent_profiles_full.iter().find(|p| p.id == *id)
+        }
+        AgentLaunchTarget::CustomCommand(_) => None,
+    }
+}
+
 impl WindowInner {
     pub fn init_terminal_and_changes_panels(self: &Rc<Self>) {
         let weak_create = Rc::downgrade(self);
@@ -164,7 +191,7 @@ impl WindowInner {
             }),
             on_open_terminal_fallback: Rc::new(move || {
                 if let Some(win) = weak_ag_term.upgrade() {
-                    win.send_command(WindowCommand::LaunchAgent);
+                    win.open_agent_terminal_fallback();
                 }
             }),
             on_changes_dirty: Rc::new(move || {
@@ -282,13 +309,101 @@ impl WindowInner {
     }
 
     pub fn launch_agent_action(self: &Rc<Self>) {
-        let region = self.tool_dock.preferred_terminal_region();
+        let region = self.preferred_region_for_agent_target(&AgentLaunchTarget::DefaultProfile);
         self.launch_agent_in_region(region);
     }
 
     pub fn launch_agent_profile_action(self: &Rc<Self>, profile_id: &str) {
-        let region = self.tool_dock.preferred_terminal_region();
+        let target = AgentLaunchTarget::Profile {
+            id: profile_id.to_string(),
+            name: String::new(),
+        };
+        let region = self.preferred_region_for_agent_target(&target);
         self.launch_agent_profile_in_region(region, profile_id);
+    }
+
+    fn preferred_region_for_agent_target(&self, target: &AgentLaunchTarget) -> PanelRegion {
+        let is_structured = self
+            .state
+            .borrow()
+            .services
+            .as_ref()
+            .map(|s| s.config.snapshot())
+            .is_some_and(|snap| {
+                resolve_profile_from_snapshot(&snap, target)
+                    .is_some_and(crate::agent::protocol_bridge::is_structured_profile)
+            });
+        if is_structured {
+            self.tool_dock
+                .static_tool_region(StaticToolKind::Agent)
+                .unwrap_or_else(|| StaticToolKind::Agent.default_region())
+        } else {
+            self.tool_dock.preferred_terminal_region()
+        }
+    }
+
+    /// Agent 面板「在终端打开」兜底入口：优先启动旧式非结构化终端配置档，
+    /// 否则直接打开干净交互式终端并展开区域，避免回环或误弹 `{guide}` 告警。
+    pub fn open_agent_terminal_fallback(self: &Rc<Self>) {
+        let services = self.state.borrow().services.clone();
+        let Some(services) = services else {
+            self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastCoreNotReady));
+            return;
+        };
+        let snap = services.config.snapshot();
+        let region = self.tool_dock.preferred_terminal_region();
+        let is_legacy_terminal_profile = |p: &hortus_config::AgentProfile| {
+            !crate::agent::protocol_bridge::is_structured_profile(p)
+                && !p.command.trim().is_empty()
+                && p.args.iter().any(|arg| arg.contains("{guide}"))
+        };
+
+        if let Some(default_prof) =
+            resolve_profile_from_snapshot(&snap, &AgentLaunchTarget::DefaultProfile)
+            && is_legacy_terminal_profile(default_prof)
+        {
+            self.launch_terminal_agent_with_gate(
+                services,
+                region,
+                AgentLaunchTarget::Profile {
+                    id: default_prof.id.clone(),
+                    name: default_prof.name.clone(),
+                },
+            );
+            return;
+        }
+        if let Some(legacy_prof) = snap
+            .agent_profiles_full
+            .iter()
+            .find(|p| is_legacy_terminal_profile(p))
+        {
+            self.launch_terminal_agent_with_gate(
+                services,
+                region,
+                AgentLaunchTarget::Profile {
+                    id: legacy_prof.id.clone(),
+                    name: legacy_prof.name.clone(),
+                },
+            );
+            return;
+        }
+        if snap.agent_profiles_full.is_empty()
+            && snap
+                .agent_command
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty())
+            && snap.agent_args.iter().any(|arg| arg.contains("{guide}"))
+        {
+            self.launch_terminal_agent_with_gate(
+                services,
+                region,
+                AgentLaunchTarget::DefaultProfile,
+            );
+            return;
+        }
+
+        self.terminal_host.open_shell_in_region(region);
+        self.set_region_revealed(region, true);
     }
 
     pub fn launch_agent_in_region(self: &Rc<Self>, target_region: PanelRegion) {
@@ -406,14 +521,39 @@ impl WindowInner {
         target_region: PanelRegion,
         target: AgentLaunchTarget,
     ) {
-        let (services, login_path) = {
-            let st = self.state.borrow();
-            (st.services.clone(), st.login_path.clone())
-        };
+        let services = self.state.borrow().services.clone();
         let Some(services) = services else {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastCoreNotReady));
             return;
         };
+        let snap = services.config.snapshot();
+        if let Some(profile) = resolve_profile_from_snapshot(&snap, &target)
+            && crate::agent::protocol_bridge::is_structured_profile(profile)
+        {
+            if !self.is_standalone() {
+                self.tool_dock
+                    .open_or_move_static_tool(StaticToolKind::Agent, target_region, true);
+                if !self.agent_panel.select_profile_by_id(&profile.id) {
+                    self.agent_panel.set_profiles(
+                        snap.agent_profiles_full.clone(),
+                        snap.agent_default_profile.clone(),
+                    );
+                    let _ = self.agent_panel.select_profile_by_id(&profile.id);
+                }
+                self.agent_panel.focus_input();
+            }
+            return;
+        }
+        self.launch_terminal_agent_with_gate(services, target_region, target);
+    }
+
+    fn launch_terminal_agent_with_gate(
+        self: &Rc<Self>,
+        services: Arc<crate::services::AppServices>,
+        target_region: PanelRegion,
+        target: AgentLaunchTarget,
+    ) {
+        let login_path = self.state.borrow().login_path.clone();
         let weak_toast = Rc::downgrade(self);
         let weak_settings = Rc::downgrade(self);
         let weak_changed = Rc::downgrade(self);

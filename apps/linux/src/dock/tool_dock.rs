@@ -322,9 +322,9 @@ impl ToolDock {
         new_shell_btn.add_css_class("flat");
         new_shell_btn.add_css_class("caption");
         let new_agent_btn = gtk4::Button::builder()
-            .label(tr(Key::MenuLaunchAgent))
-            .action_name("win.dock-launch-agent")
-            .action_target(&region.id().to_variant())
+            .label(tr(Key::MenuOpenAgentPanel))
+            .action_name("win.dock-add-tool")
+            .action_target(&format!("{}:{}", region.id(), StaticToolKind::Agent.id()).to_variant())
             .build();
         new_agent_btn.add_css_class("flat");
         new_agent_btn.add_css_class("caption");
