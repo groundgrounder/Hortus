@@ -1175,20 +1175,21 @@ button.hortus-agent-trace-group-toggle:hover {
 }
 
 .hortus-agent-composer {
-    padding: 4px 8px 8px 8px;
+    padding: 4px 6px 8px 6px;
 }
 
 .hortus-agent-composer-card {
     border-radius: 12px;
-    border: 1px solid alpha(currentColor, 0.12);
-    background-color: alpha(currentColor, 0.035);
-    padding: 6px 8px 6px 8px;
+    border: 1px solid alpha(currentColor, 0.08);
+    background-color: alpha(currentColor, 0.05);
+    padding: 6px 6px 6px 6px;
     transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .hortus-agent-composer-card:focus-within {
-    border-color: alpha(@accent_color, 0.55);
-    background-color: alpha(currentColor, 0.045);
+    border-color: alpha(@accent_color, 0.45);
+    box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.22);
+    background-color: alpha(currentColor, 0.05);
 }
 
 .hortus-agent-context-chips-flow {
@@ -1224,6 +1225,27 @@ button.hortus-agent-trace-group-toggle:hover {
     padding: 2px 2px;
 }
 
+/* 跨主题兜底：用户级样式表可能把 textview.inline 之外的视图重新涂底，
+   这里以高特指声明保持透明（选中高亮由 textview > text:selected 独立负责）。 */
+textview.inline,
+textview.inline:disabled,
+textview.inline:backdrop,
+textview.inline > text,
+textview.inline > text:disabled,
+textview.inline > text:backdrop {
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    border: none;
+}
+
+.hortus-agent-input-scroll,
+.hortus-agent-input-scroll > viewport {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+
 .hortus-agent-input-placeholder {
     color: alpha(@window_fg_color, 0.44);
     padding: 2px 3px;
@@ -1256,7 +1278,7 @@ button.hortus-agent-context-add-btn:hover {
 dropdown.hortus-agent-perm-combo > button {
     min-height: 24px;
     min-width: 0px;
-    padding: 1px 6px;
+    padding: 1px 4px;
     border-radius: 6px;
     border: none;
     background-color: transparent;
@@ -1459,7 +1481,7 @@ menubutton.hortus-format-more-btn {
     }
 
     .hortus-agent-composer-card {
-        border: 1px solid alpha(currentColor, 0.34);
+        border: 1px solid alpha(currentColor, 0.16);
     }
 
     .hortus-agent-trace-body {

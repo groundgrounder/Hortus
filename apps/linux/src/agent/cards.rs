@@ -134,6 +134,9 @@ impl AssistantMessageCard {
         text_view.set_wrap_mode(gtk4::WrapMode::WordChar);
         text_view.set_hexpand(true);
         text_view.add_css_class("hortus-agent-assistant-text");
+        // 用户级 `.view` 底色优先级高于应用 CSS，统一退掉 `.view` 并改用 `.inline` 透明文本类。
+        text_view.remove_css_class("view");
+        text_view.add_css_class("inline");
         let buffer = text_view.buffer();
         body_container.append(&text_view);
 
@@ -368,6 +371,8 @@ impl ThoughtCard {
         text_view.set_wrap_mode(gtk4::WrapMode::WordChar);
         text_view.set_hexpand(true);
         text_view.add_css_class("hortus-agent-thought-text");
+        text_view.remove_css_class("view");
+        text_view.add_css_class("inline");
         let buffer = text_view.buffer();
 
         let thought_scroll = gtk4::ScrolledWindow::builder()
@@ -469,6 +474,8 @@ impl ToolCard {
         text_view.set_wrap_mode(gtk4::WrapMode::WordChar);
         text_view.set_hexpand(true);
         text_view.add_css_class("hortus-agent-tool-output");
+        text_view.remove_css_class("view");
+        text_view.add_css_class("inline");
         let buffer = text_view.buffer();
         // 大体积工具返回限高滚动，保持在细左引导线内不撑爆对话流高度。
         let output_scroll = gtk4::ScrolledWindow::builder()

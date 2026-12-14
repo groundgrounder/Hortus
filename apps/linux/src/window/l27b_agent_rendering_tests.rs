@@ -7,6 +7,7 @@
 //! A4 插入光标处三路径与单步原生撤销、A5 富渲染卡片与芯片切库/关窗零泄露、
 //! A6 公开演示库浅/深视觉截图自证）。
 
+use crate::agent::cards::{AssistantMessageCard, ThoughtCard, ToolCard};
 use crate::agent::context_chips::ContextChip;
 use crate::agent::protocol_bridge::RuntimeFactory;
 use crate::agent::session_controller::{PanelSessionPhase, live_agent_session_threads};
@@ -22,8 +23,8 @@ use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{
-    AgentRuntime, ApprovalDisposition, ExitOutcome, PermissionMode, RuntimeResult, SessionConfig,
-    Timeouts, Transport, TransportEvent,
+    AgentRuntime, ApprovalDisposition, ExitOutcome, ItemId, PermissionMode, RuntimeResult,
+    SessionConfig, Timeouts, ToolUpdate, Transport, TransportEvent, TurnId,
 };
 use hortus_config::{AgentProfile, AgentProxyConfig, EditableConfigInput};
 use hortus_ffi::WorkspaceCore;
@@ -31,6 +32,7 @@ use libadwaita as adw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -2028,4 +2030,475 @@ fn l27b_a6_capture_public_demo_screenshots_light_and_dark() {
             });
         },
     );
+}
+
+fn collect_text_views(widget: &gtk4::Widget, out: &mut Vec<gtk4::TextView>) {
+    if let Some(view) = widget.downcast_ref::<gtk4::TextView>() {
+        out.push(view.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        collect_text_views(&c, out);
+        child = c.next_sibling();
+    }
+}
+
+fn assert_transparent_inline(view: &gtk4::TextView, label: &str) {
+    assert!(
+        view.has_css_class("inline"),
+        "{label} must carry the libadwaita `.inline` transparent class"
+    );
+    assert!(
+        !view.has_css_class("view"),
+        "{label} must drop GtkTextView's default `.view` class so user-level themes cannot paint it"
+    );
+}
+
+fn selected_text_present(buffer: &gtk4::TextBuffer) -> bool {
+    buffer.selection_bounds().is_some()
+}
+
+#[test]
+fn l27b_v3_a1_all_transparent_textviews_inline_and_interaction_intact() {
+    run_on_gtk_test_thread(
+        "l27b_v3_a1_all_transparent_textviews_inline_and_interaction_intact",
+        || {
+            run_app("org.hortus.test.L27bV3A1", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Alpha.md"), "# Alpha\n\nBody text.\n").unwrap();
+                std::fs::write(vault.join("Target.md"), "# Target\n").unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![demo_acp_profile("acp-v3", "Demo Agent")],
+                    "acp-v3",
+                    (1240, 800),
+                );
+                open_and_wait_note(&win, "Alpha.md");
+                pump_ms(120);
+
+                let panel = &win.inner.agent_panel;
+
+                // 1. 底部输入框：透明类 + 原生编辑/选中未退化。
+                assert_transparent_inline(panel.input_view(), "composer input_view");
+                assert!(
+                    panel.input_view().is_editable(),
+                    "composer input must stay editable"
+                );
+                {
+                    let buf = panel.input_view().buffer();
+                    buf.set_text("");
+                    buf.insert_at_cursor("hello");
+                    buf.insert_at_cursor(" world");
+                    let text = buf
+                        .text(&buf.start_iter(), &buf.end_iter(), false)
+                        .to_string();
+                    assert_eq!(text, "hello world", "native input editing must still work");
+                    let start = buf.iter_at_offset(0);
+                    let end = buf.iter_at_offset(5);
+                    buf.select_range(&start, &end);
+                    assert!(
+                        selected_text_present(&buf),
+                        "input selection must remain available"
+                    );
+                    let cursor = buf.iter_at_offset(0);
+                    buf.place_cursor(&cursor);
+                }
+
+                // 2. 流式 AssistantMessageCard 轻量 TextView。
+                let streaming = AssistantMessageCard::new(Rc::new(|| {}), Rc::new(|_| {}));
+                streaming.append_delta("Streaming native text.");
+                let streaming_root: gtk4::Widget = streaming.root().clone().upcast();
+                let mut views = Vec::new();
+                collect_text_views(&streaming_root, &mut views);
+                assert_eq!(
+                    views.len(),
+                    1,
+                    "streaming assistant card should expose exactly one prose view"
+                );
+                assert_transparent_inline(&views[0], "streaming AssistantMessageCard");
+
+                // 3. ThoughtCard 折叠过程 TextView。
+                let thought = ThoughtCard::new();
+                thought.append_delta("Checking note references.");
+                // GtkExpander 仅在展开态把正文挂入控件树，展开后再断言透明度类。
+                thought.set_expanded(true);
+                let thought_root: gtk4::Widget = thought.root().clone().upcast();
+                let mut views = Vec::new();
+                collect_text_views(&thought_root, &mut views);
+                assert_eq!(views.len(), 1, "thought card should expose one prose view");
+                assert_transparent_inline(&views[0], "ThoughtCard");
+
+                // 4. ToolCard 工具输出 TextView。
+                let tool = ToolCard::new(&ToolUpdate {
+                    turn: TurnId(1),
+                    item: ItemId(1),
+                    kind: Some("read".into()),
+                    title: Some("Read Alpha.md".into()),
+                    status: Some("completed".into()),
+                    structured_content: Vec::new(),
+                });
+                tool.set_expanded(true);
+                let tool_root: gtk4::Widget = tool.root().clone().upcast();
+                let mut views = Vec::new();
+                collect_text_views(&tool_root, &mut views);
+                assert_eq!(views.len(), 1, "tool card should expose one output view");
+                assert_transparent_inline(&views[0], "ToolCard");
+
+                // 5. Agent 富回复：InlineMarkdownSurface 内嵌 hortus-embedded-reading-view 全部透明。
+                let (transport, peer) = make_acp_mock("sess-v3-a1", "demo-model-v3");
+                panel.set_runtime_factory(MockRuntimeFactory::new([transport]));
+                assert!(panel.submit_prompt_text("Render rich sample".into()));
+                let _ = peer.expect_call("initialize");
+                let _ = peer.expect_call("session/new");
+                let prompt = peer.expect_call("session/prompt");
+                peer.text(rich_sample_markdown());
+                peer.finish(&prompt, "demo-model-v3", 120, 60);
+                assert!(pump_until(5000, || {
+                    panel
+                        .assistant_cards()
+                        .first()
+                        .is_some_and(|c| c.is_rich_rendered())
+                }));
+                let card = panel.assistant_cards()[0].clone();
+                let surface = card.rendered_surface().expect("mounted inline surface");
+                let embedded: Vec<_> = surface
+                    .text_views()
+                    .into_iter()
+                    .filter(|(view, _)| view.has_css_class("hortus-embedded-reading-view"))
+                    .collect();
+                assert!(
+                    !embedded.is_empty(),
+                    "rich assistant reply must expose embedded reading prose views"
+                );
+                for (view, _) in &embedded {
+                    assert_transparent_inline(view, "InlineMarkdownSurface embedded prose");
+                }
+                {
+                    let buf = &embedded[0].1;
+                    let start = buf.iter_at_offset(0);
+                    let end = buf.iter_at_offset(5);
+                    buf.select_range(&start, &end);
+                    assert!(
+                        selected_text_present(buf),
+                        "rich reply prose selection must remain available"
+                    );
+                    let cursor = buf.iter_at_offset(0);
+                    buf.place_cursor(&cursor);
+                }
+
+                // 6. 普通全页阅读视图保持 GtkTextView 默认 `.view`，未被本次收口误伤。
+                let plain_views = {
+                    let st = win.inner.state.borrow();
+                    st.tabs
+                        .get("Alpha.md")
+                        .and_then(|tab| tab.reading.as_ref())
+                        .map(|reading| reading.text_views())
+                        .expect("Alpha.md reading surface")
+                };
+                assert!(
+                    plain_views.iter().any(|(view, _)| {
+                        view.has_css_class("hortus-reading-view")
+                            && view.has_css_class("view")
+                            && !view.has_css_class("inline")
+                    }),
+                    "full-page reading views must keep the default `.view` class"
+                );
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[test]
+fn l27b_v3_a2_permission_combo_right_group_adjacent_and_narrow_safe() {
+    run_on_gtk_test_thread(
+        "l27b_v3_a2_permission_combo_right_group_adjacent_and_narrow_safe",
+        || {
+            run_app("org.hortus.test.L27bV3A2", |app| {
+                apply_color_scheme(ColorSchemeChoice::Light);
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Alpha.md"), "# Alpha\n\nBody.\n").unwrap();
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &tmp.path().join("cfg"),
+                    &tmp.path().join("data"),
+                    &vault,
+                    vec![demo_acp_profile("acp-v3-a2", "Demo Agent")],
+                    "acp-v3-a2",
+                    (1240, 800),
+                );
+                open_and_wait_note(&win, "Alpha.md");
+                win.inner.tool_dock.move_tab(
+                    crate::dock::DockTabId::Static(StaticToolKind::Changes),
+                    PanelRegion::Bottom,
+                );
+                win.inner
+                    .tool_dock
+                    .activate_static_tool(StaticToolKind::Agent);
+                pump_ms(160);
+
+                let panel = &win.inner.agent_panel;
+                let perm = panel.perm_combo().clone();
+                let send = panel.send_stop_button().clone();
+                let add_selection = panel.add_selection_button().clone();
+
+                // 权限下拉与发送按钮收口在同一右侧动作组，且顺序为 [Ask ▾][发送]。
+                let group = perm
+                    .parent()
+                    .and_downcast::<gtk4::Box>()
+                    .expect("permission dropdown should live inside a horizontal action box");
+                assert!(
+                    group.has_css_class("hortus-agent-composer-right-actions"),
+                    "permission dropdown must be in the right action group"
+                );
+                assert!(
+                    send.parent()
+                        .is_some_and(|p| p.has_css_class("hortus-agent-composer-right-actions")),
+                    "send button must share the right action group"
+                );
+                assert!(
+                    group
+                        .first_child()
+                        .and_downcast::<gtk4::DropDown>()
+                        .is_some(),
+                    "permission dropdown must be the first child of the right action group"
+                );
+                let left_flow = add_selection
+                    .ancestor(gtk4::FlowBox::static_type())
+                    .and_downcast::<gtk4::FlowBox>()
+                    .expect("context add buttons must stay in the left FlowBox");
+                assert!(
+                    !left_flow.has_css_class("hortus-agent-composer-right-actions"),
+                    "left context tools must not join the right action group"
+                );
+
+                let root: gtk4::Widget = panel.root().clone().upcast();
+                assert!(root.width() > 0, "agent panel must be allocated");
+                let perm_rect = perm
+                    .compute_bounds(&root)
+                    .expect("permission dropdown bounds");
+                let send_rect = send
+                    .compute_bounds(&root)
+                    .expect("send button allocated bounds");
+                let add_rect = add_selection
+                    .compute_bounds(&root)
+                    .expect("add selection bounds");
+                assert!(
+                    perm_rect.x() > add_rect.x() + add_rect.width(),
+                    "permission dropdown must sit right of the add-selection button: perm={perm_rect:?} add={add_rect:?}"
+                );
+                assert!(
+                    perm_rect.x() > root.width() as f32 * 0.55,
+                    "permission dropdown must occupy the right side (x={}, width={})",
+                    perm_rect.x(),
+                    root.width()
+                );
+                let gap = send_rect.x() - (perm_rect.x() + perm_rect.width());
+                assert!(
+                    (0.0..=12.0).contains(&gap),
+                    "permission dropdown must sit directly left of send button (gap={gap})"
+                );
+                assert!(
+                    send_rect.x() + send_rect.width() <= root.width() as f32 + 1.0,
+                    "send button must stay inside the composer"
+                );
+                assert!(
+                    perm_rect.y() < send_rect.y() + send_rect.height()
+                        && send_rect.y() < perm_rect.y() + perm_rect.height(),
+                    "permission dropdown and send button must share one action row"
+                );
+
+                // 18px 正文字号下最小自然宽度仍 <= 180px。
+                let mut cfg = win
+                    .inner
+                    .state
+                    .borrow()
+                    .services
+                    .as_ref()
+                    .unwrap()
+                    .config
+                    .snapshot();
+                cfg.font_size = 18.0;
+                win.inner.apply_config_update(&cfg);
+                pump_ms(180);
+                let (min_w, _, _, _) = panel.root().measure(gtk4::Orientation::Horizontal, -1);
+                assert!(
+                    min_w <= MIN_SIDEBAR_WIDTH as i32,
+                    "AgentPanel min natural width with 18px font must stay <= 180px (got {min_w})"
+                );
+
+                // 右侧栏缩到 180px 后，右侧动作组仍不溢出且保持相邻。
+                for target_w in [320.0, 240.0, MIN_SIDEBAR_WIDTH] {
+                    win.inner.apply_sidebar_widths(240.0, target_w);
+                    pump_ms(150);
+                }
+                let actual_right_w = win.inner.current_sidebar_width(PanelRegion::Right);
+                assert!(
+                    actual_right_w <= MIN_SIDEBAR_WIDTH + 6.0,
+                    "AgentPanel must shrink to 180px with the right action group (got {actual_right_w})"
+                );
+                pump_ms(120);
+                let perm_rect = perm
+                    .compute_bounds(&root)
+                    .expect("narrow permission bounds");
+                let send_rect = send.compute_bounds(&root).expect("narrow send bounds");
+                let gap = send_rect.x() - (perm_rect.x() + perm_rect.width());
+                assert!(
+                    (0.0..=12.0).contains(&gap),
+                    "narrow layout must keep permission dropdown adjacent to send (gap={gap})"
+                );
+                assert!(
+                    send_rect.x() + send_rect.width() <= root.width() as f32 + 1.0,
+                    "narrow layout must not overflow the composer (send_right={}, width={})",
+                    send_rect.x() + send_rect.width(),
+                    root.width()
+                );
+
+                close_window_and_verify_zero_leaks(win);
+            });
+        },
+    );
+}
+
+#[cfg(feature = "automation")]
+#[test]
+fn l27b_v3_a3_capture_light_dark_evidence() {
+    run_on_gtk_test_thread("l27b_v3_a3_capture_light_dark_evidence", || {
+        run_app("org.hortus.test.L27bV3A3", |app| {
+            apply_color_scheme(ColorSchemeChoice::Light);
+            let tmp = tempfile::tempdir().unwrap();
+            let vault = tmp.path().join("demo-notes");
+            std::fs::create_dir_all(&vault).unwrap();
+            std::fs::write(
+                vault.join("Overview.md"),
+                concat!(
+                    "# Hortus Native Workspace\n\n",
+                    "Hortus keeps local Markdown notes fast and self-contained with native rendering.\n\n",
+                    "## Highlights\n\n",
+                    "- Native reading and editing without WebView\n",
+                    "- Inline math $f(x) = \\sum_{k=0}^{n} a_k x^k$ and local Mermaid graphs\n",
+                    "- Cross-links such as [[DesignNotes]] and #architecture\n\n",
+                    "```rust\n",
+                    "pub fn clamp_sidebar(width: f64) -> f64 {\n",
+                    "    width.clamp(180.0, 480.0)\n",
+                    "}\n",
+                    "```\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                vault.join("DesignNotes.md"),
+                "# Design Notes\n\nNative GTK4 + libadwaita components for #architecture.\n",
+            )
+            .unwrap();
+
+            let out_dir = std::env::var("HORTUS_L27B_V3_EVIDENCE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| tmp.path().join("screenshots"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let (_core, win) = open_window_with_vault(
+                app,
+                &tmp.path().join("cfg"),
+                &tmp.path().join("data"),
+                &vault,
+                vec![demo_acp_profile("acp-v3-a3", "Demo Agent")],
+                "acp-v3-a3",
+                (1400, 1020),
+            );
+            win.inner.apply_sidebar_widths(220.0, 420.0);
+            open_and_wait_note(&win, "Overview.md");
+            pump_ms(150);
+
+            let (transport, peer) = make_acp_mock("sess-v3-a3", "demo-model-v3");
+            win.inner
+                .agent_panel
+                .set_runtime_factory(MockRuntimeFactory::new([transport]));
+            win.inner.agent_panel.add_note_button().emit_clicked();
+            assert!(
+                win.inner
+                    .agent_panel
+                    .submit_prompt_text("Summarize this note with a diagram and table.".into())
+            );
+            let _ = peer.expect_call("initialize");
+            let _ = peer.expect_call("session/new");
+            let prompt = peer.expect_call("session/prompt");
+            peer.text(rich_sample_markdown());
+            peer.finish(&prompt, "demo-model-v3", 300, 150);
+            assert!(pump_until(5000, || {
+                win.inner
+                    .agent_panel
+                    .assistant_cards()
+                    .first()
+                    .is_some_and(|c| c.is_rich_rendered())
+            }));
+            win.inner
+                .agent_panel
+                .input_view()
+                .buffer()
+                .set_text("Summarize the open note into three action items for tomorrow's review.");
+            pump_ms(260);
+
+            // 01: 浅色主题下回复正文与底部输入框零嵌套黑框。
+            let p1 = out_dir.join("01-agent-panel-light.png");
+            let (w1, h1, rgba1) =
+                crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p1))
+                    .expect("capture 01-agent-panel-light.png");
+            let (luma1, var1) = mean_luminance_and_variance(&rgba1);
+            assert!(w1 >= 1000 && h1 >= 700, "unexpected size {w1}x{h1}");
+            assert!(
+                var1 > 80.0,
+                "light agent screenshot appears blank (var={var1})"
+            );
+
+            // 02: 深色主题下回复正文与底部输入框零嵌套黑框。
+            let card = win.inner.agent_panel.assistant_cards()[0].clone();
+            let gen_dark = card.current_render_generation();
+            apply_color_scheme(ColorSchemeChoice::Dark);
+            assert!(pump_until(4000, || {
+                card.current_render_generation() > gen_dark && card.is_rich_rendered()
+            }));
+            pump_ms(260);
+            let p2 = out_dir.join("02-agent-panel-dark.png");
+            let (w2, h2, rgba2) =
+                crate::automation::driver::capture_widget_rgba(&win.inner.window, Some(&p2))
+                    .expect("capture 02-agent-panel-dark.png");
+            let (luma2, var2) = mean_luminance_and_variance(&rgba2);
+            assert!(w2 >= 1000 && h2 >= 700, "unexpected size {w2}x{h2}");
+            assert!(
+                var2 > 40.0,
+                "dark agent screenshot appears blank (var={var2})"
+            );
+            assert!(
+                luma1 - luma2 > 60.0,
+                "expected light luma ({luma1:.1}) significantly brighter than dark ({luma2:.1})"
+            );
+
+            for p in [&p1, &p2] {
+                let meta = std::fs::metadata(p).expect("screenshot exists");
+                assert!(
+                    meta.len() > 10_000,
+                    "screenshot {} too small ({} bytes)",
+                    p.display(),
+                    meta.len()
+                );
+            }
+
+            apply_color_scheme(ColorSchemeChoice::Light);
+            pump_ms(120);
+            close_window_and_verify_zero_leaks(win);
+        });
+    });
 }

@@ -419,6 +419,10 @@ impl AgentPanel {
         input_view.set_wrap_mode(gtk4::WrapMode::WordChar);
         input_view.set_accepts_tab(false);
         input_view.add_css_class("hortus-agent-input-view");
+        // 用户级 gtk.css（优先级 800）的 `.view` 底色会压过应用 CSS；改用 libadwaita 内置的
+        // `.inline` 透明文本类，避免输入区出现实心深色底框。
+        input_view.remove_css_class("view");
+        input_view.add_css_class("inline");
         let input_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -427,6 +431,7 @@ impl AgentPanel {
             .propagate_natural_height(true)
             .child(&input_view)
             .build();
+        input_scroll.add_css_class("hortus-agent-input-scroll");
 
         let placeholder_label = gtk4::Label::new(Some(tr(Key::AgentPanelInputPlaceholder)));
         placeholder_label.add_css_class("hortus-agent-input-placeholder");
@@ -452,7 +457,7 @@ impl AgentPanel {
         left_tools.set_activate_on_single_click(false);
         left_tools.set_homogeneous(false);
         left_tools.set_min_children_per_line(1);
-        left_tools.set_max_children_per_line(3);
+        left_tools.set_max_children_per_line(2);
         left_tools.set_column_spacing(2);
         left_tools.set_row_spacing(2);
         left_tools.set_halign(gtk4::Align::Start);
@@ -482,33 +487,42 @@ impl AgentPanel {
         ]);
         perm_combo.set_selected(0);
         perm_combo.set_hexpand(false);
-        perm_combo.set_halign(gtk4::Align::Start);
+        perm_combo.set_halign(gtk4::Align::End);
         perm_combo.set_valign(gtk4::Align::Center);
         perm_combo.set_tooltip_text(Some(tr(Key::AgentPanelPermTooltip)));
         perm_combo.add_css_class("flat");
         perm_combo.add_css_class("hortus-agent-perm-combo");
-        install_ellipsized_dropdown_factory(&perm_combo, 2, 10);
+        install_ellipsized_dropdown_factory(&perm_combo, 1, 10);
 
         left_tools.append(&add_note_btn);
         left_tools.append(&add_selection_btn);
-        left_tools.append(&perm_combo);
-        for idx in 0..3 {
+        for idx in 0..2 {
             if let Some(child) = left_tools.child_at_index(idx) {
                 child.set_focusable(false);
                 child.set_halign(gtk4::Align::Start);
             }
         }
 
+        // 左侧仅保留上下文附加按钮，权限选择与发送收口到右下角动作组。
+        let right_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        right_actions.add_css_class("hortus-agent-composer-right-actions");
+        right_actions.set_halign(gtk4::Align::End);
+        right_actions.set_valign(gtk4::Align::End);
+        right_actions.set_hexpand(false);
+
         let send_stop_btn = gtk4::Button::builder()
             .icon_name("go-up-symbolic")
             .tooltip_text(tr(Key::AgentPanelSendTooltip))
-            .valign(gtk4::Align::End)
+            .valign(gtk4::Align::Center)
             .build();
         send_stop_btn.add_css_class("hortus-agent-send-btn");
         send_stop_btn.add_css_class("hortus-agent-send-idle");
 
+        right_actions.append(&perm_combo);
+        right_actions.append(&send_stop_btn);
+
         controls_row.append(&left_tools);
-        controls_row.append(&send_stop_btn);
+        controls_row.append(&right_actions);
 
         composer_card.append(&context_chips_flow);
         composer_card.append(&input_overlay);
@@ -2469,6 +2483,11 @@ impl AgentPanel {
     #[cfg(test)]
     pub fn input_view(&self) -> &gtk4::TextView {
         &self.inner.input_view
+    }
+
+    #[cfg(test)]
+    pub fn perm_combo(&self) -> &gtk4::DropDown {
+        &self.inner.perm_combo
     }
 }
 

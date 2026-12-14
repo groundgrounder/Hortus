@@ -2725,6 +2725,12 @@ fn install_text_segment(
     } else {
         "hortus-reading-view"
     });
+    if embedded {
+        // Agent 富回复与嵌入阅读块：退掉 `.view`，交给 `.inline` 透明文本类，
+        // 避免用户级 libadwaita 样式表把正文涂成实心底色；普通全页阅读视图保持原样。
+        text_view.remove_css_class("view");
+        text_view.add_css_class("inline");
+    }
 
     // 按 0.5px 精度在当前分段 tag_table 内缓存去重 rise 标签，避免每个行内公式新建匿名 TextTag。
     let mut rise_tags: HashMap<i32, gtk4::TextTag> = HashMap::new();
