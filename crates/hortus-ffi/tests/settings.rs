@@ -259,6 +259,18 @@ profile = 'example'
     )
     .unwrap();
     let before = core.editable_config().unwrap();
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, "[invalid TOML").unwrap();
+    assert!(
+        error_kind(core.save_editable_config_with_profiles(
+            input(16.0, "reading"),
+            before.agent_profiles.clone(),
+            Some("structured".into()),
+            Some(before.digest.clone()),
+        ))
+        .contains("config.externally_modified")
+    );
+    fs::write(&path, original).unwrap();
     let mut profiles = before.agent_profiles;
     profiles[1].name = "New name".into();
     profiles.swap(0, 1);

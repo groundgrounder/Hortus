@@ -538,7 +538,7 @@ fn resolve_custom_agent_shell(env_shell: Option<&str>) -> String {
 
 fn set_value(table: &mut dyn toml_edit::TableLike, key: &str, value: toml_edit::Value) {
     let mut value = value;
-    // 沿用旧值的空白与行尾注释；只替换值本身。索引赋值保留键前缀里的独立注释。
+    // 沿用旧值的空白与行尾注释；只替换值本身。原位替换保留键前缀里的独立注释。
     if let Some(item) = table.get_mut(key) {
         if let Some(old) = item.as_value() {
             *value.decor_mut() = old.decor().clone();
@@ -648,8 +648,12 @@ fn update_profile_extensions(entry: &mut toml_edit::Table, profile: &AgentProfil
     }
 
     let previous = RawProfileExtensions::from_table(entry).into_profile(&mut Vec::new());
-    set_optional(entry, "adapter", profile.adapter.as_deref());
-    set_optional(entry, "home_mode", profile.home_mode.as_deref());
+    if previous.adapter != profile.adapter {
+        set_optional(entry, "adapter", profile.adapter.as_deref());
+    }
+    if previous.home_mode != profile.home_mode {
+        set_optional(entry, "home_mode", profile.home_mode.as_deref());
+    }
     if previous.env_unset != profile.env_unset {
         if profile.env_unset.is_empty() {
             entry.remove("env_unset");
@@ -1128,9 +1132,20 @@ impl Store {
 
     /// 读取设置界面的完整快照；语法损坏以外的字段问题返回诊断而不是整体失败。
     pub fn editable_config(&self) -> io::Result<EditableConfig> {
+        self.editable_config_with_digest(None)
+    }
+
+    /// Check the editor fingerprint before parsing an externally changed file.
+    pub fn editable_config_with_digest(
+        &self,
+        expected_digest: Option<&str>,
+    ) -> io::Result<EditableConfig> {
         let path = self.config_path();
         let bytes = fs::read(&path)?;
         let digest = sha256::digest(&bytes);
+        if expected_digest.is_some_and(|expected| expected != digest) {
+            return Err(io::Error::other("config.externally_modified"));
+        }
         let text = String::from_utf8(bytes).map_err(|_| io::Error::other("config.invalid_utf8"))?;
         let document = text
             .parse::<toml_edit::DocumentMut>()
