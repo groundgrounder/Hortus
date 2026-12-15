@@ -5,6 +5,7 @@ import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
+import HortusCore
 
 /// Agent 启动、快照闭锁、多标签与恢复的真实窗口自检。
 /// 只在 Debug 构建里存在；Release 可执行文件不包含这些参数。
@@ -229,6 +230,9 @@ enum AgentInspection {
         if mode.hasPrefix("rollback-") {
             return try await RollbackInspection.run(workspace: workspace, layout: layout,
                                                     arguments: arguments, mode: mode)
+        }
+        if mode == "panel-demo-snapshots" {
+            return try await runPanelDemoSnapshots(workspace: workspace, layout: layout, arguments: arguments)
         }
         let controller = workspace.terminals
         workspace.showTerminal()
@@ -865,6 +869,377 @@ enum AgentInspection {
                           userInfo: [NSLocalizedDescriptionKey: "未知 agent-mode \(mode)"])
         }
         return result
+    }
+
+    private static func findAgentMarkdownViews(in view: NSView) -> [AgentMarkdownContentView] {
+        var found: [AgentMarkdownContentView] = []
+        if let md = view as? AgentMarkdownContentView {
+            found.append(md)
+        }
+        for sub in view.subviews {
+            found.append(contentsOf: findAgentMarkdownViews(in: sub))
+        }
+        return found
+    }
+
+    /// 仅用于公开演示库的 M27b 浅/深视觉自证截图（绝对不触碰任何私人库或真实 CLI）。
+    private static func runPanelDemoSnapshots(
+        workspace: Workspace,
+        layout: Layout,
+        arguments: [String]
+    ) async throws -> [String: Any] {
+        guard let outputDir = argument("agent-demo-output", in: arguments),
+              let application = workspace.application,
+              let mainWindow = application.records.first(where: { $0.workspace === workspace })?.window
+                ?? NSApp.windows.first(where: \.isVisible) else {
+            throw CocoaError(.coderValueNotFound)
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+
+        let profiles: [StructuredAgentProfileInfo] = [
+            StructuredAgentProfileInfo(
+                id: "demo-acp",
+                name: "Antigravity CLI",
+                command: "agy",
+                args: ["acp", "--stdio"],
+                adapter: "acp",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+            StructuredAgentProfileInfo(
+                id: "demo-omp",
+                name: "OMP",
+                command: "omp",
+                args: ["--mode=acp"],
+                adapter: "acp",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+            StructuredAgentProfileInfo(
+                id: "demo-codex",
+                name: "Codex",
+                command: "codex",
+                args: ["app-server", "--stdio"],
+                adapter: "codex",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+        ]
+        application.applyAgentProfiles(profiles, defaultProfile: "demo-codex")
+
+        // 统一窗口与侧栏尺寸，打开公开演示笔记并展开右侧 Agent 面板。
+        let targetHeight = min(980, (mainWindow.screen?.visibleFrame.height ?? 980) - 24)
+        mainWindow.setContentSize(NSSize(width: 1340, height: max(860, targetHeight)))
+        mainWindow.center()
+        layout.visible[.left] = true
+        layout.size[.left] = 210
+        layout.visible[.bottom] = false
+        layout.visible[.right] = true
+        layout.size[.right] = 380
+        workspace.showAgentPanel(selectingProfileID: "demo-codex")
+
+        if let demoNote = argument("agent-demo-note", in: arguments) {
+            workspace.openNote(demoNote)
+        }
+        try await wait(seconds: 10, until: "演示笔记加载完成") {
+            !workspace.tabs.contains(where: \.loading) && workspace.current?.document?.mountedTextView != nil
+        }
+
+        let richReplyMarkdown = """
+        ## Architecture Summary
+
+        Reviewed [[Overview]] and #design. Inline: $E = mc^2$, [Hortus Docs](https://example.org/hortus).
+
+        ```swift
+        struct Key: Hashable { let hash: UInt64 }
+        ```
+
+        $$
+        \\int_0^1 x^2 \\, dx = \\frac{1}{3}
+        $$
+
+        | Layer | Role | Cost |
+        | --- | --- | ---: |
+        | Parser | AST | 1.2 ms |
+        | Layout | TextKit | 2.4 ms |
+
+        ```mermaid
+        flowchart LR
+          A[Parse] --> B[Native] --> C[View]
+        ```
+        """
+
+        let panel = workspace.agentPanel
+        let notePath = workspace.selected ?? "Architecture.md"
+        let collapsedTrace = AgentTraceGroup(
+            id: UUID(),
+            steps: [
+                .thought(AgentThoughtStep(
+                    id: UUID(),
+                    turnId: 1,
+                    itemId: 1,
+                    text: "Scanning vault structure and checking diagram blocks."
+                )),
+                .tool(AgentToolStep(
+                    id: UUID(),
+                    turnId: 1,
+                    itemId: 2,
+                    kind: "read",
+                    title: "Read \(notePath)",
+                    rawStatus: "completed",
+                    statusTone: .done,
+                    output: "# Architecture\nNative pipeline summary."
+                )),
+                .tool(AgentToolStep(
+                    id: UUID(),
+                    turnId: 1,
+                    itemId: 3,
+                    kind: "search",
+                    title: "Resolve links for Overview",
+                    rawStatus: "completed",
+                    statusTone: .done,
+                    output: "Overview.md"
+                )),
+            ],
+            latestTitle: "Resolve links for Overview",
+            finalized: true,
+            userToggled: false,
+            isExpanded: false
+        )
+
+        let richBadges = [
+            AgentContextChip.activeNote(relpath: notePath).badge,
+            AgentContextChip.selection(
+                sourcePath: notePath,
+                text: "Native text views own input, cursor, and undo.",
+                lineRange: 3...4
+            ).badge,
+        ]
+        panel.phase = .ready
+        panel.timeline = [
+            .user(AgentUserMessage(
+                id: UUID(),
+                text: "Summarize the rendering pipeline with a diagram and metrics table.",
+                contextBadges: richBadges
+            )),
+            .traceGroup(collapsedTrace),
+            .assistant(AgentAssistantSegment(
+                id: UUID(),
+                turnId: 1,
+                itemId: 10,
+                text: richReplyMarkdown,
+                meta: "gpt-5.3-codex · 142 in · 68 out",
+                isStreaming: false
+            )),
+        ]
+        panel.clearContextChips()
+        panel.addActiveNoteChip(notePath)
+        panel.composerText = ""
+
+        func waitRichRendered() async throws -> [AgentMarkdownContentView] {
+            var views: [AgentMarkdownContentView] = []
+            try await wait(seconds: 15, until: "Agent 富文本渲染就绪") {
+                guard let content = mainWindow.contentView else { return false }
+                views = findAgentMarkdownViews(in: content)
+                guard let first = views.first else { return false }
+                return first.inspectionCodeBlockCount >= 1
+                    && first.inspectionHasTable
+                    && first.inspectionMathCount >= 2
+                    && first.inspectionDiagramCount >= 1
+                    && first.bounds.height > 120
+            }
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(350))
+            return views
+        }
+
+        // 1. 浅色模式：完整富文本 Agent 面板
+        NSApp.appearance = NSAppearance(named: .aqua)
+        mainWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        try await Task.sleep(for: .milliseconds(400))
+        let lightViews = try await waitRichRendered()
+        let lightCodeBlocks = lightViews.first?.inspectionCodeBlockCount ?? 0
+        let lightMathCount = lightViews.first?.inspectionMathCount ?? 0
+        let lightDiagramCount = lightViews.first?.inspectionDiagramCount ?? 0
+        let lightHasTable = lightViews.first?.inspectionHasTable ?? false
+        let shot1 = URL(fileURLWithPath: outputDir).appendingPathComponent("01-agent-panel-light.png").path
+        try await AppDelegate.snapshot(to: shot1, window: mainWindow)
+
+        // 2. 深色模式：完整富文本 Agent 面板（同步验证深色输入框零灰底盒）
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        mainWindow.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(500))
+        let darkViews = try await waitRichRendered()
+        let darkCodeBlocks = darkViews.first?.inspectionCodeBlockCount ?? 0
+        let darkMathCount = darkViews.first?.inspectionMathCount ?? 0
+        let darkDiagramCount = darkViews.first?.inspectionDiagramCount ?? 0
+        let darkHasTable = darkViews.first?.inspectionHasTable ?? false
+        let shot2 = URL(fileURLWithPath: outputDir).appendingPathComponent("02-agent-panel-dark.png").path
+        try await AppDelegate.snapshot(to: shot2, window: mainWindow)
+
+        // 3. 深色模式：展开过程组 + 无卡片 3 控件审批行 + 上下文芯片
+        let expandedTrace = AgentTraceGroup(
+            id: UUID(),
+            steps: [
+                .thought(AgentThoughtStep(
+                    id: UUID(),
+                    turnId: 2,
+                    itemId: 1,
+                    text: "Preparing a concise architecture update and verifying references.",
+                    expanded: true
+                )),
+                .tool(AgentToolStep(
+                    id: UUID(),
+                    turnId: 2,
+                    itemId: 2,
+                    kind: "read",
+                    title: "Read \(notePath)",
+                    rawStatus: "completed",
+                    statusTone: .done,
+                    output: "## Pipeline\nPure in-memory preparation.",
+                    expanded: false
+                )),
+                .tool(AgentToolStep(
+                    id: UUID(),
+                    turnId: 2,
+                    itemId: 3,
+                    kind: "edit",
+                    title: "Update Overview.md",
+                    rawStatus: "in_progress",
+                    statusTone: .running,
+                    output: "",
+                    expanded: false
+                )),
+            ],
+            latestTitle: "Update Overview.md",
+            finalized: false,
+            userToggled: true,
+            isExpanded: true
+        )
+        let pendingApproval = AgentApprovalItem.make(
+            approvalId: 42,
+            turnId: 2,
+            title: "write_note Overview.md",
+            options: [
+                AgentApprovalOptionInfo(kind: .allowOnce, label: "Allow Once"),
+                AgentApprovalOptionInfo(kind: .allowAlways, label: "Always Allow"),
+                AgentApprovalOptionInfo(kind: .rejectOnce, label: "Deny"),
+                AgentApprovalOptionInfo(kind: .rejectAlways, label: "Reject Always"),
+            ]
+        )
+        var resolvedApproval = AgentApprovalItem.make(
+            approvalId: 41,
+            turnId: 2,
+            title: "read_note Architecture.md",
+            options: [
+                AgentApprovalOptionInfo(kind: .allowOnce, label: "Allow Once"),
+                AgentApprovalOptionInfo(kind: .rejectOnce, label: "Deny"),
+            ]
+        )
+        resolvedApproval.submittedOrResolved = true
+        resolvedApproval.disposition = "allowed"
+
+        panel.phase = .awaitingApproval
+        panel.timeline = [
+            .user(AgentUserMessage(
+                id: UUID(),
+                text: "Apply the architecture summary to Overview.md.",
+                contextBadges: [AgentContextChip.activeNote(relpath: notePath).badge]
+            )),
+            .assistant(AgentAssistantSegment(
+                id: UUID(),
+                turnId: 2,
+                itemId: 10,
+                text: "I will check [[Overview]] first and request confirmation before writing.",
+                isStreaming: false
+            )),
+            .traceGroup(expandedTrace),
+            .approval(resolvedApproval),
+            .approval(pendingApproval),
+        ]
+        panel.clearContextChips()
+        panel.addActiveNoteChip(notePath)
+        panel.addSelectionChip(
+            sourcePath: notePath,
+            text: "Zero WebView across every client.",
+            lineRange: 7...7
+        )
+        panel.composerText = ""
+        try await Task.sleep(for: .milliseconds(550))
+        mainWindow.layoutIfNeeded()
+        mainWindow.displayIfNeeded()
+        let shot3 = URL(fileURLWithPath: outputDir).appendingPathComponent("03-agent-panel-trace-approval-dark.png").path
+        try await AppDelegate.snapshot(to: shot3, window: mainWindow)
+
+        // 4. 浅色模式：Settings -> Agent 结构化配置档页面
+        NSApp.appearance = NSAppearance(named: .aqua)
+        try await Task.sleep(for: .milliseconds(250))
+        let existingWindows = Set(NSApp.windows.map { ObjectIdentifier($0) })
+        application.openSettings(tab: .agent)
+        try await Task.sleep(for: .milliseconds(450))
+        if !NSApp.windows.contains(where: {
+            $0.isVisible && $0.styleMask.contains(.titled)
+                && !existingWindows.contains(ObjectIdentifier($0))
+                && !($0.delegate is VaultWindowDelegate)
+        }) {
+            _ = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+        }
+        try await wait(seconds: 15, until: "设置窗口打开并加载 Agent 页") {
+            guard let model = SettingsInspectionBridge.current, !model.loading else { return false }
+            return NSApp.windows.contains {
+                $0.isVisible && $0.styleMask.contains(.titled)
+                    && !existingWindows.contains(ObjectIdentifier($0))
+                    && !($0.delegate is VaultWindowDelegate)
+            }
+        }
+        if let settingsModel = SettingsInspectionBridge.current {
+            settingsModel.tab = .agent
+        }
+        guard let settingsWindow = NSApp.windows.first(where: {
+            $0.isVisible && $0.styleMask.contains(.titled)
+                && !existingWindows.contains(ObjectIdentifier($0))
+                && !($0.delegate is VaultWindowDelegate)
+        }) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        settingsWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        try await Task.sleep(for: .milliseconds(450))
+        settingsWindow.layoutIfNeeded()
+        settingsWindow.displayIfNeeded()
+        let shot4 = URL(fileURLWithPath: outputDir).appendingPathComponent("04-settings-agent-light.png").path
+        try await AppDelegate.snapshot(to: shot4, window: settingsWindow)
+
+        return [
+            "mode": "panel-demo-snapshots",
+            "shots": [shot1, shot2, shot3, shot4],
+            "light_markdown_views": lightViews.count,
+            "dark_markdown_views": darkViews.count,
+            "light_code_blocks": lightCodeBlocks,
+            "light_math_count": lightMathCount,
+            "light_diagram_count": lightDiagramCount,
+            "light_has_table": lightHasTable,
+            "dark_code_blocks": darkCodeBlocks,
+            "dark_math_count": darkMathCount,
+            "dark_diagram_count": darkDiagramCount,
+            "dark_has_table": darkHasTable,
+        ]
     }
 }
 

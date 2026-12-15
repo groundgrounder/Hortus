@@ -831,7 +831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let deadline = DispatchWorkItem { fputs("Hortus 自检超时\n", stderr); exit(2) }
         inspectionDeadline = deadline
         let stabilityInspection = args.contains { $0.hasPrefix("--diagram-scroll-stability=") }
-        let deadlineSeconds = embedsInspectionRequested ? 120.0 : (stabilityInspection ? 30 : 15)
+        let deadlineSeconds = embedsInspectionRequested ? 120.0 : (agentInspectionRequested ? 60.0 : (stabilityInspection ? 30 : 15))
         DispatchQueue.main.asyncAfter(deadline: .now() + deadlineSeconds, execute: deadline)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.inspectWhenReady() }
     }
