@@ -56,26 +56,29 @@ struct AgentPanelView: View {
                 statusIndicator
             }
             Spacer(minLength: 4)
-            ChromeIconButton(
-                systemImage: "square.and.pencil",
-                help: L10n.string("New Session")
-            ) {
-                model.newSession()
-            }
-            .disabled(workspace.root == nil)
+            HStack(spacing: 2) {
+                ChromeIconButton(
+                    systemImage: "square.and.pencil",
+                    help: L10n.string("New Session")
+                ) {
+                    model.newSession()
+                }
+                .disabled(workspace.root == nil)
 
-            ChromeIconButton(
-                systemImage: "clock.arrow.circlepath",
-                help: L10n.string("Session History")
-            ) {
-                historyPresented.toggle()
-            }
-            .disabled(workspace.root == nil)
-            .popover(isPresented: $historyPresented, arrowEdge: .bottom) {
-                historyPopover
-            }
+                ChromeIconButton(
+                    systemImage: "clock.arrow.circlepath",
+                    help: L10n.string("Session History")
+                ) {
+                    historyPresented.toggle()
+                }
+                .disabled(workspace.root == nil)
+                .popover(isPresented: $historyPresented, arrowEdge: .bottom) {
+                    historyPopover
+                }
 
-            moreActionsMenu
+                moreActionsMenu
+            }
+            .layoutPriority(1)
         }
         .padding(.leading, 12)
         .padding(.trailing, 8)
@@ -119,7 +122,7 @@ struct AgentPanelView: View {
                 .contentShape(.rect)
             }
             .menuStyle(.borderlessButton)
-            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: 44, alignment: .leading)
             .accessibilityLabel(L10n.string("Select Agent profile"))
         }
     }
@@ -358,6 +361,7 @@ struct AgentPanelView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                 }
+                .clipped()
                 .onScrollGeometryChange(for: Bool.self) { geometry in
                     let bottomEdge = geometry.contentOffset.y + geometry.containerSize.height
                     return geometry.contentSize.height <= geometry.containerSize.height + 8
@@ -403,7 +407,13 @@ struct AgentPanelView: View {
     private func timelineRow(_ item: AgentTimelineItem) -> some View {
         switch item {
         case let .user(message):
-            AgentUserMessageView(message: message, dark: dark)
+            AgentUserMessageView(
+                message: message,
+                dark: dark,
+                increasedContrast: increasedContrast,
+                fontSize: AgentMarkdownTypography.sidebarFontSize(workspaceFontSize: workspace.fontSize),
+                bodyFont: workspace.bodyFont
+            )
         case let .traceGroup(group):
             AgentTraceGroupView(
                 group: group,
@@ -420,7 +430,12 @@ struct AgentPanelView: View {
         case let .assistant(segment):
             AgentAssistantSegmentView(
                 segment: segment,
-                vault: workspace.context?.handle
+                vault: workspace.context?.handle,
+                vaultRoot: workspace.root,
+                knowledgeVersion: workspace.context?.knowledgeVersion ?? 0,
+                onInsert: {
+                    await workspace.insertAgentReplyAtCursor(segment.text)
+                }
             )
         }
     }
@@ -429,12 +444,18 @@ struct AgentPanelView: View {
 
     private var composerContainer: some View {
         VStack(spacing: 4) {
+            if !model.contextChips.isEmpty {
+                contextChipStrip
+                    .padding(.horizontal, 8)
+                    .padding(.top, 8)
+            }
+
             ZStack(alignment: .topLeading) {
                 if model.composerText.isEmpty && !composerHasMarkedText {
                     Text(L10n.string("Ask about your notes…"))
                         .font(.callout)
                         .foregroundStyle(.tertiary)
-                        .padding(.top, 7)
+                        .padding(.top, 6)
                         .padding(.leading, 8)
                         .allowsHitTesting(false)
                 }
@@ -452,14 +473,20 @@ struct AgentPanelView: View {
                 .frame(height: min(max(composerHeight, 40), 128))
             }
             .padding(.horizontal, 6)
-            .padding(.top, 4)
+            .padding(.top, model.contextChips.isEmpty ? 4 : 0)
 
             HStack(spacing: 6) {
-                // M27b 承接槽位：左侧预留 `+ 笔记` / `+ 选区` 上下文芯片入口。
-                AgentComposerLeadingSlot()
+                AgentComposerLeadingSlot(
+                    increasedContrast: increasedContrast,
+                    onAttachNote: { model.attachCurrentNote() },
+                    onAttachSelection: { model.attachCurrentSelection(window: NSApp.keyWindow) }
+                )
                 Spacer(minLength: 4)
-                permissionModeMenu
-                actionCircleButton
+                HStack(spacing: 4) {
+                    permissionModeMenu
+                    actionCircleButton
+                }
+                .layoutPriority(1)
             }
             .padding(.horizontal, 8)
             .padding(.bottom, 6)
@@ -475,6 +502,19 @@ struct AgentPanelView: View {
                     lineWidth: composerFocused ? 1.0 : ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast)
                 )
         )
+    }
+
+    private var contextChipStrip: some View {
+        AgentChipFlowLayout(horizontalSpacing: 5, verticalSpacing: 4) {
+            ForEach(model.contextChips) { chip in
+                AgentContextChipView(
+                    chip: chip,
+                    increasedContrast: increasedContrast,
+                    onRemove: { model.removeContextChip(id: chip.id) }
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var permissionModeMenu: some View {
@@ -567,27 +607,127 @@ struct AgentPanelView: View {
     }
 }
 
-/// 底部输入区左侧预留槽位，供 `M27b` 零布局返工接入 `+ 笔记` / `+ 选区` 上下文芯片。
+/// 底部输入区左侧上下文入口：常规宽展示紧凑图标 + 短标签，极窄宽自动折叠为纯图标钮不挤压权限菜单与发送钮。
 struct AgentComposerLeadingSlot: View {
+    let increasedContrast: Bool
+    let onAttachNote: () -> Void
+    let onAttachSelection: () -> Void
+
     var body: some View {
-        EmptyView()
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                AgentComposerContextButton(
+                    symbolName: "doc.badge.plus",
+                    title: L10n.string("Note"),
+                    tooltip: L10n.string("Attach active note path"),
+                    increasedContrast: increasedContrast,
+                    action: onAttachNote
+                )
+                AgentComposerContextButton(
+                    symbolName: "text.quote",
+                    title: L10n.string("Selection"),
+                    tooltip: L10n.string("Attach selected text"),
+                    increasedContrast: increasedContrast,
+                    action: onAttachSelection
+                )
+            }
+            HStack(spacing: 2) {
+                AgentComposerContextButton(
+                    symbolName: "doc.badge.plus",
+                    title: nil,
+                    tooltip: L10n.string("Attach active note path"),
+                    increasedContrast: increasedContrast,
+                    action: onAttachNote
+                )
+                AgentComposerContextButton(
+                    symbolName: "text.quote",
+                    title: nil,
+                    tooltip: L10n.string("Attach selected text"),
+                    increasedContrast: increasedContrast,
+                    action: onAttachSelection
+                )
+            }
+        }
     }
 }
 
-/// 助手回复正文独立可替换槽位：
-/// - `M27a` 采用原生零外框只读可选文本，确保透明融入侧栏材质；
-/// - `M27b` 直接替换此视图内部以消费 `prepare_inline_markdown` 渲染富文本、公式、Mermaid 与表格，无需改动外层消息流与 FFI。
-struct AgentMessageBodyView: View {
-    let text: String
-    let vault: VaultHandle?
+private struct AgentComposerContextButton: View {
+    let symbolName: String
+    let title: String?
+    let tooltip: String
+    let increasedContrast: Bool
+    let action: () -> Void
+
+    @State private var hovered = false
 
     var body: some View {
-        let _ = vault
-        Text(text)
-            .font(.callout)
-            .foregroundStyle(.primary)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: symbolName)
+                    .font(.system(size: 11, weight: .medium))
+                if let title {
+                    Text(title)
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+            }
+            .foregroundStyle(hovered ? .primary : .secondary)
+            .padding(.horizontal, title == nil ? 5 : 6)
+            .frame(height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
+                    .fill(hovered ? ChromePalette.controlHoverFill(increasedContrast: increasedContrast) : .clear)
+            )
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in hovered = hovering }
+        .help(tooltip)
+        .accessibilityLabel(tooltip)
+    }
+}
+
+private struct AgentContextChipView: View {
+    let chip: AgentContextChip
+    let increasedContrast: Bool
+    let onRemove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: chip.symbolName)
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text(chip.compactLabel)
+                .font(.caption2)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 14, height: 14)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .help(L10n.string("Remove context"))
+            .accessibilityLabel(L10n.string("Remove context"))
+        }
+        .padding(.leading, 7)
+        .padding(.trailing, 4)
+        .padding(.vertical, 3)
+        .background(
+            Capsule()
+                .fill(ChromePalette.badgeFill(increasedContrast: increasedContrast))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    increasedContrast ? ChromePalette.subtleDivider(increasedContrast: true) : .clear,
+                    lineWidth: 0.75
+                )
+        )
+        .help(chip.tooltip)
     }
 }
 
@@ -596,32 +736,76 @@ struct AgentMessageBodyView: View {
 private struct AgentUserMessageView: View {
     let message: AgentUserMessage
     let dark: Bool
+    let increasedContrast: Bool
+    let fontSize: Double
+    let bodyFont: String?
 
     var body: some View {
-        Text(message.text)
-            .font(.callout)
-            .foregroundStyle(.primary)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(dark ? Color.white.opacity(0.075) : Color.black.opacity(0.048))
-            )
+        VStack(alignment: .leading, spacing: 6) {
+            if !message.contextBadges.isEmpty {
+                AgentChipFlowLayout(horizontalSpacing: 5, verticalSpacing: 4) {
+                    ForEach(message.contextBadges) { badge in
+                        HStack(spacing: 3.5) {
+                            Image(systemName: badge.symbolName)
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text(badge.label)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(ChromePalette.badgeFill(increasedContrast: increasedContrast))
+                        )
+                        .help(badge.tooltip)
+                    }
+                }
+            }
+
+            Text(message.text)
+                .font(Font(AppFonts.bodyFont(family: bodyFont, size: fontSize)))
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(dark ? Color.white.opacity(0.075) : Color.black.opacity(0.048))
+        )
     }
 }
 
 private struct AgentAssistantSegmentView: View {
     let segment: AgentAssistantSegment
     let vault: VaultHandle?
+    let vaultRoot: String?
+    let knowledgeVersion: Int
+    let onInsert: () async -> Bool
+
+    @State private var inserted = false
     @State private var copied = false
+
+    private var canInsert: Bool {
+        !segment.isStreaming && !segment.text.isEmpty
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            AgentMessageBodyView(text: segment.text, vault: vault)
+            AgentMessageBodyView(
+                segment: segment,
+                vault: vault,
+                vaultRoot: vaultRoot,
+                knowledgeVersion: knowledgeVersion
+            )
 
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 if !segment.meta.isEmpty {
                     Text(segment.meta)
                         .font(.caption2)
@@ -630,6 +814,26 @@ private struct AgentAssistantSegmentView: View {
                         .truncationMode(.tail)
                 }
                 Spacer(minLength: 4)
+                Button {
+                    Task {
+                        let ok = await onInsert()
+                        guard ok else { return }
+                        inserted = true
+                        try? await Task.sleep(for: .milliseconds(1200))
+                        inserted = false
+                    }
+                } label: {
+                    Image(systemName: inserted ? "checkmark" : "text.insert")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(canInsert ? .tertiary : .quaternary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canInsert)
+                .help(L10n.string("Insert at Cursor"))
+                .accessibilityLabel(L10n.string("Insert at Cursor"))
+
                 Button {
                     let pasteboard = NSPasteboard.general
                     pasteboard.clearContents()
@@ -647,6 +851,7 @@ private struct AgentAssistantSegmentView: View {
                         .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .disabled(segment.text.isEmpty)
                 .help(L10n.string("Copy Reply"))
                 .accessibilityLabel(L10n.string("Copy Reply"))
             }
@@ -904,6 +1109,7 @@ struct AgentComposerTextView: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
+        scrollView.contentView.drawsBackground = false
 
         let textView = ComposerNSTextView()
         textView.delegate = context.coordinator
@@ -921,6 +1127,7 @@ struct AgentComposerTextView: NSViewRepresentable {
         textView.isHorizontallyResizable = false
         textView.isVerticallyResizable = true
         textView.autoresizingMask = [.width]
+        textView.textContainer?.lineFragmentPadding = 4
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         textView.string = text
