@@ -5,7 +5,7 @@ use hortus_links::{LinkResolution, LinkRewrite, ResolvedLink};
 use hortus_vault::note::{self, WriteFailure};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// 单次异常只丢失当前调用的结果，后续查询仍可继续使用索引。
 fn recover_lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1140,6 +1140,102 @@ impl VaultHandle {
     ) -> Result<RenameLinksResultInfo, CoreError> {
         self.rewrite_folder_rename(old_dir, new_dir, skip_paths, Path::new(&temporary))
     }
+}
+
+/// 纯内存准备内联 Markdown 阅读结构（块、公式、图表、表格与双链/标签），绝不写盘。
+#[uniffi::export]
+pub fn prepare_inline_markdown(
+    markdown: String,
+    vault: Option<Arc<VaultHandle>>,
+    width: f64,
+    size: f64,
+) -> Result<EmbedContentInfo, CoreError> {
+    let mut document = Document::new(&markdown);
+    let model = document.reading(false)?;
+    let width = if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        700.0
+    };
+    let size = if size.is_finite() && size > 0.0 {
+        size
+    } else {
+        15.0
+    };
+    const VIRTUAL_PATH: &str = "__agent_msg__.md";
+    let (raw_links, raw_tags, media) = if let Some(handle) = vault {
+        let (raw_links, raw_tags) = recover_read(&handle.links).markup(VIRTUAL_PATH, &markdown);
+        let resolver = hortus_document::media::ImageResolver::default();
+        let media = crate::media::blocks(
+            &model,
+            handle.vault.root(),
+            Path::new(VIRTUAL_PATH),
+            &resolver,
+            false,
+            width,
+            size,
+        )?;
+        (raw_links, raw_tags, media)
+    } else {
+        let empty = hortus_links::KnowledgeIndex::new();
+        let (raw_links, raw_tags) = empty.markup(VIRTUAL_PATH, &markdown);
+        let resolver = hortus_document::media::ImageResolver::default();
+        let media = crate::media::blocks(
+            &model,
+            Path::new(""),
+            Path::new(VIRTUAL_PATH),
+            &resolver,
+            true,
+            width,
+            size,
+        )?;
+        (raw_links, raw_tags, media)
+    };
+    let links = resolved_links(&markdown, raw_links);
+    let mut tag_offsets = UTF16Offset::default();
+    let tags = raw_tags
+        .into_iter()
+        .map(|tag| {
+            let (start_utf16, length_utf16) = tag_offsets.range(&markdown, tag.start, tag.end);
+            InlineTagInfo {
+                tag: tag.key,
+                start_utf16,
+                length_utf16,
+            }
+        })
+        .collect();
+    let blocks = embed_blocks(&markdown, &model);
+    let math = embed_math(&model);
+    let diagrams = Document::mermaid_ranges(&markdown)
+        .into_iter()
+        .map(|(ordinal, start, length)| EmbedDiagramInfo {
+            ordinal,
+            start_utf16: start,
+            length_utf16: length,
+        })
+        .collect();
+    let text = model
+        .blocks
+        .iter()
+        .map(|block| block.content.text.as_str())
+        .collect();
+    Ok(EmbedContentInfo {
+        kind: "note".into(),
+        resolved_path: None,
+        display_title: String::new(),
+        heading: None,
+        heading_found: true,
+        is_mmd: false,
+        content: markdown,
+        text,
+        blocks,
+        media,
+        math,
+        diagrams,
+        links,
+        tags,
+        candidates: Vec::new(),
+    })
 }
 
 #[cfg(test)]

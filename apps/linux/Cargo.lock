@@ -596,6 +596,7 @@ dependencies = [
 name = "hortus-ffi"
 version = "1.4.0"
 dependencies = [
+ "hortus-agent",
  "hortus-config",
  "hortus-diagram",
  "hortus-document",

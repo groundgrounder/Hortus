@@ -24,6 +24,7 @@ hortus-config = { path = "../hortus-config" }
 hortus-links = { path = "../hortus-links" }
 hortus-search = { path = "../hortus-search" }
 hortus-history = { path = "../hortus-history" }
+hortus-agent = { path = "../hortus-agent" }
 serde_json.workspace = true
 uniffi = { version = "=0.32.2", default-features = false }
 

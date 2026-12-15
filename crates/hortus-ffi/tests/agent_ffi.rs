@@ -1,0 +1,732 @@
+//! 原生 Agent 协议 UniFFI 契约、结构化配置、可取消快照、Mock 剧本运行时与纯内存 Markdown 准备测试。
+use hortus_ffi::{
+    AgentAdapterKind, AgentApprovalDecisionInput, AgentEventInfo, AgentMcpStdioSpec,
+    AgentPermissionMode, AgentProxyMode, AgentRuntimeHandle, AgentSessionStartConfig,
+    EditableConfigInputInfo, ReviewCancellation, StructuredAgentProfileInfo, WorkspaceCore,
+    prepare_inline_markdown,
+};
+use serde_json::json;
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Instant;
+
+fn base_input() -> EditableConfigInputInfo {
+    EditableConfigInputInfo {
+        font_size: 15.0,
+        default_view: "reading".into(),
+        body_font: None,
+        code_font: None,
+        terminal_font: None,
+        agent_command: None,
+        agent_args: vec![],
+    }
+}
+
+fn start_config(adapter: AgentAdapterKind, mode: AgentPermissionMode) -> AgentSessionStartConfig {
+    AgentSessionStartConfig {
+        adapter,
+        command: "mock-cli".into(),
+        args: vec!["--stdio".into()],
+        cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+        env_set: HashMap::from([("SECRET_TOKEN".into(), "never-leak-this-secret".into())]),
+        env_unset: vec!["DROP_ME".into()],
+        proxy_mode: AgentProxyMode::Follow,
+        proxy_url: None,
+        permission_mode: mode,
+        mcp: vec![AgentMcpStdioSpec {
+            name: "hortus".into(),
+            command: "/usr/local/bin/hortus".into(),
+            args: vec!["mcp".into(), "--vault".into(), "/tmp/demo".into()],
+            env: HashMap::new(),
+        }],
+    }
+}
+
+fn drain_until(
+    session: &hortus_ffi::AgentSessionHandle,
+    mut done: impl FnMut(&[AgentEventInfo]) -> bool,
+) -> Vec<AgentEventInfo> {
+    let mut collected = Vec::new();
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let batch = session.poll_events(100, 35);
+        collected.extend(batch);
+        if done(&collected) || session.is_closed() {
+            break;
+        }
+    }
+    collected
+}
+
+fn snapshot_tree(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(path.clone());
+            }
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn structured_config_roundtrip_comment_preservation_and_probe() {
+    let root = tempfile::TempDir::new().unwrap();
+    let config = root.path().join("config");
+    let cache = root.path().join("cache");
+    let data = root.path().join("data");
+    let bin = root.path().join("bin");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let cli = bin.join("mock-acp");
+    fs::write(&cli, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let core = WorkspaceCore::in_directories_with_data(
+        config.to_string_lossy().into_owned(),
+        cache.to_string_lossy().into_owned(),
+        data.to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    let path = config.join("config.toml");
+    fs::write(
+        &path,
+        "# keep top comment\nfont_size = 15.0\ndefault_view = \"reading\"\nunknown_keep = 42\n\n[[vault]]\npath = \"/tmp/v\"\n",
+    )
+    .unwrap();
+
+    let before = core.editable_config_structured().unwrap();
+    let profiles = vec![
+        StructuredAgentProfileInfo {
+            id: "acp-1".into(),
+            name: "Antigravity CLI".into(),
+            command: "mock-acp".into(),
+            args: vec!["acp".into(), "--stdio".into()],
+            adapter: Some("acp".into()),
+            home_mode: Some("native".into()),
+            env: HashMap::from([("Z_VAR".into(), "2".into()), ("A_VAR".into(), "1".into())]),
+            env_unset: vec!["DROP_ONE".into(), "DROP_ONE".into()],
+            proxy_mode: Some("force_proxy".into()),
+            proxy_url: Some("http://127.0.0.1:7890".into()),
+            proxy_profile: None,
+        },
+        StructuredAgentProfileInfo {
+            id: "term-1".into(),
+            name: "Legacy Terminal".into(),
+            command: "/bin/sh".into(),
+            args: vec!["{guide}".into()],
+            adapter: None,
+            home_mode: Some("should-be-cleared".into()),
+            env: HashMap::from([("IGNORED".into(), "1".into())]),
+            env_unset: vec!["IGNORED".into()],
+            proxy_mode: Some("force_direct".into()),
+            proxy_url: None,
+            proxy_profile: None,
+        },
+    ];
+
+    let saved = core
+        .save_editable_config_structured(
+            base_input(),
+            profiles,
+            Some("acp-1".into()),
+            Some(before.digest.clone()),
+        )
+        .unwrap();
+    assert_eq!(saved.agent_profiles.len(), 2);
+    assert_eq!(saved.agent_default_profile.as_deref(), Some("acp-1"));
+    assert_eq!(saved.agent_profiles[0].adapter.as_deref(), Some("acp"));
+    assert_eq!(
+        saved.agent_profiles[0].env.get("A_VAR").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(saved.agent_profiles[0].env_unset, vec!["DROP_ONE"]);
+    assert_eq!(
+        saved.agent_profiles[0].proxy_mode.as_deref(),
+        Some("force_proxy")
+    );
+    assert_eq!(
+        saved.agent_profiles[0].proxy_url.as_deref(),
+        Some("http://127.0.0.1:7890")
+    );
+    // 终端档清空结构化扩展字段。
+    assert_eq!(saved.agent_profiles[1].adapter, None);
+    assert!(saved.agent_profiles[1].env.is_empty());
+    assert!(saved.agent_profiles[1].env_unset.is_empty());
+    assert_eq!(saved.agent_profiles[1].proxy_mode, None);
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# keep top comment"));
+    assert!(text.contains("unknown_keep = 42"));
+    assert!(text.contains("[[vault]]"));
+    // BTreeMap 写入顺序稳定：A_VAR 在 Z_VAR 之前。
+    assert!(text.find("A_VAR").unwrap() < text.find("Z_VAR").unwrap());
+
+    // 外部修改冲突保护。
+    let err = core
+        .save_editable_config_structured(base_input(), vec![], None, Some(before.digest))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "config.externally_modified");
+
+    // 校验非法 adapter / 缺失代理 URL。
+    let bad_adapter = StructuredAgentProfileInfo {
+        id: "bad".into(),
+        name: "Bad".into(),
+        command: "mock-acp".into(),
+        args: vec![],
+        adapter: Some("unknown".into()),
+        home_mode: None,
+        env: HashMap::new(),
+        env_unset: vec![],
+        proxy_mode: None,
+        proxy_url: None,
+        proxy_profile: None,
+    };
+    assert_eq!(
+        core.save_editable_config_structured(
+            base_input(),
+            vec![bad_adapter],
+            None,
+            Some(saved.digest.clone()),
+        )
+        .unwrap_err()
+        .to_string(),
+        "agent.adapter_invalid"
+    );
+
+    let missing_proxy = StructuredAgentProfileInfo {
+        id: "no-url".into(),
+        name: "No URL".into(),
+        command: "mock-acp".into(),
+        args: vec![],
+        adapter: Some("codex".into()),
+        home_mode: None,
+        env: HashMap::new(),
+        env_unset: vec![],
+        proxy_mode: Some("force_proxy".into()),
+        proxy_url: Some("  ".into()),
+        proxy_profile: None,
+    };
+    assert_eq!(
+        core.save_editable_config_structured(
+            base_input(),
+            vec![missing_proxy],
+            None,
+            Some(saved.digest),
+        )
+        .unwrap_err()
+        .to_string(),
+        "agent.proxy_url_missing"
+    );
+
+    // 静态探测：结构化模式不要求 {guide}；终端模式仍要求 {guide}。
+    let probed_acp = core.probe_agent_profile(
+        "mock-acp".into(),
+        vec!["acp".into(), "--stdio".into()],
+        Some("acp".into()),
+        Some(bin.to_string_lossy().into_owned()),
+    );
+    assert!(probed_acp.available);
+    assert_eq!(probed_acp.error, None);
+
+    let probed_term_missing_guide = core.probe_agent_profile(
+        "mock-acp".into(),
+        vec!["--stdio".into()],
+        None,
+        Some(bin.to_string_lossy().into_owned()),
+    );
+    assert!(!probed_term_missing_guide.available);
+    assert_eq!(
+        probed_term_missing_guide.error.as_deref(),
+        Some("agent.guide_missing")
+    );
+}
+
+#[test]
+fn cancellable_snapshot_binding_and_structured_session_list() {
+    let root = tempfile::TempDir::new().unwrap();
+    let vault = root.path().join("vault");
+    fs::create_dir(&vault).unwrap();
+    fs::write(vault.join("a.md"), "# A\n").unwrap();
+    let core = WorkspaceCore::in_directories_with_data(
+        root.path().join("config").to_string_lossy().into_owned(),
+        root.path().join("cache").to_string_lossy().into_owned(),
+        root.path().join("data").to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    let vault_str = vault.to_string_lossy().into_owned();
+
+    let pre_cancelled = ReviewCancellation::new();
+    pre_cancelled.cancel();
+    let err = core
+        .begin_agent_session_with_cancellation(vault_str.clone(), pre_cancelled)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "history.cancelled");
+
+    let active_cancel = ReviewCancellation::new();
+    let session = core
+        .begin_agent_session_with_cancellation(vault_str.clone(), active_cancel)
+        .unwrap();
+    assert_eq!(session.state, "ready");
+    assert!(session.usable);
+
+    let bound = core
+        .bind_agent_session_external_id(session.id.clone(), "acp".into(), "acp-ext-99".into())
+        .unwrap();
+    assert_eq!(bound.base.id, session.id);
+    assert_eq!(bound.adapter.as_deref(), Some("acp"));
+    assert_eq!(bound.external_session_id.as_deref(), Some("acp-ext-99"));
+
+    let listed = core
+        .list_agent_sessions_structured(Some(vault_str))
+        .unwrap();
+    let found = listed.iter().find(|s| s.base.id == session.id).unwrap();
+    assert_eq!(found.adapter.as_deref(), Some("acp"));
+    assert_eq!(found.external_session_id.as_deref(), Some("acp-ext-99"));
+}
+
+#[test]
+fn mock_runtime_acp_batching_approval_cancel_resume_and_errors() {
+    let script = json!({
+        "rules": [
+            {
+                "method": "initialize",
+                "reply": {
+                    "jsonrpc": "2.0",
+                    "id": "$id",
+                    "result": {
+                        "protocolVersion": 1,
+                        "agentCapabilities": {
+                            "loadSession": true,
+                            "sessionCapabilities": { "resume": {}, "close": {} },
+                            "mcpCapabilities": { "http": false }
+                        }
+                    }
+                }
+            },
+            {
+                "method": "session/new",
+                "reply": {
+                    "jsonrpc": "2.0",
+                    "id": "$id",
+                    "result": {
+                        "sessionId": "acp-sess-1",
+                        "models": { "currentModelId": "confirmed-acp-1" }
+                    }
+                }
+            },
+            {
+                "method": "session/load",
+                "reply": {
+                    "jsonrpc": "2.0",
+                    "id": "$id",
+                    "result": {
+                        "configOptions": [{ "category": "model", "currentValue": "resumed-acp-1" }]
+                    }
+                }
+            },
+            {
+                "method": "session/resume",
+                "reply": {
+                    "jsonrpc": "2.0",
+                    "id": "$id",
+                    "result": {
+                        "configOptions": [{ "category": "model", "currentValue": "resumed-acp-1" }]
+                    }
+                }
+            },
+            {
+                "method": "session/prompt",
+                "contains": "batch-and-approve",
+                "once": true,
+                "frames": [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-sess-1",
+                            "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Hel" } }
+                        }
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-sess-1",
+                            "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "lo" } }
+                        }
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/request_permission",
+                        "id": 77,
+                        "params": {
+                            "sessionId": "acp-sess-1",
+                            "toolCall": { "toolCallId": "call-1", "title": "Run shell check" },
+                            "options": [
+                                { "optionId": "allow-1", "kind": "allow_once", "name": "Allow" },
+                                { "optionId": "allow-all", "kind": "allow_always", "name": "Always allow" },
+                                { "optionId": "deny-1", "kind": "reject_once", "name": "Deny" },
+                                { "optionId": "deny-all", "kind": "reject_always", "name": "Always deny" }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "response_id": 77,
+                "frames": [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-sess-1",
+                            "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Done." } }
+                        }
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "$method_id:session/prompt",
+                        "result": {
+                            "stopReason": "end_turn",
+                            "usage": { "inputTokens": 100, "outputTokens": 25, "totalTokens": 125 }
+                        }
+                    }
+                ]
+            },
+            {
+                "method": "session/prompt",
+                "contains": "cancel-me",
+                "once": true,
+                "frames": [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-sess-1",
+                            "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "Working..." } }
+                        }
+                    }
+                ]
+            },
+            {
+                "method": "session/cancel",
+                "reply": {
+                    "jsonrpc": "2.0",
+                    "id": "$method_id:session/prompt",
+                    "result": { "stopReason": "cancelled" }
+                }
+            },
+            {
+                "method": "session/close",
+                "reply": { "jsonrpc": "2.0", "id": "$id", "result": {} }
+            }
+        ]
+    });
+
+    let runtime = AgentRuntimeHandle::new_mock(script.to_string()).unwrap();
+    assert_eq!(runtime.mock_spawn_count(), 0);
+
+    // ACP ReadOnly 在开链前就被拒绝并映射为 agent.unsupported_read_only。
+    let ro_err = runtime
+        .start_session(start_config(
+            AgentAdapterKind::Acp,
+            AgentPermissionMode::ReadOnly,
+        ))
+        .err()
+        .unwrap();
+    assert_eq!(ro_err.to_string(), "agent.unsupported_read_only");
+    assert!(!ro_err.to_string().contains("never-leak-this-secret"));
+    assert_eq!(runtime.mock_spawn_count(), 0);
+
+    let session = runtime
+        .start_session(start_config(
+            AgentAdapterKind::Acp,
+            AgentPermissionMode::Interactive,
+        ))
+        .unwrap();
+    assert_eq!(runtime.mock_spawn_count(), 1);
+    assert!(!session.is_closed());
+
+    let ready_events = drain_until(&session, |ev| {
+        ev.iter().any(|e| matches!(e, AgentEventInfo::Ready { .. }))
+    });
+    assert!(ready_events.iter().any(|e| matches!(
+        e,
+        AgentEventInfo::Ready {
+            adapter: AgentAdapterKind::Acp,
+            external_session_id,
+            session_model,
+            ..
+        } if external_session_id == "acp-sess-1" && session_model.as_deref() == Some("confirmed-acp-1")
+    )));
+
+    // 回合 1：两条相邻 TextDelta 合并为 "Hello"，随后非增量 ApprovalRequested 立即作为批尾返回。
+    let turn1 = session.submit_turn("batch-and-approve".into()).unwrap();
+    let until_approval = drain_until(&session, |ev| {
+        ev.iter()
+            .any(|e| matches!(e, AgentEventInfo::ApprovalRequested { .. }))
+    });
+    let text_chunks: String = until_approval
+        .iter()
+        .filter_map(|e| match e {
+            AgentEventInfo::TextDelta { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text_chunks, "Hello");
+    let approval_id = until_approval
+        .iter()
+        .find_map(|e| match e {
+            AgentEventInfo::ApprovalRequested {
+                approval_id,
+                options,
+                ..
+            } => {
+                assert_eq!(options.len(), 4);
+                Some(*approval_id)
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    session
+        .decide_approval(approval_id, AgentApprovalDecisionInput::AllowOnce)
+        .unwrap();
+    let after_approval = drain_until(&session, |ev| {
+        ev.iter()
+            .any(|e| matches!(e, AgentEventInfo::TurnFinished { .. }))
+    });
+    assert!(after_approval.iter().any(|e| matches!(
+        e,
+        AgentEventInfo::ApprovalResolved { disposition, .. } if disposition == "allowed"
+    )));
+    assert!(after_approval.iter().any(|e| matches!(
+        e,
+        AgentEventInfo::TurnFinished { turn_id, status, usage: Some(u), .. }
+            if *turn_id == turn1 && status == "completed" && u.input == Some(100) && u.output == Some(25)
+    )));
+
+    // 回合 2：取消。
+    let turn2 = session.submit_turn("cancel-me".into()).unwrap();
+    let _ = drain_until(&session, |ev| {
+        ev.iter()
+            .any(|e| matches!(e, AgentEventInfo::ThoughtDelta { .. }))
+    });
+    session.cancel_turn(turn2).unwrap();
+    let cancelled = drain_until(&session, |ev| {
+        ev.iter()
+            .any(|e| matches!(e, AgentEventInfo::TurnFinished { .. }))
+    });
+    assert!(cancelled.iter().any(|e| matches!(
+        e,
+        AgentEventInfo::TurnFinished { turn_id, status, .. } if *turn_id == turn2 && status == "cancelled"
+    )));
+
+    session.close_session().unwrap();
+    assert!(session.is_closed());
+    assert_eq!(runtime.mock_shutdown_count(), 1);
+
+    // 恢复会话：验证出站 JSON 携带原 external_session_id。
+    let resumed = runtime
+        .resume_session(
+            start_config(AgentAdapterKind::Acp, AgentPermissionMode::Interactive),
+            "acp-sess-1".into(),
+        )
+        .unwrap();
+    assert_eq!(runtime.mock_spawn_count(), 2);
+    let resumed_events = drain_until(&resumed, |ev| {
+        ev.iter().any(|e| matches!(e, AgentEventInfo::Ready { .. }))
+    });
+    assert!(resumed_events.iter().any(|e| matches!(
+        e,
+        AgentEventInfo::Ready {
+            external_session_id,
+            session_model,
+            ..
+        } if external_session_id == "acp-sess-1" && session_model.as_deref() == Some("resumed-acp-1")
+    )));
+    resumed.close_session().unwrap();
+    assert!(
+        runtime
+            .mock_outbound_lines()
+            .iter()
+            .any(
+                |line| (line.contains("session/load") || line.contains("session/resume"))
+                    && line.contains("acp-sess-1")
+            )
+    );
+}
+
+#[test]
+fn mock_runtime_codex_turn_and_spawn_error() {
+    let script = json!({
+        "rules": [
+            {
+                "method": "initialize",
+                "reply": { "id": "$id", "result": { "platformFamily": "unix" } }
+            },
+            {
+                "method": "thread/start",
+                "reply": {
+                    "id": "$id",
+                    "result": { "thread": { "id": "codex-thread-7" }, "model": "codex-mock-model" }
+                }
+            },
+            {
+                "method": "turn/start",
+                "frames": [
+                    { "id": "$id", "result": { "turn": { "id": "t-1", "status": "inProgress" } } },
+                    {
+                        "method": "item/reasoning/textDelta",
+                        "params": { "threadId": "codex-thread-7", "turnId": "t-1", "itemId": "r1", "delta": "Checking" }
+                    },
+                    {
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "codex-thread-7",
+                            "turnId": "t-1",
+                            "item": { "id": "tool-1", "type": "commandExecution", "command": "ls -la", "status": "inProgress" }
+                        }
+                    },
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "codex-thread-7",
+                            "turnId": "t-1",
+                            "item": { "id": "tool-1", "type": "commandExecution", "command": "ls -la", "status": "completed" }
+                        }
+                    },
+                    {
+                        "method": "item/agentMessage/delta",
+                        "params": { "threadId": "codex-thread-7", "turnId": "t-1", "itemId": "m1", "delta": "Codex reply" }
+                    },
+                    {
+                        "method": "turn/completed",
+                        "params": { "threadId": "codex-thread-7", "turn": { "id": "t-1", "status": "completed" } }
+                    }
+                ]
+            }
+        ]
+    });
+
+    let runtime = AgentRuntimeHandle::new_mock(script.to_string()).unwrap();
+    let session = runtime
+        .start_session(start_config(
+            AgentAdapterKind::Codex,
+            AgentPermissionMode::Interactive,
+        ))
+        .unwrap();
+    let _ = drain_until(&session, |ev| {
+        ev.iter().any(|e| matches!(e, AgentEventInfo::Ready { .. }))
+    });
+    let turn = session.submit_turn("hello codex".into()).unwrap();
+    let events = drain_until(&session, |ev| {
+        ev.iter()
+            .any(|e| matches!(e, AgentEventInfo::TurnFinished { .. }))
+    });
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEventInfo::ThoughtDelta { text, .. } if text == "Checking"))
+    );
+    assert!(events.iter().any(|e| matches!(e, AgentEventInfo::ToolUpdated { title, .. } if title.as_deref() == Some("ls -la"))));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEventInfo::TextDelta { text, .. } if text == "Codex reply"))
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEventInfo::TurnFinished { turn_id, status, .. } if *turn_id == turn && status == "completed"
+    )));
+    session.close_session().unwrap();
+    assert_eq!(runtime.mock_shutdown_count(), 1);
+
+    // 模拟 spawn 失败。
+    let fail_rt = AgentRuntimeHandle::new_mock(json!({"spawn_error": true}).to_string()).unwrap();
+    let err = fail_rt
+        .start_session(start_config(
+            AgentAdapterKind::Codex,
+            AgentPermissionMode::Interactive,
+        ))
+        .err()
+        .unwrap();
+    assert_eq!(err.to_string(), "agent.spawn_failed");
+    assert_eq!(fail_rt.mock_spawn_count(), 1);
+}
+
+#[test]
+fn prepare_inline_markdown_is_in_memory_and_handles_vault_and_none() {
+    let root = tempfile::TempDir::new().unwrap();
+    let vault = root.path().join("vault");
+    fs::create_dir(&vault).unwrap();
+    fs::write(vault.join("Target.md"), "# Target\n\nBody.\n").unwrap();
+
+    let core = WorkspaceCore::in_directories_with_data(
+        root.path().join("config").to_string_lossy().into_owned(),
+        root.path().join("cache").to_string_lossy().into_owned(),
+        root.path().join("data").to_string_lossy().into_owned(),
+    )
+    .unwrap();
+    let handle = core
+        .open_vault(vault.to_string_lossy().into_owned())
+        .unwrap();
+    handle.update_search_index(vec!["Target.md".into()], vec![]);
+
+    let before_files = snapshot_tree(&vault);
+    let md = concat!(
+        "# Summary\n\n",
+        "See [[Target]] and #design with $E=mc^2$.\n\n",
+        "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\n",
+        "```mermaid\ngraph TD\nA-->B\n```\n\n",
+        "![local](missing.png)\n"
+    );
+
+    let with_vault = prepare_inline_markdown(md.into(), Some(handle.clone()), 520.0, 15.0).unwrap();
+    assert_eq!(with_vault.kind, "note");
+    assert!(!with_vault.blocks.is_empty());
+    assert!(!with_vault.math.is_empty());
+    assert_eq!(with_vault.diagrams.len(), 1);
+    assert!(with_vault.media.iter().any(|m| m.rows == 2));
+    assert!(
+        with_vault
+            .links
+            .iter()
+            .any(|l| l.resolution_kind == "note" && l.resolved_path.as_deref() == Some("Target.md"))
+    );
+    assert!(with_vault.tags.iter().any(|t| t.tag == "design"));
+
+    // vault = None：纯内存空解析，表格/公式/图仍产出，本地图片标记 image.missing。
+    let without_vault = prepare_inline_markdown(md.into(), None, 520.0, 15.0).unwrap();
+    assert!(!without_vault.blocks.is_empty());
+    assert!(!without_vault.math.is_empty());
+    assert_eq!(without_vault.diagrams.len(), 1);
+    assert!(without_vault.media.iter().any(|m| m.rows == 2));
+    assert!(
+        without_vault
+            .media
+            .iter()
+            .any(|m| m.image_reason == "image.missing")
+    );
+    assert!(
+        without_vault
+            .links
+            .iter()
+            .any(|l| l.resolution_kind == "broken")
+    );
+
+    // 零磁盘写入。
+    assert_eq!(snapshot_tree(&vault), before_files);
+    handle.close();
+}

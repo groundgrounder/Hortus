@@ -7,6 +7,7 @@ use hortus_vault::Vault;
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 
+mod agent;
 mod diagram;
 mod document;
 mod format;
@@ -14,6 +15,7 @@ mod links;
 mod math;
 mod media;
 mod scene;
+pub use agent::*;
 pub use diagram::*;
 pub use document::*;
 pub use format::*;
@@ -227,6 +229,38 @@ pub struct AgentProfileInfo {
     pub args: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct StructuredAgentProfileInfo {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub adapter: Option<String>,
+    pub home_mode: Option<String>,
+    pub env: std::collections::HashMap<String, String>,
+    pub env_unset: Vec<String>,
+    pub proxy_mode: Option<String>,
+    pub proxy_url: Option<String>,
+    pub proxy_profile: Option<String>,
+}
+
+#[derive(Debug, uniffi::Record)]
+pub struct EditableConfigFullInfo {
+    pub config_path: String,
+    pub digest: String,
+    pub font_size: f64,
+    pub default_view: String,
+    pub body_font: Option<String>,
+    pub code_font: Option<String>,
+    pub terminal_font: Option<String>,
+    pub agent_configured: bool,
+    pub agent_command: Option<String>,
+    pub agent_args: Vec<String>,
+    pub agent_profiles: Vec<StructuredAgentProfileInfo>,
+    pub agent_default_profile: Option<String>,
+    pub diagnostics: Vec<String>,
+}
+
 #[derive(Debug, uniffi::Record)]
 pub struct CustomAgentLaunchInfo {
     pub executable: String,
@@ -287,7 +321,7 @@ pub struct AgentGuideInfo {
     pub default_text: String,
 }
 
-#[derive(Debug, uniffi::Record)]
+#[derive(Clone, Debug, uniffi::Record)]
 pub struct AgentSessionInfo {
     pub id: String,
     pub vault: String,
@@ -303,6 +337,13 @@ pub struct AgentSessionInfo {
     pub usable: bool,
     pub snapshot_at_ms: i64,
     pub exit_code: Option<i32>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct StructuredAgentSessionInfo {
+    pub base: AgentSessionInfo,
+    pub adapter: Option<String>,
+    pub external_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -638,6 +679,172 @@ fn session_info(
     })
 }
 
+fn structured_session_info(
+    data: &std::path::Path,
+    record: &history::SessionRecord,
+) -> Result<StructuredAgentSessionInfo, CoreError> {
+    Ok(StructuredAgentSessionInfo {
+        base: session_info(data, record)?,
+        adapter: record.adapter.clone(),
+        external_session_id: record.external_session_id.clone(),
+    })
+}
+
+fn structured_profile_info(profile: hortus_config::AgentProfile) -> StructuredAgentProfileInfo {
+    let (proxy_mode, proxy_url, proxy_profile) = match profile.proxy {
+        Some(proxy) => (Some(proxy.mode), proxy.url, proxy.profile),
+        None => (None, None, None),
+    };
+    StructuredAgentProfileInfo {
+        id: profile.id,
+        name: profile.name,
+        command: profile.command,
+        args: profile.args,
+        adapter: profile.adapter,
+        home_mode: profile.home_mode,
+        env: profile.env.into_iter().collect(),
+        env_unset: profile.env_unset,
+        proxy_mode,
+        proxy_url,
+        proxy_profile,
+    }
+}
+
+fn editable_config_full_info(config: hortus_config::EditableConfig) -> EditableConfigFullInfo {
+    EditableConfigFullInfo {
+        config_path: config.config_path,
+        digest: config.digest,
+        font_size: config.settings.font_size,
+        default_view: match config.settings.default_view {
+            hortus_config::ViewMode::Reading => "reading",
+            hortus_config::ViewMode::Editing => "editing",
+        }
+        .into(),
+        body_font: config.settings.body_font,
+        code_font: config.settings.code_font,
+        terminal_font: config.settings.terminal_font,
+        agent_configured: config.agent_configured,
+        agent_command: config.agent_command,
+        agent_args: config.agent_args,
+        agent_profiles: config
+            .agent_profiles
+            .into_iter()
+            .map(structured_profile_info)
+            .collect(),
+        agent_default_profile: config.agent_default_profile,
+        diagnostics: config.diagnostics,
+    }
+}
+
+fn convert_structured_profile(
+    profile: StructuredAgentProfileInfo,
+) -> Result<hortus_config::AgentProfile, CoreError> {
+    let clean_opt = |value: Option<String>| -> Option<String> {
+        value
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let adapter = clean_opt(profile.adapter).map(|value| value.to_ascii_lowercase());
+    if let Some(ref kind) = adapter
+        && !matches!(kind.as_str(), "acp" | "codex")
+    {
+        return Err(CoreError::failure("agent.adapter_invalid"));
+    }
+
+    if adapter.is_none() {
+        return Ok(hortus_config::AgentProfile {
+            id: profile.id,
+            name: profile.name,
+            command: profile.command,
+            args: profile.args,
+            adapter: None,
+            home_mode: None,
+            env: std::collections::BTreeMap::new(),
+            env_unset: Vec::new(),
+            proxy: None,
+        });
+    }
+
+    let home_mode = clean_opt(profile.home_mode);
+    if home_mode
+        .as_deref()
+        .is_some_and(|v| v.contains(['\0', '\r', '\n']))
+    {
+        return Err(CoreError::failure("agent.profile_invalid"));
+    }
+
+    let mut env = std::collections::BTreeMap::new();
+    for (raw_key, value) in profile.env {
+        let key = raw_key.trim();
+        if key.is_empty() || key.contains(['=', '\0', '\r', '\n']) || value.contains('\0') {
+            return Err(CoreError::failure("agent.profile_invalid"));
+        }
+        env.insert(key.to_string(), value);
+    }
+
+    let mut env_unset = Vec::with_capacity(profile.env_unset.len());
+    let mut seen_unset = std::collections::BTreeSet::new();
+    for raw_key in profile.env_unset {
+        let key = raw_key.trim();
+        if key.is_empty() || key.contains(['=', '\0', '\r', '\n']) {
+            return Err(CoreError::failure("agent.profile_invalid"));
+        }
+        if seen_unset.insert(key.to_string()) {
+            env_unset.push(key.to_string());
+        }
+    }
+
+    let proxy = if let Some(raw_mode) = clean_opt(profile.proxy_mode) {
+        let mode = raw_mode.to_ascii_lowercase();
+        let proxy_profile = clean_opt(profile.proxy_profile);
+        if proxy_profile
+            .as_deref()
+            .is_some_and(|v| v.contains(['\0', '\r', '\n']))
+        {
+            return Err(CoreError::failure("agent.profile_invalid"));
+        }
+        match mode.as_str() {
+            "follow" | "force_direct" => Some(hortus_config::AgentProxyConfig {
+                mode,
+                url: None,
+                profile: proxy_profile,
+            }),
+            "force_proxy" => {
+                let url = clean_opt(profile.proxy_url);
+                if url
+                    .as_deref()
+                    .is_some_and(|v| v.contains(['\0', '\r', '\n']))
+                {
+                    return Err(CoreError::failure("agent.profile_invalid"));
+                }
+                if url.is_none() && proxy_profile.is_none() {
+                    return Err(CoreError::failure("agent.proxy_url_missing"));
+                }
+                Some(hortus_config::AgentProxyConfig {
+                    mode,
+                    url,
+                    profile: proxy_profile,
+                })
+            }
+            _ => return Err(CoreError::failure("agent.profile_invalid")),
+        }
+    } else {
+        None
+    };
+
+    Ok(hortus_config::AgentProfile {
+        id: profile.id,
+        name: profile.name,
+        command: profile.command,
+        args: profile.args,
+        adapter,
+        home_mode,
+        env,
+        env_unset,
+        proxy,
+    })
+}
+
 fn editable_config_info(config: hortus_config::EditableConfig) -> EditableConfigInfo {
     EditableConfigInfo {
         config_path: config.config_path,
@@ -908,6 +1115,81 @@ impl WorkspaceCore {
             Some(current.digest.as_str()),
         )?;
         Ok(editable_config_info(saved))
+    }
+
+    /// 完整设置快照：包含全部结构化 Agent 配置档字段。
+    pub fn editable_config_structured(&self) -> Result<EditableConfigFullInfo, CoreError> {
+        let config = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .editable_config()?;
+        Ok(editable_config_full_info(config))
+    }
+
+    /// 原地保存已知键与全量结构化配置档；按 `adapter` 写入或清空结构化扩展字段，保留注释与未知键。
+    pub fn save_editable_config_structured(
+        &self,
+        input: EditableConfigInputInfo,
+        agent_profiles: Vec<StructuredAgentProfileInfo>,
+        agent_default_profile: Option<String>,
+        expected_digest: Option<String>,
+    ) -> Result<EditableConfigFullInfo, CoreError> {
+        let default_view = match input.default_view.as_str() {
+            "reading" => hortus_config::ViewMode::Reading,
+            "editing" => hortus_config::ViewMode::Editing,
+            _ => return Err(CoreError::failure("config.default_view_invalid")),
+        };
+        let profiles = agent_profiles
+            .into_iter()
+            .map(convert_structured_profile)
+            .collect::<Result<Vec<_>, _>>()?;
+        let saved = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .save_config_with_profiles(
+                &hortus_config::EditableConfigInput {
+                    settings: hortus_config::Settings {
+                        font_size: input.font_size,
+                        default_view,
+                        body_font: input.body_font,
+                        code_font: input.code_font,
+                        terminal_font: input.terminal_font,
+                    },
+                    agent_command: input.agent_command,
+                    agent_args: input.agent_args,
+                },
+                &profiles,
+                agent_default_profile.as_deref(),
+                expected_digest.as_deref(),
+            )?;
+        Ok(editable_config_full_info(saved))
+    }
+
+    /// 静态探测终端或结构化 Agent 配置档：`adapter` 为 `Some("acp" | "codex")` 时不要求 `{guide}`。
+    pub fn probe_agent_profile(
+        &self,
+        command: String,
+        args: Vec<String>,
+        adapter: Option<String>,
+        login_path: Option<String>,
+    ) -> AgentProbeInfo {
+        let status = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .probe_agent_profile_with_paths(
+                &command,
+                &args,
+                adapter.as_deref(),
+                login_path.as_deref().map(std::ffi::OsStr::new),
+            );
+        AgentProbeInfo {
+            available: status.available,
+            executable: status.executable,
+            error: status.error,
+        }
     }
 
     /// 只解析模板与可执行文件；不启动进程、不建立快照、不创建会话目录。
@@ -1335,6 +1617,69 @@ impl WorkspaceCore {
         records
             .iter()
             .map(|record| session_info(&data, record))
+            .collect()
+    }
+
+    /// 可取消全库快照建立；仅在锁内校验库并取数据根，快照复制与清单写入在锁外执行。
+    pub fn begin_agent_session_with_cancellation(
+        &self,
+        vault: String,
+        cancellation: Arc<ReviewCancellation>,
+    ) -> Result<AgentSessionInfo, CoreError> {
+        let data = {
+            let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+            store.validate_vault(std::path::Path::new(&vault))?;
+            store.data_root().to_path_buf()
+        };
+        let history = history::HistoryStore::new(data.clone());
+        let record = history.begin(std::path::Path::new(&vault), Some(cancellation.flag()))?;
+        session_info(&data, &record)
+    }
+
+    /// 绑定协议侧外部会话标识到本地快照记录。
+    pub fn bind_agent_session_external_id(
+        &self,
+        id: String,
+        adapter: String,
+        external_session_id: String,
+    ) -> Result<StructuredAgentSessionInfo, CoreError> {
+        let data = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .data_root()
+            .to_path_buf();
+        let record = history::HistoryStore::new(data.clone()).bind_external_session(
+            &id,
+            &adapter,
+            &external_session_id,
+        )?;
+        structured_session_info(&data, &record)
+    }
+
+    /// 列出包含 `adapter` 与 `external_session_id` 的结构化会话历史。
+    pub fn list_agent_sessions_structured(
+        &self,
+        vault: Option<String>,
+    ) -> Result<Vec<StructuredAgentSessionInfo>, CoreError> {
+        let data = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .data_root()
+            .to_path_buf();
+        let history = history::HistoryStore::new(data.clone());
+        let canonical = vault
+            .map(|vault| {
+                std::fs::canonicalize(vault)
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .map_err(CoreError::from)
+            })
+            .transpose()?;
+        let records = history.list(canonical.as_deref())?;
+        records
+            .iter()
+            .map(|record| structured_session_info(&data, record))
             .collect()
     }
 
