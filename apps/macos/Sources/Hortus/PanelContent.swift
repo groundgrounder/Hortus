@@ -20,12 +20,7 @@ struct PanelContent: View {
         case .tool(.changes):
             ChangesPanel()
         case .tool(.agent):
-            VStack(spacing: 10) {
-                Image(systemName: "sparkles").font(.title2).foregroundStyle(.tertiary)
-                Text(L10n.string("Agent"))
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            AgentPanelView(model: workspace.agentPanel)
         case .terminal(let id):
             if let tab = workspace.terminals.tab(id) {
                 TerminalPanel(tab: tab, fontSize: workspace.fontSize)

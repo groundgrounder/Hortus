@@ -595,6 +595,9 @@ final class ApplicationWorkspace {
     func applyAgentProfiles(_ profiles: [StructuredAgentProfileInfo], defaultProfile: String?) {
         self.agentProfiles = profiles
         self.agentDefaultProfile = defaultProfile
+        for record in records where !record.closing {
+            record.workspace.agentPanel.syncProfiles(profiles, defaultProfile: defaultProfile)
+        }
     }
 
     func openSettings(tab: SettingsModel.Tab) {

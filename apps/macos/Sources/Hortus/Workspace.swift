@@ -79,7 +79,6 @@ final class Workspace {
     var recent: [VaultState] { application?.recent ?? [] }
     var agentProfiles: [StructuredAgentProfileInfo] { application?.agentProfiles ?? [] }
     var agentDefaultProfile: String? { application?.agentDefaultProfile }
-    var selectedAgentProfileID: String?
     var customAgentSheetPresented = false
     var customAgentTargetGroupID: UUID?
     var customAgentHistory: [String] = []
@@ -88,6 +87,7 @@ final class Workspace {
     var error: String?
     let terminals = TerminalController()
     let changes = ChangesModel()
+    let agentPanel = AgentPanelModel()
     var fontSize = 15.0 {
         didSet { if fontSize != oldValue { terminals.update(fontSize: fontSize, terminalFont: terminalFont) } }
     }
@@ -139,10 +139,14 @@ final class Workspace {
     init() {
         terminals.workspace = self
         changes.workspace = self
+        agentPanel.workspace = self
     }
 
-    /// 当前窗口最近使用的 Agent 会话；面板默认优先选中它。
+    /// 当前窗口最近使用的 Agent 会话；优先联动原生 Agent 面板活跃/最近会话，使改动面板直接命中本次会话。
     var currentAgentSessionID: String? {
+        if let id = agentPanel.currentSessionID {
+            return id
+        }
         if let tab = terminals.current, tab.kind == .agent, let id = tab.agentSessionID {
             return id
         }
@@ -162,6 +166,7 @@ final class Workspace {
         codeFont = application.codeFont
         terminalFont = application.terminalFont
         defaultView = application.defaultView
+        agentPanel.syncProfiles(application.agentProfiles, defaultProfile: application.agentDefaultProfile)
     }
 
     /// 设置保存后的即时传播：字号、正文字体、代码字体与终端字体立即作用于此窗口，默认视图只影响后续打开的笔记。
@@ -184,10 +189,14 @@ final class Workspace {
     }
 
     func attach(_ context: VaultContext, state: VaultState?) async {
+        if self.context?.root != context.root {
+            await agentPanel.stopAndReset()
+        }
         self.context = context
         openedAt = .now
         restoredViews = state?.views ?? [:]
         context.attach(self)
+        agentPanel.syncProfiles(agentProfiles, defaultProfile: agentDefaultProfile)
         await terminals.setRootAndWait(context.root)
         await ensureTerminalTools()
         for path in state?.tabs ?? [] {
@@ -275,7 +284,17 @@ final class Workspace {
     func showAgentPanel(selectingProfileID profileID: String? = nil) {
         showStaticTool(.agent, in: .right)
         if let profileID {
-            selectedAgentProfileID = profileID
+            agentPanel.selectProfile(profileID)
+        }
+        agentPanel.requestInputFocus()
+    }
+
+    /// 刷新已打开且未修改的文档标签，及时同步 Agent 对磁盘的外部改动。
+    func refreshCleanOpenDocuments() {
+        for tab in tabs {
+            guard let document = tab.document else { continue }
+            guard !document.dirty, !document.marked, document.issue != .conflict else { continue }
+            document.refresh()
         }
     }
 
@@ -436,6 +455,7 @@ final class Workspace {
         epoch = UUID()
         for tab in tabs { tab.document?.stopForShutdown() }
         await terminals.setRootAndWait(nil)
+        await agentPanel.stopAndReset()
         changes.reset()
         quickOpenTask?.cancel(); searchTask?.cancel(); searchCancellation?.cancel()
         knowledgeNavigation?.cancel(); knowledgeMessageTask?.cancel()
@@ -1614,6 +1634,8 @@ final class Workspace {
         let group = DispatchGroup()
         group.enter()
         terminals.stopForShutdown { group.leave() }
+        group.enter()
+        agentPanel.stopForShutdown { group.leave() }
         Self.drainStateWrites(queue: saves, group: group, completion: completion)
     }
 
