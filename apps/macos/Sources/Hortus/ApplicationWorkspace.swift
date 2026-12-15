@@ -597,25 +597,6 @@ final class ApplicationWorkspace {
         self.agentDefaultProfile = defaultProfile
     }
 
-    func applyAgentProfiles(_ profiles: [AgentProfileInfo], defaultProfile: String?) {
-        let converted = profiles.map {
-            StructuredAgentProfileInfo(
-                id: $0.id,
-                name: $0.name,
-                command: $0.command,
-                args: $0.args,
-                adapter: nil,
-                homeMode: nil,
-                env: [:],
-                envUnset: [],
-                proxyMode: nil,
-                proxyUrl: nil,
-                proxyProfile: nil
-            )
-        }
-        applyAgentProfiles(converted, defaultProfile: defaultProfile)
-    }
-
     func openSettings(tab: SettingsModel.Tab) {
         preferredSettingsTab = tab
         openSettingsHandler?()

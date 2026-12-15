@@ -32,9 +32,18 @@ struct SettingsView: View {
         }
         .frame(width: 680, height: 720)
         .onAppear {
+            if let preferred = model.application.preferredSettingsTab {
+                model.tab = preferred
+                model.application.preferredSettingsTab = nil
+            }
             #if DEBUG
             SettingsInspectionBridge.current = model
             #endif
+        }
+        .onChange(of: model.application.preferredSettingsTab) { _, preferred in
+            guard let preferred else { return }
+            model.tab = preferred
+            model.application.preferredSettingsTab = nil
         }
         .task {
             await model.loadFonts()
@@ -236,6 +245,14 @@ private struct TerminalSettingsView: View {
 private struct AgentSettingsView: View {
     @Bindable var model: SettingsModel
     @State private var confirmResetGuide = false
+    @State private var advancedEnvExpanded = false
+
+    private var adapterBinding: Binding<String> {
+        Binding(
+            get: { model.agentAdapter },
+            set: { model.setAgentAdapter($0) }
+        )
+    }
 
     var body: some View {
         let indices: [Int] = Array(model.agentArgs.indices)
@@ -248,6 +265,7 @@ private struct AgentSettingsView: View {
                     ForEach(model.agentProfiles) { profile in
                         let isSelected = model.selectedProfileID == profile.id
                         let isDefault = (model.agentDefaultProfile ?? model.agentProfiles.first?.id) == profile.id
+                        let subtitle = model.profileSubtitle(profile)
                         HStack(spacing: 8) {
                             Button {
                                 model.selectProfile(profile.id)
@@ -255,8 +273,17 @@ private struct AgentSettingsView: View {
                                 HStack(spacing: 6) {
                                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                         .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                                    Text(profile.name)
-                                        .font(.body.weight(isSelected ? .medium : .regular))
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(profile.name)
+                                            .font(.body.weight(isSelected ? .medium : .regular))
+                                        if !subtitle.isEmpty {
+                                            Text(subtitle)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+                                    }
                                     if isDefault {
                                         Text(L10n.string("Default"))
                                             .font(.caption2)
@@ -293,6 +320,16 @@ private struct AgentSettingsView: View {
                 }
                 .accessibilityLabel(L10n.string("Add Profile"))
             }
+            Section(L10n.string("Structured Presets")) {
+                HStack(spacing: 8) {
+                    ForEach(StructuredAgentPreset.allCases) { preset in
+                        Button(preset.displayName) {
+                            model.applyStructuredPreset(preset)
+                        }
+                        .accessibilityLabel(preset.displayName)
+                    }
+                }
+            }
             Section(L10n.string("Agent Launch")) {
                 if model.selectedProfileID != nil {
                     LabeledContent(L10n.string("Profile Name")) {
@@ -300,6 +337,13 @@ private struct AgentSettingsView: View {
                             .accessibilityLabel(L10n.string("Profile Name"))
                     }
                 }
+                Picker(L10n.string("Mode"), selection: adapterBinding) {
+                    Text(L10n.string("Terminal")).tag("")
+                    Text("ACP").tag("acp")
+                    Text("Codex").tag("codex")
+                }
+                .pickerStyle(.segmented)
+                .accessibilityLabel(L10n.string("Mode"))
                 LabeledContent(L10n.string("Command")) {
                     HStack(spacing: 8) {
                         TextField("", text: $model.agentCommand, prompt: Text("codex"))
@@ -318,11 +362,66 @@ private struct AgentSettingsView: View {
                     Label(L10n.string("Add Argument"), systemImage: "plus")
                 }
                 .accessibilityLabel(L10n.string("Add Argument"))
-                Label(model.guideIncludesPlaceholder
-                        ? L10n.string("Arguments include the {guide} placeholder")
-                        : L10n.string("Arguments must include {guide}"),
-                      systemImage: model.guideIncludesPlaceholder ? "checkmark.circle" : "exclamationmark.triangle")
-                    .foregroundStyle(model.guideIncludesPlaceholder ? Color.secondary : Color.orange)
+                if !model.isStructuredMode {
+                    Label(model.guideIncludesPlaceholder
+                            ? L10n.string("Arguments include the {guide} placeholder")
+                            : L10n.string("Arguments must include {guide}"),
+                          systemImage: model.guideIncludesPlaceholder ? "checkmark.circle" : "exclamationmark.triangle")
+                        .foregroundStyle(model.guideIncludesPlaceholder ? Color.secondary : Color.orange)
+                }
+            }
+            if model.isStructuredMode {
+                Section(L10n.string("Proxy")) {
+                    Picker(L10n.string("Proxy"), selection: $model.agentProxyMode) {
+                        Text(L10n.string("Follow Environment")).tag("follow")
+                        Text(L10n.string("Direct")).tag("force_direct")
+                        Text(L10n.string("Custom Proxy")).tag("force_proxy")
+                    }
+                    .accessibilityLabel(L10n.string("Proxy"))
+                    if model.agentProxyMode == "force_proxy" {
+                        LabeledContent(L10n.string("Proxy URL")) {
+                            TextField("", text: $model.agentProxyURL, prompt: Text("http://127.0.0.1:7890"))
+                                .accessibilityLabel(L10n.string("Proxy URL"))
+                        }
+                    }
+                }
+                Section {
+                    DisclosureGroup(L10n.string("Advanced Environment"), isExpanded: $advancedEnvExpanded) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(L10n.string("Environment Overrides"))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Text(L10n.string("One KEY=VALUE per line"))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            TextEditor(text: $model.agentEnvText)
+                                .font(.system(.callout, design: .monospaced))
+                                .frame(minHeight: 72)
+                                .accessibilityLabel(L10n.string("Environment Overrides"))
+                        }
+                        .padding(.top, 4)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(L10n.string("Remove Variables"))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Text(L10n.string("One variable name per line"))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                            TextEditor(text: $model.agentEnvUnsetText)
+                                .font(.system(.callout, design: .monospaced))
+                                .frame(minHeight: 56)
+                                .accessibilityLabel(L10n.string("Remove Variables"))
+                        }
+                        .padding(.top, 4)
+
+                        if let validationError = model.envValidationError {
+                            Label(validationError, systemImage: "exclamationmark.triangle")
+                                .font(.callout)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                }
             }
 
             Section(L10n.string("Agent Guide")) {
@@ -358,6 +457,18 @@ private struct AgentSettingsView: View {
         .onChange(of: model.agentCommand) {
             model.syncCurrentProfileFromFields()
             model.scheduleProbe()
+        }
+        .onChange(of: model.agentProxyMode) {
+            model.syncCurrentProfileFromFields()
+        }
+        .onChange(of: model.agentProxyURL) {
+            model.syncCurrentProfileFromFields()
+        }
+        .onChange(of: model.agentEnvText) {
+            model.syncCurrentProfileFromFields()
+        }
+        .onChange(of: model.agentEnvUnsetText) {
+            model.syncCurrentProfileFromFields()
         }
         .alert(L10n.string("Restore the built-in guide?"), isPresented: $confirmResetGuide) {
             Button(L10n.string("Restore"), role: .destructive) { Task { await model.resetGuide() } }
@@ -434,7 +545,7 @@ private struct AgentSettingsView: View {
     private func probeMessage(_ probe: AgentProbeInfo) -> String {
         guard let key = probe.error else { return L10n.string("Not available") }
         if key.contains("."), !key.contains(" ") {
-            return L10n.macErrorKey(key)
+            return AgentProtocolBridge.localizeErrorKey(key)
         }
         return key
     }
