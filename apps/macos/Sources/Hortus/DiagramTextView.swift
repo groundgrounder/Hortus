@@ -1536,6 +1536,7 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
     var codeBlockHead = false
     var codeBlockTail = false
     var codeBlockCardStyle = false
+    var flushCodeBlockCards = false
     var codeBlockLanguage: String?
     var codeBlockHeaderHeight: CGFloat = 0
     var codeBlockTopGap: CGFloat = 0
@@ -1562,6 +1563,9 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
             let rightInset: CGFloat = (styleMask.contains(.callout) && calloutCardStyle) ? 10 : 0
             let right = max(left + 40, noticeWidth - rightInset)
             return (left, right)
+        }
+        if flushCodeBlockCards {
+            return (0, max(40, noticeWidth))
         }
         if layoutFragmentFrame.minX > 0.5 {
             let left = max(-10, layoutFragmentFrame.minX - 10)
@@ -1603,13 +1607,13 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
         let styleMask = SourceStyleMask(rawValue: sourceMask)
         if styleMask.containsAny([.codeBlock, .quote, .callout]) {
             // 原生表面默认只覆盖字形；块底色、Callout 圆角卡片与位于正文列左沿的 3 pt 引用竖条也要纳入绘制范围。
-            let leftExtend = min(-12, -layoutFragmentFrame.minX)
+            let leftExtend = flushCodeBlockCards ? min(0, -layoutFragmentFrame.minX) : min(-12, -layoutFragmentFrame.minX)
             let rightPad: CGFloat
             if styleMask.contains(.codeBlock) && codeBlockCardStyle {
                 let cardBounds = codeBlockCardHorizontalBounds()
-                rightPad = max(12, cardBounds.maxX - noticeWidth + 2)
+                rightPad = max(flushCodeBlockCards ? 2 : 12, cardBounds.maxX - noticeWidth + 2)
             } else {
-                rightPad = 5
+                rightPad = flushCodeBlockCards ? 2 : 5
             }
             rect = rect.union(CGRect(x: leftExtend, y: -1, width: noticeWidth + rightPad - leftExtend, height: layoutFragmentFrame.height + 2))
         }
@@ -1796,6 +1800,8 @@ final class NoteLayoutFragment: NSTextLayoutFragment {
                         let left = max(Self.quoteBarWidth + 8, quoteTextIndent) - 4
                         let right = max(left + 20, noticeWidth - (calloutCardStyle ? 10 : 0))
                         rect = CGRect(x: columnLeft + left, y: point.y, width: right - left, height: layoutFragmentFrame.height)
+                    } else if flushCodeBlockCards {
+                        rect = CGRect(x: columnLeft, y: point.y, width: noticeWidth, height: layoutFragmentFrame.height)
                     } else {
                         rect = CGRect(x: point.x - 5, y: point.y, width: noticeWidth + 10, height: layoutFragmentFrame.height)
                     }
@@ -2588,6 +2594,8 @@ final class DiagramTextView: NSTextView {
     private(set) var formulaAccessibilityBuildCount = 0
     /// 嵌入卡片里的正文没有自己的滚动容器，不能借用宿主窗口的滚动几何。
     var isEmbedded = false
+    /// 零水平内边距容器（如 Agent 侧栏消息正文）齐平绘制顶层代码块卡片，防止左右外溢。
+    var flushCodeBlockCards = false
     /// 测试环境禁用落入 NSTextView.mouseDown 模态追踪，避免无头宿主无硬件 mouseUp 时无限阻塞。
     var suppressSuperMouseDownForTesting = false
     var suppressedSuperMouseDownCountForTesting = 0
@@ -3755,6 +3763,7 @@ final class DiagramTextView: NSTextView {
         fragment.codeBlockHead = false
         fragment.codeBlockTail = false
         fragment.codeBlockCardStyle = false
+        fragment.flushCodeBlockCards = flushCodeBlockCards
         fragment.codeBlockLanguage = nil
         fragment.codeBlockHeaderHeight = 0
         fragment.codeBlockTopGap = 0

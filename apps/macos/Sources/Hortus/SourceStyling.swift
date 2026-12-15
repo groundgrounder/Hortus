@@ -574,6 +574,20 @@ enum MacTypography {
                 updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
                 return updated
             }
+            if styleMask.contains(.codeBlock) && styling.flushCodeBlockCards && isReading {
+                let isFencedCard = styleMask.contains(.fencedCode)
+                    || styling.codeBlock(overlapping: range)?.isFenced == true
+                let indent: CGFloat = isFencedCard ? 10 : 6
+                let baseStyle = (source.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+                    ?? paragraphStyle(for: paragraphMask, fontSize: fontSize)
+                let updated = NSMutableAttributedString(attributedString: source)
+                let mutable = (baseStyle.mutableCopy() as? NSMutableParagraphStyle) ?? NSMutableParagraphStyle()
+                mutable.firstLineHeadIndent = indent
+                mutable.headIndent = indent
+                mutable.tailIndent = -indent
+                updated.addAttribute(.paragraphStyle, value: mutable, range: NSRange(location: 0, length: updated.length))
+                return updated
+            }
             return source
         }
 
@@ -956,6 +970,8 @@ final class SourceStyling {
     private var dark = false
     private var contrast = false
     private(set) var isReading = false
+    /// 侧栏零水平内边距场景（如 Agent 富文本消息）将顶层代码块卡片齐平于列宽 `[0, noticeWidth]` 并内缩正文，避免卡片边缘外溢裁切。
+    var flushCodeBlockCards = false
     private var typographyRevision: UInt64?
     private var unresolved: [NSRange] = []
     private struct CachedFootnoteSpan: Equatable {
@@ -2040,11 +2056,13 @@ final class SourceStyling {
         _ next: [SourceStyleRun],
         size: Double,
         bodyFont: String? = nil,
-        codeFont: String? = nil
+        codeFont: String? = nil,
+        contrast: Bool = false
     ) {
         fontSize = size
         bodyFontFamily = bodyFont
         codeFontFamily = codeFont
+        self.contrast = contrast
         isReading = true
         attributes = [:]
         requiresFullInvalidation = true

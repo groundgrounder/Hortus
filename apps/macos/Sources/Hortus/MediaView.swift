@@ -1035,6 +1035,7 @@ final class MediaView: NSView, @preconcurrency QLPreviewPanelDataSource {
     }
     /// 缺失图片尚未在库中解析出实体路径时，监听库根与常见附件目录，新增图片后自动清缓存并刷新。
     private func watchVaultForMissingImage() {
+        guard !vault.isEmpty else { return }
         var directories = [vault]
         let attachments = URL(fileURLWithPath: vault).appendingPathComponent("attachments").path
         if FileManager.default.fileExists(atPath: attachments) { directories.append(attachments) }
