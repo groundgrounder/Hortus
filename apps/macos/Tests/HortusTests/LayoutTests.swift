@@ -4,12 +4,12 @@ import Testing
 
 @Suite @MainActor
 struct LayoutTests {
-    @Test func defaultLayoutHasSixStaticToolsAndOneTerminal() {
+    @Test func defaultLayoutHasSevenStaticToolsAndOneTerminal() {
         let layout = Layout()
         #expect(Set(layout.staticTools) == Set(StaticTool.allCases))
         #expect(layout.terminalIDs.count == 1)
         #expect(layout.availableGroups(in: .left).first?.tabs == [.tool(.files), .tool(.search), .tool(.tags)])
-        #expect(layout.availableTabs(layout.availableGroups(in: .right)[0]) == [.tool(.outline), .tool(.backlinks), .tool(.changes)])
+        #expect(layout.availableTabs(layout.availableGroups(in: .right)[0]) == [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)])
         #expect(layout.availableGroups(in: .right)[0].selected == .tool(.outline))
     }
 
@@ -21,7 +21,7 @@ struct LayoutTests {
         #expect(layout.availableGroups(in: .left)[0].selected == .terminal(terminal))
         #expect(layout.terminalIDs == [terminal])
         #expect(layout.terminalIDs.count == 1)
-        #expect(Set(layout.staticTools).count == 6)
+        #expect(Set(layout.staticTools).count == 7)
     }
 
     @Test func splitPreservesSelectionAndRemovesEmptySource() {
@@ -42,10 +42,10 @@ struct LayoutTests {
         layout.moveToRegion(.tool(.files), .bottom)
         #expect(layout.isShown(.bottom))
         layout.moveToRegion(.tool(.outline), .left)
-        #expect(layout.availableGroups(in: .right).map(\.tabs) == [[.tool(.backlinks), .tool(.changes)]])
+        #expect(layout.availableGroups(in: .right).map(\.tabs) == [[.tool(.backlinks), .tool(.changes), .tool(.agent)]])
         layout.moveToRegion(.terminal(layout.terminalIDs[0]), .right)
         #expect(layout.isShown(.right))
-        #expect(layout.availableGroups(in: .right)[0].tabs == [.tool(.backlinks), .tool(.changes), .terminal(layout.terminalIDs[0])])
+        #expect(layout.availableGroups(in: .right)[0].tabs == [.tool(.backlinks), .tool(.changes), .tool(.agent), .terminal(layout.terminalIDs[0])])
     }
 
     @Test func staticToolIsUniqueAndCanBeClosedAndReadded() {
@@ -140,7 +140,7 @@ struct LayoutTests {
         #expect(templateRestored.terminalIDs.count == 1)
         #expect(template.regions.values.allSatisfy { $0.visible == nil })
         #expect(template.regions.values.flatMap(\.groups).flatMap(\.tabs).allSatisfy {
-            ["files", "search", "tags", "outline", "backlinks", "changes", "terminal"].contains($0)
+            ["files", "search", "tags", "outline", "backlinks", "changes", "agent", "terminal"].contains($0)
         })
     }
 
