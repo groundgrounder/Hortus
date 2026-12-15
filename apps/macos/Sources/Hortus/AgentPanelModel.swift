@@ -277,6 +277,7 @@ struct AgentApprovalItem: Identifiable, Equatable {
 struct AgentUserMessage: Identifiable, Equatable {
     let id: UUID
     let text: String
+    var contextBadges: [AgentContextBadge] = []
 }
 
 struct AgentAssistantSegment: Identifiable, Equatable {
@@ -285,6 +286,7 @@ struct AgentAssistantSegment: Identifiable, Equatable {
     let itemId: UInt64
     var text: String
     var meta: String = ""
+    var isStreaming: Bool = false
 }
 
 enum AgentTimelineItem: Identifiable, Equatable {
@@ -432,6 +434,7 @@ final class AgentPanelModel {
     var selectedProfileID: String?
     var permissionMode: AgentPermissionMode = .interactive
     var composerText: String = ""
+    var contextChips: [AgentContextChip] = []
     var timeline: [AgentTimelineItem] = []
     var errorMessage: String?
     var recoverableSessions: [StructuredAgentSessionInfo] = []
@@ -545,6 +548,67 @@ final class AgentPanelModel {
         focusInputRequest &+= 1
     }
 
+    // MARK: - Context Chips
+
+    @discardableResult
+    func addActiveNoteChip(_ relpath: String) -> Bool {
+        AgentContextChips.addActiveNote(to: &contextChips, relpath: relpath)
+    }
+
+    @discardableResult
+    func addSelectionChip(
+        sourcePath: String?,
+        text: String,
+        lineRange: ClosedRange<Int>? = nil
+    ) -> Bool {
+        AgentContextChips.addSelection(
+            to: &contextChips,
+            sourcePath: sourcePath,
+            text: text,
+            lineRange: lineRange
+        )
+    }
+
+    func removeContextChip(id: String) {
+        contextChips.removeAll { $0.id == id }
+    }
+
+    func clearContextChips() {
+        contextChips.removeAll()
+    }
+
+    @discardableResult
+    func attachCurrentNote() -> Bool {
+        guard let workspace else { return false }
+        guard let path = workspace.selected, workspace.current != nil else {
+            workspace.showKnowledgeMessage(L10n.string("Open a note first"))
+            return false
+        }
+        return addActiveNoteChip(path)
+    }
+
+    @discardableResult
+    func attachCurrentSelection(window: NSWindow? = nil) -> Bool {
+        guard let workspace else { return false }
+        guard workspace.current?.document != nil else {
+            workspace.showKnowledgeMessage(L10n.string("Open a note first"))
+            return false
+        }
+        let targetWindow = window
+            ?? workspace.application?.records.first(where: { $0.workspace === workspace })?.window
+            ?? NSApp.keyWindow
+        guard let selection = SendToTerminalSelection.current(in: workspace, window: targetWindow),
+              !selection.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            workspace.showKnowledgeMessage(L10n.string("Select text in a note first"))
+            return false
+        }
+        return addSelectionChip(
+            sourcePath: selection.path,
+            text: selection.text,
+            lineRange: selection.lines
+        )
+    }
+
     // MARK: - User Actions
 
     func submitPrompt(_ explicitText: String? = nil) {
@@ -561,12 +625,17 @@ final class AgentPanelModel {
             return
         }
 
+        let attachedChips = contextChips
+        let badges = attachedChips.map(\.badge)
+        let wirePrompt = composePromptWithContext(chips: attachedChips, userText: trimmed)
+        contextChips.removeAll()
+
         if explicitText == nil {
             composerText = ""
         }
         errorMessage = nil
         sealOpenTailItems()
-        timeline.append(.user(AgentUserMessage(id: UUID(), text: trimmed)))
+        timeline.append(.user(AgentUserMessage(id: UUID(), text: trimmed, contextBadges: badges)))
         scrollToBottomRequest &+= 1
 
         if phase == .ready,
@@ -575,9 +644,9 @@ final class AgentPanelModel {
            sessionPermissionMode == permissionMode {
             let gen = sessionGeneration
             phase = .running
-            submitTurnToHandle(handle, text: trimmed, generation: gen)
+            submitTurnToHandle(handle, text: wirePrompt, generation: gen)
         } else {
-            startSessionFlow(profile: profile, resumeExternalID: nil, initialPrompt: trimmed)
+            startSessionFlow(profile: profile, resumeExternalID: nil, initialPrompt: wirePrompt)
         }
     }
 
@@ -733,6 +802,7 @@ final class AgentPanelModel {
         }.value
 
         clearConversationTimeline()
+        contextChips.removeAll()
         currentSessionID = nil
         currentExternalSessionID = nil
         sessionModel = nil
@@ -805,6 +875,7 @@ final class AgentPanelModel {
         }.value
         activeTurnID = nil
         sessionPermissionMode = nil
+        sealOpenTailItems()
         if phase != .failed {
             phase = .idle
         }
@@ -1140,9 +1211,16 @@ final class AgentPanelModel {
                case var .assistant(seg) = timeline[idx],
                seg.turnId == turnId {
                 seg.text.append(text)
+                seg.isStreaming = true
                 timeline[idx] = .assistant(seg)
             } else {
-                let seg = AgentAssistantSegment(id: UUID(), turnId: turnId, itemId: itemId, text: text)
+                let seg = AgentAssistantSegment(
+                    id: UUID(),
+                    turnId: turnId,
+                    itemId: itemId,
+                    text: text,
+                    isStreaming: true
+                )
                 timeline.append(.assistant(seg))
                 activeTextSegmentID = seg.id
                 turnLastAssistantSegmentID = seg.id
@@ -1151,7 +1229,7 @@ final class AgentPanelModel {
         case let .thoughtDelta(turnId, itemId, text):
             guard !text.isEmpty else { return }
             // 过程事件立即封口当前正文段，保证思考过程严格位于后续最终回复上方。
-            activeTextSegmentID = nil
+            sealActiveTextSegment()
             let groupID = ensureActiveTraceGroup()
             let key = AgentItemKey(turnId: turnId, itemId: itemId)
             if let existing = thoughtLocations[key],
@@ -1174,7 +1252,7 @@ final class AgentPanelModel {
 
         case let .toolUpdated(turnId, itemId, kind, title, status, structuredContent):
             // 工具事件立即封口当前正文段，避免 ACP 复用固定 ItemId 造成回复倒灌到工具上方。
-            activeTextSegmentID = nil
+            sealActiveTextSegment()
             let key = AgentItemKey(turnId: turnId, itemId: itemId)
             let formattedOutput = Self.formatStructuredContent(structuredContent)
             let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1292,6 +1370,7 @@ final class AgentPanelModel {
         case let .error(code, stage, _):
             errorMessage = AgentProtocolBridge.localizeErrorKey(code)
             if stage == "connect" || activeBox.currentHandle() == nil {
+                sealOpenTailItems()
                 phase = .failed
             }
 
@@ -1326,8 +1405,19 @@ final class AgentPanelModel {
         notifyCleanDocumentsRefresh()
     }
 
-    private func sealOpenTailItems() {
+    private func sealActiveTextSegment() {
+        guard let segID = activeTextSegmentID else { return }
+        if let idx = timeline.firstIndex(where: { $0.id == segID }),
+           case var .assistant(seg) = timeline[idx],
+           seg.isStreaming {
+            seg.isStreaming = false
+            timeline[idx] = .assistant(seg)
+        }
         activeTextSegmentID = nil
+    }
+
+    private func sealOpenTailItems() {
+        sealActiveTextSegment()
         finalizeAndSealActiveTraceGroup()
     }
 
