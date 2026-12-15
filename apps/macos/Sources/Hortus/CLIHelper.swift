@@ -44,6 +44,48 @@ enum CLIHelper {
         homeDirectory.appendingPathComponent(".local/bin/hortus", isDirectory: false)
     }
 
+    /// 检查给定路径（经符号链接解析后）是否为磁盘上真实存在且可执行的普通文件。
+    nonisolated static func isExecutableRegularFile(atPath path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        var st = stat()
+        guard stat(path, &st) == 0 else { return false }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        return access(path, X_OK) == 0
+    }
+
+    /// 按优先级解析磁盘上真实存在且可执行的 `hortus` 绝对路径：
+    /// 1) `~/.local/bin/hortus`（有效软链或普通可执行文件）；
+    /// 2) `Hortus.app/Contents/Helpers/hortus`；
+    /// 3) `effectivePath` 中的 `hortus`。
+    /// 若磁盘均不存在真实可执行文件，返回 `nil`（绝不返回裸命令名或空壳路径）。
+    nonisolated static func resolveExistingHortusCLI(
+        effectivePath: String?,
+        bundleURL: URL = Bundle.main.bundleURL,
+        linkURL: URL? = nil
+    ) -> String? {
+        let link = (linkURL ?? defaultLinkURL()).standardizedFileURL
+        if isExecutableRegularFile(atPath: link.path) {
+            return link.path
+        }
+        let bundled = bundledCLIURL(bundleURL: bundleURL).standardizedFileURL
+        if isExecutableRegularFile(atPath: bundled.path) {
+            return bundled.path
+        }
+        if let effectivePath {
+            for rawDir in effectivePath.split(separator: ":") {
+                let dir = String(rawDir).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !dir.isEmpty else { continue }
+                let candidate = URL(fileURLWithPath: dir, isDirectory: true)
+                    .appendingPathComponent("hortus", isDirectory: false)
+                    .standardizedFileURL.path
+                if isExecutableRegularFile(atPath: candidate) {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
     nonisolated static func symlinkStatus(
         bundleURL: URL = Bundle.main.bundleURL,
         linkURL: URL? = nil

@@ -77,8 +77,9 @@ final class Workspace {
     var tabs: [NoteTab] = []
     var selected: String?
     var recent: [VaultState] { application?.recent ?? [] }
-    var agentProfiles: [AgentProfileInfo] { application?.agentProfiles ?? [] }
+    var agentProfiles: [StructuredAgentProfileInfo] { application?.agentProfiles ?? [] }
     var agentDefaultProfile: String? { application?.agentDefaultProfile }
+    var selectedAgentProfileID: String?
     var customAgentSheetPresented = false
     var customAgentTargetGroupID: UUID?
     var customAgentHistory: [String] = []
@@ -241,12 +242,54 @@ final class Workspace {
 
     @discardableResult
     func addAgent(to groupID: UUID? = nil, launchMode: AgentLaunchMode = .defaultProfile) -> TerminalTab? {
-        guard root != nil, let layout, let tab = terminals.createAgent(launchMode: launchMode) else { return nil }
+        guard root != nil, let layout else { return nil }
+        if let structured = resolvedStructuredProfile(for: launchMode) {
+            showAgentPanel(selectingProfileID: structured.id)
+            return nil
+        }
+        guard let tab = terminals.createAgent(launchMode: launchMode) else { return nil }
         layout.add(.terminal(tab.id), to: groupID ?? layout.defaultTerminalGroupID)
         layout.reveal(.terminal(tab.id))
         terminals.start(tab)
         terminals.focusSoon()
         return tab
+    }
+
+    private func resolvedStructuredProfile(for launchMode: AgentLaunchMode) -> StructuredAgentProfileInfo? {
+        switch launchMode {
+        case .customCommand:
+            return nil
+        case .defaultProfile:
+            let preferred = agentDefaultProfile.flatMap { id in
+                agentProfiles.first { $0.id == id }
+            } ?? agentProfiles.first
+            guard let preferred, AgentProtocolBridge.isStructuredProfile(preferred) else { return nil }
+            return preferred
+        case let .profile(id, _):
+            guard let profile = agentProfiles.first(where: { $0.id == id }),
+                  AgentProtocolBridge.isStructuredProfile(profile) else { return nil }
+            return profile
+        }
+    }
+
+    func showAgentPanel(selectingProfileID profileID: String? = nil) {
+        showStaticTool(.agent, in: .right)
+        if let profileID {
+            selectedAgentProfileID = profileID
+        }
+    }
+
+    /// 终端兜底入口：优先启动首个非结构化旧终端配置档，若无则新建干净交互式 Shell，避免结构化路由回环。
+    @discardableResult
+    func openAgentTerminalFallback() -> TerminalTab? {
+        guard root != nil else { return nil }
+        if let legacy = agentProfiles.first(where: { !AgentProtocolBridge.isStructuredProfile($0) }) {
+            return addAgent(
+                to: layout?.defaultTerminalGroupID,
+                launchMode: .profile(id: legacy.id, name: legacy.name)
+            )
+        }
+        return addShell(to: layout?.defaultTerminalGroupID)
     }
 
     func presentCustomAgentSheet(for groupID: UUID? = nil) {

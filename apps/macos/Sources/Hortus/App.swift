@@ -208,6 +208,7 @@ struct HortusCommandAvailability: Equatable {
     let canToggleSourceMode: Bool
     let isSourceMode: Bool
     let canFocusDiagram: Bool
+    let canShowAgent: Bool
     let canShowTerminal: Bool
     let canClearTerminal: Bool
     let canSendNotePathToTerminal: Bool
@@ -237,6 +238,7 @@ struct HortusCommandAvailability: Equatable {
             canToggleSourceMode = standalone.canToggleSourceMode
             isSourceMode = standalone.isCurrentSourceMode
             canFocusDiagram = standalone.canFocusDiagram
+            canShowAgent = false
             canShowTerminal = false
             canClearTerminal = false
             canSendNotePathToTerminal = false
@@ -263,6 +265,7 @@ struct HortusCommandAvailability: Equatable {
             canToggleSourceMode = workspace.canToggleSourceMode
             isSourceMode = workspace.isCurrentSourceMode
             canFocusDiagram = workspace.canFocusDiagram
+            canShowAgent = true
             canShowTerminal = true
             canClearTerminal = workspace.currentTerminalSession?.state == .running
             canSendNotePathToTerminal = workspace.current != nil
@@ -316,14 +319,17 @@ struct HortusApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var application = ApplicationWorkspace()
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some Scene {
         let open = openWindow
+        let openSettingsAction = openSettings
         let _ = delegate.application = application
         let _ = delegate.presentInitialWindow = { open(id: "main") }
         let _ = application.showMainWindow = { open(id: "main") }
         let _ = application.showWindow = { id in open(id: "vault", value: id) }
         let _ = application.showStandaloneWindow = { id in open(id: "standalone", value: id) }
+        let _ = application.openSettingsHandler = { openSettingsAction() }
         // 所有窗口都由应用请求创建；首窗在启动完成时打开，附加窗与轻量单文件窗按记录标识打开。
         Window("Hortus", id: "main") {
             VaultWindowRoot(application: application, record: application.initial, delegate: delegate)
@@ -490,6 +496,12 @@ private struct HortusCommands: Commands {
             }
             .keyboardShortcut("d", modifiers: [.shift, .command])
             Divider()
+            Button(L10n.string("Show Agent")) {
+                guard standalone == nil else { return }
+                workspace.showAgentPanel()
+            }
+            .keyboardShortcut("a", modifiers: [.shift, .command])
+            .disabled(!availability.canShowAgent)
             Button(L10n.string("Show Terminal")) {
                 guard standalone == nil else { return }
                 workspace.showTerminal()
@@ -1370,6 +1382,7 @@ private struct VaultWindowRoot: View {
     let record: WindowRecord
     let delegate: AppDelegate
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         ShellView()
@@ -1382,7 +1395,9 @@ private struct VaultWindowRoot: View {
             } message: { Text(record.workspace.error ?? "") }
             .task {
                 let open = openWindow
+                let openSettingsAction = openSettings
                 application.showWindow = { id in open(id: "vault", value: id) }
+                application.openSettingsHandler = { openSettingsAction() }
                 let first = record === application.initial
                 if first {
                     await application.start()

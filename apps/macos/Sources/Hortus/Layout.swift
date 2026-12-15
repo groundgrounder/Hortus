@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 当前可用的静态工具。终端实例不属于这里，由 `ToolID.terminal` 表示。
 enum StaticTool: String, CaseIterable, Identifiable, Codable {
-    case files, search, tags, outline, backlinks, changes
+    case files, search, tags, outline, backlinks, changes, agent
     var id: String { rawValue }
 
     var title: String {
@@ -13,6 +13,7 @@ enum StaticTool: String, CaseIterable, Identifiable, Codable {
         case .backlinks: L10n.string("Backlinks")
         case .outline: L10n.string("Outline")
         case .changes: L10n.string("Changes")
+        case .agent: L10n.string("Agent")
         }
     }
 
@@ -24,6 +25,7 @@ enum StaticTool: String, CaseIterable, Identifiable, Codable {
         case .backlinks: "link"
         case .outline: "list.bullet.indent"
         case .changes: "arrow.left.arrow.right.square"
+        case .agent: "sparkles"
         }
     }
 }
@@ -123,7 +125,7 @@ final class Layout {
         let terminalID = UUID()
         groups = [
             .left: [PanelGroup(tabs: [.tool(.files), .tool(.search), .tool(.tags)], selected: .tool(.files))],
-            .right: [PanelGroup(tabs: [.tool(.outline), .tool(.backlinks), .tool(.changes)], selected: .tool(.outline))],
+            .right: [PanelGroup(tabs: [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)], selected: .tool(.outline))],
             .bottom: [PanelGroup(tabs: [.terminal(terminalID)], selected: .terminal(terminalID))],
         ]
         visible = [.left: true, .right: true, .bottom: false]
@@ -137,7 +139,7 @@ final class Layout {
         let terminalID = UUID()
         groups = [
             .left: [PanelGroup(tabs: [.tool(.files), .tool(.search), .tool(.tags)], selected: .tool(.files))],
-            .right: [PanelGroup(tabs: [.tool(.outline), .tool(.backlinks), .tool(.changes)], selected: .tool(.outline))],
+            .right: [PanelGroup(tabs: [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)], selected: .tool(.outline))],
             .bottom: [PanelGroup(tabs: [.terminal(terminalID)], selected: .terminal(terminalID))],
         ]
         visible = [.left: true, .right: true, .bottom: false]
@@ -245,8 +247,8 @@ final class Layout {
         visible[region] = true
         guard availableGroups(in: region).isEmpty else { return nil }
         let preferred: [StaticTool] = switch region {
-        case .left: [.files, .search, .tags, .outline, .backlinks, .changes]
-        case .right: [.outline, .backlinks, .changes, .files, .search, .tags]
+        case .left: [.files, .search, .tags, .outline, .backlinks, .changes, .agent]
+        case .right: [.outline, .backlinks, .changes, .agent, .files, .search, .tags]
         case .bottom: []
         }
         let present = Set(staticTools)

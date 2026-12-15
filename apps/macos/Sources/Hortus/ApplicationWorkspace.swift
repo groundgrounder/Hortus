@@ -50,8 +50,10 @@ final class ApplicationWorkspace {
     var codeFont: String?
     var terminalFont: String?
     var defaultView = "reading"
-    var agentProfiles: [AgentProfileInfo] = []
+    var agentProfiles: [StructuredAgentProfileInfo] = []
     var agentDefaultProfile: String?
+    var preferredSettingsTab: SettingsModel.Tab?
+    @ObservationIgnored var openSettingsHandler: (() -> Void)?
     var defaultVisible: [String: Bool] = ["left": true, "right": true, "bottom": false]
     var latestSize: [Region: CGFloat] = [.left: 260, .right: 250, .bottom: 230]
     @ObservationIgnored var core: WorkspaceCore?
@@ -168,7 +170,7 @@ final class ApplicationWorkspace {
                         try service.bodyFont(),
                         try service.codeFont(),
                         try service.terminalFont(),
-                        try? service.editableConfig()
+                        try? service.editableConfigStructured()
                     )
                 }.value
                 self.fontSize = values.2
@@ -590,9 +592,33 @@ final class ApplicationWorkspace {
         )
     }
 
-    func applyAgentProfiles(_ profiles: [AgentProfileInfo], defaultProfile: String?) {
+    func applyAgentProfiles(_ profiles: [StructuredAgentProfileInfo], defaultProfile: String?) {
         self.agentProfiles = profiles
         self.agentDefaultProfile = defaultProfile
+    }
+
+    func applyAgentProfiles(_ profiles: [AgentProfileInfo], defaultProfile: String?) {
+        let converted = profiles.map {
+            StructuredAgentProfileInfo(
+                id: $0.id,
+                name: $0.name,
+                command: $0.command,
+                args: $0.args,
+                adapter: nil,
+                homeMode: nil,
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            )
+        }
+        applyAgentProfiles(converted, defaultProfile: defaultProfile)
+    }
+
+    func openSettings(tab: SettingsModel.Tab) {
+        preferredSettingsTab = tab
+        openSettingsHandler?()
     }
 
     func becameActive(_ record: WindowRecord) {
