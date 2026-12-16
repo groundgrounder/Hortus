@@ -464,6 +464,50 @@ pub struct DiscoveredAgent {
     pub suggested_args: Vec<String>,
 }
 
+/// A protocol CLI preset that can open a native Agent session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentProtocolPreset {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub binary_name: &'static str,
+    pub adapter: &'static str,
+    pub suggested_args: &'static [&'static str],
+}
+
+pub const AGENT_PROTOCOL_PRESETS: &[AgentProtocolPreset] = &[
+    AgentProtocolPreset {
+        id: "agy",
+        display_name: "Antigravity CLI",
+        binary_name: "agy",
+        adapter: "acp",
+        suggested_args: &["acp", "--stdio"],
+    },
+    AgentProtocolPreset {
+        id: "omp",
+        display_name: "OMP",
+        binary_name: "omp",
+        adapter: "acp",
+        suggested_args: &["--mode=acp"],
+    },
+    AgentProtocolPreset {
+        id: "codex",
+        display_name: "Codex",
+        binary_name: "codex",
+        adapter: "codex",
+        suggested_args: &["app-server", "--stdio"],
+    },
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredProtocolAgent {
+    pub id: String,
+    pub display_name: String,
+    pub binary_name: String,
+    pub executable: String,
+    pub adapter: String,
+    pub suggested_args: Vec<String>,
+}
+
 /// 有效指南及其来源，供设置界面审阅、覆盖和恢复。
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuideState {
@@ -1614,6 +1658,37 @@ impl Store {
         discovered
     }
 
+    /// Find protocol CLIs in the default search paths without starting them.
+    pub fn discover_protocol_agents(&self) -> Vec<DiscoveredProtocolAgent> {
+        self.discover_protocol_agents_in(Some(&default_search_paths(None)))
+    }
+
+    pub fn discover_protocol_agents_in(
+        &self,
+        search: Option<&std::ffi::OsStr>,
+    ) -> Vec<DiscoveredProtocolAgent> {
+        let mut seen = BTreeSet::new();
+        AGENT_PROTOCOL_PRESETS
+            .iter()
+            .filter_map(|preset| {
+                let executable = resolve_executable_with_paths(preset.binary_name, search).ok()?;
+                seen.insert(executable.clone())
+                    .then(|| DiscoveredProtocolAgent {
+                        id: preset.id.into(),
+                        display_name: preset.display_name.into(),
+                        binary_name: preset.binary_name.into(),
+                        executable,
+                        adapter: preset.adapter.into(),
+                        suggested_args: preset
+                            .suggested_args
+                            .iter()
+                            .map(|arg| (*arg).into())
+                            .collect(),
+                    })
+            })
+            .collect()
+    }
+
     /// 子进程 PATH：发现、探测与启动共用同一份组合路径。
     pub fn effective_agent_path(&self, login_path: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
         default_search_paths(login_path)
@@ -2405,6 +2480,59 @@ mod tests {
             "executable must be the canonical target"
         );
         assert!(!marker.exists(), "discovery must never execute a preset");
+    }
+
+    #[test]
+    fn protocol_discovery_is_canonical_read_only_and_keeps_legacy_config() {
+        let root = tempfile::tempdir().unwrap();
+        let store = diagram_store(&root);
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let marker = root.path().join("ran");
+        for binary in ["agy", "omp", "codex", "claude"] {
+            let path = bin.join(binary);
+            fs::write(&path, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fs::write(
+            store.config_path(),
+            format!(
+                "[agent]\ncommand = \"{}\"\nargs = [\"{{guide}}\"]\n",
+                bin.join("claude").display()
+            ),
+        )
+        .unwrap();
+        let legacy = store.agent_launch().unwrap();
+        assert_eq!(legacy.executable, resolved(&bin.join("claude")));
+        assert!(legacy.args[0].contains("Hortus"));
+
+        let discover = || store.discover_protocol_agents_in(Some(bin.as_os_str()));
+        let agents = discover();
+        assert_eq!(agents.len(), 3);
+        for (agent, (id, name, adapter, args)) in agents.iter().zip([
+            ("agy", "Antigravity CLI", "acp", &["acp", "--stdio"][..]),
+            ("omp", "OMP", "acp", &["--mode=acp"][..]),
+            ("codex", "Codex", "codex", &["app-server", "--stdio"][..]),
+        ]) {
+            assert_eq!(agent.id, id);
+            assert_eq!(agent.display_name, name);
+            assert_eq!(agent.binary_name, id);
+            assert_eq!(agent.adapter, adapter);
+            assert_eq!(agent.suggested_args, args);
+            assert_eq!(agent.executable, resolved(&bin.join(id)));
+        }
+        fs::remove_file(bin.join("omp")).unwrap();
+        std::os::unix::fs::symlink("agy", bin.join("omp")).unwrap();
+        let agents = discover();
+        assert_eq!(
+            agents
+                .iter()
+                .map(|agent| agent.id.as_str())
+                .collect::<Vec<_>>(),
+            ["agy", "codex"]
+        );
+        assert!(!marker.exists());
     }
 
     fn diagram_store(root: &tempfile::TempDir) -> Store {
