@@ -1377,3 +1377,163 @@ fn acp_load_replay_limits_entries_and_total_utf8_text() {
     assert!(entry.text.as_ref().unwrap().ends_with('界'));
     peer.close_acp(&session);
 }
+
+#[test]
+fn codex_transient_retry_is_suppressed_and_terminal_errors_are_classified() {
+    let (session, peer) = codex();
+
+    // 1) Transient willRetry: true notifications must NOT emit Error; retries succeed normally.
+    let turn1 = started(&session, "transient reconnect");
+    let prompt1 = peer.call("turn/start");
+    peer.codex_ack(&prompt1, "turn-retry");
+    for attempt in 1..=2 {
+        peer.frame(json!({
+            "method": "error",
+            "params": {
+                "threadId": "codex-engine",
+                "turnId": "turn-retry",
+                "willRetry": true,
+                "error": {
+                    "message": format!("Reconnecting... {attempt}/5"),
+                    "codexErrorInfo": "responseStreamDisconnected",
+                    "additionalDetails": "Connection reset by peer"
+                }
+            }
+        }));
+    }
+    peer.frame(json!({
+        "method": "item/agentMessage/delta",
+        "params": {
+            "threadId": "codex-engine",
+            "turnId": "turn-retry",
+            "itemId": "msg-1",
+            "delta": "Back online."
+        }
+    }));
+    peer.codex_finish("turn-retry", "completed");
+    assert!(matches!(next(&session), AgentEvent::TextDelta { text, .. } if text == "Back online."));
+    finished(&session, turn1, TurnStatus::Completed);
+
+    // 2) Terminal willRetry: false with network codexErrorInfo emits codex_network (and does not duplicate on turn/completed).
+    let turn2 = started(&session, "network disconnect");
+    let prompt2 = peer.call("turn/start");
+    peer.codex_ack(&prompt2, "turn-net");
+    peer.frame(json!({
+        "method": "error",
+        "params": {
+            "threadId": "codex-engine",
+            "turnId": "turn-net",
+            "willRetry": false,
+            "error": {
+                "message": "Stream disconnected before completion",
+                "codexErrorInfo": { "httpConnectionFailed": { "httpStatusCode": null } },
+                "additionalDetails": "Connection reset by peer (os error 54)"
+            }
+        }
+    }));
+    peer.frame(json!({
+        "method": "turn/completed",
+        "params": {
+            "threadId": "codex-engine",
+            "turn": {
+                "id": "turn-net",
+                "status": "failed",
+                "error": {
+                    "message": "Stream disconnected before completion",
+                    "codexErrorInfo": "responseStreamDisconnected"
+                }
+            }
+        }
+    }));
+    assert!(matches!(
+        next(&session),
+        AgentEvent::Error(error)
+            if error.code == ErrorCode::ProtocolError && error.stage == "codex_network"
+    ));
+    finished(&session, turn2, TurnStatus::Failed);
+
+    // 3) Only willRetry: true followed by turn/completed failed with network error emits codex_network before TurnFinished.
+    let turn3 = started(&session, "failed after retries");
+    let prompt3 = peer.call("turn/start");
+    peer.codex_ack(&prompt3, "turn-after-retry");
+    peer.frame(json!({
+        "method": "error",
+        "params": {
+            "threadId": "codex-engine",
+            "turnId": "turn-after-retry",
+            "willRetry": true,
+            "error": {
+                "message": "Reconnecting... 5/5",
+                "additionalDetails": "Proxy timed out while connecting"
+            }
+        }
+    }));
+    peer.frame(json!({
+        "method": "turn/completed",
+        "params": {
+            "threadId": "codex-engine",
+            "turn": {
+                "id": "turn-after-retry",
+                "status": "failed",
+                "error": {
+                    "message": "Request failed",
+                    "additionalDetails": "DNS lookup failed to connect to upstream"
+                }
+            }
+        }
+    }));
+    assert!(matches!(
+        next(&session),
+        AgentEvent::Error(error)
+            if error.code == ErrorCode::ProtocolError && error.stage == "codex_network"
+    ));
+    finished(&session, turn3, TurnStatus::Failed);
+
+    // 4) Non-network Codex error stays codex_notification (both via error notification and via turn/completed fallback).
+    let turn4 = started(&session, "non network error");
+    let prompt4 = peer.call("turn/start");
+    peer.codex_ack(&prompt4, "turn-proto");
+    peer.frame(json!({
+        "method": "error",
+        "params": {
+            "threadId": "codex-engine",
+            "turnId": "turn-proto",
+            "willRetry": false,
+            "error": {
+                "message": "Context window exceeded",
+                "codexErrorInfo": "contextWindowExceeded"
+            }
+        }
+    }));
+    peer.codex_finish("turn-proto", "failed");
+    assert!(matches!(
+        next(&session),
+        AgentEvent::Error(error)
+            if error.code == ErrorCode::ProtocolError && error.stage == "codex_notification"
+    ));
+    finished(&session, turn4, TurnStatus::Failed);
+
+    let turn5 = started(&session, "turn failed non network");
+    let prompt5 = peer.call("turn/start");
+    peer.codex_ack(&prompt5, "turn-proto-fallback");
+    peer.frame(json!({
+        "method": "turn/completed",
+        "params": {
+            "threadId": "codex-engine",
+            "turn": {
+                "id": "turn-proto-fallback",
+                "status": "failed",
+                "error": {
+                    "message": "Invalid schema argument",
+                    "codexErrorInfo": "badRequest"
+                }
+            }
+        }
+    }));
+    assert!(matches!(
+        next(&session),
+        AgentEvent::Error(error)
+            if error.code == ErrorCode::ProtocolError && error.stage == "codex_notification"
+    ));
+    finished(&session, turn5, TurnStatus::Failed);
+}

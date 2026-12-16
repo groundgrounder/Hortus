@@ -286,6 +286,7 @@ fn runtime_error_key(error: &RuntimeError) -> &'static str {
         ErrorCode::TurnBusy => "agent.turn_busy",
         ErrorCode::ApprovalExpired => "agent.approval_expired",
         ErrorCode::InvalidConfig | ErrorCode::InvalidInput => "agent.invalid_config",
+        ErrorCode::ProtocolError if error.stage == "codex_network" => "agent.network_error",
         ErrorCode::ProtocolError | ErrorCode::InvalidFrame | ErrorCode::QueueFull => {
             "agent.protocol_error"
         }
@@ -1318,5 +1319,182 @@ impl AgentRuntimeHandle {
             .resume(session_config, EngineSessionId(external_session_id))
             .map_err(map_runtime_error)?;
         Ok(AgentSessionHandle::new(handle))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_error_key_maps_codex_network_separately_from_protocol_error() {
+        let net = RuntimeError::new(ErrorCode::ProtocolError, "codex_network");
+        assert_eq!(runtime_error_key(&net), "agent.network_error");
+
+        let other = RuntimeError::new(ErrorCode::ProtocolError, "codex_notification");
+        assert_eq!(runtime_error_key(&other), "agent.protocol_error");
+    }
+
+    #[test]
+    fn mock_codex_retry_suppressed_and_network_error_maps_to_network_key() {
+        let script = serde_json::json!({
+            "rules": [
+                {
+                    "method": "initialize",
+                    "reply": { "id": "$id", "result": {} }
+                },
+                {
+                    "method": "thread/start",
+                    "reply": { "id": "$id", "result": { "thread": { "id": "codex-net-1" } } }
+                },
+                {
+                    "method": "turn/start",
+                    "contains": "retry-ok",
+                    "once": true,
+                    "frames": [
+                        { "id": "$id", "result": { "turn": { "id": "t-ok" } } },
+                        {
+                            "method": "error",
+                            "params": {
+                                "threadId": "codex-net-1",
+                                "turnId": "t-ok",
+                                "willRetry": true,
+                                "error": {
+                                    "message": "Reconnecting... 1/5",
+                                    "codexErrorInfo": "responseStreamDisconnected",
+                                    "additionalDetails": "Connection reset by peer"
+                                }
+                            }
+                        },
+                        {
+                            "method": "item/agentMessage/delta",
+                            "params": {
+                                "threadId": "codex-net-1",
+                                "turnId": "t-ok",
+                                "itemId": "m-1",
+                                "delta": "Recovered."
+                            }
+                        },
+                        {
+                            "method": "turn/completed",
+                            "params": {
+                                "threadId": "codex-net-1",
+                                "turn": { "id": "t-ok", "status": "completed" }
+                            }
+                        }
+                    ]
+                },
+                {
+                    "method": "turn/start",
+                    "contains": "net-fail",
+                    "once": true,
+                    "frames": [
+                        { "id": "$id", "result": { "turn": { "id": "t-fail" } } },
+                        {
+                            "method": "error",
+                            "params": {
+                                "threadId": "codex-net-1",
+                                "turnId": "t-fail",
+                                "willRetry": false,
+                                "error": {
+                                    "message": "Stream disconnected",
+                                    "codexErrorInfo": "httpConnectionFailed",
+                                    "additionalDetails": "Connection reset by peer"
+                                }
+                            }
+                        },
+                        {
+                            "method": "turn/completed",
+                            "params": {
+                                "threadId": "codex-net-1",
+                                "turn": {
+                                    "id": "t-fail",
+                                    "status": "failed",
+                                    "error": { "codexErrorInfo": "httpConnectionFailed" }
+                                }
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+
+        let runtime = AgentRuntimeHandle::new_mock(script.to_string()).unwrap();
+        let session = runtime
+            .start_session(AgentSessionStartConfig {
+                adapter: AgentAdapterKind::Codex,
+                command: "codex".into(),
+                args: vec!["app-server".into(), "--stdio".into()],
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                env_set: HashMap::new(),
+                env_unset: vec![],
+                proxy_mode: AgentProxyMode::Follow,
+                proxy_url: None,
+                permission_mode: AgentPermissionMode::Interactive,
+                mcp: vec![],
+            })
+            .unwrap();
+
+        let mut drained = Vec::new();
+        for _ in 0..10 {
+            let batch = session.poll_events(50, 0);
+            let saw_ready = batch
+                .iter()
+                .any(|e| matches!(e, AgentEventInfo::Ready { .. }));
+            drained.extend(batch);
+            if saw_ready {
+                break;
+            }
+        }
+        assert!(
+            drained
+                .iter()
+                .any(|e| matches!(e, AgentEventInfo::Ready { .. }))
+        );
+
+        let _ = session.submit_turn("retry-ok".into()).unwrap();
+        let mut turn1_events = Vec::new();
+        for _ in 0..40 {
+            let batch = session.poll_events(50, 0);
+            let finished = batch
+                .iter()
+                .any(|e| matches!(e, AgentEventInfo::TurnFinished { .. }));
+            turn1_events.extend(batch);
+            if finished {
+                break;
+            }
+        }
+        assert!(
+            !turn1_events
+                .iter()
+                .any(|e| matches!(e, AgentEventInfo::Error { .. })),
+            "transient willRetry:true must not emit Error: {turn1_events:?}"
+        );
+        assert!(turn1_events.iter().any(|e| matches!(
+            e,
+            AgentEventInfo::TurnFinished { status, .. } if status == "completed"
+        )));
+
+        let _ = session.submit_turn("net-fail".into()).unwrap();
+        let mut turn2_events = Vec::new();
+        for _ in 0..40 {
+            let batch = session.poll_events(50, 0);
+            let finished = batch
+                .iter()
+                .any(|e| matches!(e, AgentEventInfo::TurnFinished { .. }));
+            turn2_events.extend(batch);
+            if finished {
+                break;
+            }
+        }
+        let errors: Vec<_> = turn2_events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEventInfo::Error { code, stage, .. } => Some((code.as_str(), stage.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, vec![("agent.network_error", "codex_network")]);
+        session.close_session().unwrap();
     }
 }

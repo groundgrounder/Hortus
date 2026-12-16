@@ -290,6 +290,7 @@ struct Active {
     approvals: BTreeMap<ApprovalId, PendingApproval>,
     answered: Vec<Value>,
     items: BTreeMap<String, Item>,
+    error_emitted: bool,
 }
 
 struct Item {
@@ -552,6 +553,7 @@ impl Worker {
             approvals: BTreeMap::new(),
             answered: Vec::new(),
             items: BTreeMap::new(),
+            error_emitted: false,
         });
         self.turn_model(None);
         self.set_state(SessionState::Running);
@@ -834,9 +836,23 @@ impl Worker {
                     return Ok(());
                 }
                 if method == "error" {
-                    self.events
-                        .emit(AgentEvent::Error(protocol::error("codex_notification")));
+                    active.heard = true;
+                    if params["willRetry"].as_bool() == Some(true) {
+                        return Ok(());
+                    }
+                    let stage = codex_error_stage(&params["error"]);
+                    active.error_emitted = true;
+                    self.events.emit(AgentEvent::Error(protocol::error(stage)));
                     return Ok(());
+                }
+                if method == "turn/completed"
+                    && params["turn"]["status"].as_str() == Some("failed")
+                    && !active.error_emitted
+                    && is_non_empty_json_error(&params["turn"]["error"])
+                {
+                    let stage = codex_error_stage(&params["turn"]["error"]);
+                    active.error_emitted = true;
+                    self.events.emit(AgentEvent::Error(protocol::error(stage)));
                 }
                 protocol::codex_updates(method, params)?
             }
@@ -1270,6 +1286,109 @@ fn expired() -> RuntimeError {
 
 fn remote_error(kind: ErrorCode, stage: &'static str, code: i64) -> RuntimeError {
     RuntimeError::protocol(kind, stage, Some(code))
+}
+
+fn is_non_empty_json_error(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+fn codex_error_stage(error: &Value) -> &'static str {
+    if is_codex_network_error(error) {
+        "codex_network"
+    } else {
+        "codex_notification"
+    }
+}
+
+fn is_codex_network_error(error: &Value) -> bool {
+    if let Some(text) = error.as_str() {
+        return matches_codex_network_kind(text) || matches_network_text(text);
+    }
+    let Some(map) = error.as_object() else {
+        return false;
+    };
+    for key in ["codexErrorInfo", "codex_error_info"] {
+        if let Some(info) = map.get(key)
+            && codex_error_info_is_network(info)
+        {
+            return true;
+        }
+    }
+    for key in ["additionalDetails", "additional_details", "message"] {
+        if let Some(text) = map.get(key).and_then(Value::as_str)
+            && matches_network_text(text)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn codex_error_info_is_network(info: &Value) -> bool {
+    match info {
+        Value::String(kind) => matches_codex_network_kind(kind) || matches_network_text(kind),
+        Value::Object(map) => {
+            if map.keys().any(|key| matches_codex_network_kind(key)) {
+                return true;
+            }
+            for key in ["type", "kind", "code", "reason"] {
+                if let Some(kind) = map.get(key).and_then(Value::as_str)
+                    && matches_codex_network_kind(kind)
+                {
+                    return true;
+                }
+            }
+            map.values().any(|value| match value {
+                Value::String(text) => {
+                    matches_codex_network_kind(text) || matches_network_text(text)
+                }
+                Value::Object(_) => codex_error_info_is_network(value),
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+fn matches_codex_network_kind(raw: &str) -> bool {
+    let normalized: String = raw
+        .chars()
+        .filter(|ch| *ch != '_' && *ch != '-' && !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    [
+        "responsestreamdisconnected",
+        "httpconnectionfailed",
+        "connectionfailed",
+        "streamdisconnected",
+        "networkerror",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+}
+
+fn matches_network_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "connection reset",
+        "timed out",
+        "dns",
+        "proxy",
+        "network",
+        "websocket",
+        "failed to connect",
+        "connection refused",
+        "broken pipe",
+        "stream disconnected",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 fn option(choices: &[Choice], kind: ApprovalOptionKind) -> RuntimeResult<&Choice> {
