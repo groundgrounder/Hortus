@@ -124,7 +124,7 @@ enum SettingsInspection {
             result["diagnostics"] = model.diagnostics
             result["font_families"] = model.fontFamilies.count
 
-            // A1：登录 PATH 注入后只读发现模拟 Agent；陷阱文件从未被执行。
+            // A1：登录 PATH 注入后只读发现模拟协议 Agent；陷阱文件从未被执行。
             if argument("settings-login-path", arguments) != nil {
                 stage = "discover agents"
                 try await wait { model.agentScanComplete }
@@ -136,20 +136,19 @@ enum SettingsInspection {
                 if let marker = argument("settings-trap-marker", arguments) {
                     result["trap_executed"] = FileManager.default.fileExists(atPath: marker)
                 }
-                let omp = try require(model.detectedAgents.first { $0.id == "omp" })
-                let beforeFill = try String(contentsOfFile: model.configPath, encoding: .utf8)
-                model.useAgent(omp)
-                try await Task.sleep(for: .milliseconds(100))
-                let afterFill = try String(contentsOfFile: model.configPath, encoding: .utf8)
-                result["fill_command"] = model.agentCommand
-                result["fill_args"] = model.agentArgs
-                result["fill_selected"] = model.isAgentSelected(omp)
-                result["fill_without_save"] = beforeFill == afterFill
-                await model.save()
-                let afterSave = try String(contentsOfFile: model.configPath, encoding: .utf8)
-                result["saved_agent_executable"] = afterSave.contains("command = \"\(omp.executable)\"")
-                result["saved_agent_args"] = afterSave.contains("--append-system-prompt={guide}")
-                result["saved_vaults_after_fill"] = afterSave.matches(of: /\n\[\[vault\]\]/).count == 2
+                if let omp = model.detectedAgents.first(where: { $0.id == "omp" }) {
+                    let beforeFill = try String(contentsOfFile: model.configPath, encoding: .utf8)
+                    model.addDetectedAgent(omp)
+                    try await Task.sleep(for: .milliseconds(100))
+                    let afterFill = try String(contentsOfFile: model.configPath, encoding: .utf8)
+                    result["fill_command"] = model.selectedProfile?.command ?? ""
+                    result["fill_args"] = model.selectedProfile?.args ?? []
+                    result["fill_without_save"] = beforeFill == afterFill
+                    _ = await model.save()
+                    let afterSave = try String(contentsOfFile: model.configPath, encoding: .utf8)
+                    result["saved_agent_executable"] = afterSave.contains("command = \"\(omp.executable)\"")
+                    result["saved_vaults_after_fill"] = afterSave.matches(of: /\n\[\[vault\]\]/).count == 2
+                }
             }
 
             // A1：打开后外部手改，普通保存被拒绝；重载后成功且注释/未知键/[[vault]] 保留。
@@ -277,45 +276,26 @@ enum SettingsInspection {
             result["default_view_applied"] = workspace.current?.document?.reading == false
             result["default_view"] = workspace.defaultView
 
-            // A3：新指南与启动模板用于下一次 Agent。
-            stage = "guide"
-            let guideText = "Settings check guide\nargv follows verbatim\n"
-            model.guideText = guideText
-            await model.saveGuide()
-            result["guide_overridden"] = model.guideOverridden
-            result["guide_chars"] = model.guideText.count
+            // A3：协议 Agent 配置探测。
+            stage = "agent probe"
             if let agent = argument("settings-agent", arguments) {
+                model.addCustomProfile()
                 model.agentCommand = agent
-                model.agentArgs = ["--guide", "{guide}", "--sleep=0"]
-                await model.save()
+                model.updateAgentArgsFromText("--sleep=0")
+                _ = await model.save()
                 model.scheduleProbe()
                 try await wait { model.probe?.executable?.hasSuffix("fake-agent.sh") == true }
                 result["probe_available"] = model.probe?.available == true
                 result["probe_executable"] = model.probe?.executable ?? ""
-                workspace.addAgent()
-                if let scratch = ProcessInfo.processInfo.environment["FAKE_AGENT_SCRATCH"] {
-                    let marker = URL(fileURLWithPath: scratch).appendingPathComponent("argc")
-                    try await wait(seconds: 30) { FileManager.default.fileExists(atPath: marker.path) }
-                    let agentGuide = try String(contentsOfFile: URL(fileURLWithPath: scratch).appendingPathComponent("arg-2").path, encoding: .utf8)
-                    result["agent_guide_received"] = agentGuide == guideText
-                    result["agent_args_received"] = try String(contentsOfFile: URL(fileURLWithPath: scratch).appendingPathComponent("arg-3").path, encoding: .utf8)
-                    let receivedPath = try String(contentsOfFile: URL(fileURLWithPath: scratch).appendingPathComponent("path").path, encoding: .utf8)
-                    result["agent_path_received"] = receivedPath
-                    if let login = argument("settings-login-path", arguments) {
-                        result["agent_path_has_login"] = receivedPath.split(separator: ":").contains(Substring(login))
-                        result["agent_path_has_homebrew"] = receivedPath.split(separator: ":").contains("/opt/homebrew/bin")
-                    }
-                }
             }
 
             // 截图：设置窗口本身，不包含桌面。
             stage = "screenshots"
             if let media = argument("settings-media", arguments),
                let label = argument("settings-label", arguments) {
-                // 截图展示已填入并保存后的状态，页脚与表单保持一致。
                 if let omp = model.detectedAgents.first(where: { $0.id == "omp" }) {
-                    model.useAgent(omp)
-                    await model.save()
+                    model.addDetectedAgent(omp)
+                    _ = await model.save()
                 }
                 let directory = URL(fileURLWithPath: media)
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

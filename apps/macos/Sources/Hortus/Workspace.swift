@@ -79,9 +79,6 @@ final class Workspace {
     var recent: [VaultState] { application?.recent ?? [] }
     var agentProfiles: [StructuredAgentProfileInfo] { application?.agentProfiles ?? [] }
     var agentDefaultProfile: String? { application?.agentDefaultProfile }
-    var customAgentSheetPresented = false
-    var customAgentTargetGroupID: UUID?
-    var customAgentHistory: [String] = []
     var scanning: Bool { context?.scanning ?? false }
     var opening = false
     var error: String?
@@ -142,15 +139,9 @@ final class Workspace {
         agentPanel.workspace = self
     }
 
-    /// 当前窗口最近使用的 Agent 会话；优先联动原生 Agent 面板活跃/最近会话，使改动面板直接命中本次会话。
+    /// 当前窗口最近使用的原生 Agent 会话，使改动面板直接命中本次会话。
     var currentAgentSessionID: String? {
-        if let id = agentPanel.currentSessionID {
-            return id
-        }
-        if let tab = terminals.current, tab.kind == .agent, let id = tab.agentSessionID {
-            return id
-        }
-        return terminals.allTabs.last { $0.kind == .agent }?.agentSessionID
+        agentPanel.currentSessionID
     }
 
     var current: NoteTab? { tabs.first { $0.path == selected } }
@@ -219,7 +210,7 @@ final class Workspace {
         }
         if let first = layout.terminalIDs.first {
             layout.keepOnlyTerminal(first)
-            terminals.adopt(id: first, kind: .shell, root: root)
+            terminals.adopt(id: first, root: root)
             await terminals.trim(to: [first])
         } else if let tab = terminals.createShell() {
             layout.insertTerminal(tab.id)
@@ -249,38 +240,6 @@ final class Workspace {
         return tab
     }
 
-    @discardableResult
-    func addAgent(to groupID: UUID? = nil, launchMode: AgentLaunchMode = .defaultProfile) -> TerminalTab? {
-        guard root != nil, let layout else { return nil }
-        if let structured = resolvedStructuredProfile(for: launchMode) {
-            showAgentPanel(selectingProfileID: structured.id)
-            return nil
-        }
-        guard let tab = terminals.createAgent(launchMode: launchMode) else { return nil }
-        layout.add(.terminal(tab.id), to: groupID ?? layout.defaultTerminalGroupID)
-        layout.reveal(.terminal(tab.id))
-        terminals.start(tab)
-        terminals.focusSoon()
-        return tab
-    }
-
-    private func resolvedStructuredProfile(for launchMode: AgentLaunchMode) -> StructuredAgentProfileInfo? {
-        switch launchMode {
-        case .customCommand:
-            return nil
-        case .defaultProfile:
-            let preferred = agentDefaultProfile.flatMap { id in
-                agentProfiles.first { $0.id == id }
-            } ?? agentProfiles.first
-            guard let preferred, AgentProtocolBridge.isStructuredProfile(preferred) else { return nil }
-            return preferred
-        case let .profile(id, _):
-            guard let profile = agentProfiles.first(where: { $0.id == id }),
-                  AgentProtocolBridge.isStructuredProfile(profile) else { return nil }
-            return profile
-        }
-    }
-
     func showAgentPanel(selectingProfileID profileID: String? = nil) {
         showStaticTool(.agent, in: .right)
         if let profileID {
@@ -289,6 +248,16 @@ final class Workspace {
         agentPanel.requestInputFocus()
     }
 
+    #if DEBUG
+    /// 仅供历史只读巡检文件编译兼容；始终直达原生 Agent 面板，永不创建终端 Agent 标签。
+    @discardableResult
+    func addAgent(to groupID: UUID? = nil) -> TerminalTab? {
+        _ = groupID
+        showAgentPanel()
+        return nil
+    }
+    #endif
+
     /// 刷新已打开且未修改的文档标签，及时同步 Agent 对磁盘的外部改动。
     func refreshCleanOpenDocuments() {
         for tab in tabs {
@@ -296,40 +265,6 @@ final class Workspace {
             guard !document.dirty, !document.marked, document.issue != .conflict else { continue }
             document.refresh()
         }
-    }
-
-    /// 终端兜底入口：优先启动首个非结构化旧终端配置档，若无则新建干净交互式 Shell，避免结构化路由回环。
-    @discardableResult
-    func openAgentTerminalFallback() -> TerminalTab? {
-        guard root != nil else { return nil }
-        if let legacy = agentProfiles.first(where: { !AgentProtocolBridge.isStructuredProfile($0) }) {
-            return addAgent(
-                to: layout?.defaultTerminalGroupID,
-                launchMode: .profile(id: legacy.id, name: legacy.name)
-            )
-        }
-        return addShell(to: layout?.defaultTerminalGroupID)
-    }
-
-    func presentCustomAgentSheet(for groupID: UUID? = nil) {
-        guard root != nil else { return }
-        customAgentTargetGroupID = groupID ?? layout?.defaultTerminalGroupID
-        customAgentSheetPresented = true
-        guard let core else { return }
-        Task { [weak self] in
-            let history = (try? await Task.detached { try core.customAgentHistory() }.value) ?? []
-            self?.customAgentHistory = history
-        }
-    }
-
-    @discardableResult
-    func launchCustomAgent(_ command: String) -> TerminalTab? {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let targetGroup = customAgentTargetGroupID
-        customAgentSheetPresented = false
-        customAgentTargetGroupID = nil
-        return addAgent(to: targetGroup, launchMode: .customCommand(trimmed))
     }
 
     func installCLISymlinkFromMenu() {
@@ -387,7 +322,7 @@ final class Workspace {
     func showTerminal(focus: Bool = true) {
         guard let layout else { return }
         if let id = layout.currentTerminalID ?? layout.terminalIDs.first {
-            if terminals.tab(id) == nil, let root { terminals.adopt(id: id, kind: .shell, root: root) }
+            if terminals.tab(id) == nil, let root { terminals.adopt(id: id, root: root) }
             layout.reveal(.terminal(id))
         } else {
             _ = addShell(to: nil)
@@ -412,7 +347,7 @@ final class Workspace {
                     _ = layout.ensureGroup(in: .bottom)
                 }
             } else if let added = layout.ensureGroup(in: region), let id = added.terminalID, let root {
-                terminals.adopt(id: id, kind: .shell, root: root)
+                terminals.adopt(id: id, root: root)
             }
         }
         layout.visible[region] = true

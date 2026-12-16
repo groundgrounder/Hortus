@@ -2,13 +2,21 @@ import Foundation
 import HortusApple
 import HortusCore
 
-/// 公开官方结构化 Agent 快捷预设（预填表单，不覆盖未保存的其它配置档）。
-enum StructuredAgentPreset: String, CaseIterable, Identifiable, Hashable, Sendable {
+/// 公开官方协议 Agent 快捷预设（添加独立配置档，绝不覆盖当前编辑项）。
+enum AgentProtocolPreset: String, CaseIterable, Identifiable, Hashable, Sendable {
     case antigravity
     case omp
     case codex
 
     var id: String { rawValue }
+
+    var profileBaseID: String {
+        switch self {
+        case .antigravity: "agy"
+        case .omp: "omp"
+        case .codex: "codex"
+        }
+    }
 
     var displayName: String {
         switch self {
@@ -22,6 +30,13 @@ enum StructuredAgentPreset: String, CaseIterable, Identifiable, Hashable, Sendab
         switch self {
         case .antigravity, .omp: "acp"
         case .codex: "codex"
+        }
+    }
+
+    var protocolTag: String {
+        switch self {
+        case .antigravity, .omp: "ACP"
+        case .codex: "Codex"
         }
     }
 
@@ -127,6 +142,88 @@ enum AgentProtocolBridge {
 
     nonisolated static func formatEnvUnset(_ unset: [String]) -> String {
         unset.joined(separator: "\n")
+    }
+
+    /// 将参数数组格式化为单行可编辑字符串；含空白或引号的参数自动安全加引号。
+    nonisolated static func formatArguments(_ args: [String]) -> String {
+        args.map { arg in
+            if arg.isEmpty {
+                return "\"\""
+            }
+            let needsQuote = arg.contains { $0.isWhitespace || $0 == "\"" || $0 == "'" || $0 == "\\" }
+            guard needsQuote else { return arg }
+            let escaped = arg
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        }
+        .joined(separator: " ")
+    }
+
+    /// 解析单行参数字符串为参数数组（支持单引号、双引号与反斜杠转义，绝不调用子进程）。
+    nonisolated static func parseArguments(_ raw: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var escaping = false
+        var hasToken = false
+
+        for ch in raw {
+            if escaping {
+                current.append(ch)
+                escaping = false
+                hasToken = true
+                continue
+            }
+            if inSingle {
+                if ch == "'" {
+                    inSingle = false
+                } else {
+                    current.append(ch)
+                }
+                hasToken = true
+                continue
+            }
+            if inDouble {
+                if ch == "\"" {
+                    inDouble = false
+                } else if ch == "\\" {
+                    escaping = true
+                } else {
+                    current.append(ch)
+                }
+                hasToken = true
+                continue
+            }
+            if ch == "\\" {
+                escaping = true
+                hasToken = true
+            } else if ch == "'" {
+                inSingle = true
+                hasToken = true
+            } else if ch == "\"" {
+                inDouble = true
+                hasToken = true
+            } else if ch.isWhitespace {
+                if hasToken {
+                    result.append(current)
+                    current = ""
+                    hasToken = false
+                }
+            } else {
+                current.append(ch)
+                hasToken = true
+            }
+        }
+        if escaping {
+            current.append("\\")
+            hasToken = true
+        }
+        if hasToken {
+            result.append(current)
+        }
+        return result
     }
 
     /// 逐行解析 `KEY=VALUE` 环境变量覆盖；返回失败的 1-based 行号。
@@ -250,7 +347,7 @@ enum AgentProtocolBridge {
     static func localizeErrorKey(_ key: String) -> String {
         switch key {
         case "agent.unsupported_read_only":
-            return L10n.string("Read-only mode is not supported by this ACP engine. Switch permission mode or open in terminal.")
+            return L10n.string("Read-only mode is not supported by this ACP engine. Switch permission mode instead.")
         case "agent.unsupported_capability":
             return L10n.string("This Agent does not support the requested capability.")
         case "agent.resume_unavailable":
@@ -262,19 +359,50 @@ enum AgentProtocolBridge {
         case "agent.transport_closed":
             return L10n.string("Agent connection closed unexpectedly.")
         case "agent.turn_busy":
-            return L10n.string("Wait for the current response to finish before sending another message.")
+            return L10n.string("Wait for the current response to finish before continuing.")
         case "agent.approval_expired":
             return L10n.string("This approval request has already expired.")
         case "agent.adapter_invalid":
-            return L10n.string("Unsupported protocol adapter")
+            return L10n.string("Unsupported protocol")
+        case "agent.command_empty":
+            return L10n.string("Enter an Agent command first.")
         case "agent.proxy_url_missing":
             return L10n.string("Custom proxy mode requires a valid proxy URL.")
         case "agent.invalid_config":
             return L10n.string("Invalid Agent profile configuration.")
         case "agent.protocol_error":
             return L10n.string("Agent protocol error.")
+        case "history.incomplete_session":
+            return L10n.string("This session snapshot is incomplete or missing and cannot be resumed.")
+        case "history.session_not_bindable":
+            return L10n.string("This session could not be bound.")
+        case "history.invalid_transcript", "history.transcript_too_large":
+            return L10n.string("Saved conversation transcript could not be read.")
         default:
             return L10n.macErrorKey(key)
+        }
+    }
+
+    static func localizedThoughtLevelName(id: String, name: String) -> String {
+        let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch key {
+        case "off", "none", "disabled":
+            return L10n.string("Off")
+        case "minimal":
+            return L10n.string("Minimal")
+        case "low":
+            return L10n.string("Low")
+        case "medium", "med":
+            return L10n.string("Medium")
+        case "high":
+            return L10n.string("High")
+        case "xhigh", "extra_high", "extra-high", "very_high", "very-high":
+            return L10n.string("Extra High")
+        case "max", "maximum":
+            return L10n.string("Max")
+        default:
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? id : trimmed
         }
     }
 

@@ -162,11 +162,6 @@ struct AgentPanelView: View {
             }
             .disabled(workspace.root == nil)
 
-            Button(L10n.string("Open in Terminal")) {
-                workspace.openAgentTerminalFallback()
-            }
-            .disabled(workspace.root == nil)
-
             Divider()
 
             Button(L10n.string("Agent Settings")) {
@@ -319,20 +314,13 @@ struct AgentPanelView: View {
         } else if model.structuredProfiles.isEmpty {
             emptyState(
                 symbol: "sparkles",
-                title: L10n.string("No Structured Agent Configured"),
-                hint: L10n.string("Add an ACP or Codex profile in Settings, or open a terminal Agent.")
+                title: L10n.string("No Agent Configured"),
+                hint: L10n.string("Add an Agent in Settings to start a conversation.")
             ) {
-                HStack(spacing: 8) {
-                    Button(L10n.string("Open Settings")) {
-                        workspace.application?.openSettings(tab: .agent)
-                    }
-                    .controlSize(.small)
-                    Button(L10n.string("Open in Terminal")) {
-                        workspace.openAgentTerminalFallback()
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.borderless)
+                Button(L10n.string("Open Settings")) {
+                    workspace.application?.openSettings(tab: .agent)
                 }
+                .controlSize(.small)
                 .padding(.top, 4)
             }
         } else if model.timeline.isEmpty {

@@ -26,10 +26,6 @@ struct ShellView: View {
         .windowToolbarFullScreenVisibility(.onHover)
         .navigationTitle(workspace.title)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolbarWidth = $0 }
-        .sheet(isPresented: Bindable(workspace).customAgentSheetPresented) {
-            CustomAgentSheet()
-                .environment(workspace)
-        }
     }
 
     nonisolated static func computeEditorInsets(

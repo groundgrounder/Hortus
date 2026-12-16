@@ -2,12 +2,14 @@ import AppKit
 import HortusCore
 import SwiftUI
 
-/// 原生分组表单；所有文案来自 String Catalog，源语言英文。
+/// 原生分组表单与 Master-Detail Agent 设置页；所有文案来自 String Catalog，源语言英文。
 struct SettingsView: View {
     @State private var model: SettingsModel
+    var onClose: (() -> Void)?
 
-    init(application: ApplicationWorkspace) {
+    init(application: ApplicationWorkspace, onClose: (() -> Void)? = nil) {
         _model = State(initialValue: SettingsModel(application: application))
+        self.onClose = onClose
     }
 
     var body: some View {
@@ -30,7 +32,7 @@ struct SettingsView: View {
             Divider()
             footer
         }
-        .frame(width: 680, height: 720)
+        .frame(width: 680, height: 600)
         .onAppear {
             if let preferred = model.application.preferredSettingsTab {
                 model.tab = preferred
@@ -242,10 +244,18 @@ private struct TerminalSettingsView: View {
     }
 }
 
+/// 1:1 对齐定稿样张的 Master-Detail「设置 → Agent」：
+/// - 左侧 208 pt：上段「已配置」+ 中段未添加「本机已安装」（自动显隐）+ 底栏 `+ / − / ↻`；
+/// - 右侧详情区：配置档标题 + 默认态 + 5 行干净分组卡（名称/协议/命令与内联探测/参数/代理）+ 折叠环境变量卡。
 private struct AgentSettingsView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var model: SettingsModel
-    @State private var confirmResetGuide = false
-    @State private var advancedEnvExpanded = false
+    @State private var envExpanded = false
+
+    private var dark: Bool { colorScheme == .dark }
+    private var increasedContrast: Bool { contrast == .increased }
+    private var hairline: CGFloat { ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast) }
 
     private var adapterBinding: Binding<String> {
         Binding(
@@ -254,205 +264,36 @@ private struct AgentSettingsView: View {
         )
     }
 
-    var body: some View {
-        let indices: [Int] = Array(model.agentArgs.indices)
-        Form {
-            Section(L10n.string("Detected Agents")) {
-                detectedAgents
-            }
-            Section(L10n.string("Profiles")) {
-                if !model.agentProfiles.isEmpty {
-                    ForEach(model.agentProfiles) { profile in
-                        let isSelected = model.selectedProfileID == profile.id
-                        let isDefault = (model.agentDefaultProfile ?? model.agentProfiles.first?.id) == profile.id
-                        let subtitle = model.profileSubtitle(profile)
-                        HStack(spacing: 8) {
-                            Button {
-                                model.selectProfile(profile.id)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(profile.name)
-                                            .font(.body.weight(isSelected ? .medium : .regular))
-                                        if !subtitle.isEmpty {
-                                            Text(subtitle)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-                                        }
-                                    }
-                                    if isDefault {
-                                        Text(L10n.string("Default"))
-                                            .font(.caption2)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Capsule().fill(Color.accentColor.opacity(0.14)))
-                                    }
-                                    Spacer(minLength: 4)
-                                }
-                                .contentShape(.rect)
-                            }
-                            .buttonStyle(.plain)
+    private var argsTextBinding: Binding<String> {
+        Binding(
+            get: { model.agentArgsText },
+            set: { model.updateAgentArgsFromText($0) }
+        )
+    }
 
-                            if !isDefault {
-                                Button(L10n.string("Set Default")) {
-                                    model.setDefaultProfile(profile.id)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                            Button(role: .destructive) {
-                                model.deleteProfile(profile.id)
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(L10n.string("Delete %@", profile.name))
-                        }
-                    }
-                }
-                Button {
-                    model.addProfile()
-                } label: {
-                    Label(L10n.string("Add Profile"), systemImage: "plus")
-                }
-                .accessibilityLabel(L10n.string("Add Profile"))
-            }
-            Section(L10n.string("Structured Presets")) {
-                HStack(spacing: 8) {
-                    ForEach(StructuredAgentPreset.allCases) { preset in
-                        Button(preset.displayName) {
-                            model.applyStructuredPreset(preset)
-                        }
-                        .accessibilityLabel(preset.displayName)
-                    }
-                }
-            }
-            Section(L10n.string("Agent Launch")) {
-                if model.selectedProfileID != nil {
-                    LabeledContent(L10n.string("Profile Name")) {
-                        TextField("", text: $model.selectedProfileName, prompt: Text("Codex"))
-                            .accessibilityLabel(L10n.string("Profile Name"))
-                    }
-                }
-                Picker(L10n.string("Mode"), selection: adapterBinding) {
-                    Text(L10n.string("Terminal")).tag("")
-                    Text("ACP").tag("acp")
-                    Text("Codex").tag("codex")
-                }
-                .pickerStyle(.segmented)
-                .accessibilityLabel(L10n.string("Mode"))
-                LabeledContent(L10n.string("Command")) {
-                    HStack(spacing: 8) {
-                        TextField("", text: $model.agentCommand, prompt: Text("codex"))
-                            .accessibilityLabel(L10n.string("Agent command"))
-                        Button(L10n.string("Choose…")) { model.chooseAgentCommand() }
-                            .accessibilityLabel(L10n.string("Choose Agent executable"))
-                    }
-                }
-                probeStatus
-            }
-            Section(L10n.string("Arguments")) {
-                ForEach<[Int], Int, ArgumentRow>(indices, id: \.self) { index in
-                    ArgumentRow(model: model, index: index)
-                }
-                Button { model.addArgument() } label: {
-                    Label(L10n.string("Add Argument"), systemImage: "plus")
-                }
-                .accessibilityLabel(L10n.string("Add Argument"))
-                if !model.isStructuredMode {
-                    Label(model.guideIncludesPlaceholder
-                            ? L10n.string("Arguments include the {guide} placeholder")
-                            : L10n.string("Arguments must include {guide}"),
-                          systemImage: model.guideIncludesPlaceholder ? "checkmark.circle" : "exclamationmark.triangle")
-                        .foregroundStyle(model.guideIncludesPlaceholder ? Color.secondary : Color.orange)
-                }
-            }
-            if model.isStructuredMode {
-                Section(L10n.string("Proxy")) {
-                    Picker(L10n.string("Proxy"), selection: $model.agentProxyMode) {
-                        Text(L10n.string("Follow Environment")).tag("follow")
-                        Text(L10n.string("Direct")).tag("force_direct")
-                        Text(L10n.string("Custom Proxy")).tag("force_proxy")
-                    }
-                    .accessibilityLabel(L10n.string("Proxy"))
-                    if model.agentProxyMode == "force_proxy" {
-                        LabeledContent(L10n.string("Proxy URL")) {
-                            TextField("", text: $model.agentProxyURL, prompt: Text("http://127.0.0.1:7890"))
-                                .accessibilityLabel(L10n.string("Proxy URL"))
-                        }
-                    }
-                }
-                Section {
-                    DisclosureGroup(L10n.string("Advanced Environment"), isExpanded: $advancedEnvExpanded) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(L10n.string("Environment Overrides"))
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                            Text(L10n.string("One KEY=VALUE per line"))
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                            TextEditor(text: $model.agentEnvText)
-                                .font(.system(.callout, design: .monospaced))
-                                .frame(minHeight: 72)
-                                .accessibilityLabel(L10n.string("Environment Overrides"))
-                        }
-                        .padding(.top, 4)
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(L10n.string("Remove Variables"))
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                            Text(L10n.string("One variable name per line"))
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                            TextEditor(text: $model.agentEnvUnsetText)
-                                .font(.system(.callout, design: .monospaced))
-                                .frame(minHeight: 56)
-                                .accessibilityLabel(L10n.string("Remove Variables"))
-                        }
-                        .padding(.top, 4)
-
-                        if let validationError = model.envValidationError {
-                            Label(validationError, systemImage: "exclamationmark.triangle")
-                                .font(.callout)
-                                .foregroundStyle(.red)
-                        }
-                    }
-                }
-            }
-
-            Section(L10n.string("Agent Guide")) {
-                Text(model.guideOverridden
-                        ? L10n.string("Using override file: %@", model.guidePath)
-                        : L10n.string("Using the built-in guide"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack(spacing: 10) {
-                    Button(L10n.string("Save Guide")) { Task { await model.saveGuide() } }
-                        .disabled(model.guideText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityLabel(L10n.string("Save Agent guide"))
-                    Button(L10n.string("Restore Built-in Guide")) { confirmResetGuide = true }
-                        .disabled(!model.guideOverridden)
-                        .accessibilityLabel(L10n.string("Restore built-in Agent guide"))
-                    if let message = model.guideMessage {
-                        Label(message, systemImage: model.guideMessageIsError ? "exclamationmark.triangle" : "checkmark.circle")
-                            .foregroundStyle(model.guideMessageIsError ? Color.red : Color.secondary)
-                    }
-                }
-                TextEditor(text: $model.guideText)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(minHeight: 100)
-                    .accessibilityLabel(L10n.string("Agent guide text"))
-                    .accessibilityHint(L10n.string("Saved to agent-guide.md and passed to the next Agent launch."))
-            }
+    private var cardBackground: Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.08 : 0.055)
         }
-        .formStyle(.grouped)
-        .onChange(of: model.agentArgs) {
-            model.syncCurrentProfileFromFields()
-            model.scheduleProbe()
+        return Color(nsColor: .controlBackgroundColor)
+    }
+
+    private var cardBorder: Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.24 : 0.09)
+        }
+        return Color.black.opacity(increasedContrast ? 0.24 : 0.08)
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            masterSidebar
+                .frame(width: 208)
+            Rectangle()
+                .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
+                .frame(width: hairline)
+            detailPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .onChange(of: model.agentCommand) {
             model.syncCurrentProfileFromFields()
@@ -470,75 +311,505 @@ private struct AgentSettingsView: View {
         .onChange(of: model.agentEnvUnsetText) {
             model.syncCurrentProfileFromFields()
         }
-        .alert(L10n.string("Restore the built-in guide?"), isPresented: $confirmResetGuide) {
-            Button(L10n.string("Restore"), role: .destructive) { Task { await model.resetGuide() } }
-            Button(L10n.string("Cancel"), role: .cancel) {}
-        } message: {
-            Text(L10n.string("This removes agent-guide.md from the configuration folder. Notes are not affected."))
-        }
     }
 
-    @ViewBuilder private var detectedAgents: some View {
-        if model.agentScanning && model.detectedAgents.isEmpty {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(L10n.string("Scanning for installed Agents…")).foregroundStyle(.secondary)
+    // MARK: - Left Master Sidebar (208 pt)
+
+    private var masterSidebar: some View {
+        VStack(spacing: 0) {
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 2) {
+                    sectionHeader(L10n.string("Configured"))
+                    if model.agentProfiles.isEmpty {
+                        Text(L10n.string("None"))
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                    } else {
+                        ForEach(model.agentProfiles) { profile in
+                            masterProfileRow(profile)
+                        }
+                    }
+
+                    if !model.unaddedDetectedAgents.isEmpty {
+                        Rectangle()
+                            .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
+                            .frame(height: hairline)
+                            .padding(.horizontal, 4)
+                            .padding(.top, 8)
+                            .padding(.bottom, 4)
+
+                        sectionHeader(L10n.string("Installed on This Mac"))
+                        ForEach(model.unaddedDetectedAgents) { agent in
+                            detectedQuickAddRow(agent)
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 10)
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(L10n.string("Scanning for installed Agents"))
-        } else if model.detectedAgents.isEmpty {
-            if model.agentScanComplete {
-                Text(L10n.string("No known Agent CLI was found. Enter a command below or choose an executable."))
-                    .foregroundStyle(.secondary)
-            }
-        } else {
-            ForEach(model.detectedAgents) { agent in
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(agent.displayName).font(.body.weight(.medium))
-                        Text(agent.executable)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
+
+            Rectangle()
+                .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
+                .frame(height: hairline)
+
+            masterBottomBar
+        }
+        .background(ChromePalette.sidebarSurface(dark: dark, increasedContrast: increasedContrast))
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 8)
+            .padding(.top, 4)
+            .padding(.bottom, 3)
+    }
+
+    private func masterProfileRow(_ profile: EditableAgentProfile) -> some View {
+        let isSelected = model.selectedProfileID == profile.id
+        let isDefault = model.effectiveDefaultProfileID == profile.id
+        let displayName = profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? L10n.string("Untitled")
+            : profile.name
+        let commandText = profile.command.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return Button {
+            model.selectProfile(profile.id)
+        } label: {
+            ChromeInteractiveRow(selected: isSelected, cornerRadius: 8) { _ in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(displayName)
+                            .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        if isDefault {
+                            Text(L10n.string("Default"))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    Capsule()
+                                        .fill(isSelected
+                                              ? Color.accentColor.opacity(0.16)
+                                              : ChromePalette.badgeFill(increasedContrast: increasedContrast))
+                                )
+                        }
+                    }
+                    if !commandText.isEmpty {
+                        Text(URL(fileURLWithPath: commandText).lastPathComponent)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(isSelected ? Color.accentColor.opacity(0.76) : Color.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .textSelection(.enabled)
                     }
-                    Spacer(minLength: 8)
-                    Button(model.isAgentSelected(agent) ? L10n.string("Selected") : L10n.string("Use")) {
-                        model.useAgent(agent)
-                    }
-                    .disabled(model.isAgentSelected(agent))
-                    .accessibilityLabel(model.isAgentSelected(agent)
-                                            ? L10n.string("Selected %@", agent.displayName)
-                                            : L10n.string("Use %@", agent.displayName))
                 }
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel(agent.displayName)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        HStack(spacing: 10) {
-            Button(L10n.string("Rescan")) { model.refreshDetectedAgents() }
-                .disabled(model.agentScanning)
-                .accessibilityLabel(L10n.string("Rescan for installed Agents"))
-            if model.agentScanning, !model.detectedAgents.isEmpty {
-                ProgressView().controlSize(.small)
-                    .accessibilityLabel(L10n.string("Scanning for installed Agents"))
+        .buttonStyle(.plain)
+        .accessibilityLabel(displayName)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func detectedQuickAddRow(_ agent: DetectedAgent) -> some View {
+        Button {
+            _ = model.addDetectedAgent(agent)
+        } label: {
+            ChromeInteractiveRow(selected: false, cornerRadius: 8) { hovered in
+                HStack(spacing: 6) {
+                    Text(agent.displayName)
+                        .font(.system(size: 12))
+                        .foregroundStyle(hovered ? Color.primary : Color.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Text("+ \(L10n.string("Add"))")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer()
+        }
+        .buttonStyle(.plain)
+        .help(agent.executable)
+        .accessibilityLabel(L10n.string("Add %@", agent.displayName))
+    }
+
+    private var masterBottomBar: some View {
+        HStack(spacing: 2) {
+            Menu {
+                ForEach(AgentProtocolPreset.allCases) { preset in
+                    Button {
+                        _ = model.addPresetProfile(preset)
+                    } label: {
+                        Text("\(preset.displayName) (\(preset.protocolTag))")
+                    }
+                }
+                Divider()
+                Button(L10n.string("Custom…")) {
+                    _ = model.addCustomProfile()
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(.rect)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help(L10n.string("Add Agent"))
+            .accessibilityLabel(L10n.string("Add Agent"))
+
+            ChromeIconButton(
+                systemImage: "minus",
+                help: L10n.string("Remove Selected"),
+                size: 24,
+                iconSize: 12,
+                disabled: model.selectedProfileID == nil
+            ) {
+                model.deleteSelectedProfile()
+            }
+
+            Spacer(minLength: 4)
+
+            if model.agentScanning {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 24, height: 24)
+                    .accessibilityLabel(L10n.string("Scanning for installed Agents"))
+            } else {
+                ChromeIconButton(
+                    systemImage: "arrow.clockwise",
+                    help: L10n.string("Rescan Installed Tools"),
+                    size: 24,
+                    iconSize: 11.5
+                ) {
+                    model.refreshDetectedAgents()
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 34)
+    }
+
+    // MARK: - Right Detail Pane
+
+    @ViewBuilder
+    private var detailPane: some View {
+        if let profile = model.selectedProfile {
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 14) {
+                    detailHeader(profile)
+                    mainFormCard
+                    environmentCard
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 18)
+            }
+        } else {
+            VStack(spacing: 10) {
+                Image(systemName: "sparkles")
+                    .font(.title2)
+                    .foregroundStyle(.tertiary)
+                Text(L10n.string("No Agent Configured"))
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text(L10n.string("Add an installed tool or create a custom Agent to start."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button(L10n.string("Add Agent")) {
+                    _ = model.addCustomProfile()
+                }
+                .controlSize(.small)
+                .padding(.top, 2)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    @ViewBuilder private var probeStatus: some View {
-        if let probe = model.probe {
-            if probe.available, let executable = probe.executable {
-                Label(L10n.string("Available: %@", executable), systemImage: "checkmark.circle")
-                    .foregroundStyle(.green)
+    private func detailHeader(_ profile: EditableAgentProfile) -> some View {
+        let title = profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? L10n.string("Untitled")
+            : profile.name
+        let isDefault = model.effectiveDefaultProfileID == profile.id
+
+        return HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 8)
+            if isDefault {
+                Text(L10n.string("Default Agent"))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.tertiary)
             } else {
-                Label(probeMessage(probe), systemImage: "xmark.octagon")
-                    .foregroundStyle(.orange)
+                Button(L10n.string("Set Default")) {
+                    model.setDefaultProfile(profile.id)
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private var mainFormCard: some View {
+        VStack(spacing: 0) {
+            formRow(label: L10n.string("Name")) {
+                TextField("", text: $model.selectedProfileName, prompt: Text("Codex"))
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityLabel(L10n.string("Name"))
+            }
+
+            rowDivider
+
+            formRow(label: L10n.string("Protocol")) {
+                Picker(L10n.string("Protocol"), selection: adapterBinding) {
+                    Text("ACP").tag("acp")
+                    Text("Codex").tag("codex")
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .accessibilityLabel(L10n.string("Protocol"))
+            }
+
+            rowDivider
+
+            formRow(label: L10n.string("Command"), alignTop: true) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        TextField("", text: $model.agentCommand, prompt: Text("codex"))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                            .accessibilityLabel(L10n.string("Agent command"))
+                        Button(L10n.string("Choose…")) {
+                            model.chooseAgentCommand()
+                        }
+                        .controlSize(.regular)
+                        .accessibilityLabel(L10n.string("Choose Agent executable"))
+                    }
+                    inlineProbeStatus
+                }
+            }
+
+            rowDivider
+
+            formRow(label: L10n.string("Arguments")) {
+                TextField(
+                    "",
+                    text: argsTextBinding,
+                    prompt: Text(L10n.string("Leave blank for defaults"))
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 12, design: .monospaced))
+                .accessibilityLabel(L10n.string("Arguments"))
+            }
+
+            rowDivider
+
+            formRow(label: L10n.string("Proxy")) {
+                Picker(L10n.string("Proxy"), selection: $model.agentProxyMode) {
+                    Text(L10n.string("Follow System")).tag("follow")
+                    Text(L10n.string("Direct")).tag("force_direct")
+                    Text(L10n.string("Custom")).tag("force_proxy")
+                }
+                .labelsHidden()
+                .accessibilityLabel(L10n.string("Proxy"))
+            }
+
+            if model.agentProxyMode == "force_proxy" {
+                rowDivider
+                formRow(label: L10n.string("Proxy URL")) {
+                    TextField("", text: $model.agentProxyURL, prompt: Text("http://127.0.0.1:7890"))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .accessibilityLabel(L10n.string("Proxy URL"))
+                }
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: hairline)
+        )
+    }
+
+    private var environmentCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    envExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: envExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 10)
+                    Text(L10n.string("Environment Variables"))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.string("Environment Variables"))
+
+            if envExpanded {
+                rowDivider
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(L10n.string("Additional"))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.primary)
+                            Text(L10n.string("One KEY=VALUE per line, e.g. NO_COLOR=1"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                        TextEditor(text: $model.agentEnvText)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .frame(minHeight: 54, maxHeight: 88)
+                            .padding(4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(Color(nsColor: .textBackgroundColor))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(cardBorder, lineWidth: hairline)
+                            )
+                            .accessibilityLabel(L10n.string("Additional"))
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(L10n.string("Remove"))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.primary)
+                            Text(L10n.string("One variable name per line, e.g. HTTP_PROXY"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                        TextEditor(text: $model.agentEnvUnsetText)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .frame(minHeight: 46, maxHeight: 76)
+                            .padding(4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(Color(nsColor: .textBackgroundColor))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(cardBorder, lineWidth: hairline)
+                            )
+                            .accessibilityLabel(L10n.string("Remove"))
+                    }
+
+                    if let validationError = model.envValidationError {
+                        Label(validationError, systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: hairline)
+        )
+    }
+
+    private func formRow<Content: View>(
+        label: String,
+        alignTop: Bool = false,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        HStack(alignment: alignTop ? .top : .center, spacing: 12) {
+            Text(label)
+                .font(.system(size: 12.5))
+                .foregroundStyle(.primary)
+                .frame(width: 68, alignment: .leading)
+                .padding(.top, alignTop ? 4 : 0)
+            content()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+    }
+
+    private var rowDivider: some View {
+        Rectangle()
+            .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
+            .frame(height: hairline)
+    }
+
+    @ViewBuilder
+    private var inlineProbeStatus: some View {
+        if model.agentCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Text(L10n.string("Enter a command path"))
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+        } else if let probe = model.probe {
+            if probe.available, let executable = probe.executable {
+                HStack(spacing: 4.5) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text(executable)
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                .foregroundStyle(.green)
+            } else {
+                HStack(spacing: 4.5) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text(probeMessage(probe))
+                        .font(.system(size: 11))
+                        .lineLimit(2)
+                }
+                .foregroundStyle(.orange)
             }
         } else {
-            Text(L10n.string("Not checked")).foregroundStyle(.secondary)
+            Text(L10n.string("Checking…"))
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
         }
     }
 
@@ -548,44 +819,6 @@ private struct AgentSettingsView: View {
             return AgentProtocolBridge.localizeErrorKey(key)
         }
         return key
-    }
-}
-
-private struct ArgumentRow: View {
-    @Bindable var model: SettingsModel
-    let index: Int
-
-    var body: some View {
-        HStack(spacing: 8) {
-            TextField(L10n.string("Argument %d", index + 1), text: binding)
-                .accessibilityLabel(L10n.string("Argument %d", index + 1))
-            Button { model.moveArgument(at: index, by: -1) } label: {
-                Image(systemName: "arrow.up")
-            }
-            .buttonStyle(.borderless)
-            .disabled(index == 0)
-            .accessibilityLabel(L10n.string("Move argument up"))
-            Button { model.moveArgument(at: index, by: 1) } label: {
-                Image(systemName: "arrow.down")
-            }
-            .buttonStyle(.borderless)
-            .disabled(index + 1 >= model.agentArgs.count)
-            .accessibilityLabel(L10n.string("Move argument down"))
-            Button(role: .destructive) { model.removeArgument(at: index) } label: {
-                Image(systemName: "minus.circle")
-            }
-            .buttonStyle(.borderless)
-            .accessibilityLabel(L10n.string("Remove argument"))
-        }
-    }
-
-    private var binding: Binding<String> {
-        Binding(
-            get: { model.agentArgs.indices.contains(index) ? model.agentArgs[index] : "" },
-            set: { value in
-                guard model.agentArgs.indices.contains(index) else { return }
-                model.agentArgs[index] = value
-            })
     }
 }
 

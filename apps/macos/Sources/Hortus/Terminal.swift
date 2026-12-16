@@ -3,24 +3,17 @@ import Darwin
 import SwiftTerm
 import SwiftUI
 
-/// 单个 PTY 的执行体：普通 shell 或一个 Agent。
+/// 单个 PTY 的执行体：纯粹的交互式 Shell 终端。
 ///
 /// SwiftTerm 拥有 PTY 和终端仿真；窗口级的标签控制器拥有多个实例。
 /// 这个对象只负责一条会话的启动、终止与退出等待。
 @Observable @MainActor
 final class TerminalSession {
-    enum Kind {
-        case shell
-        case agent
-    }
-
     enum State: Equatable {
         case empty
         /// 库根已设置，视图挂载后启动 shell。
         /// 只有这个状态会自动启动 shell，自己退出的 shell 不因界面刷新被重新拉起。
         case starting
-        /// Agent 模板已通过，等待视图挂载后 exec。
-        case startingAgent
         case running
         case exited(Int32?)
         case failed
@@ -32,10 +25,8 @@ final class TerminalSession {
     private var stopWaiters: [CheckedContinuation<Void, Never>] = []
     private var killTask: Task<Void, Never>?
     private(set) var nerdFonts: TerminalNerdFonts?
-    /// 进程结束回调由标签控制器接管，用于记录 Agent 会话终态。
     var onTerminated: ((Int32?) -> Void)?
     var onFailedToStart: (() -> Void)?
-    private var pendingAgent: AgentStart?
     /// 尚未就绪时排队；进程启动后按顺序补发，首次打开终端也不丢字。
     private var pendingSends: [PendingSend] = []
     #if DEBUG
@@ -59,20 +50,7 @@ final class TerminalSession {
     }
     #endif
 
-    struct AgentStart {
-        let executable: String
-        let args: [String]
-        let session: String
-        /// 核心补强后的子进程 PATH；Finder 启动下也能找到 Homebrew 与工具链。
-        let path: String
-        /// 自定义命令模式写入缓存目录的只读指南文件路径；模板模式为空。
-        let guideFile: String?
-    }
-
-    private let kind: Kind
-
-    init(kind: Kind = .shell) {
-        self.kind = kind
+    init() {
         let installed = TerminalNerdFonts.installed
         Task { [weak self] in
             let catalog = await installed.value
@@ -86,7 +64,7 @@ final class TerminalSession {
     var statusText: String {
         switch state {
         case .empty: return L10n.string("Open a folder to use the terminal")
-        case .starting, .startingAgent, .running: return ""
+        case .starting, .running: return ""
         case .exited: return L10n.string("Process exited")
         case .failed: return L10n.string("Unable to start the terminal")
         }
@@ -100,7 +78,7 @@ final class TerminalSession {
     /// 运行中或正在启动的会话都能接收；启动阶段的载荷先排队。
     var acceptsSend: Bool {
         switch state {
-        case .running, .starting, .startingAgent: true
+        case .running, .starting: true
         case .empty, .exited, .failed: false
         }
     }
@@ -111,7 +89,7 @@ final class TerminalSession {
         guard !text.isEmpty else { return false }
         let payload = PendingSend(text: text, bracketedPaste: bracketedPaste)
         switch state {
-        case .starting, .startingAgent:
+        case .starting:
             pendingSends.append(payload)
             return true
         case .running:
@@ -177,14 +155,13 @@ final class TerminalSession {
         view.applyAppearance(fontSize: fontSize, terminalFont: terminalFont)
         view.glyphFallbackProvider = nerdFonts?.provider
         startIfPossible()
-        startPendingAgent()
     }
 
     /// 状态和 Restart 覆盖层只用于已经退出或失败的 shell。
     var showsStatusOverlay: Bool {
         switch state {
         case .exited, .failed: true
-        case .empty, .starting, .startingAgent, .running: false
+        case .empty, .starting, .running: false
         }
     }
 
@@ -244,7 +221,7 @@ final class TerminalSession {
     }
 
     func restart() {
-        guard kind == .shell, root != nil else { return }
+        guard root != nil else { return }
         switch state {
         case .exited, .failed: break
         default: return
@@ -255,25 +232,8 @@ final class TerminalSession {
         startIfPossible()
     }
 
-    /// Agent 的 exec 在模板校验和快照完成后才开始；视图尚未挂载时排队。
-    @discardableResult
-    func startAgent(executable: String, args: [String], session: String, path: String,
-                    guideFile: String? = nil) -> Bool {
-        guard root != nil else { return false }
-        pendingAgent = AgentStart(executable: executable, args: args, session: session,
-                                  path: path, guideFile: guideFile)
-        state = .startingAgent
-        startPendingAgent()
-        return true
-    }
-
     func stopAndWait() async {
-        pendingAgent = nil
         pendingSends.removeAll()
-        if state == .startingAgent {
-            state = .empty
-            return
-        }
         guard let view, view.process.running || view.process.windingDown else {
             killTask?.cancel()
             return
@@ -289,7 +249,6 @@ final class TerminalSession {
     func stopForShutdown(completion: @escaping @Sendable () -> Void) {
         killTask?.cancel()
         killTask = nil
-        pendingAgent = nil
         pendingSends.removeAll()
         guard let pid = view?.process.shellPid, pid > 0 else {
             state = .empty
@@ -316,7 +275,7 @@ final class TerminalSession {
     }
 
     private func startIfPossible() {
-        guard kind == .shell, nerdFonts != nil, state == .starting, let root, let view,
+        guard nerdFonts != nil, state == .starting, let root, let view,
               !view.process.running, !view.process.windingDown else { return }
         let shell = ProcessInfo.processInfo.environment["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
         var environment = ProcessInfo.processInfo.environment
@@ -336,30 +295,6 @@ final class TerminalSession {
         #endif
         state = .running
         view.startProcess(executable: shell, args: ["-l"], environment: variables, currentDirectory: root)
-        flushPendingSends()
-    }
-
-    private func startPendingAgent() {
-        guard state == .startingAgent, let pending = pendingAgent, let root, let view,
-              !view.process.running, !view.process.windingDown else { return }
-        var environment = ProcessInfo.processInfo.environment
-        environment["TERM"] = "xterm-256color"
-        environment["HORTUS_VAULT"] = root
-        environment["HORTUS_AGENT_SESSION"] = pending.session
-        environment["PATH"] = Self.appendingBundledHelpers(to: pending.path)
-        if let guideFile = pending.guideFile, !guideFile.isEmpty {
-            environment["HORTUS_AGENT_GUIDE_FILE"] = guideFile
-        } else {
-            environment.removeValue(forKey: "HORTUS_AGENT_GUIDE_FILE")
-        }
-        if ["LANG", "LC_ALL", "LC_CTYPE"].allSatisfy({ environment[$0]?.isEmpty ?? true }) {
-            environment["LANG"] = Self.utf8Locale()
-        }
-        let variables = environment.map { "\($0.key)=\($0.value)" }.sorted()
-        state = .running
-        pendingAgent = nil
-        view.startProcess(executable: pending.executable, args: pending.args,
-                          environment: variables, currentDirectory: root)
         flushPendingSends()
     }
 
@@ -555,47 +490,14 @@ struct TerminalPanel: View {
     }
 
     @ViewBuilder private var statusOverlay: some View {
-        switch tab.kind {
-        case .shell:
-            if tab.session.showsStatusOverlay {
-                VStack(spacing: 10) {
-                    Text(tab.session.statusText).font(.callout).foregroundStyle(.secondary)
-                    Button(L10n.string("Restart")) { tab.session.restart() }
-                        .buttonStyle(.borderedProminent)
-                }
-                .padding(18)
-                .glassEffect(.regular, in: .rect(cornerRadius: 14, style: .continuous))
+        if tab.session.showsStatusOverlay {
+            VStack(spacing: 10) {
+                Text(tab.session.statusText).font(.callout).foregroundStyle(.secondary)
+                Button(L10n.string("Restart")) { tab.session.restart() }
+                    .buttonStyle(.borderedProminent)
             }
-        case .agent:
-            switch tab.agentPhase {
-            case .preparing:
-                VStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(L10n.string("Preparing snapshot…")).font(.callout).foregroundStyle(.secondary)
-                }
-                .padding(18)
-                .glassEffect(.regular, in: .rect(cornerRadius: 14, style: .continuous))
-            case .failed(let message):
-                VStack(spacing: 8) {
-                    Text(L10n.string("Agent failed to start")).font(.callout.weight(.medium))
-                    Text(message).font(.caption).foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center).frame(maxWidth: 420)
-                    Button(L10n.string("Restart Agent")) { workspace.terminals.restart(tab) }
-                        .buttonStyle(.borderedProminent)
-                }
-                .padding(18)
-                .glassEffect(.regular, in: .rect(cornerRadius: 14, style: .continuous))
-            case .exited:
-                VStack(spacing: 8) {
-                    Text(L10n.string("Agent exited")).font(.callout).foregroundStyle(.secondary)
-                    Button(L10n.string("Restart Agent")) { workspace.terminals.restart(tab) }
-                        .buttonStyle(.borderedProminent)
-                }
-                .padding(18)
-                .glassEffect(.regular, in: .rect(cornerRadius: 14, style: .continuous))
-            case .idle, .running:
-                EmptyView()
-            }
+            .padding(18)
+            .glassEffect(.regular, in: .rect(cornerRadius: 14, style: .continuous))
         }
     }
 }

@@ -2,23 +2,24 @@ import AppKit
 import HortusCore
 import SwiftUI
 
-/// 设置界面展示的已发现 Agent；只含核心静态解析出的绝对路径与预设参数。
+/// 设置界面展示的本机已安装官方协议 Agent；由核心只读静态发现，不启动任何外部进程。
 struct DetectedAgent: Identifiable, Hashable {
     let id: String
     let displayName: String
     let binaryName: String
     let executable: String
+    let adapter: String
     let suggestedArgs: [String]
 }
 
-/// 设置界面编辑中的命名 Agent 配置档。
+/// 设置界面编辑中的协议 Agent 配置档。
 struct EditableAgentProfile: Identifiable, Hashable {
     let id: String
     var name: String
     var command: String
     var args: [String]
-    var adapter: String? = nil
-    var homeMode: String? = nil
+    var adapter: String
+    var homeMode: String = "native"
     var env: [String: String] = [:]
     var envUnset: [String] = []
     var proxyMode: String? = nil
@@ -45,7 +46,8 @@ final class SettingsModel {
     var terminalFont: String?
     var agentCommand = ""
     var agentArgs: [String] = []
-    var agentAdapter = ""
+    var agentArgsText = ""
+    var agentAdapter = "acp"
     var agentProxyMode = "follow"
     var agentProxyURL = ""
     var agentEnvText = ""
@@ -61,10 +63,6 @@ final class SettingsModel {
     var detectedAgents: [DetectedAgent] = []
     var agentScanning = false
     var agentScanComplete = false
-    var guideText = ""
-    var guideOverridden = false
-    var guidePath = ""
-    var guideDefaultText = ""
     var configPath = ""
     var digest: String?
     var diagnostics: [String] = []
@@ -80,13 +78,16 @@ final class SettingsModel {
     var saving = false
     var statusMessage: String?
     var statusIsError = false
-    var guideMessage: String?
-    var guideMessageIsError = false
     var conflict = false
+    @ObservationIgnored var loginPathOverride: String?
     @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var agentScanTask: Task<Void, Never>?
     @ObservationIgnored private var loginPath: String?
     @ObservationIgnored private var loaded = false
+    /// 保留 1.4.0 旧配置中的非协议配置档与单命令字段，确保升级加载不报错且无损兼容。
+    @ObservationIgnored private var preservedLegacyProfiles: [StructuredAgentProfileInfo] = []
+    @ObservationIgnored private var legacyAgentCommand: String?
+    @ObservationIgnored private var legacyAgentArgs: [String] = []
 
     init(application: ApplicationWorkspace) {
         self.application = application
@@ -94,14 +95,6 @@ final class SettingsModel {
 
     var fontSizeIsValid: Bool {
         fontSize.isFinite && (9.0...40.0).contains(fontSize)
-    }
-
-    var guideIncludesPlaceholder: Bool {
-        agentArgs.contains { $0.contains("{guide}") }
-    }
-
-    var isStructuredMode: Bool {
-        AgentProtocolBridge.isStructuredAdapter(agentAdapter)
     }
 
     var bodyFontAvailability: FontAvailability {
@@ -127,6 +120,45 @@ final class SettingsModel {
         !saving && loaded && application.core != nil && fontSizeIsValid
     }
 
+    var effectiveDefaultProfileID: String? {
+        if let id = agentDefaultProfile,
+           agentProfiles.contains(where: { $0.id == id }) {
+            return id
+        }
+        return agentProfiles.first?.id
+    }
+
+    var selectedProfile: EditableAgentProfile? {
+        guard let id = selectedProfileID else { return nil }
+        return agentProfiles.first { $0.id == id }
+    }
+
+    /// 仅展示本机已安装但尚未添加到已配置列表中的官方协议 CLI；全部添加后自动为空并隐藏该段。
+    var unaddedDetectedAgents: [DetectedAgent] {
+        detectedAgents.filter { !isDetectedAgentConfigured($0) }
+    }
+
+    func isDetectedAgentConfigured(_ agent: DetectedAgent) -> Bool {
+        let targetAdapter = AgentProtocolBridge.normalizedAdapter(agent.adapter)
+        let targetExec = URL(fileURLWithPath: agent.executable).resolvingSymlinksInPath().standardizedFileURL.path
+        return agentProfiles.contains { profile in
+            guard AgentProtocolBridge.normalizedAdapter(profile.adapter) == targetAdapter else {
+                return false
+            }
+            let cmd = profile.command.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cmd.isEmpty else { return false }
+            if cmd == agent.executable || cmd == agent.binaryName {
+                return true
+            }
+            let cmdBase = URL(fileURLWithPath: cmd).lastPathComponent
+            if cmdBase == agent.binaryName {
+                return true
+            }
+            let cmdResolved = URL(fileURLWithPath: cmd).resolvingSymlinksInPath().standardizedFileURL.path
+            return cmdResolved == targetExec
+        }
+    }
+
     func load() async {
         guard let core = application.core else {
             loading = false
@@ -149,7 +181,6 @@ final class SettingsModel {
             statusIsError = true
             return
         }
-        await loadGuide(core)
         refreshCLIStatus()
         refreshDetectedAgents()
         scheduleProbe()
@@ -168,44 +199,43 @@ final class SettingsModel {
         }
     }
 
+    func updateAgentArgsFromText(_ raw: String) {
+        agentArgsText = raw
+        agentArgs = AgentProtocolBridge.parseArguments(raw)
+        syncCurrentProfileFromFields()
+        scheduleProbe()
+    }
+
     func syncCurrentProfileFromFields() {
         guard let id = selectedProfileID,
               let index = agentProfiles.firstIndex(where: { $0.id == id }) else { return }
+        let normalizedAdapter = AgentProtocolBridge.normalizedAdapter(agentAdapter) ?? "acp"
         agentProfiles[index].command = agentCommand
         agentProfiles[index].args = agentArgs
-        if let adapter = AgentProtocolBridge.normalizedAdapter(agentAdapter) {
-            agentProfiles[index].adapter = adapter
-            if agentProfiles[index].homeMode == nil {
-                agentProfiles[index].homeMode = "native"
-            }
-            agentProfiles[index].proxyMode = agentProxyMode
-            if agentProxyMode == "force_proxy" {
-                let trimmed = agentProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                agentProfiles[index].proxyUrl = trimmed.isEmpty ? nil : trimmed
-            } else {
-                agentProfiles[index].proxyUrl = nil
-            }
-            if case let .success(parsedEnv) = AgentProtocolBridge.parseEnvOverrides(agentEnvText) {
-                agentProfiles[index].env = parsedEnv
-            }
-            if case let .success(parsedUnset) = AgentProtocolBridge.parseEnvUnset(agentEnvUnsetText) {
-                agentProfiles[index].envUnset = parsedUnset
-            }
+        agentProfiles[index].adapter = normalizedAdapter
+        if agentProfiles[index].homeMode.isEmpty {
+            agentProfiles[index].homeMode = "native"
+        }
+        agentProfiles[index].proxyMode = agentProxyMode
+        if agentProxyMode == "force_proxy" {
+            let trimmed = agentProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            agentProfiles[index].proxyUrl = trimmed.isEmpty ? nil : trimmed
         } else {
-            agentProfiles[index].adapter = nil
-            agentProfiles[index].homeMode = nil
-            agentProfiles[index].env = [:]
-            agentProfiles[index].envUnset = []
-            agentProfiles[index].proxyMode = nil
             agentProfiles[index].proxyUrl = nil
-            agentProfiles[index].proxyProfile = nil
+        }
+        if case let .success(parsedEnv) = AgentProtocolBridge.parseEnvOverrides(agentEnvText) {
+            agentProfiles[index].env = parsedEnv
+        }
+        if case let .success(parsedUnset) = AgentProtocolBridge.parseEnvUnset(agentEnvUnsetText) {
+            agentProfiles[index].envUnset = parsedUnset
         }
     }
 
     private func loadFields(from profile: EditableAgentProfile) {
         agentCommand = profile.command
         agentArgs = profile.args
-        agentAdapter = AgentProtocolBridge.normalizedAdapter(profile.adapter) ?? ""
+        agentArgsText = AgentProtocolBridge.formatArguments(profile.args)
+        agentAdapter = AgentProtocolBridge.normalizedAdapter(profile.adapter) ?? "acp"
         agentProxyMode = AgentProtocolBridge.proxyModeKey(for: profile.proxyMode)
         agentProxyURL = profile.proxyUrl ?? ""
         agentEnvText = AgentProtocolBridge.formatEnvOverrides(profile.env)
@@ -213,13 +243,17 @@ final class SettingsModel {
         envValidationError = nil
     }
 
-    private func clearStructuredEditorFields() {
-        agentAdapter = ""
+    private func clearEditorFields() {
+        agentCommand = ""
+        agentArgs = []
+        agentArgsText = ""
+        agentAdapter = "acp"
         agentProxyMode = "follow"
         agentProxyURL = ""
         agentEnvText = ""
         agentEnvUnsetText = ""
         envValidationError = nil
+        probe = nil
     }
 
     func selectProfile(_ id: String) {
@@ -231,142 +265,114 @@ final class SettingsModel {
     }
 
     func setAgentAdapter(_ raw: String) {
-        let normalized = AgentProtocolBridge.normalizedAdapter(raw) ?? ""
-        if !normalized.isEmpty, selectedProfileID == nil {
-            addProfile(name: nil, command: agentCommand, args: agentArgs, adapter: normalized)
-            if agentCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && agentArgs == ["{guide}"] {
-                agentArgs = []
-            }
-            syncCurrentProfileFromFields()
-            scheduleProbe()
-            return
-        }
+        let normalized = AgentProtocolBridge.normalizedAdapter(raw) ?? "acp"
         agentAdapter = normalized
-        if !normalized.isEmpty,
-           agentCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           agentArgs == ["{guide}"] {
-            agentArgs = []
-        }
         envValidationError = nil
         syncCurrentProfileFromFields()
         scheduleProbe()
     }
 
-    /// 预填公开官方结构化预设，不覆盖未保存的其它配置档，且不写盘（用户仍需点 Save）。
-    func applyStructuredPreset(_ preset: StructuredAgentPreset) {
+    /// 点击本机已安装项的「+ 添加」：始终追加并选中新配置档，绝不覆盖当前编辑项。
+    @discardableResult
+    func addDetectedAgent(_ agent: DetectedAgent) -> EditableAgentProfile {
         syncCurrentProfileFromFields()
-        if selectedProfileID == nil {
-            addProfile(
-                name: preset.displayName,
-                command: preset.command,
-                args: preset.args,
-                adapter: preset.adapter
-            )
-            return
-        }
-        let currentName = selectedProfileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if currentName.isEmpty || isAutoGeneratedProfileName(currentName) {
-            selectedProfileName = preset.displayName
-        }
-        agentAdapter = preset.adapter
-        agentCommand = preset.command
-        agentArgs = preset.args
-        envValidationError = nil
-        syncCurrentProfileFromFields()
-        scheduleProbe()
-    }
-
-    private func isAutoGeneratedProfileName(_ name: String) -> Bool {
-        if name.hasPrefix("Profile "), Int(name.dropFirst("Profile ".count)) != nil {
-            return true
-        }
-        let localizedTemplate = L10n.string("Profile %d", 0)
-        if let zeroRange = localizedTemplate.range(of: "0") {
-            let prefix = String(localizedTemplate[..<zeroRange.lowerBound])
-            let suffix = String(localizedTemplate[zeroRange.upperBound...])
-            if !prefix.isEmpty, name.hasPrefix(prefix), name.hasSuffix(suffix) {
-                let inner = name.dropFirst(prefix.count).dropLast(suffix.count)
-                if Int(inner) != nil { return true }
-            }
-        }
-        return false
-    }
-
-    func addProfile(
-        name: String? = nil,
-        command: String = "",
-        args: [String] = ["{guide}"],
-        adapter: String? = nil
-    ) {
-        syncCurrentProfileFromFields()
-        // 首次从单配置升级为多配置档时，自动保留当前已填配置为首个配置档。
-        if agentProfiles.isEmpty {
-            let trimmed = agentCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                let firstID = makeProfileID(base: "default")
-                let firstName = URL(fileURLWithPath: trimmed).lastPathComponent
-                agentProfiles.append(EditableAgentProfile(
-                    id: firstID,
-                    name: firstName.isEmpty ? "Default" : firstName,
-                    command: agentCommand,
-                    args: agentArgs
-                ))
-                agentDefaultProfile = firstID
-            }
-        }
-        let nextIndex = agentProfiles.count + 1
-        let resolvedName = name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            ? name!
-            : L10n.string("Profile %d", nextIndex)
-        let normalizedAdapter = AgentProtocolBridge.normalizedAdapter(adapter)
-        let newID = makeProfileID(base: "profile-\(nextIndex)")
+        let newID = makeProfileID(base: agent.id)
+        let adapter = AgentProtocolBridge.normalizedAdapter(agent.adapter) ?? "acp"
         let profile = EditableAgentProfile(
             id: newID,
-            name: resolvedName,
-            command: command,
-            args: args,
-            adapter: normalizedAdapter,
-            homeMode: normalizedAdapter != nil ? "native" : nil
+            name: agent.displayName,
+            command: agent.executable,
+            args: agent.suggestedArgs,
+            adapter: adapter,
+            homeMode: "native"
         )
         agentProfiles.append(profile)
-        if agentDefaultProfile == nil {
+        if effectiveDefaultProfileID == nil {
             agentDefaultProfile = newID
         }
         selectedProfileID = newID
         loadFields(from: profile)
         scheduleProbe()
+        return profile
+    }
+
+    /// 从底栏 `+` 菜单按官方协议预设追加配置档并选中，绝不覆盖当前编辑项。
+    @discardableResult
+    func addPresetProfile(_ preset: AgentProtocolPreset) -> EditableAgentProfile {
+        syncCurrentProfileFromFields()
+        let detected = detectedAgents.first {
+            $0.binaryName == preset.command
+                && AgentProtocolBridge.normalizedAdapter($0.adapter) == preset.adapter
+        }
+        let newID = makeProfileID(base: preset.profileBaseID)
+        let profile = EditableAgentProfile(
+            id: newID,
+            name: preset.displayName,
+            command: detected?.executable ?? preset.command,
+            args: detected?.suggestedArgs ?? preset.args,
+            adapter: preset.adapter,
+            homeMode: "native"
+        )
+        agentProfiles.append(profile)
+        if effectiveDefaultProfileID == nil {
+            agentDefaultProfile = newID
+        }
+        selectedProfileID = newID
+        loadFields(from: profile)
+        scheduleProbe()
+        return profile
+    }
+
+    /// 从底栏 `+` 菜单新增自定义协议 Agent 并选中，绝不覆盖当前编辑项。
+    @discardableResult
+    func addCustomProfile(name: String? = nil) -> EditableAgentProfile {
+        syncCurrentProfileFromFields()
+        let resolvedName = name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? name!
+            : L10n.string("Custom Agent")
+        let newID = makeProfileID(base: "custom")
+        let profile = EditableAgentProfile(
+            id: newID,
+            name: resolvedName,
+            command: "",
+            args: [],
+            adapter: "acp",
+            homeMode: "native"
+        )
+        agentProfiles.append(profile)
+        if effectiveDefaultProfileID == nil {
+            agentDefaultProfile = newID
+        }
+        selectedProfileID = newID
+        loadFields(from: profile)
+        scheduleProbe()
+        return profile
+    }
+
+    func deleteSelectedProfile() {
+        guard let id = selectedProfileID else { return }
+        deleteProfile(id)
     }
 
     func deleteProfile(_ id: String) {
         syncCurrentProfileFromFields()
+        let removedIndex = agentProfiles.firstIndex { $0.id == id }
         agentProfiles.removeAll { $0.id == id }
         if agentDefaultProfile == id {
             agentDefaultProfile = agentProfiles.first?.id
         }
         if selectedProfileID == id {
-            if let next = agentProfiles.first {
+            if !agentProfiles.isEmpty {
+                let nextIndex = min(removedIndex ?? 0, agentProfiles.count - 1)
+                let next = agentProfiles[nextIndex]
                 selectedProfileID = next.id
                 loadFields(from: next)
             } else {
                 selectedProfileID = nil
-                agentCommand = ""
-                agentArgs = []
-                clearStructuredEditorFields()
+                clearEditorFields()
             }
         }
         scheduleProbe()
-    }
-
-    func profileSubtitle(_ profile: EditableAgentProfile) -> String {
-        let cmd = profile.command.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch AgentProtocolBridge.normalizedAdapter(profile.adapter) {
-        case "acp":
-            return cmd.isEmpty ? "ACP" : "ACP · \(cmd)"
-        case "codex":
-            return cmd.isEmpty ? "Codex" : "Codex · \(cmd)"
-        default:
-            return cmd
-        }
     }
 
     func setDefaultProfile(_ id: String) {
@@ -375,7 +381,7 @@ final class SettingsModel {
     }
 
     private func makeProfileID(base: String) -> String {
-        let existing = Set(agentProfiles.map(\.id))
+        let existing = Set(agentProfiles.map(\.id) + preservedLegacyProfiles.map(\.id))
         if !existing.contains(base) { return base }
         var suffix = 2
         while existing.contains("\(base)-\(suffix)") { suffix += 1 }
@@ -405,55 +411,38 @@ final class SettingsModel {
         cliMessageIsError = false
     }
 
-    /// 后台只读扫描内置预设；扫描完成前不阻塞表单。
+    /// 后台只读扫描本机官方协议 CLI（`discoverProtocolAgents`）；绝不启动外部进程，不阻塞表单。
     func refreshDetectedAgents() {
         guard let core = application.core else { return }
         agentScanTask?.cancel()
         agentScanning = true
+        let overridePath = loginPathOverride
         agentScanTask = Task { [weak self] in
-            let loginPath = await LoginShellEnvironment.resolvedPath()
+            let resolvedLoginPath: String?
+            if let overridePath {
+                resolvedLoginPath = overridePath
+            } else {
+                resolvedLoginPath = await LoginShellEnvironment.resolvedPath()
+            }
             guard !Task.isCancelled, let self else { return }
-            self.loginPath = loginPath
+            self.loginPath = resolvedLoginPath
             let agents = await Task.detached {
-                core.discoverAgents(loginPath: loginPath)
+                core.discoverProtocolAgents(loginPath: resolvedLoginPath)
             }.value
             guard !Task.isCancelled else { return }
             self.detectedAgents = agents.map { info in
-                DetectedAgent(id: info.id,
-                              displayName: info.displayName,
-                              binaryName: info.binaryName,
-                              executable: info.executable,
-                              suggestedArgs: info.suggestedArgs)
+                DetectedAgent(
+                    id: info.id,
+                    displayName: info.displayName,
+                    binaryName: info.binaryName,
+                    executable: info.executable,
+                    adapter: info.adapter,
+                    suggestedArgs: info.suggestedArgs
+                )
             }
             self.agentScanning = false
             self.agentScanComplete = true
-            // 登录 PATH 到达后重新解析裸命令名与扩展目录。
             self.scheduleProbe()
-        }
-    }
-
-    /// 只预填表单，不写盘；用户仍需点 Save。
-    func useAgent(_ agent: DetectedAgent) {
-        agentAdapter = ""
-        agentCommand = agent.executable
-        agentArgs = agent.suggestedArgs
-        envValidationError = nil
-        syncCurrentProfileFromFields()
-        scheduleProbe()
-    }
-
-    func isAgentSelected(_ agent: DetectedAgent) -> Bool {
-        agentCommand.trimmingCharacters(in: .whitespacesAndNewlines) == agent.executable
-    }
-
-    private func loadGuide(_ core: WorkspaceCore) async {
-        do {
-            let state = try await Task.detached { try core.agentGuideState() }.value
-            applyGuide(state)
-        } catch {
-            guideText = ""
-            guideMessage = L10n.macError(error)
-            guideMessageIsError = true
         }
     }
 
@@ -476,22 +465,40 @@ final class SettingsModel {
         bodyFont = info.bodyFont
         codeFont = info.codeFont
         terminalFont = info.terminalFont
-        agentProfiles = info.agentProfiles.map {
-            EditableAgentProfile(
-                id: $0.id,
-                name: $0.name,
-                command: $0.command,
-                args: $0.args,
-                adapter: $0.adapter,
-                homeMode: $0.homeMode,
-                env: $0.env,
-                envUnset: $0.envUnset,
-                proxyMode: $0.proxyMode,
-                proxyUrl: $0.proxyUrl,
-                proxyProfile: $0.proxyProfile
-            )
+        legacyAgentCommand = info.agentCommand
+        legacyAgentArgs = info.agentArgs
+
+        var protocolProfiles: [EditableAgentProfile] = []
+        var legacyProfiles: [StructuredAgentProfileInfo] = []
+        for profile in info.agentProfiles {
+            if let adapter = AgentProtocolBridge.normalizedAdapter(profile.adapter) {
+                protocolProfiles.append(EditableAgentProfile(
+                    id: profile.id,
+                    name: profile.name,
+                    command: profile.command,
+                    args: profile.args,
+                    adapter: adapter,
+                    homeMode: profile.homeMode ?? "native",
+                    env: profile.env,
+                    envUnset: profile.envUnset,
+                    proxyMode: profile.proxyMode,
+                    proxyUrl: profile.proxyUrl,
+                    proxyProfile: profile.proxyProfile
+                ))
+            } else {
+                legacyProfiles.append(profile)
+            }
         }
-        agentDefaultProfile = info.agentDefaultProfile
+        agentProfiles = protocolProfiles
+        preservedLegacyProfiles = legacyProfiles
+
+        if let preferredDefault = info.agentDefaultProfile,
+           protocolProfiles.contains(where: { $0.id == preferredDefault }) {
+            agentDefaultProfile = preferredDefault
+        } else {
+            agentDefaultProfile = protocolProfiles.first?.id
+        }
+
         if !agentProfiles.isEmpty {
             let preferredID = selectedProfileID.flatMap { id in
                 agentProfiles.contains(where: { $0.id == id }) ? id : nil
@@ -502,32 +509,20 @@ final class SettingsModel {
             }
         } else {
             selectedProfileID = nil
-            agentCommand = info.agentCommand ?? ""
-            agentArgs = info.agentArgs
-            clearStructuredEditorFields()
+            clearEditorFields()
         }
         diagnostics = info.diagnostics
-    }
-
-    private func applyGuide(_ info: AgentGuideInfo) {
-        guideText = info.text
-        guideOverridden = info.overridden
-        guidePath = info.path
-        guideDefaultText = info.defaultText
-        guideMessage = nil
-        guideMessageIsError = false
     }
 
     struct ValidationError: Error, Equatable {
         let message: String
     }
 
-    /// 保存前校验当前选中结构化档的环境变量与代理配置，并规范化全部配置档字段。
+    /// 保存前校验所有协议配置档的环境变量与代理配置，并保留 1.4.0 旧配置档无损写回。
     func validatedProfilesForSave() -> Result<[StructuredAgentProfileInfo], ValidationError> {
         var working = agentProfiles
         if let selectedID = selectedProfileID,
-           let index = working.firstIndex(where: { $0.id == selectedID }),
-           isStructuredMode {
+           let index = working.firstIndex(where: { $0.id == selectedID }) {
             switch AgentProtocolBridge.parseEnvOverrides(agentEnvText) {
             case let .success(parsedEnv):
                 working[index].env = parsedEnv
@@ -565,71 +560,57 @@ final class SettingsModel {
             }
         }
 
-        var output: [StructuredAgentProfileInfo] = []
-        output.reserveCapacity(working.count)
+        var output: [StructuredAgentProfileInfo] = preservedLegacyProfiles
+        output.reserveCapacity(preservedLegacyProfiles.count + working.count)
         for profile in working {
-            if let normalizedAdapter = AgentProtocolBridge.normalizedAdapter(profile.adapter) {
-                let modeKey = AgentProtocolBridge.proxyModeKey(for: profile.proxyMode)
-                let finalProxyMode: String?
-                let finalProxyURL: String?
-                let finalProxyProfile: String?
-                if modeKey == "force_proxy" {
-                    guard let validURL = AgentProtocolBridge.validateProxyURL(profile.proxyUrl ?? "") else {
-                        return .failure(ValidationError(message: L10n.string(
-                            "Enter a valid proxy URL when custom proxy is selected."
-                        )))
-                    }
-                    finalProxyMode = "force_proxy"
-                    finalProxyURL = validURL
-                    finalProxyProfile = profile.proxyProfile
-                } else if modeKey == "force_direct" {
-                    finalProxyMode = "force_direct"
-                    finalProxyURL = nil
-                    finalProxyProfile = nil
-                } else if profile.proxyMode != nil || profile.proxyProfile != nil {
-                    finalProxyMode = "follow"
-                    finalProxyURL = nil
-                    finalProxyProfile = profile.proxyProfile
-                } else {
-                    finalProxyMode = nil
-                    finalProxyURL = nil
-                    finalProxyProfile = nil
+            let normalizedAdapter = AgentProtocolBridge.normalizedAdapter(profile.adapter) ?? "acp"
+            let modeKey = AgentProtocolBridge.proxyModeKey(for: profile.proxyMode)
+            let finalProxyMode: String?
+            let finalProxyURL: String?
+            let finalProxyProfile: String?
+            if modeKey == "force_proxy" {
+                guard let validURL = AgentProtocolBridge.validateProxyURL(profile.proxyUrl ?? "") else {
+                    return .failure(ValidationError(message: L10n.string(
+                        "Enter a valid proxy URL when custom proxy is selected."
+                    )))
                 }
-                output.append(StructuredAgentProfileInfo(
-                    id: profile.id,
-                    name: profile.name,
-                    command: profile.command,
-                    args: profile.args,
-                    adapter: normalizedAdapter,
-                    homeMode: profile.homeMode ?? "native",
-                    env: profile.env,
-                    envUnset: profile.envUnset,
-                    proxyMode: finalProxyMode,
-                    proxyUrl: finalProxyURL,
-                    proxyProfile: finalProxyProfile
-                ))
+                finalProxyMode = "force_proxy"
+                finalProxyURL = validURL
+                finalProxyProfile = profile.proxyProfile
+            } else if modeKey == "force_direct" {
+                finalProxyMode = "force_direct"
+                finalProxyURL = nil
+                finalProxyProfile = nil
+            } else if profile.proxyMode != nil || profile.proxyProfile != nil {
+                finalProxyMode = "follow"
+                finalProxyURL = nil
+                finalProxyProfile = profile.proxyProfile
             } else {
-                output.append(StructuredAgentProfileInfo(
-                    id: profile.id,
-                    name: profile.name,
-                    command: profile.command,
-                    args: profile.args,
-                    adapter: nil,
-                    homeMode: nil,
-                    env: [:],
-                    envUnset: [],
-                    proxyMode: nil,
-                    proxyUrl: nil,
-                    proxyProfile: nil
-                ))
+                finalProxyMode = nil
+                finalProxyURL = nil
+                finalProxyProfile = nil
             }
+            output.append(StructuredAgentProfileInfo(
+                id: profile.id,
+                name: profile.name,
+                command: profile.command,
+                args: profile.args,
+                adapter: normalizedAdapter,
+                homeMode: profile.homeMode.isEmpty ? "native" : profile.homeMode,
+                env: profile.env,
+                envUnset: profile.envUnset,
+                proxyMode: finalProxyMode,
+                proxyUrl: finalProxyURL,
+                proxyProfile: finalProxyProfile
+            ))
         }
         return .success(output)
     }
 
-    /// 保存成功后立即更新应用级默认值与所有已打开窗口；不重建终端视图或进程。
-    func save(force: Bool = false) async {
-        guard let core = application.core, fontSizeIsValid else { return }
+    /// 保存成功后立即更新应用级默认值与所有已打开窗口；返回 `true` 仅当真正写盘成功。
+    @discardableResult
+    func save(force: Bool = false) async -> Bool {
+        guard let core = application.core, fontSizeIsValid else { return false }
         saving = true
         defer { saving = false }
         syncCurrentProfileFromFields()
@@ -642,7 +623,7 @@ final class SettingsModel {
             envValidationError = err.message
             statusMessage = err.message
             statusIsError = true
-            return
+            return false
         }
         let input = EditableConfigInputInfo(
             fontSize: fontSize,
@@ -650,10 +631,10 @@ final class SettingsModel {
             bodyFont: Self.normalizedFontInput(bodyFont),
             codeFont: Self.normalizedFontInput(codeFont),
             terminalFont: Self.normalizedFontInput(terminalFont),
-            agentCommand: agentCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : agentCommand,
-            agentArgs: agentArgs
+            agentCommand: legacyAgentCommand,
+            agentArgs: legacyAgentArgs
         )
-        let defaultProfileToSave = agentDefaultProfile
+        let defaultProfileToSave = effectiveDefaultProfileID
         do {
             let expected = force ? nil : digest
             let info = try await Task.detached {
@@ -676,6 +657,7 @@ final class SettingsModel {
             envValidationError = nil
             conflict = false
             scheduleProbe()
+            return true
         } catch {
             if Self.kind(of: error) == "config.externally_modified" {
                 conflict = true
@@ -685,71 +667,33 @@ final class SettingsModel {
                 statusMessage = AgentProtocolBridge.localizeError(error)
                 statusIsError = true
             }
-        }
-    }
-
-    func saveGuide() async {
-        guard let core = application.core else { return }
-        let content = guideText
-        do {
-            let state = try await Task.detached {
-                try core.saveAgentGuide(content: content)
-            }.value
-            applyGuide(state)
-            guideMessage = L10n.string("Guide saved")
-            guideMessageIsError = false
-        } catch {
-            guideMessage = L10n.macError(error)
-            guideMessageIsError = true
-        }
-    }
-
-    func resetGuide() async {
-        guard let core = application.core else { return }
-        do {
-            let state = try await Task.detached { try core.resetAgentGuide() }.value
-            applyGuide(state)
-            guideMessage = L10n.string("Built-in guide restored")
-            guideMessageIsError = false
-        } catch {
-            guideMessage = L10n.macError(error)
-            guideMessageIsError = true
+            return false
         }
     }
 
     func scheduleProbe() {
         probeTask?.cancel()
+        guard selectedProfileID != nil else {
+            probe = nil
+            return
+        }
         let command = agentCommand
         let args = agentArgs
-        let adapter = isStructuredMode ? agentAdapter : nil
-        let loginPath = loginPath
+        let adapter = AgentProtocolBridge.normalizedAdapter(agentAdapter) ?? "acp"
+        let currentLoginPath = loginPath ?? loginPathOverride
+        guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            probe = nil
+            return
+        }
         probeTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
+            try? await Task.sleep(for: .milliseconds(200))
             guard !Task.isCancelled, let self, let core = application.core else { return }
             let status = await Task.detached {
-                core.probeAgentProfile(command: command, args: args, adapter: adapter, loginPath: loginPath)
+                core.probeAgentProfile(command: command, args: args, adapter: adapter, loginPath: currentLoginPath)
             }.value
             guard !Task.isCancelled else { return }
             probe = status
         }
-    }
-
-    func addArgument() {
-        agentArgs.append("")
-        scheduleProbe()
-    }
-
-    func removeArgument(at index: Int) {
-        guard agentArgs.indices.contains(index) else { return }
-        agentArgs.remove(at: index)
-        scheduleProbe()
-    }
-
-    func moveArgument(at index: Int, by offset: Int) {
-        let target = index + offset
-        guard agentArgs.indices.contains(index), agentArgs.indices.contains(target) else { return }
-        agentArgs.swapAt(index, target)
-        scheduleProbe()
     }
 
     func chooseAgentCommand() {
@@ -761,6 +705,7 @@ final class SettingsModel {
         panel.message = L10n.string("Choose the executable used to start an Agent")
         if panel.runModal() == .OK, let url = panel.url {
             agentCommand = url.path
+            syncCurrentProfileFromFields()
             scheduleProbe()
         }
     }

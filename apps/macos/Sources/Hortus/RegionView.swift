@@ -200,8 +200,8 @@ struct TabStrip: View {
 
     private func symbol(_ tool: ToolID) -> String {
         if let staticTool = tool.staticTool { return staticTool.symbol }
-        if let id = tool.terminalID {
-            return workspace.terminals.tab(id)?.kind == .agent ? "sparkles" : "terminal"
+        if tool.terminalID != nil {
+            return "terminal"
         }
         return "questionmark"
     }
@@ -314,20 +314,6 @@ struct AddToolMenuItems: View {
         }
         Divider()
         Button(L10n.string("New Shell")) { workspace.addShell(to: groupID) }
-            .disabled(workspace.root == nil)
-        Button(L10n.string("New Agent")) { workspace.addAgent(to: groupID) }
-            .disabled(workspace.root == nil)
-        if workspace.agentProfiles.count > 1 {
-            Menu(L10n.string("New Agent Profile")) {
-                ForEach(workspace.agentProfiles, id: \.id) { profile in
-                    Button(profile.name) {
-                        workspace.addAgent(to: groupID, launchMode: .profile(id: profile.id, name: profile.name))
-                    }
-                }
-            }
-            .disabled(workspace.root == nil)
-        }
-        Button(L10n.string("Custom Agent Command…")) { workspace.presentCustomAgentSheet(for: groupID) }
             .disabled(workspace.root == nil)
     }
 }

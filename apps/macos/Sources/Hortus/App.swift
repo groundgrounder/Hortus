@@ -214,9 +214,6 @@ struct HortusCommandAvailability: Equatable {
     let canSendNotePathToTerminal: Bool
     let canSendSelectionToTerminal: Bool
     let canNewShell: Bool
-    let canNewAgent: Bool
-    let canNewAgentProfile: Bool
-    let canCustomAgentCommand: Bool
     let canToggleLeftSidebar: Bool
     let canToggleRightSidebar: Bool
     let canToggleBottomPanel: Bool
@@ -244,9 +241,6 @@ struct HortusCommandAvailability: Equatable {
             canSendNotePathToTerminal = false
             canSendSelectionToTerminal = false
             canNewShell = false
-            canNewAgent = false
-            canNewAgentProfile = false
-            canCustomAgentCommand = false
             canToggleLeftSidebar = false
             canToggleRightSidebar = standalone.canToggleOutline
             canToggleBottomPanel = false
@@ -271,9 +265,6 @@ struct HortusCommandAvailability: Equatable {
             canSendNotePathToTerminal = workspace.current != nil
             canSendSelectionToTerminal = workspace.current != nil
             canNewShell = workspace.root != nil
-            canNewAgent = workspace.root != nil
-            canNewAgentProfile = workspace.root != nil
-            canCustomAgentCommand = workspace.root != nil
             canToggleLeftSidebar = true
             canToggleRightSidebar = true
             canToggleBottomPanel = true
@@ -534,29 +525,6 @@ private struct HortusCommands: Commands {
             }
             .keyboardShortcut("t", modifiers: .command)
             .disabled(!availability.canNewShell)
-            Button(L10n.string("New Agent")) {
-                guard standalone == nil else { return }
-                workspace.addAgent(to: layout.defaultTerminalGroupID)
-            }
-            .keyboardShortcut("t", modifiers: [.command, .option])
-            .disabled(!availability.canNewAgent)
-            if application.agentProfiles.count > 1 {
-                Menu(L10n.string("New Agent Profile")) {
-                    ForEach(application.agentProfiles, id: \.id) { profile in
-                        Button(profile.name) {
-                            guard standalone == nil else { return }
-                            workspace.addAgent(to: layout.defaultTerminalGroupID,
-                                               launchMode: .profile(id: profile.id, name: profile.name))
-                        }
-                    }
-                }
-                .disabled(!availability.canNewAgentProfile)
-            }
-            Button(L10n.string("Custom Agent Command…")) {
-                guard standalone == nil else { return }
-                workspace.presentCustomAgentSheet(for: layout.defaultTerminalGroupID)
-            }
-            .disabled(!availability.canCustomAgentCommand)
             Divider()
             Button(L10n.string("Link Command Line Tool")) { workspace.installCLISymlinkFromMenu() }
             Button(L10n.string("Copy MCP Configuration")) { workspace.copyMCPConfigurationFromMenu() }
