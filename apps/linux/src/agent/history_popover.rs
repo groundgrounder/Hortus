@@ -309,6 +309,9 @@ mod tests {
             error: None,
             adapter: adapter.map(str::to_string),
             external_session_id: external.map(str::to_string),
+            profile_id: None,
+            title: None,
+            updated_at_ms: None,
         }
     }
 

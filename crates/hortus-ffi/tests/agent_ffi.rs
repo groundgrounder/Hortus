@@ -730,3 +730,148 @@ fn prepare_inline_markdown_is_in_memory_and_handles_vault_and_none() {
     assert_eq!(snapshot_tree(&vault), before_files);
     handle.close();
 }
+
+#[test]
+fn resumed_agent_exposes_replay_and_confirmed_controls_through_ffi() {
+    let model = json!({"id":"model","category":"model","currentValue":"one",
+        "options":[{"value":"one","name":"One"},{"value":"two","name":"Two"}]});
+    let effort = json!({"id":"thinking","category":"thought_level","currentValue":"low",
+        "options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]});
+    let mut two = model.clone();
+    two["currentValue"] = json!("two");
+    let mut high = effort.clone();
+    high["currentValue"] = json!("high");
+    let runtime = AgentRuntimeHandle::new_mock(json!({"rules":[
+        {"method":"initialize","reply":{"jsonrpc":"2.0","id":"$id","result":{
+            "protocolVersion":1,"agentCapabilities":{"loadSession":true}
+        }}},
+        {"method":"session/load","frames":[
+            {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"resume-example","update":{
+                "sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Hello"}
+            }}},
+            {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"resume-example","update":{
+                "sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hi"}
+            }}},
+            {"jsonrpc":"2.0","id":"$id","result":{"configOptions":[model,effort]}}
+        ]},
+        {"method":"session/set_config_option","contains":"\"configId\":\"model\"",
+            "reply":{"jsonrpc":"2.0","id":"$id","result":{"configOptions":[two,effort]}}},
+        {"method":"session/set_config_option","contains":"\"configId\":\"thinking\"",
+            "reply":{"jsonrpc":"2.0","id":"$id","result":{"configOptions":[two,high]}}}
+    ]}).to_string()).unwrap();
+    let session = runtime
+        .resume_session(
+            start_config(AgentAdapterKind::Acp, AgentPermissionMode::Interactive),
+            "resume-example".into(),
+        )
+        .unwrap();
+    assert_eq!(session.controls().current_model_id.as_deref(), Some("one"));
+    assert_eq!(session.controls().thought_levels[1].name, "High");
+    let entries = session.replayed_entries();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.kind.as_str(), entry.text.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("user_message", Some("Hello")),
+            ("agent_message", Some("Hi"))
+        ]
+    );
+    session.set_model("two".into()).unwrap();
+    session.set_thought_level("high".into()).unwrap();
+    let events = drain_until(&session, |events| {
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEventInfo::ControlsUpdated { .. }))
+            .count()
+            == 2
+    });
+    let updates: Vec<_> = events
+        .iter()
+        .filter_map(|event| {
+            if let AgentEventInfo::ControlsUpdated { controls } = event {
+                Some(controls)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0].current_model_id.as_deref(), Some("two"));
+    assert_eq!(updates[0].current_thought_level_id.as_deref(), Some("low"));
+    assert_eq!(*updates[1], session.controls());
+    assert_eq!(updates[1].current_thought_level_id.as_deref(), Some("high"));
+    session.close_session().unwrap();
+}
+
+#[test]
+fn workspace_ffi_discovers_protocols_and_reopens_the_same_transcript_and_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let string = |name: &str| root.path().join(name).to_string_lossy().into_owned();
+    let core =
+        WorkspaceCore::in_directories_with_data(string("config"), string("cache"), string("data"))
+            .unwrap();
+    let bin = root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    for name in ["agy", "omp", "codex"] {
+        let executable = bin.join(name);
+        fs::write(&executable, "").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let agents = core.discover_protocol_agents(Some(string("bin")));
+    assert_eq!(
+        agents
+            .iter()
+            .map(|agent| (agent.id.as_str(), agent.adapter.as_str()))
+            .collect::<Vec<_>>(),
+        [("agy", "acp"), ("omp", "acp"), ("codex", "codex"),]
+    );
+    assert_eq!(agents[1].suggested_args, ["--mode=acp"]);
+
+    let vault = root.path().join("vault");
+    fs::create_dir(&vault).unwrap();
+    fs::write(vault.join("note.md"), "# Example").unwrap();
+    let session = core.begin_agent_session(string("vault")).unwrap();
+    let id = session.id.clone();
+    let bound = core
+        .bind_agent_session_meta(
+            id.clone(),
+            "acp".into(),
+            "external-ref".into(),
+            Some("profile-ref".into()),
+            Some("Initial title".into()),
+        )
+        .unwrap();
+    assert_eq!(bound.base.id, id);
+    assert_eq!(bound.profile_id.as_deref(), Some("profile-ref"));
+    assert!(!bound.has_transcript);
+    assert_eq!(core.load_agent_transcript(id.clone()).unwrap(), None);
+    let json = r#"[{"kind":"user","text":"Example"}]"#;
+    core.save_agent_transcript(id.clone(), json.into()).unwrap();
+    core.update_agent_session_title(id.clone(), "Updated title".into())
+        .unwrap();
+    core.mark_agent_session(id.clone(), "exited".into(), Some(0))
+        .unwrap();
+    let resumed = core.resume_local_agent_session(id.clone()).unwrap();
+    assert_eq!(resumed.base.id, id);
+    assert_eq!(resumed.base.state, "running");
+    assert_eq!(resumed.base.snapshot_path, session.snapshot_path);
+    assert!(resumed.has_transcript);
+    assert_eq!(resumed.title.as_deref(), Some("Updated title"));
+    assert_eq!(
+        core.load_agent_transcript(id.clone()).unwrap().as_deref(),
+        Some(json)
+    );
+    let sessions = core
+        .list_agent_sessions_detail(Some(string("vault")))
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].base.id, id);
+    assert_eq!(
+        sessions[0].external_session_id.as_deref(),
+        Some("external-ref")
+    );
+    assert!(sessions[0].updated_at_ms.is_some());
+    assert_eq!(fs::read_dir(&vault).unwrap().count(), 1);
+}

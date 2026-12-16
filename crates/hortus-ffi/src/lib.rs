@@ -314,6 +314,16 @@ pub struct DiscoveredAgentInfo {
 }
 
 #[derive(Debug, uniffi::Record)]
+pub struct DiscoveredProtocolAgentInfo {
+    pub id: String,
+    pub display_name: String,
+    pub binary_name: String,
+    pub executable: String,
+    pub adapter: String,
+    pub suggested_args: Vec<String>,
+}
+
+#[derive(Debug, uniffi::Record)]
 pub struct AgentGuideInfo {
     pub text: String,
     pub overridden: bool,
@@ -344,6 +354,17 @@ pub struct StructuredAgentSessionInfo {
     pub base: AgentSessionInfo,
     pub adapter: Option<String>,
     pub external_session_id: Option<String>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct AgentSessionDetailInfo {
+    pub base: AgentSessionInfo,
+    pub adapter: Option<String>,
+    pub external_session_id: Option<String>,
+    pub profile_id: Option<String>,
+    pub title: Option<String>,
+    pub updated_at_ms: Option<i64>,
+    pub has_transcript: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -652,6 +673,13 @@ pub struct WorkspaceCore {
     store: Mutex<Store>,
 }
 
+impl WorkspaceCore {
+    fn agent_history(&self) -> history::HistoryStore {
+        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        history::HistoryStore::new(store.data_root())
+    }
+}
+
 fn session_info(
     data: &std::path::Path,
     record: &history::SessionRecord,
@@ -687,6 +715,21 @@ fn structured_session_info(
         base: session_info(data, record)?,
         adapter: record.adapter.clone(),
         external_session_id: record.external_session_id.clone(),
+    })
+}
+
+fn agent_session_detail_info(
+    history: &history::HistoryStore,
+    record: history::SessionRecord,
+) -> Result<AgentSessionDetailInfo, CoreError> {
+    Ok(AgentSessionDetailInfo {
+        base: session_info(history.data_root(), &record)?,
+        has_transcript: history.has_transcript(&record.id),
+        adapter: record.adapter,
+        external_session_id: record.external_session_id,
+        profile_id: record.profile_id,
+        title: record.title,
+        updated_at_ms: record.updated_at_ms,
     })
 }
 
@@ -1237,6 +1280,28 @@ impl WorkspaceCore {
             .collect()
     }
 
+    pub fn discover_protocol_agents(
+        &self,
+        login_path: Option<String>,
+    ) -> Vec<DiscoveredProtocolAgentInfo> {
+        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
+        let agents = match login_path.as_deref() {
+            Some(path) => store.discover_protocol_agents_in(Some(std::ffi::OsStr::new(path))),
+            None => store.discover_protocol_agents(),
+        };
+        agents
+            .into_iter()
+            .map(|agent| DiscoveredProtocolAgentInfo {
+                id: agent.id,
+                display_name: agent.display_name,
+                binary_name: agent.binary_name,
+                executable: agent.executable,
+                adapter: agent.adapter,
+                suggested_args: agent.suggested_args,
+            })
+            .collect()
+    }
+
     /// 子进程 PATH：发现、探测与启动共用同一份组合路径。
     pub fn effective_agent_path(&self, login_path: Option<String>) -> String {
         self.store
@@ -1680,6 +1745,64 @@ impl WorkspaceCore {
         records
             .iter()
             .map(|record| structured_session_info(&data, record))
+            .collect()
+    }
+
+    pub fn bind_agent_session_meta(
+        &self,
+        id: String,
+        adapter: String,
+        external_session_id: String,
+        profile_id: Option<String>,
+        title: Option<String>,
+    ) -> Result<AgentSessionDetailInfo, CoreError> {
+        let history = self.agent_history();
+        let record = history.bind_external_session_meta(
+            &id,
+            &adapter,
+            &external_session_id,
+            profile_id.as_deref(),
+            title.as_deref(),
+        )?;
+        agent_session_detail_info(&history, record)
+    }
+
+    pub fn resume_local_agent_session(
+        &self,
+        id: String,
+    ) -> Result<AgentSessionDetailInfo, CoreError> {
+        let history = self.agent_history();
+        agent_session_detail_info(&history, history.resume_session(&id)?)
+    }
+
+    pub fn update_agent_session_title(
+        &self,
+        id: String,
+        title: String,
+    ) -> Result<AgentSessionDetailInfo, CoreError> {
+        let history = self.agent_history();
+        agent_session_detail_info(&history, history.update_session_title(&id, &title)?)
+    }
+
+    pub fn save_agent_transcript(&self, id: String, json: String) -> Result<(), CoreError> {
+        Ok(self.agent_history().save_transcript(&id, &json)?)
+    }
+
+    pub fn load_agent_transcript(&self, id: String) -> Result<Option<String>, CoreError> {
+        Ok(self.agent_history().load_transcript(&id)?)
+    }
+
+    pub fn list_agent_sessions_detail(
+        &self,
+        vault: Option<String>,
+    ) -> Result<Vec<AgentSessionDetailInfo>, CoreError> {
+        let history = self.agent_history();
+        let canonical = vault.map(std::fs::canonicalize).transpose()?;
+        let vault = canonical.as_deref().map(std::path::Path::to_string_lossy);
+        history
+            .list_recoverable(vault.as_deref())?
+            .into_iter()
+            .map(|record| agent_session_detail_info(&history, record))
             .collect()
     }
 

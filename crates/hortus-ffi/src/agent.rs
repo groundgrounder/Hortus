@@ -5,9 +5,9 @@ use crate::CoreError;
 use hortus_agent::{
     Adapter, AgentEvent, AgentRuntime, ApprovalDecision, ApprovalDisposition, ApprovalId,
     ApprovalOptionKind, Capabilities, EngineSessionId, ErrorCode, ExitOutcome, HomeMode, ItemId,
-    McpServer, PermissionMode, ProxyEndpoint, ProxyPolicy, RuntimeError, RuntimeResult,
-    SessionConfig, SessionHandle, Timeouts, Transport, TransportEvent, TurnId, TurnInput,
-    TurnStatus, TurnUsage, UsageScope,
+    McpServer, PermissionMode, ProxyEndpoint, ProxyPolicy, ReplayedEntry, ReplayedEntryKind,
+    RuntimeError, RuntimeResult, SessionConfig, SessionControls, SessionHandle, ThoughtLevelOption,
+    Timeouts, Transport, TransportEvent, TurnId, TurnInput, TurnStatus, TurnUsage, UsageScope,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -112,6 +112,43 @@ pub struct AgentUsageInfo {
     pub scope: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AgentThoughtLevelOptionInfo {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AgentModelOptionInfo {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub thought_levels: Vec<AgentThoughtLevelOptionInfo>,
+    pub default_thought_level_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AgentSessionControlsInfo {
+    pub models: Vec<AgentModelOptionInfo>,
+    pub thought_levels: Vec<AgentThoughtLevelOptionInfo>,
+    pub current_model_id: Option<String>,
+    pub current_thought_level_id: Option<String>,
+    pub model_config_id: Option<String>,
+    pub thought_level_config_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AgentReplayedEntryInfo {
+    pub kind: String,
+    pub id: String,
+    pub text: Option<String>,
+    pub tool_kind: Option<String>,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub content: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, uniffi::Enum)]
 pub enum AgentEventInfo {
     Ready {
@@ -174,6 +211,66 @@ pub enum AgentEventInfo {
         requested: bool,
         group_reaped: bool,
     },
+    ControlsUpdated {
+        controls: AgentSessionControlsInfo,
+    },
+}
+
+impl From<ThoughtLevelOption> for AgentThoughtLevelOptionInfo {
+    fn from(option: ThoughtLevelOption) -> Self {
+        Self {
+            id: option.id,
+            name: option.name,
+            description: option.description,
+        }
+    }
+}
+
+impl From<SessionControls> for AgentSessionControlsInfo {
+    fn from(controls: SessionControls) -> Self {
+        Self {
+            models: controls
+                .models
+                .into_iter()
+                .map(|model| AgentModelOptionInfo {
+                    id: model.id,
+                    name: model.name,
+                    description: model.description,
+                    thought_levels: model.thought_levels.into_iter().map(Into::into).collect(),
+                    default_thought_level_id: model.default_thought_level_id,
+                })
+                .collect(),
+            thought_levels: controls
+                .thought_levels
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            current_model_id: controls.current_model_id,
+            current_thought_level_id: controls.current_thought_level_id,
+            model_config_id: controls.model_config_id,
+            thought_level_config_id: controls.thought_level_config_id,
+        }
+    }
+}
+
+impl From<ReplayedEntry> for AgentReplayedEntryInfo {
+    fn from(entry: ReplayedEntry) -> Self {
+        Self {
+            kind: match entry.kind {
+                ReplayedEntryKind::UserMessage => "user_message",
+                ReplayedEntryKind::AgentMessage => "agent_message",
+                ReplayedEntryKind::AgentThought => "agent_thought",
+                ReplayedEntryKind::Tool => "tool",
+            }
+            .into(),
+            id: entry.id,
+            text: entry.text,
+            tool_kind: entry.tool_kind,
+            title: entry.title,
+            status: entry.status,
+            content: entry.content,
+        }
+    }
 }
 
 fn runtime_error_key(error: &RuntimeError) -> &'static str {
@@ -295,6 +392,9 @@ fn convert_event(event: AgentEvent) -> AgentEventInfo {
             session_model: identity.model.session_confirmed.map(|m| m.0),
             turn_model: identity.model.turn_confirmed.map(|m| m.0),
             capabilities: convert_capabilities(capabilities),
+        },
+        AgentEvent::ControlsUpdated(controls) => AgentEventInfo::ControlsUpdated {
+            controls: controls.into(),
         },
         AgentEvent::TurnStarted { turn } => AgentEventInfo::TurnStarted { turn_id: turn.0 },
         AgentEvent::TextDelta { turn, item, text } => AgentEventInfo::TextDelta {
@@ -516,6 +616,42 @@ impl AgentSessionHandle {
 
 #[uniffi::export]
 impl AgentSessionHandle {
+    pub fn controls(&self) -> AgentSessionControlsInfo {
+        self.session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .controls()
+            .into()
+    }
+
+    pub fn set_model(&self, model_id: String) -> Result<(), CoreError> {
+        let _waiter = CommandWaiter::enter(&self.command_waiters);
+        let guard = self
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.set_model(model_id).map_err(map_runtime_error)
+    }
+
+    pub fn set_thought_level(&self, level_id: String) -> Result<(), CoreError> {
+        let _waiter = CommandWaiter::enter(&self.command_waiters);
+        let guard = self
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.set_thought_level(level_id).map_err(map_runtime_error)
+    }
+
+    pub fn replayed_entries(&self) -> Vec<AgentReplayedEntryInfo> {
+        self.session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replayed_entries()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
     pub fn submit_turn(&self, text: String) -> Result<u64, CoreError> {
         let _waiter = CommandWaiter::enter(&self.command_waiters);
         let guard = self

@@ -1095,6 +1095,7 @@ final class AgentPanelModel {
         generation: UInt64
     ) {
         switch event {
+        case .controlsUpdated: break
         case let .ready(adapter, externalSessionId, sessionModel, turnModel, capabilities):
             self.sessionModel = sessionModel
             self.turnModel = turnModel

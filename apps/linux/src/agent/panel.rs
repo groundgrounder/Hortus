@@ -1868,6 +1868,7 @@ impl AgentPanel {
                 self.scroll_to_bottom_if_sticky();
                 self.emit_turn_settled();
             }
+            AgentEvent::ControlsUpdated(_) => {}
             AgentEvent::Error(err) => {
                 self.show_error_banner(&localize_runtime_error(&err));
             }

@@ -98,8 +98,11 @@ fn make_mock(handshake: MockHandshake) -> (MockTransport, MockPeer) {
 impl Transport for MockTransport {
     fn send(&mut self, line: Vec<u8>) -> RuntimeResult<()> {
         let frame: Value = serde_json::from_slice(&line).expect("valid json frame");
-        let _ = self.outbound.send(frame.clone());
         let method = frame["method"].as_str().unwrap_or_default();
+        if matches!(self.handshake, MockHandshake::Codex { .. }) && method == "model/list" {
+            return Ok(());
+        }
+        let _ = self.outbound.send(frame.clone());
         let reply = match (&self.handshake, method) {
             (MockHandshake::Acp { .. }, "initialize") => Some(json!({
                 "result": {
@@ -1267,6 +1270,9 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_with_new_snapshot() {
                     error: None,
                     adapter: Some("codex".into()),
                     external_session_id: Some("codex-thread-a7".into()),
+                    profile_id: None,
+                    title: None,
+                    updated_at_ms: None,
                 };
                 win.inner.agent_panel.resume_session(codex_rec);
                 codex_peer.call_while_pumping("initialize");
