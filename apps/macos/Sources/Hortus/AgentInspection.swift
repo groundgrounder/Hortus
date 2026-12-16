@@ -398,6 +398,7 @@ enum AgentInspection {
         layout.visible[.bottom] = false
         layout.visible[.right] = true
         layout.size[.right] = 380
+        workspace.agentPanel.autoPreConnectEnabled = false
         workspace.showAgentPanel(selectingProfileID: "demo-codex")
 
         if let demoNote = argument("agent-demo-note", in: arguments) {
@@ -484,9 +485,10 @@ enum AgentInspection {
                     name: "gpt-5.3-codex",
                     description: nil,
                     thoughtLevels: [
-                        AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
-                        AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
-                        AgentThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "low", name: "low", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "medium", name: "medium", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "high", name: "high", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "xhigh", name: "xhigh", description: nil),
                     ],
                     defaultThoughtLevelId: "high"
                 ),
@@ -495,16 +497,17 @@ enum AgentInspection {
                     name: "gpt-5-mini",
                     description: nil,
                     thoughtLevels: [
-                        AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
-                        AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "low", name: "low", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "medium", name: "medium", description: nil),
                     ],
                     defaultThoughtLevelId: "medium"
                 ),
             ],
             thoughtLevels: [
-                AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
-                AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
-                AgentThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+                AgentThoughtLevelOptionInfo(id: "low", name: "low", description: nil),
+                AgentThoughtLevelOptionInfo(id: "medium", name: "medium", description: nil),
+                AgentThoughtLevelOptionInfo(id: "high", name: "high", description: nil),
+                AgentThoughtLevelOptionInfo(id: "xhigh", name: "xhigh", description: nil),
             ],
             currentModelId: "gpt-5.3-codex",
             currentThoughtLevelId: "high",
@@ -758,9 +761,21 @@ enum AgentInspection {
         settingsWindow.displayIfNeeded()
         let shot4 = URL(fileURLWithPath: outputDir).appendingPathComponent("04-settings-agent-light.png").path
         try await AppDelegate.snapshot(to: shot4, window: settingsWindow)
+
+        // 4b. 深色模式：方案 A Settings -> Agent（重点验证全宽顶栏与左栏圆角卡片零穿透）
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        settingsWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        try await Task.sleep(for: .milliseconds(450))
+        settingsWindow.layoutIfNeeded()
+        settingsWindow.displayIfNeeded()
+        let shot4b = URL(fileURLWithPath: outputDir).appendingPathComponent("04b-settings-agent-dark.png").path
+        try await AppDelegate.snapshot(to: shot4b, window: settingsWindow)
         settingsWindow.close()
 
         // 5. 浅色模式：空欢迎页（注入 12 条公开合成路径，验证严格仅显示前 6 条且左上角无蓝色焦点框）
+        NSApp.appearance = NSAppearance(named: .aqua)
+        try await Task.sleep(for: .milliseconds(250))
         await workspace.releaseDocuments()
         layout.visible[.left] = false
         layout.visible[.right] = false
@@ -786,7 +801,7 @@ enum AgentInspection {
 
         return [
             "mode": "panel-demo-snapshots",
-            "shots": [shot1, shot2, shot3, shot4, shot5],
+            "shots": [shot1, shot2, shot3, shot4, shot4b, shot5],
             "welcome_recent_total": workspace.recent.count,
             "welcome_recent_displayed": WelcomeRecentFoldersPolicy.displayed(workspace.recent).count,
             "light_markdown_views": lightViews.count,
