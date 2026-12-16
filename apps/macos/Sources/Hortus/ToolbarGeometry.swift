@@ -3,8 +3,8 @@ import SwiftUI
 
 @Observable @MainActor
 final class ToolbarGeometry {
-    nonisolated static let trailingItemIdentifiers: Set<String> = ["source-mode", "right-add", "bottom-panel", "right-panel"]
-    nonisolated static let leadingAnchorIdentifiers: Set<String> = ["left-panel", "left-add"]
+    nonisolated static let trailingItemIdentifiers: Set<String> = ["source-mode", "right-tools", "right-add", "bottom-panel", "right-panel"]
+    nonisolated static let leadingAnchorIdentifiers: Set<String> = ["left-panel", "left-tools", "left-add"]
     nonisolated static let resizableItemIdentifiers: [String] = ["editor-alignment", "editor-tabs"]
     /// AppKit `NSToolbarItemViewer` 的最小容器宽度（macOS 27 实测 36 pt）；
     /// 让 `editor-alignment` 始终不低于该非零宽度，既消除零宽约束告警，也让极窄左侧栏下的右边界精确对齐。
@@ -12,10 +12,10 @@ final class ToolbarGeometry {
     /// AppKit `NSToolbarItemViewer` 在不同 macOS 版本上可能包裹对称水平系统内边距
     /// （macOS 27 实测 0 pt，macOS 26 实测左右各 4 pt / 合计 8 pt）。
     nonisolated static let maxContainerHorizontalPadding: CGFloat = 16
-    /// 首次实测提交前的保守安全起点，避免冷启动时双侧栏收起导致标签条占满整窗而触发工具栏溢出折叠。
-    static let defaultAlignedOrigin: CGFloat = 216
+    /// 首次实测提交前的保守安全起点，避免冷启动时双侧栏收起或左右工具切换胶囊尚未完成测量导致工具栏溢出折叠。
+    static let defaultAlignedOrigin: CGFloat = 296
     static let defaultCompactOrigin: CGFloat = 152
-    static let defaultTrailingClearance: CGFloat = 128
+    static let defaultTrailingClearance: CGFloat = 264
     var alignedOrigin: CGFloat = defaultAlignedOrigin
     var compactOrigin: CGFloat = defaultCompactOrigin
     var trailingClearance: CGFloat = defaultTrailingClearance
@@ -275,13 +275,15 @@ struct ToolbarProbe: NSViewRepresentable {
     var expectedTabsWidth: CGFloat = 0
     var expectedAlignmentWidth: CGFloat = 0
     var trigger: Int = 0
+    var showToolbarLabels: Bool? = nil
 
     func makeNSView(context: Context) -> Probe {
         Probe(
             geometry: geometry,
             leftShown: leftShown,
             expectedTabsWidth: expectedTabsWidth,
-            expectedAlignmentWidth: expectedAlignmentWidth
+            expectedAlignmentWidth: expectedAlignmentWidth,
+            showToolbarLabels: showToolbarLabels
         )
     }
 
@@ -290,7 +292,8 @@ struct ToolbarProbe: NSViewRepresentable {
             leftShown: leftShown,
             expectedTabsWidth: expectedTabsWidth,
             expectedAlignmentWidth: expectedAlignmentWidth,
-            trigger: trigger
+            trigger: trigger,
+            showToolbarLabels: showToolbarLabels
         )
     }
 
@@ -301,6 +304,7 @@ struct ToolbarProbe: NSViewRepresentable {
         private var leftShown: Bool
         private var expectedTabsWidth: CGFloat
         private var expectedAlignmentWidth: CGFloat
+        private var showToolbarLabels: Bool?
         private var lastTrigger: Int?
         private var pending = false
         private var remainingRetries = 0
@@ -316,12 +320,14 @@ struct ToolbarProbe: NSViewRepresentable {
             geometry: ToolbarGeometry,
             leftShown: Bool = true,
             expectedTabsWidth: CGFloat = 0,
-            expectedAlignmentWidth: CGFloat = 0
+            expectedAlignmentWidth: CGFloat = 0,
+            showToolbarLabels: Bool? = nil
         ) {
             self.geometry = geometry
             self.leftShown = leftShown
             self.expectedTabsWidth = expectedTabsWidth
             self.expectedAlignmentWidth = expectedAlignmentWidth
+            self.showToolbarLabels = showToolbarLabels
             super.init(frame: .zero)
             identifier = NSUserInterfaceItemIdentifier("editor-tabs-probe")
         }
@@ -358,15 +364,18 @@ struct ToolbarProbe: NSViewRepresentable {
             leftShown: Bool,
             expectedTabsWidth: CGFloat,
             expectedAlignmentWidth: CGFloat,
-            trigger: Int
+            trigger: Int,
+            showToolbarLabels: Bool? = nil
         ) {
             let changed = self.leftShown != leftShown
                 || abs(self.expectedTabsWidth - expectedTabsWidth) > 0.25
                 || abs(self.expectedAlignmentWidth - expectedAlignmentWidth) > 0.25
+                || self.showToolbarLabels != showToolbarLabels
                 || lastTrigger != trigger
             self.leftShown = leftShown
             self.expectedTabsWidth = expectedTabsWidth
             self.expectedAlignmentWidth = expectedAlignmentWidth
+            self.showToolbarLabels = showToolbarLabels
             self.lastTrigger = trigger
             scheduleMeasurement(resetRetries: changed)
         }
@@ -432,8 +441,15 @@ struct ToolbarProbe: NSViewRepresentable {
 
         private func measureAndSynchronize() {
             guard let activeWindow = window ?? lastKnownWindow,
-                  let toolbar = activeWindow.toolbar,
-                  let tabsItem = toolbar.items.first(where: { $0.itemIdentifier.rawValue == "editor-tabs" }),
+                  let toolbar = activeWindow.toolbar else { return }
+            if let showToolbarLabels {
+                let desired: NSToolbar.DisplayMode = showToolbarLabels ? .iconAndLabel : .iconOnly
+                if toolbar.displayMode != desired {
+                    toolbar.displayMode = desired
+                }
+                ApplicationWorkspace.syncToolbarItemLabels(in: toolbar)
+            }
+            guard let tabsItem = toolbar.items.first(where: { $0.itemIdentifier.rawValue == "editor-tabs" }),
                   let tabsItemView = tabsItem.view else { return }
 
             var expectedWidths: [String: CGFloat] = [:]

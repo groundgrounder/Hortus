@@ -1,9 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// 窗口骨架：macOS 27 贴边贯通侧栏 + 底部面板与紧凑单行 Safari 风格顶栏。
-/// 左右侧栏贯穿窗口全高（延伸至顶栏后方，内部内容按顶部安全区让出顶栏），底部面板位于两侧栏之间贴合底边。
+/// 窗口骨架：macOS 27 贴边贯通侧栏 + 底部面板与单层 32 pt 悬浮液态玻璃顶栏。
+/// 左右侧栏贯穿窗口全高（延伸至顶栏后方，内部内容按顶部安全区让出顶栏并支持柔边滚入顶栏背后），
+/// 底部面板位于两侧栏之间贴合底边。
 struct ShellView: View {
+    @Environment(ApplicationWorkspace.self) private var application
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
     @Environment(\.colorScheme) private var colorScheme
@@ -26,6 +28,9 @@ struct ShellView: View {
         .windowToolbarFullScreenVisibility(.onHover)
         .navigationTitle(workspace.title)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolbarWidth = $0 }
+        .onChange(of: toolbarLayoutTrigger) { _, _ in
+            application.syncAllWindowToolbars()
+        }
     }
 
     nonisolated static func computeEditorInsets(
@@ -89,10 +94,6 @@ struct ShellView: View {
                     .zIndex(2)
             }
             VStack(alignment: .leading, spacing: 0) {
-                Rectangle()
-                    .fill(ChromePalette.topbarSeparator(dark: dark, increasedContrast: increased))
-                    .frame(height: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased))
-                    .allowsHitTesting(false)
                 Spacer(minLength: 0)
                 if layout.isShown(.bottom) {
                     RegionView(region: .bottom)
@@ -165,10 +166,13 @@ struct ShellView: View {
         hasher.combine(layout.isShown(.right))
         hasher.combine(Int((layout.size[.left] ?? 0).rounded()))
         hasher.combine(Int((layout.size[.right] ?? 0).rounded()))
+        hasher.combine(primaryGroup(in: .left)?.tabs.count ?? 0)
+        hasher.combine(primaryGroup(in: .right)?.tabs.count ?? 0)
         hasher.combine(Int(toolbarWidth.rounded()))
         hasher.combine(Int(span.availableWidth.rounded()))
         hasher.combine(Int(span.alignmentWidth.rounded()))
         hasher.combine(showsSourceModeButton)
+        hasher.combine(application.showToolbarLabels)
         return hasher.finalize()
     }
 
@@ -191,11 +195,15 @@ struct ShellView: View {
 
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
         ToolbarItem(id: "left-panel", placement: .navigation) {
-            toggle(.left, symbol: "sidebar.left", help: "Left Sidebar ⌃⌘S")
+            toggle(.left, label: L10n.string("Sidebar"), symbol: "sidebar.left", help: "Left Sidebar ⌃⌘S")
         }
         if layout.isShown(.left), let leftGroup = primaryGroup(in: .left) {
-            ToolbarSpacer(.fixed, placement: .navigation)
-            ToolbarItem(id: "left-add", placement: .navigation) {
+            ToolbarSpacer(.fixed)
+            ToolbarItem(id: "left-tools") {
+                ToolbarToolSwitcher(region: .left, group: leftGroup)
+            }
+            ToolbarSpacer(.fixed)
+            ToolbarItem(id: "left-add") {
                 ToolbarAddToolMenu(group: leftGroup)
             }
         }
@@ -204,14 +212,14 @@ struct ShellView: View {
             let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(alignmentWidth: span.alignmentWidth)
             let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(for: span, leftShown: layout.isShown(.left))
             if layout.isShown(.left) {
-                ToolbarItem(id: "editor-alignment", placement: .navigation) {
+                ToolbarItem(id: "editor-alignment") {
                     Color.clear.frame(width: alignmentSpacerWidth, height: 1)
                 }
                 .sharedBackgroundVisibility(.hidden)
             } else {
-                ToolbarSpacer(.fixed, placement: .navigation)
+                ToolbarSpacer(.fixed)
             }
-            ToolbarItem(id: "editor-tabs", placement: .navigation) {
+            ToolbarItem(id: "editor-tabs") {
                 EditorTabs(maximumWidth: effectiveTabsWidth)
                     .background(
                         ToolbarProbe(
@@ -219,7 +227,8 @@ struct ShellView: View {
                             leftShown: layout.isShown(.left),
                             expectedTabsWidth: effectiveTabsWidth,
                             expectedAlignmentWidth: layout.isShown(.left) ? alignmentSpacerWidth : 0,
-                            trigger: toolbarLayoutTrigger
+                            trigger: toolbarLayoutTrigger,
+                            showToolbarLabels: application.showToolbarLabels
                         )
                     )
             }
@@ -236,36 +245,42 @@ struct ShellView: View {
                         if next != document.sourceMode { workspace.toggleSourceMode() }
                     }
                 )) {
-                    Label(L10n.string("Source Mode"), systemImage: "chevron.left.forwardslash.chevron.right")
+                    Label(L10n.string("Source"), systemImage: "chevron.left.forwardslash.chevron.right")
                 }
                 .toggleStyle(.button)
                 .tint(document.sourceMode ? .accentColor : nil)
                 .help(L10n.string("Source Mode ⌘/"))
+                .accessibilityLabel(L10n.string("Source Mode"))
                 .accessibilityIdentifier("source-mode-toggle")
             }
             ToolbarSpacer(.fixed, placement: .primaryAction)
         }
         if layout.isShown(.right), let rightGroup = primaryGroup(in: .right) {
+            ToolbarItem(id: "right-tools", placement: .primaryAction) {
+                ToolbarToolSwitcher(region: .right, group: rightGroup)
+            }
+            ToolbarSpacer(.fixed, placement: .primaryAction)
             ToolbarItem(id: "right-add", placement: .primaryAction) {
                 ToolbarAddToolMenu(group: rightGroup)
             }
             ToolbarSpacer(.fixed, placement: .primaryAction)
         }
         ToolbarItem(id: "bottom-panel", placement: .primaryAction) {
-            toggle(.bottom, symbol: "rectangle.bottomthird.inset.filled", help: "Bottom Panel ⌘J")
+            toggle(.bottom, label: L10n.string("Bottom"), symbol: "rectangle.bottomthird.inset.filled", help: "Bottom Panel ⌘J")
         }
         ToolbarItem(id: "right-panel", placement: .primaryAction) {
-            toggle(.right, symbol: "sidebar.right", help: "Right Sidebar ⌥⌘I")
+            toggle(.right, label: L10n.string("Right"), symbol: "sidebar.right", help: "Right Sidebar ⌥⌘I")
         }
     }
 
-    private func toggle(_ region: Region, symbol: String, help: String) -> some View {
+    private func toggle(_ region: Region, label: String, symbol: String, help: String) -> some View {
         Button {
             withAnimation(.snappy) { workspace.toggleRegion(region) }
         } label: {
-            Label(region.title, systemImage: symbol)
+            Label(label, systemImage: symbol)
         }
         .help(L10n.string(help))
+        .accessibilityLabel(region.title)
         // 也是放置目标：把标签拖到按钮上，就移到这个区域
         .dropDestination(for: String.self) { items, _ in
             guard let raw = items.first, let tool = ToolID(dragPayload: raw), layout.locateTool(tool) != nil else { return }
@@ -320,7 +335,7 @@ struct EdgeSidebarBackdrop: View {
         .overlay(alignment: region == .left ? .trailing : .leading) {
             Rectangle()
                 .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: increasedContrast))
-                .frame(width: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast))
+                .frame(width: ChromeMetrics.paneSeamWidth(dark: dark, increasedContrast: increasedContrast))
         }
     }
 }

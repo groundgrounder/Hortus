@@ -5,6 +5,10 @@ import HortusCore
 /// 原生大纲控件提供方向键、展开折叠、选择和 VoiceOver 树语义。
 struct FileTree: NSViewRepresentable {
     @Environment(Workspace.self) private var workspace
+    /// 为顶部轻量库名与新建按钮行预留的额外安全区顶边距；保持 `automaticallyAdjustsContentInsets = true` 以便原生滚动穿透顶栏。
+    var topInset: CGFloat = 0
+    /// 文件树相对初始静止位置的向下滚动偏移（>= 0），用于让轻量库名行随列表同步平滑滚入顶栏背后并淡出。
+    var onScrollOffsetChange: ((CGFloat) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(workspace: workspace) }
 
@@ -14,9 +18,9 @@ struct FileTree: NSViewRepresentable {
         outline.addTableColumn(column)
         outline.outlineTableColumn = column
         outline.headerView = nil
-        outline.rowHeight = 26
+        outline.rowHeight = 27
         outline.intercellSpacing = NSSize(width: 0, height: 2)
-        outline.indentationPerLevel = 15
+        outline.indentationPerLevel = 14
         outline.style = .plain
         outline.selectionHighlightStyle = .regular
         outline.backgroundColor = .clear
@@ -26,16 +30,26 @@ struct FileTree: NSViewRepresentable {
         outline.dataSource = context.coordinator
         outline.setAccessibilityLabel(L10n.string("File tree"))
         outline.didDraw = { [weak workspace] in workspace?.treeDidDraw() }
-        let scroll = NSScrollView()
+        let scroll = FileTreeScrollView()
         scroll.documentView = outline
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.contentInsets = NSEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
+        scroll.automaticallyAdjustsContentInsets = true
+        scroll.additionalSafeAreaInsets = NSEdgeInsets(top: topInset, left: 6, bottom: 8, right: 6)
+        scroll.onScrollOffsetChange = onScrollOffsetChange
+        scroll.installScrollObserver()
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
+        if let treeScroll = scroll as? FileTreeScrollView {
+            treeScroll.onScrollOffsetChange = onScrollOffsetChange
+        }
+        let desired = NSEdgeInsets(top: topInset, left: 6, bottom: 8, right: 6)
+        if abs(scroll.additionalSafeAreaInsets.top - desired.top) > 0.25 {
+            scroll.additionalSafeAreaInsets = desired
+        }
         guard let outline = scroll.documentView as? DrawingOutlineView else { return }
         context.coordinator.update(outline, version: workspace.treeVersion, selected: workspace.folderSelection ?? workspace.selected, root: workspace.root)
     }
@@ -136,19 +150,20 @@ struct FileTree: NSViewRepresentable {
                 cell.identifier = id
                 let text = NSTextField(labelWithString: "")
                 text.font = .systemFont(ofSize: 13)
-                text.lineBreakMode = .byTruncatingMiddle
+                text.lineBreakMode = .byTruncatingTail
+                text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                 text.translatesAutoresizingMaskIntoConstraints = false
                 let image = NSImageView()
                 image.translatesAutoresizingMaskIntoConstraints = false
-                image.contentTintColor = .secondaryLabelColor
+                image.contentTintColor = .controlAccentColor
                 cell.addSubview(image); cell.addSubview(text)
                 cell.textField = text; cell.imageView = image
                 NSLayoutConstraint.activate([
                     image.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
                     image.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
                     image.widthAnchor.constraint(equalToConstant: 15), image.heightAnchor.constraint(equalToConstant: 15),
-                    text.leadingAnchor.constraint(equalTo: image.trailingAnchor, constant: 6),
-                    text.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8),
+                    text.leadingAnchor.constraint(equalTo: image.trailingAnchor, constant: 7),
+                    text.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -12),
                     text.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
                 ])
             }
@@ -156,9 +171,9 @@ struct FileTree: NSViewRepresentable {
             let isRowSelected = row >= 0 && outlineView.isRowSelected(row)
             cell.textField?.stringValue = node.entry.name
             cell.textField?.font = .systemFont(ofSize: 13, weight: isRowSelected ? .medium : .regular)
-            cell.textField?.textColor = isRowSelected ? .controlAccentColor : .labelColor
+            cell.textField?.textColor = .labelColor
             cell.imageView?.image = NSImage(systemSymbolName: HortusFile.symbolName(for: node.entry), accessibilityDescription: nil)
-            cell.imageView?.contentTintColor = isRowSelected ? .controlAccentColor : .secondaryLabelColor
+            cell.imageView?.contentTintColor = .controlAccentColor
             cell.setAccessibilityLabel(L10n.string("%@, %@", node.entry.name, HortusFile.accessibilityTypeName(for: node.entry)))
             cell.toolTip = node.entry.path
             return cell
@@ -237,6 +252,55 @@ struct FileTree: NSViewRepresentable {
      }
  }
  
+ @MainActor final class FileTreeScrollView: NSScrollView {
+     private var lastTopInset: CGFloat = 0
+     private var lastReportedScrollOffset: CGFloat = -1
+     private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
+     var onScrollOffsetChange: ((CGFloat) -> Void)?
+
+     deinit {
+         if let boundsObserver {
+             NotificationCenter.default.removeObserver(boundsObserver)
+         }
+     }
+
+     func installScrollObserver() {
+         guard boundsObserver == nil else { return }
+         contentView.postsBoundsChangedNotifications = true
+         boundsObserver = NotificationCenter.default.addObserver(
+             forName: NSView.boundsDidChangeNotification,
+             object: contentView,
+             queue: .main
+         ) { [weak self] _ in
+             MainActor.assumeIsolated {
+                 self?.reportScrollOffset()
+             }
+         }
+         reportScrollOffset()
+     }
+
+     func reportScrollOffset() {
+         let offset = max(0, contentView.bounds.origin.y + contentInsets.top)
+         guard abs(offset - lastReportedScrollOffset) > 0.25 else { return }
+         lastReportedScrollOffset = offset
+         onScrollOffsetChange?(offset)
+     }
+
+     override func tile() {
+         super.tile()
+         let currentTopInset = contentInsets.top
+         if abs(currentTopInset - lastTopInset) > 0.25 {
+             let wasAtTop = abs(contentView.bounds.origin.y + lastTopInset) <= 1.0
+             lastTopInset = currentTopInset
+             if wasAtTop {
+                 contentView.scroll(to: NSPoint(x: contentView.bounds.origin.x, y: -currentTopInset))
+                 reflectScrolledClipView(contentView)
+             }
+         }
+         reportScrollOffset()
+     }
+ }
+
  @MainActor final class DrawingOutlineView: NSOutlineView {
      var didDraw: (() -> Void)?
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -341,8 +405,8 @@ struct FileTree: NSViewRepresentable {
          for subview in subviews {
              guard let cell = subview as? NSTableCellView else { continue }
              cell.textField?.font = .systemFont(ofSize: 13, weight: isSelected ? .medium : .regular)
-             cell.textField?.textColor = isSelected ? .controlAccentColor : .labelColor
-             cell.imageView?.contentTintColor = isSelected ? .controlAccentColor : .secondaryLabelColor
+             cell.textField?.textColor = .labelColor
+             cell.imageView?.contentTintColor = .controlAccentColor
          }
      }
 

@@ -46,23 +46,31 @@ struct GroupView: View {
     let group: PanelGroup
     let isPrimaryGroup: Bool
 
+    /// 左右侧栏主组工具切换已收进唯一悬浮玻璃顶栏，仅底栏与次级拆分组保留组内 `TabStrip`。
+    nonisolated static func showsHeaderTabStrip(region: Region, isPrimaryGroup: Bool) -> Bool {
+        region == .bottom || !isPrimaryGroup
+    }
+
     var body: some View {
         let increased = contrast == .increased
-        let showsInlineAdd = region == .bottom || !isPrimaryGroup
+        let showsTabStrip = Self.showsHeaderTabStrip(region: region, isPrimaryGroup: isPrimaryGroup)
+        let isPrimarySidebar = region != .bottom && isPrimaryGroup
         VStack(spacing: 0) {
-            TabStrip(region: region, group: group, showsInlineAddButton: showsInlineAdd)
-                .padding(.horizontal, 10)
-                .padding(.top, region == .bottom ? 5 : (isPrimaryGroup ? 2 : 8))
-                .padding(.bottom, region == .bottom ? 5 : 8)
-                // 拖到标签栏：并入这一组
-                .modifier(DropZone(name: "merge:" + group.id.uuidString,
-                                   enabled: layout.canMerge(layout.dragging, into: group), shape: .capsule) {
-                    layout.move($0, into: group.id)
-                })
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(increasedContrast: increased))
-                .frame(height: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased))
-            PanelContent(tool: group.selected)
+            if showsTabStrip {
+                TabStrip(region: region, group: group, showsInlineAddButton: true)
+                    .padding(.horizontal, 10)
+                    .padding(.top, region == .bottom ? 5 : 8)
+                    .padding(.bottom, region == .bottom ? 5 : 8)
+                    // 拖到标签栏：并入这一组
+                    .modifier(DropZone(name: "merge:" + group.id.uuidString,
+                                       enabled: layout.canMerge(layout.dragging, into: group), shape: .capsule) {
+                        layout.move($0, into: group.id)
+                    })
+                Rectangle()
+                    .fill(ChromePalette.subtleDivider(increasedContrast: increased))
+                    .frame(height: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased))
+            }
+            PanelContent(tool: group.selected, isInPrimarySidebar: isPrimarySidebar)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(ContentFrameProbe(name: "group-content-" + group.id.uuidString))
                 // 拖到内容区：在这一组后面新开一组。高亮只盖住新组会出现的那一半
@@ -318,6 +326,136 @@ struct AddToolMenuItems: View {
     }
 }
 
+/// 顶栏左右侧栏主组的纯图标液态玻璃工具切换胶囊（仿 Finder 视图切换组）：
+/// 支持点击切换、悬停提示、右键「移到/拆分/关闭」菜单与拖拽合并/拆分。
+struct ToolbarToolSwitcher: View {
+    @Environment(Layout.self) private var layout
+    @Environment(Workspace.self) private var workspace
+    let region: Region
+    let group: PanelGroup
+
+    var body: some View {
+        HStack(spacing: 1) {
+            ForEach(group.tabs) { tool in
+                ToolbarToolSegmentButton(
+                    tool: tool,
+                    title: title(for: tool),
+                    symbol: symbol(for: tool),
+                    selected: tool == group.selected,
+                    groupID: group.id
+                )
+            }
+        }
+        .padding(.horizontal, 2)
+        .frame(height: ChromeMetrics.toolbarSwitcherItemHeight + 2)
+        .modifier(DropZone(name: "merge:" + group.id.uuidString,
+                           enabled: layout.canMerge(layout.dragging, into: group),
+                           shape: .capsule) {
+            layout.move($0, into: group.id)
+        })
+        .background(ContentFrameProbe(name: "group-tabs-" + group.id.uuidString))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L10n.string("Tools"))
+    }
+
+    private func title(for tool: ToolID) -> String {
+        if let staticTool = tool.staticTool { return staticTool.title }
+        if let id = tool.terminalID {
+            return workspace.terminals.tab(id)?.title ?? L10n.string("Terminal")
+        }
+        return ""
+    }
+
+    private func symbol(for tool: ToolID) -> String {
+        if let staticTool = tool.staticTool { return staticTool.symbol }
+        if tool.terminalID != nil { return "terminal" }
+        return "questionmark"
+    }
+}
+
+private struct ToolbarToolSegmentButton: View {
+    @Environment(Layout.self) private var layout
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let tool: ToolID
+    let title: String
+    let symbol: String
+    let selected: Bool
+    let groupID: UUID
+    @State private var hovered = false
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let increased = contrast == .increased
+        Button {
+            layout.select(tool, in: groupID)
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: selected ? .medium : .regular))
+                .foregroundStyle(selected || hovered ? .primary : .secondary)
+                .frame(width: ChromeMetrics.toolbarSwitcherItemWidth, height: ChromeMetrics.toolbarSwitcherItemHeight)
+                .background {
+                    if selected {
+                        Capsule()
+                            .fill(ChromePalette.toolbarSegmentActiveFill(dark: dark, increasedContrast: increased))
+                            .overlay {
+                                if increased {
+                                    Capsule()
+                                        .strokeBorder(
+                                            ChromePalette.topbarActiveTabBorder(dark: dark, increasedContrast: true),
+                                            lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: true)
+                                        )
+                                }
+                            }
+                    } else if hovered {
+                        Capsule()
+                            .fill(ChromePalette.toolbarSegmentHoverFill(dark: dark, increasedContrast: increased))
+                    }
+                }
+                .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .draggable(tool.token)
+        .onDragSessionUpdated { session in
+            #if DEBUG
+            let before = layout.dragging
+            #endif
+            switch session.phase {
+            case .initial, .active: layout.dragging = tool
+            default: layout.dragging = nil
+            }
+            #if DEBUG
+            DragInspection.recordDrag(session, tool: tool, groupID: groupID,
+                                      before: before, after: layout.dragging)
+            #endif
+        }
+        .contextMenu {
+            Menu(L10n.string("Move to")) {
+                ForEach(Region.allCases) { targetRegion in
+                    Button(targetRegion.title) { withAnimation(.snappy) { layout.moveToRegion(tool, targetRegion) } }
+                }
+            }
+            Menu(L10n.string("Split into a new group")) {
+                ForEach(Region.allCases) { targetRegion in
+                    Button(targetRegion.title) { withAnimation(.snappy) { layout.split(tool, to: targetRegion) } }
+                }
+            }
+            Divider()
+            Button(L10n.string("Close %@", title)) { workspace.closeTool(tool) }
+        }
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(tool.probeName)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(named: L10n.string("Close %@", title)) { workspace.closeTool(tool) }
+        .background(ContentFrameProbe(name: tool.probeName))
+        .animation(.easeOut(duration: 0.12), value: selected)
+        .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+}
+
 /// 顶栏左右动态 `+` 圆形玻璃菜单按钮（随对应侧栏展开/收起显隐）。
 struct ToolbarAddToolMenu: View {
     let group: PanelGroup
@@ -326,7 +464,7 @@ struct ToolbarAddToolMenu: View {
         Menu {
             AddToolMenuItems(groupID: group.id)
         } label: {
-            Label(L10n.string("Add Tool"), systemImage: "plus")
+            Label(L10n.string("Add"), systemImage: "plus")
         }
         .menuIndicator(.hidden)
         .help(L10n.string("Add Tool"))

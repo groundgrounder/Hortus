@@ -23,8 +23,11 @@ enum ChromeMetrics {
     nonisolated static let controlRadius: CGFloat = 7.0
     /// 侧栏标签条内工具标签与 `+` 按钮统一视觉高度。
     nonisolated static let tabItemHeight: CGFloat = 26.0
-    /// 顶栏单层液态玻璃全胶囊标签高度（Safari 27 紧凑单行规范，28–30 pt）。
-    nonisolated static let topbarTabHeight: CGFloat = 29.0
+    /// 顶栏单层液态玻璃全胶囊标签高度（macOS 27 苹果邮件 / 访达 32 pt 单层顶栏光学中线）。
+    nonisolated static let topbarTabHeight: CGFloat = 32.0
+    /// 顶栏纯图标工具切换胶囊内单项按钮宽度与高度。
+    nonisolated static let toolbarSwitcherItemWidth: CGFloat = 28.0
+    nonisolated static let toolbarSwitcherItemHeight: CGFloat = 26.0
     /// 顶栏单标签居中胶囊最小/最大宽度。
     nonisolated static let topbarSingleTabMinWidth: CGFloat = 180.0
     nonisolated static let topbarSingleTabMaxWidth: CGFloat = 340.0
@@ -36,11 +39,15 @@ enum ChromeMetrics {
     nonisolated static let topbarHorizontalInset: CGFloat = 12.0
     /// 侧栏全宽胶囊分段条内边距。
     nonisolated static let sidebarSegmentedPadding: CGFloat = 2.5
-    /// 侧栏树项与大纲项统一柔和胶囊圆角（适配 26 pt 行高）。
-    nonisolated static let sidebarRowRadius: CGFloat = 13.0
+    /// 侧栏树项与大纲项统一柔和胶囊圆角（对齐 Apple 邮件 macOS 27 侧栏 8 pt 连续圆角）。
+    nonisolated static let sidebarRowRadius: CGFloat = 8.0
     /// 细描边线宽（增强对比度下略微加粗确保边界清晰）。
     nonisolated static func hairlineBorderWidth(increasedContrast: Bool) -> CGFloat {
         increasedContrast ? 1.0 : 0.5
+    }
+    /// 侧栏与正文列间主结构细缝线宽（深色模式采用苹果邮件同款 1 pt 沉稳暗缝，浅色模式保持 0.5 pt 发丝线）。
+    nonisolated static func paneSeamWidth(dark: Bool, increasedContrast: Bool) -> CGFloat {
+        (dark || increasedContrast) ? 1.0 : 0.5
     }
 }
 
@@ -161,24 +168,36 @@ enum ChromePalette {
         Color(nsColor: nsBottomPanelSurface(dark: dark, increasedContrast: increasedContrast))
     }
 
-    /// 侧栏、底栏与拆分面板组的 0.5 pt（增强对比度 1.0 pt）主结构分隔线。
+    /// 侧栏、底栏与拆分面板组的主结构分隔线：
+    /// 暗色模式采用苹果邮件同款深黑细缝（#070709 级沉稳暗缝，告别亮白竖线），增强对比度保持高可读边界；
+    /// 浅色模式保持细腻柔和发丝线。
     nonisolated static func nsChromeHairline(dark: Bool, increasedContrast: Bool) -> NSColor {
         if dark {
-            return NSColor.white.withAlphaComponent(increasedContrast ? 0.32 : 0.12)
+            return increasedContrast
+                ? NSColor(srgbRed: 0.36, green: 0.37, blue: 0.40, alpha: 1.0)
+                : NSColor(srgbRed: 0.027, green: 0.027, blue: 0.035, alpha: 0.92)
         }
-        return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.28 : 0.11)
+        return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.28 : 0.10)
     }
 
     nonisolated static func chromeHairline(dark: Bool, increasedContrast: Bool) -> Color {
         Color(nsColor: nsChromeHairline(dark: dark, increasedContrast: increasedContrast))
     }
 
-    /// 中间正文列顶栏下方的极淡呼吸分隔线。
-    nonisolated static func topbarSeparator(dark: Bool, increasedContrast: Bool) -> Color {
+    /// 顶栏纯图标工具切换玻璃胶囊内激活项的柔和玻璃高亮底色（仿 Finder 视图切换组）。
+    nonisolated static func toolbarSegmentActiveFill(dark: Bool, increasedContrast: Bool) -> Color {
         if dark {
-            return Color.white.opacity(increasedContrast ? 0.24 : 0.08)
+            return Color.white.opacity(increasedContrast ? 0.24 : 0.16)
         }
-        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.22 : 0.08)
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.18 : 0.09)
+    }
+
+    /// 顶栏纯图标工具切换玻璃胶囊内非激活项的悬停底色。
+    nonisolated static func toolbarSegmentHoverFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.12 : 0.07)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.10 : 0.05)
     }
 
     /// 侧栏与底栏全胶囊分段器外槽底色。
@@ -237,24 +256,29 @@ enum ChromePalette {
         return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.26 : 0.12)
     }
 
-    /// AppKit 列表行（`FileTree`）与 `ChromePalette.rowSelectionFill` 同源的柔和强调色选中填充。
+    /// AppKit 文件树（`FileTree`）Apple 邮件同款中性半透浅灰选中胶囊（绝不使用高饱和亮蓝块抢夺正文焦点）。
     nonisolated static func nsRowSelectionFill(dark: Bool, increasedContrast: Bool) -> NSColor {
-        let alpha: CGFloat = increasedContrast ? 0.24 : (dark ? 0.18 : 0.13)
-        return NSColor.controlAccentColor.withAlphaComponent(alpha)
+        if dark {
+            return NSColor.white.withAlphaComponent(increasedContrast ? 0.22 : 0.125)
+        }
+        return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.17 : 0.085)
     }
 
-    /// AppKit 列表行在增强对比度下的选中描边。
+    /// AppKit 文件树在增强对比度下的清晰选中描边。
     nonisolated static func nsRowSelectionBorder(dark: Bool, increasedContrast: Bool) -> NSColor {
         guard increasedContrast else { return .clear }
-        return NSColor.controlAccentColor.withAlphaComponent(dark ? 0.78 : 0.72)
+        if dark {
+            return NSColor.white.withAlphaComponent(0.62)
+        }
+        return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: 0.60)
     }
 
-    /// AppKit 列表行悬停态柔和底色。
+    /// AppKit 文件树悬停态柔和底色。
     nonisolated static func nsRowHoverFill(dark: Bool, increasedContrast: Bool) -> NSColor {
         if dark {
-            return NSColor.white.withAlphaComponent(increasedContrast ? 0.12 : 0.055)
+            return NSColor.white.withAlphaComponent(increasedContrast ? 0.12 : 0.065)
         }
-        return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.10 : 0.048)
+        return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.10 : 0.05)
     }
 
     // MARK: - M27b macOS 27 原生 Agent 面板悬浮玻璃与轻抬升令牌
@@ -578,5 +602,64 @@ struct ChromeInputSlot<Content: View>: View {
                     lineWidth: focused ? 1.0 : ChromeMetrics.hairlineBorderWidth(increasedContrast: increased)
                 )
             }
+    }
+}
+
+/// AppKit 滚动容器（`ReadingText` / `NoteText` / `FileTree`）顶栏背后的柔边虚化渐隐蒙层：
+/// 与 SwiftUI 原生 `.scrollEdgeEffectStyle(.soft, for: .vertical)` 协同，让正文与文件树
+/// 在滚动进入悬浮液态玻璃顶栏背后时平滑虚化淡出，零硬切线、零阻挡交互。
+struct SoftScrollEdgeTopOverlay: View {
+    let surfaceColor: Color
+    var extraHeight: CGFloat = 14
+    var surfaceOpacityTop: Double = 0.88
+    var surfaceOpacityMid: Double = 0.56
+    var alwaysVisibleHeight: CGFloat = 0
+    @State private var topSafeArea: CGFloat = 0
+
+    var body: some View {
+        let activeHeight: CGFloat = {
+            if topSafeArea > 1 {
+                return topSafeArea + extraHeight
+            }
+            return alwaysVisibleHeight
+        }()
+        GeometryReader { proxy in
+            Color.clear
+                .onAppear { topSafeArea = proxy.safeAreaInsets.top }
+                .onChange(of: proxy.safeAreaInsets.top) { _, next in topSafeArea = next }
+        }
+        .frame(height: 0)
+        .overlay(alignment: .top) {
+            if activeHeight > 4 {
+                ZStack {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .mask {
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0.0),
+                                    .init(color: .black.opacity(0.92), location: 0.54),
+                                    .init(color: .black.opacity(0.32), location: 0.80),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        }
+                    LinearGradient(
+                        stops: [
+                            .init(color: surfaceColor.opacity(surfaceOpacityTop), location: 0.0),
+                            .init(color: surfaceColor.opacity(surfaceOpacityMid), location: 0.54),
+                            .init(color: surfaceColor.opacity(0.0), location: 1.0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+                .frame(height: activeHeight)
+                .ignoresSafeArea(edges: .top)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
