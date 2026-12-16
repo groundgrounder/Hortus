@@ -190,6 +190,9 @@ enum AgentInspection {
         if mode == "m28-demo-snapshots" {
             return try await runM28DemoSnapshots(workspace: workspace, layout: layout, arguments: arguments)
         }
+        if mode == "m28-v2-demo-snapshots" {
+            return try await runM28V2DemoSnapshots(workspace: workspace, layout: layout, arguments: arguments)
+        }
         let controller = workspace.terminals
         workspace.showTerminal()
         var result: [String: Any] = ["mode": mode, "root": workspace.root ?? ""]
@@ -1131,6 +1134,331 @@ enum AgentInspection {
             "shots": [shot1, shot2, shot3, shot4, shot5, shot6],
             "toolbar_mode_with_labels": toolbarModeWithLabels,
             "toolbar_measure": toolbarReport,
+        ]
+    }
+
+    /// 仅用于公开演示库的 M28 v2 方案 A 顶栏严守竖缝、侧栏收放与统一底栏 6 张 2x Retina PNG 视觉自证。
+    private static func runM28V2DemoSnapshots(
+        workspace: Workspace,
+        layout: Layout,
+        arguments: [String]
+    ) async throws -> [String: Any] {
+        guard let outputDir = argument("agent-demo-output", in: arguments),
+              let application = workspace.application,
+              let mainWindow = application.records.first(where: { $0.workspace === workspace })?.window
+                ?? NSApp.windows.first(where: \.isVisible) else {
+            throw CocoaError(.coderValueNotFound)
+        }
+
+        try FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+
+        let profiles: [StructuredAgentProfileInfo] = [
+            StructuredAgentProfileInfo(
+                id: "demo-codex",
+                name: "Codex",
+                command: "/usr/local/bin/hortus-demo-codex",
+                args: ["app-server", "--stdio"],
+                adapter: "codex",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+            StructuredAgentProfileInfo(
+                id: "demo-omp",
+                name: "OMP",
+                command: "/usr/local/bin/hortus-demo-omp",
+                args: ["--mode=acp"],
+                adapter: "acp",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+        ]
+        workspace.agentPanel.autoPreConnectEnabled = false
+        workspace.agentPanel.errorMessage = nil
+        application.applyAgentProfiles(profiles, defaultProfile: "demo-codex")
+        application.applyShowToolbarLabels(false)
+
+        let targetHeight = min(840, (mainWindow.screen?.visibleFrame.height ?? 840) - 40)
+        mainWindow.setContentSize(NSSize(width: 1340, height: max(760, targetHeight)))
+        mainWindow.center()
+
+        // 打开公开演示笔记并切入编辑态，使正文列右缘 [</>] 源码模式按钮可见。
+        let primaryNote = argument("agent-demo-note", in: arguments) ?? "specs/Architecture.md"
+        if let secondaryNote = argument("agent-demo-note-secondary", in: arguments) {
+            workspace.openNote(secondaryNote)
+        }
+        workspace.openNote(primaryNote)
+        try await wait(seconds: 12, until: "M28 v2 演示笔记加载完成") {
+            !workspace.tabs.contains(where: \.loading)
+                && workspace.current?.document?.mountedTextView != nil
+                && !(workspace.current?.document?.mountedTextView?.diagramPending ?? true)
+        }
+        if workspace.current?.document?.reading == true {
+            workspace.toggleView()
+            try await Task.sleep(for: .milliseconds(250))
+        }
+
+        // 确保重置为标准三栏基础布局：左 3 工具、右 5 工具（含 1 个终端）、底栏 2 个公开演示终端标签。
+        layout.visible[.bottom] = true
+        layout.size[.bottom] = 200
+        if layout.availableGroups(in: .bottom).isEmpty {
+            if let firstBottom = workspace.addShell(in: .bottom) {
+                try await waitShell(firstBottom, seconds: 15)
+            }
+        }
+        if let bottomGroup = layout.availableGroups(in: .bottom).first {
+            let existingBottomTerminals = bottomGroup.tabs.compactMap(\.terminalID)
+            if existingBottomTerminals.count < 2,
+               let secondBottom = workspace.addShell(to: bottomGroup.id) {
+                try await waitShell(secondBottom, seconds: 15)
+            }
+            if let firstTab = layout.availableGroups(in: .bottom).first?.tabs.first {
+                layout.select(firstTab, in: bottomGroup.id)
+                if let firstID = firstTab.terminalID, let firstTerminal = workspace.terminals.tab(firstID) {
+                    try await waitShell(firstTerminal, seconds: 15)
+                    firstTerminal.session.inspectionSend(
+                        "clear && printf '\\033[34m~/demo-notes\\033[0m \\033[32m❯\\033[0m cargo test --workspace --locked\\ntest result: ok. 652 passed; 0 failed; 8 ignored\\n'\r"
+                    )
+                    try await Task.sleep(for: .milliseconds(350))
+                }
+            }
+        }
+        if let rightGroup = layout.availableGroups(in: .right).first {
+            let rightTerminalCount = rightGroup.tabs.compactMap(\.terminalID).count
+            if rightTerminalCount == 0, let rightTerminal = workspace.addShell(to: rightGroup.id) {
+                try await waitShell(rightTerminal, seconds: 15)
+            }
+        }
+        workspace.showAgentPanel(selectingProfileID: "demo-codex")
+
+        // 填充公开演示 Agent 对话流
+        let panel = workspace.agentPanel
+        panel.errorMessage = nil
+        panel.phase = .ready
+        panel.applySessionControls(AgentSessionControlsInfo(
+            models: [
+                AgentModelOptionInfo(
+                    id: "gpt-5.3-codex",
+                    name: "gpt-5.3-codex",
+                    description: nil,
+                    thoughtLevels: [
+                        AgentThoughtLevelOptionInfo(id: "low", name: "low", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "medium", name: "medium", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "high", name: "high", description: nil),
+                    ],
+                    defaultThoughtLevelId: "high"
+                ),
+            ],
+            thoughtLevels: [
+                AgentThoughtLevelOptionInfo(id: "low", name: "low", description: nil),
+                AgentThoughtLevelOptionInfo(id: "medium", name: "medium", description: nil),
+                AgentThoughtLevelOptionInfo(id: "high", name: "high", description: nil),
+            ],
+            currentModelId: "gpt-5.3-codex",
+            currentThoughtLevelId: "high",
+            modelConfigId: nil,
+            thoughtLevelConfigId: nil
+        ))
+        panel.timeline = [
+            .user(AgentUserMessage(
+                id: UUID(),
+                text: "Verify Plan A column-bounded overflow and unified bottom panel.",
+                contextBadges: [AgentContextChip.activeNote(relpath: primaryNote).badge]
+            )),
+            .assistant(AgentAssistantSegment(
+                id: UUID(),
+                turnId: 1,
+                itemId: 1,
+                text: """
+                Plan A keeps all toolbar capsules strictly inside their vertical seams:
+
+                - Wide sidebars show every tool icon and `+`.
+                - Narrow sidebars dynamically collapse into active icons + `···`.
+                - Ultra-narrow sidebars switch to a compact `[icon ▾]` picker.
+                """,
+                meta: "gpt-5.3-codex · 112 in · 58 out",
+                isStreaming: false
+            )),
+        ]
+        panel.clearContextChips()
+        panel.composerText = ""
+
+        func findFileTreeScroll(in root: NSView) -> FileTreeScrollView? {
+            if let s = root as? FileTreeScrollView { return s }
+            for sub in root.subviews {
+                if let found = findFileTreeScroll(in: sub) { return found }
+            }
+            return nil
+        }
+
+        func expandAllFileTreeFolders() {
+            guard let content = mainWindow.contentView,
+                  let scroll = findFileTreeScroll(in: content),
+                  let outline = scroll.documentView as? NSOutlineView else { return }
+            outline.expandItem(nil, expandChildren: true)
+            outline.layoutSubtreeIfNeeded()
+        }
+
+        func frameInWindow(_ view: NSView) -> CGRect {
+            let local = view.convert(view.bounds, to: nil)
+            guard let host = view.window else { return local }
+            if host === mainWindow { return local }
+            return mainWindow.convertFromScreen(host.convertToScreen(local))
+        }
+
+        func measureShot(_ name: String) -> [String: Any] {
+            let toolbar = mainWindow.toolbar
+            let visible = toolbar?.visibleItems ?? []
+            func itemFrame(_ id: String) -> CGRect? {
+                guard let view = visible.first(where: { $0.itemIdentifier.rawValue == id })?.view else { return nil }
+                return frameInWindow(ToolbarGeometry.toolbarItemContainer(for: view))
+            }
+            let winW = mainWindow.frame.width
+            let leftW = layout.size[.left] ?? 0
+            let rightW = layout.size[.right] ?? 0
+            let leftPanel = itemFrame("left-panel")
+            let leftTools = itemFrame("left-tools")
+            let alignment = itemFrame("editor-alignment")
+            let tabs = itemFrame("editor-tabs")
+            let sourceMode = itemFrame("source-mode")
+            let rightTools = itemFrame("right-tools")
+            let bottomPanel = itemFrame("bottom-panel")
+            let rightPanel = itemFrame("right-panel")
+            let panelMinX = [bottomPanel?.minX, rightPanel?.minX].compactMap { $0 }.min() ?? -1
+            let rightSeamX = winW - rightW
+            let focusInToolbar = (mainWindow.firstResponder as? NSView).map { view in
+                toolbar?.items.contains { item in item.view.map { view.isDescendant(of: $0) } ?? false } ?? false
+            } ?? false
+            return [
+                "shot": name,
+                "window_width": winW,
+                "left_shown": layout.isShown(.left),
+                "right_shown": layout.isShown(.right),
+                "bottom_shown": layout.isShown(.bottom),
+                "left_width": leftW,
+                "right_width": rightW,
+                "display_mode": toolbar?.displayMode == .iconAndLabel ? "iconAndLabel" : "iconOnly",
+                "left_panel_max_x": leftPanel?.maxX ?? -1,
+                "left_tools_min_x": leftTools?.minX ?? -1,
+                "left_tools_max_x": leftTools?.maxX ?? -1,
+                "left_tools_width": leftTools?.width ?? -1,
+                "left_seam_margin": leftTools.map { leftW - $0.maxX } ?? 999,
+                "editor_alignment_present": alignment != nil,
+                "editor_alignment_width": alignment?.width ?? 0,
+                "tabs_min_x": tabs?.minX ?? -1,
+                "tabs_max_x": tabs?.maxX ?? -1,
+                "source_mode_min_x": sourceMode?.minX ?? -1,
+                "source_mode_max_x": sourceMode?.maxX ?? -1,
+                "source_mode_to_right_seam": sourceMode.map { rightSeamX - $0.maxX } ?? 999,
+                "right_tools_min_x": rightTools?.minX ?? -1,
+                "right_tools_max_x": rightTools?.maxX ?? -1,
+                "right_tools_width": rightTools?.width ?? -1,
+                "right_seam_margin": rightTools.map { $0.minX - rightSeamX } ?? 999,
+                "panel_buttons_min_x": panelMinX,
+                "first_responder_in_toolbar": focusInToolbar,
+            ]
+        }
+
+        func clearFocusAndSettle(_ ms: Int = 500) async throws {
+            mainWindow.makeFirstResponder(nil)
+            mainWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(ms))
+            mainWindow.makeFirstResponder(nil)
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(120))
+        }
+
+        expandAllFileTreeFolders()
+        var measurements: [[String: Any]] = []
+        var shots: [String] = []
+
+        func capture(_ filename: String) async throws {
+            let path = URL(fileURLWithPath: outputDir).appendingPathComponent(filename).path
+            try await AppDelegate.snapshot(to: path, window: mainWindow)
+            shots.append(path)
+            measurements.append(measureShot(filename))
+        }
+
+        // 1. 01-narrow-215-245-dark.png（复刻用户实拍窄栏 215/245 pt + 右栏 5 工具 + 编辑态 [</>] + 底栏）
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        application.applyShowToolbarLabels(false)
+        layout.visible[.left] = true
+        layout.visible[.right] = true
+        layout.visible[.bottom] = true
+        layout.size[.left] = 215
+        layout.size[.right] = 245
+        layout.size[.bottom] = 200
+        try await clearFocusAndSettle(650)
+        try await capture("01-narrow-215-245-dark.png")
+
+        // 2. 02-narrow-180-180-dark.png（极限最窄 180/180 pt 紧凑胶囊）
+        layout.visible[.bottom] = false
+        layout.size[.left] = 180
+        layout.size[.right] = 180
+        try await clearFocusAndSettle(550)
+        try await capture("02-narrow-180-180-dark.png")
+
+        // 3. 03-wide-310-350-dark.png（宽栏 310/350 pt 完整平铺 + '+'）
+        layout.visible[.bottom] = false
+        layout.size[.left] = 310
+        layout.size[.right] = 350
+        try await clearFocusAndSettle(550)
+        try await capture("03-wide-310-350-dark.png")
+
+        // 4. 04-sidebars-collapsed-dark.png（侧栏收起态零错位）
+        layout.visible[.left] = false
+        layout.visible[.right] = false
+        layout.visible[.bottom] = false
+        try await clearFocusAndSettle(550)
+        try await capture("04-sidebars-collapsed-dark.png")
+
+        // 5. 05-narrow-215-245-light-bottom.png（浅色窄栏 + 统一底栏）
+        NSApp.appearance = NSAppearance(named: .aqua)
+        layout.visible[.left] = true
+        layout.visible[.right] = true
+        layout.visible[.bottom] = true
+        layout.size[.left] = 215
+        layout.size[.right] = 245
+        layout.size[.bottom] = 200
+        try await clearFocusAndSettle(400)
+        expandAllFileTreeFolders()
+        try await clearFocusAndSettle(350)
+        try await capture("05-narrow-215-245-light-bottom.png")
+
+        // 6. 06-dark-with-labels.png（开启下方文字标签态，并经过收起→展开侧栏验证标签恢复）
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        layout.visible[.bottom] = false
+        layout.size[.left] = 260
+        layout.size[.right] = 310
+        application.applyShowToolbarLabels(true)
+        try await clearFocusAndSettle(350)
+        layout.visible[.left] = false
+        layout.visible[.right] = false
+        try await clearFocusAndSettle(250)
+        layout.visible[.left] = true
+        layout.visible[.right] = true
+        try await clearFocusAndSettle(350)
+        expandAllFileTreeFolders()
+        try await clearFocusAndSettle(350)
+        try await capture("06-dark-with-labels.png")
+
+        application.applyShowToolbarLabels(false)
+
+        return [
+            "mode": "m28-v2-demo-snapshots",
+            "shots": shots,
+            "measurements": measurements,
         ]
     }
 }

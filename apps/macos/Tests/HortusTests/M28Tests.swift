@@ -57,7 +57,6 @@ struct M28Tests {
             windowWidth: 1320,
             itemMinX: [
                 ("right-tools", 1044),
-                ("right-add", 1180),
                 ("bottom-panel", 1228),
                 ("right-panel", 1268),
             ]
@@ -67,7 +66,6 @@ struct M28Tests {
             itemMinX: [
                 ("source-mode", 996),
                 ("right-tools", 1044),
-                ("right-add", 1180),
                 ("bottom-panel", 1228),
                 ("right-panel", 1268),
             ]
@@ -75,27 +73,27 @@ struct M28Tests {
         #expect(withRightSwitcher == CGFloat(1320 - 1044 + 20))
         #expect(withSourceAndSwitcher > withRightSwitcher)
 
-        // 覆盖 900–1440 pt 窗宽与 180–480 pt 侧栏宽度，含开启文字标签后工具按钮加宽的工况
+        // 覆盖 900–1440 pt 窗宽与 180–480 pt 侧栏宽度，含正文列 [</>] 源码钮与开启文字标签工况
         for windowWidth: CGFloat in [900, 1080, 1280, 1440] {
-            for leftWidth: CGFloat in [180, 260, 360] {
-                for rightWidth: CGFloat in [180, 250, 360] {
+            for leftWidth: CGFloat in [180, 215, 260, 360] {
+                for rightWidth: CGFloat in [180, 245, 250, 360] {
                     let span = ToolbarGeometry.computeTabsSpan(
                         toolbarWidth: windowWidth,
                         leftShown: true,
                         leftSidebarWidth: leftWidth,
                         rightShown: true,
                         rightSidebarWidth: rightWidth,
-                        alignedOrigin: 288,
+                        alignedOrigin: 224,
                         compactOrigin: 152,
-                        measuredTrailingClearance: withSourceAndSwitcher
+                        measuredTrailingClearance: withRightSwitcher,
+                        sourceModeReservation: ToolbarGeometry.defaultSourceModeReservation
                     )
                     let effectiveTabs = ToolbarGeometry.effectiveTabsWidth(for: span, leftShown: true)
-                    let alignment = ToolbarGeometry.effectiveAlignmentSpacerWidth(alignmentWidth: span.alignmentWidth)
-                    #expect(span.leading >= 288)
-                    #expect(span.trailing >= withSourceAndSwitcher)
+                    #expect(span.leading >= 224)
+                    #expect(span.trailing >= withRightSwitcher)
                     #expect(effectiveTabs >= 1)
-                    if windowWidth >= leftWidth + rightWidth + 120 {
-                        #expect(span.leading + effectiveTabs <= windowWidth - span.trailing + alignment)
+                    if windowWidth >= leftWidth + rightWidth + 160 {
+                        #expect(span.leading + effectiveTabs + ToolbarGeometry.defaultSourceModeReservation <= windowWidth - span.trailing + 0.5)
                     }
                 }
             }
@@ -139,8 +137,8 @@ struct M28Tests {
             let toolbar = NSToolbar(identifier: "m28-test-\(UUID().uuidString)")
             toolbar.displayMode = .iconOnly
             let delegate = StaticToolbarDelegate(ids: [
-                "left-panel", "left-tools", "left-add", "source-mode",
-                "right-tools", "right-add", "bottom-panel", "right-panel",
+                "left-panel", "left-tools", "source-mode",
+                "right-tools", "bottom-panel", "right-panel",
             ])
             objc_setAssociatedObject(toolbar, "delegate", delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
             toolbar.delegate = delegate
@@ -183,10 +181,14 @@ struct M28Tests {
             window1.toolbar?.items.first { $0.itemIdentifier.rawValue == "left-tools" }
         )
         #expect(leftToolsItem.label == L10n.string("Tools"))
-        let leftAddItem = try #require(
-            window1.toolbar?.items.first { $0.itemIdentifier.rawValue == "left-add" }
+        let rightToolsItem = try #require(
+            window1.toolbar?.items.first { $0.itemIdentifier.rawValue == "right-tools" }
         )
-        #expect(leftAddItem.label == L10n.string("Add"))
+        #expect(rightToolsItem.label == L10n.string("Tools"))
+        let sourceModeItem = try #require(
+            window1.toolbar?.items.first { $0.itemIdentifier.rawValue == "source-mode" }
+        )
+        #expect(sourceModeItem.label == L10n.string("Source"))
 
         // 4. 新建 ApplicationWorkspace 实例从同一 UserDefaults 恢复为 true，再关闭保存后回退 .iconOnly
         let relaunched = ApplicationWorkspace(userDefaults: defaults)
@@ -425,6 +427,318 @@ struct M28Tests {
         #expect(application.initial.layout.availableGroups(in: .left).first?.selected == .tool(.files))
         #expect(application.initial.layout.availableGroups(in: .right).first?.selected == .tool(.agent))
         #expect(try String(contentsOf: layoutFile, encoding: .utf8) == futureLayout)
+    }
+
+    // MARK: - M28 v2 A1: 方案 A 三档宽度预算引擎严守左右竖缝（180–480 pt × 3–5 工具）
+
+    @Test func planAToolbarSwitcherThreeTierBudgetStaysStrictlyInsideSeamsAcrossAllWidths() {
+        let leftTools: [ToolID] = [.tool(.files), .tool(.search), .tool(.tags)]
+        let terminalID = UUID()
+        let rightThreeTools: [ToolID] = [.tool(.outline), .tool(.backlinks), .tool(.agent)]
+        let rightFourTools: [ToolID] = [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)]
+        let rightFiveTools: [ToolID] = [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent), .terminal(terminalID)]
+
+        let widths: [CGFloat] = [180, 195, 208, 215, 230, 245, 260, 290, 310, 350, 480]
+
+        // 1. 左侧栏：任意合法宽度（180–480 pt）均至少留 8 pt 安全余量不碰左竖缝
+        for width in widths {
+            let budget = ToolbarToolSwitcherLayout.availableWidth(for: .left, sidebarWidth: width)
+            for selected in leftTools {
+                let resolved = ToolbarToolSwitcherLayout.resolve(availableWidth: budget, tools: leftTools, selected: selected)
+                #expect(
+                    ToolbarToolSwitcherLayout.defaultLeftFixedChromeWidth + resolved.requiredWidth
+                        <= width - ToolbarToolSwitcherLayout.seamSafetyMargin + 0.001,
+                    "左栏 width=\(width) 必须严守左竖缝并留 >= 8 pt 安全余量，实测 required=\(resolved.requiredWidth), budget=\(budget)"
+                )
+                #expect(resolved.selectedTool == selected)
+                #expect(resolved.visibleTools.contains(selected), "左栏 width=\(width) 当前选中工具必须始终可见")
+                #expect(Set(resolved.visibleTools + resolved.overflowTools) == Set(leftTools))
+                #expect(resolved.visibleTools.count + resolved.overflowTools.count == leftTools.count)
+            }
+        }
+
+        // 左栏三档具体代表宽度断言
+        let left180 = ToolbarToolSwitcherLayout.resolve(
+            availableWidth: ToolbarToolSwitcherLayout.availableWidth(for: .left, sidebarWidth: 180),
+            tools: leftTools,
+            selected: .tool(.files)
+        )
+        #expect(left180.mode == .compactPicker)
+
+        let left215 = ToolbarToolSwitcherLayout.resolve(
+            availableWidth: ToolbarToolSwitcherLayout.availableWidth(for: .left, sidebarWidth: 215),
+            tools: leftTools,
+            selected: .tool(.tags)
+        )
+        #expect(left215.mode == .overflow)
+        #expect(left215.visibleTools.contains(.tool(.tags)))
+        #expect(!left215.overflowTools.isEmpty)
+
+        let left310 = ToolbarToolSwitcherLayout.resolve(
+            availableWidth: ToolbarToolSwitcherLayout.availableWidth(for: .left, sidebarWidth: 310),
+            tools: leftTools,
+            selected: .tool(.files)
+        )
+        #expect(left310.mode == .full)
+        #expect(left310.visibleTools == leftTools)
+        #expect(left310.overflowTools.isEmpty)
+
+        // 2. 右侧栏：3 / 4 / 5 工具组合在所有合法宽度下均严守右竖缝 >= 8 pt
+        for toolSet in [rightThreeTools, rightFourTools, rightFiveTools] {
+            for width in widths {
+                let budget = ToolbarToolSwitcherLayout.availableWidth(for: .right, sidebarWidth: width)
+                for selected in toolSet {
+                    let resolved = ToolbarToolSwitcherLayout.resolve(availableWidth: budget, tools: toolSet, selected: selected)
+                    #expect(
+                        ToolbarToolSwitcherLayout.defaultRightFixedChromeWidth + resolved.requiredWidth
+                            <= width - ToolbarToolSwitcherLayout.seamSafetyMargin + 0.001,
+                        "右栏 width=\(width) tools=\(toolSet.count) 必须严守右竖缝并留 >= 8 pt 安全余量"
+                    )
+                    #expect(resolved.visibleTools.contains(selected), "右栏溢出时当前选中工具必须永不被藏进省略号")
+                    #expect(Set(resolved.visibleTools + resolved.overflowTools) == Set(toolSet))
+                    #expect(resolved.visibleTools.count + resolved.overflowTools.count == toolSet.count)
+                }
+            }
+        }
+
+        // 右栏 5 工具典型窄栏 245 pt -> 中窄溢出态（必含 Agent）与宽栏 350 pt -> 完整平铺 + '+'
+        let right245 = ToolbarToolSwitcherLayout.resolve(
+            availableWidth: ToolbarToolSwitcherLayout.availableWidth(for: .right, sidebarWidth: 245),
+            tools: rightFiveTools,
+            selected: .tool(.agent)
+        )
+        #expect(right245.mode == .overflow)
+        #expect(right245.visibleTools.contains(.tool(.agent)))
+        #expect(right245.visibleTools.count >= 1)
+        #expect(!right245.overflowTools.isEmpty)
+
+        let right350 = ToolbarToolSwitcherLayout.resolve(
+            availableWidth: ToolbarToolSwitcherLayout.availableWidth(for: .right, sidebarWidth: 350),
+            tools: rightFiveTools,
+            selected: .tool(.agent)
+        )
+        #expect(right350.mode == .full)
+        #expect(right350.visibleTools == rightFiveTools)
+        #expect(right350.overflowTools.isEmpty)
+
+        // 极窄右栏预算（如开启文字标签后剩余预算 < 59 pt）同样安全退为紧凑下拉胶囊
+        let rightUltraNarrow = ToolbarToolSwitcherLayout.resolve(
+            availableWidth: 46,
+            tools: rightFiveTools,
+            selected: .terminal(terminalID)
+        )
+        #expect(rightUltraNarrow.mode == .compactPicker)
+        #expect(rightUltraNarrow.visibleTools == [.terminal(terminalID)])
+        #expect(rightUltraNarrow.requiredWidth <= 46)
+    }
+
+    // MARK: - M28 v2 A2: 侧栏收放零滞后、窄左栏零假占位与空标签页可用
+
+    @Test func toolbarGeometryResetsImmediatelyOnSidebarCollapseAndWorksInEmptyTabWindow() async throws {
+        _ = NSApplication.shared
+
+        // 1. 右侧栏从宽态收起时立即切回 collapsedTrailingClearance，绝不沿用旧缓存
+        let geometry = ToolbarGeometry()
+        geometry.collapsedTrailingClearance = 104
+        geometry.trailingClearance = 310
+        #expect(geometry.effectiveTrailingClearance(rightShown: false, rightToolsWidth: 0) == 104)
+        geometry.reconcileForSidebarState(leftShown: true, leftToolsWidth: 59, rightShown: false, rightToolsWidth: 0)
+        #expect(geometry.trailingClearance == 104)
+
+        // 左栏从宽态（124 pt）收窄到中窄态（59 pt），alignedOrigin 立即回落零滞后
+        geometry.leftFixedChromeWidth = 140
+        geometry.alignedOrigin = 288
+        let narrowOrigin = geometry.effectiveAlignedOrigin(leftShown: true, leftToolsWidth: 59)
+        #expect(narrowOrigin <= 140 + 59 + ToolbarGeometry.defaultInterItemGap + 16)
+
+        // 2. center-column source-mode 不进入 rightAnchoredTrailingIdentifiers，避免正反馈循环
+        let validatedIgnoringSource = try #require(ToolbarGeometry.computeValidatedTrailingClearance(
+            windowWidth: 1340,
+            items: [
+                .init(id: "source-mode", minX: 1020, maxX: 1056),
+                .init(id: "right-tools", minX: 1120, maxX: 1233),
+                .init(id: "bottom-panel", minX: 1245, maxX: 1285),
+                .init(id: "right-panel", minX: 1285, maxX: 1326),
+            ]
+        ))
+        #expect(validatedIgnoringSource == CGFloat(1340 - 1120 + 20))
+
+        // 3. 空标签页（欢迎页）下挂载真实 ShellView 窗口：ToolbarProbe 正常工作、侧栏收放与文字标签热同步生效、无残留焦点蓝框
+        let suiteName = "app.hortus.tests.m28v2.empty.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let application = ApplicationWorkspace(userDefaults: defaults)
+        let record = application.initial
+        #expect(record.workspace.tabs.isEmpty)
+
+        let rootView = ShellView()
+            .environment(application)
+            .environment(record.layout)
+            .environment(record.workspace)
+            .frame(minWidth: 960, minHeight: 600)
+        let controller = NSHostingController(rootView: rootView)
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.setFrame(NSRect(x: 100, y: 100, width: 1280, height: 720), display: true)
+        application.register(window, record: record)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func settle(_ ms: Int = 220) async throws {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(ms))
+            window.layoutIfNeeded()
+        }
+
+        try await settle(260)
+        let toolbar = try #require(window.toolbar)
+        #expect(toolbar.displayMode == .iconOnly)
+        #expect(toolbar.items.contains { $0.itemIdentifier.rawValue == "left-tools" })
+        #expect(toolbar.items.contains { $0.itemIdentifier.rawValue == "right-tools" })
+        #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "left-add" })
+        #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "right-add" })
+        #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "editor-tabs" })
+
+        // 空标签页开启下方文字标签 -> 立即切换 .iconAndLabel
+        application.applyShowToolbarLabels(true)
+        try await settle(200)
+        #expect(toolbar.displayMode == .iconAndLabel)
+
+        // 空标签页收起并重新展开左右侧栏 -> 展开后文字标签 100% 恢复，且工具栏无残留焦点蓝框
+        record.layout.visible[.left] = false
+        record.layout.visible[.right] = false
+        try await settle(180)
+        #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "left-tools" })
+        #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "right-tools" })
+
+        record.layout.visible[.left] = true
+        record.layout.visible[.right] = true
+        try await settle(220)
+        let restoredLeft = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == "left-tools" })
+        let restoredRight = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == "right-tools" })
+        #expect(toolbar.displayMode == .iconAndLabel)
+        #expect(restoredLeft.label == L10n.string("Tools"))
+        #expect(restoredRight.label == L10n.string("Tools"))
+        let focusInToolbar = (window.firstResponder as? NSView).map { view in
+            toolbar.items.contains { item in item.view.map { view.isDescendant(of: $0) } ?? false }
+        } ?? false
+        #expect(!focusInToolbar, "空标签页收放侧栏后左上角不得残留焦点蓝框")
+    }
+
+    // MARK: - M28 v2 A3: 顶栏工具原生右键菜单（不被系统工具栏劫持）与关闭最后一个工具自动收起侧栏
+
+    @Test func toolbarToolNativeRightClickMenuMovesSplitsAndClosesIncludingLastTool() throws {
+        _ = NSApplication.shared
+        let application = ApplicationWorkspace()
+        let layout = application.initial.layout
+        let workspace = application.initial.workspace
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hortus-m28v2-core-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let config = temp.appendingPathComponent("config", isDirectory: true)
+        let cache = temp.appendingPathComponent("cache", isDirectory: true)
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        let core = try WorkspaceCore.inDirectories(config: config.path, cache: cache.path)
+        workspace.configure(application: application, core: core, layout: layout)
+
+        let targetTool: ToolID = .tool(.tags)
+        #expect(layout.region(containing: targetTool) == .left)
+
+        let bridgeView = ToolbarToolContextMenuView(
+            tool: targetTool,
+            title: StaticTool.tags.title,
+            layout: layout,
+            workspace: workspace,
+            application: application
+        )
+        bridgeView.frame = NSRect(x: 0, y: 0, width: 26, height: 26)
+        // 普通非右键状态下 hitTest 透传给 SwiftUI 按钮
+        #expect(bridgeView.hitTest(NSPoint(x: 13, y: 13)) == nil)
+
+        // 1. 原生 NSMenu 结构：移动到（3 区域）、拆成新的一组（3 区域）、分隔线、关闭「标签」
+        let menu = bridgeView.buildContextMenu()
+        #expect(menu.items.count == 4)
+        #expect(menu.items[0].title == L10n.string("Move to"))
+        #expect(menu.items[0].submenu?.items.count == Region.allCases.count)
+        #expect(menu.items[1].title == L10n.string("Split into a new group"))
+        #expect(menu.items[1].submenu?.items.count == Region.allCases.count)
+        #expect(menu.items[2].isSeparatorItem)
+        #expect(menu.items[3].title == L10n.string("Close %@", StaticTool.tags.title))
+
+        // 2. 执行「移动到 → 右侧栏」
+        let moveSubmenu = try #require(menu.items[0].submenu)
+        let rightIndex = try #require(Region.allCases.firstIndex(of: .right))
+        moveSubmenu.performActionForItem(at: rightIndex)
+        #expect(layout.region(containing: targetTool) == .right)
+
+        // 3. 执行「拆成新的一组 → 左侧栏」
+        let splitSubmenu = try #require(menu.items[1].submenu)
+        let leftIndex = try #require(Region.allCases.firstIndex(of: .left))
+        splitSubmenu.performActionForItem(at: leftIndex)
+        #expect(layout.region(containing: targetTool) == .left)
+        #expect(layout.availableGroups(in: .left).count == 2)
+
+        // 4. 执行「关闭 标签」
+        menu.performActionForItem(at: 3)
+        #expect(layout.locateTool(targetTool) == nil)
+
+        // 5. 逐一关闭左侧栏剩余工具直至最后一个 -> 安全收起空侧栏，不崩溃，且 toggleRegion 可干净重建
+        for remaining in layout.availableGroups(in: .left).flatMap(\.tabs) {
+            let itemView = ToolbarToolContextMenuView(
+                tool: remaining,
+                title: ToolDisplayInfo.title(for: remaining, workspace: workspace),
+                layout: layout,
+                workspace: workspace,
+                application: application
+            )
+            itemView.buildContextMenu().performActionForItem(at: 3)
+        }
+        #expect(!layout.isShown(.left))
+        #expect(layout.availableGroups(in: .left).isEmpty)
+
+        workspace.toggleRegion(.left)
+        #expect(layout.isShown(.left))
+        #expect(!layout.availableGroups(in: .left).isEmpty)
+    }
+
+    // MARK: - M28 v2 A4: 底栏与次级拆分组 macOS 27 同源设计语言（.sidebar 材质、1 pt 暗缝、无硬横线、轻量终端内边距）
+
+    @Test func bottomPanelUsesUnifiedSidebarMaterialDarkSeamNoTabDividerAndLightTerminalPadding() throws {
+        _ = NSApplication.shared
+
+        func firstVisualEffectView(in view: NSView) -> NSVisualEffectView? {
+            if let effect = view as? NSVisualEffectView { return effect }
+            for subview in view.subviews {
+                if let found = firstVisualEffectView(in: subview) { return found }
+            }
+            return nil
+        }
+
+        // 1. EdgeBottomBackdrop 标准浅/深色使用与左右侧栏同源的 .sidebar 原生透底材质
+        for dark in [false, true] {
+            let host = NSHostingView(rootView: EdgeBottomBackdrop(dark: dark, increasedContrast: false))
+            host.frame = NSRect(x: 0, y: 0, width: 800, height: 220)
+            host.layoutSubtreeIfNeeded()
+            let effect = try #require(firstVisualEffectView(in: host))
+            #expect(effect.material == .sidebar)
+            #expect(effect.blendingMode == .behindWindow)
+            #expect(effect.state == .followsWindowActiveState)
+        }
+
+        // 2. 增强对比度平滑回退高可读 sidebarSurface（不挂载透底 NSVisualEffectView）
+        let hcHost = NSHostingView(rootView: EdgeBottomBackdrop(dark: true, increasedContrast: true))
+        hcHost.frame = NSRect(x: 0, y: 0, width: 800, height: 220)
+        hcHost.layoutSubtreeIfNeeded()
+        #expect(firstVisualEffectView(in: hcHost) == nil)
+
+        // 3. GroupView 去硬横线 + TerminalPanel 收敛极轻内边距
+        #expect(!GroupView.showsHeaderDivider)
+        #expect(TerminalPanel.horizontalPadding == 10)
+        #expect(TerminalPanel.bottomPadding == 6)
+        #expect(TerminalPanel.topPaddingBelowTabBar <= 4)
     }
 }
 

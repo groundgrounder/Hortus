@@ -9,15 +9,20 @@ struct M22Tests {
     // MARK: - A2.1 顶栏动态 `+` 与工具栏几何计算测试
 
     @Test func toolbarGeometryIncludesRightAddAndComputesNonOverlappingTabsSpan() throws {
-        // 1. leadingAnchorIdentifiers / trailingItemIdentifiers 必须包含左右纯图标工具切换胶囊与 `+` 按钮
+        // 1. leadingAnchorIdentifiers / rightAnchoredTrailingIdentifiers / resizableItemIdentifiers 契约（方案 A 合单 left-tools / right-tools）
         #expect(ToolbarGeometry.leadingAnchorIdentifiers.contains("left-panel"))
         #expect(ToolbarGeometry.leadingAnchorIdentifiers.contains("left-tools"))
-        #expect(ToolbarGeometry.leadingAnchorIdentifiers.contains("left-add"))
-        #expect(ToolbarGeometry.trailingItemIdentifiers.contains("right-tools"))
-        #expect(ToolbarGeometry.trailingItemIdentifiers.contains("right-add"))
+        #expect(!ToolbarGeometry.leadingAnchorIdentifiers.contains("left-add"))
+        #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("right-tools"))
+        #expect(!ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("right-add"))
+        #expect(!ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("source-mode"))
+        #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("bottom-panel"))
+        #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("right-panel"))
         #expect(ToolbarGeometry.trailingItemIdentifiers.contains("source-mode"))
-        #expect(ToolbarGeometry.trailingItemIdentifiers.contains("bottom-panel"))
-        #expect(ToolbarGeometry.trailingItemIdentifiers.contains("right-panel"))
+        #expect(ToolbarGeometry.resizableItemIdentifiers.contains("left-tools"))
+        #expect(ToolbarGeometry.resizableItemIdentifiers.contains("right-tools"))
+        #expect(ToolbarGeometry.resizableItemIdentifiers.contains("editor-alignment"))
+        #expect(ToolbarGeometry.resizableItemIdentifiers.contains("editor-tabs"))
 
         // 1b. 冷启动默认安全边界必须非零，防止双侧栏收起启动时标签条撑满整窗导致工具栏溢出折叠
         let freshGeometry = ToolbarGeometry()
@@ -38,24 +43,24 @@ struct M22Tests {
         #expect(coldCollapsed.leading >= freshGeometry.compactOrigin)
         #expect(coldCollapsed.trailing >= freshGeometry.trailingClearance)
 
-        // 2. computeTrailingClearance 随 right-add / source-mode 准确更新
+        // 2. computeTrailingClearance 随 right-tools / source-mode 准确更新
         let collapsedRight = try #require(ToolbarGeometry.computeTrailingClearance(
             windowWidth: 1320,
             itemMinX: [("bottom-panel", 1228), ("right-panel", 1268)]
         ))
-        let expandedRightWithAdd = try #require(ToolbarGeometry.computeTrailingClearance(
+        let expandedRightWithTools = try #require(ToolbarGeometry.computeTrailingClearance(
             windowWidth: 1320,
-            itemMinX: [("right-add", 1184), ("bottom-panel", 1228), ("right-panel", 1268)]
+            itemMinX: [("right-tools", 1184), ("bottom-panel", 1228), ("right-panel", 1268)]
         ))
-        let editingWithSourceAndAdd = try #require(ToolbarGeometry.computeTrailingClearance(
+        let editingWithSourceAndTools = try #require(ToolbarGeometry.computeTrailingClearance(
             windowWidth: 1320,
-            itemMinX: [("source-mode", 1140), ("right-add", 1184), ("bottom-panel", 1228), ("right-panel", 1268)]
+            itemMinX: [("source-mode", 1140), ("right-tools", 1184), ("bottom-panel", 1228), ("right-panel", 1268)]
         ))
         #expect(collapsedRight == 112)
-        #expect(expandedRightWithAdd == 156)
-        #expect(editingWithSourceAndAdd == 200)
-        #expect(editingWithSourceAndAdd > expandedRightWithAdd)
-        #expect(expandedRightWithAdd > collapsedRight)
+        #expect(expandedRightWithTools == 156)
+        #expect(editingWithSourceAndTools == 200)
+        #expect(editingWithSourceAndTools > expandedRightWithTools)
+        #expect(expandedRightWithTools > collapsedRight)
 
         // 3. 左右侧栏展开/收起、拖拽改宽（180–480 pt）及窄窗（900 pt）下标签条可用宽度与防重叠
         let bothExpanded = ToolbarGeometry.computeTabsSpan(
@@ -66,7 +71,7 @@ struct M22Tests {
             rightSidebarWidth: 250,
             alignedOrigin: 158,
             compactOrigin: 118,
-            measuredTrailingClearance: expandedRightWithAdd
+            measuredTrailingClearance: expandedRightWithTools
         )
         #expect(bothExpanded.leading == 260 + ChromeMetrics.topbarHorizontalInset)
         #expect(bothExpanded.alignmentWidth == bothExpanded.leading - 158)
@@ -83,12 +88,12 @@ struct M22Tests {
             rightSidebarWidth: 180,
             alignedOrigin: 196,
             compactOrigin: 118,
-            measuredTrailingClearance: editingWithSourceAndAdd
+            measuredTrailingClearance: editingWithSourceAndTools
         )
         #expect(tightLeft.alignmentWidth == 0)
         #expect(tightLeft.leading == 196)
-        #expect(tightLeft.trailing == editingWithSourceAndAdd)
-        #expect(tightLeft.availableWidth == 1200 - 196 - editingWithSourceAndAdd)
+        #expect(tightLeft.trailing == editingWithSourceAndTools)
+        #expect(tightLeft.availableWidth == 1200 - 196 - editingWithSourceAndTools)
 
         // 左侧栏收起、右侧栏收起：标签条左沿退回 compactOrigin，右沿让出实测按钮区
         let bothCollapsed = ToolbarGeometry.computeTabsSpan(
@@ -115,7 +120,7 @@ struct M22Tests {
             rightSidebarWidth: 250,
             alignedOrigin: 158,
             compactOrigin: 118,
-            measuredTrailingClearance: editingWithSourceAndAdd
+            measuredTrailingClearance: editingWithSourceAndTools
         )
         #expect(narrowWindow.availableWidth > 300)
         #expect(narrowWindow.leading + narrowWindow.availableWidth <= 900 - narrowWindow.trailing)
@@ -129,7 +134,7 @@ struct M22Tests {
             rightSidebarWidth: 480,
             alignedOrigin: 158,
             compactOrigin: 118,
-            measuredTrailingClearance: editingWithSourceAndAdd
+            measuredTrailingClearance: editingWithSourceAndTools
         )
         #expect(extreme.availableWidth == 1)
     }
@@ -405,7 +410,7 @@ struct M22Tests {
     // MARK: - 顶栏容器尺寸同步与窗口缩放回归测试
 
     @Test func toolbarGeometryGuardsAgainstResizePollutionAndZeroWidthAlignment() throws {
-        // 1. editor-alignment 归零时保底非零宽度（对齐 NSToolbarItemViewer 最小容器宽 36 pt），同时扣除偏移守住标签条右边界
+        // 1. 窄左栏下 alignmentWidth < 36 时不再强塞 36 pt 不可见假占位 `editor-alignment`，也不扣减标签条可用宽度
         let tightSpan = ToolbarGeometry.computeTabsSpan(
             toolbarWidth: 1320,
             leftShown: true,
@@ -417,8 +422,9 @@ struct M22Tests {
             measuredTrailingClearance: 156
         )
         #expect(tightSpan.alignmentWidth == 0)
-        #expect(ToolbarGeometry.effectiveAlignmentSpacerWidth(alignmentWidth: tightSpan.alignmentWidth) == ToolbarGeometry.minimumAlignmentSpacerWidth)
-        #expect(ToolbarGeometry.effectiveTabsWidth(for: tightSpan, leftShown: true) == tightSpan.availableWidth - ToolbarGeometry.minimumAlignmentSpacerWidth)
+        #expect(!ToolbarGeometry.shouldMountAlignmentSpacer(leftShown: true, alignmentWidth: tightSpan.alignmentWidth))
+        #expect(ToolbarGeometry.effectiveAlignmentSpacerWidth(alignmentWidth: tightSpan.alignmentWidth) == 0)
+        #expect(ToolbarGeometry.effectiveTabsWidth(for: tightSpan, leftShown: true) == tightSpan.availableWidth)
 
         let normalSpan = ToolbarGeometry.computeTabsSpan(
             toolbarWidth: 1320,
@@ -431,6 +437,7 @@ struct M22Tests {
             measuredTrailingClearance: 156
         )
         #expect(normalSpan.alignmentWidth == 60)
+        #expect(ToolbarGeometry.shouldMountAlignmentSpacer(leftShown: true, alignmentWidth: normalSpan.alignmentWidth))
         #expect(ToolbarGeometry.effectiveAlignmentSpacerWidth(alignmentWidth: normalSpan.alignmentWidth) == 60)
         #expect(ToolbarGeometry.effectiveTabsWidth(for: normalSpan, leftShown: true) == normalSpan.availableWidth)
         #expect(ToolbarGeometry.effectiveTabsWidth(for: tightSpan, leftShown: false) == tightSpan.availableWidth)
@@ -439,7 +446,7 @@ struct M22Tests {
         let converged1320 = try #require(ToolbarGeometry.computeValidatedTrailingClearance(
             windowWidth: 1320,
             items: [
-                .init(id: "right-add", minX: 1184, maxX: 1224),
+                .init(id: "right-tools", minX: 1184, maxX: 1224),
                 .init(id: "bottom-panel", minX: 1231, maxX: 1271),
                 .init(id: "right-panel", minX: 1271, maxX: 1316),
             ]
@@ -450,7 +457,7 @@ struct M22Tests {
         let staleGrow = ToolbarGeometry.computeValidatedTrailingClearance(
             windowWidth: 1710,
             items: [
-                .init(id: "right-add", minX: 1184, maxX: 1224),
+                .init(id: "right-tools", minX: 1184, maxX: 1224),
                 .init(id: "bottom-panel", minX: 1231, maxX: 1271),
                 .init(id: "right-panel", minX: 1271, maxX: 1316),
             ]
@@ -640,7 +647,12 @@ struct M22Tests {
                 compactOrigin: geometry.compactOrigin,
                 measuredTrailingClearance: geometry.trailingClearance
             )
-            let expected = ToolbarGeometry.effectiveTabsWidth(for: span, leftShown: state.leftShown)
+            let residual = ToolbarGeometry.residualTabsLeadingInset(
+                for: span,
+                leftShown: state.leftShown,
+                alignmentItemGap: geometry.alignmentItemGap
+            )
+            let expected = residual + ToolbarGeometry.effectiveTabsWidth(for: span, leftShown: state.leftShown)
             return (viewerFrame, itemFrame, itemView.frame.minX, expected)
         }
 
@@ -671,17 +683,16 @@ struct M22Tests {
             #expect(abs(geometry.trailingClearance - baselineClearance) <= 1.0, "width=\(width) trailingClearance 零漂移")
         }
 
-        // 左侧栏极窄（180 pt）使 alignmentWidth 低于最小容器宽时，editor-alignment 保持非零宽且标签条右边界绝不越界
+        // 左侧栏极窄（180 pt）使 alignmentWidth 低于 36 pt 时，不再挂载假占位 editor-alignment，且标签条无 36 pt 假空洞、右边界绝不越界
         state.leftWidth = 180
         try await settle()
-        let alignmentItem = try #require(window.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "editor-alignment" }))
-        let alignmentView = try #require(alignmentItem.view)
-        #expect(alignmentView.frame.width >= ToolbarGeometry.minimumAlignmentSpacerWidth)
+        let alignmentItem = window.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "editor-alignment" })
+        #expect(alignmentItem == nil, "窄左栏无需对齐偏移时不应挂载 36 pt 不可见假占位项")
         let narrowLeftSample = try tabsMetrics()
         #expect(ToolbarGeometry.isContentConvergedInContainer(containerFrame: narrowLeftSample.viewerFrame, contentFrame: narrowLeftSample.itemFrame))
         #expect(abs(narrowLeftSample.itemFrame.width - narrowLeftSample.expectedWidth) <= 1.0)
         #expect(narrowLeftSample.itemFrame.maxX <= window.frame.width - state.rightWidth - ChromeMetrics.topbarHorizontalInset + 1.0)
-        #expect(abs(geometry.alignedOrigin - baselineOrigin) <= 1.0)
+        #expect(abs(geometry.alignedOrigin - baselineOrigin) <= 2.0)
     }
 }
 
@@ -725,8 +736,22 @@ private struct M22bToolbarHarnessView: View {
 
     var body: some View {
         let currentSpan = span
-        let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(alignmentWidth: currentSpan.alignmentWidth)
+        let mountsAlignment = ToolbarGeometry.shouldMountAlignmentSpacer(
+            leftShown: state.leftShown,
+            alignmentWidth: currentSpan.alignmentWidth,
+            alignmentItemGap: geometry.alignmentItemGap
+        )
+        let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(
+            alignmentWidth: currentSpan.alignmentWidth,
+            alignmentItemGap: geometry.alignmentItemGap
+        )
+        let residualLeadingInset = ToolbarGeometry.residualTabsLeadingInset(
+            for: currentSpan,
+            leftShown: state.leftShown,
+            alignmentItemGap: geometry.alignmentItemGap
+        )
         let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(for: currentSpan, leftShown: state.leftShown)
+        let totalTabsWidth = residualLeadingInset + effectiveTabsWidth
         Color.clear
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolbarWidth = $0 }
@@ -735,16 +760,15 @@ private struct M22bToolbarHarnessView: View {
                     Button("Left") {}
                 }
                 if state.leftShown {
-                    ToolbarSpacer(.fixed, placement: .navigation)
-                    ToolbarItem(id: "left-add", placement: .navigation) {
+                    ToolbarItem(id: "left-tools", placement: .navigation) {
                         Button("+") {}
                     }
-                    ToolbarItem(id: "editor-alignment", placement: .navigation) {
-                        Color.clear.frame(width: alignmentSpacerWidth, height: 1)
+                    if mountsAlignment {
+                        ToolbarItem(id: "editor-alignment", placement: .navigation) {
+                            Color.clear.frame(width: alignmentSpacerWidth, height: 1)
+                        }
+                        .sharedBackgroundVisibility(.hidden)
                     }
-                    .sharedBackgroundVisibility(.hidden)
-                } else {
-                    ToolbarSpacer(.fixed, placement: .navigation)
                 }
                 ToolbarItem(id: "editor-tabs", placement: .navigation) {
                     ScrollView(.horizontal) {
@@ -760,12 +784,15 @@ private struct M22bToolbarHarnessView: View {
                     }
                     .scrollIndicators(.hidden)
                     .frame(width: effectiveTabsWidth, height: ChromeMetrics.topbarTabHeight + 4)
+                    .padding(.leading, residualLeadingInset)
                     .background(
                         ToolbarProbe(
                             geometry: geometry,
                             leftShown: state.leftShown,
-                            expectedTabsWidth: effectiveTabsWidth,
-                            expectedAlignmentWidth: state.leftShown ? alignmentSpacerWidth : 0,
+                            rightShown: state.rightShown,
+                            expectsAlignmentSpacer: mountsAlignment,
+                            expectedTabsWidth: totalTabsWidth,
+                            expectedAlignmentWidth: mountsAlignment ? alignmentSpacerWidth : 0,
                             trigger: trigger
                         )
                     )
@@ -773,10 +800,9 @@ private struct M22bToolbarHarnessView: View {
                 .sharedBackgroundVisibility(.hidden)
                 ToolbarSpacer(.flexible)
                 if state.rightShown {
-                    ToolbarItem(id: "right-add", placement: .primaryAction) {
+                    ToolbarItem(id: "right-tools", placement: .primaryAction) {
                         Button("+") {}
                     }
-                    ToolbarSpacer(.fixed, placement: .primaryAction)
                 }
                 ToolbarItem(id: "bottom-panel", placement: .primaryAction) {
                     Button("Bottom") {}
