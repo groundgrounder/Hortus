@@ -3,8 +3,9 @@
 //! 会话目录在 `<data>/agent-sessions/<UUID>/`，不是可删除缓存。元数据每次
 //! 原子替换；只有快照完整结束后才标记为 `ready`。
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,9 @@ pub const SESSIONS_DIRECTORY: &str = "agent-sessions";
 const METADATA_FILE: &str = "session.json";
 const MANIFEST_FILE: &str = "manifest.json";
 const SNAPSHOT_DIRECTORY: &str = "snapshot";
+const TRANSCRIPT_FILE: &str = "transcript.json";
+const MAX_TRANSCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_TITLE_CHARS: usize = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,6 +122,12 @@ pub struct SessionRecord {
     pub adapter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 pub struct HistoryStore {
@@ -177,6 +187,9 @@ impl HistoryStore {
             error: None,
             adapter: None,
             external_session_id: None,
+            profile_id: None,
+            title: None,
+            updated_at_ms: None,
         };
         self.write_record(&record)?;
         let started = Instant::now();
@@ -250,6 +263,17 @@ impl HistoryStore {
         adapter: &str,
         external_session_id: &str,
     ) -> io::Result<SessionRecord> {
+        self.bind_external_session_meta(id, adapter, external_session_id, None, None)
+    }
+
+    pub fn bind_external_session_meta(
+        &self,
+        id: &str,
+        adapter: &str,
+        external_session_id: &str,
+        profile_id: Option<&str>,
+        title: Option<&str>,
+    ) -> io::Result<SessionRecord> {
         if adapter.trim().is_empty() || external_session_id.trim().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -264,8 +288,85 @@ impl HistoryStore {
             }
             record.adapter = Some(adapter.to_owned());
             record.external_session_id = Some(external_session_id.to_owned());
+            if let Some(profile_id) = profile_id {
+                record.profile_id = Some(profile_id.to_owned());
+            }
+            if let Some(title) = title {
+                record.title = Some(bounded_title(title));
+            }
+            record.updated_at_ms = Some(now_ms());
             Ok(true)
         })
+    }
+
+    /// Resume against the original snapshot so review still compares against the same baseline.
+    pub fn resume_session(&self, id: &str) -> io::Result<SessionRecord> {
+        self.update(id, |record| {
+            if !record.state.usable() || !self.snapshot_complete(record) {
+                return Err(io::Error::other("history.incomplete_session"));
+            }
+            record.state = SessionState::Running;
+            record.started_at_ms.get_or_insert_with(now_ms);
+            record.ended_at_ms = None;
+            record.exit_code = None;
+            record.updated_at_ms = Some(now_ms());
+            Ok(true)
+        })
+    }
+
+    pub fn update_session_title(&self, id: &str, title: &str) -> io::Result<SessionRecord> {
+        self.update(id, |record| {
+            record.title = Some(bounded_title(title));
+            record.updated_at_ms = Some(now_ms());
+            Ok(true)
+        })
+    }
+
+    /// Save JSON built from the rendered conversation timeline.
+    /// Callers supply normalized entries without environment variables or wire frames.
+    pub fn save_transcript(&self, id: &str, json: &str) -> io::Result<()> {
+        let path = self.transcript_path(id)?;
+        validate_transcript(json)?;
+        let record = self.record(id)?;
+        if fs::canonicalize(self.sessions_directory())?.starts_with(&record.vault) {
+            return Err(io::Error::other("history.transcript_in_vault"));
+        }
+        atomic_write(&path, json.as_bytes())
+    }
+
+    pub fn load_transcript(&self, id: &str) -> io::Result<Option<String>> {
+        let path = self.transcript_path(id)?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() {
+            return Err(io::Error::other("history.invalid_transcript"));
+        }
+        if metadata.len() > MAX_TRANSCRIPT_BYTES {
+            return Err(io::Error::other("history.transcript_too_large"));
+        }
+        let mut json = String::new();
+        fs::File::open(path)?
+            .take(MAX_TRANSCRIPT_BYTES + 1)
+            .read_to_string(&mut json)?;
+        validate_transcript(&json)?;
+        Ok(Some(json))
+    }
+
+    pub fn has_transcript(&self, id: &str) -> bool {
+        self.transcript_path(id)
+            .and_then(fs::symlink_metadata)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_TRANSCRIPT_BYTES)
+    }
+
+    fn transcript_path(&self, id: &str) -> io::Result<PathBuf> {
+        let directory = self.session_directory(id)?;
+        if fs::symlink_metadata(&directory).is_ok_and(|metadata| !metadata.is_dir()) {
+            return Err(io::Error::other("history.invalid_session"));
+        }
+        Ok(directory.join(TRANSCRIPT_FILE))
     }
 
     /// 终态单调：已经退出、中断、取消或失败的会话不再接受新的终态或 running。
@@ -282,6 +383,9 @@ impl HistoryStore {
             record.state = state;
             record.exit_code = exit_code;
             record.ended_at_ms = Some(now_ms());
+            if record.updated_at_ms.is_some() {
+                record.updated_at_ms = record.ended_at_ms;
+            }
             Ok(true)
         })
     }
@@ -308,6 +412,9 @@ impl HistoryStore {
                     _ => return Ok(false),
                 }
                 record.ended_at_ms = Some(now_ms());
+                if record.updated_at_ms.is_some() {
+                    record.updated_at_ms = record.ended_at_ms;
+                }
                 Ok(true)
             })?;
         }
@@ -367,6 +474,27 @@ impl HistoryStore {
         Ok(records)
     }
 
+    pub fn list_recoverable(&self, vault: Option<&str>) -> io::Result<Vec<SessionRecord>> {
+        let mut candidates: Vec<_> = self
+            .list(vault)?
+            .into_iter()
+            .filter(|record| record.state.usable() && record.external_session_id.is_some())
+            .map(|record| (self.has_transcript(&record.id), record))
+            .collect();
+        candidates
+            .sort_by(|(has_a, a), (has_b, b)| has_b.cmp(has_a).then_with(|| activity_order(a, b)));
+        let mut seen = BTreeSet::new();
+        let mut records: Vec<_> = candidates
+            .into_iter()
+            .map(|(_, record)| record)
+            .filter(|record| {
+                seen.insert((record.adapter.clone(), record.external_session_id.clone()))
+            })
+            .collect();
+        records.sort_by(activity_order);
+        Ok(records)
+    }
+
     fn update(
         &self,
         id: &str,
@@ -388,6 +516,32 @@ impl HistoryStore {
         let data = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
         atomic_write(&directory.join(METADATA_FILE), &data)
     }
+}
+
+fn activity_order(a: &SessionRecord, b: &SessionRecord) -> std::cmp::Ordering {
+    let active_at = |record: &SessionRecord| {
+        record
+            .updated_at_ms
+            .or(record.ended_at_ms)
+            .or(record.started_at_ms)
+            .unwrap_or(record.created_at_ms)
+    };
+    active_at(b)
+        .cmp(&active_at(a))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+fn bounded_title(title: &str) -> String {
+    title.chars().take(MAX_TITLE_CHARS).collect()
+}
+
+fn validate_transcript(json: &str) -> io::Result<()> {
+    if json.len() as u64 > MAX_TRANSCRIPT_BYTES {
+        return Err(io::Error::other("history.transcript_too_large"));
+    }
+    serde_json::from_str::<serde::de::IgnoredAny>(json)
+        .map(|_| ())
+        .map_err(|_| io::Error::other("history.invalid_transcript"))
 }
 
 fn read_record(path: &Path) -> io::Result<SessionRecord> {
