@@ -9,7 +9,11 @@ struct M22Tests {
     // MARK: - A2.1 顶栏动态 `+` 与工具栏几何计算测试
 
     @Test func toolbarGeometryIncludesRightAddAndComputesNonOverlappingTabsSpan() throws {
-        // 1. trailingItemIdentifiers 必须包含右侧 `+`（right-add）与源码模式（source-mode）
+        // 1. leadingAnchorIdentifiers / trailingItemIdentifiers 必须包含左右纯图标工具切换胶囊与 `+` 按钮
+        #expect(ToolbarGeometry.leadingAnchorIdentifiers.contains("left-panel"))
+        #expect(ToolbarGeometry.leadingAnchorIdentifiers.contains("left-tools"))
+        #expect(ToolbarGeometry.leadingAnchorIdentifiers.contains("left-add"))
+        #expect(ToolbarGeometry.trailingItemIdentifiers.contains("right-tools"))
         #expect(ToolbarGeometry.trailingItemIdentifiers.contains("right-add"))
         #expect(ToolbarGeometry.trailingItemIdentifiers.contains("source-mode"))
         #expect(ToolbarGeometry.trailingItemIdentifiers.contains("bottom-panel"))
@@ -335,8 +339,8 @@ struct M22Tests {
             for (selected, hovered) in [(false, false), (false, true), (true, false)] {
                 rowView.isSelected = selected
                 rowView.isHovered = hovered
-                #expect(label.textColor == (selected ? .controlAccentColor : .labelColor))
-                #expect(icon.contentTintColor == (selected ? .controlAccentColor : .secondaryLabelColor))
+                #expect(label.textColor == .labelColor)
+                #expect(icon.contentTintColor == .controlAccentColor)
                 let rep = try #require(NSBitmapImageRep(
                     bitmapDataPlanes: nil,
                     pixelsWide: 440,

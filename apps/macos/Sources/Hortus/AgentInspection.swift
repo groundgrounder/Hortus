@@ -187,6 +187,9 @@ enum AgentInspection {
         if mode == "panel-demo-snapshots" {
             return try await runPanelDemoSnapshots(workspace: workspace, layout: layout, arguments: arguments)
         }
+        if mode == "m28-demo-snapshots" {
+            return try await runM28DemoSnapshots(workspace: workspace, layout: layout, arguments: arguments)
+        }
         let controller = workspace.terminals
         workspace.showTerminal()
         var result: [String: Any] = ["mode": mode, "root": workspace.root ?? ""]
@@ -814,6 +817,320 @@ enum AgentInspection {
             "dark_math_count": darkMathCount,
             "dark_diagram_count": darkDiagramCount,
             "dark_has_table": darkHasTable,
+        ]
+    }
+
+    /// 仅用于公开演示库的 M28 视觉自证（6 张 2x Retina PNG，绝不触碰任何私人库或真实 CLI）。
+    private static func runM28DemoSnapshots(
+        workspace: Workspace,
+        layout: Layout,
+        arguments: [String]
+    ) async throws -> [String: Any] {
+        guard let outputDir = argument("agent-demo-output", in: arguments),
+              let application = workspace.application,
+              let mainWindow = application.records.first(where: { $0.workspace === workspace })?.window
+                ?? NSApp.windows.first(where: \.isVisible) else {
+            throw CocoaError(.coderValueNotFound)
+        }
+
+        try FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+
+        let profiles: [StructuredAgentProfileInfo] = [
+            StructuredAgentProfileInfo(
+                id: "demo-codex",
+                name: "Codex",
+                command: "/usr/local/bin/hortus-demo-codex",
+                args: ["app-server", "--stdio"],
+                adapter: "codex",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+            StructuredAgentProfileInfo(
+                id: "demo-omp",
+                name: "OMP",
+                command: "/usr/local/bin/hortus-demo-omp",
+                args: ["--mode=acp"],
+                adapter: "acp",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+        ]
+        workspace.agentPanel.autoPreConnectEnabled = false
+        workspace.agentPanel.errorMessage = nil
+        application.applyAgentProfiles(profiles, defaultProfile: "demo-codex")
+        application.applyShowToolbarLabels(false)
+
+        let targetHeight = min(840, (mainWindow.screen?.visibleFrame.height ?? 840) - 40)
+        mainWindow.setContentSize(NSSize(width: 1340, height: max(760, targetHeight)))
+        mainWindow.center()
+        layout.visible[.left] = true
+        layout.size[.left] = 256
+        layout.visible[.bottom] = false
+        layout.visible[.right] = true
+        layout.size[.right] = 352
+        workspace.showAgentPanel(selectingProfileID: "demo-codex")
+
+        let notePath = argument("agent-demo-note", in: arguments) ?? "specs/Architecture.md"
+        workspace.openNote(notePath)
+        try await wait(seconds: 12, until: "M28 演示笔记加载完成") {
+            !workspace.tabs.contains(where: \.loading)
+                && workspace.current?.document?.mountedTextView != nil
+                && !(workspace.current?.document?.mountedTextView?.diagramPending ?? true)
+        }
+
+        // 填充公开演示 Agent 对话流（用于同时展示右侧面板静态与滚入顶栏背后柔边效果）。
+        let panel = workspace.agentPanel
+        panel.errorMessage = nil
+        panel.phase = .ready
+        panel.applySessionControls(AgentSessionControlsInfo(
+            models: [
+                AgentModelOptionInfo(
+                    id: "gpt-5.3-codex",
+                    name: "gpt-5.3-codex",
+                    description: nil,
+                    thoughtLevels: [
+                        AgentThoughtLevelOptionInfo(id: "low", name: "low", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "medium", name: "medium", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "high", name: "high", description: nil),
+                    ],
+                    defaultThoughtLevelId: "high"
+                ),
+            ],
+            thoughtLevels: [
+                AgentThoughtLevelOptionInfo(id: "low", name: "low", description: nil),
+                AgentThoughtLevelOptionInfo(id: "medium", name: "medium", description: nil),
+                AgentThoughtLevelOptionInfo(id: "high", name: "high", description: nil),
+            ],
+            currentModelId: "gpt-5.3-codex",
+            currentThoughtLevelId: "high",
+            modelConfigId: nil,
+            thoughtLevelConfigId: nil
+        ))
+        panel.timeline = [
+            .user(AgentUserMessage(
+                id: UUID(),
+                text: "Summarize the single-row glass toolbar and soft scroll-edge behavior.",
+                contextBadges: [AgentContextChip.activeNote(relpath: notePath).badge]
+            )),
+            .traceGroup(AgentTraceGroup(
+                id: UUID(),
+                steps: [
+                    .tool(AgentToolStep(
+                        id: UUID(),
+                        turnId: 1,
+                        itemId: 1,
+                        kind: "read",
+                        title: "Read Architecture.md",
+                        rawStatus: "completed",
+                        statusTone: .done,
+                        output: "Native rendering pipeline."
+                    )),
+                ],
+                latestTitle: "Read Architecture.md",
+                finalized: true,
+                userToggled: false,
+                isExpanded: false
+            )),
+            .assistant(AgentAssistantSegment(
+                id: UUID(),
+                turnId: 1,
+                itemId: 2,
+                text: """
+                Four visual refinements are now aligned:
+
+                1. Edge-to-edge sidebar with a calm dark 1 pt seam.
+                2. Single-row 32 pt floating glass toolbar with pure-icon tool switchers.
+                3. Neutral translucent file tree selection with accent icons and tail truncation.
+                4. Full-bleed scrolling behind the toolbar with soft edge blur across all three columns.
+                """,
+                meta: "gpt-5.3-codex · 128 in · 64 out",
+                isStreaming: false
+            )),
+            .user(AgentUserMessage(
+                id: UUID(),
+                text: "Verify forward-compatible layout loading and startup resilience.",
+                contextBadges: []
+            )),
+            .assistant(AgentAssistantSegment(
+                id: UUID(),
+                turnId: 2,
+                itemId: 3,
+                text: """
+                Shared `hortus-config` now sanitizes unknown future panel identifiers, duplicate entries, and out-of-bounds widths in memory while keeping `save_layout` strict and leaving user files untouched on disk.
+
+                Corrupt `layout.toml` or `session.toml` degrades cleanly without blocking core bootstrap or folder opening.
+                """,
+                meta: "gpt-5.3-codex · 96 in · 54 out",
+                isStreaming: false
+            )),
+        ]
+        panel.clearContextChips()
+        panel.composerText = ""
+
+        func findFileTreeScroll(in root: NSView) -> FileTreeScrollView? {
+            if let s = root as? FileTreeScrollView { return s }
+            for sub in root.subviews {
+                if let found = findFileTreeScroll(in: sub) { return found }
+            }
+            return nil
+        }
+
+        func expandAllFileTreeFolders() {
+            guard let content = mainWindow.contentView,
+                  let scroll = findFileTreeScroll(in: content),
+                  let outline = scroll.documentView as? NSOutlineView else { return }
+            outline.expandItem(nil, expandChildren: true)
+            outline.layoutSubtreeIfNeeded()
+        }
+
+        func findAgentTimelineScroll(in root: NSView, excluding excluded: Set<ObjectIdentifier>) -> NSScrollView? {
+            if let scroll = root as? NSScrollView,
+               !excluded.contains(ObjectIdentifier(scroll)),
+               !(scroll is DiagramScrollView),
+               !(scroll is FileTreeScrollView) {
+                let frameInWindow = scroll.convert(scroll.bounds, to: nil)
+                if frameInWindow.minX > (mainWindow.contentView?.bounds.width ?? 1000) * 0.65,
+                   frameInWindow.height > 200 {
+                    return scroll
+                }
+            }
+            for sub in root.subviews {
+                if let found = findAgentTimelineScroll(in: sub, excluding: excluded) { return found }
+            }
+            return nil
+        }
+
+        func scrollColumns(noteDelta: CGFloat, treeDelta: CGFloat, agentDelta: CGFloat = 0) {
+            var excluded: Set<ObjectIdentifier> = []
+            if let textView = workspace.current?.document?.mountedTextView,
+               let scroll = textView.enclosingScrollView {
+                excluded.insert(ObjectIdentifier(scroll))
+                let y = min(textView.maxScrollY, max(textView.minScrollY, textView.minScrollY + noteDelta))
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            if let content = mainWindow.contentView,
+               let treeScroll = findFileTreeScroll(in: content) {
+                excluded.insert(ObjectIdentifier(treeScroll))
+                let topInset = treeScroll.contentInsets.top
+                let y = -topInset + treeDelta
+                treeScroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                treeScroll.reflectScrolledClipView(treeScroll.contentView)
+                treeScroll.reportScrollOffset()
+            }
+            if let content = mainWindow.contentView,
+               let agentScroll = findAgentTimelineScroll(in: content, excluding: excluded) {
+                let topInset = agentScroll.contentInsets.top
+                let y = -topInset + agentDelta
+                agentScroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                agentScroll.reflectScrolledClipView(agentScroll.contentView)
+            }
+        }
+
+        func settle(_ ms: Int = 450) async throws {
+            mainWindow.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(ms))
+            mainWindow.layoutIfNeeded()
+            mainWindow.displayIfNeeded()
+        }
+
+        expandAllFileTreeFolders()
+
+        // 1. 01-shell-dark-icon-only.png
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        application.applyShowToolbarLabels(false)
+        try await settle(300)
+        scrollColumns(noteDelta: 0, treeDelta: 0, agentDelta: 0)
+        try await settle(500)
+        let shot1 = URL(fileURLWithPath: outputDir).appendingPathComponent("01-shell-dark-icon-only.png").path
+        try await AppDelegate.snapshot(to: shot1, window: mainWindow)
+
+        // 2. 02-shell-light-icon-only.png
+        NSApp.appearance = NSAppearance(named: .aqua)
+        scrollColumns(noteDelta: 0, treeDelta: 0, agentDelta: 0)
+        try await settle(550)
+        let shot2 = URL(fileURLWithPath: outputDir).appendingPathComponent("02-shell-light-icon-only.png").path
+        try await AppDelegate.snapshot(to: shot2, window: mainWindow)
+
+        // 3. 03-shell-dark-scrolled-under.png（正文与左右侧栏向下滚动穿过顶栏柔边虚化）
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        try await settle(250)
+        scrollColumns(noteDelta: 132, treeDelta: 76, agentDelta: 68)
+        try await settle(550)
+        let shot3 = URL(fileURLWithPath: outputDir).appendingPathComponent("03-shell-dark-scrolled-under.png").path
+        try await AppDelegate.snapshot(to: shot3, window: mainWindow)
+
+        // 4. 04-shell-dark-with-labels.png（开启 Finder 同款顶栏下方文字标签）
+        application.applyShowToolbarLabels(true)
+        try await settle(350)
+        scrollColumns(noteDelta: 0, treeDelta: 0, agentDelta: 0)
+        try await settle(550)
+        let toolbarModeWithLabels = mainWindow.toolbar?.displayMode == .iconAndLabel
+        let shot4 = URL(fileURLWithPath: outputDir).appendingPathComponent("04-shell-dark-with-labels.png").path
+        try await AppDelegate.snapshot(to: shot4, window: mainWindow)
+
+        // 5. 05-settings-general-toolbar-toggle.png（设置 → 通用 新增开关）
+        let existingWindows = Set(NSApp.windows.map { ObjectIdentifier($0) })
+        application.openSettings(tab: .general)
+        try await Task.sleep(for: .milliseconds(450))
+        if !NSApp.windows.contains(where: {
+            $0.isVisible && $0.styleMask.contains(.titled)
+                && !existingWindows.contains(ObjectIdentifier($0))
+                && !($0.delegate is VaultWindowDelegate)
+        }) {
+            _ = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+        }
+        try await wait(seconds: 15, until: "设置窗口打开并加载通用页") {
+            guard let model = SettingsInspectionBridge.current, !model.loading else { return false }
+            return NSApp.windows.contains {
+                $0.isVisible && $0.styleMask.contains(.titled)
+                    && !existingWindows.contains(ObjectIdentifier($0))
+                    && !($0.delegate is VaultWindowDelegate)
+            }
+        }
+        guard let settingsWindow = NSApp.windows.first(where: {
+            $0.isVisible && $0.styleMask.contains(.titled)
+                && !existingWindows.contains(ObjectIdentifier($0))
+                && !($0.delegate is VaultWindowDelegate)
+        }) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        SettingsInspectionBridge.current?.tab = .general
+        settingsWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        try await Task.sleep(for: .milliseconds(500))
+        settingsWindow.layoutIfNeeded()
+        settingsWindow.displayIfNeeded()
+        let shot5 = URL(fileURLWithPath: outputDir).appendingPathComponent("05-settings-general-toolbar-toggle.png").path
+        try await AppDelegate.snapshot(to: shot5, window: settingsWindow)
+        settingsWindow.close()
+
+        // 6. 06-shell-light-scrolled-under.png（浅色模式向下滚动穿过顶栏柔边虚化）
+        application.applyShowToolbarLabels(false)
+        NSApp.appearance = NSAppearance(named: .aqua)
+        try await settle(400)
+        scrollColumns(noteDelta: 132, treeDelta: 76, agentDelta: 68)
+        try await settle(550)
+        let shot6 = URL(fileURLWithPath: outputDir).appendingPathComponent("06-shell-light-scrolled-under.png").path
+        try await AppDelegate.snapshot(to: shot6, window: mainWindow)
+
+        let toolbarReport = ToolbarInspection.measure(window: mainWindow, layout: layout)
+        return [
+            "mode": "m28-demo-snapshots",
+            "shots": [shot1, shot2, shot3, shot4, shot5, shot6],
+            "toolbar_mode_with_labels": toolbarModeWithLabels,
+            "toolbar_measure": toolbarReport,
         ]
     }
 }
