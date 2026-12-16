@@ -37,6 +37,7 @@ struct ReadingText: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = DiagramScrollView()
         scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true
+        scroll.automaticallyAdjustsContentInsets = true
         scroll.contentView.postsBoundsChangedNotifications = true
         let view = DiagramTextView(diagramLayout: true)
         view.isReading = true; view.isEditable = false; view.isSelectable = true; view.isRichText = true
@@ -262,7 +263,7 @@ struct ReadingText: NSViewRepresentable {
         }
         func syncActiveHeading() {
             guard let view, let input, !ranges.isEmpty, !input.document.headings.isEmpty else { return }
-            let visible = view.visibleRect
+            let visible = view.effectiveVisibleRect
             let x = view.textContainerInset.width + 1
             let y = max(visible.minY + 18, view.textContainerInset.height + 1)
             let rawPos = view.characterIndexForInsertion(at: CGPoint(x: x, y: y))
@@ -542,7 +543,7 @@ struct ReadingText: NSViewRepresentable {
                 // 新视图已在文首；避免为零锚点重复迁移视口、重排首屏。
                 view.layoutSubtreeIfNeeded()
                 let length = input.document.sourceSelectionLength
-                if source != 0 || length > 0 || preservedOffset != nil || view.visibleRect.minY > 0.5 {
+                if source != 0 || length > 0 || preservedOffset != nil || view.effectiveVisibleRect.minY > 0.5 {
                     reveal(source: source, length: length, viewportOffset: preservedOffset)
                 }
                 if AnchorInspection.isActive {
@@ -1102,9 +1103,10 @@ struct ReadingText: NSViewRepresentable {
             for _ in 0..<3 {
                 view.layoutSubtreeIfNeeded()
                 let target = rect(at: ranges[index].location)
-                let delta = target.minY - view.visibleRect.minY - anchor.offset
+                let delta = target.minY - view.effectiveVisibleRect.minY - anchor.offset
                 if abs(delta) <= 0.25 { break }
-                clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: max(0, clip.bounds.origin.y + delta)))
+                let clampedY = min(view.maxScrollY, max(view.minScrollY, clip.bounds.origin.y + delta))
+                clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: clampedY))
                 view.enclosingScrollView?.reflectScrolledClipView(clip)
             }
             if AnchorInspection.isActive {
@@ -1119,16 +1121,18 @@ struct ReadingText: NSViewRepresentable {
 
         /// 文末只在滚动视口确实到达底部时才是有效锚点；首次打开时视图高度尚小于内容高度。
         func atDocumentBottom() -> Bool {
-            guard let view, view.visibleRect.minY > 0.5 else { return false }
+            guard let view else { return false }
+            let visible = view.effectiveVisibleRect
+            guard visible.minY > 0.5 else { return false }
             let content = max(view.frame.height,
                               (view.textLayoutManager?.usageBoundsForTextContainer.maxY ?? 0) + view.textContainerInset.height * 2)
-            return view.visibleRect.maxY >= content - view.textContainerInset.height - 0.5
+            return visible.maxY >= content - view.textContainerInset.height - 0.5
         }
 
         /// 命中测试在顶部内边距或图块/表格/公式块上可能返回 0 或文末；优先校验覆盖顶部的已挂载替换视图与片段几何。
         func visibleInsertionPosition() -> Int? {
             guard let view, !ranges.isEmpty else { return nil }
-            let visible = view.visibleRect
+            let visible = view.effectiveVisibleRect
             let topProbeY = max(visible.minY + 1, view.textContainerInset.height + 1)
             // 1. 视口顶部恰好落在图表、表格/媒体或块级公式上时，直接返回该块的显示起点，避免命中测试回退为 0。
             if visible.minY > 0.5 {
@@ -1412,13 +1416,15 @@ struct ReadingText: NSViewRepresentable {
                     view.layoutSubtreeIfNeeded()
                     let target = view.characterLineRect(at: position, ensureLayout: true) ?? rect(at: position)
                     guard !target.isEmpty else { break }
-                    let maxY = max(0, view.frame.height - clip.bounds.height)
+                    let minY = view.minScrollY
+                    let maxY = view.maxScrollY
+                    let viewportHeight = view.effectiveVisibleRect.height
                     let clampedOffset = DiagramTextView.clampedViewportOffset(
                         viewportOffset,
                         targetHeight: target.height,
-                        viewportHeight: clip.bounds.height
+                        viewportHeight: viewportHeight
                     )
-                    let desiredY = min(maxY, max(0, target.minY - clampedOffset))
+                    let desiredY = min(maxY, max(minY, target.minY - clampedOffset - view.scrollTopInset))
                     if abs(clip.bounds.origin.y - desiredY) <= 0.5 { break }
                     clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
                     view.enclosingScrollView?.reflectScrolledClipView(clip)
@@ -1428,12 +1434,13 @@ struct ReadingText: NSViewRepresentable {
                 for _ in 0..<3 {
                     view.layoutSubtreeIfNeeded()
                     let target = rect(at: position)
-                    let visible = view.visibleRect
+                    let visible = view.effectiveVisibleRect
                     guard !target.isEmpty, !visible.contains(target) else { break }
                     let delta = target.minY < visible.minY
                         ? target.minY - visible.minY
                         : target.maxY - visible.maxY
-                    clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: max(0, clip.bounds.origin.y + delta)))
+                    let clampedY = min(view.maxScrollY, max(view.minScrollY, clip.bounds.origin.y + delta))
+                    clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: clampedY))
                     view.enclosingScrollView?.reflectScrolledClipView(clip)
                 }
             }
@@ -1477,7 +1484,7 @@ struct ReadingText: NSViewRepresentable {
         func visibleAnchor() -> (id: UInt64, source: Int, offset: Double)? {
             guard let view, let model, let position = visibleInsertionPosition(),
                   let index = ranges.firstIndex(where: { NSLocationInRange(position, $0) }) else { return nil }
-            return (model.blocks[index].id, Int(model.blocks[index].sourceStart), rect(at: ranges[index].location).minY - view.visibleRect.minY)
+            return (model.blocks[index].id, Int(model.blocks[index].sourceStart), rect(at: ranges[index].location).minY - view.effectiveVisibleRect.minY)
         }
         func copyMarkdown() {
             guard let view else { return }

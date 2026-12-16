@@ -43,6 +43,7 @@ struct OutlineHeadingList: View {
                     }.padding(.horizontal, 8).padding(.vertical, 8)
                         .onAppear { document.outlineDisplayedAt = ProcessInfo.processInfo.systemUptime }
                 }
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .onChange(of: document.activeHeadingStart) { _, start in
                     guard let start else { return }
                     withAnimation(.easeInOut(duration: 0.18)) {

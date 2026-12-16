@@ -25,6 +25,8 @@ enum ReadingColumnLayout {
 
 /// 阅读与编辑共享的滚动容器：legacy 滚动条始终预留同一宽度，文档宽度不随其显隐变化。
 final class DiagramScrollView: NSScrollView {
+    private var lastTopInset: CGFloat = 0
+
     /// NSTextFinder 通过容器属性显隐查找栏；把真实变化交给正文，替代轮询。
     override var isFindBarVisible: Bool {
         get { super.isFindBarVisible }
@@ -46,6 +48,15 @@ final class DiagramScrollView: NSScrollView {
     override func tile() {
         super.tile()
         synchronizeDocumentWidth()
+        let currentTopInset = contentInsets.top
+        if abs(currentTopInset - lastTopInset) > 0.25 {
+            let wasAtTop = abs(contentView.bounds.origin.y + lastTopInset) <= 1.0
+            lastTopInset = currentTopInset
+            if wasAtTop {
+                contentView.scroll(to: NSPoint(x: contentView.bounds.origin.x, y: -currentTopInset))
+                reflectScrolledClipView(contentView)
+            }
+        }
     }
 
     override func layout() {
@@ -56,7 +67,8 @@ final class DiagramScrollView: NSScrollView {
     private func synchronizeDocumentWidth() {
         guard let documentView else { return }
         let width = stableContentWidth
-        let height = max(documentView.frame.height, contentView.bounds.height)
+        let visibleHeight = max(0, contentView.bounds.height - contentInsets.top - contentInsets.bottom)
+        let height = max(documentView.frame.height, visibleHeight)
         if abs(documentView.frame.width - width) > 0.25 || abs(documentView.frame.height - height) > 0.25 {
             documentView.setFrameSize(NSSize(width: width, height: height))
         }
@@ -137,6 +149,7 @@ struct NoteText: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
+        scroll.automaticallyAdjustsContentInsets = true
         scroll.contentView.postsBoundsChangedNotifications = true
         let view = DiagramTextView(diagramLayout: true)
         view.isSelectable = true
@@ -455,7 +468,7 @@ struct NoteText: NSViewRepresentable {
             view.undoManager?.removeAllActions()
             view.setSelectedRange(NSRange(location: preserve ? min(selection.location, view.sourceUTF16Length) : 0,
                                           length: preserve ? min(selection.length, max(0, view.sourceUTF16Length - selection.location)) : 0))
-            view.enclosingScrollView?.contentView.scroll(to: preserve ? origin : .zero)
+            view.enclosingScrollView?.contentView.scroll(to: preserve ? origin : CGPoint(x: 0, y: view.minScrollY))
             view.updateActiveEditingLineRanges(invalidate: false)
             suppress = false; suppressSelection = false
             view.isEditable = document != nil && document?.readOnlyReason == nil && document?.issue != .recovery
@@ -660,11 +673,13 @@ struct NoteText: NSViewRepresentable {
                               !tableRect.isEmpty else { break }
                         let cellMinY = tableRect.minY + cellLocal.minY
                         let cellHeight = cellLocal.height > 0 ? cellLocal.height : tableRect.height
-                        let maxY = max(0, view.frame.height - clip.bounds.height)
+                        let minY = view.minScrollY
+                        let maxY = view.maxScrollY
+                        let viewportHeight = view.effectiveVisibleRect.height
                         let desiredOffset = anchor.viewportOffset.map {
-                            DiagramTextView.clampedViewportOffset($0, targetHeight: cellHeight, viewportHeight: clip.bounds.height)
+                            DiagramTextView.clampedViewportOffset($0, targetHeight: cellHeight, viewportHeight: viewportHeight)
                         } ?? defaultTopPadding
-                        let desiredY = min(maxY, max(0, cellMinY - desiredOffset))
+                        let desiredY = min(maxY, max(minY, cellMinY - desiredOffset - view.scrollTopInset))
                         if abs(clip.bounds.origin.y - desiredY) <= 0.25 { break }
                         clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
                         scroll.reflectScrolledClipView(clip)
@@ -682,10 +697,11 @@ struct NoteText: NSViewRepresentable {
                                 let clampedOffset = DiagramTextView.clampedViewportOffset(
                                     cellOffset,
                                     targetHeight: activeRectInHost.height,
-                                    viewportHeight: clip.bounds.height
+                                    viewportHeight: view.effectiveVisibleRect.height
                                 )
-                                let maxY = max(0, view.frame.height - clip.bounds.height)
-                                let desiredY = min(maxY, max(0, activeRectInHost.minY - clampedOffset))
+                                let minY = view.minScrollY
+                                let maxY = view.maxScrollY
+                                let desiredY = min(maxY, max(minY, activeRectInHost.minY - clampedOffset - view.scrollTopInset))
                                 if abs(clip.bounds.origin.y - desiredY) > 0.25 {
                                     clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
                                     scroll.reflectScrolledClipView(clip)
@@ -745,7 +761,7 @@ struct NoteText: NSViewRepresentable {
         }
         /// 异步安装图表或媒体前采集当前可视区稳定正文行相对视口顶部的垂直偏移。
         private func captureVisibleAnchor(in view: DiagramTextView, excluding ranges: [NSRange]) -> (location: Int, offset: CGFloat)? {
-            let visible = view.visibleRect
+            let visible = view.effectiveVisibleRect
             guard visible.height > 1, visible.minY > 0.5, view.sourceUTF16Length > 0 else { return nil }
             let activeTableStart = (!view.isReading && view.tableEditor.isActive) ? view.tableEditor.activeProjectedRange?.location : nil
             let x = view.textContainerInset.width + 1
@@ -790,8 +806,9 @@ struct NoteText: NSViewRepresentable {
                 view.layoutSubtreeIfNeeded()
                 guard let target = view.characterLineRect(at: anchor.location, ensureLayout: true),
                       !target.isEmpty else { break }
-                let maxY = max(0, view.frame.height - clip.bounds.height)
-                let desiredY = min(maxY, max(0, target.minY - anchor.offset))
+                let minY = view.minScrollY
+                let maxY = view.maxScrollY
+                let desiredY = min(maxY, max(minY, target.minY - anchor.offset - view.scrollTopInset))
                 if abs(desiredY - clip.bounds.origin.y) <= 0.25 { break }
                 clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))
                 scroll.reflectScrolledClipView(clip)
@@ -1239,7 +1256,7 @@ struct NoteText: NSViewRepresentable {
         }
         func syncActiveHeading() {
             guard let view, let document else { return }
-            let visible = view.visibleRect
+            let visible = view.effectiveVisibleRect
             let x = view.textContainerInset.width + 1
             let y = max(visible.minY + 18, view.textContainerInset.height + 1)
             let position = view.characterIndexForInsertion(at: CGPoint(x: x, y: y))
@@ -2714,9 +2731,41 @@ final class DiagramTextView: NSTextView {
             && event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty
     }
 
-    /// 计算任意文档坐标矩形相对当前视口顶部的安全垂直偏移（不在可视区内返回 nil）。
+    /// 当前滚动容器顶部安全区（浮动玻璃顶栏）内边距。
+    var scrollTopInset: CGFloat {
+        enclosingScrollView?.contentInsets.top ?? 0
+    }
+
+    var scrollBottomInset: CGFloat {
+        enclosingScrollView?.contentInsets.bottom ?? 0
+    }
+
+    /// 静止回到文首时的 `clipView.bounds.origin.y`（扣除顶栏安全内边距后为 `-scrollTopInset`）。
+    var minScrollY: CGFloat {
+        -scrollTopInset
+    }
+
+    var maxScrollY: CGFloat {
+        guard let scroll = enclosingScrollView else { return 0 }
+        return max(minScrollY, frame.height + scrollBottomInset - scroll.contentView.bounds.height)
+    }
+
+    /// 扣除悬浮顶栏与底栏安全内边距后的有效可视视口（文档坐标系）。
+    var effectiveVisibleRect: CGRect {
+        guard let scroll = enclosingScrollView else { return visibleRect }
+        let clip = scroll.contentView.bounds
+        let insets = scroll.contentInsets
+        return CGRect(
+            x: clip.minX + insets.left,
+            y: clip.minY + insets.top,
+            width: max(0, clip.width - insets.left - insets.right),
+            height: max(0, clip.height - insets.top - insets.bottom)
+        )
+    }
+
+    /// 计算任意文档坐标矩形相对当前有效视口顶部的安全垂直偏移（不在可视区内返回 nil）。
     func viewportOffsetForRect(_ rectInSelf: CGRect) -> CGFloat? {
-        let visible = visibleRect
+        let visible = effectiveVisibleRect
         guard visible.height > 1, rectInSelf.height > 0 else { return nil }
         guard rectInSelf.maxY > visible.minY + 0.5, rectInSelf.minY < visible.maxY - 0.5 else { return nil }
         return Self.clampedViewportOffset(rectInSelf.minY - visible.minY, targetHeight: rectInSelf.height, viewportHeight: visible.height)
@@ -2772,9 +2821,9 @@ final class DiagramTextView: NSTextView {
         return fragment.layoutFragmentFrame.offsetBy(dx: textContainerInset.width, dy: textContainerInset.height)
     }
 
-    /// 仅当目标字符所在行当前处于可视区内时，返回其相对视口顶部的精确垂直偏移。
+    /// 仅当目标字符所在行当前处于可视区内时，返回其相对有效视口顶部的精确垂直偏移。
     func viewportOffsetForCharacter(at position: Int) -> CGFloat? {
-        let visible = visibleRect
+        let visible = effectiveVisibleRect
         guard visible.height > 1, let target = characterLineRect(at: position, ensureLayout: false),
               target.height > 0 else { return nil }
         guard target.maxY > visible.minY + 0.5, target.minY < visible.maxY - 0.5 else { return nil }
@@ -2791,20 +2840,22 @@ final class DiagramTextView: NSTextView {
         needsLayout = true; layoutSubtreeIfNeeded()
         if (alignTop || viewportOffset != nil), let scroll = enclosingScrollView {
             let clip = scroll.contentView
-            let defaultTopPadding = min(40, max(16, clip.bounds.height * 0.08))
+            let viewportHeight = effectiveVisibleRect.height
+            let defaultTopPadding = min(40, max(16, viewportHeight * 0.08))
             for _ in 0..<3 {
                 let ensured = characterLineRect(at: clampedPosition, ensureLayout: true)
                 needsLayout = true; layoutSubtreeIfNeeded()
                 guard let target = characterLineRect(at: clampedPosition, ensureLayout: false) ?? ensured else { break }
-                let maxY = max(0, frame.height - clip.bounds.height)
+                let minY = minScrollY
+                let maxY = maxScrollY
                 let desiredY: CGFloat
                 if clampedPosition >= sourceUTF16Length && viewportOffset == nil {
                     desiredY = maxY
                 } else {
                     let offset = viewportOffset.map {
-                        Self.clampedViewportOffset($0, targetHeight: target.height, viewportHeight: clip.bounds.height)
+                        Self.clampedViewportOffset($0, targetHeight: target.height, viewportHeight: viewportHeight)
                     } ?? defaultTopPadding
-                    desiredY = min(maxY, max(0, target.minY - offset))
+                    desiredY = min(maxY, max(minY, target.minY - offset - scrollTopInset))
                 }
                 if abs(clip.bounds.origin.y - desiredY) <= 0.5 { break }
                 clip.scroll(to: CGPoint(x: clip.bounds.origin.x, y: desiredY))

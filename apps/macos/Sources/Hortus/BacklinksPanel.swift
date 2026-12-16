@@ -12,12 +12,7 @@ struct BacklinksPanel: View {
         let increased = contrast == .increased
         let path = workspace.current?.path
         let version = workspace.context?.knowledgeVersion
-        VStack(alignment: .leading, spacing: 8) {
-            Text(L10n.string("Backlinks (%lld)", Int64(entries.count)))
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 12)
-                .accessibilityAddTraits(.isHeader)
+        Group {
             if entries.isEmpty {
                 Text(L10n.string(path == nil ? "Open a note to see its backlinks" : "No backlinks"))
                     .font(.callout).foregroundStyle(.secondary)
@@ -107,10 +102,22 @@ struct BacklinksPanel: View {
                         }
                     }
                     .padding(.horizontal, 8)
+                    .padding(.top, 4)
+                    .padding(.bottom, 10)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
             }
         }
-        .padding(.vertical, 8)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            Text(L10n.string("Backlinks (%lld)", Int64(entries.count)))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+                .accessibilityAddTraits(.isHeader)
+        }
         .task(id: Query(path: path, version: version, context: workspace.context.map(ObjectIdentifier.init))) {
             guard let path, let handle = workspace.context?.handle else { entries = []; return }
             let found = await Task.detached { handle.backlinks(path: path) }.value

@@ -264,8 +264,9 @@ struct EditorView: View {
         let note = workspace.current
         let readable = note?.loading == false && note?.error == nil ? note : nil
         let path = readable?.path ?? ""
+        let hasNotice = readable?.document.map { $0.issue != .none || $0.readOnlyReason != nil } ?? false
         VStack(spacing: 0) {
-            if let document = readable?.document { DocumentNotice(document: document) }
+            if let document = readable?.document, hasNotice { DocumentNotice(document: document) }
             ZStack {
                 if let document = readable?.document, document.reading {
                     ReadingText(document: document, path: readable?.path ?? "", vault: workspace.root ?? "",
@@ -294,6 +295,7 @@ struct EditorView: View {
                                 showTag: { workspace.showTag($0) },
                                 bodyFont: workspace.bodyFont,
                                 codeFont: workspace.codeFont)
+                    .ignoresSafeArea(edges: hasNotice ? [] : .top)
                 } else {
                 NoteText(text: readable?.text ?? "", path: readable?.path ?? "", vault: workspace.root ?? "", fontSize: workspace.fontSize,
                          service: workspace.diagrams, core: workspace.diagramCore, document: readable?.document,
@@ -311,9 +313,17 @@ struct EditorView: View {
                          showTag: { workspace.showTag($0) },
                          bodyFont: workspace.bodyFont,
                          codeFont: workspace.codeFont)
+                .ignoresSafeArea(edges: hasNotice ? [] : .top)
                 .opacity(readable == nil ? 0 : 1)
                 .allowsHitTesting(readable != nil)
                 .accessibilityHidden(readable == nil)
+                }
+                if readable != nil && !hasNotice && workspace.focusSession == nil {
+                    VStack(spacing: 0) {
+                        SoftScrollEdgeTopOverlay(surfaceColor: Color(nsColor: .textBackgroundColor))
+                        Spacer(minLength: 0)
+                    }
+                    .allowsHitTesting(false)
                 }
                 if workspace.root == nil && note == nil {
                     EmptyWorkspace()

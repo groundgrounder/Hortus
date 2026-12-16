@@ -12,18 +12,21 @@ struct ChangesPanel: View {
     private var model: ChangesModel { workspace.changes }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            header
-            if let error = model.error {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 6)
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
+                    header
+                    if let error = model.error {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 6)
+                    }
+                }
             }
-            content
-        }
-        .task {
+            .task {
             await model.activate(preferred: workspace.currentAgentSessionID)
         }
         .task(id: model.runningSessionIDs) {
@@ -298,6 +301,7 @@ struct ChangesPanel: View {
             .padding(.horizontal, 6)
             .padding(.bottom, 6)
         }
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
         .frame(minHeight: 90, maxHeight: 220)
     }
 
@@ -393,6 +397,7 @@ struct ChangesPanel: View {
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .scrollEdgeEffectStyle(.soft, for: .vertical)
             .frame(maxHeight: .infinity)
         } else {
             Text(L10n.string("Select an entry to view details"))

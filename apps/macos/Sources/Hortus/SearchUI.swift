@@ -156,42 +156,7 @@ struct SearchPanel: View {
     var body: some View {
         let dark = colorScheme == .dark
         let increased = contrast == .increased
-        VStack(spacing: 0) {
-            ChromeInputSlot(focused: inputFocused) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    SearchInput(
-                        placeholder: "Search notes",
-                        text: workspace.searchQuery,
-                        fontSize: 13.5,
-                        focusRequest: workspace.searchFocusRequest,
-                        onFocusChange: { inputFocused = $0 }
-                    ) { query, marked in
-                        workspace.updateSearch(query: query, marked: marked)
-                    } onMove: { _ in } onSubmit: {} onDismiss: {}
-                    if !workspace.searchQuery.isEmpty {
-                        Button {
-                            workspace.updateSearch(query: "", marked: false)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(L10n.string("Clear search"))
-                        .accessibilityLabel(L10n.string("Clear search"))
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 8)
-            .padding(.bottom, 8)
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(increasedContrast: increased))
-                .frame(height: 1)
-                .padding(.horizontal, 10)
+        Group {
             if workspace.searchLoading {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if workspace.searchQuery.isEmpty {
@@ -264,8 +229,63 @@ struct SearchPanel: View {
                         }
                     }
                     .padding(.horizontal, 8)
-                    .padding(.vertical, 8)
+                    .padding(.top, 4)
+                    .padding(.bottom, 10)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            ChromeInputSlot(focused: inputFocused) {
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    SearchInput(
+                        placeholder: "Search notes",
+                        text: workspace.searchQuery,
+                        fontSize: 13.5,
+                        focusRequest: workspace.searchFocusRequest,
+                        onFocusChange: { inputFocused = $0 }
+                    ) { query, marked in
+                        workspace.updateSearch(query: query, marked: marked)
+                    } onMove: { _ in } onSubmit: {} onDismiss: {}
+                    if !workspace.searchQuery.isEmpty {
+                        Button {
+                            workspace.updateSearch(query: "", marked: false)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.string("Clear search"))
+                        .accessibilityLabel(L10n.string("Clear search"))
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 6)
+            .background {
+                Rectangle()
+                    .fill(increased ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.regularMaterial))
+                    .padding(.bottom, -14)
+                    .ignoresSafeArea(edges: .top)
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black, location: 0.0),
+                                .init(color: .black.opacity(0.96), location: 0.72),
+                                .init(color: .clear, location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .padding(.bottom, -14)
+                        .ignoresSafeArea(edges: .top)
+                    )
+                    .allowsHitTesting(false)
             }
         }
     }

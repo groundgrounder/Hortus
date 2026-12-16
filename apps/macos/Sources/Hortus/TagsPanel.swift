@@ -17,31 +17,6 @@ struct TagsPanel: View {
         let visible = rows.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
         let selected = workspace.selectedTag
         VStack(alignment: .leading, spacing: 8) {
-            ChromeInputSlot(focused: filterFocused) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    TextField(L10n.string("Filter tags"), text: $workspace.tagFilter)
-                        .textFieldStyle(.plain)
-                        .focusEffectDisabled()
-                        .focused($filterFocused)
-                        .font(.callout)
-                    if !workspace.tagFilter.isEmpty {
-                        Button {
-                            workspace.tagFilter = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(L10n.string("Clear filter"))
-                        .accessibilityLabel(L10n.string("Clear filter"))
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
             if visible.isEmpty {
                 Text(L10n.string("No matching tags"))
                     .font(.callout).foregroundStyle(.secondary)
@@ -81,8 +56,12 @@ struct TagsPanel: View {
                             }
                             #endif
                         }
-                    }.padding(.horizontal, 8)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.top, 4)
+                    .padding(.bottom, 8)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .frame(minHeight: 45)
             }
             if let selected {
@@ -132,11 +111,43 @@ struct TagsPanel: View {
                             }
                         }
                         .padding(.horizontal, 8)
-                    }.frame(minHeight: 30)
+                        .padding(.bottom, 8)
+                    }
+                    .scrollEdgeEffectStyle(.soft, for: .vertical)
+                    .frame(minHeight: 30)
                 }
             }
         }
-        .font(.callout).padding(.vertical, 8)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            ChromeInputSlot(focused: filterFocused) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField(L10n.string("Filter tags"), text: $workspace.tagFilter)
+                        .textFieldStyle(.plain)
+                        .focusEffectDisabled()
+                        .focused($filterFocused)
+                        .font(.callout)
+                    if !workspace.tagFilter.isEmpty {
+                        Button {
+                            workspace.tagFilter = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L10n.string("Clear filter"))
+                        .accessibilityLabel(L10n.string("Clear filter"))
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
+            .padding(.bottom, 6)
+        }
+        .font(.callout)
         .task(id: Query(tag: selected, version: workspace.context?.knowledgeVersion,
                         context: workspace.context.map(ObjectIdentifier.init))) {
             guard let handle = workspace.context?.handle else { rows = []; notes = []; return }

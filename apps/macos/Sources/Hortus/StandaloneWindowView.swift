@@ -61,14 +61,7 @@ struct StandaloneWindowView: View {
             editorColumn
                 .padding(.trailing, trailingInset)
             HStack(alignment: .top, spacing: 0) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Rectangle()
-                        .fill(ChromePalette.topbarSeparator(dark: dark, increasedContrast: increased))
-                        .frame(height: ChromeMetrics.hairlineBorderWidth(increasedContrast: increased))
-                        .allowsHitTesting(false)
-                    Spacer(minLength: 0)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                Spacer(minLength: 0)
                 if showsOutlineDrawer {
                     standaloneOutlineDrawer(dark: dark, increasedContrast: increased)
                         .frame(width: controller.outlineWidth)
@@ -104,12 +97,15 @@ struct StandaloneWindowView: View {
         let document = controller.document
         let path = controller.displayPath
         let imageRoot = controller.parentDir
+        let hasNotice = document.issue != .none || document.readOnlyReason != nil
         return VStack(spacing: 0) {
-            DocumentNotice(
-                document: document,
-                closeLabel: L10n.string("Close Window"),
-                onCloseMissing: { controller.requestClose() }
-            )
+            if hasNotice {
+                DocumentNotice(
+                    document: document,
+                    closeLabel: L10n.string("Close Window"),
+                    onCloseMissing: { controller.requestClose() }
+                )
+            }
             ZStack {
                 if document.reading {
                     ReadingText(
@@ -141,6 +137,7 @@ struct StandaloneWindowView: View {
                         bodyFont: controller.bodyFont,
                         codeFont: controller.codeFont
                     )
+                    .ignoresSafeArea(edges: hasNotice ? [] : .top)
                 } else {
                     NoteText(
                         text: document.text,
@@ -163,6 +160,14 @@ struct StandaloneWindowView: View {
                         bodyFont: controller.bodyFont,
                         codeFont: controller.codeFont
                     )
+                    .ignoresSafeArea(edges: hasNotice ? [] : .top)
+                }
+                if !hasNotice && controller.focusSession == nil {
+                    VStack(spacing: 0) {
+                        SoftScrollEdgeTopOverlay(surfaceColor: Color(nsColor: .textBackgroundColor))
+                        Spacer(minLength: 0)
+                    }
+                    .allowsHitTesting(false)
                 }
                 if let session = controller.focusSession {
                     FocusOverlay(
@@ -208,23 +213,20 @@ struct StandaloneWindowView: View {
     }
 
     private func standaloneOutlineDrawer(dark: Bool, increasedContrast: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let _ = (dark, increasedContrast)
+        return OutlineHeadingList(document: controller.document) { heading in
+            controller.revealHeading(heading)
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
             HStack {
                 Text(L10n.string("Outline"))
-                    .font(.callout.weight(.medium))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
-                .frame(height: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast))
-                .padding(.horizontal, 10)
-            OutlineHeadingList(document: controller.document) { heading in
-                controller.revealHeading(heading)
-            }
+            .padding(.top, 4)
+            .padding(.bottom, 4)
         }
         .accessibilityIdentifier("standalone-outline-drawer")
     }

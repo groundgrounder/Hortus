@@ -31,26 +31,47 @@ struct AgentPanelView: View {
     private var showsComposer: Bool { workspace.root != nil && !model.structuredProfiles.isEmpty }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-
-            if let error = model.errorMessage {
-                errorBanner(error)
-            }
-
-            conversationArea
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if showsComposer {
-                        composerContainer
-                            .padding(.horizontal, 10)
-                            .padding(.top, 4)
-                            .padding(.bottom, 10)
+        conversationArea
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                VStack(spacing: 0) {
+                    headerBar
+                    if let error = model.errorMessage {
+                        errorBanner(error)
                     }
                 }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
+                .background {
+                    // 对齐定稿样张 .agent-soft-edge：用原生磨砂材质配底部柔边渐隐遮罩，
+                    // 无硬分隔线、与 .sidebar 材质自然融合，且滚入消息在 Codex 标题后方柔和虚化不重叠文字。
+                    Rectangle()
+                        .fill(increasedContrast ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.regularMaterial))
+                        .padding(.bottom, -16)
+                        .ignoresSafeArea(edges: .top)
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0.0),
+                                    .init(color: .black.opacity(0.96), location: 0.72),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .padding(.bottom, -16)
+                            .ignoresSafeArea(edges: .top)
+                        )
+                        .allowsHitTesting(false)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if showsComposer {
+                    composerContainer
+                        .padding(.horizontal, 10)
+                        .padding(.top, 4)
+                        .padding(.bottom, 10)
+                }
+            }
+            .onAppear {
             model.setPanelVisible(true)
         }
         .onDisappear {
@@ -418,7 +439,6 @@ struct AgentPanelView: View {
                     .padding(.bottom, 12)
                 }
                 .scrollEdgeEffectStyle(.soft, for: .vertical)
-                .clipped()
                 .onScrollGeometryChange(for: Bool.self) { geometry in
                     let bottomEdge = geometry.contentOffset.y + geometry.containerSize.height
                     return geometry.contentSize.height <= geometry.containerSize.height + 8
