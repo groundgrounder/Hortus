@@ -73,6 +73,51 @@ pub struct EngineSessionId(pub String);
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ModelId(pub String);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelOption {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub thought_levels: Vec<ThoughtLevelOption>,
+    pub default_thought_level_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThoughtLevelOption {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionControls {
+    pub models: Vec<ModelOption>,
+    pub thought_levels: Vec<ThoughtLevelOption>,
+    pub current_model_id: Option<String>,
+    pub current_thought_level_id: Option<String>,
+    pub model_config_id: Option<String>,
+    pub thought_level_config_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplayedEntryKind {
+    UserMessage,
+    AgentMessage,
+    AgentThought,
+    Tool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplayedEntry {
+    pub kind: ReplayedEntryKind,
+    pub id: String,
+    pub text: Option<String>,
+    pub tool_kind: Option<String>,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub content: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TurnId(pub u64);
 
@@ -260,6 +305,7 @@ pub enum AgentEvent {
         identity: SessionIdentity,
         capabilities: Capabilities,
     },
+    ControlsUpdated(SessionControls),
     TurnStarted {
         turn: TurnId,
     },

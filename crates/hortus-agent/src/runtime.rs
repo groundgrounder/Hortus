@@ -1,6 +1,10 @@
+mod replay;
+
+use crate::protocol::controls::{self, AcpControls, Control};
 use crate::protocol::{self, Approval, ApprovalRoute, Choice, Finish, Protocol, Update, allowed};
 use crate::wire::{self, Lines, Message};
 use crate::*;
+use replay::Replay;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,6 +96,8 @@ impl AgentRuntime {
             info: Mutex::new(Info {
                 state: SessionState::Starting,
                 identity: None,
+                controls: SessionControls::default(),
+                replay: Vec::new(),
                 close_result: Ok(()),
             }),
             closing: AtomicBool::new(false),
@@ -120,6 +126,10 @@ impl AgentRuntime {
             previous_turns: VecDeque::new(),
             identity: None,
             caps: Capabilities::default(),
+            controls: SessionControls::default(),
+            acp_controls: AcpControls::default(),
+            codex_model_list: None,
+            codex_override: false,
         };
         if let Err(error) = worker.open(resume.as_ref()) {
             worker.terminate(false, Some(error.clone()));
@@ -141,6 +151,8 @@ impl AgentRuntime {
 struct Info {
     state: SessionState,
     identity: Option<SessionIdentity>,
+    controls: SessionControls,
+    replay: Vec<ReplayedEntry>,
     close_result: RuntimeResult<()>,
 }
 
@@ -162,6 +174,7 @@ enum Command {
     Submit(TurnInput, Reply<TurnId>),
     Cancel(TurnId, Reply<()>),
     Decide(ApprovalId, ApprovalDecision, Reply<()>),
+    SetControl(Control, String, Reply<()>),
 }
 
 impl SessionHandle {
@@ -198,6 +211,22 @@ impl SessionHandle {
             .identity
             .clone()
             .expect("opened session")
+    }
+
+    pub fn controls(&self) -> SessionControls {
+        self.shared.info.lock().unwrap().controls.clone()
+    }
+
+    pub fn set_model(&self, model_id: impl Into<String>) -> RuntimeResult<()> {
+        self.call(|reply| Command::SetControl(Control::Model, model_id.into(), reply))
+    }
+
+    pub fn set_thought_level(&self, level_id: impl Into<String>) -> RuntimeResult<()> {
+        self.call(|reply| Command::SetControl(Control::ThoughtLevel, level_id.into(), reply))
+    }
+
+    pub fn replayed_entries(&self) -> Vec<ReplayedEntry> {
+        self.shared.info.lock().unwrap().replay.clone()
     }
 
     pub fn state(&self) -> SessionState {
@@ -241,6 +270,10 @@ struct Worker {
     previous_turns: VecDeque<String>,
     identity: Option<SessionIdentity>,
     caps: Capabilities,
+    controls: SessionControls,
+    acp_controls: AcpControls,
+    codex_model_list: Option<u64>,
+    codex_override: bool,
 }
 
 struct Active {
@@ -277,7 +310,12 @@ impl Worker {
         self.set_state(SessionState::Handshaking);
         let initialize = self.request("initialize", self.protocol.initialize())?;
         let result = self
-            .wait_response(initialize, self.timeouts.handshake, "initialize")?
+            .wait_response(
+                initialize,
+                self.timeouts.handshake,
+                "initialize",
+                |_, _, _| {},
+            )?
             .map_err(|code| remote_error(ErrorCode::ProtocolError, "initialize", code))?;
         self.caps = self.protocol.capabilities(&result)?;
         if self.protocol.adapter == Adapter::Codex {
@@ -286,8 +324,22 @@ impl Worker {
         self.set_state(SessionState::Opening);
         let (method, params) = self.protocol.open(resume, &self.caps)?;
         let open = self.request(method, params)?;
+        let mut replay = Replay::default();
         let result = self
-            .wait_response(open, self.timeouts.opening, method)?
+            .wait_response(
+                open,
+                self.timeouts.opening,
+                method,
+                |worker, name, params| {
+                    if method == "session/load"
+                        && name == "session/update"
+                        && worker.protocol.session_of(params) == resume.map(|id| id.0.as_str())
+                    {
+                        worker.acp_controls.notification(params);
+                        replay.capture(&params["update"]);
+                    }
+                },
+            )?
             .map_err(|code| {
                 let kind = if resume.is_some() {
                     ErrorCode::ResumeUnavailable
@@ -296,8 +348,30 @@ impl Worker {
                 };
                 remote_error(kind, method, code)
             })?;
-        let identity = self.protocol.identity(&result, resume)?;
-        self.shared.info.lock().unwrap().identity = Some(identity.clone());
+        let mut identity = self.protocol.identity(&result, resume)?;
+        match self.protocol.adapter {
+            Adapter::Acp => {
+                self.acp_controls.read(&result);
+                self.controls = self.acp_controls.controls();
+                identity.model.session_confirmed =
+                    self.controls.current_model_id.clone().map(ModelId);
+            }
+            Adapter::Codex => {
+                self.controls.current_model_id = identity
+                    .model
+                    .session_confirmed
+                    .as_ref()
+                    .map(|id| id.0.clone());
+                self.controls.current_thought_level_id =
+                    result["reasoningEffort"].as_str().map(str::to_owned);
+            }
+        }
+        {
+            let mut info = self.shared.info.lock().unwrap();
+            info.identity = Some(identity.clone());
+            info.controls = self.controls.clone();
+            info.replay = replay.entries;
+        }
         self.identity = Some(identity.clone());
         self.set_state(SessionState::Ready);
         self.events.emit(AgentEvent::Ready {
@@ -314,6 +388,9 @@ impl Worker {
     }
 
     fn run_until_exit(&mut self, commands: &Receiver<Command>) -> RuntimeResult<()> {
+        if self.protocol.adapter == Adapter::Codex && !self.shared.closing.load(Ordering::Acquire) {
+            self.codex_model_list = self.request("model/list", json!({})).ok();
+        }
         loop {
             self.events.flush();
             if self.shared.closing.load(Ordering::Acquire) {
@@ -346,6 +423,99 @@ impl Worker {
             Command::Decide(id, decision, reply) => {
                 let _ = reply.send(self.decide(id, decision));
             }
+            Command::SetControl(control, value, reply) => {
+                let _ = reply.send(self.set_control(control, value));
+            }
+        }
+    }
+
+    fn set_control(&mut self, control: Control, value: String) -> RuntimeResult<()> {
+        if self.active.is_some() {
+            return Err(RuntimeError::new(ErrorCode::TurnBusy, control.stage()));
+        }
+        match self.protocol.adapter {
+            Adapter::Acp => {
+                let (method, params) =
+                    self.acp_controls.request(control, self.session(), &value)?;
+                let id = self.request(method, params)?;
+                let result = self
+                    .wait_response(
+                        id,
+                        self.timeouts.handshake,
+                        method,
+                        |worker, name, params| {
+                            worker.acp_controls_notification(name, params);
+                        },
+                    )?
+                    .map_err(|code| {
+                        let kind = if code == -32601 {
+                            ErrorCode::UnsupportedCapability
+                        } else {
+                            ErrorCode::ProtocolError
+                        };
+                        remote_error(kind, method, code)
+                    })?;
+                if method == "session/set_model" {
+                    self.acp_controls.set_legacy_model(value);
+                }
+                self.acp_controls.read(&result);
+                self.publish_controls(self.acp_controls.controls());
+            }
+            Adapter::Codex => {
+                let mut controls = self.controls.clone();
+                match control {
+                    Control::Model => {
+                        controls::check_choice(
+                            controls.models.iter().map(|model| model.id.as_str()),
+                            control,
+                            &value,
+                        )?;
+                        let changed = controls.current_model_id.as_ref() != Some(&value);
+                        controls.current_model_id = Some(value);
+                        controls::codex_thought_levels(&mut controls, changed);
+                    }
+                    Control::ThoughtLevel => {
+                        controls::check_choice(
+                            controls
+                                .thought_levels
+                                .iter()
+                                .map(|level| level.id.as_str()),
+                            control,
+                            &value,
+                        )?;
+                        controls.current_thought_level_id = Some(value);
+                    }
+                }
+                self.codex_override = true;
+                self.publish_controls(controls);
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_controls(&mut self, controls: SessionControls) {
+        if self.controls == controls {
+            return;
+        }
+        self.controls = controls.clone();
+        {
+            let mut info = self.shared.info.lock().unwrap();
+            info.controls = controls.clone();
+            if self.protocol.adapter == Adapter::Acp {
+                let identity = self.identity.as_mut().unwrap();
+                identity.model.session_confirmed = controls.current_model_id.clone().map(ModelId);
+                info.identity = Some(identity.clone());
+            }
+        }
+        self.events.emit(AgentEvent::ControlsUpdated(controls));
+    }
+
+    fn acp_controls_notification(&mut self, method: &str, params: &Value) {
+        if method == "session/update"
+            && self.protocol.session_of(params) == Some(self.session().0.as_str())
+            && self.acp_controls.notification(params)
+        {
+            self.publish_controls(self.acp_controls.controls());
         }
     }
 
@@ -356,7 +526,15 @@ impl Worker {
         if input.text.trim().is_empty() || input.text.len() > wire::MAX_FRAME {
             return Err(RuntimeError::new(ErrorCode::InvalidInput, "prompt"));
         }
-        let (method, params) = self.protocol.prompt(self.session(), input);
+        let (method, mut params) = self.protocol.prompt(self.session(), input);
+        if self.codex_override {
+            if let Some(model) = &self.controls.current_model_id {
+                params["model"] = json!(model);
+            }
+            if let Some(effort) = &self.controls.current_thought_level_id {
+                params["effort"] = json!(effort);
+            }
+        }
         let prompt = self.request(method, params)?;
         self.turn_serial += 1;
         let id = TurnId(self.turn_serial);
@@ -557,6 +735,18 @@ impl Worker {
     }
 
     fn response(&mut self, id: u64, result: Result<Value, i64>) -> RuntimeResult<()> {
+        if self.codex_model_list == Some(id) {
+            self.codex_model_list = None;
+            if let Ok(result) = result
+                && let Some(models) = controls::codex_models(&result)
+            {
+                let mut controls = self.controls.clone();
+                controls.models = models;
+                controls::codex_thought_levels(&mut controls, false);
+                self.publish_controls(controls);
+            }
+            return Ok(());
+        }
         let Some(active) = self.active.as_mut() else {
             return Ok(());
         };
@@ -615,7 +805,10 @@ impl Worker {
             return Ok(());
         }
         let mut updates = match self.protocol.adapter {
-            Adapter::Acp if method == "session/update" => protocol::acp_updates(params),
+            Adapter::Acp if method == "session/update" => {
+                self.acp_controls_notification(method, params);
+                protocol::acp_updates(params)
+            }
             Adapter::Acp => return Ok(()),
             Adapter::Codex => {
                 let Some(active) = self.active.as_mut() else {
@@ -753,11 +946,6 @@ impl Worker {
 
     fn update(&mut self, update: Update) -> RuntimeResult<()> {
         match update {
-            Update::Model(model) => {
-                let identity = self.identity.as_mut().unwrap();
-                identity.model.session_confirmed = Some(model);
-                self.shared.info.lock().unwrap().identity = Some(identity.clone());
-            }
             Update::Usage(usage) => self.usage(usage),
             _ if self.active.is_none() => {}
             Update::Text {
@@ -929,8 +1117,13 @@ impl Worker {
 
     fn close_protocol(&mut self) -> RuntimeResult<()> {
         let id = self.request("session/close", json!({"sessionId":self.session().0}))?;
-        self.wait_response(id, self.timeouts.protocol_close, "session/close")?
-            .map_err(|code| remote_error(ErrorCode::ProtocolError, "session/close", code))?;
+        self.wait_response(
+            id,
+            self.timeouts.protocol_close,
+            "session/close",
+            |_, _, _| {},
+        )?
+        .map_err(|code| remote_error(ErrorCode::ProtocolError, "session/close", code))?;
         Ok(())
     }
 
@@ -939,9 +1132,15 @@ impl Worker {
         id: u64,
         duration: Duration,
         stage: &'static str,
+        mut on_notification: impl FnMut(&mut Self, &str, &Value),
     ) -> RuntimeResult<Result<Value, i64>> {
         let start = self.clock.now();
         loop {
+            if matches!(stage, "session/set_config_option" | "session/set_model")
+                && self.shared.closing.load(Ordering::Acquire)
+            {
+                return Err(closed(stage));
+            }
             if self.events.overflow {
                 return Err(RuntimeError::new(ErrorCode::QueueFull, "events"));
             }
@@ -977,6 +1176,9 @@ impl Worker {
                             }
                         };
                         self.respond(&id, refusal.result(None))?;
+                    }
+                    Ok(Message::Notification { method, params }) => {
+                        on_notification(self, &method, &params);
                     }
                     Ok(_) => {}
                     Err(error) => self.events.emit(AgentEvent::Error(error)),

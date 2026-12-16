@@ -1,5 +1,6 @@
 mod acp;
 mod codex;
+pub(crate) mod controls;
 
 use crate::*;
 use serde_json::{Map, Value, json};
@@ -31,7 +32,6 @@ pub(crate) enum Update {
     },
     Usage(TurnUsage),
     Finished(Finish),
-    Model(ModelId),
 }
 
 #[derive(Default)]
@@ -202,7 +202,7 @@ impl Protocol {
         resume: Option<&EngineSessionId>,
     ) -> RuntimeResult<SessionIdentity> {
         let (id, model) = match self.adapter {
-            Adapter::Acp => (string(&result["sessionId"]), acp::model(result)),
+            Adapter::Acp => (string(&result["sessionId"]), None),
             Adapter::Codex => (string(&result["thread"]["id"]), model_id(&result["model"])),
         };
         let id = id
