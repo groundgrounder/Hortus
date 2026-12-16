@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 当前可用的静态工具。终端实例不属于这里，由 `ToolID.terminal` 表示。
-enum StaticTool: String, CaseIterable, Identifiable, Codable {
+enum StaticTool: String, CaseIterable, Identifiable, Codable, Sendable {
     case files, search, tags, outline, backlinks, changes, agent
     var id: String { rawValue }
 
@@ -32,7 +32,7 @@ enum StaticTool: String, CaseIterable, Identifiable, Codable {
 
 /// 一个工具标签：静态工具或带稳定 UUID 的终端实例。
 /// 拖动、选中和持久化都只认这个标识；终端进程状态由 `TerminalController` 按 UUID 持有。
-enum ToolID: Hashable, Identifiable {
+enum ToolID: Hashable, Identifiable, Sendable {
     case tool(StaticTool)
     case terminal(UUID)
 
@@ -80,7 +80,7 @@ enum ToolID: Hashable, Identifiable {
     }
 }
 
-enum Region: String, CaseIterable, Identifiable, Codable {
+enum Region: String, CaseIterable, Identifiable, Codable, Sendable {
     case left, right, bottom
     var id: String { rawValue }
     var title: String {

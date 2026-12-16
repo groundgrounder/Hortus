@@ -23,10 +23,13 @@ enum ChromeMetrics {
     nonisolated static let controlRadius: CGFloat = 7.0
     /// 侧栏标签条内工具标签与 `+` 按钮统一视觉高度。
     nonisolated static let tabItemHeight: CGFloat = 26.0
+    /// 底部面板悬浮胶囊标签栏高度与单项胶囊高度。
+    nonisolated static let bottomTabBarHeight: CGFloat = 28.0
+    nonisolated static let bottomTabItemHeight: CGFloat = 22.0
     /// 顶栏单层液态玻璃全胶囊标签高度（macOS 27 苹果邮件 / 访达 32 pt 单层顶栏光学中线）。
     nonisolated static let topbarTabHeight: CGFloat = 32.0
     /// 顶栏纯图标工具切换胶囊内单项按钮宽度与高度。
-    nonisolated static let toolbarSwitcherItemWidth: CGFloat = 28.0
+    nonisolated static let toolbarSwitcherItemWidth: CGFloat = 26.0
     nonisolated static let toolbarSwitcherItemHeight: CGFloat = 26.0
     /// 顶栏单标签居中胶囊最小/最大宽度。
     nonisolated static let topbarSingleTabMinWidth: CGFloat = 180.0

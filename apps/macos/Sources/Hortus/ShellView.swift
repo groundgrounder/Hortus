@@ -14,6 +14,23 @@ struct ShellView: View {
     @State private var geometry = ToolbarGeometry()
 
     var body: some View {
+        let span = tabsSpan
+        let mountsAlignmentSpacer = ToolbarGeometry.shouldMountAlignmentSpacer(
+            leftShown: layout.isShown(.left),
+            alignmentWidth: span.alignmentWidth,
+            alignmentItemGap: geometry.alignmentItemGap
+        )
+        let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(
+            alignmentWidth: span.alignmentWidth,
+            alignmentItemGap: geometry.alignmentItemGap
+        )
+        let residualLeadingInset = ToolbarGeometry.residualTabsLeadingInset(
+            for: span,
+            leftShown: layout.isShown(.left),
+            alignmentItemGap: geometry.alignmentItemGap
+        )
+        let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(for: span, leftShown: layout.isShown(.left))
+        let totalTabsItemWidth = residualLeadingInset + effectiveTabsWidth
         ZStack {
             editorBackdrop
             EditorView(insets: editorInsets)
@@ -21,6 +38,21 @@ struct ShellView: View {
             edgeDropZones
             QuickOpenOverlay()
         }
+        // 窗口级工具栏探针脱离 `if !workspace.tabs.isEmpty` 限制，确保空标签欢迎页下收放侧栏与文字标签同步同样生效。
+        .background(
+            ToolbarProbe(
+                geometry: geometry,
+                leftShown: layout.isShown(.left),
+                rightShown: layout.isShown(.right),
+                expectsAlignmentSpacer: mountsAlignmentSpacer,
+                expectedTabsWidth: workspace.tabs.isEmpty ? 0 : totalTabsItemWidth,
+                expectedAlignmentWidth: mountsAlignmentSpacer ? alignmentSpacerWidth : 0,
+                expectedLeftToolsWidth: leftToolsResolution?.requiredWidth ?? 0,
+                expectedRightToolsWidth: rightToolsResolution?.requiredWidth ?? 0,
+                trigger: toolbarLayoutTrigger,
+                showToolbarLabels: application.showToolbarLabels
+            )
+        )
         .toolbar { toolbarItems }
         // 去掉标题与工具栏实体底栏，保持紧凑单行原生顶栏；全屏时整行隐藏，指针移到顶部再出现
         .toolbar(removing: .title)
@@ -28,8 +60,17 @@ struct ShellView: View {
         .windowToolbarFullScreenVisibility(.onHover)
         .navigationTitle(workspace.title)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { toolbarWidth = $0 }
+        .onChange(of: sidebarTopologyTrigger) { _, _ in
+            geometry.reconcileForSidebarState(
+                leftShown: layout.isShown(.left),
+                leftToolsWidth: leftToolsResolution?.requiredWidth ?? 0,
+                rightShown: layout.isShown(.right),
+                rightToolsWidth: rightToolsResolution?.requiredWidth ?? 0
+            )
+            scheduleToolbarSync()
+        }
         .onChange(of: toolbarLayoutTrigger) { _, _ in
-            application.syncAllWindowToolbars()
+            scheduleToolbarSync()
         }
     }
 
@@ -159,15 +200,55 @@ struct ShellView: View {
         return !document.reading && document.isMarkdown
     }
 
-    private var toolbarLayoutTrigger: Int {
-        let span = tabsSpan
+    private var leftToolsResolution: ToolbarToolSwitcherLayout.Resolution? {
+        guard layout.isShown(.left), let group = primaryGroup(in: .left) else { return nil }
+        let budget = ToolbarToolSwitcherLayout.availableWidth(
+            for: .left,
+            sidebarWidth: layout.size[.left] ?? 260,
+            fixedChromeWidth: geometry.leftFixedChromeWidth
+        )
+        return ToolbarToolSwitcherLayout.resolve(
+            availableWidth: budget,
+            tools: group.tabs,
+            selected: group.selected
+        )
+    }
+
+    private var rightToolsResolution: ToolbarToolSwitcherLayout.Resolution? {
+        guard layout.isShown(.right), let group = primaryGroup(in: .right) else { return nil }
+        let budget = ToolbarToolSwitcherLayout.availableWidth(
+            for: .right,
+            sidebarWidth: layout.size[.right] ?? 250,
+            fixedChromeWidth: geometry.rightFixedChromeWidth
+        )
+        return ToolbarToolSwitcherLayout.resolve(
+            availableWidth: budget,
+            tools: group.tabs,
+            selected: group.selected
+        )
+    }
+
+    private var sidebarTopologyTrigger: Int {
         var hasher = Hasher()
         hasher.combine(layout.isShown(.left))
         hasher.combine(layout.isShown(.right))
+        hasher.combine(layout.isShown(.bottom))
+        hasher.combine(Int((leftToolsResolution?.requiredWidth ?? 0).rounded()))
+        hasher.combine(Int((rightToolsResolution?.requiredWidth ?? 0).rounded()))
+        hasher.combine(primaryGroup(in: .left)?.tabs ?? [])
+        hasher.combine(primaryGroup(in: .right)?.tabs ?? [])
+        return hasher.finalize()
+    }
+
+    private var toolbarLayoutTrigger: Int {
+        let span = tabsSpan
+        var hasher = Hasher()
+        hasher.combine(sidebarTopologyTrigger)
         hasher.combine(Int((layout.size[.left] ?? 0).rounded()))
         hasher.combine(Int((layout.size[.right] ?? 0).rounded()))
-        hasher.combine(primaryGroup(in: .left)?.tabs.count ?? 0)
-        hasher.combine(primaryGroup(in: .right)?.tabs.count ?? 0)
+        hasher.combine(primaryGroup(in: .left)?.selected)
+        hasher.combine(primaryGroup(in: .right)?.selected)
+        hasher.combine(workspace.tabs.isEmpty)
         hasher.combine(Int(toolbarWidth.rounded()))
         hasher.combine(Int(span.availableWidth.rounded()))
         hasher.combine(Int(span.alignmentWidth.rounded()))
@@ -177,15 +258,24 @@ struct ShellView: View {
     }
 
     private var tabsSpan: ToolbarGeometry.TabsSpan {
-        ToolbarGeometry.computeTabsSpan(
+        let leftToolsWidth = leftToolsResolution?.requiredWidth ?? 0
+        let rightToolsWidth = rightToolsResolution?.requiredWidth ?? 0
+        return ToolbarGeometry.computeTabsSpan(
             toolbarWidth: toolbarWidth,
             leftShown: layout.isShown(.left),
             leftSidebarWidth: layout.size[.left] ?? 0,
             rightShown: layout.isShown(.right),
             rightSidebarWidth: layout.size[.right] ?? 0,
-            alignedOrigin: geometry.alignedOrigin,
+            alignedOrigin: geometry.effectiveAlignedOrigin(
+                leftShown: layout.isShown(.left),
+                leftToolsWidth: leftToolsWidth
+            ),
             compactOrigin: geometry.compactOrigin,
-            measuredTrailingClearance: geometry.trailingClearance
+            measuredTrailingClearance: geometry.effectiveTrailingClearance(
+                rightShown: layout.isShown(.right),
+                rightToolsWidth: rightToolsWidth
+            ),
+            sourceModeReservation: showsSourceModeButton ? geometry.sourceModeReservation : 0
         )
     }
 
@@ -193,52 +283,56 @@ struct ShellView: View {
         layout.availableGroups(in: region).first
     }
 
+    private func scheduleToolbarSync() {
+        application.syncAllWindowToolbars()
+        DispatchQueue.main.async {
+            application.syncAllWindowToolbars()
+        }
+    }
+
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
         ToolbarItem(id: "left-panel", placement: .navigation) {
             toggle(.left, label: L10n.string("Sidebar"), symbol: "sidebar.left", help: "Left Sidebar ⌃⌘S")
         }
-        if layout.isShown(.left), let leftGroup = primaryGroup(in: .left) {
-            ToolbarSpacer(.fixed)
-            ToolbarItem(id: "left-tools") {
-                ToolbarToolSwitcher(region: .left, group: leftGroup)
+        if layout.isShown(.left), let leftGroup = primaryGroup(in: .left), let resolution = leftToolsResolution {
+            ToolbarItem(id: "left-tools", placement: .navigation) {
+                ToolbarToolSwitcher(region: .left, group: leftGroup, resolution: resolution)
             }
-            ToolbarSpacer(.fixed)
-            ToolbarItem(id: "left-add") {
-                ToolbarAddToolMenu(group: leftGroup)
-            }
+            .sharedBackgroundVisibility(.hidden)
         }
         if !workspace.tabs.isEmpty {
             let span = tabsSpan
-            let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(alignmentWidth: span.alignmentWidth)
+            let mountsAlignmentSpacer = ToolbarGeometry.shouldMountAlignmentSpacer(
+                leftShown: layout.isShown(.left),
+                alignmentWidth: span.alignmentWidth,
+                alignmentItemGap: geometry.alignmentItemGap
+            )
+            let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(
+                alignmentWidth: span.alignmentWidth,
+                alignmentItemGap: geometry.alignmentItemGap
+            )
+            let residualLeadingInset = ToolbarGeometry.residualTabsLeadingInset(
+                for: span,
+                leftShown: layout.isShown(.left),
+                alignmentItemGap: geometry.alignmentItemGap
+            )
             let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(for: span, leftShown: layout.isShown(.left))
-            if layout.isShown(.left) {
+            if mountsAlignmentSpacer {
                 ToolbarItem(id: "editor-alignment") {
                     Color.clear.frame(width: alignmentSpacerWidth, height: 1)
                 }
                 .sharedBackgroundVisibility(.hidden)
-            } else {
-                ToolbarSpacer(.fixed)
             }
             ToolbarItem(id: "editor-tabs") {
                 EditorTabs(maximumWidth: effectiveTabsWidth)
-                    .background(
-                        ToolbarProbe(
-                            geometry: geometry,
-                            leftShown: layout.isShown(.left),
-                            expectedTabsWidth: effectiveTabsWidth,
-                            expectedAlignmentWidth: layout.isShown(.left) ? alignmentSpacerWidth : 0,
-                            trigger: toolbarLayoutTrigger,
-                            showToolbarLabels: application.showToolbarLabels
-                        )
-                    )
+                    .background(ContentFrameProbe(name: "editor-tabs-probe"))
+                    .padding(.leading, residualLeadingInset)
             }
             .sharedBackgroundVisibility(.hidden)
         }
-        // 去掉标题后中间没有弹性空间了，要显式撑开，面板按钮才会回到右上角
-        ToolbarSpacer(.flexible)
         if let document = workspace.current?.document,
            !document.reading, document.isMarkdown {
-            ToolbarItem(id: "source-mode", placement: .primaryAction) {
+            ToolbarItem(id: "source-mode") {
                 Toggle(isOn: Binding(
                     get: { document.sourceMode },
                     set: { next in
@@ -253,17 +347,14 @@ struct ShellView: View {
                 .accessibilityLabel(L10n.string("Source Mode"))
                 .accessibilityIdentifier("source-mode-toggle")
             }
-            ToolbarSpacer(.fixed, placement: .primaryAction)
         }
-        if layout.isShown(.right), let rightGroup = primaryGroup(in: .right) {
+        // 去掉标题后中间没有弹性空间了，要显式撑开，面板按钮才会回到右上角
+        ToolbarSpacer(.flexible)
+        if layout.isShown(.right), let rightGroup = primaryGroup(in: .right), let resolution = rightToolsResolution {
             ToolbarItem(id: "right-tools", placement: .primaryAction) {
-                ToolbarToolSwitcher(region: .right, group: rightGroup)
+                ToolbarToolSwitcher(region: .right, group: rightGroup, resolution: resolution)
             }
-            ToolbarSpacer(.fixed, placement: .primaryAction)
-            ToolbarItem(id: "right-add", placement: .primaryAction) {
-                ToolbarAddToolMenu(group: rightGroup)
-            }
-            ToolbarSpacer(.fixed, placement: .primaryAction)
+            .sharedBackgroundVisibility(.hidden)
         }
         ToolbarItem(id: "bottom-panel", placement: .primaryAction) {
             toggle(.bottom, label: L10n.string("Bottom"), symbol: "rectangle.bottomthird.inset.filled", help: "Bottom Panel ⌘J")
@@ -275,7 +366,8 @@ struct ShellView: View {
 
     private func toggle(_ region: Region, label: String, symbol: String, help: String) -> some View {
         Button {
-            withAnimation(.snappy) { workspace.toggleRegion(region) }
+            workspace.toggleRegion(region)
+            scheduleToolbarSync()
         } label: {
             Label(label, systemImage: symbol)
         }
@@ -284,8 +376,9 @@ struct ShellView: View {
         // 也是放置目标：把标签拖到按钮上，就移到这个区域
         .dropDestination(for: String.self) { items, _ in
             guard let raw = items.first, let tool = ToolID(dragPayload: raw), layout.locateTool(tool) != nil else { return }
-            withAnimation(.snappy) { layout.split(tool, to: region) }
+            layout.split(tool, to: region)
             layout.dragging = nil
+            scheduleToolbarSync()
         }
     }
 }
@@ -340,18 +433,25 @@ struct EdgeSidebarBackdrop: View {
     }
 }
 
-/// 底部贴边面板背景与顶部 0.5 pt 分隔线。
-private struct EdgeBottomBackdrop: View {
+/// 底部贴边面板背景：与左右侧栏同源采用 macOS 27 `.sidebar` 原生透底材质（增强对比度平滑回退高可读 `sidebarSurface`）
+/// 及同款结构细缝（暗色 1 pt 深黑细缝，浅色 0.5 pt 发丝线），与左右竖缝无缝拼成统一骨架。
+struct EdgeBottomBackdrop: View {
     let dark: Bool
     let increasedContrast: Bool
 
     var body: some View {
-        ChromePalette.bottomPanelSurface(dark: dark, increasedContrast: increasedContrast)
-            .overlay(alignment: .top) {
-                Rectangle()
-                    .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: increasedContrast))
-                    .frame(height: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast))
+        Group {
+            if increasedContrast {
+                ChromePalette.sidebarSurface(dark: dark, increasedContrast: true)
+            } else {
+                SidebarVisualEffectView()
             }
+        }
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: increasedContrast))
+                .frame(height: ChromeMetrics.paneSeamWidth(dark: dark, increasedContrast: increasedContrast))
+        }
     }
 }
 

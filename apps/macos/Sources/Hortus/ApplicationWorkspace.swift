@@ -724,12 +724,10 @@ final class ApplicationWorkspace {
         let labels: [String: String] = [
             "left-panel": L10n.string("Sidebar"),
             "left-tools": L10n.string("Tools"),
-            "left-add": L10n.string("Add"),
             "editor-alignment": "",
             "editor-tabs": "",
             "source-mode": L10n.string("Source"),
             "right-tools": L10n.string("Tools"),
-            "right-add": L10n.string("Add"),
             "bottom-panel": L10n.string("Bottom"),
             "right-panel": L10n.string("Right"),
         ]

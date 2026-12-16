@@ -1,24 +1,173 @@
 import AppKit
 import SwiftUI
 
+/// 方案 A 顶栏三档动态宽度预算引擎（纯逻辑可单测）：
+/// 严守左右侧栏黑色竖缝，所有档位均至少留 `seamSafetyMargin`（8 pt）安全余量不碰竖缝。
+enum ToolbarToolSwitcherLayout {
+    enum Mode: Equatable, Sendable {
+        /// 宽栏完整平铺：全部工具纯图标胶囊 + 独立 `+` 圆形玻璃按钮。
+        case full
+        /// 中窄栏动态溢出：前 k >= 1 枚图标（必含当前选中工具）+ 末尾 `···` 菜单按钮。
+        case overflow
+        /// 极窄栏紧凑下拉胶囊：`[当前图标 ▾]`，确保即使 180 pt 最小侧栏也绝不越缝。
+        case compactPicker
+    }
+
+    struct Resolution: Equatable, Sendable {
+        let mode: Mode
+        let visibleTools: [ToolID]
+        let overflowTools: [ToolID]
+        let selectedTool: ToolID?
+        let requiredWidth: CGFloat
+        let budget: CGFloat
+    }
+
+    /// 左侧栏固定顶栏默认占用（红绿灯 + `left-panel` + 项间系统空隙，macOS 27 实测约 140 pt）。
+    nonisolated static let defaultLeftFixedChromeWidth: CGFloat = 140
+    /// 右侧栏固定顶栏默认占用（`bottom-panel` + `right-panel` + 项间系统空隙，macOS 27 实测约 98 pt）。
+    nonisolated static let defaultRightFixedChromeWidth: CGFloat = 98
+    /// 工具控件相对黑色竖缝内侧的最小安全余量（硬约束 >= 8 pt）。
+    nonisolated static let seamSafetyMargin: CGFloat = 8
+
+    nonisolated static let segmentWidth: CGFloat = ChromeMetrics.toolbarSwitcherItemWidth
+    nonisolated static let segmentSpacing: CGFloat = 1
+    nonisolated static let capsuleHorizontalPadding: CGFloat = 3
+    nonisolated static let addButtonWidth: CGFloat = ChromeMetrics.topbarTabHeight
+    nonisolated static let capsuleToAddSpacing: CGFloat = 6
+    nonisolated static let compactPickerPreferredWidth: CGFloat = 44
+    nonisolated static let compactPickerMinimumWidth: CGFloat = 32
+
+    nonisolated static func capsuleWidth(segmentCount: Int) -> CGFloat {
+        guard segmentCount > 0 else { return 0 }
+        return capsuleHorizontalPadding * 2
+            + CGFloat(segmentCount) * segmentWidth
+            + CGFloat(max(0, segmentCount - 1)) * segmentSpacing
+    }
+
+    nonisolated static func fullWidth(toolCount: Int) -> CGFloat {
+        capsuleWidth(segmentCount: max(1, toolCount)) + capsuleToAddSpacing + addButtonWidth
+    }
+
+    nonisolated static func overflowWidth(visibleCount: Int) -> CGFloat {
+        capsuleWidth(segmentCount: max(1, visibleCount) + 1)
+    }
+
+    nonisolated static func compactPickerWidth(forBudget budget: CGFloat) -> CGFloat {
+        min(compactPickerPreferredWidth, max(compactPickerMinimumWidth, floor(budget)))
+    }
+
+    /// 计算侧栏顶栏工具控件在竖缝内侧的可用宽度预算（已扣除固定顶栏项与 >= 8 pt 竖缝安全余量）。
+    nonisolated static func availableWidth(
+        for region: Region,
+        sidebarWidth: CGFloat,
+        fixedChromeWidth: CGFloat? = nil,
+        safetyMargin: CGFloat = seamSafetyMargin
+    ) -> CGFloat {
+        let fixed = fixedChromeWidth ?? (region == .left ? defaultLeftFixedChromeWidth : defaultRightFixedChromeWidth)
+        return max(0, sidebarWidth - fixed - max(0, safetyMargin))
+    }
+
+    /// 根据可用预算、本组工具列表与当前选中工具，确定性解析三档排布结果。
+    nonisolated static func resolve(
+        availableWidth: CGFloat,
+        tools: [ToolID],
+        selected: ToolID?
+    ) -> Resolution {
+        let budget = max(0, availableWidth)
+        guard !tools.isEmpty else {
+            return Resolution(
+                mode: .compactPicker,
+                visibleTools: [],
+                overflowTools: [],
+                selectedTool: nil,
+                requiredWidth: compactPickerWidth(forBudget: budget),
+                budget: budget
+            )
+        }
+
+        let active: ToolID = {
+            if let selected, tools.contains(selected) { return selected }
+            return tools[0]
+        }()
+
+        // 1. 宽栏完整平铺：全部图标胶囊 + 独立 `+` 均落在预算内
+        let neededFull = fullWidth(toolCount: tools.count)
+        if budget + 1e-6 >= neededFull {
+            return Resolution(
+                mode: .full,
+                visibleTools: tools,
+                overflowTools: [],
+                selectedTool: active,
+                requiredWidth: neededFull,
+                budget: budget
+            )
+        }
+
+        // 2. 中窄栏动态溢出：计算可容纳的最大图标数 k >= 1（再加末尾 `···` 按钮），强制保证当前选中工具可见
+        let step = segmentWidth + segmentSpacing
+        let rawSegments = Int(floor((budget - capsuleHorizontalPadding * 2 + segmentSpacing + 1e-6) / step))
+        let maxIconsWithMore = min(tools.count, rawSegments - 1)
+        if maxIconsWithMore >= 1 {
+            var visible = Array(tools.prefix(maxIconsWithMore))
+            if !visible.contains(active) {
+                visible[visible.count - 1] = active
+            }
+            let visibleSet = Set(visible)
+            let overflow = tools.filter { !visibleSet.contains($0) }
+            let required = overflowWidth(visibleCount: visible.count)
+            return Resolution(
+                mode: .overflow,
+                visibleTools: visible,
+                overflowTools: overflow,
+                selectedTool: active,
+                requiredWidth: required,
+                budget: budget
+            )
+        }
+
+        // 3. 极窄栏紧凑下拉胶囊 `[当前图标 ▾]`
+        return Resolution(
+            mode: .compactPicker,
+            visibleTools: [active],
+            overflowTools: tools.filter { $0 != active },
+            selectedTool: active,
+            requiredWidth: compactPickerWidth(forBudget: budget),
+            budget: budget
+        )
+    }
+}
+
 @Observable @MainActor
 final class ToolbarGeometry {
-    nonisolated static let trailingItemIdentifiers: Set<String> = ["source-mode", "right-tools", "right-add", "bottom-panel", "right-panel"]
-    nonisolated static let leadingAnchorIdentifiers: Set<String> = ["left-panel", "left-tools", "left-add"]
-    nonisolated static let resizableItemIdentifiers: [String] = ["editor-alignment", "editor-tabs"]
+    /// 停靠在窗口右侧边缘的工具栏项（用于右侧实时安全边界测算；`source-mode` 已归回中间正文列，不再参与右侧反馈回路）。
+    nonisolated static let rightAnchoredTrailingIdentifiers: Set<String> = ["right-tools", "bottom-panel", "right-panel"]
+    /// 右侧与正文右缘交互项全集（供 `computeTrailingClearance` 兼容既有契约测试）。
+    nonisolated static let trailingItemIdentifiers: Set<String> = ["source-mode", "right-tools", "bottom-panel", "right-panel"]
+    nonisolated static let leadingAnchorIdentifiers: Set<String> = ["left-panel", "left-tools"]
+    nonisolated static let resizableItemIdentifiers: [String] = ["left-tools", "editor-alignment", "editor-tabs", "right-tools"]
     /// AppKit `NSToolbarItemViewer` 的最小容器宽度（macOS 27 实测 36 pt）；
-    /// 让 `editor-alignment` 始终不低于该非零宽度，既消除零宽约束告警，也让极窄左侧栏下的右边界精确对齐。
+    /// 仅当所需对齐偏移 >= 36 pt 时才挂载 `editor-alignment`，彻底消除窄左栏强塞 36 pt 假空洞的问题。
     nonisolated static let minimumAlignmentSpacerWidth: CGFloat = 36
     /// AppKit `NSToolbarItemViewer` 在不同 macOS 版本上可能包裹对称水平系统内边距
     /// （macOS 27 实测 0 pt，macOS 26 实测左右各 4 pt / 合计 8 pt）。
     nonisolated static let maxContainerHorizontalPadding: CGFloat = 16
     /// 首次实测提交前的保守安全起点，避免冷启动时双侧栏收起或左右工具切换胶囊尚未完成测量导致工具栏溢出折叠。
-    static let defaultAlignedOrigin: CGFloat = 296
-    static let defaultCompactOrigin: CGFloat = 152
-    static let defaultTrailingClearance: CGFloat = 264
+    nonisolated static let defaultAlignedOrigin: CGFloat = 240
+    nonisolated static let defaultCompactOrigin: CGFloat = 152
+    nonisolated static let defaultTrailingClearance: CGFloat = 240
+    nonisolated static let defaultCollapsedTrailingClearance: CGFloat = 108
+    nonisolated static let defaultInterItemGap: CGFloat = 8
+    /// 中间正文列右缘 `[</>]` 源码模式按钮默认保留宽度（36 pt 按钮 + 与标签条清晰间隙）。
+    nonisolated static let defaultSourceModeReservation: CGFloat = 52
+
     var alignedOrigin: CGFloat = defaultAlignedOrigin
     var compactOrigin: CGFloat = defaultCompactOrigin
     var trailingClearance: CGFloat = defaultTrailingClearance
+    var collapsedTrailingClearance: CGFloat = defaultCollapsedTrailingClearance
+    var leftFixedChromeWidth: CGFloat = ToolbarToolSwitcherLayout.defaultLeftFixedChromeWidth
+    var rightFixedChromeWidth: CGFloat = ToolbarToolSwitcherLayout.defaultRightFixedChromeWidth
+    var alignmentItemGap: CGFloat = 0
+    var sourceModeReservation: CGFloat = defaultSourceModeReservation
 
     struct TabsSpan: Equatable, Sendable {
         let alignmentWidth: CGFloat
@@ -45,14 +194,15 @@ final class ToolbarGeometry {
         return windowWidth - trailing + 20
     }
 
-    /// 校验右侧工具栏按钮是否已提交到当前窗口右沿；若窗口瞬时改宽/改窄后工具栏尚未收敛，返回 `nil` 防止污染 `trailingClearance`。
+    /// 校验右侧锚定工具栏按钮是否已提交到当前窗口右沿；若窗口瞬时改宽/改窄后工具栏尚未收敛，返回 `nil` 防止污染 `trailingClearance`。
     nonisolated static func computeValidatedTrailingClearance(
         windowWidth: CGFloat,
         items: [TrailingItemFrame],
+        identifiers: Set<String> = rightAnchoredTrailingIdentifiers,
         maxRightEdgeGap: CGFloat = 48
     ) -> CGFloat? {
         guard windowWidth > 0 else { return nil }
-        let trailing = items.filter { trailingItemIdentifiers.contains($0.id) }
+        let trailing = items.filter { identifiers.contains($0.id) }
         guard let minX = trailing.map(\.minX).min(),
               let maxX = trailing.map(\.maxX).max(),
               minX > 0, maxX > minX else {
@@ -88,6 +238,7 @@ final class ToolbarGeometry {
     /// 基于真实 `NSToolbarItemViewer` 容器与内容坐标校验并计算对齐起点；当宿主视图相对容器溢出或尚未收敛时返回 `nil` 拒绝写入。
     nonisolated static func computeValidatedOrigin(
         leftShown: Bool,
+        expectsAlignmentSpacer: Bool = true,
         tabsContainerFrame: CGRect,
         tabsContentFrame: CGRect,
         alignmentContainerFrame: CGRect?,
@@ -104,21 +255,31 @@ final class ToolbarGeometry {
             return nil
         }
         if leftShown {
-            guard let alignmentContainer = alignmentContainerFrame,
-                  let alignmentContent = alignmentContentFrame,
-                  alignmentContainer.width > 0,
-                  alignmentContent.width > 0,
-                  alignmentContent.width <= alignmentContainer.width + tolerance,
-                  alignmentContent.minX >= alignmentContainer.minX - tolerance,
-                  alignmentContent.maxX <= alignmentContainer.maxX + tolerance else {
-                return nil
+            if expectsAlignmentSpacer {
+                guard let alignmentContainer = alignmentContainerFrame,
+                      let alignmentContent = alignmentContentFrame,
+                      alignmentContainer.width > 0,
+                      alignmentContent.width > 0,
+                      alignmentContent.width <= alignmentContainer.width + tolerance,
+                      alignmentContent.minX >= alignmentContainer.minX - tolerance,
+                      alignmentContent.maxX <= alignmentContainer.maxX + tolerance else {
+                    return nil
+                }
+                let origin = alignmentContent.minX
+                guard origin > 0 else { return nil }
+                if let anchorMaxX = leadingAnchorMaxX, origin < anchorMaxX - tolerance {
+                    return nil
+                }
+                return ValidatedOrigin(aligned: origin, compact: nil)
+            } else {
+                guard alignmentContainerFrame == nil else { return nil }
+                let origin = tabsContentFrame.minX
+                guard origin > 0 else { return nil }
+                if let anchorMaxX = leadingAnchorMaxX, origin < anchorMaxX - tolerance {
+                    return nil
+                }
+                return ValidatedOrigin(aligned: origin, compact: nil)
             }
-            let origin = tabsContentFrame.minX - alignmentContent.width
-            guard origin > 0 else { return nil }
-            if let anchorMaxX = leadingAnchorMaxX, origin < anchorMaxX - tolerance {
-                return nil
-            }
-            return ValidatedOrigin(aligned: origin, compact: nil)
         } else {
             guard alignmentContainerFrame == nil else { return nil }
             let origin = tabsContentFrame.minX
@@ -130,16 +291,78 @@ final class ToolbarGeometry {
         }
     }
 
-    /// 计算 `editor-alignment` 实际提交给 AppKit 的非零占位宽度。
-    nonisolated static func effectiveAlignmentSpacerWidth(alignmentWidth: CGFloat) -> CGFloat {
-        max(minimumAlignmentSpacerWidth, alignmentWidth)
+    /// 仅当左侧栏展开且需要 `>= 36 pt` 对齐偏移（扣除真实项间距后仍 `>= 36 pt`）时才挂载 `editor-alignment`。
+    nonisolated static func shouldMountAlignmentSpacer(
+        leftShown: Bool,
+        alignmentWidth: CGFloat,
+        alignmentItemGap: CGFloat = 0
+    ) -> Bool {
+        leftShown && alignmentWidth >= minimumAlignmentSpacerWidth + max(0, alignmentItemGap)
     }
 
-    /// 扣除 `editor-alignment` 最小非零保底引入的微偏移，使标签条右边界在 `alignmentWidth == 0` 时仍严格守住安全线。
+    /// 计算 `editor-alignment` 实际提交给 AppKit 的宽度：无需挂载时返回 `0`，挂载时保证 `>= 36 pt`（零 AppKit 零宽约束警告）。
+    nonisolated static func effectiveAlignmentSpacerWidth(
+        alignmentWidth: CGFloat,
+        alignmentItemGap: CGFloat = 0
+    ) -> CGFloat {
+        let gap = max(0, alignmentItemGap)
+        guard alignmentWidth >= minimumAlignmentSpacerWidth + gap else { return 0 }
+        return max(minimumAlignmentSpacerWidth, alignmentWidth - gap)
+    }
+
+    /// 当 `0 < alignmentWidth < minimumAlignmentSpacerWidth + gap` 未挂载 `editor-alignment` 时，
+    /// 由 `editor-tabs` 内部前导内边距补齐剩余少量偏移，避免多标签条左沿探入左栏竖缝。
+    nonisolated static func residualTabsLeadingInset(
+        for span: TabsSpan,
+        leftShown: Bool,
+        alignmentItemGap: CGFloat = 0
+    ) -> CGFloat {
+        guard leftShown, !shouldMountAlignmentSpacer(
+            leftShown: true,
+            alignmentWidth: span.alignmentWidth,
+            alignmentItemGap: alignmentItemGap
+        ) else {
+            return 0
+        }
+        return max(0, span.alignmentWidth)
+    }
+
+    /// 标签条可用宽度：不再因强塞 36 pt 假空洞而无故扣减可用宽度。
     nonisolated static func effectiveTabsWidth(for span: TabsSpan, leftShown: Bool) -> CGFloat {
-        guard leftShown else { return span.availableWidth }
-        let extra = effectiveAlignmentSpacerWidth(alignmentWidth: span.alignmentWidth) - span.alignmentWidth
-        return max(1, span.availableWidth - extra)
+        _ = leftShown
+        return max(1, span.availableWidth)
+    }
+
+    /// 按当前左侧展开态与工具控件宽返回即时起点，防止左栏变窄或工具关闭后沿用旧宽缓存。
+    func effectiveAlignedOrigin(leftShown: Bool, leftToolsWidth: CGFloat) -> CGFloat {
+        guard leftShown else { return compactOrigin }
+        let estimated = leftFixedChromeWidth + leftToolsWidth + Self.defaultInterItemGap
+        return max(estimated - 4, min(alignedOrigin, estimated + 16))
+    }
+
+    /// 按当前右侧展开态与工具控件宽返回即时右侧安全余量：
+    /// 收起右栏时立刻回落到 `collapsedTrailingClearance`，绝不沿用收起前的旧 `trailingClearance` 卡住标签条。
+    func effectiveTrailingClearance(rightShown: Bool, rightToolsWidth: CGFloat) -> CGFloat {
+        guard rightShown else { return collapsedTrailingClearance }
+        let estimated = collapsedTrailingClearance + rightToolsWidth + Self.defaultInterItemGap
+        return max(estimated - 4, min(trailingClearance, estimated + 16))
+    }
+
+    /// 侧栏收放或工具数变更时立即重置/重算 `leading` / `trailing` 边界，消除多帧几何滞后。
+    func reconcileForSidebarState(
+        leftShown: Bool,
+        leftToolsWidth: CGFloat,
+        rightShown: Bool,
+        rightToolsWidth: CGFloat
+    ) {
+        if leftShown {
+            alignedOrigin = leftFixedChromeWidth + leftToolsWidth + Self.defaultInterItemGap
+        }
+        if rightShown {
+            trailingClearance = collapsedTrailingClearance + rightToolsWidth + Self.defaultInterItemGap
+        } else {
+            trailingClearance = collapsedTrailingClearance
+        }
     }
 
     /// 返回 `NSToolbarItem.view` 对应的 AppKit 容器视图（`NSToolbarItemViewer`），若不在工具栏容器中则退回视图自身。
@@ -165,7 +388,7 @@ final class ToolbarGeometry {
         return matched
     }
 
-    /// 当窗口放大/缩小或侧栏改宽未触发工具栏项增删时，SwiftUI `ToolbarItemHostingView` 的 `intrinsicContentSize`
+    /// 当窗口放大/缩小、侧栏改宽或工具数变更未触发工具栏项增删时，SwiftUI `ToolbarItemHostingView` 的 `intrinsicContentSize`
     /// 更新后，`NSToolbarItemViewer` 容器可能停留在旧宽度；这里通过公开 AppKit 约束与布局失效路径同步容器尺寸。
     @discardableResult
     static func synchronizeToolbarItemContainers(
@@ -240,7 +463,7 @@ final class ToolbarGeometry {
     }
 
     /// 计算顶栏标签条的对齐占位、左右安全边界与最大可用宽度，确保在左右侧栏展开/收起、
-    /// 拖拽改宽（180–480 pt）、窄窗（900 pt）及编辑态显示 `source-mode` 时绝不与两侧按钮重叠裁切。
+    /// 拖拽改宽（180–480 pt）、窄窗（900 pt）及编辑态正文列显示 `source-mode` 时绝不与两侧按钮重叠裁切。
     nonisolated static func computeTabsSpan(
         toolbarWidth: CGFloat,
         leftShown: Bool,
@@ -250,6 +473,7 @@ final class ToolbarGeometry {
         alignedOrigin: CGFloat,
         compactOrigin: CGFloat,
         measuredTrailingClearance: CGFloat,
+        sourceModeReservation: CGFloat = 0,
         edgeInset: CGFloat = ChromeMetrics.topbarHorizontalInset
     ) -> TabsSpan {
         let desiredLeft = leftShown ? leftSidebarWidth + edgeInset : compactOrigin
@@ -257,7 +481,8 @@ final class ToolbarGeometry {
         let leading = leftShown ? max(desiredLeft, alignedOrigin) : compactOrigin
         let desiredRight = rightShown ? rightSidebarWidth + edgeInset : 0
         let trailing = max(desiredRight, measuredTrailingClearance)
-        let availableWidth = max(1, toolbarWidth - leading - trailing)
+        let reservedSource = max(0, sourceModeReservation)
+        let availableWidth = max(1, toolbarWidth - leading - trailing - reservedSource)
         return TabsSpan(
             alignmentWidth: alignmentWidth,
             leading: leading,
@@ -267,13 +492,17 @@ final class ToolbarGeometry {
     }
 }
 
-/// 从工具栏的实际布局求水平留白，不假定红绿灯、按钮或系统间距的宽度。
-/// 只响应视图布局与窗口缩放通知；全屏显示、拖动和双击完全交给系统标题栏。
+/// 窗口级工具栏几何探针：独立于 `editor-tabs` 生命周期挂载，即使在无打开标签的欢迎页下，
+/// 也能持续同步 `left-tools` / `right-tools` 容器宽、文字标签显示模式与左右固定顶栏边界。
 struct ToolbarProbe: NSViewRepresentable {
     let geometry: ToolbarGeometry
     var leftShown: Bool = true
+    var rightShown: Bool = true
+    var expectsAlignmentSpacer: Bool = true
     var expectedTabsWidth: CGFloat = 0
     var expectedAlignmentWidth: CGFloat = 0
+    var expectedLeftToolsWidth: CGFloat = 0
+    var expectedRightToolsWidth: CGFloat = 0
     var trigger: Int = 0
     var showToolbarLabels: Bool? = nil
 
@@ -281,8 +510,12 @@ struct ToolbarProbe: NSViewRepresentable {
         Probe(
             geometry: geometry,
             leftShown: leftShown,
+            rightShown: rightShown,
+            expectsAlignmentSpacer: expectsAlignmentSpacer,
             expectedTabsWidth: expectedTabsWidth,
             expectedAlignmentWidth: expectedAlignmentWidth,
+            expectedLeftToolsWidth: expectedLeftToolsWidth,
+            expectedRightToolsWidth: expectedRightToolsWidth,
             showToolbarLabels: showToolbarLabels
         )
     }
@@ -290,8 +523,12 @@ struct ToolbarProbe: NSViewRepresentable {
     func updateNSView(_ nsView: Probe, context: Context) {
         nsView.updateExpectedLayout(
             leftShown: leftShown,
+            rightShown: rightShown,
+            expectsAlignmentSpacer: expectsAlignmentSpacer,
             expectedTabsWidth: expectedTabsWidth,
             expectedAlignmentWidth: expectedAlignmentWidth,
+            expectedLeftToolsWidth: expectedLeftToolsWidth,
+            expectedRightToolsWidth: expectedRightToolsWidth,
             trigger: trigger,
             showToolbarLabels: showToolbarLabels
         )
@@ -302,14 +539,18 @@ struct ToolbarProbe: NSViewRepresentable {
 
         let geometry: ToolbarGeometry
         private var leftShown: Bool
+        private var rightShown: Bool
+        private var expectsAlignmentSpacer: Bool
         private var expectedTabsWidth: CGFloat
         private var expectedAlignmentWidth: CGFloat
+        private var expectedLeftToolsWidth: CGFloat
+        private var expectedRightToolsWidth: CGFloat
         private var showToolbarLabels: Bool?
         private var lastTrigger: Int?
         private var pending = false
         private var remainingRetries = 0
         private weak var observedWindow: NSWindow?
-        /// 当窗口瞬时缩窄导致工具栏项被 AppKit 临时折入溢出区时，`self.window` 会短暂变为 `nil`；
+        /// 当窗口瞬时缩窄导致工具栏项被 AppKit 临时折入溢出区时，`self.window` 可能短暂变为 `nil`；
         /// 弱引用最近宿主窗口，便于在 SwiftUI 算出新宽度后立即触发工具栏重测并将其恢复可见。
         private weak var lastKnownWindow: NSWindow?
         private nonisolated(unsafe) var resizeObservers: [NSObjectProtocol] = []
@@ -319,17 +560,25 @@ struct ToolbarProbe: NSViewRepresentable {
         init(
             geometry: ToolbarGeometry,
             leftShown: Bool = true,
+            rightShown: Bool = true,
+            expectsAlignmentSpacer: Bool = true,
             expectedTabsWidth: CGFloat = 0,
             expectedAlignmentWidth: CGFloat = 0,
+            expectedLeftToolsWidth: CGFloat = 0,
+            expectedRightToolsWidth: CGFloat = 0,
             showToolbarLabels: Bool? = nil
         ) {
             self.geometry = geometry
             self.leftShown = leftShown
+            self.rightShown = rightShown
+            self.expectsAlignmentSpacer = expectsAlignmentSpacer
             self.expectedTabsWidth = expectedTabsWidth
             self.expectedAlignmentWidth = expectedAlignmentWidth
+            self.expectedLeftToolsWidth = expectedLeftToolsWidth
+            self.expectedRightToolsWidth = expectedRightToolsWidth
             self.showToolbarLabels = showToolbarLabels
             super.init(frame: .zero)
-            identifier = NSUserInterfaceItemIdentifier("editor-tabs-probe")
+            identifier = NSUserInterfaceItemIdentifier("toolbar-geometry-probe")
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
@@ -362,19 +611,31 @@ struct ToolbarProbe: NSViewRepresentable {
 
         func updateExpectedLayout(
             leftShown: Bool,
+            rightShown: Bool = true,
+            expectsAlignmentSpacer: Bool = true,
             expectedTabsWidth: CGFloat,
             expectedAlignmentWidth: CGFloat,
+            expectedLeftToolsWidth: CGFloat = 0,
+            expectedRightToolsWidth: CGFloat = 0,
             trigger: Int,
             showToolbarLabels: Bool? = nil
         ) {
             let changed = self.leftShown != leftShown
+                || self.rightShown != rightShown
+                || self.expectsAlignmentSpacer != expectsAlignmentSpacer
                 || abs(self.expectedTabsWidth - expectedTabsWidth) > 0.25
                 || abs(self.expectedAlignmentWidth - expectedAlignmentWidth) > 0.25
+                || abs(self.expectedLeftToolsWidth - expectedLeftToolsWidth) > 0.25
+                || abs(self.expectedRightToolsWidth - expectedRightToolsWidth) > 0.25
                 || self.showToolbarLabels != showToolbarLabels
                 || lastTrigger != trigger
             self.leftShown = leftShown
+            self.rightShown = rightShown
+            self.expectsAlignmentSpacer = expectsAlignmentSpacer
             self.expectedTabsWidth = expectedTabsWidth
             self.expectedAlignmentWidth = expectedAlignmentWidth
+            self.expectedLeftToolsWidth = expectedLeftToolsWidth
+            self.expectedRightToolsWidth = expectedRightToolsWidth
             self.showToolbarLabels = showToolbarLabels
             self.lastTrigger = trigger
             scheduleMeasurement(resetRetries: changed)
@@ -449,98 +710,195 @@ struct ToolbarProbe: NSViewRepresentable {
                 }
                 ApplicationWorkspace.syncToolbarItemLabels(in: toolbar)
             }
-            guard let tabsItem = toolbar.items.first(where: { $0.itemIdentifier.rawValue == "editor-tabs" }),
-                  let tabsItemView = tabsItem.view else { return }
 
             var expectedWidths: [String: CGFloat] = [:]
+            if leftShown, expectedLeftToolsWidth > 0 { expectedWidths["left-tools"] = expectedLeftToolsWidth }
+            if rightShown, expectedRightToolsWidth > 0 { expectedWidths["right-tools"] = expectedRightToolsWidth }
             if expectedTabsWidth > 0 { expectedWidths["editor-tabs"] = expectedTabsWidth }
-            if leftShown, expectedAlignmentWidth > 0 { expectedWidths["editor-alignment"] = expectedAlignmentWidth }
+            if leftShown, expectsAlignmentSpacer, expectedAlignmentWidth > 0 {
+                expectedWidths["editor-alignment"] = expectedAlignmentWidth
+            }
             ToolbarGeometry.synchronizeToolbarItemContainers(in: activeWindow, expectedWidths: expectedWidths)
 
-            guard let window = self.window ?? tabsItemView.window else {
-                if remainingRetries > 0 {
-                    let retryIndex = Self.maxConvergenceRetries - remainingRetries
-                    remainingRetries -= 1
-                    scheduleMeasurement(resetRetries: false, delay: retryIndex == 0 ? 0 : 0.016)
-                }
-                return
-            }
-
-            let tabsContainer = ToolbarGeometry.toolbarItemContainer(for: tabsItemView)
-            guard let tabsContainerFrame = Self.rectInWindow(tabsContainer, targetWindow: window),
-                  let tabsContentFrame = Self.rectInWindow(tabsItemView, targetWindow: window) else { return }
-
             var needsFollowUp = false
-            if let toolbarRoot = ToolbarGeometry.enclosingToolbarLayoutRoot(for: tabsItemView),
-               abs(toolbarRoot.frame.width - window.frame.width) > 1.0 {
-                needsFollowUp = true
+            let visibleItems = toolbar.visibleItems ?? []
+
+            // 1. 始终从常驻按钮（left-panel / bottom-panel / right-panel）测量真实左右固定顶栏占用，空标签页下同样有效。
+            let leftPanelRect: CGRect? = visibleItems
+                .first(where: { $0.itemIdentifier.rawValue == "left-panel" })?
+                .view
+                .flatMap { Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: $0), targetWindow: activeWindow) }
+            let leftToolsRect: CGRect? = visibleItems
+                .first(where: { $0.itemIdentifier.rawValue == "left-tools" })?
+                .view
+                .flatMap { Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: $0), targetWindow: activeWindow) }
+            if let leftPanelRect, leftPanelRect.maxX > 0 {
+                let leftGap: CGFloat
+                if let leftToolsRect, leftToolsRect.minX >= leftPanelRect.maxX {
+                    leftGap = min(16, max(4, leftToolsRect.minX - leftPanelRect.maxX))
+                } else {
+                    leftGap = ToolbarGeometry.defaultInterItemGap
+                }
+                let measuredLeftFixed = leftPanelRect.maxX + leftGap
+                if measuredLeftFixed >= 90, measuredLeftFixed <= 190,
+                   abs(geometry.leftFixedChromeWidth - measuredLeftFixed) > 0.5 {
+                    geometry.leftFixedChromeWidth = measuredLeftFixed
+                }
             }
-            if expectedTabsWidth > 0,
-               abs(tabsContentFrame.width - expectedTabsWidth) > 1.0
-                   || !ToolbarGeometry.isContentConvergedInContainer(
-                       containerFrame: tabsContainerFrame,
-                       contentFrame: tabsContentFrame
-                   ) {
+            if leftShown, expectedLeftToolsWidth > 0, let leftToolsRect,
+               abs(leftToolsRect.width - expectedLeftToolsWidth) > ToolbarGeometry.maxContainerHorizontalPadding + 1 {
                 needsFollowUp = true
             }
 
-            let alignmentView = toolbar.items.first(where: { $0.itemIdentifier.rawValue == "editor-alignment" })?.view
-            let alignmentContainer = alignmentView.map(ToolbarGeometry.toolbarItemContainer(for:))
-            let alignmentContainerFrame = alignmentContainer.flatMap { Self.rectInWindow($0, targetWindow: window) }
-            let alignmentContentFrame = alignmentView.flatMap { Self.rectInWindow($0, targetWindow: window) }
-            if leftShown, expectedAlignmentWidth > 0,
-               let actualAlignmentWidth = alignmentContentFrame?.width,
-               abs(actualAlignmentWidth - expectedAlignmentWidth) > 1.0 {
-                needsFollowUp = true
-            }
-
-            let leadingAnchorMaxX: CGFloat? = (toolbar.visibleItems ?? []).compactMap { item -> CGFloat? in
-                guard ToolbarGeometry.leadingAnchorIdentifiers.contains(item.itemIdentifier.rawValue),
+            let rightFixedFrames: [ToolbarGeometry.TrailingItemFrame] = visibleItems.compactMap { item in
+                let id = item.itemIdentifier.rawValue
+                guard id == "bottom-panel" || id == "right-panel",
                       let view = item.view else { return nil }
                 let container = ToolbarGeometry.toolbarItemContainer(for: view)
-                guard let rect = Self.rectInWindow(container, targetWindow: window), rect.width > 0 else { return nil }
-                return rect.maxX
-            }.max()
-
-            if let origin = ToolbarGeometry.computeValidatedOrigin(
-                leftShown: leftShown,
-                tabsContainerFrame: tabsContainerFrame,
-                tabsContentFrame: tabsContentFrame,
-                alignmentContainerFrame: alignmentContainerFrame,
-                alignmentContentFrame: alignmentContentFrame,
-                leadingAnchorMaxX: leadingAnchorMaxX
-            ) {
-                if let aligned = origin.aligned, abs(geometry.alignedOrigin - aligned) > 0.25 {
-                    geometry.alignedOrigin = aligned
-                }
-                if let compact = origin.compact, abs(geometry.compactOrigin - compact) > 0.25 {
-                    geometry.compactOrigin = compact
-                }
-            } else {
-                needsFollowUp = true
-            }
-
-            let trailingItems: [ToolbarGeometry.TrailingItemFrame] = (toolbar.visibleItems ?? []).compactMap { item in
-                guard ToolbarGeometry.trailingItemIdentifiers.contains(item.itemIdentifier.rawValue),
-                      let view = item.view else { return nil }
-                let container = ToolbarGeometry.toolbarItemContainer(for: view)
-                guard let rect = Self.rectInWindow(container, targetWindow: window),
+                guard let rect = Self.rectInWindow(container, targetWindow: activeWindow),
                       rect.minX > 0, rect.width > 0 else { return nil }
-                return ToolbarGeometry.TrailingItemFrame(
-                    id: item.itemIdentifier.rawValue,
-                    minX: rect.minX,
-                    maxX: rect.maxX
-                )
+                return ToolbarGeometry.TrailingItemFrame(id: id, minX: rect.minX, maxX: rect.maxX)
             }
-            if let clearance = ToolbarGeometry.computeValidatedTrailingClearance(
-                windowWidth: window.frame.width,
-                items: trailingItems
+            let rightToolsRect: CGRect? = visibleItems
+                .first(where: { $0.itemIdentifier.rawValue == "right-tools" })?
+                .view
+                .flatMap { Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: $0), targetWindow: activeWindow) }
+            if let collapsedClearance = ToolbarGeometry.computeValidatedTrailingClearance(
+                windowWidth: activeWindow.frame.width,
+                items: rightFixedFrames,
+                identifiers: ["bottom-panel", "right-panel"]
+            ) {
+                if abs(geometry.collapsedTrailingClearance - collapsedClearance) > 0.25 {
+                    geometry.collapsedTrailingClearance = collapsedClearance
+                }
+                if let rightFixedMinX = rightFixedFrames.map(\.minX).min() {
+                    let rightGap: CGFloat
+                    if let rightToolsRect, rightFixedMinX >= rightToolsRect.maxX {
+                        rightGap = min(16, max(4, rightFixedMinX - rightToolsRect.maxX))
+                    } else {
+                        rightGap = ToolbarGeometry.defaultInterItemGap
+                    }
+                    let measuredRightFixed = (activeWindow.frame.width - rightFixedMinX) + rightGap
+                    if measuredRightFixed >= 60, measuredRightFixed <= 180,
+                       abs(geometry.rightFixedChromeWidth - measuredRightFixed) > 0.5 {
+                        geometry.rightFixedChromeWidth = measuredRightFixed
+                    }
+                }
+            }
+            if rightShown, expectedRightToolsWidth > 0, let rightToolsRect,
+               abs(rightToolsRect.width - expectedRightToolsWidth) > ToolbarGeometry.maxContainerHorizontalPadding + 1 {
+                needsFollowUp = true
+            }
+
+            // 2. 更新右侧安全余量：右栏收起时直接使用 collapsedTrailingClearance，右栏展开时测算 rightAnchoredTrailingIdentifiers。
+            let trailingItems: [ToolbarGeometry.TrailingItemFrame] = visibleItems.compactMap { item in
+                let id = item.itemIdentifier.rawValue
+                guard ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains(id),
+                      let view = item.view else { return nil }
+                let container = ToolbarGeometry.toolbarItemContainer(for: view)
+                guard let rect = Self.rectInWindow(container, targetWindow: activeWindow),
+                      rect.minX > 0, rect.width > 0 else { return nil }
+                return ToolbarGeometry.TrailingItemFrame(id: id, minX: rect.minX, maxX: rect.maxX)
+            }
+            if !rightShown {
+                if abs(geometry.trailingClearance - geometry.collapsedTrailingClearance) > 0.25 {
+                    geometry.trailingClearance = geometry.collapsedTrailingClearance
+                }
+            } else if let clearance = ToolbarGeometry.computeValidatedTrailingClearance(
+                windowWidth: activeWindow.frame.width,
+                items: trailingItems,
+                identifiers: ToolbarGeometry.rightAnchoredTrailingIdentifiers
             ) {
                 if abs(geometry.trailingClearance - clearance) > 0.25 {
                     geometry.trailingClearance = clearance
                 }
             } else if !trailingItems.isEmpty {
                 needsFollowUp = true
+            }
+
+            // 3. 测算正文列右缘 `[</>]` 源码模式按钮宽度。
+            if let sourceView = visibleItems.first(where: { $0.itemIdentifier.rawValue == "source-mode" })?.view,
+               let sourceRect = Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: sourceView), targetWindow: activeWindow),
+               sourceRect.width > 0 {
+                let reservation = min(72, max(44, ceil(sourceRect.width) + 14))
+                if abs(geometry.sourceModeReservation - reservation) > 0.5 {
+                    geometry.sourceModeReservation = reservation
+                }
+            }
+
+            // 4. 若存在标签条，校验并更新对齐起点与项间距（空标签页安全跳过，不影响欢迎页收放与文字标签同步）。
+            if let tabsItem = toolbar.items.first(where: { $0.itemIdentifier.rawValue == "editor-tabs" }),
+               let tabsItemView = tabsItem.view {
+                guard let window = self.window ?? tabsItemView.window else {
+                    if remainingRetries > 0 {
+                        let retryIndex = Self.maxConvergenceRetries - remainingRetries
+                        remainingRetries -= 1
+                        scheduleMeasurement(resetRetries: false, delay: retryIndex == 0 ? 0 : 0.016)
+                    }
+                    return
+                }
+
+                let tabsContainer = ToolbarGeometry.toolbarItemContainer(for: tabsItemView)
+                if let tabsContainerFrame = Self.rectInWindow(tabsContainer, targetWindow: window),
+                   let tabsContentFrame = Self.rectInWindow(tabsItemView, targetWindow: window) {
+                    if let toolbarRoot = ToolbarGeometry.enclosingToolbarLayoutRoot(for: tabsItemView),
+                       abs(toolbarRoot.frame.width - window.frame.width) > 1.0 {
+                        needsFollowUp = true
+                    }
+                    if expectedTabsWidth > 0,
+                       abs(tabsContentFrame.width - expectedTabsWidth) > 1.0
+                           || !ToolbarGeometry.isContentConvergedInContainer(
+                               containerFrame: tabsContainerFrame,
+                               contentFrame: tabsContentFrame
+                           ) {
+                        needsFollowUp = true
+                    }
+
+                    let alignmentView = toolbar.items.first(where: { $0.itemIdentifier.rawValue == "editor-alignment" })?.view
+                    let alignmentContainer = alignmentView.map(ToolbarGeometry.toolbarItemContainer(for:))
+                    let alignmentContainerFrame = alignmentContainer.flatMap { Self.rectInWindow($0, targetWindow: window) }
+                    let alignmentContentFrame = alignmentView.flatMap { Self.rectInWindow($0, targetWindow: window) }
+                    if leftShown, expectsAlignmentSpacer, expectedAlignmentWidth > 0,
+                       let actualAlignmentWidth = alignmentContentFrame?.width,
+                       abs(actualAlignmentWidth - expectedAlignmentWidth) > 1.0 {
+                        needsFollowUp = true
+                    }
+                    if let alignmentContentFrame, tabsContentFrame.minX >= alignmentContentFrame.maxX {
+                        let gap = min(16, max(0, tabsContentFrame.minX - alignmentContentFrame.maxX))
+                        if abs(geometry.alignmentItemGap - gap) > 0.5 {
+                            geometry.alignmentItemGap = gap
+                        }
+                    }
+
+                    let leadingAnchorMaxX: CGFloat? = visibleItems.compactMap { item -> CGFloat? in
+                        guard ToolbarGeometry.leadingAnchorIdentifiers.contains(item.itemIdentifier.rawValue),
+                              let view = item.view else { return nil }
+                        let container = ToolbarGeometry.toolbarItemContainer(for: view)
+                        guard let rect = Self.rectInWindow(container, targetWindow: window), rect.width > 0 else { return nil }
+                        return rect.maxX
+                    }.max()
+
+                    if let origin = ToolbarGeometry.computeValidatedOrigin(
+                        leftShown: leftShown,
+                        expectsAlignmentSpacer: expectsAlignmentSpacer,
+                        tabsContainerFrame: tabsContainerFrame,
+                        tabsContentFrame: tabsContentFrame,
+                        alignmentContainerFrame: alignmentContainerFrame,
+                        alignmentContentFrame: alignmentContentFrame,
+                        leadingAnchorMaxX: leadingAnchorMaxX
+                    ) {
+                        if let aligned = origin.aligned, abs(geometry.alignedOrigin - aligned) > 0.25 {
+                            geometry.alignedOrigin = aligned
+                        }
+                        if let compact = origin.compact, abs(geometry.compactOrigin - compact) > 0.25 {
+                            geometry.compactOrigin = compact
+                        }
+                    } else {
+                        needsFollowUp = true
+                    }
+                } else {
+                    needsFollowUp = true
+                }
             }
 
             if needsFollowUp, remainingRetries > 0 {
