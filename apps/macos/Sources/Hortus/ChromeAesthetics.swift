@@ -283,7 +283,7 @@ enum ChromePalette {
         return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(0.05)
     }
 
-    /// 底部统一 `[ model | effort ]` 复合胶囊及状态胶囊填充。
+    /// 状态胶囊填充。
     nonisolated static func agentCompoundPillFill(dark: Bool, increasedContrast: Bool) -> Color {
         if dark {
             return Color.white.opacity(increasedContrast ? 0.16 : 0.085)
@@ -291,12 +291,12 @@ enum ChromePalette {
         return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.12 : 0.055)
     }
 
-    /// 复合胶囊细腻外描边。
-    nonisolated static func agentCompoundPillBorder(dark: Bool, increasedContrast: Bool) -> Color {
+    /// 悬浮输入卡底栏无框控件（模型/思考/附件/权限）的克制悬停胶囊底色。
+    nonisolated static func agentControlHoverFill(dark: Bool, increasedContrast: Bool) -> Color {
         if dark {
-            return Color.white.opacity(increasedContrast ? 0.30 : 0.085)
+            return Color.white.opacity(increasedContrast ? 0.16 : 0.09)
         }
-        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.26 : 0.065)
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.12 : 0.06)
     }
 
     /// 增强对比度下悬浮输入卡降级实心底色（标准态走原生 `.glassEffect(.regular, in: ...)`）。

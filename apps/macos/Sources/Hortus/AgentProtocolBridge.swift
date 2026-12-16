@@ -1,3 +1,4 @@
+import CFNetwork
 import Foundation
 import HortusApple
 import HortusCore
@@ -70,6 +71,16 @@ struct ProductionAgentRuntimeFactory: AgentRuntimeFactory {
 
 struct EnvParseError: Error, Equatable, Sendable {
     let line: Int
+}
+
+/// 从 macOS `CFNetworkCopySystemProxySettings()` 解析出的当前系统代理配置。
+struct ResolvedSystemProxy: Equatable, Sendable {
+    var http: String?
+    var https: String?
+    var all: String?
+    var exceptions: [String]
+
+    nonisolated static let empty = ResolvedSystemProxy(http: nil, https: nil, all: nil, exceptions: [])
 }
 
 /// 结构化配置档识别、启动参数组装、环境变量与代理校验及错误本地化桥接层。
@@ -269,8 +280,177 @@ enum AgentProtocolBridge {
         return .success(result)
     }
 
+    /// 实时读取 macOS 原生系统代理（`CFNetworkCopySystemProxySettings()`，纯内存零子进程）。
+    nonisolated static func readSystemProxySettings() -> ResolvedSystemProxy {
+        guard let unmanaged = CFNetworkCopySystemProxySettings() else {
+            return .empty
+        }
+        let dict = unmanaged.takeRetainedValue() as NSDictionary
+        return parseSystemProxySettings(dict as? [String: Any])
+    }
+
+    /// 解析 `CFNetworkCopySystemProxySettings()` 字典：
+    /// - `HTTPEnable == 1` + `HTTPProxy`/`HTTPPort` → `http://host:port`；
+    /// - `HTTPSEnable == 1` + `HTTPSProxy`/`HTTPSPort` → `http://host:port`；
+    /// - `SOCKSEnable == 1` + `SOCKSProxy`/`SOCKSPort` → `socks5://host:port`（若未单独启 HTTP/HTTPS 代理，同时作为兜底）；
+    /// - `ExceptionsList` 提取并清洗。
+    nonisolated static func parseSystemProxySettings(_ raw: [String: Any]?) -> ResolvedSystemProxy {
+        guard let raw else { return .empty }
+
+        func isEnabled(_ key: CFString) -> Bool {
+            guard let value = raw[key as String] else { return false }
+            if let num = value as? NSNumber { return num.intValue != 0 }
+            if let flag = value as? Bool { return flag }
+            if let intVal = value as? Int { return intVal != 0 }
+            return false
+        }
+
+        func portValue(_ key: CFString) -> Int? {
+            guard let value = raw[key as String] else { return nil }
+            let port: Int?
+            if let num = value as? NSNumber {
+                port = num.intValue
+            } else if let intVal = value as? Int {
+                port = intVal
+            } else if let str = value as? String {
+                port = Int(str.trimmingCharacters(in: .whitespacesAndNewlines))
+            } else {
+                port = nil
+            }
+            guard let port, (1...65535).contains(port) else { return nil }
+            return port
+        }
+
+        func endpoint(
+            enableKey: CFString,
+            hostKey: CFString,
+            portKey: CFString,
+            scheme: String
+        ) -> String? {
+            guard isEnabled(enableKey),
+                  let rawHost = raw[hostKey as String] as? String else { return nil }
+            let trimmedHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedHost.isEmpty,
+                  !trimmedHost.contains("\0"),
+                  !trimmedHost.contains("\r"),
+                  !trimmedHost.contains("\n"),
+                  !trimmedHost.contains(where: \.isWhitespace) else { return nil }
+            guard let port = portValue(portKey) else { return nil }
+
+            let bareHost: String
+            if let range = trimmedHost.range(of: "://") {
+                bareHost = String(trimmedHost[range.upperBound...])
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            } else {
+                bareHost = trimmedHost
+            }
+            guard !bareHost.isEmpty else { return nil }
+            let formattedHost: String
+            if bareHost.contains(":"), !bareHost.hasPrefix("[") {
+                formattedHost = "[\(bareHost)]"
+            } else {
+                formattedHost = bareHost
+            }
+            return "\(scheme)://\(formattedHost):\(port)"
+        }
+
+        let explicitHTTP = endpoint(
+            enableKey: kCFNetworkProxiesHTTPEnable,
+            hostKey: kCFNetworkProxiesHTTPProxy,
+            portKey: kCFNetworkProxiesHTTPPort,
+            scheme: "http"
+        )
+        let explicitHTTPS = endpoint(
+            enableKey: kCFNetworkProxiesHTTPSEnable,
+            hostKey: kCFNetworkProxiesHTTPSProxy,
+            portKey: kCFNetworkProxiesHTTPSPort,
+            scheme: "http"
+        )
+        let socks = endpoint(
+            enableKey: kCFNetworkProxiesSOCKSEnable,
+            hostKey: kCFNetworkProxiesSOCKSProxy,
+            portKey: kCFNetworkProxiesSOCKSPort,
+            scheme: "socks5"
+        )
+
+        let rawExceptions = (raw[kCFNetworkProxiesExceptionsList as String] as? [Any]) ?? []
+        var exceptions: [String] = []
+        for item in rawExceptions {
+            guard let text = item as? String else { continue }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.contains("\0"),
+                  !trimmed.contains("\r"),
+                  !trimmed.contains("\n") else { continue }
+            exceptions.append(trimmed)
+        }
+
+        return ResolvedSystemProxy(
+            http: explicitHTTP ?? socks,
+            https: explicitHTTPS ?? socks,
+            all: socks,
+            exceptions: exceptions
+        )
+    }
+
+    /// 合并去重 `NO_PROXY` / `ExceptionsList` 条目，并确保本机环回 `127.0.0.1,localhost,::1` 始终存在。
+    nonisolated static func mergeNoProxyEntries(_ lists: [[String]]) -> String {
+        var result: [String] = []
+        var seenLower: Set<String> = []
+        let all = lists + [["127.0.0.1", "localhost", "::1"]]
+        for list in all {
+            for raw in list {
+                for part in raw.split(separator: ",") {
+                    let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty,
+                          !trimmed.contains("\0"),
+                          !trimmed.contains("\r"),
+                          !trimmed.contains("\n") else { continue }
+                    let lower = trimmed.lowercased()
+                    let normalized = lower == "localhost" ? "localhost" : trimmed
+                    if seenLower.insert(lower).inserted {
+                        result.append(normalized)
+                    }
+                }
+            }
+        }
+        return result.joined(separator: ",")
+    }
+
+    private nonisolated static func userControlsProxyPair(
+        upper: String,
+        lower: String,
+        envSet: [String: String],
+        envUnset: [String]
+    ) -> Bool {
+        envSet.keys.contains(upper)
+            || envSet.keys.contains(lower)
+            || envUnset.contains(upper)
+            || envUnset.contains(lower)
+    }
+
+    private nonisolated static func lookupProxyEnv(
+        upper: String,
+        lower: String,
+        in env: [String: String]
+    ) -> String? {
+        for key in [upper, lower] {
+            if let raw = env[key] {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty,
+                   !trimmed.contains("\0"),
+                   !trimmed.contains("\r"),
+                   !trimmed.contains("\n") {
+                    return trimmed
+                }
+            }
+        }
+        return nil
+    }
+
     /// 组装 `AgentSessionStartConfig`：
     /// - 仅当用户未在 `profile.env` / `profile.envUnset` 显式配置 `PATH` 时注入 `effectivePath`；
+    /// - 仅当 `proxyMode == .follow` 时按「用户 `profile.env`/`envUnset` > macOS 系统代理 > 进程环境 > 登录 shell」解析代理；
     /// - 仅当磁盘存在真实可执行 `hortus` 时挂载内置 `hortus` stdio MCP，杜绝 `ENOENT`。
     nonisolated static func buildSessionStartConfig(
         profile: StructuredAgentProfileInfo,
@@ -278,7 +458,10 @@ enum AgentProtocolBridge {
         vaultRoot: String,
         effectivePath: String?,
         hortusCLIPath: String?,
-        permissionMode: AgentPermissionMode
+        permissionMode: AgentPermissionMode,
+        systemProxy: ResolvedSystemProxy? = nil,
+        processEnvironment: [String: String] = [:],
+        loginProxyEnvironment: [String: String] = [:]
     ) throws -> AgentSessionStartConfig {
         guard let adapter = parseAdapter(profile.adapter) else {
             throw CoreError.Failure(kind: "agent.adapter_invalid")
@@ -309,6 +492,50 @@ enum AgentProtocolBridge {
            let effectivePath,
            !effectivePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             envSet["PATH"] = effectivePath
+        }
+
+        if mode == .follow {
+            let proxyPairs: [(upper: String, lower: String, systemValue: String?)] = [
+                ("HTTP_PROXY", "http_proxy", systemProxy?.http),
+                ("HTTPS_PROXY", "https_proxy", systemProxy?.https),
+                ("ALL_PROXY", "all_proxy", systemProxy?.all),
+            ]
+            for pair in proxyPairs {
+                guard !userControlsProxyPair(
+                    upper: pair.upper,
+                    lower: pair.lower,
+                    envSet: profile.env,
+                    envUnset: profile.envUnset
+                ) else { continue }
+                let resolved = pair.systemValue
+                    ?? lookupProxyEnv(upper: pair.upper, lower: pair.lower, in: processEnvironment)
+                    ?? lookupProxyEnv(upper: pair.upper, lower: pair.lower, in: loginProxyEnvironment)
+                if let resolved {
+                    envSet[pair.upper] = resolved
+                    envSet[pair.lower] = resolved
+                }
+            }
+
+            if !userControlsProxyPair(
+                upper: "NO_PROXY",
+                lower: "no_proxy",
+                envSet: profile.env,
+                envUnset: profile.envUnset
+            ) {
+                let sysExceptions = systemProxy?.exceptions ?? []
+                let procBypass = [processEnvironment["NO_PROXY"], processEnvironment["no_proxy"]]
+                    .compactMap { $0 }
+                let loginBypass = [loginProxyEnvironment["NO_PROXY"], loginProxyEnvironment["no_proxy"]]
+                    .compactMap { $0 }
+                let hasAnyBypass = !sysExceptions.isEmpty
+                    || procBypass.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    || loginBypass.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                if hasAnyBypass {
+                    let merged = mergeNoProxyEntries([sysExceptions, procBypass, loginBypass])
+                    envSet["NO_PROXY"] = merged
+                    envSet["no_proxy"] = merged
+                }
+            }
         }
 
         var mcp: [AgentMcpStdioSpec] = []
@@ -370,6 +597,8 @@ enum AgentProtocolBridge {
             return L10n.string("Custom proxy mode requires a valid proxy URL.")
         case "agent.invalid_config":
             return L10n.string("Invalid Agent profile configuration.")
+        case "agent.network_error":
+            return L10n.string("Could not connect to the Agent service. Check your network or proxy settings.")
         case "agent.protocol_error":
             return L10n.string("Agent protocol error.")
         case "history.incomplete_session":
@@ -383,27 +612,10 @@ enum AgentProtocolBridge {
         }
     }
 
-    static func localizedThoughtLevelName(id: String, name: String) -> String {
-        let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch key {
-        case "off", "none", "disabled":
-            return L10n.string("Off")
-        case "minimal":
-            return L10n.string("Minimal")
-        case "low":
-            return L10n.string("Low")
-        case "medium", "med":
-            return L10n.string("Medium")
-        case "high":
-            return L10n.string("High")
-        case "xhigh", "extra_high", "extra-high", "very_high", "very-high":
-            return L10n.string("Extra High")
-        case "max", "maximum":
-            return L10n.string("Max")
-        default:
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? id : trimmed
-        }
+    /// 原样透传引擎返回的思考强度名称（为空时回退至原始 `id`），绝不硬译中文。
+    nonisolated static func rawThoughtLevelDisplayName(id: String, name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? id.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
     }
 
     static func localizeError(_ error: Error) -> String {
