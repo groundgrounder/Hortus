@@ -357,14 +357,16 @@ private struct TerminalSettingsView: View {
     }
 }
 
-/// 1:1 对齐定稿样张的 Master-Detail「设置 → Agent」：
-/// - 左侧 208 pt：上段「已配置」+ 中段未添加「本机已安装」（自动显隐）+ 底栏 `+ / − / ↻`；
-/// - 右侧详情区：配置档标题 + 默认态 + 5 行干净分组卡（名称/协议/命令与内联探测/参数/代理）+ 折叠环境变量卡。
+/// 1:1 对齐定稿样张方案 A 的「设置 → Agent」：
+/// - 顶部 100% 全宽页签栏连续无穿透，四周 16 pt 外边距与 16 pt 栏间距；
+/// - 左侧 204 pt 内嵌圆角细边卡片（与右侧表单同源）：上段「已配置」+ 中段未添加「本机已安装」（自动显隐）+ 嵌底 `+ / − / ↻`；
+/// - 右侧详情区顶边与左侧圆角卡片齐平：配置档标题 + 默认态 + 5 行干净分组卡 + 折叠环境变量卡。
 private struct AgentSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var model: SettingsModel
     @State private var envExpanded = false
+    @State private var addMenuHovered = false
 
     private var dark: Bool { colorScheme == .dark }
     private var increasedContrast: Bool { contrast == .increased }
@@ -399,15 +401,15 @@ private struct AgentSettingsView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(alignment: .top, spacing: 16) {
             masterSidebar
-                .frame(width: 208)
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
-                .frame(width: hairline)
+                .frame(width: 204)
+                .frame(maxHeight: .infinity)
             detailPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: model.agentCommand) {
             model.syncCurrentProfileFromFields()
             model.scheduleProbe()
@@ -426,10 +428,11 @@ private struct AgentSettingsView: View {
         }
     }
 
-    // MARK: - Left Master Sidebar (208 pt)
+    // MARK: - Left Inset Master Card (204 pt, Plan A)
 
     private var masterSidebar: some View {
-        VStack(spacing: 0) {
+        let cardShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        return VStack(spacing: 0) {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 2) {
                     sectionHeader(L10n.string("Configured"))
@@ -469,7 +472,9 @@ private struct AgentSettingsView: View {
 
             masterBottomBar
         }
-        .background(ChromePalette.sidebarSurface(dark: dark, increasedContrast: increasedContrast))
+        .background(cardShape.fill(cardBackground))
+        .clipShape(cardShape)
+        .overlay(cardShape.strokeBorder(cardBorder, lineWidth: hairline))
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -575,15 +580,24 @@ private struct AgentSettingsView: View {
                     _ = model.addCustomProfile()
                 }
             } label: {
+                let shape = RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
                 Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(addMenuHovered ? .primary : .secondary)
                     .frame(width: 24, height: 24)
-                    .contentShape(.rect)
+                    .background(
+                        addMenuHovered
+                            ? ChromePalette.controlHoverFill(increasedContrast: increasedContrast)
+                            : .clear,
+                        in: shape
+                    )
+                    .contentShape(shape)
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
+            .onHover { addMenuHovered = $0 }
             .help(L10n.string("Add Agent"))
             .accessibilityLabel(L10n.string("Add Agent"))
 
@@ -625,13 +639,11 @@ private struct AgentSettingsView: View {
     private var detailPane: some View {
         if let profile = model.selectedProfile {
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 12) {
                     detailHeader(profile)
                     mainFormCard
                     environmentCard
                 }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 18)
             }
         } else {
             VStack(spacing: 10) {
