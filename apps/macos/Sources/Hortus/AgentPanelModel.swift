@@ -352,13 +352,21 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
         lock.unlock()
     }
 
-    func recordSnapshotReady(localSessionID: String, core: WorkspaceCore, reusedExistingSession: Bool = false) {
+    @discardableResult
+    func recordSnapshotReady(
+        localSessionID: String,
+        core: WorkspaceCore,
+        reusedExistingSession: Bool = false,
+        matchingCancellation: ReviewCancellation? = nil
+    ) -> Bool {
         lock.lock()
+        defer { lock.unlock() }
+        if let matchingCancellation, cancellation !== matchingCancellation { return false }
         self.localSessionID = localSessionID
         self.core = core
         self.reusedExistingSession = reusedExistingSession
         self.cancellation = nil
-        lock.unlock()
+        return true
     }
 
     func setSnapshotCancellation(_ cancellation: ReviewCancellation) {
@@ -447,6 +455,51 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
     }
 }
 
+private final class AgentSessionPersistence: @unchecked Sendable {
+    struct Transcript: Sendable {
+        let core: WorkspaceCore
+        let sessionID: String
+        let json: String
+        let version: UInt64
+    }
+
+    private let queue = DispatchQueue(label: "hortus.agent.persistence", qos: .userInitiated)
+    @MainActor private var issuedVersions: [String: UInt64] = [:]
+    // Only accessed on queue.
+    private var savedVersions: [String: UInt64] = [:]
+
+    @MainActor
+    func transcript(core: WorkspaceCore, sessionID: String, json: String) -> Transcript {
+        let version = issuedVersions[sessionID, default: 0] + 1
+        issuedVersions[sessionID] = version
+        return Transcript(core: core, sessionID: sessionID, json: json, version: version)
+    }
+
+    func enqueue(_ operation: @escaping @Sendable () -> Void) {
+        queue.async(execute: operation)
+    }
+
+    @MainActor
+    func perform<T: Sendable>(_ operation: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            enqueue { continuation.resume(returning: operation()) }
+        }
+    }
+
+    @MainActor
+    func flush() async {
+        await perform {}
+    }
+
+    func save(_ transcript: Transcript?) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let transcript, transcript.version > savedVersions[transcript.sessionID, default: 0] else { return }
+        if (try? transcript.core.saveAgentTranscript(id: transcript.sessionID, json: transcript.json)) != nil {
+            savedVersions[transcript.sessionID] = transcript.version
+        }
+    }
+}
+
 /// 脱敏本地对话记录结构：仅保存展示层消息流，严禁包含环境变量、代理凭据或原始协议帧。
 private struct PersistedAgentTranscript: Codable, Equatable {
     static let currentVersion = 1
@@ -514,6 +567,8 @@ private struct AgentResumeTarget: Sendable {
 /// 窗口级原生 Agent 对话面板状态机。
 @Observable @MainActor
 final class AgentPanelModel {
+    nonisolated private static let persistence = AgentSessionPersistence()
+
     private static let emptyControls = AgentSessionControlsInfo(
         models: [],
         thoughtLevels: [],
@@ -568,6 +623,7 @@ final class AgentPanelModel {
     @ObservationIgnored private(set) var lastBuiltStartConfig: AgentSessionStartConfig?
 
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
+    @ObservationIgnored private var controlsRevision: UInt64 = 0
     @ObservationIgnored private let activeBox = ActiveAgentSessionBox()
     @ObservationIgnored private var currentSessionAdapter: AgentAdapterKind?
     @ObservationIgnored private var sessionPermissionMode: AgentPermissionMode?
@@ -695,6 +751,7 @@ final class AgentPanelModel {
     // MARK: - Live Controls (Model & Thought Level)
 
     func applySessionControls(_ controls: AgentSessionControlsInfo) {
+        controlsRevision &+= 1
         sessionControls = controls
         if let modelID = controls.currentModelId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !modelID.isEmpty {
@@ -977,7 +1034,7 @@ final class AgentPanelModel {
         if currentSessionTitle == nil, let derived = Self.deriveSessionTitle(from: trimmed) {
             currentSessionTitle = derived
             if let core = workspace?.core, let localID = currentSessionID {
-                Task.detached {
+                Self.persistence.enqueue {
                     _ = try? core.updateAgentSessionTitle(id: localID, title: derived)
                 }
             }
@@ -1261,21 +1318,14 @@ final class AgentPanelModel {
         connectingPermissionMode = nil
 
         let snapshot = activeBox.takeForTeardown(shutdown: false)
-        await Task.detached {
-            if let pendingTranscript {
-                try? pendingTranscript.core.saveAgentTranscript(
-                    id: pendingTranscript.sessionID,
-                    json: pendingTranscript.json
-                )
-            }
-            Self.closeSnapshotOffMainThread(snapshot)
-        }.value
+        currentSessionID = nil
+        Self.enqueueTeardown(snapshot, transcript: pendingTranscript)
+        await Self.persistence.flush()
 
         guard sessionGeneration == gen else { return gen }
 
         clearConversationTimeline()
         contextChips.removeAll()
-        currentSessionID = nil
         currentExternalSessionID = nil
         currentSessionAdapter = nil
         currentSessionTitle = nil
@@ -1296,7 +1346,7 @@ final class AgentPanelModel {
         return gen
     }
 
-    /// `TerminationGate` 嵌套退出循环专用回收入口：严禁依赖 `MainActor Task`，纯 `DispatchGroup` + 后台队列关闭进程组。
+    /// `TerminationGate` 嵌套退出循环专用回收入口，完成回调直接从持久化队列发出。
     func stopForShutdown(completion: @escaping @Sendable () -> Void) {
         let pendingTranscript = encodedTranscriptSnapshotForCurrentSession()
         sessionGeneration &+= 1
@@ -1314,45 +1364,28 @@ final class AgentPanelModel {
         connectingPermissionMode = nil
 
         let snapshot = activeBox.takeForTeardown(shutdown: true)
-        if snapshot.handle == nil && !snapshot.shouldMarkCancelled && !snapshot.shouldMarkExited && pendingTranscript == nil {
-            completion()
-            return
-        }
-        Self.closeForShutdown(snapshot: snapshot, pendingTranscript: pendingTranscript, completion: completion)
+        currentSessionID = nil
+        Self.enqueueTeardown(snapshot, transcript: pendingTranscript, completion: completion)
     }
 
-    nonisolated private static func closeForShutdown(
-        snapshot: ActiveAgentSessionBox.Snapshot,
-        pendingTranscript: (core: WorkspaceCore, sessionID: String, json: String)?,
-        completion: @escaping @Sendable () -> Void
+    nonisolated private static func enqueueTeardown(
+        _ snapshot: ActiveAgentSessionBox.Snapshot,
+        transcript: AgentSessionPersistence.Transcript?,
+        completion: @escaping @Sendable () -> Void = {}
     ) {
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            if let pendingTranscript {
-                try? pendingTranscript.core.saveAgentTranscript(
-                    id: pendingTranscript.sessionID,
-                    json: pendingTranscript.json
-                )
+        persistence.enqueue {
+            if let handle = snapshot.handle {
+                try? handle.closeSession()
             }
-            Self.closeSnapshotOffMainThread(snapshot)
-            group.leave()
-        }
-        group.notify(queue: .global(qos: .userInitiated)) {
+            persistence.save(transcript)
+            if let core = snapshot.core, let localID = snapshot.localSessionID {
+                if snapshot.shouldMarkCancelled {
+                    _ = try? core.markAgentSession(id: localID, state: "cancelled", exitCode: nil)
+                } else if snapshot.shouldMarkExited {
+                    _ = try? core.markAgentSession(id: localID, state: "exited", exitCode: nil)
+                }
+            }
             completion()
-        }
-    }
-
-    nonisolated private static func closeSnapshotOffMainThread(_ snapshot: ActiveAgentSessionBox.Snapshot) {
-        if let handle = snapshot.handle {
-            try? handle.closeSession()
-        }
-        if let core = snapshot.core, let localID = snapshot.localSessionID {
-            if snapshot.shouldMarkCancelled {
-                _ = try? core.markAgentSession(id: localID, state: "cancelled", exitCode: nil)
-            } else if snapshot.shouldMarkExited {
-                _ = try? core.markAgentSession(id: localID, state: "exited", exitCode: nil)
-            }
         }
     }
 
@@ -1372,17 +1405,10 @@ final class AgentPanelModel {
         connectingProfileID = nil
         connectingPermissionMode = nil
         let snapshot = activeBox.takeForTeardown(shutdown: false)
-        await Task.detached {
-            if let pendingTranscript {
-                try? pendingTranscript.core.saveAgentTranscript(
-                    id: pendingTranscript.sessionID,
-                    json: pendingTranscript.json
-                )
-            }
-            Self.closeSnapshotOffMainThread(snapshot)
-        }.value
-        guard sessionGeneration == gen else { return gen }
         currentSessionID = nil
+        Self.enqueueTeardown(snapshot, transcript: pendingTranscript)
+        await Self.persistence.flush()
+        guard sessionGeneration == gen else { return gen }
         currentExternalSessionID = nil
         currentSessionAdapter = nil
         activeTurnID = nil
@@ -1451,6 +1477,7 @@ final class AgentPanelModel {
         loadedLocalTranscript = false
 
         let previousSnapshot = activeBox.takeForTeardown(shutdown: false)
+        Self.enqueueTeardown(previousSnapshot, transcript: encodedTranscriptSnapshotForCurrentSession())
         let cancellation = ReviewCancellation()
         activeBox.beginAttempt(cancellation: cancellation, reusedExistingSession: false)
 
@@ -1487,13 +1514,7 @@ final class AgentPanelModel {
                 }
             }
 
-            if previousSnapshot.handle != nil
-                || previousSnapshot.shouldMarkCancelled
-                || previousSnapshot.shouldMarkExited {
-                await Task.detached {
-                    Self.closeSnapshotOffMainThread(previousSnapshot)
-                }.value
-            }
+            await Self.persistence.flush()
 
             guard let self, self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
 
@@ -1560,7 +1581,6 @@ final class AgentPanelModel {
             }.value
 
             guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
-                self.activeBox.markTerminalHandled()
                 if case let .success((_, handle, _)) = connectResult {
                     await Task.detached {
                         try? handle.closeSession()
@@ -1615,8 +1635,6 @@ final class AgentPanelModel {
         }
         let externalSessionID = currentExternalSessionID
         let profileID = currentSessionProfileID ?? selectedProfile?.id
-        let titleToBind = currentSessionTitle
-        let initialTranscriptJSON = timeline.isEmpty ? nil : Self.encodeTranscriptJSON(from: timeline)
 
         snapshotTask = Task { [weak self, handle] in
             defer {
@@ -1640,9 +1658,9 @@ final class AgentPanelModel {
                   !self.activeBox.isShuttingDown(),
                   !handle.isClosed() else {
                 if case let .success(record) = snapshotResult {
-                    await Task.detached {
+                    Self.persistence.enqueue {
                         _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
-                    }.value
+                    }
                 }
                 return
             }
@@ -1650,9 +1668,9 @@ final class AgentPanelModel {
             switch snapshotResult {
             case let .success(record):
                 guard record.usable && record.state == "ready" else {
-                    await Task.detached {
+                    Self.persistence.enqueue {
                         _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
-                    }.value
+                    }
                     self.phase = .failed
                     self.errorMessage = L10n.string(
                         "Snapshot failed: %@. Agent was not started.",
@@ -1668,21 +1686,15 @@ final class AgentPanelModel {
                     reusedExistingSession: false
                 )
 
-                await Task.detached {
-                    if let externalSessionID, !externalSessionID.isEmpty {
-                        _ = try? core.bindAgentSessionMeta(
-                            id: record.id,
-                            adapter: adapterStr,
-                            externalSessionId: externalSessionID,
-                            profileId: profileID,
-                            title: titleToBind
-                        )
-                    }
-                    _ = try? core.markAgentSession(id: record.id, state: "running", exitCode: nil)
-                    if let initialTranscriptJSON {
-                        try? core.saveAgentTranscript(id: record.id, json: initialTranscriptJSON)
-                    }
-                }.value
+                self.enqueueRunningSession(
+                    core: core,
+                    localID: record.id,
+                    adapter: adapterStr,
+                    externalID: externalSessionID,
+                    profileID: profileID,
+                    transcript: self.encodedTranscriptSnapshotForCurrentSession()
+                )
+                await Self.persistence.flush()
 
                 guard self.sessionGeneration == generation,
                       self.snapshotSerial == snapSeq,
@@ -1714,7 +1726,7 @@ final class AgentPanelModel {
         profile: StructuredAgentProfileInfo,
         resumeTarget: AgentResumeTarget?,
         initialPrompt: String?,
-        previousTranscript: (core: WorkspaceCore, sessionID: String, json: String)? = nil
+        previousTranscript: AgentSessionPersistence.Transcript? = nil
     ) {
         guard let vaultRoot = workspace?.root, let core = workspace?.core else { return }
 
@@ -1736,10 +1748,12 @@ final class AgentPanelModel {
         loadedLocalTranscript = false
 
         let previousSnapshot = activeBox.takeForTeardown(shutdown: false)
+        Self.enqueueTeardown(previousSnapshot, transcript: savedPreviousTranscript)
         let cancellation = ReviewCancellation()
         activeBox.beginAttempt(cancellation: cancellation, reusedExistingSession: isResuming)
 
         phase = isResuming ? .connecting : .snapshotting
+        currentSessionID = nil
         currentSessionProfileID = profile.id
         currentExternalSessionID = nil
         currentSessionAdapter = nil
@@ -1768,21 +1782,8 @@ final class AgentPanelModel {
                 }
             }
 
-            // 先保存旧会话对话记录并关闭可能残留的旧会话句柄。
-            if savedPreviousTranscript != nil
-                || previousSnapshot.handle != nil
-                || previousSnapshot.shouldMarkCancelled
-                || previousSnapshot.shouldMarkExited {
-                await Task.detached {
-                    if let savedPreviousTranscript {
-                        try? savedPreviousTranscript.core.saveAgentTranscript(
-                            id: savedPreviousTranscript.sessionID,
-                            json: savedPreviousTranscript.json
-                        )
-                    }
-                    Self.closeSnapshotOffMainThread(previousSnapshot)
-                }.value
-            }
+            // 等旧句柄关闭并刷盘后，才开始新会话或原位恢复。
+            await Self.persistence.flush()
 
             guard let self, self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
 
@@ -1790,21 +1791,28 @@ final class AgentPanelModel {
 
             if let resumeTarget {
                 // 恢复模式：调用 resumeLocalAgentSession 原位复用原会话与基线快照，绝不新建快照目录。
-                let resumeResult: Result<AgentSessionDetailInfo, Error> = await Task.detached {
-                    Result { try core.resumeLocalAgentSession(id: resumeTarget.localSessionID) }
-                }.value
-
-                guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
-                    if case let .success(detail) = resumeResult {
-                        await Task.detached {
+                let activeBox = self.activeBox
+                let resumeResult: Result<(AgentSessionDetailInfo, String?), Error> = await Self.persistence.perform {
+                    Result {
+                        let detail = try core.resumeLocalAgentSession(id: resumeTarget.localSessionID)
+                        // 登记成功后由 teardown 负责关闭。若切换已取走本次尝试，则在队列上就地收尾。
+                        guard activeBox.recordSnapshotReady(
+                            localSessionID: detail.base.id,
+                            core: core,
+                            reusedExistingSession: true,
+                            matchingCancellation: cancellation
+                        ) else {
                             _ = try? core.markAgentSession(id: detail.base.id, state: "exited", exitCode: nil)
-                        }.value
+                            throw CancellationError()
+                        }
+                        return (detail, try? core.loadAgentTranscript(id: detail.base.id))
                     }
-                    return
                 }
 
+                guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
+
                 switch resumeResult {
-                case let .success(detail):
+                case let .success((detail, localTranscriptJSON)):
                     resolvedLocalSessionID = detail.base.id
                     self.currentSessionID = detail.base.id
                     if self.currentSessionTitle == nil,
@@ -1812,23 +1820,7 @@ final class AgentPanelModel {
                        !storedTitle.isEmpty {
                         self.currentSessionTitle = storedTitle
                     }
-                    self.activeBox.recordSnapshotReady(
-                        localSessionID: detail.base.id,
-                        core: core,
-                        reusedExistingSession: true
-                    )
-
                     // 第一层回放：优先加载脱敏本地对话记录 transcript.json；缺失或损坏时回退至第二层引擎回放。
-                    let localTranscriptJSON: String? = await Task.detached {
-                        try? core.loadAgentTranscript(id: detail.base.id)
-                    }.value
-                    guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
-                        self.activeBox.markTerminalHandled()
-                        await Task.detached {
-                            _ = try? core.markAgentSession(id: detail.base.id, state: "exited", exitCode: nil)
-                        }.value
-                        return
-                    }
                     if let localTranscriptJSON,
                        let restored = Self.decodeTranscriptTimeline(from: localTranscriptJSON),
                        !restored.isEmpty {
@@ -1857,9 +1849,9 @@ final class AgentPanelModel {
 
                 guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
                     if case let .success(record) = snapshotResult {
-                        await Task.detached {
+                        Self.persistence.enqueue {
                             _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
-                        }.value
+                        }
                     }
                     return
                 }
@@ -1868,9 +1860,9 @@ final class AgentPanelModel {
                 case let .success(record):
                     guard record.usable && record.state == "ready" else {
                         self.activeBox.markTerminalHandled()
-                        await Task.detached {
+                        Self.persistence.enqueue {
                             _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
-                        }.value
+                        }
                         self.pendingInitialPrompt = nil
                         self.phase = .failed
                         self.errorMessage = L10n.string(
@@ -1909,13 +1901,7 @@ final class AgentPanelModel {
                 loginPathOverride: loginOverride,
                 loginProxyOverride: loginProxyOverride
             )
-            guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
-                self.activeBox.markTerminalHandled()
-                await Task.detached {
-                    _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
-                }.value
-                return
-            }
+            guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
 
             let preparedConfigResult: Result<AgentSessionStartConfig, Error> = await Task.detached {
                 Result {
@@ -1949,13 +1935,7 @@ final class AgentPanelModel {
                 }
             }.value
 
-            guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
-                self.activeBox.markTerminalHandled()
-                await Task.detached {
-                    _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
-                }.value
-                return
-            }
+            guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
 
             let startConfig: AgentSessionStartConfig
             switch preparedConfigResult {
@@ -1964,9 +1944,9 @@ final class AgentPanelModel {
                 self.lastBuiltStartConfig = cfg
             case let .failure(error):
                 self.activeBox.markTerminalHandled()
-                await Task.detached {
+                Self.persistence.enqueue {
                     _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
-                }.value
+                }
                 self.pendingInitialPrompt = nil
                 self.phase = .failed
                 self.errorMessage = AgentProtocolBridge.localizeError(error)
@@ -1989,15 +1969,9 @@ final class AgentPanelModel {
             }.value
 
             guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
-                self.activeBox.markTerminalHandled()
                 if case let .success((_, handle)) = connectResult {
                     await Task.detached {
                         try? handle.closeSession()
-                        _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
-                    }.value
-                } else {
-                    await Task.detached {
-                        _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
                     }.value
                 }
                 return
@@ -2007,19 +1981,19 @@ final class AgentPanelModel {
             case let .success((runtime, handle)):
                 guard self.activeBox.attachLive(runtime: runtime, handle: handle) else {
                     self.activeBox.markTerminalHandled()
-                    await Task.detached {
+                    Self.persistence.enqueue {
                         try? handle.closeSession()
                         _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
-                    }.value
+                    }
                     return
                 }
                 self.sessionPermissionMode = chosenPermission
                 self.startEventPollLoop(handle: handle, generation: gen)
             case let .failure(error):
                 self.activeBox.markTerminalHandled()
-                await Task.detached {
+                Self.persistence.enqueue {
                     _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
-                }.value
+                }
                 self.pendingInitialPrompt = nil
                 self.phase = .failed
                 self.errorMessage = AgentProtocolBridge.localizeError(error)
@@ -2122,33 +2096,30 @@ final class AgentPanelModel {
 
             let core = workspace?.core
             let localID = currentSessionID
-            let adapterStr = AgentProtocolBridge.adapterName(adapter)
-            let profileID = currentSessionProfileID ?? selectedProfile?.id
-            let titleToBind = currentSessionTitle
             let shouldCheckReplay = isResumingExistingSession && !loadedLocalTranscript
-            let initialTranscriptJSON: String? = (localID != nil && !isResumingExistingSession && !timeline.isEmpty)
-                ? Self.encodeTranscriptJSON(from: timeline)
-                : nil
+            if let core, let localID {
+                enqueueRunningSession(
+                    core: core,
+                    localID: localID,
+                    adapter: AgentProtocolBridge.adapterName(adapter),
+                    externalID: externalSessionId,
+                    profileID: currentSessionProfileID ?? selectedProfile?.id,
+                    transcript: isResumingExistingSession ? nil : encodedTranscriptSnapshotForCurrentSession()
+                )
+            }
 
+            let readyControlsRevision = controlsRevision
             Task.detached { [weak self, handle] in
-                if let core, let localID {
-                    _ = try? core.bindAgentSessionMeta(
-                        id: localID,
-                        adapter: adapterStr,
-                        externalSessionId: externalSessionId,
-                        profileId: profileID,
-                        title: titleToBind
-                    )
-                    _ = try? core.markAgentSession(id: localID, state: "running", exitCode: nil)
-                    if let initialTranscriptJSON {
-                        try? core.saveAgentTranscript(id: localID, json: initialTranscriptJSON)
-                    }
+                if localID != nil {
+                    await Self.persistence.flush()
                 }
                 let initialControls = handle.controls()
                 let replayedEntries = shouldCheckReplay ? handle.replayedEntries() : []
                 await MainActor.run { [weak self] in
                     guard let self, self.sessionGeneration == generation else { return }
-                    self.applySessionControls(initialControls)
+                    if self.controlsRevision == readyControlsRevision {
+                        self.applySessionControls(initialControls)
+                    }
                     if shouldCheckReplay && !self.loadedLocalTranscript && !replayedEntries.isEmpty {
                         let rebuilt = Self.timelineItems(fromReplayedEntries: replayedEntries)
                         if !rebuilt.isEmpty {
@@ -2165,7 +2136,7 @@ final class AgentPanelModel {
                                let derived = Self.deriveSessionTitle(from: msg.text) {
                                 self.currentSessionTitle = derived
                                 if let core, let localID {
-                                    Task.detached {
+                                    Self.persistence.enqueue {
                                         _ = try? core.updateAgentSessionTitle(id: localID, title: derived)
                                     }
                                 }
@@ -2396,22 +2367,21 @@ final class AgentPanelModel {
         switchingThoughtLevel = false
         phase = requested ? .idle : .exited
 
-        let transcriptJSON = timeline.isEmpty ? nil : Self.encodeTranscriptJSON(from: timeline)
-
         if let record = activeBox.markExitedHandled() {
-            let exitCode = code
-            Task.detached { [weak self] in
-                if let transcriptJSON {
-                    try? record.core.saveAgentTranscript(id: record.localSessionID, json: transcriptJSON)
-                }
+            let transcript = encodedTranscriptSnapshotForCurrentSession()
+            Self.persistence.enqueue {
+                Self.persistence.save(transcript)
                 _ = try? record.core.markAgentSession(
                     id: record.localSessionID,
                     state: "exited",
-                    exitCode: exitCode
+                    exitCode: code
                 )
-                await MainActor.run { [weak self] in
-                    self?.notifyChangesRefresh(immediate: true)
-                }
+            }
+            let generation = sessionGeneration
+            Task { [weak self] in
+                await Self.persistence.flush()
+                guard let self, self.sessionGeneration == generation else { return }
+                self.notifyChangesRefresh(immediate: true)
             }
         } else {
             persistTranscriptIfPossible()
@@ -2422,20 +2392,44 @@ final class AgentPanelModel {
 
     // MARK: - Sanitized Local Transcript & Engine Replay Mapping (A3)
 
-    private func encodedTranscriptSnapshotForCurrentSession() -> (core: WorkspaceCore, sessionID: String, json: String)? {
+    private func enqueueRunningSession(
+        core: WorkspaceCore,
+        localID: String,
+        adapter: String,
+        externalID: String?,
+        profileID: String?,
+        transcript: AgentSessionPersistence.Transcript?
+    ) {
+        let title = currentSessionTitle
+        Self.persistence.enqueue {
+            if let externalID, !externalID.isEmpty {
+                _ = try? core.bindAgentSessionMeta(
+                    id: localID,
+                    adapter: adapter,
+                    externalSessionId: externalID,
+                    profileId: profileID,
+                    title: title
+                )
+            }
+            _ = try? core.markAgentSession(id: localID, state: "running", exitCode: nil)
+            Self.persistence.save(transcript)
+        }
+    }
+
+    private func encodedTranscriptSnapshotForCurrentSession() -> AgentSessionPersistence.Transcript? {
         guard let core = workspace?.core,
               let localID = currentSessionID,
               !timeline.isEmpty,
               let json = Self.encodeTranscriptJSON(from: timeline) else {
             return nil
         }
-        return (core, localID, json)
+        return Self.persistence.transcript(core: core, sessionID: localID, json: json)
     }
 
     private func persistTranscriptIfPossible() {
         guard let snapshot = encodedTranscriptSnapshotForCurrentSession() else { return }
-        Task.detached {
-            try? snapshot.core.saveAgentTranscript(id: snapshot.sessionID, json: snapshot.json)
+        Self.persistence.enqueue {
+            Self.persistence.save(snapshot)
         }
     }
 

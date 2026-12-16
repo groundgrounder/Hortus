@@ -515,7 +515,7 @@ struct M27bV2ControlsAndResumeTests {
         let (application, workspace) = try await fixture.makeWorkspace(profiles: [agy, omp], defaultProfile: "omp")
         let panel = workspace.agentPanel
 
-        let initialScript = #"""
+        let script = #"""
         {
           "rules": [
             {
@@ -529,6 +529,10 @@ struct M27bV2ControlsAndResumeTests {
             {
               "method": "session/new",
               "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "sessionId": "omp-ext-1" } }
+            },
+            {
+              "method": "session/load",
+              "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "sessionId": "$param_session_id" } }
             },
             {
               "method": "session/prompt",
@@ -547,22 +551,45 @@ struct M27bV2ControlsAndResumeTests {
           ]
         }
         """#
-        panel.runtimeFactory = try MockFactory(scriptJSON: initialScript)
-        panel.submitPrompt("Summarize Architecture.md for me")
-
-        let firstDone = await waitUntil {
-            panel.phase == .ready && panel.timeline.count >= 2 && panel.currentExternalSessionID == "omp-ext-1"
+        var completedTurns = 0
+        func sendFastTurn(_ prompt: String) async throws {
+            panel.submitPrompt(prompt)
+            completedTurns += 1
+            try #require(await waitUntil {
+                guard panel.phase == .ready,
+                      panel.currentExternalSessionID == "omp-ext-1",
+                      panel.timeline.count == completedTurns * 2,
+                      case let .assistant(reply) = panel.timeline.last else { return false }
+                return reply.text == "Summary of Architecture.md" && !reply.isStreaming
+            })
         }
-        #expect(firstDone)
+
+        panel.runtimeFactory = try MockFactory(scriptJSON: script)
+        try await sendFastTurn("Summarize Architecture.md for me")
         let originalLocalID = try #require(panel.currentSessionID)
 
-        // 切到同协议的另一个配置档 agy 并结束当前会话，验证稍后恢复时仍精确匹配 omp
+        func requireExitedTranscript() throws -> String {
+            let records = try fixture.core.listAgentSessionsDetail(vault: fixture.vault.path)
+            let record = try #require(records.first { $0.base.id == originalLocalID })
+            #expect(record.base.state == "exited")
+            let raw = try #require(try fixture.core.loadAgentTranscript(id: originalLocalID))
+            let restored = try #require(AgentPanelModel.decodeTranscriptTimeline(from: raw))
+            #expect(restored.count == completedTurns * 2)
+            guard case let .assistant(reply) = restored.last else {
+                Issue.record("落盘对话缺少最后一条助手回复")
+                return raw
+            }
+            #expect(reply.text == "Summary of Architecture.md")
+            return raw
+        }
+
+        // 首轮快速返回后立即关闭并读取磁盘。
         await panel.stopAndReset()
+        let rawTranscript = try requireExitedTranscript()
         panel.selectProfile("agy")
         #expect(panel.selectedProfileID == "agy")
 
         // 验证落盘 transcript.json 存在且绝对脱敏（零 env 凭据、零原始 jsonrpc 帧）
-        let rawTranscript = try #require(try fixture.core.loadAgentTranscript(id: originalLocalID))
         #expect(rawTranscript.contains("Summarize Architecture.md for me"))
         #expect(rawTranscript.contains("Summary of Architecture.md"))
         #expect(!rawTranscript.contains("PRIVATE_TEST_SECRET"))
@@ -574,50 +601,34 @@ struct M27bV2ControlsAndResumeTests {
         #expect(sessionsBefore == 1)
         #expect(snapshotsBefore == 1)
 
-        let resumeScript = #"""
-        {
-          "rules": [
-            {
-              "method": "initialize",
-              "reply": {
-                "jsonrpc": "2.0",
-                "id": "$id",
-                "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } }
-              }
-            },
-            {
-              "method": "session/load",
-              "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "sessionId": "$param_session_id" } }
-            }
-          ]
-        }
-        """#
+        await panel.loadRecoverableSessions()
+        let record = try #require(panel.recoverableSessions.first { $0.externalSessionId == "omp-ext-1" })
+        #expect(record.profileId == "omp")
+        #expect(panel.displayTitle(for: record) == "Summarize Architecture.md for me")
 
-        // 连续原位恢复 2 次：会话数 +0、快照目录数 +0、精确命中 omp、时间线完整非空
+        // 第二次恢复直接切换活跃会话，最后一轮则紧接应用退出。
         for attempt in 1...2 {
-            panel.selectProfile("agy")
-            await panel.loadRecoverableSessions()
-            let record = try #require(panel.recoverableSessions.first { $0.externalSessionId == "omp-ext-1" })
-            #expect(record.profileId == "omp")
-            #expect(panel.displayTitle(for: record) == "Summarize Architecture.md for me")
-
-            panel.runtimeFactory = try MockFactory(scriptJSON: resumeScript)
+            panel.runtimeFactory = try MockFactory(scriptJSON: script)
             panel.resumeSession(record)
 
             let resumed = await waitUntil {
                 panel.phase == .ready
                     && panel.currentSessionID == originalLocalID
-                    && panel.timeline.count >= 2
+                    && panel.timeline.count == completedTurns * 2
             }
-            #expect(resumed, "第 \(attempt) 次原位恢复失败")
+            try #require(resumed, "第 \(attempt) 次原位恢复失败")
             #expect(panel.selectedProfileID == "omp", "必须按 profileId 精确匹配 omp，不得串档到 agy")
             #expect(try fixture.core.listAgentSessionsDetail(vault: fixture.vault.path).count == sessionsBefore)
             #expect(fixture.snapshotDirectoryCount() == snapshotsBefore)
 
-            await panel.stopAndReset()
+            for turn in 1...3 {
+                try await sendFastTurn("Follow-up \(attempt).\(turn)")
+            }
         }
 
         await fixture.shutdown(application)
+        let finalTranscript = try requireExitedTranscript()
+        #expect(finalTranscript.contains("Follow-up 2.3"))
     }
 
     // MARK: - A3: Layer 2 ACP replay fallback, history deduplication & corrupt snapshot safe failure
