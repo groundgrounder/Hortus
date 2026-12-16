@@ -3,10 +3,10 @@ import HortusApple
 import HortusCore
 import SwiftUI
 
-/// 原生 macOS Agent 对话面板（对齐 L27b v4 + L28 v2 极简视觉交互语言与 `ChromeAesthetics`）：
-/// - 单行紧凑顶栏（扁平配置档下拉 + 按需语义状态点 + 3 枚操作图标）；
-/// - 透明融入侧栏材质的对话消息流（无卡片细线过程折叠组、无卡片细线审批行、独立可替换 `AgentMessageBodyView` 槽位）；
-/// - 底部统一连续圆角输入容器（IME 安全 `AgentComposerTextView` + 预留 `M27b` 上下文槽 + 权限模式 + 发送/停止按钮）。
+/// 原生 macOS 27 Agent 对话面板（1:1 对齐定稿样张与 `ChromeAesthetics`）：
+/// - 轻量单行子顶栏（扁平配置档下拉 + 按需状态胶囊 + 3 枚图标钮，无第二条硬分隔线）；
+/// - 透明融入侧栏材质的对话消息流（`.scrollEdgeEffectStyle(.soft, for: .vertical)` + 轻抬升用户气泡 + 无卡片细线过程组/审批行）；
+/// - 底部 `.safeAreaInset(edge: .bottom)` 悬浮液态玻璃输入卡（`.glassEffect(.regular, in: .rect(cornerRadius: 16))`，左下统一 `[ model ⌄ | effort ⌄ ]` 复合胶囊，右下 `+` 上下文菜单 + 盾牌权限菜单 + 发送/停止圆钮）。
 struct AgentPanelView: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.colorScheme) private var colorScheme
@@ -16,19 +16,19 @@ struct AgentPanelView: View {
     @State private var historyPresented = false
     @State private var composerFocused = false
     @State private var composerHasMarkedText = false
-    @State private var composerHeight: CGFloat = 42
+    @State private var composerHeight: CGFloat = 38
     @State private var stickToBottom = true
+    @State private var panelWidth: CGFloat = 368
 
     private var dark: Bool { colorScheme == .dark }
     private var increasedContrast: Bool { contrast == .increased }
+    private var isCompactWidth: Bool { panelWidth <= 300 }
+    private var isNarrowWidth: Bool { panelWidth <= 260 }
+    private var showsComposer: Bool { workspace.root != nil && !model.structuredProfiles.isEmpty }
 
     var body: some View {
         VStack(spacing: 0) {
             headerBar
-            Rectangle()
-                .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
-                .frame(height: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast))
-                .padding(.horizontal, 10)
 
             if let error = model.errorMessage {
                 errorBanner(error)
@@ -36,18 +36,26 @@ struct AgentPanelView: View {
 
             conversationArea
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if workspace.root != nil && !model.structuredProfiles.isEmpty {
-                composerContainer
-                    .padding(.horizontal, 10)
-                    .padding(.top, 4)
-                    .padding(.bottom, 10)
-            }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if showsComposer {
+                        composerContainer
+                            .padding(.horizontal, 10)
+                            .padding(.top, 4)
+                            .padding(.bottom, 10)
+                    }
+                }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if abs(panelWidth - newWidth) > 0.5 {
+                panelWidth = newWidth
+            }
+        }
     }
 
-    // MARK: - Single-Row Compact Top Bar (38–40 pt)
+    // MARK: - Single-Row Compact Sub-Header (No Second Hard Divider)
 
     private var headerBar: some View {
         HStack(spacing: 6) {
@@ -80,7 +88,7 @@ struct AgentPanelView: View {
             }
             .layoutPriority(1)
         }
-        .padding(.leading, 12)
+        .padding(.leading, 10)
         .padding(.trailing, 8)
         .frame(height: 38)
     }
@@ -89,9 +97,10 @@ struct AgentPanelView: View {
     private var profilePicker: some View {
         if model.structuredProfiles.isEmpty {
             Text(L10n.string("Agent"))
-                .font(.caption.weight(.semibold))
+                .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+                .padding(.leading, 4)
         } else {
             Menu {
                 ForEach(model.structuredProfiles, id: \.id) { profile in
@@ -109,7 +118,7 @@ struct AgentPanelView: View {
             } label: {
                 HStack(spacing: 4) {
                     Text(model.selectedProfile?.name ?? L10n.string("Agent"))
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -117,26 +126,33 @@ struct AgentPanelView: View {
                         .font(.system(size: 8.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .contentShape(.rect)
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .contentShape(.capsule)
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .frame(minWidth: 44, alignment: .leading)
             .accessibilityLabel(L10n.string("Select Agent profile"))
         }
     }
 
     private var statusIndicator: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             Circle()
                 .fill(statusDotColor)
-                .frame(width: 7, height: 7)
+                .frame(width: 6.5, height: 6.5)
             Text(model.phase.localizedLabel)
-                .font(.caption2)
+                .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(
+            Capsule()
+                .fill(ChromePalette.agentCompoundPillFill(dark: dark, increasedContrast: increasedContrast))
+        )
         .help(model.statusTooltip)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(model.statusTooltip)
@@ -323,20 +339,40 @@ struct AgentPanelView: View {
             }
         } else if model.timeline.isEmpty {
             VStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .font(.title2)
-                    .foregroundStyle(.quaternary)
-                Text(L10n.string("Send a message to start a conversation."))
-                    .font(.callout)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(ChromePalette.agentUserBubbleFill(dark: dark, increasedContrast: increasedContrast))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(
+                                    ChromePalette.agentUserBubbleBorder(dark: dark, increasedContrast: increasedContrast),
+                                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast)
+                                )
+                        )
+                        .shadow(color: ChromePalette.agentUserBubbleShadow(dark: dark), radius: 2.5, x: 0, y: 1)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                }
+                .frame(width: 38, height: 38)
+                .padding(.bottom, 2)
+
+                Text(L10n.string("Start an Agent Conversation"))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+
+                Text(L10n.string("Ask questions, summarize notes, or draft edits in this folder."))
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 22)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
-                    LazyVStack(alignment: .leading, spacing: 10) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(model.timeline) { item in
                             timelineRow(item)
                         }
@@ -345,8 +381,10 @@ struct AgentPanelView: View {
                             .id("agent-timeline-bottom")
                     }
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.top, 8)
+                    .padding(.bottom, 12)
                 }
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .clipped()
                 .onScrollGeometryChange(for: Bool.self) { geometry in
                     let bottomEdge = geometry.contentOffset.y + geometry.containerSize.height
@@ -426,20 +464,21 @@ struct AgentPanelView: View {
         }
     }
 
-    // MARK: - Unified Continuous Rounded Composer Container
+    // MARK: - Floating Liquid Glass Composer Container
 
     private var composerContainer: some View {
-        VStack(spacing: 4) {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return VStack(spacing: 4) {
             if !model.contextChips.isEmpty {
                 contextChipStrip
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 9)
                     .padding(.top, 8)
             }
 
             ZStack(alignment: .topLeading) {
                 if model.composerText.isEmpty && !composerHasMarkedText {
                     Text(L10n.string("Ask about your notes…"))
-                        .font(.callout)
+                        .font(.system(size: 13))
                         .foregroundStyle(.tertiary)
                         .padding(.top, 6)
                         .padding(.leading, 8)
@@ -456,38 +495,192 @@ struct AgentPanelView: View {
                         model.submitPrompt()
                     }
                 )
-                .frame(height: min(max(composerHeight, 40), 128))
+                .frame(height: min(max(composerHeight, 38), 116))
             }
             .padding(.horizontal, 6)
-            .padding(.top, model.contextChips.isEmpty ? 4 : 0)
+            .padding(.top, model.contextChips.isEmpty ? 5 : 0)
 
             HStack(spacing: 6) {
-                AgentComposerLeadingSlot(
-                    increasedContrast: increasedContrast,
-                    onAttachNote: { model.attachCurrentNote() },
-                    onAttachSelection: { model.attachCurrentSelection(window: NSApp.keyWindow) }
-                )
+                modelThoughtCompoundCapsule
+                    .layoutPriority(0)
                 Spacer(minLength: 4)
-                HStack(spacing: 4) {
+                HStack(spacing: 3) {
+                    attachContextMenu
                     permissionModeMenu
                     actionCircleButton
                 }
                 .layoutPriority(1)
             }
             .padding(.horizontal, 8)
-            .padding(.bottom, 6)
+            .padding(.bottom, 7)
         }
+        .background {
+            if increasedContrast {
+                shape.fill(ChromePalette.agentComposerFallbackFill(dark: dark))
+            } else {
+                Color.clear
+                    .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
+            }
+        }
+        .overlay {
+            if increasedContrast {
+                shape.strokeBorder(
+                    composerFocused
+                        ? Color.accentColor
+                        : ChromePalette.floatingSurfaceBorder(dark: dark, increasedContrast: true),
+                    lineWidth: 1.0
+                )
+            } else if composerFocused {
+                shape.strokeBorder(
+                    Color.accentColor.opacity(dark ? 0.45 : 0.34),
+                    lineWidth: 1.0
+                )
+            } else {
+                shape.strokeBorder(
+                    ChromePalette.floatingSurfaceBorder(dark: dark, increasedContrast: false),
+                    lineWidth: 0.5
+                )
+            }
+        }
+    }
+
+    /// 统一连续圆角 `[ model ⌄ | effort ⌄ ]` 复合胶囊：无「思考」冗余前缀，无思考强度时平滑隐藏后半段与中线。
+    private var modelThoughtCompoundCapsule: some View {
+        let modelMaxWidth: CGFloat = isNarrowWidth ? 76 : (isCompactWidth ? 112 : 148)
+        let horizontalPad: CGFloat = isNarrowWidth ? 6 : 8
+
+        return HStack(spacing: 0) {
+            Menu {
+                if model.availableModels.isEmpty {
+                    Text(L10n.string("Models appear after connecting"))
+                } else {
+                    ForEach(model.availableModels, id: \.id) { option in
+                        Button {
+                            model.selectModel(option.id)
+                        } label: {
+                            HStack {
+                                Text(option.name.isEmpty ? option.id : option.name)
+                                if option.id == model.sessionControls.currentModelId {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 3.5) {
+                    Text(model.currentModelDisplayName)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.leading, horizontalPad + 1)
+                .padding(.trailing, horizontalPad)
+                .frame(height: 24)
+                .frame(maxWidth: modelMaxWidth)
+                .contentShape(.rect)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .disabled(model.switchingModel)
+            .help(L10n.string("Model"))
+            .accessibilityLabel(L10n.string("Model"))
+
+            if let effortLabel = model.currentThoughtLevelDisplayName {
+                Rectangle()
+                    .fill(ChromePalette.subtleDivider(increasedContrast: increasedContrast))
+                    .frame(width: 0.5, height: 12)
+
+                Menu {
+                    ForEach(model.availableThoughtLevels, id: \.id) { level in
+                        Button {
+                            model.selectThoughtLevel(level.id)
+                        } label: {
+                            HStack {
+                                Text(AgentProtocolBridge.localizedThoughtLevelName(id: level.id, name: level.name))
+                                if level.id == model.sessionControls.currentThoughtLevelId {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(effortLabel)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.leading, horizontalPad)
+                    .padding(.trailing, horizontalPad + 1)
+                    .frame(height: 24)
+                    .contentShape(.rect)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(model.switchingThoughtLevel)
+                .help(L10n.string("Thought Level"))
+                .accessibilityLabel(L10n.string("Thought Level"))
+            }
+        }
+        .frame(height: 24)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(ChromePalette.inputFieldFill(dark: dark, increasedContrast: increasedContrast))
+            Capsule()
+                .fill(ChromePalette.agentCompoundPillFill(dark: dark, increasedContrast: increasedContrast))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            Capsule()
                 .strokeBorder(
-                    ChromePalette.inputFieldBorder(focused: composerFocused, increasedContrast: increasedContrast),
-                    lineWidth: composerFocused ? 1.0 : ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast)
+                    ChromePalette.agentCompoundPillBorder(dark: dark, increasedContrast: increasedContrast),
+                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast)
                 )
         )
+        .clipShape(Capsule())
+    }
+
+    private var attachContextMenu: some View {
+        let activeNoteName = workspace.selected.map { URL(fileURLWithPath: $0).lastPathComponent }
+        return Menu {
+            Button {
+                model.attachCurrentNote()
+            } label: {
+                if let activeNoteName {
+                    Label(
+                        L10n.string("Current Note (%@)", activeNoteName),
+                        systemImage: "doc.text"
+                    )
+                } else {
+                    Label(L10n.string("Current Note"), systemImage: "doc.text")
+                }
+            }
+            .disabled(workspace.current == nil)
+
+            Button {
+                model.attachCurrentSelection(window: NSApp.keyWindow)
+            } label: {
+                Label(L10n.string("Current Selection"), systemImage: "text.quote")
+            }
+            .disabled(workspace.current?.document == nil)
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+                .contentShape(.circle)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(L10n.string("Attach Context"))
+        .accessibilityLabel(L10n.string("Attach Context"))
     }
 
     private var contextChipStrip: some View {
@@ -521,22 +714,29 @@ struct AgentPanelView: View {
                 permissionMenuItem(title: L10n.string("Read-Only"), selected: model.permissionMode == .readOnly)
             }
         } label: {
-            HStack(spacing: 3) {
-                Text(permissionLabel(model.permissionMode))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+            HStack(spacing: isCompactWidth ? 0 : 3.5) {
+                Image(systemName: permissionSymbol(model.permissionMode))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(permissionTintColor(model.permissionMode))
+                if !isCompactWidth {
+                    Text(permissionLabel(model.permissionMode))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(permissionTintColor(model.permissionMode))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(permissionTintColor(model.permissionMode).opacity(0.65))
+                }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .contentShape(.rect)
+            .padding(.horizontal, isCompactWidth ? 0 : 6)
+            .frame(minWidth: 24, minHeight: 24)
+            .contentShape(.capsule)
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
-        .help(L10n.string("Permission mode for Agent actions"))
-        .accessibilityLabel(L10n.string("Permission mode for Agent actions"))
+        .help(L10n.string("Permission mode: %@", permissionLabel(model.permissionMode)))
+        .accessibilityLabel(L10n.string("Permission mode: %@", permissionLabel(model.permissionMode)))
     }
 
     @ViewBuilder
@@ -557,6 +757,22 @@ struct AgentPanelView: View {
         }
     }
 
+    private func permissionSymbol(_ mode: AgentPermissionMode) -> String {
+        switch mode {
+        case .interactive: "shield"
+        case .autoApprove: "bolt.shield"
+        case .readOnly: "lock.shield"
+        }
+    }
+
+    private func permissionTintColor(_ mode: AgentPermissionMode) -> Color {
+        switch mode {
+        case .interactive: .secondary
+        case .autoApprove: Color.orange
+        case .readOnly: Color.accentColor
+        }
+    }
+
     private var actionCircleButton: some View {
         Button {
             if model.isStopAction {
@@ -567,9 +783,9 @@ struct AgentPanelView: View {
             }
         } label: {
             Image(systemName: model.isStopAction ? "stop.fill" : "arrow.up")
-                .font(.system(size: model.isStopAction ? 10 : 12, weight: .semibold))
+                .font(.system(size: model.isStopAction ? 9.5 : 11.5, weight: .semibold))
                 .foregroundStyle(actionButtonForeground)
-                .frame(width: 28, height: 28)
+                .frame(width: 26, height: 26)
                 .background(Circle().fill(actionButtonBackground))
         }
         .buttonStyle(.plain)
@@ -590,86 +806,6 @@ struct AgentPanelView: View {
             return .primary
         }
         return model.canSend ? .white : .secondary
-    }
-}
-
-/// 底部输入区左侧上下文入口：常规宽展示紧凑图标 + 短标签，极窄宽自动折叠为纯图标钮不挤压权限菜单与发送钮。
-struct AgentComposerLeadingSlot: View {
-    let increasedContrast: Bool
-    let onAttachNote: () -> Void
-    let onAttachSelection: () -> Void
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 4) {
-                AgentComposerContextButton(
-                    symbolName: "doc.badge.plus",
-                    title: L10n.string("Note"),
-                    tooltip: L10n.string("Attach active note path"),
-                    increasedContrast: increasedContrast,
-                    action: onAttachNote
-                )
-                AgentComposerContextButton(
-                    symbolName: "text.quote",
-                    title: L10n.string("Selection"),
-                    tooltip: L10n.string("Attach selected text"),
-                    increasedContrast: increasedContrast,
-                    action: onAttachSelection
-                )
-            }
-            HStack(spacing: 2) {
-                AgentComposerContextButton(
-                    symbolName: "doc.badge.plus",
-                    title: nil,
-                    tooltip: L10n.string("Attach active note path"),
-                    increasedContrast: increasedContrast,
-                    action: onAttachNote
-                )
-                AgentComposerContextButton(
-                    symbolName: "text.quote",
-                    title: nil,
-                    tooltip: L10n.string("Attach selected text"),
-                    increasedContrast: increasedContrast,
-                    action: onAttachSelection
-                )
-            }
-        }
-    }
-}
-
-private struct AgentComposerContextButton: View {
-    let symbolName: String
-    let title: String?
-    let tooltip: String
-    let increasedContrast: Bool
-    let action: () -> Void
-
-    @State private var hovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 3) {
-                Image(systemName: symbolName)
-                    .font(.system(size: 11, weight: .medium))
-                if let title {
-                    Text(title)
-                        .font(.caption)
-                        .lineLimit(1)
-                }
-            }
-            .foregroundStyle(hovered ? .primary : .secondary)
-            .padding(.horizontal, title == nil ? 5 : 6)
-            .frame(height: 24)
-            .background(
-                RoundedRectangle(cornerRadius: ChromeMetrics.controlRadius, style: .continuous)
-                    .fill(hovered ? ChromePalette.controlHoverFill(increasedContrast: increasedContrast) : .clear)
-            )
-            .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in hovered = hovering }
-        .help(tooltip)
-        .accessibilityLabel(tooltip)
     }
 }
 
@@ -759,11 +895,24 @@ private struct AgentUserMessageView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(dark ? Color.white.opacity(0.075) : Color.black.opacity(0.048))
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(ChromePalette.agentUserBubbleFill(dark: dark, increasedContrast: increasedContrast))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(
+                    ChromePalette.agentUserBubbleBorder(dark: dark, increasedContrast: increasedContrast),
+                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast)
+                )
+        )
+        .shadow(
+            color: ChromePalette.agentUserBubbleShadow(dark: dark),
+            radius: 2.5,
+            x: 0,
+            y: 1
         )
     }
 }

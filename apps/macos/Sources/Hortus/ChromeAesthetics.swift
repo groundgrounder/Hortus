@@ -256,6 +256,56 @@ enum ChromePalette {
         }
         return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.10 : 0.048)
     }
+
+    // MARK: - M27b macOS 27 原生 Agent 面板悬浮玻璃与轻抬升令牌
+
+    /// 用户消息轻抬升气泡填充（浅色与 M22 激活胶囊同源微亮，深色半透柔光）。
+    nonisolated static func agentUserBubbleFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.15 : 0.085)
+        }
+        return Color.white.opacity(increasedContrast ? 0.96 : 0.78)
+    }
+
+    /// 用户消息轻抬升气泡细腻描边。
+    nonisolated static func agentUserBubbleBorder(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.34 : 0.10)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.28 : 0.075)
+    }
+
+    /// 用户消息轻抬升气泡柔和投影色。
+    nonisolated static func agentUserBubbleShadow(dark: Bool) -> Color {
+        if dark {
+            return Color.black.opacity(0.22)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(0.05)
+    }
+
+    /// 底部统一 `[ model | effort ]` 复合胶囊及状态胶囊填充。
+    nonisolated static func agentCompoundPillFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.16 : 0.085)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.12 : 0.055)
+    }
+
+    /// 复合胶囊细腻外描边。
+    nonisolated static func agentCompoundPillBorder(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.30 : 0.085)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.26 : 0.065)
+    }
+
+    /// 增强对比度下悬浮输入卡降级实心底色（标准态走原生 `.glassEffect(.regular, in: ...)`）。
+    nonisolated static func agentComposerFallbackFill(dark: Bool) -> Color {
+        if dark {
+            return Color(red: 0.165, green: 0.175, blue: 0.200).opacity(0.96)
+        }
+        return Color.white.opacity(0.96)
+    }
 }
 
 // MARK: - 搜索命中高可读高亮主题（浅 / 深 / 增强对比度三态 WCAG 2.1 验证）
