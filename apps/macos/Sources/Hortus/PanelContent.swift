@@ -26,7 +26,7 @@ struct PanelContent: View {
             AgentPanelView(model: workspace.agentPanel)
         case .terminal(let id):
             if let tab = workspace.terminals.tab(id) {
-                TerminalPanel(tab: tab, fontSize: workspace.fontSize)
+                TerminalPanel(tab: tab, fontSize: workspace.fontSize, isInPrimarySidebar: isInPrimarySidebar)
             } else {
                 terminalEmptyState
             }

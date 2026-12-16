@@ -472,18 +472,25 @@ private struct TerminalRepresentable: NSViewRepresentable {
 }
 
 struct TerminalPanel: View {
+    nonisolated static let horizontalPadding: CGFloat = 10
+    nonisolated static let bottomPadding: CGFloat = 6
+    nonisolated static let topPaddingBelowTabBar: CGFloat = 2
+    nonisolated static let topPaddingInPrimarySidebar: CGFloat = 6
+
     @Environment(Workspace.self) private var workspace
     let tab: TerminalTab
     let fontSize: Double
+    var isInPrimarySidebar: Bool = false
 
     var body: some View {
         ZStack {
             TerminalRepresentable(session: tab.session, fontSize: fontSize, terminalFont: workspace.terminalFont)
                 .id(tab.id)
-                .clipShape(.rect(cornerRadius: 12, style: .continuous))
             statusOverlay
         }
-        .padding(8)
+        .padding(.horizontal, Self.horizontalPadding)
+        .padding(.top, isInPrimarySidebar ? Self.topPaddingInPrimarySidebar : Self.topPaddingBelowTabBar)
+        .padding(.bottom, Self.bottomPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(tab.title)
