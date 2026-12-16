@@ -174,51 +174,147 @@ pub enum ViewMode {
     Editing,
 }
 
+const KNOWN_LAYOUT_VIEWS: &[&str] = &[
+    "files",
+    "search",
+    "tags",
+    "outline",
+    "backlinks",
+    "terminal",
+    "changes",
+    "agent",
+];
+
+const KNOWN_LAYOUT_REGIONS: &[(&str, f64, f64, f64)] = &[
+    ("left", 260.0, 180.0, 480.0),
+    ("right", 250.0, 180.0, 480.0),
+    ("bottom", 230.0, 120.0, 520.0),
+];
+
+fn default_unspecified_size() -> f64 {
+    f64::NAN
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PanelGroup {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub tabs: Vec<String>,
+    #[serde(default)]
     pub selected: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RegionLayout {
+    #[serde(default)]
     pub groups: Vec<PanelGroup>,
     /// 仅供旧布局迁移；新布局不再存储窗口可见性。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible: Option<bool>,
+    #[serde(default = "default_unspecified_size")]
     pub size: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LayoutState {
+    #[serde(default)]
     pub regions: BTreeMap<String, RegionLayout>,
 }
 
 impl LayoutState {
+    /// 读盘向前容错净化：忽略未来未知区域/面板与跨组重复项、丢弃空组、修复空或重复组 ID、
+    /// 夹紧越界尺寸并补齐缺失区域；只作用于内存结果，绝不修改磁盘原文件。
+    pub fn sanitize_for_load(mut self) -> LayoutState {
+        let mut reserved_ids = BTreeSet::new();
+        for &(region_name, _, _, _) in KNOWN_LAYOUT_REGIONS {
+            if let Some(region) = self.regions.get(region_name) {
+                for group in &region.groups {
+                    if !group.id.trim().is_empty() {
+                        reserved_ids.insert(group.id.clone());
+                    }
+                }
+            }
+        }
+
+        let mut seen_views = BTreeSet::new();
+        let mut seen_ids = BTreeSet::new();
+        let mut next_generated_id: usize = 1;
+        let mut sanitized = BTreeMap::new();
+
+        for &(region_name, default_size, min_size, max_size) in KNOWN_LAYOUT_REGIONS {
+            let Some(region) = self.regions.remove(region_name) else {
+                sanitized.insert(
+                    region_name.to_owned(),
+                    RegionLayout {
+                        groups: Vec::new(),
+                        visible: None,
+                        size: default_size,
+                    },
+                );
+                continue;
+            };
+
+            let size = if region.size.is_finite() {
+                region.size.clamp(min_size, max_size)
+            } else {
+                default_size
+            };
+
+            let mut groups = Vec::with_capacity(region.groups.len());
+            for group in region.groups {
+                let mut tabs = Vec::with_capacity(group.tabs.len());
+                for tab in group.tabs {
+                    if KNOWN_LAYOUT_VIEWS.contains(&tab.as_str()) && seen_views.insert(tab.clone())
+                    {
+                        tabs.push(tab);
+                    }
+                }
+                if tabs.is_empty() {
+                    continue;
+                }
+                let selected = if tabs.contains(&group.selected) {
+                    group.selected
+                } else {
+                    tabs[0].clone()
+                };
+                let id = if !group.id.trim().is_empty() && seen_ids.insert(group.id.clone()) {
+                    group.id
+                } else {
+                    loop {
+                        let candidate = format!("group-{next_generated_id}");
+                        next_generated_id += 1;
+                        if !reserved_ids.contains(&candidate) && seen_ids.insert(candidate.clone())
+                        {
+                            break candidate;
+                        }
+                    }
+                };
+                groups.push(PanelGroup { id, tabs, selected });
+            }
+
+            sanitized.insert(
+                region_name.to_owned(),
+                RegionLayout {
+                    groups,
+                    visible: region.visible,
+                    size,
+                },
+            );
+        }
+
+        LayoutState { regions: sanitized }
+    }
+
     pub fn validate(&self) -> io::Result<()> {
-        let views = [
-            "files",
-            "search",
-            "tags",
-            "outline",
-            "backlinks",
-            "terminal",
-            "changes",
-            "agent",
-        ];
         let mut seen = BTreeSet::new();
         let mut ids = BTreeSet::new();
-        for region in ["left", "right", "bottom"] {
+        for &(region, _, min_size, max_size) in KNOWN_LAYOUT_REGIONS {
             let r = self
                 .regions
                 .get(region)
                 .ok_or_else(|| io::Error::other("config.layout_missing_region"))?;
-            let bounds = if region == "bottom" {
-                120.0..=520.0
-            } else {
-                180.0..=480.0
-            };
+            let bounds = min_size..=max_size;
             if !bounds.contains(&r.size) {
                 return Err(io::Error::other("config.layout_invalid_size"));
             }
@@ -231,13 +327,13 @@ impl LayoutState {
                     return Err(io::Error::other("config.layout_invalid_group"));
                 }
                 for tab in &group.tabs {
-                    if !views.contains(&tab.as_str()) || !seen.insert(tab.as_str()) {
+                    if !KNOWN_LAYOUT_VIEWS.contains(&tab.as_str()) || !seen.insert(tab.as_str()) {
                         return Err(io::Error::other("config.layout_invalid_view"));
                     }
                 }
             }
         }
-        if self.regions.len() != 3 {
+        if self.regions.len() != KNOWN_LAYOUT_REGIONS.len() {
             return Err(io::Error::other("config.layout_incomplete"));
         }
         Ok(())
@@ -1754,8 +1850,7 @@ impl Store {
             return Ok(None);
         }
         let state: LayoutState = read_toml(&path)?;
-        state.validate()?;
-        Ok(Some(state))
+        Ok(Some(state.sanitize_for_load()))
     }
 
     pub fn save_layout(&self, state: &LayoutState) -> io::Result<()> {
@@ -1789,6 +1884,13 @@ impl Store {
                         .collect(),
                 );
             }
+            if let Some(windows) = &mut state.windows {
+                for window in windows {
+                    if let Some(layout) = window.layout.take() {
+                        window.layout = Some(layout.sanitize_for_load());
+                    }
+                }
+            }
             Ok(state)
         } else {
             Ok(SessionState::default())
@@ -1797,7 +1899,11 @@ impl Store {
 
     /// 应用级单一写入者提交完整窗口快照；图状态由同一 Store 锁保护并保留。
     pub fn save_windows(&self, snapshot: SessionState) -> io::Result<()> {
-        let mut state = self.session()?;
+        let mut state = match self.session() {
+            Ok(state) => state,
+            Err(error) if error.kind() == io::ErrorKind::Other => SessionState::default(),
+            Err(error) => return Err(error),
+        };
         state.windows = Some(snapshot.windows.unwrap_or_default());
         state.default_visible = snapshot.default_visible;
         state.last_vault = snapshot.last_vault.or(state.last_vault);

@@ -1371,3 +1371,178 @@ args = ['{guide}']
             .is_ok()
     );
 }
+
+#[test]
+fn layout_load_sanitizes_future_views_duplicates_bounds_regions_and_never_overwrites_disk() {
+    let root = TempDir::new().unwrap();
+    let store = store(&root);
+    let path = store.directories.config.join("layout.toml");
+    let raw = r#"[regions.left]
+size = 900.0
+[[regions.left.groups]]
+id = ""
+tabs = ["future_tool", "files", "search", "files"]
+selected = "future_tool"
+[[regions.left.groups]]
+id = "dup"
+tabs = ["future_only_a", "future_only_b"]
+selected = "future_only_a"
+[[regions.left.groups]]
+id = "group-1"
+tabs = ["tags"]
+selected = "missing_tab"
+
+[regions.right]
+size = 40.0
+[[regions.right.groups]]
+id = "dup"
+tabs = ["files", "outline", "agent", "future_ai"]
+selected = "future_ai"
+[[regions.right.groups]]
+id = "dup"
+tabs = ["backlinks", "changes"]
+selected = "changes"
+
+[regions.future_drawer]
+size = 300.0
+[[regions.future_drawer.groups]]
+id = "x"
+tabs = ["terminal"]
+selected = "terminal"
+"#;
+    fs::write(&path, raw).unwrap();
+
+    let loaded = store.layout().unwrap().unwrap();
+    // 净化结果自身必须严格满足 validate()，但绝不覆写磁盘原文件。
+    assert!(loaded.validate().is_ok());
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+
+    // 仅保留 left/right/bottom；缺失的 bottom 自动补齐默认空组与默认尺寸。
+    assert_eq!(loaded.regions.len(), 3);
+    assert!(!loaded.regions.contains_key("future_drawer"));
+    let left = &loaded.regions["left"];
+    let right = &loaded.regions["right"];
+    let bottom = &loaded.regions["bottom"];
+
+    assert_eq!(left.size, 480.0);
+    assert_eq!(right.size, 180.0);
+    assert_eq!(bottom.size, 230.0);
+    assert!(bottom.groups.is_empty());
+
+    // 过滤未来面板、重复面板与过滤后变空的组；空/重复组 ID 自动修复且不撞已有 "group-1"。
+    assert_eq!(left.groups.len(), 2);
+    assert_eq!(left.groups[0].tabs, vec!["files", "search"]);
+    assert_eq!(left.groups[0].selected, "files");
+    assert!(!left.groups[0].id.is_empty());
+    assert_ne!(left.groups[0].id, "group-1");
+    assert_eq!(left.groups[1].id, "group-1");
+    assert_eq!(left.groups[1].tabs, vec!["tags"]);
+    assert_eq!(left.groups[1].selected, "tags");
+
+    // 跨组重复的 "files" 已在 left 中出现，因此从 right 移除；"future_ai" 过滤并回退 selected。
+    assert_eq!(right.groups.len(), 2);
+    assert_eq!(right.groups[0].id, "dup");
+    assert_eq!(right.groups[0].tabs, vec!["outline", "agent"]);
+    assert_eq!(right.groups[0].selected, "outline");
+    assert_ne!(right.groups[1].id, "dup");
+    assert!(!right.groups[1].id.is_empty());
+    assert_eq!(right.groups[1].tabs, vec!["backlinks", "changes"]);
+    assert_eq!(right.groups[1].selected, "changes");
+
+    // 非有限数值（NaN / inf）回退各自区域默认尺寸，越界 bottom 夹紧至 120..=520。
+    let non_finite = LayoutState {
+        regions: BTreeMap::from([
+            (
+                "left".into(),
+                RegionLayout {
+                    groups: vec![],
+                    visible: None,
+                    size: f64::NAN,
+                },
+            ),
+            (
+                "right".into(),
+                RegionLayout {
+                    groups: vec![],
+                    visible: None,
+                    size: f64::INFINITY,
+                },
+            ),
+            (
+                "bottom".into(),
+                RegionLayout {
+                    groups: vec![],
+                    visible: None,
+                    size: 999.0,
+                },
+            ),
+        ]),
+    };
+    let clamped = non_finite.clone().sanitize_for_load();
+    assert!(clamped.validate().is_ok());
+    assert_eq!(clamped.regions["left"].size, 260.0);
+    assert_eq!(clamped.regions["right"].size, 250.0);
+    assert_eq!(clamped.regions["bottom"].size, 520.0);
+    // save_layout 仍保持严格校验，拒绝非法尺寸与未来面板名。
+    assert!(store.save_layout(&non_finite).is_err());
+    let mut bad_future = layout();
+    bad_future.regions.get_mut("left").unwrap().groups[0]
+        .tabs
+        .push("future_tool".into());
+    assert!(store.save_layout(&bad_future).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+}
+
+#[test]
+fn session_load_sanitizes_embedded_window_layouts_without_touching_disk() {
+    let root = TempDir::new().unwrap();
+    let store = store(&root);
+    let session_path = store.directories.cache.join("session.toml");
+    let raw = r#"last_vault = '/vault/demo'
+
+[[windows]]
+id = 'win-1'
+path = '/vault/demo'
+tabs = ['README.md']
+selected = 'README.md'
+
+[windows.layout.regions.left]
+size = 999.0
+[[windows.layout.regions.left.groups]]
+id = 'g1'
+tabs = ['files', 'future_view']
+selected = 'future_view'
+
+[windows.layout.regions.bottom]
+size = 40.0
+[[windows.layout.regions.bottom.groups]]
+id = 'g1'
+tabs = ['files', 'terminal']
+selected = 'files'
+
+[windows.layout.regions.unknown_future]
+size = 200.0
+[[windows.layout.regions.unknown_future.groups]]
+id = 'u1'
+tabs = ['agent']
+selected = 'agent'
+"#;
+    fs::write(&session_path, raw).unwrap();
+
+    let session = store.session().unwrap();
+    assert_eq!(fs::read_to_string(&session_path).unwrap(), raw);
+    let windows = session.windows.as_ref().unwrap();
+    assert_eq!(windows.len(), 1);
+    let layout = windows[0].layout.as_ref().unwrap();
+    assert!(layout.validate().is_ok());
+    assert_eq!(layout.regions.len(), 3);
+    assert_eq!(layout.regions["left"].size, 480.0);
+    assert_eq!(layout.regions["left"].groups[0].tabs, vec!["files"]);
+    assert_eq!(layout.regions["left"].groups[0].selected, "files");
+    assert_eq!(layout.regions["right"].size, 250.0);
+    assert!(layout.regions["right"].groups.is_empty());
+    assert_eq!(layout.regions["bottom"].size, 120.0);
+    assert_eq!(layout.regions["bottom"].groups[0].tabs, vec!["terminal"]);
+    assert_eq!(layout.regions["bottom"].groups[0].selected, "terminal");
+    assert_ne!(layout.regions["bottom"].groups[0].id, "g1");
+}
