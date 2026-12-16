@@ -45,11 +45,15 @@ final class ApplicationWorkspace {
     private var bootstrapID: String = ""
     var ready = false
     private(set) var recoveredSessions = 0
+    nonisolated static let showToolbarLabelsDefaultsKey = "HortusShowToolbarLabels"
+
     var fontSize = 15.0
     var bodyFont: String?
     var codeFont: String?
     var terminalFont: String?
     var defaultView = "reading"
+    /// Finder 同款顶栏控件下方文字标签开关（默认关闭，仅图标态）；通过 macOS `UserDefaults` 持久化。
+    var showToolbarLabels = false
     var agentProfiles: [StructuredAgentProfileInfo] = []
     var agentDefaultProfile: String?
     var preferredSettingsTab: SettingsModel.Tab?
@@ -64,7 +68,10 @@ final class ApplicationWorkspace {
     @ObservationIgnored var showStandaloneWindow: ((String) -> Void)?
     /// 测试注入单文件打开错误提示回调；生产环境使用原生 `NSAlert`。
     @ObservationIgnored var presentOpenAlert: (([(path: String, message: String)]) -> Void)?
-    @ObservationIgnored private var coreBootstrapped = false
+    @ObservationIgnored private(set) var coreBootstrapped = false
+    @ObservationIgnored private(set) var layoutLoadDegraded = false
+    @ObservationIgnored private(set) var sessionLoadDegraded = false
+    @ObservationIgnored private var sessionDirty = false
     @ObservationIgnored private var agentSessionsRecovered = false
     @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
     @ObservationIgnored private var started = false
@@ -76,8 +83,11 @@ final class ApplicationWorkspace {
     @ObservationIgnored private var opening: Task<Void, Never>?
     @ObservationIgnored private var inspectionLaunch = false
     @ObservationIgnored private let openFilePanelDelegate = OpenFilePanelDelegate()
+    @ObservationIgnored private let userDefaults: UserDefaults
 
-    init() {
+    init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        showToolbarLabels = userDefaults.bool(forKey: Self.showToolbarLabelsDefaultsKey)
         records = [WindowRecord(layout: Layout())]
         activeID = records[0].id
         bootstrapID = records[0].id
@@ -143,6 +153,8 @@ final class ApplicationWorkspace {
     }
 
     /// 初始化共享内核与只读配置（不恢复文件夹窗口、不激活文件夹会话持久化、不写磁盘）。
+    /// `layout.toml`、`session.toml` 与各项设置彼此独立读取：任意单项损坏仅记录非阻断诊断并回退内存默认值，
+    /// 绝不中断 `configure(self.initial)` 与 `coreBootstrapped = true`，也绝不立即覆写磁盘原文件。
     func bootstrapCoreIfNeeded(core providedCore: WorkspaceCore? = nil) async {
         if coreBootstrapped { return }
         if let task = bootstrapTask {
@@ -151,8 +163,8 @@ final class ApplicationWorkspace {
         }
         let task = Task { [weak self] in
             guard let self else { return }
+            let service: WorkspaceCore
             do {
-                let service: WorkspaceCore
                 if let existing = self.core {
                     service = existing
                 } else if let providedCore {
@@ -160,47 +172,99 @@ final class ApplicationWorkspace {
                 } else {
                     service = try await Task.detached { try WorkspaceCore() }.value
                 }
-                self.core = service
-                let values = try await Task.detached {
-                    (
-                        try service.layoutJson(),
-                        try service.sessionJson(),
-                        try service.fontSize(),
-                        try service.defaultView(),
-                        try service.bodyFont(),
-                        try service.codeFont(),
-                        try service.terminalFont(),
-                        try? service.editableConfigStructured()
-                    )
-                }.value
-                self.fontSize = values.2
-                self.defaultView = values.3
-                self.bodyFont = values.4
-                self.codeFont = values.5
-                self.terminalFont = values.6
-                if let editable = values.7 {
-                    self.agentProfiles = editable.agentProfiles
-                    self.agentDefaultProfile = editable.agentDefaultProfile
-                }
-                let session = try JSONDecoder().decode(SessionState.self, from: Data(values.1.utf8))
+            } catch {
+                self.initial.workspace.error = L10n.error(error)
+                return
+            }
+            self.core = service
+
+            let loaded = await Task.detached {
+                (
+                    layout: Result<String?, Error> { try service.layoutJson() },
+                    session: Result<String, Error> { try service.sessionJson() },
+                    fontSize: Result<Double, Error> { try service.fontSize() },
+                    defaultView: Result<String, Error> { try service.defaultView() },
+                    bodyFont: Result<String?, Error> { try service.bodyFont() },
+                    codeFont: Result<String?, Error> { try service.codeFont() },
+                    terminalFont: Result<String?, Error> { try service.terminalFont() },
+                    editable: try? service.editableConfigStructured()
+                )
+            }.value
+
+            switch loaded.fontSize {
+            case let .success(size):
+                self.fontSize = size
+            case let .failure(error):
+                self.recordDiagnostic("Hortus startup: font_size fallback to default (\(error))")
+            }
+            switch loaded.defaultView {
+            case let .success(view):
+                self.defaultView = view
+            case let .failure(error):
+                self.recordDiagnostic("Hortus startup: default_view fallback to default (\(error))")
+            }
+            switch loaded.bodyFont {
+            case let .success(font):
+                self.bodyFont = font
+            case let .failure(error):
+                self.recordDiagnostic("Hortus startup: body_font fallback to default (\(error))")
+            }
+            switch loaded.codeFont {
+            case let .success(font):
+                self.codeFont = font
+            case let .failure(error):
+                self.recordDiagnostic("Hortus startup: code_font fallback to default (\(error))")
+            }
+            switch loaded.terminalFont {
+            case let .success(font):
+                self.terminalFont = font
+            case let .failure(error):
+                self.recordDiagnostic("Hortus startup: terminal_font fallback to default (\(error))")
+            }
+            if let editable = loaded.editable {
+                self.agentProfiles = editable.agentProfiles
+                self.agentDefaultProfile = editable.agentDefaultProfile
+            }
+
+            var sessionDefaultVisible: [String: Bool]?
+            do {
+                let sessionJson = try loaded.session.get()
+                let session = try JSONDecoder().decode(SessionState.self, from: Data(sessionJson.utf8))
                 self.recent = session.recent
-                if let json = values.0 {
+                sessionDefaultVisible = session.default_visible
+            } catch {
+                self.sessionLoadDegraded = true
+                self.recent = []
+                self.recordDiagnostic("Hortus startup: session fallback to empty state (\(error))")
+            }
+
+            do {
+                if let json = try loaded.layout.get() {
                     let saved = try JSONDecoder().decode(LayoutState.self, from: Data(json.utf8))
                     self.initial.layout.restore(saved)
                     self.latestSize = self.initial.layout.size
-                    self.defaultVisible = Dictionary(uniqueKeysWithValues: self.initial.layout.visible.map { ($0.key.rawValue, $0.value) })
+                    self.defaultVisible = Dictionary(
+                        uniqueKeysWithValues: self.initial.layout.visible.map { ($0.key.rawValue, $0.value) }
+                    )
                 }
-                if let saved = session.default_visible, !saved.isEmpty { self.defaultVisible = saved }
-                // 读到的旧 layout 先在初始窗口里迁移，再把规范化结果作为新窗口模板。
-                self.layoutTemplate = self.initial.layout.persistedState
-                for region in Region.allCases {
-                    self.initial.layout.visible[region] = self.defaultVisible[region.rawValue] ?? (region != .bottom)
-                }
-                self.configure(self.initial)
-                self.coreBootstrapped = true
             } catch {
-                self.initial.workspace.error = L10n.error(error)
+                self.layoutLoadDegraded = true
+                self.initial.layout.reset()
+                self.latestSize = self.initial.layout.size
+                self.defaultVisible = ["left": true, "right": true, "bottom": false]
+                self.recordDiagnostic("Hortus startup: layout fallback to default (\(error))")
             }
+
+            if let saved = sessionDefaultVisible, !saved.isEmpty {
+                self.defaultVisible = saved
+            }
+            // 读到的旧 layout 先在初始窗口里迁移，再把规范化结果作为新窗口模板。
+            self.layoutTemplate = self.initial.layout.persistedState
+            for region in Region.allCases {
+                self.initial.layout.visible[region] = self.defaultVisible[region.rawValue] ?? (region != .bottom)
+            }
+            self.configure(self.initial)
+            self.coreBootstrapped = true
         }
         bootstrapTask = task
         await task.value
@@ -221,17 +285,33 @@ final class ApplicationWorkspace {
         started = true
         isFolderSessionActive = true
         restoring = true
-        defer { restoring = false; ready = true; scheduleSessionSave() }
+        defer {
+            restoring = false
+            ready = true
+            if !sessionLoadDegraded {
+                scheduleSessionSave(userInitiated: false)
+            }
+        }
         await bootstrapCoreIfNeeded(core: providedCore)
         guard let core else { return }
         await recoverAgentSessionsIfNeeded()
-        do {
-            let sessionJson = try await Task.detached { try core.sessionJson() }.value
-            let session = try JSONDecoder().decode(SessionState.self, from: Data(sessionJson.utf8))
-            inspectionLaunch = !Self.shouldPersistSession(arguments: args, cacheOverride: ProcessInfo.processInfo.environment["HORTUS_CACHE_DIR"] != nil)
-            if let arg = args.first(where: { $0.hasPrefix("--vault=") }) {
-                _ = await openNow(String(arg.dropFirst("--vault=".count)), source: initial.workspace)
-            } else if !args.contains("--empty") {
+        inspectionLaunch = !Self.shouldPersistSession(
+            arguments: args,
+            cacheOverride: ProcessInfo.processInfo.environment["HORTUS_CACHE_DIR"] != nil
+        )
+        if let arg = args.first(where: { $0.hasPrefix("--vault=") }) {
+            _ = await openNow(String(arg.dropFirst("--vault=".count)), source: initial.workspace)
+        } else if !args.contains("--empty") {
+            let restoredSession: SessionState?
+            do {
+                let sessionJson = try await Task.detached { try core.sessionJson() }.value
+                restoredSession = try JSONDecoder().decode(SessionState.self, from: Data(sessionJson.utf8))
+            } catch {
+                sessionLoadDegraded = true
+                recordDiagnostic("Hortus startup: session restore skipped due to unreadable session (\(error))")
+                restoredSession = nil
+            }
+            if let session = restoredSession {
                 let windows = session.windows ?? session.last_vault.map { path in
                     let old = session.recent.first { $0.path == path }
                     return [WindowState(id: UUID().uuidString, path: path, tabs: old?.tabs ?? [],
@@ -241,7 +321,7 @@ final class ApplicationWorkspace {
                     _ = await openNow(window.path, source: index == 0 ? initial.workspace : nil, restoring: window)
                 }
             }
-        } catch { initial.workspace.error = L10n.error(error) }
+        }
     }
 
     func configure(_ record: WindowRecord) {
@@ -477,6 +557,12 @@ final class ApplicationWorkspace {
         let delegate = VaultWindowDelegate(application: self, record: record, forwarding: window.delegate)
         record.delegate = delegate
         window.delegate = delegate
+        window.titlebarSeparatorStyle = .none
+        syncToolbarDisplayMode(for: window)
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window else { return }
+            self.syncToolbarDisplayMode(for: window)
+        }
         restoreFrame(record)
         if activeID == record.id { activate(record) }
         if record.focusGuard == nil { record.focusGuard = ToolbarFocusGuard(window: window) }
@@ -509,6 +595,12 @@ final class ApplicationWorkspace {
             width: StandaloneToolbarLayout.minimumWindowWidth,
             height: StandaloneToolbarLayout.minimumWindowHeight
         )
+        window.titlebarSeparatorStyle = .none
+        syncToolbarDisplayMode(for: window)
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window else { return }
+            self.syncToolbarDisplayMode(for: window)
+        }
         controller.syncWindowProperties()
         if standaloneRecords.count > 1 {
             let offset = standaloneRecords.count * 24
@@ -600,6 +692,55 @@ final class ApplicationWorkspace {
         }
     }
 
+    func applyShowToolbarLabels(_ enabled: Bool) {
+        showToolbarLabels = enabled
+        userDefaults.set(enabled, forKey: Self.showToolbarLabelsDefaultsKey)
+        syncAllWindowToolbars()
+    }
+
+    func syncAllWindowToolbars() {
+        for record in records where !record.closing {
+            if let window = record.window {
+                syncToolbarDisplayMode(for: window)
+            }
+        }
+        for standalone in standaloneRecords where !standalone.closing {
+            if let window = standalone.window {
+                syncToolbarDisplayMode(for: window)
+            }
+        }
+    }
+
+    func syncToolbarDisplayMode(for window: NSWindow) {
+        guard let toolbar = window.toolbar else { return }
+        let desired: NSToolbar.DisplayMode = showToolbarLabels ? .iconAndLabel : .iconOnly
+        if toolbar.displayMode != desired {
+            toolbar.displayMode = desired
+        }
+        Self.syncToolbarItemLabels(in: toolbar)
+    }
+
+    static func syncToolbarItemLabels(in toolbar: NSToolbar) {
+        let labels: [String: String] = [
+            "left-panel": L10n.string("Sidebar"),
+            "left-tools": L10n.string("Tools"),
+            "left-add": L10n.string("Add"),
+            "editor-alignment": "",
+            "editor-tabs": "",
+            "source-mode": L10n.string("Source"),
+            "right-tools": L10n.string("Tools"),
+            "right-add": L10n.string("Add"),
+            "bottom-panel": L10n.string("Bottom"),
+            "right-panel": L10n.string("Right"),
+        ]
+        for item in toolbar.items {
+            let id = item.itemIdentifier.rawValue
+            if let localized = labels[id], item.label != localized {
+                item.label = localized
+            }
+        }
+    }
+
     func openSettings(tab: SettingsModel.Tab) {
         preferredSettingsTab = tab
         openSettingsHandler?()
@@ -655,10 +796,14 @@ final class ApplicationWorkspace {
         }
         return relocations
     }
-    func recordDuplicate(_ path: String, window: Workspace) {
-        let message = "Hortus session: duplicate note skipped in window \(records.first { $0.workspace === window }?.id ?? "?"): \(path)"
+    private func recordDiagnostic(_ message: String) {
         restorationDiagnostics.append(message)
         fputs(message + "\n", stderr)
+    }
+
+    func recordDuplicate(_ path: String, window: Workspace) {
+        let message = "Hortus session: duplicate note skipped in window \(records.first { $0.workspace === window }?.id ?? "?"): \(path)"
+        recordDiagnostic(message)
     }
 
     private func visibility(_ record: WindowRecord) -> [String: Bool] {
@@ -711,8 +856,14 @@ final class ApplicationWorkspace {
 
     /// 会话写入的唯一防抖入口（250ms）。布局变更经 layoutChanged 触发；
     /// Workspace 只在标签、选中项或阅读/编辑视图变化时单独触发，不在布局操作后重复调用。
-    func scheduleSessionSave() {
+    func scheduleSessionSave(userInitiated: Bool = true) {
         guard !restoring, !inspectionLaunch, isFolderSessionActive else { return }
+        if userInitiated {
+            sessionDirty = true
+            sessionLoadDegraded = false
+        } else if sessionLoadDegraded && !sessionDirty {
+            return
+        }
         sessionTask?.cancel()
         sessionTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -855,8 +1006,8 @@ final class ApplicationWorkspace {
         sessionTask?.cancel(); layoutTask?.cancel()
         tabDrags = [:]
         let core = core
-        let shouldPersistFolderState = isFolderSessionActive && !inspectionLaunch
-        let session = shouldPersistFolderState ? (try? JSONEncoder().encode(snapshot())) : nil
+        let shouldPersistSession = isFolderSessionActive && !inspectionLaunch && (!sessionLoadDegraded || sessionDirty)
+        let session = shouldPersistSession ? (try? JSONEncoder().encode(snapshot())) : nil
         let layout = (isFolderSessionActive && layoutDirty)
             ? (try? JSONEncoder().encode(layoutTemplate ?? initial.layout.persistedState))
             : nil

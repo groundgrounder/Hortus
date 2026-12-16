@@ -44,6 +44,7 @@ final class SettingsModel {
     var bodyFont: String?
     var codeFont: String?
     var terminalFont: String?
+    var showToolbarLabels = false
     var agentCommand = ""
     var agentArgs: [String] = []
     var agentArgsText = ""
@@ -91,6 +92,7 @@ final class SettingsModel {
 
     init(application: ApplicationWorkspace) {
         self.application = application
+        showToolbarLabels = application.showToolbarLabels
     }
 
     var fontSizeIsValid: Bool {
@@ -465,6 +467,7 @@ final class SettingsModel {
         bodyFont = info.bodyFont
         codeFont = info.codeFont
         terminalFont = info.terminalFont
+        showToolbarLabels = application.showToolbarLabels
         legacyAgentCommand = info.agentCommand
         legacyAgentArgs = info.agentArgs
 
@@ -637,6 +640,7 @@ final class SettingsModel {
         let defaultProfileToSave = effectiveDefaultProfileID
         do {
             let expected = force ? nil : digest
+            let pendingShowToolbarLabels = showToolbarLabels
             let info = try await Task.detached {
                 try core.saveEditableConfigStructured(
                     input: input,
@@ -645,6 +649,7 @@ final class SettingsModel {
                     expectedDigest: expected
                 )
             }.value
+            application.applyShowToolbarLabels(pendingShowToolbarLabels)
             apply(info)
             application.applySettings(fontSize: info.fontSize,
                                       defaultView: info.defaultView,

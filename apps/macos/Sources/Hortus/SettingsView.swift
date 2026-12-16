@@ -303,6 +303,10 @@ private struct GeneralSettingsView: View {
                     }
                 }
             }
+            Section(L10n.string("Toolbar")) {
+                Toggle(L10n.string("Show toolbar text labels"), isOn: $model.showToolbarLabels)
+                    .accessibilityIdentifier("settings-show-toolbar-labels")
+            }
         }
         .formStyle(.grouped)
     }

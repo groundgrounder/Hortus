@@ -436,6 +436,30 @@ struct LayoutState: Codable, Equatable {
         var id: UUID
         var tabs: [String]
         var selected: String
+
+        init(id: UUID, tabs: [String], selected: String) {
+            self.id = id
+            self.tabs = tabs
+            self.selected = selected
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case id, tabs, selected
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            if let uuid = try? container.decode(UUID.self, forKey: .id) {
+                id = uuid
+            } else if let raw = try? container.decode(String.self, forKey: .id),
+                      let parsed = UUID(uuidString: raw) {
+                id = parsed
+            } else {
+                id = UUID()
+            }
+            tabs = (try? container.decode([String].self, forKey: .tabs)) ?? []
+            selected = (try? container.decode(String.self, forKey: .selected)) ?? tabs.first ?? ""
+        }
     }
     struct RegionState: Codable, Equatable {
         var groups: [Group]

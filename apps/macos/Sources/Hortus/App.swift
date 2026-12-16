@@ -1371,6 +1371,7 @@ private struct VaultWindowRoot: View {
 
     var body: some View {
         ShellView()
+            .environment(application)
             .environment(record.layout).environment(record.workspace)
             .frame(minWidth: 900, minHeight: 560)
             .background(WindowRegistration(application: application, record: record))
