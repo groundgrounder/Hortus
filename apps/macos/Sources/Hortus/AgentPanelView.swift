@@ -221,24 +221,22 @@ struct AgentPanelView: View {
                             } label: {
                                 HStack(spacing: 8) {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(record.base.id)
-                                            .font(.system(.caption, design: .monospaced))
+                                        Text(model.displayTitle(for: record))
+                                            .font(.caption.weight(.medium))
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
-                                            .truncationMode(.middle)
-                                        if let extID = record.externalSessionId {
-                                            Text(extID)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-                                        }
+                                            .truncationMode(.tail)
+                                        Text(model.friendlyTimestamp(for: record))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                     }
                                     Spacer(minLength: 6)
-                                    if let adapter = record.adapter {
-                                        Text(adapter.uppercased())
+                                    if let tag = model.profileDisplayName(for: record) {
+                                        Text(tag)
                                             .font(.caption2.weight(.medium))
                                             .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 2)
                                             .background(
