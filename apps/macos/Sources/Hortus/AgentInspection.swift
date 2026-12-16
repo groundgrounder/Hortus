@@ -477,7 +477,42 @@ enum AgentInspection {
                 lineRange: 3...4
             ).badge,
         ]
+        let demoControls = AgentSessionControlsInfo(
+            models: [
+                AgentModelOptionInfo(
+                    id: "gpt-5.3-codex",
+                    name: "gpt-5.3-codex",
+                    description: nil,
+                    thoughtLevels: [
+                        AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+                    ],
+                    defaultThoughtLevelId: "high"
+                ),
+                AgentModelOptionInfo(
+                    id: "gpt-5-mini",
+                    name: "gpt-5-mini",
+                    description: nil,
+                    thoughtLevels: [
+                        AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                    ],
+                    defaultThoughtLevelId: "medium"
+                ),
+            ],
+            thoughtLevels: [
+                AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                AgentThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+            ],
+            currentModelId: "gpt-5.3-codex",
+            currentThoughtLevelId: "high",
+            modelConfigId: nil,
+            thoughtLevelConfigId: nil
+        )
         panel.phase = .ready
+        panel.applySessionControls(demoControls)
         panel.timeline = [
             .user(AgentUserMessage(
                 id: UUID(),
@@ -541,7 +576,8 @@ enum AgentInspection {
         let shot2 = URL(fileURLWithPath: outputDir).appendingPathComponent("02-agent-panel-dark.png").path
         try await AppDelegate.snapshot(to: shot2, window: mainWindow)
 
-        // 3. 深色模式：展开过程组 + 无卡片 3 控件审批行 + 上下文芯片
+        // 3. 深色模式窄栏（<= 290 pt）：纯盾牌图标收起 + 展开过程组 + 无卡片 3 控件审批行 + 上下文芯片
+        layout.size[.right] = 285
         let expandedTrace = AgentTraceGroup(
             id: UUID(),
             steps: [
@@ -585,10 +621,10 @@ enum AgentInspection {
             turnId: 2,
             title: "write_note Overview.md",
             options: [
-                AgentApprovalOptionInfo(kind: .allowOnce, label: "Allow Once"),
-                AgentApprovalOptionInfo(kind: .allowAlways, label: "Always Allow"),
-                AgentApprovalOptionInfo(kind: .rejectOnce, label: "Deny"),
-                AgentApprovalOptionInfo(kind: .rejectAlways, label: "Reject Always"),
+                AgentApprovalOptionInfo(kind: .allowOnce, label: L10n.string("Allow Once")),
+                AgentApprovalOptionInfo(kind: .allowAlways, label: L10n.string("Always Allow")),
+                AgentApprovalOptionInfo(kind: .rejectOnce, label: L10n.string("Deny")),
+                AgentApprovalOptionInfo(kind: .rejectAlways, label: L10n.string("Deny")),
             ]
         )
         var resolvedApproval = AgentApprovalItem.make(
@@ -596,8 +632,8 @@ enum AgentInspection {
             turnId: 2,
             title: "read_note Architecture.md",
             options: [
-                AgentApprovalOptionInfo(kind: .allowOnce, label: "Allow Once"),
-                AgentApprovalOptionInfo(kind: .rejectOnce, label: "Deny"),
+                AgentApprovalOptionInfo(kind: .allowOnce, label: L10n.string("Allow Once")),
+                AgentApprovalOptionInfo(kind: .rejectOnce, label: L10n.string("Deny")),
             ]
         )
         resolvedApproval.submittedOrResolved = true
@@ -632,10 +668,10 @@ enum AgentInspection {
         try await Task.sleep(for: .milliseconds(550))
         mainWindow.layoutIfNeeded()
         mainWindow.displayIfNeeded()
-        let shot3 = URL(fileURLWithPath: outputDir).appendingPathComponent("03-agent-panel-trace-approval-dark.png").path
+        let shot3 = URL(fileURLWithPath: outputDir).appendingPathComponent("03-agent-panel-narrow-approval-dark.png").path
         try await AppDelegate.snapshot(to: shot3, window: mainWindow)
 
-        // 4. 浅色模式：Settings -> Agent 结构化配置档页面
+        // 4. 浅色模式：Master-Detail Settings -> Agent（已配置 2 项 + 本机已安装未添加 1 项，无默认蓝框）
         NSApp.appearance = NSAppearance(named: .aqua)
         try await Task.sleep(for: .milliseconds(250))
         let existingWindows = Set(NSApp.windows.map { ObjectIdentifier($0) })
@@ -658,6 +694,47 @@ enum AgentInspection {
         }
         if let settingsModel = SettingsInspectionBridge.current {
             settingsModel.tab = .agent
+            settingsModel.agentProfiles = [
+                EditableAgentProfile(
+                    id: "demo-codex",
+                    name: "Codex",
+                    command: "/usr/local/bin/codex",
+                    args: ["app-server", "--stdio"],
+                    adapter: "codex",
+                    homeMode: "native",
+                    env: [:],
+                    envUnset: [],
+                    proxyMode: "follow",
+                    proxyUrl: nil,
+                    proxyProfile: nil
+                ),
+                EditableAgentProfile(
+                    id: "demo-acp",
+                    name: "Antigravity CLI",
+                    command: "/usr/local/bin/agy",
+                    args: ["acp", "--stdio"],
+                    adapter: "acp",
+                    homeMode: "native",
+                    env: [:],
+                    envUnset: [],
+                    proxyMode: "follow",
+                    proxyUrl: nil,
+                    proxyProfile: nil
+                ),
+            ]
+            settingsModel.agentDefaultProfile = "demo-codex"
+            settingsModel.detectedAgents = [
+                DetectedAgent(
+                    id: "omp",
+                    displayName: "OMP",
+                    binaryName: "omp",
+                    executable: "/usr/local/bin/omp",
+                    adapter: "acp",
+                    suggestedArgs: ["--mode=acp"]
+                ),
+            ]
+            settingsModel.agentScanComplete = true
+            settingsModel.selectProfile("demo-codex")
         }
         guard let settingsWindow = NSApp.windows.first(where: {
             $0.isVisible && $0.styleMask.contains(.titled)
@@ -668,15 +745,50 @@ enum AgentInspection {
         }
         settingsWindow.makeKeyAndOrderFront(nil)
         NSApp.activate()
-        try await Task.sleep(for: .milliseconds(450))
+        try await Task.sleep(for: .milliseconds(400))
+        if let settingsModel = SettingsInspectionBridge.current {
+            settingsModel.probe = AgentProbeInfo(
+                available: true,
+                executable: "/usr/local/bin/codex",
+                error: nil
+            )
+        }
+        try await Task.sleep(for: .milliseconds(200))
         settingsWindow.layoutIfNeeded()
         settingsWindow.displayIfNeeded()
         let shot4 = URL(fileURLWithPath: outputDir).appendingPathComponent("04-settings-agent-light.png").path
         try await AppDelegate.snapshot(to: shot4, window: settingsWindow)
+        settingsWindow.close()
+
+        // 5. 浅色模式：空欢迎页（注入 12 条公开合成路径，验证严格仅显示前 6 条且左上角无蓝色焦点框）
+        await workspace.releaseDocuments()
+        layout.visible[.left] = false
+        layout.visible[.right] = false
+        layout.visible[.bottom] = false
+        application.recent = (1...12).map { index in
+            VaultState(
+                path: "/tmp/hortus-demo/project-\(String(format: "%02d", index))",
+                tabs: [],
+                selected: nil,
+                views: nil,
+                visible: nil
+            )
+        }
+        mainWindow.setContentSize(NSSize(width: 960, height: 740))
+        mainWindow.center()
+        mainWindow.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        try await Task.sleep(for: .milliseconds(550))
+        mainWindow.layoutIfNeeded()
+        mainWindow.displayIfNeeded()
+        let shot5 = URL(fileURLWithPath: outputDir).appendingPathComponent("05-empty-welcome-recent-cap-light.png").path
+        try await AppDelegate.snapshot(to: shot5, window: mainWindow)
 
         return [
             "mode": "panel-demo-snapshots",
-            "shots": [shot1, shot2, shot3, shot4],
+            "shots": [shot1, shot2, shot3, shot4, shot5],
+            "welcome_recent_total": workspace.recent.count,
+            "welcome_recent_displayed": WelcomeRecentFoldersPolicy.displayed(workspace.recent).count,
             "light_markdown_views": lightViews.count,
             "dark_markdown_views": darkViews.count,
             "light_code_blocks": lightCodeBlocks,

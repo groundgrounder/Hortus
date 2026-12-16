@@ -145,7 +145,7 @@ struct M19bTests {
         try await Task.sleep(for: .milliseconds(30))
         #expect(window.firstResponder === addButtonByID)
 
-        // 3. 用户主动鼠标点击时，同样允许 `+` 按钮正常获焦与弹出菜单
+        // 3. 普通鼠标点击壳层按钮不滞留蓝色键盘焦点环，点击后焦点自动交回正文
         let clickEvent = try #require(NSEvent.mouseEvent(
             with: .leftMouseDown, location: .zero, modifierFlags: [],
             timestamp: 0, windowNumber: window.windowNumber, context: nil,
@@ -154,9 +154,119 @@ struct M19bTests {
         simulatedEvent = clickEvent
         window.makeFirstResponder(addButtonByProbe)
         try await Task.sleep(for: .milliseconds(30))
-        #expect(window.firstResponder === addButtonByProbe)
+        #expect(window.firstResponder !== addButtonByProbe)
+        #expect(window.firstResponder === fixture.view)
 
         await fixture.close()
+    }
+
+    // 模拟 macOS 27 标题栏 / 工具栏祖先容器，用于验证 ToolbarFocusGuard 祖先链识别。
+    private final class MockNSTitlebarContainerView: NSView {}
+    private final class MockNSToolbarView: NSView {}
+
+    @Test func toolbarFocusGuardClearsMacOS27TitlebarToolbarAndSettingsDefaultRingsWhilePreservingKeyboardNav() async throws {
+        // 1. macOS 27 标题栏/工具栏祖先链与鼠标点击防滞留
+        let fixture = try EditingTests.Fixture("# Focus\n\nBody.\n")
+        try await fixture.ready()
+        let window = fixture.window
+        let contentView = try #require(window.contentView)
+
+        let titlebarContainer = MockNSTitlebarContainerView(frame: NSRect(x: 0, y: 0, width: 120, height: 32))
+        let toolbarView = MockNSToolbarView(frame: NSRect(x: 0, y: 0, width: 120, height: 32))
+        let sidebarToggle = NSButton(title: "", target: nil, action: nil)
+        sidebarToggle.frame = NSRect(x: 8, y: 4, width: 28, height: 24)
+        toolbarView.addSubview(sidebarToggle)
+        titlebarContainer.addSubview(toolbarView)
+        contentView.addSubview(titlebarContainer)
+
+        var simulatedEvent: NSEvent? = nil
+        let mainGuard = ToolbarFocusGuard(window: window, mode: .mainWindow, currentEventProvider: { simulatedEvent })
+        #expect(mainGuard.isInToolbar(sidebarToggle, of: window))
+        #expect(mainGuard.isGuardedChromeControl(sidebarToggle, of: window))
+
+        // 鼠标点击工具栏按钮后不留蓝色焦点环，交回正文
+        let clickEvent = try #require(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 2, clickCount: 1, pressure: 0
+        ))
+        simulatedEvent = clickEvent
+        window.makeFirstResponder(sidebarToggle)
+        try await Task.sleep(for: .milliseconds(35))
+        #expect(window.firstResponder !== sidebarToggle)
+        #expect(window.firstResponder === fixture.view)
+
+        // 真实键盘 ⇧Tab 与 ⌃F2 保留工具栏焦点导航
+        let shiftTab = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.shift],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            characters: "\u{19}", charactersIgnoringModifiers: "\t",
+            isARepeat: false, keyCode: 48
+        ))
+        simulatedEvent = shiftTab
+        window.makeFirstResponder(sidebarToggle)
+        try await Task.sleep(for: .milliseconds(35))
+        #expect(window.firstResponder === sidebarToggle)
+
+        let ctrlF2 = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.control],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            characters: "", charactersIgnoringModifiers: "",
+            isARepeat: false, keyCode: 120
+        ))
+        simulatedEvent = ctrlF2
+        window.makeFirstResponder(sidebarToggle)
+        try await Task.sleep(for: .milliseconds(35))
+        #expect(window.firstResponder === sidebarToggle)
+        await fixture.close()
+
+        // 2. 设置窗口专用 .settings 模式：打开或点击按钮不留默认蓝框，但不拦文本输入框，且保留 Tab 导航
+        let settingsWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 680, height: 600),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        settingsWindow.isReleasedWhenClosed = false
+        let settingsContent = NSView(frame: NSRect(x: 0, y: 0, width: 680, height: 600))
+        settingsWindow.contentView = settingsContent
+        let rescanButton = NSButton(title: "Rescan", target: nil, action: nil)
+        rescanButton.frame = NSRect(x: 12, y: 540, width: 80, height: 26)
+        let commandField = NSTextField(frame: NSRect(x: 120, y: 540, width: 240, height: 24))
+        settingsContent.addSubview(rescanButton)
+        settingsContent.addSubview(commandField)
+
+        var settingsEvent: NSEvent? = nil
+        let settingsGuard = ToolbarFocusGuard(window: settingsWindow, mode: .settings, currentEventProvider: { settingsEvent })
+        #expect(settingsGuard.isGuardedChromeControl(rescanButton, of: settingsWindow))
+        #expect(!settingsGuard.isGuardedChromeControl(commandField, of: settingsWindow))
+
+        // 窗口打开时默认落在按钮上的焦点被清空，无残留蓝框
+        settingsEvent = nil
+        settingsWindow.makeFirstResponder(rescanButton)
+        try await Task.sleep(for: .milliseconds(35))
+        #expect(settingsWindow.firstResponder !== rescanButton)
+
+        // 点击文本输入框正常获焦
+        settingsWindow.makeFirstResponder(commandField)
+        try await Task.sleep(for: .milliseconds(35))
+        #expect(settingsWindow.firstResponder !== rescanButton)
+        let focusedInField = settingsWindow.firstResponder === commandField
+            || (settingsWindow.firstResponder as? NSView)?.isDescendant(of: commandField) == true
+        #expect(focusedInField)
+
+        // 真实按 Tab 切到按钮时允许保留焦点导航
+        let settingsTab = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: settingsWindow.windowNumber, context: nil,
+            characters: "\t", charactersIgnoringModifiers: "\t",
+            isARepeat: false, keyCode: 48
+        ))
+        settingsEvent = settingsTab
+        settingsWindow.makeFirstResponder(rescanButton)
+        try await Task.sleep(for: .milliseconds(35))
+        #expect(settingsWindow.firstResponder === rescanButton)
+        settingsWindow.close()
     }
 
     // MARK: - A2.3 全文搜索命中词高对比度高亮（浅 / 深 / 增强对比度三态 WCAG 2.1 + 越界安全）

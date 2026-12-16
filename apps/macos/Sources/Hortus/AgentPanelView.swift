@@ -130,7 +130,8 @@ struct AgentPanelView: View {
                 .frame(height: 26)
                 .contentShape(.capsule)
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .frame(minWidth: 44, alignment: .leading)
             .accessibilityLabel(L10n.string("Select Agent profile"))
@@ -190,7 +191,8 @@ struct AgentPanelView: View {
                 .frame(width: 24, height: 24)
                 .contentShape(.rect)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help(L10n.string("More Actions"))
@@ -584,7 +586,8 @@ struct AgentPanelView: View {
                 .frame(maxWidth: modelMaxWidth)
                 .contentShape(.rect)
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .disabled(model.switchingModel)
             .help(L10n.string("Model"))
@@ -623,7 +626,8 @@ struct AgentPanelView: View {
                     .frame(height: 24)
                     .contentShape(.rect)
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .disabled(model.switchingThoughtLevel)
@@ -676,7 +680,8 @@ struct AgentPanelView: View {
                 .frame(width: 24, height: 24)
                 .contentShape(.circle)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help(L10n.string("Attach Context"))
@@ -732,7 +737,8 @@ struct AgentPanelView: View {
             .frame(minWidth: 24, minHeight: 24)
             .contentShape(.capsule)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help(L10n.string("Permission mode: %@", permissionLabel(model.permissionMode)))

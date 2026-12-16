@@ -53,20 +53,39 @@ struct SettingsTests {
         #expect(!model.fontSizeIsValid)
     }
 
-    @Test func usingDetectedAgentOnlyPrefillsTheForm() {
+    @Test func addingDetectedAgentAppendsAndSelectsWithoutOverwritingCurrentProfile() {
         let model = SettingsModel(application: ApplicationWorkspace())
-        let agent = DetectedAgent(id: "omp", displayName: "OMP", binaryName: "omp",
-                                  executable: "/opt/homebrew/bin/omp",
-                                  suggestedArgs: ["--append-system-prompt={guide}"])
-        #expect(!model.isAgentSelected(agent))
-        model.useAgent(agent)
+        let existing = model.addCustomProfile(name: "Existing Agent")
+        model.agentCommand = "/usr/local/bin/custom-acp"
+        model.updateAgentArgsFromText("acp --stdio")
+        model.syncCurrentProfileFromFields()
+
+        let detected = DetectedAgent(
+            id: "omp",
+            displayName: "OMP",
+            binaryName: "omp",
+            executable: "/opt/homebrew/bin/omp",
+            adapter: "acp",
+            suggestedArgs: ["--mode=acp"]
+        )
+        model.detectedAgents = [detected]
+        #expect(model.unaddedDetectedAgents.map(\.id) == ["omp"])
+
+        let added = model.addDetectedAgent(detected)
+        #expect(model.agentProfiles.count == 2)
+        #expect(model.selectedProfileID == added.id)
         #expect(model.agentCommand == "/opt/homebrew/bin/omp")
-        #expect(model.agentArgs == ["--append-system-prompt={guide}"])
-        #expect(model.isAgentSelected(agent))
-        model.agentCommand = "  /opt/homebrew/bin/omp  "
-        #expect(model.isAgentSelected(agent))
-        model.agentCommand = "/opt/homebrew/bin/codex"
-        #expect(!model.isAgentSelected(agent))
+        #expect(model.agentArgs == ["--mode=acp"])
+        #expect(model.agentArgsText == "--mode=acp")
+
+        // 原有编辑中的配置档绝不被覆盖
+        let preserved = model.agentProfiles.first { $0.id == existing.id }
+        #expect(preserved?.name == "Existing Agent")
+        #expect(preserved?.command == "/usr/local/bin/custom-acp")
+        #expect(preserved?.args == ["acp", "--stdio"])
+
+        // 已添加的官方工具立即从未添加列表中隐藏
+        #expect(model.unaddedDetectedAgents.isEmpty)
     }
 
     @Test func debugLoginPathInjectionHandlesAbsentAndEmptyValues() {
@@ -79,19 +98,18 @@ struct SettingsTests {
                 == .path(nil))
     }
 
-    @Test func guidePlaceholderDetectionUsesArgvElements() {
-        let model = SettingsModel(application: ApplicationWorkspace())
-        model.agentArgs = ["--guide", "{guide}"]
-        #expect(model.guideIncludesPlaceholder)
-        model.agentArgs = ["--guide", "--guide={guide}"]
-        #expect(model.guideIncludesPlaceholder)
-        model.agentArgs = ["--guide", "guide"]
-        #expect(!model.guideIncludesPlaceholder)
+    @Test func singleLineArgumentsParseAndFormatRoundTripSafely() {
+        let args = ["acp", "--stdio", "--label=My Folder", "plain"]
+        let formatted = AgentProtocolBridge.formatArguments(args)
+        #expect(formatted == #"acp --stdio "--label=My Folder" plain"#)
+        #expect(AgentProtocolBridge.parseArguments(formatted) == args)
+        #expect(AgentProtocolBridge.parseArguments("  --mode=acp  'a b'  ") == ["--mode=acp", "a b"])
+        #expect(AgentProtocolBridge.parseArguments("   ").isEmpty)
     }
 
-    @Test func structuredPresetsValidationAndCommentPreservingSaveSyncToOpenWindows() async throws {
+    @Test func masterDetailProtocolDiscoveryPresetsLegacy140CompatAndSaveAutoClose() async throws {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hortus-m27a-settings-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("hortus-m27b-settings-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let configDir = root.appendingPathComponent("config", isDirectory: true)
         let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
@@ -109,6 +127,7 @@ struct SettingsTests {
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
         }
 
+        // 1.4.0 旧版 config.toml（含无 adapter 的旧终端档）：宽容加载不报错，仅向设置页展示协议档，同时写回时无损保留旧档。
         let configFile = configDir.appendingPathComponent("config.toml")
         try """
         # keep-user-comment
@@ -129,93 +148,106 @@ struct SettingsTests {
         #expect(application.agentProfiles[0].adapter == nil)
 
         let model = SettingsModel(application: application)
+        model.loginPathOverride = binDir.path
         await model.load()
-        #expect(!model.isStructuredMode)
-        #expect(model.agentProfiles.count == 1)
+        #expect(!model.statusIsError)
+        #expect(model.agentProfiles.isEmpty)
 
-        // 1) 三项公开官方结构化快捷预设（新增档后逐一验证，不覆盖未保存的 legacy 档）。
-        model.addProfile()
-        model.applyStructuredPreset(.antigravity)
+        // 只读协议发现应扫出 binDir 里的官方工具，且不执行任何二进制。
+        for _ in 0..<100 where !model.agentScanComplete {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(model.agentScanComplete)
+        #expect(model.detectedAgents.map(\.id).contains("omp"))
+        #expect(model.detectedAgents.map(\.id).contains("codex"))
+        #expect(model.detectedAgents.map(\.id).contains("agy"))
+
+        // 1) 从未添加列表直接点击追加，依次添加 agy / omp / codex，绝不覆盖已有编辑项。
+        let agyDetected = try #require(model.unaddedDetectedAgents.first { $0.id == "agy" })
+        model.addDetectedAgent(agyDetected)
         #expect(model.selectedProfileName == "Antigravity CLI")
         #expect(model.agentAdapter == "acp")
-        #expect(model.agentCommand == "agy")
-        #expect(model.agentArgs == ["acp", "--stdio"])
-        #expect(model.isStructuredMode)
-        model.agentCommand = agyBin.path
-        model.syncCurrentProfileFromFields()
-
-        // 结构化档无需 `{guide}`，静态探测应直接通过。
-        let agyProbe = core.probeAgentProfile(
-            command: agyBin.path,
-            args: ["acp", "--stdio"],
-            adapter: "acp",
-            loginPath: nil
+        #expect(
+            URL(fileURLWithPath: model.agentCommand).resolvingSymlinksInPath().path
+                == agyBin.resolvingSymlinksInPath().path
         )
-        #expect(agyProbe.available)
-        #expect(agyProbe.error == nil)
+        #expect(model.agentArgs == ["acp", "--stdio"])
 
-        model.addProfile()
-        model.applyStructuredPreset(.omp)
+        let ompDetected = try #require(model.unaddedDetectedAgents.first { $0.id == "omp" })
+        model.addDetectedAgent(ompDetected)
         #expect(model.selectedProfileName == "OMP")
         #expect(model.agentAdapter == "acp")
-        #expect(model.agentCommand == "omp")
         #expect(model.agentArgs == ["--mode=acp"])
-        model.agentCommand = ompBin.path
         model.agentProxyMode = "force_direct"
         model.syncCurrentProfileFromFields()
 
-        model.addProfile()
-        model.applyStructuredPreset(.codex)
+        let codexDetected = try #require(model.unaddedDetectedAgents.first { $0.id == "codex" })
+        model.addDetectedAgent(codexDetected)
         #expect(model.selectedProfileName == "Codex")
         #expect(model.agentAdapter == "codex")
-        #expect(model.agentCommand == "codex")
         #expect(model.agentArgs == ["app-server", "--stdio"])
-        model.agentCommand = codexBin.path
+        #expect(model.unaddedDetectedAgents.isEmpty)
+
+        // 2) 非法代理地址与非法环境变量阻断保存且不触发关闭回调，不改写 config.toml。
         model.agentProxyMode = "force_proxy"
         model.agentProxyURL = "   "
         model.syncCurrentProfileFromFields()
-
-        // 2) 非法代理地址与非法环境变量必须阻断保存，不改写 config.toml。
         let diskBeforeInvalid = try String(contentsOf: configFile, encoding: .utf8)
-        await model.save()
+        var closeCount = 0
+        let invalidProxySaved = await SettingsSaveAction.saveAndCloseIfSucceeded(model: model) {
+            closeCount += 1
+        }
+        #expect(!invalidProxySaved)
+        #expect(closeCount == 0)
         #expect(model.statusIsError)
         #expect(model.envValidationError != nil)
         #expect(try String(contentsOf: configFile, encoding: .utf8) == diskBeforeInvalid)
 
         model.agentProxyURL = "http://127.0.0.1:7890"
         model.agentEnvText = "BROKEN_LINE_WITHOUT_EQ"
-        await model.save()
+        let invalidEnvSaved = await SettingsSaveAction.saveAndCloseIfSucceeded(model: model) {
+            closeCount += 1
+        }
+        #expect(!invalidEnvSaved)
+        #expect(closeCount == 0)
         #expect(model.statusIsError)
         #expect(model.envValidationError != nil)
         #expect(try String(contentsOf: configFile, encoding: .utf8) == diskBeforeInvalid)
 
         model.agentEnvText = "NO_COLOR=1\nTOKEN=a=b=="
         model.agentEnvUnsetText = "INVALID=NAME"
-        await model.save()
+        let invalidUnsetSaved = await SettingsSaveAction.saveAndCloseIfSucceeded(model: model) {
+            closeCount += 1
+        }
+        #expect(!invalidUnsetSaved)
+        #expect(closeCount == 0)
         #expect(model.statusIsError)
         #expect(try String(contentsOf: configFile, encoding: .utf8) == diskBeforeInvalid)
 
-        // 3) 合法配置保存后原位保留注释、热同步到 ApplicationWorkspace 与已开窗口，且重读无损。
+        // 3) 合法配置保存成功：原位保留注释与 1.4.0 旧档、热同步到打开窗口，并触发窗口关闭回调。
         model.agentEnvUnsetText = "HTTP_PROXY\nHTTPS_PROXY\nHTTP_PROXY"
         model.setDefaultProfile(try #require(model.selectedProfileID))
-        await model.save()
+        let validSaved = await SettingsSaveAction.saveAndCloseIfSucceeded(model: model) {
+            closeCount += 1
+        }
+        #expect(validSaved)
+        #expect(closeCount == 1)
         #expect(!model.statusIsError)
         #expect(model.envValidationError == nil)
 
         let savedText = try String(contentsOf: configFile, encoding: .utf8)
         #expect(savedText.contains("# keep-user-comment"))
+        #expect(savedText.contains("id = \"legacy\""))
 
         #expect(application.agentProfiles.count == 4)
         #expect(application.initial.workspace.agentPanel.structuredProfiles.count == 3)
         #expect(application.initial.workspace.agentPanel.selectedProfile?.adapter == "codex")
 
-        // 重新加载验证全部结构化字段与旧终端档 100% 往返无损。
+        // 重新加载验证全部协议配置档字段 100% 往返无损。
         let reloaded = SettingsModel(application: application)
+        reloaded.loginPathOverride = binDir.path
         await reloaded.load()
-        #expect(reloaded.agentProfiles.count == 4)
-        let legacyLoaded = try #require(reloaded.agentProfiles.first { $0.id == "legacy" })
-        #expect(legacyLoaded.adapter == nil)
-        #expect(legacyLoaded.args == ["--guide={guide}"])
+        #expect(reloaded.agentProfiles.count == 3)
         let codexLoaded = try #require(reloaded.agentProfiles.first { $0.adapter == "codex" })
         #expect(codexLoaded.proxyMode == "force_proxy")
         #expect(codexLoaded.proxyUrl == "http://127.0.0.1:7890")
@@ -223,10 +255,21 @@ struct SettingsTests {
         #expect(codexLoaded.env["TOKEN"] == "a=b==")
         #expect(codexLoaded.envUnset == ["HTTP_PROXY", "HTTPS_PROXY"])
 
-        // 4) 外部修改冲突检测保持有效。
+        // 4) 外部修改冲突检测：阻断保存、保持窗口打开（closeCount 不递增）。
         try (savedText + "\n# external-edit\n").write(to: configFile, atomically: true, encoding: .utf8)
-        await reloaded.save()
+        let conflictSaved = await SettingsSaveAction.saveAndCloseIfSucceeded(model: reloaded) {
+            closeCount += 1
+        }
+        #expect(!conflictSaved)
+        #expect(closeCount == 1)
         #expect(reloaded.conflict)
         #expect(reloaded.statusIsError)
+
+        // 强制覆盖后保存成功并触发关闭。
+        let forcedSaved = await SettingsSaveAction.saveAndCloseIfSucceeded(model: reloaded, force: true) {
+            closeCount += 1
+        }
+        #expect(forcedSaved)
+        #expect(closeCount == 2)
     }
 }

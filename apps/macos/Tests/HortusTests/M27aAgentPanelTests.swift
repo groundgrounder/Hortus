@@ -164,8 +164,6 @@ struct M27aAgentPanelTests {
     @Test func staticToolAgentDockingLegacyMountShortcutAndSmartRouting() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
-        let legacyBin = try fixture.makeExecutable(relativePath: "bin/legacy-agent")
-
         let acpProfile = structuredProfile(
             id: "acp-1",
             name: "Antigravity CLI",
@@ -230,32 +228,21 @@ struct M27aAgentPanelTests {
         await application.closeStandaloneAfterPromotion(standalone)
         application.becameActive(application.initial)
 
-        // 结构化配置档智能路由：默认档与指定结构化档均直达原生 AgentPanel，不建 PTY，零错误弹窗。
+        // 原生 Agent 面板统一路由：打开默认档与指定档均直达 AgentPanel，不建终端 PTY，零错误弹窗。
         let beforeTabs = workspace.terminals.allTabs.count
-        let routedDefault = workspace.addAgent(to: layout.defaultTerminalGroupID, launchMode: .defaultProfile)
-        #expect(routedDefault == nil)
+        workspace.showAgentPanel()
         #expect(workspace.terminals.allTabs.count == beforeTabs)
         #expect(workspace.agentPanel.selectedProfileID == acpProfile.id)
         #expect(workspace.error == nil)
 
-        let routedCodex = workspace.addAgent(
-            to: layout.defaultTerminalGroupID,
-            launchMode: .profile(id: codexProfile.id, name: codexProfile.name)
-        )
-        #expect(routedCodex == nil)
+        workspace.showAgentPanel(selectingProfileID: codexProfile.id)
         #expect(workspace.terminals.allTabs.count == beforeTabs)
         #expect(workspace.agentPanel.selectedProfileID == codexProfile.id)
         #expect(workspace.error == nil)
 
-        // 终端兜底防回环：仅有结构化配置档时新建干净 Shell；存在旧终端档时启动该旧终端档。
-        let fallbackShell = try #require(workspace.openAgentTerminalFallback())
-        #expect(fallbackShell.kind == .shell)
-
-        let legacy = terminalProfile(id: "legacy-term", name: "Legacy Terminal", command: legacyBin.path)
-        application.applyAgentProfiles([acpProfile, legacy], defaultProfile: acpProfile.id)
-        let fallbackLegacy = try #require(workspace.openAgentTerminalFallback())
-        #expect(fallbackLegacy.kind == .agent)
-        #expect(fallbackLegacy.agentLaunchMode == .profile(id: legacy.id, name: legacy.name))
+        // 内置终端回归纯 Shell，不再承载旧终端 Agent。
+        let shellTab = try #require(workspace.addShell(to: layout.defaultTerminalGroupID))
+        #expect(shellTab.kind == .shell)
 
         await fixture.shutdown(application)
     }
@@ -1021,7 +1008,8 @@ struct M27aAgentPanelTests {
         #expect(boundForResume)
         await panel.loadRecoverableSessions()
         let recordToResume = try #require(panel.recoverableSessions.first { $0.externalSessionId == "acp-cancel-1" })
-        let sessionsBeforeResume = try fixture.core.listAgentSessionsStructured(vault: fixture.vault.path).count
+        let sessionsBeforeResume = try fixture.core.listAgentSessionsDetail(vault: fixture.vault.path).count
+        let allSessionsBeforeResume = try fixture.core.listAgentSessions(vault: fixture.vault.path).count
 
         let resumeScript = #"""
         {
@@ -1067,9 +1055,11 @@ struct M27aAgentPanelTests {
             panel.phase == .ready && panel.currentExternalSessionID == "acp-cancel-1"
         }
         #expect(resumedReady)
-        let sessionsAfterResume = try fixture.core.listAgentSessionsStructured(vault: fixture.vault.path).count
-        #expect(sessionsAfterResume == sessionsBeforeResume + 1)
-        #expect(panel.currentSessionID != recordToResume.base.id)
+        let sessionsAfterResume = try fixture.core.listAgentSessionsDetail(vault: fixture.vault.path).count
+        let allSessionsAfterResume = try fixture.core.listAgentSessions(vault: fixture.vault.path).count
+        #expect(sessionsAfterResume == sessionsBeforeResume)
+        #expect(allSessionsAfterResume == allSessionsBeforeResume)
+        #expect(panel.currentSessionID == recordToResume.base.id)
         #expect(resumeFactory.handle.mockOutboundLines().contains {
             ($0.contains("\"session/load\"") || $0.contains("\"session/resume\"")) && $0.contains("acp-cancel-1")
         })
