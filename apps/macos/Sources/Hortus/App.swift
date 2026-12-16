@@ -603,6 +603,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var launchTime = ContinuousClock.now
     private var focusObserver: NSObjectProtocol?
     private var toolbarFocusObserver: NSObjectProtocol?
+    private var settingsFocusGuard: ToolbarFocusGuard?
+    private weak var settingsGuardedWindow: NSWindow?
     private var commandAvailabilityObservers: [NSObjectProtocol] = []
     private var agentInspectionRequested: Bool {
         #if DEBUG
@@ -754,9 +756,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated {
                 guard let self, let window = object as? NSWindow, let application = self.application else { return }
                 if let record = application.records.first(where: { $0.window === window }) {
-                    if record.focusGuard == nil { record.focusGuard = ToolbarFocusGuard(window: window) }
+                    if record.focusGuard == nil {
+                        record.focusGuard = ToolbarFocusGuard(window: window)
+                    } else {
+                        record.focusGuard?.sweepIfNeeded()
+                    }
                 } else if let standalone = application.standaloneRecords.first(where: { $0.window === window }) {
-                    if standalone.focusGuard == nil { standalone.focusGuard = ToolbarFocusGuard(window: window) }
+                    if standalone.focusGuard == nil {
+                        standalone.focusGuard = ToolbarFocusGuard(window: window)
+                    } else {
+                        standalone.focusGuard?.sweepIfNeeded()
+                    }
+                } else if window.styleMask.contains(.titled), !(window is NSPanel) {
+                    if self.settingsGuardedWindow !== window || self.settingsFocusGuard == nil {
+                        self.settingsGuardedWindow = window
+                        self.settingsFocusGuard = ToolbarFocusGuard(window: window, mode: .settings)
+                    } else {
+                        self.settingsFocusGuard?.sweepIfNeeded()
+                    }
                 }
             }
         }

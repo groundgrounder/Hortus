@@ -2,9 +2,88 @@ import AppKit
 import HortusCore
 import SwiftUI
 
+/// 保存设置并按结果决定是否关闭窗口的协调动作（校验失败或磁盘冲突时保持窗口打开）。
+@MainActor
+enum SettingsSaveAction {
+    @discardableResult
+    static func saveAndCloseIfSucceeded(
+        model: SettingsModel,
+        force: Bool = false,
+        close: () -> Void
+    ) async -> Bool {
+        let succeeded = await model.save(force: force)
+        guard succeeded, !model.conflict, !model.statusIsError else {
+            return false
+        }
+        close()
+        return true
+    }
+}
+
+/// 捕获设置窗口引用并挂接设置窗专用 `ToolbarFocusGuard`，根治打开设置或切页时默认按钮蓝框。
+private struct SettingsWindowAccessor: NSViewRepresentable {
+    let tab: SettingsModel.Tab
+    let onAttach: (NSWindow, ToolbarFocusGuard) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onAttach: onAttach)
+    }
+
+    func makeNSView(context: Context) -> BridgeView {
+        let view = BridgeView()
+        view.onWindowChange = { [weak coordinator = context.coordinator] window in
+            coordinator?.attachIfNeeded(window: window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: BridgeView, context: Context) {
+        context.coordinator.onAttach = onAttach
+        context.coordinator.attachIfNeeded(window: nsView.window)
+        if context.coordinator.lastTab != tab {
+            context.coordinator.lastTab = tab
+            context.coordinator.focusGuard?.sweepIfNeeded()
+        }
+    }
+
+    final class BridgeView: NSView {
+        var onWindowChange: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?(window)
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        var onAttach: (NSWindow, ToolbarFocusGuard) -> Void
+        weak var window: NSWindow?
+        var focusGuard: ToolbarFocusGuard?
+        var lastTab: SettingsModel.Tab?
+
+        init(onAttach: @escaping (NSWindow, ToolbarFocusGuard) -> Void) {
+            self.onAttach = onAttach
+        }
+
+        func attachIfNeeded(window: NSWindow?) {
+            guard let window else { return }
+            if self.window !== window || focusGuard == nil {
+                self.window = window
+                let guardObj = ToolbarFocusGuard(window: window, mode: .settings)
+                self.focusGuard = guardObj
+                onAttach(window, guardObj)
+            }
+        }
+    }
+}
+
 /// 原生分组表单与 Master-Detail Agent 设置页；所有文案来自 String Catalog，源语言英文。
 struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
     @State private var model: SettingsModel
+    @State private var hostingWindow: NSWindow?
+    @State private var focusGuard: ToolbarFocusGuard?
     var onClose: (() -> Void)?
 
     init(application: ApplicationWorkspace, onClose: (() -> Void)? = nil) {
@@ -33,11 +112,18 @@ struct SettingsView: View {
             footer
         }
         .frame(width: 680, height: 600)
+        .background(
+            SettingsWindowAccessor(tab: model.tab) { window, guardObj in
+                hostingWindow = window
+                focusGuard = guardObj
+            }
+        )
         .onAppear {
             if let preferred = model.application.preferredSettingsTab {
                 model.tab = preferred
                 model.application.preferredSettingsTab = nil
             }
+            focusGuard?.sweepIfNeeded()
             #if DEBUG
             SettingsInspectionBridge.current = model
             #endif
@@ -54,16 +140,35 @@ struct SettingsView: View {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             await model.load()
+            focusGuard?.sweepIfNeeded()
         }
         .alert(L10n.string("config.toml was changed on disk"), isPresented: $model.conflict) {
             Button(L10n.string("Reload from Disk")) { Task { await model.load() } }
-            Button(L10n.string("Overwrite")) { Task { await model.save(force: true) } }
+            Button(L10n.string("Overwrite")) {
+                Task { await saveAndCloseIfSucceeded(force: true) }
+            }
             Button(L10n.string("Cancel"), role: .cancel) { model.conflict = false }
         } message: {
             Text(L10n.string("Your edits were not written. Reload the current file, or overwrite it deliberately."))
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.string("Settings"))
+    }
+
+    private func saveAndCloseIfSucceeded(force: Bool) async {
+        _ = await SettingsSaveAction.saveAndCloseIfSucceeded(model: model, force: force) {
+            closeSettingsWindow()
+        }
+    }
+
+    private func closeSettingsWindow() {
+        if let onClose {
+            onClose()
+        } else if let hostingWindow {
+            hostingWindow.performClose(nil)
+        } else {
+            dismiss()
+        }
     }
 
     private var footer: some View {
@@ -77,10 +182,18 @@ struct SettingsView: View {
                     .lineLimit(2)
             }
             Spacer()
-            Button(L10n.string("Save")) { Task { await model.save() } }
-                .keyboardShortcut(.defaultAction)
-                .disabled(!model.canSave)
-                .accessibilityLabel(L10n.string("Save settings"))
+            Button(L10n.string("Cancel")) {
+                closeSettingsWindow()
+            }
+            .keyboardShortcut(.cancelAction)
+
+            Button(L10n.string("Save")) {
+                Task { await saveAndCloseIfSucceeded(force: false) }
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(!model.canSave)
+            .accessibilityLabel(L10n.string("Save settings"))
         }
         .padding(12)
     }

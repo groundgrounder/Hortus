@@ -417,9 +417,18 @@ private struct CloseMissingNote: View {
     var body: some View { Button("Close Tab") { workspace.closeTab() } }
 }
 
+enum WelcomeRecentFoldersPolicy {
+    nonisolated static let displayLimit = 6
+
+    nonisolated static func displayed<T>(_ recent: [T]) -> [T] {
+        Array(recent.prefix(displayLimit))
+    }
+}
+
 private struct EmptyWorkspace: View {
     @Environment(Workspace.self) private var workspace
     var body: some View {
+        let visibleRecent = WelcomeRecentFoldersPolicy.displayed(workspace.recent)
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Hortus").font(.largeTitle.weight(.semibold))
@@ -428,10 +437,10 @@ private struct EmptyWorkspace: View {
             Button("Open Folder…") { workspace.chooseFolder() }
                 .buttonStyle(.borderedProminent).controlSize(.large)
                 .disabled(workspace.opening)
-            if !workspace.recent.isEmpty {
+            if !visibleRecent.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Recent").font(.callout.weight(.medium)).foregroundStyle(.secondary)
-                    ForEach(workspace.recent) { recent in
+                    ForEach(visibleRecent) { recent in
                         Button { Task { await workspace.openFolder(recent.path) } } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(URL(fileURLWithPath: recent.path).lastPathComponent)
