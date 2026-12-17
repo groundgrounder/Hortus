@@ -592,6 +592,7 @@ final class AgentPanelModel {
     var loadingHistory = false
     var focusInputRequest = 0
     var scrollToBottomRequest = 0
+    var forceScrollToBottomRequest = 0
 
     var sessionControls: AgentSessionControlsInfo = AgentPanelModel.emptyControls
     var switchingModel = false
@@ -1033,6 +1034,7 @@ final class AgentPanelModel {
         sealOpenTailItems()
         timeline.append(.user(AgentUserMessage(id: UUID(), text: trimmed, contextBadges: badges)))
         scrollToBottomRequest &+= 1
+        forceScrollToBottomRequest &+= 1
 
         if currentSessionTitle == nil, let derived = Self.deriveSessionTitle(from: trimmed) {
             currentSessionTitle = derived
@@ -1841,6 +1843,7 @@ final class AgentPanelModel {
                         self.timeline = restored
                         self.loadedLocalTranscript = true
                         self.scrollToBottomRequest &+= 1
+                        self.forceScrollToBottomRequest &+= 1
                     }
                 case let .failure(error):
                     self.activeBox.markTerminalHandled()
@@ -2145,6 +2148,7 @@ final class AgentPanelModel {
                             }
                             self.loadedLocalTranscript = true
                             self.scrollToBottomRequest &+= 1
+                            self.forceScrollToBottomRequest &+= 1
                             if self.currentSessionTitle == nil,
                                let firstUser = rebuilt.first(where: { if case .user = $0 { return true }; return false }),
                                case let .user(msg) = firstUser,

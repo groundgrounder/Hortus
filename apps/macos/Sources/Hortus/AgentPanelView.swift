@@ -3,53 +3,76 @@ import HortusApple
 import HortusCore
 import SwiftUI
 
-/// Gives the panel an AppKit subtree for checking focus without relying on SwiftUI view internals.
-struct AgentPanelView: NSViewRepresentable {
-    @Environment(Workspace.self) private var workspace
-    @State private var historyPresented = false
-    let model: AgentPanelModel
+/// 透明零布局影响探针：挂接 `AgentPanelEscapeRouter` 并同步弹出状态，不接管子视图层也不截断顶栏安全区。
+private final class AgentPanelEscapeAnchorView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
 
-    func makeCoordinator() -> AgentPanelEscapeRouter {
-        AgentPanelEscapeRouter(workspace: workspace, popupPresented: { historyPresented })
+struct AgentPanelEscapeAnchor: NSViewRepresentable {
+    let router: AgentPanelEscapeRouter
+    let workspace: Workspace
+    let popupPresented: Bool
+
+    @MainActor
+    final class Coordinator {
+        weak var router: AgentPanelEscapeRouter?
     }
 
-    func makeNSView(context: Context) -> NSHostingView<AnyView> {
-        let host = NSHostingView(rootView: content(router: context.coordinator))
-        host.sizingOptions = []
-        context.coordinator.install(in: host)
-        return host
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView {
+        let anchor = AgentPanelEscapeAnchorView(frame: .zero)
+        anchor.setAccessibilityElement(false)
+        context.coordinator.router = router
+        router.configure(workspace: workspace, popupPresented: popupPresented)
+        router.install(in: anchor)
+        return anchor
     }
 
-    func updateNSView(_ host: NSHostingView<AnyView>, context: Context) {
-        host.rootView = content(router: context.coordinator)
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.router = router
+        router.configure(workspace: workspace, popupPresented: popupPresented)
+        router.install(in: nsView)
     }
 
-    static func dismantleNSView(_ host: NSHostingView<AnyView>, coordinator: AgentPanelEscapeRouter) {
-        coordinator.uninstall()
-    }
-
-    private func content(router: AgentPanelEscapeRouter) -> AnyView {
-        AnyView(AgentPanelContent(model: model, historyPresented: $historyPresented,
-                                  onCancelAttempt: router.cancelIfAvailable(in:))
-            .environment(workspace))
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.router?.uninstall()
     }
 }
 
 @MainActor
 final class AgentPanelEscapeRouter: NSObject {
     private weak var workspace: Workspace?
-    private weak var panel: NSView?
-    private let popupPresented: () -> Bool
+    private weak var anchor: NSView?
+    private var popupPresentedProvider: (() -> Bool)?
+    private var popupPresentedFlag = false
     private var eventMonitor: Any?
     private var trackingMenus: Set<ObjectIdentifier> = []
 
-    init(workspace: Workspace, popupPresented: @escaping () -> Bool) {
-        self.workspace = workspace
-        self.popupPresented = popupPresented
+    override init() {
+        super.init()
     }
 
-    func install(in panel: NSView) {
-        self.panel = panel
+    init(workspace: Workspace, popupPresented: @escaping () -> Bool) {
+        self.workspace = workspace
+        self.popupPresentedProvider = popupPresented
+        super.init()
+    }
+
+    func configure(workspace: Workspace, popupPresented: Bool) {
+        self.workspace = workspace
+        self.popupPresentedProvider = nil
+        self.popupPresentedFlag = popupPresented
+    }
+
+    private var isPopupPresented: Bool {
+        popupPresentedProvider?() ?? popupPresentedFlag
+    }
+
+    func install(in anchor: NSView) {
+        if self.anchor === anchor, eventMonitor != nil { return }
+        if eventMonitor != nil { uninstall() }
+        self.anchor = anchor
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             self?.route(event) == true ? nil : event
         }
@@ -63,7 +86,7 @@ final class AgentPanelEscapeRouter: NSObject {
     func uninstall() {
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
         eventMonitor = nil
-        panel = nil
+        anchor = nil
         NotificationCenter.default.removeObserver(self)
         trackingMenus.removeAll()
     }
@@ -80,22 +103,68 @@ final class AgentPanelEscapeRouter: NSObject {
         event.keyCode == 53 && event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
     }
 
+    static func isBlockingChildWindow(_ child: NSWindow) -> Bool {
+        guard child.isVisible else { return false }
+        let className = NSStringFromClass(type(of: child))
+        return !className.contains("ToolbarFullScreen")
+    }
+
+    private static func isExternalControl(_ view: NSView) -> Bool {
+        if view is HortusTerminalView
+            || view is NSSearchField
+            || view is NativeSearchField
+            || view is NSTextField {
+            return true
+        }
+        if let diagramText = view as? DiagramTextView,
+           !(diagramText.isEmbedded && diagramText.superview is AgentMarkdownContentView) {
+            return true
+        }
+        if let textView = view as? NSTextView,
+           textView.isFieldEditor || textView.delegate is NSTextField {
+            return true
+        }
+        return false
+    }
+
+    private static func visibleBoundsInWindow(for view: NSView) -> CGRect? {
+        // macOS 14+ views default to clipsToBounds = false, so visibleRect can extend to the
+        // whole window unless intersected with the view's own bounds.
+        let clipped = view.bounds.intersection(view.visibleRect)
+        guard !clipped.isNull, !clipped.isEmpty else { return nil }
+        let rect = view.convert(clipped, to: nil).standardized
+        guard rect.width > 0, rect.height > 0 else { return nil }
+        return rect
+    }
+
+    private func belongsToPanel(_ view: NSView, anchor: NSView) -> Bool {
+        if view.isDescendant(of: anchor) { return true }
+        guard view.window === anchor.window,
+              !view.isHiddenOrHasHiddenAncestor,
+              !anchor.isDescendant(of: view),
+              let anchorInWindow = Self.visibleBoundsInWindow(for: anchor),
+              let viewInWindow = Self.visibleBoundsInWindow(for: view) else { return false }
+        return anchorInWindow.insetBy(dx: -2, dy: -2).contains(viewInWindow)
+    }
+
     func route(_ event: NSEvent) -> Bool {
-        guard Self.isEscape(event), let panel, let window = panel.window, event.window === window,
+        guard Self.isEscape(event), let anchor, let window = anchor.window, event.window === window,
               let responder = window.firstResponder else { return false }
         if responder === window { return cancelIfAvailable(in: window) }
-        guard let view = responder as? NSView, view.isDescendant(of: panel),
+        guard let view = responder as? NSView,
               !(view is ComposerNSTextView),
-              (view as? NSTextView)?.hasMarkedText() != true else { return false }
+              (view as? NSTextView)?.hasMarkedText() != true,
+              !Self.isExternalControl(view),
+              belongsToPanel(view, anchor: anchor) else { return false }
         return cancelIfAvailable(in: window)
     }
 
     func cancelIfAvailable(in window: NSWindow) -> Bool {
-        guard let workspace, let panel, panel.window === window, !panel.isHiddenOrHasHiddenAncestor,
+        guard let workspace, let anchor, anchor.window === window, !anchor.isHiddenOrHasHiddenAncestor,
               window.isKeyWindow, window.attachedSheet == nil, NSApp.modalWindow == nil,
-              window.childWindows?.contains(where: \.isVisible) != true,
+              window.childWindows?.contains(where: Self.isBlockingChildWindow) != true,
               trackingMenus.isEmpty, RunLoop.current.currentMode != .eventTracking,
-              !popupPresented(), !workspace.quickOpenVisible, workspace.focusSession == nil,
+              !isPopupPresented, !workspace.quickOpenVisible, workspace.focusSession == nil,
               workspace.agentPanel.isPanelVisible, workspace.agentPanel.canCancelWithEscape else { return false }
         workspace.agentPanel.cancelActiveTurn()
         return true
@@ -106,23 +175,44 @@ final class AgentPanelEscapeRouter: NSObject {
 /// - 轻量单行子顶栏（扁平配置档下拉 + 按需状态胶囊 + 3 枚图标钮，无第二条硬分隔线）；
 /// - 透明融入侧栏材质的对话消息流（`.scrollEdgeEffectStyle(.soft, for: .vertical)` + 轻抬升用户气泡 + 无卡片细线过程组/审批行）；
 /// - 底部 `.safeAreaInset(edge: .bottom)` 悬浮液态玻璃输入卡（`.glassEffect(.regular, in: .rect(cornerRadius: 16))`，左下两枚并列无框悬浮模型/原始思考档位菜单，右下 `+` 上下文菜单 + 盾牌权限菜单 + 发送/停止圆钮）。
-private struct AgentPanelContent: View {
+struct AgentPanelView: View {
+    private struct ScrollAnchorMetrics: Equatable {
+        let nearBottom: Bool
+        let contentHeight: CGFloat
+        let contentOffsetY: CGFloat
+    }
+
     @Environment(Workspace.self) private var workspace
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var model: AgentPanelModel
 
-    @Binding var historyPresented: Bool
-    let onCancelAttempt: (NSWindow) -> Bool
+    private let externalHistoryPresented: Binding<Bool>?
+    @State private var localHistoryPresented = false
+    @State private var escapeRouter = AgentPanelEscapeRouter()
     @State private var composerFocused = false
     @State private var composerHasMarkedText = false
     @State private var composerHeight: CGFloat = 38
     @State private var stickToBottom = true
+    @State private var lastHandledForceScrollRequest = 0
     @State private var panelWidth: CGFloat = 368
     @State private var modelButtonHovered = false
     @State private var thoughtButtonHovered = false
     @State private var attachButtonHovered = false
     @State private var permissionButtonHovered = false
+
+    init(model: AgentPanelModel, historyPresented: Binding<Bool>? = nil) {
+        self.model = model
+        self.externalHistoryPresented = historyPresented
+    }
+
+    private var historyPresented: Bool {
+        externalHistoryPresented?.wrappedValue ?? localHistoryPresented
+    }
+
+    private var historyPresentedBinding: Binding<Bool> {
+        externalHistoryPresented ?? $localHistoryPresented
+    }
 
     private var dark: Bool { colorScheme == .dark }
     private var increasedContrast: Bool { contrast == .increased }
@@ -171,7 +261,15 @@ private struct AgentPanelContent: View {
                         .padding(.bottom, 10)
                 }
             }
-        .onAppear {
+            .background {
+                AgentPanelEscapeAnchor(
+                    router: escapeRouter,
+                    workspace: workspace,
+                    popupPresented: historyPresented
+                )
+                .ignoresSafeArea(edges: .top)
+            }
+            .onAppear {
             model.setPanelVisible(true)
         }
         .onDisappear {
@@ -217,10 +315,10 @@ private struct AgentPanelContent: View {
                     systemImage: "clock.arrow.circlepath",
                     help: L10n.string("Session History")
                 ) {
-                    historyPresented.toggle()
+                    historyPresentedBinding.wrappedValue.toggle()
                 }
                 .disabled(workspace.root == nil)
-                .popover(isPresented: $historyPresented, arrowEdge: .bottom) {
+                .popover(isPresented: historyPresentedBinding, arrowEdge: .bottom) {
                     historyPopover
                 }
 
@@ -374,7 +472,7 @@ private struct AgentPanelContent: View {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(model.recoverableSessions, id: \.base.id) { record in
                             Button {
-                                historyPresented = false
+                                historyPresentedBinding.wrappedValue = false
                                 model.resumeSession(record)
                             } label: {
                                 HStack(spacing: 8) {
@@ -538,16 +636,43 @@ private struct AgentPanelContent: View {
                     .padding(.top, 8)
                     .padding(.bottom, 12)
                 }
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .scrollEdgeEffectStyle(.soft, for: .vertical)
-                .onScrollGeometryChange(for: Bool.self) { geometry in
-                    let bottomEdge = geometry.contentOffset.y + geometry.containerSize.height
-                    return geometry.contentSize.height <= geometry.containerSize.height + 8
-                        || bottomEdge >= geometry.contentSize.height - 28
-                } action: { _, nearBottom in
-                    stickToBottom = nearBottom
+                .onScrollGeometryChange(for: ScrollAnchorMetrics.self) { geometry in
+                    let visibleBottom = geometry.visibleRect.maxY
+                    let viewportHeight = max(geometry.visibleRect.height, geometry.containerSize.height)
+                    let nearBottom = geometry.contentSize.height <= viewportHeight + 8
+                        || visibleBottom >= geometry.contentSize.height - 28
+                    return ScrollAnchorMetrics(
+                        nearBottom: nearBottom,
+                        contentHeight: geometry.contentSize.height.rounded(),
+                        contentOffsetY: geometry.contentOffset.y.rounded()
+                    )
+                } action: { old, new in
+                    if stickToBottom,
+                       !new.nearBottom,
+                       new.contentHeight > old.contentHeight + 1,
+                       abs(new.contentOffsetY - old.contentOffsetY) <= 1 {
+                        proxy.scrollTo("agent-timeline-bottom", anchor: .bottom)
+                        return
+                    }
+                    if stickToBottom != new.nearBottom {
+                        stickToBottom = new.nearBottom
+                    }
+                }
+                .task(id: model.forceScrollToBottomRequest) {
+                    let request = model.forceScrollToBottomRequest
+                    guard request > 0 else { return }
+                    lastHandledForceScrollRequest = request
+                    stickToBottom = true
+                    proxy.scrollTo("agent-timeline-bottom", anchor: .bottom)
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    stickToBottom = true
+                    proxy.scrollTo("agent-timeline-bottom", anchor: .bottom)
                 }
                 .onChange(of: model.scrollToBottomRequest) { _, _ in
-                    guard stickToBottom else { return }
+                    guard stickToBottom, lastHandledForceScrollRequest == model.forceScrollToBottomRequest else { return }
                     withAnimation(.easeOut(duration: 0.12)) {
                         proxy.scrollTo("agent-timeline-bottom", anchor: .bottom)
                     }
@@ -647,7 +772,9 @@ private struct AgentPanelContent: View {
                         stickToBottom = true
                         model.submitPrompt()
                     },
-                    onCancelAttempt: onCancelAttempt
+                    onCancelAttempt: { [escapeRouter] window in
+                        escapeRouter.cancelIfAvailable(in: window)
+                    }
                 )
                 .frame(height: min(max(composerHeight, 38), 116))
             }
