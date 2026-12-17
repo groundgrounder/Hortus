@@ -70,7 +70,7 @@ struct StandaloneWindowView: View {
                                 .ignoresSafeArea(edges: .top)
                         }
                         .overlay(alignment: .leading) {
-                            StandaloneOutlineResizeHandle(width: $controller.outlineWidth)
+                            StandaloneOutlineResizeHandle(controller: controller)
                                 .offset(x: -4)
                         }
                         .zIndex(2)
@@ -334,28 +334,51 @@ struct StandaloneWindowView: View {
 }
 
 private struct StandaloneOutlineResizeHandle: View {
-    @Binding var width: CGFloat
+    let controller: StandaloneDocumentController
     @State private var start: CGFloat?
+    @State private var hovering = false
+    @State private var approachingCollapse = false
+    @State private var collapsedInGesture = false
 
     var body: some View {
-        Rectangle()
-            .fill(.clear)
-            .frame(width: 8)
-            .contentShape(Rectangle())
-            .pointerStyle(.columnResize)
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                    .onChanged { value in
-                        let base = start ?? width
-                        start = base
-                        let next = base - value.translation.width
-                        width = min(
-                            max(next, StandaloneToolbarLayout.minOutlineWidth),
-                            StandaloneToolbarLayout.maxOutlineWidth
-                        )
+        ZStack {
+            Rectangle().fill(.clear)
+            if approachingCollapse || hovering || start != nil {
+                Rectangle()
+                    .fill(approachingCollapse ? Color.orange.opacity(0.82) : Color.accentColor.opacity(0.65))
+                    .frame(width: 2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(width: 8)
+        .contentShape(Rectangle())
+        .pointerStyle(.columnResize)
+        .onHover { hovering = $0 }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    guard !collapsedInGesture else { return }
+                    let base = start ?? controller.outlineWidth
+                    start = base
+                    let step = SidebarResizePolicy.apply(
+                        to: controller,
+                        startWidth: base,
+                        signedDelta: -value.translation.width
+                    )
+                    switch step {
+                    case let .resize(_, approaching):
+                        approachingCollapse = approaching
+                    case .collapse:
+                        collapsedInGesture = true
+                        approachingCollapse = false
                     }
-                    .onEnded { _ in start = nil }
-            )
-            .accessibilityHidden(true)
+                }
+                .onEnded { _ in
+                    start = nil
+                    approachingCollapse = false
+                    collapsedInGesture = false
+                }
+        )
+        .accessibilityHidden(true)
     }
 }

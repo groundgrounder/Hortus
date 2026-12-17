@@ -187,10 +187,30 @@ final class AgentPanelEscapeRouter: NSObject {
     }
 }
 
-/// 原生 macOS 27 Agent 对话面板（1:1 对齐定稿样张与 `ChromeAesthetics`）：
-/// - 轻量单行子顶栏（扁平配置档下拉 + 按需状态胶囊 + 3 枚图标钮，无第二条硬分隔线）；
-/// - 透明融入侧栏材质的对话消息流（`.scrollEdgeEffectStyle(.soft, for: .vertical)` + 轻抬升用户气泡 + 无卡片细线过程组/审批行）；
-/// - 底部 `.safeAreaInset(edge: .bottom)` 悬浮液态玻璃输入卡（`.glassEffect(.regular, in: .rect(cornerRadius: 16))`，左下两枚并列无框悬浮模型/原始思考档位菜单，右下 `+` 上下文菜单 + 盾牌权限菜单 + 发送/停止圆钮）。
+/// Agent 面板底部无框输入区与用户消息全细线布局策略（纯函数可单测）。
+enum AgentComposerLayout {
+    nonisolated static let compactPermissionThreshold: CGFloat = 300
+    nonisolated static let mergedModelThoughtThreshold: CGFloat = 260
+    nonisolated static let ultraNarrowThreshold: CGFloat = 210
+    nonisolated static let hairlineHorizontalInset: CGFloat = 12
+
+    nonisolated static func usesMergedModelThoughtMenu(panelWidth: CGFloat, hasThoughtLevels: Bool) -> Bool {
+        hasThoughtLevels && panelWidth <= mergedModelThoughtThreshold
+    }
+
+    nonisolated static func hidesEffortInMergedTrigger(panelWidth: CGFloat) -> Bool {
+        panelWidth <= ultraNarrowThreshold
+    }
+
+    nonisolated static func usesIconOnlyPermission(panelWidth: CGFloat) -> Bool {
+        panelWidth <= compactPermissionThreshold
+    }
+}
+
+/// 原生 macOS 27 Agent 对话面板（Apple 邮件全细线无卡片语言）：
+/// - 轻量单行子顶栏（扁平配置档下拉 + 按需状态胶囊 + 3 枚图标钮 + M28 原生磨砂柔边穿透）；
+/// - 对话流内已发送用户消息改用上下两条左右内缩 12 pt 的 0.5 pt 细分隔线（零气泡卡片与阴影），助手元信息与操作钮提亮至 `.secondary`；
+/// - 底部贴底无框输入区与对话流上下衔接（绝不穿透输入区背面透字漏边），顶部单条左右内缩 12 pt 细线分隔，零液态玻璃与外框，`≤ 260 pt` 有思考档位时合并模型与思考为单枚紧凑菜单。
 struct AgentPanelView: View {
     private struct ScrollAnchorMetrics: Equatable {
         let nearBottom: Bool
@@ -214,6 +234,7 @@ struct AgentPanelView: View {
     @State private var panelWidth: CGFloat = 368
     @State private var modelButtonHovered = false
     @State private var thoughtButtonHovered = false
+    @State private var mergedModelThoughtHovered = false
     @State private var attachButtonHovered = false
     @State private var permissionButtonHovered = false
 
@@ -232,15 +253,16 @@ struct AgentPanelView: View {
 
     private var dark: Bool { colorScheme == .dark }
     private var increasedContrast: Bool { contrast == .increased }
-    private var isCompactWidth: Bool { panelWidth <= 300 }
-    private var isNarrowWidth: Bool { panelWidth <= 260 }
+    private var isCompactWidth: Bool { AgentComposerLayout.usesIconOnlyPermission(panelWidth: panelWidth) }
+    private var isNarrowWidth: Bool { panelWidth <= AgentComposerLayout.mergedModelThoughtThreshold }
     private var showsComposer: Bool { workspace.root != nil && !model.structuredProfiles.isEmpty }
 
     var body: some View {
-        ZStack {
-            conversationArea
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(spacing: 0) {
+            ZStack {
+                conversationArea
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
                     headerBar
@@ -249,8 +271,8 @@ struct AgentPanelView: View {
                     }
                 }
                 .background {
-                    // 对齐定稿样张 .agent-soft-edge：用原生磨砂材质配底部柔边渐隐遮罩，
-                    // 无硬分隔线、与 .sidebar 材质自然融合，且滚入消息在 Codex 标题后方柔和虚化不重叠文字。
+                    // 完整保留 M28 顶栏柔边穿透：原生磨砂材质配底部柔边渐隐遮罩，
+                    // 无硬分隔线、与 .sidebar 材质自然融合，且滚入消息在配置档标题后方柔和虚化不重叠文字。
                     Rectangle()
                         .fill(increasedContrast ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.regularMaterial))
                         .padding(.bottom, -16)
@@ -271,23 +293,21 @@ struct AgentPanelView: View {
                         .allowsHitTesting(false)
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if showsComposer {
-                    composerContainer
-                        .padding(.horizontal, 10)
-                        .padding(.top, 4)
-                        .padding(.bottom, 10)
-                }
+
+            if showsComposer {
+                composerContainer
             }
-            .background {
-                AgentPanelEscapeAnchor(
-                    router: escapeRouter,
-                    workspace: workspace,
-                    popupPresented: historyPresented
-                )
-                .ignoresSafeArea(edges: .top)
-            }
-            .onAppear {
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            AgentPanelEscapeAnchor(
+                router: escapeRouter,
+                workspace: workspace,
+                popupPresented: historyPresented
+            )
+            .ignoresSafeArea(edges: .top)
+        }
+        .onAppear {
             model.setPanelVisible(true)
         }
         .onDisappear {
@@ -609,23 +629,15 @@ struct AgentPanelView: View {
             }
         } else if model.timeline.isEmpty {
             VStack(spacing: 8) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(ChromePalette.agentUserBubbleFill(dark: dark, increasedContrast: increasedContrast))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(
-                                    ChromePalette.agentUserBubbleBorder(dark: dark, increasedContrast: increasedContrast),
-                                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast)
-                                )
-                        )
-                        .shadow(color: ChromePalette.agentUserBubbleShadow(dark: dark), radius: 2.5, x: 0, y: 1)
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(Color.accentColor)
-                }
-                .frame(width: 38, height: 38)
-                .padding(.bottom, 2)
+                Image(systemName: "sparkles")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        Circle()
+                            .fill(ChromePalette.badgeFill(increasedContrast: increasedContrast))
+                    )
+                    .padding(.bottom, 2)
 
                 Text(L10n.string("Start an Agent Conversation"))
                     .font(.system(size: 13.5, weight: .semibold))
@@ -760,15 +772,21 @@ struct AgentPanelView: View {
         }
     }
 
-    // MARK: - Floating Liquid Glass Composer Container
+    // MARK: - Docked Hairline-Separated Frameless Composer (Apple Mail Language)
 
     private var composerContainer: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let hairlineWidth = ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast)
         return VStack(spacing: 4) {
+            Rectangle()
+                .fill(ChromePalette.agentHairline(dark: dark, increasedContrast: increasedContrast))
+                .frame(height: hairlineWidth)
+                .padding(.horizontal, AgentComposerLayout.hairlineHorizontalInset)
+                .allowsHitTesting(false)
+
             if !model.contextChips.isEmpty {
                 contextChipStrip
-                    .padding(.horizontal, 9)
-                    .padding(.top, 8)
+                    .padding(.horizontal, AgentComposerLayout.hairlineHorizontalInset)
+                    .padding(.top, 6)
             }
 
             ZStack(alignment: .topLeading) {
@@ -796,10 +814,10 @@ struct AgentPanelView: View {
                 )
                 .frame(height: min(max(composerHeight, 38), 116))
             }
-            .padding(.horizontal, 6)
-            .padding(.top, model.contextChips.isEmpty ? 5 : 0)
+            .padding(.horizontal, 8)
+            .padding(.top, model.contextChips.isEmpty ? 4 : 0)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 modelThoughtControls
                     .layoutPriority(0)
                 Spacer(minLength: 4)
@@ -810,58 +828,54 @@ struct AgentPanelView: View {
                 }
                 .layoutPriority(1)
             }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 7)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 9)
         }
-        .background {
-            if increasedContrast {
-                shape.fill(ChromePalette.agentComposerFallbackFill(dark: dark))
-            } else {
-                Color.clear
-                    .glassEffect(.regular, in: .rect(cornerRadius: 16, style: .continuous))
-            }
-        }
-        .overlay {
-            if increasedContrast {
-                shape.strokeBorder(
-                    composerFocused
-                        ? Color.accentColor
-                        : ChromePalette.floatingSurfaceBorder(dark: dark, increasedContrast: true),
-                    lineWidth: 1.0
-                )
-            } else if composerFocused {
-                shape.strokeBorder(
-                    Color.accentColor.opacity(dark ? 0.45 : 0.34),
-                    lineWidth: 1.0
-                )
-            } else {
-                shape.strokeBorder(
-                    ChromePalette.floatingSurfaceBorder(dark: dark, increasedContrast: false),
-                    lineWidth: 0.5
-                )
-            }
-        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("agent-frameless-composer")
     }
 
-    /// 无框悬浮模型与原始思考档位控件：紧贴文字零空白拉伸，超长尾部省略，悬停显现克制半透胶囊，与右侧控件等重。
+    /// 无框模型与原始思考档位控件：
+    /// 宽栏保持并列两枚无框悬停胶囊；`panelWidth <= 260 pt` 且存在思考档位时自动合并为单枚紧凑无框菜单（`模型 · 思考 ⌄`，内分「模型」与「思考强度」两区）。
+    @ViewBuilder
     private var modelThoughtControls: some View {
-        let modelMaxWidth: CGFloat = isNarrowWidth ? 82 : (isCompactWidth ? 112 : 148)
-        let horizontalPad: CGFloat = isNarrowWidth ? 6 : 7
+        let effortLabel = model.currentThoughtLevelDisplayName
         let hoverFill = ChromePalette.agentControlHoverFill(dark: dark, increasedContrast: increasedContrast)
-
-        return HStack(spacing: 2) {
-            AgentCappedWidthLayout(maxWidth: modelMaxWidth) {
+        if let effortLabel,
+           AgentComposerLayout.usesMergedModelThoughtMenu(panelWidth: panelWidth, hasThoughtLevels: true) {
+            let hideEffort = AgentComposerLayout.hidesEffortInMergedTrigger(panelWidth: panelWidth)
+            let mergedMaxWidth: CGFloat = max(68, panelWidth - 118)
+            let horizontalPad: CGFloat = hideEffort ? 5 : 6
+            let tooltip = "\(model.currentModelDisplayName) · \(effortLabel)"
+            AgentCappedWidthLayout(maxWidth: mergedMaxWidth) {
                 Menu {
-                    if model.availableModels.isEmpty {
-                        Text(L10n.string("Models appear after connecting"))
-                    } else {
-                        ForEach(model.availableModels, id: \.id) { option in
+                    Section(L10n.string("Model")) {
+                        if model.availableModels.isEmpty {
+                            Text(L10n.string("Models appear after connecting"))
+                        } else {
+                            ForEach(model.availableModels, id: \.id) { option in
+                                Button {
+                                    model.selectModel(option.id)
+                                } label: {
+                                    HStack {
+                                        Text(option.name.isEmpty ? option.id : option.name)
+                                        if option.id == model.sessionControls.currentModelId {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Section(L10n.string("Thought Level")) {
+                        ForEach(model.availableThoughtLevels, id: \.id) { level in
                             Button {
-                                model.selectModel(option.id)
+                                model.selectThoughtLevel(level.id)
                             } label: {
                                 HStack {
-                                    Text(option.name.isEmpty ? option.id : option.name)
-                                    if option.id == model.sessionControls.currentModelId {
+                                    Text(AgentProtocolBridge.rawThoughtLevelDisplayName(id: level.id, name: level.name))
+                                    if level.id == model.sessionControls.currentThoughtLevelId {
                                         Image(systemName: "checkmark")
                                     }
                                 }
@@ -875,64 +889,125 @@ struct AgentPanelView: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                        if !hideEffort {
+                            Text("·")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                                .fixedSize()
+                            Text(effortLabel)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8, weight: .semibold))
                             .foregroundStyle(.secondary.opacity(0.75))
+                            .fixedSize()
                     }
                     .padding(.horizontal, horizontalPad)
                     .frame(height: 24)
-                    .background(modelButtonHovered ? hoverFill : .clear, in: Capsule())
+                    .background(mergedModelThoughtHovered ? hoverFill : .clear, in: Capsule())
                     .contentShape(.capsule)
                 }
                 .menuStyle(.button)
                 .buttonStyle(.plain)
                 .menuIndicator(.hidden)
-                .onHover { modelButtonHovered = $0 }
-                .disabled(model.switchingModel)
-                .help(L10n.string("Model"))
-                .accessibilityLabel(L10n.string("Model"))
+                .onHover { mergedModelThoughtHovered = $0 }
+                .disabled(model.switchingModel || model.switchingThoughtLevel)
+                .help(tooltip)
+                .accessibilityLabel(tooltip)
+                .accessibilityIdentifier("agent-merged-model-thought-menu")
             }
-
-            if let effortLabel = model.currentThoughtLevelDisplayName {
-                Menu {
-                    ForEach(model.availableThoughtLevels, id: \.id) { level in
-                        Button {
-                            model.selectThoughtLevel(level.id)
-                        } label: {
-                            HStack {
-                                Text(AgentProtocolBridge.rawThoughtLevelDisplayName(id: level.id, name: level.name))
-                                if level.id == model.sessionControls.currentThoughtLevelId {
-                                    Image(systemName: "checkmark")
+            .frame(height: 24)
+        } else {
+            let modelMaxWidth: CGFloat = isNarrowWidth ? 92 : (isCompactWidth ? 112 : 148)
+            let horizontalPad: CGFloat = isNarrowWidth ? 6 : 7
+            HStack(spacing: 2) {
+                AgentCappedWidthLayout(maxWidth: modelMaxWidth) {
+                    Menu {
+                        if model.availableModels.isEmpty {
+                            Text(L10n.string("Models appear after connecting"))
+                        } else {
+                            ForEach(model.availableModels, id: \.id) { option in
+                                Button {
+                                    model.selectModel(option.id)
+                                } label: {
+                                    HStack {
+                                        Text(option.name.isEmpty ? option.id : option.name)
+                                        if option.id == model.sessionControls.currentModelId {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
                                 }
                             }
                         }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(model.currentModelDisplayName)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(.secondary.opacity(0.75))
+                        }
+                        .padding(.horizontal, horizontalPad)
+                        .frame(height: 24)
+                        .background(modelButtonHovered ? hoverFill : .clear, in: Capsule())
+                        .contentShape(.capsule)
                     }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(effortLabel)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(thoughtButtonHovered ? .primary : .secondary)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                            .foregroundStyle(.secondary.opacity(0.75))
-                    }
-                    .padding(.horizontal, horizontalPad)
-                    .frame(height: 24)
-                    .background(thoughtButtonHovered ? hoverFill : .clear, in: Capsule())
-                    .contentShape(.capsule)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .onHover { modelButtonHovered = $0 }
+                    .disabled(model.switchingModel)
+                    .help(L10n.string("Model"))
+                    .accessibilityLabel(L10n.string("Model"))
                 }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .onHover { thoughtButtonHovered = $0 }
-                .disabled(model.switchingThoughtLevel)
-                .help(L10n.string("Thought Level"))
-                .accessibilityLabel(L10n.string("Thought Level"))
+
+                if let effortLabel {
+                    Menu {
+                        ForEach(model.availableThoughtLevels, id: \.id) { level in
+                            Button {
+                                model.selectThoughtLevel(level.id)
+                            } label: {
+                                HStack {
+                                    Text(AgentProtocolBridge.rawThoughtLevelDisplayName(id: level.id, name: level.name))
+                                    if level.id == model.sessionControls.currentThoughtLevelId {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(effortLabel)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(thoughtButtonHovered ? .primary : .secondary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                                .foregroundStyle(.secondary.opacity(0.75))
+                        }
+                        .padding(.horizontal, horizontalPad)
+                        .frame(height: 24)
+                        .background(thoughtButtonHovered ? hoverFill : .clear, in: Capsule())
+                        .contentShape(.capsule)
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .onHover { thoughtButtonHovered = $0 }
+                    .disabled(model.switchingThoughtLevel)
+                    .help(L10n.string("Thought Level"))
+                    .accessibilityLabel(L10n.string("Thought Level"))
+                }
             }
+            .frame(height: 24)
         }
-        .frame(height: 24)
     }
 
     private var attachContextMenu: some View {
@@ -1173,6 +1248,8 @@ private struct AgentContextChipView: View {
 
 // MARK: - Timeline Item Views
 
+/// Apple 邮件全细线无卡片用户消息：透明底 + 上下两条 0.5 pt（增强对比度 1.0 pt）细分隔线，
+/// 与消息流外层 12 pt 水平内边距及底部输入区单细线同宽对齐，保留上下文芯片与选中文本能力。
 private struct AgentUserMessageView: View {
     let message: AgentUserMessage
     let dark: Bool
@@ -1181,6 +1258,8 @@ private struct AgentUserMessageView: View {
     let bodyFont: String?
 
     var body: some View {
+        let hairlineWidth = ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast)
+        let hairlineColor = ChromePalette.agentHairline(dark: dark, increasedContrast: increasedContrast)
         VStack(alignment: .leading, spacing: 6) {
             if !message.contextBadges.isEmpty {
                 AgentChipFlowLayout(horizontalSpacing: 5, verticalSpacing: 4) {
@@ -1208,30 +1287,26 @@ private struct AgentUserMessageView: View {
 
             Text(message.text)
                 .font(Font(AppFonts.bodyFont(family: bodyFont, size: fontSize)))
+                .fontWeight(.medium)
                 .foregroundStyle(.primary)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 1)
         .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(ChromePalette.agentUserBubbleFill(dark: dark, increasedContrast: increasedContrast))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(
-                    ChromePalette.agentUserBubbleBorder(dark: dark, increasedContrast: increasedContrast),
-                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: increasedContrast)
-                )
-        )
-        .shadow(
-            color: ChromePalette.agentUserBubbleShadow(dark: dark),
-            radius: 2.5,
-            x: 0,
-            y: 1
-        )
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(hairlineColor)
+                .frame(height: hairlineWidth)
+                .allowsHitTesting(false)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(hairlineColor)
+                .frame(height: hairlineWidth)
+                .allowsHitTesting(false)
+        }
     }
 }
 
@@ -1262,7 +1337,7 @@ private struct AgentAssistantSegmentView: View {
                 if !segment.meta.isEmpty {
                     Text(segment.meta)
                         .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -1278,7 +1353,7 @@ private struct AgentAssistantSegmentView: View {
                 } label: {
                     Image(systemName: inserted ? "checkmark" : "text.insert")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(canInsert ? .tertiary : .quaternary)
+                        .foregroundStyle(canInsert ? .secondary : .quaternary)
                         .frame(width: 22, height: 22)
                         .contentShape(.rect)
                 }
@@ -1299,7 +1374,7 @@ private struct AgentAssistantSegmentView: View {
                 } label: {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(segment.text.isEmpty ? .quaternary : .secondary)
                         .frame(width: 22, height: 22)
                         .contentShape(.rect)
                 }

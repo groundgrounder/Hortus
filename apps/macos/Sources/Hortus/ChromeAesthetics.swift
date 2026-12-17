@@ -312,30 +312,14 @@ enum ChromePalette {
         return NSColor(srgbRed: 0.059, green: 0.090, blue: 0.165, alpha: increasedContrast ? 0.10 : 0.05)
     }
 
-    // MARK: - M27b macOS 27 原生 Agent 面板悬浮玻璃与轻抬升令牌
+    // MARK: - M30 Agent 面板全细线无卡片令牌（对齐 Apple 邮件编辑区语言）
 
-    /// 用户消息轻抬升气泡填充（浅色与 M22 激活胶囊同源微亮，深色半透柔光）。
-    nonisolated static func agentUserBubbleFill(dark: Bool, increasedContrast: Bool) -> Color {
+    /// Agent 已发送用户消息上下双细线与底部贴底输入区顶部分隔细线（左右各内缩 12 pt 同宽对齐）。
+    nonisolated static func agentHairline(dark: Bool, increasedContrast: Bool) -> Color {
         if dark {
-            return Color.white.opacity(increasedContrast ? 0.15 : 0.085)
+            return Color.white.opacity(increasedContrast ? 0.32 : 0.10)
         }
-        return Color.white.opacity(increasedContrast ? 0.96 : 0.78)
-    }
-
-    /// 用户消息轻抬升气泡细腻描边。
-    nonisolated static func agentUserBubbleBorder(dark: Bool, increasedContrast: Bool) -> Color {
-        if dark {
-            return Color.white.opacity(increasedContrast ? 0.34 : 0.10)
-        }
-        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.28 : 0.075)
-    }
-
-    /// 用户消息轻抬升气泡柔和投影色。
-    nonisolated static func agentUserBubbleShadow(dark: Bool) -> Color {
-        if dark {
-            return Color.black.opacity(0.22)
-        }
-        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(0.05)
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.30 : 0.10)
     }
 
     /// 状态胶囊填充。
@@ -346,20 +330,12 @@ enum ChromePalette {
         return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.12 : 0.055)
     }
 
-    /// 悬浮输入卡底栏无框控件（模型/思考/附件/权限）的克制悬停胶囊底色。
+    /// 底部无框输入区控件（模型/思考/附件/权限）的克制悬停胶囊底色。
     nonisolated static func agentControlHoverFill(dark: Bool, increasedContrast: Bool) -> Color {
         if dark {
             return Color.white.opacity(increasedContrast ? 0.16 : 0.09)
         }
         return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.12 : 0.06)
-    }
-
-    /// 增强对比度下悬浮输入卡降级实心底色（标准态走原生 `.glassEffect(.regular, in: ...)`）。
-    nonisolated static func agentComposerFallbackFill(dark: Bool) -> Color {
-        if dark {
-            return Color(red: 0.165, green: 0.175, blue: 0.200).opacity(0.96)
-        }
-        return Color.white.opacity(0.96)
     }
 }
 
