@@ -278,6 +278,8 @@ pub fn write_session_entries_to_core(
     core: &Arc<hortus_ffi::WorkspaceCore>,
     entries: &[WindowSessionEntry],
 ) {
+    // 磁盘 session.toml 语法损坏时 core.session_json() 返回 Err：此处直接跳过，
+    // 绝不调用 save_window_session 覆写用户损坏原件。
     let Ok(existing_json) = core.session_json() else {
         return;
     };
@@ -442,5 +444,37 @@ mod tests {
         bump_next_window_id_with(&counter, "custom-id");
         assert_eq!(counter.fetch_add(1, Ordering::Relaxed), 5);
         assert_eq!(counter.fetch_add(1, Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn corrupt_session_toml_degrades_empty_and_never_overwrites_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let session_path = cache.join("session.toml");
+        let corrupt = b"last_vault = \"/tmp/vault\"\nwindows = [unclosed_toml\n";
+        std::fs::write(&session_path, corrupt).unwrap();
+
+        let core = hortus_ffi::WorkspaceCore::in_directories(
+            cfg.to_string_lossy().into_owned(),
+            cache.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+
+        assert!(super::parse_restorable_entries(&core).is_empty());
+        super::write_session_entries_to_core(
+            &core,
+            &[crate::services::WindowSessionEntry {
+                id: "win-1".into(),
+                path: tmp.path().to_string_lossy().into_owned(),
+                tabs: vec!["a.md".into()],
+                selected: Some("a.md".into()),
+                views: std::collections::HashMap::new(),
+                is_automation: false,
+            }],
+        );
+        assert_eq!(std::fs::read(&session_path).unwrap(), corrupt);
     }
 }

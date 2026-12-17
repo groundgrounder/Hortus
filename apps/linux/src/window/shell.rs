@@ -407,14 +407,14 @@ impl HortusWindow {
         breakpoint.add_setter(&right_split, "collapsed", Some(&true.to_value()));
         window.add_breakpoint(breakpoint);
 
-        if let Some((left_toggle, right_toggle)) = folder_toggles {
+        if let Some((left_toggle, right_toggle)) = &folder_toggles {
             left_split
-                .bind_property("show-sidebar", &left_toggle, "active")
+                .bind_property("show-sidebar", left_toggle, "active")
                 .bidirectional()
                 .sync_create()
                 .build();
             right_split
-                .bind_property("show-sidebar", &right_toggle, "active")
+                .bind_property("show-sidebar", right_toggle, "active")
                 .bidirectional()
                 .sync_create()
                 .build();
@@ -509,6 +509,17 @@ impl HortusWindow {
         }
 
         inner.bind_signals();
+        if let Some((left_toggle, right_toggle)) = folder_toggles {
+            for toggle in [left_toggle, right_toggle] {
+                let weak = Rc::downgrade(&inner);
+                toggle.connect_clicked(move |_| {
+                    if let Some(win) = weak.upgrade() {
+                        win.mark_user_layout_changed();
+                        win.schedule_layout_save();
+                    }
+                });
+            }
+        }
         inner.install_sidebar_resize_handlers();
         inner.install_width_probe(&resize_probe);
         inner.apply_sidebar_widths(DEFAULT_SIDEBAR_WIDTH, DEFAULT_SIDEBAR_WIDTH);
@@ -608,21 +619,28 @@ impl WindowInner {
         self.center_paned.connect_position_notify(move |paned| {
             let Some(win) = weak.upgrade() else { return };
             let total_h = paned.height();
-            let changed = {
+            let (changed, user_drag) = {
                 let mut st = win.state.borrow_mut();
+                let prev_h = st.last_center_paned_height;
+                if total_h > 200 {
+                    st.last_center_paned_height = total_h;
+                }
                 if !st.bottom_revealed || st.suppressing_bottom_pos || total_h <= 200 {
-                    false
+                    (false, false)
                 } else {
                     let new_bh = f64::from(total_h - paned.position()).clamp(120.0, 520.0);
                     if (new_bh - st.bottom_height).abs() >= 2.0 {
                         st.bottom_height = new_bh;
-                        true
+                        (true, prev_h > 0 && prev_h == total_h)
                     } else {
-                        false
+                        (false, false)
                     }
                 }
             };
             if changed {
+                if user_drag {
+                    win.mark_user_layout_changed();
+                }
                 win.schedule_layout_save();
             }
         });

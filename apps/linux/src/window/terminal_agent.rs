@@ -89,6 +89,7 @@ impl WindowInner {
             }),
             on_layout_changed: Rc::new(move || {
                 if let Some(win) = weak_layout.upgrade() {
+                    win.mark_user_layout_changed();
                     win.schedule_layout_save();
                 }
             }),

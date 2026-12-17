@@ -132,6 +132,11 @@ pub struct WindowState {
     pub pending_bottom_position: bool,
     pub suppressing_bottom_pos: bool,
     pub suppressing_layout_save: bool,
+    pub layout_loaded: bool,
+    pub layout_load_degraded: bool,
+    pub degraded_baseline_left_width: f64,
+    pub degraded_baseline_right_width: f64,
+    pub last_center_paned_height: i32,
     pub layout_save_source: Option<glib::SourceId>,
     #[cfg(feature = "automation")]
     pub automation_triggered: bool,
@@ -260,6 +265,11 @@ impl WindowState {
             pending_bottom_position: false,
             suppressing_bottom_pos: false,
             suppressing_layout_save: false,
+            layout_loaded: false,
+            layout_load_degraded: false,
+            degraded_baseline_left_width: default_w,
+            degraded_baseline_right_width: default_w,
+            last_center_paned_height: 0,
             layout_save_source: None,
             #[cfg(feature = "automation")]
             automation_triggered: false,

@@ -50,6 +50,7 @@ impl WindowInner {
         let toggle_left = gio::SimpleAction::new("toggle-left-sidebar", None);
         toggle_left.connect_activate(move |_, _| {
             if let Some(win) = weak.upgrade() {
+                win.mark_user_layout_changed();
                 let next = !win.left_split.shows_sidebar();
                 win.left_split.set_show_sidebar(next);
             }
@@ -69,6 +70,7 @@ impl WindowInner {
                         return;
                     }
                 }
+                win.mark_user_layout_changed();
                 let next = !win.right_split.shows_sidebar();
                 win.right_split.set_show_sidebar(next);
             }
@@ -548,6 +550,7 @@ impl WindowInner {
     }
 
     pub fn set_region_revealed(self: &Rc<Self>, region: PanelRegion, revealed: bool) {
+        self.mark_user_layout_changed();
         match region {
             PanelRegion::Left => self.left_split.set_show_sidebar(revealed),
             PanelRegion::Right => self.right_split.set_show_sidebar(revealed),
@@ -556,6 +559,7 @@ impl WindowInner {
     }
 
     pub fn set_bottom_panel_revealed(self: &Rc<Self>, revealed: bool) {
+        self.mark_user_layout_changed();
         let bottom_height = {
             let mut st = self.state.borrow_mut();
             st.bottom_revealed = revealed;
@@ -582,11 +586,16 @@ impl WindowInner {
     fn apply_bottom_paned_position(self: &Rc<Self>, bottom_height: f64) {
         let total_h = self.center_paned.height();
         if total_h > 200 {
-            self.state.borrow_mut().suppressing_bottom_pos = true;
+            {
+                let mut st = self.state.borrow_mut();
+                st.suppressing_bottom_pos = true;
+                st.last_center_paned_height = total_h;
+            }
             let pos = (total_h - bottom_height.round() as i32).max(120);
             self.center_paned.set_position(pos);
-            self.state.borrow_mut().suppressing_bottom_pos = false;
-            self.state.borrow_mut().pending_bottom_position = false;
+            let mut st = self.state.borrow_mut();
+            st.suppressing_bottom_pos = false;
+            st.pending_bottom_position = false;
             return;
         }
         self.state.borrow_mut().pending_bottom_position = true;
@@ -607,6 +616,24 @@ impl WindowInner {
         });
     }
 
+    fn enter_layout_load_degraded(&self) {
+        let mut st = self.state.borrow_mut();
+        st.layout_loaded = true;
+        st.layout_load_degraded = true;
+        st.degraded_baseline_left_width = st.desired_left_width;
+        st.degraded_baseline_right_width = st.desired_right_width;
+        if let Some(old) = st.layout_save_source.take() {
+            old.remove();
+        }
+    }
+
+    pub fn mark_user_layout_changed(&self) {
+        let mut st = self.state.borrow_mut();
+        if !st.suppressing_layout_save {
+            st.layout_load_degraded = false;
+        }
+    }
+
     pub fn load_saved_layout(self: &Rc<Self>) {
         if self.is_standalone() {
             return;
@@ -618,13 +645,32 @@ impl WindowInner {
             .as_ref()
             .map(|s| Arc::clone(&s.core));
         let Some(core) = core else { return };
-        let Ok(Some(json)) = core.layout_json() else {
-            return;
+        let json = match core.layout_json() {
+            Ok(Some(json)) => json,
+            Ok(None) => {
+                let mut st = self.state.borrow_mut();
+                st.layout_loaded = true;
+                st.layout_load_degraded = false;
+                return;
+            }
+            Err(_) => {
+                self.enter_layout_load_degraded();
+                return;
+            }
         };
         let Ok(layout) = serde_json::from_str::<hortus_config::LayoutState>(&json) else {
+            self.enter_layout_load_degraded();
             return;
         };
-        self.state.borrow_mut().suppressing_layout_save = true;
+        {
+            let mut st = self.state.borrow_mut();
+            st.layout_loaded = true;
+            st.layout_load_degraded = false;
+            st.suppressing_layout_save = true;
+            if let Some(old) = st.layout_save_source.take() {
+                old.remove();
+            }
+        }
         let applied = self.tool_dock.apply_layout_state(&layout);
         let left_show = applied
             .left_visible
@@ -648,8 +694,18 @@ impl WindowInner {
         }
         {
             let mut st = self.state.borrow_mut();
-            if st.disposing || st.suppressing_layout_save {
+            if st.disposing || st.suppressing_layout_save || !st.layout_loaded {
                 return;
+            }
+            if st.layout_load_degraded {
+                let width_changed = (st.desired_left_width - st.degraded_baseline_left_width).abs()
+                    > 0.01
+                    || (st.desired_right_width - st.degraded_baseline_right_width).abs() > 0.01;
+                if width_changed {
+                    st.layout_load_degraded = false;
+                } else {
+                    return;
+                }
             }
             if let Some(old) = st.layout_save_source.take() {
                 old.remove();
@@ -669,7 +725,7 @@ impl WindowInner {
         if self.is_standalone() {
             return;
         }
-        let (core, left_w, right_w, bottom_height, bottom_visible, suppressing) = {
+        let (core, left_w, right_w, bottom_height, bottom_visible, blocked) = {
             let st = self.state.borrow();
             (
                 st.services.as_ref().map(|s| Arc::clone(&s.core)),
@@ -677,10 +733,13 @@ impl WindowInner {
                 st.desired_right_width,
                 st.bottom_height,
                 st.bottom_revealed,
-                st.disposing || st.suppressing_layout_save,
+                st.disposing
+                    || st.suppressing_layout_save
+                    || !st.layout_loaded
+                    || st.layout_load_degraded,
             )
         };
-        if suppressing {
+        if blocked {
             return;
         }
         let Some(core) = core else { return };
