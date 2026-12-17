@@ -1672,43 +1672,138 @@ enum AgentInspection {
         func measureShot(_ name: String, window: NSWindow) -> [String: Any] {
             let toolbar = window.toolbar
             let visible = toolbar?.visibleItems ?? []
-            func itemFrame(_ id: String) -> CGRect? {
+            func findProbe(_ probeID: String, in root: NSView) -> NSView? {
+                if root.identifier?.rawValue == probeID { return root }
+                for child in root.subviews {
+                    if let hit = findProbe(probeID, in: child) { return hit }
+                }
+                return nil
+            }
+            func itemContainerFrame(_ id: String) -> CGRect? {
                 guard let view = visible.first(where: { $0.itemIdentifier.rawValue == id })?.view else { return nil }
                 return frameInWindow(ToolbarGeometry.toolbarItemContainer(for: view), window: window)
+            }
+            func itemControlFrame(_ id: String, probeID: String? = nil) -> CGRect? {
+                guard let view = visible.first(where: { $0.itemIdentifier.rawValue == id })?.view else { return nil }
+                if let probeID, let probe = findProbe(probeID, in: view) {
+                    return frameInWindow(probe, window: window)
+                }
+                return frameInWindow(view, window: window)
+            }
+            func rectDict(_ rect: CGRect) -> [String: Any] {
+                [
+                    "min_x": (rect.minX * 100).rounded() / 100,
+                    "max_x": (rect.maxX * 100).rounded() / 100,
+                    "min_y": (rect.minY * 100).rounded() / 100,
+                    "max_y": (rect.maxY * 100).rounded() / 100,
+                    "width": (rect.width * 100).rounded() / 100,
+                    "height": (rect.height * 100).rounded() / 100,
+                    "mid_y": (rect.midY * 100).rounded() / 100,
+                ]
             }
             let winW = window.frame.width
             let leftW = layout.size[.left] ?? 0
             let rightW = layout.size[.right] ?? 0
-            let leftTools = itemFrame("left-tools")
-            let sourceMode = itemFrame("source-mode")
-            let tabs = itemFrame("editor-tabs")
-            let readEdit = itemFrame("read-edit-toggle")
-            let rightTools = itemFrame("right-tools")
-            let rightPanel = itemFrame("right-panel")
+            let leftGroupID = layout.availableGroups(in: .left).first?.id.uuidString
+            let rightGroupID = layout.availableGroups(in: .right).first?.id.uuidString
+            let leftToolsContainer = itemContainerFrame("left-tools")
+            let rightToolsContainer = itemContainerFrame("right-tools")
+            let leftPanel = itemControlFrame("left-panel", probeID: "toolbar-left-panel")
+            let leftToolsCapsule = itemControlFrame("left-tools", probeID: "toolbar-left-tools-capsule")
+            let leftAdd: CGRect? = leftGroupID.flatMap { gid in
+                visible.first(where: { $0.itemIdentifier.rawValue == "left-tools" })?.view
+                    .flatMap { findProbe("group-add-\(gid)", in: $0) }
+                    .map { frameInWindow($0, window: window) }
+            }
+            let sourceMode = itemControlFrame("source-mode", probeID: "toolbar-source-mode")
+            let tabsCapsule = itemControlFrame("editor-tabs", probeID: "editor-tabs-capsule")
+            let readEdit = itemControlFrame("read-edit-toggle", probeID: "toolbar-read-edit-toggle")
+            let rightAdd: CGRect? = rightGroupID.flatMap { gid in
+                visible.first(where: { $0.itemIdentifier.rawValue == "right-tools" })?.view
+                    .flatMap { findProbe("group-add-\(gid)", in: $0) }
+                    .map { frameInWindow($0, window: window) }
+            }
+            let rightToolsCapsule = itemControlFrame("right-tools", probeID: "toolbar-right-tools-capsule")
+            let rightPanel = itemControlFrame("right-panel", probeID: "toolbar-right-panel")
+
+            // 仅将真正独立的 36×36 `+` 按钮记作 left-add / right-add（溢出态 group-add 探针为胶囊内 28×28 省略号）。
+            let leftAddStandalone = leftAdd.flatMap { $0.height >= 33 ? $0 : nil }
+            let rightAddStandalone = rightAdd.flatMap { $0.height >= 33 ? $0 : nil }
+
+            var controls: [String: [String: Any]] = [:]
+            var circleRects: [(String, CGRect)] = []
+            var capsuleRects: [(String, CGRect)] = []
+            for (key, rect) in [
+                ("left-panel", leftPanel),
+                ("left-add", leftAddStandalone),
+                ("source-mode", sourceMode),
+                ("read-edit-toggle", readEdit),
+                ("right-add", rightAddStandalone),
+                ("right-panel", rightPanel),
+            ] {
+                if let rect {
+                    controls[key] = rectDict(rect)
+                    circleRects.append((key, rect))
+                }
+            }
+            for (key, rect) in [
+                ("left-tools", leftToolsCapsule),
+                ("editor-tabs", tabsCapsule),
+                ("right-tools", rightToolsCapsule),
+            ] {
+                if let rect {
+                    controls[key] = rectDict(rect)
+                    capsuleRects.append((key, rect))
+                }
+            }
+            let allRects = circleRects.map(\.1) + capsuleRects.map(\.1)
+            let midYs = allRects.map(\.midY)
+            let maxMidYDeviation = (midYs.max() ?? 0) - (midYs.min() ?? 0)
+            let circlesUniform36 = !circleRects.isEmpty && circleRects.allSatisfy { _, rect in
+                abs(rect.width - 36) <= 1.0
+                    && abs(rect.height - 36) <= 1.0
+                    && abs(rect.width - rect.height) <= 1.0
+            }
+            let capsulesUniform36 = !capsuleRects.isEmpty && capsuleRects.allSatisfy { _, rect in
+                abs(rect.height - 36) <= 1.0
+            }
+
             let rightSeamX = winW - rightW
             let focusInToolbar = (window.firstResponder as? NSView).map { view in
                 toolbar?.items.contains { item in item.view.map { view.isDescendant(of: $0) } ?? false } ?? false
             } ?? false
+            var labels: [String: String] = [:]
+            for item in visible {
+                labels[item.itemIdentifier.rawValue] = item.label
+            }
             return [
                 "shot": name,
                 "window_width": winW,
                 "left_width": leftW,
                 "right_width": rightW,
-                "left_seam_margin": leftTools.map { leftW - $0.maxX } ?? 999,
+                "left_seam_margin": leftToolsContainer.map { leftW - $0.maxX } ?? 999,
                 "source_mode_min_x": sourceMode?.minX ?? -1,
                 "source_mode_max_x": sourceMode?.maxX ?? -1,
-                "tabs_min_x": tabs?.minX ?? -1,
-                "tabs_max_x": tabs?.maxX ?? -1,
+                "tabs_min_x": tabsCapsule?.minX ?? -1,
+                "tabs_max_x": tabsCapsule?.maxX ?? -1,
                 "read_edit_min_x": readEdit?.minX ?? -1,
                 "read_edit_max_x": readEdit?.maxX ?? -1,
-                "right_tools_min_x": rightTools?.minX ?? -1,
-                "right_tools_max_x": rightTools?.maxX ?? -1,
+                "right_tools_min_x": rightToolsContainer?.minX ?? -1,
+                "right_tools_max_x": rightToolsContainer?.maxX ?? -1,
                 "right_panel_min_x": rightPanel?.minX ?? -1,
-                "right_seam_margin": rightTools.map { $0.minX - rightSeamX } ?? 999,
+                "right_seam_margin": rightToolsContainer.map { $0.minX - rightSeamX } ?? 999,
                 "source_mode_past_left_seam": sourceMode.map { $0.minX >= leftW - 1 } ?? true,
                 "read_edit_before_right_seam": readEdit.map { $0.maxX <= rightSeamX + 1 } ?? true,
                 "first_responder_in_toolbar": focusInToolbar,
                 "show_format_toolbar": application.showFormatToolbar,
+                "toolbar_display_mode": toolbar?.displayMode == .iconAndLabel ? "icon_and_label" : "icon_only",
+                "toolbar_item_labels": labels,
+                "topbar_controls": controls,
+                "circle_button_count": circleRects.count,
+                "capsule_count": capsuleRects.count,
+                "circles_uniform_36": circlesUniform36,
+                "capsules_uniform_36": capsulesUniform36,
+                "max_mid_y_deviation": (maxMidYDeviation * 100).rounded() / 100,
                 "tab_count": workspace.tabs.count,
                 "doc_reading": workspace.current?.document?.reading ?? false,
                 "doc_source_mode": workspace.current?.document?.sourceMode ?? false,
@@ -1739,26 +1834,20 @@ enum AgentInspection {
             measurements.append(measureShot(filename, window: window))
         }
 
-        // 1. 01-light-wide-tabs-hairline-agent.png（浅色常规宽栏 + 多标签玻璃轨道 + 左右镜像 + 全细线 Agent）
+        // 1. 01-light-uniform-topbar.png（浅色宽栏：直观核对 6 圆钮 + 3 胶囊完全等高 36 pt 正圆对称）
         NSApp.appearance = NSAppearance(named: .aqua)
+        application.applyShowToolbarLabels(false)
         layout.visible[.left] = true
         layout.visible[.right] = true
-        layout.size[.left] = 275
+        layout.size[.left] = 290
         layout.size[.right] = 315
         try await clearFocusAndSettle(mainWindow, ms: 650)
         expandAllFileTreeFolders()
         scrollColumns(noteDelta: 0, treeDelta: 0, agentDelta: 0)
         try await clearFocusAndSettle(mainWindow, ms: 400)
-        try await capture("01-light-wide-tabs-hairline-agent.png")
+        try await capture("01-light-uniform-topbar.png")
 
-        // 2. 02-dark-wide-soft-edge-agent.png（深色常规宽栏 + 顶栏柔边滚入 + 全细线 Agent）
-        NSApp.appearance = NSAppearance(named: .darkAqua)
-        try await clearFocusAndSettle(mainWindow, ms: 400)
-        scrollColumns(noteDelta: 136, treeDelta: 64, agentDelta: 56)
-        try await clearFocusAndSettle(mainWindow, ms: 550)
-        try await capture("02-dark-wide-soft-edge-agent.png")
-
-        // 3. 03-narrow-mirror-merged-6tabs.png（窄栏 <=260 pt 右栏镜像 [···|Tools] + 合并模型/思考菜单 + 6 枚自动变窄标签）
+        // 2. 02-narrow-uniform-topbar.png（窄栏镜像 + 6 枚自动变窄标签 + 竖缝安全余量）
         let extraNotes = [
             "Learning/Learning map.md",
             "Learning/Study loop.md",
@@ -1782,9 +1871,9 @@ enum AgentInspection {
         try await clearFocusAndSettle(mainWindow, ms: 600)
         scrollColumns(noteDelta: 0, treeDelta: 0, agentDelta: 0)
         try await clearFocusAndSettle(mainWindow, ms: 400)
-        try await capture("03-narrow-mirror-merged-6tabs.png")
+        try await capture("02-narrow-uniform-topbar.png")
 
-        // 收回多余标签回到 3 标签，并切回浅色常规宽栏准备后续对比截图
+        // 收回多余标签回到 3 标签，恢复宽栏准备第 3、4 张对比截图
         for note in extraNotes {
             workspace.closeTab(note)
         }
@@ -1794,11 +1883,11 @@ enum AgentInspection {
         workspace.selected = "Markdown field guide.md"
         workspace.showAgentPanel(selectingProfileID: "demo-codex")
         NSApp.appearance = NSAppearance(named: .aqua)
-        layout.size[.left] = 260
-        layout.size[.right] = 295
+        layout.size[.left] = 290
+        layout.size[.right] = 315
         try await clearFocusAndSettle(mainWindow, ms: 450)
 
-        // 4. 04-reading-readonly-source.png（阅读态只读源码模式 + 无格式栏 + 右侧读写钮保持编辑图标）
+        // 3. 03-reading-readonly-source-active.png（阅读态只读源码：[</>] 强调态清晰且与 [✏️] 同径 36 × 36，无格式栏）
         if let doc = workspace.current?.document {
             doc.reading = true
             doc.sourceMode = false
@@ -1810,53 +1899,18 @@ enum AgentInspection {
             return doc.reading && doc.sourceMode && !tv.isEditable && tv.sourceMode
         }
         try await clearFocusAndSettle(mainWindow, ms: 550)
-        try await capture("04-reading-readonly-source.png")
+        try await capture("03-reading-readonly-source-active.png")
 
-        // 5a & 5b. 编辑态格式栏显示与 ⌥⌘B 隐藏对比
-        await workspace.toggleCurrentView() // 进入编辑态（保留 sourceMode == true）
-        await workspace.toggleCurrentSourceMode() // 切回实时预览编辑态
-        try await wait(seconds: 8, until: "编辑态实时预览挂载完成") {
-            guard let doc = workspace.current?.document,
-                  let tv = doc.mountedTextView else { return false }
-            return !doc.reading && !doc.sourceMode && tv.isEditable
+        // 4. 04-topbar-with-labels.png（开启「显示工具栏文字标签」验证全部按钮下方文字完整无重叠）
+        await workspace.toggleCurrentSourceMode()
+        try await wait(seconds: 8, until: "切回阅读渲染态") {
+            guard let doc = workspace.current?.document else { return false }
+            return doc.reading && !doc.sourceMode
         }
-        application.applyShowFormatToolbar(true)
-        try await clearFocusAndSettle(mainWindow, ms: 550)
-        try await capture("05a-editing-with-format-bar.png")
-
-        application.applyShowFormatToolbar(false)
-        try await clearFocusAndSettle(mainWindow, ms: 550)
-        try await capture("05b-editing-format-bar-hidden.png")
-        application.applyShowFormatToolbar(true)
-
-        // 6. 06-standalone-window-outline.png（轻量独立窗口：[</>] 居标题左 + [✏️/📖] 居右 + 大纲抽屉）
-        let standaloneDir = URL(fileURLWithPath: "/tmp/hortus-m30-demo/standalone", isDirectory: true)
-        try? FileManager.default.removeItem(at: standaloneDir)
-        defer { try? FileManager.default.removeItem(at: standaloneDir) }
-        try FileManager.default.createDirectory(at: standaloneDir, withIntermediateDirectories: true)
-        let standaloneFile = standaloneDir.appendingPathComponent("Markdown field guide.md")
-        if let root = workspace.root {
-            let sourceFile = URL(fileURLWithPath: root).appendingPathComponent("Markdown field guide.md")
-            try FileManager.default.copyItem(at: sourceFile, to: standaloneFile)
-        }
-        _ = await application.openExternalURLs([standaloneFile], presentAlerts: false)
-        try await wait(seconds: 10, until: "轻量独立窗口挂载完成") {
-            guard let controller = application.standaloneRecords.first,
-                  let window = controller.window else { return false }
-            return window.isVisible && controller.document.mountedTextView != nil
-        }
-        if let controller = application.standaloneRecords.first,
-           let standaloneWindow = controller.window {
-            controller.document.reading = true
-            controller.document.sourceMode = false
-            controller.outlineVisible = true
-            controller.outlineWidth = 240
-            standaloneWindow.setContentSize(NSSize(width: 960, height: 680))
-            standaloneWindow.center()
-            try await clearFocusAndSettle(standaloneWindow, ms: 650)
-            try await capture("06-standalone-window-outline.png", window: standaloneWindow)
-            await application.closeStandaloneAfterPromotion(controller)
-        }
+        application.applyShowToolbarLabels(true)
+        try await clearFocusAndSettle(mainWindow, ms: 600)
+        try await capture("04-topbar-with-labels.png")
+        application.applyShowToolbarLabels(false)
 
         return [
             "mode": "m30-demo-snapshots",

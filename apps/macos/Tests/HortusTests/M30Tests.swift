@@ -621,4 +621,536 @@ struct M30Tests {
         #expect(controller.outlineWidth == 288)
         await app.closeStandaloneAfterPromotion(controller)
     }
+
+    // MARK: - M30 v2 R1: 阅读态只读源码双击原位切入编辑态（主窗 + 单文件窗对称）
+
+    @Test func r1ReadOnlySourceDoubleClickEntersEditingInFolderAndStandaloneWindows() async throws {
+        _ = NSApplication.shared
+
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hortus-m30-v2-r1-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let configDir = temp.appendingPathComponent("config", isDirectory: true)
+        let cacheDir = temp.appendingPathComponent("cache", isDirectory: true)
+        let vaultDir = temp.appendingPathComponent("vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+
+        let sampleMarkdown = """
+        # Read-Only Source Double Click
+
+        Alpha 🚀 target word on line three.
+
+        - [ ] Task item to guard
+        **Bold** and *italic* lines for scroll stability.
+        """
+        let noteURL = vaultDir.appendingPathComponent("doubleclick.md")
+        try sampleMarkdown.write(to: noteURL, atomically: true, encoding: .utf8)
+
+        let targetOffset = (sampleMarkdown as NSString).range(of: "target").location
+        let emojiRange = (sampleMarkdown as NSString).range(of: "🚀")
+        #expect(targetOffset != NSNotFound && emojiRange.length == 2)
+
+        func makeClickEvent(
+            window: NSWindow,
+            pointInWindow: NSPoint,
+            clickCount: Int,
+            modifiers: NSEvent.ModifierFlags = []
+        ) throws -> NSEvent {
+            try #require(NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: pointInWindow,
+                modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: clickCount,
+                pressure: 1.0
+            ))
+        }
+
+        func windowPointForCharacter(_ offset: Int, in textView: DiagramTextView, window: NSWindow) throws -> NSPoint {
+            let screenRect = textView.firstRect(forCharacterRange: NSRange(location: offset, length: 1), actualRange: nil)
+            if !screenRect.isEmpty {
+                let winRect = window.convertFromScreen(screenRect)
+                return NSPoint(x: winRect.minX + min(2, winRect.width * 0.25), y: winRect.midY)
+            }
+            let localRect = try #require(textView.characterLineRect(at: offset, ensureLayout: true))
+            return textView.convert(NSPoint(x: localRect.minX + 4, y: localRect.midY), to: nil)
+        }
+
+        // 1. 文件夹主窗（EditorView）
+        let core = try WorkspaceCore.inDirectories(config: configDir.path, cache: cacheDir.path)
+        let application = ApplicationWorkspace()
+        application.core = core
+        application.applyShowFormatToolbar(true)
+        let layout = Layout()
+        let workspace = Workspace()
+        workspace.configure(application: application, core: core, layout: layout)
+        let handle = try core.openVault(path: vaultDir.path)
+        let context = VaultContext(handle: handle)
+        await workspace.attach(context, state: nil)
+        workspace.openNote("doubleclick.md")
+        for _ in 0..<200 {
+            if workspace.current?.document != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let doc = try #require(workspace.current?.document)
+        doc.reading = true
+        doc.sourceMode = false
+        await workspace.toggleCurrentSourceMode()
+        #expect(doc.reading == true && doc.sourceMode == true)
+
+        let editorHost = NSHostingController(
+            rootView: EditorView(insets: EdgeInsets())
+                .environment(workspace)
+                .frame(width: 760, height: 520)
+        )
+        let folderWindow = NSWindow(contentViewController: editorHost)
+        folderWindow.isReleasedWhenClosed = false
+        folderWindow.setFrame(NSRect(x: 100, y: 100, width: 760, height: 520), display: true)
+        folderWindow.makeKeyAndOrderFront(nil)
+        defer { folderWindow.close() }
+
+        for _ in 0..<200 {
+            if let tv = doc.mountedTextView, !tv.isEditable, tv.sourceMode, tv.sourceUTF16Length > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let folderTV = try #require(doc.mountedTextView)
+        folderWindow.layoutIfNeeded()
+        _ = folderTV.characterLineRect(at: targetOffset, ensureLayout: true)
+        #expect(!folderTV.isEditable)
+        #expect(folderTV.isSelectable)
+        #expect(folderTV.sourceMode)
+        #expect(folderTV.editingCoordinator?.isReadOnlySource == true)
+        #expect(!FormatToolbarPolicy.isVisible(
+            hasDocument: true,
+            isReading: doc.reading,
+            isMarkdown: doc.isMarkdown,
+            inFocusMode: false,
+            isUserEnabled: application.showFormatToolbar
+        ))
+
+        // 1a. 双击前边界：单击、选字、防改写与 ⌘+双击均保持只读源码不变
+        let targetWinPt = try windowPointForCharacter(targetOffset, in: folderTV, window: folderWindow)
+        folderTV.suppressSuperMouseDownForTesting = true
+        let singleClick = try makeClickEvent(window: folderWindow, pointInWindow: targetWinPt, clickCount: 1)
+        folderTV.mouseDown(with: singleClick)
+        #expect(folderTV.suppressedSuperMouseDownCountForTesting == 1)
+        #expect(doc.reading == true && doc.sourceMode == true && !folderTV.isEditable)
+
+        let cmdDoubleClick = try makeClickEvent(window: folderWindow, pointInWindow: targetWinPt, clickCount: 2, modifiers: .command)
+        folderTV.mouseDown(with: cmdDoubleClick)
+        #expect(doc.reading == true && doc.sourceMode == true && !folderTV.isEditable)
+
+        folderTV.setSelectedRange(NSRange(location: 0, length: 5))
+        #expect(folderTV.selectedRange() == NSRange(location: 0, length: 5))
+        folderTV.insertText("BLOCKED", replacementRange: NSRange(location: 0, length: 0))
+        folderTV.applyFormatAction(.bold)
+        let actions = EditorActions()
+        _ = actions.toggleTask(in: folderTV)
+        _ = actions.indent(in: folderTV, backwards: false)
+        #expect(folderTV.string == sampleMarkdown)
+        #expect(!doc.dirty)
+
+        // 1b. UTF-16 低代理项避让测试（双击 emoji 附近不落入低代理项）
+        var capturedEmojiAnchor: Int?
+        let emojiPoint = try windowPointForCharacter(emojiRange.location, in: folderTV, window: folderWindow)
+        let emojiEvent = try makeClickEvent(window: folderWindow, pointInWindow: emojiPoint, clickCount: 2)
+        // 验证直接通过真实 double-click 切入编辑态后不会停在低代理项
+        let scrollBefore = folderTV.enclosingScrollView?.contentView.bounds.origin.y ?? 0
+        let countBeforeDoubleClick = folderTV.suppressedSuperMouseDownCountForTesting
+        let dblClick = try makeClickEvent(window: folderWindow, pointInWindow: targetWinPt, clickCount: 2)
+        folderTV.mouseDown(with: dblClick)
+        #expect(folderTV.suppressedSuperMouseDownCountForTesting == countBeforeDoubleClick, "只读源码双击必须消费事件而不触发普通选词")
+
+        for _ in 0..<200 {
+            if !doc.reading && folderTV.isEditable { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(doc.reading == false)
+        #expect(doc.sourceMode == true)
+        #expect(folderTV.isEditable == true)
+        #expect(doc.mountedTextView === folderTV, "应原位解锁同一 DiagramTextView 实例")
+        #expect(folderTV.selectedRange().length == 0, "双击切入编辑态后应落单光标而非选中整词")
+        #expect(abs(folderTV.selectedRange().location - targetOffset) <= 2, "光标应精确落于双击偏移附近，实测 \(folderTV.selectedRange().location) vs \(targetOffset)")
+        #expect(doc.sourceAnchorViewportOffset == nil)
+        #expect(doc.pendingEditingEntryTarget == nil)
+        let scrollAfter = folderTV.enclosingScrollView?.contentView.bounds.origin.y ?? 0
+        #expect(abs(scrollAfter - scrollBefore) <= 1.0, "原位切入编辑态滚动位置不得跳动")
+        #expect(FormatToolbarPolicy.isVisible(
+            hasDocument: true,
+            isReading: doc.reading,
+            isMarkdown: doc.isMarkdown,
+            inFocusMode: false,
+            isUserEnabled: application.showFormatToolbar
+        ))
+
+        // 切入后立即可键入编辑
+        let caretBeforeType = folderTV.selectedRange().location
+        folderTV.insertText("Z", replacementRange: NSRange(location: caretBeforeType, length: 0))
+        #expect(folderTV.string.contains("Z"))
+
+        // 1c. 可编辑源码态下双击走原生选词，绝不误切回阅读态
+        let countBeforeEditDbl = folderTV.suppressedSuperMouseDownCountForTesting
+        folderTV.mouseDown(with: dblClick)
+        #expect(folderTV.suppressedSuperMouseDownCountForTesting == countBeforeEditDbl + 1, "可编辑源码态双击必须走原生选词")
+        #expect(doc.reading == false && doc.sourceMode == true && folderTV.isEditable)
+
+        // 回到只读态验证低代理项防护（再切回阅读只读源码双击 emoji）
+        doc.reading = true
+        for _ in 0..<100 {
+            if !folderTV.isEditable { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        folderTV.mouseDown(with: emojiEvent)
+        for _ in 0..<100 {
+            if !doc.reading && folderTV.isEditable { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        capturedEmojiAnchor = folderTV.selectedRange().location
+        if let loc = capturedEmojiAnchor, loc > 0, loc < (folderTV.string as NSString).length {
+            let unit = (folderTV.string as NSString).character(at: loc)
+            #expect(!(unit >= 0xDC00 && unit <= 0xDFFF), "双击光标不得落入 UTF-16 低代理项")
+        }
+
+        await workspace.releaseDocuments()
+        await context.close()
+
+        // 2. 单文件轻量窗（StandaloneWindowView）100% 对称验证
+        let standaloneURL = temp.appendingPathComponent("standalone-doubleclick.md")
+        try sampleMarkdown.write(to: standaloneURL, atomically: true, encoding: .utf8)
+        let standaloneApp = ApplicationWorkspace()
+        standaloneApp.core = core
+        standaloneApp.applyShowFormatToolbar(true)
+        _ = await standaloneApp.openExternalURLs([standaloneURL], presentAlerts: false)
+        let controller = try #require(standaloneApp.standaloneRecords.first)
+        controller.document.reading = true
+        controller.document.sourceMode = false
+        await controller.toggleCurrentSourceMode()
+        #expect(controller.document.reading == true && controller.document.sourceMode == true)
+
+        let standaloneHost = NSHostingController(
+            rootView: StandaloneWindowView(controller: controller)
+                .frame(width: 760, height: 520)
+        )
+        let standaloneWindow = NSWindow(contentViewController: standaloneHost)
+        standaloneWindow.isReleasedWhenClosed = false
+        standaloneWindow.setFrame(NSRect(x: 140, y: 140, width: 760, height: 520), display: true)
+        controller.window = standaloneWindow
+        standaloneWindow.makeKeyAndOrderFront(nil)
+        defer { standaloneWindow.close() }
+
+        for _ in 0..<200 {
+            if let tv = controller.document.mountedTextView, !tv.isEditable, tv.sourceMode, tv.sourceUTF16Length > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let standaloneTV = try #require(controller.document.mountedTextView)
+        standaloneWindow.layoutIfNeeded()
+        _ = standaloneTV.characterLineRect(at: targetOffset, ensureLayout: true)
+        #expect(!standaloneTV.isEditable && standaloneTV.sourceMode)
+
+        let standalonePt = try windowPointForCharacter(targetOffset, in: standaloneTV, window: standaloneWindow)
+        standaloneTV.suppressSuperMouseDownForTesting = true
+        let standaloneScrollBefore = standaloneTV.enclosingScrollView?.contentView.bounds.origin.y ?? 0
+        let standaloneDbl = try makeClickEvent(window: standaloneWindow, pointInWindow: standalonePt, clickCount: 2)
+        standaloneTV.mouseDown(with: standaloneDbl)
+        #expect(standaloneTV.suppressedSuperMouseDownCountForTesting == 0)
+
+        for _ in 0..<200 {
+            if !controller.document.reading && standaloneTV.isEditable { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(controller.document.reading == false)
+        #expect(controller.document.sourceMode == true)
+        #expect(standaloneTV.isEditable == true)
+        #expect(standaloneTV.selectedRange().length == 0)
+        #expect(abs(standaloneTV.selectedRange().location - targetOffset) <= 2)
+        #expect(controller.document.sourceAnchorViewportOffset == nil)
+        #expect(controller.document.pendingEditingEntryTarget == nil)
+        let standaloneScrollAfter = standaloneTV.enclosingScrollView?.contentView.bounds.origin.y ?? 0
+        #expect(abs(standaloneScrollAfter - standaloneScrollBefore) <= 1.0)
+        #expect(FormatToolbarPolicy.isVisible(
+            hasDocument: true,
+            isReading: controller.document.reading,
+            isMarkdown: controller.document.isMarkdown,
+            inFocusMode: false,
+            isUserEnabled: standaloneApp.showFormatToolbar
+        ))
+
+        let standaloneCaret = standaloneTV.selectedRange().location
+        standaloneTV.insertText("Q", replacementRange: NSRange(location: standaloneCaret, length: 0))
+        #expect(standaloneTV.string.contains("Q"))
+
+        // 单文件窗可编辑源码态双击走原生选词不切回阅读态
+        standaloneTV.mouseDown(with: standaloneDbl)
+        #expect(standaloneTV.suppressedSuperMouseDownCountForTesting == 1)
+        #expect(controller.document.reading == false && controller.document.sourceMode == true)
+
+        await standaloneApp.closeStandaloneAfterPromotion(controller)
+    }
+
+    // MARK: - M30 v2 R2: 顶栏全控件 36 pt 等高、全部 6 枚 36×36 正圆按钮、中线对齐与窄栏/文字标签零回归
+
+    @Test func r2TopbarControlsUniform36PtAndMidYAlignedWithLabelModeAndStandaloneParity() async throws {
+        _ = NSApplication.shared
+
+        // 1. 统一 36 pt 光学高度与胶囊内边距令牌校验 + 默认右栏 250 pt（4 工具）走 .full
+        #expect(ChromeMetrics.topbarTabHeight == 36.0)
+        #expect(ChromeMetrics.topbarRailTabHeight == 30.0)
+        #expect(ChromeMetrics.toolbarSwitcherItemWidth == 28.0)
+        #expect(ChromeMetrics.toolbarSwitcherItemHeight == 28.0)
+        #expect(ToolbarToolSwitcherLayout.capsuleHorizontalPadding == 4.0)
+        #expect(ToolbarToolSwitcherLayout.addButtonWidth == 36.0)
+
+        let defaultRight4: [ToolID] = [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)]
+        let right250 = ToolbarToolSwitcherLayout.resolve(
+            availableWidth: ToolbarToolSwitcherLayout.availableWidth(for: .right, sidebarWidth: 250),
+            tools: defaultRight4,
+            selected: .tool(.outline)
+        )
+        #expect(right250.mode == .full, "默认右栏 250 pt（4 工具）必须完整展示 .full")
+        #expect(ToolbarToolSwitcherLayout.defaultRightFixedChromeWidth + right250.requiredWidth <= 250 - 8 + 0.001)
+
+        // 2. 真实挂载主窗 ShellView + 3 篇 Markdown 笔记，测量全部 9 项顶栏控件实际渲染外框
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hortus-m30-v2-r2-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let configDir = temp.appendingPathComponent("config", isDirectory: true)
+        let cacheDir = temp.appendingPathComponent("cache", isDirectory: true)
+        let vaultDir = temp.appendingPathComponent("vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        for name in ["Alpha.md", "Beta.md", "Gamma.md"] {
+            try "# \(name)\n\nSample body.\n".write(to: vaultDir.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+
+        let suiteName = "app.hortus.tests.m30v2.r2.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let core = try WorkspaceCore.inDirectories(config: configDir.path, cache: cacheDir.path)
+        let application = ApplicationWorkspace(userDefaults: defaults)
+        application.core = core
+        application.configure(application.initial)
+        let record = application.initial
+        let layout = record.layout
+        let workspace = record.workspace
+        let handle = try core.openVault(path: vaultDir.path)
+        let context = VaultContext(handle: handle)
+        await workspace.attach(context, state: nil)
+        for name in ["Alpha.md", "Beta.md", "Gamma.md"] {
+            workspace.openNote(name)
+        }
+        for _ in 0..<200 {
+            if workspace.tabs.count == 3 && !workspace.tabs.contains(where: \.loading) && workspace.current?.document != nil {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        workspace.selected = "Beta.md"
+        layout.visible[.left] = true
+        layout.visible[.right] = true
+        layout.size[.left] = 290
+        layout.size[.right] = 315
+
+        let rootView = ShellView()
+            .environment(application)
+            .environment(layout)
+            .environment(workspace)
+            .frame(minWidth: 960, minHeight: 600)
+        let controller = NSHostingController(rootView: rootView)
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        window.setFrame(NSRect(x: 60, y: 60, width: 1340, height: 760), display: true)
+        application.register(window, record: record)
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+
+        func settle(_ ms: Int = 280) async throws {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(ms))
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(80))
+        }
+
+        func frameInWindow(_ view: NSView) -> CGRect {
+            let local = view.convert(view.bounds, to: nil)
+            guard let host = view.window else { return local }
+            if host === window { return local }
+            return window.convertFromScreen(host.convertToScreen(local))
+        }
+
+        func findProbe(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id { return root }
+            for child in root.subviews {
+                if let hit = findProbe(id, in: child) { return hit }
+            }
+            return nil
+        }
+
+        func measureControl(_ itemID: String, probeID: String) throws -> CGRect {
+            let toolbar = try #require(window.toolbar)
+            let visible = toolbar.visibleItems ?? []
+            let itemView = try #require(visible.first(where: { $0.itemIdentifier.rawValue == itemID })?.view)
+            let probe = try #require(findProbe(probeID, in: itemView))
+            return frameInWindow(probe)
+        }
+
+        func measureContainer(_ itemID: String) throws -> CGRect {
+            let toolbar = try #require(window.toolbar)
+            let visible = toolbar.visibleItems ?? []
+            let itemView = try #require(visible.first(where: { $0.itemIdentifier.rawValue == itemID })?.view)
+            return frameInWindow(ToolbarGeometry.toolbarItemContainer(for: itemView))
+        }
+
+        try await settle(350)
+
+        let leftGroupID = try #require(layout.availableGroups(in: .left).first?.id.uuidString)
+        let rightGroupID = try #require(layout.availableGroups(in: .right).first?.id.uuidString)
+
+        let leftPanel = try measureControl("left-panel", probeID: "toolbar-left-panel")
+        let leftTools = try measureControl("left-tools", probeID: "toolbar-left-tools-capsule")
+        let leftAdd = try measureControl("left-tools", probeID: "group-add-\(leftGroupID)")
+        let sourceMode = try measureControl("source-mode", probeID: "toolbar-source-mode")
+        let editorTabs = try measureControl("editor-tabs", probeID: "editor-tabs-capsule")
+        let readEdit = try measureControl("read-edit-toggle", probeID: "toolbar-read-edit-toggle")
+        let rightAdd = try measureControl("right-tools", probeID: "group-add-\(rightGroupID)")
+        let rightTools = try measureControl("right-tools", probeID: "toolbar-right-tools-capsule")
+        let rightPanel = try measureControl("right-panel", probeID: "toolbar-right-panel")
+
+        let circles: [(String, CGRect)] = [
+            ("left-panel", leftPanel),
+            ("left-add", leftAdd),
+            ("source-mode", sourceMode),
+            ("read-edit-toggle", readEdit),
+            ("right-add", rightAdd),
+            ("right-panel", rightPanel),
+        ]
+        for (name, rect) in circles {
+            #expect(abs(rect.width - 36) <= 1.0, "\(name) width 必须为 36 ± 1 pt，实测 \(rect.width)")
+            #expect(abs(rect.height - 36) <= 1.0, "\(name) height 必须为 36 ± 1 pt，实测 \(rect.height)")
+            #expect(abs(rect.width - rect.height) <= 1.0, "\(name) 必须为正圆，实测 \(rect.width)×\(rect.height)")
+        }
+
+        let capsules: [(String, CGRect)] = [
+            ("left-tools", leftTools),
+            ("editor-tabs", editorTabs),
+            ("right-tools", rightTools),
+        ]
+        for (name, rect) in capsules {
+            #expect(abs(rect.height - 36) <= 1.0, "\(name) 胶囊高度必须为 36 ± 1 pt，实测 \(rect.height)")
+        }
+
+        let allMidYs = (circles + capsules).map(\.1.midY)
+        let maxMidY = try #require(allMidYs.max())
+        let minMidY = try #require(allMidYs.min())
+        let midYSpread = maxMidY - minMidY
+        #expect(midYSpread <= 1.0, "同排 9 项顶栏控件垂直中线偏差必须 <= 1 pt，实测 \(midYSpread)")
+
+        let leftToolsContainer = try measureContainer("left-tools")
+        let rightToolsContainer = try measureContainer("right-tools")
+        let leftMargin = (layout.size[.left] ?? 0) - leftToolsContainer.maxX
+        let rightMargin = rightToolsContainer.minX - (window.frame.width - (layout.size[.right] ?? 0))
+        #expect(leftMargin >= 8.0, "宽栏左侧竖缝余量必须 >= 8 pt，实测 \(leftMargin)")
+        #expect(rightMargin >= 8.0, "宽栏右侧竖缝余量必须 >= 8 pt，实测 \(rightMargin)")
+
+        let toolbar = try #require(window.toolbar)
+        let focusInToolbar = (window.firstResponder as? NSView).map { view in
+            toolbar.items.contains { item in item.view.map { view.isDescendant(of: $0) } ?? false }
+        } ?? false
+        #expect(!focusInToolbar, "ToolbarFocusGuard 必须确保无焦点滞留工具栏")
+
+        // 2b. 激活只读源码后 [</>] 直径严格保持 36 × 36
+        await workspace.toggleCurrentSourceMode()
+        try await settle(200)
+        let activeSourceMode = try measureControl("source-mode", probeID: "toolbar-source-mode")
+        #expect(abs(activeSourceMode.width - 36) <= 1.0 && abs(activeSourceMode.height - 36) <= 1.0)
+        await workspace.toggleCurrentSourceMode()
+
+        // 2c. 窄栏（左 215 / 右 225）竖缝余量与 36 pt 等高保持零回归
+        layout.size[.left] = 215
+        layout.size[.right] = 225
+        try await settle(260)
+        let narrowLeftContainer = try measureContainer("left-tools")
+        let narrowRightContainer = try measureContainer("right-tools")
+        #expect(215 - narrowLeftContainer.maxX >= 8.0, "窄左栏 215 pt 竖缝余量必须 >= 8 pt")
+        #expect(narrowRightContainer.minX - (window.frame.width - 225) >= 8.0, "窄右栏 225 pt 竖缝余量必须 >= 8 pt")
+        let narrowLeftCap = try measureControl("left-tools", probeID: "toolbar-left-tools-capsule")
+        let narrowRightCap = try measureControl("right-tools", probeID: "toolbar-right-tools-capsule")
+        #expect(abs(narrowLeftCap.height - 36) <= 1.0 && abs(narrowRightCap.height - 36) <= 1.0)
+
+        // 2d. 开启「显示工具栏文字标签（.iconAndLabel）」：全部文字标签齐全且 6 圆钮保持 36 × 36 pt
+        layout.size[.left] = 290
+        layout.size[.right] = 315
+        application.applyShowToolbarLabels(true)
+        try await settle(280)
+        #expect(toolbar.displayMode == .iconAndLabel)
+        let expectedLabels: [String: String] = [
+            "left-panel": L10n.string("Sidebar"),
+            "left-tools": L10n.string("Tools"),
+            "source-mode": L10n.string("Source"),
+            "read-edit-toggle": L10n.string("Editing"),
+            "right-tools": L10n.string("Tools"),
+            "right-panel": L10n.string("Right"),
+        ]
+        for (itemID, expectedLabel) in expectedLabels {
+            let item = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == itemID })
+            #expect(item.label == expectedLabel, "\(itemID) 文字标签应为 \(expectedLabel)，实测 \(item.label)")
+        }
+        for (itemID, probeID) in [
+            ("left-panel", "toolbar-left-panel"),
+            ("source-mode", "toolbar-source-mode"),
+            ("read-edit-toggle", "toolbar-read-edit-toggle"),
+            ("right-panel", "toolbar-right-panel"),
+        ] {
+            let rect = try measureControl(itemID, probeID: probeID)
+            #expect(abs(rect.width - 36) <= 1.0 && abs(rect.height - 36) <= 1.0, ".iconAndLabel 模式下 \(itemID) 必须保持 36×36 pt")
+        }
+        application.applyShowToolbarLabels(false)
+
+        await workspace.releaseDocuments()
+        await context.close()
+
+        // 3. 单文件轻量窗左右原生胶囊高度同为 36 pt、无高度错位
+        let standaloneURL = temp.appendingPathComponent("standalone-topbar.md")
+        try "# Standalone\n\n## Section\n\nBody.\n".write(to: standaloneURL, atomically: true, encoding: .utf8)
+        let standaloneApp = ApplicationWorkspace()
+        standaloneApp.core = core
+        _ = await standaloneApp.openExternalURLs([standaloneURL], presentAlerts: false)
+        let standaloneController = try #require(standaloneApp.standaloneRecords.first)
+        let standaloneHost = NSHostingController(
+            rootView: StandaloneWindowView(controller: standaloneController)
+                .frame(width: 960, height: 640)
+        )
+        let standaloneWindow = NSWindow(contentViewController: standaloneHost)
+        standaloneWindow.isReleasedWhenClosed = false
+        standaloneWindow.setFrame(NSRect(x: 100, y: 100, width: 960, height: 640), display: true)
+        standaloneController.window = standaloneWindow
+        standaloneWindow.makeKeyAndOrderFront(nil)
+        defer { standaloneWindow.close() }
+        try await Task.sleep(for: .milliseconds(260))
+        standaloneWindow.layoutIfNeeded()
+
+        let standaloneToolbar = try #require(standaloneWindow.toolbar)
+        let standaloneVisible = standaloneToolbar.visibleItems ?? []
+        var standaloneMidYs: [CGFloat] = []
+        for id in ["standalone-open-folder", "standalone-source-mode", "standalone-toggle-view", "standalone-toggle-outline"] {
+            if let view = standaloneVisible.first(where: { $0.itemIdentifier.rawValue == id })?.view {
+                let rect = view.convert(view.bounds, to: nil)
+                #expect(abs(rect.height - 36) <= 1.0, "单文件窗 \(id) 高度应对齐 36 pt，实测 \(rect.height)")
+                standaloneMidYs.append(rect.midY)
+            }
+        }
+        if let maxY = standaloneMidYs.max(), let minY = standaloneMidYs.min() {
+            #expect(maxY - minY <= 1.0, "单文件窗左右顶栏控件垂直中线必须对齐，实测偏差 \(maxY - minY)")
+        }
+        await standaloneApp.closeStandaloneAfterPromotion(standaloneController)
+    }
 }
