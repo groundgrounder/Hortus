@@ -20,8 +20,8 @@ use crate::agent::message_renderer::{
     spawn_render_assistant_markdown,
 };
 use crate::agent::protocol_bridge::{
-    ProcessRuntimeFactory, RuntimeFactory, is_structured_profile, localize_runtime_error,
-    parse_profile_adapter,
+    ProcessRuntimeFactory, RuntimeFactory, is_retryable_runtime_error, is_structured_profile,
+    localize_runtime_error, parse_profile_adapter,
 };
 use crate::agent::session_controller::{
     ActiveSessionClient, ControllerEvent, PanelSessionPhase, SessionStartMode, SessionStartRequest,
@@ -111,6 +111,7 @@ struct AgentPanelState {
     compact_perm_button: bool,
     active_client: Option<ActiveSessionClient>,
     active_local_session_id: Option<String>,
+    active_external_session_id: Option<String>,
     preconnected_handle_live: bool,
     active_turn: Option<TurnId>,
     session_model: Option<ModelId>,
@@ -175,6 +176,7 @@ impl Default for AgentPanelState {
             compact_perm_button: false,
             active_client: None,
             active_local_session_id: None,
+            active_external_session_id: None,
             preconnected_handle_live: false,
             active_turn: None,
             session_model: None,
@@ -225,6 +227,7 @@ struct AgentPanelInner {
     menu_settings_btn: gtk4::Button,
     error_revealer: gtk4::Revealer,
     error_label: gtk4::Label,
+    retry_err_btn: gtk4::Button,
     scroll: gtk4::ScrolledWindow,
     messages_box: gtk4::Box,
     welcome_box: gtk4::Box,
@@ -427,12 +430,18 @@ impl AgentPanel {
         let error_revealer = gtk4::Revealer::new();
         error_revealer.set_reveal_child(false);
         let error_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        error_box.add_css_class("hortus-terminal-status");
+        error_box.add_css_class("hortus-agent-error-banner");
         let error_label = gtk4::Label::new(None);
         error_label.set_xalign(0.0);
         error_label.set_hexpand(true);
         error_label.set_wrap(true);
         error_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        let retry_err_btn = gtk4::Button::builder()
+            .label(tr(Key::AgentRetryConnectionBtn))
+            .valign(gtk4::Align::Center)
+            .visible(false)
+            .build();
+        retry_err_btn.add_css_class("hortus-agent-retry-btn");
         let dismiss_err_btn = gtk4::Button::builder()
             .icon_name("window-close-symbolic")
             .tooltip_text(tr(Key::AgentDismissTooltip))
@@ -440,6 +449,7 @@ impl AgentPanel {
             .build();
         dismiss_err_btn.add_css_class("flat");
         error_box.append(&error_label);
+        error_box.append(&retry_err_btn);
         error_box.append(&dismiss_err_btn);
         error_revealer.set_child(Some(&error_box));
 
@@ -722,6 +732,7 @@ impl AgentPanel {
             menu_settings_btn: menu_settings_btn.clone(),
             error_revealer,
             error_label,
+            retry_err_btn: retry_err_btn.clone(),
             scroll,
             messages_box,
             welcome_box,
@@ -875,6 +886,13 @@ impl AgentPanel {
                 if let Some(cb) = cb {
                     cb();
                 }
+            }
+        });
+
+        let weak_retry = Rc::downgrade(&panel.inner);
+        retry_err_btn.connect_clicked(move |_| {
+            if let Some(inner) = weak_retry.upgrade() {
+                (AgentPanel { inner }).retry_connection();
             }
         });
 
@@ -2298,11 +2316,14 @@ impl AgentPanel {
                 self.sync_phase_ui();
             }
             ControllerEvent::SnapshotBound {
-                local_session_id, ..
+                local_session_id,
+                external_session_id,
+                ..
             } => {
                 {
                     let mut st = self.inner.state.borrow_mut();
                     st.active_local_session_id = Some(local_session_id);
+                    st.active_external_session_id = Some(external_session_id);
                     st.preconnected_handle_live = false;
                     st.pending_first_turn_draft = None;
                 }
@@ -2346,7 +2367,9 @@ impl AgentPanel {
                 }
                 self.sync_phase_ui();
             }
-            ControllerEvent::ConnectFailed { error, .. } => {
+            ControllerEvent::ConnectFailed {
+                error, retryable, ..
+            } => {
                 self.restore_pending_first_turn_draft();
                 {
                     let mut st = self.inner.state.borrow_mut();
@@ -2356,7 +2379,7 @@ impl AgentPanel {
                     st.preconnected_handle_live = false;
                     st.phase = PanelSessionPhase::Failed;
                 }
-                self.show_error_banner(&error);
+                self.show_error_banner_with_retry(&error, retryable);
                 self.sync_phase_ui();
             }
             ControllerEvent::ReplayedHistory { .. } => {}
@@ -2677,7 +2700,10 @@ impl AgentPanel {
                 self.sync_phase_ui();
             }
             AgentEvent::Error(err) => {
-                self.show_error_banner(&localize_runtime_error(&err));
+                self.show_error_banner_with_retry(
+                    &localize_runtime_error(&err),
+                    is_retryable_runtime_error(&err),
+                );
             }
             AgentEvent::Exited(_) => {
                 self.seal_open_thought_segment();
@@ -2917,6 +2943,7 @@ impl AgentPanel {
             st.session_gen = st.session_gen.wrapping_add(1);
             st.active_turn = None;
             st.active_local_session_id = None;
+            st.active_external_session_id = None;
             st.preconnected_handle_live = false;
             st.active_client.take()
         };
@@ -3191,15 +3218,62 @@ impl AgentPanel {
         }
     }
 
+    /// 用户点击「重试连接」后主动发起一次重新连接（绝不自动死循环重试）。
+    pub fn retry_connection(&self) {
+        if self.inner.stack.visible_child_name().as_deref() != Some("chat") {
+            return;
+        }
+        let Some(profile) = self.selected_profile() else {
+            self.show_error_banner(tr(Key::AgentErrNoProfileSelected));
+            return;
+        };
+        let (resume_local_id, resume_ext_id) = {
+            let st = self.inner.state.borrow();
+            (
+                st.active_local_session_id.clone(),
+                st.active_external_session_id.clone(),
+            )
+        };
+        self.clear_error_banner();
+        self.close_active_session_internal();
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.phase = PanelSessionPhase::Idle;
+            st.session_model = None;
+            st.session_controls = SessionControls::default();
+        }
+        self.sync_phase_ui();
+        if let (Some(local_id), Some(ext_id)) = (resume_local_id, resume_ext_id) {
+            self.start_session_actor(
+                profile,
+                SessionStartMode::Resume {
+                    external_session_id: ext_id,
+                    reuse_local_session_id: Some(local_id),
+                    snapshot_valid: true,
+                    title: None,
+                    need_replay_fallback: false,
+                },
+            );
+        } else {
+            self.start_session_actor(profile, SessionStartMode::Preconnect);
+        }
+    }
+
     fn show_error_banner(&self, text: &str) {
+        self.show_error_banner_with_retry(text, false);
+    }
+
+    fn show_error_banner_with_retry(&self, text: &str, show_retry: bool) {
         self.inner.state.borrow_mut().last_error = Some(text.to_string());
         self.inner.error_label.set_text(text);
+        self.inner.retry_err_btn.set_visible(show_retry);
         self.inner.error_revealer.set_reveal_child(true);
     }
 
     fn clear_error_banner(&self) {
         self.inner.state.borrow_mut().last_error = None;
         self.inner.error_label.set_text("");
+        self.inner.retry_err_btn.set_visible(false);
         self.inner.error_revealer.set_reveal_child(false);
     }
 
@@ -3310,6 +3384,16 @@ impl AgentPanel {
     #[cfg(test)]
     pub fn last_error(&self) -> Option<String> {
         self.inner.state.borrow().last_error.clone()
+    }
+
+    #[cfg(test)]
+    pub fn retry_connection_button(&self) -> &gtk4::Button {
+        &self.inner.retry_err_btn
+    }
+
+    #[cfg(test)]
+    pub fn error_banner_visible(&self) -> bool {
+        self.inner.error_revealer.reveals_child()
     }
 
     #[cfg(test)]

@@ -211,10 +211,21 @@ pub fn localize_runtime_error(err: &RuntimeError) -> String {
         ErrorCode::InvalidConfig | ErrorCode::InvalidInput => {
             fmt1(Key::AgentErrInvalidConfig, err.stage)
         }
+        ErrorCode::ProtocolError if err.stage == "codex_network" => {
+            tr(Key::AgentErrCodexNetwork).to_string()
+        }
         ErrorCode::ProtocolError | ErrorCode::InvalidFrame | ErrorCode::QueueFull => {
             fmt1(Key::AgentErrProtocol, err.stage)
         }
     }
+}
+
+/// 判断运行时错误是否适合向用户展示内联「重试连接」按钮。
+pub fn is_retryable_runtime_error(err: &RuntimeError) -> bool {
+    matches!(
+        err.code,
+        ErrorCode::SpawnFailed | ErrorCode::Timeout | ErrorCode::TransportClosed
+    ) || (err.code == ErrorCode::ProtocolError && err.stage == "codex_network")
 }
 
 #[cfg(test)]
@@ -309,6 +320,16 @@ mod tests {
             profile: None,
         };
         assert!(resolve_proxy_policy(Some(&missing_proxy)).is_err());
+
+        let codex_net = RuntimeError::new(ErrorCode::ProtocolError, "codex_network");
+        let codex_msg = localize_runtime_error(&codex_net);
+        assert!(codex_msg.contains("Codex"));
+        assert!(!codex_msg.contains("http://") && !codex_msg.contains("pass"));
+        assert!(is_retryable_runtime_error(&codex_net));
+        assert!(!is_retryable_runtime_error(&RuntimeError::new(
+            ErrorCode::TurnBusy,
+            "submit"
+        )));
     }
 
     #[test]

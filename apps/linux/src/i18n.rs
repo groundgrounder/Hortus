@@ -753,9 +753,11 @@ pub enum Key {
     AgentErrTurnBusy,
     AgentErrApprovalExpired,
     AgentErrProtocol,
+    AgentErrCodexNetwork,
     AgentErrInvalidConfig,
     AgentErrProxyUrlMissing,
     AgentErrNoProfileSelected,
+    AgentRetryConnectionBtn,
     AgentDismissTooltip,
     AgentCardInsertAtCursorTooltip,
     AgentInsertSuccessToast,
@@ -1667,6 +1669,10 @@ fn pair(key: Key) -> (&'static str, &'static str) {
             "该权限审批请求已过期。",
         ),
         Key::AgentErrProtocol => ("Agent protocol error ({0}).", "Agent 协议通信异常（{0}）。"),
+        Key::AgentErrCodexNetwork => (
+            "Could not reach the Codex service. Check your network connection or proxy settings in Settings → Agent.",
+            "无法连接 Codex 服务，请检查网络连接或「设置 → Agent」中的代理配置。",
+        ),
         Key::AgentErrInvalidConfig => (
             "Invalid Agent profile configuration ({0}).",
             "Agent 配置档无效（{0}）。",
@@ -1678,6 +1684,7 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::AgentErrNoProfileSelected => {
             ("Select an Agent profile first.", "请先选择 Agent 配置档。")
         }
+        Key::AgentRetryConnectionBtn => ("Retry Connection", "重试连接"),
         Key::AgentDismissTooltip => ("Dismiss", "关闭提示"),
         Key::AgentCardInsertAtCursorTooltip => ("Insert at Cursor", "插入光标处"),
         Key::AgentInsertSuccessToast => ("Inserted into current note", "已插入当前笔记"),
@@ -2305,9 +2312,11 @@ mod tests {
         Key::AgentErrTurnBusy,
         Key::AgentErrApprovalExpired,
         Key::AgentErrProtocol,
+        Key::AgentErrCodexNetwork,
         Key::AgentErrInvalidConfig,
         Key::AgentErrProxyUrlMissing,
         Key::AgentErrNoProfileSelected,
+        Key::AgentRetryConnectionBtn,
         Key::AgentDismissTooltip,
         Key::AgentCardInsertAtCursorTooltip,
         Key::AgentInsertSuccessToast,

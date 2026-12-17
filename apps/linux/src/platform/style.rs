@@ -1015,6 +1015,33 @@ menubutton.flat.hortus-agent-topbar-btn > button:hover {
     background-color: alpha(currentColor, 0.065);
 }
 
+.hortus-agent-error-banner {
+    padding: 7px 10px;
+    background-color: alpha(@error_color, 0.10);
+    border-bottom: 1px solid alpha(currentColor, 0.07);
+    color: @window_fg_color;
+    font-size: 0.86em;
+}
+
+button.hortus-agent-retry-btn {
+    min-height: 24px;
+    min-width: 0px;
+    padding: 1px 9px;
+    border-radius: 6px;
+    border: 1px solid alpha(currentColor, 0.16);
+    background-color: @card_bg_color;
+    background-image: none;
+    box-shadow: none;
+    color: @window_fg_color;
+    font-size: 0.88em;
+    font-weight: 600;
+    transition: background-color 120ms ease;
+}
+
+button.hortus-agent-retry-btn:hover {
+    background-color: alpha(currentColor, 0.07);
+}
+
 .hortus-agent-user-card {
     background-color: alpha(currentColor, 0.055);
     border: none;
