@@ -134,6 +134,8 @@ struct HostState {
     callbacks: Option<TerminalHostCallbacks>,
     theme_resync_source: Option<glib::SourceId>,
     desktop_settings: Option<(gio::Settings, glib::SignalHandlerId)>,
+    #[cfg(test)]
+    foreground_detector_override: Option<Rc<dyn Fn(u64, i32) -> bool>>,
     disposing: bool,
 }
 
@@ -404,6 +406,62 @@ impl TerminalHost {
             .values()
             .filter_map(|t| t.child_pid)
             .collect()
+    }
+
+    pub fn has_foreground_task(&self, tab_id: u64) -> bool {
+        let (pid, detector_override) = {
+            let st = self.inner.state.borrow();
+            let Some(tab) = st.tabs.get(&tab_id) else {
+                return false;
+            };
+            if tab.phase != TerminalPhase::Running {
+                return false;
+            }
+            let Some(pid) = tab.child_pid else {
+                return false;
+            };
+            #[cfg(test)]
+            let ov = st.foreground_detector_override.clone();
+            #[cfg(not(test))]
+            let ov: Option<()> = None;
+            (pid, ov)
+        };
+        #[cfg(test)]
+        if let Some(detector) = detector_override {
+            return detector(tab_id, pid);
+        }
+        #[cfg(not(test))]
+        let _ = detector_override;
+        crate::terminal::process::pid_has_foreground_task(pid)
+    }
+
+    pub fn active_foreground_task_count(&self) -> usize {
+        let (candidates, detector_override) = {
+            let st = self.inner.state.borrow();
+            let list: Vec<(u64, i32)> = st
+                .tabs
+                .values()
+                .filter(|t| t.phase == TerminalPhase::Running)
+                .filter_map(|t| t.child_pid.map(|pid| (t.id, pid)))
+                .collect();
+            #[cfg(test)]
+            let ov = st.foreground_detector_override.clone();
+            #[cfg(not(test))]
+            let ov: Option<()> = None;
+            (list, ov)
+        };
+        candidates
+            .into_iter()
+            .filter(|&(id, pid)| {
+                #[cfg(test)]
+                if let Some(ref detector) = detector_override {
+                    return detector(id, pid);
+                }
+                #[cfg(not(test))]
+                let _ = (id, &detector_override);
+                crate::terminal::process::pid_has_foreground_task(pid)
+            })
+            .count()
     }
 
     #[cfg(feature = "automation")]
@@ -955,6 +1013,34 @@ impl TerminalHost {
 
     pub(crate) fn last_resolved_font(&self) -> Option<ResolvedMonospaceFont> {
         self.inner.state.borrow().resolved_font.clone()
+    }
+
+    pub(crate) fn set_foreground_detector_for_test(
+        &self,
+        detector: Option<Rc<dyn Fn(u64, i32) -> bool>>,
+    ) {
+        self.inner.state.borrow_mut().foreground_detector_override = detector;
+    }
+
+    pub(crate) fn tab_child_pid_for_test(&self, id: u64) -> Option<i32> {
+        self.inner
+            .state
+            .borrow()
+            .tabs
+            .get(&id)
+            .and_then(|t| t.child_pid)
+    }
+
+    pub(crate) fn tab_count_for_test(&self) -> usize {
+        self.inner.state.borrow().tabs.len()
+    }
+
+    pub(crate) fn feed_raw_for_test(&self, id: u64, data: &str) -> bool {
+        let Some(vte) = self.tab_vte(id) else {
+            return false;
+        };
+        vte.feed_child(data.as_bytes());
+        true
     }
 }
 

@@ -43,6 +43,7 @@ use hortus_config::AgentProfile;
 use hortus_ffi::{DiagramEngine, VaultHandle, WorkspaceCore};
 use hortus_history::SessionRecord;
 use libadwaita as adw;
+use libadwaita::prelude::AdwApplicationWindowExt;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -780,12 +781,15 @@ impl AgentPanel {
         key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let weak_key = Rc::downgrade(&panel.inner);
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-            if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
-                return glib::Propagation::Proceed;
-            }
             let Some(inner) = weak_key.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            if is_unmodified_escape(key, mods) {
+                return (AgentPanel { inner }).handle_input_escape_key(key, mods);
+            }
+            if !matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) {
+                return glib::Propagation::Proceed;
+            }
             if inner.ime_preediting.get() {
                 return glib::Propagation::Proceed;
             }
@@ -1109,6 +1113,49 @@ impl AgentPanel {
 
     pub fn phase(&self) -> PanelSessionPhase {
         self.inner.state.borrow().phase
+    }
+
+    pub fn has_active_turn(&self) -> bool {
+        self.phase().has_active_turn()
+    }
+
+    pub fn can_cancel_with_escape(&self) -> bool {
+        self.phase().can_cancel_with_escape()
+    }
+
+    pub fn is_ime_preediting(&self) -> bool {
+        self.inner.ime_preediting.get()
+    }
+
+    pub fn has_visible_popover(&self) -> bool {
+        self.inner.more_popover.is_visible()
+            || self.inner.history_popover.popover().is_visible()
+            || has_visible_popover_descendant(self.inner.root.upcast_ref())
+    }
+
+    pub fn handle_input_escape_key(
+        &self,
+        key: gdk::Key,
+        mods: gdk::ModifierType,
+    ) -> glib::Propagation {
+        if !is_unmodified_escape(key, mods)
+            || self.inner.ime_preediting.get()
+            || self.has_visible_popover()
+            || !self.can_cancel_with_escape()
+        {
+            return glib::Propagation::Proceed;
+        }
+        if self
+            .inner
+            .root
+            .root()
+            .and_then(|r| r.downcast::<adw::ApplicationWindow>().ok())
+            .is_some_and(|w| w.visible_dialog().is_some())
+        {
+            return glib::Propagation::Proceed;
+        }
+        self.stop_or_cancel();
+        glib::Propagation::Stop
     }
 
     pub fn selected_permission_mode(&self) -> PermissionMode {
@@ -2573,6 +2620,46 @@ impl AgentPanel {
     pub fn perm_combo(&self) -> &gtk4::DropDown {
         &self.inner.perm_combo
     }
+
+    #[cfg(test)]
+    pub fn more_popover(&self) -> &gtk4::Popover {
+        &self.inner.more_popover
+    }
+
+    #[cfg(test)]
+    pub fn set_ime_preediting_for_test(&self, active: bool) {
+        self.inner.ime_preediting.set(active);
+        self.sync_composer_input_state();
+    }
+}
+
+pub fn is_unmodified_escape(key: gdk::Key, mods: gdk::ModifierType) -> bool {
+    if key != gdk::Key::Escape {
+        return false;
+    }
+    let block_mods = gdk::ModifierType::SHIFT_MASK
+        | gdk::ModifierType::CONTROL_MASK
+        | gdk::ModifierType::ALT_MASK
+        | gdk::ModifierType::SUPER_MASK
+        | gdk::ModifierType::META_MASK
+        | gdk::ModifierType::HYPER_MASK;
+    !mods.intersects(block_mods)
+}
+
+fn has_visible_popover_descendant(widget: &gtk4::Widget) -> bool {
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if c.is_visible() {
+            if c.downcast_ref::<gtk4::Popover>().is_some() {
+                return true;
+            }
+            if has_visible_popover_descendant(&c) {
+                return true;
+            }
+        }
+        child = c.next_sibling();
+    }
+    false
 }
 
 fn build_compact_context_add_btn(label_text: &str, tooltip: &str) -> gtk4::Button {

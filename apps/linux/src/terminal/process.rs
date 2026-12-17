@@ -221,6 +221,50 @@ pub(crate) fn parse_proc_stat_alive(stat: &str) -> bool {
     !matches!(state, b'Z' | b'X' | b'x')
 }
 
+/// 从 `/proc/{pid}/stat` 解析 `(pgrp, tpgid)`（字段 5 与字段 8）。
+/// 通过定位最后一个 `)` 兼容含空格与括号的进程名，并排除僵尸/已死亡状态（`Z`/`X`/`x`）。
+pub(crate) fn parse_proc_stat_pgrp_and_tpgid(stat: &str) -> Option<(i32, i32)> {
+    let close_paren = stat.rfind(')')?;
+    let mut fields = stat[close_paren + 1..].split_ascii_whitespace();
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X" | "x") {
+        return None;
+    }
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse::<i32>().ok()?;
+    let _session = fields.next()?;
+    let _tty_nr = fields.next()?;
+    let tpgid = fields.next()?.parse::<i32>().ok()?;
+    Some((pgrp, tpgid))
+}
+
+/// 纯 Linux O(1) 检测指定终端 Shell 是否存在活跃前台任务：
+/// 仅当 `tpgid > 0 && tpgid != pgrp` 且前台进程组仍存活时返回 `true`；
+/// 停在提示符的空闲 Shell（即便存在后台守护进程）返回 `false`。
+pub fn pid_has_foreground_task(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((pgrp, tpgid)) = parse_proc_stat_pgrp_and_tpgid(&stat) else {
+            return false;
+        };
+        if tpgid <= 0 || tpgid == pgrp {
+            return false;
+        }
+        let rc = unsafe { libc::kill(-tpgid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 pub(crate) fn should_signal_pgid(pgid: i32, self_pgid: i32) -> bool {
     pgid > 0 && pgid != self_pgid
 }
@@ -511,5 +555,43 @@ mod tests {
         eprintln!(
             "PASS [non-skipped]: l17b_f30_fish_path_args_pgid_guard_proc_stat_and_nonblocking_reap"
         );
+    }
+
+    #[test]
+    fn proc_stat_pgrp_and_tpgid_handles_parens_spaces_zombies_and_foreground() {
+        // 空闲 shell：pgrp == tpgid
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid("1234 (bash) S 100 1234 1234 34816 1234 4194304"),
+            Some((1234, 1234))
+        );
+        // 前台运行子任务且进程名包含空格和嵌套括号
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid(
+                "2000 (my (custom) sh 2) S 100 2000 2000 34816 2099 4194304"
+            ),
+            Some((2000, 2099))
+        );
+        // 僵尸 / 死亡状态必须拒绝
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid("1234 (bash) Z 100 1234 1234 34816 2099"),
+            None
+        );
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid("1234 (bash) X 100 1234 1234 34816 2099"),
+            None
+        );
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid("1234 (bash) x 100 1234 1234 34816 2099"),
+            None
+        );
+        // 无控制终端（tpgid = -1）与残缺内容
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid("1234 (bash) S 100 1234 1234 0 -1"),
+            Some((1234, -1))
+        );
+        assert_eq!(parse_proc_stat_pgrp_and_tpgid("1234 (bash) S 100"), None);
+        assert_eq!(parse_proc_stat_pgrp_and_tpgid("malformed"), None);
+        assert!(!pid_has_foreground_task(0));
+        assert!(!pid_has_foreground_task(-42));
     }
 }

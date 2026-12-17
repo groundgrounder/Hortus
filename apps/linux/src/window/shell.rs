@@ -25,6 +25,7 @@ use crate::window::standalone::{
     build_standalone_chrome,
 };
 use crate::window::state::WindowState;
+use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -663,7 +664,46 @@ impl WindowInner {
                 .map(|win| win.handle_window_close())
                 .unwrap_or(glib::Propagation::Proceed)
         });
+
+        let esc_ctrl = gtk4::EventControllerKey::new();
+        let weak = Rc::downgrade(self);
+        esc_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            weak.upgrade()
+                .map(|win| win.handle_agent_escape_key(key, mods))
+                .unwrap_or(glib::Propagation::Proceed)
+        });
+        self.window.add_controller(esc_ctrl);
+
         self.bind_format_toolbar_focus_sync();
+    }
+
+    pub fn handle_agent_escape_key(
+        &self,
+        key: gdk::Key,
+        mods: gdk::ModifierType,
+    ) -> glib::Propagation {
+        if !crate::agent::panel::is_unmodified_escape(key, mods) {
+            return glib::Propagation::Proceed;
+        }
+        if self.is_standalone()
+            || self.focus.is_open()
+            || self.window.visible_dialog().is_some()
+            || !self.is_static_tool_visible(StaticToolKind::Agent)
+            || self.agent_panel.has_visible_popover()
+            || self.agent_panel.is_ime_preediting()
+            || !self.agent_panel.can_cancel_with_escape()
+        {
+            return glib::Propagation::Proceed;
+        }
+        let Some(focus_widget) = gtk4::prelude::GtkWindowExt::focus(&self.window) else {
+            return glib::Propagation::Proceed;
+        };
+        let agent_root: &gtk4::Widget = self.agent_panel.root().upcast_ref();
+        if focus_widget != *agent_root && !focus_widget.is_ancestor(agent_root) {
+            return glib::Propagation::Proceed;
+        }
+        self.agent_panel.stop_or_cancel();
+        glib::Propagation::Stop
     }
 
     pub fn teardown(&self) {
@@ -676,6 +716,7 @@ impl WindowInner {
             st.cancel_global_timers();
             st.outline_items.clear();
             st.active_outline_index = None;
+            let pending_alert = st.last_alert_dialog.upgrade();
             st.last_alert_dialog.set(None);
             st.tab_menu_target.set(None);
             self.commands.clear();
@@ -688,6 +729,7 @@ impl WindowInner {
                 std::mem::take(&mut st.tabs),
                 st.settings_dialog.take(),
                 st.standalone.take(),
+                pending_alert,
             )
         };
         let (
@@ -699,7 +741,11 @@ impl WindowInner {
             tabs,
             settings_dlg,
             standalone_ctx,
+            pending_alert,
         ) = taken;
+        if let Some(alert) = pending_alert {
+            alert.force_close();
+        }
         if let Some(mut ctx) = standalone_ctx
             && let Some(mut watch) = ctx.watch.take()
         {

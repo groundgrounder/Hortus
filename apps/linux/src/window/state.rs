@@ -155,6 +155,15 @@ pub struct WindowState {
     pub overview_source: Option<glib::SourceId>,
     pub close_approved: bool,
     pub window_close_inflight: bool,
+    pub active_tasks_close_confirmed: bool,
+    pub active_tasks_prompt_inflight: bool,
+    #[cfg(test)]
+    pub active_task_guard_log: Vec<(
+        crate::window::vault_lifecycle::ActiveTaskGuardKind,
+        crate::window::vault_lifecycle::ActiveTasksSummary,
+        String,
+        String,
+    )>,
     pub last_alert: Option<String>,
     pub last_alert_dialog: glib::WeakRef<adw::AlertDialog>,
     pub tab_menu_target: glib::WeakRef<adw::TabPage>,
@@ -286,6 +295,10 @@ impl WindowState {
             overview_source: None,
             close_approved: false,
             window_close_inflight: false,
+            active_tasks_close_confirmed: false,
+            active_tasks_prompt_inflight: false,
+            #[cfg(test)]
+            active_task_guard_log: Vec::new(),
             last_alert: None,
             last_alert_dialog: glib::WeakRef::new(),
             tab_menu_target: glib::WeakRef::new(),

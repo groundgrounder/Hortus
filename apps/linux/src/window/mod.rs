@@ -58,5 +58,7 @@ mod l26_format_toolbar_tests;
 mod l27a_agent_panel_tests;
 #[cfg(test)]
 mod l27b_agent_rendering_tests;
+#[cfg(test)]
+mod l29a_settings_resilience_guard_tests;
 
 pub use shell::HortusWindow;

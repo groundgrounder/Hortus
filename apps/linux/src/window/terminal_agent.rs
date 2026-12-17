@@ -53,9 +53,10 @@ impl WindowInner {
         let weak_layout = Rc::downgrade(self);
         self.tool_dock.set_callbacks(DockCallbacks {
             on_request_close_terminal: Rc::new(move |tid| {
-                if let Some(win) = weak_close_t.upgrade() {
-                    win.terminal_host.close_tab_from_dock(tid);
-                }
+                weak_close_t
+                    .upgrade()
+                    .map(|win| win.request_close_terminal_tab(tid))
+                    .unwrap_or(true)
             }),
             on_region_emptied: Rc::new(move |region| {
                 if let Some(win) = weak_emptied.upgrade() {

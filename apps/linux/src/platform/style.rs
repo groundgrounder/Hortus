@@ -858,7 +858,7 @@ button.hortus-tool-action-btn,
 .hortus-settings-radio-dot.selected {
     border-color: @accent_color;
     background-color: @accent_color;
-    box-shadow: inset 0 0 0 3px @card_bg_color;
+    box-shadow: inset 0 0 0 3px @window_bg_color;
 }
 
 row.hortus-settings-selected-row {

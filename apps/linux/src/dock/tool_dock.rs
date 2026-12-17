@@ -55,7 +55,8 @@ pub struct AppliedLayoutState {
 
 #[derive(Clone)]
 pub struct DockCallbacks {
-    pub on_request_close_terminal: Rc<dyn Fn(u64)>,
+    /// 返回 `true` 立即关闭该终端标签页；返回 `false` 保持标签页与子进程打开（由调用方弹确认后再调用 `force_close_terminal_tab`）。
+    pub on_request_close_terminal: Rc<dyn Fn(u64) -> bool>,
     pub on_region_emptied: Rc<dyn Fn(PanelRegion)>,
     pub on_region_reveal: Rc<dyn Fn(PanelRegion)>,
     pub on_region_collapse: Rc<dyn Fn(PanelRegion)>,
@@ -158,6 +159,7 @@ struct ActiveContextMenu {
 struct ToolDockState {
     static_widgets: HashMap<StaticToolKind, gtk4::Widget>,
     entries: HashMap<DockTabId, DockTabEntry>,
+    force_close_terminals: std::collections::HashSet<u64>,
     preferred_terminal_region: PanelRegion,
     callbacks: Option<DockCallbacks>,
     suppress_callbacks: bool,
@@ -212,6 +214,7 @@ impl ToolDock {
             state: RefCell::new(ToolDockState {
                 static_widgets,
                 entries: HashMap::new(),
+                force_close_terminals: std::collections::HashSet::new(),
                 preferred_terminal_region: PanelRegion::Bottom,
                 callbacks: None,
                 suppress_callbacks: false,
@@ -1256,17 +1259,33 @@ impl ToolDock {
         view: &adw::TabView,
         page: &adw::TabPage,
     ) {
-        let closed = {
+        let (tab_id, suppress_callbacks, forced_terminal, cbs) = {
             let mut st = inner.state.borrow_mut();
             let id = st
                 .entries
                 .iter()
                 .find(|(_, entry)| &entry.page == page)
                 .map(|(k, _)| *k);
-            id.and_then(|k| st.entries.remove(&k).map(|e| (k, e.chip)))
+            let forced = match id {
+                Some(DockTabId::Terminal(tid)) => st.force_close_terminals.remove(&tid),
+                _ => false,
+            };
+            (id, st.suppress_callbacks, forced, st.callbacks.clone())
         };
-        let tab_id = closed.as_ref().map(|(k, _)| *k);
-        if let Some((_, chip)) = closed
+
+        if !suppress_callbacks
+            && !forced_terminal
+            && let Some(DockTabId::Terminal(tid)) = tab_id
+            && let Some(ref cbs) = cbs
+            && !(cbs.on_request_close_terminal)(tid)
+        {
+            view.close_page_finish(page, false);
+            return;
+        }
+
+        let removed_chip =
+            tab_id.and_then(|k| inner.state.borrow_mut().entries.remove(&k).map(|e| e.chip));
+        if let Some(chip) = removed_chip
             && let Some(rw) = inner.regions.get(&region)
         {
             rw.tabs_box.remove(chip.widget());
@@ -1274,21 +1293,14 @@ impl ToolDock {
         view.close_page_finish(page, true);
         Self::sync_strip_selection(inner, region);
         Self::sync_region_empty_stack(inner, region);
-        if inner.state.borrow().suppress_callbacks {
+        if suppress_callbacks {
             return;
         }
         Self::rebuild_add_menus(inner);
 
-        let cbs = inner.state.borrow().callbacks.clone();
         if let Some(ref cbs) = cbs {
-            match tab_id {
-                Some(DockTabId::Terminal(tid)) => {
-                    (cbs.on_request_close_terminal)(tid);
-                }
-                Some(DockTabId::Static(_)) => {
-                    (cbs.on_layout_changed)();
-                }
-                None => {}
+            if matches!(tab_id, Some(DockTabId::Static(_))) {
+                (cbs.on_layout_changed)();
             }
             if view.n_pages() == 0 {
                 (cbs.on_region_emptied)(region);
@@ -1362,6 +1374,15 @@ impl ToolDock {
 
     pub fn close_terminal_tab(&self, term_id: u64) {
         self.close_tab(DockTabId::Terminal(term_id));
+    }
+
+    pub fn force_close_terminal_tab(&self, term_id: u64) {
+        self.inner
+            .state
+            .borrow_mut()
+            .force_close_terminals
+            .insert(term_id);
+        Self::close_tab_impl(&self.inner, DockTabId::Terminal(term_id));
     }
 
     fn sync_region_empty_stack(inner: &Rc<ToolDockInner>, region: PanelRegion) {
@@ -1801,7 +1822,7 @@ mod tests {
                     Rc::new(RefCell::new(Vec::new()));
                 let emptied_cb = Rc::clone(&emptied_regions);
                 dock.set_callbacks(DockCallbacks {
-                    on_request_close_terminal: Rc::new(|_| {}),
+                    on_request_close_terminal: Rc::new(|_| true),
                     on_region_emptied: Rc::new(move |r| emptied_cb.borrow_mut().push(r)),
                     on_region_reveal: Rc::new(|_| {}),
                     on_region_collapse: Rc::new(|_| {}),
@@ -1880,6 +1901,7 @@ mod tests {
                 dock.set_callbacks(DockCallbacks {
                     on_request_close_terminal: Rc::new(move |_| {
                         closed_cb.set(closed_cb.get() + 1);
+                        true
                     }),
                     on_region_emptied: Rc::new(|_| {}),
                     on_region_reveal: Rc::new(|_| {}),
@@ -2046,7 +2068,7 @@ mod tests {
                 let shown_hits_cb = Rc::clone(&shown_hits);
                 let dock_reenter2 = dock.clone();
                 dock.set_callbacks(DockCallbacks {
-                    on_request_close_terminal: Rc::new(|_| {}),
+                    on_request_close_terminal: Rc::new(|_| true),
                     on_region_emptied: Rc::new(|_| {}),
                     on_region_reveal: Rc::new(move |_| {
                         reveal_hits_cb.set(reveal_hits_cb.get() + 1);
@@ -2185,7 +2207,7 @@ mod tests {
                 let revealed: Rc<RefCell<Vec<PanelRegion>>> = Rc::new(RefCell::new(Vec::new()));
                 let revealed_cb = Rc::clone(&revealed);
                 dock.set_callbacks(DockCallbacks {
-                    on_request_close_terminal: Rc::new(|_| {}),
+                    on_request_close_terminal: Rc::new(|_| true),
                     on_region_emptied: Rc::new(|_| {}),
                     on_region_reveal: Rc::new(move |region| revealed_cb.borrow_mut().push(region)),
                     on_region_collapse: Rc::new(|_| {}),

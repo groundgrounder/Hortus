@@ -55,7 +55,9 @@ pub enum PanelSessionPhase {
 }
 
 impl PanelSessionPhase {
-    pub fn is_busy(self) -> bool {
+    /// 当前是否存在活跃中的 Agent 轮次或建立任务。
+    /// （注：后续预连接引入无待发消息后台连接时，排除纯后台预连接即可复用此语义。）
+    pub fn has_active_turn(self) -> bool {
         matches!(
             self,
             Self::Snapshotting
@@ -64,6 +66,15 @@ impl PanelSessionPhase {
                 | Self::AwaitingApproval
                 | Self::Cancelling
         )
+    }
+
+    /// 当前阶段是否允许通过 `Esc` 触发中止（`Cancelling` 不重复触发）。
+    pub fn can_cancel_with_escape(self) -> bool {
+        self.has_active_turn() && self != Self::Cancelling
+    }
+
+    pub fn is_busy(self) -> bool {
+        self.has_active_turn()
     }
 }
 

@@ -26,6 +26,7 @@ use hortus_ffi::WorkspaceCore;
 use hortus_history::SessionState as HistorySessionState;
 use hortus_vault::note::resolve_standalone_path;
 use libadwaita as adw;
+use libadwaita::prelude::AdwDialogExt;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
@@ -1382,8 +1383,28 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                 }));
                 assert_eq!(live_agent_session_threads(), 1);
 
-                // 切换文件夹 -> 立即关闭库 A 会话
+                // 切换文件夹 -> 活跃任务确认后立即关闭库 A 会话
                 win.inner.open_vault_path(vault_b.clone());
+                assert!(
+                    pump_until(2000, || {
+                        win.inner
+                            .state
+                            .borrow()
+                            .last_alert_dialog
+                            .upgrade()
+                            .is_some()
+                    }),
+                    "switching vault with active Agent must prompt confirmation"
+                );
+                let switch_dlg = win
+                    .inner
+                    .state
+                    .borrow()
+                    .last_alert_dialog
+                    .upgrade()
+                    .unwrap();
+                switch_dlg.emit_by_name::<()>("response", &[&"confirm"]);
+                switch_dlg.force_close();
                 assert!(
                     pump_until(4000, || {
                         win.inner.state.borrow().scan_complete
@@ -1432,13 +1453,37 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                 let close_started = Instant::now();
                 let prop = win.inner.handle_window_close();
                 let close_elapsed = close_started.elapsed();
-                assert_eq!(prop, glib::Propagation::Proceed);
+                assert_eq!(prop, glib::Propagation::Stop);
                 assert!(
                     close_elapsed < Duration::from_millis(500),
                     "handle_window_close must not block GTK main thread (took {close_elapsed:?})"
                 );
-                win.inner.window.destroy();
+                assert!(
+                    pump_until(2000, || {
+                        win.inner
+                            .state
+                            .borrow()
+                            .last_alert_dialog
+                            .upgrade()
+                            .is_some()
+                    }),
+                    "closing window with active Agent must prompt confirmation"
+                );
+                let close_dlg = win
+                    .inner
+                    .state
+                    .borrow()
+                    .last_alert_dialog
+                    .upgrade()
+                    .unwrap();
                 drop(win);
+                let confirm_started = Instant::now();
+                close_dlg.emit_by_name::<()>("response", &[&"confirm"]);
+                close_dlg.force_close();
+                assert!(
+                    confirm_started.elapsed() < Duration::from_millis(500),
+                    "confirming active-task close must not block GTK main thread"
+                );
                 assert!(
                     pump_until(4000, || live_agent_session_threads() == 0),
                     "vault B session thread must exit after window close"

@@ -371,7 +371,7 @@ impl SettingsDialog {
 
         let probe_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         probe_box.add_css_class("hortus-settings-probe-box");
-        let probe_icon = gtk4::Image::from_icon_name("emblem-ok-symbolic");
+        let probe_icon = gtk4::Image::from_icon_name("object-select-symbolic");
         probe_icon.set_pixel_size(14);
         probe_icon.set_valign(gtk4::Align::Center);
         let probe_detail = gtk4::Label::new(None);
@@ -2154,7 +2154,8 @@ impl SettingsDialog {
             this.state.borrow_mut().last_probe = Some(Arc::clone(&status_arc));
             this.probe_row.set_visible(true);
             if status_arc.available {
-                this.probe_icon.set_icon_name(Some("emblem-ok-symbolic"));
+                this.probe_icon
+                    .set_icon_name(Some("object-select-symbolic"));
                 this.probe_icon
                     .remove_css_class("hortus-settings-probe-err");
                 this.probe_icon.add_css_class("hortus-settings-probe-ok");

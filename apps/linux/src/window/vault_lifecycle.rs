@@ -23,6 +23,25 @@ use std::sync::Arc;
 pub(super) type CloseSaveJob = (String, String, Arc<hortus_ffi::DocumentSession>);
 type TrackedCloseTab = (u64, String, u64, u64, Arc<hortus_ffi::DocumentSession>);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveTasksSummary {
+    pub active_agents: usize,
+    pub active_terminals: usize,
+}
+
+impl ActiveTasksSummary {
+    pub fn is_empty(self) -> bool {
+        self.active_agents == 0 && self.active_terminals == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveTaskGuardKind {
+    TerminalTab(u64),
+    CloseWindow,
+    SwitchVault,
+}
+
 pub(super) enum CloseGateAction {
     CloseWindow,
     OpenContainingFolder,
@@ -256,8 +275,9 @@ impl WindowInner {
                     }
                     win.terminal_host.apply_font(term_font);
                     win.sync_agent_profiles_menus(&cfg_snap);
-                    let resolved_code =
-                        crate::platform::monospace::resolve_code_font(cfg_snap.code_font.as_deref());
+                    let resolved_code = crate::platform::monospace::resolve_code_font(
+                        cfg_snap.code_font.as_deref(),
+                    );
                     win.agent_panel.set_render_services(
                         Arc::clone(&services.diagram_engine),
                         Arc::clone(&services.math_service),
@@ -308,21 +328,161 @@ impl WindowInner {
         });
     }
 
-    pub fn open_vault_path(self: &Rc<Self>, path: PathBuf) {
-        self.open_vault_path_inner(path, true);
+    pub fn active_tasks_summary(&self) -> ActiveTasksSummary {
+        if self.is_standalone() {
+            return ActiveTasksSummary::default();
+        }
+        ActiveTasksSummary {
+            active_agents: usize::from(self.agent_panel.has_active_turn()),
+            active_terminals: self.terminal_host.active_foreground_task_count(),
+        }
     }
 
-    fn open_vault_path_inner(self: &Rc<Self>, path: PathBuf, allow_retry: bool) {
-        let (services, inflight) = {
+    pub fn request_close_terminal_tab(self: &Rc<Self>, tid: u64) -> bool {
+        if self.options.has_automation_mode() || !self.terminal_host.has_foreground_task(tid) {
+            self.terminal_host.close_tab_from_dock(tid);
+            return true;
+        }
+        if self.state.borrow().active_tasks_prompt_inflight {
+            return false;
+        }
+        self.present_active_tasks_guard_dialog(
+            ActiveTaskGuardKind::TerminalTab(tid),
+            ActiveTasksSummary {
+                active_agents: 0,
+                active_terminals: 1,
+            },
+            move |win, confirmed| {
+                if !confirmed {
+                    return;
+                }
+                let weak = Rc::downgrade(win);
+                glib::idle_add_local_once(move || {
+                    if let Some(win) = weak.upgrade()
+                        && !win.state.borrow().disposing
+                    {
+                        win.tool_dock.force_close_terminal_tab(tid);
+                        win.terminal_host.close_tab_from_dock(tid);
+                    }
+                });
+            },
+        );
+        false
+    }
+
+    fn present_active_tasks_guard_dialog(
+        self: &Rc<Self>,
+        kind: ActiveTaskGuardKind,
+        summary: ActiveTasksSummary,
+        on_decision: impl FnOnce(&Rc<Self>, bool) + 'static,
+    ) {
+        let (heading, body) = match kind {
+            ActiveTaskGuardKind::TerminalTab(_) => (
+                crate::i18n::tr(crate::i18n::Key::ActiveTasksTerminalTabHeading),
+                crate::i18n::tr(crate::i18n::Key::ActiveTasksTerminalTabBody),
+            ),
+            ActiveTaskGuardKind::CloseWindow | ActiveTaskGuardKind::SwitchVault => {
+                let body_key = match (summary.active_agents > 0, summary.active_terminals > 0) {
+                    (true, true) => crate::i18n::Key::ActiveTasksBodyBoth,
+                    (true, false) => crate::i18n::Key::ActiveTasksBodyAgent,
+                    (false, _) => crate::i18n::Key::ActiveTasksBodyTerminal,
+                };
+                (
+                    crate::i18n::tr(crate::i18n::Key::ActiveTasksHeading),
+                    crate::i18n::tr(body_key),
+                )
+            }
+        };
+        let dialog = adw::AlertDialog::builder()
+            .heading(heading)
+            .body(body)
+            .build();
+        dialog.add_response("cancel", crate::i18n::tr(crate::i18n::Key::Cancel));
+        dialog.add_response(
+            "confirm",
+            crate::i18n::tr(crate::i18n::Key::ActiveTasksConfirmClose),
+        );
+        dialog.set_response_appearance("confirm", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        {
+            let mut st = self.state.borrow_mut();
+            st.active_tasks_prompt_inflight = true;
+            st.last_alert = Some(heading.to_string());
+            st.last_alert_dialog.set(Some(&dialog));
+            #[cfg(test)]
+            st.active_task_guard_log
+                .push((kind, summary, heading.to_string(), body.to_string()));
+        }
+        let weak = Rc::downgrade(self);
+        let handled = std::cell::Cell::new(false);
+        let callback = std::cell::RefCell::new(Some(on_decision));
+        dialog.connect_response(None, move |_, response| {
+            if handled.replace(true) {
+                return;
+            }
+            if let Some(win) = weak.upgrade() {
+                let disposing = {
+                    let mut st = win.state.borrow_mut();
+                    st.active_tasks_prompt_inflight = false;
+                    st.last_alert_dialog.set(None);
+                    st.disposing
+                };
+                if !disposing && let Some(cb) = callback.borrow_mut().take() {
+                    cb(&win, response == "confirm");
+                }
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    pub fn open_vault_path(self: &Rc<Self>, path: PathBuf) {
+        self.open_vault_path_inner(path, true, false);
+    }
+
+    fn open_vault_path_inner(
+        self: &Rc<Self>,
+        path: PathBuf,
+        allow_retry: bool,
+        active_tasks_confirmed: bool,
+    ) {
+        let (services, inflight, prompt_inflight) = {
             let st = self.state.borrow();
-            (st.services.clone(), st.window_close_inflight)
+            (
+                st.services.clone(),
+                st.window_close_inflight,
+                st.active_tasks_prompt_inflight,
+            )
         };
         let Some(services) = services else {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastCoreNotReady));
             return;
         };
-        if inflight {
+        if inflight || prompt_inflight {
             return;
+        }
+        if !self.options.has_automation_mode() && !active_tasks_confirmed {
+            let active = self.active_tasks_summary();
+            if !active.is_empty() {
+                self.present_active_tasks_guard_dialog(
+                    ActiveTaskGuardKind::SwitchVault,
+                    active,
+                    move |win, confirmed| {
+                        if !confirmed {
+                            return;
+                        }
+                        let weak = Rc::downgrade(win);
+                        glib::idle_add_local_once(move || {
+                            if let Some(win) = weak.upgrade()
+                                && !win.state.borrow().disposing
+                            {
+                                win.open_vault_path_inner(path, allow_retry, true);
+                            }
+                        });
+                    },
+                );
+                return;
+            }
         }
         self.flush_all_inline_editors(true);
         let (open_gen, all_tabs) = self.collect_close_tab_snapshots();
@@ -583,16 +743,45 @@ impl WindowInner {
     }
 
     fn handle_window_close_inner(self: &Rc<Self>, allow_retry: bool) -> glib::Propagation {
-        {
+        let (close_approved, inflight, tasks_confirmed, prompt_inflight) = {
             let mut st = self.state.borrow_mut();
             st.close_requests += 1;
-            if st.close_approved {
-                drop(st);
-                self.persist_session_before_close();
-                self.teardown();
-                return glib::Propagation::Proceed;
-            }
-            if st.window_close_inflight {
+            (
+                st.close_approved,
+                st.window_close_inflight,
+                st.active_tasks_close_confirmed,
+                st.active_tasks_prompt_inflight,
+            )
+        };
+        if close_approved {
+            self.persist_session_before_close();
+            self.teardown();
+            return glib::Propagation::Proceed;
+        }
+        if inflight || prompt_inflight {
+            return glib::Propagation::Stop;
+        }
+        if !self.options.has_automation_mode() && !tasks_confirmed {
+            let active = self.active_tasks_summary();
+            if !active.is_empty() {
+                self.present_active_tasks_guard_dialog(
+                    ActiveTaskGuardKind::CloseWindow,
+                    active,
+                    move |win, confirmed| {
+                        if !confirmed {
+                            return;
+                        }
+                        win.state.borrow_mut().active_tasks_close_confirmed = true;
+                        let weak = Rc::downgrade(win);
+                        glib::idle_add_local_once(move || {
+                            if let Some(win) = weak.upgrade()
+                                && !win.state.borrow().disposing
+                            {
+                                win.continue_window_close_after_active_tasks(allow_retry);
+                            }
+                        });
+                    },
+                );
                 return glib::Propagation::Stop;
             }
         }
@@ -615,6 +804,30 @@ impl WindowInner {
             CloseGateAction::CloseWindow,
         );
         glib::Propagation::Stop
+    }
+
+    fn continue_window_close_after_active_tasks(self: &Rc<Self>, allow_retry: bool) {
+        if self.state.borrow().window_close_inflight {
+            return;
+        }
+        self.flush_all_inline_editors(true);
+        let (open_gen, all_tabs) = self.collect_close_tab_snapshots();
+        let (unsaved_jobs, immediate_failed) = self.build_unsaved_close_jobs(&all_tabs);
+        self.state.borrow_mut().close_unsaved =
+            (unsaved_jobs.len() + immediate_failed.len()) as u32;
+        if unsaved_jobs.is_empty() && immediate_failed.is_empty() {
+            self.state.borrow_mut().close_approved = true;
+            self.window.close();
+            return;
+        }
+        self.run_close_gate_async(
+            open_gen,
+            all_tabs,
+            unsaved_jobs,
+            immediate_failed,
+            allow_retry,
+            CloseGateAction::CloseWindow,
+        );
     }
 
     pub(super) fn run_close_gate_async(
@@ -678,7 +891,7 @@ impl WindowInner {
                             win.request_open_containing_folder_inner(false);
                         }
                         CloseGateAction::SwitchVault { path, .. } => {
-                            win.open_vault_path_inner(path, false);
+                            win.open_vault_path_inner(path, false, true);
                         }
                         CloseGateAction::CloseTabs { scope, .. } => {
                             win.retry_close_tabs_gate(scope);
@@ -707,7 +920,14 @@ impl WindowInner {
         match action {
             CloseGateAction::CloseWindow => {
                 self.state.borrow_mut().close_approved = true;
-                self.window.close();
+                let weak = Rc::downgrade(self);
+                glib::idle_add_local_once(move || {
+                    if let Some(win) = weak.upgrade()
+                        && !win.state.borrow().disposing
+                    {
+                        win.window.close();
+                    }
+                });
             }
             CloseGateAction::OpenContainingFolder => {
                 let _ = self.finish_open_containing_folder();
@@ -726,6 +946,7 @@ impl WindowInner {
     }
 
     pub(super) fn restore_tabs_after_non_closing_gate(self: &Rc<Self>) {
+        self.state.borrow_mut().active_tasks_close_confirmed = false;
         self.sync_tabs_from_sessions_after_close_gate();
         self.unlock_tabs_after_window_close();
     }
@@ -780,8 +1001,12 @@ impl WindowInner {
             st.last_alert_dialog.set(Some(&dialog));
         }
         let weak = Rc::downgrade(self);
+        let handled = std::cell::Cell::new(false);
         let action_slot = std::cell::RefCell::new(Some(action));
         dialog.connect_response(None, move |_, response| {
+            if handled.replace(true) {
+                return;
+            }
             if let Some(win) = weak.upgrade() {
                 win.state.borrow_mut().last_alert_dialog.set(None);
                 if response == confirm_id {
