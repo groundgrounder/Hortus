@@ -87,7 +87,7 @@ struct TabDragButton: NSViewRepresentable {
         button.workspace = workspace; button.path = path
         button.title = title
         button.alignment = .center
-        button.lineBreakMode = .byTruncatingMiddle
+        button.lineBreakMode = .byTruncatingTail
         button.font = .systemFont(ofSize: 12.5, weight: selected ? .medium : .regular)
         button.contentTintColor = (selected || hovered) ? .labelColor : .secondaryLabelColor
         button.setAccessibilityLabel(L10n.string("Open note %@", title))
@@ -99,9 +99,9 @@ struct TabDragButton: NSViewRepresentable {
         let intrinsic = nsView.intrinsicContentSize
         let height = max(22, intrinsic.height)
         if let proposedWidth = proposal.width, proposedWidth.isFinite {
-            return CGSize(width: max(20, proposedWidth), height: height)
+            return CGSize(width: max(6, proposedWidth), height: height)
         }
-        return CGSize(width: max(20, intrinsic.width), height: height)
+        return CGSize(width: max(6, intrinsic.width), height: height)
     }
 
     /// AppKit 跟踪循环显式区别 mouse-up 与 Escape/失活；取消没有提交落点。
@@ -121,7 +121,7 @@ struct TabDragButton: NSViewRepresentable {
             super.init(frame: frame)
             isBordered = false; bezelStyle = .inline
             alignment = .center
-            lineBreakMode = .byTruncatingMiddle
+            lineBreakMode = .byTruncatingTail
             setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             target = self; action = #selector(open)
         }

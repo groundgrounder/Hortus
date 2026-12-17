@@ -26,6 +26,7 @@ final class EditorActions {
         return (line, range, match)
     }
     func newline(in view: DiagramTextView) -> Bool {
+        guard view.isEditable else { return false }
         if codeBlockNewline(in: view) { return true }
         let selection = view.selectedRange()
         guard selection.length == 0, let (line, range, match) = item(in: view, at: selection.location),
@@ -131,6 +132,7 @@ final class EditorActions {
     }
 
     func indent(in view: DiagramTextView, backwards: Bool) -> Bool {
+        guard view.isEditable else { return false }
         if codeBlockIndent(in: view, backwards: backwards) { return true }
         let selection = view.selectedRange()
         guard item(in: view, at: selection.location) != nil, let storage = view.textStorage else { return false }
@@ -159,6 +161,7 @@ final class EditorActions {
     }
     @discardableResult
     func toggleTask(in view: DiagramTextView, at position: Int? = nil) -> Bool {
+        guard view.isEditable else { return false }
         let selection = view.selectedRange()
         guard let (line, range, match) = item(in: view, at: position ?? selection.location), match.range(at: 4).location != NSNotFound else { return false }
         let check = range.location + match.range(at: 4).location + 1
@@ -168,7 +171,7 @@ final class EditorActions {
         return true
     }
     func clickTask(in view: DiagramTextView, event: NSEvent) -> Bool {
-        guard let window = view.window, let storage = view.textStorage else { return false }
+        guard view.isEditable, let window = view.window, let storage = view.textStorage else { return false }
         let point = view.convert(event.locationInWindow, from: nil)
         let screenPoint = window.convertPoint(toScreen: event.locationInWindow)
         var candidates: [Int] = []

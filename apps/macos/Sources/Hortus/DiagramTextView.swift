@@ -82,6 +82,7 @@ struct NoteText: NSViewRepresentable {
     let core: WorkspaceCore?
     var document: NoteDocument? = nil
     var sourceMode: Bool = false
+    var readOnlySource: Bool = false
     let remember: (UInt32, [String]) -> Void
     var onFocus: ((UInt32) -> Void)? = nil
     var refreshToken: Int = 0
@@ -333,8 +334,8 @@ struct NoteText: NSViewRepresentable {
             if !changed && fontChanged && view.tableEditor.isActive {
                 view.tableEditor.refreshActiveCellStyle()
             }
-            view.isEditable = input.document != nil && input.document?.readOnlyReason == nil && input.document?.issue != .recovery
-                && input.document?.knowledgeRenameLocked == false && !input.knowledgeLocked && !loading
+            view.isSelectable = true
+            view.isEditable = computeIsEditable()
             input.document?.externalFormatLocked = input.knowledgeLocked
             input.document?.syncFormatToolbarLocks()
             if !view.isEditable { view.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false) }
@@ -401,8 +402,9 @@ struct NoteText: NSViewRepresentable {
             }
             input.document?.onStateChange = { [weak self, weak view] in
                 guard let self, let view else { return }
-                view.isEditable = document?.readOnlyReason == nil && document?.issue != .recovery
-                    && document?.knowledgeRenameLocked == false && self.input?.knowledgeLocked == false && !loading
+                view.isSelectable = true
+                view.isEditable = self.computeIsEditable()
+                view.setAccessibilityLabel(view.isEditable ? L10n.string("Note") : L10n.string("Note, read-only"))
                 document?.syncFormatToolbarLocks()
                 if !view.isEditable {
                     view.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false)
@@ -432,8 +434,10 @@ struct NoteText: NSViewRepresentable {
                         } catch {
                             guard let self, !Task.isCancelled, token == generation else { return }
                             loading = false
-                            self.view?.isEditable = document.readOnlyReason == nil && document.issue != .recovery
-                                && document.knowledgeRenameLocked == false && self.input?.knowledgeLocked == false
+                            self.view?.isSelectable = true
+                            let editable = self.computeIsEditable()
+                            self.view?.isEditable = editable
+                            self.view?.setAccessibilityLabel(editable ? L10n.string("Note") : L10n.string("Note, read-only"))
                             self.view?.diagramIssue = String(describing: error)
                             self.view?.diagramPending = false
                         }
@@ -471,8 +475,9 @@ struct NoteText: NSViewRepresentable {
             view.enclosingScrollView?.contentView.scroll(to: preserve ? origin : CGPoint(x: 0, y: view.minScrollY))
             view.updateActiveEditingLineRanges(invalidate: false)
             suppress = false; suppressSelection = false
-            view.isEditable = document != nil && document?.readOnlyReason == nil && document?.issue != .recovery
-                && document?.knowledgeRenameLocked == false && input?.knowledgeLocked == false
+            view.isSelectable = true
+            view.isEditable = computeIsEditable()
+            view.setAccessibilityLabel(view.isEditable ? L10n.string("Note") : L10n.string("Note, read-only"))
             if !preserve, let document,
                (document.sourceSelectionLength > 0 || document.sourceAnchor > 0
                 || document.sourceAnchorViewportOffset != nil || document.pendingEditingEntryTarget != nil) {
@@ -513,6 +518,29 @@ struct NoteText: NSViewRepresentable {
             scheduleStyles(force: true)
             scheduleFormatContextRefresh(immediate: true)
         }
+        private func computeIsEditable() -> Bool {
+            guard let input, let document = input.document else { return false }
+            return !loading
+                && !input.readOnlySource
+                && !document.reading
+                && document.readOnlyReason == nil
+                && document.issue != .recovery
+                && !document.knowledgeRenameLocked
+                && !input.knowledgeLocked
+        }
+
+        func textView(
+            _ textView: NSTextView,
+            shouldChangeTextIn affectedCharRange: NSRange,
+            replacementString: String?
+        ) -> Bool {
+            if suppress { return true }
+            guard let view, view.isEditable, document?.reading != true, input?.readOnlySource != true else {
+                return false
+            }
+            return true
+        }
+
         func didMoveToWindow() {
             guard let view, view.window != nil else { return }
             if !loading && view.hasSettledContentWidth && lastWidth == 0 {
@@ -2464,7 +2492,7 @@ final class DiagramTextView: NSTextView {
 
     override func keyDown(with event: NSEvent) {
         if !isReading { editingCoordinator?.userDidInteract() }
-        if !isReading, linkCompletion.keyDown(event, in: self) { return }
+        if !isReading, isEditable, linkCompletion.keyDown(event, in: self) { return }
         if event.modifierFlags.contains(.command) { linkCompletion.close() }
         super.keyDown(with: event)
     }
@@ -3035,6 +3063,7 @@ final class DiagramTextView: NSTextView {
         }
         guard isEditable,
               !isReading,
+              editingCoordinator?.document?.reading != true,
               isMarkdownDocument,
               !compositionActive,
               !hasMarkedText(),
@@ -3298,6 +3327,7 @@ final class DiagramTextView: NSTextView {
     }
 
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        guard isEditable else { return }
         if replacementRange.location != NSNotFound, !compositionActive {
             updateTypographyProjection(invalidate: true, editing: replacementRange)
         }
@@ -3311,30 +3341,35 @@ final class DiagramTextView: NSTextView {
         UndoMenuState.scheduleRefresh()
     }
     override func deleteBackward(_ sender: Any?) {
+        guard isEditable else { return }
         if shouldBlockCodeFenceBoundaryDelete(backward: true) { return }
         super.deleteBackward(sender)
         invalidateEnclosingCodeBlockSyntaxIfNeeded()
     }
 
     override func deleteBackwardByDecomposingPreviousCharacter(_ sender: Any?) {
+        guard isEditable else { return }
         if shouldBlockCodeFenceBoundaryDelete(backward: true) { return }
         super.deleteBackwardByDecomposingPreviousCharacter(sender)
         invalidateEnclosingCodeBlockSyntaxIfNeeded()
     }
 
     override func deleteWordBackward(_ sender: Any?) {
+        guard isEditable else { return }
         if shouldBlockCodeFenceBoundaryDelete(backward: true) { return }
         super.deleteWordBackward(sender)
         invalidateEnclosingCodeBlockSyntaxIfNeeded()
     }
 
     override func deleteForward(_ sender: Any?) {
+        guard isEditable else { return }
         if shouldBlockCodeFenceBoundaryDelete(backward: false) { return }
         super.deleteForward(sender)
         invalidateEnclosingCodeBlockSyntaxIfNeeded()
     }
 
     override func deleteWordForward(_ sender: Any?) {
+        guard isEditable else { return }
         if shouldBlockCodeFenceBoundaryDelete(backward: false) { return }
         super.deleteWordForward(sender)
         invalidateEnclosingCodeBlockSyntaxIfNeeded()
@@ -3444,6 +3479,7 @@ final class DiagramTextView: NSTextView {
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
+        guard isEditable else { return }
         let plain = (string as? NSAttributedString)?.string ?? (string as? String)
         if let plain, tryExpandCodeFenceOnInsert(plain: plain, replacementRange: replacementRange) {
             return

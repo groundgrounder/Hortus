@@ -190,8 +190,10 @@ final class ToolbarGeometry {
     nonisolated static let defaultTrailingClearance: CGFloat = 220
     nonisolated static let defaultCollapsedTrailingClearance: CGFloat = 72
     nonisolated static let defaultInterItemGap: CGFloat = 8
-    /// 中间正文列左缘 `[</>]` 源码模式按钮默认保留宽度（36–44 pt 按钮 + 清晰间隙）。
-    nonisolated static let defaultSourceModeReservation: CGFloat = 52
+    /// 中间正文列左缘 `[</>]` 源码模式按钮默认保留宽度（44 pt 按钮 + 间隙）。
+    nonisolated static let defaultSourceModeReservation: CGFloat = 48
+    /// 中间正文列右缘 `[✏️/📖]` 阅读↔编辑单切换按钮默认保留宽度（44 pt 按钮 + 间隙）。
+    nonisolated static let defaultReadEditToggleReservation: CGFloat = 48
 
     var alignedOrigin: CGFloat = defaultAlignedOrigin
     var compactOrigin: CGFloat = defaultCompactOrigin
@@ -201,6 +203,7 @@ final class ToolbarGeometry {
     var rightFixedChromeWidth: CGFloat = ToolbarToolSwitcherLayout.defaultRightFixedChromeWidth
     var alignmentItemGap: CGFloat = 0
     var sourceModeReservation: CGFloat = defaultSourceModeReservation
+    var readEditToggleReservation: CGFloat = defaultReadEditToggleReservation
 
     struct TabsSpan: Equatable, Sendable {
         let alignmentWidth: CGFloat
@@ -269,6 +272,7 @@ final class ToolbarGeometry {
     }
 
     /// 基于真实 `NSToolbarItemViewer` 容器与内容坐标校验并计算对齐起点；当宿主视图相对容器溢出或尚未收敛时返回 `nil` 拒绝写入。
+    /// 若中央左缘 `[</>]` 按钮位于 `editor-tabs` 之前且未挂载 `editor-alignment`，则以 `leadingCenterMinX`（即 `[</>]` 左沿）作为起点，避免重复计入源码按钮宽。
     nonisolated static func computeValidatedOrigin(
         leftShown: Bool,
         expectsAlignmentSpacer: Bool = true,
@@ -277,6 +281,7 @@ final class ToolbarGeometry {
         alignmentContainerFrame: CGRect?,
         alignmentContentFrame: CGRect?,
         leadingAnchorMaxX: CGFloat?,
+        leadingCenterMinX: CGFloat? = nil,
         tolerance: CGFloat = 1.0
     ) -> ValidatedOrigin? {
         guard tabsContainerFrame.minX > 0,
@@ -306,7 +311,7 @@ final class ToolbarGeometry {
                 return ValidatedOrigin(aligned: origin, compact: nil)
             } else {
                 guard alignmentContainerFrame == nil else { return nil }
-                let origin = tabsContentFrame.minX
+                let origin = leadingCenterMinX ?? tabsContentFrame.minX
                 guard origin > 0 else { return nil }
                 if let anchorMaxX = leadingAnchorMaxX, origin < anchorMaxX - tolerance {
                     return nil
@@ -315,7 +320,7 @@ final class ToolbarGeometry {
             }
         } else {
             guard alignmentContainerFrame == nil else { return nil }
-            let origin = tabsContentFrame.minX
+            let origin = leadingCenterMinX ?? tabsContentFrame.minX
             guard origin > 0 else { return nil }
             if let anchorMaxX = leadingAnchorMaxX, origin < anchorMaxX - tolerance {
                 return nil
@@ -324,23 +329,34 @@ final class ToolbarGeometry {
         }
     }
 
-    /// 仅当左侧栏展开且需要 `>= 36 pt` 对齐偏移（扣除真实项间距后仍 `>= 36 pt`）时才挂载 `editor-alignment`。
+    /// 仅当左侧栏展开且需要 `>= 36 pt` 对齐偏移（或在中央左缘挂载 `[</>]` 且需要防越缝前导偏移）时才挂载 `editor-alignment`。
     nonisolated static func shouldMountAlignmentSpacer(
         leftShown: Bool,
         alignmentWidth: CGFloat,
-        alignmentItemGap: CGFloat = 0
+        alignmentItemGap: CGFloat = 0,
+        forceLeadingClearance: Bool = false
     ) -> Bool {
-        leftShown && alignmentWidth >= minimumAlignmentSpacerWidth + max(0, alignmentItemGap)
+        guard leftShown else { return false }
+        if alignmentWidth >= minimumAlignmentSpacerWidth + max(0, alignmentItemGap) {
+            return true
+        }
+        return forceLeadingClearance && alignmentWidth > 0
     }
 
     /// 计算 `editor-alignment` 实际提交给 AppKit 的宽度：无需挂载时返回 `0`，挂载时保证 `>= 36 pt`（零 AppKit 零宽约束警告）。
     nonisolated static func effectiveAlignmentSpacerWidth(
         alignmentWidth: CGFloat,
-        alignmentItemGap: CGFloat = 0
+        alignmentItemGap: CGFloat = 0,
+        forceLeadingClearance: Bool = false
     ) -> CGFloat {
         let gap = max(0, alignmentItemGap)
-        guard alignmentWidth >= minimumAlignmentSpacerWidth + gap else { return 0 }
-        return max(minimumAlignmentSpacerWidth, alignmentWidth - gap)
+        if alignmentWidth >= minimumAlignmentSpacerWidth + gap {
+            return max(minimumAlignmentSpacerWidth, alignmentWidth - gap)
+        }
+        if forceLeadingClearance && alignmentWidth > 0 {
+            return minimumAlignmentSpacerWidth
+        }
+        return 0
     }
 
     /// 当 `0 < alignmentWidth < minimumAlignmentSpacerWidth + gap` 未挂载 `editor-alignment` 时，
@@ -348,22 +364,41 @@ final class ToolbarGeometry {
     nonisolated static func residualTabsLeadingInset(
         for span: TabsSpan,
         leftShown: Bool,
-        alignmentItemGap: CGFloat = 0
+        alignmentItemGap: CGFloat = 0,
+        forceLeadingClearance: Bool = false
     ) -> CGFloat {
         guard leftShown, !shouldMountAlignmentSpacer(
             leftShown: true,
             alignmentWidth: span.alignmentWidth,
-            alignmentItemGap: alignmentItemGap
+            alignmentItemGap: alignmentItemGap,
+            forceLeadingClearance: forceLeadingClearance
         ) else {
             return 0
         }
         return max(0, span.alignmentWidth)
     }
 
-    /// 标签条可用宽度：不再因强塞 36 pt 假空洞而无故扣减可用宽度。
-    nonisolated static func effectiveTabsWidth(for span: TabsSpan, leftShown: Bool) -> CGFloat {
-        _ = leftShown
-        return max(1, span.availableWidth)
+    /// 标签条可用宽度：当为防 `[</>]` 骑缝强制挂载 36 pt `editor-alignment` 时，自动扣除超出原始 `alignmentWidth` 的额外宽度以防右侧越界。
+    nonisolated static func effectiveTabsWidth(
+        for span: TabsSpan,
+        leftShown: Bool,
+        alignmentItemGap: CGFloat = 0,
+        forceLeadingClearance: Bool = false
+    ) -> CGFloat {
+        let mounted = shouldMountAlignmentSpacer(
+            leftShown: leftShown,
+            alignmentWidth: span.alignmentWidth,
+            alignmentItemGap: alignmentItemGap,
+            forceLeadingClearance: forceLeadingClearance
+        )
+        guard mounted else { return max(1, span.availableWidth) }
+        let spacer = effectiveAlignmentSpacerWidth(
+            alignmentWidth: span.alignmentWidth,
+            alignmentItemGap: alignmentItemGap,
+            forceLeadingClearance: forceLeadingClearance
+        )
+        let extra = max(0, (spacer + max(0, alignmentItemGap)) - span.alignmentWidth)
+        return max(1, span.availableWidth - extra)
     }
 
     /// 按当前左侧展开态与工具控件宽返回即时起点，防止左栏变窄或工具关闭后沿用旧宽缓存。
@@ -496,7 +531,7 @@ final class ToolbarGeometry {
     }
 
     /// 计算顶栏标签条的对齐占位、左右安全边界与最大可用宽度，确保在左右侧栏展开/收起、
-    /// 拖拽改宽（180–480 pt）、窄窗（900 pt）及编辑态正文列显示 `source-mode` 时绝不与两侧按钮重叠裁切。
+    /// 拖拽改宽（180–480 pt）、窄窗（900 pt）及中央左 `[</>]` 与右 `[✏️/📖]` 按钮可见时绝不与两侧或自身边界碰撞。
     nonisolated static func computeTabsSpan(
         toolbarWidth: CGFloat,
         leftShown: Bool,
@@ -507,6 +542,7 @@ final class ToolbarGeometry {
         compactOrigin: CGFloat,
         measuredTrailingClearance: CGFloat,
         sourceModeReservation: CGFloat = 0,
+        readEditToggleReservation: CGFloat = 0,
         edgeInset: CGFloat = ChromeMetrics.topbarHorizontalInset
     ) -> TabsSpan {
         let desiredLeft = leftShown ? leftSidebarWidth + edgeInset : compactOrigin
@@ -514,8 +550,8 @@ final class ToolbarGeometry {
         let leading = leftShown ? max(desiredLeft, alignedOrigin) : compactOrigin
         let desiredRight = rightShown ? rightSidebarWidth + edgeInset : 0
         let trailing = max(desiredRight, measuredTrailingClearance)
-        let reservedSource = max(0, sourceModeReservation)
-        let availableWidth = max(1, toolbarWidth - leading - trailing - reservedSource)
+        let reservedCenter = max(0, sourceModeReservation) + max(0, readEditToggleReservation)
+        let availableWidth = max(1, toolbarWidth - leading - trailing - reservedCenter)
         return TabsSpan(
             alignmentWidth: alignmentWidth,
             leading: leading,
@@ -849,13 +885,23 @@ struct ToolbarProbe: NSViewRepresentable {
                 needsFollowUp = true
             }
 
-            // 3. 测算正文列右缘 `[</>]` 源码模式按钮宽度。
-            if let sourceView = visibleItems.first(where: { $0.itemIdentifier.rawValue == "source-mode" })?.view,
-               let sourceRect = Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: sourceView), targetWindow: activeWindow),
-               sourceRect.width > 0 {
-                let reservation = min(72, max(44, ceil(sourceRect.width) + 14))
+            // 3. 测算正文列左缘 `[</>]` 源码模式按钮与右缘 `[✏️/📖]` 读写切换按钮宽度。
+            let sourceModeRect: CGRect? = visibleItems
+                .first(where: { $0.itemIdentifier.rawValue == "source-mode" })?
+                .view
+                .flatMap { Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: $0), targetWindow: activeWindow) }
+            if let sourceModeRect, sourceModeRect.width > 0 {
+                let reservation = min(72, max(44, ceil(sourceModeRect.width) + 6))
                 if abs(geometry.sourceModeReservation - reservation) > 0.5 {
                     geometry.sourceModeReservation = reservation
+                }
+            }
+            if let readEditView = visibleItems.first(where: { $0.itemIdentifier.rawValue == "read-edit-toggle" })?.view,
+               let readEditRect = Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: readEditView), targetWindow: activeWindow),
+               readEditRect.width > 0 {
+                let reservation = min(72, max(44, ceil(readEditRect.width) + 6))
+                if abs(geometry.readEditToggleReservation - reservation) > 0.5 {
+                    geometry.readEditToggleReservation = reservation
                 }
             }
 
@@ -896,8 +942,15 @@ struct ToolbarProbe: NSViewRepresentable {
                        abs(actualAlignmentWidth - expectedAlignmentWidth) > 1.0 {
                         needsFollowUp = true
                     }
-                    if let alignmentContentFrame, tabsContentFrame.minX >= alignmentContentFrame.maxX {
-                        let gap = min(16, max(0, tabsContentFrame.minX - alignmentContentFrame.maxX))
+                    let leadingCenterMinX: CGFloat? = {
+                        if let sourceModeRect, sourceModeRect.minX < tabsContentFrame.minX {
+                            return sourceModeRect.minX
+                        }
+                        return nil
+                    }()
+                    let firstCenterMinX = leadingCenterMinX ?? tabsContentFrame.minX
+                    if let alignmentContentFrame, firstCenterMinX >= alignmentContentFrame.maxX {
+                        let gap = min(16, max(0, firstCenterMinX - alignmentContentFrame.maxX))
                         if abs(geometry.alignmentItemGap - gap) > 0.5 {
                             geometry.alignmentItemGap = gap
                         }
@@ -918,7 +971,8 @@ struct ToolbarProbe: NSViewRepresentable {
                         tabsContentFrame: tabsContentFrame,
                         alignmentContainerFrame: alignmentContainerFrame,
                         alignmentContentFrame: alignmentContentFrame,
-                        leadingAnchorMaxX: leadingAnchorMaxX
+                        leadingAnchorMaxX: leadingAnchorMaxX,
+                        leadingCenterMinX: leadingCenterMinX
                     ) {
                         if let aligned = origin.aligned, abs(geometry.alignedOrigin - aligned) > 0.25 {
                             geometry.alignedOrigin = aligned

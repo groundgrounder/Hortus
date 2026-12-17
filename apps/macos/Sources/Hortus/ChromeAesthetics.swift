@@ -34,6 +34,10 @@ enum ChromeMetrics {
     /// 顶栏单标签居中胶囊最小/最大宽度。
     nonisolated static let topbarSingleTabMinWidth: CGFloat = 180.0
     nonisolated static let topbarSingleTabMaxWidth: CGFloat = 340.0
+    /// 顶栏多标签统一液态玻璃轨道内边距、内浮胶囊高度与标签间距。
+    nonisolated static let topbarRailHorizontalPadding: CGFloat = 3.0
+    nonisolated static let topbarRailTabHeight: CGFloat = 26.0
+    nonisolated static let topbarRailTabSpacing: CGFloat = 2.0
     /// 顶栏多标签单项最小/最大宽度与间距。
     nonisolated static let topbarMultiTabMinWidth: CGFloat = 104.0
     nonisolated static let topbarMultiTabMaxWidth: CGFloat = 240.0
@@ -225,6 +229,30 @@ enum ChromePalette {
             return Color.white.opacity(increasedContrast ? 0.34 : 0.12)
         }
         return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.28 : 0.08)
+    }
+
+    /// 顶栏多标签统一液态玻璃外轨内，激活标签的柔和内浮胶囊填充。
+    nonisolated static func topbarRailActiveTabFill(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.24 : 0.165)
+        }
+        return Color.white.opacity(increasedContrast ? 0.98 : 0.95)
+    }
+
+    /// 顶栏多标签轨道内激活标签的细腻微描边。
+    nonisolated static func topbarRailActiveTabBorder(dark: Bool, increasedContrast: Bool) -> Color {
+        if dark {
+            return Color.white.opacity(increasedContrast ? 0.42 : 0.16)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(increasedContrast ? 0.34 : 0.07)
+    }
+
+    /// 顶栏多标签轨道内激活标签的轻柔投影。
+    nonisolated static func topbarRailActiveTabShadow(dark: Bool) -> Color {
+        if dark {
+            return Color.black.opacity(0.24)
+        }
+        return Color(red: 0.059, green: 0.090, blue: 0.165).opacity(0.09)
     }
 
     /// 顶栏激活标签在增强对比度或降级表面下的柔和胶囊填充。

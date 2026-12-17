@@ -83,6 +83,9 @@ struct StandaloneWindowView: View {
         .windowToolbarFullScreenVisibility(.onHover)
         .navigationTitle(controller.displayFileName)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
+        .onChange(of: controller.document.reading) { _, _ in
+            controller.application?.syncAllWindowToolbars()
+        }
     }
 
     /// 仅覆盖正文列（含顶栏后方）的不透明正文底色，保留右侧贴边大纲的 `.behindWindow` 透底材质。
@@ -107,7 +110,11 @@ struct StandaloneWindowView: View {
                 )
             }
             ZStack {
-                if document.reading {
+                if EditorSurfacePolicy.usesRenderedReadingView(
+                    isReading: document.reading,
+                    isMarkdown: document.isMarkdown,
+                    sourceMode: document.sourceMode
+                ) {
                     ReadingText(
                         document: document,
                         path: path,
@@ -148,6 +155,11 @@ struct StandaloneWindowView: View {
                         core: nil,
                         document: document,
                         sourceMode: document.sourceMode,
+                        readOnlySource: EditorSurfacePolicy.usesReadOnlySource(
+                            isReading: document.reading,
+                            isMarkdown: document.isMarkdown,
+                            sourceMode: document.sourceMode
+                        ),
                         remember: { _, _ in },
                         onFocus: { controller.enterFocus(block: $0) },
                         refreshToken: controller.diagramRefreshToken,
@@ -244,6 +256,26 @@ struct StandaloneWindowView: View {
             .disabled(controller.preparingClose || controller.closing)
         }
 
+        if controller.document.isMarkdown {
+            ToolbarItem(id: "standalone-source-mode", placement: .navigation) {
+                Toggle(isOn: Binding(
+                    get: { controller.document.sourceMode },
+                    set: { next in
+                        if next != controller.document.sourceMode {
+                            controller.toggleSourceMode()
+                        }
+                    }
+                )) {
+                    Label(L10n.string("Source"), systemImage: "chevron.left.forwardslash.chevron.right")
+                }
+                .toggleStyle(.button)
+                .tint(controller.document.sourceMode ? .accentColor : nil)
+                .help(L10n.string("Source Mode ⌘/"))
+                .accessibilityLabel(L10n.string("Source Mode"))
+                .accessibilityIdentifier("standalone-source-mode")
+            }
+        }
+
         ToolbarItem(id: "standalone-title", placement: .principal) {
             VStack(spacing: 1) {
                 HStack(spacing: 5) {
@@ -272,37 +304,18 @@ struct StandaloneWindowView: View {
         }
         .sharedBackgroundVisibility(.hidden)
 
-        if !controller.document.reading && controller.document.isMarkdown {
-            ToolbarItem(id: "standalone-source-mode", placement: .primaryAction) {
-                Toggle(isOn: Binding(
-                    get: { controller.document.sourceMode },
-                    set: { next in
-                        if next != controller.document.sourceMode {
-                            controller.toggleSourceMode()
-                        }
-                    }
-                )) {
-                    Label(L10n.string("Source Mode"), systemImage: "chevron.left.forwardslash.chevron.right")
-                }
-                .toggleStyle(.button)
-                .tint(controller.document.sourceMode ? .accentColor : nil)
-                .help(L10n.string("Source Mode ⌘/"))
-                .accessibilityIdentifier("standalone-source-mode")
-            }
-            ToolbarSpacer(.fixed, placement: .primaryAction)
-        }
-
         ToolbarItem(id: "standalone-toggle-view", placement: .primaryAction) {
             let reading = controller.document.reading
             Button {
                 controller.toggleView()
             } label: {
                 Label(
-                    reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"),
+                    reading ? L10n.string("Editing") : L10n.string("Reading"),
                     systemImage: reading ? "pencil" : "book"
                 )
             }
             .help(reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"))
+            .accessibilityLabel(reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"))
             .accessibilityIdentifier("standalone-toggle-view")
         }
 

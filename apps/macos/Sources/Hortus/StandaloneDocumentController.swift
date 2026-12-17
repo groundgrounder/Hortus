@@ -308,13 +308,15 @@ final class StandaloneDocumentController: Identifiable {
         document.sourceSelectionLength = 0
         document.sourceAnchorViewportOffset = nil
         guard let view = document.mountedTextView else { return }
-        if document.reading {
-            view.readingCoordinator?.reveal(source: start, length: 0)
+        if let coordinator = view.readingCoordinator {
+            coordinator.reveal(source: start, length: 0)
         } else {
             let location = max(0, min(start, view.sourceUTF16Length))
             view.revealCharacter(at: location)
             view.setSelectedRange(NSRange(location: location, length: 0))
-            view.window?.makeFirstResponder(view)
+            if view.isEditable {
+                view.window?.makeFirstResponder(view)
+            }
         }
     }
 
@@ -329,14 +331,76 @@ final class StandaloneDocumentController: Identifiable {
         enqueueViewSwitch { [weak self] in await self?.toggleCurrentSourceMode() }
     }
 
-    func toggleCurrentSourceMode() async {
-        guard document.isMarkdown else { return }
-        if document.reading {
-            document.sourceMode = true
-            await toggleCurrentView()
+    private func captureReadingAnchor(from view: DiagramTextView) {
+        let preservedOffset = document.sourceAnchorViewportOffset
+        guard let coordinator = view.readingCoordinator else { return }
+        if coordinator.revealPending {
+            if let pendingLocation = coordinator.pendingRevealLocation {
+                document.sourceAnchor = pendingLocation
+            }
+            document.sourceAnchorViewportOffset = coordinator.pendingRevealOffset ?? preservedOffset
             return
         }
+        let selected = view.selectedRange()
+        let position = selected.length > 0 ? selected.location : coordinator.visibleInsertionPosition()
+        var mapped: Int?
+        var anchorDisplayPosition: Int?
+        if selected.length == 0, coordinator.atDocumentBottom() {
+            mapped = coordinator.sourceLength
+        } else if let position, let source = coordinator.sourcePosition(at: position) {
+            mapped = source
+            anchorDisplayPosition = position
+        } else if let fallback = coordinator.visibleInsertionPosition() {
+            mapped = coordinator.sourcePosition(at: fallback)
+            anchorDisplayPosition = fallback
+        }
+        if let mapped {
+            document.sourceAnchor = mapped
+            if selected.length == 0 { document.sourceSelectionLength = 0 }
+            document.sourceAnchorViewportOffset = anchorDisplayPosition.flatMap {
+                view.viewportOffsetForCharacter(at: $0)
+            }
+        } else {
+            document.sourceAnchorViewportOffset = preservedOffset
+        }
+    }
+
+    private func captureSourceSurfaceAnchor(from view: DiagramTextView) {
+        let preservedOffset = document.sourceAnchorViewportOffset
+        if let coordinator = view.editingCoordinator, coordinator.hasPendingInitialAnchor {
+            if let pendingLocation = coordinator.pendingInitialAnchorLocation {
+                document.sourceAnchor = pendingLocation
+            }
+            document.sourceAnchorViewportOffset = coordinator.pendingInitialAnchorOffset ?? preservedOffset
+            return
+        }
+        let selected = view.selectedRange()
+        if selected.location != NSNotFound, selected.location >= 0,
+           selected.location <= view.sourceUTF16Length,
+           view.sourceUTF16Length > 0 || document.text.isEmpty {
+            document.sourceAnchor = selected.location
+            document.sourceSelectionLength = 0
+            document.sourceAnchorViewportOffset = view.viewportOffsetForCharacter(at: selected.location)
+        }
+    }
+
+    func toggleCurrentSourceMode() async {
+        guard document.isMarkdown else { return }
         let next = !document.sourceMode
+        if document.reading {
+            if next {
+                if let view = textView, view.readingCoordinator != nil {
+                    captureReadingAnchor(from: view)
+                }
+                if document.initialSourceStyles == nil {
+                    document.initialSourceStyles = SourceStyling.request(document.io, since: .max, force: true)
+                }
+            } else if let view = textView, !view.isReading {
+                captureSourceSurfaceAnchor(from: view)
+            }
+            document.sourceMode = next
+            return
+        }
         document.sourceMode = next
         if let view = document.mountedTextView, !view.isReading {
             view.setSourceMode(next)

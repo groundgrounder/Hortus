@@ -14,21 +14,30 @@ struct ShellView: View {
 
     var body: some View {
         let span = tabsSpan
+        let forceLeadingClearance = showsSourceModeButton
         let mountsAlignmentSpacer = ToolbarGeometry.shouldMountAlignmentSpacer(
             leftShown: layout.isShown(.left),
             alignmentWidth: span.alignmentWidth,
-            alignmentItemGap: geometry.alignmentItemGap
+            alignmentItemGap: geometry.alignmentItemGap,
+            forceLeadingClearance: forceLeadingClearance
         )
         let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(
             alignmentWidth: span.alignmentWidth,
-            alignmentItemGap: geometry.alignmentItemGap
+            alignmentItemGap: geometry.alignmentItemGap,
+            forceLeadingClearance: forceLeadingClearance
         )
         let residualLeadingInset = ToolbarGeometry.residualTabsLeadingInset(
             for: span,
             leftShown: layout.isShown(.left),
-            alignmentItemGap: geometry.alignmentItemGap
+            alignmentItemGap: geometry.alignmentItemGap,
+            forceLeadingClearance: forceLeadingClearance
         )
-        let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(for: span, leftShown: layout.isShown(.left))
+        let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(
+            for: span,
+            leftShown: layout.isShown(.left),
+            alignmentItemGap: geometry.alignmentItemGap,
+            forceLeadingClearance: forceLeadingClearance
+        )
         let totalTabsItemWidth = residualLeadingInset + effectiveTabsWidth
         ZStack {
             editorBackdrop
@@ -170,9 +179,13 @@ struct ShellView: View {
                    alignment: region == .left ? .leading : .trailing)
     }
 
+    /// Markdown 文档在阅读态与编辑态均显示左置 `[</>]` 源码模式按钮；非 Markdown 隐藏。
     private var showsSourceModeButton: Bool {
-        guard let document = workspace.current?.document else { return false }
-        return !document.reading && document.isMarkdown
+        workspace.current?.document?.isMarkdown == true
+    }
+
+    private var showsReadEditToggleButton: Bool {
+        workspace.current?.document != nil
     }
 
     private var leftToolsResolution: ToolbarToolSwitcherLayout.Resolution? {
@@ -227,6 +240,9 @@ struct ShellView: View {
         hasher.combine(Int(span.availableWidth.rounded()))
         hasher.combine(Int(span.alignmentWidth.rounded()))
         hasher.combine(showsSourceModeButton)
+        hasher.combine(showsReadEditToggleButton)
+        hasher.combine(workspace.current?.document?.reading)
+        hasher.combine(workspace.current?.document?.sourceMode)
         hasher.combine(application.showToolbarLabels)
         return hasher.finalize()
     }
@@ -249,7 +265,8 @@ struct ShellView: View {
                 rightShown: layout.isShown(.right),
                 rightToolsWidth: rightToolsWidth
             ),
-            sourceModeReservation: showsSourceModeButton ? geometry.sourceModeReservation : 0
+            sourceModeReservation: showsSourceModeButton ? geometry.sourceModeReservation : 0,
+            readEditToggleReservation: showsReadEditToggleButton ? geometry.readEditToggleReservation : 0
         )
     }
 
@@ -276,26 +293,52 @@ struct ShellView: View {
         }
         if !workspace.tabs.isEmpty {
             let span = tabsSpan
+            let forceLeadingClearance = showsSourceModeButton
             let mountsAlignmentSpacer = ToolbarGeometry.shouldMountAlignmentSpacer(
                 leftShown: layout.isShown(.left),
                 alignmentWidth: span.alignmentWidth,
-                alignmentItemGap: geometry.alignmentItemGap
+                alignmentItemGap: geometry.alignmentItemGap,
+                forceLeadingClearance: forceLeadingClearance
             )
             let alignmentSpacerWidth = ToolbarGeometry.effectiveAlignmentSpacerWidth(
                 alignmentWidth: span.alignmentWidth,
-                alignmentItemGap: geometry.alignmentItemGap
+                alignmentItemGap: geometry.alignmentItemGap,
+                forceLeadingClearance: forceLeadingClearance
             )
             let residualLeadingInset = ToolbarGeometry.residualTabsLeadingInset(
                 for: span,
                 leftShown: layout.isShown(.left),
-                alignmentItemGap: geometry.alignmentItemGap
+                alignmentItemGap: geometry.alignmentItemGap,
+                forceLeadingClearance: forceLeadingClearance
             )
-            let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(for: span, leftShown: layout.isShown(.left))
+            let effectiveTabsWidth = ToolbarGeometry.effectiveTabsWidth(
+                for: span,
+                leftShown: layout.isShown(.left),
+                alignmentItemGap: geometry.alignmentItemGap,
+                forceLeadingClearance: forceLeadingClearance
+            )
             if mountsAlignmentSpacer {
                 ToolbarItem(id: "editor-alignment") {
                     Color.clear.frame(width: alignmentSpacerWidth, height: 1)
                 }
                 .sharedBackgroundVisibility(.hidden)
+            }
+            if let document = workspace.current?.document, document.isMarkdown {
+                ToolbarItem(id: "source-mode") {
+                    Toggle(isOn: Binding(
+                        get: { document.sourceMode },
+                        set: { next in
+                            if next != document.sourceMode { workspace.toggleSourceMode() }
+                        }
+                    )) {
+                        Label(L10n.string("Source"), systemImage: "chevron.left.forwardslash.chevron.right")
+                    }
+                    .toggleStyle(.button)
+                    .tint(document.sourceMode ? .accentColor : nil)
+                    .help(L10n.string("Source Mode ⌘/"))
+                    .accessibilityLabel(L10n.string("Source Mode"))
+                    .accessibilityIdentifier("source-mode-toggle")
+                }
             }
             ToolbarItem(id: "editor-tabs") {
                 EditorTabs(maximumWidth: effectiveTabsWidth)
@@ -303,23 +346,22 @@ struct ShellView: View {
                     .padding(.leading, residualLeadingInset)
             }
             .sharedBackgroundVisibility(.hidden)
-        }
-        if let document = workspace.current?.document,
-           !document.reading, document.isMarkdown {
-            ToolbarItem(id: "source-mode") {
-                Toggle(isOn: Binding(
-                    get: { document.sourceMode },
-                    set: { next in
-                        if next != document.sourceMode { workspace.toggleSourceMode() }
+            if let document = workspace.current?.document {
+                ToolbarItem(id: "read-edit-toggle") {
+                    let reading = document.reading
+                    Button {
+                        workspace.toggleView()
+                        scheduleToolbarSync()
+                    } label: {
+                        Label(
+                            reading ? L10n.string("Editing") : L10n.string("Reading"),
+                            systemImage: reading ? "pencil" : "book"
+                        )
                     }
-                )) {
-                    Label(L10n.string("Source"), systemImage: "chevron.left.forwardslash.chevron.right")
+                    .help(reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"))
+                    .accessibilityLabel(reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"))
+                    .accessibilityIdentifier("read-edit-toggle")
                 }
-                .toggleStyle(.button)
-                .tint(document.sourceMode ? .accentColor : nil)
-                .help(L10n.string("Source Mode ⌘/"))
-                .accessibilityLabel(L10n.string("Source Mode"))
-                .accessibilityIdentifier("source-mode-toggle")
             }
         }
         // 去掉标题后中间没有弹性空间了，要显式撑开，面板按钮才会回到右上角
