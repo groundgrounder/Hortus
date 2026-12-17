@@ -4,10 +4,10 @@ import Testing
 
 @Suite @MainActor
 struct LayoutTests {
-    @Test func defaultLayoutHasSevenStaticToolsAndOneTerminal() {
+    @Test func defaultLayoutHasSevenStaticToolsAndOnDemandTerminal() {
         let layout = Layout()
         #expect(Set(layout.staticTools) == Set(StaticTool.allCases))
-        #expect(layout.terminalIDs.count == 1)
+        #expect(layout.terminalIDs.isEmpty)
         #expect(layout.availableGroups(in: .left).first?.tabs == [.tool(.files), .tool(.search), .tool(.tags)])
         #expect(layout.availableTabs(layout.availableGroups(in: .right)[0]) == [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)])
         #expect(layout.availableGroups(in: .right)[0].selected == .tool(.outline))
@@ -15,7 +15,8 @@ struct LayoutTests {
 
     @Test func mergeKeepsEveryToolExactlyOnceAndTerminalIdentityStable() {
         let layout = Layout()
-        let terminal = layout.terminalIDs[0]
+        let terminal = UUID()
+        layout.add(.terminal(terminal), to: layout.availableGroups(in: .right)[0].id)
         let target = layout.availableGroups(in: .left)[0]
         layout.move(.terminal(terminal), into: target.id)
         #expect(layout.availableGroups(in: .left)[0].selected == .terminal(terminal))
@@ -38,14 +39,17 @@ struct LayoutTests {
 
     @Test func movingToHiddenOrEmptyRegionRevealsIt() {
         let layout = Layout()
-        #expect(!layout.isShown(.bottom))
-        layout.moveToRegion(.tool(.files), .bottom)
-        #expect(layout.isShown(.bottom))
-        layout.moveToRegion(.tool(.outline), .left)
-        #expect(layout.availableGroups(in: .right).map(\.tabs) == [[.tool(.backlinks), .tool(.changes), .tool(.agent)]])
-        layout.moveToRegion(.terminal(layout.terminalIDs[0]), .right)
+        layout.visible[.right] = false
+        #expect(!layout.isShown(.right))
+        layout.moveToRegion(.tool(.files), .right)
         #expect(layout.isShown(.right))
-        #expect(layout.availableGroups(in: .right)[0].tabs == [.tool(.backlinks), .tool(.changes), .tool(.agent), .terminal(layout.terminalIDs[0])])
+        layout.moveToRegion(.tool(.outline), .left)
+        #expect(layout.availableGroups(in: .right).map(\.tabs) == [[.tool(.backlinks), .tool(.changes), .tool(.agent), .tool(.files)]])
+        let terminal = UUID()
+        layout.add(.terminal(terminal), to: layout.availableGroups(in: .left)[0].id)
+        layout.moveToRegion(.terminal(terminal), .right)
+        #expect(layout.isShown(.right))
+        #expect(layout.availableGroups(in: .right)[0].tabs == [.tool(.backlinks), .tool(.changes), .tool(.agent), .tool(.files), .terminal(terminal)])
     }
 
     @Test func staticToolIsUniqueAndCanBeClosedAndReadded() {
@@ -64,8 +68,8 @@ struct LayoutTests {
 
     @Test func terminalCommandsUseCurrentThenLastUsedTerminal() {
         let layout = Layout()
-        layout.visible[.bottom] = true
-        let terminal = layout.terminalIDs[0]
+        let terminal = UUID()
+        layout.add(.terminal(terminal), to: layout.availableGroups(in: .right)[0].id)
         #expect(layout.currentTerminalID == terminal)
         layout.select(.tool(.files), in: layout.availableGroups(in: .left)[0].id)
         #expect(layout.currentTerminalID == terminal)
@@ -78,9 +82,10 @@ struct LayoutTests {
 
     @Test func dynamicTerminalsAreIndependentAndCloseOnlyOne() {
         let layout = Layout()
-        let first = layout.terminalIDs[0]
+        let first = UUID()
         let second = UUID()
         let third = UUID()
+        layout.add(.terminal(first), to: layout.availableGroups(in: .right)[0].id)
         layout.add(.terminal(second), to: layout.availableGroups(in: .left)[0].id)
         layout.add(.terminal(third), to: layout.availableGroups(in: .right)[0].id)
         #expect(Set(layout.terminalIDs) == Set([first, second, third]))
@@ -91,13 +96,16 @@ struct LayoutTests {
         layout.remove(.terminal(third))
         #expect(layout.terminalIDs.isEmpty)
         let restored = layout.state
-        #expect(restored.regions.values.flatMap(\.groups).flatMap(\.tabs).filter { $0 == "terminal" }.count == 1)
+        #expect(restored.regions["bottom"]?.groups.isEmpty == true)
+        #expect(restored.regions.values.flatMap(\.groups).flatMap(\.tabs).filter { $0 == "terminal" }.isEmpty)
     }
 
     @Test func invalidDropsAndMissingTargetsDoNotLoseTools() {
         let layout = Layout()
         let first = layout.availableGroups(in: .left)[0]
-        let terminal = ToolID.terminal(layout.terminalIDs[0])
+        let terminalID = UUID()
+        layout.add(.terminal(terminalID), to: layout.availableGroups(in: .right)[0].id)
+        let terminal = ToolID.terminal(terminalID)
         #expect(!layout.canMerge(nil, into: first))
         #expect(!layout.canMerge(.tool(.files), into: first))
         #expect(layout.canMerge(terminal, into: first))
@@ -144,7 +152,7 @@ struct LayoutTests {
         })
     }
 
-    @Test func legacyLayoutRestoresKnowledgeToolsInTheirSavedPositions() throws {
+    @Test func legacyLayoutRestoresKnowledgeToolsAndMigratesBottomIntoRight() throws {
         let legacy = LayoutState(regions: [
             "left": .init(groups: [.init(id: UUID(), tabs: ["tags", "files", "search"], selected: "tags")], visible: false, size: 300),
             "right": .init(groups: [
@@ -156,10 +164,14 @@ struct LayoutTests {
         let restored = Layout()
         restored.restore(try JSONDecoder().decode(LayoutState.self, from: JSONEncoder().encode(legacy)))
         #expect(restored.availableGroups(in: .left).map(\.tabs) == [[.tool(.tags), .tool(.files), .tool(.search)]])
-        #expect(restored.availableGroups(in: .right).map(\.tabs) == [[.tool(.backlinks)], [.tool(.outline), .tool(.changes)]])
         #expect(restored.terminalIDs.count == 1)
-        #expect(restored.region(containing: .terminal(restored.terminalIDs[0])) == .bottom)
-        #expect(restored.visible[.left] == false && restored.visible[.bottom] == true)
+        let migratedTerminal = restored.terminalIDs[0]
+        #expect(restored.region(containing: .terminal(migratedTerminal)) == .right)
+        #expect(restored.availableGroups(in: .right).map(\.tabs) == [
+            [.tool(.backlinks), .terminal(migratedTerminal)],
+            [.tool(.outline), .tool(.changes)],
+        ])
+        #expect(restored.visible[.left] == false && restored.visible[.right] == true)
         #expect(restored.size[.left] == 300)
         #expect(restored.persistedState.regions["left"]?.groups.first?.selected == "tags")
         #expect(restored.region(containing: .tool(.tags)) == .left)

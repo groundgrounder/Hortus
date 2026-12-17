@@ -197,22 +197,22 @@ struct M17Tests {
         await workspace.toggleCurrentSourceMode()
         #expect(workspace.current?.document?.sourceMode == false)
 
-        // 阅读态下按 ⌘/ 直接切入编辑态并开启源码模式
+        // 阅读态下按 ⌘/ 保持阅读态并切入只读源码模式
         workspace.selected = "a.md"
         let docA = try #require(workspace.current?.document)
         docA.reading = true
         docA.sourceMode = false
         #expect(workspace.canToggleSourceMode)
         await workspace.toggleCurrentSourceMode()
-        #expect(docA.reading == false)
-        #expect(docA.sourceMode == true)
-
-        // 同一标签页「编辑（源码模式）→ 阅读 → 编辑」保留 sourceMode == true
-        await workspace.toggleCurrentView()
         #expect(docA.reading == true)
         #expect(docA.sourceMode == true)
+
+        // 同一标签页「阅读（只读源码）→ 编辑（源码模式）→ 阅读（只读源码）」保留 sourceMode == true
         await workspace.toggleCurrentView()
         #expect(docA.reading == false)
+        #expect(docA.sourceMode == true)
+        await workspace.toggleCurrentView()
+        #expect(docA.reading == true)
         #expect(docA.sourceMode == true)
 
         // 多标签页 sourceMode 彼此独立
@@ -274,14 +274,14 @@ struct M17Tests {
     }
 
     @Test func toolbarGeometryIncludesSourceModeAndAnchorPreservesViewportOffset() async throws {
-        // ToolbarGeometry 必须把 source-mode 计入 trailingClearance
+        // ToolbarGeometry 必须把 read-edit-toggle 与 source-mode 计入 trailingClearance
         let withoutSource = ToolbarGeometry.computeTrailingClearance(
             windowWidth: 1200,
-            itemMinX: [("bottom-panel", 1110), ("right-panel", 1150)]
+            itemMinX: [("read-edit-toggle", 1110), ("right-panel", 1150)]
         )
         let withSource = ToolbarGeometry.computeTrailingClearance(
             windowWidth: 1200,
-            itemMinX: [("source-mode", 1070), ("bottom-panel", 1110), ("right-panel", 1150)]
+            itemMinX: [("source-mode", 1070), ("read-edit-toggle", 1110), ("right-panel", 1150)]
         )
         #expect(withoutSource == 110)
         #expect(withSource == 150)

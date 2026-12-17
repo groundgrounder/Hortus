@@ -918,6 +918,7 @@ struct AgentPanelView: View {
                 .help(tooltip)
                 .accessibilityLabel(tooltip)
                 .accessibilityIdentifier("agent-merged-model-thought-menu")
+                .background(ContentFrameProbe(name: "agent-merged-model-thought-menu"))
             }
             .frame(height: 24)
         } else {

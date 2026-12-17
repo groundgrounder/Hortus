@@ -33,20 +33,21 @@ struct EditorTabsTests {
         workspace.tabs = (0..<12).map { NoteTab(path: "long-note-title-\($0).md", loading: false) }
         try await settle(host)
         #expect(width > 490 && width <= 500)
-        let scroll = try #require(scrollViews(in: host).first { ($0.documentView?.frame.width ?? 0) > $0.contentSize.width })
-        #expect(scroll.frame.width <= 500)
-        // 允许末端胶囊内边距，最后一个标签本身必须完整可见。
-        #expect(scroll.documentVisibleRect.maxX >= (scroll.documentView?.frame.maxX ?? 0) - 8)
-        scroll.documentView?.scroll(.zero)
-        scroll.reflectScrolledClipView(scroll.contentView)
-        let before = scroll.documentVisibleRect.minX
-        scroll.documentView?.scroll(NSPoint(x: 200, y: 0))
-        scroll.reflectScrolledClipView(scroll.contentView)
-        #expect(scroll.documentVisibleRect.minX > before)
+        // M30 Safari 风格统一玻璃轨道：无横向滚动容器，全部 12 枚标签自动等比变窄收在 maximumWidth 内。
+        #expect(scrollViews(in: host).isEmpty)
+        let buttons = tabButtons(in: host)
+        #expect(buttons.count == 12)
+        for button in buttons {
+            let frame = button.convert(button.bounds, to: host)
+            #expect(frame.minX >= -0.5)
+            #expect(frame.maxX <= 500.5)
+            #expect(frame.width > 0)
+        }
 
         workspace.selected = "long-note-title-0.md"
         try await settle(host)
-        #expect(scroll.documentVisibleRect.minX < 1)
+        #expect(scrollViews(in: host).isEmpty)
+        #expect(tabButtons(in: host).count == 12)
 
         for tab in workspace.tabs.dropFirst() { workspace.closeTab(tab.path) }
         try await settle(host)

@@ -43,13 +43,11 @@ struct M28Tests {
 
     // MARK: - A2: 主组顶栏压平 + 左右纯图标切换胶囊几何防重叠
 
-    @Test func primarySidebarGroupsFlattenTabStripWhileSecondaryAndBottomRetainIt() {
+    @Test func primarySidebarGroupsFlattenTabStripWhileSecondaryRetainsIt() {
         #expect(!GroupView.showsHeaderTabStrip(region: .left, isPrimaryGroup: true))
         #expect(!GroupView.showsHeaderTabStrip(region: .right, isPrimaryGroup: true))
         #expect(GroupView.showsHeaderTabStrip(region: .left, isPrimaryGroup: false))
         #expect(GroupView.showsHeaderTabStrip(region: .right, isPrimaryGroup: false))
-        #expect(GroupView.showsHeaderTabStrip(region: .bottom, isPrimaryGroup: true))
-        #expect(GroupView.showsHeaderTabStrip(region: .bottom, isPrimaryGroup: false))
     }
 
     @Test func toolbarGeometryHandlesLeftRightToolSwitchersAndLabelModeWithoutOverlap() throws {
@@ -57,7 +55,6 @@ struct M28Tests {
             windowWidth: 1320,
             itemMinX: [
                 ("right-tools", 1044),
-                ("bottom-panel", 1228),
                 ("right-panel", 1268),
             ]
         ))
@@ -66,7 +63,6 @@ struct M28Tests {
             itemMinX: [
                 ("source-mode", 996),
                 ("right-tools", 1044),
-                ("bottom-panel", 1228),
                 ("right-panel", 1268),
             ]
         ))
@@ -138,7 +134,7 @@ struct M28Tests {
             toolbar.displayMode = .iconOnly
             let delegate = StaticToolbarDelegate(ids: [
                 "left-panel", "left-tools", "source-mode",
-                "right-tools", "bottom-panel", "right-panel",
+                "read-edit-toggle", "right-tools", "right-panel",
             ])
             objc_setAssociatedObject(toolbar, "delegate", delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
             toolbar.delegate = delegate
@@ -501,16 +497,16 @@ struct M28Tests {
             }
         }
 
-        // 右栏 5 工具典型窄栏 245 pt -> 中窄溢出态（必含 Agent）与宽栏 350 pt -> 完整平铺 + '+'
-        let right245 = ToolbarToolSwitcherLayout.resolve(
-            availableWidth: ToolbarToolSwitcherLayout.availableWidth(for: .right, sidebarWidth: 245),
+        // 右栏 5 工具典型窄栏 215 pt（移除底栏钮释放 36 pt 空间后，215 pt 触发中窄溢出态且必含 Agent）与宽栏 350 pt -> 完整平铺 + '+'
+        let right215 = ToolbarToolSwitcherLayout.resolve(
+            availableWidth: ToolbarToolSwitcherLayout.availableWidth(for: .right, sidebarWidth: 215),
             tools: rightFiveTools,
             selected: .tool(.agent)
         )
-        #expect(right245.mode == .overflow)
-        #expect(right245.visibleTools.contains(.tool(.agent)))
-        #expect(right245.visibleTools.count >= 1)
-        #expect(!right245.overflowTools.isEmpty)
+        #expect(right215.mode == .overflow)
+        #expect(right215.visibleTools.contains(.tool(.agent)))
+        #expect(right215.visibleTools.count >= 1)
+        #expect(!right215.overflowTools.isEmpty)
 
         let right350 = ToolbarToolSwitcherLayout.resolve(
             availableWidth: ToolbarToolSwitcherLayout.availableWidth(for: .right, sidebarWidth: 350),
@@ -557,7 +553,6 @@ struct M28Tests {
             items: [
                 .init(id: "source-mode", minX: 1020, maxX: 1056),
                 .init(id: "right-tools", minX: 1120, maxX: 1233),
-                .init(id: "bottom-panel", minX: 1245, maxX: 1285),
                 .init(id: "right-panel", minX: 1285, maxX: 1326),
             ]
         ))
@@ -704,9 +699,9 @@ struct M28Tests {
         #expect(!layout.availableGroups(in: .left).isEmpty)
     }
 
-    // MARK: - M28 v2 A4: 底栏与次级拆分组 macOS 27 同源设计语言（.sidebar 材质、1 pt 暗缝、无硬横线、轻量终端内边距）
+    // MARK: - M28 v2 A4: 侧栏材质、无硬横线与轻量终端内边距
 
-    @Test func bottomPanelUsesUnifiedSidebarMaterialDarkSeamNoTabDividerAndLightTerminalPadding() throws {
+    @Test func sidebarUsesUnifiedMaterialNoTabDividerAndLightTerminalPadding() throws {
         _ = NSApplication.shared
 
         func firstVisualEffectView(in view: NSView) -> NSVisualEffectView? {
@@ -717,10 +712,10 @@ struct M28Tests {
             return nil
         }
 
-        // 1. EdgeBottomBackdrop 标准浅/深色使用与左右侧栏同源的 .sidebar 原生透底材质
+        // 1. EdgeSidebarBackdrop 标准浅/深色使用 .sidebar 原生透底材质
         for dark in [false, true] {
-            let host = NSHostingView(rootView: EdgeBottomBackdrop(dark: dark, increasedContrast: false))
-            host.frame = NSRect(x: 0, y: 0, width: 800, height: 220)
+            let host = NSHostingView(rootView: EdgeSidebarBackdrop(region: .right, dark: dark, increasedContrast: false))
+            host.frame = NSRect(x: 0, y: 0, width: 260, height: 600)
             host.layoutSubtreeIfNeeded()
             let effect = try #require(firstVisualEffectView(in: host))
             #expect(effect.material == .sidebar)
@@ -729,8 +724,8 @@ struct M28Tests {
         }
 
         // 2. 增强对比度平滑回退高可读 sidebarSurface（不挂载透底 NSVisualEffectView）
-        let hcHost = NSHostingView(rootView: EdgeBottomBackdrop(dark: true, increasedContrast: true))
-        hcHost.frame = NSRect(x: 0, y: 0, width: 800, height: 220)
+        let hcHost = NSHostingView(rootView: EdgeSidebarBackdrop(region: .right, dark: true, increasedContrast: true))
+        hcHost.frame = NSRect(x: 0, y: 0, width: 260, height: 600)
         hcHost.layoutSubtreeIfNeeded()
         #expect(firstVisualEffectView(in: hcHost) == nil)
 

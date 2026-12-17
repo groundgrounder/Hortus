@@ -1065,7 +1065,7 @@ struct M29Tests {
         application.configure(application.initial)
         let workspace = application.initial.workspace
         await attach(document, to: workspace, application: application)
-        let tab = try #require(workspace.terminals.allTabs.first)
+        let tab = try #require(workspace.addShell(in: .right))
         let session = tab.session
         let view = startTestShell(session, in: document.vault)
         let shellPid = session.inspectionShellPid
@@ -1115,8 +1115,8 @@ struct M29Tests {
         application.configure(record)
         let workspace = record.workspace
         await attach(document, to: workspace, application: application)
-        let target = try #require(workspace.terminals.allTabs.first)
-        let other = try #require(workspace.addShell(in: .bottom))
+        let target = try #require(workspace.addShell(in: .right))
+        let other = try #require(workspace.addShell(in: .right))
         workload.configure(workspace, terminal: target.session)
         other.session.inspectionMarkRunning()
         other.session.foregroundTaskDetectorOverride = { true }
@@ -1154,7 +1154,7 @@ struct M29Tests {
         application.configure(application.initial)
         let workspace = application.initial.workspace
         await attach(document, to: workspace, application: application)
-        let terminal = try #require(workspace.terminals.allTabs.first)
+        let terminal = try #require(workspace.addShell(in: .right))
         workload.configure(workspace, terminal: terminal.session)
         var prompts = 0
         var proceed = false
@@ -1193,7 +1193,7 @@ struct M29Tests {
         application.records.append(target)
         application.configure(target)
         await attach(document, to: target.workspace, application: application)
-        let terminal = try #require(target.workspace.terminals.allTabs.first)
+        let terminal = try #require(target.workspace.addShell(in: .right))
         workload.configure(target.workspace, terminal: terminal.session)
         application.initial.workspace.agentPanel.phase = .running
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
@@ -1282,7 +1282,7 @@ struct M29Tests {
         let record = application.initial
         let workspace = record.workspace
         await attach(document, to: workspace, application: application)
-        let terminal = try #require(workspace.terminals.allTabs.first)
+        let terminal = try #require(workspace.addShell(in: .right))
         Workload.both.configure(workspace, terminal: terminal.session)
         workspace.promptActiveTasks = { _, _ in Issue.record("Unexpected workspace prompt during inspection"); return false }
         application.promptActiveTasks = { _, _ in Issue.record("Unexpected app prompt during inspection"); return false }

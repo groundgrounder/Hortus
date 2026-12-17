@@ -16,9 +16,10 @@ struct M22Tests {
         #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("right-tools"))
         #expect(!ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("right-add"))
         #expect(!ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("source-mode"))
-        #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("bottom-panel"))
+        #expect(!ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("bottom-panel"))
         #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("right-panel"))
         #expect(ToolbarGeometry.trailingItemIdentifiers.contains("source-mode"))
+        #expect(ToolbarGeometry.trailingItemIdentifiers.contains("read-edit-toggle"))
         #expect(ToolbarGeometry.resizableItemIdentifiers.contains("left-tools"))
         #expect(ToolbarGeometry.resizableItemIdentifiers.contains("right-tools"))
         #expect(ToolbarGeometry.resizableItemIdentifiers.contains("editor-alignment"))
@@ -43,20 +44,20 @@ struct M22Tests {
         #expect(coldCollapsed.leading >= freshGeometry.compactOrigin)
         #expect(coldCollapsed.trailing >= freshGeometry.trailingClearance)
 
-        // 2. computeTrailingClearance 随 right-tools / source-mode 准确更新
+        // 2. computeTrailingClearance 随 right-tools / read-edit-toggle / source-mode 准确更新
         let collapsedRight = try #require(ToolbarGeometry.computeTrailingClearance(
             windowWidth: 1320,
-            itemMinX: [("bottom-panel", 1228), ("right-panel", 1268)]
+            itemMinX: [("right-panel", 1268)]
         ))
         let expandedRightWithTools = try #require(ToolbarGeometry.computeTrailingClearance(
             windowWidth: 1320,
-            itemMinX: [("right-tools", 1184), ("bottom-panel", 1228), ("right-panel", 1268)]
+            itemMinX: [("right-tools", 1184), ("right-panel", 1268)]
         ))
         let editingWithSourceAndTools = try #require(ToolbarGeometry.computeTrailingClearance(
             windowWidth: 1320,
-            itemMinX: [("source-mode", 1140), ("right-tools", 1184), ("bottom-panel", 1228), ("right-panel", 1268)]
+            itemMinX: [("source-mode", 1140), ("right-tools", 1184), ("right-panel", 1268)]
         ))
-        #expect(collapsedRight == 112)
+        #expect(collapsedRight == 72)
         #expect(expandedRightWithTools == 156)
         #expect(editingWithSourceAndTools == 200)
         #expect(editingWithSourceAndTools > expandedRightWithTools)
@@ -145,39 +146,29 @@ struct M22Tests {
         let layout = Layout()
         layout.size[.left] = 260
         layout.size[.right] = 250
-        layout.size[.bottom] = 230
 
-        // 默认三栏（底栏隐藏）：紧贴左右侧栏宽度，无多余 gap * 2（16 pt）裸缝，顶部为 0
+        // 默认三栏：紧贴左右侧栏宽度，无多余 gap * 2（16 pt）裸缝，上下均为 0
         layout.visible[.left] = true
         layout.visible[.right] = true
-        layout.visible[.bottom] = false
         let defaultInsets = ShellView.editorInsets(for: layout)
         #expect(defaultInsets == EdgeInsets(top: 0, leading: 260, bottom: 0, trailing: 250))
 
-        // 全部展开（含底栏）
-        layout.visible[.bottom] = true
-        let allShown = ShellView.editorInsets(for: layout)
-        #expect(allShown == EdgeInsets(top: 0, leading: 260, bottom: 230, trailing: 250))
-
-        // 仅展开左侧栏与底栏（收起右侧栏）
+        // 仅展开左侧栏（收起右侧栏）
         layout.visible[.right] = false
-        let leftAndBottom = ShellView.editorInsets(for: layout)
-        #expect(leftAndBottom == EdgeInsets(top: 0, leading: 260, bottom: 230, trailing: 0))
+        let leftOnly = ShellView.editorInsets(for: layout)
+        #expect(leftOnly == EdgeInsets(top: 0, leading: 260, bottom: 0, trailing: 0))
 
         // 全部收起：正文铺满全窗
         layout.visible[.left] = false
-        layout.visible[.bottom] = false
         let allHidden = ShellView.editorInsets(for: layout)
         #expect(allHidden == EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
 
-        // 拖拽改宽/改高（180...480 / 120...520）实时紧贴
+        // 拖拽改宽（180...480）实时紧贴
         layout.visible[.left] = true
         layout.visible[.right] = true
-        layout.visible[.bottom] = true
         layout.size[.left] = 180
         layout.size[.right] = 480
-        layout.size[.bottom] = 120
-        #expect(ShellView.editorInsets(for: layout) == EdgeInsets(top: 0, leading: 180, bottom: 120, trailing: 480))
+        #expect(ShellView.editorInsets(for: layout) == EdgeInsets(top: 0, leading: 180, bottom: 0, trailing: 480))
 
         // 某区域所有工具被移除后 isShown 为 false，即使 visible == true 也不残留空白边
         for tool in layout.groups(in: .right).flatMap(\.tabs) {
@@ -234,7 +225,7 @@ struct M22Tests {
         #expect(!multiHoverB[1].showsLeadingSeparator)
         #expect(multiHoverB[1].showsCloseButton)
 
-        // 多标签宽度与溢出滚动阈值
+        // 多标签 Safari 自动等比变窄（永不溢出横滚）
         let fitsFour = TopbarTabsLayout.multiTabWidth(tabCount: 4, availableWidth: 800)
         #expect(!fitsFour.overflows)
         #expect(fitsFour.tabWidth > 180 && fitsFour.tabWidth <= ChromeMetrics.topbarMultiTabMaxWidth)
@@ -243,9 +234,10 @@ struct M22Tests {
         #expect(!fitsTwo.overflows)
         #expect(fitsTwo.tabWidth == ChromeMetrics.topbarMultiTabMaxWidth)
 
-        let overflowsTwelve = TopbarTabsLayout.multiTabWidth(tabCount: 12, availableWidth: 500)
-        #expect(overflowsTwelve.overflows)
-        #expect(overflowsTwelve.tabWidth == ChromeMetrics.topbarMultiTabMinWidth)
+        let shrunkTwelve = TopbarTabsLayout.multiTabWidth(tabCount: 12, availableWidth: 500)
+        #expect(!shrunkTwelve.overflows)
+        #expect(shrunkTwelve.tabWidth * 12 <= 500)
+        #expect(shrunkTwelve.tabWidth < ChromeMetrics.topbarMultiTabMinWidth)
 
         // 4. M21 右键菜单与 TabDragButton 契约零退化
         let workspace = Workspace()
@@ -265,7 +257,7 @@ struct M22Tests {
         let multiMenu = button.contextMenu()
         #expect(multiMenu.items[1].isEnabled, "多标签时应启用「关闭其他标签」")
         #expect(button.alignment == .center)
-        #expect(button.lineBreakMode == .byTruncatingMiddle)
+        #expect(button.lineBreakMode == .byTruncatingTail)
     }
 
     // MARK: - A2.4 FileTree 自定义选中行与三态视觉令牌测试
@@ -447,7 +439,6 @@ struct M22Tests {
             windowWidth: 1320,
             items: [
                 .init(id: "right-tools", minX: 1184, maxX: 1224),
-                .init(id: "bottom-panel", minX: 1231, maxX: 1271),
                 .init(id: "right-panel", minX: 1271, maxX: 1316),
             ]
         ))
@@ -458,7 +449,6 @@ struct M22Tests {
             windowWidth: 1710,
             items: [
                 .init(id: "right-tools", minX: 1184, maxX: 1224),
-                .init(id: "bottom-panel", minX: 1231, maxX: 1271),
                 .init(id: "right-panel", minX: 1271, maxX: 1316),
             ]
         )
@@ -468,7 +458,6 @@ struct M22Tests {
         let staleShrink = ToolbarGeometry.computeValidatedTrailingClearance(
             windowWidth: 900,
             items: [
-                .init(id: "bottom-panel", minX: 1621, maxX: 1661),
                 .init(id: "right-panel", minX: 1661, maxX: 1706),
             ]
         )
@@ -803,9 +792,6 @@ private struct M22bToolbarHarnessView: View {
                     ToolbarItem(id: "right-tools", placement: .primaryAction) {
                         Button("+") {}
                     }
-                }
-                ToolbarItem(id: "bottom-panel", placement: .primaryAction) {
-                    Button("Bottom") {}
                 }
                 ToolbarItem(id: "right-panel", placement: .primaryAction) {
                     Button("Right") {}

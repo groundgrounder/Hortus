@@ -193,6 +193,9 @@ enum AgentInspection {
         if mode == "m28-v2-demo-snapshots" {
             return try await runM28V2DemoSnapshots(workspace: workspace, layout: layout, arguments: arguments)
         }
+        if mode == "m30-demo-snapshots" {
+            return try await runM30DemoSnapshots(workspace: workspace, layout: layout, arguments: arguments)
+        }
         let controller = workspace.terminals
         workspace.showTerminal()
         var result: [String: Any] = ["mode": mode, "root": workspace.root ?? ""]
@@ -1420,6 +1423,443 @@ enum AgentInspection {
 
         return [
             "mode": "m28-v2-demo-snapshots",
+            "shots": shots,
+            "measurements": measurements,
+        ]
+    }
+
+    /// 仅用于公开演示库的 M30（macOS 27 视觉与交互打磨）Retina PNG 视觉自证。
+    private static func runM30DemoSnapshots(
+        workspace: Workspace,
+        layout: Layout,
+        arguments: [String]
+    ) async throws -> [String: Any] {
+        guard let outputDir = argument("agent-demo-output", in: arguments),
+              let application = workspace.application,
+              let mainWindow = application.records.first(where: { $0.workspace === workspace })?.window
+                ?? NSApp.windows.first(where: \.isVisible) else {
+            throw CocoaError(.coderValueNotFound)
+        }
+
+        try FileManager.default.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
+
+        let profiles: [StructuredAgentProfileInfo] = [
+            StructuredAgentProfileInfo(
+                id: "demo-codex",
+                name: "Codex",
+                command: "/usr/local/bin/hortus-demo-codex",
+                args: ["app-server", "--stdio"],
+                adapter: "codex",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+            StructuredAgentProfileInfo(
+                id: "demo-omp",
+                name: "OMP",
+                command: "/usr/local/bin/hortus-demo-omp",
+                args: ["--mode=acp"],
+                adapter: "acp",
+                homeMode: "native",
+                env: [:],
+                envUnset: [],
+                proxyMode: nil,
+                proxyUrl: nil,
+                proxyProfile: nil
+            ),
+        ]
+        workspace.agentPanel.autoPreConnectEnabled = false
+        workspace.agentPanel.errorMessage = nil
+        application.applyAgentProfiles(profiles, defaultProfile: "demo-codex")
+        application.applyShowToolbarLabels(false)
+        application.applyShowFormatToolbar(true)
+
+        let targetHeight = min(840, (mainWindow.screen?.visibleFrame.height ?? 840) - 40)
+        mainWindow.setContentSize(NSSize(width: 1340, height: max(760, targetHeight)))
+        mainWindow.center()
+
+        // 打开 3 枚演示库笔记形成多标签统一玻璃轨道
+        let initialNotes = [
+            "Start here.md",
+            "Markdown field guide.md",
+            "Project/Project workflow.md",
+        ]
+        for note in initialNotes {
+            workspace.openNote(note)
+        }
+        workspace.selected = "Markdown field guide.md"
+        try await wait(seconds: 15, until: "M30 初始演示笔记加载完成") {
+            workspace.tabs.count == initialNotes.count
+                && !workspace.tabs.contains(where: \.loading)
+                && workspace.current?.document?.mountedTextView != nil
+                && !(workspace.current?.document?.mountedTextView?.diagramPending ?? true)
+        }
+        if let doc = workspace.current?.document {
+            doc.reading = true
+            doc.sourceMode = false
+        }
+
+        // 右侧展示 Agent 全细线对话流（默认布局 4 工具：无底栏、无常驻终端）
+        workspace.showAgentPanel(selectingProfileID: "demo-codex")
+        let panel = workspace.agentPanel
+        panel.errorMessage = nil
+        panel.phase = .ready
+        panel.applySessionControls(AgentSessionControlsInfo(
+            models: [
+                AgentModelOptionInfo(
+                    id: "gpt-5.4",
+                    name: "GPT-5.4",
+                    description: nil,
+                    thoughtLevels: [
+                        AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+                    ],
+                    defaultThoughtLevelId: "high"
+                ),
+                AgentModelOptionInfo(
+                    id: "gpt-5.4-mini",
+                    name: "GPT-5.4 Mini",
+                    description: nil,
+                    thoughtLevels: [
+                        AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                        AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                    ],
+                    defaultThoughtLevelId: "medium"
+                ),
+            ],
+            thoughtLevels: [
+                AgentThoughtLevelOptionInfo(id: "low", name: "Low", description: nil),
+                AgentThoughtLevelOptionInfo(id: "medium", name: "Medium", description: nil),
+                AgentThoughtLevelOptionInfo(id: "high", name: "High", description: nil),
+            ],
+            currentModelId: "gpt-5.4",
+            currentThoughtLevelId: "high",
+            modelConfigId: nil,
+            thoughtLevelConfigId: nil
+        ))
+        panel.timeline = [
+            .user(AgentUserMessage(
+                id: UUID(),
+                text: "Check the topbar mirror symmetry and Apple Mail frameless hairline composer.",
+                contextBadges: [AgentContextChip.activeNote(relpath: "Markdown field guide.md").badge]
+            )),
+            .traceGroup(AgentTraceGroup(
+                id: UUID(),
+                steps: [
+                    .tool(AgentToolStep(
+                        id: UUID(),
+                        turnId: 1,
+                        itemId: 1,
+                        kind: "read",
+                        title: "Read Markdown field guide.md",
+                        rawStatus: "completed",
+                        statusTone: .done,
+                        output: "Verified heading hierarchy and syntax blocks."
+                    )),
+                ],
+                latestTitle: "Read Markdown field guide.md",
+                finalized: true,
+                userToggled: false,
+                isExpanded: false
+            )),
+            .assistant(AgentAssistantSegment(
+                id: UUID(),
+                turnId: 1,
+                itemId: 2,
+                text: """
+                All six polish goals are aligned:
+
+                1. Bottom panel removed; terminals open on demand in the right sidebar.
+                2. Left and right topbar tool switchers mirror cleanly around the center rail.
+                3. Multi-tabs auto-shrink inside one unified Liquid Glass rail without horizontal scrolling.
+                4. Agent messages and bottom composer use frameless 0.5 pt hairlines with zero glass overlap.
+                """,
+                meta: "GPT-5.4 · 142 in · 78 out",
+                isStreaming: false
+            )),
+            .user(AgentUserMessage(
+                id: UUID(),
+                text: "How does reading-mode source view behave when clicking </>?",
+                contextBadges: []
+            )),
+            .assistant(AgentAssistantSegment(
+                id: UUID(),
+                turnId: 2,
+                itemId: 3,
+                text: """
+                Clicking `[</>]` in reading mode switches into a **read-only syntax-highlighted source** view while keeping the format toolbar hidden and blocking any text or checklist mutations.
+
+                Pressing `⌘E` or clicking the right toggle button transitions smoothly into editing mode.
+                """,
+                meta: "GPT-5.4 · 88 in · 62 out",
+                isStreaming: false
+            )),
+        ]
+        panel.clearContextChips()
+        panel.composerText = ""
+
+        func findFileTreeScroll(in root: NSView) -> FileTreeScrollView? {
+            if let s = root as? FileTreeScrollView { return s }
+            for sub in root.subviews {
+                if let found = findFileTreeScroll(in: sub) { return found }
+            }
+            return nil
+        }
+
+        func expandAllFileTreeFolders() {
+            guard let content = mainWindow.contentView,
+                  let scroll = findFileTreeScroll(in: content),
+                  let outline = scroll.documentView as? NSOutlineView else { return }
+            outline.expandItem(nil, expandChildren: true)
+            outline.layoutSubtreeIfNeeded()
+        }
+
+        func findAgentTimelineScroll(in root: NSView, excluding excluded: Set<ObjectIdentifier>) -> NSScrollView? {
+            if let scroll = root as? NSScrollView,
+               !excluded.contains(ObjectIdentifier(scroll)),
+               !(scroll is DiagramScrollView),
+               !(scroll is FileTreeScrollView) {
+                let frameInWindow = scroll.convert(scroll.bounds, to: nil)
+                if frameInWindow.minX > (mainWindow.contentView?.bounds.width ?? 1000) * 0.60,
+                   frameInWindow.height > 180 {
+                    return scroll
+                }
+            }
+            for sub in root.subviews {
+                if let found = findAgentTimelineScroll(in: sub, excluding: excluded) { return found }
+            }
+            return nil
+        }
+
+        func scrollColumns(noteDelta: CGFloat, treeDelta: CGFloat, agentDelta: CGFloat) {
+            var excluded: Set<ObjectIdentifier> = []
+            if let textView = workspace.current?.document?.mountedTextView,
+               let scroll = textView.enclosingScrollView {
+                excluded.insert(ObjectIdentifier(scroll))
+                let y = min(textView.maxScrollY, max(textView.minScrollY, textView.minScrollY + noteDelta))
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            if let content = mainWindow.contentView,
+               let treeScroll = findFileTreeScroll(in: content) {
+                excluded.insert(ObjectIdentifier(treeScroll))
+                let topInset = treeScroll.contentInsets.top
+                let y = -topInset + treeDelta
+                treeScroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                treeScroll.reflectScrolledClipView(treeScroll.contentView)
+                treeScroll.reportScrollOffset()
+            }
+            if let content = mainWindow.contentView,
+               let agentScroll = findAgentTimelineScroll(in: content, excluding: excluded) {
+                let topInset = agentScroll.contentInsets.top
+                let y = -topInset + agentDelta
+                agentScroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+                agentScroll.reflectScrolledClipView(agentScroll.contentView)
+            }
+        }
+
+        func frameInWindow(_ view: NSView, window: NSWindow) -> CGRect {
+            let local = view.convert(view.bounds, to: nil)
+            guard let host = view.window else { return local }
+            if host === window { return local }
+            return window.convertFromScreen(host.convertToScreen(local))
+        }
+
+        func measureShot(_ name: String, window: NSWindow) -> [String: Any] {
+            let toolbar = window.toolbar
+            let visible = toolbar?.visibleItems ?? []
+            func itemFrame(_ id: String) -> CGRect? {
+                guard let view = visible.first(where: { $0.itemIdentifier.rawValue == id })?.view else { return nil }
+                return frameInWindow(ToolbarGeometry.toolbarItemContainer(for: view), window: window)
+            }
+            let winW = window.frame.width
+            let leftW = layout.size[.left] ?? 0
+            let rightW = layout.size[.right] ?? 0
+            let leftTools = itemFrame("left-tools")
+            let sourceMode = itemFrame("source-mode")
+            let tabs = itemFrame("editor-tabs")
+            let readEdit = itemFrame("read-edit-toggle")
+            let rightTools = itemFrame("right-tools")
+            let rightPanel = itemFrame("right-panel")
+            let rightSeamX = winW - rightW
+            let focusInToolbar = (window.firstResponder as? NSView).map { view in
+                toolbar?.items.contains { item in item.view.map { view.isDescendant(of: $0) } ?? false } ?? false
+            } ?? false
+            return [
+                "shot": name,
+                "window_width": winW,
+                "left_width": leftW,
+                "right_width": rightW,
+                "left_seam_margin": leftTools.map { leftW - $0.maxX } ?? 999,
+                "source_mode_min_x": sourceMode?.minX ?? -1,
+                "source_mode_max_x": sourceMode?.maxX ?? -1,
+                "tabs_min_x": tabs?.minX ?? -1,
+                "tabs_max_x": tabs?.maxX ?? -1,
+                "read_edit_min_x": readEdit?.minX ?? -1,
+                "read_edit_max_x": readEdit?.maxX ?? -1,
+                "right_tools_min_x": rightTools?.minX ?? -1,
+                "right_tools_max_x": rightTools?.maxX ?? -1,
+                "right_panel_min_x": rightPanel?.minX ?? -1,
+                "right_seam_margin": rightTools.map { $0.minX - rightSeamX } ?? 999,
+                "source_mode_past_left_seam": sourceMode.map { $0.minX >= leftW - 1 } ?? true,
+                "read_edit_before_right_seam": readEdit.map { $0.maxX <= rightSeamX + 1 } ?? true,
+                "first_responder_in_toolbar": focusInToolbar,
+                "show_format_toolbar": application.showFormatToolbar,
+                "tab_count": workspace.tabs.count,
+                "doc_reading": workspace.current?.document?.reading ?? false,
+                "doc_source_mode": workspace.current?.document?.sourceMode ?? false,
+            ]
+        }
+
+        func clearFocusAndSettle(_ window: NSWindow, ms: Int = 500) async throws {
+            window.makeFirstResponder(nil)
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(ms))
+            window.makeFirstResponder(nil)
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+            try await Task.sleep(for: .milliseconds(120))
+        }
+
+        expandAllFileTreeFolders()
+        var measurements: [[String: Any]] = []
+        var shots: [String] = []
+
+        func capture(_ filename: String, window: NSWindow = mainWindow) async throws {
+            let path = URL(fileURLWithPath: outputDir).appendingPathComponent(filename).path
+            try await AppDelegate.snapshot(to: path, window: window)
+            shots.append(path)
+            measurements.append(measureShot(filename, window: window))
+        }
+
+        // 1. 01-light-wide-tabs-hairline-agent.png（浅色常规宽栏 + 多标签玻璃轨道 + 左右镜像 + 全细线 Agent）
+        NSApp.appearance = NSAppearance(named: .aqua)
+        layout.visible[.left] = true
+        layout.visible[.right] = true
+        layout.size[.left] = 275
+        layout.size[.right] = 315
+        try await clearFocusAndSettle(mainWindow, ms: 650)
+        expandAllFileTreeFolders()
+        scrollColumns(noteDelta: 0, treeDelta: 0, agentDelta: 0)
+        try await clearFocusAndSettle(mainWindow, ms: 400)
+        try await capture("01-light-wide-tabs-hairline-agent.png")
+
+        // 2. 02-dark-wide-soft-edge-agent.png（深色常规宽栏 + 顶栏柔边滚入 + 全细线 Agent）
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        try await clearFocusAndSettle(mainWindow, ms: 400)
+        scrollColumns(noteDelta: 136, treeDelta: 64, agentDelta: 56)
+        try await clearFocusAndSettle(mainWindow, ms: 550)
+        try await capture("02-dark-wide-soft-edge-agent.png")
+
+        // 3. 03-narrow-mirror-merged-6tabs.png（窄栏 <=260 pt 右栏镜像 [···|Tools] + 合并模型/思考菜单 + 6 枚自动变窄标签）
+        let extraNotes = [
+            "Learning/Learning map.md",
+            "Learning/Study loop.md",
+            "Project/Reviews/Weekly review.md",
+        ]
+        for note in extraNotes {
+            workspace.openNote(note)
+        }
+        try await wait(seconds: 12, until: "6 枚演示标签加载完成") {
+            workspace.tabs.count == 6 && !workspace.tabs.contains(where: \.loading)
+        }
+        workspace.selected = "Markdown field guide.md"
+        if let rightGroup = layout.availableGroups(in: .right).first,
+           rightGroup.tabs.compactMap(\.terminalID).isEmpty,
+           let rightTerminal = workspace.addShell(to: rightGroup.id) {
+            try await waitShell(rightTerminal, seconds: 15)
+        }
+        workspace.showAgentPanel(selectingProfileID: "demo-codex")
+        layout.size[.left] = 215
+        layout.size[.right] = 225
+        try await clearFocusAndSettle(mainWindow, ms: 600)
+        scrollColumns(noteDelta: 0, treeDelta: 0, agentDelta: 0)
+        try await clearFocusAndSettle(mainWindow, ms: 400)
+        try await capture("03-narrow-mirror-merged-6tabs.png")
+
+        // 收回多余标签回到 3 标签，并切回浅色常规宽栏准备后续对比截图
+        for note in extraNotes {
+            workspace.closeTab(note)
+        }
+        if let terminalID = layout.terminalIDs.first {
+            await workspace.closeTerminal(terminalID)
+        }
+        workspace.selected = "Markdown field guide.md"
+        workspace.showAgentPanel(selectingProfileID: "demo-codex")
+        NSApp.appearance = NSAppearance(named: .aqua)
+        layout.size[.left] = 260
+        layout.size[.right] = 295
+        try await clearFocusAndSettle(mainWindow, ms: 450)
+
+        // 4. 04-reading-readonly-source.png（阅读态只读源码模式 + 无格式栏 + 右侧读写钮保持编辑图标）
+        if let doc = workspace.current?.document {
+            doc.reading = true
+            doc.sourceMode = false
+        }
+        await workspace.toggleCurrentSourceMode()
+        try await wait(seconds: 8, until: "只读源码视图挂载完成") {
+            guard let doc = workspace.current?.document,
+                  let tv = doc.mountedTextView else { return false }
+            return doc.reading && doc.sourceMode && !tv.isEditable && tv.sourceMode
+        }
+        try await clearFocusAndSettle(mainWindow, ms: 550)
+        try await capture("04-reading-readonly-source.png")
+
+        // 5a & 5b. 编辑态格式栏显示与 ⌥⌘B 隐藏对比
+        await workspace.toggleCurrentView() // 进入编辑态（保留 sourceMode == true）
+        await workspace.toggleCurrentSourceMode() // 切回实时预览编辑态
+        try await wait(seconds: 8, until: "编辑态实时预览挂载完成") {
+            guard let doc = workspace.current?.document,
+                  let tv = doc.mountedTextView else { return false }
+            return !doc.reading && !doc.sourceMode && tv.isEditable
+        }
+        application.applyShowFormatToolbar(true)
+        try await clearFocusAndSettle(mainWindow, ms: 550)
+        try await capture("05a-editing-with-format-bar.png")
+
+        application.applyShowFormatToolbar(false)
+        try await clearFocusAndSettle(mainWindow, ms: 550)
+        try await capture("05b-editing-format-bar-hidden.png")
+        application.applyShowFormatToolbar(true)
+
+        // 6. 06-standalone-window-outline.png（轻量独立窗口：[</>] 居标题左 + [✏️/📖] 居右 + 大纲抽屉）
+        let standaloneDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hortus-m30-standalone-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: standaloneDir) }
+        try FileManager.default.createDirectory(at: standaloneDir, withIntermediateDirectories: true)
+        let standaloneFile = standaloneDir.appendingPathComponent("Markdown field guide.md")
+        if let root = workspace.root {
+            let sourceFile = URL(fileURLWithPath: root).appendingPathComponent("Markdown field guide.md")
+            try FileManager.default.copyItem(at: sourceFile, to: standaloneFile)
+        }
+        _ = await application.openExternalURLs([standaloneFile], presentAlerts: false)
+        try await wait(seconds: 10, until: "轻量独立窗口挂载完成") {
+            guard let controller = application.standaloneRecords.first,
+                  let window = controller.window else { return false }
+            return window.isVisible && controller.document.mountedTextView != nil
+        }
+        if let controller = application.standaloneRecords.first,
+           let standaloneWindow = controller.window {
+            controller.document.reading = true
+            controller.document.sourceMode = false
+            controller.outlineVisible = true
+            controller.outlineWidth = 240
+            standaloneWindow.setContentSize(NSSize(width: 960, height: 680))
+            standaloneWindow.center()
+            try await clearFocusAndSettle(standaloneWindow, ms: 650)
+            try await capture("06-standalone-window-outline.png", window: standaloneWindow)
+            await application.closeStandaloneAfterPromotion(controller)
+        }
+
+        return [
+            "mode": "m30-demo-snapshots",
             "shots": shots,
             "measurements": measurements,
         ]

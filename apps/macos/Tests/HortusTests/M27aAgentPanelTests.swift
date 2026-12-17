@@ -185,17 +185,15 @@ struct M27aAgentPanelTests {
         )
         let layout = try #require(workspace.layout)
 
-        // 默认停靠右侧栏，选中项仍为 `.outline`；支持移到左/底栏及序列化往返。
+        // 默认停靠右侧栏，选中项仍为 `.outline`；支持移到左栏及序列化往返。
         #expect(layout.region(containing: .tool(.agent)) == .right)
         #expect(layout.availableGroups(in: .right).first?.selected == .tool(.outline))
         layout.moveToRegion(.tool(.agent), .left)
         #expect(layout.region(containing: .tool(.agent)) == .left)
-        layout.moveToRegion(.tool(.agent), .bottom)
-        #expect(layout.region(containing: .tool(.agent)) == .bottom)
         let encoded = try JSONEncoder().encode(layout.state)
         let roundTrip = Layout()
         roundTrip.restore(try JSONDecoder().decode(LayoutState.self, from: encoded))
-        #expect(roundTrip.region(containing: .tool(.agent)) == .bottom)
+        #expect(roundTrip.region(containing: .tool(.agent)) == .left)
 
         // 兼容加载 1.4.0 无 "agent" 旧布局，并通过 Show Agent (⌘⇧A) 挂载并展开右侧栏。
         let legacy140 = LayoutState(regions: [

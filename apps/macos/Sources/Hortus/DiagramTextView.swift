@@ -522,7 +522,6 @@ struct NoteText: NSViewRepresentable {
             guard let input, let document = input.document else { return false }
             return !loading
                 && !input.readOnlySource
-                && !document.reading
                 && document.readOnlyReason == nil
                 && document.issue != .recovery
                 && !document.knowledgeRenameLocked
@@ -535,7 +534,7 @@ struct NoteText: NSViewRepresentable {
             replacementString: String?
         ) -> Bool {
             if suppress { return true }
-            guard let view, view.isEditable, document?.reading != true, input?.readOnlySource != true else {
+            guard let view, view.isEditable, input?.readOnlySource != true else {
                 return false
             }
             return true
@@ -3063,7 +3062,6 @@ final class DiagramTextView: NSTextView {
         }
         guard isEditable,
               !isReading,
-              editingCoordinator?.document?.reading != true,
               isMarkdownDocument,
               !compositionActive,
               !hasMarkedText(),

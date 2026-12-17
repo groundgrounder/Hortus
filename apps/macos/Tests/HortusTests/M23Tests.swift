@@ -484,7 +484,6 @@ struct M23Tests {
         #expect(!mdMenu.canNewShell)
         #expect(!mdMenu.canShowAgent)
         #expect(!mdMenu.canToggleLeftSidebar)
-        #expect(!mdMenu.canToggleBottomPanel)
         #expect(!mdMenu.canResetLayout)
         #expect(mdMenu.canSave)
         #expect(mdMenu.canToggleView)
@@ -510,7 +509,6 @@ struct M23Tests {
         #expect(folderMenu.canSearchNotes)
         #expect(folderMenu.canShowTerminal)
         #expect(folderMenu.canToggleLeftSidebar)
-        #expect(folderMenu.canToggleBottomPanel)
         #expect(folderMenu.canResetLayout)
 
         // 窄窗 620 pt 标题安全宽度不溢出

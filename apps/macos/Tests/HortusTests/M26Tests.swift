@@ -116,48 +116,40 @@ struct M26Tests {
         await fixture.shutdown(application)
     }
 
-    @Test func bottomToggleCreatesShellInBottomWithoutMovingSidebarTerminal() async throws {
+    @Test func terminalInSidebarsPreservesSessionsAcrossRegionsAndDoesNotRespawnClosedSessions() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
         let (_, workspace) = try await fixture.makeWorkspace()
         let layout = try #require(workspace.layout)
-        let originalID = try #require(layout.terminalIDs.first)
+        #expect(layout.terminalIDs.isEmpty)
+        let original = try #require(workspace.addShell(in: .right))
+        let originalID = original.id
         layout.moveToRegion(.terminal(originalID), .left)
         let sidebarIDs = layout.groups(in: .left).flatMap { $0.tabs.compactMap(\ToolID.terminalID) }
         let sidebarTitles = workspace.terminals.allTabs
             .filter { sidebarIDs.contains($0.id) }
             .map(\TerminalTab.title)
-        #expect(layout.availableGroups(in: .bottom).isEmpty)
-        #expect(!layout.isShown(.bottom))
         workspace.showTerminal(focus: false)
         #expect(layout.currentTerminalID == originalID)
         #expect(layout.region(containing: .terminal(originalID)) == .left)
         #expect(layout.isShown(.left))
 
-        workspace.toggleRegion(.bottom)
-        let bottomID = try #require(layout.groups(in: .bottom).flatMap { $0.tabs.compactMap(\ToolID.terminalID) }.first)
-        #expect(layout.isShown(.bottom))
-        #expect(layout.region(containing: .terminal(bottomID)) == .bottom)
+        let rightTerminal = try #require(workspace.addShell(in: .right))
+        let rightID = rightTerminal.id
+        #expect(layout.isShown(.right))
+        #expect(layout.region(containing: .terminal(rightID)) == .right)
         #expect(layout.groups(in: .left).flatMap { $0.tabs.compactMap(\ToolID.terminalID) } == sidebarIDs)
         #expect(workspace.terminals.allTabs.filter { sidebarIDs.contains($0.id) }.map(\TerminalTab.title) == sidebarTitles)
 
-        workspace.toggleRegion(.bottom)
-        #expect(!layout.isShown(.bottom))
-        workspace.toggleRegion(.bottom)
-        #expect(layout.isShown(.bottom))
-        #expect(layout.groups(in: .bottom).flatMap { $0.tabs.compactMap(\ToolID.terminalID) } == [bottomID])
+        workspace.toggleRegion(.right)
+        #expect(!layout.isShown(.right))
+        workspace.toggleRegion(.right)
+        #expect(layout.isShown(.right))
+        #expect(layout.groups(in: .right).flatMap { $0.tabs.compactMap(\ToolID.terminalID) } == [rightID])
 
-        layout.moveToRegion(.tool(.outline), .bottom)
-        layout.moveToRegion(.terminal(bottomID), .right)
-        layout.visible[.bottom] = false
-        let countWithTool = layout.terminalIDs.count
-        workspace.toggleRegion(.bottom)
-        #expect(layout.isShown(.bottom))
-        #expect(layout.terminalIDs.count == countWithTool)
-        #expect(layout.region(containing: .tool(.outline)) == .bottom)
         workspace.showTerminal(focus: false)
-        #expect(layout.currentTerminalID == bottomID)
-        #expect(layout.region(containing: .terminal(bottomID)) == .right)
+        #expect(layout.currentTerminalID == rightID)
+        #expect(layout.region(containing: .terminal(rightID)) == .right)
         #expect(layout.isShown(.right))
         await fixture.shutdownCurrentWorkspace(workspace)
     }
@@ -167,7 +159,7 @@ struct M26Tests {
         defer { fixture.cleanup() }
         let (_, workspace) = try await fixture.makeWorkspace()
         let layout = try #require(workspace.layout)
-        let originalID = try #require(layout.terminalIDs.first)
+        let originalID = try #require(workspace.addShell(in: .right)?.id)
         for tool in StaticTool.allCases { layout.moveToRegion(.tool(tool), .right) }
         layout.moveToRegion(.terminal(originalID), .right)
         #expect(layout.availableGroups(in: .left).isEmpty)
@@ -192,7 +184,7 @@ struct M26Tests {
         await second.shutdownCurrentWorkspace(rightWorkspace)
     }
 
-    @Test func bottomToggleWithNoRootCreatesLayoutPlaceholderWithoutTerminalSession() async throws {
+    @Test func emptyRightToggleWithNoRootCreatesLayoutPlaceholderWithoutTerminalSession() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanup() }
         let application = ApplicationWorkspace()
@@ -200,10 +192,11 @@ struct M26Tests {
         await application.bootstrapCoreIfNeeded(core: fixture.core)
         let workspace = application.initial.workspace
         let layout = try #require(workspace.layout)
+        for tool in StaticTool.allCases { layout.moveToRegion(.tool(tool), .left) }
         layout.removeAllTerminalTools()
-        layout.visible[.bottom] = false
-        workspace.toggleRegion(.bottom)
-        #expect(layout.isShown(.bottom))
+        layout.visible[.right] = false
+        workspace.toggleRegion(.right)
+        #expect(layout.isShown(.right))
         #expect(layout.terminalIDs.count == 1)
         #expect(workspace.terminals.allTabs.isEmpty)
         await fixture.shutdown(application)

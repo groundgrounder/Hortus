@@ -1265,38 +1265,6 @@
         }
       }
     },
-    "Bottom Panel": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bottom Panel"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "底部面板"
-          }
-        }
-      }
-    },
-    "Bottom Panel ⌘J": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bottom Panel ⌘J"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "底部面板 ⌘J"
-          }
-        }
-      }
-    },
     "Changes": {
       "localizations": {
         "en": {
@@ -8945,22 +8913,6 @@
         }
       }
     },
-    "Bottom": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bottom"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "底栏"
-          }
-        }
-      }
-    },
     "Right": {
       "localizations": {
         "en": {
@@ -9025,18 +8977,18 @@
         }
       }
     },
-    "Hide Bottom Panel": {
+    "Format Toolbar": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Hide Bottom Panel"
+            "value": "Format Toolbar"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "收起底部面板"
+            "value": "格式工具栏"
           }
         }
       }
