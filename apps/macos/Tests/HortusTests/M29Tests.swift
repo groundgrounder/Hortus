@@ -38,6 +38,8 @@ struct M29Tests {
     }
 
     private final class MockNSToolbarFullScreenWindow: NSWindow {}
+    private final class MockNSToolTipWindow: NSWindow {}
+    private final class MockTUINSWindow: NSWindow {}
 
     @Observable @MainActor
     final class PopupStateBox {
@@ -365,6 +367,234 @@ struct M29Tests {
         #expect(agent.phase == .idle)
 
         await application.detach(workspace)
+    }
+
+    @Test func mountedAgentPanelKeepsEscapeAliveAcrossEmptyNonEmptyBranchSwitch() async throws {
+        let document = try CloseTests.Fixture()
+        defer { document.cleanup() }
+        _ = NSApplication.shared
+        let application = ApplicationWorkspace()
+        application.core = document.core
+        application.configure(application.initial)
+        let workspace = application.initial.workspace
+        await attach(document, to: workspace, application: application)
+        let agent = workspace.agentPanel
+        agent.autoPreConnectEnabled = false
+        agent.hortusCLIOverride = .forced(nil)
+        agent.loginPathOverride = ""
+        agent.syncProfiles([Self.mockProfile], defaultProfile: Self.mockProfile.id)
+        agent.snapshotBeginOverride = { _, _ in
+            throw CoreError.Failure(kind: "io.permission_denied")
+        }
+        #expect(agent.timeline.isEmpty)
+
+        let window = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 480),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let rootHost = NSHostingView(rootView: AgentPanelView(model: agent).environment(workspace))
+        window.contentView = rootHost
+        window.orderFront(nil)
+        defer { window.close() }
+
+        func allViews(in view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(allViews(in:))
+        }
+        func findComposer(in view: NSView) -> ComposerNSTextView? {
+            (view as? ComposerNSTextView) ?? view.subviews.lazy.compactMap(findComposer(in:)).first
+        }
+        func findAnchor(in view: NSView) -> NSView? {
+            if NSStringFromClass(type(of: view)).contains("AgentPanelEscapeAnchorView") { return view }
+            return view.subviews.lazy.compactMap(findAnchor(in:)).first
+        }
+        func findTimelineScroll(in root: NSView) -> NSScrollView? {
+            if let scroll = root as? NSScrollView,
+               !(scroll.documentView is ComposerNSTextView) {
+                return scroll
+            }
+            for sub in root.subviews {
+                if let found = findTimelineScroll(in: sub) { return found }
+            }
+            return nil
+        }
+        func keyEvent(_ keyCode: UInt16, characters: String,
+                      modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                characters: characters, charactersIgnoringModifiers: characters,
+                isARepeat: false, keyCode: keyCode))
+        }
+        func withVisibleChild<T>(_ child: NSWindow, _ body: () throws -> T) rethrows -> T {
+            window.addChildWindow(child, ordered: .above)
+            child.orderFront(nil)
+            defer {
+                window.removeChildWindow(child)
+                child.orderOut(nil)
+                child.close()
+            }
+            return try body()
+        }
+
+        try #require(await waitUntil {
+            rootHost.layoutSubtreeIfNeeded()
+            return agent.isPanelVisible
+                && findComposer(in: rootHost)?.window === window
+                && findAnchor(in: rootHost) != nil
+        })
+        let composer = try #require(findComposer(in: rootHost))
+        let anchor = try #require(findAnchor(in: rootHost))
+        #expect(findTimelineScroll(in: rootHost) == nil)
+        try #require(window.makeFirstResponder(composer))
+        #expect(window.firstResponder === composer)
+
+        // 1-2. 真实提交首条消息触发 empty -> non-empty 分支切换：输入框与探针实例不重建，整窗零嵌套宿主。
+        composer.string = "First message after opening a new session"
+        window.sendEvent(try keyEvent(36, characters: "\r"))
+        try #require(await waitUntil {
+            rootHost.layoutSubtreeIfNeeded()
+            return agent.timeline.count == 1
+                && findTimelineScroll(in: rootHost) != nil
+                && agent.phase == .failed
+        })
+        try await Task.sleep(for: .milliseconds(120))
+        rootHost.layoutSubtreeIfNeeded()
+        #expect(findComposer(in: rootHost) === composer)
+        #expect(composer.window === window)
+        #expect(window.firstResponder === composer)
+        #expect(findAnchor(in: rootHost) === anchor)
+        #expect(anchor.window === window)
+        #expect(agent.isPanelVisible)
+        let hostingViews = allViews(in: rootHost).filter {
+            NSStringFromClass(type(of: $0)).contains("NSHostingView")
+        }
+        #expect(hostingViews.count == 1)
+        #expect(hostingViews.first === rootHost)
+
+        // 3. 输入框焦点与窗口焦点两条路径按 Esc 均立即中止。
+        let escape = try keyEvent(53, characters: "\u{1b}")
+        agent.phase = .snapshotting
+        window.sendEvent(escape)
+        #expect(agent.phase == .idle)
+        #expect(window.firstResponder === composer)
+
+        try #require(window.makeFirstResponder(window))
+        agent.phase = .snapshotting
+        NSApp.sendEvent(escape)
+        #expect(agent.phase == .idle)
+        try #require(window.makeFirstResponder(composer))
+        #expect(window.firstResponder === composer)
+
+        // 4. 切回空态后再发送消息切回非空态，Esc 仍可中止。
+        agent.timeline = []
+        try #require(await waitUntil {
+            rootHost.layoutSubtreeIfNeeded()
+            return findTimelineScroll(in: rootHost) == nil
+        })
+        #expect(findComposer(in: rootHost) === composer)
+        #expect(findAnchor(in: rootHost) === anchor)
+        try #require(window.makeFirstResponder(composer))
+        composer.string = "Second message after returning to the empty state"
+        window.sendEvent(try keyEvent(36, characters: "\r"))
+        try #require(await waitUntil {
+            rootHost.layoutSubtreeIfNeeded()
+            return agent.timeline.count == 1
+                && findTimelineScroll(in: rootHost) != nil
+                && agent.phase == .failed
+        })
+        try await Task.sleep(for: .milliseconds(120))
+        rootHost.layoutSubtreeIfNeeded()
+        #expect(findComposer(in: rootHost) === composer)
+        #expect(findAnchor(in: rootHost) === anchor)
+        #expect(window.firstResponder === composer)
+        agent.phase = .snapshotting
+        window.sendEvent(escape)
+        #expect(agent.phase == .idle)
+
+        // 5. Caps Lock 开启时 Esc 正常中止；主动修饰键严格不中止。
+        try #require(window.makeFirstResponder(composer))
+        agent.phase = .snapshotting
+        window.sendEvent(try keyEvent(53, characters: "\u{1b}", modifiers: .capsLock))
+        #expect(agent.phase == .idle)
+        for modifier in [NSEvent.ModifierFlags.shift, .command, .control, .option] {
+            let modified = try keyEvent(53, characters: "\u{1b}", modifiers: modifier)
+            #expect(!AgentPanelEscapeRouter.isEscape(modified))
+        }
+        #expect(AgentPanelEscapeRouter.isEscape(try keyEvent(53, characters: "\u{1b}", modifiers: .capsLock)))
+        try #require(window.makeFirstResponder(window))
+        agent.phase = .snapshotting
+        NSApp.sendEvent(try keyEvent(53, characters: "\u{1b}", modifiers: .capsLock))
+        #expect(agent.phase == .idle)
+
+        // 6. 系统非阻塞辅助子窗放行 Esc，常规弹出子窗继续严格阻断。
+        try #require(window.makeFirstResponder(composer))
+        let toolTip = MockNSToolTipWindow(contentRect: NSRect(x: 0, y: 0, width: 180, height: 32),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        toolTip.isReleasedWhenClosed = false
+        let tuins = MockTUINSWindow(contentRect: NSRect(x: 0, y: 0, width: 120, height: 32),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        tuins.isReleasedWhenClosed = false
+        for auxiliary in [toolTip, tuins] as [NSWindow] {
+            try withVisibleChild(auxiliary) {
+                try #require(auxiliary.isVisible)
+                #expect(!AgentPanelEscapeRouter.isBlockingChildWindow(auxiliary))
+                agent.phase = .snapshotting
+                window.sendEvent(escape)
+                #expect(agent.phase == .idle)
+            }
+        }
+        let popup = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 220, height: 180),
+            styleMask: [.borderless], backing: .buffered, defer: false)
+        popup.isReleasedWhenClosed = false
+        try withVisibleChild(popup) {
+            try #require(popup.isVisible)
+            #expect(AgentPanelEscapeRouter.isBlockingChildWindow(popup))
+            agent.phase = .snapshotting
+            window.sendEvent(escape)
+            #expect(agent.phase == .snapshotting)
+        }
+        agent.phase = .snapshotting
+        window.sendEvent(escape)
+        #expect(agent.phase == .idle)
+
+        await application.detach(workspace)
+    }
+
+    @Test func escapeRouterAttributionUninstallPreservesActiveAnchor() throws {
+        _ = NSApplication.shared
+        let fixture = EscapeFixture()
+        defer { fixture.close() }
+        fixture.window.orderFront(nil)
+        try #require(fixture.window.makeFirstResponder(fixture.window))
+        let agent = fixture.workspace.agentPanel
+        let event = try fixture.event()
+
+        // 7. 旧探针归属卸载与无窗口离屏探针覆盖均不得误卸当前活跃探针。
+        let staleAnchor = NSView(frame: fixture.panel.bounds)
+        fixture.router.uninstall(from: staleAnchor)
+        agent.phase = .snapshotting
+        #expect(fixture.router.route(event))
+        #expect(agent.phase == .idle)
+
+        let offscreenAnchor = NSView(frame: fixture.panel.bounds)
+        fixture.router.install(in: offscreenAnchor)
+        agent.phase = .snapshotting
+        #expect(fixture.router.route(event))
+        #expect(agent.phase == .idle)
+
+        for modifier in [NSEvent.ModifierFlags.shift, .command, .control, .option] {
+            let modified = try fixture.event(modifiers: modifier)
+            #expect(!AgentPanelEscapeRouter.isEscape(modified))
+            agent.phase = .snapshotting
+            #expect(!fixture.router.route(modified))
+            #expect(agent.phase == .snapshotting)
+        }
+        agent.phase = .snapshotting
+        #expect(fixture.router.route(try fixture.event(modifiers: .capsLock)))
+        #expect(agent.phase == .idle)
+
+        fixture.router.uninstall(from: fixture.panel)
+        agent.phase = .snapshotting
+        #expect(!fixture.router.route(event))
+        #expect(agent.phase == .snapshotting)
     }
 
     @Test func fullscreenToolbarChildWindowDoesNotBlockEscapeWhileOtherChildWindowsDo() throws {

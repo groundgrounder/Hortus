@@ -36,7 +36,7 @@ struct AgentPanelEscapeAnchor: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
-        coordinator.router?.uninstall()
+        coordinator.router?.uninstall(from: nsView)
     }
 }
 
@@ -70,6 +70,10 @@ final class AgentPanelEscapeRouter: NSObject {
     }
 
     func install(in anchor: NSView) {
+        if let current = self.anchor, current !== anchor,
+           current.window != nil, anchor.window == nil {
+            return
+        }
         if self.anchor === anchor, eventMonitor != nil { return }
         if eventMonitor != nil { uninstall() }
         self.anchor = anchor
@@ -91,6 +95,11 @@ final class AgentPanelEscapeRouter: NSObject {
         trackingMenus.removeAll()
     }
 
+    func uninstall(from anchor: NSView) {
+        guard self.anchor === anchor else { return }
+        uninstall()
+    }
+
     @objc private func menuDidBeginTracking(_ notification: Notification) {
         if let menu = notification.object as? NSMenu { trackingMenus.insert(ObjectIdentifier(menu)) }
     }
@@ -100,13 +109,20 @@ final class AgentPanelEscapeRouter: NSObject {
     }
 
     static func isEscape(_ event: NSEvent) -> Bool {
-        event.keyCode == 53 && event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
+        event.keyCode == 53
+            && event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty
     }
 
     static func isBlockingChildWindow(_ child: NSWindow) -> Bool {
         guard child.isVisible else { return false }
         let className = NSStringFromClass(type(of: child))
-        return !className.contains("ToolbarFullScreen")
+        if className.contains("ToolbarFullScreen")
+            || className.contains("ToolTip")
+            || className.contains("TUINSWindow")
+            || className.contains("TextInsertionIndicator") {
+            return false
+        }
+        return true
     }
 
     private static func isExternalControl(_ view: NSView) -> Bool {
@@ -221,8 +237,10 @@ struct AgentPanelView: View {
     private var showsComposer: Bool { workspace.root != nil && !model.structuredProfiles.isEmpty }
 
     var body: some View {
-        conversationArea
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ZStack {
+            conversationArea
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
                     headerBar
