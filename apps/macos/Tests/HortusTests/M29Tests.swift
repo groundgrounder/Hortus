@@ -37,6 +37,46 @@ struct M29Tests {
         override var isKeyWindow: Bool { acceptsEscapeRouting }
     }
 
+    private final class MockNSToolbarFullScreenWindow: NSWindow {}
+
+    @Observable @MainActor
+    final class PopupStateBox {
+        var isPresented = false
+    }
+
+    private struct MountedAgentPanelHarness: View {
+        let model: AgentPanelModel
+        @Bindable var popupState: PopupStateBox
+
+        var body: some View {
+            HStack(spacing: 0) {
+                Color.clear
+                    .frame(width: 480)
+                AgentPanelView(model: model, historyPresented: $popupState.isPresented)
+                    .frame(width: 360)
+            }
+            .frame(width: 840, height: 480)
+        }
+    }
+
+    private struct AnchorPopupHarness: View {
+        let router: AgentPanelEscapeRouter
+        let workspace: Workspace
+        @Bindable var popupState: PopupStateBox
+
+        var body: some View {
+            Color.clear
+                .frame(width: 280, height: 320)
+                .background(
+                    AgentPanelEscapeAnchor(
+                        router: router,
+                        workspace: workspace,
+                        popupPresented: popupState.isPresented
+                    )
+                )
+        }
+    }
+
     @MainActor
     private final class EscapeFixture {
         let workspace: Workspace
@@ -141,6 +181,431 @@ struct M29Tests {
         agent.phase = .snapshotting
         NSApp.sendEvent(escape)
         #expect(agent.phase == .idle)
+        await application.detach(workspace)
+    }
+
+    @Test func mountedAgentPanelHasNoNestedHostingViewAndRoutesPanelFocusSafely() async throws {
+        let document = try CloseTests.Fixture()
+        defer { document.cleanup() }
+        _ = NSApplication.shared
+        let application = ApplicationWorkspace()
+        application.core = document.core
+        application.configure(application.initial)
+        let workspace = application.initial.workspace
+        await attach(document, to: workspace, application: application)
+        let agent = workspace.agentPanel
+        agent.autoPreConnectEnabled = false
+        agent.syncProfiles([Self.mockProfile], defaultProfile: Self.mockProfile.id)
+        agent.timeline = [
+            .user(AgentUserMessage(id: UUID(), text: "Explain the native focus boundary.")),
+            .assistant(AgentAssistantSegment(
+                id: UUID(),
+                turnId: 1,
+                itemId: 1,
+                text: "Selection inside the Agent panel may stop the turn with Esc.",
+                isStreaming: false
+            )),
+        ]
+
+        let popupState = PopupStateBox()
+        let window = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 480),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let rootHost = NSHostingView(rootView: MountedAgentPanelHarness(model: agent, popupState: popupState)
+            .environment(workspace))
+        window.contentView = rootHost
+        window.orderFront(nil)
+        defer { window.close() }
+
+        func allViews(in view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap(allViews(in:))
+        }
+        func findComposer(in view: NSView) -> ComposerNSTextView? {
+            (view as? ComposerNSTextView) ?? view.subviews.lazy.compactMap(findComposer(in:)).first
+        }
+        func findMarkdownTextView(in view: NSView) -> DiagramTextView? {
+            if let text = view as? DiagramTextView, text.isEmbedded, text.superview is AgentMarkdownContentView {
+                return text
+            }
+            return view.subviews.lazy.compactMap(findMarkdownTextView(in:)).first
+        }
+
+        try #require(await waitUntil {
+            rootHost.layoutSubtreeIfNeeded()
+            return agent.isPanelVisible
+                && findComposer(in: rootHost)?.window === window
+                && findMarkdownTextView(in: rootHost)?.window === window
+        })
+
+        // 1. 零嵌套 NSHostingView：整窗仅保留最外层 rootHost 一个 NSHostingView。
+        let hostingViews = allViews(in: rootHost).filter {
+            NSStringFromClass(type(of: $0)).contains("NSHostingView")
+        }
+        #expect(hostingViews.count == 1)
+        #expect(hostingViews.first === rootHost)
+
+        let escape = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+
+        // 2. 面板内消息区选中文字（含真实渲染的助手消息文本与同域 NSTextView）可按 Esc 中止。
+        let markdownText = try #require(findMarkdownTextView(in: rootHost))
+        try #require(window.makeFirstResponder(markdownText))
+        agent.phase = .snapshotting
+        NSApp.sendEvent(escape)
+        #expect(agent.phase == .idle)
+
+        let panelMessageText = NSTextView(frame: NSRect(x: 520, y: 180, width: 260, height: 120))
+        rootHost.addSubview(panelMessageText)
+        defer { panelMessageText.removeFromSuperview() }
+        try #require(window.makeFirstResponder(panelMessageText))
+        agent.phase = .snapshotting
+        NSApp.sendEvent(escape)
+        #expect(agent.phase == .idle)
+
+        // 3. 整窗根视图、零尺寸兄弟视图与域外控件（终端、正文编辑器、搜索框、文本框及字段编辑器）均不误伤。
+        try #require(window.makeFirstResponder(rootHost))
+        #expect(window.firstResponder === rootHost)
+        agent.phase = .snapshotting
+        NSApp.sendEvent(escape)
+        #expect(agent.phase == .snapshotting)
+
+        let zeroSibling = NSTextView(frame: .zero)
+        rootHost.addSubview(zeroSibling)
+        defer { zeroSibling.removeFromSuperview() }
+        try #require(window.makeFirstResponder(zeroSibling))
+        #expect(window.firstResponder === zeroSibling)
+        agent.phase = .snapshotting
+        NSApp.sendEvent(escape)
+        #expect(agent.phase == .snapshotting)
+
+        let leftColumnText = NSTextView(frame: NSRect(x: 20, y: 120, width: 320, height: 180))
+        rootHost.addSubview(leftColumnText)
+        defer { leftColumnText.removeFromSuperview() }
+        try #require(window.makeFirstResponder(leftColumnText))
+        #expect(window.firstResponder === leftColumnText)
+        agent.phase = .snapshotting
+        NSApp.sendEvent(escape)
+        #expect(agent.phase == .snapshotting)
+
+        let externalTerminal = HortusTerminalView(session: TerminalSession())
+        externalTerminal.frame = NSRect(x: 500, y: 100, width: 260, height: 120)
+        let externalEditor = DiagramTextView(diagramLayout: true)
+        externalEditor.frame = NSRect(x: 500, y: 100, width: 260, height: 120)
+        let externalSearch = NSSearchField(frame: NSRect(x: 500, y: 100, width: 220, height: 24))
+        let externalNativeSearch = NativeSearchField(frame: NSRect(x: 500, y: 100, width: 220, height: 24))
+        let externalTextField = NSTextField(frame: NSRect(x: 500, y: 100, width: 220, height: 24))
+        for control in [externalTerminal, externalEditor, externalSearch, externalNativeSearch, externalTextField] as [NSView] {
+            rootHost.addSubview(control)
+            try #require(window.makeFirstResponder(control))
+            agent.phase = .snapshotting
+            NSApp.sendEvent(escape)
+            #expect(agent.phase == .snapshotting)
+            window.makeFirstResponder(window)
+            control.removeFromSuperview()
+        }
+
+        // 4. historyPresented 动态更新实时阻断 Esc，关闭后立即恢复（覆盖零子窗同步与实窗弹出）。
+        let anchorRouter = AgentPanelEscapeRouter()
+        let anchorPopup = PopupStateBox()
+        let anchorWindow = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 320),
+                                     styleMask: [.titled], backing: .buffered, defer: false)
+        anchorWindow.isReleasedWhenClosed = false
+        let anchorHost = NSHostingView(rootView: AnchorPopupHarness(router: anchorRouter, workspace: workspace,
+                                                                    popupState: anchorPopup))
+        anchorWindow.contentView = anchorHost
+        anchorWindow.orderFront(nil)
+        defer { anchorWindow.close() }
+        let anchorEscape = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: anchorWindow.windowNumber, context: nil,
+            characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+        try #require(anchorWindow.makeFirstResponder(anchorWindow))
+        try #require(await waitUntil {
+            anchorHost.layoutSubtreeIfNeeded()
+            agent.phase = .snapshotting
+            return anchorRouter.route(anchorEscape)
+        })
+        #expect(agent.phase == .idle)
+
+        anchorPopup.isPresented = true
+        try #require(await waitUntil {
+            anchorHost.layoutSubtreeIfNeeded()
+            agent.phase = .snapshotting
+            return (anchorWindow.childWindows?.isEmpty ?? true) && !anchorRouter.route(anchorEscape)
+        })
+        #expect(agent.phase == .snapshotting)
+
+        anchorPopup.isPresented = false
+        try #require(await waitUntil {
+            anchorHost.layoutSubtreeIfNeeded()
+            agent.phase = .snapshotting
+            return anchorRouter.route(anchorEscape)
+        })
+        #expect(agent.phase == .idle)
+
+        let composer = try #require(findComposer(in: rootHost))
+        try #require(window.makeFirstResponder(composer))
+        popupState.isPresented = true
+        try #require(await waitUntil {
+            rootHost.layoutSubtreeIfNeeded()
+            return window.childWindows?.contains(where: AgentPanelEscapeRouter.isBlockingChildWindow) == true
+        })
+        agent.phase = .snapshotting
+        window.sendEvent(escape)
+        #expect(agent.phase == .snapshotting)
+
+        popupState.isPresented = false
+        try #require(await waitUntil {
+            rootHost.layoutSubtreeIfNeeded()
+            return window.childWindows?.contains(where: AgentPanelEscapeRouter.isBlockingChildWindow) != true
+        })
+        try #require(window.makeFirstResponder(composer))
+        agent.phase = .snapshotting
+        window.sendEvent(escape)
+        #expect(agent.phase == .idle)
+
+        await application.detach(workspace)
+    }
+
+    @Test func fullscreenToolbarChildWindowDoesNotBlockEscapeWhileOtherChildWindowsDo() throws {
+        let fixture = EscapeFixture()
+        defer { fixture.close() }
+        fixture.window.orderFront(nil)
+        try #require(fixture.window.makeFirstResponder(fixture.window))
+        let agent = fixture.workspace.agentPanel
+        let event = try fixture.event()
+
+        let toolbarWindow = MockNSToolbarFullScreenWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 32),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        toolbarWindow.isReleasedWhenClosed = false
+        fixture.window.addChildWindow(toolbarWindow, ordered: .above)
+        toolbarWindow.orderFront(nil)
+        defer {
+            fixture.window.removeChildWindow(toolbarWindow)
+            toolbarWindow.close()
+        }
+        try #require(toolbarWindow.isVisible)
+        #expect(!AgentPanelEscapeRouter.isBlockingChildWindow(toolbarWindow))
+
+        agent.phase = .snapshotting
+        #expect(fixture.router.route(event))
+        #expect(agent.phase == .idle)
+
+        let popupChild = NSWindow(
+            contentRect: NSRect(x: 40, y: 40, width: 220, height: 180),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        popupChild.isReleasedWhenClosed = false
+        fixture.window.addChildWindow(popupChild, ordered: .above)
+        popupChild.orderFront(nil)
+        defer {
+            fixture.window.removeChildWindow(popupChild)
+            popupChild.close()
+        }
+        try #require(popupChild.isVisible)
+        #expect(AgentPanelEscapeRouter.isBlockingChildWindow(popupChild))
+
+        agent.phase = .snapshotting
+        #expect(!fixture.router.route(event))
+        #expect(agent.phase == .snapshotting)
+
+        fixture.window.removeChildWindow(popupChild)
+        popupChild.orderOut(nil)
+        #expect(fixture.router.route(event))
+        #expect(agent.phase == .idle)
+    }
+
+    @Test func resumeSessionIncrementsForceScrollAndLandsLongConversationAtBottom() async throws {
+        let data = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let oldData = ProcessInfo.processInfo.environment["HORTUS_DATA_DIR"]
+        setenv("HORTUS_DATA_DIR", data.path, 1)
+        defer {
+            if let oldData { setenv("HORTUS_DATA_DIR", oldData, 1) } else { unsetenv("HORTUS_DATA_DIR") }
+            try? FileManager.default.removeItem(at: data)
+        }
+
+        let document = try CloseTests.Fixture()
+        defer { document.cleanup() }
+        _ = NSApplication.shared
+        let application = ApplicationWorkspace()
+        application.core = document.core
+        application.configure(application.initial)
+        let workspace = application.initial.workspace
+        await attach(document, to: workspace, application: application)
+        let agent = workspace.agentPanel
+        agent.autoPreConnectEnabled = false
+        agent.hortusCLIOverride = .forced(nil)
+        agent.loginPathOverride = ""
+        agent.syncProfiles([Self.mockProfile], defaultProfile: Self.mockProfile.id)
+
+        // 1. 构造 18 轮超视口长对话并落盘本地 transcript.json。
+        var longTimeline: [AgentTimelineItem] = []
+        for turn in 1...18 {
+            longTimeline.append(.user(AgentUserMessage(
+                id: UUID(),
+                text: "Turn \(turn): summarize note section \(turn) and verify vertical scroll anchoring."
+            )))
+            longTimeline.append(.assistant(AgentAssistantSegment(
+                id: UUID(),
+                turnId: UInt64(turn),
+                itemId: UInt64(turn * 2),
+                text: """
+                Answer \(turn) covers the layout details for section \(turn).
+
+                - First verified detail for turn \(turn).
+                - Second verified detail keeping the conversation taller than the panel viewport.
+                """,
+                meta: "mock · 42 in · 36 out",
+                isStreaming: false
+            )))
+        }
+        let localSession = try document.core.beginAgentSession(vault: document.vault.path)
+        _ = try document.core.bindAgentSessionMeta(
+            id: localSession.id,
+            adapter: "acp",
+            externalSessionId: "m29-local-long",
+            profileId: Self.mockProfile.id,
+            title: "Local Long Transcript"
+        )
+        let transcriptJSON = try #require(AgentPanelModel.encodeTranscriptJSON(from: longTimeline))
+        try document.core.saveAgentTranscript(id: localSession.id, json: transcriptJSON)
+        _ = try document.core.markAgentSession(id: localSession.id, state: "exited", exitCode: 0)
+
+        // 2. 构造另一条无本地 transcript.json 的历史会话，用于验证第二层引擎回放。
+        let replaySession = try document.core.beginAgentSession(vault: document.vault.path)
+        _ = try document.core.bindAgentSessionMeta(
+            id: replaySession.id,
+            adapter: "acp",
+            externalSessionId: "m29-replay-long",
+            profileId: Self.mockProfile.id,
+            title: "Replay Long History"
+        )
+        _ = try document.core.markAgentSession(id: replaySession.id, state: "exited", exitCode: 0)
+
+        let window = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 420),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let rootHost = NSHostingView(rootView: AgentPanelView(model: agent).environment(workspace))
+        window.contentView = rootHost
+        window.orderFront(nil)
+        defer { window.close() }
+
+        func findTimelineScroll(in root: NSView) -> NSScrollView? {
+            if let scroll = root as? NSScrollView,
+               !(scroll.documentView is ComposerNSTextView) {
+                return scroll
+            }
+            for sub in root.subviews {
+                if let found = findTimelineScroll(in: sub) { return found }
+            }
+            return nil
+        }
+        func scrollMetrics(_ scroll: NSScrollView) -> (originY: CGFloat, minY: CGFloat, maxY: CGFloat, docHeight: CGFloat, visibleHeight: CGFloat)? {
+            guard let doc = scroll.documentView else { return nil }
+            let insets = scroll.contentInsets
+            let visibleHeight = scroll.contentView.bounds.height
+            let docHeight = doc.frame.height
+            let minY = -insets.top
+            let maxY = max(minY, docHeight + insets.bottom - visibleHeight)
+            return (scroll.contentView.bounds.origin.y, minY, maxY, docHeight, visibleHeight)
+        }
+
+        try #require(await waitUntil {
+            rootHost.layoutSubtreeIfNeeded()
+            return agent.isPanelVisible
+        })
+
+        // 恢复本地 transcript.json 长对话：递增 forceScrollToBottomRequest 且真实滚动视图落底而非停顶。
+        await agent.loadRecoverableSessions()
+        let localRecord = try #require(agent.recoverableSessions.first { $0.base.id == localSession.id })
+        let localRuntime = try AgentRuntimeHandle.newMock(scriptJson: #"""
+            {"rules":[
+                {"method":"initialize","reply":{"jsonrpc":"2.0","id":"$id","result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}},
+                {"method":"session/load","reply":{"jsonrpc":"2.0","id":"$id","result":{"sessionId":"$param_session_id"}}},
+                {"method":"session/prompt","frames":[
+                    {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"m29-local-long","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Follow-up reply"}}}},
+                    {"jsonrpc":"2.0","id":"$id","result":{"stopReason":"end_turn"}}
+                ]}
+            ]}
+            """#)
+        agent.runtimeFactory = MockRuntime(runtime: localRuntime)
+        let forceBeforeLocal = agent.forceScrollToBottomRequest
+        agent.resumeSession(localRecord)
+        try #require(await waitUntil {
+            agent.phase == .ready
+                && agent.timeline.count == longTimeline.count
+                && agent.forceScrollToBottomRequest == forceBeforeLocal + 1
+        })
+        try #require(await waitUntil {
+            rootHost.layoutSubtreeIfNeeded()
+            guard let scroll = findTimelineScroll(in: rootHost),
+                  let metrics = scrollMetrics(scroll) else { return false }
+            return metrics.docHeight > metrics.visibleHeight + 200
+                && metrics.originY > metrics.minY + 100
+                && metrics.maxY - metrics.originY <= 36
+        })
+
+        // 用户手动上翻阅读后，被动流式增量不强拉回底部；再次发送消息则强制落底。
+        let timelineScroll = try #require(findTimelineScroll(in: rootHost))
+        let topMetrics = try #require(scrollMetrics(timelineScroll))
+        timelineScroll.contentView.scroll(to: NSPoint(x: 0, y: topMetrics.minY))
+        timelineScroll.reflectScrolledClipView(timelineScroll.contentView)
+        try await Task.sleep(for: .milliseconds(80))
+        let forceBeforePassive = agent.forceScrollToBottomRequest
+        agent.scrollToBottomRequest &+= 1
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(agent.forceScrollToBottomRequest == forceBeforePassive)
+        let afterPassive = try #require(scrollMetrics(timelineScroll))
+        #expect(afterPassive.originY <= afterPassive.minY + 40)
+
+        agent.submitPrompt("Scroll back to bottom on new prompt")
+        #expect(agent.forceScrollToBottomRequest == forceBeforePassive + 1)
+        try #require(await waitUntil {
+            rootHost.layoutSubtreeIfNeeded()
+            guard let scroll = findTimelineScroll(in: rootHost),
+                  let metrics = scrollMetrics(scroll) else { return false }
+            return metrics.originY > metrics.minY + 100
+                && metrics.maxY - metrics.originY <= 36
+        })
+        try #require(await waitUntil { agent.phase == .ready })
+
+        // 恢复第二层引擎回放长对话：递增 forceScrollToBottomRequest 且真实滚动视图落底。
+        let replayFrames = (1...14).flatMap { turn -> [String] in
+            [
+                #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"m29-replay-long","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Replayed question \#(turn) with enough detail to wrap across lines."}}}}"#,
+                #"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"m29-replay-long","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Replayed answer \#(turn) confirming multi-turn history overflows the viewport cleanly."}}}}"#,
+            ]
+        }.joined(separator: ",")
+        let replayRuntime = try AgentRuntimeHandle.newMock(scriptJson: #"""
+            {"rules":[
+                {"method":"initialize","reply":{"jsonrpc":"2.0","id":"$id","result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}},
+                {"method":"session/load","frames":[\#(replayFrames),{"jsonrpc":"2.0","id":"$id","result":{"sessionId":"$param_session_id"}}]}
+            ]}
+            """#)
+        agent.runtimeFactory = MockRuntime(runtime: replayRuntime)
+        let replayRecord = try #require(agent.recoverableSessions.first { $0.base.id == replaySession.id })
+        let forceBeforeReplay = agent.forceScrollToBottomRequest
+        agent.resumeSession(replayRecord)
+        try #require(await waitUntil {
+            agent.phase == .ready
+                && agent.timeline.count == 28
+                && agent.forceScrollToBottomRequest == forceBeforeReplay + 1
+        })
+        try #require(await waitUntil {
+            rootHost.layoutSubtreeIfNeeded()
+            guard let scroll = findTimelineScroll(in: rootHost),
+                  let metrics = scrollMetrics(scroll) else { return false }
+            return metrics.docHeight > metrics.visibleHeight + 200
+                && metrics.originY > metrics.minY + 100
+                && metrics.maxY - metrics.originY <= 36
+        })
+
         await application.detach(workspace)
     }
 
