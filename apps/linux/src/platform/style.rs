@@ -1576,6 +1576,25 @@ button.hortus-agent-popover-item:hover {
     margin: 3px 4px;
 }
 
+.hortus-agent-popover-search {
+    min-height: 28px;
+    margin: 1px 2px 3px 2px;
+    font-size: 0.88em;
+}
+
+.hortus-agent-popover-scroll,
+.hortus-agent-popover-scroll > viewport {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+.hortus-agent-popover-empty {
+    font-size: 0.84em;
+    color: alpha(@window_fg_color, 0.52);
+    padding: 8px 8px;
+}
+
 button.hortus-agent-send-btn {
     min-width: 28px;
     min-height: 28px;

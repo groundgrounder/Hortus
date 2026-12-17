@@ -148,6 +148,18 @@ impl Transport for MockTransport {
                             if cfg_id == "model" && val == "o4-mini" {
                                 arr.retain(|opt| opt["category"] != "thought_level");
                             }
+                            if cfg_id == "model" && val == "deepseek/deepseek-reasoner" {
+                                for opt in arr.iter_mut() {
+                                    if opt["category"].as_str() == Some("thought_level") {
+                                        opt["currentValue"] = Value::String("high".to_string());
+                                        opt["options"] = json!([
+                                            { "value": "low", "name": "low" },
+                                            { "value": "medium", "name": "medium" },
+                                            { "value": "high", "name": "high" }
+                                        ]);
+                                    }
+                                }
+                            }
                         }
                         Some(json!({
                             "jsonrpc": "2.0",
@@ -1981,4 +1993,542 @@ fn l29b_a6_capture_public_demo_visual_evidence() {
             close_window_zero_leaks(win);
         });
     });
+}
+
+// ── L29b v2：120 模型大列表限高滚动、搜索过滤、同名提供方消歧、按需重建与零泄漏 ──
+
+fn sample_omp_120_config_options() -> Value {
+    let mut options = Vec::with_capacity(120);
+    // 4 组跨提供方同名模型（模拟真实 OMP 120 模型分布：commandcode 112 + deepseek 4 + google-ai-ultra 4）
+    options.push(json!({
+        "value": "commandcode/deepseek-reasoner",
+        "name": "DeepSeek Reasoner"
+    }));
+    options.push(json!({
+        "value": "commandcode/gemini-2.5-pro",
+        "name": "Gemini 2.5 Pro"
+    }));
+    options.push(json!({
+        "value": "commandcode/claude-sonnet-4",
+        "name": "Claude Sonnet 4"
+    }));
+    options.push(json!({
+        "value": "commandcode/qwen3-coder",
+        "name": "Qwen3 Coder"
+    }));
+    options.push(json!({
+        "value": "commandcode/enterprise-ultra-long-reasoning-model-preview-20261218-extended",
+        "name": "Enterprise Ultra Long Reasoning Model Preview 20261218 Extended Edition"
+    }));
+    for idx in 1..=107u32 {
+        options.push(json!({
+            "value": format!("commandcode/model-{idx:03}"),
+            "name": format!("CommandCode Model {idx:03}")
+        }));
+    }
+    options.push(json!({
+        "value": "deepseek/deepseek-reasoner",
+        "name": "DeepSeek Reasoner"
+    }));
+    options.push(json!({
+        "value": "deepseek/deepseek-chat",
+        "name": "DeepSeek Chat"
+    }));
+    options.push(json!({
+        "value": "deepseek/deepseek-v3-2",
+        "name": "DeepSeek V3.2"
+    }));
+    options.push(json!({
+        "value": "deepseek/deepseek-coder",
+        "name": "DeepSeek Coder"
+    }));
+    options.push(json!({
+        "value": "google-ai-ultra/gemini-2.5-pro",
+        "name": "Gemini 2.5 Pro"
+    }));
+    options.push(json!({
+        "value": "google-ai-ultra/claude-sonnet-4",
+        "name": "Claude Sonnet 4"
+    }));
+    options.push(json!({
+        "value": "google-ai-ultra/qwen3-coder",
+        "name": "Qwen3 Coder"
+    }));
+    options.push(json!({
+        "value": "google-ai-ultra/gemini-2.5-flash",
+        "name": "Gemini 2.5 Flash"
+    }));
+    assert_eq!(options.len(), 120);
+
+    json!([
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "commandcode/model-085",
+            "options": options
+        },
+        {
+            "id": "thinking",
+            "category": "thought_level",
+            "currentValue": "medium",
+            "options": [
+                { "value": "off", "name": "off" },
+                { "value": "minimal", "name": "minimal" },
+                { "value": "low", "name": "low" },
+                { "value": "medium", "name": "medium" },
+                { "value": "high", "name": "high" }
+            ]
+        }
+    ])
+}
+
+fn sample_short_3_model_config_options() -> Value {
+    json!([
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "openai/alpha",
+            "options": [
+                { "value": "openai/alpha", "name": "Alpha" },
+                { "value": "anthropic/alpha", "name": "Alpha" },
+                { "value": "openai/beta", "name": "Beta" }
+            ]
+        },
+        {
+            "id": "thinking",
+            "category": "thought_level",
+            "currentValue": "Medium",
+            "options": [
+                { "value": "Low", "name": "Low" },
+                { "value": "Medium", "name": "Medium" },
+                { "value": "High", "name": "High" }
+            ]
+        }
+    ])
+}
+
+fn direct_buttons(container: &gtk4::Box) -> Vec<gtk4::Button> {
+    let mut out = Vec::new();
+    let mut child = container.first_child();
+    while let Some(widget) = child {
+        if let Some(btn) = widget.downcast_ref::<gtk4::Button>() {
+            out.push(btn.clone());
+        }
+        child = widget.next_sibling();
+    }
+    out
+}
+
+fn visible_direct_buttons(container: &gtk4::Box) -> Vec<gtk4::Button> {
+    direct_buttons(container)
+        .into_iter()
+        .filter(|b| b.is_visible())
+        .collect()
+}
+
+fn find_provider_tag_text(btn: &gtk4::Button) -> Option<String> {
+    fn walk(widget: &gtk4::Widget) -> Option<String> {
+        if let Some(lbl) = widget.downcast_ref::<gtk4::Label>()
+            && lbl.has_css_class("hortus-agent-popover-tag")
+        {
+            return Some(lbl.text().to_string());
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            if let Some(found) = walk(&c) {
+                return Some(found);
+            }
+            child = c.next_sibling();
+        }
+        None
+    }
+    walk(btn.upcast_ref())
+}
+
+fn has_visible_empty_hint(container: &gtk4::Box) -> bool {
+    let mut child = container.first_child();
+    while let Some(widget) = child {
+        if let Some(lbl) = widget.downcast_ref::<gtk4::Label>()
+            && lbl.has_css_class("hortus-agent-popover-empty")
+            && lbl.is_visible()
+        {
+            return true;
+        }
+        child = widget.next_sibling();
+    }
+    false
+}
+
+#[test]
+fn l29b_v2_large_model_list_popover_bounded_scrollable_searchable_and_disambiguated() {
+    run_on_gtk_test_thread(
+        "l29b_v2_large_model_list_popover_bounded_scrollable_searchable_and_disambiguated",
+        || {
+            run_app("org.hortus.test.L29bV2LargeModels", |app| {
+                let guard = GtkLogGuard::install();
+                let tmp = tempfile::tempdir().unwrap();
+                let cfg_dir = tmp.path().join("cfg");
+                let data_dir = tmp.path().join("data");
+                let vault_dir = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault_dir).unwrap();
+                std::fs::write(vault_dir.join("Note.md"), "# Note\nOMP popover test\n").unwrap();
+
+                let (omp_t, omp_peer) = make_mock(MockSpec::Acp {
+                    session_id: "omp-120-sess".into(),
+                    config_options: sample_omp_120_config_options(),
+                    replay_updates: Vec::new(),
+                    fail_init: false,
+                });
+                let (short_t, _short_peer) = make_mock(MockSpec::Acp {
+                    session_id: "short-3-sess".into(),
+                    config_options: sample_short_3_model_config_options(),
+                    replay_updates: Vec::new(),
+                    fail_init: false,
+                });
+                let factory = ScriptedRuntimeFactory::new([omp_t, short_t]);
+
+                let (_core, win) = open_window_with_vault(
+                    app,
+                    &cfg_dir,
+                    &data_dir,
+                    &vault_dir,
+                    vec![
+                        acp_profile("omp", "OMP", "omp-bin"),
+                        acp_profile("short-acp", "Short ACP", "short-bin"),
+                    ],
+                    "omp",
+                    true,
+                    Some(factory),
+                    BTreeMap::new(),
+                );
+                win.inner.apply_sidebar_widths(220.0, 380.0);
+                win.inner.activate_static_tool(StaticToolKind::Agent);
+                let panel = &win.inner.agent_panel;
+
+                assert!(
+                    pump_until(4000, || {
+                        panel.phase() == PanelSessionPhase::Ready
+                            && panel.session_controls().models.len() == 120
+                            && panel.session_controls().thought_levels.len() == 5
+                    }),
+                    "OMP mock must populate 120 models and 5 thought levels"
+                );
+                assert_eq!(panel.model_label_text(), "CommandCode Model 085");
+                assert_eq!(panel.thought_label_text(), "medium");
+
+                // 1. 滚动限高与宽度受控：120 个模型下 model_popover 与 combined_mt_popover
+                //    的 min_height / nat_height 均严格 <= 420，且 popup() 后可见且 0 Gtk-WARNING。
+                assert_eq!(panel.model_scroll().max_content_height(), 320);
+                assert_eq!(panel.model_scroll().max_content_width(), 320);
+                assert_eq!(panel.thought_scroll().max_content_height(), 320);
+                assert_eq!(panel.thought_scroll().max_content_width(), 320);
+                assert_eq!(panel.combined_mt_scroll().max_content_height(), 320);
+                assert_eq!(panel.combined_mt_scroll().max_content_width(), 320);
+
+                let (t_min_h, t_nat_h, _, _) = panel
+                    .thought_popover()
+                    .measure(gtk4::Orientation::Vertical, -1);
+                assert!(
+                    t_min_h <= 420 && t_nat_h <= 420,
+                    "thought_popover height must be bounded (got min={t_min_h}, nat={t_nat_h})"
+                );
+                panel.thought_popover().popup();
+                pump_ms(40);
+                assert!(panel.thought_popover().is_visible());
+                panel.thought_popover().popdown();
+                pump_ms(30);
+
+                let (m_min_h, m_nat_h, _, _) = panel
+                    .model_popover()
+                    .measure(gtk4::Orientation::Vertical, -1);
+                assert!(
+                    m_min_h <= 420 && m_nat_h <= 420,
+                    "120-model model_popover height must be strictly <= 420 (got min={m_min_h}, nat={m_nat_h})"
+                );
+                let (m_min_w, m_nat_w, _, _) = panel
+                    .model_popover()
+                    .measure(gtk4::Orientation::Horizontal, -1);
+                assert!(
+                    m_min_w <= 420 && m_nat_w <= 420,
+                    "120-model model_popover width must be bounded (got min={m_min_w}, nat={m_nat_w})"
+                );
+
+                panel.model_popover().popup();
+                assert!(
+                    pump_until(2000, || {
+                        let adj = panel.model_scroll().vadjustment();
+                        panel.model_popover().is_visible()
+                            && adj.upper() > adj.page_size()
+                            && adj.value() > 0.0
+                    }),
+                    "120-model popover must be scrollable and auto-scroll selected model #85 into view"
+                );
+                assert!(panel.has_visible_popover());
+                assert!(
+                    panel.model_search_entry().is_visible(),
+                    "120-model list must show model search entry"
+                );
+                assert_eq!(visible_direct_buttons(panel.model_menu_box()).len(), 120);
+
+                // 2. 同名模型提供方消歧标签与完整 model_id tooltip 校验。
+                let all_model_btns = direct_buttons(panel.model_menu_box());
+                assert_eq!(all_model_btns.len(), 120);
+                let cmd_ds = all_model_btns
+                    .iter()
+                    .find(|b| b.tooltip_text().as_deref() == Some("commandcode/deepseek-reasoner"))
+                    .expect("commandcode/deepseek-reasoner button with full-id tooltip");
+                let ds_ds = all_model_btns
+                    .iter()
+                    .find(|b| b.tooltip_text().as_deref() == Some("deepseek/deepseek-reasoner"))
+                    .expect("deepseek/deepseek-reasoner button with full-id tooltip");
+                let unique_flash = all_model_btns
+                    .iter()
+                    .find(|b| {
+                        b.tooltip_text().as_deref() == Some("google-ai-ultra/gemini-2.5-flash")
+                    })
+                    .expect("unique model button with full-id tooltip");
+                assert_eq!(
+                    find_provider_tag_text(cmd_ds).as_deref(),
+                    Some("commandcode"),
+                    "duplicate model name must display first provider segment tag"
+                );
+                assert_eq!(
+                    find_provider_tag_text(ds_ds).as_deref(),
+                    Some("deepseek"),
+                    "duplicate model name must display distinct provider tag"
+                );
+                assert_eq!(
+                    find_provider_tag_text(unique_flash),
+                    None,
+                    "unique model name must not display redundant provider tag"
+                );
+
+                // 3. 搜索框实时过滤（按提供方前缀 / 按模型名，不区分大小写）、空匹配提示、清空恢复 120 项、
+                //    connect_show 清空旧搜索词，以及在搜索框内按 Esc 不中止运行中轮次且正常关闭弹层。
+                panel.model_search_entry().set_text("GOOGLE-AI-ULTRA");
+                assert_eq!(
+                    panel.model_scroll().vadjustment().value(),
+                    0.0,
+                    "filtering must reset scroll position to top"
+                );
+                let ultra_visible = visible_direct_buttons(panel.model_menu_box());
+                assert_eq!(
+                    ultra_visible.len(),
+                    4,
+                    "provider prefix filter must match exactly 4 google-ai-ultra models"
+                );
+                assert!(ultra_visible.iter().all(|b| {
+                    b.tooltip_text()
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("google-ai-ultra/"))
+                }));
+                assert!(!has_visible_empty_hint(panel.model_menu_box()));
+
+                panel.model_search_entry().set_text("deepseek reasoner");
+                let reasoner_visible = visible_direct_buttons(panel.model_menu_box());
+                assert_eq!(
+                    reasoner_visible.len(),
+                    2,
+                    "display name filter must match both DeepSeek Reasoner models"
+                );
+
+                panel.model_search_entry().set_text("no-such-model-xyz");
+                assert_eq!(visible_direct_buttons(panel.model_menu_box()).len(), 0);
+                assert!(
+                    has_visible_empty_hint(panel.model_menu_box()),
+                    "unmatched query must display restrained empty hint row"
+                );
+
+                panel.model_search_entry().set_text("");
+                assert_eq!(visible_direct_buttons(panel.model_menu_box()).len(), 120);
+                assert!(!has_visible_empty_hint(panel.model_menu_box()));
+
+                // 验证 connect_show 自动清空旧搜索词
+                panel.model_search_entry().set_text("deepseek");
+                assert_eq!(visible_direct_buttons(panel.model_menu_box()).len(), 5);
+                panel.model_popover().popdown();
+                pump_ms(40);
+                panel.model_popover().popup();
+                pump_ms(80);
+                assert_eq!(panel.model_search_entry().text().as_str(), "");
+                assert_eq!(visible_direct_buttons(panel.model_menu_box()).len(), 120);
+
+                // 验证搜索框内按 Esc：Running 态不中止 Agent 轮次，stop-search 正常关闭弹层。
+                panel.set_phase_for_test(PanelSessionPhase::Running);
+                panel.model_search_entry().grab_focus();
+                pump_ms(40);
+                assert!(panel.has_visible_popover());
+                assert_eq!(
+                    win.inner
+                        .handle_agent_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
+                    glib::Propagation::Proceed
+                );
+                assert_eq!(
+                    panel.handle_input_escape_key(gdk::Key::Escape, gdk::ModifierType::empty()),
+                    glib::Propagation::Proceed
+                );
+                assert_eq!(panel.phase(), PanelSessionPhase::Running);
+                panel
+                    .model_search_entry()
+                    .emit_by_name::<()>("stop-search", &[]);
+                pump_ms(40);
+                assert!(!panel.model_popover().is_visible());
+                assert_eq!(panel.phase(), PanelSessionPhase::Running);
+                panel.set_phase_for_test(PanelSessionPhase::Ready);
+
+                // 4. 窄栏 combined_mt_popover 同样限高 <= 420，popup 可见，且搜索仅过滤模型不影响思考强度区。
+                panel.apply_composer_breakpoints_for_test(236);
+                assert!(panel.combined_mt_button().is_visible());
+                let (c_min_h, c_nat_h, _, _) = panel
+                    .combined_mt_popover()
+                    .measure(gtk4::Orientation::Vertical, -1);
+                assert!(
+                    c_min_h <= 420 && c_nat_h <= 420,
+                    "120-model combined_mt_popover height must be strictly <= 420 (got min={c_min_h}, nat={c_nat_h})"
+                );
+                panel.combined_mt_popover().popup();
+                pump_ms(100);
+                assert!(panel.combined_mt_popover().is_visible());
+                assert!(panel.combined_mt_search_entry().is_visible());
+                assert_eq!(
+                    visible_direct_buttons(panel.combined_mt_menu_box()).len(),
+                    120 + 5
+                );
+                panel.combined_mt_search_entry().set_text("google-ai-ultra");
+                // 4 个匹配模型 + 5 个思考强度按钮均保持可见
+                assert_eq!(
+                    visible_direct_buttons(panel.combined_mt_menu_box()).len(),
+                    4 + 5
+                );
+                let visible_combined_labels: Vec<String> =
+                    visible_direct_buttons(panel.combined_mt_menu_box())
+                        .iter()
+                        .flat_map(|b| {
+                            let mut labels = Vec::new();
+                            collect_labels_recursive(b.upcast_ref(), &mut labels);
+                            labels
+                        })
+                        .collect();
+                for level in ["off", "minimal", "low", "medium", "high"] {
+                    assert!(
+                        visible_combined_labels.iter().any(|l| l == level),
+                        "thought level {level} must remain visible during model filtering"
+                    );
+                }
+                panel.combined_mt_popover().popdown();
+                pump_ms(40);
+                panel.apply_composer_breakpoints_for_test(380);
+
+                // 5. 相同 SessionControls 下重复 sync_phase_ui() 不销毁重建弹层按钮。
+                let model_btns_before = direct_buttons(panel.model_menu_box());
+                let thought_btns_before = direct_buttons(panel.thought_menu_box());
+                let combined_btns_before = direct_buttons(panel.combined_mt_menu_box());
+                panel.sync_phase_ui_for_test();
+                panel.set_phase_for_test(PanelSessionPhase::Running);
+                panel.set_phase_for_test(PanelSessionPhase::Ready);
+                panel.sync_phase_ui_for_test();
+                assert_eq!(
+                    direct_buttons(panel.model_menu_box()),
+                    model_btns_before,
+                    "unchanged SessionControls must not rebuild model_menu_box buttons"
+                );
+                assert_eq!(
+                    direct_buttons(panel.thought_menu_box()),
+                    thought_btns_before,
+                    "unchanged SessionControls must not rebuild thought_menu_box buttons"
+                );
+                assert_eq!(
+                    direct_buttons(panel.combined_mt_menu_box()),
+                    combined_btns_before,
+                    "unchanged SessionControls must not rebuild combined_mt_menu_box buttons"
+                );
+
+                // 6. 点击过滤后模型触发 set_model(exact_id) 并级联更新思考强度。
+                omp_peer.drain_outbound();
+                panel.model_popover().popup();
+                pump_ms(60);
+                panel
+                    .model_search_entry()
+                    .set_text("deepseek/deepseek-reasoner");
+                let filtered = visible_direct_buttons(panel.model_menu_box());
+                assert_eq!(filtered.len(), 1);
+                assert_eq!(
+                    filtered[0].tooltip_text().as_deref(),
+                    Some("deepseek/deepseek-reasoner")
+                );
+                filtered[0].emit_clicked();
+                let set_cfg = omp_peer.expect_call("session/set_config_option");
+                assert_eq!(set_cfg["params"]["configId"], json!("model"));
+                assert_eq!(
+                    set_cfg["params"]["value"],
+                    json!("deepseek/deepseek-reasoner")
+                );
+                assert!(
+                    pump_until(3000, || {
+                        panel.session_controls().current_model_id.as_deref()
+                            == Some("deepseek/deepseek-reasoner")
+                            && panel.thought_label_text() == "high"
+                            && panel.session_controls().thought_levels.len() == 3
+                    }),
+                    "clicking filtered model must update current_model_id and cascade thought levels"
+                );
+                assert_eq!(panel.model_label_text(), "DeepSeek Reasoner");
+                assert_eq!(
+                    collect_button_labels(panel.thought_menu_box()),
+                    vec!["low", "medium", "high"]
+                );
+
+                // 7. 切至短列表（3 项）配置档：搜索框自动隐藏、紧凑贴合内容、同名模型仍展示提供方标签。
+                panel.profile_combo().set_selected(1);
+                assert!(
+                    pump_until(4000, || {
+                        panel.phase() == PanelSessionPhase::Ready
+                            && panel.session_controls().models.len() == 3
+                    }),
+                    "switching to 3-model profile must update session_controls"
+                );
+                assert!(
+                    !panel.model_search_entry().is_visible(),
+                    "short model list (< 10) must auto-hide model search entry"
+                );
+                assert!(
+                    !panel.combined_mt_search_entry().is_visible(),
+                    "short model list (< 10) must auto-hide combined search entry"
+                );
+                let (_s_min_h, s_nat_h, _, _) = panel
+                    .model_popover()
+                    .measure(gtk4::Orientation::Vertical, -1);
+                assert!(
+                    s_nat_h <= 240,
+                    "3-model popover should remain compact (got nat_h={s_nat_h})"
+                );
+                let short_btns = direct_buttons(panel.model_menu_box());
+                assert_eq!(short_btns.len(), 3);
+                let alpha_openai = short_btns
+                    .iter()
+                    .find(|b| b.tooltip_text().as_deref() == Some("openai/alpha"))
+                    .expect("openai/alpha button");
+                let alpha_anthropic = short_btns
+                    .iter()
+                    .find(|b| b.tooltip_text().as_deref() == Some("anthropic/alpha"))
+                    .expect("anthropic/alpha button");
+                let beta_openai = short_btns
+                    .iter()
+                    .find(|b| b.tooltip_text().as_deref() == Some("openai/beta"))
+                    .expect("openai/beta button");
+                assert_eq!(
+                    find_provider_tag_text(alpha_openai).as_deref(),
+                    Some("openai")
+                );
+                assert_eq!(
+                    find_provider_tag_text(alpha_anthropic).as_deref(),
+                    Some("anthropic")
+                );
+                assert_eq!(find_provider_tag_text(beta_openai), None);
+
+                guard.assert_zero_warnings("l29b_v2_large_model_list_popover");
+                close_window_zero_leaks(win);
+            });
+        },
+    );
 }

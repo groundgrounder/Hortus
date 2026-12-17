@@ -58,6 +58,11 @@ use std::time::{Duration, Instant};
 const CHANGES_DIRTY_THROTTLE: Duration = Duration::from_millis(1000);
 const NARROW_MERGE_CONTROLS_WIDTH: i32 = 250;
 const COMPACT_PERMISSION_WIDTH: i32 = 300;
+const POPOVER_MAX_CONTENT_HEIGHT: i32 = 320;
+const POPOVER_MAX_CONTENT_WIDTH: i32 = 320;
+const MODEL_SEARCH_THRESHOLD: usize = 10;
+const POPOVER_ITEM_MAX_WIDTH_CHARS: i32 = 28;
+const POPOVER_PROVIDER_TAG_MAX_WIDTH_CHARS: i32 = 16;
 
 type SegmentKey = (TurnId, ItemId, u64);
 
@@ -75,6 +80,14 @@ pub struct AgentPanelCallbacks {
     pub on_query_active_note: Rc<dyn Fn() -> Option<String>>,
     pub on_query_active_selection: Rc<dyn Fn() -> Option<(Option<String>, String)>>,
     pub on_insert_reply: Rc<dyn Fn(String)>,
+}
+
+#[derive(Clone)]
+struct ModelMenuEntry {
+    button: gtk4::Button,
+    name_lower: String,
+    id_lower: String,
+    selected: bool,
 }
 
 #[derive(Clone)]
@@ -135,6 +148,11 @@ struct AgentPanelState {
     active_turn: Option<TurnId>,
     session_model: Option<ModelId>,
     session_controls: SessionControls,
+    last_rendered_controls: Option<SessionControls>,
+    model_menu_entries: Vec<ModelMenuEntry>,
+    model_empty_label: Option<gtk4::Label>,
+    combined_model_menu_entries: Vec<ModelMenuEntry>,
+    combined_model_empty_label: Option<gtk4::Label>,
     turn_usage: Option<TurnUsage>,
     last_changes_notify: Option<Instant>,
     has_messages: bool,
@@ -204,6 +222,11 @@ impl Default for AgentPanelState {
             active_turn: None,
             session_model: None,
             session_controls: SessionControls::default(),
+            last_rendered_controls: None,
+            model_menu_entries: Vec::new(),
+            model_empty_label: None,
+            combined_model_menu_entries: Vec::new(),
+            combined_model_empty_label: None,
             turn_usage: None,
             last_changes_notify: None,
             has_messages: false,
@@ -259,14 +282,19 @@ struct AgentPanelInner {
     model_btn: gtk4::MenuButton,
     model_label: gtk4::Label,
     model_popover: gtk4::Popover,
+    model_search_entry: gtk4::SearchEntry,
+    model_scroll: gtk4::ScrolledWindow,
     model_menu_box: gtk4::Box,
     thought_btn: gtk4::MenuButton,
     thought_label: gtk4::Label,
     thought_popover: gtk4::Popover,
+    thought_scroll: gtk4::ScrolledWindow,
     thought_menu_box: gtk4::Box,
     combined_mt_btn: gtk4::MenuButton,
     combined_mt_label: gtk4::Label,
     combined_mt_popover: gtk4::Popover,
+    combined_mt_search_entry: gtk4::SearchEntry,
+    combined_mt_scroll: gtk4::ScrolledWindow,
     combined_mt_menu_box: gtk4::Box,
     #[cfg_attr(not(test), allow(dead_code))]
     attach_btn: gtk4::MenuButton,
@@ -593,28 +621,51 @@ impl AgentPanel {
         leading_controls.set_halign(gtk4::Align::Fill);
         leading_controls.set_valign(gtk4::Align::Center);
 
-        let (model_btn, model_label, model_popover, model_menu_box) = build_frameless_menu_trigger(
+        let model_trigger = build_frameless_menu_trigger(
             tr(Key::AgentControlModelLabel),
             tr(Key::AgentControlSwitchModelTooltip),
             "hortus-agent-mt-model",
             24,
+            true,
         );
-        let (thought_btn, thought_label, thought_popover, thought_menu_box) =
-            build_frameless_menu_trigger(
-                "",
-                tr(Key::AgentControlSwitchThoughtTooltip),
-                "hortus-agent-mt-thought",
-                14,
-            );
+        let model_btn = model_trigger.button;
+        let model_label = model_trigger.label;
+        let model_popover = model_trigger.popover;
+        let model_search_entry = model_trigger
+            .search_entry
+            .expect("model trigger is searchable");
+        let model_scroll = model_trigger.scroll;
+        let model_menu_box = model_trigger.menu_box;
+
+        let thought_trigger = build_frameless_menu_trigger(
+            "",
+            tr(Key::AgentControlSwitchThoughtTooltip),
+            "hortus-agent-mt-thought",
+            14,
+            false,
+        );
+        let thought_btn = thought_trigger.button;
+        let thought_label = thought_trigger.label;
+        let thought_popover = thought_trigger.popover;
+        let thought_scroll = thought_trigger.scroll;
+        let thought_menu_box = thought_trigger.menu_box;
         thought_btn.set_visible(false);
 
-        let (combined_mt_btn, combined_mt_label, combined_mt_popover, combined_mt_menu_box) =
-            build_frameless_menu_trigger(
-                tr(Key::AgentControlModelLabel),
-                tr(Key::AgentControlCombinedTooltip),
-                "hortus-agent-mt-combined",
-                18,
-            );
+        let combined_trigger = build_frameless_menu_trigger(
+            tr(Key::AgentControlModelLabel),
+            tr(Key::AgentControlCombinedTooltip),
+            "hortus-agent-mt-combined",
+            18,
+            true,
+        );
+        let combined_mt_btn = combined_trigger.button;
+        let combined_mt_label = combined_trigger.label;
+        let combined_mt_popover = combined_trigger.popover;
+        let combined_mt_search_entry = combined_trigger
+            .search_entry
+            .expect("combined model trigger is searchable");
+        let combined_mt_scroll = combined_trigger.scroll;
+        let combined_mt_menu_box = combined_trigger.menu_box;
         combined_mt_btn.set_visible(false);
 
         leading_controls.append(&model_btn);
@@ -764,14 +815,19 @@ impl AgentPanel {
             model_btn,
             model_label,
             model_popover,
+            model_search_entry,
+            model_scroll,
             model_menu_box,
             thought_btn,
             thought_label,
             thought_popover,
+            thought_scroll,
             thought_menu_box,
             combined_mt_btn,
             combined_mt_label,
             combined_mt_popover,
+            combined_mt_search_entry,
+            combined_mt_scroll,
             combined_mt_menu_box,
             attach_btn,
             attach_popover: attach_popover.clone(),
@@ -847,6 +903,7 @@ impl AgentPanel {
                         st.phase = PanelSessionPhase::Idle;
                         st.session_model = None;
                         st.session_controls = SessionControls::default();
+                        st.last_rendered_controls = None;
                         st.turn_usage = None;
                         st.pending_first_turn_draft = None;
                     }
@@ -948,6 +1005,72 @@ impl AgentPanel {
                 (AgentPanel { inner }).refresh_attach_popover_tags();
             }
         });
+
+        {
+            let weak_filter = Rc::downgrade(&panel.inner);
+            panel
+                .inner
+                .model_search_entry
+                .connect_changed(move |entry| {
+                    if let Some(inner) = weak_filter.upgrade() {
+                        let query = entry.text().to_string();
+                        (AgentPanel { inner }).apply_model_popover_filter(false, &query);
+                    }
+                });
+            let pop_stop = panel.inner.model_popover.downgrade();
+            panel
+                .inner
+                .model_search_entry
+                .connect_stop_search(move |_| {
+                    if let Some(pop) = pop_stop.upgrade() {
+                        pop.popdown();
+                    }
+                });
+            let weak_show = Rc::downgrade(&panel.inner);
+            panel.inner.model_popover.connect_show(move |_| {
+                if let Some(inner) = weak_show.upgrade() {
+                    (AgentPanel { inner }).on_model_popover_show(false);
+                }
+            });
+        }
+
+        {
+            let weak_filter = Rc::downgrade(&panel.inner);
+            panel
+                .inner
+                .combined_mt_search_entry
+                .connect_changed(move |entry| {
+                    if let Some(inner) = weak_filter.upgrade() {
+                        let query = entry.text().to_string();
+                        (AgentPanel { inner }).apply_model_popover_filter(true, &query);
+                    }
+                });
+            let pop_stop = panel.inner.combined_mt_popover.downgrade();
+            panel
+                .inner
+                .combined_mt_search_entry
+                .connect_stop_search(move |_| {
+                    if let Some(pop) = pop_stop.upgrade() {
+                        pop.popdown();
+                    }
+                });
+            let weak_show = Rc::downgrade(&panel.inner);
+            panel.inner.combined_mt_popover.connect_show(move |_| {
+                if let Some(inner) = weak_show.upgrade() {
+                    (AgentPanel { inner }).on_model_popover_show(true);
+                }
+            });
+        }
+
+        {
+            let scroll_weak = panel.inner.thought_scroll.downgrade();
+            panel.inner.thought_popover.connect_show(move |_| {
+                if let Some(scroll) = scroll_weak.upgrade() {
+                    let adj = scroll.vadjustment();
+                    adj.set_value(adj.lower());
+                }
+            });
+        }
 
         let weak_add_note = Rc::downgrade(&panel.inner);
         let pop_add_note = panel.inner.attach_popover.downgrade();
@@ -1337,6 +1460,7 @@ impl AgentPanel {
                 st.phase = PanelSessionPhase::Idle;
                 st.session_model = None;
                 st.session_controls = SessionControls::default();
+                st.last_rendered_controls = None;
             }
             self.sync_phase_ui();
         }
@@ -1397,6 +1521,7 @@ impl AgentPanel {
             st.preconnected_handle_live = false;
             st.session_model = None;
             st.session_controls = SessionControls::default();
+            st.last_rendered_controls = None;
             st.turn_usage = None;
             st.pending_first_turn_draft = None;
             st.last_error = None;
@@ -1450,6 +1575,11 @@ impl AgentPanel {
         st.active_session_title = None;
         st.preconnected_handle_live = false;
         st.session_controls = SessionControls::default();
+        st.last_rendered_controls = None;
+        st.model_menu_entries.clear();
+        st.model_empty_label = None;
+        st.combined_model_menu_entries.clear();
+        st.combined_model_empty_label = None;
         st.pending_first_turn_draft = None;
         st.phase = PanelSessionPhase::Idle;
     }
@@ -1477,6 +1607,7 @@ impl AgentPanel {
             st.preconnected_handle_live = false;
             st.session_model = None;
             st.session_controls = SessionControls::default();
+            st.last_rendered_controls = None;
             st.turn_usage = None;
             st.pending_first_turn_draft = None;
             st.last_error = None;
@@ -1813,10 +1944,20 @@ impl AgentPanel {
             self.inner.combined_mt_btn.set_visible(false);
         }
 
-        self.rebuild_control_popovers(&controls);
+        let should_rebuild = {
+            let st = self.inner.state.borrow();
+            st.last_rendered_controls.as_ref() != Some(&controls)
+        };
+        if should_rebuild {
+            self.rebuild_control_popovers(&controls);
+            self.inner.state.borrow_mut().last_rendered_controls = Some(controls);
+        }
     }
 
     fn rebuild_control_popovers(&self, controls: &SessionControls) {
+        let label_counts = count_duplicate_model_labels(&controls.models);
+        let mut model_entries = Vec::with_capacity(controls.models.len());
+
         clear_box(&self.inner.model_menu_box);
         let model_hdr = gtk4::Label::new(Some(tr(Key::AgentControlModelLabel)));
         model_hdr.add_css_class("hortus-agent-popover-section");
@@ -1825,7 +1966,25 @@ impl AgentPanel {
         for opt in &controls.models {
             let label = model_option_label(opt);
             let selected = controls.current_model_id.as_deref() == Some(opt.id.as_str());
-            let (btn, _) = build_checkable_popover_item(label, selected);
+            let provider_tag = if label_counts.get(label).copied().unwrap_or(0) > 1 {
+                model_provider_prefix(&opt.id)
+            } else {
+                None
+            };
+            let tooltip = {
+                let id_trimmed = opt.id.trim();
+                if id_trimmed.is_empty() {
+                    label
+                } else {
+                    id_trimmed
+                }
+            };
+            let (btn, _) = build_checkable_popover_item_with_meta(
+                label,
+                provider_tag,
+                Some(tooltip),
+                selected,
+            );
             let weak = Rc::downgrade(&self.inner);
             let pop_weak = self.inner.model_popover.downgrade();
             let target_id = opt.id.clone();
@@ -1838,7 +1997,20 @@ impl AgentPanel {
                 }
             });
             self.inner.model_menu_box.append(&btn);
+            model_entries.push(ModelMenuEntry {
+                button: btn,
+                name_lower: label.to_lowercase(),
+                id_lower: opt.id.trim().to_lowercase(),
+                selected,
+            });
         }
+        let model_empty_label = if !controls.models.is_empty() {
+            let empty = build_popover_empty_label(tr(Key::AgentControlNoMatchingModels));
+            self.inner.model_menu_box.append(&empty);
+            Some(empty)
+        } else {
+            None
+        };
 
         clear_box(&self.inner.thought_menu_box);
         let thought_hdr = gtk4::Label::new(Some(tr(Key::AgentControlThoughtLabel)));
@@ -1864,6 +2036,8 @@ impl AgentPanel {
             self.inner.thought_menu_box.append(&btn);
         }
 
+        let mut combined_model_entries = Vec::with_capacity(controls.models.len());
+        let mut combined_model_empty_label = None;
         clear_box(&self.inner.combined_mt_menu_box);
         if !controls.models.is_empty() {
             let hdr = gtk4::Label::new(Some(tr(Key::AgentControlModelLabel)));
@@ -1873,7 +2047,25 @@ impl AgentPanel {
             for opt in &controls.models {
                 let label = model_option_label(opt);
                 let selected = controls.current_model_id.as_deref() == Some(opt.id.as_str());
-                let (btn, _) = build_checkable_popover_item(label, selected);
+                let provider_tag = if label_counts.get(label).copied().unwrap_or(0) > 1 {
+                    model_provider_prefix(&opt.id)
+                } else {
+                    None
+                };
+                let tooltip = {
+                    let id_trimmed = opt.id.trim();
+                    if id_trimmed.is_empty() {
+                        label
+                    } else {
+                        id_trimmed
+                    }
+                };
+                let (btn, _) = build_checkable_popover_item_with_meta(
+                    label,
+                    provider_tag,
+                    Some(tooltip),
+                    selected,
+                );
                 let weak = Rc::downgrade(&self.inner);
                 let pop_weak = self.inner.combined_mt_popover.downgrade();
                 let target_id = opt.id.clone();
@@ -1886,7 +2078,16 @@ impl AgentPanel {
                     }
                 });
                 self.inner.combined_mt_menu_box.append(&btn);
+                combined_model_entries.push(ModelMenuEntry {
+                    button: btn,
+                    name_lower: label.to_lowercase(),
+                    id_lower: opt.id.trim().to_lowercase(),
+                    selected,
+                });
             }
+            let empty = build_popover_empty_label(tr(Key::AgentControlNoMatchingModels));
+            self.inner.combined_mt_menu_box.append(&empty);
+            combined_model_empty_label = Some(empty);
         }
         if !controls.thought_levels.is_empty() {
             if !controls.models.is_empty() {
@@ -1917,6 +2118,189 @@ impl AgentPanel {
                 self.inner.combined_mt_menu_box.append(&btn);
             }
         }
+
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.model_menu_entries = model_entries;
+            st.model_empty_label = model_empty_label;
+            st.combined_model_menu_entries = combined_model_entries;
+            st.combined_model_empty_label = combined_model_empty_label;
+        }
+
+        let show_search = controls.models.len() >= MODEL_SEARCH_THRESHOLD;
+        for (combined, entry) in [
+            (false, &self.inner.model_search_entry),
+            (true, &self.inner.combined_mt_search_entry),
+        ] {
+            entry.set_visible(show_search);
+            if !show_search {
+                if !entry.text().is_empty() {
+                    entry.set_text("");
+                }
+            } else {
+                let current_query = entry.text().to_string();
+                if !current_query.trim().is_empty() {
+                    self.apply_model_popover_filter(combined, &current_query);
+                }
+            }
+        }
+    }
+
+    fn apply_model_popover_filter(&self, combined: bool, query: &str) {
+        let q = query.trim().to_lowercase();
+        let (entries, empty_label) = {
+            let st = self.inner.state.borrow();
+            if combined {
+                (
+                    st.combined_model_menu_entries.clone(),
+                    st.combined_model_empty_label.clone(),
+                )
+            } else {
+                (st.model_menu_entries.clone(), st.model_empty_label.clone())
+            }
+        };
+        let mut visible_count = 0usize;
+        for entry in &entries {
+            let matched =
+                q.is_empty() || entry.name_lower.contains(&q) || entry.id_lower.contains(&q);
+            entry.button.set_visible(matched);
+            if matched {
+                visible_count += 1;
+            }
+        }
+        if let Some(empty_lbl) = empty_label {
+            empty_lbl.set_visible(!entries.is_empty() && visible_count == 0);
+        }
+        let scroll = if combined {
+            &self.inner.combined_mt_scroll
+        } else {
+            &self.inner.model_scroll
+        };
+        let adj = scroll.vadjustment();
+        adj.set_value(adj.lower());
+    }
+
+    fn on_model_popover_show(&self, combined: bool) {
+        let (search_entry, scroll) = if combined {
+            (
+                &self.inner.combined_mt_search_entry,
+                &self.inner.combined_mt_scroll,
+            )
+        } else {
+            (&self.inner.model_search_entry, &self.inner.model_scroll)
+        };
+        if !search_entry.text().is_empty() {
+            search_entry.set_text("");
+        } else {
+            self.apply_model_popover_filter(combined, "");
+        }
+        let adj = scroll.vadjustment();
+        adj.set_value(adj.lower());
+
+        let weak = Rc::downgrade(&self.inner);
+        glib::idle_add_local_once(move || {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let this = AgentPanel { inner };
+            let entry = if combined {
+                &this.inner.combined_mt_search_entry
+            } else {
+                &this.inner.model_search_entry
+            };
+            let popover = if combined {
+                &this.inner.combined_mt_popover
+            } else {
+                &this.inner.model_popover
+            };
+            if popover.is_visible() && entry.is_visible() {
+                entry.grab_focus();
+            }
+            if !this.scroll_selected_model_into_view(combined) {
+                let target_scroll = if combined {
+                    &this.inner.combined_mt_scroll
+                } else {
+                    &this.inner.model_scroll
+                };
+                let weak_tick = Rc::downgrade(&this.inner);
+                let remaining = Cell::new(8u8);
+                target_scroll.add_tick_callback(move |_, _| {
+                    let left = remaining.get();
+                    if left == 0 {
+                        return glib::ControlFlow::Break;
+                    }
+                    remaining.set(left - 1);
+                    let Some(inner) = weak_tick.upgrade() else {
+                        return glib::ControlFlow::Break;
+                    };
+                    if (AgentPanel { inner }).scroll_selected_model_into_view(combined) {
+                        glib::ControlFlow::Break
+                    } else {
+                        glib::ControlFlow::Continue
+                    }
+                });
+            }
+        });
+    }
+
+    fn scroll_selected_model_into_view(&self, combined: bool) -> bool {
+        let (popover, search_entry, scroll, menu_box) = if combined {
+            (
+                &self.inner.combined_mt_popover,
+                &self.inner.combined_mt_search_entry,
+                &self.inner.combined_mt_scroll,
+                &self.inner.combined_mt_menu_box,
+            )
+        } else {
+            (
+                &self.inner.model_popover,
+                &self.inner.model_search_entry,
+                &self.inner.model_scroll,
+                &self.inner.model_menu_box,
+            )
+        };
+        if !popover.is_visible() || !search_entry.text().trim().is_empty() {
+            return true;
+        }
+        let selected_btn = {
+            let st = self.inner.state.borrow();
+            let entries = if combined {
+                &st.combined_model_menu_entries
+            } else {
+                &st.model_menu_entries
+            };
+            entries
+                .iter()
+                .find(|e| e.selected && e.button.is_visible())
+                .map(|e| e.button.clone())
+        };
+        let Some(btn) = selected_btn else {
+            return true;
+        };
+        let adj = scroll.vadjustment();
+        let page = adj.page_size();
+        let upper = adj.upper();
+        if page <= 0.0 || upper <= 0.0 {
+            return false;
+        }
+        if upper <= page {
+            return true;
+        }
+        let Some(bounds) = btn.compute_bounds(menu_box) else {
+            return false;
+        };
+        let item_h = f64::from(bounds.height());
+        if item_h <= 0.0 {
+            return false;
+        }
+        let item_top = f64::from(bounds.y());
+        let item_bottom = item_top + item_h;
+        let max_val = (upper - page).max(adj.lower());
+        if item_top < adj.value() || item_bottom > adj.value() + page {
+            let target = (item_top - (page - item_h) * 0.5).clamp(adj.lower(), max_val);
+            adj.set_value(target);
+        }
+        true
     }
 
     pub fn submit_from_composer(&self) {
@@ -2355,6 +2739,7 @@ impl AgentPanel {
             st.active_turn = None;
             st.session_model = None;
             st.session_controls = SessionControls::default();
+            st.last_rendered_controls = None;
             st.turn_usage = None;
             st.last_changes_notify = None;
             #[cfg(test)]
@@ -3714,6 +4099,7 @@ impl AgentPanel {
             st.phase = PanelSessionPhase::Idle;
             st.session_model = None;
             st.session_controls = SessionControls::default();
+            st.last_rendered_controls = None;
         }
         self.sync_phase_ui();
         if let (Some(local_id), Some(ext_id)) = (resume_local_id, resume_ext_id) {
@@ -3999,6 +4385,21 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
+    pub fn model_popover(&self) -> &gtk4::Popover {
+        &self.inner.model_popover
+    }
+
+    #[cfg(test)]
+    pub fn model_search_entry(&self) -> &gtk4::SearchEntry {
+        &self.inner.model_search_entry
+    }
+
+    #[cfg(test)]
+    pub fn model_scroll(&self) -> &gtk4::ScrolledWindow {
+        &self.inner.model_scroll
+    }
+
+    #[cfg(test)]
     pub fn thought_button(&self) -> &gtk4::MenuButton {
         &self.inner.thought_btn
     }
@@ -4014,6 +4415,16 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
+    pub fn thought_popover(&self) -> &gtk4::Popover {
+        &self.inner.thought_popover
+    }
+
+    #[cfg(test)]
+    pub fn thought_scroll(&self) -> &gtk4::ScrolledWindow {
+        &self.inner.thought_scroll
+    }
+
+    #[cfg(test)]
     pub fn combined_mt_button(&self) -> &gtk4::MenuButton {
         &self.inner.combined_mt_btn
     }
@@ -4026,6 +4437,26 @@ impl AgentPanel {
     #[cfg(test)]
     pub fn combined_mt_menu_box(&self) -> &gtk4::Box {
         &self.inner.combined_mt_menu_box
+    }
+
+    #[cfg(test)]
+    pub fn combined_mt_popover(&self) -> &gtk4::Popover {
+        &self.inner.combined_mt_popover
+    }
+
+    #[cfg(test)]
+    pub fn combined_mt_search_entry(&self) -> &gtk4::SearchEntry {
+        &self.inner.combined_mt_search_entry
+    }
+
+    #[cfg(test)]
+    pub fn combined_mt_scroll(&self) -> &gtk4::ScrolledWindow {
+        &self.inner.combined_mt_scroll
+    }
+
+    #[cfg(test)]
+    pub fn sync_phase_ui_for_test(&self) {
+        self.sync_phase_ui();
     }
 
     #[cfg(test)]
@@ -4263,12 +4694,44 @@ fn resolve_current_thought_display(controls: &SessionControls) -> Option<String>
         .filter(|s| !s.is_empty())
 }
 
+pub fn model_provider_prefix(model_id: &str) -> Option<&str> {
+    let trimmed = model_id.trim();
+    let (prefix, rest) = trimmed.split_once('/')?;
+    let prefix = prefix.trim();
+    if prefix.is_empty() || rest.trim().is_empty() {
+        None
+    } else {
+        Some(prefix)
+    }
+}
+
+fn count_duplicate_model_labels(models: &[hortus_agent::ModelOption]) -> HashMap<String, usize> {
+    let mut counts = HashMap::with_capacity(models.len());
+    for opt in models {
+        let label = model_option_label(opt);
+        if !label.is_empty() {
+            *counts.entry(label.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+struct FramelessMenuTrigger {
+    button: gtk4::MenuButton,
+    label: gtk4::Label,
+    popover: gtk4::Popover,
+    search_entry: Option<gtk4::SearchEntry>,
+    scroll: gtk4::ScrolledWindow,
+    menu_box: gtk4::Box,
+}
+
 fn build_frameless_menu_trigger(
     initial_text: &str,
     tooltip: &str,
     extra_css: &str,
     max_chars: i32,
-) -> (gtk4::MenuButton, gtk4::Label, gtk4::Popover, gtk4::Box) {
+    searchable: bool,
+) -> FramelessMenuTrigger {
     let popover = gtk4::Popover::new();
     popover.add_css_class("hortus-agent-composer-popover");
     popover.set_autohide(true);
@@ -4276,7 +4739,34 @@ fn build_frameless_menu_trigger(
     popover.set_position(gtk4::PositionType::Top);
 
     let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-    popover.set_child(Some(&menu_box));
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .propagate_natural_height(true)
+        .propagate_natural_width(true)
+        .max_content_height(POPOVER_MAX_CONTENT_HEIGHT)
+        .max_content_width(POPOVER_MAX_CONTENT_WIDTH)
+        .child(&menu_box)
+        .build();
+    scroll.add_css_class("hortus-agent-popover-scroll");
+
+    let search_entry = if searchable {
+        let container = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let entry = gtk4::SearchEntry::builder()
+            .placeholder_text(tr(Key::AgentControlModelSearchPlaceholder))
+            .hexpand(true)
+            .visible(false)
+            .build();
+        entry.add_css_class("hortus-agent-popover-search");
+        entry.set_search_delay(0);
+        container.append(&entry);
+        container.append(&scroll);
+        popover.set_child(Some(&container));
+        Some(entry)
+    } else {
+        popover.set_child(Some(&scroll));
+        None
+    };
 
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
     row.set_valign(gtk4::Align::Center);
@@ -4291,7 +4781,7 @@ fn build_frameless_menu_trigger(
     row.append(&label);
     row.append(&chevron);
 
-    let btn = gtk4::MenuButton::builder()
+    let button = gtk4::MenuButton::builder()
         .child(&row)
         .tooltip_text(tooltip)
         .popover(&popover)
@@ -4299,10 +4789,28 @@ fn build_frameless_menu_trigger(
         .valign(gtk4::Align::Center)
         .hexpand(false)
         .build();
-    btn.add_css_class("flat");
-    btn.add_css_class("hortus-agent-mt-btn");
-    btn.add_css_class(extra_css);
-    (btn, label, popover, menu_box)
+    button.add_css_class("flat");
+    button.add_css_class("hortus-agent-mt-btn");
+    button.add_css_class(extra_css);
+    FramelessMenuTrigger {
+        button,
+        label,
+        popover,
+        search_entry,
+        scroll,
+        menu_box,
+    }
+}
+
+fn build_popover_empty_label(text: &str) -> gtk4::Label {
+    let label = gtk4::Label::new(Some(text));
+    label.add_css_class("hortus-agent-popover-empty");
+    label.add_css_class("dim-label");
+    label.set_xalign(0.0);
+    label.set_single_line_mode(true);
+    label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    label.set_visible(false);
+    label
 }
 
 fn build_attach_menu_item(
@@ -4335,17 +4843,40 @@ fn build_attach_menu_item(
 }
 
 fn build_checkable_popover_item(label_text: &str, checked: bool) -> (gtk4::Button, gtk4::Image) {
-    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    build_checkable_popover_item_with_meta(label_text, None, None, checked)
+}
+
+fn build_checkable_popover_item_with_meta(
+    label_text: &str,
+    badge_text: Option<&str>,
+    tooltip: Option<&str>,
+    checked: bool,
+) -> (gtk4::Button, gtk4::Image) {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let label = gtk4::Label::new(Some(label_text));
     label.set_xalign(0.0);
     label.set_hexpand(true);
     label.set_single_line_mode(true);
+    label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    label.set_max_width_chars(POPOVER_ITEM_MAX_WIDTH_CHARS);
+    row.append(&label);
+    if let Some(badge) = badge_text.map(str::trim).filter(|s| !s.is_empty()) {
+        let tag = gtk4::Label::new(Some(badge));
+        tag.add_css_class("hortus-agent-popover-tag");
+        tag.set_valign(gtk4::Align::Center);
+        tag.set_single_line_mode(true);
+        tag.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        tag.set_max_width_chars(POPOVER_PROVIDER_TAG_MAX_WIDTH_CHARS);
+        row.append(&tag);
+    }
     let check = gtk4::Image::from_icon_name("object-select-symbolic");
     check.set_pixel_size(12);
     check.set_opacity(if checked { 1.0 } else { 0.0 });
-    row.append(&label);
     row.append(&check);
     let btn = gtk4::Button::builder().child(&row).build();
+    if let Some(tip) = tooltip.map(str::trim).filter(|s| !s.is_empty()) {
+        btn.set_tooltip_text(Some(tip));
+    }
     btn.add_css_class("flat");
     btn.add_css_class("hortus-agent-popover-item");
     btn.set_hexpand(true);
