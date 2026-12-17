@@ -631,7 +631,11 @@ fn extract_inline_media_blocks(
                         if let Some(fonts) = guard.as_mut() {
                             table.layout(width, font_size, fonts)
                         } else {
-                            table.layout(width, font_size, &mut hortus_diagram::DeterministicMetrics)
+                            table.layout(
+                                width,
+                                font_size,
+                                &mut hortus_diagram::DeterministicMetrics,
+                            )
                         }
                     };
                     wire.columns = layout.widths;
@@ -654,34 +658,36 @@ fn extract_inline_media_blocks(
                                     runs: Vec::new(),
                                     math: Vec::new(),
                                 },
-                                |cell| LocalTableCell {
-                                    source: cell.source.clone(),
-                                    text: cell.text.clone(),
-                                    runs: cell
-                                        .runs
-                                        .iter()
-                                        .map(|r| LocalMediaRun {
-                                            start: r.display.start as u64,
-                                            length: r.display.len() as u64,
-                                            mask: r.mask,
-                                        })
-                                        .collect(),
-                                    math: cell
-                                        .math
-                                        .iter()
-                                        .map(|f| MathBlock {
-                                            mask: f.mask,
-                                            block_id: block.id,
-                                            source_start: f.source.start as u64,
-                                            source_length: f.source.len() as u64,
-                                            display_start: f.display.start as u64,
-                                            display_length: f.display.len() as u64,
-                                            display_source: f.display_source.clone(),
-                                            latex: f.latex.clone(),
-                                            style: MathStyle::Text,
-                                            block: false,
-                                        })
-                                        .collect(),
+                                |cell| {
+                                    LocalTableCell {
+                                        source: cell.source.clone(),
+                                        text: cell.text.clone(),
+                                        runs: cell
+                                            .runs
+                                            .iter()
+                                            .map(|r| LocalMediaRun {
+                                                start: r.display.start as u64,
+                                                length: r.display.len() as u64,
+                                                mask: r.mask,
+                                            })
+                                            .collect(),
+                                        math: cell
+                                            .math
+                                            .iter()
+                                            .map(|f| MathBlock {
+                                                mask: f.mask,
+                                                block_id: block.id,
+                                                source_start: f.source.start as u64,
+                                                source_length: f.source.len() as u64,
+                                                display_start: f.display.start as u64,
+                                                display_length: f.display.len() as u64,
+                                                display_source: f.display_source.clone(),
+                                                latex: f.latex.clone(),
+                                                style: MathStyle::Text,
+                                                block: false,
+                                            })
+                                            .collect(),
+                                    }
                                 },
                             ));
                         }
@@ -764,7 +770,8 @@ pub fn prepare_inline_markdown_bg(
             .unwrap_or_else(|| {
                 (
                     src_mapper.utf16_to_byte(blk.source_start as usize) as u64,
-                    src_mapper.utf16_to_byte((blk.source_start + blk.source_length) as usize) as u64,
+                    src_mapper.utf16_to_byte((blk.source_start + blk.source_length) as usize)
+                        as u64,
                 )
             });
         match render_block_with_engine(
@@ -812,8 +819,12 @@ pub fn prepare_inline_markdown_bg(
     };
 
     let vault_root_str = req.vault_root.as_deref().unwrap_or("");
-    let prepared_media =
-        prepare_media_blocks_bg(&media_blocks, vault_root_str, req.font_size, &req.math_service);
+    let prepared_media = prepare_media_blocks_bg(
+        &media_blocks,
+        vault_root_str,
+        req.font_size,
+        &req.math_service,
+    );
 
     Ok(PreparedInlineMarkdown {
         source_text: req.markdown.clone(),

@@ -1368,14 +1368,14 @@ button.flat.hortus-agent-approval-always-btn:disabled {
 }
 
 .hortus-agent-composer {
-    padding: 6px 12px 12px 12px;
+    padding: 6px 10px 10px 10px;
 }
 
 .hortus-agent-composer-card {
     border-radius: 14px;
     border: 1px solid alpha(currentColor, 0.09);
     background-color: alpha(currentColor, 0.045);
-    padding: 8px 10px 7px 10px;
+    padding: 8px 8px 7px 8px;
     transition: border-color 140ms ease, background-color 140ms ease;
 }
 
@@ -1468,7 +1468,9 @@ textview.inline > text:backdrop {
 }
 
 menubutton.hortus-agent-mt-btn,
-menubutton.hortus-agent-ctrl-flat-btn {
+menubutton.flat.hortus-agent-mt-btn,
+menubutton.hortus-agent-ctrl-flat-btn,
+menubutton.flat.hortus-agent-ctrl-flat-btn {
     min-width: 0px;
     min-height: 0px;
     padding: 0px;
@@ -1476,10 +1478,15 @@ menubutton.hortus-agent-ctrl-flat-btn {
 }
 
 menubutton.hortus-agent-mt-btn > button,
-menubutton.hortus-agent-ctrl-flat-btn > button {
+menubutton.flat.hortus-agent-mt-btn > button,
+menubutton.hortus-agent-mt-btn > button.toggle,
+menubutton.hortus-agent-ctrl-flat-btn > button,
+menubutton.flat.hortus-agent-ctrl-flat-btn > button,
+menubutton.hortus-agent-ctrl-flat-btn > button.toggle,
+menubutton.hortus-agent-ctrl-flat-btn > button.image-button {
     min-height: 24px;
     min-width: 0px;
-    padding: 1px 5px;
+    padding: 1px 4px;
     margin: 0px;
     border-radius: 6px;
     border: none;
@@ -1493,23 +1500,32 @@ menubutton.hortus-agent-ctrl-flat-btn > button {
 }
 
 menubutton.hortus-agent-mt-btn > button:hover,
-menubutton.hortus-agent-ctrl-flat-btn > button:hover {
+menubutton.flat.hortus-agent-mt-btn > button:hover,
+menubutton.hortus-agent-ctrl-flat-btn > button:hover,
+menubutton.flat.hortus-agent-ctrl-flat-btn > button:hover {
     background-color: alpha(currentColor, 0.07);
     color: @window_fg_color;
 }
 
 menubutton.hortus-agent-mt-btn > button:active,
-menubutton.hortus-agent-ctrl-flat-btn > button:active {
+menubutton.flat.hortus-agent-mt-btn > button:active,
+menubutton.hortus-agent-ctrl-flat-btn > button:active,
+menubutton.flat.hortus-agent-ctrl-flat-btn > button:active {
     background-color: alpha(currentColor, 0.11);
 }
 
 menubutton.hortus-agent-mt-btn.hortus-agent-mt-muted > button,
-menubutton.hortus-agent-mt-btn > button:disabled {
+menubutton.flat.hortus-agent-mt-btn.hortus-agent-mt-muted > button,
+menubutton.hortus-agent-mt-btn > button:disabled,
+menubutton.flat.hortus-agent-mt-btn > button:disabled {
     opacity: 0.48;
 }
 
 menubutton.hortus-agent-attach-btn > button,
-menubutton.hortus-agent-perm-compact > button {
+menubutton.flat.hortus-agent-attach-btn > button,
+menubutton.flat.hortus-agent-attach-btn > button.image-button,
+menubutton.hortus-agent-perm-compact > button,
+menubutton.flat.hortus-agent-perm-compact > button {
     min-width: 24px;
     padding: 0px;
 }
@@ -1587,6 +1603,11 @@ button.hortus-agent-send-idle:hover {
 
 .hortus-agent-history-row:hover {
     background-color: alpha(currentColor, 0.06);
+}
+
+.hortus-agent-history-title {
+    font-size: 0.90em;
+    font-weight: 500;
 }
 
 .hortus-format-toolbar {

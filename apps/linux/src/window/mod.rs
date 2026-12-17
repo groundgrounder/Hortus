@@ -60,5 +60,7 @@ mod l27a_agent_panel_tests;
 mod l27b_agent_rendering_tests;
 #[cfg(test)]
 mod l29a_settings_resilience_guard_tests;
+#[cfg(test)]
+mod l29b_agent_controls_resume_tests;
 
 pub use shell::HortusWindow;

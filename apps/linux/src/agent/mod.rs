@@ -11,6 +11,7 @@ pub mod message_renderer;
 pub mod panel;
 pub mod protocol_bridge;
 pub mod session_controller;
+pub mod transcript;
 
 pub use changes_panel::{ChangesCallbacks, ChangesPanel};
 pub use panel::{AgentPanel, AgentPanelCallbacks};

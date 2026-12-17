@@ -117,8 +117,8 @@ pub fn spawn_render_assistant_markdown(
             return;
         };
         let env = build_agent_reading_env(&ctx, links);
-        let code_font = (!ctx.code_font_family.trim().is_empty())
-            .then_some(ctx.code_font_family.as_str());
+        let code_font =
+            (!ctx.code_font_family.trim().is_empty()).then_some(ctx.code_font_family.as_str());
         let surface = build_inline_markdown_body(&prepared, &env, code_font);
         on_ready(surface, ctx.dark, ctx.font_size);
     });

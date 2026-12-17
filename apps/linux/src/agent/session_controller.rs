@@ -9,6 +9,7 @@ use crate::agent::protocol_bridge::{
     RuntimeFactory, adapter_name, build_session_config_with_proxy_fallback,
     current_process_proxy_env, localize_runtime_error,
 };
+use crate::agent::transcript::AgentPersistenceHandle;
 use crate::core::NotifyQueue;
 use hortus_agent::{
     AgentEvent, ApprovalDecision, ApprovalId, EngineSessionId, ExitOutcome, ItemId, PermissionMode,
@@ -151,6 +152,7 @@ enum ActorCmd {
 pub struct SessionStartRequest {
     pub gen_id: u64,
     pub core: Arc<WorkspaceCore>,
+    pub persistence: AgentPersistenceHandle,
     pub runtime_factory: Arc<dyn RuntimeFactory>,
     pub vault_root: String,
     pub login_path: Option<String>,
@@ -383,6 +385,8 @@ fn resolve_session_hortus_cli_command(
 
 fn create_snapshot_hard_gate(
     core: &Arc<WorkspaceCore>,
+    persistence: &AgentPersistenceHandle,
+    gen_id: u64,
     vault_root: &str,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<String, Result<(), String>> {
@@ -394,10 +398,18 @@ fn create_snapshot_hard_gate(
             if record.state == HistorySessionState::Ready
                 && !cancel_flag.load(Ordering::Acquire) =>
         {
+            persistence.claim_session(&record.id, gen_id);
             Ok(record.id)
         }
         Ok(record) => {
-            let _ = core.mark_agent_session(record.id, "cancelled".to_string(), None);
+            persistence.claim_session(&record.id, gen_id);
+            persistence.mark_state(
+                Arc::clone(core),
+                record.id,
+                gen_id,
+                "cancelled".to_string(),
+                None,
+            );
             if cancel_flag.load(Ordering::Acquire) {
                 Err(Ok(()))
             } else {
@@ -447,7 +459,13 @@ fn run_session_actor(
                 queue.close();
                 return;
             }
-            let local_id = match create_snapshot_hard_gate(&req.core, &req.vault_root, &stop_flag) {
+            let local_id = match create_snapshot_hard_gate(
+                &req.core,
+                &req.persistence,
+                gen_id,
+                &req.vault_root,
+                &stop_flag,
+            ) {
                 Ok(id) => id,
                 Err(Ok(())) => {
                     queue.push(ControllerEvent::SnapshotCancelled {
@@ -468,9 +486,13 @@ fn run_session_actor(
                 }
             };
             if is_stopped(&stop_flag, &cmd_rx) {
-                let _ = req
-                    .core
-                    .mark_agent_session(local_id, "cancelled".to_string(), None);
+                req.persistence.mark_state(
+                    Arc::clone(&req.core),
+                    local_id,
+                    gen_id,
+                    "cancelled".to_string(),
+                    None,
+                );
                 queue.push(ControllerEvent::SnapshotCancelled {
                     gen_id,
                     keep_preconnected: false,
@@ -503,15 +525,24 @@ fn run_session_actor(
                 queue.close();
                 return;
             }
+            // 原位恢复前先冲刷串行持久化队列，确保先前落盘全部完成后再复用 session.json。
+            req.persistence.flush_sync();
             let mut reused = false;
             let local_id = if snapshot_valid
                 && let Some(ref reuse_id) = reuse_local_session_id
                 && let Ok(detail) = req.core.resume_local_agent_session(reuse_id.clone())
             {
+                req.persistence.claim_session(&detail.base.id, gen_id);
                 reused = true;
                 detail.base.id
             } else {
-                match create_snapshot_hard_gate(&req.core, &req.vault_root, &stop_flag) {
+                match create_snapshot_hard_gate(
+                    &req.core,
+                    &req.persistence,
+                    gen_id,
+                    &req.vault_root,
+                    &stop_flag,
+                ) {
                     Ok(id) => id,
                     Err(Ok(())) => {
                         queue.push(ControllerEvent::SnapshotCancelled {
@@ -533,15 +564,14 @@ fn run_session_actor(
                 }
             };
             if is_stopped(&stop_flag, &cmd_rx) {
-                if !reused {
-                    let _ = req
-                        .core
-                        .mark_agent_session(local_id, "cancelled".to_string(), None);
-                } else {
-                    let _ = req
-                        .core
-                        .mark_agent_session(local_id, "exited".to_string(), None);
-                }
+                let state = if reused { "exited" } else { "cancelled" };
+                req.persistence.mark_state(
+                    Arc::clone(&req.core),
+                    local_id,
+                    gen_id,
+                    state.to_string(),
+                    None,
+                );
                 queue.push(ControllerEvent::SnapshotCancelled {
                     gen_id,
                     keep_preconnected: false,
@@ -596,9 +626,13 @@ fn run_session_actor(
                 } else {
                     "failed"
                 };
-                let _ = req
-                    .core
-                    .mark_agent_session(local_id.clone(), fail_state.to_string(), None);
+                req.persistence.mark_state(
+                    Arc::clone(&req.core),
+                    local_id.clone(),
+                    gen_id,
+                    fail_state.to_string(),
+                    None,
+                );
             }
             queue.push(ControllerEvent::ConnectFailed {
                 gen_id,
@@ -617,9 +651,13 @@ fn run_session_actor(
             } else {
                 "cancelled"
             };
-            let _ =
-                req.core
-                    .mark_agent_session(local_id.clone(), cancel_state.to_string(), None);
+            req.persistence.mark_state(
+                Arc::clone(&req.core),
+                local_id.clone(),
+                gen_id,
+                cancel_state.to_string(),
+                None,
+            );
         }
         queue.push(ControllerEvent::SnapshotCancelled {
             gen_id,
@@ -643,9 +681,13 @@ fn run_session_actor(
                 } else {
                     "failed"
                 };
-                let _ = req
-                    .core
-                    .mark_agent_session(local_id.clone(), fail_state.to_string(), None);
+                req.persistence.mark_state(
+                    Arc::clone(&req.core),
+                    local_id.clone(),
+                    gen_id,
+                    fail_state.to_string(),
+                    None,
+                );
             }
             queue.push(ControllerEvent::ConnectFailed {
                 gen_id,
@@ -665,9 +707,13 @@ fn run_session_actor(
             } else {
                 "cancelled"
             };
-            let _ =
-                req.core
-                    .mark_agent_session(local_id.clone(), cancel_state.to_string(), None);
+            req.persistence.mark_state(
+                Arc::clone(&req.core),
+                local_id.clone(),
+                gen_id,
+                cancel_state.to_string(),
+                None,
+            );
         }
         queue.close();
         return;
@@ -678,16 +724,23 @@ fn run_session_actor(
     let external_id_str = identity.engine_session_id.0.clone();
 
     if let Some(ref local_id) = local_session_id {
-        let _ = req.core.bind_agent_session_meta(
+        req.persistence.bind_meta(
+            Arc::clone(&req.core),
             local_id.clone(),
+            gen_id,
             adapter_str.clone(),
             external_id_str.clone(),
             Some(req.profile.id.clone()),
             initial_title.clone(),
         );
-        let _ = req
-            .core
-            .mark_agent_session(local_id.clone(), "running".to_string(), None);
+        req.persistence.mark_state(
+            Arc::clone(&req.core),
+            local_id.clone(),
+            gen_id,
+            "running".to_string(),
+            None,
+        );
+        req.persistence.flush_sync();
         queue.push(ControllerEvent::SnapshotBound {
             gen_id,
             local_session_id: local_id.clone(),
@@ -736,31 +789,40 @@ fn run_session_actor(
                     if local_session_id.is_none() {
                         match create_snapshot_hard_gate(
                             &req.core,
+                            &req.persistence,
+                            gen_id,
                             &req.vault_root,
                             &snapshot_cancel_flag,
                         ) {
                             Ok(local_id) => {
                                 if stop_flag.load(Ordering::Acquire) {
-                                    let _ = req.core.mark_agent_session(
+                                    req.persistence.mark_state(
+                                        Arc::clone(&req.core),
                                         local_id,
+                                        gen_id,
                                         "cancelled".to_string(),
                                         None,
                                     );
                                     should_close = true;
                                     break;
                                 }
-                                let _ = req.core.bind_agent_session_meta(
+                                req.persistence.bind_meta(
+                                    Arc::clone(&req.core),
                                     local_id.clone(),
+                                    gen_id,
                                     adapter_str.clone(),
                                     external_id_str.clone(),
                                     Some(req.profile.id.clone()),
                                     Some(title),
                                 );
-                                let _ = req.core.mark_agent_session(
+                                req.persistence.mark_state(
+                                    Arc::clone(&req.core),
                                     local_id.clone(),
+                                    gen_id,
                                     "running".to_string(),
                                     None,
                                 );
+                                req.persistence.flush_sync();
                                 local_session_id = Some(local_id.clone());
                                 queue.push(ControllerEvent::SnapshotBound {
                                     gen_id,
@@ -855,9 +917,13 @@ fn run_session_actor(
             }
             let code = exit_outcome.and_then(|o| o.code);
             if let Some(ref local_id) = local_session_id {
-                let _ = req
-                    .core
-                    .mark_agent_session(local_id.clone(), "exited".to_string(), code);
+                req.persistence.mark_state(
+                    Arc::clone(&req.core),
+                    local_id.clone(),
+                    gen_id,
+                    "exited".to_string(),
+                    code,
+                );
             }
             break;
         }
@@ -882,8 +948,7 @@ fn run_session_actor(
                 auto_denied_approvals.insert(req_approval.id);
                 let _ = handle.decide(req_approval.id, ApprovalDecision::Deny);
             }
-            Ok(AgentEvent::ApprovalResolved { id, .. })
-                if auto_denied_approvals.remove(&id) => {}
+            Ok(AgentEvent::ApprovalResolved { id, .. }) if auto_denied_approvals.remove(&id) => {}
             Ok(AgentEvent::Ready {
                 identity,
                 capabilities,
@@ -908,8 +973,10 @@ fn run_session_actor(
             Ok(AgentEvent::Exited(outcome)) => {
                 coalescer.flush_all(&mut |ev| emit_agent(&queue, ev));
                 if let Some(ref local_id) = local_session_id {
-                    let _ = req.core.mark_agent_session(
+                    req.persistence.mark_state(
+                        Arc::clone(&req.core),
                         local_id.clone(),
+                        gen_id,
                         "exited".to_string(),
                         outcome.code,
                     );
@@ -927,9 +994,13 @@ fn run_session_actor(
             Err(RecvTimeoutError::Disconnected) => {
                 coalescer.flush_all(&mut |ev| emit_agent(&queue, ev));
                 if let Some(ref local_id) = local_session_id {
-                    let _ = req
-                        .core
-                        .mark_agent_session(local_id.clone(), "exited".to_string(), None);
+                    req.persistence.mark_state(
+                        Arc::clone(&req.core),
+                        local_id.clone(),
+                        gen_id,
+                        "exited".to_string(),
+                        None,
+                    );
                 }
                 emit_agent(&queue, AgentEvent::Exited(ExitOutcome::default()));
                 break;

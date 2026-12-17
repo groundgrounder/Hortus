@@ -27,6 +27,12 @@ use crate::agent::session_controller::{
     ActiveSessionClient, ControllerEvent, PanelSessionPhase, SessionStartMode, SessionStartRequest,
     spawn_session_actor,
 };
+use crate::agent::transcript::{
+    AgentPersistenceHandle, PersistedTranscript, TRANSCRIPT_VERSION, TranscriptEntry,
+    TranscriptTraceStep, disposition_from_str, disposition_to_str,
+    first_user_title_from_transcript, parse_transcript, sanitize_step_text, serialize_transcript,
+    transcript_from_replayed_entries,
+};
 use crate::i18n::{Key, fmt1, localize_core_error, tr};
 use crate::knowledge::widgets::clear_box;
 use crate::platform::style::ThemeContext;
@@ -40,8 +46,7 @@ use hortus_agent::{
     SessionControls, TurnId, TurnStatus, TurnUsage,
 };
 use hortus_config::AgentProfile;
-use hortus_ffi::{DiagramEngine, VaultHandle, WorkspaceCore};
-use hortus_history::SessionRecord;
+use hortus_ffi::{AgentSessionDetailInfo, DiagramEngine, VaultHandle, WorkspaceCore};
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
 use std::cell::{Cell, RefCell};
@@ -79,8 +84,21 @@ struct PendingTurnDraft {
     optimistic_user_card: Option<UserMessageCard>,
 }
 
+enum TraceStepRef {
+    Thought(SegmentKey),
+    Tool((TurnId, ItemId)),
+}
+
+enum TimelineItemRef {
+    User(UserMessageCard),
+    TraceGroup { steps: Vec<TraceStepRef> },
+    Approval(ApprovalId),
+    Assistant(SegmentKey),
+}
+
 struct AgentPanelState {
     core: Option<Arc<WorkspaceCore>>,
+    persistence: Option<AgentPersistenceHandle>,
     vault_root: Option<String>,
     handle: Option<Arc<VaultHandle>>,
     diagram_engine: Option<Arc<DiagramEngine>>,
@@ -112,6 +130,7 @@ struct AgentPanelState {
     active_client: Option<ActiveSessionClient>,
     active_local_session_id: Option<String>,
     active_external_session_id: Option<String>,
+    active_session_title: Option<String>,
     preconnected_handle_live: bool,
     active_turn: Option<TurnId>,
     session_model: Option<ModelId>,
@@ -123,6 +142,8 @@ struct AgentPanelState {
     active_text_seg: Option<SegmentKey>,
     active_thought_seg: Option<SegmentKey>,
     active_trace_group: Option<TraceGroup>,
+    active_trace_timeline_idx: Option<usize>,
+    timeline_items: Vec<TimelineItemRef>,
     trace_groups: Vec<TraceGroup>,
     user_cards: Vec<UserMessageCard>,
     assistant_cards: HashMap<SegmentKey, AssistantMessageCard>,
@@ -146,6 +167,7 @@ impl Default for AgentPanelState {
     fn default() -> Self {
         Self {
             core: None,
+            persistence: Some(AgentPersistenceHandle::new()),
             vault_root: None,
             handle: None,
             diagram_engine: None,
@@ -177,6 +199,7 @@ impl Default for AgentPanelState {
             active_client: None,
             active_local_session_id: None,
             active_external_session_id: None,
+            active_session_title: None,
             preconnected_handle_live: false,
             active_turn: None,
             session_model: None,
@@ -188,6 +211,8 @@ impl Default for AgentPanelState {
             active_text_seg: None,
             active_thought_seg: None,
             active_trace_group: None,
+            active_trace_timeline_idx: None,
+            timeline_items: Vec::new(),
             trace_groups: Vec::new(),
             user_cards: Vec::new(),
             assistant_cards: HashMap::new(),
@@ -557,7 +582,7 @@ impl AgentPanel {
         input_overlay.add_overlay(&placeholder_label);
         input_overlay.set_measure_overlay(&placeholder_label, false);
 
-        let controls_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let controls_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         controls_row.add_css_class("hortus-agent-composer-controls");
         controls_row.set_hexpand(true);
 
@@ -597,7 +622,7 @@ impl AgentPanel {
         leading_controls.append(&combined_mt_btn);
 
         // 右下动作组：[+ 附加上下文][权限菜单][发送/停止]。
-        let right_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+        let right_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         right_actions.add_css_class("hortus-agent-composer-right-actions");
         right_actions.set_halign(gtk4::Align::End);
         right_actions.set_valign(gtk4::Align::Center);
@@ -662,7 +687,7 @@ impl AgentPanel {
         perm_menu_box.append(&perm_readonly_btn);
         perm_popover.set_child(Some(&perm_menu_box));
 
-        let perm_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+        let perm_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         perm_row.set_valign(gtk4::Align::Center);
         let perm_icon = gtk4::Image::from_icon_name("security-high-symbolic");
         perm_icon.set_pixel_size(13);
@@ -814,6 +839,7 @@ impl AgentPanel {
                 };
                 if changed_and_idle {
                     let this = AgentPanel { inner };
+                    this.flush_and_finalize_before_switch(true);
                     this.close_active_session_internal();
                     this.clear_error_banner();
                     {
@@ -1277,19 +1303,22 @@ impl AgentPanel {
             (idx, reset)
         };
 
-        let labels: Vec<String> = {
+        let (labels, profile_names): (Vec<String>, HashMap<String, String>) = {
             let st = self.inner.state.borrow();
-            st.structured_profiles
-                .iter()
-                .map(|p| {
-                    if p.name.trim().is_empty() {
-                        p.id.clone()
-                    } else {
-                        p.name.clone()
-                    }
-                })
-                .collect()
+            let mut names = HashMap::with_capacity(st.structured_profiles.len());
+            let mut list = Vec::with_capacity(st.structured_profiles.len());
+            for p in &st.structured_profiles {
+                let display = if p.name.trim().is_empty() {
+                    p.id.clone()
+                } else {
+                    p.name.clone()
+                };
+                names.insert(p.id.clone(), display.clone());
+                list.push(display);
+            }
+            (list, names)
         };
+        self.inner.history_popover.set_profile_names(profile_names);
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         let model = gtk4::StringList::new(&refs);
         self.inner.profile_combo.set_model(Some(&model));
@@ -1300,6 +1329,7 @@ impl AgentPanel {
         self.inner.state.borrow_mut().suppress_profile_combo = false;
         self.sync_stack_page();
         if should_reset_idle_session {
+            self.flush_and_finalize_before_switch(true);
             self.close_active_session_internal();
             self.clear_error_banner();
             {
@@ -1352,6 +1382,7 @@ impl AgentPanel {
 
     /// 切换文件夹前主动关闭活跃会话并清空当前对话状态，避免跨库写入或线程泄漏。
     pub fn reset_for_vault_switch(&self) {
+        self.flush_and_finalize_before_switch(true);
         self.close_active_session_internal();
         {
             let mut st = self.inner.state.borrow_mut();
@@ -1362,6 +1393,7 @@ impl AgentPanel {
             }
             st.phase = PanelSessionPhase::Idle;
             st.active_local_session_id = None;
+            st.active_session_title = None;
             st.preconnected_handle_live = false;
             st.session_model = None;
             st.session_controls = SessionControls::default();
@@ -1380,6 +1412,7 @@ impl AgentPanel {
 
     /// 窗口关闭/销毁时非阻塞终止后台会话线程并解除全部回调与引用环。
     pub fn teardown(&self) {
+        self.flush_and_finalize_before_switch(true);
         self.close_active_session_internal();
         let (handlers, resize_src) = {
             let mut st = self.inner.state.borrow_mut();
@@ -1407,12 +1440,14 @@ impl AgentPanel {
         let mut st = self.inner.state.borrow_mut();
         st.callbacks = None;
         st.core = None;
+        st.persistence = None;
         st.vault_root = None;
         st.handle = None;
         st.diagram_engine = None;
         st.math_service = None;
         st.parent_window = None;
         st.active_local_session_id = None;
+        st.active_session_title = None;
         st.preconnected_handle_live = false;
         st.session_controls = SessionControls::default();
         st.pending_first_turn_draft = None;
@@ -1429,6 +1464,7 @@ impl AgentPanel {
     }
 
     pub fn new_session(&self) {
+        self.flush_and_finalize_before_switch(true);
         self.close_active_session_internal();
         self.clear_conversation_cards();
         self.clear_context_chips();
@@ -1437,6 +1473,7 @@ impl AgentPanel {
             let mut st = self.inner.state.borrow_mut();
             st.phase = PanelSessionPhase::Idle;
             st.active_local_session_id = None;
+            st.active_session_title = None;
             st.preconnected_handle_live = false;
             st.session_model = None;
             st.session_controls = SessionControls::default();
@@ -1536,14 +1573,12 @@ impl AgentPanel {
             (st.selected_permission_mode, st.compact_perm_button)
         };
         let (short_label, menu_label) = match mode {
-            PermissionMode::Interactive => (
-                tr(Key::AgentPanelPermAsk),
-                tr(Key::AgentPanelPermMenuAsk),
-            ),
-            PermissionMode::AutoApprove => (
-                tr(Key::AgentPanelPermAuto),
-                tr(Key::AgentPanelPermMenuAuto),
-            ),
+            PermissionMode::Interactive => {
+                (tr(Key::AgentPanelPermAsk), tr(Key::AgentPanelPermMenuAsk))
+            }
+            PermissionMode::AutoApprove => {
+                (tr(Key::AgentPanelPermAuto), tr(Key::AgentPanelPermMenuAuto))
+            }
             PermissionMode::ReadOnly => (
                 tr(Key::AgentPanelPermReadOnly),
                 tr(Key::AgentPanelPermMenuReadOnly),
@@ -1561,7 +1596,9 @@ impl AgentPanel {
                 .perm_btn
                 .remove_css_class("hortus-agent-perm-compact");
         }
-        self.inner.perm_btn.remove_css_class("hortus-agent-perm-auto");
+        self.inner
+            .perm_btn
+            .remove_css_class("hortus-agent-perm-auto");
         self.inner
             .perm_btn
             .remove_css_class("hortus-agent-perm-readonly");
@@ -2054,15 +2091,21 @@ impl AgentPanel {
                 return false;
             }
             self.clear_context_chips();
+            self.persist_active_transcript();
             return true;
         }
 
-        if phase == PanelSessionPhase::Ready && has_live_client && !has_local_snapshot && perm_matches
+        if phase == PanelSessionPhase::Ready
+            && has_live_client
+            && !has_local_snapshot
+            && perm_matches
         {
             // 存活的预连接会话尚未建立本地快照：必须先过全库快照硬闸门，达 Ready 后再 submit。
             let user_card = self.append_user_card(&text, &context_badges);
             let sent = {
                 let mut st = self.inner.state.borrow_mut();
+                st.active_session_title =
+                    (!initial_title.trim().is_empty()).then(|| initial_title.clone());
                 st.pending_first_turn_draft = Some(PendingTurnDraft {
                     raw_text: text,
                     chips,
@@ -2108,8 +2151,8 @@ impl AgentPanel {
         true
     }
 
-    pub fn resume_session(&self, record: SessionRecord) {
-        let Some(ext_id) = record
+    pub fn resume_session(&self, detail: AgentSessionDetailInfo) {
+        let Some(ext_id) = detail
             .external_session_id
             .as_deref()
             .map(str::trim)
@@ -2119,12 +2162,28 @@ impl AgentPanel {
             self.show_error_banner(tr(Key::AgentErrResumeUnavailable));
             return;
         };
-        let Some(target_adapter) = parse_profile_adapter(record.adapter.as_deref()) else {
-            self.show_error_banner(tr(Key::AgentErrResumeUnavailable));
-            return;
-        };
 
-        let matched = {
+        let requested_profile_id = detail
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // 优先严格按 `profile_id` 匹配（同属 `acp` 的不同配置档绝不串引擎）；
+        // 仅当旧记录无 `profile_id` 时才回退按 `adapter` 匹配。
+        let matched = if let Some(ref pid) = requested_profile_id {
+            let st = self.inner.state.borrow();
+            st.structured_profiles
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.id == *pid)
+                .map(|(idx, p)| (idx, p.clone()))
+        } else {
+            let Some(target_adapter) = parse_profile_adapter(detail.adapter.as_deref()) else {
+                self.show_error_banner(tr(Key::AgentErrResumeUnavailable));
+                return;
+            };
             let st = self.inner.state.borrow();
             let cur_matches = st
                 .selected_profile_id
@@ -2148,9 +2207,16 @@ impl AgentPanel {
         };
 
         let Some((idx, profile)) = matched else {
-            self.show_error_banner(tr(Key::AgentErrNoProfileSelected));
+            if requested_profile_id.is_some() {
+                self.show_error_banner(tr(Key::AgentErrProfileMissing));
+            } else {
+                self.show_error_banner(tr(Key::AgentErrNoProfileSelected));
+            }
             return;
         };
+
+        self.flush_and_finalize_before_switch(true);
+        self.close_active_session_internal();
 
         {
             let mut st = self.inner.state.borrow_mut();
@@ -2163,6 +2229,24 @@ impl AgentPanel {
         self.clear_conversation_cards();
         self.clear_context_chips();
         self.clear_error_banner();
+
+        // 双层回放第一层：优先读取本地持久化版本化 `transcript.json` 立即渲染并吸底。
+        let local_transcript = self
+            .inner
+            .state
+            .borrow()
+            .core
+            .clone()
+            .and_then(|core| core.load_agent_transcript(detail.base.id.clone()).ok())
+            .flatten()
+            .and_then(|raw| parse_transcript(&raw));
+        let restored_from_local = if let Some(ref transcript) = local_transcript {
+            self.render_persisted_transcript(transcript);
+            true
+        } else {
+            false
+        };
+
         self.emit_toast(&fmt1(
             Key::AgentHistoryResumingToast,
             short_session_id(&ext_id),
@@ -2171,10 +2255,10 @@ impl AgentPanel {
             profile,
             SessionStartMode::Resume {
                 external_session_id: ext_id,
-                reuse_local_session_id: None,
-                snapshot_valid: false,
-                title: record.title,
-                need_replay_fallback: false,
+                reuse_local_session_id: Some(detail.base.id),
+                snapshot_valid: detail.base.usable,
+                title: detail.title,
+                need_replay_fallback: !restored_from_local,
             },
         );
     }
@@ -2231,6 +2315,24 @@ impl AgentPanel {
                 PanelSessionPhase::Snapshotting
             }
         };
+        let initial_title = match &mode {
+            SessionStartMode::Preconnect => None,
+            SessionStartMode::ColdStartWithPrompt { title, .. } => {
+                (!title.trim().is_empty()).then(|| title.clone())
+            }
+            SessionStartMode::Resume { title, .. } => {
+                title.clone().filter(|t| !t.trim().is_empty())
+            }
+        };
+        let reuse_id_for_claim = match &mode {
+            SessionStartMode::Resume {
+                reuse_local_session_id: Some(id),
+                snapshot_valid: true,
+                ..
+            } => Some(id.clone()),
+            _ => None,
+        };
+        let persistence = self.ensure_persistence();
         let (
             gen_id,
             core,
@@ -2248,6 +2350,7 @@ impl AgentPanel {
             st.phase = initial_phase;
             st.session_permission_mode = permission_mode;
             st.active_local_session_id = None;
+            st.active_session_title = initial_title;
             st.preconnected_handle_live = false;
             st.active_turn = None;
             st.session_model = None;
@@ -2268,11 +2371,15 @@ impl AgentPanel {
                 cli_override,
             )
         };
+        if let Some(ref reuse_id) = reuse_id_for_claim {
+            persistence.claim_session(reuse_id, gen_id);
+        }
         self.sync_phase_ui();
 
         let (client, queue) = spawn_session_actor(SessionStartRequest {
             gen_id,
             core,
+            persistence,
             runtime_factory,
             vault_root,
             login_path,
@@ -2327,6 +2434,7 @@ impl AgentPanel {
                     st.preconnected_handle_live = false;
                     st.pending_first_turn_draft = None;
                 }
+                self.persist_active_transcript();
                 self.emit_changes_dirty();
             }
             ControllerEvent::SnapshotFailed {
@@ -2382,7 +2490,42 @@ impl AgentPanel {
                 self.show_error_banner_with_retry(&error, retryable);
                 self.sync_phase_ui();
             }
-            ControllerEvent::ReplayedHistory { .. } => {}
+            ControllerEvent::ReplayedHistory { entries, .. } => {
+                let transcript = transcript_from_replayed_entries(&entries);
+                if transcript.items.is_empty() {
+                    return;
+                }
+                let should_render = !self.inner.state.borrow().has_messages;
+                if should_render {
+                    self.render_persisted_transcript(&transcript);
+                }
+                // 回写本地持久化 `transcript.json`，并在旧记录尚无标题时补齐首句标题。
+                let derived_title = first_user_title_from_transcript(&transcript);
+                let title_update = {
+                    let mut st = self.inner.state.borrow_mut();
+                    if st.active_session_title.is_none()
+                        && let Some(title) = derived_title
+                    {
+                        st.active_session_title = Some(title.clone());
+                        match (
+                            st.core.clone(),
+                            st.active_local_session_id.clone(),
+                            st.persistence.clone(),
+                        ) {
+                            (Some(core), Some(local_id), Some(persistence)) => {
+                                Some((core, local_id, st.session_gen, persistence, title))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some((core, local_id, gen_id, persistence, title)) = title_update {
+                    persistence.update_title(core, local_id, gen_id, title);
+                }
+                self.persist_active_transcript();
+            }
             ControllerEvent::CommandError { error, .. } => {
                 {
                     let mut st = self.inner.state.borrow_mut();
@@ -2459,6 +2602,12 @@ impl AgentPanel {
                     st.thought_cards.insert(key, created.clone());
                     st.thought_order.push(key);
                     st.active_thought_seg = Some(key);
+                    if let Some(idx) = st.active_trace_timeline_idx
+                        && let Some(TimelineItemRef::TraceGroup { steps }) =
+                            st.timeline_items.get_mut(idx)
+                    {
+                        steps.push(TraceStepRef::Thought(key));
+                    }
                     created
                 };
                 card.append_delta(&text);
@@ -2490,6 +2639,12 @@ impl AgentPanel {
                     st.tool_cards.insert(key, created);
                     st.tool_order.push(key);
                     st.tool_groups.insert(key, group);
+                    if let Some(idx) = st.active_trace_timeline_idx
+                        && let Some(TimelineItemRef::TraceGroup { steps }) =
+                            st.timeline_items.get_mut(idx)
+                    {
+                        steps.push(TraceStepRef::Tool(key));
+                    }
                 }
                 self.scroll_to_bottom_if_sticky();
                 self.emit_changes_dirty_throttled();
@@ -2543,6 +2698,7 @@ impl AgentPanel {
                         st.assistant_order.push(key);
                         st.last_assistant_by_turn.insert(turn, key);
                         st.active_text_seg = Some(key);
+                        st.timeline_items.push(TimelineItemRef::Assistant(key));
                     }
                     self.inner.messages_box.append(created.root());
                     created
@@ -2576,6 +2732,7 @@ impl AgentPanel {
                         let mut st = self.inner.state.borrow_mut();
                         st.approval_cards.insert(req.id, card.clone());
                         st.approval_order.push(req.id);
+                        st.timeline_items.push(TimelineItemRef::Approval(req.id));
                         st.phase = PanelSessionPhase::AwaitingApproval;
                     }
                     self.inner.messages_box.append(card.root());
@@ -2606,8 +2763,16 @@ impl AgentPanel {
                     } else if card.root().parent().is_none() {
                         self.finalize_active_trace_group();
                         card.root().set_visible(true);
+                        self.inner
+                            .state
+                            .borrow_mut()
+                            .timeline_items
+                            .push(TimelineItemRef::Approval(id));
                         self.inner.messages_box.append(card.root());
                         self.scroll_to_bottom_if_sticky();
+                    }
+                    if card.root().is_visible() {
+                        self.persist_active_transcript();
                     }
                 }
                 let should_resume_running = {
@@ -2685,6 +2850,7 @@ impl AgentPanel {
                 }
                 self.sync_phase_ui();
                 self.scroll_to_bottom_if_sticky();
+                self.persist_active_transcript();
                 self.emit_turn_settled();
             }
             AgentEvent::ControlsUpdated(controls) => {
@@ -2748,6 +2914,7 @@ impl AgentPanel {
                 }
                 self.sync_phase_ui();
                 if had_local_snapshot {
+                    self.persist_active_transcript();
                     self.emit_turn_settled();
                 }
             }
@@ -2779,7 +2946,11 @@ impl AgentPanel {
     }
 
     fn finalize_active_trace_group(&self) {
-        let group = self.inner.state.borrow_mut().active_trace_group.take();
+        let group = {
+            let mut st = self.inner.state.borrow_mut();
+            st.active_trace_timeline_idx = None;
+            st.active_trace_group.take()
+        };
         if let Some(group) = group {
             group.finalize();
         }
@@ -2794,6 +2965,10 @@ impl AgentPanel {
             let mut st = self.inner.state.borrow_mut();
             st.active_trace_group = Some(created.clone());
             st.trace_groups.push(created.clone());
+            let idx = st.timeline_items.len();
+            st.timeline_items
+                .push(TimelineItemRef::TraceGroup { steps: Vec::new() });
+            st.active_trace_timeline_idx = Some(idx);
         }
         self.inner.messages_box.append(created.root());
         created
@@ -2937,6 +3112,285 @@ impl AgentPanel {
             .cloned()
     }
 
+    fn ensure_persistence(&self) -> AgentPersistenceHandle {
+        let mut st = self.inner.state.borrow_mut();
+        st.persistence
+            .get_or_insert_with(AgentPersistenceHandle::new)
+            .clone()
+    }
+
+    fn flush_and_finalize_before_switch(&self, mark_exited: bool) {
+        self.persist_active_transcript();
+        let (core, local_id, gen_id, persistence) = {
+            let st = self.inner.state.borrow();
+            (
+                st.core.clone(),
+                st.active_local_session_id.clone(),
+                st.session_gen,
+                st.persistence.clone(),
+            )
+        };
+        if let Some(persistence) = persistence {
+            if mark_exited && let (Some(core), Some(local_id)) = (core, local_id) {
+                persistence.mark_state(core, local_id, gen_id, "exited".to_string(), None);
+            }
+            persistence.flush_sync();
+        }
+    }
+
+    fn snapshot_transcript(&self) -> Option<PersistedTranscript> {
+        let st = self.inner.state.borrow();
+        let mut items = Vec::with_capacity(st.timeline_items.len());
+        for entry in &st.timeline_items {
+            match entry {
+                TimelineItemRef::User(card) => {
+                    let text = card.text();
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    items.push(TranscriptEntry::User {
+                        text,
+                        context_badges: card.context_badges().to_vec(),
+                    });
+                }
+                TimelineItemRef::TraceGroup { steps } => {
+                    let mut out_steps = Vec::with_capacity(steps.len());
+                    for step in steps {
+                        match step {
+                            TraceStepRef::Thought(key) => {
+                                if let Some(card) = st.thought_cards.get(key) {
+                                    let text = card.text();
+                                    if !text.trim().is_empty() {
+                                        out_steps.push(TranscriptTraceStep::Thought {
+                                            text: sanitize_step_text(&text),
+                                        });
+                                    }
+                                }
+                            }
+                            TraceStepRef::Tool(key) => {
+                                if let Some(card) = st.tool_cards.get(key) {
+                                    out_steps.push(TranscriptTraceStep::Tool {
+                                        title: card.title(),
+                                        tool_kind: card.tool_kind(),
+                                        status: Some(card.status()),
+                                        output: sanitize_step_text(&card.output_text()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if !out_steps.is_empty() {
+                        items.push(TranscriptEntry::TraceGroup { steps: out_steps });
+                    }
+                }
+                TimelineItemRef::Approval(id) => {
+                    if let Some(card) = st.approval_cards.get(id)
+                        && card.root().is_visible()
+                    {
+                        let disp = card
+                            .disposition_value()
+                            .unwrap_or(ApprovalDisposition::Cancelled);
+                        items.push(TranscriptEntry::Approval {
+                            title: card.title_text(),
+                            disposition: disposition_to_str(disp).to_string(),
+                        });
+                    }
+                }
+                TimelineItemRef::Assistant(key) => {
+                    if let Some(card) = st.assistant_cards.get(key) {
+                        let text = card.raw_text();
+                        if text.trim().is_empty() {
+                            continue;
+                        }
+                        items.push(TranscriptEntry::Assistant {
+                            text,
+                            meta: card.meta_text(),
+                        });
+                    }
+                }
+            }
+        }
+        (!items.is_empty()).then_some(PersistedTranscript {
+            version: TRANSCRIPT_VERSION,
+            items,
+        })
+    }
+
+    fn persist_active_transcript(&self) {
+        let (core, local_id, gen_id, persistence) = {
+            let st = self.inner.state.borrow();
+            (
+                st.core.clone(),
+                st.active_local_session_id.clone(),
+                st.session_gen,
+                st.persistence.clone(),
+            )
+        };
+        let (Some(core), Some(local_id), Some(persistence)) = (core, local_id, persistence) else {
+            return;
+        };
+        let Some(transcript) = self.snapshot_transcript() else {
+            return;
+        };
+        if let Some(json) = serialize_transcript(&transcript) {
+            persistence.save_transcript(core, local_id, gen_id, json);
+        }
+    }
+
+    fn render_persisted_transcript(&self, transcript: &PersistedTranscript) {
+        self.clear_conversation_cards();
+        if transcript.items.is_empty() {
+            return;
+        }
+        self.ensure_messages_started();
+        let mut render_keys = Vec::new();
+        for item in &transcript.items {
+            match item {
+                TranscriptEntry::User {
+                    text,
+                    context_badges,
+                } => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let card = UserMessageCard::new_with_context(text, context_badges);
+                    {
+                        let mut st = self.inner.state.borrow_mut();
+                        st.user_cards.push(card.clone());
+                        st.timeline_items.push(TimelineItemRef::User(card.clone()));
+                    }
+                    self.inner.messages_box.append(card.root());
+                }
+                TranscriptEntry::TraceGroup { steps } => {
+                    if steps.is_empty() {
+                        continue;
+                    }
+                    let group = TraceGroup::new();
+                    let mut step_refs = Vec::with_capacity(steps.len());
+                    for step in steps {
+                        match step {
+                            TranscriptTraceStep::Thought { text } => {
+                                if text.trim().is_empty() {
+                                    continue;
+                                }
+                                let card = ThoughtCard::new();
+                                card.append_delta(text);
+                                group.append_item(
+                                    card.root().upcast_ref(),
+                                    Some(tr(Key::AgentCardThinkingTitle)),
+                                );
+                                let mut st = self.inner.state.borrow_mut();
+                                let seg = st.next_seg_id;
+                                st.next_seg_id = seg.wrapping_add(1);
+                                let key = (TurnId(u64::MAX), ItemId(seg), seg);
+                                st.thought_cards.insert(key, card);
+                                st.thought_order.push(key);
+                                step_refs.push(TraceStepRef::Thought(key));
+                            }
+                            TranscriptTraceStep::Tool {
+                                title,
+                                tool_kind,
+                                status,
+                                output,
+                            } => {
+                                let card = ToolCard::new_from_transcript(
+                                    title,
+                                    tool_kind.clone(),
+                                    status.clone(),
+                                    output,
+                                );
+                                let cur_title = card.current_title();
+                                group.append_item(card.root().upcast_ref(), Some(&cur_title));
+                                let mut st = self.inner.state.borrow_mut();
+                                let seg = st.next_seg_id;
+                                st.next_seg_id = seg.wrapping_add(1);
+                                let key = (TurnId(u64::MAX), ItemId(seg));
+                                st.tool_cards.insert(key, card);
+                                st.tool_order.push(key);
+                                st.tool_groups.insert(key, group.clone());
+                                step_refs.push(TraceStepRef::Tool(key));
+                            }
+                        }
+                    }
+                    if !step_refs.is_empty() {
+                        group.finalize();
+                        {
+                            let mut st = self.inner.state.borrow_mut();
+                            st.trace_groups.push(group.clone());
+                            st.timeline_items
+                                .push(TimelineItemRef::TraceGroup { steps: step_refs });
+                        }
+                        self.inner.messages_box.append(group.root());
+                    }
+                }
+                TranscriptEntry::Approval { title, disposition } => {
+                    let disp = disposition_from_str(disposition);
+                    let card = ApprovalCard::new_resolved_from_transcript(title, disp);
+                    {
+                        let mut st = self.inner.state.borrow_mut();
+                        let seg = st.next_seg_id;
+                        st.next_seg_id = seg.wrapping_add(1);
+                        let id = ApprovalId(u64::MAX.saturating_sub(seg));
+                        st.approval_cards.insert(id, card.clone());
+                        st.approval_order.push(id);
+                        st.timeline_items.push(TimelineItemRef::Approval(id));
+                    }
+                    self.inner.messages_box.append(card.root());
+                }
+                TranscriptEntry::Assistant { text, meta } => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let weak_copy = Rc::downgrade(&self.inner);
+                    let weak_ins = Rc::downgrade(&self.inner);
+                    let card = AssistantMessageCard::new(
+                        Rc::new(move || {
+                            if let Some(inner) = weak_copy.upgrade() {
+                                (AgentPanel { inner })
+                                    .emit_toast(tr(Key::AgentCardCopiedReplyToast));
+                            }
+                        }),
+                        Rc::new(move |raw_md| {
+                            if let Some(inner) = weak_ins.upgrade() {
+                                let cb = inner
+                                    .state
+                                    .borrow()
+                                    .callbacks
+                                    .as_ref()
+                                    .map(|c| Rc::clone(&c.on_insert_reply));
+                                if let Some(cb) = cb {
+                                    cb(raw_md);
+                                }
+                            }
+                        }),
+                    );
+                    card.append_delta(text);
+                    if !meta.trim().is_empty() {
+                        card.set_turn_meta(meta);
+                    }
+                    let key = {
+                        let mut st = self.inner.state.borrow_mut();
+                        let seg = st.next_seg_id;
+                        st.next_seg_id = seg.wrapping_add(1);
+                        let key = (TurnId(u64::MAX), ItemId(seg), seg);
+                        st.assistant_cards.insert(key, card.clone());
+                        st.assistant_order.push(key);
+                        st.timeline_items.push(TimelineItemRef::Assistant(key));
+                        key
+                    };
+                    self.inner.messages_box.append(card.root());
+                    render_keys.push(key);
+                }
+            }
+        }
+        for key in render_keys {
+            self.schedule_rich_render_for_key(key);
+        }
+        // 回放完成后自动吸底到最新消息，且不锁死用户后续向上回看。
+        self.inner.auto_scroll.set(true);
+        self.scroll_to_bottom_if_sticky();
+    }
+
     fn close_active_session_internal(&self) {
         let old = {
             let mut st = self.inner.state.borrow_mut();
@@ -2953,7 +3407,12 @@ impl AgentPanel {
     }
 
     fn restore_pending_first_turn_draft(&self) {
-        let draft = self.inner.state.borrow_mut().pending_first_turn_draft.take();
+        let draft = self
+            .inner
+            .state
+            .borrow_mut()
+            .pending_first_turn_draft
+            .take();
         let Some(draft) = draft else {
             return;
         };
@@ -2965,6 +3424,12 @@ impl AgentPanel {
                 .is_some_and(|last| last.root() == card.root())
             {
                 st.user_cards.pop();
+            }
+            if matches!(
+                st.timeline_items.last(),
+                Some(TimelineItemRef::User(last)) if last.root() == card.root()
+            ) {
+                st.timeline_items.pop();
             }
             let remaining_any = !st.user_cards.is_empty()
                 || !st.assistant_order.is_empty()
@@ -3012,7 +3477,11 @@ impl AgentPanel {
         self.seal_open_thought_segment();
         self.finalize_active_trace_group();
         let card = UserMessageCard::new_with_context(text, context_badges);
-        self.inner.state.borrow_mut().user_cards.push(card.clone());
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.user_cards.push(card.clone());
+            st.timeline_items.push(TimelineItemRef::User(card.clone()));
+        }
         self.inner.messages_box.append(card.root());
         self.inner.auto_scroll.set(true);
         self.scroll_to_bottom_if_sticky();
@@ -3026,6 +3495,8 @@ impl AgentPanel {
             st.active_text_seg = None;
             st.active_thought_seg = None;
             st.active_trace_group = None;
+            st.active_trace_timeline_idx = None;
+            st.timeline_items.clear();
             st.trace_groups.clear();
             st.user_cards.clear();
             st.assistant_order.clear();
@@ -3227,14 +3698,16 @@ impl AgentPanel {
             self.show_error_banner(tr(Key::AgentErrNoProfileSelected));
             return;
         };
-        let (resume_local_id, resume_ext_id) = {
+        let (resume_local_id, resume_ext_id, resume_title) = {
             let st = self.inner.state.borrow();
             (
                 st.active_local_session_id.clone(),
                 st.active_external_session_id.clone(),
+                st.active_session_title.clone(),
             )
         };
         self.clear_error_banner();
+        self.flush_and_finalize_before_switch(false);
         self.close_active_session_internal();
         {
             let mut st = self.inner.state.borrow_mut();
@@ -3250,7 +3723,7 @@ impl AgentPanel {
                     external_session_id: ext_id,
                     reuse_local_session_id: Some(local_id),
                     snapshot_valid: true,
-                    title: None,
+                    title: resume_title,
                     need_replay_fallback: false,
                 },
             );
@@ -3425,6 +3898,18 @@ impl AgentPanel {
     #[cfg(test)]
     pub fn messages_box(&self) -> &gtk4::Box {
         &self.inner.messages_box
+    }
+
+    #[cfg(test)]
+    pub fn scroll_widget(&self) -> &gtk4::ScrolledWindow {
+        &self.inner.scroll
+    }
+
+    #[cfg(test)]
+    pub fn flush_persistence_for_test(&self) {
+        if let Some(p) = self.inner.state.borrow().persistence.clone() {
+            p.flush_sync();
+        }
     }
 
     #[cfg(test)]

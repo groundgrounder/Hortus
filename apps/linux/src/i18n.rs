@@ -757,6 +757,7 @@ pub enum Key {
     AgentErrInvalidConfig,
     AgentErrProxyUrlMissing,
     AgentErrNoProfileSelected,
+    AgentErrProfileMissing,
     AgentRetryConnectionBtn,
     AgentDismissTooltip,
     AgentCardInsertAtCursorTooltip,
@@ -1684,6 +1685,10 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::AgentErrNoProfileSelected => {
             ("Select an Agent profile first.", "请先选择 Agent 配置档。")
         }
+        Key::AgentErrProfileMissing => (
+            "The profile used by this session is no longer available. Re-add it in Settings → Agent or start a new session.",
+            "该历史会话对应的配置档已不存在，请在「设置 → Agent」中重新添加或新建会话。",
+        ),
         Key::AgentRetryConnectionBtn => ("Retry Connection", "重试连接"),
         Key::AgentDismissTooltip => ("Dismiss", "关闭提示"),
         Key::AgentCardInsertAtCursorTooltip => ("Insert at Cursor", "插入光标处"),
@@ -2316,6 +2321,7 @@ mod tests {
         Key::AgentErrInvalidConfig,
         Key::AgentErrProxyUrlMissing,
         Key::AgentErrNoProfileSelected,
+        Key::AgentErrProfileMissing,
         Key::AgentRetryConnectionBtn,
         Key::AgentDismissTooltip,
         Key::AgentCardInsertAtCursorTooltip,

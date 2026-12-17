@@ -31,11 +31,7 @@ impl RuntimeFactory for ProcessRuntimeFactory {
 }
 
 pub fn parse_profile_adapter(raw: Option<&str>) -> Option<Adapter> {
-    match raw
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("acp") => Some(Adapter::Acp),
         Some("codex") => Some(Adapter::Codex),
         _ => None,
@@ -262,7 +258,10 @@ mod tests {
 
         assert_eq!(cfg.adapter, Adapter::Acp);
         assert_eq!(cfg.command, PathBuf::from("/usr/local/bin/agy"));
-        assert_eq!(cfg.args, vec![OsString::from("acp"), OsString::from("--stdio")]);
+        assert_eq!(
+            cfg.args,
+            vec![OsString::from("acp"), OsString::from("--stdio")]
+        );
         assert_eq!(cfg.cwd, PathBuf::from("/tmp/my-folder"));
         assert_eq!(
             cfg.env.get(&OsString::from("PATH")),
@@ -290,9 +289,7 @@ mod tests {
 
         // Explicit PATH in profile.env must not be overwritten.
         let mut custom_path = profile.clone();
-        custom_path
-            .env
-            .insert("PATH".into(), "/custom/bin".into());
+        custom_path.env.insert("PATH".into(), "/custom/bin".into());
         let cfg2 = build_session_config(
             &custom_path,
             None,
