@@ -492,7 +492,7 @@ final class ToolbarGeometry {
     }
 }
 
-/// 窗口级工具栏几何探针：独立于 `editor-tabs` 生命周期挂载，即使在无打开标签的欢迎页下，
+/// 挂载于窗口层的工具栏测量探针：不依赖 `editor-tabs` 显隐，空标签欢迎页下
 /// 也能持续同步 `left-tools` / `right-tools` 容器宽、文字标签显示模式与左右固定顶栏边界。
 struct ToolbarProbe: NSViewRepresentable {
     let geometry: ToolbarGeometry
