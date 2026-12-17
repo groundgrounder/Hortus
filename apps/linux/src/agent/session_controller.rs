@@ -6,16 +6,18 @@
 //! 35 ms 增量合流与命令异步派发，确保 GTK 主线程零阻塞且退出零线程/子进程残留。
 
 use crate::agent::protocol_bridge::{
-    RuntimeFactory, adapter_name, build_session_config, localize_runtime_error,
+    RuntimeFactory, adapter_name, build_session_config_with_proxy_fallback,
+    current_process_proxy_env, localize_runtime_error,
 };
 use crate::core::NotifyQueue;
 use hortus_agent::{
     AgentEvent, ApprovalDecision, ApprovalId, EngineSessionId, ExitOutcome, ItemId, PermissionMode,
-    TurnId, TurnInput,
+    ReplayedEntry, TurnId, TurnInput,
 };
 use hortus_config::AgentProfile;
 use hortus_ffi::WorkspaceCore;
 use hortus_history::SessionState as HistorySessionState;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -44,6 +46,7 @@ pub fn live_agent_session_threads() -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelSessionPhase {
     Idle,
+    Preconnecting,
     Snapshotting,
     Connecting,
     Ready,
@@ -55,8 +58,8 @@ pub enum PanelSessionPhase {
 }
 
 impl PanelSessionPhase {
-    /// 当前是否存在活跃中的 Agent 轮次或建立任务。
-    /// （注：后续预连接引入无待发消息后台连接时，排除纯后台预连接即可复用此语义。）
+    /// 当前是否存在活跃中的 Agent 轮次或用户触发的建链/快照任务。
+    /// 后台无待发消息的纯预连接（`Preconnecting`）不视为活跃任务，不触发关闭确认或 `Esc` 中止。
     pub fn has_active_turn(self) -> bool {
         matches!(
             self,
@@ -79,17 +82,67 @@ impl PanelSessionPhase {
 }
 
 #[derive(Clone, Debug)]
+pub enum SessionStartMode {
+    /// 面板可见后台预连接：0 快照、无待发消息、意外审批自动拒绝。
+    Preconnect,
+    /// 冷启动发送首条消息：先过全库快照硬闸门，达 Ready 后建链并提交。
+    ColdStartWithPrompt { prompt: String, title: String },
+    /// 恢复历史会话：快照有效时原位复用既有本地会话与快照（0 增殖），无效时回退新建快照。
+    Resume {
+        external_session_id: String,
+        reuse_local_session_id: Option<String>,
+        snapshot_valid: bool,
+        title: Option<String>,
+        need_replay_fallback: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub enum ControllerEvent {
-    SnapshotReady { gen_id: u64 },
-    SnapshotFailed { gen_id: u64, error: String },
-    SnapshotCancelled { gen_id: u64 },
-    ConnectFailed { gen_id: u64, error: String },
-    Agent { gen_id: u64, event: AgentEvent },
-    CommandError { gen_id: u64, error: String },
+    SnapshotReady {
+        gen_id: u64,
+    },
+    SnapshotBound {
+        gen_id: u64,
+        local_session_id: String,
+        #[allow(dead_code)]
+        external_session_id: String,
+        #[allow(dead_code)]
+        adapter: String,
+    },
+    SnapshotFailed {
+        gen_id: u64,
+        error: String,
+        keep_preconnected: bool,
+    },
+    SnapshotCancelled {
+        gen_id: u64,
+        keep_preconnected: bool,
+    },
+    ConnectFailed {
+        gen_id: u64,
+        error: String,
+        retryable: bool,
+    },
+    ReplayedHistory {
+        gen_id: u64,
+        entries: Vec<ReplayedEntry>,
+    },
+    Agent {
+        gen_id: u64,
+        event: AgentEvent,
+    },
+    CommandError {
+        gen_id: u64,
+        error: String,
+    },
 }
 
 enum ActorCmd {
     Submit(TurnInput),
+    EnsureSnapshotAndSubmit { input: TurnInput, title: String },
+    SetModel(String),
+    SetThoughtLevel(String),
     Cancel(TurnId),
     Decide(ApprovalId, ApprovalDecision),
     Close,
@@ -101,10 +154,10 @@ pub struct SessionStartRequest {
     pub runtime_factory: Arc<dyn RuntimeFactory>,
     pub vault_root: String,
     pub login_path: Option<String>,
+    pub login_proxy_env: BTreeMap<String, String>,
     pub profile: AgentProfile,
     pub permission_mode: PermissionMode,
-    pub resume_external_id: Option<String>,
-    pub initial_prompt: Option<String>,
+    pub mode: SessionStartMode,
     pub hortus_cli_command: String,
 }
 
@@ -112,6 +165,7 @@ pub struct SessionStartRequest {
 pub struct ActiveSessionClient {
     cmd_tx: mpsc::Sender<ActorCmd>,
     stop_flag: Arc<AtomicBool>,
+    snapshot_cancel_flag: Arc<AtomicBool>,
     queue: Arc<NotifyQueue<ControllerEvent>>,
 }
 
@@ -119,6 +173,28 @@ impl ActiveSessionClient {
     pub fn submit(&self, text: String) -> bool {
         self.cmd_tx
             .send(ActorCmd::Submit(TurnInput { text }))
+            .is_ok()
+    }
+
+    pub fn ensure_snapshot_and_submit(&self, text: String, title: String) -> bool {
+        self.snapshot_cancel_flag.store(false, Ordering::Release);
+        self.cmd_tx
+            .send(ActorCmd::EnsureSnapshotAndSubmit {
+                input: TurnInput { text },
+                title,
+            })
+            .is_ok()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_model(&self, model_id: String) -> bool {
+        self.cmd_tx.send(ActorCmd::SetModel(model_id)).is_ok()
+    }
+
+    #[allow(dead_code)]
+    pub fn set_thought_level(&self, level_id: String) -> bool {
+        self.cmd_tx
+            .send(ActorCmd::SetThoughtLevel(level_id))
             .is_ok()
     }
 
@@ -130,9 +206,15 @@ impl ActiveSessionClient {
         self.cmd_tx.send(ActorCmd::Decide(id, decision)).is_ok()
     }
 
+    /// 取消预连接句柄上正在进行的首条消息前快照，但保留已就绪的预连接会话以便重试。
+    pub fn cancel_pending_snapshot(&self) {
+        self.snapshot_cancel_flag.store(true, Ordering::Release);
+    }
+
     /// 非阻塞通知后台线程取消快照或关闭协议会话并回收子进程。
     pub fn request_close(&self) {
         self.stop_flag.store(true, Ordering::Release);
+        self.snapshot_cancel_flag.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(ActorCmd::Close);
         self.queue.close();
     }
@@ -251,10 +333,12 @@ pub fn spawn_session_actor(
 ) -> (ActiveSessionClient, Arc<NotifyQueue<ControllerEvent>>) {
     let queue = NotifyQueue::new();
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let snapshot_cancel_flag = Arc::new(AtomicBool::new(false));
     let (cmd_tx, cmd_rx) = mpsc::channel();
 
     let queue_bg = Arc::clone(&queue);
     let stop_bg = Arc::clone(&stop_flag);
+    let snap_cancel_bg = Arc::clone(&snapshot_cancel_flag);
     let gen_id = req.gen_id;
 
     LIVE_AGENT_SESSION_THREADS.fetch_add(1, Ordering::Release);
@@ -262,13 +346,14 @@ pub fn spawn_session_actor(
         .name("hortus-agent-session".to_string())
         .spawn(move || {
             let _guard = SessionThreadGuard;
-            run_session_actor(req, cmd_rx, stop_bg, queue_bg);
+            run_session_actor(req, cmd_rx, stop_bg, snap_cancel_bg, queue_bg);
         });
     if spawned.is_err() {
         LIVE_AGENT_SESSION_THREADS.fetch_sub(1, Ordering::Release);
         queue.push(ControllerEvent::ConnectFailed {
             gen_id,
             error: crate::i18n::tr(crate::i18n::Key::ErrThread).to_string(),
+            retryable: true,
         });
         queue.close();
     }
@@ -276,6 +361,7 @@ pub fn spawn_session_actor(
     let client = ActiveSessionClient {
         cmd_tx,
         stop_flag,
+        snapshot_cancel_flag,
         queue: Arc::clone(&queue),
     };
     (client, queue)
@@ -297,10 +383,44 @@ fn resolve_session_hortus_cli_command(
     .unwrap_or_default()
 }
 
+fn create_snapshot_hard_gate(
+    core: &Arc<WorkspaceCore>,
+    vault_root: &str,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<String, Result<(), String>> {
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err(Ok(()));
+    }
+    match core.begin_agent_session_cancellable(vault_root.to_string(), Arc::clone(cancel_flag)) {
+        Ok(record)
+            if record.state == HistorySessionState::Ready
+                && !cancel_flag.load(Ordering::Acquire) =>
+        {
+            Ok(record.id)
+        }
+        Ok(record) => {
+            let _ = core.mark_agent_session(record.id, "cancelled".to_string(), None);
+            if cancel_flag.load(Ordering::Acquire) {
+                Err(Ok(()))
+            } else {
+                Err(Err("history.snapshot_not_ready".to_string()))
+            }
+        }
+        Err(err) => {
+            if cancel_flag.load(Ordering::Acquire) {
+                Err(Ok(()))
+            } else {
+                Err(Err(err.to_string()))
+            }
+        }
+    }
+}
+
 fn run_session_actor(
     req: SessionStartRequest,
     cmd_rx: mpsc::Receiver<ActorCmd>,
     stop_flag: Arc<AtomicBool>,
+    snapshot_cancel_flag: Arc<AtomicBool>,
     queue: Arc<NotifyQueue<ControllerEvent>>,
 ) {
     let gen_id = req.gen_id;
@@ -311,64 +431,139 @@ fn run_session_actor(
         matches!(rx.try_recv(), Ok(ActorCmd::Close))
     };
 
-    // 阶段 1：启动前全库快照硬闸门（快照未达 Ready 前绝不构建或启动 Runtime/Transport）。
-    if is_stopped(&stop_flag, &cmd_rx) {
-        queue.push(ControllerEvent::SnapshotCancelled { gen_id });
-        queue.close();
-        return;
-    }
-
-    let snapshot_res = req
-        .core
-        .begin_agent_session_cancellable(req.vault_root.clone(), Arc::clone(&stop_flag));
-
-    let local_session_id = match snapshot_res {
-        Ok(record)
-            if record.state == HistorySessionState::Ready && !stop_flag.load(Ordering::Acquire) =>
-        {
-            record.id
-        }
-        Ok(record) => {
-            let _ = req
-                .core
-                .mark_agent_session(record.id, "cancelled".to_string(), None);
-            if stop_flag.load(Ordering::Acquire) {
-                queue.push(ControllerEvent::SnapshotCancelled { gen_id });
-            } else {
-                queue.push(ControllerEvent::SnapshotFailed {
+    let (
+        mut local_session_id,
+        reused_in_place,
+        resume_external_id,
+        mut pending_initial,
+        initial_title,
+        need_replay_fallback,
+    ) = match req.mode {
+        SessionStartMode::Preconnect => (None, false, None, None, None, false),
+        SessionStartMode::ColdStartWithPrompt { prompt, title } => {
+            if is_stopped(&stop_flag, &cmd_rx) {
+                queue.push(ControllerEvent::SnapshotCancelled {
                     gen_id,
-                    error: "history.snapshot_not_ready".to_string(),
+                    keep_preconnected: false,
                 });
+                queue.close();
+                return;
             }
-            queue.close();
-            return;
-        }
-        Err(err) => {
-            if stop_flag.load(Ordering::Acquire) {
-                queue.push(ControllerEvent::SnapshotCancelled { gen_id });
-            } else {
-                queue.push(ControllerEvent::SnapshotFailed {
+            let local_id = match create_snapshot_hard_gate(&req.core, &req.vault_root, &stop_flag) {
+                Ok(id) => id,
+                Err(Ok(())) => {
+                    queue.push(ControllerEvent::SnapshotCancelled {
+                        gen_id,
+                        keep_preconnected: false,
+                    });
+                    queue.close();
+                    return;
+                }
+                Err(Err(error)) => {
+                    queue.push(ControllerEvent::SnapshotFailed {
+                        gen_id,
+                        error,
+                        keep_preconnected: false,
+                    });
+                    queue.close();
+                    return;
+                }
+            };
+            if is_stopped(&stop_flag, &cmd_rx) {
+                let _ = req
+                    .core
+                    .mark_agent_session(local_id, "cancelled".to_string(), None);
+                queue.push(ControllerEvent::SnapshotCancelled {
                     gen_id,
-                    error: err.to_string(),
+                    keep_preconnected: false,
                 });
+                queue.close();
+                return;
             }
-            queue.close();
-            return;
+            queue.push(ControllerEvent::SnapshotReady { gen_id });
+            (
+                Some(local_id),
+                false,
+                None,
+                Some(prompt),
+                Some(title),
+                false,
+            )
+        }
+        SessionStartMode::Resume {
+            external_session_id,
+            reuse_local_session_id,
+            snapshot_valid,
+            title,
+            need_replay_fallback,
+        } => {
+            if is_stopped(&stop_flag, &cmd_rx) {
+                queue.push(ControllerEvent::SnapshotCancelled {
+                    gen_id,
+                    keep_preconnected: false,
+                });
+                queue.close();
+                return;
+            }
+            let mut reused = false;
+            let local_id = if snapshot_valid
+                && let Some(ref reuse_id) = reuse_local_session_id
+                && let Ok(detail) = req.core.resume_local_agent_session(reuse_id.clone())
+            {
+                reused = true;
+                detail.base.id
+            } else {
+                match create_snapshot_hard_gate(&req.core, &req.vault_root, &stop_flag) {
+                    Ok(id) => id,
+                    Err(Ok(())) => {
+                        queue.push(ControllerEvent::SnapshotCancelled {
+                            gen_id,
+                            keep_preconnected: false,
+                        });
+                        queue.close();
+                        return;
+                    }
+                    Err(Err(error)) => {
+                        queue.push(ControllerEvent::SnapshotFailed {
+                            gen_id,
+                            error,
+                            keep_preconnected: false,
+                        });
+                        queue.close();
+                        return;
+                    }
+                }
+            };
+            if is_stopped(&stop_flag, &cmd_rx) {
+                if !reused {
+                    let _ = req
+                        .core
+                        .mark_agent_session(local_id, "cancelled".to_string(), None);
+                } else {
+                    let _ = req
+                        .core
+                        .mark_agent_session(local_id, "exited".to_string(), None);
+                }
+                queue.push(ControllerEvent::SnapshotCancelled {
+                    gen_id,
+                    keep_preconnected: false,
+                });
+                queue.close();
+                return;
+            }
+            queue.push(ControllerEvent::SnapshotReady { gen_id });
+            (
+                Some(local_id),
+                reused,
+                Some(external_session_id),
+                None,
+                title,
+                need_replay_fallback,
+            )
         }
     };
 
-    if is_stopped(&stop_flag, &cmd_rx) {
-        let _ = req
-            .core
-            .mark_agent_session(local_session_id, "cancelled".to_string(), None);
-        queue.push(ControllerEvent::SnapshotCancelled { gen_id });
-        queue.close();
-        return;
-    }
-
-    queue.push(ControllerEvent::SnapshotReady { gen_id });
-
-    // 阶段 2：构建 SessionConfig 并启动/恢复协议会话。
+    // 阶段 2：构建 SessionConfig（含登录 Shell 代理兜底）并启动/恢复协议会话。
     let effective_path = req.core.effective_agent_path(req.login_path.clone());
     let probed_exec = req
         .core
@@ -384,48 +579,80 @@ fn run_session_actor(
         crate::terminal::process::discover_hortus_cli_dir(),
         &effective_path,
     );
-    let config = match build_session_config(
+    let process_proxy_env = current_process_proxy_env();
+    let config = match build_session_config_with_proxy_fallback(
         &req.profile,
         probed_exec.as_deref(),
         &req.vault_root,
         &effective_path,
+        &req.login_proxy_env,
+        &process_proxy_env,
         &hortus_cli_command,
         req.permission_mode,
     ) {
         Ok(cfg) => cfg,
         Err(error) => {
-            let _ = req
-                .core
-                .mark_agent_session(local_session_id, "failed".to_string(), None);
-            queue.push(ControllerEvent::ConnectFailed { gen_id, error });
+            if let Some(ref local_id) = local_session_id {
+                let fail_state = if reused_in_place {
+                    "interrupted"
+                } else {
+                    "failed"
+                };
+                let _ = req
+                    .core
+                    .mark_agent_session(local_id.clone(), fail_state.to_string(), None);
+            }
+            queue.push(ControllerEvent::ConnectFailed {
+                gen_id,
+                error,
+                retryable: false,
+            });
             queue.close();
             return;
         }
     };
 
     if is_stopped(&stop_flag, &cmd_rx) {
-        let _ = req
-            .core
-            .mark_agent_session(local_session_id, "cancelled".to_string(), None);
-        queue.push(ControllerEvent::SnapshotCancelled { gen_id });
+        if let Some(ref local_id) = local_session_id {
+            let cancel_state = if reused_in_place {
+                "exited"
+            } else {
+                "cancelled"
+            };
+            let _ =
+                req.core
+                    .mark_agent_session(local_id.clone(), cancel_state.to_string(), None);
+        }
+        queue.push(ControllerEvent::SnapshotCancelled {
+            gen_id,
+            keep_preconnected: false,
+        });
         queue.close();
         return;
     }
 
     let runtime = req.runtime_factory.build();
-    let handle_res = match req.resume_external_id {
+    let handle_res = match resume_external_id {
         Some(external_id) => runtime.resume(config, EngineSessionId(external_id)),
         None => runtime.start(config),
     };
     let handle = match handle_res {
         Ok(handle) => handle,
         Err(err) => {
-            let _ = req
-                .core
-                .mark_agent_session(local_session_id, "failed".to_string(), None);
+            if let Some(ref local_id) = local_session_id {
+                let fail_state = if reused_in_place {
+                    "interrupted"
+                } else {
+                    "failed"
+                };
+                let _ = req
+                    .core
+                    .mark_agent_session(local_id.clone(), fail_state.to_string(), None);
+            }
             queue.push(ControllerEvent::ConnectFailed {
                 gen_id,
                 error: localize_runtime_error(&err),
+                retryable: true,
             });
             queue.close();
             return;
@@ -434,28 +661,60 @@ fn run_session_actor(
 
     if stop_flag.load(Ordering::Acquire) {
         let _ = handle.close();
-        let _ = req
-            .core
-            .mark_agent_session(local_session_id, "cancelled".to_string(), None);
+        if let Some(ref local_id) = local_session_id {
+            let cancel_state = if reused_in_place {
+                "exited"
+            } else {
+                "cancelled"
+            };
+            let _ =
+                req.core
+                    .mark_agent_session(local_id.clone(), cancel_state.to_string(), None);
+        }
         queue.close();
         return;
     }
 
-    // 绑定外部会话 ID 并推进本地历史记录至 running。
     let identity = handle.identity();
-    let _ = req.core.bind_agent_session_external(
-        local_session_id.clone(),
-        adapter_name(identity.adapter).to_string(),
-        identity.engine_session_id.0.clone(),
-    );
-    let _ = req
-        .core
-        .mark_agent_session(local_session_id.clone(), "running".to_string(), None);
+    let adapter_str = adapter_name(identity.adapter).to_string();
+    let external_id_str = identity.engine_session_id.0.clone();
+
+    if let Some(ref local_id) = local_session_id {
+        let _ = req.core.bind_agent_session_meta(
+            local_id.clone(),
+            adapter_str.clone(),
+            external_id_str.clone(),
+            Some(req.profile.id.clone()),
+            initial_title.clone(),
+        );
+        let _ = req
+            .core
+            .mark_agent_session(local_id.clone(), "running".to_string(), None);
+        queue.push(ControllerEvent::SnapshotBound {
+            gen_id,
+            local_session_id: local_id.clone(),
+            external_session_id: external_id_str.clone(),
+            adapter: adapter_str.clone(),
+        });
+    }
+
+    // 建链完成后立即推送初始 SessionControls（含当前模型与思考档位）。
+    queue.push(ControllerEvent::Agent {
+        gen_id,
+        event: AgentEvent::ControlsUpdated(handle.controls()),
+    });
+
+    if need_replay_fallback {
+        let entries = handle.replayed_entries();
+        if !entries.is_empty() {
+            queue.push(ControllerEvent::ReplayedHistory { gen_id, entries });
+        }
+    }
 
     // 阶段 3：单线程事件合流 + 命令异步派发主循环。
     let mut coalescer = DeltaCoalescer::default();
-    let mut pending_initial = req.initial_prompt;
     let mut should_close = false;
+    let mut auto_denied_approvals: HashSet<ApprovalId> = HashSet::new();
 
     let emit_agent = |queue: &NotifyQueue<ControllerEvent>, event: AgentEvent| {
         queue.push(ControllerEvent::Agent { gen_id, event });
@@ -473,6 +732,95 @@ fn run_session_actor(
                             gen_id,
                             error: localize_runtime_error(&err),
                         });
+                    }
+                }
+                Ok(ActorCmd::EnsureSnapshotAndSubmit { input, title }) => {
+                    if local_session_id.is_none() {
+                        match create_snapshot_hard_gate(
+                            &req.core,
+                            &req.vault_root,
+                            &snapshot_cancel_flag,
+                        ) {
+                            Ok(local_id) => {
+                                if stop_flag.load(Ordering::Acquire) {
+                                    let _ = req.core.mark_agent_session(
+                                        local_id,
+                                        "cancelled".to_string(),
+                                        None,
+                                    );
+                                    should_close = true;
+                                    break;
+                                }
+                                let _ = req.core.bind_agent_session_meta(
+                                    local_id.clone(),
+                                    adapter_str.clone(),
+                                    external_id_str.clone(),
+                                    Some(req.profile.id.clone()),
+                                    Some(title),
+                                );
+                                let _ = req.core.mark_agent_session(
+                                    local_id.clone(),
+                                    "running".to_string(),
+                                    None,
+                                );
+                                local_session_id = Some(local_id.clone());
+                                queue.push(ControllerEvent::SnapshotBound {
+                                    gen_id,
+                                    local_session_id: local_id,
+                                    external_session_id: external_id_str.clone(),
+                                    adapter: adapter_str.clone(),
+                                });
+                            }
+                            Err(Ok(())) => {
+                                if stop_flag.load(Ordering::Acquire) {
+                                    should_close = true;
+                                    break;
+                                }
+                                queue.push(ControllerEvent::SnapshotCancelled {
+                                    gen_id,
+                                    keep_preconnected: true,
+                                });
+                                continue;
+                            }
+                            Err(Err(error)) => {
+                                queue.push(ControllerEvent::SnapshotFailed {
+                                    gen_id,
+                                    error,
+                                    keep_preconnected: true,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    if let Err(err) = handle.submit(input) {
+                        queue.push(ControllerEvent::CommandError {
+                            gen_id,
+                            error: localize_runtime_error(&err),
+                        });
+                    }
+                }
+                Ok(ActorCmd::SetModel(model_id)) => match handle.set_model(model_id) {
+                    Ok(()) => {
+                        emit_agent(&queue, AgentEvent::ControlsUpdated(handle.controls()));
+                    }
+                    Err(err) => {
+                        queue.push(ControllerEvent::CommandError {
+                            gen_id,
+                            error: localize_runtime_error(&err),
+                        });
+                    }
+                },
+                Ok(ActorCmd::SetThoughtLevel(level_id)) => {
+                    match handle.set_thought_level(level_id) {
+                        Ok(()) => {
+                            emit_agent(&queue, AgentEvent::ControlsUpdated(handle.controls()));
+                        }
+                        Err(err) => {
+                            queue.push(ControllerEvent::CommandError {
+                                gen_id,
+                                error: localize_runtime_error(&err),
+                            });
+                        }
                     }
                 }
                 Ok(ActorCmd::Cancel(turn)) => {
@@ -508,9 +856,11 @@ fn run_session_actor(
                 }
             }
             let code = exit_outcome.and_then(|o| o.code);
-            let _ =
-                req.core
-                    .mark_agent_session(local_session_id.clone(), "exited".to_string(), code);
+            if let Some(ref local_id) = local_session_id {
+                let _ = req
+                    .core
+                    .mark_agent_session(local_id.clone(), "exited".to_string(), code);
+            }
             break;
         }
 
@@ -529,6 +879,13 @@ fn run_session_actor(
                     emit_agent(&queue, ev)
                 });
             }
+            Ok(AgentEvent::ApprovalRequested(req_approval)) if local_session_id.is_none() => {
+                // 纯预连接期间收到意外审批请求：后台线程直接自动拒绝，绝不推送 UI 审批卡片。
+                auto_denied_approvals.insert(req_approval.id);
+                let _ = handle.decide(req_approval.id, ApprovalDecision::Deny);
+            }
+            Ok(AgentEvent::ApprovalResolved { id, .. })
+                if auto_denied_approvals.remove(&id) => {}
             Ok(AgentEvent::Ready {
                 identity,
                 capabilities,
@@ -552,11 +909,13 @@ fn run_session_actor(
             }
             Ok(AgentEvent::Exited(outcome)) => {
                 coalescer.flush_all(&mut |ev| emit_agent(&queue, ev));
-                let _ = req.core.mark_agent_session(
-                    local_session_id.clone(),
-                    "exited".to_string(),
-                    outcome.code,
-                );
+                if let Some(ref local_id) = local_session_id {
+                    let _ = req.core.mark_agent_session(
+                        local_id.clone(),
+                        "exited".to_string(),
+                        outcome.code,
+                    );
+                }
                 emit_agent(&queue, AgentEvent::Exited(outcome));
                 break;
             }
@@ -569,11 +928,11 @@ fn run_session_actor(
             }
             Err(RecvTimeoutError::Disconnected) => {
                 coalescer.flush_all(&mut |ev| emit_agent(&queue, ev));
-                let _ = req.core.mark_agent_session(
-                    local_session_id.clone(),
-                    "exited".to_string(),
-                    None,
-                );
+                if let Some(ref local_id) = local_session_id {
+                    let _ = req
+                        .core
+                        .mark_agent_session(local_id.clone(), "exited".to_string(), None);
+                }
                 emit_agent(&queue, AgentEvent::Exited(ExitOutcome::default()));
                 break;
             }
@@ -586,6 +945,7 @@ fn run_session_actor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::protocol_bridge::build_session_config;
 
     #[test]
     fn delta_coalescer_batches_same_item_and_flushes_on_boundary_or_deadline() {

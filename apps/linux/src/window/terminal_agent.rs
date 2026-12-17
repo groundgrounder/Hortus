@@ -271,6 +271,9 @@ impl WindowInner {
             cfg.agent_profiles_full.clone(),
             cfg.agent_default_profile.clone(),
         );
+        if self.is_static_tool_visible(StaticToolKind::Agent) {
+            self.agent_panel.preconnect_if_needed();
+        }
     }
 
     pub fn build_settings_dialog(self: &Rc<Self>) -> Option<SettingsDialog> {

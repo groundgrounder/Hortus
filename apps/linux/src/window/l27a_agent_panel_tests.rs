@@ -486,6 +486,7 @@ fn open_window_with_vault(
         Some(services),
     );
     win.present();
+    win.inner.agent_panel.set_auto_preconnect_enabled(false);
     win.inner.open_vault_path(vault_dir.to_path_buf());
     assert!(
         pump_until(4000, || {

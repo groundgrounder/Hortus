@@ -120,6 +120,27 @@ pub fn run_command_with_timeout(
     }
 }
 
+pub const PROXY_ENV_KEYS: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+const LOGIN_ENV_BEGIN_SENTINEL: &str = "__HORTUS_ENV_BEGIN__";
+const LOGIN_ENV_END_SENTINEL: &str = "__HORTUS_ENV_END__";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoginShellEnvironment {
+    pub path: Option<String>,
+    pub proxy_env: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
 pub(crate) fn login_path_command_args(shell_name: &str) -> Option<&'static [&'static str]> {
     match shell_name {
         "fish" => Some(&["-lc", "string join : -- $PATH"]),
@@ -128,20 +149,83 @@ pub(crate) fn login_path_command_args(shell_name: &str) -> Option<&'static [&'st
     }
 }
 
-/// 探测登录 shell PATH（供桌面菜单启动等缺失终端 PATH 的场景使用；非关键路径，1.5s 超时保护）。
-pub fn resolve_login_path() -> Option<String> {
+pub(crate) fn login_env_command_args(shell_name: &str) -> Option<&'static [&'static str]> {
+    match shell_name {
+        "fish" => Some(&[
+            "-lc",
+            "printf '\\n__HORTUS_ENV_BEGIN__\\nPATH=%s\\n' (string join : -- $PATH); for k in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; if set -q $k; printf '%s=%s\\n' $k (string join ',' -- $$k); end; end; printf '__HORTUS_ENV_END__\\n'",
+        ]),
+        "sh" | "bash" | "zsh" => Some(&[
+            "-lc",
+            "printf '\\n__HORTUS_ENV_BEGIN__\\nPATH=%s\\nHTTP_PROXY=%s\\nHTTPS_PROXY=%s\\nALL_PROXY=%s\\nNO_PROXY=%s\\nhttp_proxy=%s\\nhttps_proxy=%s\\nall_proxy=%s\\nno_proxy=%s\\n__HORTUS_ENV_END__\\n' \"${PATH-}\" \"${HTTP_PROXY-}\" \"${HTTPS_PROXY-}\" \"${ALL_PROXY-}\" \"${NO_PROXY-}\" \"${http_proxy-}\" \"${https_proxy-}\" \"${all_proxy-}\" \"${no_proxy-}\"",
+        ]),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_login_shell_env_output(raw: &str) -> LoginShellEnvironment {
+    let mut env = LoginShellEnvironment::default();
+    let lines: Vec<&str> = raw.lines().collect();
+    let Some(begin_idx) = lines
+        .iter()
+        .rposition(|line| line.trim() == LOGIN_ENV_BEGIN_SENTINEL)
+    else {
+        return env;
+    };
+    let Some(end_rel) = lines[begin_idx + 1..]
+        .iter()
+        .position(|line| line.trim() == LOGIN_ENV_END_SENTINEL)
+    else {
+        return env;
+    };
+    for line in &lines[begin_idx + 1..begin_idx + 1 + end_rel] {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if val.is_empty() || val.contains(['\0', '\r', '\n']) {
+            continue;
+        }
+        if key == "PATH" {
+            env.path = Some(val.to_string());
+        } else if PROXY_ENV_KEYS.contains(&key) {
+            env.proxy_env.insert(key.to_string(), val.to_string());
+        }
+    }
+    env
+}
+
+/// 单次登录 Shell 探测同时提取 `PATH` 与代理环境变量（零额外子进程开销，1.5s 超时保护）。
+pub fn resolve_login_shell_env() -> LoginShellEnvironment {
     let shell = user_shell_program();
-    let name = Path::new(&shell)
+    resolve_login_shell_env_for(&shell)
+}
+
+pub(crate) fn resolve_login_shell_env_for(shell: &str) -> LoginShellEnvironment {
+    let name = Path::new(shell)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("sh");
-    let args = login_path_command_args(name)?;
-    let mut cmd = Command::new(&shell);
+    let Some(args) = login_env_command_args(name) else {
+        return LoginShellEnvironment::default();
+    };
+    let mut cmd = Command::new(shell);
     cmd.args(args);
-    let bytes = run_command_with_timeout(&mut cmd, std::time::Duration::from_millis(1500))?;
-    let path = String::from_utf8(bytes).ok()?;
-    let trimmed = path.trim().to_string();
-    (!trimmed.is_empty()).then_some(trimmed)
+    let Some(bytes) = run_command_with_timeout(&mut cmd, std::time::Duration::from_millis(1500))
+    else {
+        return LoginShellEnvironment::default();
+    };
+    let Ok(raw) = String::from_utf8(bytes) else {
+        return LoginShellEnvironment::default();
+    };
+    parse_login_shell_env_output(&raw)
+}
+
+/// 探测登录 shell PATH（供桌面菜单启动等缺失终端 PATH 的场景使用；非关键路径，1.5s 超时保护）。
+#[allow(dead_code)]
+pub fn resolve_login_path() -> Option<String> {
+    resolve_login_shell_env().path
 }
 
 fn has_utf8_locale(val: Option<&String>) -> bool {
@@ -593,5 +677,77 @@ mod tests {
         assert_eq!(parse_proc_stat_pgrp_and_tpgid("malformed"), None);
         assert!(!pid_has_foreground_task(0));
         assert!(!pid_has_foreground_task(-42));
+    }
+
+    #[test]
+    fn login_shell_env_parser_extracts_path_and_proxy_keys_ignoring_noise() {
+        let raw = concat!(
+            "Welcome banner with PATH=/bad\n",
+            "__HORTUS_ENV_BEGIN__\n",
+            "PATH=/usr/local/bin:/usr/bin\n",
+            "HTTP_PROXY=http://127.0.0.1:7890\n",
+            "HTTPS_PROXY=\n",
+            "ALL_PROXY=socks5://127.0.0.1:7891\n",
+            "NO_PROXY=localhost,127.0.0.1,.internal\n",
+            "http_proxy=http://127.0.0.1:7890\n",
+            "UNRELATED_SECRET=must-be-ignored\n",
+            "__HORTUS_ENV_END__\n",
+            "trailing noise\n",
+        );
+        let parsed = parse_login_shell_env_output(raw);
+        assert_eq!(parsed.path.as_deref(), Some("/usr/local/bin:/usr/bin"));
+        assert_eq!(
+            parsed.proxy_env.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert!(!parsed.proxy_env.contains_key("HTTPS_PROXY"));
+        assert_eq!(
+            parsed.proxy_env.get("ALL_PROXY").map(String::as_str),
+            Some("socks5://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parsed.proxy_env.get("NO_PROXY").map(String::as_str),
+            Some("localhost,127.0.0.1,.internal")
+        );
+        assert_eq!(
+            parsed.proxy_env.get("http_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert!(!parsed.proxy_env.contains_key("UNRELATED_SECRET"));
+        assert!(login_env_command_args("sh").is_some());
+        assert!(login_env_command_args("bash").is_some());
+        assert!(login_env_command_args("zsh").is_some());
+        assert!(login_env_command_args("fish").is_some());
+        assert!(login_env_command_args("nushell").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_env_single_probe_reads_injected_proxy_vars() {
+        if !Path::new("/bin/sh").exists() {
+            return;
+        }
+        let args = login_env_command_args("sh").expect("sh args");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(args);
+        cmd.env("HTTP_PROXY", "http://127.0.0.1:8118");
+        cmd.env("https_proxy", "http://127.0.0.1:8119");
+        cmd.env("NO_PROXY", "localhost,10.0.0.0/8");
+        let out =
+            run_command_with_timeout(&mut cmd, std::time::Duration::from_millis(1500)).expect("ok");
+        let parsed = parse_login_shell_env_output(&String::from_utf8(out).expect("utf8"));
+        assert!(parsed.path.is_some());
+        assert_eq!(
+            parsed.proxy_env.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:8118")
+        );
+        assert_eq!(
+            parsed.proxy_env.get("https_proxy").map(String::as_str),
+            Some("http://127.0.0.1:8119")
+        );
+        assert_eq!(
+            parsed.proxy_env.get("NO_PROXY").map(String::as_str),
+            Some("localhost,10.0.0.0/8")
+        );
     }
 }

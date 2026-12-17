@@ -17,7 +17,7 @@ use gtk4::glib;
 use hortus_ffi::DocumentSession;
 use libadwaita as adw;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -111,6 +111,7 @@ pub struct WindowState {
     pub window_reg_id: Option<u64>,
     pub window_id: String,
     pub login_path: Option<String>,
+    pub login_proxy_env: BTreeMap<String, String>,
     pub initial_tabs_override: Option<RestoredTabsOverride>,
     pub initial_tab_views: HashMap<String, String>,
     pub suppressing_session_save: bool,
@@ -253,6 +254,7 @@ impl WindowState {
             window_reg_id: None,
             window_id,
             login_path: None,
+            login_proxy_env: BTreeMap::new(),
             initial_tabs_override: None,
             initial_tab_views: HashMap::new(),
             suppressing_session_save: false,

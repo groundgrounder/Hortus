@@ -53,6 +53,9 @@ impl WindowInner {
                 win.mark_user_layout_changed();
                 let next = !win.left_split.shows_sidebar();
                 win.left_split.set_show_sidebar(next);
+                if next {
+                    win.flush_visible_static_tool(PanelRegion::Left);
+                }
             }
         });
         self.window.add_action(&toggle_left);
@@ -73,6 +76,9 @@ impl WindowInner {
                 win.mark_user_layout_changed();
                 let next = !win.right_split.shows_sidebar();
                 win.right_split.set_show_sidebar(next);
+                if next {
+                    win.flush_visible_static_tool(PanelRegion::Right);
+                }
             }
         });
         self.window.add_action(&toggle_right);
@@ -512,6 +518,7 @@ impl WindowInner {
             StaticToolKind::Backlinks if self.backlinks_panel.is_dirty() => {
                 self.refresh_backlinks(true);
             }
+            StaticToolKind::Agent => self.agent_panel.preconnect_if_needed(),
             _ => {}
         }
     }
@@ -552,8 +559,18 @@ impl WindowInner {
     pub fn set_region_revealed(self: &Rc<Self>, region: PanelRegion, revealed: bool) {
         self.mark_user_layout_changed();
         match region {
-            PanelRegion::Left => self.left_split.set_show_sidebar(revealed),
-            PanelRegion::Right => self.right_split.set_show_sidebar(revealed),
+            PanelRegion::Left => {
+                self.left_split.set_show_sidebar(revealed);
+                if revealed {
+                    self.flush_visible_static_tool(PanelRegion::Left);
+                }
+            }
+            PanelRegion::Right => {
+                self.right_split.set_show_sidebar(revealed);
+                if revealed {
+                    self.flush_visible_static_tool(PanelRegion::Right);
+                }
+            }
             PanelRegion::Bottom => self.set_bottom_panel_revealed(revealed),
         }
     }

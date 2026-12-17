@@ -6,7 +6,7 @@
 
 use crate::platform::fonts::ensure_katex_fonts_registered_async;
 use crate::services::AppServices;
-use crate::terminal::process::resolve_login_path;
+use crate::terminal::process::{LoginShellEnvironment, resolve_login_shell_env};
 use crate::window::session::WindowInnerBridge;
 use crate::window::shell::WindowInner;
 use crate::window::tab_overview::BatchCloseScope;
@@ -217,18 +217,22 @@ impl WindowInner {
         glib::MainContext::default().spawn_local(async move {
             let init_res = if let Some(svcs) = preloaded {
                 if is_standalone {
-                    Ok((svcs, None, None))
+                    Ok((svcs, None, LoginShellEnvironment::default()))
                 } else {
-                    gio::spawn_blocking(resolve_login_path)
+                    gio::spawn_blocking(resolve_login_shell_env)
                         .await
-                        .map(|lp| (svcs, None, lp))
+                        .map(|env| (svcs, None, env))
                         .map_err(|_| crate::i18n::tr(crate::i18n::Key::ErrThread).to_string())
                 }
             } else {
                 gio::spawn_blocking(move || {
                     let (svcs, warn) = AppServices::init_blocking()?;
-                    let lp = (!is_standalone).then(resolve_login_path).flatten();
-                    Ok::<_, String>((svcs, warn, lp))
+                    let env = if is_standalone {
+                        LoginShellEnvironment::default()
+                    } else {
+                        resolve_login_shell_env()
+                    };
+                    Ok::<_, String>((svcs, warn, env))
                 })
                 .await
                 .unwrap_or_else(|_| Err(crate::i18n::tr(crate::i18n::Key::ErrThread).into()))
@@ -239,7 +243,7 @@ impl WindowInner {
                 return;
             }
             match init_res {
-                Ok((services, font_warning, login_path)) => {
+                Ok((services, font_warning, login_env)) => {
                     services.ensure_dark_listener();
                     services.config.ensure_monitor_and_css();
                     let reg_id = {
@@ -261,7 +265,8 @@ impl WindowInner {
                         st.math_service = Arc::clone(&services.math_service);
                         st.services = Some(Arc::clone(&services));
                         st.window_reg_id = Some(reg_id);
-                        st.login_path = login_path;
+                        st.login_path = login_env.path;
+                        st.login_proxy_env = login_env.proxy_env;
                     }
                     if is_standalone {
                         if let Some(warn) = font_warning {
@@ -285,13 +290,26 @@ impl WindowInner {
                         resolved_code.code_family,
                         Some(win.window.upcast_ref()),
                     );
+                    let (vault_root, vault_handle, login_path, login_proxy_env) = {
+                        let st = win.state.borrow();
+                        (
+                            st.vault_root(),
+                            st.vault_handle(),
+                            st.login_path.clone(),
+                            st.login_proxy_env.clone(),
+                        )
+                    };
                     win.agent_panel.set_vault_context(
                         Arc::clone(&services.core),
-                        win.state.borrow().vault_root(),
-                        win.state.borrow().vault_handle(),
-                        win.state.borrow().login_path.clone(),
+                        vault_root,
+                        vault_handle,
+                        login_path,
+                        login_proxy_env,
                     );
                     win.load_saved_layout();
+                    if win.is_static_tool_visible(crate::core::StaticToolKind::Agent) {
+                        win.agent_panel.preconnect_if_needed();
+                    }
                     if let Some(warn) = font_warning {
                         win.show_toast(&crate::i18n::fmt1(
                             crate::i18n::Key::ToastKatexNotice,
@@ -569,12 +587,20 @@ impl WindowInner {
                         Some(ctx.root.clone()),
                         temp_dir,
                     );
+                    let (login_path, login_proxy_env) = {
+                        let st = win.state.borrow();
+                        (st.login_path.clone(), st.login_proxy_env.clone())
+                    };
                     win.agent_panel.set_vault_context(
                         Arc::clone(&services.core),
                         Some(ctx.root.clone()),
                         Some(Arc::clone(&ctx.handle)),
-                        win.state.borrow().login_path.clone(),
+                        login_path,
+                        login_proxy_env,
                     );
+                    if win.is_static_tool_visible(crate::core::StaticToolKind::Agent) {
+                        win.agent_panel.preconnect_if_needed();
+                    }
 
                     let weak_ui = Rc::downgrade(&win);
                     glib::MainContext::default().spawn_local(async move {

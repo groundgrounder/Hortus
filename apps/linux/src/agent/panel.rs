@@ -24,7 +24,7 @@ use crate::agent::protocol_bridge::{
     parse_profile_adapter,
 };
 use crate::agent::session_controller::{
-    ActiveSessionClient, ControllerEvent, PanelSessionPhase, SessionStartRequest,
+    ActiveSessionClient, ControllerEvent, PanelSessionPhase, SessionStartMode, SessionStartRequest,
     spawn_session_actor,
 };
 use crate::i18n::{Key, fmt1, localize_core_error, tr};
@@ -37,7 +37,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{
     AgentEvent, ApprovalDecision, ApprovalDisposition, ApprovalId, ItemId, ModelId, PermissionMode,
-    TurnId, TurnStatus, TurnUsage,
+    SessionControls, TurnId, TurnStatus, TurnUsage,
 };
 use hortus_config::AgentProfile;
 use hortus_ffi::{DiagramEngine, VaultHandle, WorkspaceCore};
@@ -45,7 +45,7 @@ use hortus_history::SessionRecord;
 use libadwaita as adw;
 use libadwaita::prelude::AdwApplicationWindowExt;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -70,6 +70,13 @@ pub struct AgentPanelCallbacks {
     pub on_insert_reply: Rc<dyn Fn(String)>,
 }
 
+#[derive(Clone)]
+struct PendingTurnDraft {
+    raw_text: String,
+    chips: Vec<ContextChip>,
+    optimistic_user_card: Option<UserMessageCard>,
+}
+
 struct AgentPanelState {
     core: Option<Arc<WorkspaceCore>>,
     vault_root: Option<String>,
@@ -83,7 +90,13 @@ struct AgentPanelState {
     resize_relayout_source: Option<glib::SourceId>,
     last_panel_width: i32,
     login_path: Option<String>,
+    login_proxy_env: BTreeMap<String, String>,
     runtime_factory: Arc<dyn RuntimeFactory>,
+    #[cfg(test)]
+    is_process_runtime_factory: bool,
+    auto_preconnect_enabled: bool,
+    #[cfg(test)]
+    allow_process_preconnect_in_test: bool,
     structured_profiles: Vec<AgentProfile>,
     selected_profile_id: Option<String>,
     suppress_profile_combo: bool,
@@ -92,8 +105,11 @@ struct AgentPanelState {
     session_gen: u64,
     session_permission_mode: PermissionMode,
     active_client: Option<ActiveSessionClient>,
+    active_local_session_id: Option<String>,
+    preconnected_handle_live: bool,
     active_turn: Option<TurnId>,
     session_model: Option<ModelId>,
+    session_controls: SessionControls,
     turn_usage: Option<TurnUsage>,
     last_changes_notify: Option<Instant>,
     has_messages: bool,
@@ -114,6 +130,7 @@ struct AgentPanelState {
     approval_cards: HashMap<ApprovalId, ApprovalCard>,
     approval_order: Vec<ApprovalId>,
     context_chips: Vec<ContextChip>,
+    pending_first_turn_draft: Option<PendingTurnDraft>,
     last_error: Option<String>,
     #[cfg(test)]
     hortus_cli_command_override: Option<String>,
@@ -134,7 +151,13 @@ impl Default for AgentPanelState {
             resize_relayout_source: None,
             last_panel_width: 0,
             login_path: None,
+            login_proxy_env: BTreeMap::new(),
             runtime_factory: Arc::new(ProcessRuntimeFactory),
+            #[cfg(test)]
+            is_process_runtime_factory: true,
+            auto_preconnect_enabled: true,
+            #[cfg(test)]
+            allow_process_preconnect_in_test: false,
             structured_profiles: Vec::new(),
             selected_profile_id: None,
             suppress_profile_combo: false,
@@ -143,8 +166,11 @@ impl Default for AgentPanelState {
             session_gen: 0,
             session_permission_mode: PermissionMode::Interactive,
             active_client: None,
+            active_local_session_id: None,
+            preconnected_handle_live: false,
             active_turn: None,
             session_model: None,
+            session_controls: SessionControls::default(),
             turn_usage: None,
             last_changes_notify: None,
             has_messages: false,
@@ -165,6 +191,7 @@ impl Default for AgentPanelState {
             approval_cards: HashMap::new(),
             approval_order: Vec::new(),
             context_chips: Vec::new(),
+            pending_first_turn_draft: None,
             last_error: None,
             #[cfg(test)]
             hortus_cli_command_override: None,
@@ -624,13 +651,34 @@ impl AgentPanel {
                 let Some(inner) = weak_prof.upgrade() else {
                     return;
                 };
-                let mut st = inner.state.borrow_mut();
-                if st.suppress_profile_combo {
-                    return;
-                }
-                let idx = dd.selected() as usize;
-                if let Some(prof) = st.structured_profiles.get(idx) {
-                    st.selected_profile_id = Some(prof.id.clone());
+                let changed_and_idle = {
+                    let mut st = inner.state.borrow_mut();
+                    if st.suppress_profile_combo {
+                        return;
+                    }
+                    let idx = dd.selected() as usize;
+                    let Some(prof) = st.structured_profiles.get(idx) else {
+                        return;
+                    };
+                    let next_id = prof.id.clone();
+                    let changed = st.selected_profile_id.as_deref() != Some(next_id.as_str());
+                    st.selected_profile_id = Some(next_id);
+                    changed && !st.phase.has_active_turn()
+                };
+                if changed_and_idle {
+                    let this = AgentPanel { inner };
+                    this.close_active_session_internal();
+                    this.clear_error_banner();
+                    {
+                        let mut st = this.inner.state.borrow_mut();
+                        st.phase = PanelSessionPhase::Idle;
+                        st.session_model = None;
+                        st.session_controls = SessionControls::default();
+                        st.turn_usage = None;
+                        st.pending_first_turn_draft = None;
+                    }
+                    this.sync_phase_ui();
+                    this.preconnect_if_needed();
                 }
             });
 
@@ -880,7 +928,14 @@ impl AgentPanel {
 
     #[cfg(test)]
     pub fn set_runtime_factory(&self, factory: Arc<dyn RuntimeFactory>) {
-        self.inner.state.borrow_mut().runtime_factory = factory;
+        let mut st = self.inner.state.borrow_mut();
+        st.runtime_factory = factory;
+        st.is_process_runtime_factory = false;
+    }
+
+    #[cfg(test)]
+    pub fn set_auto_preconnect_enabled(&self, enabled: bool) {
+        self.inner.state.borrow_mut().auto_preconnect_enabled = enabled;
     }
 
     pub fn set_render_services(
@@ -909,6 +964,7 @@ impl AgentPanel {
         vault_root: Option<String>,
         handle: Option<Arc<VaultHandle>>,
         login_path: Option<String>,
+        login_proxy_env: BTreeMap<String, String>,
     ) {
         {
             let mut st = self.inner.state.borrow_mut();
@@ -916,6 +972,7 @@ impl AgentPanel {
             st.vault_root = vault_root.clone();
             st.handle = handle;
             st.login_path = login_path;
+            st.login_proxy_env = login_proxy_env;
         }
         self.inner.history_popover.set_context(core, vault_root);
         self.sync_stack_page();
@@ -987,8 +1044,13 @@ impl AgentPanel {
     pub fn set_profiles(&self, profiles: Vec<AgentProfile>, default_profile: Option<String>) {
         let filtered: Vec<AgentProfile> =
             profiles.into_iter().filter(is_structured_profile).collect();
-        let selected_idx = {
+        let (selected_idx, should_reset_idle_session) = {
             let mut st = self.inner.state.borrow_mut();
+            let prev_selected = st
+                .selected_profile_id
+                .as_deref()
+                .and_then(|id| st.structured_profiles.iter().find(|p| p.id == id))
+                .cloned();
             st.structured_profiles = filtered;
             let keep = st
                 .selected_profile_id
@@ -1001,11 +1063,15 @@ impl AgentPanel {
                         .and_then(|def| st.structured_profiles.iter().position(|p| p.id == def))
                 })
                 .or_else(|| (!st.structured_profiles.is_empty()).then_some(0));
-            st.selected_profile_id = idx
-                .and_then(|i| st.structured_profiles.get(i))
-                .map(|p| p.id.clone());
+            let next_selected = idx.and_then(|i| st.structured_profiles.get(i)).cloned();
+            st.selected_profile_id = next_selected.as_ref().map(|p| p.id.clone());
             st.suppress_profile_combo = true;
-            idx
+            let profile_changed = prev_selected != next_selected;
+            let reset = profile_changed
+                && !st.phase.has_active_turn()
+                && ((st.active_local_session_id.is_none() && !st.has_messages)
+                    || st.phase == PanelSessionPhase::Failed);
+            (idx, reset)
         };
 
         let labels: Vec<String> = {
@@ -1030,6 +1096,49 @@ impl AgentPanel {
         self.inner.profile_combo.set_sensitive(!labels.is_empty());
         self.inner.state.borrow_mut().suppress_profile_combo = false;
         self.sync_stack_page();
+        if should_reset_idle_session {
+            self.close_active_session_internal();
+            self.clear_error_banner();
+            {
+                let mut st = self.inner.state.borrow_mut();
+                st.phase = PanelSessionPhase::Idle;
+                st.session_model = None;
+                st.session_controls = SessionControls::default();
+            }
+            self.sync_phase_ui();
+        }
+    }
+
+    /// 面板可见时按需后台预连接当前选中配置档（0 快照、失败后不自动死循环重试）。
+    pub fn preconnect_if_needed(&self) {
+        if self.inner.stack.visible_child_name().as_deref() != Some("chat") {
+            return;
+        }
+        let profile = {
+            let st = self.inner.state.borrow();
+            if !st.auto_preconnect_enabled {
+                return;
+            }
+            #[cfg(test)]
+            if st.is_process_runtime_factory && !st.allow_process_preconnect_in_test {
+                return;
+            }
+            if st.core.is_none() || st.vault_root.is_none() {
+                return;
+            }
+            if st.active_client.is_some() || st.phase != PanelSessionPhase::Idle {
+                return;
+            }
+            st.selected_profile_id
+                .as_deref()
+                .and_then(|id| st.structured_profiles.iter().find(|p| p.id == id))
+                .or_else(|| st.structured_profiles.first())
+                .cloned()
+        };
+        let Some(profile) = profile else {
+            return;
+        };
+        self.start_session_actor(profile, SessionStartMode::Preconnect);
     }
 
     pub fn focus_input(&self) {
@@ -1049,8 +1158,12 @@ impl AgentPanel {
                 src.remove();
             }
             st.phase = PanelSessionPhase::Idle;
+            st.active_local_session_id = None;
+            st.preconnected_handle_live = false;
             st.session_model = None;
+            st.session_controls = SessionControls::default();
             st.turn_usage = None;
+            st.pending_first_turn_draft = None;
             st.last_error = None;
         }
         self.clear_conversation_cards();
@@ -1093,6 +1206,10 @@ impl AgentPanel {
         st.diagram_engine = None;
         st.math_service = None;
         st.parent_window = None;
+        st.active_local_session_id = None;
+        st.preconnected_handle_live = false;
+        st.session_controls = SessionControls::default();
+        st.pending_first_turn_draft = None;
         st.phase = PanelSessionPhase::Idle;
     }
 
@@ -1104,11 +1221,18 @@ impl AgentPanel {
         {
             let mut st = self.inner.state.borrow_mut();
             st.phase = PanelSessionPhase::Idle;
+            st.active_local_session_id = None;
+            st.preconnected_handle_live = false;
             st.session_model = None;
+            st.session_controls = SessionControls::default();
             st.turn_usage = None;
+            st.pending_first_turn_draft = None;
             st.last_error = None;
         }
         self.sync_phase_ui();
+        if self.inner.stack.visible_child_name().as_deref() == Some("chat") {
+            self.preconnect_if_needed();
+        }
     }
 
     pub fn phase(&self) -> PanelSessionPhase {
@@ -1294,12 +1418,15 @@ impl AgentPanel {
         if text.trim().is_empty() {
             return false;
         }
-        let (phase, has_vault, existing_ready, chips) = {
+        let selected_perm = self.selected_permission_mode();
+        let (phase, has_vault, has_live_client, has_local_snapshot, perm_matches, chips) = {
             let st = self.inner.state.borrow();
             (
                 st.phase,
                 st.core.is_some() && st.vault_root.is_some(),
-                st.phase == PanelSessionPhase::Ready && st.active_client.is_some(),
+                st.active_client.is_some(),
+                st.active_local_session_id.is_some(),
+                st.session_permission_mode == selected_perm,
                 st.context_chips.clone(),
             )
         };
@@ -1314,9 +1441,10 @@ impl AgentPanel {
         self.clear_error_banner();
         let wire_prompt = compose_prompt_with_context(&chips, &text);
         let context_badges: Vec<String> = chips.iter().map(chip_compact_label).collect();
+        let initial_title = derive_session_title(&text);
 
-        if existing_ready {
-            self.append_user_card(&text, &context_badges);
+        if phase == PanelSessionPhase::Ready && has_live_client && has_local_snapshot {
+            let _ = self.append_user_card(&text, &context_badges);
             let sent = {
                 let mut st = self.inner.state.borrow_mut();
                 let ok = st
@@ -1337,14 +1465,54 @@ impl AgentPanel {
             return true;
         }
 
+        if phase == PanelSessionPhase::Ready && has_live_client && !has_local_snapshot && perm_matches
+        {
+            // 存活的预连接会话尚未建立本地快照：必须先过全库快照硬闸门，达 Ready 后再 submit。
+            let user_card = self.append_user_card(&text, &context_badges);
+            let sent = {
+                let mut st = self.inner.state.borrow_mut();
+                st.pending_first_turn_draft = Some(PendingTurnDraft {
+                    raw_text: text,
+                    chips,
+                    optimistic_user_card: Some(user_card),
+                });
+                let ok = st.active_client.as_ref().is_some_and(|client| {
+                    client.ensure_snapshot_and_submit(wire_prompt, initial_title)
+                });
+                if ok {
+                    st.phase = PanelSessionPhase::Snapshotting;
+                }
+                ok
+            };
+            self.sync_phase_ui();
+            if !sent {
+                self.restore_pending_first_turn_draft();
+                self.show_error_banner(tr(Key::AgentErrTransportClosed));
+                return false;
+            }
+            self.clear_context_chips();
+            return true;
+        }
+
         let Some(profile) = self.selected_profile() else {
             self.show_error_banner(tr(Key::AgentErrNoProfileSelected));
             return false;
         };
 
-        self.append_user_card(&text, &context_badges);
+        let user_card = self.append_user_card(&text, &context_badges);
+        self.inner.state.borrow_mut().pending_first_turn_draft = Some(PendingTurnDraft {
+            raw_text: text,
+            chips,
+            optimistic_user_card: Some(user_card),
+        });
         self.clear_context_chips();
-        self.start_session_actor(profile, None, Some(wire_prompt));
+        self.start_session_actor(
+            profile,
+            SessionStartMode::ColdStartWithPrompt {
+                prompt: wire_prompt,
+                title: initial_title,
+            },
+        );
         true
     }
 
@@ -1407,17 +1575,35 @@ impl AgentPanel {
             Key::AgentHistoryResumingToast,
             short_session_id(&ext_id),
         ));
-        self.start_session_actor(profile, Some(ext_id), None);
+        self.start_session_actor(
+            profile,
+            SessionStartMode::Resume {
+                external_session_id: ext_id,
+                reuse_local_session_id: None,
+                snapshot_valid: false,
+                title: record.title,
+                need_replay_fallback: false,
+            },
+        );
     }
 
     pub fn stop_or_cancel(&self) {
-        let (phase, active_turn) = {
+        let (phase, active_turn, preconnected_live) = {
             let st = self.inner.state.borrow();
-            (st.phase, st.active_turn)
+            (st.phase, st.active_turn, st.preconnected_handle_live)
         };
         match phase {
+            PanelSessionPhase::Snapshotting if preconnected_live => {
+                if let Some(client) = self.inner.state.borrow().active_client.as_ref() {
+                    client.cancel_pending_snapshot();
+                }
+                self.restore_pending_first_turn_draft();
+                self.inner.state.borrow_mut().phase = PanelSessionPhase::Ready;
+                self.sync_phase_ui();
+            }
             PanelSessionPhase::Snapshotting | PanelSessionPhase::Connecting => {
                 self.close_active_session_internal();
+                self.restore_pending_first_turn_draft();
                 self.inner.state.borrow_mut().phase = PanelSessionPhase::Idle;
                 self.sync_phase_ui();
             }
@@ -1444,24 +1630,36 @@ impl AgentPanel {
         }
     }
 
-    fn start_session_actor(
-        &self,
-        profile: AgentProfile,
-        resume_external_id: Option<String>,
-        initial_prompt: Option<String>,
-    ) {
+    fn start_session_actor(&self, profile: AgentProfile, mode: SessionStartMode) {
         self.close_active_session_internal();
         let permission_mode = self.selected_permission_mode();
-        let (gen_id, core, vault_root, login_path, runtime_factory, hortus_cli_command) = {
+        let initial_phase = match mode {
+            SessionStartMode::Preconnect => PanelSessionPhase::Preconnecting,
+            SessionStartMode::ColdStartWithPrompt { .. } | SessionStartMode::Resume { .. } => {
+                PanelSessionPhase::Snapshotting
+            }
+        };
+        let (
+            gen_id,
+            core,
+            vault_root,
+            login_path,
+            login_proxy_env,
+            runtime_factory,
+            hortus_cli_command,
+        ) = {
             let mut st = self.inner.state.borrow_mut();
             let (Some(core), Some(vault_root)) = (st.core.clone(), st.vault_root.clone()) else {
                 return;
             };
             st.session_gen = st.session_gen.wrapping_add(1);
-            st.phase = PanelSessionPhase::Snapshotting;
+            st.phase = initial_phase;
             st.session_permission_mode = permission_mode;
+            st.active_local_session_id = None;
+            st.preconnected_handle_live = false;
             st.active_turn = None;
             st.session_model = None;
+            st.session_controls = SessionControls::default();
             st.turn_usage = None;
             st.last_changes_notify = None;
             #[cfg(test)]
@@ -1473,6 +1671,7 @@ impl AgentPanel {
                 core,
                 vault_root,
                 st.login_path.clone(),
+                st.login_proxy_env.clone(),
                 Arc::clone(&st.runtime_factory),
                 cli_override,
             )
@@ -1485,10 +1684,10 @@ impl AgentPanel {
             runtime_factory,
             vault_root,
             login_path,
+            login_proxy_env,
             profile,
             permission_mode,
-            resume_external_id,
-            initial_prompt,
+            mode,
             hortus_cli_command,
         });
         self.inner.state.borrow_mut().active_client = Some(client);
@@ -1507,9 +1706,11 @@ impl AgentPanel {
     fn handle_controller_event(&self, event: ControllerEvent) {
         let ev_gen = match &event {
             ControllerEvent::SnapshotReady { gen_id, .. }
+            | ControllerEvent::SnapshotBound { gen_id, .. }
             | ControllerEvent::SnapshotFailed { gen_id, .. }
-            | ControllerEvent::SnapshotCancelled { gen_id }
+            | ControllerEvent::SnapshotCancelled { gen_id, .. }
             | ControllerEvent::ConnectFailed { gen_id, .. }
+            | ControllerEvent::ReplayedHistory { gen_id, .. }
             | ControllerEvent::Agent { gen_id, .. }
             | ControllerEvent::CommandError { gen_id, .. } => *gen_id,
         };
@@ -1522,36 +1723,69 @@ impl AgentPanel {
                 self.inner.state.borrow_mut().phase = PanelSessionPhase::Connecting;
                 self.sync_phase_ui();
             }
-            ControllerEvent::SnapshotFailed { error, .. } => {
+            ControllerEvent::SnapshotBound {
+                local_session_id, ..
+            } => {
                 {
                     let mut st = self.inner.state.borrow_mut();
-                    st.active_client = None;
-                    st.active_turn = None;
-                    st.phase = PanelSessionPhase::Failed;
+                    st.active_local_session_id = Some(local_session_id);
+                    st.preconnected_handle_live = false;
+                    st.pending_first_turn_draft = None;
+                }
+                self.emit_changes_dirty();
+            }
+            ControllerEvent::SnapshotFailed {
+                error,
+                keep_preconnected,
+                ..
+            } => {
+                self.restore_pending_first_turn_draft();
+                {
+                    let mut st = self.inner.state.borrow_mut();
+                    if keep_preconnected {
+                        st.phase = PanelSessionPhase::Ready;
+                    } else {
+                        st.active_client = None;
+                        st.active_turn = None;
+                        st.preconnected_handle_live = false;
+                        st.phase = PanelSessionPhase::Failed;
+                    }
                 }
                 let localized = localize_core_error(&error);
                 self.show_error_banner(&fmt1(Key::AgentErrSnapshotFailed, localized));
                 self.sync_phase_ui();
             }
-            ControllerEvent::SnapshotCancelled { .. } => {
+            ControllerEvent::SnapshotCancelled {
+                keep_preconnected, ..
+            } => {
+                self.restore_pending_first_turn_draft();
                 {
                     let mut st = self.inner.state.borrow_mut();
-                    st.active_client = None;
-                    st.active_turn = None;
-                    st.phase = PanelSessionPhase::Idle;
+                    if keep_preconnected {
+                        st.phase = PanelSessionPhase::Ready;
+                    } else {
+                        st.active_client = None;
+                        st.active_turn = None;
+                        st.preconnected_handle_live = false;
+                        st.phase = PanelSessionPhase::Idle;
+                    }
                 }
                 self.sync_phase_ui();
             }
             ControllerEvent::ConnectFailed { error, .. } => {
+                self.restore_pending_first_turn_draft();
                 {
                     let mut st = self.inner.state.borrow_mut();
                     st.active_client = None;
                     st.active_turn = None;
+                    st.active_local_session_id = None;
+                    st.preconnected_handle_live = false;
                     st.phase = PanelSessionPhase::Failed;
                 }
                 self.show_error_banner(&error);
                 self.sync_phase_ui();
             }
+            ControllerEvent::ReplayedHistory { .. } => {}
             ControllerEvent::CommandError { error, .. } => {
                 {
                     let mut st = self.inner.state.borrow_mut();
@@ -1573,13 +1807,20 @@ impl AgentPanel {
                     .model
                     .turn_confirmed
                     .or(identity.model.session_confirmed);
-                {
+                let has_local_snapshot = {
                     let mut st = self.inner.state.borrow_mut();
-                    st.session_model = confirmed_model;
+                    if confirmed_model.is_some() {
+                        st.session_model = confirmed_model;
+                    }
+                    let bound = st.active_local_session_id.is_some();
+                    st.preconnected_handle_live = !bound;
                     st.phase = PanelSessionPhase::Ready;
-                }
+                    bound
+                };
                 self.sync_phase_ui();
-                self.emit_changes_dirty();
+                if has_local_snapshot {
+                    self.emit_changes_dirty();
+                }
             }
             AgentEvent::TurnStarted { turn } => {
                 self.seal_open_text_segment();
@@ -1849,18 +2090,35 @@ impl AgentPanel {
                 self.scroll_to_bottom_if_sticky();
                 self.emit_turn_settled();
             }
-            AgentEvent::ControlsUpdated(_) => {}
+            AgentEvent::ControlsUpdated(controls) => {
+                {
+                    let mut st = self.inner.state.borrow_mut();
+                    if let Some(ref model_id) = controls.current_model_id
+                        && !model_id.trim().is_empty()
+                    {
+                        st.session_model = Some(ModelId(model_id.clone()));
+                    }
+                    st.session_controls = controls;
+                }
+                self.sync_phase_ui();
+            }
             AgentEvent::Error(err) => {
                 self.show_error_banner(&localize_runtime_error(&err));
             }
             AgentEvent::Exited(_) => {
                 self.seal_open_thought_segment();
                 self.finalize_active_trace_group();
-                let (unresolved, unrendered_keys): (Vec<ApprovalCard>, Vec<SegmentKey>) = {
+                let (unresolved, unrendered_keys, had_local_snapshot): (
+                    Vec<ApprovalCard>,
+                    Vec<SegmentKey>,
+                    bool,
+                ) = {
                     let mut st = self.inner.state.borrow_mut();
                     st.active_text_seg = None;
                     st.active_client = None;
                     st.active_turn = None;
+                    st.preconnected_handle_live = false;
+                    let bound = st.active_local_session_id.is_some();
                     st.phase = PanelSessionPhase::Exited;
                     let pending_approvals = st
                         .approval_cards
@@ -1880,7 +2138,7 @@ impl AgentPanel {
                             })
                         })
                         .collect();
-                    (pending_approvals, pending_render)
+                    (pending_approvals, pending_render, bound)
                 };
                 for card in unresolved {
                     card.mark_resolved(ApprovalDisposition::Cancelled);
@@ -1889,7 +2147,9 @@ impl AgentPanel {
                     self.schedule_rich_render_for_key(key);
                 }
                 self.sync_phase_ui();
-                self.emit_turn_settled();
+                if had_local_snapshot {
+                    self.emit_turn_settled();
+                }
             }
         }
     }
@@ -2082,10 +2342,58 @@ impl AgentPanel {
             let mut st = self.inner.state.borrow_mut();
             st.session_gen = st.session_gen.wrapping_add(1);
             st.active_turn = None;
+            st.active_local_session_id = None;
+            st.preconnected_handle_live = false;
             st.active_client.take()
         };
         if let Some(client) = old {
             client.request_close();
+        }
+    }
+
+    fn restore_pending_first_turn_draft(&self) {
+        let draft = self.inner.state.borrow_mut().pending_first_turn_draft.take();
+        let Some(draft) = draft else {
+            return;
+        };
+        if let Some(card) = draft.optimistic_user_card {
+            let mut st = self.inner.state.borrow_mut();
+            if st
+                .user_cards
+                .last()
+                .is_some_and(|last| last.root() == card.root())
+            {
+                st.user_cards.pop();
+            }
+            let remaining_any = !st.user_cards.is_empty()
+                || !st.assistant_order.is_empty()
+                || !st.trace_groups.is_empty()
+                || !st.approval_order.is_empty();
+            if !remaining_any {
+                st.has_messages = false;
+            }
+            drop(st);
+            if card.root().parent().as_ref()
+                == Some(self.inner.messages_box.upcast_ref::<gtk4::Widget>())
+            {
+                self.inner.messages_box.remove(card.root());
+            }
+            if !remaining_any {
+                self.inner.welcome_box.set_visible(true);
+            }
+        }
+        let buf = self.inner.input_view.buffer();
+        let (s, e) = buf.bounds();
+        if buf.text(&s, &e, true).trim().is_empty() && !draft.raw_text.trim().is_empty() {
+            buf.set_text(&draft.raw_text);
+        }
+        if !draft.chips.is_empty() {
+            let mut st = self.inner.state.borrow_mut();
+            if st.context_chips.is_empty() {
+                st.context_chips = draft.chips;
+                drop(st);
+                self.rebuild_context_chips_ui();
+            }
         }
     }
 
@@ -2097,7 +2405,7 @@ impl AgentPanel {
         }
     }
 
-    fn append_user_card(&self, text: &str, context_badges: &[String]) {
+    fn append_user_card(&self, text: &str, context_badges: &[String]) -> UserMessageCard {
         self.ensure_messages_started();
         self.seal_open_text_segment();
         self.seal_open_thought_segment();
@@ -2107,6 +2415,7 @@ impl AgentPanel {
         self.inner.messages_box.append(card.root());
         self.inner.auto_scroll.set(true);
         self.scroll_to_bottom_if_sticky();
+        card
     }
 
     fn clear_conversation_cards(&self) {
@@ -2178,6 +2487,12 @@ impl AgentPanel {
                 "hortus-agent-dot-idle",
                 false,
                 false,
+            ),
+            PanelSessionPhase::Preconnecting => (
+                Key::AgentPanelStatusConnecting,
+                "hortus-agent-dot-running",
+                true,
+                true,
             ),
             PanelSessionPhase::Snapshotting => (
                 Key::AgentPanelStatusSnapshotting,
@@ -2631,6 +2946,15 @@ impl AgentPanel {
         self.inner.ime_preediting.set(active);
         self.sync_composer_input_state();
     }
+}
+
+pub fn derive_session_title(raw: &str) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for ch in collapsed.chars().take(120) {
+        out.push(ch);
+    }
+    out
 }
 
 pub fn is_unmodified_escape(key: gdk::Key, mods: gdk::ModifierType) -> bool {
