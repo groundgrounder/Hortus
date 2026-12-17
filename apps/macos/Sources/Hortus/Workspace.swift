@@ -29,6 +29,54 @@ enum UnsavedDecision {
     case cancel
 }
 
+enum ActiveTasksCloseAction: Equatable {
+    case terminalTab
+    case close
+    case quit
+}
+
+struct ActiveTasksSummary: Equatable {
+    var activeAgents: Int = 0
+    var activeTerminals: Int = 0
+
+    var isEmpty: Bool { activeAgents == 0 && activeTerminals == 0 }
+
+    @MainActor
+    func makeAlert(for action: ActiveTasksCloseAction) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = action == .terminalTab
+            ? L10n.string("A terminal task is still running")
+            : L10n.string("Tasks are still running")
+        alert.informativeText = message(for: action)
+        let cancel = alert.addButton(withTitle: L10n.string("Cancel"))
+        cancel.keyEquivalent = "\r"
+        let confirm = alert.addButton(withTitle: action == .quit ? L10n.string("Quit Anyway") : L10n.string("Close Anyway"))
+        confirm.hasDestructiveAction = true
+        return alert
+    }
+
+    @MainActor
+    private func message(for action: ActiveTasksCloseAction) -> String {
+        switch (action, activeAgents > 0, activeTerminals > 0) {
+        case (.terminalTab, _, _):
+            L10n.string("Closing this tab will immediately stop the running command.")
+        case (.quit, true, true):
+            L10n.string("Quitting now will immediately stop active Agent conversations and running terminal commands.")
+        case (.quit, true, false):
+            L10n.string("Quitting now will immediately stop active Agent conversations.")
+        case (.quit, false, _):
+            L10n.string("Quitting now will immediately stop running terminal commands.")
+        case (.close, true, true):
+            L10n.string("Closing now will immediately stop active Agent conversations and running terminal commands.")
+        case (.close, true, false):
+            L10n.string("Closing now will immediately stop active Agent conversations.")
+        case (.close, false, _):
+            L10n.string("Closing now will immediately stop running terminal commands.")
+        }
+    }
+}
+
 /// 多份文档的关闭结果只在主线程使用；批量准备时由队列写入。
 private final class UnsavedNotes: @unchecked Sendable {
     private let lock = NSLock()
@@ -50,6 +98,9 @@ final class Workspace {
     @ObservationIgnored var shutdownDelayForInspection = 0.0
     /// 测试注入的未保存提示；生产环境使用原生 NSAlert。
     @ObservationIgnored var promptUnsaved: (([String], Bool) -> UnsavedDecision)?
+    @ObservationIgnored var promptActiveTasks: ((ActiveTasksSummary, ActiveTasksCloseAction) -> Bool)?
+    @ObservationIgnored private var closingFolder = false
+    @ObservationIgnored private var closingTerminals: Set<UUID> = []
     /// 测试注入的移到废纸篓确认；生产环境使用原生 NSAlert。
     #if DEBUG
     @ObservationIgnored var inspectRenameLinks: ((RenameLinkPlanInfo) -> RenameLinkChoice)?
@@ -142,6 +193,17 @@ final class Workspace {
     /// 当前窗口最近使用的原生 Agent 会话，使改动面板直接命中本次会话。
     var currentAgentSessionID: String? {
         agentPanel.currentSessionID
+    }
+
+    var activeTasks: ActiveTasksSummary {
+        ActiveTasksSummary(activeAgents: agentPanel.hasActiveTurn ? 1 : 0,
+                           activeTerminals: terminals.activeForegroundTaskCount)
+    }
+
+    func confirmActiveTasks(_ summary: ActiveTasksSummary, action: ActiveTasksCloseAction) -> Bool {
+        if summary.isEmpty || application?.skipsActiveTaskPrompts == true { return true }
+        if let promptActiveTasks { return promptActiveTasks(summary, action) }
+        return summary.makeAlert(for: action).runModal() == .alertSecondButtonReturn
     }
 
     var current: NoteTab? { tabs.first { $0.path == selected } }
@@ -314,6 +376,10 @@ final class Workspace {
     }
 
     func closeTerminal(_ id: UUID) async {
+        guard closingTerminals.insert(id).inserted else { return }
+        defer { closingTerminals.remove(id) }
+        if terminals.hasForegroundTask(for: id),
+           !confirmActiveTasks(ActiveTasksSummary(activeTerminals: 1), action: .terminalTab) { return }
         await terminals.stopAndRemove(id)
         layout?.remove(.terminal(id))
     }
@@ -374,6 +440,10 @@ final class Workspace {
     func openFolder(_ path: String) async { await application?.openFolder(path, source: self) }
 
     func closeFolder() async {
+        guard !closingFolder else { return }
+        closingFolder = true
+        defer { closingFolder = false }
+        guard confirmActiveTasks(activeTasks, action: .close) else { return }
         guard await prepareDocumentsForClose() == .ready else { return }
         await application?.detach(self)
     }

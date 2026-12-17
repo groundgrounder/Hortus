@@ -60,6 +60,14 @@ final class TerminalController {
 
     var allTabs: [TerminalTab] { creationOrder.compactMap { tabs[$0] } }
 
+    var activeForegroundTaskCount: Int {
+        tabs.values.count { $0.session.hasForegroundTask }
+    }
+
+    func hasForegroundTask(for id: UUID) -> Bool {
+        tabs[id]?.session.hasForegroundTask == true
+    }
+
     /// 发送目标：优先当前活跃且运行中的 Shell，其次最后一个运行中；
     /// 仍在启动的标签排在后面，由会话队列补发。
     func targetSessionForSend() -> TerminalTab? {

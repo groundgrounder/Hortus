@@ -68,6 +68,8 @@ final class ApplicationWorkspace {
     @ObservationIgnored var showStandaloneWindow: ((String) -> Void)?
     /// 测试注入单文件打开错误提示回调；生产环境使用原生 `NSAlert`。
     @ObservationIgnored var presentOpenAlert: (([(path: String, message: String)]) -> Void)?
+    @ObservationIgnored var promptActiveTasks: ((ActiveTasksSummary, ActiveTasksCloseAction) -> Bool)?
+    @ObservationIgnored var inspectionInProgress = false
     @ObservationIgnored private(set) var coreBootstrapped = false
     @ObservationIgnored private(set) var layoutLoadDegraded = false
     @ObservationIgnored private(set) var sessionLoadDegraded = false
@@ -124,6 +126,21 @@ final class ApplicationWorkspace {
     }
     /// 应用级未保存提示的唯一宿主：当前活跃窗口的库；提示本身不绑定具体窗口。
     var terminationHost: Workspace { active?.workspace ?? initial.workspace }
+    var skipsActiveTaskPrompts: Bool { inspectionLaunch || inspectionInProgress }
+
+    var activeTasks: ActiveTasksSummary {
+        records.reduce(into: ActiveTasksSummary()) { result, record in
+            let tasks = record.workspace.activeTasks
+            result.activeAgents += tasks.activeAgents
+            result.activeTerminals += tasks.activeTerminals
+        }
+    }
+
+    func confirmActiveTasks(_ summary: ActiveTasksSummary, action: ActiveTasksCloseAction, host: Workspace) -> Bool {
+        if summary.isEmpty || skipsActiveTaskPrompts { return true }
+        if let promptActiveTasks { return promptActiveTasks(summary, action) }
+        return host.confirmActiveTasks(summary, action: action)
+    }
 
     func record(_ id: String?) -> WindowRecord? {
         records.first { $0.id == (id ?? bootstrapID) }
@@ -901,6 +918,10 @@ final class ApplicationWorkspace {
         guard !record.closing else { return }
         if records.count == 1 && standaloneRecords.isEmpty { NSApp.terminate(nil); return }
         record.closing = true
+        guard confirmActiveTasks(record.workspace.activeTasks, action: .close, host: record.workspace) else {
+            record.closing = false
+            return
+        }
         cancelTabDrags(in: record.workspace)
         Task {
             guard await record.workspace.prepareDocumentsForClose() == .ready else { record.closing = false; return }

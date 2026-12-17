@@ -27,6 +27,7 @@ final class TerminalSession {
     private(set) var nerdFonts: TerminalNerdFonts?
     var onTerminated: ((Int32?) -> Void)?
     var onFailedToStart: (() -> Void)?
+    @ObservationIgnored var foregroundTaskDetectorOverride: (() -> Bool)?
     /// 尚未就绪时排队；进程启动后按顺序补发，首次打开终端也不丢字。
     private var pendingSends: [PendingSend] = []
     #if DEBUG
@@ -73,6 +74,23 @@ final class TerminalSession {
     var isRunning: Bool {
         if case .running = state { return view?.process.running == true }
         return false
+    }
+
+    var hasForegroundTask: Bool {
+        guard state == .running else { return false }
+        if let foregroundTaskDetectorOverride { return foregroundTaskDetectorOverride() }
+        guard isRunning, let pid = view?.process.shellPid, pid > 0 else { return false }
+
+        var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var process = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        guard sysctl(&mib, u_int(mib.count), &process, &size, nil, 0) == 0,
+              size == MemoryLayout<kinfo_proc>.size else { return false }
+
+        // 空闲时 shell 自己占用前台。后台任务不会改变控制终端的前台进程组。
+        let foreground = process.kp_eproc.e_tpgid
+        guard foreground > 0, foreground != process.kp_eproc.e_pgid else { return false }
+        return kill(-foreground, 0) == 0 || errno == EPERM
     }
 
     /// 运行中或正在启动的会话都能接收；启动阶段的载荷先排队。

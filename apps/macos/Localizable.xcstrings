@@ -1617,6 +1617,182 @@
         }
       }
     },
+    "A terminal task is still running": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A terminal task is still running"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "终端任务仍在运行"
+          }
+        }
+      }
+    },
+    "Tasks are still running": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tasks are still running"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍有运行中的任务"
+          }
+        }
+      }
+    },
+    "Quit Anyway": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit Anyway"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然退出"
+          }
+        }
+      }
+    },
+    "Close Anyway": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close Anyway"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭"
+          }
+        }
+      }
+    },
+    "Closing this tab will immediately stop the running command.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing this tab will immediately stop the running command."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在关闭此标签会立即中止运行中的命令。"
+          }
+        }
+      }
+    },
+    "Quitting now will immediately stop active Agent conversations and running terminal commands.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quitting now will immediately stop active Agent conversations and running terminal commands."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在退出会立即中止运行中的 Agent 对话和终端命令。"
+          }
+        }
+      }
+    },
+    "Quitting now will immediately stop active Agent conversations.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quitting now will immediately stop active Agent conversations."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在退出会立即中止运行中的 Agent 对话。"
+          }
+        }
+      }
+    },
+    "Quitting now will immediately stop running terminal commands.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quitting now will immediately stop running terminal commands."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在退出会立即中止运行中的终端命令。"
+          }
+        }
+      }
+    },
+    "Closing now will immediately stop active Agent conversations and running terminal commands.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing now will immediately stop active Agent conversations and running terminal commands."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在关闭会立即中止运行中的 Agent 对话和终端命令。"
+          }
+        }
+      }
+    },
+    "Closing now will immediately stop active Agent conversations.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing now will immediately stop active Agent conversations."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在关闭会立即中止运行中的 Agent 对话。"
+          }
+        }
+      }
+    },
+    "Closing now will immediately stop running terminal commands.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing now will immediately stop running terminal commands."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在关闭会立即中止运行中的终端命令。"
+          }
+        }
+      }
+    },
     "Close Tab": {
       "localizations": {
         "en": {

@@ -594,6 +594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let termination = TerminationGate()
     /// 用户已明确放弃未保存的正文；之后的 terminate 不再拦截。
     private var allowTermination = false
+    private var confirmedActiveTasksForTermination = false
     private var didFinishLaunching = false
     private var launchDecided = false
     private var pendingOpenURLs: [URL] = []
@@ -815,6 +816,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 自检只设置两次一次性唤醒，其余等待由界面状态变更触发。
         let deadline = DispatchWorkItem { fputs("Hortus 自检超时\n", stderr); exit(2) }
         inspectionDeadline = deadline
+        application?.inspectionInProgress = true
         let stabilityInspection = args.contains { $0.hasPrefix("--diagram-scroll-stability=") }
         let deadlineSeconds = embedsInspectionRequested ? 120.0 : (agentInspectionRequested ? 60.0 : (stabilityInspection ? 30 : 15))
         DispatchQueue.main.asyncAfter(deadline: .now() + deadlineSeconds, execute: deadline)
@@ -887,8 +889,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        requestTermination(
+            reply: { sender.reply(toApplicationShouldTerminate: $0) },
+            retry: { sender.terminate(nil) }
+        )
+    }
+
+    func requestTermination(reply: @escaping (Bool) -> Void,
+                            retry: @escaping @MainActor @Sendable () -> Void) -> NSApplication.TerminateReply {
         guard let application else { return .terminateNow }
         let host = application.terminationHost
+        if !confirmedActiveTasksForTermination, inspectionDeadline == nil, !application.skipsActiveTaskPrompts {
+            let summary = application.activeTasks
+            if !summary.isEmpty {
+                guard application.confirmActiveTasks(summary, action: .quit, host: host) else { return .terminateCancel }
+                confirmedActiveTasksForTermination = true
+            }
+        }
         // 用户已放弃未保存的正文时跳过文档阶段，但终端、监听与会话仍照常清理。
         let abandoned = allowTermination
         let folderTitles = application.records.flatMap { record in
@@ -904,22 +921,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] outcome in
             switch outcome {
             case .allowed:
-                sender.reply(toApplicationShouldTerminate: true)
+                reply(true)
             case .blocked(let unsaved):
-                sender.reply(toApplicationShouldTerminate: false)
+                reply(false)
                 // 必须先答复 false；terminateLater 的嵌套事件循环不调度 MainActor 任务。
                 DispatchQueue.main.async { [weak self] in
-                    self?.handleBlockedTermination(unsaved, host: host, application: application)
+                    self?.handleBlockedTermination(unsaved, host: host, application: application, retry: retry)
                 }
             }
         }
         return .terminateLater
     }
 
-    private func handleBlockedTermination(_ unsaved: [String], host: Workspace, application: ApplicationWorkspace) {
+    private func handleBlockedTermination(_ unsaved: [String], host: Workspace, application: ApplicationWorkspace,
+                                          retry: @escaping @MainActor @Sendable () -> Void) {
         switch host.decideUnsaved(unsaved, quitting: true) {
         case .retry:
-            NSApp.terminate(nil)
+            retry()
         case .discard:
             // 用户明确放弃：清理这些文档的恢复稿，然后不再拦截后续 terminate。
             allowTermination = true
@@ -934,9 +952,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 group.enter()
                 standalone.abandonForShutdown { group.leave() }
             }
-            group.notify(queue: .main) { NSApp.terminate(nil) }
+            group.notify(queue: .main) { retry() }
         case .cancel:
-            break
+            confirmedActiveTasksForTermination = false
         }
     }
 
