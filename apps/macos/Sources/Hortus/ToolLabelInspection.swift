@@ -265,8 +265,6 @@ enum ToolLabelInspection {
     /// 供外部 Accessibility 探针读取的停顿状态：右侧三个图标-only 标签。
     private static func hold(workspace: Workspace, layout: Layout, arguments: [String],
                              window: NSWindow) async throws -> [String: Any] {
-        layout.visible[.bottom] = true
-        layout.size[.bottom] = 260
         layout.size[.right] = wideWidth
         workspace.showTerminal()
         guard let first = workspace.terminals.allTabs.first(where: { $0.kind == .shell }) else {
@@ -320,8 +318,6 @@ enum ToolLabelInspection {
             window.setFrame(NSRect(x: screen.minX + 40, y: screen.maxY - 760, width: 1000, height: 720),
                             display: true)
         }
-        layout.visible[.bottom] = true
-        layout.size[.bottom] = 260
         layout.size[.right] = wideWidth
         try await Task.sleep(for: .milliseconds(300))
 

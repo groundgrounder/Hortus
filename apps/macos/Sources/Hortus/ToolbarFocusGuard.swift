@@ -172,10 +172,9 @@ final class ToolbarFocusGuard {
         guard let view = responder as? NSView, !(view is NSTextView) else { return false }
         if view.identifier?.rawValue.hasPrefix("group-add-") == true { return true }
         let axID = view.accessibilityIdentifier()
-        if axID == "group-add-button" || axID.hasPrefix("group-add-") || axID == "bottom-panel-collapse" { return true }
+        if axID == "group-add-button" || axID.hasPrefix("group-add-") { return true }
         if view is NSControl,
-           view.accessibilityLabel() == L10n.string("Add Tool")
-            || view.accessibilityLabel() == L10n.string("Hide Bottom Panel") { return true }
+           view.accessibilityLabel() == L10n.string("Add Tool") { return true }
         guard let contentView = window.contentView else { return false }
         let viewFrame = view.convert(view.bounds, to: nil)
         guard viewFrame.width > 0, viewFrame.height > 0,

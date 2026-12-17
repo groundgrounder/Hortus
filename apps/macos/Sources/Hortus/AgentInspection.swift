@@ -238,9 +238,9 @@ enum AgentInspection {
                 && screen(second).count >= secondBuffer.count * 8 / 10
 
             // 停靠移动只复用视图，不重启进程。
-            layout.moveToRegion(.terminal(first.id), .right)
+            layout.moveToRegion(.terminal(first.id), .left)
             try await Task.sleep(for: .milliseconds(300))
-            layout.moveToRegion(.terminal(first.id), .bottom)
+            layout.moveToRegion(.terminal(first.id), .right)
             try await Task.sleep(for: .milliseconds(300))
             result["dock_pids"] = [Int(first.session.inspectionShellPid), Int(second.session.inspectionShellPid)]
             result["dock_markers"] = screen(first).contains("HORTUS_TAB_ONE")
@@ -401,7 +401,6 @@ enum AgentInspection {
         mainWindow.center()
         layout.visible[.left] = true
         layout.size[.left] = 210
-        layout.visible[.bottom] = false
         layout.visible[.right] = true
         layout.size[.right] = 380
         workspace.agentPanel.autoPreConnectEnabled = false
@@ -785,7 +784,6 @@ enum AgentInspection {
         await workspace.releaseDocuments()
         layout.visible[.left] = false
         layout.visible[.right] = false
-        layout.visible[.bottom] = false
         application.recent = (1...12).map { index in
             VaultState(
                 path: "/tmp/hortus-demo/project-\(String(format: "%02d", index))",
@@ -876,7 +874,6 @@ enum AgentInspection {
         mainWindow.center()
         layout.visible[.left] = true
         layout.size[.left] = 256
-        layout.visible[.bottom] = false
         layout.visible[.right] = true
         layout.size[.right] = 352
         workspace.showAgentPanel(selectingProfileID: "demo-codex")
@@ -1205,31 +1202,7 @@ enum AgentInspection {
             try await Task.sleep(for: .milliseconds(250))
         }
 
-        // 确保重置为标准三栏基础布局：左 3 工具、右 5 工具（含 1 个终端）、底栏 2 个公开演示终端标签。
-        layout.visible[.bottom] = true
-        layout.size[.bottom] = 200
-        if layout.availableGroups(in: .bottom).isEmpty {
-            if let firstBottom = workspace.addShell(in: .bottom) {
-                try await waitShell(firstBottom, seconds: 15)
-            }
-        }
-        if let bottomGroup = layout.availableGroups(in: .bottom).first {
-            let existingBottomTerminals = bottomGroup.tabs.compactMap(\.terminalID)
-            if existingBottomTerminals.count < 2,
-               let secondBottom = workspace.addShell(to: bottomGroup.id) {
-                try await waitShell(secondBottom, seconds: 15)
-            }
-            if let firstTab = layout.availableGroups(in: .bottom).first?.tabs.first {
-                layout.select(firstTab, in: bottomGroup.id)
-                if let firstID = firstTab.terminalID, let firstTerminal = workspace.terminals.tab(firstID) {
-                    try await waitShell(firstTerminal, seconds: 15)
-                    firstTerminal.session.inspectionSend(
-                        "clear && printf '\\033[34m~/demo-notes\\033[0m \\033[32m❯\\033[0m cargo test --workspace --locked\\ntest result: ok. 652 passed; 0 failed; 8 ignored\\n'\r"
-                    )
-                    try await Task.sleep(for: .milliseconds(350))
-                }
-            }
-        }
+        // 确保重置为双侧栏基础布局：左 3 工具、右 5 工具（含 1 个终端）。
         if let rightGroup = layout.availableGroups(in: .right).first {
             let rightTerminalCount = rightGroup.tabs.compactMap(\.terminalID).count
             if rightTerminalCount == 0, let rightTerminal = workspace.addShell(to: rightGroup.id) {
@@ -1329,9 +1302,8 @@ enum AgentInspection {
             let tabs = itemFrame("editor-tabs")
             let sourceMode = itemFrame("source-mode")
             let rightTools = itemFrame("right-tools")
-            let bottomPanel = itemFrame("bottom-panel")
             let rightPanel = itemFrame("right-panel")
-            let panelMinX = [bottomPanel?.minX, rightPanel?.minX].compactMap { $0 }.min() ?? -1
+            let panelMinX = rightPanel?.minX ?? -1
             let rightSeamX = winW - rightW
             let focusInToolbar = (mainWindow.firstResponder as? NSView).map { view in
                 toolbar?.items.contains { item in item.view.map { view.isDescendant(of: $0) } ?? false } ?? false
@@ -1341,7 +1313,6 @@ enum AgentInspection {
                 "window_width": winW,
                 "left_shown": layout.isShown(.left),
                 "right_shown": layout.isShown(.right),
-                "bottom_shown": layout.isShown(.bottom),
                 "left_width": leftW,
                 "right_width": rightW,
                 "display_mode": toolbar?.displayMode == .iconAndLabel ? "iconAndLabel" : "iconOnly",
@@ -1390,27 +1361,23 @@ enum AgentInspection {
             measurements.append(measureShot(filename))
         }
 
-        // 1. 01-narrow-215-245-dark.png（复刻用户实拍窄栏 215/245 pt + 右栏 5 工具 + 编辑态 [</>] + 底栏）
+        // 1. 01-narrow-215-245-dark.png（复刻用户实拍窄栏 215/245 pt + 右栏 5 工具 + 编辑态 [</>]）
         NSApp.appearance = NSAppearance(named: .darkAqua)
         application.applyShowToolbarLabels(false)
         layout.visible[.left] = true
         layout.visible[.right] = true
-        layout.visible[.bottom] = true
         layout.size[.left] = 215
         layout.size[.right] = 245
-        layout.size[.bottom] = 200
         try await clearFocusAndSettle(650)
         try await capture("01-narrow-215-245-dark.png")
 
         // 2. 02-narrow-180-180-dark.png（极限最窄 180/180 pt 紧凑胶囊）
-        layout.visible[.bottom] = false
         layout.size[.left] = 180
         layout.size[.right] = 180
         try await clearFocusAndSettle(550)
         try await capture("02-narrow-180-180-dark.png")
 
         // 3. 03-wide-310-350-dark.png（宽栏 310/350 pt 完整平铺 + '+'）
-        layout.visible[.bottom] = false
         layout.size[.left] = 310
         layout.size[.right] = 350
         try await clearFocusAndSettle(550)
@@ -1419,18 +1386,15 @@ enum AgentInspection {
         // 4. 04-sidebars-collapsed-dark.png（侧栏收起态零错位）
         layout.visible[.left] = false
         layout.visible[.right] = false
-        layout.visible[.bottom] = false
         try await clearFocusAndSettle(550)
         try await capture("04-sidebars-collapsed-dark.png")
 
-        // 5. 05-narrow-215-245-light-bottom.png（浅色窄栏 + 统一底栏）
+        // 5. 05-narrow-215-245-light-bottom.png（浅色窄栏）
         NSApp.appearance = NSAppearance(named: .aqua)
         layout.visible[.left] = true
         layout.visible[.right] = true
-        layout.visible[.bottom] = true
         layout.size[.left] = 215
         layout.size[.right] = 245
-        layout.size[.bottom] = 200
         try await clearFocusAndSettle(400)
         expandAllFileTreeFolders()
         try await clearFocusAndSettle(350)
@@ -1438,7 +1402,6 @@ enum AgentInspection {
 
         // 6. 06-dark-with-labels.png（开启下方文字标签态，并经过收起→展开侧栏验证标签恢复）
         NSApp.appearance = NSAppearance(named: .darkAqua)
-        layout.visible[.bottom] = false
         layout.size[.left] = 260
         layout.size[.right] = 310
         application.applyShowToolbarLabels(true)

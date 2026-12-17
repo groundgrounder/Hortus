@@ -352,7 +352,7 @@ enum MultiWindowInspection {
         let window = try require(first.window)
         let content = try require(window.contentView)
         let source = try require(findView(content, named: "panel-tab-outline"))
-        let target = try require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == "bottom-panel" }?.view)
+        let target = try require(window.toolbar?.items.first { $0.itemIdentifier.rawValue == "left-panel" }?.view)
         func screenRect(_ view: NSView) -> NSRect {
             window.convertToScreen(view.convert(view.bounds, to: nil))
         }
@@ -396,12 +396,12 @@ enum MultiWindowInspection {
         diagnostics["region_after_drag"] = first.layout.region(containing: .tool(.outline)).map(String.init(describing:)) ?? "nil"
         var changed = false
         for _ in 0..<300 {
-            if first.layout.region(containing: .tool(.outline)) == .bottom { changed = true; break }
+            if first.layout.region(containing: .tool(.outline)) == .left { changed = true; break }
             try await Task.sleep(for: .milliseconds(10))
         }
         diagnostics["region_after"] = first.layout.region(containing: .tool(.outline)).map(String.init(describing:)) ?? "nil"
         diagnostics["region_changed"] = changed
-        let isolated = second.layout.region(containing: .tool(.outline)) != .bottom
+        let isolated = second.layout.region(containing: .tool(.outline)) != .left
             && second.layout.state == secondBefore
         diagnostics["groups_isolated"] = isolated
         diagnostics["second_region"] = second.layout.region(containing: .tool(.outline)).map(String.init(describing:)) ?? "nil"

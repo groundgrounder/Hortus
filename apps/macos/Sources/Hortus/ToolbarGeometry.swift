@@ -22,10 +22,43 @@ enum ToolbarToolSwitcherLayout {
         let budget: CGFloat
     }
 
+    enum SlotElement: Equatable, Sendable {
+        case tool(ToolID)
+        case addButton
+        case moreButton
+        case compactPicker(ToolID)
+    }
+
+    /// 顶栏左右严格镜像对称：右栏 `.full` 为 `[+][工具]`，`.overflow` 为 `[···｜工具]`。
+    nonisolated static func isAddButtonLeading(for region: Region) -> Bool {
+        region == .right
+    }
+
+    nonisolated static func isOverflowButtonLeading(for region: Region) -> Bool {
+        region == .right
+    }
+
+    nonisolated static func orderedElements(
+        for region: Region,
+        resolution: Resolution
+    ) -> [SlotElement] {
+        switch resolution.mode {
+        case .full:
+            let tools = resolution.visibleTools.map(SlotElement.tool)
+            return isAddButtonLeading(for: region) ? [.addButton] + tools : tools + [.addButton]
+        case .overflow:
+            let tools = resolution.visibleTools.map(SlotElement.tool)
+            return isOverflowButtonLeading(for: region) ? [.moreButton] + tools : tools + [.moreButton]
+        case .compactPicker:
+            guard let active = resolution.selectedTool ?? resolution.visibleTools.first else { return [] }
+            return [.compactPicker(active)]
+        }
+    }
+
     /// 左侧栏固定顶栏默认占用（红绿灯 + `left-panel` + 项间系统空隙，macOS 27 实测约 140 pt）。
     nonisolated static let defaultLeftFixedChromeWidth: CGFloat = 140
-    /// 右侧栏固定顶栏默认占用（`bottom-panel` + `right-panel` + 项间系统空隙，macOS 27 实测约 98 pt）。
-    nonisolated static let defaultRightFixedChromeWidth: CGFloat = 98
+    /// 右侧栏固定顶栏默认占用（移除底栏钮后仅剩 `right-panel` 1 枚按钮 + 右沿安全间距，macOS 27 实测约 56–60 pt）。
+    nonisolated static let defaultRightFixedChromeWidth: CGFloat = 60
     /// 工具控件相对黑色竖缝内侧的最小安全余量（硬约束 >= 8 pt）。
     nonisolated static let seamSafetyMargin: CGFloat = 8
 
@@ -139,10 +172,10 @@ enum ToolbarToolSwitcherLayout {
 
 @Observable @MainActor
 final class ToolbarGeometry {
-    /// 停靠在窗口右侧边缘的工具栏项（用于右侧实时安全边界测算；`source-mode` 已归回中间正文列，不再参与右侧反馈回路）。
-    nonisolated static let rightAnchoredTrailingIdentifiers: Set<String> = ["right-tools", "bottom-panel", "right-panel"]
+    /// 停靠在窗口右侧边缘的工具栏项（用于右侧实时安全边界测算；`source-mode` 与 `read-edit-toggle` 属于中间正文列）。
+    nonisolated static let rightAnchoredTrailingIdentifiers: Set<String> = ["right-tools", "right-panel"]
     /// 右侧与正文右缘交互项全集（供 `computeTrailingClearance` 兼容既有契约测试）。
-    nonisolated static let trailingItemIdentifiers: Set<String> = ["source-mode", "right-tools", "bottom-panel", "right-panel"]
+    nonisolated static let trailingItemIdentifiers: Set<String> = ["source-mode", "read-edit-toggle", "right-tools", "right-panel"]
     nonisolated static let leadingAnchorIdentifiers: Set<String> = ["left-panel", "left-tools"]
     nonisolated static let resizableItemIdentifiers: [String] = ["left-tools", "editor-alignment", "editor-tabs", "right-tools"]
     /// AppKit `NSToolbarItemViewer` 的最小容器宽度（macOS 27 实测 36 pt）；
@@ -154,10 +187,10 @@ final class ToolbarGeometry {
     /// 首次实测提交前的保守安全起点，避免冷启动时双侧栏收起或左右工具切换胶囊尚未完成测量导致工具栏溢出折叠。
     nonisolated static let defaultAlignedOrigin: CGFloat = 240
     nonisolated static let defaultCompactOrigin: CGFloat = 152
-    nonisolated static let defaultTrailingClearance: CGFloat = 240
-    nonisolated static let defaultCollapsedTrailingClearance: CGFloat = 108
+    nonisolated static let defaultTrailingClearance: CGFloat = 220
+    nonisolated static let defaultCollapsedTrailingClearance: CGFloat = 72
     nonisolated static let defaultInterItemGap: CGFloat = 8
-    /// 中间正文列右缘 `[</>]` 源码模式按钮默认保留宽度（36 pt 按钮 + 与标签条清晰间隙）。
+    /// 中间正文列左缘 `[</>]` 源码模式按钮默认保留宽度（36–44 pt 按钮 + 清晰间隙）。
     nonisolated static let defaultSourceModeReservation: CGFloat = 52
 
     var alignedOrigin: CGFloat = defaultAlignedOrigin
@@ -723,7 +756,7 @@ struct ToolbarProbe: NSViewRepresentable {
             var needsFollowUp = false
             let visibleItems = toolbar.visibleItems ?? []
 
-            // 1. 始终从常驻按钮（left-panel / bottom-panel / right-panel）测量真实左右固定顶栏占用，空标签页下同样有效。
+            // 1. 始终从常驻按钮（left-panel / right-panel）测量真实左右固定顶栏占用，空标签页下同样有效。
             let leftPanelRect: CGRect? = visibleItems
                 .first(where: { $0.itemIdentifier.rawValue == "left-panel" })?
                 .view
@@ -752,7 +785,7 @@ struct ToolbarProbe: NSViewRepresentable {
 
             let rightFixedFrames: [ToolbarGeometry.TrailingItemFrame] = visibleItems.compactMap { item in
                 let id = item.itemIdentifier.rawValue
-                guard id == "bottom-panel" || id == "right-panel",
+                guard id == "right-panel",
                       let view = item.view else { return nil }
                 let container = ToolbarGeometry.toolbarItemContainer(for: view)
                 guard let rect = Self.rectInWindow(container, targetWindow: activeWindow),
@@ -766,7 +799,7 @@ struct ToolbarProbe: NSViewRepresentable {
             if let collapsedClearance = ToolbarGeometry.computeValidatedTrailingClearance(
                 windowWidth: activeWindow.frame.width,
                 items: rightFixedFrames,
-                identifiers: ["bottom-panel", "right-panel"]
+                identifiers: ["right-panel"]
             ) {
                 if abs(geometry.collapsedTrailingClearance - collapsedClearance) > 0.25 {
                     geometry.collapsedTrailingClearance = collapsedClearance
@@ -779,7 +812,7 @@ struct ToolbarProbe: NSViewRepresentable {
                         rightGap = ToolbarGeometry.defaultInterItemGap
                     }
                     let measuredRightFixed = (activeWindow.frame.width - rightFixedMinX) + rightGap
-                    if measuredRightFixed >= 60, measuredRightFixed <= 180,
+                    if measuredRightFixed >= 36, measuredRightFixed <= 140,
                        abs(geometry.rightFixedChromeWidth - measuredRightFixed) > 0.5 {
                         geometry.rightFixedChromeWidth = measuredRightFixed
                     }

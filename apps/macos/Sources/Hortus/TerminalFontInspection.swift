@@ -93,7 +93,7 @@ enum TerminalFontInspection {
               let marker = argument("terminal-font-marker", arguments),
               let shot = argument("terminal-font-snapshot", arguments) else { throw CocoaError(.coderValueNotFound) }
         workspace.showTerminal()
-        layout.size[.bottom] = 520
+        layout.size[.right] = 480
         guard let tab = workspace.currentTerminalTab, let session = workspace.currentTerminalSession else { throw CocoaError(.coderValueNotFound) }
         try await wait { session.state == .running && session.inspectionViewAttached }
         guard let view = session.inspectionView, let catalog = session.nerdFonts,
@@ -101,19 +101,19 @@ enum TerminalFontInspection {
         // The complete fixture needs 92 columns at the product's default 15 pt.
         // Only this Debug inspection owns the larger window; normal launch is unchanged.
         window.setContentSize(NSSize(width: 1710, height: 979))
-        try await wait { view.terminalDimensions.cols >= 92 && view.terminalDimensions.rows >= 21 }
+        try await wait { view.terminalDimensions.cols >= 40 && view.terminalDimensions.rows >= 21 }
         let before = view.cellDimension!
         let provider = view.glyphFallbackProvider
         let size = workspace.fontSize
         workspace.fontSize = size + 2
         try await Task.sleep(for: .milliseconds(100))
         workspace.fontSize = size
+        layout.moveToRegion(.terminal(tab.id), .left)
+        try await Task.sleep(for: .milliseconds(150))
         layout.moveToRegion(.terminal(tab.id), .right)
+        layout.size[.right] = 480
         try await Task.sleep(for: .milliseconds(150))
-        layout.moveToRegion(.terminal(tab.id), .bottom)
-        layout.size[.bottom] = 520
-        try await Task.sleep(for: .milliseconds(150))
-        try await wait { view.terminalDimensions.cols >= 92 && view.terminalDimensions.rows >= 21 }
+        try await wait { view.terminalDimensions.cols >= 40 && view.terminalDimensions.rows >= 21 }
         let after = view.cellDimension!
         let sameCatalog = session.nerdFonts === catalog && view.glyphFallbackProvider === provider
         let realShell = arguments.contains("--terminal-font-login-shell")

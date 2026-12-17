@@ -190,7 +190,8 @@ struct StandaloneWindowView: View {
                 hasDocument: true,
                 isReading: document.reading,
                 isMarkdown: document.isMarkdown,
-                inFocusMode: controller.focusSession != nil
+                inFocusMode: controller.focusSession != nil,
+                isUserEnabled: controller.application?.showFormatToolbar ?? true
             ) {
                 FormatToolbarView(
                     state: document.formatToolbarState,

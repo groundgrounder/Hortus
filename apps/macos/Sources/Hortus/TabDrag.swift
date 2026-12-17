@@ -53,7 +53,7 @@ extension ApplicationWorkspace {
         configure(target)
         if let visible = recent.first(where: { $0.path == context.root })?.visible {
             for region in Region.allCases {
-                target.layout.visible[region] = visible[region.rawValue] ?? (region != .bottom)
+                target.layout.visible[region] = visible[region.rawValue] ?? true
             }
         }
         target.lastVisible = Dictionary(uniqueKeysWithValues: target.layout.visible.map { ($0.key.rawValue, $0.value) })

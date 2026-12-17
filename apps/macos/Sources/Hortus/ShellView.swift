@@ -1,9 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// 窗口骨架：macOS 27 贴边贯通侧栏 + 底部面板与单层 32 pt 悬浮液态玻璃顶栏。
-/// 左右侧栏贯穿窗口全高（延伸至顶栏后方，内部内容按顶部安全区让出顶栏并支持柔边滚入顶栏背后），
-/// 底部面板位于两侧栏之间贴合底边。
+/// 窗口骨架：macOS 27 左右贴边贯通双侧栏与单层 32 pt 悬浮液态玻璃镜像顶栏。
+/// 左右侧栏贯穿窗口全高（延伸至顶栏后方，内部内容按顶部安全区让出顶栏并支持柔边滚入顶栏背后）。
 struct ShellView: View {
     @Environment(ApplicationWorkspace.self) private var application
     @Environment(Layout.self) private var layout
@@ -78,14 +77,12 @@ struct ShellView: View {
         leftShown: Bool,
         leftWidth: CGFloat,
         rightShown: Bool,
-        rightWidth: CGFloat,
-        bottomShown: Bool,
-        bottomHeight: CGFloat
+        rightWidth: CGFloat
     ) -> EdgeInsets {
         EdgeInsets(
             top: 0,
             leading: leftShown ? leftWidth : 0,
-            bottom: bottomShown ? bottomHeight : 0,
+            bottom: 0,
             trailing: rightShown ? rightWidth : 0
         )
     }
@@ -95,13 +92,11 @@ struct ShellView: View {
             leftShown: layout.isShown(.left),
             leftWidth: layout.size[.left] ?? 0,
             rightShown: layout.isShown(.right),
-            rightWidth: layout.size[.right] ?? 0,
-            bottomShown: layout.isShown(.bottom),
-            bottomHeight: layout.size[.bottom] ?? 0
+            rightWidth: layout.size[.right] ?? 0
         )
     }
 
-    /// 正文列紧贴已展开的左右侧栏与底栏，无多余外边距裸缝。
+    /// 正文列紧贴已展开的左右侧栏，无多余外边距裸缝。
     private var editorInsets: EdgeInsets {
         Self.editorInsets(for: layout)
     }
@@ -134,22 +129,9 @@ struct ShellView: View {
                     }
                     .zIndex(2)
             }
-            VStack(alignment: .leading, spacing: 0) {
-                Spacer(minLength: 0)
-                if layout.isShown(.bottom) {
-                    RegionView(region: .bottom)
-                        .frame(height: layout.size[.bottom])
-                        .background {
-                            EdgeBottomBackdrop(dark: dark, increasedContrast: increased)
-                        }
-                        .overlay(alignment: .top) {
-                            ResizeHandle(region: .bottom, axis: .vertical, sign: -1)
-                                .offset(y: -4)
-                        }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .zIndex(1)
+            Spacer(minLength: 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .allowsHitTesting(false)
             if layout.isShown(.right) {
                 RegionView(region: .right)
                     .frame(width: layout.size[.right])
@@ -179,20 +161,13 @@ struct ShellView: View {
     private static let edgeZoneWidth: CGFloat = 220
 
     private func edgeZone(_ region: Region) -> some View {
-        let vertical = region != .bottom
-        // 底部落点只在两侧之间（底部面板本来的位置），不压住侧栏或侧栏落点
-        let side = { (r: Region) in layout.isShown(r) ? (layout.size[r] ?? 0) : Self.edgeZoneWidth }
-        return Text(L10n.string("Move to %@", region.title))
+        Text(L10n.string("Move to %@", region.title))
             .font(.callout.weight(.medium)).foregroundStyle(.tint)
-            .frame(maxWidth: vertical ? Self.edgeZoneWidth : .infinity, maxHeight: vertical ? .infinity : 150)
+            .frame(maxWidth: Self.edgeZoneWidth, maxHeight: .infinity)
             .modifier(DropZone(name: "edge:" + region.rawValue, enabled: true, idleVisible: true,
                                shape: .rect(cornerRadius: 16, style: .continuous)) { layout.split($0, to: region) })
-            .padding(.leading, vertical ? 0 : side(.left))
-            .padding(.trailing, vertical ? 0 : side(.right))
-            // 侧栏落点停在底部面板上方：侧栏收起时底部面板会伸到窗口边，不能被侧栏落点压住
-            .padding(.bottom, vertical && layout.isShown(.bottom) ? (layout.size[.bottom] ?? 0) : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity,
-                   alignment: region == .left ? .leading : region == .right ? .trailing : .bottom)
+                   alignment: region == .left ? .leading : .trailing)
     }
 
     private var showsSourceModeButton: Bool {
@@ -232,7 +207,6 @@ struct ShellView: View {
         var hasher = Hasher()
         hasher.combine(layout.isShown(.left))
         hasher.combine(layout.isShown(.right))
-        hasher.combine(layout.isShown(.bottom))
         hasher.combine(Int((leftToolsResolution?.requiredWidth ?? 0).rounded()))
         hasher.combine(Int((rightToolsResolution?.requiredWidth ?? 0).rounded()))
         hasher.combine(primaryGroup(in: .left)?.tabs ?? [])
@@ -356,9 +330,6 @@ struct ShellView: View {
             }
             .sharedBackgroundVisibility(.hidden)
         }
-        ToolbarItem(id: "bottom-panel", placement: .primaryAction) {
-            toggle(.bottom, label: L10n.string("Bottom"), symbol: "rectangle.bottomthird.inset.filled", help: "Bottom Panel ⌘J")
-        }
         ToolbarItem(id: "right-panel", placement: .primaryAction) {
             toggle(.right, label: L10n.string("Right"), symbol: "sidebar.right", help: "Right Sidebar ⌥⌘I")
         }
@@ -429,28 +400,6 @@ struct EdgeSidebarBackdrop: View {
             Rectangle()
                 .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: increasedContrast))
                 .frame(width: ChromeMetrics.paneSeamWidth(dark: dark, increasedContrast: increasedContrast))
-        }
-    }
-}
-
-/// 底部贴边面板背景：与左右侧栏同源采用 macOS 27 `.sidebar` 原生透底材质（增强对比度平滑回退高可读 `sidebarSurface`）
-/// 及同款结构细缝（暗色 1 pt 深黑细缝，浅色 0.5 pt 发丝线），与左右竖缝无缝拼成统一骨架。
-struct EdgeBottomBackdrop: View {
-    let dark: Bool
-    let increasedContrast: Bool
-
-    var body: some View {
-        Group {
-            if increasedContrast {
-                ChromePalette.sidebarSurface(dark: dark, increasedContrast: true)
-            } else {
-                SidebarVisualEffectView()
-            }
-        }
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: increasedContrast))
-                .frame(height: ChromeMetrics.paneSeamWidth(dark: dark, increasedContrast: increasedContrast))
         }
     }
 }

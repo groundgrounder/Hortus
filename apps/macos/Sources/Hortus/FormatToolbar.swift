@@ -219,9 +219,10 @@ enum FormatToolbarPolicy {
         hasDocument: Bool,
         isReading: Bool,
         isMarkdown: Bool,
-        inFocusMode: Bool
+        inFocusMode: Bool,
+        isUserEnabled: Bool = true
     ) -> Bool {
-        hasDocument && !isReading && isMarkdown && !inFocusMode
+        hasDocument && !isReading && isMarkdown && !inFocusMode && isUserEnabled
     }
 }
 

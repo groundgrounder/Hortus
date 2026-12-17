@@ -130,7 +130,7 @@ enum SendToTerminalInspection {
         var result: [String: Any] = [
             "note": note,
             "selection_text": selectionText,
-            "terminal_was_hidden": !layout.isShown(.bottom),
+            "terminal_was_hidden": !layout.terminalVisible,
         ]
 
         workspace.openNote(note)
@@ -139,7 +139,7 @@ enum SendToTerminalInspection {
         let reading = try await ReadingInspection.settled(true, document: document)
         reading.window?.makeFirstResponder(reading)
         layout.setTerminalVisible(false)
-        try await wait("terminal panel hidden") { !layout.isShown(.bottom) }
+        try await wait("terminal panel hidden") { !layout.terminalVisible }
 
         // 记录型 shell 先就绪，再发送，避免 stty 切换模式时丢弃已排队字节。
         if let readyPath {
@@ -165,7 +165,7 @@ enum SendToTerminalInspection {
         }
         try await wait("terminal focused") { window.firstResponder === terminalView }
         let pathRecord = try await sendRecord(session, after: baseline)
-        result["terminal_opened"] = layout.isShown(.bottom) && layout.terminalVisible
+        result["terminal_opened"] = layout.isShown(.right) && layout.terminalVisible
         result["terminal_focused"] = window.firstResponder === terminalView
         result["path"] = describe(pathRecord, expected: pathPayload)
         result["path_has_trailing_newline"] = pathRecord.text.hasSuffix("\n") || pathRecord.text.hasSuffix("\r")

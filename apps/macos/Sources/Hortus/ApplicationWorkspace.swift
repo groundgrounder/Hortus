@@ -46,6 +46,7 @@ final class ApplicationWorkspace {
     var ready = false
     private(set) var recoveredSessions = 0
     nonisolated static let showToolbarLabelsDefaultsKey = "HortusShowToolbarLabels"
+    nonisolated static let showFormatToolbarDefaultsKey = "HortusShowFormatToolbar"
 
     var fontSize = 15.0
     var bodyFont: String?
@@ -54,12 +55,14 @@ final class ApplicationWorkspace {
     var defaultView = "reading"
     /// Finder 同款顶栏控件下方文字标签开关（默认关闭，仅图标态）；通过 macOS `UserDefaults` 持久化。
     var showToolbarLabels = false
+    /// 底部 Markdown 格式工具栏用户显隐开关（缺省开启 `true`）；通过 macOS `UserDefaults` 持久化，主窗与单文件窗同步。
+    var showFormatToolbar = true
     var agentProfiles: [StructuredAgentProfileInfo] = []
     var agentDefaultProfile: String?
     var preferredSettingsTab: SettingsModel.Tab?
     @ObservationIgnored var openSettingsHandler: (() -> Void)?
-    var defaultVisible: [String: Bool] = ["left": true, "right": true, "bottom": false]
-    var latestSize: [Region: CGFloat] = [.left: 260, .right: 250, .bottom: 230]
+    var defaultVisible: [String: Bool] = ["left": true, "right": true]
+    var latestSize: [Region: CGFloat] = [.left: 260, .right: 250]
     @ObservationIgnored var core: WorkspaceCore?
     /// 主窗展示请求发出后即视为存活，直到关窗。
     @ObservationIgnored var mainWindowPresented = false
@@ -90,6 +93,11 @@ final class ApplicationWorkspace {
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
         showToolbarLabels = userDefaults.bool(forKey: Self.showToolbarLabelsDefaultsKey)
+        if userDefaults.object(forKey: Self.showFormatToolbarDefaultsKey) == nil {
+            showFormatToolbar = true
+        } else {
+            showFormatToolbar = userDefaults.bool(forKey: Self.showFormatToolbarDefaultsKey)
+        }
         records = [WindowRecord(layout: Layout())]
         activeID = records[0].id
         bootstrapID = records[0].id
@@ -268,7 +276,7 @@ final class ApplicationWorkspace {
                 self.layoutLoadDegraded = true
                 self.initial.layout.reset()
                 self.latestSize = self.initial.layout.size
-                self.defaultVisible = ["left": true, "right": true, "bottom": false]
+                self.defaultVisible = ["left": true, "right": true]
                 self.recordDiagnostic("Hortus startup: layout fallback to default (\(error))")
             }
 
@@ -278,7 +286,7 @@ final class ApplicationWorkspace {
             // 读到的旧 layout 先在初始窗口里迁移，再把规范化结果作为新窗口模板。
             self.layoutTemplate = self.initial.layout.persistedState
             for region in Region.allCases {
-                self.initial.layout.visible[region] = self.defaultVisible[region.rawValue] ?? (region != .bottom)
+                self.initial.layout.visible[region] = self.defaultVisible[region.rawValue] ?? true
             }
             self.configure(self.initial)
             self.coreBootstrapped = true
@@ -364,7 +372,7 @@ final class ApplicationWorkspace {
             if let layoutTemplate { layout.restore(layoutTemplate) }
             layout.size = latestSize
             for region in Region.allCases {
-                layout.visible[region] = defaultVisible[region.rawValue] ?? (region != .bottom)
+                layout.visible[region] = defaultVisible[region.rawValue] ?? true
             }
         }
         return layout
@@ -532,7 +540,7 @@ final class ApplicationWorkspace {
             if let visible = saved?.visible {
                 for region in Region.allCases {
                     record.layout.visible[region] = visible[region.rawValue]
-                        ?? defaultVisible[region.rawValue] ?? (region != .bottom)
+                        ?? defaultVisible[region.rawValue] ?? true
                 }
             }
             record.lastVisible = visibility(record)
@@ -715,6 +723,11 @@ final class ApplicationWorkspace {
         syncAllWindowToolbars()
     }
 
+    func applyShowFormatToolbar(_ enabled: Bool) {
+        showFormatToolbar = enabled
+        userDefaults.set(enabled, forKey: Self.showFormatToolbarDefaultsKey)
+    }
+
     func syncAllWindowToolbars() {
         for record in records where !record.closing {
             if let window = record.window {
@@ -734,20 +747,35 @@ final class ApplicationWorkspace {
         if toolbar.displayMode != desired {
             toolbar.displayMode = desired
         }
-        Self.syncToolbarItemLabels(in: toolbar)
+        let isReading: Bool? = {
+            if let record = records.first(where: { $0.window === window }) {
+                return record.workspace.current?.document?.reading
+            }
+            if let standalone = standaloneRecords.first(where: { $0.window === window }) {
+                return standalone.document.reading
+            }
+            return nil
+        }()
+        Self.syncToolbarItemLabels(in: toolbar, isReading: isReading)
     }
 
-    static func syncToolbarItemLabels(in toolbar: NSToolbar) {
-        let labels: [String: String] = [
+    static func syncToolbarItemLabels(in toolbar: NSToolbar, isReading: Bool? = nil) {
+        var labels: [String: String] = [
             "left-panel": L10n.string("Sidebar"),
             "left-tools": L10n.string("Tools"),
             "editor-alignment": "",
             "editor-tabs": "",
             "source-mode": L10n.string("Source"),
             "right-tools": L10n.string("Tools"),
-            "bottom-panel": L10n.string("Bottom"),
             "right-panel": L10n.string("Right"),
+            "standalone-source-mode": L10n.string("Source"),
+            "standalone-toggle-outline": L10n.string("Outline"),
         ]
+        if let isReading {
+            let toggleLabel = isReading ? L10n.string("Editing") : L10n.string("Reading")
+            labels["read-edit-toggle"] = toggleLabel
+            labels["standalone-toggle-view"] = toggleLabel
+        }
         for item in toolbar.items {
             let id = item.itemIdentifier.rawValue
             if let localized = labels[id], item.label != localized {

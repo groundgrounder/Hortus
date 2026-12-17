@@ -114,7 +114,6 @@ enum KnowledgeUIInspection {
         var result: [String: Any] = [
             "left": layout.groups(in: .left).flatMap(\.tabs).map(\.token),
             "right": layout.groups(in: .right).flatMap(\.tabs).map(\.token),
-            "bottom_visible": layout.isShown(.bottom),
             "backlinks_label": L10n.string("Backlinks"),
             "tags_label": L10n.string("Tags"),
         ]

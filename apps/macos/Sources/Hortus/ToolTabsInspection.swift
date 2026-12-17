@@ -40,7 +40,7 @@ enum ToolTabsInspection {
         try FileManager.default.createDirectory(at: media, withIntermediateDirectories: true)
 
         fputs("tool-tabs: media \(media.path)\n", stderr)
-        layout.size[.bottom] = 300
+        layout.size[.right] = 300
         fputs("tool-tabs: show terminal\n", stderr)
         workspace.showTerminal()
         guard let firstShell = workspace.currentTerminalTab else { throw CocoaError(.coderValueNotFound) }
@@ -78,9 +78,9 @@ enum ToolTabsInspection {
             }
         }
 
-        // 静态工具与终端使用同一真实拖放路径：左 → 右 → 底部。
+        // 静态工具与终端使用同一真实拖放路径：左 → 右 → 左。
         let staticRight = layout.availableGroups(in: .right).first
-        let staticBottom = layout.availableGroups(in: .bottom).first
+        let staticLeft = layout.availableGroups(in: .left).first
         var staticToRight = false
         if let staticRight {
             staticToRight = try await ToolDragInspection.drag(
@@ -88,12 +88,12 @@ enum ToolTabsInspection {
                 && layout.region(containing: .tool(.outline)) == .right
         }
         var staticToBottom = false
-        if let staticBottom {
+        if let staticLeft {
             staticToBottom = try await ToolDragInspection.drag(
-                from: "panel-tab-outline", to: "group-tabs-\(staticBottom.id.uuidString)", window: window)
-                && layout.region(containing: .tool(.outline)) == .bottom
+                from: "panel-tab-outline", to: "group-tabs-\(staticLeft.id.uuidString)", window: window)
+                && layout.region(containing: .tool(.outline)) == .left
         }
-        if layout.region(containing: .tool(.outline)) == .bottom {
+        if layout.region(containing: .tool(.outline)) == .left {
             layout.moveToRegion(.tool(.outline), .right)
         }
         try await Task.sleep(for: .milliseconds(300))

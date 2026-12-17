@@ -361,7 +361,8 @@ struct EditorView: View {
                    hasDocument: true,
                    isReading: document.reading,
                    isMarkdown: document.isMarkdown,
-                   inFocusMode: workspace.focusSession != nil
+                   inFocusMode: workspace.focusSession != nil,
+                   isUserEnabled: workspace.application?.showFormatToolbar ?? true
                ) {
                 FormatToolbarView(
                     state: document.formatToolbarState,

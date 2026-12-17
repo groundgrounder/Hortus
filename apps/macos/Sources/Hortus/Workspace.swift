@@ -262,7 +262,8 @@ final class Workspace {
 
     // MARK: 统一工具标签
 
-    /// 每个窗口一个普通 Shell；布局里的终端占位 UUID 就位后按它建立会话。
+    /// 按需建立或接管布局中的终端工具：默认布局不含终端，不提前拉起进程；
+    /// 若从已保存布局或旧盘迁移中恢复出终端占位，则按其 UUID 接管单个 Shell 会话。
     func ensureTerminalTools() async {
         guard let layout else { return }
         guard let root else {
@@ -274,9 +275,8 @@ final class Workspace {
             layout.keepOnlyTerminal(first)
             terminals.adopt(id: first, root: root)
             await terminals.trim(to: [first])
-        } else if let tab = terminals.createShell() {
-            layout.insertTerminal(tab.id)
-            await terminals.trim(to: [tab.id])
+        } else {
+            await terminals.trim(to: [])
         }
     }
 
@@ -406,13 +406,7 @@ final class Workspace {
             return
         }
         if layout.availableGroups(in: region).isEmpty {
-            if region == .bottom {
-                if let tab = addShell(in: .bottom) {
-                    layout.reveal(.terminal(tab.id))
-                } else {
-                    _ = layout.ensureGroup(in: .bottom)
-                }
-            } else if let added = layout.ensureGroup(in: region), let id = added.terminalID, let root {
+            if let added = layout.ensureGroup(in: region), let id = added.terminalID, let root {
                 terminals.adopt(id: id, root: root)
             }
         }

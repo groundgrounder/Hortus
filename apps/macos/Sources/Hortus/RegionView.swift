@@ -2,7 +2,7 @@ import AppKit
 import ObjectiveC
 import SwiftUI
 
-/// 一个停靠区域：若干组工具，侧栏里上下排，底部面板里左右排，组间以统一结构细缝衔接。
+/// 一个侧栏停靠区域：若干组工具上下排列，组间以统一结构细缝衔接。
 struct RegionView: View {
     @Environment(Layout.self) private var layout
     @Environment(\.colorScheme) private var colorScheme
@@ -15,37 +15,19 @@ struct RegionView: View {
         let increased = contrast == .increased
         let seamWidth = ChromeMetrics.paneSeamWidth(dark: dark, increasedContrast: increased)
         let dividerColor = ChromePalette.chromeHairline(dark: dark, increasedContrast: increased)
-        if region == .bottom {
-            HStack(spacing: 0) {
-                ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                    if index > 0 {
-                        Rectangle()
-                            .fill(dividerColor)
-                            .frame(width: seamWidth)
-                    }
-                    GroupView(
-                        region: region,
-                        group: group,
-                        isPrimaryGroup: index == 0,
-                        isTrailingGroup: index == groups.count - 1
-                    )
+        VStack(spacing: 0) {
+            ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                if index > 0 {
+                    Rectangle()
+                        .fill(dividerColor)
+                        .frame(height: seamWidth)
                 }
-            }
-        } else {
-            VStack(spacing: 0) {
-                ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                    if index > 0 {
-                        Rectangle()
-                            .fill(dividerColor)
-                            .frame(height: seamWidth)
-                    }
-                    GroupView(
-                        region: region,
-                        group: group,
-                        isPrimaryGroup: index == 0,
-                        isTrailingGroup: index == groups.count - 1
-                    )
-                }
+                GroupView(
+                    region: region,
+                    group: group,
+                    isPrimaryGroup: index == 0,
+                    isTrailingGroup: index == groups.count - 1
+                )
             }
         }
     }
@@ -58,41 +40,40 @@ struct GroupView: View {
     let isPrimaryGroup: Bool
     var isTrailingGroup: Bool = true
 
-    /// 左右侧栏主组工具切换已收进唯一悬浮玻璃顶栏，仅底栏与次级拆分组保留组内 `TabStrip`。
+    /// 左右侧栏主组工具切换已收进唯一悬浮玻璃顶栏，仅次级拆分组保留组内 `TabStrip`。
     nonisolated static func showsHeaderTabStrip(region: Region, isPrimaryGroup: Bool) -> Bool {
-        region == .bottom || !isPrimaryGroup
+        _ = region
+        return !isPrimaryGroup
     }
 
-    /// macOS 27 统一轻量化设计：底栏与次级拆分组顶条采用悬浮胶囊栏，下方不再画全宽硬横线。
+    /// macOS 27 统一轻量化设计：次级拆分组顶条采用悬浮胶囊栏，下方不再画全宽硬横线。
     nonisolated static let showsHeaderDivider = false
 
     var body: some View {
         let showsTabStrip = Self.showsHeaderTabStrip(region: region, isPrimaryGroup: isPrimaryGroup)
-        let isPrimarySidebar = region != .bottom && isPrimaryGroup
         VStack(spacing: 0) {
             if showsTabStrip {
                 TabStrip(
                     region: region,
                     group: group,
-                    showsInlineAddButton: true,
-                    showsCollapseButton: region == .bottom && isTrailingGroup
+                    showsInlineAddButton: true
                 )
                 .padding(.horizontal, 10)
-                .padding(.top, region == .bottom ? 6 : 7)
-                .padding(.bottom, region == .bottom ? 4 : 5)
+                .padding(.top, 7)
+                .padding(.bottom, 5)
                 // 拖到标签栏：并入这一组
                 .modifier(DropZone(name: "merge:" + group.id.uuidString,
                                    enabled: layout.canMerge(layout.dragging, into: group), shape: .capsule) {
                     layout.move($0, into: group.id)
                 })
             }
-            PanelContent(tool: group.selected, isInPrimarySidebar: isPrimarySidebar)
+            PanelContent(tool: group.selected, isInPrimarySidebar: isPrimaryGroup)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(ContentFrameProbe(name: "group-content-" + group.id.uuidString))
                 // 拖到内容区：在这一组后面新开一组。高亮只盖住新组会出现的那一半
                 .modifier(DropZone(name: "split:" + group.id.uuidString,
                                    enabled: layout.canSplit(layout.dragging, after: group), shape: .rect(cornerRadius: 10),
-                                   preview: region == .bottom ? .trailing : .bottom) {
+                                   preview: .bottom) {
                     layout.split($0, to: region, after: group.id)
                 })
         }
@@ -233,9 +214,7 @@ enum ToolDisplayInfo {
     }
 }
 
-/// 底栏与次级拆分组共用的 macOS 27 悬浮胶囊标签栏：
-/// 底栏呈现左起紧凑胶囊标签（SF Symbol + 名称 + 悬停/选中 `×` 关闭钮）+ 紧邻圆形 `+` + 最右侧 `chevron.down` 收起底栏按钮；
-/// 次级拆分组保留铺满宽度的悬浮胶囊分段器与 `+` 按钮，且两者下方均无硬横线。
+/// 次级拆分组的 macOS 27 悬浮胶囊标签栏：保留铺满宽度的悬浮胶囊分段器与 `+` 按钮，下方无硬横线。
 struct TabStrip: View {
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
@@ -244,58 +223,29 @@ struct TabStrip: View {
     let region: Region
     let group: PanelGroup
     let showsInlineAddButton: Bool
-    var showsCollapseButton: Bool = false
 
     var body: some View {
         let dark = colorScheme == .dark
         let increased = contrast == .increased
-        let isBottom = region == .bottom
         HStack(spacing: 6) {
-            if isBottom {
-                HStack(spacing: 2) {
-                    ForEach(group.tabs) { tool in
-                        BottomTabStripItemView(
-                            tool: tool,
-                            title: ToolDisplayInfo.title(for: tool, workspace: workspace),
-                            symbol: ToolDisplayInfo.symbol(for: tool),
-                            selected: tool == group.selected,
-                            groupID: group.id,
-                            contextMenu: { menu(for: tool) }
-                        )
-                    }
+            HStack(spacing: 2) {
+                ForEach(group.tabs) { tool in
+                    SecondaryTabStripItemView(
+                        tool: tool,
+                        title: ToolDisplayInfo.title(for: tool, workspace: workspace),
+                        symbol: ToolDisplayInfo.symbol(for: tool),
+                        selected: tool == group.selected,
+                        groupID: group.id,
+                        contextMenu: { menu(for: tool) }
+                    )
                 }
-                .padding(.horizontal, 3)
-                .frame(height: ChromeMetrics.bottomTabBarHeight)
-                .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increased))
-                if showsInlineAddButton {
-                    TabStripAddMenuButton(group: group, circularGlass: true)
-                }
-                Spacer(minLength: 4)
-                if showsCollapseButton {
-                    BottomCollapseButton {
-                        workspace.toggleRegion(.bottom)
-                    }
-                }
-            } else {
-                HStack(spacing: 2) {
-                    ForEach(group.tabs) { tool in
-                        SecondaryTabStripItemView(
-                            tool: tool,
-                            title: ToolDisplayInfo.title(for: tool, workspace: workspace),
-                            symbol: ToolDisplayInfo.symbol(for: tool),
-                            selected: tool == group.selected,
-                            groupID: group.id,
-                            contextMenu: { menu(for: tool) }
-                        )
-                    }
-                }
-                .padding(.horizontal, 3)
-                .frame(maxWidth: .infinity)
-                .frame(height: ChromeMetrics.bottomTabBarHeight)
-                .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increased))
-                if showsInlineAddButton {
-                    TabStripAddMenuButton(group: group, circularGlass: true)
-                }
+            }
+            .padding(.horizontal, 3)
+            .frame(maxWidth: .infinity)
+            .frame(height: ChromeMetrics.bottomTabBarHeight)
+            .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increased))
+            if showsInlineAddButton {
+                TabStripAddMenuButton(group: group, circularGlass: true)
             }
         }
         .lineLimit(1)
@@ -320,106 +270,7 @@ struct TabStrip: View {
     }
 }
 
-/// 底栏悬浮胶囊内的单个工具标签：SF Symbol + 简短名称 + 同源柔和选中亮起 + 悬停/选中轻量 `×` 关闭钮 + 右键与拖拽。
-private struct BottomTabStripItemView<MenuContent: View>: View {
-    @Environment(Layout.self) private var layout
-    @Environment(Workspace.self) private var workspace
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let tool: ToolID
-    let title: String
-    let symbol: String
-    let selected: Bool
-    let groupID: UUID
-    @ViewBuilder let contextMenu: () -> MenuContent
-    @State private var hovered = false
-    @State private var closeHovered = false
-
-    var body: some View {
-        let dark = colorScheme == .dark
-        let increased = contrast == .increased
-        let showsClose = selected || hovered
-        HStack(spacing: 5) {
-            Image(systemName: symbol)
-                .font(.system(size: 11.5, weight: selected ? .medium : .regular))
-                .foregroundStyle(selected || hovered ? .primary : .secondary)
-            Text(title)
-                .font(.system(size: 11.5, weight: selected ? .medium : .regular))
-                .foregroundStyle(selected || hovered ? .primary : .secondary)
-                .fixedSize(horizontal: true, vertical: false)
-                .background(ContentFrameProbe(name: tool.probeName + "-title"))
-            if showsClose {
-                Button {
-                    workspace.closeTool(tool)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundStyle(closeHovered ? .primary : .secondary)
-                        .frame(width: 15, height: 15)
-                        .background(
-                            closeHovered ? ChromePalette.toolbarSegmentHoverFill(dark: dark, increasedContrast: increased) : .clear,
-                            in: .circle
-                        )
-                        .contentShape(.circle)
-                }
-                .buttonStyle(.plain)
-                .onHover { closeHovered = $0 }
-                .help(L10n.string("Close %@", title))
-                .accessibilityLabel(L10n.string("Close %@", title))
-            }
-        }
-        .padding(.leading, 9)
-        .padding(.trailing, showsClose ? 5 : 9)
-        .frame(height: ChromeMetrics.bottomTabItemHeight)
-        .background {
-            if selected {
-                Capsule()
-                    .fill(ChromePalette.toolbarSegmentActiveFill(dark: dark, increasedContrast: increased))
-                    .overlay {
-                        if increased {
-                            Capsule()
-                                .strokeBorder(
-                                    ChromePalette.topbarActiveTabBorder(dark: dark, increasedContrast: true),
-                                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: true)
-                                )
-                        }
-                    }
-            } else if hovered {
-                Capsule()
-                    .fill(ChromePalette.toolbarSegmentHoverFill(dark: dark, increasedContrast: increased))
-            }
-        }
-        .contentShape(.capsule)
-        .onHover { hovered = $0 }
-        .onTapGesture { layout.select(tool, in: groupID) }
-        .draggable(tool.token)
-        .onDragSessionUpdated { session in
-            #if DEBUG
-            let before = layout.dragging
-            #endif
-            switch session.phase {
-            case .initial, .active: layout.dragging = tool
-            default: layout.dragging = nil
-            }
-            #if DEBUG
-            DragInspection.recordDrag(session, tool: tool, groupID: groupID,
-                                      before: before, after: layout.dragging)
-            #endif
-        }
-        .contextMenu { contextMenu() }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-        .accessibilityAction { layout.select(tool, in: groupID) }
-        .accessibilityAction(named: L10n.string("Close %@", title)) { workspace.closeTool(tool) }
-        .help(title)
-        .background(ContentFrameProbe(name: tool.probeName))
-        .animation(.easeOut(duration: 0.12), value: selected)
-        .animation(.easeOut(duration: 0.12), value: hovered)
-    }
-}
-
-/// 次级拆分组悬浮胶囊内的单个工具标签：宽时完整标题、极窄时平滑退回图标，与顶栏/底栏共享同源选中高亮。
+/// 次级拆分组悬浮胶囊内的单个工具标签：宽时完整标题、极窄时平滑退回图标，与顶栏共享同源选中高亮。
 private struct SecondaryTabStripItemView<MenuContent: View>: View {
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
@@ -491,35 +342,6 @@ private struct SecondaryTabStripItemView<MenuContent: View>: View {
         .background(ContentFrameProbe(name: tool.probeName))
         .animation(.easeOut(duration: 0.12), value: selected)
         .animation(.easeOut(duration: 0.12), value: hovered)
-    }
-}
-
-/// 底栏最右侧轻量收起按钮（`chevron.down`）。
-private struct BottomCollapseButton: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let action: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        let dark = colorScheme == .dark
-        let increased = contrast == .increased
-        Button(action: action) {
-            Image(systemName: "chevron.down")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(hovered ? .primary : .secondary)
-                .frame(width: 24, height: 24)
-                .background(
-                    hovered ? ChromePalette.toolbarSegmentHoverFill(dark: dark, increasedContrast: increased) : .clear,
-                    in: .circle
-                )
-                .contentShape(.circle)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .help(L10n.string("Hide Bottom Panel"))
-        .accessibilityLabel(L10n.string("Hide Bottom Panel"))
-        .accessibilityIdentifier("bottom-panel-collapse")
     }
 }
 
@@ -861,53 +683,8 @@ struct ToolbarToolSwitcher: View {
     }
 
     private func fullLayout(dark: Bool, increasedContrast: Bool) -> some View {
-        HStack(spacing: ToolbarToolSwitcherLayout.capsuleToAddSpacing) {
-            HStack(spacing: ToolbarToolSwitcherLayout.segmentSpacing) {
-                ForEach(resolution.visibleTools) { tool in
-                    ToolbarToolSegmentButton(
-                        tool: tool,
-                        title: ToolDisplayInfo.title(for: tool, workspace: workspace),
-                        symbol: ToolDisplayInfo.symbol(for: tool),
-                        selected: tool == group.selected,
-                        groupID: group.id
-                    )
-                }
-            }
-            .padding(.horizontal, ToolbarToolSwitcherLayout.capsuleHorizontalPadding)
-            .frame(height: ChromeMetrics.topbarTabHeight)
-            .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increasedContrast))
-            .modifier(DropZone(name: "merge:" + group.id.uuidString,
-                               enabled: layout.canMerge(layout.dragging, into: group),
-                               shape: .capsule) {
-                layout.move($0, into: group.id)
-            })
-
-            Menu {
-                ToolbarToolManageAndAddMenuContent(
-                    group: group,
-                    overflowTools: [],
-                    allTools: nil
-                )
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .frame(width: ToolbarToolSwitcherLayout.addButtonWidth, height: ChromeMetrics.topbarTabHeight)
-                    .modifier(ToolbarGlassCircleModifier(dark: dark, increasedContrast: increasedContrast))
-                    .contentShape(.circle)
-            }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .menuIndicator(.hidden)
-            .help(L10n.string("Add Tool"))
-            .accessibilityLabel(L10n.string("Add Tool"))
-            .accessibilityIdentifier("group-add-button")
-            .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
-        }
-    }
-
-    private func overflowLayout(dark: Bool, increasedContrast: Bool) -> some View {
-        HStack(spacing: ToolbarToolSwitcherLayout.segmentSpacing) {
+        let mirrored = ToolbarToolSwitcherLayout.isAddButtonLeading(for: region)
+        let toolsCapsule = HStack(spacing: ToolbarToolSwitcherLayout.segmentSpacing) {
             ForEach(resolution.visibleTools) { tool in
                 ToolbarToolSegmentButton(
                     tool: tool,
@@ -917,29 +694,91 @@ struct ToolbarToolSwitcher: View {
                     groupID: group.id
                 )
             }
-            Menu {
-                ToolbarToolManageAndAddMenuContent(
-                    group: group,
-                    overflowTools: resolution.overflowTools,
-                    allTools: nil
-                )
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(
-                        width: ToolbarToolSwitcherLayout.segmentWidth,
-                        height: ChromeMetrics.toolbarSwitcherItemHeight
-                    )
-                    .contentShape(.capsule)
+        }
+        .padding(.horizontal, ToolbarToolSwitcherLayout.capsuleHorizontalPadding)
+        .frame(height: ChromeMetrics.topbarTabHeight)
+        .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increasedContrast))
+        .modifier(DropZone(name: "merge:" + group.id.uuidString,
+                           enabled: layout.canMerge(layout.dragging, into: group),
+                           shape: .capsule) {
+            layout.move($0, into: group.id)
+        })
+
+        let addButton = Menu {
+            ToolbarToolManageAndAddMenuContent(
+                group: group,
+                overflowTools: [],
+                allTools: nil
+            )
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.primary)
+                .frame(width: ToolbarToolSwitcherLayout.addButtonWidth, height: ChromeMetrics.topbarTabHeight)
+                .modifier(ToolbarGlassCircleModifier(dark: dark, increasedContrast: increasedContrast))
+                .contentShape(.circle)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .help(L10n.string("Add Tool"))
+        .accessibilityLabel(L10n.string("Add Tool"))
+        .accessibilityIdentifier("group-add-button")
+        .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
+
+        return HStack(spacing: ToolbarToolSwitcherLayout.capsuleToAddSpacing) {
+            if mirrored {
+                addButton
+                toolsCapsule
+            } else {
+                toolsCapsule
+                addButton
             }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
-            .menuIndicator(.hidden)
-            .help(L10n.string("More Tools"))
-            .accessibilityLabel(L10n.string("More Tools"))
-            .accessibilityIdentifier("group-add-button")
-            .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
+        }
+    }
+
+    private func overflowLayout(dark: Bool, increasedContrast: Bool) -> some View {
+        let mirrored = ToolbarToolSwitcherLayout.isOverflowButtonLeading(for: region)
+        let moreButton = Menu {
+            ToolbarToolManageAndAddMenuContent(
+                group: group,
+                overflowTools: resolution.overflowTools,
+                allTools: nil
+            )
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(
+                    width: ToolbarToolSwitcherLayout.segmentWidth,
+                    height: ChromeMetrics.toolbarSwitcherItemHeight
+                )
+                .contentShape(.capsule)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .help(L10n.string("More Tools"))
+        .accessibilityLabel(L10n.string("More Tools"))
+        .accessibilityIdentifier("group-add-button")
+        .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
+
+        return HStack(spacing: ToolbarToolSwitcherLayout.segmentSpacing) {
+            if mirrored {
+                moreButton
+            }
+            ForEach(resolution.visibleTools) { tool in
+                ToolbarToolSegmentButton(
+                    tool: tool,
+                    title: ToolDisplayInfo.title(for: tool, workspace: workspace),
+                    symbol: ToolDisplayInfo.symbol(for: tool),
+                    selected: tool == group.selected,
+                    groupID: group.id
+                )
+            }
+            if !mirrored {
+                moreButton
+            }
         }
         .padding(.horizontal, ToolbarToolSwitcherLayout.capsuleHorizontalPadding)
         .frame(height: ChromeMetrics.topbarTabHeight)

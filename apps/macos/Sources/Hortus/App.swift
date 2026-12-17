@@ -216,7 +216,6 @@ struct HortusCommandAvailability: Equatable {
     let canNewShell: Bool
     let canToggleLeftSidebar: Bool
     let canToggleRightSidebar: Bool
-    let canToggleBottomPanel: Bool
     let canResetLayout: Bool
 
     init(application: ApplicationWorkspace) {
@@ -243,7 +242,6 @@ struct HortusCommandAvailability: Equatable {
             canNewShell = false
             canToggleLeftSidebar = false
             canToggleRightSidebar = standalone.canToggleOutline
-            canToggleBottomPanel = false
             canResetLayout = false
         } else {
             isStandalone = false
@@ -267,7 +265,6 @@ struct HortusCommandAvailability: Equatable {
             canNewShell = workspace.root != nil
             canToggleLeftSidebar = true
             canToggleRightSidebar = true
-            canToggleBottomPanel = true
             canResetLayout = true
         }
     }
@@ -476,6 +473,11 @@ private struct HortusCommands: Commands {
             ))
             .keyboardShortcut("/", modifiers: .command)
             .disabled(!availability.canToggleSourceMode)
+            Toggle(L10n.string("Format Toolbar"), isOn: Binding(
+                get: { application.showFormatToolbar },
+                set: { application.applyShowFormatToolbar($0) }
+            ))
+            .keyboardShortcut("b", modifiers: [.option, .command])
         }
         CommandMenu("View") {
             Button(L10n.string("Focus Diagram")) {
@@ -536,9 +538,6 @@ private struct HortusCommands: Commands {
             Toggle("Right Sidebar", isOn: rightSidebarShown())
                 .keyboardShortcut("i", modifiers: [.option, .command])
                 .disabled(!availability.canToggleRightSidebar)
-            Toggle("Bottom Panel", isOn: shown(.bottom))
-                .keyboardShortcut("j", modifiers: .command)
-                .disabled(!availability.canToggleBottomPanel)
             Divider()
             Button("Reset Layout") {
                 guard standalone == nil else { return }

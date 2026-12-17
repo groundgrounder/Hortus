@@ -1666,7 +1666,6 @@ enum EditingInspection {
         captures.append(["name": "m25-folder-live-preview-light", "scale": window.backingScaleFactor])
 
         // 2. 深色文件夹窗：源码模式 + 标题激活态
-        workspace.layout?.visible[.bottom] = false
         try await applyAppearance(dark: true)
         if !document.sourceMode { await workspace.toggleCurrentSourceMode() }
         try await wait { view.sourceMode && view.sourceStyling?.pending == false }
@@ -1683,7 +1682,6 @@ enum EditingInspection {
 
         // 3. 实时预览下可视化表格单元格原位编辑态（行内启用、块级禁用）
         window.setContentSize(NSSize(width: 1240, height: 800))
-        workspace.layout?.visible[.bottom] = false
         try await applyAppearance(dark: false)
         if document.sourceMode { await workspace.toggleCurrentSourceMode() }
         try await wait {

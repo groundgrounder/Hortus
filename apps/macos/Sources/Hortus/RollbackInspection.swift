@@ -478,7 +478,6 @@ enum RollbackInspection {
         } else {
             try await select(model, entry: "Hunks.md")
         }
-        layout.visible[.bottom] = false
         try await Task.sleep(for: .milliseconds(400))
         return [
             "mode": result ? "rollback-screenshot-result" : "rollback-screenshot",

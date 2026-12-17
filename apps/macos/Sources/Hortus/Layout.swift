@@ -81,13 +81,12 @@ enum ToolID: Hashable, Identifiable, Sendable {
 }
 
 enum Region: String, CaseIterable, Identifiable, Codable, Sendable {
-    case left, right, bottom
+    case left, right
     var id: String { rawValue }
     var title: String {
         switch self {
         case .left: L10n.string("Left Sidebar")
         case .right: L10n.string("Right Sidebar")
-        case .bottom: L10n.string("Bottom Panel")
         }
     }
 }
@@ -122,32 +121,36 @@ final class Layout {
     private var terminalAnchor: TerminalAnchor?
 
     init() {
-        let terminalID = UUID()
+        let rightGroup = PanelGroup(
+            tabs: [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)],
+            selected: .tool(.outline)
+        )
         groups = [
             .left: [PanelGroup(tabs: [.tool(.files), .tool(.search), .tool(.tags)], selected: .tool(.files))],
-            .right: [PanelGroup(tabs: [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)], selected: .tool(.outline))],
-            .bottom: [PanelGroup(tabs: [.terminal(terminalID)], selected: .terminal(terminalID))],
+            .right: [rightGroup],
         ]
-        visible = [.left: true, .right: true, .bottom: false]
-        size = [.left: 260, .right: 250, .bottom: 230]
+        visible = [.left: true, .right: true]
+        size = [.left: 260, .right: 250]
         lastSelectedTool = .tool(.files)
-        lastTerminalID = terminalID
-        terminalAnchor = TerminalAnchor(region: .bottom, groupID: groups[.bottom]?.first?.id, index: 0)
+        lastTerminalID = nil
+        terminalAnchor = TerminalAnchor(region: .right, groupID: rightGroup.id, index: rightGroup.tabs.count)
     }
 
     func reset() {
-        let terminalID = UUID()
+        let rightGroup = PanelGroup(
+            tabs: [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)],
+            selected: .tool(.outline)
+        )
         groups = [
             .left: [PanelGroup(tabs: [.tool(.files), .tool(.search), .tool(.tags)], selected: .tool(.files))],
-            .right: [PanelGroup(tabs: [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)], selected: .tool(.outline))],
-            .bottom: [PanelGroup(tabs: [.terminal(terminalID)], selected: .terminal(terminalID))],
+            .right: [rightGroup],
         ]
-        visible = [.left: true, .right: true, .bottom: false]
-        size = [.left: 260, .right: 250, .bottom: 230]
+        visible = [.left: true, .right: true]
+        size = [.left: 260, .right: 250]
         dragging = nil
         lastSelectedTool = .tool(.files)
-        lastTerminalID = terminalID
-        terminalAnchor = TerminalAnchor(region: .bottom, groupID: groups[.bottom]?.first?.id, index: 0)
+        lastTerminalID = nil
+        terminalAnchor = TerminalAnchor(region: .right, groupID: rightGroup.id, index: rightGroup.tabs.count)
     }
 
     func groups(in region: Region) -> [PanelGroup] { groups[region] ?? [] }
@@ -207,10 +210,10 @@ final class Layout {
         return groups(in: region).contains { $0.tabs.contains(.terminal(id)) && $0.selected == .terminal(id) }
     }
 
-    /// 加号或命令新建工具时的默认组：优先当前终端所在组，否则底部最后一组。
+    /// 加号或命令新建终端时的默认组：优先当前终端所在组，否则右侧栏主组。
     var defaultTerminalGroupID: UUID? {
         if let id = currentTerminalID ?? terminalIDs.first, let group = group(containing: .terminal(id)) { return group.id }
-        return groups(in: .bottom).last?.id
+        return groups(in: .right).first?.id
     }
 
     // MARK: 选中与显示
@@ -249,7 +252,6 @@ final class Layout {
         let preferred: [StaticTool] = switch region {
         case .left: [.files, .search, .tags, .outline, .backlinks, .changes, .agent]
         case .right: [.outline, .backlinks, .changes, .agent, .files, .search, .tags]
-        case .bottom: []
         }
         let present = Set(staticTools)
         let tool = preferred.first { !present.contains($0) }
@@ -285,9 +287,9 @@ final class Layout {
             return false
         }
         guard let located = groupID.flatMap({ locate(groupID: $0) })
-            ?? groups(in: .bottom).indices.last.map({ (.bottom, $0) }) else {
-            groups[.bottom] = [PanelGroup(tabs: [tool], selected: tool)]
-            visible[.bottom] = true
+            ?? groups(in: .right).indices.first.map({ (.right, $0) }) else {
+            groups[.right] = [PanelGroup(tabs: [tool], selected: tool)]
+            visible[.right] = true
             noteSelection(tool)
             return true
         }
@@ -476,6 +478,9 @@ extension Layout {
     /// 会话里的每窗口布局：保留静态工具、隐藏兼容项、可见性和尺寸。
     var state: LayoutState { encodedState(includeVisible: true) }
 
+    /// 共享配置契约 `crates/hortus-config` 要求落盘始终包含合法的 `bottom` 占位键（允许空组）。
+    private static let legacyBottomPlaceholderSize: Double = 230
+
     private func encodedState(includeVisible: Bool) -> LayoutState {
         var encoded: [String: LayoutState.RegionState] = [:]
         var terminalWritten = false
@@ -497,13 +502,18 @@ extension Layout {
                 guard !tabs.isEmpty, let selected = encodedSelection(group.selected, in: tabs) else { continue }
                 list.append(LayoutState.Group(id: group.id, tabs: tabs, selected: selected))
             }
+            let fallbackSize: Double = region == .left ? 260 : 250
             encoded[region.rawValue] = LayoutState.RegionState(
-                groups: list, visible: includeVisible ? (visible[region] ?? false) : nil,
-                size: Double(size[region] ?? 250))
+                groups: list,
+                visible: includeVisible ? (visible[region] ?? false) : nil,
+                size: Double(size[region] ?? CGFloat(fallbackSize))
+            )
         }
-        if !terminalWritten {
-            insertTerminalPlaceholder(into: &encoded, includeVisible: includeVisible)
-        }
+        encoded["bottom"] = LayoutState.RegionState(
+            groups: [],
+            visible: includeVisible ? false : nil,
+            size: Self.legacyBottomPlaceholderSize
+        )
         return LayoutState(regions: encoded)
     }
 
@@ -511,30 +521,6 @@ extension Layout {
         if case .terminal = selected, tabs.contains("terminal") { return "terminal" }
         if let staticTool = selected.staticTool, tabs.contains(staticTool.rawValue) { return staticTool.rawValue }
         return tabs.first
-    }
-
-    /// 终端全部关闭时，用最后位置或底部最后一组记录重启 Shell 的位置。
-    private func insertTerminalPlaceholder(into encoded: inout [String: LayoutState.RegionState], includeVisible: Bool) {
-        let anchorRegion = terminalAnchor?.region ?? .bottom
-        var region = anchorRegion
-        if encoded[region.rawValue]?.groups.isEmpty != false {
-            region = .bottom
-        }
-        var groups = encoded[region.rawValue]?.groups ?? []
-        var groupIndex = groups.firstIndex { $0.id == terminalAnchor?.groupID }
-        if groupIndex == nil { groupIndex = groups.indices.last }
-        if let index = groupIndex {
-            let at = min(max(terminalAnchor?.index ?? 0, 0), groups[index].tabs.count)
-            groups[index].tabs.insert("terminal", at: at)
-            groups[index].selected = "terminal"
-        } else {
-            groups.append(LayoutState.Group(id: UUID(), tabs: ["terminal"], selected: "terminal"))
-        }
-        let old = encoded[region.rawValue]
-        encoded[region.rawValue] = LayoutState.RegionState(
-            groups: groups,
-            visible: includeVisible ? old?.visible : nil,
-            size: old?.size ?? Double(size[region] ?? 250))
     }
 
     func restore(_ state: LayoutState) {
@@ -565,6 +551,35 @@ extension Layout {
             if let shown = value.visible { visible[region] = shown }
             size[region] = CGFloat(value.size)
         }
+
+        // 旧盘兼容：将历史 layout.toml / session.toml 里 `regions["bottom"]` 的静态工具与终端
+        // 去重迁入右侧栏，且保持原有右侧栏选中项不丢失。
+        if let legacyBottom = state.regions["bottom"] {
+            var migrated: [ToolID] = []
+            for group in legacyBottom.groups {
+                for raw in group.tabs {
+                    if let tool = StaticTool(rawValue: raw) {
+                        if seenStatic.insert(tool).inserted {
+                            migrated.append(.tool(tool))
+                        }
+                    } else if raw == "terminal" {
+                        if !usedTerminal {
+                            usedTerminal = true
+                            migrated.append(.terminal(UUID()))
+                        }
+                    }
+                }
+            }
+            if !migrated.isEmpty {
+                if var rightGroups = restored[.right], !rightGroups.isEmpty {
+                    rightGroups[0].tabs.append(contentsOf: migrated)
+                    restored[.right] = rightGroups
+                } else {
+                    restored[.right] = [PanelGroup(tabs: migrated, selected: migrated[0])]
+                }
+            }
+        }
+
         for (tool, region) in [(StaticTool.tags, Region.left), (.backlinks, .right)]
             where !seenStatic.contains(tool) {
             let tab = ToolID.tool(tool)

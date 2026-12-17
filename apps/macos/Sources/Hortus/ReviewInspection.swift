@@ -432,7 +432,6 @@ enum ReviewInspection {
             try await require(model.detail?.entry.id == entry, "截图条目详情未就绪")
         }
         let summary = try requireSummary(model)
-        layout.visible[.bottom] = false
         try await Task.sleep(for: .milliseconds(400))
         return [
             "mode": "review-screenshot",
