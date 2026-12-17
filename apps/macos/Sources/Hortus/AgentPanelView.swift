@@ -272,16 +272,16 @@ struct AgentPanelView: View {
                 }
                 .background {
                     // 完整保留 M28 顶栏柔边穿透：原生磨砂材质配底部柔边渐隐遮罩，
-                    // 无硬分隔线、与 .sidebar 材质自然融合，且滚入消息在配置档标题后方柔和虚化不重叠文字。
+                    // 无硬分隔线、与 .sidebar 材质自然融合，且在子顶栏高度内保持充分遮挡、仅在下方 16 pt 柔边渐隐，避免滚入文字与配置档标题重叠。
                     Rectangle()
-                        .fill(increasedContrast ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.regularMaterial))
+                        .fill(increasedContrast ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.thickMaterial))
                         .padding(.bottom, -16)
                         .ignoresSafeArea(edges: .top)
                         .mask(
                             LinearGradient(
                                 stops: [
                                     .init(color: .black, location: 0.0),
-                                    .init(color: .black.opacity(0.96), location: 0.72),
+                                    .init(color: .black, location: 0.84),
                                     .init(color: .clear, location: 1.0),
                                 ],
                                 startPoint: .top,
@@ -844,7 +844,7 @@ struct AgentPanelView: View {
         if let effortLabel,
            AgentComposerLayout.usesMergedModelThoughtMenu(panelWidth: panelWidth, hasThoughtLevels: true) {
             let hideEffort = AgentComposerLayout.hidesEffortInMergedTrigger(panelWidth: panelWidth)
-            let mergedMaxWidth: CGFloat = max(68, panelWidth - 118)
+            let mergedMaxWidth: CGFloat = max(68, panelWidth - 102)
             let horizontalPad: CGFloat = hideEffort ? 5 : 6
             let tooltip = "\(model.currentModelDisplayName) · \(effortLabel)"
             AgentCappedWidthLayout(maxWidth: mergedMaxWidth) {

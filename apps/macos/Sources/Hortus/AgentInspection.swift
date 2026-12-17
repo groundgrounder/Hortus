@@ -1830,8 +1830,8 @@ enum AgentInspection {
         application.applyShowFormatToolbar(true)
 
         // 6. 06-standalone-window-outline.png（轻量独立窗口：[</>] 居标题左 + [✏️/📖] 居右 + 大纲抽屉）
-        let standaloneDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hortus-m30-standalone-\(UUID().uuidString)", isDirectory: true)
+        let standaloneDir = URL(fileURLWithPath: "/tmp/hortus-m30-demo/standalone", isDirectory: true)
+        try? FileManager.default.removeItem(at: standaloneDir)
         defer { try? FileManager.default.removeItem(at: standaloneDir) }
         try FileManager.default.createDirectory(at: standaloneDir, withIntermediateDirectories: true)
         let standaloneFile = standaloneDir.appendingPathComponent("Markdown field guide.md")
