@@ -1714,13 +1714,26 @@ fn l27b_v2_a4_structured_launch_routing_empty_dock_and_terminal_fallback() {
                 );
                 assert_eq!(win.inner.state.borrow().last_alert, None);
 
-                // 2. 结构化配置档下触发 win.launch-agent / win.launch-agent-profile / win.dock-launch-agent
-                // 全部直达原生 AgentPanel 并切换对应配置档，绝不弹出 {guide} 告警。
+                // 2. 旧终端 Agent 动作已彻底移除；win.open-agent-panel 与 dock-add-tool("left:agent")
+                // 全部直达原生 AgentPanel，绝不弹出告警。
+                for removed in [
+                    "launch-agent",
+                    "launch-agent-profile",
+                    "launch-custom-agent",
+                    "dock-launch-agent",
+                    "dock-launch-agent-profile",
+                    "dock-launch-custom-agent",
+                ] {
+                    assert!(
+                        win.inner.window.lookup_action(removed).is_none(),
+                        "legacy action {removed} must be removed"
+                    );
+                }
                 win.inner.right_split.set_show_sidebar(false);
                 pump_ms(40);
                 gio::prelude::ActionGroupExt::activate_action(
                     &win.inner.window,
-                    "launch-agent",
+                    "open-agent-panel",
                     None,
                 );
                 assert!(
@@ -1729,27 +1742,14 @@ fn l27b_v2_a4_structured_launch_routing_empty_dock_and_terminal_fallback() {
                             && win.inner.agent_panel.selected_profile_id().as_deref()
                                 == Some("acp-default")
                     }),
-                    "win.launch-agent should open AgentPanel with default structured profile"
+                    "win.open-agent-panel should open AgentPanel with default structured profile"
                 );
                 assert_eq!(win.inner.state.borrow().last_alert, None);
 
                 gio::prelude::ActionGroupExt::activate_action(
                     &win.inner.window,
-                    "launch-agent-profile",
-                    Some(&"codex-alt".to_variant()),
-                );
-                assert!(
-                    pump_until(2000, || {
-                        win.inner.agent_panel.selected_profile_id().as_deref() == Some("codex-alt")
-                    }),
-                    "win.launch-agent-profile should switch AgentPanel to target structured profile"
-                );
-                assert_eq!(win.inner.state.borrow().last_alert, None);
-
-                gio::prelude::ActionGroupExt::activate_action(
-                    &win.inner.window,
-                    "dock-launch-agent",
-                    Some(&"left".to_variant()),
+                    "dock-add-tool",
+                    Some(&"left:agent".to_variant()),
                 );
                 assert!(
                     pump_until(2000, || {
@@ -1760,13 +1760,17 @@ fn l27b_v2_a4_structured_launch_routing_empty_dock_and_terminal_fallback() {
                             && win.inner.agent_panel.selected_profile_id().as_deref()
                                 == Some("acp-default")
                     }),
-                    "win.dock-launch-agent('left') should open AgentPanel in requested region"
+                    "win.dock-add-tool('left:agent') should open AgentPanel in requested region"
                 );
                 assert_eq!(win.inner.state.borrow().last_alert, None);
 
-                // 3. 「在终端打开」兜底入口防回环：仅有结构化档时直接打开干净交互式终端且零告警。
+                // 3. 新建纯粹终端标签零告警。
                 assert_eq!(win.inner.terminal_host.last_active_tab_id(), None);
-                win.inner.open_agent_terminal_fallback();
+                gio::prelude::ActionGroupExt::activate_action(
+                    &win.inner.window,
+                    "dock-new-shell",
+                    Some(&"bottom".to_variant()),
+                );
                 assert!(
                     pump_until(3000, || {
                         win.inner
@@ -1775,7 +1779,7 @@ fn l27b_v2_a4_structured_launch_routing_empty_dock_and_terminal_fallback() {
                             .and_then(|id| win.inner.terminal_host.tab_region(id))
                             .is_some()
                     }),
-                    "terminal fallback must open a real terminal tab instead of looping or alerting"
+                    "dock-new-shell must open a pure shell terminal tab"
                 );
                 assert_eq!(win.inner.state.borrow().last_alert, None);
 
@@ -2703,10 +2707,9 @@ fn l27b_v4_a1_topbar_three_actions_more_menu_and_on_demand_status_dot() {
                     "status_box ({status_tip:?}) and profile_combo ({combo_tip:?}) tooltips must keep confirmed model name"
                 );
 
-                // 4. 校验 ⋯ 更多菜单的 3 条回调（查看改动 / 在终端打开 / Agent 设置）独立可触发且点击后自动收起。
+                // 4. 校验 ⋯ 更多菜单的 2 条回调（查看改动 / Agent 设置）独立可触发且无旧终端兜底项。
                 let standalone = crate::agent::AgentPanel::new();
                 let changes_hits = Rc::new(std::cell::Cell::new(0usize));
-                let terminal_hits = Rc::new(std::cell::Cell::new(0usize));
                 let settings_hits = Rc::new(std::cell::Cell::new(0usize));
                 standalone.set_callbacks(crate::agent::AgentPanelCallbacks {
                     on_open_settings: {
@@ -2715,10 +2718,6 @@ fn l27b_v4_a1_topbar_three_actions_more_menu_and_on_demand_status_dot() {
                     },
                     on_open_changes: {
                         let c = Rc::clone(&changes_hits);
-                        Rc::new(move || c.set(c.get() + 1))
-                    },
-                    on_open_terminal_fallback: {
-                        let c = Rc::clone(&terminal_hits);
                         Rc::new(move || c.set(c.get() + 1))
                     },
                     on_changes_dirty: Rc::new(|| {}),
@@ -2732,19 +2731,13 @@ fn l27b_v4_a1_topbar_three_actions_more_menu_and_on_demand_status_dot() {
                     on_query_active_selection: Rc::new(|| None),
                     on_insert_reply: Rc::new(|_| {}),
                 });
-                let (btn_changes, btn_terminal, btn_settings) = standalone.more_menu_buttons();
+                let (btn_changes, btn_settings) = standalone.more_menu_buttons();
                 btn_changes.emit_clicked();
-                btn_terminal.emit_clicked();
                 btn_settings.emit_clicked();
                 assert_eq!(
                     changes_hits.get(),
                     1,
                     "more menu must trigger on_open_changes"
-                );
-                assert_eq!(
-                    terminal_hits.get(),
-                    1,
-                    "more menu must trigger on_open_terminal_fallback"
                 );
                 assert_eq!(
                     settings_hits.get(),
@@ -2760,26 +2753,14 @@ fn l27b_v4_a1_topbar_three_actions_more_menu_and_on_demand_status_dot() {
                     "standalone AgentPanel with more menu must drop with zero leaks"
                 );
 
-                // 同时在主窗验证 ⋯ 菜单「查看改动」与「在终端打开」真实联动窗口。
-                let (win_changes_btn, win_terminal_btn, _win_settings_btn) =
-                    panel.more_menu_buttons();
+                // 同时在主窗验证 ⋯ 菜单「查看改动」真实联动窗口。
+                let (win_changes_btn, _win_settings_btn) = panel.more_menu_buttons();
                 win_changes_btn.emit_clicked();
                 assert!(
                     pump_until(2000, || {
                         win.inner.is_static_tool_visible(StaticToolKind::Changes)
                     }),
                     "more menu Open Changes must activate Changes panel"
-                );
-                win_terminal_btn.emit_clicked();
-                assert!(
-                    pump_until(3000, || {
-                        win.inner
-                            .terminal_host
-                            .last_active_tab_id()
-                            .and_then(|id| win.inner.terminal_host.tab_region(id))
-                            .is_some()
-                    }),
-                    "more menu Open in Terminal must open a terminal tab"
                 );
 
                 close_window_and_verify_zero_leaks(win);

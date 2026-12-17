@@ -69,7 +69,6 @@ struct TabStripChipInner {
     region: Cell<PanelRegion>,
     root: gtk4::Box,
     center_box: gtk4::Box,
-    icon: gtk4::Image,
     label: gtk4::Label,
     selected: Cell<bool>,
 }
@@ -122,12 +121,6 @@ impl TabStripChip {
         }
     }
 
-    fn update(&self, title: &str, icon_name: &str) {
-        self.inner.icon.set_icon_name(Some(icon_name));
-        self.inner.label.set_text(title);
-        self.inner.root.set_tooltip_text(Some(title));
-    }
-
     fn widget(&self) -> &gtk4::Box {
         &self.inner.root
     }
@@ -166,7 +159,6 @@ struct ToolDockState {
     static_widgets: HashMap<StaticToolKind, gtk4::Widget>,
     entries: HashMap<DockTabId, DockTabEntry>,
     preferred_terminal_region: PanelRegion,
-    agent_profiles: Vec<(String, String)>,
     callbacks: Option<DockCallbacks>,
     suppress_callbacks: bool,
     disposing: bool,
@@ -221,7 +213,6 @@ impl ToolDock {
                 static_widgets,
                 entries: HashMap::new(),
                 preferred_terminal_region: PanelRegion::Bottom,
-                agent_profiles: Vec::new(),
                 callbacks: None,
                 suppress_callbacks: false,
                 disposing: false,
@@ -404,7 +395,6 @@ impl ToolDock {
                 region: Cell::new(region),
                 root: root.clone(),
                 center_box,
-                icon,
                 label,
                 selected: Cell::new(false),
             }),
@@ -823,36 +813,17 @@ impl ToolDock {
         menu.append_section(None, &close_sec);
     }
 
-    pub fn set_agent_profiles(&self, profiles: Vec<(String, String)>) {
-        let changed = {
-            let mut st = self.inner.state.borrow_mut();
-            if st.agent_profiles == profiles {
-                false
-            } else {
-                st.agent_profiles = profiles;
-                true
-            }
-        };
-        if changed {
-            Self::rebuild_add_menus(&self.inner);
-        }
-    }
-
     fn rebuild_add_menus(inner: &Rc<ToolDockInner>) {
-        let (locations, agent_profiles): (
-            HashMap<StaticToolKind, PanelRegion>,
-            Vec<(String, String)>,
-        ) = {
+        let locations: HashMap<StaticToolKind, PanelRegion> = {
             let st = inner.state.borrow();
-            let locs = StaticToolKind::ALL
+            StaticToolKind::ALL
                 .into_iter()
                 .filter_map(|k| {
                     st.entries
                         .get(&DockTabId::Static(k))
                         .map(|entry| (k, entry.region))
                 })
-                .collect();
-            (locs, st.agent_profiles.clone())
+                .collect()
         };
         for (&region, rw) in &inner.regions {
             rw.add_menu.remove_all();
@@ -864,32 +835,6 @@ impl ToolDock {
                 Some(&region.id().to_variant()),
             );
             term_sec.append_item(&shell_item);
-
-            let agent_item = gio::MenuItem::new(Some(tr(Key::MenuLaunchAgent)), None);
-            agent_item.set_action_and_target_value(
-                Some("win.dock-launch-agent"),
-                Some(&region.id().to_variant()),
-            );
-            term_sec.append_item(&agent_item);
-
-            if agent_profiles.len() > 1 {
-                for (id, name) in &agent_profiles {
-                    let item =
-                        gio::MenuItem::new(Some(&fmt1(Key::MenuLaunchAgentProfile, name)), None);
-                    item.set_action_and_target_value(
-                        Some("win.dock-launch-agent-profile"),
-                        Some(&format!("{}:{id}", region.id()).to_variant()),
-                    );
-                    term_sec.append_item(&item);
-                }
-            }
-
-            let custom_item = gio::MenuItem::new(Some(tr(Key::MenuCustomAgentCommand)), None);
-            custom_item.set_action_and_target_value(
-                Some("win.dock-launch-custom-agent"),
-                Some(&region.id().to_variant()),
-            );
-            term_sec.append_item(&custom_item);
             rw.add_menu.append_section(None, &term_sec);
 
             let tools_sec = gio::Menu::new();
@@ -1391,25 +1336,6 @@ impl ToolDock {
         if let Some(ref cbs) = cbs {
             (cbs.on_region_reveal)(region);
             (cbs.on_layout_changed)();
-        }
-    }
-
-    pub fn update_terminal_tab(&self, term_id: u64, title: &str, icon_name: &str) {
-        let region = {
-            let mut st = self.inner.state.borrow_mut();
-            if let Some(entry) = st.entries.get_mut(&DockTabId::Terminal(term_id)) {
-                entry.title = title.to_string();
-                entry.page.set_title(title);
-                entry.page.set_icon(Some(&gio::ThemedIcon::new(icon_name)));
-                entry.page.set_tooltip(title);
-                entry.chip.update(title, icon_name);
-                Some(entry.region)
-            } else {
-                None
-            }
-        };
-        if let Some(region) = region {
-            Self::reconcile_strip_labels(&self.inner, region, None);
         }
     }
 

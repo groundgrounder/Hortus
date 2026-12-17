@@ -57,7 +57,6 @@ type SegmentKey = (TurnId, ItemId, u64);
 pub struct AgentPanelCallbacks {
     pub on_open_settings: Rc<dyn Fn()>,
     pub on_open_changes: Rc<dyn Fn()>,
-    pub on_open_terminal_fallback: Rc<dyn Fn()>,
     pub on_changes_dirty: Rc<dyn Fn()>,
     pub on_turn_settled: Rc<dyn Fn()>,
     pub on_toast: Rc<dyn Fn(String)>,
@@ -187,8 +186,6 @@ struct AgentPanelInner {
     #[cfg_attr(not(test), allow(dead_code))]
     menu_changes_btn: gtk4::Button,
     #[cfg_attr(not(test), allow(dead_code))]
-    menu_terminal_btn: gtk4::Button,
-    #[cfg_attr(not(test), allow(dead_code))]
     menu_settings_btn: gtk4::Button,
     error_revealer: gtk4::Revealer,
     error_label: gtk4::Label,
@@ -309,14 +306,9 @@ impl AgentPanel {
             "document-edit-symbolic",
             tr(Key::AgentPanelOpenChangesTooltip),
         );
-        let menu_terminal_btn = build_agent_more_menu_item(
-            "utilities-terminal-symbolic",
-            tr(Key::AgentPanelOpenTerminalTooltip),
-        );
         let menu_settings_btn =
             build_agent_more_menu_item("system-run-symbolic", tr(Key::AgentPanelAgentSettingsMenu));
         more_menu_box.append(&menu_changes_btn);
-        more_menu_box.append(&menu_terminal_btn);
         more_menu_box.append(&menu_settings_btn);
         more_popover.set_child(Some(&more_menu_box));
 
@@ -356,10 +348,7 @@ impl AgentPanel {
         no_profile_actions.set_halign(gtk4::Align::Center);
         let open_settings_btn = gtk4::Button::with_label(tr(Key::AgentPanelOpenSettingsBtn));
         open_settings_btn.add_css_class("suggested-action");
-        let open_terminal_empty_btn =
-            gtk4::Button::with_label(tr(Key::AgentPanelOpenTerminalTooltip));
         no_profile_actions.append(&open_settings_btn);
-        no_profile_actions.append(&open_terminal_empty_btn);
         let no_profile_page = build_empty_state_page(
             "system-run-symbolic",
             tr(Key::AgentPanelNoProfileTitle),
@@ -592,7 +581,6 @@ impl AgentPanel {
             more_btn,
             more_popover: more_popover.clone(),
             menu_changes_btn: menu_changes_btn.clone(),
-            menu_terminal_btn: menu_terminal_btn.clone(),
             menu_settings_btn: menu_settings_btn.clone(),
             error_revealer,
             error_label,
@@ -671,25 +659,6 @@ impl AgentPanel {
             }
         });
 
-        let weak_term = Rc::downgrade(&panel.inner);
-        let pop_term = more_popover.downgrade();
-        menu_terminal_btn.connect_clicked(move |_| {
-            if let Some(pop) = pop_term.upgrade() {
-                pop.popdown();
-            }
-            if let Some(inner) = weak_term.upgrade() {
-                let cb = inner
-                    .state
-                    .borrow()
-                    .callbacks
-                    .as_ref()
-                    .map(|c| Rc::clone(&c.on_open_terminal_fallback));
-                if let Some(cb) = cb {
-                    cb();
-                }
-            }
-        });
-
         let weak_menu_settings = Rc::downgrade(&panel.inner);
         let pop_settings = more_popover.downgrade();
         menu_settings_btn.connect_clicked(move |_| {
@@ -703,21 +672,6 @@ impl AgentPanel {
                     .callbacks
                     .as_ref()
                     .map(|c| Rc::clone(&c.on_open_settings));
-                if let Some(cb) = cb {
-                    cb();
-                }
-            }
-        });
-
-        let weak_term_empty = Rc::downgrade(&panel.inner);
-        open_terminal_empty_btn.connect_clicked(move |_| {
-            if let Some(inner) = weak_term_empty.upgrade() {
-                let cb = inner
-                    .state
-                    .borrow()
-                    .callbacks
-                    .as_ref()
-                    .map(|c| Rc::clone(&c.on_open_terminal_fallback));
                 if let Some(cb) = cb {
                     cb();
                 }
@@ -1072,26 +1026,6 @@ impl AgentPanel {
         self.inner.profile_combo.set_sensitive(!labels.is_empty());
         self.inner.state.borrow_mut().suppress_profile_combo = false;
         self.sync_stack_page();
-    }
-
-    /// 按配置档 ID 选中对应的结构化配置档（用于从菜单/快捷入口直达指定结构化 Agent）。
-    pub fn select_profile_by_id(&self, profile_id: &str) -> bool {
-        let target = profile_id.trim();
-        if target.is_empty() {
-            return false;
-        }
-        let idx = {
-            let mut st = self.inner.state.borrow_mut();
-            let Some(pos) = st.structured_profiles.iter().position(|p| p.id == target) else {
-                return false;
-            };
-            st.selected_profile_id = Some(st.structured_profiles[pos].id.clone());
-            st.suppress_profile_combo = true;
-            pos
-        };
-        self.inner.profile_combo.set_selected(idx as u32);
-        self.inner.state.borrow_mut().suppress_profile_combo = false;
-        true
     }
 
     pub fn focus_input(&self) {
@@ -2508,12 +2442,8 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
-    pub fn more_menu_buttons(&self) -> (&gtk4::Button, &gtk4::Button, &gtk4::Button) {
-        (
-            &self.inner.menu_changes_btn,
-            &self.inner.menu_terminal_btn,
-            &self.inner.menu_settings_btn,
-        )
+    pub fn more_menu_buttons(&self) -> (&gtk4::Button, &gtk4::Button) {
+        (&self.inner.menu_changes_btn, &self.inner.menu_settings_btn)
     }
 
     #[cfg(test)]
@@ -2788,7 +2718,6 @@ mod tests {
                 panel.set_callbacks(AgentPanelCallbacks {
                     on_open_settings: Rc::new(|| {}),
                     on_open_changes: Rc::new(|| {}),
-                    on_open_terminal_fallback: Rc::new(|| {}),
                     on_changes_dirty: Rc::new(|| {}),
                     on_turn_settled: Rc::new(|| {}),
                     on_toast: Rc::new(|_| {}),

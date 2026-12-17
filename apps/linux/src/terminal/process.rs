@@ -151,28 +151,16 @@ fn has_utf8_locale(val: Option<&String>) -> bool {
     })
 }
 
-/// 构造子进程环境变量列表（`KEY=VALUE`）：保证 UTF-8、`TERM=xterm-256color`，并将 `hortus` CLI 目录追加至 `PATH` 尾部。
-pub fn build_terminal_env(
-    vault_root: Option<&str>,
-    agent_session_id: Option<&str>,
-    effective_path: Option<&str>,
-    agent_guide_file: Option<&str>,
-) -> Vec<String> {
-    build_terminal_env_from_vars(
-        std::env::vars_os(),
-        vault_root,
-        agent_session_id,
-        effective_path,
-        agent_guide_file,
-    )
+/// 构造纯粹交互终端子进程环境变量列表（`KEY=VALUE`）：
+/// 保证 UTF-8、`TERM=xterm-256color`，剥离父进程遗留的 `HORTUS_AGENT_*` 变量，并将 `hortus` CLI 目录追加至 `PATH` 尾部。
+pub fn build_terminal_env(vault_root: Option<&str>, effective_path: Option<&str>) -> Vec<String> {
+    build_terminal_env_from_vars(std::env::vars_os(), vault_root, effective_path)
 }
 
 pub fn build_terminal_env_from_vars(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
     vault_root: Option<&str>,
-    agent_session_id: Option<&str>,
     effective_path: Option<&str>,
-    agent_guide_file: Option<&str>,
 ) -> Vec<String> {
     let mut env_map: BTreeMap<String, String> = vars
         .into_iter()
@@ -183,7 +171,7 @@ pub fn build_terminal_env_from_vars(
         })
         .collect();
 
-    // 剥离父进程遗留的多余隔离变量，防止污染普通 Shell 或普通配置档会话
+    // 剥离父进程遗留的隔离变量，防止污染纯粹交互 Shell 会话
     env_map.remove("HORTUS_AGENT_SESSION");
     env_map.remove("HORTUS_AGENT_GUIDE_FILE");
 
@@ -211,12 +199,6 @@ pub fn build_terminal_env_from_vars(
 
     if let Some(root) = vault_root.filter(|r| !r.is_empty()) {
         env_map.insert("HORTUS_VAULT".into(), root.to_string());
-    }
-    if let Some(id) = agent_session_id.filter(|s| !s.is_empty()) {
-        env_map.insert("HORTUS_AGENT_SESSION".into(), id.to_string());
-    }
-    if let Some(guide_file) = agent_guide_file.filter(|g| !g.is_empty()) {
-        env_map.insert("HORTUS_AGENT_GUIDE_FILE".into(), guide_file.to_string());
     }
 
     env_map
@@ -356,22 +338,15 @@ mod tests {
             ),
             (OsString::from("OK_VAR"), OsString::from("value")),
         ];
-        let env = build_terminal_env_from_vars(
-            vars,
-            Some("/tmp/vault"),
-            Some("sess-1"),
-            Some("/usr/bin:/bin"),
-            None,
-        );
+        let env = build_terminal_env_from_vars(vars, Some("/tmp/vault"), Some("/usr/bin:/bin"));
         assert!(env.iter().any(|item| item == "OK_VAR=value"));
         assert!(env.iter().any(|item| item.starts_with("BAD_VAL=a/")));
         assert!(env.iter().any(|item| item == "HORTUS_VAULT=/tmp/vault"));
-        assert!(env.iter().any(|item| item == "HORTUS_AGENT_SESSION=sess-1"));
         assert!(!env.iter().any(|item| item.contains("ignored")));
     }
 
     #[test]
-    fn build_terminal_env_strips_and_injects_agent_guide_file() {
+    fn build_terminal_env_strips_inherited_agent_vars() {
         let inherited = vec![
             (
                 OsString::from("HORTUS_AGENT_GUIDE_FILE"),
@@ -384,9 +359,8 @@ mod tests {
             (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
         ];
 
-        // 普通 Shell 与普通配置档：必须剥离父进程遗留的 HORTUS_AGENT_GUIDE_FILE
-        let plain =
-            build_terminal_env_from_vars(inherited.clone(), Some("/tmp/vault"), None, None, None);
+        // 普通 Shell 必须剥离父进程遗留的 HORTUS_AGENT_GUIDE_FILE 与 HORTUS_AGENT_SESSION
+        let plain = build_terminal_env_from_vars(inherited, Some("/tmp/vault"), None);
         assert!(
             !plain
                 .iter()
@@ -396,25 +370,6 @@ mod tests {
             !plain
                 .iter()
                 .any(|item| item.starts_with("HORTUS_AGENT_SESSION="))
-        );
-
-        // 自定义命令启动 Agent：注入指定只读指南路径
-        let custom = build_terminal_env_from_vars(
-            inherited,
-            Some("/tmp/vault"),
-            Some("sess-custom"),
-            None,
-            Some("/tmp/cache/agent-guide-active.md"),
-        );
-        assert!(
-            custom
-                .iter()
-                .any(|item| item == "HORTUS_AGENT_GUIDE_FILE=/tmp/cache/agent-guide-active.md")
-        );
-        assert!(
-            custom
-                .iter()
-                .any(|item| item == "HORTUS_AGENT_SESSION=sess-custom")
         );
     }
 

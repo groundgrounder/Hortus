@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! VTE4 原生终端管理器：直接托管于 `ToolDock` 单层工具标签栏（无内嵌双层 TabBar），
-//! 支持普通 Shell 与独立 Agent 实例、最近聚焦终端追踪、主题/字体自适应、
+//! 支持纯粹交互式 Shell、最近聚焦终端追踪、主题/字体自适应、
 //! 子进程退出非自动重启状态栏及进程组安全清理。
 
 use crate::core::PanelRegion;
@@ -26,8 +26,7 @@ use gtk4::prelude::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use vte4::prelude::*;
 
@@ -85,14 +84,7 @@ fn apply_terminal_zoom(vte: &vte4::Terminal, action: TerminalZoomAction) {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TerminalKind {
-    Shell,
-    Agent { session_id: Option<String> },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalPhase {
-    Preparing,
     Running,
     Exited(i32),
     Failed(String),
@@ -101,19 +93,16 @@ pub enum TerminalPhase {
 #[derive(Clone)]
 pub struct TerminalHostCallbacks {
     pub on_tab_created: Rc<dyn Fn(u64, PanelRegion, gtk4::Widget, String, &'static str)>,
-    pub on_tab_updated: Rc<dyn Fn(u64, String, &'static str)>,
     pub on_request_select_tab: Rc<dyn Fn(u64)>,
     pub on_request_close_tab: Rc<dyn Fn(u64)>,
-    pub on_agent_ended: Rc<dyn Fn(String, &'static str, Option<i32>)>,
 }
 
 struct TerminalTab {
     id: u64,
-    kind: TerminalKind,
     phase: TerminalPhase,
     region: PanelRegion,
+    #[cfg_attr(not(feature = "automation"), allow(dead_code))]
     title: String,
-    stack: gtk4::Stack,
     viewport: gtk4::Box,
     bg_probe: gtk4::Box,
     vte: vte4::Terminal,
@@ -122,12 +111,10 @@ struct TerminalTab {
     status_bar: gtk4::Box,
     status_label: gtk4::Label,
     restart_btn: gtk4::Button,
-    preparing_label: gtk4::Label,
     working_dir: String,
     child_pid: Option<i32>,
     argv: Vec<String>,
     envv: Vec<String>,
-    cancel_flag: Arc<AtomicBool>,
     pending_feeds: Vec<PendingFeed>,
 }
 
@@ -316,96 +303,6 @@ impl TerminalHost {
         (id, region)
     }
 
-    pub fn create_preparing_agent_tab_in_region(
-        &self,
-        region: PanelRegion,
-    ) -> (u64, Arc<AtomicBool>) {
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let working_dir = self.default_working_dir();
-        let id = Self::insert_tab(
-            &self.inner,
-            region,
-            TerminalKind::Agent { session_id: None },
-            TerminalPhase::Preparing,
-            working_dir,
-            Vec::new(),
-            Vec::new(),
-            Arc::clone(&cancel_flag),
-        );
-        (id, cancel_flag)
-    }
-
-    pub fn start_agent_in_tab(
-        &self,
-        tab_id: u64,
-        session_id: String,
-        title: Option<String>,
-        working_dir: String,
-        argv: Vec<String>,
-        envv: Vec<String>,
-    ) -> Result<(), String> {
-        let display_title = title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Agent")
-            .to_string();
-        let (vte, stack, pending_cancel, callbacks) = {
-            let mut st = self.inner.state.borrow_mut();
-            let cbs = st.callbacks.clone();
-            let Some(tab) = st.tabs.get_mut(&tab_id) else {
-                return Err(crate::i18n::tr(crate::i18n::Key::TermAgentTabClosed).into());
-            };
-            if tab.cancel_flag.load(Ordering::Acquire) {
-                return Err(crate::i18n::tr(crate::i18n::Key::TermAgentCancelled).into());
-            }
-            tab.kind = TerminalKind::Agent {
-                session_id: Some(session_id.clone()),
-            };
-            tab.phase = TerminalPhase::Running;
-            tab.title = display_title.clone();
-            tab.working_dir = working_dir.clone();
-            tab.argv = argv.clone();
-            tab.envv = envv.clone();
-            let out = (
-                tab.vte.clone(),
-                tab.stack.clone(),
-                tab.cancel_flag.clone(),
-                cbs,
-            );
-            st.last_active_id = Some(tab_id);
-            out
-        };
-        if pending_cancel.load(Ordering::Acquire) {
-            return Err(crate::i18n::tr(crate::i18n::Key::TermAgentCancelled).into());
-        }
-        if let Some(ref cbs) = callbacks {
-            (cbs.on_tab_updated)(tab_id, display_title, "system-run-symbolic");
-            (cbs.on_request_select_tab)(tab_id);
-        }
-        stack.set_visible_child_name("terminal");
-        Self::spawn_in_vte(&self.inner, tab_id, &vte, &working_dir, &argv, &envv);
-        vte.grab_focus();
-        Ok(())
-    }
-
-    pub fn fail_preparing_agent_tab(&self, tab_id: u64, message: &str) {
-        let mut st = self.inner.state.borrow_mut();
-        if let Some(tab) = st.tabs.get_mut(&tab_id) {
-            tab.phase = TerminalPhase::Failed(message.to_string());
-            tab.preparing_label.set_text(&crate::i18n::fmt1(
-                crate::i18n::Key::TermStartFailed,
-                message,
-            ));
-            tab.status_label.set_text(&crate::i18n::fmt1(
-                crate::i18n::Key::TermNotStarted,
-                message,
-            ));
-            tab.status_bar.set_visible(true);
-            tab.restart_btn.set_visible(false);
-        }
-    }
-
     pub fn set_tab_region(&self, tab_id: u64, region: PanelRegion) {
         let mut st = self.inner.state.borrow_mut();
         if let Some(tab) = st.tabs.get_mut(&tab_id) {
@@ -515,26 +412,17 @@ impl TerminalHost {
     }
 
     pub fn close_tab_from_dock(&self, tab_id: u64) {
-        let (removed, callbacks) = {
+        let removed = {
             let mut st = self.inner.state.borrow_mut();
             if st.last_active_id == Some(tab_id) {
                 st.last_active_id = None;
             }
-            (st.tabs.remove(&tab_id), st.callbacks.clone())
+            st.tabs.remove(&tab_id)
         };
-        if let Some(tab) = removed {
-            tab.cancel_flag.store(true, Ordering::Release);
-            if let Some(pid) = tab.child_pid {
-                terminate_async_with_kill_fallback(pid);
-            }
-            if matches!(tab.phase, TerminalPhase::Preparing | TerminalPhase::Running)
-                && let TerminalKind::Agent {
-                    session_id: Some(sid),
-                } = tab.kind
-                && let Some(ref cbs) = callbacks
-            {
-                (cbs.on_agent_ended)(sid, "interrupted", None);
-            }
+        if let Some(tab) = removed
+            && let Some(pid) = tab.child_pid
+        {
+            terminate_async_with_kill_fallback(pid);
         }
     }
 
@@ -550,33 +438,18 @@ impl TerminalHost {
 
     pub fn close_all_tabs(&self) {
         let pids = self.all_child_pids();
-        let (ids, interrupted_sids, callbacks, disposing) = {
+        let (ids, callbacks, disposing) = {
             let mut st = self.inner.state.borrow_mut();
-            let mut collected = Vec::new();
-            let mut sids = Vec::new();
-            for tab in st.tabs.values_mut() {
-                tab.cancel_flag.store(true, Ordering::Release);
-                collected.push(tab.id);
-                if matches!(tab.phase, TerminalPhase::Preparing | TerminalPhase::Running)
-                    && let TerminalKind::Agent {
-                        session_id: Some(ref sid),
-                    } = tab.kind
-                {
-                    sids.push(sid.clone());
-                }
-            }
+            let collected: Vec<u64> = st.tabs.keys().copied().collect();
             st.tabs.clear();
             st.last_active_id = None;
-            (collected, sids, st.callbacks.clone(), st.disposing)
+            (collected, st.callbacks.clone(), st.disposing)
         };
-        if let Some(ref cbs) = callbacks {
-            for sid in interrupted_sids {
-                (cbs.on_agent_ended)(sid, "interrupted", None);
-            }
-            if !disposing {
-                for id in ids {
-                    (cbs.on_request_close_tab)(id);
-                }
+        if let Some(ref cbs) = callbacks
+            && !disposing
+        {
+            for id in ids {
+                (cbs.on_request_close_tab)(id);
             }
         }
         terminate_pids_async(pids);
@@ -597,16 +470,6 @@ impl TerminalHost {
         self.inner.state.borrow_mut().callbacks = None;
     }
 
-    fn default_working_dir(&self) -> String {
-        self.inner
-            .state
-            .borrow()
-            .vault_root
-            .clone()
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
-    }
-
     fn open_shell_tab_impl(inner: &Rc<TerminalHostInner>, region: PanelRegion) -> u64 {
         let shell = user_shell_program();
         Self::open_shell_tab_with_argv(inner, region, vec![shell])
@@ -624,17 +487,14 @@ impl TerminalHost {
             .clone()
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()));
-        let envv = build_terminal_env(inner.state.borrow().vault_root.as_deref(), None, None, None);
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let envv = build_terminal_env(inner.state.borrow().vault_root.as_deref(), None);
         let id = Self::insert_tab(
             inner,
             region,
-            TerminalKind::Shell,
             TerminalPhase::Running,
             working_dir.clone(),
             argv.clone(),
             envv.clone(),
-            cancel_flag,
         );
         let vte = inner.state.borrow().tabs.get(&id).map(|t| t.vte.clone());
         if let Some(vte) = vte {
@@ -644,16 +504,13 @@ impl TerminalHost {
         id
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn insert_tab(
         inner: &Rc<TerminalHostInner>,
         region: PanelRegion,
-        kind: TerminalKind,
         phase: TerminalPhase,
         working_dir: String,
         argv: Vec<String>,
         envv: Vec<String>,
-        cancel_flag: Arc<AtomicBool>,
     ) -> u64 {
         let id = NEXT_TERM_ID.fetch_add(1, Ordering::Relaxed);
         let vte = vte4::Terminal::new();
@@ -805,51 +662,8 @@ impl TerminalHost {
         term_box.append(&status_bar);
         term_box.append(&viewport);
 
-        let prep_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-        prep_box.add_css_class("hortus-terminal-surface");
-        prep_box.add_css_class("hortus-terminal-preparing");
-        prep_box.set_valign(gtk4::Align::Fill);
-        prep_box.set_halign(gtk4::Align::Fill);
-        prep_box.set_vexpand(true);
-        prep_box.set_hexpand(true);
-        let prep_inner = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-        prep_inner.set_valign(gtk4::Align::Center);
-        prep_inner.set_halign(gtk4::Align::Center);
-        prep_inner.set_vexpand(true);
-        let spinner = gtk4::Spinner::new();
-        spinner.set_size_request(24, 24);
-        spinner.set_spinning(true);
-        let preparing_label =
-            gtk4::Label::new(Some(crate::i18n::tr(crate::i18n::Key::TermPreparingMsg)));
-        preparing_label.add_css_class("dim-label");
-        let cancel_prep_btn = gtk4::Button::with_label(crate::i18n::tr(crate::i18n::Key::Cancel));
-        cancel_prep_btn.add_css_class("pill");
-        prep_inner.append(&spinner);
-        prep_inner.append(&preparing_label);
-        prep_inner.append(&cancel_prep_btn);
-        prep_box.append(&prep_inner);
-
-        let stack = gtk4::Stack::new();
-        stack.set_vexpand(true);
-        stack.set_hexpand(true);
-        stack.add_named(&term_box, Some("terminal"));
-        stack.add_named(&prep_box, Some("preparing"));
-        stack.set_visible_child_name(if phase == TerminalPhase::Preparing {
-            "preparing"
-        } else {
-            "terminal"
-        });
-
-        let (title, icon_name) = match &kind {
-            TerminalKind::Shell => (
-                crate::i18n::fmt1(crate::i18n::Key::TermTabShellTitle, id),
-                "utilities-terminal-symbolic",
-            ),
-            TerminalKind::Agent { .. } => (
-                crate::i18n::tr(crate::i18n::Key::TermTabAgentPreparing).to_string(),
-                "system-run-symbolic",
-            ),
-        };
+        let title = crate::i18n::fmt1(crate::i18n::Key::TermTabShellTitle, id);
+        let icon_name = "utilities-terminal-symbolic";
 
         {
             let weak = Rc::downgrade(inner);
@@ -878,32 +692,17 @@ impl TerminalHost {
                 }
             });
         }
-        {
-            let weak = Rc::downgrade(inner);
-            let flag = Arc::clone(&cancel_flag);
-            cancel_prep_btn.connect_clicked(move |_| {
-                flag.store(true, Ordering::Release);
-                if let Some(this) = weak.upgrade() {
-                    let cbs = this.state.borrow().callbacks.clone();
-                    if let Some(ref cbs) = cbs {
-                        (cbs.on_request_close_tab)(id);
-                    }
-                }
-            });
-        }
 
-        let widget = stack.clone().upcast::<gtk4::Widget>();
+        let widget = term_box.upcast::<gtk4::Widget>();
         let callbacks = {
             let mut st = inner.state.borrow_mut();
             st.tabs.insert(
                 id,
                 TerminalTab {
                     id,
-                    kind,
                     phase,
                     region,
                     title: title.clone(),
-                    stack,
                     viewport,
                     bg_probe,
                     vte,
@@ -911,12 +710,10 @@ impl TerminalHost {
                     status_bar,
                     status_label,
                     restart_btn,
-                    preparing_label,
                     working_dir,
                     child_pid: None,
                     argv,
                     envv,
-                    cancel_flag,
                     pending_feeds: Vec::new(),
                 },
             );
@@ -983,30 +780,15 @@ impl TerminalHost {
                     }
                     Err(err) => {
                         let msg = err.message().to_string();
-                        let agent_cb = {
-                            let mut st = this.state.borrow_mut();
-                            let callbacks = st.callbacks.clone();
-                            let Some(tab) = st.tabs.get_mut(&tab_id) else {
-                                return;
-                            };
-                            tab.phase = TerminalPhase::Failed(msg.clone());
-                            tab.status_label.set_text(&crate::i18n::fmt1(
-                                crate::i18n::Key::TermStartFailed,
-                                &msg,
-                            ));
-                            tab.status_bar.set_visible(true);
-                            tab.restart_btn
-                                .set_visible(matches!(tab.kind, TerminalKind::Shell));
-                            match &tab.kind {
-                                TerminalKind::Agent {
-                                    session_id: Some(sid),
-                                } => Some((sid.clone(), callbacks.map(|c| c.on_agent_ended))),
-                                _ => None,
-                            }
+                        let mut st = this.state.borrow_mut();
+                        let Some(tab) = st.tabs.get_mut(&tab_id) else {
+                            return;
                         };
-                        if let Some((sid, Some(cb))) = agent_cb {
-                            cb(sid, "failed", None);
-                        }
+                        tab.phase = TerminalPhase::Failed(msg.clone());
+                        tab.status_label
+                            .set_text(&crate::i18n::fmt1(crate::i18n::Key::TermStartFailed, &msg));
+                        tab.status_bar.set_visible(true);
+                        tab.restart_btn.set_visible(true);
                     }
                 }
             },
@@ -1015,30 +797,17 @@ impl TerminalHost {
 
     fn handle_child_exited(inner: &Rc<TerminalHostInner>, tab_id: u64, raw_status: i32) {
         let code = decode_wait_status(raw_status);
-        let agent_cb = {
-            let mut st = inner.state.borrow_mut();
-            let callbacks = st.callbacks.clone();
-            let Some(tab) = st.tabs.get_mut(&tab_id) else {
-                return;
-            };
-            tab.child_pid = None;
-            tab.phase = TerminalPhase::Exited(code);
-            // 退出后严禁自动重启，显示显式退出码与按钮。
-            tab.status_label
-                .set_text(&crate::i18n::fmt1(crate::i18n::Key::TermExitedCode, code));
-            tab.status_bar.set_visible(true);
-            tab.restart_btn
-                .set_visible(matches!(tab.kind, TerminalKind::Shell));
-            match &tab.kind {
-                TerminalKind::Agent {
-                    session_id: Some(sid),
-                } => Some((sid.clone(), callbacks.map(|c| c.on_agent_ended))),
-                _ => None,
-            }
+        let mut st = inner.state.borrow_mut();
+        let Some(tab) = st.tabs.get_mut(&tab_id) else {
+            return;
         };
-        if let Some((sid, Some(cb))) = agent_cb {
-            cb(sid, "exited", Some(code));
-        }
+        tab.child_pid = None;
+        tab.phase = TerminalPhase::Exited(code);
+        // 退出后严禁自动重启，显示显式退出码与按钮。
+        tab.status_label
+            .set_text(&crate::i18n::fmt1(crate::i18n::Key::TermExitedCode, code));
+        tab.status_bar.set_visible(true);
+        tab.restart_btn.set_visible(true);
     }
 
     fn restart_tab(inner: &Rc<TerminalHostInner>, tab_id: u64) {
@@ -1047,9 +816,6 @@ impl TerminalHost {
             let Some(tab) = st.tabs.get_mut(&tab_id) else {
                 return;
             };
-            if !matches!(tab.kind, TerminalKind::Shell) {
-                return;
-            }
             if tab.child_pid.is_some() {
                 return;
             }
@@ -1079,16 +845,9 @@ impl TerminalHost {
     pub fn tab_snapshot(&self, id: u64) -> Option<serde_json::Value> {
         let st = self.inner.state.borrow();
         let tab = st.tabs.get(&id)?;
-        let kind_str = match &tab.kind {
-            TerminalKind::Shell => "shell",
-            TerminalKind::Agent { .. } => "agent",
-        };
-        let session_id = match &tab.kind {
-            TerminalKind::Agent { session_id } => session_id.clone(),
-            _ => None,
-        };
+        let kind_str = "shell";
+        let session_id: Option<String> = None;
         let (phase_str, exit_code) = match &tab.phase {
-            TerminalPhase::Preparing => ("preparing", None),
             TerminalPhase::Running => ("running", None),
             TerminalPhase::Exited(c) => ("exited", Some(*c)),
             TerminalPhase::Failed(_) => ("failed", None),
@@ -1252,7 +1011,7 @@ mod tests {
                 crate::platform::style::install_css();
                 let host = TerminalHost::new();
                 let weak = Rc::downgrade(&host.inner);
-                let (_id, _flag) = host.create_preparing_agent_tab_in_region(PanelRegion::Bottom);
+                let _id = host.open_shell_in_region(PanelRegion::Bottom);
                 host.apply_theme();
                 host.teardown();
                 drop(host);

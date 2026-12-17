@@ -42,12 +42,6 @@ pub enum WindowCommand {
     },
     ToggleBottomPanel(bool),
     DockNewShell(PanelRegion),
-    DockLaunchAgent(PanelRegion),
-    DockLaunchAgentProfile {
-        region: PanelRegion,
-        profile_id: String,
-    },
-    DockLaunchCustomAgent(PanelRegion),
     DockAddTool {
         region: PanelRegion,
         tool: StaticToolKind,
@@ -64,9 +58,6 @@ pub enum WindowCommand {
     NewWindow,
     OpenSettings(Option<SettingsPage>),
     OpenAgentPanel,
-    LaunchAgent,
-    LaunchAgentProfile(String),
-    OpenCustomAgentDialog(Option<PanelRegion>),
     SendPathToTerminal,
     SendSelectionToTerminal,
     ConfigChanged(ConfigSnapshot),
@@ -113,13 +104,6 @@ impl WindowInner {
             WindowCommand::DockNewShell(region) => {
                 self.terminal_host.open_shell_in_region(region);
             }
-            WindowCommand::DockLaunchAgent(region) => self.launch_agent_in_region(region),
-            WindowCommand::DockLaunchAgentProfile { region, profile_id } => {
-                self.launch_agent_profile_in_region(region, &profile_id)
-            }
-            WindowCommand::DockLaunchCustomAgent(region) => {
-                self.open_custom_agent_dialog(Some(region))
-            }
             WindowCommand::DockAddTool { region, tool } => {
                 self.tool_dock.open_or_move_static_tool(tool, region, true);
             }
@@ -143,11 +127,9 @@ impl WindowInner {
             WindowCommand::OpenAgentPanel => {
                 if !self.is_standalone() {
                     self.activate_static_tool(StaticToolKind::Agent);
+                    self.agent_panel.focus_input();
                 }
             }
-            WindowCommand::LaunchAgent => self.launch_agent_action(),
-            WindowCommand::LaunchAgentProfile(id) => self.launch_agent_profile_action(&id),
-            WindowCommand::OpenCustomAgentDialog(reg) => self.open_custom_agent_dialog(reg),
             WindowCommand::SendPathToTerminal => self.send_path_to_terminal(),
             WindowCommand::SendSelectionToTerminal => self.send_selection_to_terminal(),
             WindowCommand::ConfigChanged(cfg) => self.apply_config_update(&cfg),

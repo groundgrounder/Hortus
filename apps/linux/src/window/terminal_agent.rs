@@ -2,13 +2,10 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! 窗口级终端、Agent 启动闸门、「本次会话改动」面板、统一工具区回调与设置对话框协调。
+//! 窗口级纯粹终端、原生 Agent 面板、「本次会话改动」面板、统一工具区回调与设置对话框协调。
 
-use crate::agent::{
-    AgentLaunchCallbacks, AgentLaunchTarget, AgentPanelCallbacks, ChangesCallbacks,
-    CustomAgentDialog, launch_agent_with_snapshot_gate,
-};
-use crate::core::{PanelRegion, StaticToolKind};
+use crate::agent::{AgentPanelCallbacks, ChangesCallbacks};
+use crate::core::StaticToolKind;
 use crate::dock::DockCallbacks;
 use crate::services::ConfigSnapshot;
 use crate::settings::{SettingsDialog, SettingsPage};
@@ -17,58 +14,21 @@ use crate::window::actions::{apply_color_scheme, build_primary_menu};
 use crate::window::commands::WindowCommand;
 use crate::window::shell::WindowInner;
 use gtk4::gio;
-use gtk4::glib;
 use gtk4::prelude::*;
-use libadwaita as adw;
-use libadwaita::prelude::*;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-fn resolve_profile_from_snapshot<'a>(
-    snap: &'a ConfigSnapshot,
-    target: &AgentLaunchTarget,
-) -> Option<&'a hortus_config::AgentProfile> {
-    match target {
-        AgentLaunchTarget::DefaultProfile => {
-            if let Some(def_id) = snap
-                .agent_default_profile
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                snap.agent_profiles_full
-                    .iter()
-                    .find(|p| p.id == def_id)
-                    .or_else(|| snap.agent_profiles_full.first())
-            } else {
-                snap.agent_profiles_full.first()
-            }
-        }
-        AgentLaunchTarget::Profile { id, .. } => {
-            snap.agent_profiles_full.iter().find(|p| p.id == *id)
-        }
-        AgentLaunchTarget::CustomCommand(_) => None,
-    }
-}
-
 impl WindowInner {
     pub fn init_terminal_and_changes_panels(self: &Rc<Self>) {
         let weak_create = Rc::downgrade(self);
-        let weak_update = Rc::downgrade(self);
         let weak_select = Rc::downgrade(self);
         let weak_close = Rc::downgrade(self);
-        let weak_exit = Rc::downgrade(self);
         self.terminal_host.set_callbacks(TerminalHostCallbacks {
             on_tab_created: Rc::new(move |id, region, widget, title, icon| {
                 if let Some(win) = weak_create.upgrade() {
                     win.tool_dock
                         .insert_terminal_tab(id, region, &widget, &title, icon);
-                }
-            }),
-            on_tab_updated: Rc::new(move |id, title, icon| {
-                if let Some(win) = weak_update.upgrade() {
-                    win.tool_dock.update_terminal_tab(id, &title, icon);
                 }
             }),
             on_request_select_tab: Rc::new(move |id| {
@@ -79,11 +39,6 @@ impl WindowInner {
             on_request_close_tab: Rc::new(move |id| {
                 if let Some(win) = weak_close.upgrade() {
                     win.tool_dock.close_terminal_tab(id);
-                }
-            }),
-            on_agent_ended: Rc::new(move |sid, state, code| {
-                if let Some(win) = weak_exit.upgrade() {
-                    win.handle_agent_process_ended(sid, state, code);
                 }
             }),
         });
@@ -167,7 +122,6 @@ impl WindowInner {
 
         let weak_ag_settings = Rc::downgrade(self);
         let weak_ag_changes = Rc::downgrade(self);
-        let weak_ag_term = Rc::downgrade(self);
         let weak_ag_dirty = Rc::downgrade(self);
         let weak_ag_settled = Rc::downgrade(self);
         let weak_ag_toast = Rc::downgrade(self);
@@ -187,11 +141,6 @@ impl WindowInner {
             on_open_changes: Rc::new(move || {
                 if let Some(win) = weak_ag_changes.upgrade() {
                     win.activate_static_tool(StaticToolKind::Changes);
-                }
-            }),
-            on_open_terminal_fallback: Rc::new(move || {
-                if let Some(win) = weak_ag_term.upgrade() {
-                    win.open_agent_terminal_fallback();
                 }
             }),
             on_changes_dirty: Rc::new(move || {
@@ -308,194 +257,6 @@ impl WindowInner {
         }
     }
 
-    pub fn launch_agent_action(self: &Rc<Self>) {
-        let region = self.preferred_region_for_agent_target(&AgentLaunchTarget::DefaultProfile);
-        self.launch_agent_in_region(region);
-    }
-
-    pub fn launch_agent_profile_action(self: &Rc<Self>, profile_id: &str) {
-        let target = AgentLaunchTarget::Profile {
-            id: profile_id.to_string(),
-            name: String::new(),
-        };
-        let region = self.preferred_region_for_agent_target(&target);
-        self.launch_agent_profile_in_region(region, profile_id);
-    }
-
-    fn preferred_region_for_agent_target(&self, target: &AgentLaunchTarget) -> PanelRegion {
-        let is_structured = self
-            .state
-            .borrow()
-            .services
-            .as_ref()
-            .map(|s| s.config.snapshot())
-            .is_some_and(|snap| {
-                resolve_profile_from_snapshot(&snap, target)
-                    .is_some_and(crate::agent::protocol_bridge::is_structured_profile)
-            });
-        if is_structured {
-            self.tool_dock
-                .static_tool_region(StaticToolKind::Agent)
-                .unwrap_or_else(|| StaticToolKind::Agent.default_region())
-        } else {
-            self.tool_dock.preferred_terminal_region()
-        }
-    }
-
-    /// Agent 面板「在终端打开」兜底入口：优先启动旧式非结构化终端配置档，
-    /// 否则直接打开干净交互式终端并展开区域，避免回环或误弹 `{guide}` 告警。
-    pub fn open_agent_terminal_fallback(self: &Rc<Self>) {
-        let services = self.state.borrow().services.clone();
-        let Some(services) = services else {
-            self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastCoreNotReady));
-            return;
-        };
-        let snap = services.config.snapshot();
-        let region = self.tool_dock.preferred_terminal_region();
-        let is_legacy_terminal_profile = |p: &hortus_config::AgentProfile| {
-            !crate::agent::protocol_bridge::is_structured_profile(p)
-                && !p.command.trim().is_empty()
-                && p.args.iter().any(|arg| arg.contains("{guide}"))
-        };
-
-        if let Some(default_prof) =
-            resolve_profile_from_snapshot(&snap, &AgentLaunchTarget::DefaultProfile)
-            && is_legacy_terminal_profile(default_prof)
-        {
-            self.launch_terminal_agent_with_gate(
-                services,
-                region,
-                AgentLaunchTarget::Profile {
-                    id: default_prof.id.clone(),
-                    name: default_prof.name.clone(),
-                },
-            );
-            return;
-        }
-        if let Some(legacy_prof) = snap
-            .agent_profiles_full
-            .iter()
-            .find(|p| is_legacy_terminal_profile(p))
-        {
-            self.launch_terminal_agent_with_gate(
-                services,
-                region,
-                AgentLaunchTarget::Profile {
-                    id: legacy_prof.id.clone(),
-                    name: legacy_prof.name.clone(),
-                },
-            );
-            return;
-        }
-        if snap.agent_profiles_full.is_empty()
-            && snap
-                .agent_command
-                .as_deref()
-                .is_some_and(|c| !c.trim().is_empty())
-            && snap.agent_args.iter().any(|arg| arg.contains("{guide}"))
-        {
-            self.launch_terminal_agent_with_gate(
-                services,
-                region,
-                AgentLaunchTarget::DefaultProfile,
-            );
-            return;
-        }
-
-        self.terminal_host.open_shell_in_region(region);
-        self.set_region_revealed(region, true);
-    }
-
-    pub fn launch_agent_in_region(self: &Rc<Self>, target_region: PanelRegion) {
-        self.launch_agent_target_in_region(target_region, AgentLaunchTarget::DefaultProfile);
-    }
-
-    pub fn launch_agent_profile_in_region(
-        self: &Rc<Self>,
-        target_region: PanelRegion,
-        profile_id: &str,
-    ) {
-        let profile_name = self
-            .state
-            .borrow()
-            .services
-            .as_ref()
-            .and_then(|s| {
-                s.config
-                    .snapshot()
-                    .agent_profiles
-                    .into_iter()
-                    .find(|p| p.id == profile_id)
-                    .map(|p| p.name)
-            })
-            .unwrap_or_default();
-        self.launch_agent_target_in_region(
-            target_region,
-            AgentLaunchTarget::Profile {
-                id: profile_id.to_string(),
-                name: profile_name,
-            },
-        );
-    }
-
-    pub fn launch_custom_agent_in_region(
-        self: &Rc<Self>,
-        target_region: PanelRegion,
-        command: String,
-    ) {
-        self.launch_agent_target_in_region(
-            target_region,
-            AgentLaunchTarget::CustomCommand(command),
-        );
-    }
-
-    pub fn open_custom_agent_dialog(self: &Rc<Self>, target_region: Option<PanelRegion>) {
-        let core = self
-            .state
-            .borrow()
-            .services
-            .as_ref()
-            .map(|s| Arc::clone(&s.core));
-        let Some(core) = core else {
-            self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastCoreNotReady));
-            return;
-        };
-        let old = self.state.borrow_mut().custom_agent_dialog.take();
-        if let Some(old) = old {
-            old.force_close();
-        }
-        let region = target_region.unwrap_or_else(|| self.tool_dock.preferred_terminal_region());
-        let weak_launch = Rc::downgrade(self);
-        let dlg = CustomAgentDialog::new(
-            core,
-            Rc::new(move |cmd| {
-                if let Some(win) = weak_launch.upgrade() {
-                    win.launch_custom_agent_in_region(region, cmd);
-                }
-            }),
-        );
-        let weak_close = Rc::downgrade(self);
-        dlg.connect_closed(move |closed_dlg| {
-            if let Some(win) = weak_close.upgrade() {
-                let mut st = win.state.borrow_mut();
-                if st
-                    .custom_agent_dialog
-                    .as_ref()
-                    .is_some_and(|cur| cur.same_instance(closed_dlg))
-                {
-                    st.custom_agent_dialog = None;
-                }
-            }
-        });
-        self.state.borrow_mut().custom_agent_dialog = Some(dlg.clone());
-        dlg.present(&self.window);
-    }
-
-    #[cfg(feature = "automation")]
-    pub fn custom_agent_dialog(&self) -> Option<CustomAgentDialog> {
-        self.state.borrow().custom_agent_dialog.clone()
-    }
-
     pub fn sync_agent_profiles_menus(&self, cfg: &ConfigSnapshot) {
         if self.is_standalone() {
             self.primary_menu_button
@@ -503,104 +264,10 @@ impl WindowInner {
             return;
         }
         self.primary_menu_button
-            .set_menu_model(Some(&build_primary_menu(&cfg.agent_profiles)));
-        let items: Vec<(String, String)> = cfg
-            .agent_profiles
-            .iter()
-            .map(|p| (p.id.clone(), p.name.clone()))
-            .collect();
-        self.tool_dock.set_agent_profiles(items);
+            .set_menu_model(Some(&build_primary_menu()));
         self.agent_panel.set_profiles(
             cfg.agent_profiles_full.clone(),
             cfg.agent_default_profile.clone(),
-        );
-    }
-
-    fn launch_agent_target_in_region(
-        self: &Rc<Self>,
-        target_region: PanelRegion,
-        target: AgentLaunchTarget,
-    ) {
-        let services = self.state.borrow().services.clone();
-        let Some(services) = services else {
-            self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastCoreNotReady));
-            return;
-        };
-        let snap = services.config.snapshot();
-        if let Some(profile) = resolve_profile_from_snapshot(&snap, &target)
-            && crate::agent::protocol_bridge::is_structured_profile(profile)
-        {
-            if !self.is_standalone() {
-                self.tool_dock
-                    .open_or_move_static_tool(StaticToolKind::Agent, target_region, true);
-                if !self.agent_panel.select_profile_by_id(&profile.id) {
-                    self.agent_panel.set_profiles(
-                        snap.agent_profiles_full.clone(),
-                        snap.agent_default_profile.clone(),
-                    );
-                    let _ = self.agent_panel.select_profile_by_id(&profile.id);
-                }
-                self.agent_panel.focus_input();
-            }
-            return;
-        }
-        self.launch_terminal_agent_with_gate(services, target_region, target);
-    }
-
-    fn launch_terminal_agent_with_gate(
-        self: &Rc<Self>,
-        services: Arc<crate::services::AppServices>,
-        target_region: PanelRegion,
-        target: AgentLaunchTarget,
-    ) {
-        let login_path = self.state.borrow().login_path.clone();
-        let weak_toast = Rc::downgrade(self);
-        let weak_settings = Rc::downgrade(self);
-        let weak_changed = Rc::downgrade(self);
-        let weak_alert = Rc::downgrade(self);
-        let weak_vault = Rc::downgrade(self);
-        let weak_disp = Rc::downgrade(self);
-        launch_agent_with_snapshot_gate(
-            &self.window,
-            services,
-            self.terminal_host.clone(),
-            target_region,
-            login_path,
-            target,
-            AgentLaunchCallbacks {
-                on_toast: Rc::new(move |msg| {
-                    if let Some(win) = weak_toast.upgrade() {
-                        win.show_toast(&msg);
-                    }
-                }),
-                on_open_agent_settings: Rc::new(move || {
-                    if let Some(win) = weak_settings.upgrade() {
-                        win.send_command(WindowCommand::OpenSettings(Some(SettingsPage::Agent)));
-                    }
-                }),
-                on_session_changed: Rc::new(move || {
-                    if let Some(win) = weak_changed.upgrade() {
-                        win.changes_panel.refresh();
-                    }
-                }),
-                on_alert: Rc::new(move |dlg: adw::AlertDialog| {
-                    if let Some(win) = weak_alert.upgrade() {
-                        let mut st = win.state.borrow_mut();
-                        st.last_alert = Some(dlg.heading().unwrap_or_default().to_string());
-                        st.last_alert_dialog.set(Some(&dlg));
-                    }
-                }),
-                current_vault_root: Rc::new(move || {
-                    weak_vault
-                        .upgrade()
-                        .and_then(|w| w.state.borrow().vault_root())
-                }),
-                is_disposing: Rc::new(move || {
-                    weak_disp
-                        .upgrade()
-                        .is_none_or(|w| w.state.borrow().disposing)
-                }),
-            },
         );
     }
 
@@ -722,45 +389,6 @@ impl WindowInner {
         self.refresh_all_reading_tabs();
     }
 
-    fn handle_agent_process_ended(
-        self: &Rc<Self>,
-        sid: String,
-        state: &'static str,
-        code: Option<i32>,
-    ) {
-        let core = self
-            .state
-            .borrow()
-            .services
-            .as_ref()
-            .map(|s| Arc::clone(&s.core));
-        let weak = Rc::downgrade(self);
-        glib::MainContext::default().spawn_local(async move {
-            if let Some(core_bg) = core {
-                let _ = gio::spawn_blocking(move || {
-                    core_bg.mark_agent_session(sid, state.into(), code)
-                })
-                .await;
-            }
-            let Some(win) = weak.upgrade() else {
-                return;
-            };
-            if win.state.borrow().disposing {
-                return;
-            }
-            win.changes_panel.refresh();
-            win.refresh_vault_tabs_and_broadcast();
-            if state == "exited"
-                && let Some(exit_code) = code
-            {
-                win.show_toast(&crate::i18n::fmt1(
-                    crate::i18n::Key::ToastAgentExited,
-                    exit_code,
-                ));
-            }
-        });
-    }
-
     fn handle_changes_rolled_back(self: &Rc<Self>, paths: &[String]) {
         self.sync_paths_with_disk(paths, true);
         let (services, reg_id, vault_root) = {
@@ -864,12 +492,14 @@ mod tests {
     use super::*;
     use crate::core::CliOptions;
     use crate::window::HortusWindow;
+    use gtk4::glib;
+    use libadwaita as adw;
     use std::cell::RefCell;
 
     #[test]
-    fn reopening_settings_and_custom_agent_dialogs_avoids_refcell_panic_and_cycles() {
+    fn reopening_settings_dialog_avoids_refcell_panic_and_cycles() {
         crate::platform::style::run_on_gtk_test_thread(
-            "reopening_settings_and_custom_agent_dialogs_avoids_refcell_panic_and_cycles",
+            "reopening_settings_dialog_avoids_refcell_panic_and_cycles",
             || {
                 let app = adw::Application::builder()
                     .application_id("org.hortus.test.ReopenDialogs")
@@ -911,31 +541,6 @@ mod tests {
                     second_settings.select_page(SettingsPage::Terminal);
                     drop(first_settings);
                     drop(second_settings);
-
-                    // 连续两次打开自定义 Agent 弹窗：旧弹窗关闭、新弹窗可用且无 RefCell 重入 panic
-                    win.inner
-                        .open_custom_agent_dialog(Some(PanelRegion::Bottom));
-                    let first_custom = win
-                        .inner
-                        .state
-                        .borrow()
-                        .custom_agent_dialog
-                        .clone()
-                        .expect("first custom dialog");
-                    win.inner.open_custom_agent_dialog(Some(PanelRegion::Right));
-                    let second_custom = win
-                        .inner
-                        .state
-                        .borrow()
-                        .custom_agent_dialog
-                        .clone()
-                        .expect("second custom dialog");
-                    assert!(
-                        !first_custom.same_instance(&second_custom),
-                        "second custom dialog should replace the first"
-                    );
-                    drop(first_custom);
-                    drop(second_custom);
 
                     let gtk_win = win.inner.window.clone();
                     drop(win);

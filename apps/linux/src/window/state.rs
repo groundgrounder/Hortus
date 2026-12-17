@@ -155,7 +155,6 @@ pub struct WindowState {
     pub tab_menu_target: glib::WeakRef<adw::TabPage>,
     pub tab_menu_gen: u64,
     pub settings_dialog: Option<crate::settings::SettingsDialog>,
-    pub custom_agent_dialog: Option<crate::agent::CustomAgentDialog>,
     /// 窗口销毁期间不再拦截 close-page，避免对已关闭页面调用 close_page_finish。
     pub disposing: bool,
     #[cfg(feature = "automation")]
@@ -282,7 +281,6 @@ impl WindowState {
             tab_menu_target: glib::WeakRef::new(),
             tab_menu_gen: 0,
             settings_dialog: None,
-            custom_agent_dialog: None,
             disposing: false,
             #[cfg(feature = "automation")]
             last_stage: String::new(),

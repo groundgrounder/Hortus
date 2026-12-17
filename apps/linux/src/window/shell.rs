@@ -190,7 +190,7 @@ impl HortusWindow {
             .icon_name("open-menu-symbolic")
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipMainMenu))
             .primary(true)
-            .menu_model(&build_primary_menu(&[]))
+            .menu_model(&build_primary_menu())
             .build();
         let bottom_toggle = crate::platform::icons::create_bottom_panel_toggle(crate::i18n::tr(
             crate::i18n::Key::TooltipToggleBottomPanel,
@@ -669,7 +669,6 @@ impl WindowInner {
                 st.vault_sub_id.take(),
                 std::mem::take(&mut st.tabs),
                 st.settings_dialog.take(),
-                st.custom_agent_dialog.take(),
                 st.standalone.take(),
             )
         };
@@ -681,7 +680,6 @@ impl WindowInner {
             vault_sub_id,
             tabs,
             settings_dlg,
-            custom_dlg,
             standalone_ctx,
         ) = taken;
         if let Some(mut ctx) = standalone_ctx
@@ -690,9 +688,6 @@ impl WindowInner {
             watch.close();
         }
         if let Some(dlg) = settings_dlg {
-            dlg.force_close();
-        }
-        if let Some(dlg) = custom_dlg {
             dlg.force_close();
         }
         if let (Some(ctx), Some(sub_id)) = (&vault_ctx, vault_sub_id) {

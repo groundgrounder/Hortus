@@ -637,8 +637,10 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                         "{region:?} add menu should list New Terminal: {labels:?}"
                     );
                     assert!(
-                        labels.iter().any(|l| l == tr(Key::MenuLaunchAgent)),
-                        "{region:?} add menu should list Launch Agent: {labels:?}"
+                        labels
+                            .iter()
+                            .any(|l| l.contains(StaticToolKind::Agent.title())),
+                        "{region:?} add menu should list Agent tool: {labels:?}"
                     );
                     assert!(
                         labels

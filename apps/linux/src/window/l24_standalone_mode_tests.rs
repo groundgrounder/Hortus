@@ -425,7 +425,7 @@ fn l24_03_default_edit_mode_rendering_hidden_symlink_readonly_and_chrome() {
                     "toggle-bottom-panel",
                     "toggle-tab-overview",
                     "close-all-tabs",
-                    "launch-agent",
+                    "open-agent-panel",
                     "send-path-to-terminal",
                     "send-selection-to-terminal",
                 ] {
@@ -437,6 +437,10 @@ fn l24_03_default_edit_mode_rendering_hidden_symlink_readonly_and_chrome() {
                         .unwrap_or_else(|| panic!("missing action {disabled}"));
                     assert!(!act.is_enabled(), "action {disabled} must be disabled");
                 }
+                assert!(
+                    md_win.inner.window.lookup_action("launch-agent").is_none(),
+                    "legacy launch-agent action must be removed"
+                );
                 {
                     let st = md_win.inner.state.borrow();
                     let tab = st.tabs.get(&md_key).unwrap();
