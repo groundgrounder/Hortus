@@ -3,17 +3,117 @@ import HortusApple
 import HortusCore
 import SwiftUI
 
+/// Gives the panel an AppKit subtree for checking focus without relying on SwiftUI view internals.
+struct AgentPanelView: NSViewRepresentable {
+    @Environment(Workspace.self) private var workspace
+    @State private var historyPresented = false
+    let model: AgentPanelModel
+
+    func makeCoordinator() -> AgentPanelEscapeRouter {
+        AgentPanelEscapeRouter(workspace: workspace, popupPresented: { historyPresented })
+    }
+
+    func makeNSView(context: Context) -> NSHostingView<AnyView> {
+        let host = NSHostingView(rootView: content(router: context.coordinator))
+        host.sizingOptions = []
+        context.coordinator.install(in: host)
+        return host
+    }
+
+    func updateNSView(_ host: NSHostingView<AnyView>, context: Context) {
+        host.rootView = content(router: context.coordinator)
+    }
+
+    static func dismantleNSView(_ host: NSHostingView<AnyView>, coordinator: AgentPanelEscapeRouter) {
+        coordinator.uninstall()
+    }
+
+    private func content(router: AgentPanelEscapeRouter) -> AnyView {
+        AnyView(AgentPanelContent(model: model, historyPresented: $historyPresented,
+                                  onCancelAttempt: router.cancelIfAvailable(in:))
+            .environment(workspace))
+    }
+}
+
+@MainActor
+final class AgentPanelEscapeRouter: NSObject {
+    private weak var workspace: Workspace?
+    private weak var panel: NSView?
+    private let popupPresented: () -> Bool
+    private var eventMonitor: Any?
+    private var trackingMenus: Set<ObjectIdentifier> = []
+
+    init(workspace: Workspace, popupPresented: @escaping () -> Bool) {
+        self.workspace = workspace
+        self.popupPresented = popupPresented
+    }
+
+    func install(in panel: NSView) {
+        self.panel = panel
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.route(event) == true ? nil : event
+        }
+        let notifications = NotificationCenter.default
+        notifications.addObserver(self, selector: #selector(menuDidBeginTracking(_:)),
+                                  name: NSMenu.didBeginTrackingNotification, object: nil)
+        notifications.addObserver(self, selector: #selector(menuDidEndTracking(_:)),
+                                  name: NSMenu.didEndTrackingNotification, object: nil)
+    }
+
+    func uninstall() {
+        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+        eventMonitor = nil
+        panel = nil
+        NotificationCenter.default.removeObserver(self)
+        trackingMenus.removeAll()
+    }
+
+    @objc private func menuDidBeginTracking(_ notification: Notification) {
+        if let menu = notification.object as? NSMenu { trackingMenus.insert(ObjectIdentifier(menu)) }
+    }
+
+    @objc private func menuDidEndTracking(_ notification: Notification) {
+        if let menu = notification.object as? NSMenu { trackingMenus.remove(ObjectIdentifier(menu)) }
+    }
+
+    static func isEscape(_ event: NSEvent) -> Bool {
+        event.keyCode == 53 && event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty
+    }
+
+    func route(_ event: NSEvent) -> Bool {
+        guard Self.isEscape(event), let panel, let window = panel.window, event.window === window,
+              let responder = window.firstResponder else { return false }
+        if responder === window { return cancelIfAvailable(in: window) }
+        guard let view = responder as? NSView, view.isDescendant(of: panel),
+              !(view is ComposerNSTextView),
+              (view as? NSTextView)?.hasMarkedText() != true else { return false }
+        return cancelIfAvailable(in: window)
+    }
+
+    func cancelIfAvailable(in window: NSWindow) -> Bool {
+        guard let workspace, let panel, panel.window === window, !panel.isHiddenOrHasHiddenAncestor,
+              window.isKeyWindow, window.attachedSheet == nil, NSApp.modalWindow == nil,
+              window.childWindows?.contains(where: \.isVisible) != true,
+              trackingMenus.isEmpty, RunLoop.current.currentMode != .eventTracking,
+              !popupPresented(), !workspace.quickOpenVisible, workspace.focusSession == nil,
+              workspace.agentPanel.isPanelVisible, workspace.agentPanel.canCancelWithEscape else { return false }
+        workspace.agentPanel.cancelActiveTurn()
+        return true
+    }
+}
+
 /// 原生 macOS 27 Agent 对话面板（1:1 对齐定稿样张与 `ChromeAesthetics`）：
 /// - 轻量单行子顶栏（扁平配置档下拉 + 按需状态胶囊 + 3 枚图标钮，无第二条硬分隔线）；
 /// - 透明融入侧栏材质的对话消息流（`.scrollEdgeEffectStyle(.soft, for: .vertical)` + 轻抬升用户气泡 + 无卡片细线过程组/审批行）；
 /// - 底部 `.safeAreaInset(edge: .bottom)` 悬浮液态玻璃输入卡（`.glassEffect(.regular, in: .rect(cornerRadius: 16))`，左下两枚并列无框悬浮模型/原始思考档位菜单，右下 `+` 上下文菜单 + 盾牌权限菜单 + 发送/停止圆钮）。
-struct AgentPanelView: View {
+private struct AgentPanelContent: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Bindable var model: AgentPanelModel
 
-    @State private var historyPresented = false
+    @Binding var historyPresented: Bool
+    let onCancelAttempt: (NSWindow) -> Bool
     @State private var composerFocused = false
     @State private var composerHasMarkedText = false
     @State private var composerHeight: CGFloat = 38
@@ -71,7 +171,7 @@ struct AgentPanelView: View {
                         .padding(.bottom, 10)
                 }
             }
-            .onAppear {
+        .onAppear {
             model.setPanelVisible(true)
         }
         .onDisappear {
@@ -546,7 +646,8 @@ struct AgentPanelView: View {
                     onSubmit: {
                         stickToBottom = true
                         model.submitPrompt()
-                    }
+                    },
+                    onCancelAttempt: onCancelAttempt
                 )
                 .frame(height: min(max(composerHeight, 38), 116))
             }
@@ -841,7 +942,7 @@ struct AgentPanelView: View {
         }
         .buttonStyle(.plain)
         .disabled(!model.isStopAction && !model.canSend)
-        .help(model.isStopAction ? L10n.string("Stop") : L10n.string("Send"))
+        .help(model.isStopAction ? L10n.string("Stop ⎋") : L10n.string("Send"))
         .accessibilityLabel(model.isStopAction ? L10n.string("Stop") : L10n.string("Send"))
     }
 
@@ -1304,6 +1405,7 @@ struct AgentComposerTextView: NSViewRepresentable {
     @Binding var contentHeight: CGFloat
     let focusRequest: Int
     let onSubmit: () -> Void
+    var onCancelAttempt: ((NSWindow) -> Bool)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1343,6 +1445,9 @@ struct AgentComposerTextView: NSViewRepresentable {
         }
         textView.onSubmitAttempt = { [weak coordinator = context.coordinator] in
             coordinator?.submit()
+        }
+        textView.onCancelAttempt = { [weak coordinator = context.coordinator] window in
+            coordinator?.parent.onCancelAttempt?(window) == true
         }
 
         scrollView.documentView = textView
@@ -1422,6 +1527,7 @@ struct AgentComposerTextView: NSViewRepresentable {
 final class ComposerNSTextView: NSTextView {
     var onFocusChanged: ((Bool) -> Void)?
     var onSubmitAttempt: (() -> Void)?
+    var onCancelAttempt: ((NSWindow) -> Bool)?
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
@@ -1436,6 +1542,8 @@ final class ComposerNSTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if AgentPanelEscapeRouter.isEscape(event), !hasMarkedText(),
+           let window, onCancelAttempt?(window) == true { return }
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         if isReturn && !hasMarkedText() {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)

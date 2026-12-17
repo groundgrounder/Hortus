@@ -729,6 +729,9 @@ final class AgentPanelModel {
         phase.isBusy && !isPreConnectingWithoutPendingPrompt
     }
 
+    var hasActiveTurn: Bool { isStopAction }
+    var canCancelWithEscape: Bool { hasActiveTurn && phase != .cancelling }
+
     var canRetryConnection: Bool {
         workspace?.root != nil
             && selectedProfile != nil
@@ -1064,6 +1067,7 @@ final class AgentPanelModel {
     }
 
     func cancelActiveTurn() {
+        guard canCancelWithEscape else { return }
         if phase == .snapshotting {
             snapshotSerial &+= 1
             snapshotTask?.cancel()
@@ -1083,13 +1087,23 @@ final class AgentPanelModel {
             return
         }
         if phase == .connecting {
+            phase = .cancelling
+            // Ignore a ready event already on its way to the main actor.
+            sessionGeneration &+= 1
+            let generation = sessionGeneration
             Task { [weak self] in
-                _ = await self?.stopActiveSessionKeepingTimeline()
+                guard let self, self.sessionGeneration == generation else { return }
+                _ = await self.stopActiveSessionKeepingTimeline()
             }
             return
         }
-        guard let turnId = activeTurnID, let handle = activeBox.currentHandle() else { return }
+        guard let handle = activeBox.currentHandle() else { return }
         phase = .cancelling
+        // A running phase can be visible before the runtime has returned a turn ID.
+        if let turnId = activeTurnID { sendTurnCancellation(to: handle, turnId: turnId) }
+    }
+
+    private func sendTurnCancellation(to handle: AgentSessionHandle, turnId: UInt64) {
         let gen = sessionGeneration
         Task.detached { [weak self] in
             do {
@@ -2036,15 +2050,16 @@ final class AgentPanelModel {
                 let turnId = try handle.submitTurn(text: text)
                 await MainActor.run { [weak self] in
                     guard let self, self.sessionGeneration == generation else { return }
-                    if self.activeTurnID == nil {
+                    if self.activeTurnID == nil, self.phase.isBusy {
                         self.activeTurnID = turnId
+                        if self.phase == .cancelling { self.sendTurnCancellation(to: handle, turnId: turnId) }
                     }
                 }
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self, self.sessionGeneration == generation else { return }
                     self.errorMessage = AgentProtocolBridge.localizeError(error)
-                    if self.phase == .running {
+                    if self.phase == .running || self.phase == .cancelling {
                         self.phase = .ready
                     }
                 }
@@ -2162,10 +2177,12 @@ final class AgentPanelModel {
 
         case let .turnStarted(turnId):
             sealOpenTailItems()
+            let needsCancellation = phase == .cancelling && activeTurnID == nil
             activeTurnID = turnId
             turnUsage = nil
             turnLastAssistantSegmentID = nil
-            phase = .running
+            if needsCancellation { sendTurnCancellation(to: handle, turnId: turnId) }
+            if phase != .cancelling { phase = .running }
 
         case let .textDelta(turnId, itemId, text):
             guard !text.isEmpty else { return }
@@ -2287,7 +2304,7 @@ final class AgentPanelModel {
             } else {
                 timeline.append(.approval(item))
                 approvalLocations[approvalId] = item.id
-                phase = .awaitingApproval
+                if phase != .cancelling { phase = .awaitingApproval }
             }
 
         case let .approvalResolved(approvalId, disposition):
