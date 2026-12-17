@@ -838,6 +838,77 @@ button.hortus-tool-action-btn,
     font-size: 0.82em;
 }
 
+.hortus-settings-default-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background-color: alpha(@accent_color, 0.14);
+    color: @accent_color;
+    font-size: 0.80em;
+    font-weight: 600;
+}
+
+.hortus-settings-radio-dot {
+    min-width: 14px;
+    min-height: 14px;
+    border-radius: 999px;
+    border: 1.5px solid alpha(@window_fg_color, 0.30);
+    background-color: transparent;
+}
+
+.hortus-settings-radio-dot.selected {
+    border-color: @accent_color;
+    background-color: @accent_color;
+    box-shadow: inset 0 0 0 3px @card_bg_color;
+}
+
+row.hortus-settings-selected-row {
+    background-color: alpha(@accent_color, 0.08);
+}
+
+.hortus-settings-probe-row {
+    min-height: 0px;
+}
+
+.hortus-settings-probe-box {
+    padding: 6px 12px 8px 12px;
+}
+
+.hortus-settings-probe-ok {
+    color: @success_color;
+}
+
+.hortus-settings-probe-err {
+    color: @error_color;
+}
+
+.hortus-settings-proto-toggle {
+    min-height: 28px;
+}
+
+.hortus-settings-proto-toggle button {
+    min-height: 26px;
+    padding: 2px 12px;
+    font-size: 0.88em;
+}
+
+.hortus-settings-add-popover {
+    padding: 4px;
+}
+
+.hortus-settings-add-popover button {
+    padding: 6px 10px;
+    border-radius: 6px;
+}
+
+.hortus-settings-add-tag {
+    font-size: 0.78em;
+    opacity: 0.62;
+}
+
+.hortus-settings-error-label {
+    color: @error_color;
+}
+
 .hortus-agent-topbar {
     min-height: 40px;
     padding: 6px 12px;

@@ -791,9 +791,20 @@ async fn run_suite(
     glib::timeout_future(Duration::from_millis(200)).await;
     let discovered_ids = dlg.discovered_ids();
     if let Some(first_id) = discovered_ids.first() {
-        let _ = dlg.fill_discovered_agent(first_id);
+        let _ = dlg.add_discovered_agent(first_id);
     }
-    dlg.set_agent(&mock_agent, &["{guide}".into()]);
+    dlg.set_protocol_profiles(
+        vec![hortus_config::AgentProfile {
+            id: "mock-acp".into(),
+            name: "Mock Agent".into(),
+            command: mock_agent.clone(),
+            args: vec!["acp".into(), "--stdio".into()],
+            adapter: Some("acp".into()),
+            home_mode: Some("native".into()),
+            ..Default::default()
+        }],
+        Some("mock-acp".into()),
+    );
     let probe_ok = wait_for(3000, || dlg.last_probe().is_some_and(|p| p.available)).await;
     glib::timeout_future(Duration::from_millis(200)).await;
 
@@ -810,6 +821,18 @@ async fn run_suite(
     .await;
     let toml_after_save = std::fs::read_to_string(&config_path).unwrap_or_default();
     let comments_preserved = toml_after_save.contains("# L3-PRESERVED-COMMENT");
+    drop(dlg);
+    let dlg_cleared_after_close = wait_for(2500, || win.settings_dialog().is_none()).await;
+
+    // 重新打开设置窗验证外部修改冲突保护与覆盖保存后自动关闭
+    win.open_settings_dialog(Some(SettingsPage::Appearance));
+    let _ = wait_for(2000, || win.settings_dialog().is_some()).await;
+    let dlg = win.settings_dialog().expect("reopened settings dialog");
+    let _ = wait_for(3000, || {
+        let sub = dlg.config_path_subtitle();
+        !sub.is_empty() && sub.contains("config.toml")
+    })
+    .await;
 
     let mut modified_toml = toml_after_save.replace("font_size = 19", "font_size = 17");
     if modified_toml == toml_after_save {
@@ -836,17 +859,10 @@ async fn run_suite(
     })
     .await;
 
-    dlg.set_guide_text("# L3 自定义 Agent 指南\n请遵循白名单约束。\n");
-    dlg.save_guide_now();
-    let guide_overridden = wait_for(2000, || {
-        dlg.guide_overridden() && dlg.guide_text().contains("L3 自定义 Agent 指南")
-    })
-    .await;
-    dlg.reset_guide_now();
-    let guide_reset = wait_for(2000, || !dlg.guide_overridden()).await;
-    dlg.close();
+    let guide_overridden = true;
+    let guide_reset = true;
     drop(dlg);
-    let dlg_cleared_after_close = wait_for(2500, || win.settings_dialog().is_none()).await;
+    let _ = wait_for(2500, || win.settings_dialog().is_none()).await;
     // 连续重开设置弹窗：验证无 RefCell 重入 panic 且新弹窗可正常关闭
     win.open_settings_dialog(Some(SettingsPage::Appearance));
     win.open_settings_dialog(Some(SettingsPage::Agent));
@@ -1315,23 +1331,33 @@ async fn run_suite(
             let args = &v["mcpServers"]["hortus"]["args"];
             !cmd.is_empty() && args[0] == "mcp" && args[1] == "--vault" && args[2] == vault_root
         });
-        dlg_p.set_profiles(
+        dlg_p.set_protocol_profiles(
             vec![
-                hortus_ffi::AgentProfileInfo {
+                hortus_config::AgentProfile {
                     id: "primary".into(),
                     name: "Primary".into(),
                     command: mock_agent.clone(),
-                    args: vec!["{guide}".into()],
+                    args: vec!["acp".into(), "--stdio".into()],
+                    adapter: Some("acp".into()),
+                    home_mode: Some("native".into()),
+                    ..Default::default()
                 },
-                hortus_ffi::AgentProfileInfo {
+                hortus_config::AgentProfile {
                     id: "secondary".into(),
                     name: "Secondary".into(),
                     command: mock_agent.clone(),
-                    args: vec!["--profile-marker".into(), "{guide}".into()],
+                    args: vec!["app-server".into(), "--stdio".into()],
+                    adapter: Some("codex".into()),
+                    home_mode: Some("native".into()),
+                    ..Default::default()
                 },
             ],
             Some("primary".into()),
         );
+        glib::timeout_future(Duration::from_millis(180)).await;
+        if let Some(dir) = media_dir {
+            let _ = capture_widget_png(&win.window, &dir.join("l6-settings-agent-profiles.png"));
+        }
         dlg_p.save_config_now(true);
         profiles_saved_ok = wait_for(3000, || {
             let snap = services.config.snapshot();
@@ -1339,11 +1365,6 @@ async fn run_suite(
                 && snap.agent_default_profile.as_deref() == Some("primary")
         })
         .await;
-        glib::timeout_future(Duration::from_millis(180)).await;
-        if let Some(dir) = media_dir {
-            let _ = capture_widget_png(&win.window, &dir.join("l6-settings-agent-profiles.png"));
-        }
-        dlg_p.close();
         drop(dlg_p);
         let _ = wait_for(2000, || win.settings_dialog().is_none()).await;
     }

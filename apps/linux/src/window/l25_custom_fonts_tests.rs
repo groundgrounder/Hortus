@@ -692,6 +692,10 @@ fn l25_03_settings_appearance_dual_font_pickers_roundtrip_and_zero_leaks() {
                     s.body_font.as_deref() == Some(chosen_body.as_str())
                         && s.code_font.as_deref() == Some(chosen_code.as_str())
                 }));
+                drop(dlg);
+                assert!(pump_until(2000, || {
+                    env.win.inner.state.borrow().settings_dialog.is_none() && dlg_strong() == 0
+                }));
                 pump_ms(100);
                 assert!(
                     std::fs::read_to_string(&env.config_path)
@@ -712,6 +716,21 @@ fn l25_03_settings_appearance_dual_font_pickers_roundtrip_and_zero_leaks() {
                 );
 
                 // 2. 未安装正文字体与未安装/非等宽代码字体：保留原值并显示警告行
+                env.win
+                    .inner
+                    .open_settings_dialog(Some(SettingsPage::Appearance));
+                let dlg = env
+                    .win
+                    .inner
+                    .state
+                    .borrow()
+                    .settings_dialog
+                    .clone()
+                    .unwrap();
+                let dlg_strong = dlg.strong_count_probe();
+                assert!(pump_until(5000, || {
+                    dlg.fonts_loaded() && dlg.config_loaded_for_test()
+                }));
                 dlg.set_body_font_spec("__MissingBodyFont__");
                 dlg.set_code_font_spec("__MissingCodeFont__");
                 pump_ms(40);
@@ -738,7 +757,26 @@ fn l25_03_settings_appearance_dual_font_pickers_roundtrip_and_zero_leaks() {
                     s.body_font.as_deref() == Some("__MissingBodyFont__")
                         && s.code_font.as_deref() == Some("__MissingCodeFont__")
                 }));
+                drop(dlg);
+                assert!(pump_until(2000, || {
+                    env.win.inner.state.borrow().settings_dialog.is_none() && dlg_strong() == 0
+                }));
 
+                env.win
+                    .inner
+                    .open_settings_dialog(Some(SettingsPage::Appearance));
+                let dlg = env
+                    .win
+                    .inner
+                    .state
+                    .borrow()
+                    .settings_dialog
+                    .clone()
+                    .unwrap();
+                let dlg_strong = dlg.strong_count_probe();
+                assert!(pump_until(5000, || {
+                    dlg.fonts_loaded() && dlg.config_loaded_for_test()
+                }));
                 dlg.set_code_font_spec("sans-serif");
                 pump_ms(40);
                 let nm = dlg.code_font_selected_label().unwrap_or_default();
@@ -763,7 +801,25 @@ fn l25_03_settings_appearance_dual_font_pickers_roundtrip_and_zero_leaks() {
                 assert!(!cleared.contains("body_font =") && !cleared.contains("code_font ="));
 
                 // 4. 终端页回归无损 + 双零 Rc 泄漏
-                dlg.select_page(SettingsPage::Terminal);
+                drop(dlg);
+                assert!(pump_until(2000, || {
+                    env.win.inner.state.borrow().settings_dialog.is_none() && dlg_strong() == 0
+                }));
+                env.win
+                    .inner
+                    .open_settings_dialog(Some(SettingsPage::Terminal));
+                let dlg = env
+                    .win
+                    .inner
+                    .state
+                    .borrow()
+                    .settings_dialog
+                    .clone()
+                    .unwrap();
+                let dlg_strong = dlg.strong_count_probe();
+                assert!(pump_until(5000, || {
+                    dlg.fonts_loaded() && dlg.config_loaded_for_test()
+                }));
                 pump_ms(40);
                 assert!(dlg.terminal_font_items().len() >= 2);
                 assert_eq!(dlg.terminal_font_selected_index(), 0);
