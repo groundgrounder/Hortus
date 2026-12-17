@@ -425,6 +425,14 @@ extension DiagramTextView {
             forwardSuperMouseDown(event)
             return
         }
+        if !isReading,
+           editingCoordinator?.isReadOnlySource == true,
+           !isEmbedded,
+           !compositionActive,
+           Self.isUnmodifiedDoubleClick(event),
+           editingCoordinator?.handleReadOnlySourceDoubleClick(event) == true {
+            return
+        }
         if !isReading, openCollapsedTypography(at: event) { return }
         if !isReading, !isPlainTextDocument, !compositionActive, event.modifierFlags.contains(.command),
            let position = knowledgeCharacter(at: event), let onCommandLink,

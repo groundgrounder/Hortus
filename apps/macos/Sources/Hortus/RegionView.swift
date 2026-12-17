@@ -175,24 +175,108 @@ struct ToolbarGlassCapsuleModifier: ViewModifier {
 struct ToolbarGlassCircleModifier: ViewModifier {
     let dark: Bool
     let increasedContrast: Bool
+    var active: Bool = false
+    var hovered: Bool = false
 
     func body(content: Content) -> some View {
-        content.background {
-            if increasedContrast {
-                Circle()
-                    .fill(ChromePalette.topbarActiveTabFill(dark: dark, increasedContrast: true))
-                    .overlay {
-                        Circle()
-                            .strokeBorder(
-                                ChromePalette.topbarActiveTabBorder(dark: dark, increasedContrast: true),
-                                lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: true)
-                            )
-                    }
-            } else {
-                Color.clear
-                    .glassEffect(.regular, in: .circle)
+        content
+            .background {
+                if active {
+                    Circle()
+                        .fill(Color.accentColor.opacity(dark ? 0.24 : 0.14))
+                        .padding(3)
+                } else if hovered {
+                    Circle()
+                        .fill(ChromePalette.toolbarSegmentHoverFill(dark: dark, increasedContrast: increasedContrast))
+                        .padding(3)
+                }
             }
+            .background {
+                if increasedContrast {
+                    Circle()
+                        .fill(ChromePalette.topbarActiveTabFill(dark: dark, increasedContrast: true))
+                        .overlay {
+                            Circle()
+                                .strokeBorder(
+                                    active
+                                        ? Color.accentColor.opacity(0.85)
+                                        : ChromePalette.topbarActiveTabBorder(dark: dark, increasedContrast: true),
+                                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: true)
+                                )
+                        }
+                } else {
+                    Color.clear
+                        .glassEffect(.regular, in: .circle)
+                }
+            }
+    }
+}
+
+private struct OptionalAccessibilityIdentifier: ViewModifier {
+    let id: String?
+
+    func body(content: Content) -> some View {
+        if let id {
+            content.accessibilityIdentifier(id)
+        } else {
+            content
         }
+    }
+}
+
+private struct OptionalContentFrameProbe: ViewModifier {
+    let name: String?
+
+    func body(content: Content) -> some View {
+        if let name {
+            content.background(ContentFrameProbe(name: name))
+        } else {
+            content
+        }
+    }
+}
+
+/// 主窗顶栏统一 36 × 36 pt 液态玻璃单图标圆形按钮（与 `left-add` / `right-add` 同源材质与光学字号）。
+struct ToolbarGlassCircleButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    let systemImage: String
+    let accessibilityLabel: String
+    let help: String
+    var accessibilityID: String? = nil
+    var probeName: String? = nil
+    var active: Bool = false
+    var iconSize: CGFloat = 13.5
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        let increased = contrast == .increased
+        let diameter = ChromeMetrics.topbarTabHeight
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: iconSize, weight: .medium))
+                .foregroundStyle(active ? Color.accentColor : Color.primary)
+                .frame(width: diameter, height: diameter)
+                .modifier(ToolbarGlassCircleModifier(
+                    dark: dark,
+                    increasedContrast: increased,
+                    active: active,
+                    hovered: hovered
+                ))
+                .contentShape(.circle)
+        }
+        .buttonStyle(.plain)
+        .frame(width: diameter, height: diameter)
+        .onHover { hovered = $0 }
+        .help(help)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
+        .modifier(OptionalAccessibilityIdentifier(id: accessibilityID))
+        .modifier(OptionalContentFrameProbe(name: probeName))
+        .animation(.easeOut(duration: 0.12), value: active)
+        .animation(.easeOut(duration: 0.12), value: hovered)
     }
 }
 
@@ -698,33 +782,18 @@ struct ToolbarToolSwitcher: View {
         .padding(.horizontal, ToolbarToolSwitcherLayout.capsuleHorizontalPadding)
         .frame(height: ChromeMetrics.topbarTabHeight)
         .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increasedContrast))
+        .background(ContentFrameProbe(name: "toolbar-\(region.rawValue)-tools-capsule"))
         .modifier(DropZone(name: "merge:" + group.id.uuidString,
                            enabled: layout.canMerge(layout.dragging, into: group),
                            shape: .capsule) {
             layout.move($0, into: group.id)
         })
 
-        let addButton = Menu {
-            ToolbarToolManageAndAddMenuContent(
-                group: group,
-                overflowTools: [],
-                allTools: nil
-            )
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.primary)
-                .frame(width: ToolbarToolSwitcherLayout.addButtonWidth, height: ChromeMetrics.topbarTabHeight)
-                .modifier(ToolbarGlassCircleModifier(dark: dark, increasedContrast: increasedContrast))
-                .contentShape(.circle)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .help(L10n.string("Add Tool"))
-        .accessibilityLabel(L10n.string("Add Tool"))
-        .accessibilityIdentifier("group-add-button")
-        .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
+        let addButton = ToolbarToolAddButton(
+            group: group,
+            dark: dark,
+            increasedContrast: increasedContrast
+        )
 
         return HStack(spacing: ToolbarToolSwitcherLayout.capsuleToAddSpacing) {
             if mirrored {
@@ -747,7 +816,7 @@ struct ToolbarToolSwitcher: View {
             )
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
                 .frame(
                     width: ToolbarToolSwitcherLayout.segmentWidth,
@@ -783,6 +852,7 @@ struct ToolbarToolSwitcher: View {
         .padding(.horizontal, ToolbarToolSwitcherLayout.capsuleHorizontalPadding)
         .frame(height: ChromeMetrics.topbarTabHeight)
         .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increasedContrast))
+        .background(ContentFrameProbe(name: "toolbar-\(region.rawValue)-tools-capsule"))
         .modifier(DropZone(name: "merge:" + group.id.uuidString,
                            enabled: layout.canMerge(layout.dragging, into: group),
                            shape: .capsule) {
@@ -803,14 +873,15 @@ struct ToolbarToolSwitcher: View {
         } label: {
             HStack(spacing: tight ? 1.5 : 3) {
                 Image(systemName: ToolDisplayInfo.symbol(for: activeTool))
-                    .font(.system(size: tight ? 12 : 13, weight: .medium))
+                    .font(.system(size: tight ? 12.5 : 13.5, weight: .medium))
                     .foregroundStyle(.primary)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 7.5, weight: .semibold))
+                    .font(.system(size: 8, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
             .frame(width: resolution.requiredWidth, height: ChromeMetrics.topbarTabHeight)
             .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increasedContrast))
+            .background(ContentFrameProbe(name: "toolbar-\(region.rawValue)-tools-capsule"))
             .contentShape(.capsule)
         }
         .menuStyle(.button)
@@ -837,6 +908,44 @@ struct ToolbarToolSwitcher: View {
     }
 }
 
+private struct ToolbarToolAddButton: View {
+    let group: PanelGroup
+    let dark: Bool
+    let increasedContrast: Bool
+    @State private var hovered = false
+
+    var body: some View {
+        Menu {
+            ToolbarToolManageAndAddMenuContent(
+                group: group,
+                overflowTools: [],
+                allTools: nil
+            )
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(.primary)
+                .frame(width: ToolbarToolSwitcherLayout.addButtonWidth, height: ChromeMetrics.topbarTabHeight)
+                .modifier(ToolbarGlassCircleModifier(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    hovered: hovered
+                ))
+                .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
+                .contentShape(.circle)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .frame(width: ToolbarToolSwitcherLayout.addButtonWidth, height: ChromeMetrics.topbarTabHeight)
+        .onHover { hovered = $0 }
+        .help(L10n.string("Add Tool"))
+        .accessibilityLabel(L10n.string("Add Tool"))
+        .accessibilityIdentifier("group-add-button")
+        .animation(.easeOut(duration: 0.12), value: hovered)
+    }
+}
+
 private struct ToolbarToolSegmentButton: View {
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
@@ -857,7 +966,7 @@ private struct ToolbarToolSegmentButton: View {
             layout.select(tool, in: groupID)
         } label: {
             Image(systemName: symbol)
-                .font(.system(size: 13, weight: selected ? .medium : .regular))
+                .font(.system(size: 13.5, weight: selected ? .medium : .regular))
                 .foregroundStyle(selected || hovered ? .primary : .secondary)
                 .frame(width: ChromeMetrics.toolbarSwitcherItemWidth, height: ChromeMetrics.toolbarSwitcherItemHeight)
                 .background {

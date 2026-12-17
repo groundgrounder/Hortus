@@ -26,17 +26,17 @@ enum ChromeMetrics {
     /// 底部面板悬浮胶囊标签栏高度与单项胶囊高度。
     nonisolated static let bottomTabBarHeight: CGFloat = 28.0
     nonisolated static let bottomTabItemHeight: CGFloat = 22.0
-    /// 顶栏单层液态玻璃全胶囊标签高度（macOS 27 苹果邮件 / 访达 32 pt 单层顶栏光学中线）。
-    nonisolated static let topbarTabHeight: CGFloat = 32.0
-    /// 顶栏纯图标工具切换胶囊内单项按钮宽度与高度。
-    nonisolated static let toolbarSwitcherItemWidth: CGFloat = 26.0
-    nonisolated static let toolbarSwitcherItemHeight: CGFloat = 26.0
+    /// 顶栏单层液态玻璃全胶囊与圆钮统一高度（对齐 macOS 27 原生 NSToolbar 36 pt 液态玻璃光学高度）。
+    nonisolated static let topbarTabHeight: CGFloat = 36.0
+    /// 顶栏纯图标工具切换胶囊内单项按钮宽度与高度（外胶囊 36 pt 内上下各留 4 pt 正圆高亮）。
+    nonisolated static let toolbarSwitcherItemWidth: CGFloat = 28.0
+    nonisolated static let toolbarSwitcherItemHeight: CGFloat = 28.0
     /// 顶栏单标签居中胶囊最小/最大宽度。
     nonisolated static let topbarSingleTabMinWidth: CGFloat = 180.0
     nonisolated static let topbarSingleTabMaxWidth: CGFloat = 340.0
-    /// 顶栏多标签统一液态玻璃轨道内边距、内浮胶囊高度与标签间距。
+    /// 顶栏多标签统一液态玻璃轨道内边距、内浮胶囊高度（外轨 36 pt 内上下各留 3 pt）与标签间距。
     nonisolated static let topbarRailHorizontalPadding: CGFloat = 3.0
-    nonisolated static let topbarRailTabHeight: CGFloat = 26.0
+    nonisolated static let topbarRailTabHeight: CGFloat = 30.0
     nonisolated static let topbarRailTabSpacing: CGFloat = 2.0
     /// 顶栏多标签单项最小/最大宽度与间距。
     nonisolated static let topbarMultiTabMinWidth: CGFloat = 104.0

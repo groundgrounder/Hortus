@@ -92,6 +92,7 @@ struct NoteText: NSViewRepresentable {
     var knowledgeLocked = false
     var openLink: ((String, String?) -> Void)? = nil
     var openResolvedLink: ((String, String?) -> Void)? = nil
+    var openSourceEntry: ((Int, Int, CGFloat?, EditingEntryTarget) -> Void)? = nil
     var showTag: ((String) -> Void)? = nil
     var mathService: MathService = .shared
     var bodyFont: String? = nil
@@ -190,6 +191,7 @@ struct NoteText: NSViewRepresentable {
         let styling = SourceStyling()
         private var input: NoteText?
         var document: NoteDocument? { input?.document }
+        var isReadOnlySource: Bool { input?.readOnlySource == true }
         var retainedBlockCount: Int { blocks.count }
         /// 图块排版结果只在原生视图里，菜单状态需要可观察的镜像。
         private func syncPreparedDiagrams() {
@@ -285,6 +287,8 @@ struct NoteText: NSViewRepresentable {
         }
 
         func update(_ input: NoteText) {
+            let wasReadOnlySource = self.input?.readOnlySource == true
+            let unlockedFromReadOnlySource = wasReadOnlySource && !input.readOnlySource
             let pathChanged = self.input?.path != input.path
             let changed = self.input?.vault != input.vault
                 || self.input?.document !== input.document || (input.document == nil && self.input?.text != input.text)
@@ -340,6 +344,34 @@ struct NoteText: NSViewRepresentable {
             input.document?.syncFormatToolbarLocks()
             if !view.isEditable { view.tableEditor.endSession(commit: true, moveCaretTo: nil, restoreFocus: false) }
             view.setAccessibilityLabel(view.isEditable ? L10n.string("Note") : L10n.string("Note, read-only"))
+            if unlockedFromReadOnlySource && !changed && !loading, let document = input.document {
+                if view.isEditable,
+                   (document.pendingEditingEntryTarget != nil
+                    || document.sourceAnchorViewportOffset != nil
+                    || document.sourceSelectionLength > 0) {
+                    let location = min(max(0, document.sourceAnchor), view.sourceUTF16Length)
+                    let length = min(max(0, document.sourceSelectionLength), max(0, view.sourceUTF16Length - location))
+                    let scroll = view.enclosingScrollView
+                    let savedOrigin = scroll?.contentView.bounds.origin
+                    suppressSelection = true
+                    view.setSelectedRange(NSRange(location: location, length: length))
+                    view.updateActiveEditingLineRanges(invalidate: true)
+                    suppressSelection = false
+                    if let scroll, let savedOrigin,
+                       abs(scroll.contentView.bounds.origin.y - savedOrigin.y) > 0.25 {
+                        scroll.contentView.scroll(to: savedOrigin)
+                        scroll.reflectScrolledClipView(scroll.contentView)
+                    }
+                    view.applySourceHighlight(caret: location)
+                    document.updateActiveHeading(for: location)
+                }
+                document.sourceAnchorViewportOffset = nil
+                document.pendingEditingEntryTarget = nil
+                if view.isEditable, let window = view.window, window.firstResponder === view {
+                    view.updateInsertionPointStateAndRestartTimer(true)
+                }
+                scheduleFormatContextRefresh(immediate: true)
+            }
             view.onWidthOrThemeChange = { [weak self] in
                 guard let self else { return }
                 self.scheduleStyles(force: true)
@@ -537,6 +569,30 @@ struct NoteText: NSViewRepresentable {
             guard let view, view.isEditable, input?.readOnlySource != true else {
                 return false
             }
+            return true
+        }
+
+        /// 阅读态只读源码下双击正文原位平滑切入编辑态：按点击位置计算安全 UTF-16 偏移（避开低代理项）与视口偏移。
+        @discardableResult
+        func handleReadOnlySourceDoubleClick(_ event: NSEvent) -> Bool {
+            guard let view, !view.isEmbedded, !view.compositionActive,
+                  let input, input.readOnlySource, !loading,
+                  let openSourceEntry = input.openSourceEntry else { return false }
+            let point = view.convert(event.locationInWindow, from: nil)
+            let insertion = view.characterIndexForInsertion(at: point)
+            guard insertion != NSNotFound else { return false }
+            let sourceText = (view.textStorage?.string ?? view.string) as NSString
+            let limit = min(view.sourceUTF16Length, sourceText.length)
+            var clampedStart = min(max(0, insertion), limit)
+            if clampedStart > 0, clampedStart < limit {
+                let unit = sourceText.character(at: clampedStart)
+                if unit >= 0xDC00 && unit <= 0xDFFF {
+                    clampedStart -= 1
+                }
+            }
+            let viewportOffset = view.viewportOffsetForCharacter(at: clampedStart)
+                ?? (clampedStart > 0 ? view.viewportOffsetForCharacter(at: clampedStart - 1) : nil)
+            openSourceEntry(clampedStart, 0, viewportOffset, .prose)
             return true
         }
 

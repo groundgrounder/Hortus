@@ -168,6 +168,14 @@ struct StandaloneWindowView: View {
                         knowledgeLocked: controller.preparingClose || controller.closing,
                         openLink: { _, _ in },
                         openResolvedLink: { _, _ in },
+                        openSourceEntry: { start, length, viewportOffset, entryTarget in
+                            controller.switchToEditing(
+                                anchor: start,
+                                selectionLength: length,
+                                viewportOffset: viewportOffset,
+                                entryTarget: entryTarget
+                            )
+                        },
                         showTag: { _ in },
                         bodyFont: controller.bodyFont,
                         codeFont: controller.codeFont

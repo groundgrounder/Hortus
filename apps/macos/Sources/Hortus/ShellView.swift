@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// 窗口骨架：macOS 27 左右贴边贯通双侧栏与单层 32 pt 悬浮液态玻璃镜像顶栏。
+/// 窗口骨架：macOS 27 左右贴边贯通双侧栏与单层 36 pt 悬浮液态玻璃镜像顶栏。
 /// 左右侧栏贯穿窗口全高（延伸至顶栏后方，内部内容按顶部安全区让出顶栏并支持柔边滚入顶栏背后）。
 struct ShellView: View {
     @Environment(ApplicationWorkspace.self) private var application
@@ -55,10 +55,11 @@ struct ShellView: View {
                 expectsAlignmentSpacer: mountsAlignmentSpacer,
                 expectedTabsWidth: workspace.tabs.isEmpty ? 0 : totalTabsItemWidth,
                 expectedAlignmentWidth: mountsAlignmentSpacer ? alignmentSpacerWidth : 0,
-                expectedLeftToolsWidth: leftToolsResolution?.requiredWidth ?? 0,
-                expectedRightToolsWidth: rightToolsResolution?.requiredWidth ?? 0,
+                expectedLeftToolsWidth: leftToolsResolution.map { $0.requiredWidth + 6 } ?? 0,
+                expectedRightToolsWidth: rightToolsResolution.map { $0.requiredWidth + 6 } ?? 0,
                 trigger: toolbarLayoutTrigger,
-                showToolbarLabels: application.showToolbarLabels
+                showToolbarLabels: application.showToolbarLabels,
+                isReading: workspace.current?.document?.reading
             )
         )
         .toolbar { toolbarItems }
@@ -71,9 +72,9 @@ struct ShellView: View {
         .onChange(of: sidebarTopologyTrigger) { _, _ in
             geometry.reconcileForSidebarState(
                 leftShown: layout.isShown(.left),
-                leftToolsWidth: leftToolsResolution?.requiredWidth ?? 0,
+                leftToolsWidth: leftToolsResolution.map { $0.requiredWidth + 6 } ?? 0,
                 rightShown: layout.isShown(.right),
-                rightToolsWidth: rightToolsResolution?.requiredWidth ?? 0
+                rightToolsWidth: rightToolsResolution.map { $0.requiredWidth + 6 } ?? 0
             )
             scheduleToolbarSync()
         }
@@ -248,8 +249,8 @@ struct ShellView: View {
     }
 
     private var tabsSpan: ToolbarGeometry.TabsSpan {
-        let leftToolsWidth = leftToolsResolution?.requiredWidth ?? 0
-        let rightToolsWidth = rightToolsResolution?.requiredWidth ?? 0
+        let leftToolsWidth = leftToolsResolution.map { $0.requiredWidth + 6 } ?? 0
+        let rightToolsWidth = rightToolsResolution.map { $0.requiredWidth + 6 } ?? 0
         return ToolbarGeometry.computeTabsSpan(
             toolbarWidth: toolbarWidth,
             leftShown: layout.isShown(.left),
@@ -283,11 +284,14 @@ struct ShellView: View {
 
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
         ToolbarItem(id: "left-panel", placement: .navigation) {
-            toggle(.left, label: L10n.string("Sidebar"), symbol: "sidebar.left", help: "Left Sidebar ⌃⌘S")
+            toggle(.left, symbol: "sidebar.left", help: "Left Sidebar ⌃⌘S")
+                .padding(.horizontal, 3)
         }
+        .sharedBackgroundVisibility(.hidden)
         if layout.isShown(.left), let leftGroup = primaryGroup(in: .left), let resolution = leftToolsResolution {
             ToolbarItem(id: "left-tools", placement: .navigation) {
                 ToolbarToolSwitcher(region: .left, group: leftGroup, resolution: resolution)
+                    .padding(.horizontal, 3)
             }
             .sharedBackgroundVisibility(.hidden)
         }
@@ -325,20 +329,19 @@ struct ShellView: View {
             }
             if let document = workspace.current?.document, document.isMarkdown {
                 ToolbarItem(id: "source-mode") {
-                    Toggle(isOn: Binding(
-                        get: { document.sourceMode },
-                        set: { next in
-                            if next != document.sourceMode { workspace.toggleSourceMode() }
-                        }
-                    )) {
-                        Label(L10n.string("Source"), systemImage: "chevron.left.forwardslash.chevron.right")
+                    ToolbarGlassCircleButton(
+                        systemImage: "chevron.left.forwardslash.chevron.right",
+                        accessibilityLabel: L10n.string("Source Mode"),
+                        help: L10n.string("Source Mode ⌘/"),
+                        accessibilityID: "source-mode-toggle",
+                        probeName: "toolbar-source-mode",
+                        active: document.sourceMode
+                    ) {
+                        workspace.toggleSourceMode()
                     }
-                    .toggleStyle(.button)
-                    .tint(document.sourceMode ? .accentColor : nil)
-                    .help(L10n.string("Source Mode ⌘/"))
-                    .accessibilityLabel(L10n.string("Source Mode"))
-                    .accessibilityIdentifier("source-mode-toggle")
+                    .padding(.horizontal, 3)
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
             ToolbarItem(id: "editor-tabs") {
                 EditorTabs(maximumWidth: effectiveTabsWidth)
@@ -349,19 +352,19 @@ struct ShellView: View {
             if let document = workspace.current?.document {
                 ToolbarItem(id: "read-edit-toggle") {
                     let reading = document.reading
-                    Button {
+                    ToolbarGlassCircleButton(
+                        systemImage: reading ? "pencil" : "book",
+                        accessibilityLabel: reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"),
+                        help: reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"),
+                        accessibilityID: "read-edit-toggle",
+                        probeName: "toolbar-read-edit-toggle"
+                    ) {
                         workspace.toggleView()
                         scheduleToolbarSync()
-                    } label: {
-                        Label(
-                            reading ? L10n.string("Editing") : L10n.string("Reading"),
-                            systemImage: reading ? "pencil" : "book"
-                        )
                     }
-                    .help(reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"))
-                    .accessibilityLabel(reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"))
-                    .accessibilityIdentifier("read-edit-toggle")
+                    .padding(.horizontal, 3)
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
         }
         // 去掉标题后中间没有弹性空间了，要显式撑开，面板按钮才会回到右上角
@@ -369,23 +372,27 @@ struct ShellView: View {
         if layout.isShown(.right), let rightGroup = primaryGroup(in: .right), let resolution = rightToolsResolution {
             ToolbarItem(id: "right-tools", placement: .primaryAction) {
                 ToolbarToolSwitcher(region: .right, group: rightGroup, resolution: resolution)
+                    .padding(.horizontal, 3)
             }
             .sharedBackgroundVisibility(.hidden)
         }
         ToolbarItem(id: "right-panel", placement: .primaryAction) {
-            toggle(.right, label: L10n.string("Right"), symbol: "sidebar.right", help: "Right Sidebar ⌥⌘I")
+            toggle(.right, symbol: "sidebar.right", help: "Right Sidebar ⌥⌘I")
+                .padding(.horizontal, 3)
         }
+        .sharedBackgroundVisibility(.hidden)
     }
 
-    private func toggle(_ region: Region, label: String, symbol: String, help: String) -> some View {
-        Button {
+    private func toggle(_ region: Region, symbol: String, help: String) -> some View {
+        ToolbarGlassCircleButton(
+            systemImage: symbol,
+            accessibilityLabel: region.title,
+            help: L10n.string(help),
+            probeName: "toolbar-\(region.rawValue)-panel"
+        ) {
             workspace.toggleRegion(region)
             scheduleToolbarSync()
-        } label: {
-            Label(label, systemImage: symbol)
         }
-        .help(L10n.string(help))
-        .accessibilityLabel(region.title)
         // 也是放置目标：把标签拖到按钮上，就移到这个区域
         .dropDestination(for: String.self) { items, _ in
             guard let raw = items.first, let tool = ToolID(dragPayload: raw), layout.locateTool(tool) != nil else { return }

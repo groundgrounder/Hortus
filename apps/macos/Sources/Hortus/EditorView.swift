@@ -123,7 +123,7 @@ struct EditorTabs: View {
         if mode != .empty {
             let paths = tabs.map(\.path)
             let states = TopbarTabsLayout.itemStates(paths: paths, selected: workspace.selected, hovered: hoveredPath)
-            let horizontalInset: CGFloat = 2
+            let horizontalInset: CGFloat = 3
             let innerWidth = max(1, maximumWidth - horizontalInset * 2)
             Group {
                 if mode == .single, let only = tabs.first, let onlyState = states.first {
@@ -156,12 +156,12 @@ struct EditorTabs: View {
                     .padding(.horizontal, ChromeMetrics.topbarRailHorizontalPadding)
                     .frame(height: ChromeMetrics.topbarTabHeight)
                     .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increased))
+                    .background(ContentFrameProbe(name: "editor-tabs-capsule"))
                     .accessibilityIdentifier("editor-tabs-rail")
                 }
             }
             .padding(.horizontal, horizontalInset)
-            .padding(.vertical, 2)
-            .frame(width: maximumWidth, height: ChromeMetrics.topbarTabHeight + 4, alignment: .center)
+            .frame(width: maximumWidth, height: ChromeMetrics.topbarTabHeight, alignment: .center)
         }
     }
 
@@ -230,6 +230,7 @@ private struct EditorSingleTabCapsule: View {
         .padding(.trailing, 5)
         .frame(width: width, height: ChromeMetrics.topbarTabHeight)
         .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increasedContrast))
+        .background(ContentFrameProbe(name: "editor-tabs-capsule"))
         .contentShape(.capsule)
         .onHover(perform: onHoverChanged)
         .contextMenu { TabContextMenu(path: tab.path) }
@@ -436,6 +437,17 @@ struct EditorView: View {
                          knowledgeLocked: workspace.context?.knowledgeRewritePaths.contains(path) == true,
                          openLink: { workspace.openLink(source: path, target: $0, heading: $1) },
                          openResolvedLink: { workspace.openResolvedLink(path: $0, heading: $1) },
+                         openSourceEntry: readable?.document.map { document in
+                             { start, length, viewportOffset, entryTarget in
+                                 workspace.switchToEditing(
+                                     document: document,
+                                     anchor: start,
+                                     selectionLength: length,
+                                     viewportOffset: viewportOffset,
+                                     entryTarget: entryTarget
+                                 )
+                             }
+                         },
                          showTag: { workspace.showTag($0) },
                          bodyFont: workspace.bodyFont,
                          codeFont: workspace.codeFont)

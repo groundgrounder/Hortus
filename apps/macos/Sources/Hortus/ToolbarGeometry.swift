@@ -64,7 +64,7 @@ enum ToolbarToolSwitcherLayout {
 
     nonisolated static let segmentWidth: CGFloat = ChromeMetrics.toolbarSwitcherItemWidth
     nonisolated static let segmentSpacing: CGFloat = 1
-    nonisolated static let capsuleHorizontalPadding: CGFloat = 3
+    nonisolated static let capsuleHorizontalPadding: CGFloat = 4
     nonisolated static let addButtonWidth: CGFloat = ChromeMetrics.topbarTabHeight
     nonisolated static let capsuleToAddSpacing: CGFloat = 6
     nonisolated static let compactPickerPreferredWidth: CGFloat = 44
@@ -190,10 +190,10 @@ final class ToolbarGeometry {
     nonisolated static let defaultTrailingClearance: CGFloat = 220
     nonisolated static let defaultCollapsedTrailingClearance: CGFloat = 72
     nonisolated static let defaultInterItemGap: CGFloat = 8
-    /// 中间正文列左缘 `[</>]` 源码模式按钮默认保留宽度（44 pt 按钮 + 间隙）。
-    nonisolated static let defaultSourceModeReservation: CGFloat = 48
-    /// 中间正文列右缘 `[✏️/📖]` 阅读↔编辑单切换按钮默认保留宽度（44 pt 按钮 + 间隙）。
-    nonisolated static let defaultReadEditToggleReservation: CGFloat = 48
+    /// 中间正文列左缘 `[</>]` 源码模式按钮默认保留宽度（36 pt 圆钮 + 间隙）。
+    nonisolated static let defaultSourceModeReservation: CGFloat = 44
+    /// 中间正文列右缘 `[✏️/📖]` 阅读↔编辑单切换按钮默认保留宽度（36 pt 圆钮 + 间隙）。
+    nonisolated static let defaultReadEditToggleReservation: CGFloat = 44
 
     var alignedOrigin: CGFloat = defaultAlignedOrigin
     var compactOrigin: CGFloat = defaultCompactOrigin
@@ -574,6 +574,7 @@ struct ToolbarProbe: NSViewRepresentable {
     var expectedRightToolsWidth: CGFloat = 0
     var trigger: Int = 0
     var showToolbarLabels: Bool? = nil
+    var isReading: Bool? = nil
 
     func makeNSView(context: Context) -> Probe {
         Probe(
@@ -585,7 +586,8 @@ struct ToolbarProbe: NSViewRepresentable {
             expectedAlignmentWidth: expectedAlignmentWidth,
             expectedLeftToolsWidth: expectedLeftToolsWidth,
             expectedRightToolsWidth: expectedRightToolsWidth,
-            showToolbarLabels: showToolbarLabels
+            showToolbarLabels: showToolbarLabels,
+            isReading: isReading
         )
     }
 
@@ -599,7 +601,8 @@ struct ToolbarProbe: NSViewRepresentable {
             expectedLeftToolsWidth: expectedLeftToolsWidth,
             expectedRightToolsWidth: expectedRightToolsWidth,
             trigger: trigger,
-            showToolbarLabels: showToolbarLabels
+            showToolbarLabels: showToolbarLabels,
+            isReading: isReading
         )
     }
 
@@ -615,6 +618,7 @@ struct ToolbarProbe: NSViewRepresentable {
         private var expectedLeftToolsWidth: CGFloat
         private var expectedRightToolsWidth: CGFloat
         private var showToolbarLabels: Bool?
+        private var isReading: Bool?
         private var lastTrigger: Int?
         private var pending = false
         private var remainingRetries = 0
@@ -635,7 +639,8 @@ struct ToolbarProbe: NSViewRepresentable {
             expectedAlignmentWidth: CGFloat = 0,
             expectedLeftToolsWidth: CGFloat = 0,
             expectedRightToolsWidth: CGFloat = 0,
-            showToolbarLabels: Bool? = nil
+            showToolbarLabels: Bool? = nil,
+            isReading: Bool? = nil
         ) {
             self.geometry = geometry
             self.leftShown = leftShown
@@ -646,6 +651,7 @@ struct ToolbarProbe: NSViewRepresentable {
             self.expectedLeftToolsWidth = expectedLeftToolsWidth
             self.expectedRightToolsWidth = expectedRightToolsWidth
             self.showToolbarLabels = showToolbarLabels
+            self.isReading = isReading
             super.init(frame: .zero)
             identifier = NSUserInterfaceItemIdentifier("toolbar-geometry-probe")
         }
@@ -687,7 +693,8 @@ struct ToolbarProbe: NSViewRepresentable {
             expectedLeftToolsWidth: CGFloat = 0,
             expectedRightToolsWidth: CGFloat = 0,
             trigger: Int,
-            showToolbarLabels: Bool? = nil
+            showToolbarLabels: Bool? = nil,
+            isReading: Bool? = nil
         ) {
             let changed = self.leftShown != leftShown
                 || self.rightShown != rightShown
@@ -697,6 +704,7 @@ struct ToolbarProbe: NSViewRepresentable {
                 || abs(self.expectedLeftToolsWidth - expectedLeftToolsWidth) > 0.25
                 || abs(self.expectedRightToolsWidth - expectedRightToolsWidth) > 0.25
                 || self.showToolbarLabels != showToolbarLabels
+                || self.isReading != isReading
                 || lastTrigger != trigger
             self.leftShown = leftShown
             self.rightShown = rightShown
@@ -706,6 +714,7 @@ struct ToolbarProbe: NSViewRepresentable {
             self.expectedLeftToolsWidth = expectedLeftToolsWidth
             self.expectedRightToolsWidth = expectedRightToolsWidth
             self.showToolbarLabels = showToolbarLabels
+            self.isReading = isReading
             self.lastTrigger = trigger
             scheduleMeasurement(resetRetries: changed)
         }
@@ -777,7 +786,7 @@ struct ToolbarProbe: NSViewRepresentable {
                 if toolbar.displayMode != desired {
                     toolbar.displayMode = desired
                 }
-                ApplicationWorkspace.syncToolbarItemLabels(in: toolbar)
+                ApplicationWorkspace.syncToolbarItemLabels(in: toolbar, isReading: isReading)
             }
 
             var expectedWidths: [String: CGFloat] = [:]
@@ -804,11 +813,11 @@ struct ToolbarProbe: NSViewRepresentable {
             if let leftPanelRect, leftPanelRect.maxX > 0 {
                 let leftGap: CGFloat
                 if let leftToolsRect, leftToolsRect.minX >= leftPanelRect.maxX {
-                    leftGap = min(16, max(4, leftToolsRect.minX - leftPanelRect.maxX))
+                    leftGap = min(16, max(0, leftToolsRect.minX - leftPanelRect.maxX))
                 } else {
                     leftGap = ToolbarGeometry.defaultInterItemGap
                 }
-                let measuredLeftFixed = leftPanelRect.maxX + leftGap
+                let measuredLeftFixed = leftPanelRect.maxX + leftGap + 3
                 if measuredLeftFixed >= 90, measuredLeftFixed <= 190,
                    abs(geometry.leftFixedChromeWidth - measuredLeftFixed) > 0.5 {
                     geometry.leftFixedChromeWidth = measuredLeftFixed
@@ -843,11 +852,11 @@ struct ToolbarProbe: NSViewRepresentable {
                 if let rightFixedMinX = rightFixedFrames.map(\.minX).min() {
                     let rightGap: CGFloat
                     if let rightToolsRect, rightFixedMinX >= rightToolsRect.maxX {
-                        rightGap = min(16, max(4, rightFixedMinX - rightToolsRect.maxX))
+                        rightGap = min(16, max(0, rightFixedMinX - rightToolsRect.maxX))
                     } else {
                         rightGap = ToolbarGeometry.defaultInterItemGap
                     }
-                    let measuredRightFixed = (activeWindow.frame.width - rightFixedMinX) + rightGap
+                    let measuredRightFixed = (activeWindow.frame.width - rightFixedMinX) + rightGap + 3
                     if measuredRightFixed >= 36, measuredRightFixed <= 140,
                        abs(geometry.rightFixedChromeWidth - measuredRightFixed) > 0.5 {
                         geometry.rightFixedChromeWidth = measuredRightFixed
@@ -891,7 +900,7 @@ struct ToolbarProbe: NSViewRepresentable {
                 .view
                 .flatMap { Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: $0), targetWindow: activeWindow) }
             if let sourceModeRect, sourceModeRect.width > 0 {
-                let reservation = min(72, max(44, ceil(sourceModeRect.width) + 6))
+                let reservation = min(72, max(44, ceil(sourceModeRect.width) + 8))
                 if abs(geometry.sourceModeReservation - reservation) > 0.5 {
                     geometry.sourceModeReservation = reservation
                 }
@@ -899,7 +908,7 @@ struct ToolbarProbe: NSViewRepresentable {
             if let readEditView = visibleItems.first(where: { $0.itemIdentifier.rawValue == "read-edit-toggle" })?.view,
                let readEditRect = Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: readEditView), targetWindow: activeWindow),
                readEditRect.width > 0 {
-                let reservation = min(72, max(44, ceil(readEditRect.width) + 6))
+                let reservation = min(72, max(44, ceil(readEditRect.width) + 8))
                 if abs(geometry.readEditToggleReservation - reservation) > 0.5 {
                     geometry.readEditToggleReservation = reservation
                 }
