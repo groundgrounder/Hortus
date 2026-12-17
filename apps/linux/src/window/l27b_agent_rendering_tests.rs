@@ -2300,65 +2300,71 @@ fn l27b_v3_a2_permission_combo_right_group_adjacent_and_narrow_safe() {
                 pump_ms(160);
 
                 let panel = &win.inner.agent_panel;
-                let perm = panel.perm_combo().clone();
+                let attach = panel.attach_button().clone();
+                let perm = panel.perm_button().clone();
                 let send = panel.send_stop_button().clone();
-                let add_selection = panel.add_selection_button().clone();
+                let model = panel.model_button().clone();
 
-                // 权限下拉与发送按钮收口在同一右侧动作组，且顺序为 [Ask ▾][发送]。
+                // `+` 附加上下文、权限菜单与发送按钮收口在同一右侧动作组，且顺序为 [+][权限][发送]。
                 let group = perm
                     .parent()
                     .and_downcast::<gtk4::Box>()
-                    .expect("permission dropdown should live inside a horizontal action box");
+                    .expect("permission menu button should live inside a horizontal action box");
                 assert!(
                     group.has_css_class("hortus-agent-composer-right-actions"),
-                    "permission dropdown must be in the right action group"
+                    "permission button must be in the right action group"
+                );
+                assert!(
+                    attach
+                        .parent()
+                        .is_some_and(|p| p.has_css_class("hortus-agent-composer-right-actions")),
+                    "attach context button must share the right action group"
                 );
                 assert!(
                     send.parent()
                         .is_some_and(|p| p.has_css_class("hortus-agent-composer-right-actions")),
                     "send button must share the right action group"
                 );
-                assert!(
-                    group
-                        .first_child()
-                        .and_downcast::<gtk4::DropDown>()
-                        .is_some(),
-                    "permission dropdown must be the first child of the right action group"
+                assert_eq!(
+                    group.first_child().as_ref(),
+                    Some(attach.upcast_ref::<gtk4::Widget>()),
+                    "attach context button must be the first child of the right action group"
                 );
-                let left_flow = add_selection
-                    .ancestor(gtk4::FlowBox::static_type())
-                    .and_downcast::<gtk4::FlowBox>()
-                    .expect("context add buttons must stay in the left FlowBox");
                 assert!(
-                    !left_flow.has_css_class("hortus-agent-composer-right-actions"),
-                    "left context tools must not join the right action group"
+                    model
+                        .parent()
+                        .is_some_and(|p| p.has_css_class("hortus-agent-composer-leading")),
+                    "model control must live in the left leading controls box"
                 );
 
                 let root: gtk4::Widget = panel.root().clone().upcast();
                 assert!(root.width() > 0, "agent panel must be allocated");
+                let attach_rect = attach.compute_bounds(&root).expect("attach button bounds");
                 let perm_rect = perm
                     .compute_bounds(&root)
-                    .expect("permission dropdown bounds");
+                    .expect("permission button bounds");
                 let send_rect = send
                     .compute_bounds(&root)
                     .expect("send button allocated bounds");
-                let add_rect = add_selection
-                    .compute_bounds(&root)
-                    .expect("add selection bounds");
+                let model_rect = model.compute_bounds(&root).expect("model button bounds");
                 assert!(
-                    perm_rect.x() > add_rect.x() + add_rect.width(),
-                    "permission dropdown must sit right of the add-selection button: perm={perm_rect:?} add={add_rect:?}"
+                    attach_rect.x() >= model_rect.x() + model_rect.width() - 1.0,
+                    "attach button must sit right of the model control: attach={attach_rect:?} model={model_rect:?}"
                 );
                 assert!(
-                    perm_rect.x() > root.width() as f32 * 0.55,
-                    "permission dropdown must occupy the right side (x={}, width={})",
+                    perm_rect.x() >= attach_rect.x() + attach_rect.width() - 1.0,
+                    "permission button must sit right of attach button: perm={perm_rect:?} attach={attach_rect:?}"
+                );
+                assert!(
+                    perm_rect.x() > root.width() as f32 * 0.50,
+                    "permission button must occupy the right side (x={}, width={})",
                     perm_rect.x(),
                     root.width()
                 );
                 let gap = send_rect.x() - (perm_rect.x() + perm_rect.width());
                 assert!(
                     (0.0..=12.0).contains(&gap),
-                    "permission dropdown must sit directly left of send button (gap={gap})"
+                    "permission button must sit directly left of send button (gap={gap})"
                 );
                 assert!(
                     send_rect.x() + send_rect.width() <= root.width() as f32 + 1.0,
@@ -2367,7 +2373,7 @@ fn l27b_v3_a2_permission_combo_right_group_adjacent_and_narrow_safe() {
                 assert!(
                     perm_rect.y() < send_rect.y() + send_rect.height()
                         && send_rect.y() < perm_rect.y() + perm_rect.height(),
-                    "permission dropdown and send button must share one action row"
+                    "permission button and send button must share one action row"
                 );
 
                 // 18px 正文字号下最小自然宽度仍 <= 180px。
@@ -2899,7 +2905,7 @@ fn l27b_v4_a2_spacing_left_alignment_welcome_state_and_180px_narrow_floor() {
                 assert!(panel.placeholder_visible());
                 let root_widget: gtk4::Widget = panel.root().clone().upcast();
                 let perm_rect = panel
-                    .perm_combo()
+                    .perm_button()
                     .compute_bounds(&root_widget)
                     .expect("perm bounds");
                 let send_rect = panel
@@ -2909,7 +2915,7 @@ fn l27b_v4_a2_spacing_left_alignment_welcome_state_and_180px_narrow_floor() {
                 let gap = send_rect.x() - (perm_rect.x() + perm_rect.width());
                 assert!(
                     (0.0..=12.0).contains(&gap),
-                    "perm_combo must stay directly left of send button (gap={gap})"
+                    "perm_button must stay directly left of send button (gap={gap})"
                 );
 
                 // 3. 发送后隐藏欢迎区；富回复内嵌入式阅读 TextView 左右边距均为 0 且保持 inline && !view，并与代码块左缘对齐。

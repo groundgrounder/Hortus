@@ -51,6 +51,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const CHANGES_DIRTY_THROTTLE: Duration = Duration::from_millis(1000);
+const NARROW_MERGE_CONTROLS_WIDTH: i32 = 250;
+const COMPACT_PERMISSION_WIDTH: i32 = 300;
 
 type SegmentKey = (TurnId, ItemId, u64);
 
@@ -103,7 +105,10 @@ struct AgentPanelState {
     callbacks: Option<AgentPanelCallbacks>,
     phase: PanelSessionPhase,
     session_gen: u64,
+    selected_permission_mode: PermissionMode,
     session_permission_mode: PermissionMode,
+    narrow_merge_controls: bool,
+    compact_perm_button: bool,
     active_client: Option<ActiveSessionClient>,
     active_local_session_id: Option<String>,
     preconnected_handle_live: bool,
@@ -164,7 +169,10 @@ impl Default for AgentPanelState {
             callbacks: None,
             phase: PanelSessionPhase::Idle,
             session_gen: 0,
+            selected_permission_mode: PermissionMode::Interactive,
             session_permission_mode: PermissionMode::Interactive,
+            narrow_merge_controls: false,
+            compact_perm_button: false,
             active_client: None,
             active_local_session_id: None,
             preconnected_handle_live: false,
@@ -220,7 +228,23 @@ struct AgentPanelInner {
     scroll: gtk4::ScrolledWindow,
     messages_box: gtk4::Box,
     welcome_box: gtk4::Box,
+    model_btn: gtk4::MenuButton,
+    model_label: gtk4::Label,
+    model_popover: gtk4::Popover,
+    model_menu_box: gtk4::Box,
+    thought_btn: gtk4::MenuButton,
+    thought_label: gtk4::Label,
+    thought_popover: gtk4::Popover,
+    thought_menu_box: gtk4::Box,
+    combined_mt_btn: gtk4::MenuButton,
+    combined_mt_label: gtk4::Label,
+    combined_mt_popover: gtk4::Popover,
+    combined_mt_menu_box: gtk4::Box,
+    #[cfg_attr(not(test), allow(dead_code))]
+    attach_btn: gtk4::MenuButton,
+    attach_popover: gtk4::Popover,
     add_note_btn: gtk4::Button,
+    add_note_tag: gtk4::Label,
     add_selection_btn: gtk4::Button,
     context_chips_flow: gtk4::FlowBox,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -228,12 +252,23 @@ struct AgentPanelInner {
     input_view: gtk4::TextView,
     placeholder_label: gtk4::Label,
     ime_preediting: Cell<bool>,
-    perm_combo: gtk4::DropDown,
+    perm_btn: gtk4::MenuButton,
+    perm_label: gtk4::Label,
+    perm_chevron: gtk4::Image,
+    perm_popover: gtk4::Popover,
+    perm_ask_btn: gtk4::Button,
+    perm_ask_check: gtk4::Image,
+    perm_auto_btn: gtk4::Button,
+    perm_auto_check: gtk4::Image,
+    perm_readonly_btn: gtk4::Button,
+    perm_readonly_check: gtk4::Image,
     send_stop_btn: gtk4::Button,
     history_popover: HistoryPopover,
     auto_scroll: Cell<bool>,
     suppressing_scroll: Cell<bool>,
     scroll_pending: Cell<bool>,
+    pending_breakpoint_width: Cell<i32>,
+    breakpoint_sync_pending: Cell<bool>,
     state: RefCell<AgentPanelState>,
 }
 
@@ -512,61 +547,135 @@ impl AgentPanel {
         input_overlay.add_overlay(&placeholder_label);
         input_overlay.set_measure_overlay(&placeholder_label, false);
 
-        let controls_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let controls_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         controls_row.add_css_class("hortus-agent-composer-controls");
         controls_row.set_hexpand(true);
 
-        let left_tools = gtk4::FlowBox::new();
-        left_tools.set_selection_mode(gtk4::SelectionMode::None);
-        left_tools.set_activate_on_single_click(false);
-        left_tools.set_homogeneous(false);
-        left_tools.set_min_children_per_line(1);
-        left_tools.set_max_children_per_line(2);
-        left_tools.set_column_spacing(6);
-        left_tools.set_row_spacing(4);
-        left_tools.set_halign(gtk4::Align::Start);
-        left_tools.set_valign(gtk4::Align::Center);
-        left_tools.set_hexpand(true);
+        // 左下方无框紧贴文字控件（hug-content）：模型触发器 + 引擎原名思考强度触发器 + 窄栏合并触发器（<= 250px）。
+        let leading_controls = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        leading_controls.add_css_class("hortus-agent-composer-leading");
+        leading_controls.set_hexpand(true);
+        leading_controls.set_halign(gtk4::Align::Fill);
+        leading_controls.set_valign(gtk4::Align::Center);
 
-        let add_note_btn = build_compact_context_add_btn(
+        let (model_btn, model_label, model_popover, model_menu_box) = build_frameless_menu_trigger(
+            tr(Key::AgentControlModelLabel),
+            tr(Key::AgentControlSwitchModelTooltip),
+            "hortus-agent-mt-model",
+            24,
+        );
+        let (thought_btn, thought_label, thought_popover, thought_menu_box) =
+            build_frameless_menu_trigger(
+                "",
+                tr(Key::AgentControlSwitchThoughtTooltip),
+                "hortus-agent-mt-thought",
+                14,
+            );
+        thought_btn.set_visible(false);
+
+        let (combined_mt_btn, combined_mt_label, combined_mt_popover, combined_mt_menu_box) =
+            build_frameless_menu_trigger(
+                tr(Key::AgentControlModelLabel),
+                tr(Key::AgentControlCombinedTooltip),
+                "hortus-agent-mt-combined",
+                18,
+            );
+        combined_mt_btn.set_visible(false);
+
+        leading_controls.append(&model_btn);
+        leading_controls.append(&thought_btn);
+        leading_controls.append(&combined_mt_btn);
+
+        // 右下动作组：[+ 附加上下文][权限菜单][发送/停止]。
+        let right_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+        right_actions.add_css_class("hortus-agent-composer-right-actions");
+        right_actions.set_halign(gtk4::Align::End);
+        right_actions.set_valign(gtk4::Align::Center);
+        right_actions.set_hexpand(false);
+
+        let attach_popover = gtk4::Popover::new();
+        attach_popover.add_css_class("hortus-agent-composer-popover");
+        attach_popover.set_autohide(true);
+        attach_popover.set_has_arrow(true);
+        attach_popover.set_position(gtk4::PositionType::Top);
+
+        let attach_menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let attach_section = gtk4::Label::new(Some(tr(Key::AgentContextAttachTooltip)));
+        attach_section.add_css_class("hortus-agent-popover-section");
+        attach_section.set_xalign(0.0);
+        attach_menu_box.append(&attach_section);
+
+        let (add_note_btn, add_note_tag) = build_attach_menu_item(
+            "text-x-generic-symbolic",
             tr(Key::AgentContextAddNoteBtn),
             tr(Key::AgentContextAddNoteTooltip),
         );
-
-        let add_selection_btn = build_compact_context_add_btn(
+        let (add_selection_btn, _) = build_attach_menu_item(
+            "edit-select-all-symbolic",
             tr(Key::AgentContextAddSelectionBtn),
             tr(Key::AgentContextAddSelectionTooltip),
         );
+        attach_menu_box.append(&add_note_btn);
+        attach_menu_box.append(&add_selection_btn);
+        attach_popover.set_child(Some(&attach_menu_box));
 
-        let perm_combo = gtk4::DropDown::from_strings(&[
-            tr(Key::AgentPanelPermAsk),
-            tr(Key::AgentPanelPermAuto),
-            tr(Key::AgentPanelPermReadOnly),
-        ]);
-        perm_combo.set_selected(0);
-        perm_combo.set_hexpand(false);
-        perm_combo.set_halign(gtk4::Align::End);
-        perm_combo.set_valign(gtk4::Align::Center);
-        perm_combo.set_tooltip_text(Some(tr(Key::AgentPanelPermTooltip)));
-        perm_combo.add_css_class("flat");
-        perm_combo.add_css_class("hortus-agent-perm-combo");
-        install_ellipsized_dropdown_factory(&perm_combo, 1, 10);
+        let attach_btn = gtk4::MenuButton::builder()
+            .icon_name("list-add-symbolic")
+            .tooltip_text(tr(Key::AgentContextAttachTooltip))
+            .popover(&attach_popover)
+            .valign(gtk4::Align::Center)
+            .build();
+        attach_btn.add_css_class("flat");
+        attach_btn.add_css_class("hortus-agent-ctrl-flat-btn");
+        attach_btn.add_css_class("hortus-agent-attach-btn");
 
-        left_tools.append(&add_note_btn);
-        left_tools.append(&add_selection_btn);
-        for idx in 0..2 {
-            if let Some(child) = left_tools.child_at_index(idx) {
-                child.set_focusable(false);
-                child.set_halign(gtk4::Align::Start);
-            }
-        }
+        let perm_popover = gtk4::Popover::new();
+        perm_popover.add_css_class("hortus-agent-composer-popover");
+        perm_popover.set_autohide(true);
+        perm_popover.set_has_arrow(true);
+        perm_popover.set_position(gtk4::PositionType::Top);
 
-        // 左侧仅保留上下文附加按钮，权限选择与发送收口到右下角动作组。
-        let right_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        right_actions.add_css_class("hortus-agent-composer-right-actions");
-        right_actions.set_halign(gtk4::Align::End);
-        right_actions.set_valign(gtk4::Align::End);
-        right_actions.set_hexpand(false);
+        let perm_menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let perm_section = gtk4::Label::new(Some(tr(Key::AgentPanelPermSection)));
+        perm_section.add_css_class("hortus-agent-popover-section");
+        perm_section.set_xalign(0.0);
+        perm_menu_box.append(&perm_section);
+
+        let (perm_ask_btn, perm_ask_check) =
+            build_checkable_popover_item(tr(Key::AgentPanelPermMenuAsk), true);
+        let (perm_auto_btn, perm_auto_check) =
+            build_checkable_popover_item(tr(Key::AgentPanelPermMenuAuto), false);
+        let (perm_readonly_btn, perm_readonly_check) =
+            build_checkable_popover_item(tr(Key::AgentPanelPermMenuReadOnly), false);
+        perm_menu_box.append(&perm_ask_btn);
+        perm_menu_box.append(&perm_auto_btn);
+        perm_menu_box.append(&perm_readonly_btn);
+        perm_popover.set_child(Some(&perm_menu_box));
+
+        let perm_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+        perm_row.set_valign(gtk4::Align::Center);
+        let perm_icon = gtk4::Image::from_icon_name("security-high-symbolic");
+        perm_icon.set_pixel_size(13);
+        let perm_label = gtk4::Label::new(Some(tr(Key::AgentPanelPermAsk)));
+        perm_label.set_single_line_mode(true);
+        perm_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        perm_label.set_width_chars(0);
+        let perm_chevron = gtk4::Image::from_icon_name("pan-down-symbolic");
+        perm_chevron.set_pixel_size(11);
+        perm_chevron.add_css_class("hortus-agent-mt-chevron");
+        perm_row.append(&perm_icon);
+        perm_row.append(&perm_label);
+        perm_row.append(&perm_chevron);
+
+        let perm_btn = gtk4::MenuButton::builder()
+            .child(&perm_row)
+            .tooltip_text(tr(Key::AgentPanelPermTooltip))
+            .popover(&perm_popover)
+            .valign(gtk4::Align::Center)
+            .build();
+        perm_btn.add_css_class("flat");
+        perm_btn.add_css_class("hortus-agent-ctrl-flat-btn");
+        perm_btn.add_css_class("hortus-agent-perm-btn");
 
         let send_stop_btn = gtk4::Button::builder()
             .icon_name("go-up-symbolic")
@@ -576,10 +685,11 @@ impl AgentPanel {
         send_stop_btn.add_css_class("hortus-agent-send-btn");
         send_stop_btn.add_css_class("hortus-agent-send-idle");
 
-        right_actions.append(&perm_combo);
+        right_actions.append(&attach_btn);
+        right_actions.append(&perm_btn);
         right_actions.append(&send_stop_btn);
 
-        controls_row.append(&left_tools);
+        controls_row.append(&leading_controls);
         controls_row.append(&right_actions);
 
         composer_card.append(&context_chips_flow);
@@ -615,19 +725,45 @@ impl AgentPanel {
             scroll,
             messages_box,
             welcome_box,
+            model_btn,
+            model_label,
+            model_popover,
+            model_menu_box,
+            thought_btn,
+            thought_label,
+            thought_popover,
+            thought_menu_box,
+            combined_mt_btn,
+            combined_mt_label,
+            combined_mt_popover,
+            combined_mt_menu_box,
+            attach_btn,
+            attach_popover: attach_popover.clone(),
             add_note_btn,
+            add_note_tag,
             add_selection_btn,
             context_chips_flow,
             input_scroll,
             input_view,
             placeholder_label,
             ime_preediting: Cell::new(false),
-            perm_combo,
+            perm_btn,
+            perm_label,
+            perm_chevron,
+            perm_popover: perm_popover.clone(),
+            perm_ask_btn,
+            perm_ask_check,
+            perm_auto_btn,
+            perm_auto_check,
+            perm_readonly_btn,
+            perm_readonly_check,
             send_stop_btn,
             history_popover,
             auto_scroll: Cell::new(true),
             suppressing_scroll: Cell::new(false),
             scroll_pending: Cell::new(false),
+            pending_breakpoint_width: Cell::new(0),
+            breakpoint_sync_pending: Cell::new(false),
             state: RefCell::new(AgentPanelState::default()),
         });
         let panel = Self { inner };
@@ -762,19 +898,51 @@ impl AgentPanel {
             }
         });
 
+        let weak_attach_show = Rc::downgrade(&panel.inner);
+        panel.inner.attach_popover.connect_show(move |_| {
+            if let Some(inner) = weak_attach_show.upgrade() {
+                (AgentPanel { inner }).refresh_attach_popover_tags();
+            }
+        });
+
         let weak_add_note = Rc::downgrade(&panel.inner);
+        let pop_add_note = panel.inner.attach_popover.downgrade();
         panel.inner.add_note_btn.connect_clicked(move |_| {
+            if let Some(pop) = pop_add_note.upgrade() {
+                pop.popdown();
+            }
             if let Some(inner) = weak_add_note.upgrade() {
                 let _ = (AgentPanel { inner }).attach_active_note_from_window();
             }
         });
 
         let weak_add_sel = Rc::downgrade(&panel.inner);
+        let pop_add_sel = panel.inner.attach_popover.downgrade();
         panel.inner.add_selection_btn.connect_clicked(move |_| {
+            if let Some(pop) = pop_add_sel.upgrade() {
+                pop.popdown();
+            }
             if let Some(inner) = weak_add_sel.upgrade() {
                 let _ = (AgentPanel { inner }).attach_active_selection_from_window();
             }
         });
+
+        for (btn, mode) in [
+            (&panel.inner.perm_ask_btn, PermissionMode::Interactive),
+            (&panel.inner.perm_auto_btn, PermissionMode::AutoApprove),
+            (&panel.inner.perm_readonly_btn, PermissionMode::ReadOnly),
+        ] {
+            let weak_perm = Rc::downgrade(&panel.inner);
+            let pop_perm = panel.inner.perm_popover.downgrade();
+            btn.connect_clicked(move |_| {
+                if let Some(pop) = pop_perm.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(inner) = weak_perm.upgrade() {
+                    (AgentPanel { inner }).set_permission_mode(mode);
+                }
+            });
+        }
 
         // 智能吸底：用户向上滚动暂停自动贴底，滚回底部（24px 内）自动恢复；内容增高时保持贴底。
         let vadj = panel.inner.scroll.vadjustment();
@@ -853,7 +1021,8 @@ impl AgentPanel {
         });
         panel.inner.input_view.add_controller(key_ctrl);
 
-        // 宽度缩放探测：防抖触发已渲染助手卡片内的列表缩排与 Mermaid 图表重排。
+        // 宽度缩放探测：在 size_allocate 之后的下一空闲帧刷新底栏窄栏断点（<= 250px / <= 300px），
+        // 避免在 allocate 回调内同步改显隐触发 GTK measure 告警，同时防抖重排已渲染富消息卡片。
         {
             let weak_resize = Rc::downgrade(&panel.inner);
             width_probe.connect_resize(move |_, width, _| {
@@ -863,6 +1032,20 @@ impl AgentPanel {
                 let Some(inner) = weak_resize.upgrade() else {
                     return;
                 };
+                inner.pending_breakpoint_width.set(width);
+                if !inner.breakpoint_sync_pending.replace(true) {
+                    let weak_bp = Rc::downgrade(&inner);
+                    glib::idle_add_local_once(move || {
+                        let Some(inner) = weak_bp.upgrade() else {
+                            return;
+                        };
+                        inner.breakpoint_sync_pending.set(false);
+                        let w = inner.pending_breakpoint_width.get();
+                        if w > 0 {
+                            (AgentPanel { inner }).apply_composer_breakpoints(w);
+                        }
+                    });
+                }
                 {
                     let mut st = inner.state.borrow_mut();
                     if (width - st.last_panel_width).abs() < 6 {
@@ -915,6 +1098,8 @@ impl AgentPanel {
                 .extend([h_dark, h_hc, h_accent]);
         }
 
+        panel.sync_controls_ui();
+        panel.sync_permission_ui();
         panel
     }
 
@@ -1169,7 +1354,7 @@ impl AgentPanel {
         self.clear_conversation_cards();
         self.clear_context_chips();
         self.clear_error_banner();
-        self.inner.more_popover.popdown();
+        self.popdown_all_popovers();
         self.inner.history_popover.clear_for_vault_switch();
         self.sync_phase_ui();
         self.sync_stack_page();
@@ -1196,7 +1381,10 @@ impl AgentPanel {
         }
         self.clear_conversation_cards();
         self.clear_context_chips();
-        self.inner.more_popover.popdown();
+        self.popdown_all_popovers();
+        clear_box(&self.inner.model_menu_box);
+        clear_box(&self.inner.thought_menu_box);
+        clear_box(&self.inner.combined_mt_menu_box);
         self.inner.history_popover.teardown();
         let mut st = self.inner.state.borrow_mut();
         st.callbacks = None;
@@ -1211,6 +1399,15 @@ impl AgentPanel {
         st.session_controls = SessionControls::default();
         st.pending_first_turn_draft = None;
         st.phase = PanelSessionPhase::Idle;
+    }
+
+    fn popdown_all_popovers(&self) {
+        self.inner.more_popover.popdown();
+        self.inner.model_popover.popdown();
+        self.inner.thought_popover.popdown();
+        self.inner.combined_mt_popover.popdown();
+        self.inner.attach_popover.popdown();
+        self.inner.perm_popover.popdown();
     }
 
     pub fn new_session(&self) {
@@ -1253,6 +1450,11 @@ impl AgentPanel {
 
     pub fn has_visible_popover(&self) -> bool {
         self.inner.more_popover.is_visible()
+            || self.inner.model_popover.is_visible()
+            || self.inner.thought_popover.is_visible()
+            || self.inner.combined_mt_popover.is_visible()
+            || self.inner.attach_popover.is_visible()
+            || self.inner.perm_popover.is_visible()
             || self.inner.history_popover.popover().is_visible()
             || has_visible_popover_descendant(self.inner.root.upcast_ref())
     }
@@ -1283,10 +1485,382 @@ impl AgentPanel {
     }
 
     pub fn selected_permission_mode(&self) -> PermissionMode {
-        match self.inner.perm_combo.selected() {
-            1 => PermissionMode::AutoApprove,
-            2 => PermissionMode::ReadOnly,
-            _ => PermissionMode::Interactive,
+        self.inner.state.borrow().selected_permission_mode
+    }
+
+    pub fn set_permission_mode(&self, mode: PermissionMode) {
+        self.inner.state.borrow_mut().selected_permission_mode = mode;
+        self.sync_permission_ui();
+    }
+
+    fn apply_composer_breakpoints(&self, width: i32) {
+        let narrow_merge = width > 0 && width <= NARROW_MERGE_CONTROLS_WIDTH;
+        let compact_perm = width > 0 && width <= COMPACT_PERMISSION_WIDTH;
+        let (controls_changed, perm_changed) = {
+            let mut st = self.inner.state.borrow_mut();
+            let c_changed = st.narrow_merge_controls != narrow_merge;
+            let p_changed = st.compact_perm_button != compact_perm;
+            st.narrow_merge_controls = narrow_merge;
+            st.compact_perm_button = compact_perm;
+            (c_changed, p_changed)
+        };
+        if controls_changed {
+            self.sync_controls_ui();
+        }
+        if perm_changed {
+            self.sync_permission_ui();
+        }
+    }
+
+    fn sync_permission_ui(&self) {
+        let (mode, compact) = {
+            let st = self.inner.state.borrow();
+            (st.selected_permission_mode, st.compact_perm_button)
+        };
+        let (short_label, menu_label) = match mode {
+            PermissionMode::Interactive => (
+                tr(Key::AgentPanelPermAsk),
+                tr(Key::AgentPanelPermMenuAsk),
+            ),
+            PermissionMode::AutoApprove => (
+                tr(Key::AgentPanelPermAuto),
+                tr(Key::AgentPanelPermMenuAuto),
+            ),
+            PermissionMode::ReadOnly => (
+                tr(Key::AgentPanelPermReadOnly),
+                tr(Key::AgentPanelPermMenuReadOnly),
+            ),
+        };
+        self.inner.perm_label.set_text(short_label);
+        self.inner.perm_label.set_visible(!compact);
+        self.inner.perm_chevron.set_visible(!compact);
+        if compact {
+            self.inner
+                .perm_btn
+                .add_css_class("hortus-agent-perm-compact");
+        } else {
+            self.inner
+                .perm_btn
+                .remove_css_class("hortus-agent-perm-compact");
+        }
+        self.inner.perm_btn.remove_css_class("hortus-agent-perm-auto");
+        self.inner
+            .perm_btn
+            .remove_css_class("hortus-agent-perm-readonly");
+        match mode {
+            PermissionMode::Interactive => {}
+            PermissionMode::AutoApprove => {
+                self.inner.perm_btn.add_css_class("hortus-agent-perm-auto");
+            }
+            PermissionMode::ReadOnly => {
+                self.inner
+                    .perm_btn
+                    .add_css_class("hortus-agent-perm-readonly");
+            }
+        }
+        self.inner.perm_btn.set_tooltip_text(Some(&format!(
+            "{} · {menu_label}",
+            tr(Key::AgentPanelPermTooltip)
+        )));
+        self.inner
+            .perm_ask_check
+            .set_opacity(if mode == PermissionMode::Interactive {
+                1.0
+            } else {
+                0.0
+            });
+        self.inner
+            .perm_auto_check
+            .set_opacity(if mode == PermissionMode::AutoApprove {
+                1.0
+            } else {
+                0.0
+            });
+        self.inner
+            .perm_readonly_check
+            .set_opacity(if mode == PermissionMode::ReadOnly {
+                1.0
+            } else {
+                0.0
+            });
+    }
+
+    fn refresh_attach_popover_tags(&self) {
+        let active_note = self
+            .inner
+            .state
+            .borrow()
+            .callbacks
+            .as_ref()
+            .map(|c| Rc::clone(&c.on_query_active_note))
+            .and_then(|cb| cb());
+        if let Some(relpath) = active_note {
+            let short = std::path::Path::new(&relpath)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&relpath);
+            self.inner.add_note_tag.set_text(short);
+            self.inner.add_note_tag.set_visible(true);
+        } else {
+            self.inner.add_note_tag.set_text("");
+            self.inner.add_note_tag.set_visible(false);
+        }
+    }
+
+    pub fn request_set_model(&self, model_id: String) {
+        let (client_opt, is_busy) = {
+            let st = self.inner.state.borrow();
+            (
+                st.active_client
+                    .as_ref()
+                    .map(|client| client.set_model(model_id)),
+                st.phase.is_busy(),
+            )
+        };
+        match client_opt {
+            Some(true) => {}
+            Some(false) => self.show_error_banner(tr(Key::AgentErrTransportClosed)),
+            None if is_busy => self.show_error_banner(tr(Key::AgentErrTurnBusy)),
+            None => self.show_error_banner(tr(Key::AgentErrTransportClosed)),
+        }
+    }
+
+    pub fn request_set_thought_level(&self, level_id: String) {
+        let (client_opt, is_busy) = {
+            let st = self.inner.state.borrow();
+            (
+                st.active_client
+                    .as_ref()
+                    .map(|client| client.set_thought_level(level_id)),
+                st.phase.is_busy(),
+            )
+        };
+        match client_opt {
+            Some(true) => {}
+            Some(false) => self.show_error_banner(tr(Key::AgentErrTransportClosed)),
+            None if is_busy => self.show_error_banner(tr(Key::AgentErrTurnBusy)),
+            None => self.show_error_banner(tr(Key::AgentErrTransportClosed)),
+        }
+    }
+
+    fn sync_controls_ui(&self) {
+        let (phase, controls, session_model, narrow_merge) = {
+            let st = self.inner.state.borrow();
+            (
+                st.phase,
+                st.session_controls.clone(),
+                st.session_model
+                    .as_ref()
+                    .map(|m| m.0.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                st.narrow_merge_controls,
+            )
+        };
+        let model_display = resolve_current_model_display(&controls, session_model.as_deref());
+        let has_thoughts = !controls.thought_levels.is_empty();
+        let thought_display = if has_thoughts {
+            resolve_current_thought_display(&controls)
+        } else {
+            None
+        };
+        let is_connecting = matches!(
+            phase,
+            PanelSessionPhase::Preconnecting
+                | PanelSessionPhase::Connecting
+                | PanelSessionPhase::Snapshotting
+        );
+
+        let (model_text, model_muted, model_tip) = if let Some(ref name) = model_display {
+            (
+                name.clone(),
+                false,
+                format!("{} · {name}", tr(Key::AgentControlSwitchModelTooltip)),
+            )
+        } else if is_connecting {
+            (
+                tr(Key::AgentPanelStatusConnecting).to_string(),
+                true,
+                tr(Key::AgentPanelStatusConnecting).to_string(),
+            )
+        } else {
+            (
+                tr(Key::AgentControlModelLabel).to_string(),
+                true,
+                tr(Key::AgentControlSwitchModelTooltip).to_string(),
+            )
+        };
+
+        self.inner.model_label.set_text(&model_text);
+        self.inner.model_btn.set_tooltip_text(Some(&model_tip));
+        if model_muted {
+            self.inner.model_btn.add_css_class("hortus-agent-mt-muted");
+        } else {
+            self.inner
+                .model_btn
+                .remove_css_class("hortus-agent-mt-muted");
+        }
+        self.inner
+            .model_btn
+            .set_sensitive(!controls.models.is_empty());
+
+        if let Some(ref thought) = thought_display {
+            self.inner.thought_label.set_text(thought);
+            self.inner.thought_btn.set_tooltip_text(Some(&format!(
+                "{} · {thought}",
+                tr(Key::AgentControlSwitchThoughtTooltip)
+            )));
+            self.inner.thought_btn.set_sensitive(true);
+        } else {
+            self.inner.thought_label.set_text("");
+            self.inner
+                .thought_btn
+                .set_tooltip_text(Some(tr(Key::AgentControlSwitchThoughtTooltip)));
+            self.inner.thought_btn.set_sensitive(false);
+        }
+
+        let combined_text = match (&model_display, &thought_display) {
+            (Some(m), Some(t)) if !t.is_empty() => format!("{m} · {t}"),
+            _ => model_text.clone(),
+        };
+        self.inner.combined_mt_label.set_text(&combined_text);
+        if model_muted && !has_thoughts {
+            self.inner
+                .combined_mt_btn
+                .add_css_class("hortus-agent-mt-muted");
+        } else {
+            self.inner
+                .combined_mt_btn
+                .remove_css_class("hortus-agent-mt-muted");
+        }
+        self.inner
+            .combined_mt_btn
+            .set_sensitive(!controls.models.is_empty() || has_thoughts);
+        let combined_tip = if let Some(ref m) = model_display {
+            if let Some(ref t) = thought_display {
+                format!("{} · {m} · {t}", tr(Key::AgentControlCombinedTooltip))
+            } else {
+                format!("{} · {m}", tr(Key::AgentControlCombinedTooltip))
+            }
+        } else {
+            tr(Key::AgentControlCombinedTooltip).to_string()
+        };
+        self.inner
+            .combined_mt_btn
+            .set_tooltip_text(Some(&combined_tip));
+
+        if narrow_merge {
+            self.inner.model_btn.set_visible(false);
+            self.inner.thought_btn.set_visible(false);
+            self.inner.combined_mt_btn.set_visible(true);
+        } else {
+            self.inner.model_btn.set_visible(true);
+            self.inner.thought_btn.set_visible(has_thoughts);
+            self.inner.combined_mt_btn.set_visible(false);
+        }
+
+        self.rebuild_control_popovers(&controls);
+    }
+
+    fn rebuild_control_popovers(&self, controls: &SessionControls) {
+        clear_box(&self.inner.model_menu_box);
+        let model_hdr = gtk4::Label::new(Some(tr(Key::AgentControlModelLabel)));
+        model_hdr.add_css_class("hortus-agent-popover-section");
+        model_hdr.set_xalign(0.0);
+        self.inner.model_menu_box.append(&model_hdr);
+        for opt in &controls.models {
+            let label = model_option_label(opt);
+            let selected = controls.current_model_id.as_deref() == Some(opt.id.as_str());
+            let (btn, _) = build_checkable_popover_item(label, selected);
+            let weak = Rc::downgrade(&self.inner);
+            let pop_weak = self.inner.model_popover.downgrade();
+            let target_id = opt.id.clone();
+            btn.connect_clicked(move |_| {
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(inner) = weak.upgrade() {
+                    (AgentPanel { inner }).request_set_model(target_id.clone());
+                }
+            });
+            self.inner.model_menu_box.append(&btn);
+        }
+
+        clear_box(&self.inner.thought_menu_box);
+        let thought_hdr = gtk4::Label::new(Some(tr(Key::AgentControlThoughtLabel)));
+        thought_hdr.add_css_class("hortus-agent-popover-section");
+        thought_hdr.set_xalign(0.0);
+        self.inner.thought_menu_box.append(&thought_hdr);
+        for opt in &controls.thought_levels {
+            // 100% 透传引擎原始思考档位名，绝不私自翻译或硬编码映射。
+            let label = raw_thought_level_label(opt);
+            let selected = controls.current_thought_level_id.as_deref() == Some(opt.id.as_str());
+            let (btn, _) = build_checkable_popover_item(label, selected);
+            let weak = Rc::downgrade(&self.inner);
+            let pop_weak = self.inner.thought_popover.downgrade();
+            let target_id = opt.id.clone();
+            btn.connect_clicked(move |_| {
+                if let Some(pop) = pop_weak.upgrade() {
+                    pop.popdown();
+                }
+                if let Some(inner) = weak.upgrade() {
+                    (AgentPanel { inner }).request_set_thought_level(target_id.clone());
+                }
+            });
+            self.inner.thought_menu_box.append(&btn);
+        }
+
+        clear_box(&self.inner.combined_mt_menu_box);
+        if !controls.models.is_empty() {
+            let hdr = gtk4::Label::new(Some(tr(Key::AgentControlModelLabel)));
+            hdr.add_css_class("hortus-agent-popover-section");
+            hdr.set_xalign(0.0);
+            self.inner.combined_mt_menu_box.append(&hdr);
+            for opt in &controls.models {
+                let label = model_option_label(opt);
+                let selected = controls.current_model_id.as_deref() == Some(opt.id.as_str());
+                let (btn, _) = build_checkable_popover_item(label, selected);
+                let weak = Rc::downgrade(&self.inner);
+                let pop_weak = self.inner.combined_mt_popover.downgrade();
+                let target_id = opt.id.clone();
+                btn.connect_clicked(move |_| {
+                    if let Some(pop) = pop_weak.upgrade() {
+                        pop.popdown();
+                    }
+                    if let Some(inner) = weak.upgrade() {
+                        (AgentPanel { inner }).request_set_model(target_id.clone());
+                    }
+                });
+                self.inner.combined_mt_menu_box.append(&btn);
+            }
+        }
+        if !controls.thought_levels.is_empty() {
+            if !controls.models.is_empty() {
+                let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+                sep.add_css_class("hortus-agent-popover-sep");
+                self.inner.combined_mt_menu_box.append(&sep);
+            }
+            let hdr = gtk4::Label::new(Some(tr(Key::AgentControlThoughtLabel)));
+            hdr.add_css_class("hortus-agent-popover-section");
+            hdr.set_xalign(0.0);
+            self.inner.combined_mt_menu_box.append(&hdr);
+            for opt in &controls.thought_levels {
+                let label = raw_thought_level_label(opt);
+                let selected =
+                    controls.current_thought_level_id.as_deref() == Some(opt.id.as_str());
+                let (btn, _) = build_checkable_popover_item(label, selected);
+                let weak = Rc::downgrade(&self.inner);
+                let pop_weak = self.inner.combined_mt_popover.downgrade();
+                let target_id = opt.id.clone();
+                btn.connect_clicked(move |_| {
+                    if let Some(pop) = pop_weak.upgrade() {
+                        pop.popdown();
+                    }
+                    if let Some(inner) = weak.upgrade() {
+                        (AgentPanel { inner }).request_set_thought_level(target_id.clone());
+                    }
+                });
+                self.inner.combined_mt_menu_box.append(&btn);
+            }
         }
     }
 
@@ -2565,6 +3139,7 @@ impl AgentPanel {
         };
         self.inner.status_box.set_tooltip_text(Some(&tooltip));
         self.inner.profile_combo.set_tooltip_text(Some(&tooltip));
+        self.sync_controls_ui();
         self.sync_composer_input_state();
     }
 
@@ -2826,12 +3401,86 @@ impl AgentPanel {
 
     #[cfg(test)]
     pub fn set_permission_mode_for_test(&self, mode: PermissionMode) {
-        let idx = match mode {
-            PermissionMode::Interactive => 0,
-            PermissionMode::AutoApprove => 1,
-            PermissionMode::ReadOnly => 2,
-        };
-        self.inner.perm_combo.set_selected(idx);
+        self.set_permission_mode(mode);
+    }
+
+    #[cfg(test)]
+    pub fn apply_composer_breakpoints_for_test(&self, width: i32) {
+        self.apply_composer_breakpoints(width);
+    }
+
+    #[cfg(test)]
+    pub fn session_controls(&self) -> SessionControls {
+        self.inner.state.borrow().session_controls.clone()
+    }
+
+    #[cfg(test)]
+    pub fn model_button(&self) -> &gtk4::MenuButton {
+        &self.inner.model_btn
+    }
+
+    #[cfg(test)]
+    pub fn model_label_text(&self) -> String {
+        self.inner.model_label.text().to_string()
+    }
+
+    #[cfg(test)]
+    pub fn model_menu_box(&self) -> &gtk4::Box {
+        &self.inner.model_menu_box
+    }
+
+    #[cfg(test)]
+    pub fn thought_button(&self) -> &gtk4::MenuButton {
+        &self.inner.thought_btn
+    }
+
+    #[cfg(test)]
+    pub fn thought_label_text(&self) -> String {
+        self.inner.thought_label.text().to_string()
+    }
+
+    #[cfg(test)]
+    pub fn thought_menu_box(&self) -> &gtk4::Box {
+        &self.inner.thought_menu_box
+    }
+
+    #[cfg(test)]
+    pub fn combined_mt_button(&self) -> &gtk4::MenuButton {
+        &self.inner.combined_mt_btn
+    }
+
+    #[cfg(test)]
+    pub fn combined_mt_label_text(&self) -> String {
+        self.inner.combined_mt_label.text().to_string()
+    }
+
+    #[cfg(test)]
+    pub fn combined_mt_menu_box(&self) -> &gtk4::Box {
+        &self.inner.combined_mt_menu_box
+    }
+
+    #[cfg(test)]
+    pub fn attach_button(&self) -> &gtk4::MenuButton {
+        &self.inner.attach_btn
+    }
+
+    #[cfg(test)]
+    pub fn perm_button(&self) -> &gtk4::MenuButton {
+        &self.inner.perm_btn
+    }
+
+    #[cfg(test)]
+    pub fn perm_label(&self) -> &gtk4::Label {
+        &self.inner.perm_label
+    }
+
+    #[cfg(test)]
+    pub fn perm_menu_buttons(&self) -> (&gtk4::Button, &gtk4::Button, &gtk4::Button) {
+        (
+            &self.inner.perm_ask_btn,
+            &self.inner.perm_auto_btn,
+            &self.inner.perm_readonly_btn,
+        )
     }
 
     #[cfg(test)]
@@ -2932,11 +3581,6 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
-    pub fn perm_combo(&self) -> &gtk4::DropDown {
-        &self.inner.perm_combo
-    }
-
-    #[cfg(test)]
     pub fn more_popover(&self) -> &gtk4::Popover {
         &self.inner.more_popover
     }
@@ -2986,19 +3630,157 @@ fn has_visible_popover_descendant(widget: &gtk4::Widget) -> bool {
     false
 }
 
-fn build_compact_context_add_btn(label_text: &str, tooltip: &str) -> gtk4::Button {
-    let label = gtk4::Label::new(Some(label_text));
+pub fn model_option_label(opt: &hortus_agent::ModelOption) -> &str {
+    let name = opt.name.trim();
+    if !name.is_empty() {
+        name
+    } else {
+        opt.id.trim()
+    }
+}
+
+pub fn raw_thought_level_label(opt: &hortus_agent::ThoughtLevelOption) -> &str {
+    let name = opt.name.trim();
+    if !name.is_empty() {
+        name
+    } else {
+        opt.id.trim()
+    }
+}
+
+fn resolve_current_model_display(
+    controls: &SessionControls,
+    fallback_model: Option<&str>,
+) -> Option<String> {
+    if let Some(cur_id) = controls
+        .current_model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(opt) = controls.models.iter().find(|m| m.id == cur_id) {
+            let label = model_option_label(opt);
+            if !label.is_empty() {
+                return Some(label.to_string());
+            }
+        }
+        return Some(cur_id.to_string());
+    }
+    fallback_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn resolve_current_thought_display(controls: &SessionControls) -> Option<String> {
+    if let Some(cur_id) = controls
+        .current_thought_level_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(opt) = controls.thought_levels.iter().find(|t| t.id == cur_id) {
+            let label = raw_thought_level_label(opt);
+            if !label.is_empty() {
+                return Some(label.to_string());
+            }
+        }
+        return Some(cur_id.to_string());
+    }
+    controls
+        .thought_levels
+        .first()
+        .map(|opt| raw_thought_level_label(opt).to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn build_frameless_menu_trigger(
+    initial_text: &str,
+    tooltip: &str,
+    extra_css: &str,
+    max_chars: i32,
+) -> (gtk4::MenuButton, gtk4::Label, gtk4::Popover, gtk4::Box) {
+    let popover = gtk4::Popover::new();
+    popover.add_css_class("hortus-agent-composer-popover");
+    popover.set_autohide(true);
+    popover.set_has_arrow(true);
+    popover.set_position(gtk4::PositionType::Top);
+
+    let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+    popover.set_child(Some(&menu_box));
+
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+    row.set_valign(gtk4::Align::Center);
+    let label = gtk4::Label::new(Some(initial_text));
     label.set_single_line_mode(true);
     label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    label.set_width_chars(2);
-    let btn = gtk4::Button::builder()
-        .child(&label)
+    label.set_width_chars(0);
+    label.set_max_width_chars(max_chars);
+    let chevron = gtk4::Image::from_icon_name("pan-down-symbolic");
+    chevron.set_pixel_size(11);
+    chevron.add_css_class("hortus-agent-mt-chevron");
+    row.append(&label);
+    row.append(&chevron);
+
+    let btn = gtk4::MenuButton::builder()
+        .child(&row)
         .tooltip_text(tooltip)
+        .popover(&popover)
         .halign(gtk4::Align::Start)
+        .valign(gtk4::Align::Center)
+        .hexpand(false)
         .build();
     btn.add_css_class("flat");
-    btn.add_css_class("hortus-agent-context-add-btn");
-    btn
+    btn.add_css_class("hortus-agent-mt-btn");
+    btn.add_css_class(extra_css);
+    (btn, label, popover, menu_box)
+}
+
+fn build_attach_menu_item(
+    icon_name: &str,
+    label_text: &str,
+    tooltip: &str,
+) -> (gtk4::Button, gtk4::Label) {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let icon = gtk4::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(14);
+    let label = gtk4::Label::new(Some(label_text));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    let tag = gtk4::Label::new(None);
+    tag.add_css_class("hortus-agent-popover-tag");
+    tag.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    tag.set_max_width_chars(18);
+    tag.set_visible(false);
+    row.append(&icon);
+    row.append(&label);
+    row.append(&tag);
+    let btn = gtk4::Button::builder()
+        .child(&row)
+        .tooltip_text(tooltip)
+        .build();
+    btn.add_css_class("flat");
+    btn.add_css_class("hortus-agent-popover-item");
+    btn.set_hexpand(true);
+    (btn, tag)
+}
+
+fn build_checkable_popover_item(label_text: &str, checked: bool) -> (gtk4::Button, gtk4::Image) {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    let label = gtk4::Label::new(Some(label_text));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.set_single_line_mode(true);
+    let check = gtk4::Image::from_icon_name("object-select-symbolic");
+    check.set_pixel_size(12);
+    check.set_opacity(if checked { 1.0 } else { 0.0 });
+    row.append(&label);
+    row.append(&check);
+    let btn = gtk4::Button::builder().child(&row).build();
+    btn.add_css_class("flat");
+    btn.add_css_class("hortus-agent-popover-item");
+    btn.set_hexpand(true);
+    (btn, check)
 }
 
 fn build_agent_more_menu_item(icon_name: &str, label_text: &str) -> gtk4::Button {

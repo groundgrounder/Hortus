@@ -1348,7 +1348,7 @@ button.flat.hortus-agent-approval-always-btn:disabled {
     border-radius: 14px;
     border: 1px solid alpha(currentColor, 0.09);
     background-color: alpha(currentColor, 0.045);
-    padding: 8px 12px 7px 12px;
+    padding: 8px 10px 7px 10px;
     transition: border-color 140ms ease, background-color 140ms ease;
 }
 
@@ -1440,43 +1440,97 @@ textview.inline > text:backdrop {
     margin-top: 4px;
 }
 
-button.hortus-agent-context-add-btn {
+menubutton.hortus-agent-mt-btn,
+menubutton.hortus-agent-ctrl-flat-btn {
+    min-width: 0px;
+    min-height: 0px;
+    padding: 0px;
+    margin: 0px;
+}
+
+menubutton.hortus-agent-mt-btn > button,
+menubutton.hortus-agent-ctrl-flat-btn > button {
     min-height: 24px;
     min-width: 0px;
+    padding: 1px 5px;
+    margin: 0px;
+    border-radius: 6px;
+    border: none;
+    background-color: transparent;
+    background-image: none;
+    box-shadow: none;
+    color: alpha(@window_fg_color, 0.68);
+    font-size: 0.80em;
+    font-weight: 500;
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+menubutton.hortus-agent-mt-btn > button:hover,
+menubutton.hortus-agent-ctrl-flat-btn > button:hover {
+    background-color: alpha(currentColor, 0.07);
+    color: @window_fg_color;
+}
+
+menubutton.hortus-agent-mt-btn > button:active,
+menubutton.hortus-agent-ctrl-flat-btn > button:active {
+    background-color: alpha(currentColor, 0.11);
+}
+
+menubutton.hortus-agent-mt-btn.hortus-agent-mt-muted > button,
+menubutton.hortus-agent-mt-btn > button:disabled {
+    opacity: 0.48;
+}
+
+menubutton.hortus-agent-attach-btn > button,
+menubutton.hortus-agent-perm-compact > button {
+    min-width: 24px;
+    padding: 0px;
+}
+
+menubutton.hortus-agent-perm-auto > button {
+    color: @accent_color;
+}
+
+menubutton.hortus-agent-perm-readonly > button {
+    color: @warning_color;
+}
+
+.hortus-agent-mt-chevron {
+    opacity: 0.64;
+}
+
+popover.hortus-agent-composer-popover > contents {
+    padding: 5px;
+}
+
+.hortus-agent-popover-section {
+    font-size: 0.78em;
+    font-weight: 600;
+    color: alpha(@window_fg_color, 0.50);
+    padding: 3px 8px 2px 8px;
+}
+
+button.hortus-agent-popover-item {
+    min-height: 28px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    font-weight: 400;
+}
+
+button.hortus-agent-popover-item:hover {
+    background-color: alpha(currentColor, 0.065);
+}
+
+.hortus-agent-popover-tag {
+    font-size: 0.78em;
     padding: 1px 6px;
-    border-radius: 6px;
-    border: none;
-    background-color: transparent;
-    background-image: none;
-    box-shadow: none;
-    color: alpha(@window_fg_color, 0.68);
-    font-size: 0.80em;
-    font-weight: 500;
-    transition: background-color 120ms ease, color 120ms ease;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.075);
+    color: alpha(@window_fg_color, 0.66);
 }
 
-button.hortus-agent-context-add-btn:hover {
-    background-color: alpha(currentColor, 0.07);
-    color: @window_fg_color;
-}
-
-dropdown.hortus-agent-perm-combo > button {
-    min-height: 24px;
-    min-width: 0px;
-    padding: 1px 4px;
-    border-radius: 6px;
-    border: none;
-    background-color: transparent;
-    background-image: none;
-    box-shadow: none;
-    color: alpha(@window_fg_color, 0.68);
-    font-size: 0.80em;
-    font-weight: 500;
-}
-
-dropdown.hortus-agent-perm-combo > button:hover {
-    background-color: alpha(currentColor, 0.07);
-    color: @window_fg_color;
+.hortus-agent-popover-sep {
+    margin: 3px 4px;
 }
 
 button.hortus-agent-send-btn {

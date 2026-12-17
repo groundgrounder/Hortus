@@ -186,12 +186,10 @@ impl ActiveSessionClient {
             .is_ok()
     }
 
-    #[allow(dead_code)]
     pub fn set_model(&self, model_id: String) -> bool {
         self.cmd_tx.send(ActorCmd::SetModel(model_id)).is_ok()
     }
 
-    #[allow(dead_code)]
     pub fn set_thought_level(&self, level_id: String) -> bool {
         self.cmd_tx
             .send(ActorCmd::SetThoughtLevel(level_id))
