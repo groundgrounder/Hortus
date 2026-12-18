@@ -678,6 +678,9 @@ impl WindowInner {
             if want_edit {
                 tab.editing = true;
                 tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
+            } else if tab.source_mode {
+                tab.content_stack.set_visible_child_name("edit");
+                tab.edit_view.set_cursor_visible(false);
             }
             (
                 tab.pending_heading.take(),

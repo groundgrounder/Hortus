@@ -618,7 +618,7 @@ fn schedule_edit_anchor_settle(
             let st = win.state.borrow();
             st.tab_by_identity(tab_id, vault_open_gen, None).map(|tab| {
                 (
-                    tab.editing,
+                    tab.editing || tab.source_mode,
                     tab.edit_scroll_gen,
                     tab.edit_view.clone(),
                     tab.edit_buffer.clone(),
@@ -630,7 +630,7 @@ fn schedule_edit_anchor_settle(
             })
         };
         let Some((
-            editing,
+            using_edit_surface,
             cur_gen,
             edit_view,
             edit_buffer,
@@ -643,7 +643,7 @@ fn schedule_edit_anchor_settle(
             return;
         };
         guard.settle_source.borrow_mut().take();
-        if !editing || cur_gen != expected_gen {
+        if !using_edit_surface || cur_gen != expected_gen {
             guard.cancel();
             return;
         }

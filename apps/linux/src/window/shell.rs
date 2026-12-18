@@ -176,7 +176,7 @@ impl HortusWindow {
 
         let mode_toggle_btn = gtk4::Button::builder()
             .icon_name("document-edit-symbolic")
-            .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipToggleEditMode))
+            .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipSwitchToEditing))
             .action_name("win.toggle-edit-mode")
             .build();
         mode_toggle_btn.add_css_class("flat");

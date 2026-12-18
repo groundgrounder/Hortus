@@ -32,6 +32,7 @@ impl WindowInner {
             session,
             completion,
             live_preview,
+            readonly_source,
         ) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(rel) else {
@@ -46,6 +47,7 @@ impl WindowInner {
                 tab.session.clone(),
                 tab.completion.clone(),
                 tab.live_preview.clone(),
+                tab.is_readonly_source(),
             )
         };
         let Some(session) = session else {
@@ -56,7 +58,8 @@ impl WindowInner {
             edit.suppress = false;
             edit.is_edit_locked()
         };
-        edit_view.set_editable(!locked);
+        edit_view.set_editable(!locked && !readonly_source);
+        edit_view.set_cursor_visible(!readonly_source);
         self.update_tab_notice(rel);
 
         {
@@ -176,7 +179,12 @@ impl WindowInner {
                 } = outcome
                 {
                     if let (Some(locked), Some(view)) = (lock_view, weak_view.upgrade()) {
-                        view.set_editable(!locked);
+                        let editable = win
+                            .state
+                            .borrow()
+                            .tab_by_identity(tab_id, vault_open_gen, Some(&session_ins))
+                            .map_or(!locked, |t| t.should_edit_view_be_editable(locked));
+                        view.set_editable(editable);
                     }
                     schedule_buffer_rollback(
                         &win,
@@ -220,7 +228,12 @@ impl WindowInner {
                 } = outcome
                 {
                     if let (Some(locked), Some(view)) = (lock_view, weak_view.upgrade()) {
-                        view.set_editable(!locked);
+                        let editable = win
+                            .state
+                            .borrow()
+                            .tab_by_identity(tab_id, vault_open_gen, Some(&session_del))
+                            .map_or(!locked, |t| t.should_edit_view_be_editable(locked));
+                        view.set_editable(editable);
                     }
                     schedule_buffer_rollback(
                         &win,
@@ -245,12 +258,29 @@ impl WindowInner {
             let edit_state_click = edit_state;
             let live_preview_click = live_preview;
             click.connect_pressed(move |gesture, n_press, x, y| {
-                if n_press != 1 {
-                    return;
-                }
                 let (Some(win), Some(view_c)) = (weak.upgrade(), weak_view.upgrade()) else {
                     return;
                 };
+                if n_press == 2 {
+                    let mods = gesture.current_event_state();
+                    let has_mod = mods.intersects(
+                        gtk4::gdk::ModifierType::SHIFT_MASK
+                            | gtk4::gdk::ModifierType::CONTROL_MASK
+                            | gtk4::gdk::ModifierType::ALT_MASK
+                            | gtk4::gdk::ModifierType::SUPER_MASK
+                            | gtk4::gdk::ModifierType::META_MASK,
+                    );
+                    if !has_mod {
+                        let path_now = edit_state_click.borrow().path.clone();
+                        if win.handle_readonly_source_double_click_at(&path_now, x, y) {
+                            gesture.set_state(gtk4::EventSequenceState::Claimed);
+                        }
+                    }
+                    return;
+                }
+                if n_press != 1 {
+                    return;
+                }
                 if !view_c.is_editable() {
                     return;
                 }
@@ -553,7 +583,7 @@ impl WindowInner {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastNoNoteOpen));
             return;
         };
-        let (editing, find, edit_view, edit_buffer, reading, active_inline_blocks) = {
+        let (editing, source_mode, find, edit_view, edit_buffer, reading, active_inline_blocks) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(&path) else {
                 return;
@@ -562,6 +592,7 @@ impl WindowInner {
                 .then(|| tab.live_preview_blocks.clone());
             (
                 tab.editing,
+                tab.source_mode,
                 tab.find.clone(),
                 tab.edit_view.clone(),
                 tab.edit_buffer.clone(),
@@ -569,11 +600,11 @@ impl WindowInner {
                 blk,
             )
         };
-        if editing {
+        if editing || source_mode {
             if let Some(blk) = active_inline_blocks {
                 blk.commit_and_close_inline_editors(false);
             }
-            let can_edit = edit_view.is_editable();
+            let can_edit = editing && edit_view.is_editable();
             find.bind(&edit_view, &edit_buffer, can_edit);
             find.open(replace && can_edit);
         } else if let Some(surface) = reading {
@@ -713,7 +744,7 @@ impl WindowInner {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastNoNoteOpen));
             return false;
         };
-        let (is_mmd, source_loaded, locked, editing) = {
+        let (is_mmd, source_loaded, locked, editing, readonly_source) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(&path) else {
                 self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastNoNoteOpen));
@@ -725,6 +756,7 @@ impl WindowInner {
                 tab.source_loaded,
                 edit.is_edit_locked() || !edit.session_bound,
                 tab.editing,
+                tab.is_readonly_source(),
             )
         };
         if is_mmd {
@@ -737,7 +769,7 @@ impl WindowInner {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::AgentInsertNotReadyToast));
             return false;
         }
-        if locked {
+        if locked || readonly_source {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::AgentInsertLockedToast));
             return false;
         }

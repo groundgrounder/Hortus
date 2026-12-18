@@ -986,12 +986,15 @@ impl WindowInner {
                 .map(|tab| {
                     let mut edit = tab.edit_state.borrow_mut();
                     edit.close_inflight = false;
-                    (tab.edit_view.clone(), edit.is_edit_locked())
+                    (
+                        tab.edit_view.clone(),
+                        tab.should_edit_view_be_editable(edit.is_edit_locked()),
+                    )
                 })
                 .collect()
         };
-        for (view, locked) in views {
-            view.set_editable(!locked);
+        for (view, editable) in views {
+            view.set_editable(editable);
         }
     }
 

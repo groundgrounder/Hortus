@@ -90,6 +90,14 @@ impl OpenNoteTab {
     pub fn is_mmd(&self) -> bool {
         self.file_kind == FileKind::Mermaid
     }
+
+    pub fn is_readonly_source(&self) -> bool {
+        !self.editing && self.source_mode
+    }
+
+    pub fn should_edit_view_be_editable(&self, locked: bool) -> bool {
+        !locked && !self.is_readonly_source()
+    }
 }
 
 pub struct RestoredTabsOverride {

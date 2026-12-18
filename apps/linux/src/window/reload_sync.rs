@@ -35,7 +35,7 @@ impl WindowInner {
                 let anchor = capture_edit_reload_anchor(
                     true,
                     tab.reading.as_ref().map(|r| &r.scrolled),
-                    tab.editing,
+                    tab.editing || tab.source_mode,
                     &tab.edit_scrolled,
                     &tab.edit_buffer,
                 );
@@ -133,11 +133,17 @@ impl WindowInner {
             })
             .await;
             let Some(win) = weak.upgrade() else { return };
-            let Some((path_now, view_now)) = win
+            let Some((path_now, view_now, readonly_source)) = win
                 .state
                 .borrow()
                 .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
-                .map(|tab| (tab.path.clone(), tab.edit_view.clone()))
+                .map(|tab| {
+                    (
+                        tab.path.clone(),
+                        tab.edit_view.clone(),
+                        tab.is_readonly_source(),
+                    )
+                })
             else {
                 return;
             };
@@ -181,7 +187,7 @@ impl WindowInner {
                 }
                 Ok(Err(err)) => {
                     let locked = edit_state.borrow().is_edit_locked();
-                    view_now.set_editable(!locked);
+                    view_now.set_editable(!locked && !readonly_source);
                     win.show_toast(&short_error(
                         crate::i18n::tr(crate::i18n::Key::ToastDraftFailed),
                         &err,
@@ -189,7 +195,7 @@ impl WindowInner {
                 }
                 Err(_) => {
                     let locked = edit_state.borrow().is_edit_locked();
-                    view_now.set_editable(!locked);
+                    view_now.set_editable(!locked && !readonly_source);
                     win.show_toast(crate::i18n::tr(crate::i18n::Key::ErrThread));
                 }
             }
@@ -210,7 +216,7 @@ impl WindowInner {
         ok_toast: crate::i18n::Key,
         err_toast: crate::i18n::Key,
     ) {
-        let Some((path_now, edit_state, edit_view)) = self
+        let Some((path_now, edit_state, edit_view, readonly_source)) = self
             .state
             .borrow()
             .tab_by_identity(tab_id, vault_open_gen, Some(session_id))
@@ -219,6 +225,7 @@ impl WindowInner {
                     tab.path.clone(),
                     tab.edit_state.clone(),
                     tab.edit_view.clone(),
+                    tab.is_readonly_source(),
                 )
             })
         else {
@@ -259,19 +266,19 @@ impl WindowInner {
                     apply_session_update_to_edit(&mut edit, &update);
                     edit.is_edit_locked()
                 };
-                edit_view.set_editable(!locked);
+                edit_view.set_editable(!locked && !readonly_source);
                 self.update_tab_notice(&path_now);
                 self.update_tab_title(&path_now);
             }
             Ok(Err(err)) => {
                 let locked = edit_state.borrow().is_edit_locked();
-                edit_view.set_editable(!locked);
+                edit_view.set_editable(!locked && !readonly_source);
                 let localized = crate::i18n::localize_core_error(&err);
                 self.show_toast(&crate::i18n::fmt1(err_toast, localized));
             }
             Err(_) => {
                 let locked = edit_state.borrow().is_edit_locked();
-                edit_view.set_editable(!locked);
+                edit_view.set_editable(!locked && !readonly_source);
                 self.show_toast(crate::i18n::tr(crate::i18n::Key::ErrThread));
             }
         }
@@ -291,6 +298,7 @@ impl WindowInner {
         let Some((
             path,
             editing,
+            readonly_source,
             buffer,
             edit_state,
             edit_view,
@@ -306,6 +314,7 @@ impl WindowInner {
                 (
                     tab.path.clone(),
                     tab.editing,
+                    tab.is_readonly_source(),
                     tab.edit_buffer.clone(),
                     tab.edit_state.clone(),
                     tab.edit_view.clone(),
@@ -327,7 +336,7 @@ impl WindowInner {
                     || (editing && live_preview_blocks.is_inline_editing())))
         {
             let locked = edit_state.borrow().is_edit_locked();
-            edit_view.set_editable(!locked);
+            edit_view.set_editable(!locked && !readonly_source);
             return false;
         }
         let ReloadPayload {
@@ -388,7 +397,7 @@ impl WindowInner {
             edit.suppress = false;
             edit.is_edit_locked()
         };
-        edit_view.set_editable(!locked);
+        edit_view.set_editable(!locked && !readonly_source);
         restore_edit_reload_anchor(anchor, &edit_state, &edit_scrolled, &buffer);
         find.refresh_highlights();
         let headings: Vec<HeadingItem> = outline
@@ -504,7 +513,7 @@ impl WindowInner {
             };
             let external_text = update.text.clone();
             let revision = update.revision;
-            let Some((path_now, edit_view, decision, locked_now)) = ({
+            let Some((path_now, edit_view, decision, editable_now)) = ({
                 let st = win.state.borrow();
                 st.tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
                     .map(|tab| {
@@ -517,18 +526,19 @@ impl WindowInner {
                             edit_seq_before,
                             current_stamp,
                         );
+                        let editable_now = tab.should_edit_view_be_editable(edit.is_edit_locked());
                         (
                             tab.path.clone(),
                             tab.edit_view.clone(),
                             decision,
-                            edit.is_edit_locked(),
+                            editable_now,
                         )
                     })
             }) else {
                 return;
             };
             if matches!(decision, RefreshDecision::Apply { .. }) {
-                edit_view.set_editable(!locked_now);
+                edit_view.set_editable(editable_now);
             }
             let effective_issue = match decision {
                 RefreshDecision::Ignore => return,
@@ -582,7 +592,7 @@ impl WindowInner {
                                 let anchor = capture_edit_reload_anchor(
                                     true,
                                     tab.reading.as_ref().map(|r| &r.scrolled),
-                                    tab.editing,
+                                    tab.editing || tab.source_mode,
                                     &tab.edit_scrolled,
                                     &tab.edit_buffer,
                                 );

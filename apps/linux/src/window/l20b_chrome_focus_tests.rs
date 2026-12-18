@@ -628,13 +628,22 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     win.inner.mode_toggle_btn.icon_name().as_deref(),
                     Some("document-edit-symbolic")
                 );
-                assert!(!win.inner.source_mode_toggle.is_visible());
+                assert_eq!(
+                    win.inner.mode_toggle_btn.tooltip_text().as_deref(),
+                    Some(tr(Key::TooltipSwitchToEditing))
+                );
+                assert!(win.inner.source_mode_toggle.is_visible());
+                assert!(!win.inner.source_mode_toggle.is_active());
 
                 win.inner.switch_edit_mode();
                 pump_ms(80);
                 assert_eq!(
                     win.inner.mode_toggle_btn.icon_name().as_deref(),
                     Some("view-reveal-symbolic")
+                );
+                assert_eq!(
+                    win.inner.mode_toggle_btn.tooltip_text().as_deref(),
+                    Some(tr(Key::TooltipSwitchToReading))
                 );
                 assert!(win.inner.source_mode_toggle.is_visible());
                 assert!(!win.inner.source_mode_toggle.is_active());

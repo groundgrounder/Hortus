@@ -69,14 +69,17 @@ impl WindowInner {
                         .map(|tab| {
                             let mut edit = tab.edit_state.borrow_mut();
                             edit.close_inflight = false;
-                            (tab.edit_view.clone(), edit.is_edit_locked())
+                            (
+                                tab.edit_view.clone(),
+                                tab.should_edit_view_be_editable(edit.is_edit_locked()),
+                            )
                         })
                 };
                 if response == "close" {
                     win.finish_closing_tab_page(&page, true);
                 } else {
-                    if let Some((view, locked)) = unlock {
-                        view.set_editable(!locked);
+                    if let Some((view, editable)) = unlock {
+                        view.set_editable(editable);
                     }
                     win.tab_view.close_page_finish(&page, false);
                 }

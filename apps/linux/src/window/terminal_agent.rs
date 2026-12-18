@@ -216,7 +216,7 @@ impl WindowInner {
         let active_path = self.active_tab_path()?;
         let st = self.state.borrow();
         let tab = st.tabs.get(&active_path)?;
-        if tab.editing {
+        if tab.editing || tab.source_mode {
             let (start, end) = tab.edit_buffer.selection_bounds()?;
             let txt = tab.edit_buffer.text(&start, &end, true).to_string();
             if txt.is_empty() { None } else { Some(txt) }

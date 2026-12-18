@@ -281,7 +281,7 @@ impl WindowInner {
             st.tabs
                 .iter()
                 .map(|(p, tab)| {
-                    let restore = if !tab.editing {
+                    let restore = if !tab.editing && !tab.source_mode {
                         tab.reading
                             .as_ref()
                             .map(|r| ReadingScrollTarget::Anchor(r.capture_anchor()))
@@ -416,7 +416,15 @@ impl WindowInner {
                         &env,
                         content_width,
                     );
-                let (find_bar, editing_now, live_preview, live_blocks, edit_rev_matches, old) = {
+                let (
+                    find_bar,
+                    editing_now,
+                    source_mode_now,
+                    live_preview,
+                    live_blocks,
+                    edit_rev_matches,
+                    old,
+                ) = {
                     let mut st = win.state.borrow_mut();
                     let Some(tab) =
                         st.tab_by_identity_mut(tab_id, vault_open_gen, Some(&session_id))
@@ -442,6 +450,7 @@ impl WindowInner {
                     (
                         tab.find.clone(),
                         tab.editing,
+                        tab.source_mode,
                         tab.live_preview.clone(),
                         tab.live_preview_blocks.clone(),
                         rev_ok,
@@ -454,14 +463,20 @@ impl WindowInner {
                     live_blocks.apply_prepared_blocks(edit_blocks_payload);
                 }
                 drop(old);
-                if !editing_now && (find_bar.is_open() || find_bar.has_targets()) {
+                if !editing_now
+                    && !source_mode_now
+                    && (find_bar.is_open() || find_bar.has_targets())
+                {
                     find_bar.bind_reading(&surface);
                     find_bar.recompute_if_open();
                 }
                 if !editing_now && win.active_tab_path().as_deref() == Some(rel_latest.as_str()) {
                     win.render_outline(&rel_latest, &updated_headings);
                 }
-                if !editing_now && let Some(target) = restore_scroll {
+                if !editing_now
+                    && !source_mode_now
+                    && let Some(target) = restore_scroll
+                {
                     let expected_token = surface.scroll_token();
                     schedule_reading_scroll_restore(
                         Rc::downgrade(&win),
@@ -543,19 +558,19 @@ impl WindowInner {
             return;
         };
         let target = f64::from(avail_w).max(260.0);
-        let (loaded, editing, current, viewport) = {
+        let (loaded, using_edit_surface, current, viewport) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(&path) else {
                 return;
             };
             (
                 tab.reading_loaded,
-                tab.editing,
+                tab.editing || tab.source_mode,
                 tab.layout_width,
                 tab.reading_viewport.clone(),
             )
         };
-        if !loaded || editing {
+        if !loaded || using_edit_surface {
             return;
         }
         let first_settle = viewport.settled_width() == 0;
@@ -572,20 +587,20 @@ impl WindowInner {
         let Some(path) = self.active_tab_path() else {
             return;
         };
-        let (loaded, editing, current, alloc_w, viewport) = {
+        let (loaded, using_edit_surface, current, alloc_w, viewport) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(&path) else {
                 return;
             };
             (
                 tab.reading_loaded,
-                tab.editing,
+                tab.editing || tab.source_mode,
                 tab.layout_width,
                 tab.reading_viewport.last_allocated_width(),
                 tab.reading_viewport.clone(),
             )
         };
-        if !loaded || editing || alloc_w <= 240 {
+        if !loaded || using_edit_surface || alloc_w <= 240 {
             return;
         }
         let target = f64::from(alloc_w).max(260.0);
@@ -606,6 +621,7 @@ impl WindowInner {
                 return;
             };
             if !tab.editing
+                && !tab.source_mode
                 && let Some(ref surface) = tab.reading
             {
                 let plain = surface.plain_text();
@@ -634,22 +650,130 @@ impl WindowInner {
             self.show_toast(crate::i18n::tr(crate::i18n::Key::ToastNoNoteOpen));
             return;
         };
-        let (active_inline_blocks, active_lp) = {
+        let (active_inline_blocks, active_lp, is_source_mode) = {
             let st = self.state.borrow();
             st.tabs
                 .get(&path)
                 .map(|t| {
                     let blk = (t.editing && t.live_preview_blocks.is_inline_editing())
                         .then(|| t.live_preview_blocks.clone());
-                    (blk, Some(t.live_preview.clone()))
+                    (blk, Some(t.live_preview.clone()), t.source_mode)
                 })
-                .unwrap_or((None, None))
+                .unwrap_or((None, None, false))
         };
         if let Some(lp) = active_lp {
             lp.reset_preedit();
         }
         if let Some(blk) = active_inline_blocks {
             blk.commit_and_close_inline_editors(false);
+        }
+
+        // 源码模式下 `editing` 与 `source_mode` 正交：在原 `edit_view` 上原位解锁/锁定编辑，保持滚动位置不变。
+        if is_source_mode {
+            let (
+                tab_id,
+                vault_open_gen,
+                new_editing,
+                locked,
+                scroll_gen,
+                saved_vadj,
+                edit_view,
+                edit_buffer,
+                edit_scrolled,
+                content_stack,
+                find,
+            ) = {
+                let mut st = self.state.borrow_mut();
+                let open_gen = st.vault_open_gen;
+                let Some(tab) = st.tabs.get_mut(&path) else {
+                    return;
+                };
+                tab.mode_anchor.cancel();
+                let vadj_val = tab.edit_scrolled.vadjustment().value();
+                let locked = if tab.editing {
+                    let mut edit = tab.edit_state.borrow_mut();
+                    if let Some(src) = edit.autosave_source.take() {
+                        src.remove();
+                    }
+                    edit.autosave_gen = edit.autosave_gen.wrapping_add(1);
+                    let text_now = edit.text.clone();
+                    let is_locked = edit.is_edit_locked();
+                    drop(edit);
+                    tab.text = text_now;
+                    is_locked
+                } else {
+                    tab.edit_state.borrow().is_edit_locked()
+                };
+                tab.editing = !tab.editing;
+                tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
+                (
+                    tab.tab_id,
+                    open_gen,
+                    tab.editing,
+                    locked,
+                    tab.edit_scroll_gen,
+                    vadj_val,
+                    tab.edit_view.clone(),
+                    tab.edit_buffer.clone(),
+                    tab.edit_scrolled.clone(),
+                    tab.content_stack.clone(),
+                    tab.find.clone(),
+                )
+            };
+            content_stack.set_visible_child_name("edit");
+            if new_editing {
+                edit_view.set_editable(!locked);
+                edit_view.set_cursor_visible(true);
+                if !edit_buffer.has_selection() {
+                    let vis = edit_view.visible_rect();
+                    let cur_it = edit_buffer.iter_at_mark(&edit_buffer.get_insert());
+                    let cur_loc = edit_view.iter_location(&cur_it);
+                    if cur_loc.y() < vis.y() || cur_loc.y() >= vis.y() + vis.height().max(1) {
+                        let top_by =
+                            (saved_vadj - f64::from(edit_view.top_margin())).max(0.0) as i32;
+                        let (top_it, _) = edit_view.line_at_y(top_by);
+                        edit_buffer.place_cursor(&top_it);
+                    }
+                }
+                if find.is_open() || find.has_targets() {
+                    find.bind(&edit_view, &edit_buffer, edit_view.is_editable());
+                    find.recompute_if_open();
+                }
+                self.sync_active_tab_ui();
+                edit_view.grab_focus();
+            } else {
+                edit_view.set_editable(false);
+                edit_view.set_cursor_visible(false);
+                if find.is_open() || find.has_targets() {
+                    find.bind(&edit_view, &edit_buffer, false);
+                    find.recompute_if_open();
+                }
+                self.sync_active_tab_ui();
+            }
+            let restore_scroll = |scrolled: &gtk4::ScrolledWindow, target: f64| {
+                let adj = scrolled.vadjustment();
+                let max_y = (adj.upper() - adj.page_size()).max(0.0);
+                adj.set_value(target.clamp(0.0, max_y));
+            };
+            restore_scroll(&edit_scrolled, saved_vadj);
+            let weak = Rc::downgrade(self);
+            glib::idle_add_local_once(move || {
+                let Some(win) = weak.upgrade() else { return };
+                let scrolled = {
+                    let st = win.state.borrow();
+                    st.tab_by_identity(tab_id, vault_open_gen, None)
+                        .filter(|t| t.edit_scroll_gen == scroll_gen)
+                        .map(|t| t.edit_scrolled.clone())
+                };
+                if let Some(sc) = scrolled {
+                    let adj = sc.vadjustment();
+                    let max_y = (adj.upper() - adj.page_size()).max(0.0);
+                    adj.set_value(saved_vadj.clamp(0.0, max_y));
+                }
+            });
+            self.sync_active_outline_highlight();
+            self.persist_window_session();
+            return;
         }
         let (
             new_editing,

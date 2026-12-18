@@ -288,7 +288,7 @@ fn target_token_fn() -> i32 {
                 let (wx, wy) = xtest.widget_point_to_root(&h.win.inner.window, 540.0, 360.0);
                 xtest.click_at(wx, wy, pump_ms);
 
-                // 1. 阅读态按真实 XTest Ctrl+/ -> 直入编辑态 + 源码模式
+                // 1. 阅读态按真实 XTest Ctrl+/ -> 进入阅读态只读源码模式（editing 保持 false、禁止编辑）
                 xtest.press_ctrl_key(gdk::Key::slash, pump_ms);
                 assert!(
                     pump_until(3000, || {
@@ -298,10 +298,16 @@ fn target_token_fn() -> i32 {
                             .borrow()
                             .tabs
                             .get("note-a.md")
-                            .is_some_and(|t| t.editing && t.source_mode && t.source_loaded)
+                            .is_some_and(|t| {
+                                !t.editing
+                                    && t.source_mode
+                                    && t.source_loaded
+                                    && !t.edit_view.is_editable()
+                            })
                     }),
-                    "Ctrl+/ in reading mode must enter editing + source mode"
+                    "Ctrl+/ in reading mode must enter read-only source mode"
                 );
+                assert!(h.win.inner.source_mode_toggle.is_visible());
                 assert!(h.win.inner.source_mode_toggle.is_active());
                 let action_state = h
                     .win
@@ -311,6 +317,18 @@ fn target_token_fn() -> i32 {
                     .and_then(|a| a.state())
                     .and_then(|v| v.get::<bool>());
                 assert_eq!(action_state, Some(true));
+
+                // 切入编辑态（保持源码模式）再测编辑态下的 Ctrl+KP_Divide / Ctrl+/ 原子交接
+                h.win.inner.switch_edit_mode();
+                assert!(pump_until(2000, || {
+                    h.win
+                        .inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("note-a.md")
+                        .is_some_and(|t| t.editing && t.source_mode && t.edit_view.is_editable())
+                }));
 
                 // 2. 源码模式按真实 XTest Ctrl+KP_Divide -> 切回实时预览且块自动折叠
                 xtest.press_ctrl_key(gdk::Key::KP_Divide, pump_ms);
