@@ -29,6 +29,7 @@ final class ApplicationWorkspace {
     var standaloneRecords: [StandaloneDocumentController] = []
     var contexts: [String: VaultContext] = [:]
     var recent: [VaultState] = []
+    @ObservationIgnored private var recentSuppressedRoots: Set<String> = []
     var activeID: String?
     var keyStandaloneID: String?
     var hasKeyWindow = false
@@ -60,6 +61,9 @@ final class ApplicationWorkspace {
     var agentProfiles: [StructuredAgentProfileInfo] = []
     var agentDefaultProfile: String?
     var preferredSettingsTab: SettingsModel.Tab?
+    @ObservationIgnored var revealInFinderHandler: (URL) -> Void = {
+        NSWorkspace.shared.activateFileViewerSelecting([$0])
+    }
     @ObservationIgnored var openSettingsHandler: (() -> Void)?
     var defaultVisible: [String: Bool] = ["left": true, "right": true]
     var latestSize: [Region: CGFloat] = [.left: 260, .right: 250]
@@ -342,6 +346,8 @@ final class ApplicationWorkspace {
                     return [WindowState(id: UUID().uuidString, path: path, tabs: old?.tabs ?? [],
                                         selected: old?.selected, views: old?.views ?? [:], frame: nil)]
                 } ?? []
+                // An open window can be restored even after its recent entry was cleared.
+                recentSuppressedRoots.formUnion(Set(windows.map(\.path)).subtracting(session.recent.map(\.path)))
                 for (index, window) in windows.enumerated() {
                     _ = await openNow(window.path, source: index == 0 ? initial.workspace : nil, restoring: window)
                 }
@@ -491,7 +497,7 @@ final class ApplicationWorkspace {
                 return url.path
             }.value
             if state == nil, let record = mostRecentWindow(root: canonical) {
-                activate(record)
+                reopenFolder(record, root: canonical)
                 return record
             }
             let context: VaultContext
@@ -508,7 +514,7 @@ final class ApplicationWorkspace {
                 }
             }
             if state == nil, let existing = mostRecentWindow(root: context.root) {
-                activate(existing)
+                reopenFolder(existing, root: context.root)
                 return existing
             }
             isFolderSessionActive = true
@@ -549,6 +555,7 @@ final class ApplicationWorkspace {
             }
             record.lastVisible = visibility(record)
             await record.workspace.attach(context, state: saved)
+            if state == nil { recentSuppressedRoots.remove(context.root) }
             if record.window == nil {
                 // 首个 Scene 已由 SwiftUI 创建时不再重复打开；纯轻量冷启动后再开文件夹则主动拉起 main 窗口。
                 if record !== initial {
@@ -578,6 +585,12 @@ final class ApplicationWorkspace {
             target.workspace.error = "\(path): \(L10n.error(error))"
             return nil
         }
+    }
+
+    private func reopenFolder(_ record: WindowRecord, root: String) {
+        recentSuppressedRoots.remove(root)
+        activate(record)
+        scheduleSessionSave()
     }
 
     func register(_ window: NSWindow, record: WindowRecord) {
@@ -876,8 +889,38 @@ final class ApplicationWorkspace {
         scheduleSessionSave()
     }
 
+    func clearRecent() {
+        recentSuppressedRoots.formUnion(records.compactMap { $0.workspace.root })
+        recent.removeAll()
+        guard !inspectionLaunch, let core else { return }
+        // Enqueue before returning so an immediate save or shutdown runs after the clear.
+        saves.async { [weak self] in
+            do {
+                try core.clearRecent()
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.terminationHost.error = L10n.error(error)
+                }
+            }
+        }
+    }
+
+    var finderRevealURL: URL? {
+        if let standalone = activeStandalone {
+            return URL(fileURLWithPath: standalone.canonicalPath)
+        }
+        let workspace = active?.workspace ?? initial.workspace
+        guard let root = workspace.root else { return nil }
+        let folder = URL(fileURLWithPath: root, isDirectory: true)
+        return workspace.selected.map { folder.appendingPathComponent($0) } ?? folder
+    }
+
+    func revealInFinder() {
+        if let url = finderRevealURL { revealInFinderHandler(url) }
+    }
+
     private func remember(_ record: WindowRecord, visibleWrite: Bool = false, promote: Bool = false) {
-        guard let root = record.workspace.root else { return }
+        guard let root = record.workspace.root, !recentSuppressedRoots.contains(root) else { return }
         let previous = recent.first { $0.path == root }
         let state = VaultState(path: root, tabs: record.workspace.tabs.map(\.path), selected: record.workspace.selected,
                                views: record.workspace.sessionViews(), visible: visibleWrite ? visibility(record) : previous?.visible ?? visibility(record))

@@ -148,6 +148,8 @@ final class StandaloneDocumentController: Identifiable {
 
     var textView: DiagramTextView? { document.mountedTextView }
 
+    var canOpenContainingFolder: Bool { !closing && !preparingClose && application != nil }
+
     var canToggleOutline: Bool { document.isMarkdown }
 
     var canAlignTableSource: Bool { !document.reading && document.isMarkdown }
@@ -691,7 +693,7 @@ final class StandaloneDocumentController: Identifiable {
     /// 3. 属于可见树则转标签并安全关轻量窗；否则保留原轻量窗、提示用户并保证编辑/自动保存持续可用。
     @discardableResult
     func openContainingFolder() async -> Bool {
-        guard !closing, !preparingClose, let application else { return false }
+        guard canOpenContainingFolder, let application else { return false }
         let targetDir = preferredContainingFolder()
         let relativePath = resolveVaultRelativePath(vault: targetDir, filePath: displayPath)
         guard await prepareDocumentForClose(allowAbandonOnDiscard: relativePath != nil) == .ready else {

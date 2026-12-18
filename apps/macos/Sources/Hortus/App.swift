@@ -217,16 +217,38 @@ struct HortusCommandAvailability: Equatable {
     let canToggleLeftSidebar: Bool
     let canToggleRightSidebar: Bool
     let canResetLayout: Bool
+    let canOpenContainingFolder: Bool
+    let canRevealInFinder: Bool
+    let canCopyMarkdownSource: Bool
+    let canFormat: Bool
+    let canShowPanels: Bool
+    let canNewAgentSession: Bool
+    let canAttachCurrentNoteToAgent: Bool
+    let canAttachSelectionToAgent: Bool
 
     init(application: ApplicationWorkspace) {
-        let workspace = application.active?.workspace ?? application.initial.workspace
-        if let standalone = application.activeStandalone {
+        let record = application.active ?? application.initial
+        let workspace = record.workspace
+        let standalone = application.activeStandalone
+        let format = MarkdownMenuTarget(application: application)
+        let selection = standalone == nil
+            ? SendToTerminalSelection.current(in: workspace, window: record.window ?? NSApp?.keyWindow)
+            : nil
+        canOpenContainingFolder = standalone?.canOpenContainingFolder == true
+        canRevealInFinder = application.finderRevealURL != nil
+        canCopyMarkdownSource = format.canCopyMarkdownSource
+        canFormat = format.canFormat
+        canShowPanels = standalone == nil
+        canNewAgentSession = standalone == nil && workspace.root != nil
+        canAttachCurrentNoteToAgent = standalone == nil && workspace.current != nil
+        canAttachSelectionToAgent = canAttachCurrentNoteToAgent && SendToTerminalSelection.isAgentSelection(selection)
+        if let standalone {
             isStandalone = true
             canNewNote = false
             canNewFolder = false
             canCloseAllTabs = false
             canSave = true
-            canAlignTableSource = standalone.canAlignTableSource
+            canAlignTableSource = standalone.canAlignTableSource && format.canFormatBlocks
             canQuickOpen = false
             canSearchNotes = false
             canToggleView = true
@@ -249,7 +271,7 @@ struct HortusCommandAvailability: Equatable {
             canNewFolder = workspace.root != nil
             canCloseAllTabs = !workspace.tabs.isEmpty
             canSave = workspace.current?.document != nil
-            canAlignTableSource = workspace.canAlignTableSource
+            canAlignTableSource = workspace.canAlignTableSource && format.canFormatBlocks
             canQuickOpen = true
             canSearchNotes = true
             canToggleView = workspace.current?.document != nil
@@ -261,7 +283,7 @@ struct HortusCommandAvailability: Equatable {
             canShowTerminal = true
             canClearTerminal = workspace.currentTerminalSession?.state == .running
             canSendNotePathToTerminal = workspace.current != nil
-            canSendSelectionToTerminal = workspace.current != nil
+            canSendSelectionToTerminal = workspace.current != nil && selection != nil
             canNewShell = workspace.root != nil
             canToggleLeftSidebar = true
             canToggleRightSidebar = true
@@ -371,6 +393,7 @@ private struct HortusCommands: Commands {
 
     var body: some Commands {
         let availability = HortusCommandAvailability(application: application)
+        let format = MarkdownMenuTarget(application: application)
         CommandGroup(replacing: .appInfo) {
             Button("About Hortus") { delegate.showAboutPanel() }
         }
@@ -399,16 +422,30 @@ private struct HortusCommands: Commands {
             }
             .keyboardShortcut("n", modifiers: [.command, .shift])
             .disabled(!availability.canNewFolder)
+            Divider()
             Button("Open Folder…") { application.chooseFolder() }
                 .keyboardShortcut("o", modifiers: .command)
             Button("Open File…") { application.chooseFiles() }
                 .keyboardShortcut("o", modifiers: [.shift, .command])
+            Button("Open Containing Folder") {
+                if let standalone { Task { await standalone.openContainingFolder() } }
+            }
+            .disabled(!availability.canOpenContainingFolder)
             Menu("Recent") {
-                if application.recent.isEmpty { Text("No recently opened folders") }
-                ForEach(application.recent) { recent in
-                    Button(recent.path) { Task { await application.openFolder(recent.path) } }
+                if application.recent.isEmpty {
+                    Button("No recently opened folders") {}
+                        .disabled(true)
+                } else {
+                    ForEach(RecentFolderMenuFormatting.displayItems(for: application.recent)) { recent in
+                        Button(recent.title) { Task { await application.openFolder(recent.path) } }
+                    }
+                    Divider()
+                    Button("Clear Recent") { application.clearRecent() }
                 }
             }
+            Divider()
+            Button("Reveal in Finder") { application.revealInFinder() }
+                .disabled(!availability.canRevealInFinder)
             Divider()
             Button(CloseMenuCommand.tab.title) { CloseMenuCommand.tab.perform(application: application) }
                 .keyboardShortcut(CloseMenuCommand.tab.shortcut)
@@ -430,28 +467,37 @@ private struct HortusCommands: Commands {
             .keyboardShortcut("s", modifiers: .command)
             .disabled(!availability.canSave)
         }
+        // SwiftUI puts native Close and Close All in this group alongside document saves.
+        CommandGroup(replacing: .saveItem) {}
         CommandGroup(after: .textEditing) {
-            Button("Align Table Source") { NSApp.sendAction(#selector(DiagramTextView.alignTableSource(_:)), to: nil, from: nil) }
-                .keyboardShortcut("t", modifiers: [.shift, .option, .command])
-                .disabled(!availability.canAlignTableSource)
-            Button("Find…") { EditorFind.perform(.showFindInterface) }.keyboardShortcut("f", modifiers: .command)
-            Button("Find Next") { EditorFind.perform(.nextMatch) }.keyboardShortcut("g", modifiers: .command)
-            Button("Find Previous") { EditorFind.perform(.previousMatch) }.keyboardShortcut("g", modifiers: [.shift, .command])
-            Button("Find and Replace…") { EditorFind.perform(.showReplaceInterface) }
-                .keyboardShortcut(MenuShortcutSpec.findAndReplace.shortcut)
-            Divider()
-            Button(L10n.string("Quick Open")) {
-                guard standalone == nil else { return }
-                workspace.presentQuickOpen()
+            Button("Copy Markdown Source") { format.copyMarkdownSource() }
+                .disabled(!availability.canCopyMarkdownSource)
+            Menu("Find") {
+                Button("Find…") { EditorFind.perform(.showFindInterface) }
+                    .keyboardShortcut("f", modifiers: .command)
+                Button("Find and Replace…") { EditorFind.perform(.showReplaceInterface) }
+                    .keyboardShortcut(MenuShortcutSpec.findAndReplace.shortcut)
+                Button("Find Next") { EditorFind.perform(.nextMatch) }
+                    .keyboardShortcut("g", modifiers: .command)
+                Button("Find Previous") { EditorFind.perform(.previousMatch) }
+                    .keyboardShortcut("g", modifiers: [.shift, .command])
+                Divider()
+                Button(L10n.string("Quick Open")) {
+                    guard standalone == nil else { return }
+                    workspace.presentQuickOpen()
+                }
+                .keyboardShortcut("p", modifiers: .command)
+                .disabled(!availability.canQuickOpen)
+                Button(L10n.string("Search Notes")) {
+                    guard standalone == nil else { return }
+                    workspace.showSearchPanel()
+                }
+                .keyboardShortcut("f", modifiers: [.shift, .command])
+                .disabled(!availability.canSearchNotes)
             }
-            .keyboardShortcut("p", modifiers: .command)
-            .disabled(!availability.canQuickOpen)
-            Button(L10n.string("Search Notes")) {
-                guard standalone == nil else { return }
-                workspace.showSearchPanel()
-            }
-            .keyboardShortcut("f", modifiers: [.shift, .command])
-            .disabled(!availability.canSearchNotes)
+        }
+        CommandGroup(replacing: .textFormatting) {
+            MarkdownMenuCommands(target: format)
         }
         CommandGroup(after: .toolbar) {
             Button(availability.isReading ? "Switch to Editing" : "Switch to Reading") {
@@ -475,13 +521,6 @@ private struct HortusCommands: Commands {
             ))
             .keyboardShortcut("/", modifiers: .command)
             .disabled(!availability.canToggleSourceMode)
-            Toggle(L10n.string("Format Toolbar"), isOn: Binding(
-                get: { application.showFormatToolbar },
-                set: { application.applyShowFormatToolbar($0) }
-            ))
-            .keyboardShortcut("b", modifiers: [.option, .command])
-        }
-        CommandMenu("View") {
             Button(L10n.string("Focus Diagram")) {
                 if let standalone {
                     standalone.toggleFocusMode()
@@ -490,26 +529,71 @@ private struct HortusCommands: Commands {
                 }
             }
             .keyboardShortcut("d", modifiers: [.shift, .command])
+            .disabled(!availability.canFocusDiagram)
             Divider()
+            Toggle("Left Sidebar", isOn: shown(.left))
+                .keyboardShortcut("s", modifiers: [.control, .command])
+                .disabled(!availability.canToggleLeftSidebar)
+            Toggle("Right Sidebar", isOn: rightSidebarShown())
+                .keyboardShortcut("i", modifiers: [.option, .command])
+                .disabled(!availability.canToggleRightSidebar)
+            Toggle(L10n.string("Format Toolbar"), isOn: Binding(
+                get: { application.showFormatToolbar },
+                set: { application.applyShowFormatToolbar($0) }
+            ))
+            .keyboardShortcut("b", modifiers: [.option, .command])
+            Toggle("Show Toolbar Labels", isOn: Binding(
+                get: { application.showToolbarLabels },
+                set: { application.applyShowToolbarLabels($0) }
+            ))
+            Divider()
+            Menu("Show Panel") {
+                ForEach(Workspace.menuPanels) { panel in
+                    Button(panel.title) { workspace.showMenuPanel(panel) }
+                        .disabled(!availability.canShowPanels)
+                }
+            }
+            Divider()
+            Button("Reset Layout") {
+                guard standalone == nil else { return }
+                workspace.resetLayout()
+            }
+            .disabled(!availability.canResetLayout)
+        }
+        CommandMenu("Tools") {
             Button(L10n.string("Show Agent")) {
                 guard standalone == nil else { return }
                 workspace.showAgentPanel()
             }
             .keyboardShortcut("a", modifiers: [.shift, .command])
             .disabled(!availability.canShowAgent)
+            Button("New Agent Session") { workspace.newAgentSessionFromMenu() }
+                .disabled(!availability.canNewAgentSession)
+            Button("Attach Current Note to Agent") { workspace.attachCurrentNoteToAgentFromMenu() }
+                .disabled(!availability.canAttachCurrentNoteToAgent)
+            Button(L10n.string("Attach Selection to Agent")) {
+                workspace.attachSelectionToAgentFromMenu(window: NSApp.keyWindow)
+            }
+            .disabled(!availability.canAttachSelectionToAgent)
+            Divider()
             Button(L10n.string("Show Terminal")) {
                 guard standalone == nil else { return }
                 workspace.showTerminal()
             }
             .keyboardShortcut("`", modifiers: .control)
             .disabled(!availability.canShowTerminal)
+            Button(L10n.string("New Shell")) {
+                guard standalone == nil else { return }
+                workspace.addShell(to: layout.defaultTerminalGroupID)
+            }
+            .keyboardShortcut("t", modifiers: .command)
+            .disabled(!availability.canNewShell)
             Button(L10n.string("Clear Terminal")) {
                 guard standalone == nil else { return }
                 workspace.clearTerminal()
             }
             .keyboardShortcut("k", modifiers: .command)
             .disabled(!availability.canClearTerminal)
-            Divider()
             Button(L10n.string("Send Note Path to Terminal")) {
                 guard standalone == nil else { return }
                 workspace.sendActiveNotePathToTerminal()
@@ -523,29 +607,17 @@ private struct HortusCommands: Commands {
             .keyboardShortcut("l", modifiers: [.control, .command, .shift])
             .disabled(!availability.canSendSelectionToTerminal)
             Divider()
-            Button(L10n.string("New Shell")) {
-                guard standalone == nil else { return }
-                workspace.addShell(to: layout.defaultTerminalGroupID)
-            }
-            .keyboardShortcut("t", modifiers: .command)
-            .disabled(!availability.canNewShell)
-            Divider()
             Button(L10n.string("Link Command Line Tool")) { workspace.installCLISymlinkFromMenu() }
             Button(L10n.string("Copy MCP Configuration")) { workspace.copyMCPConfigurationFromMenu() }
         }
-        CommandMenu("Panels") {
-            Toggle("Left Sidebar", isOn: shown(.left))
-                .keyboardShortcut("s", modifiers: [.control, .command])
-                .disabled(!availability.canToggleLeftSidebar)
-            Toggle("Right Sidebar", isOn: rightSidebarShown())
-                .keyboardShortcut("i", modifiers: [.option, .command])
-                .disabled(!availability.canToggleRightSidebar)
+        CommandGroup(replacing: .help) {
+            Button("Hortus on GitHub") { delegate.helpMenuActions.open(.repository) }
+            Button("Report an Issue…") { delegate.helpMenuActions.open(.issues) }
             Divider()
-            Button("Reset Layout") {
-                guard standalone == nil else { return }
-                workspace.resetLayout()
-            }
-            .disabled(!availability.canResetLayout)
+            Button("View License") { delegate.helpMenuActions.open(.license) }
+                .disabled(delegate.helpMenuActions.url(for: .license) == nil)
+            Button("Third-Party Licenses") { delegate.helpMenuActions.open(.thirdPartyLicenses) }
+                .disabled(delegate.helpMenuActions.url(for: .thirdPartyLicenses) == nil)
         }
     }
 
@@ -576,6 +648,12 @@ private struct HortusCommands: Commands {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var application: ApplicationWorkspace?
+    var helpMenuActions = HelpMenuActions()
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        application.map { DockMenuBuilder.buildMenu(for: $0) }
+    }
+
     var presentInitialWindow: (() -> Void)?
     /// 显式自检只针对启动窗口；退出提示使用 ApplicationWorkspace.terminationHost。
     var inspectionWorkspace: Workspace? { application?.initial.workspace }
@@ -603,6 +681,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var inspectionDeadline: DispatchWorkItem?
     private var inspectionStarted = false
     private var launchTime = ContinuousClock.now
+    private var formatShortcutMonitor: Any?
     private var focusObserver: NSObjectProtocol?
     private var toolbarFocusObserver: NSObjectProtocol?
     private var settingsFocusGuard: ToolbarFocusGuard?
@@ -723,6 +802,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if args.contains("--inspect-show-diagram-focus") { DiagramView.alwaysShowFocusButtonForInspection = true }
         DiagramInspection.startScrollStabilityRecorder(arguments: args)
         EditorCommandInspection.start(arguments: args)
+        #if DEBUG
+        MenuBarInspection.schedule(arguments: args)
+        #endif
+        formatShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            nonisolated(unsafe) let keyEvent = event
+            let handled = MainActor.assumeIsolated {
+                guard let application = self?.application else { return false }
+                return FormatMenuShortcuts.route(
+                    keyEvent, in: NSApp.mainMenu, target: MarkdownMenuTarget(application: application),
+                    firstResponder: NSApp.keyWindow?.firstResponder
+                )
+            }
+            return handled ? nil : event
+        }
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
                      NSWindow.willCloseNotification,
                      NSWindow.didUpdateNotification, NSText.didChangeNotification,

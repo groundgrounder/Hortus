@@ -90,6 +90,11 @@ enum SendToTerminalSelection {
         return nil
     }
 
+    static func isAgentSelection(_ selection: Selection?) -> Bool {
+        guard let selection else { return false }
+        return !selection.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     static func selection(in view: DiagramTextView, document: NoteDocument, path: String) -> Selection? {
         let range = view.selectedRange()
         guard range.location != NSNotFound, range.length > 0 else { return nil }
@@ -183,6 +188,7 @@ enum SendToTerminalMenuState {
         if application.activeStandalone != nil {
             setEnabled(false, item: pathItem())
             setEnabled(false, item: selectionItem())
+            setEnabled(false, item: agentSelectionItem())
             return
         }
         guard let workspace = application.active?.workspace else { return }
@@ -193,9 +199,10 @@ enum SendToTerminalMenuState {
         let noteOpen = workspace.current != nil
         let window = workspace.application?.records.first(where: { $0.workspace === workspace })?.window
             ?? NSApp.keyWindow
-        let hasSelection = SendToTerminalSelection.current(in: workspace, window: window) != nil
+        let selection = SendToTerminalSelection.current(in: workspace, window: window)
         setEnabled(noteOpen, item: pathItem())
-        setEnabled(noteOpen && hasSelection, item: selectionItem())
+        setEnabled(noteOpen && selection != nil, item: selectionItem())
+        setEnabled(noteOpen && SendToTerminalSelection.isAgentSelection(selection), item: agentSelectionItem())
     }
 
     static func pathItem() -> NSMenuItem? {
@@ -206,13 +213,22 @@ enum SendToTerminalMenuState {
         item(key: "l", modifiers: [.control, .command, .shift])
     }
 
+    static func agentSelectionItem() -> NSMenuItem? {
+        let title = L10n.string("Attach Selection to Agent")
+        return findItem { $0.title == title }
+    }
+
     private static func item(key: String, modifiers: NSEvent.ModifierFlags) -> NSMenuItem? {
+        findItem {
+            $0.keyEquivalent.lowercased() == key
+                && $0.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask) == modifiers
+        }
+    }
+
+    private static func findItem(where matches: (NSMenuItem) -> Bool) -> NSMenuItem? {
         func visit(_ menu: NSMenu) -> NSMenuItem? {
             for item in menu.items {
-                let itemModifiers = item.keyEquivalentModifierMask.intersection(.deviceIndependentFlagsMask)
-                if item.keyEquivalent.lowercased() == key, itemModifiers == modifiers {
-                    return item
-                }
+                if matches(item) { return item }
                 if let submenu = item.submenu, let found = visit(submenu) { return found }
             }
             return nil

@@ -312,6 +312,20 @@ final class Workspace {
         agentPanel.requestInputFocus()
     }
 
+    func newAgentSessionFromMenu() {
+        guard root != nil else { return }
+        showAgentPanel()
+        agentPanel.newSession()
+    }
+
+    func attachCurrentNoteToAgentFromMenu() {
+        if agentPanel.attachCurrentNote() { showAgentPanel() }
+    }
+
+    func attachSelectionToAgentFromMenu(window: NSWindow?) {
+        if agentPanel.attachCurrentSelection(window: window) { showAgentPanel() }
+    }
+
     #if DEBUG
     /// 仅供历史只读巡检文件编译兼容；始终直达原生 Agent 面板，永不创建终端 Agent 标签。
     @discardableResult
@@ -356,6 +370,16 @@ final class Workspace {
 
     func addStaticTool(_ tool: StaticTool, to groupID: UUID?) {
         layout?.add(.tool(tool), to: groupID)
+    }
+
+    static let menuPanels: [StaticTool] = [.files, .search, .tags, .outline, .backlinks, .changes]
+
+    func showMenuPanel(_ panel: StaticTool) {
+        let region: Region = switch panel {
+        case .files, .search, .tags: .left
+        case .outline, .backlinks, .changes, .agent: .right
+        }
+        showStaticTool(panel, in: region)
     }
 
     func showStaticTool(_ tool: StaticTool, in region: Region = .left) {
