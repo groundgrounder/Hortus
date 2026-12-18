@@ -287,6 +287,8 @@ enum MenuBarInspection {
                 }
                 // Allow SwiftUI's menu graph to publish the window-specific commands.
                 try await Task.sleep(for: .milliseconds(250))
+                updateForDisplay(menu)
+                FileMenuCloseItems.removeSwiftUICloseItems()
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
                 try encoder.encode(menu.items.map(Item.init)).write(to: url)
@@ -296,6 +298,12 @@ enum MenuBarInspection {
                 exit(EXIT_FAILURE)
             }
         }
+    }
+
+    private static func updateForDisplay(_ menu: NSMenu) {
+        // Accessory applications never enter menu tracking during an inspection.
+        menu.delegate?.menuNeedsUpdate?(menu)
+        for submenu in menu.items.compactMap(\.submenu) { updateForDisplay(submenu) }
     }
 }
 #endif
