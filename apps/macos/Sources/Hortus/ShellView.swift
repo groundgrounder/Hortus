@@ -545,51 +545,35 @@ struct ResizeHandle: View {
     let axis: Axis
     let sign: CGFloat
     @State private var start: CGFloat?
-    @State private var hovering = false
-    @State private var approachingCollapse = false
     @State private var collapsedInGesture = false
 
     var body: some View {
-        ZStack {
-            Rectangle().fill(.clear)
-            if approachingCollapse || hovering || start != nil {
-                Rectangle()
-                    .fill(approachingCollapse ? Color.orange.opacity(0.82) : Color.accentColor.opacity(0.65))
-                    .frame(width: 2)
-                    .allowsHitTesting(false)
-            }
-        }
-        .frame(width: axis == .horizontal ? 8 : nil, height: axis == .vertical ? 8 : nil)
-        .contentShape(Rectangle())
-        .pointerStyle(axis == .horizontal ? .columnResize : .rowResize)
-        .onHover { hovering = $0 }
-        .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .onChanged { value in
-                    guard !collapsedInGesture else { return }
-                    let base = start ?? layout.size[region] ?? (region == .left ? 260 : 250)
-                    start = base
-                    let delta = axis == .horizontal ? value.translation.width : value.translation.height
-                    let step = SidebarResizePolicy.apply(
-                        to: layout,
-                        region: region,
-                        startWidth: base,
-                        signedDelta: sign * delta
-                    )
-                    switch step {
-                    case let .resize(_, approaching):
-                        approachingCollapse = approaching
-                    case .collapse:
-                        collapsedInGesture = true
-                        approachingCollapse = false
+        Color.clear
+            .frame(width: axis == .horizontal ? 8 : nil, height: axis == .vertical ? 8 : nil)
+            .contentShape(Rectangle())
+            .pointerStyle(axis == .horizontal ? .columnResize : .rowResize)
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        guard !collapsedInGesture else { return }
+                        let base = start ?? layout.size[region] ?? (region == .left ? 260 : 250)
+                        start = base
+                        let delta = axis == .horizontal ? value.translation.width : value.translation.height
+                        let step = SidebarResizePolicy.apply(
+                            to: layout,
+                            region: region,
+                            startWidth: base,
+                            signedDelta: sign * delta
+                        )
+                        if case .collapse = step {
+                            collapsedInGesture = true
+                        }
                     }
-                }
-                .onEnded { _ in
-                    start = nil
-                    approachingCollapse = false
-                    collapsedInGesture = false
-                }
-        )
-        .accessibilityHidden(true)
+                    .onEnded { _ in
+                        start = nil
+                        collapsedInGesture = false
+                    }
+            )
+            .accessibilityHidden(true)
     }
 }

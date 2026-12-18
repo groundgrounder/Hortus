@@ -344,49 +344,33 @@ struct StandaloneWindowView: View {
 private struct StandaloneOutlineResizeHandle: View {
     let controller: StandaloneDocumentController
     @State private var start: CGFloat?
-    @State private var hovering = false
-    @State private var approachingCollapse = false
     @State private var collapsedInGesture = false
 
     var body: some View {
-        ZStack {
-            Rectangle().fill(.clear)
-            if approachingCollapse || hovering || start != nil {
-                Rectangle()
-                    .fill(approachingCollapse ? Color.orange.opacity(0.82) : Color.accentColor.opacity(0.65))
-                    .frame(width: 2)
-                    .allowsHitTesting(false)
-            }
-        }
-        .frame(width: 8)
-        .contentShape(Rectangle())
-        .pointerStyle(.columnResize)
-        .onHover { hovering = $0 }
-        .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .onChanged { value in
-                    guard !collapsedInGesture else { return }
-                    let base = start ?? controller.outlineWidth
-                    start = base
-                    let step = SidebarResizePolicy.apply(
-                        to: controller,
-                        startWidth: base,
-                        signedDelta: -value.translation.width
-                    )
-                    switch step {
-                    case let .resize(_, approaching):
-                        approachingCollapse = approaching
-                    case .collapse:
-                        collapsedInGesture = true
-                        approachingCollapse = false
+        Color.clear
+            .frame(width: 8)
+            .contentShape(Rectangle())
+            .pointerStyle(.columnResize)
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        guard !collapsedInGesture else { return }
+                        let base = start ?? controller.outlineWidth
+                        start = base
+                        let step = SidebarResizePolicy.apply(
+                            to: controller,
+                            startWidth: base,
+                            signedDelta: -value.translation.width
+                        )
+                        if case .collapse = step {
+                            collapsedInGesture = true
+                        }
                     }
-                }
-                .onEnded { _ in
-                    start = nil
-                    approachingCollapse = false
-                    collapsedInGesture = false
-                }
-        )
-        .accessibilityHidden(true)
+                    .onEnded { _ in
+                        start = nil
+                        collapsedInGesture = false
+                    }
+            )
+            .accessibilityHidden(true)
     }
 }
