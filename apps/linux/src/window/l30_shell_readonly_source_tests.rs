@@ -1373,7 +1373,7 @@ fn l30_a4_pure_icon_sidebars_inline_add_badges_header_and_expand_tabs() {
                     Some(PanelRegion::Right)
                 );
 
-                // 4. 同侧多终端轻序号角标全生命周期（1 个无角标 -> 2 个显 1/2 -> 分散左右均无角标 -> 合回显 1/2 -> 关 1 个退回纯图标）
+                // 4. 检查增减终端和移动终端时的序号角标。
                 gio::prelude::ActionGroupExt::activate_action(
                     &win.inner.window,
                     "dock-new-shell",
