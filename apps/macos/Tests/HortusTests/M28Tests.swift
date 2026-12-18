@@ -43,11 +43,11 @@ struct M28Tests {
 
     // MARK: - A2: 主组顶栏压平 + 左右纯图标切换胶囊几何防重叠
 
-    @Test func primarySidebarGroupsFlattenTabStripWhileSecondaryRetainsIt() {
+    @Test func sidebarGroupsNeverRenderInSidebarHeaderTabStrip() {
         #expect(!GroupView.showsHeaderTabStrip(region: .left, isPrimaryGroup: true))
         #expect(!GroupView.showsHeaderTabStrip(region: .right, isPrimaryGroup: true))
-        #expect(GroupView.showsHeaderTabStrip(region: .left, isPrimaryGroup: false))
-        #expect(GroupView.showsHeaderTabStrip(region: .right, isPrimaryGroup: false))
+        #expect(!GroupView.showsHeaderTabStrip(region: .left, isPrimaryGroup: false))
+        #expect(!GroupView.showsHeaderTabStrip(region: .right, isPrimaryGroup: false))
     }
 
     @Test func toolbarGeometryHandlesLeftRightToolSwitchersAndLabelModeWithoutOverlap() throws {
@@ -653,31 +653,29 @@ struct M28Tests {
         // 普通非右键状态下 hitTest 透传给 SwiftUI 按钮
         #expect(bridgeView.hitTest(NSPoint(x: 13, y: 13)) == nil)
 
-        // 1. 原生 NSMenu 结构：移动到（3 区域）、拆成新的一组（3 区域）、分隔线、关闭「标签」
+        // 1. 原生 NSMenu 结构：移动到（左右 2 区域）、分隔线、关闭「标签」（无「拆成新的一组」）
         let menu = bridgeView.buildContextMenu()
-        #expect(menu.items.count == 4)
+        #expect(menu.items.count == 3)
         #expect(menu.items[0].title == L10n.string("Move to"))
         #expect(menu.items[0].submenu?.items.count == Region.allCases.count)
-        #expect(menu.items[1].title == L10n.string("Split into a new group"))
-        #expect(menu.items[1].submenu?.items.count == Region.allCases.count)
-        #expect(menu.items[2].isSeparatorItem)
-        #expect(menu.items[3].title == L10n.string("Close %@", StaticTool.tags.title))
+        #expect(menu.items[1].isSeparatorItem)
+        #expect(menu.items[2].title == L10n.string("Close %@", StaticTool.tags.title))
 
         // 2. 执行「移动到 → 右侧栏」
         let moveSubmenu = try #require(menu.items[0].submenu)
         let rightIndex = try #require(Region.allCases.firstIndex(of: .right))
         moveSubmenu.performActionForItem(at: rightIndex)
         #expect(layout.region(containing: targetTool) == .right)
+        #expect(layout.availableGroups(in: .right).count == 1)
 
-        // 3. 执行「拆成新的一组 → 左侧栏」
-        let splitSubmenu = try #require(menu.items[1].submenu)
+        // 3. 执行「移动到 → 左侧栏」，仍保持每侧单组
         let leftIndex = try #require(Region.allCases.firstIndex(of: .left))
-        splitSubmenu.performActionForItem(at: leftIndex)
+        moveSubmenu.performActionForItem(at: leftIndex)
         #expect(layout.region(containing: targetTool) == .left)
-        #expect(layout.availableGroups(in: .left).count == 2)
+        #expect(layout.availableGroups(in: .left).count == 1)
 
         // 4. 执行「关闭 标签」
-        menu.performActionForItem(at: 3)
+        menu.performActionForItem(at: 2)
         #expect(layout.locateTool(targetTool) == nil)
 
         // 5. 逐一关闭左侧栏剩余工具直至最后一个 -> 安全收起空侧栏，不崩溃，且 toggleRegion 可干净重建
@@ -689,7 +687,7 @@ struct M28Tests {
                 workspace: workspace,
                 application: application
             )
-            itemView.buildContextMenu().performActionForItem(at: 3)
+            itemView.buildContextMenu().performActionForItem(at: 2)
         }
         #expect(!layout.isShown(.left))
         #expect(layout.availableGroups(in: .left).isEmpty)

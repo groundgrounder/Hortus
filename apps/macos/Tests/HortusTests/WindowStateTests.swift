@@ -226,7 +226,8 @@ struct WindowStateTests {
         #expect(c.terminalIDs.isEmpty)
         let json = String(decoding: try JSONEncoder().encode(a.persistedState), as: UTF8.self)
         #expect(!json.contains("visible"))
-        #expect(group.tabs == [.tool(.search), .tool(.tags)])
+        #expect(a.availableGroups(in: .right).count == 1)
+        #expect(group.tabs == [.tool(.outline), .tool(.changes), .tool(.agent), .tool(.search), .tool(.tags)])
     }
 
     @Test func windowSessionRoundTripRetainsPerWindowToolLayout() throws {

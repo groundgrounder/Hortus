@@ -25,15 +25,16 @@ struct LayoutTests {
         #expect(Set(layout.staticTools).count == 7)
     }
 
-    @Test func splitPreservesSelectionAndRemovesEmptySource() {
+    @Test func splitConvergesToSingleGroupAndMovePreservesSelection() {
         let layout = Layout()
         let first = layout.availableGroups(in: .left)[0]
         layout.split(.tool(.files), to: .left, after: first.id)
-        #expect(layout.availableGroups(in: .left).count == 2)
-        #expect(layout.availableGroups(in: .left)[0].selected == .tool(.search))
-        #expect(layout.availableGroups(in: .left)[1].tabs == [.tool(.files)])
+        #expect(layout.availableGroups(in: .left).count == 1)
+        #expect(layout.availableGroups(in: .left)[0].selected == .tool(.files))
         layout.moveToRegion(.tool(.files), .right)
         #expect(layout.availableGroups(in: .left).count == 1)
+        #expect(layout.availableGroups(in: .left)[0].selected == .tool(.search))
+        #expect(layout.availableGroups(in: .right).count == 1)
         #expect(layout.availableGroups(in: .right)[0].selected == .tool(.files))
     }
 
@@ -110,13 +111,13 @@ struct LayoutTests {
         #expect(!layout.canMerge(.tool(.files), into: first))
         #expect(layout.canMerge(terminal, into: first))
         layout.split(.tool(.files), to: .right)
-        let single = layout.availableGroups(in: .right).last!
+        #expect(layout.availableGroups(in: .right).count == 1)
+        let single = layout.availableGroups(in: .right)[0]
         #expect(!layout.canSplit(.tool(.files), after: single))
-        #expect(layout.canSplit(terminal, after: single))
+        #expect(!layout.canSplit(terminal, after: single))
         let before = layout.state
         layout.move(.tool(.files), into: UUID())
         layout.split(terminal, to: .left, after: UUID())
-        layout.split(.tool(.files), to: .right, after: single.id)
         layout.select(.tool(.files), in: UUID())
         #expect(layout.state == before)
         let missing = PanelGroup(tabs: [.tool(.search)], selected: .tool(.search))
@@ -168,8 +169,7 @@ struct LayoutTests {
         let migratedTerminal = restored.terminalIDs[0]
         #expect(restored.region(containing: .terminal(migratedTerminal)) == .right)
         #expect(restored.availableGroups(in: .right).map(\.tabs) == [
-            [.tool(.backlinks), .terminal(migratedTerminal)],
-            [.tool(.outline), .tool(.changes)],
+            [.tool(.backlinks), .tool(.outline), .tool(.changes), .terminal(migratedTerminal)],
         ])
         #expect(restored.visible[.left] == false && restored.visible[.right] == true)
         #expect(restored.size[.left] == 300)
