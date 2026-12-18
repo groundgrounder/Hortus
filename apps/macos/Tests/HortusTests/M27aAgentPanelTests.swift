@@ -39,10 +39,18 @@ struct M27aAgentPanelTests {
         let vault: URL
         let dataDir: URL
         let core: WorkspaceCore
+        let defaultsSuiteName: String
+        let userDefaults: UserDefaults
         private let previousDataDir: String?
 
         init() throws {
             _ = NSApplication.shared
+            defaultsSuiteName = "app.hortus.tests.m27a.\(UUID().uuidString)"
+            guard let defaults = UserDefaults(suiteName: defaultsSuiteName) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            defaults.removePersistentDomain(forName: defaultsSuiteName)
+            userDefaults = defaults
             directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("hortus-m27a-\(UUID().uuidString)", isDirectory: true)
             vault = directory.appendingPathComponent("vault", isDirectory: true)
@@ -74,7 +82,7 @@ struct M27aAgentPanelTests {
             profiles: [StructuredAgentProfileInfo] = [],
             defaultProfile: String? = nil
         ) async throws -> (ApplicationWorkspace, Workspace) {
-            let application = ApplicationWorkspace()
+            let application = ApplicationWorkspace(userDefaults: userDefaults)
             application.core = core
             await application.bootstrapCoreIfNeeded(core: core)
             if !profiles.isEmpty {
@@ -101,6 +109,7 @@ struct M27aAgentPanelTests {
             } else {
                 unsetenv("HORTUS_DATA_DIR")
             }
+            userDefaults.removePersistentDomain(forName: defaultsSuiteName)
             try? FileManager.default.removeItem(at: directory)
         }
     }
@@ -1206,8 +1215,8 @@ struct M27aAgentPanelTests {
         // 3) 零循环引用验证：独立 AgentPanelModel 在 stopAndReset 后释放。
         weak var weakModel: AgentPanelModel?
         do {
-            let localWorkspace = Workspace()
-            let localApp = ApplicationWorkspace()
+            let localWorkspace = Workspace(userDefaults: fixture.userDefaults)
+            let localApp = ApplicationWorkspace(userDefaults: fixture.userDefaults)
             localApp.core = fixture.core
             await localApp.bootstrapCoreIfNeeded(core: fixture.core)
             localApp.applyAgentProfiles([acpProfile], defaultProfile: acpProfile.id)

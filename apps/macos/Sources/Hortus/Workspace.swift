@@ -135,7 +135,7 @@ final class Workspace {
     var error: String?
     let terminals = TerminalController()
     let changes = ChangesModel()
-    let agentPanel = AgentPanelModel()
+    let agentPanel: AgentPanelModel
     var fontSize = 15.0 {
         didSet { if fontSize != oldValue { terminals.update(fontSize: fontSize, terminalFont: terminalFont) } }
     }
@@ -184,7 +184,8 @@ final class Workspace {
     @ObservationIgnored private var searchMarked = false
     @ObservationIgnored private var pendingSearchReveals: [String: (start: Int, length: Int)] = [:]
 
-    init() {
+    init(userDefaults: UserDefaults = .standard) {
+        agentPanel = AgentPanelModel(userDefaults: userDefaults)
         terminals.workspace = self
         changes.workspace = self
         agentPanel.workspace = self
@@ -219,6 +220,7 @@ final class Workspace {
         codeFont = application.codeFont
         terminalFont = application.terminalFont
         defaultView = application.defaultView
+        agentPanel.setUserDefaults(application.userDefaults)
         agentPanel.syncProfiles(application.agentProfiles, defaultProfile: application.agentDefaultProfile)
     }
 

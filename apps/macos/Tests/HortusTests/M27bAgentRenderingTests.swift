@@ -32,10 +32,18 @@ struct M27bAgentRenderingTests {
         let configDir: URL
         let cacheDir: URL
         let core: WorkspaceCore
+        let defaultsSuiteName: String
+        let userDefaults: UserDefaults
         private let previousDataDir: String?
 
         init() throws {
             _ = NSApplication.shared
+            defaultsSuiteName = "app.hortus.tests.m27b.\(UUID().uuidString)"
+            guard let defaults = UserDefaults(suiteName: defaultsSuiteName) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            defaults.removePersistentDomain(forName: defaultsSuiteName)
+            userDefaults = defaults
             directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("hortus-m27b-\(UUID().uuidString)", isDirectory: true)
             vault = directory.appendingPathComponent("vault", isDirectory: true)
@@ -83,7 +91,7 @@ struct M27bAgentRenderingTests {
         func makeWorkspace(
             profiles: [StructuredAgentProfileInfo] = []
         ) async throws -> (ApplicationWorkspace, Workspace, VaultContext) {
-            let application = ApplicationWorkspace()
+            let application = ApplicationWorkspace(userDefaults: userDefaults)
             application.core = core
             await application.bootstrapCoreIfNeeded(core: core)
             if !profiles.isEmpty {
@@ -128,6 +136,7 @@ struct M27bAgentRenderingTests {
             } else {
                 unsetenv("HORTUS_DATA_DIR")
             }
+            userDefaults.removePersistentDomain(forName: defaultsSuiteName)
             try? FileManager.default.removeItem(at: directory)
         }
     }
@@ -1124,7 +1133,7 @@ struct M27bAgentRenderingTests {
 
         weak var weakPanel: AgentPanelModel?
         do {
-            let isolated = AgentPanelModel()
+            let isolated = AgentPanelModel(userDefaults: fixture.userDefaults)
             weakPanel = isolated
             isolated.addActiveNoteChip("a.md")
             await isolated.stopAndReset()

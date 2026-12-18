@@ -558,6 +558,12 @@ private struct PersistedAgentTranscript: Codable, Equatable {
     let items: [Entry]
 }
 
+struct PersistedAgentProfileControls: Codable, Equatable, Sendable {
+    var modelId: String?
+    var thoughtLevelId: String?
+    var displayName: String?
+}
+
 private struct AgentResumeTarget: Sendable {
     let localSessionID: String
     let externalSessionID: String
@@ -567,6 +573,7 @@ private struct AgentResumeTarget: Sendable {
 /// 窗口级原生 Agent 对话面板状态机。
 @Observable @MainActor
 final class AgentPanelModel {
+    nonisolated static let profileControlsDefaultsKey = "HortusAgentProfileControls"
     nonisolated private static let persistence = AgentSessionPersistence()
 
     private static let emptyControls = AgentSessionControlsInfo(
@@ -634,12 +641,215 @@ final class AgentPanelModel {
     @ObservationIgnored private var snapshotTask: Task<Void, Never>?
     @ObservationIgnored private var snapshotSerial: UInt64 = 0
     @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private var permissionSwitchTask: Task<Void, Never>?
     @ObservationIgnored private var throttledRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var lastChangesRefreshAt: ContinuousClock.Instant?
     @ObservationIgnored private var pendingInitialPrompt: String?
     @ObservationIgnored private var lastKnownModelByProfile: [String: String] = [:]
+    @ObservationIgnored private var userDefaults: UserDefaults
+    private var persistedControlsByProfile: [String: PersistedAgentProfileControls] = [:]
+    @ObservationIgnored private var userSelectedControlsInSession = false
+    @ObservationIgnored private var pendingDeferredControlRestore = false
+    @ObservationIgnored private var appliedDeferredControlRestore = false
+    @ObservationIgnored private var restoringControlsInFlight = false
     @ObservationIgnored private var loadedLocalTranscript = false
     @ObservationIgnored private var isResumingExistingSession = false
+
+    init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
+        self.persistedControlsByProfile = Self.loadPersistedControls(from: userDefaults)
+    }
+
+    func setUserDefaults(_ defaults: UserDefaults) {
+        userDefaults = defaults
+        persistedControlsByProfile = Self.loadPersistedControls(from: defaults)
+    }
+
+    func persistedControls(for profileID: String?) -> PersistedAgentProfileControls? {
+        guard let profileID = profileID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !profileID.isEmpty else { return nil }
+        return persistedControlsByProfile[profileID]
+    }
+
+    private static func loadPersistedControls(from defaults: UserDefaults) -> [String: PersistedAgentProfileControls] {
+        guard let data = defaults.data(forKey: profileControlsDefaultsKey),
+              let decoded = try? JSONDecoder().decode([String: PersistedAgentProfileControls].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func savePersistedControls() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(persistedControlsByProfile) {
+            userDefaults.set(data, forKey: Self.profileControlsDefaultsKey)
+        }
+    }
+
+    private static func resolvedModelDisplayName(
+        modelId: String,
+        in controls: AgentSessionControlsInfo
+    ) -> String {
+        if let option = controls.models.first(where: { $0.id == modelId }) {
+            let trimmed = option.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? modelId : trimmed
+        }
+        return modelId
+    }
+
+    private func recordUserConfirmedControls(
+        profileID: String?,
+        controls: AgentSessionControlsInfo,
+        fallbackModelId: String? = nil,
+        fallbackThoughtLevelId: String? = nil
+    ) {
+        guard let profileID = profileID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !profileID.isEmpty else { return }
+        var store = Self.loadPersistedControls(from: userDefaults)
+        var entry = store[profileID] ?? PersistedAgentProfileControls()
+
+        let confirmedModelID = controls.currentModelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedModelID = (confirmedModelID?.isEmpty == false ? confirmedModelID : nil)
+            ?? fallbackModelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let modelID = resolvedModelID, !modelID.isEmpty {
+            entry.modelId = modelID
+            entry.displayName = Self.resolvedModelDisplayName(modelId: modelID, in: controls)
+        }
+
+        let confirmedLevelID = controls.currentThoughtLevelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let levelID = confirmedLevelID, !levelID.isEmpty {
+            entry.thoughtLevelId = levelID
+        } else if let fallbackThoughtLevelId = fallbackThoughtLevelId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !fallbackThoughtLevelId.isEmpty {
+            entry.thoughtLevelId = fallbackThoughtLevelId
+        } else if controls.thoughtLevels.isEmpty && fallbackThoughtLevelId == nil && fallbackModelId != nil {
+            entry.thoughtLevelId = nil
+        }
+
+        store[profileID] = entry
+        persistedControlsByProfile = store
+        savePersistedControls()
+    }
+
+    nonisolated private static func restorePreferredControlsOnBackground(
+        handle: AgentSessionHandle,
+        preference: PersistedAgentProfileControls?
+    ) -> (controls: AgentSessionControlsInfo, evaluatedCatalog: Bool, hitTurnBusy: Bool) {
+        var controls = handle.controls()
+        guard !controls.models.isEmpty || !controls.thoughtLevels.isEmpty else {
+            return (controls, false, false)
+        }
+        guard let preference else {
+            return (controls, true, false)
+        }
+
+        var hitTurnBusy = false
+
+        if let savedModelID = preference.modelId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !savedModelID.isEmpty,
+           controls.models.contains(where: { $0.id == savedModelID }),
+           controls.currentModelId != savedModelID {
+            do {
+                try handle.setModel(modelId: savedModelID)
+                controls = handle.controls()
+            } catch {
+                if AgentProtocolBridge.errorKind(of: error) == "agent.turn_busy" {
+                    hitTurnBusy = true
+                }
+                controls = handle.controls()
+            }
+        }
+
+        if !hitTurnBusy,
+           let savedThoughtID = preference.thoughtLevelId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !savedThoughtID.isEmpty,
+           controls.thoughtLevels.contains(where: { $0.id == savedThoughtID }),
+           controls.currentThoughtLevelId != savedThoughtID {
+            do {
+                try handle.setThoughtLevel(levelId: savedThoughtID)
+                controls = handle.controls()
+            } catch {
+                if AgentProtocolBridge.errorKind(of: error) == "agent.turn_busy" {
+                    hitTurnBusy = true
+                }
+                controls = handle.controls()
+            }
+        }
+
+        return (controls, true, hitTurnBusy)
+    }
+
+    private func maybeRestoreDeferredControls(handle: AgentSessionHandle, generation: UInt64) {
+        guard !isResumingExistingSession,
+              !userSelectedControlsInSession,
+              !appliedDeferredControlRestore,
+              !restoringControlsInFlight else { return }
+        guard !sessionControls.models.isEmpty || !sessionControls.thoughtLevels.isEmpty else { return }
+
+        let profileID = currentSessionProfileID ?? selectedProfile?.id
+        guard let preference = persistedControls(for: profileID) else {
+            appliedDeferredControlRestore = true
+            pendingDeferredControlRestore = false
+            return
+        }
+
+        let needsModelSwitch = preference.modelId
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { savedID -> Bool? in
+                guard !savedID.isEmpty else { return nil }
+                return sessionControls.models.contains(where: { $0.id == savedID })
+                    && sessionControls.currentModelId != savedID
+            } ?? false
+        let needsThoughtSwitch = preference.thoughtLevelId
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { savedID -> Bool? in
+                guard !savedID.isEmpty else { return nil }
+                return sessionControls.thoughtLevels.contains(where: { $0.id == savedID })
+                    && sessionControls.currentThoughtLevelId != savedID
+            } ?? false
+
+        guard needsModelSwitch || needsThoughtSwitch else {
+            appliedDeferredControlRestore = true
+            pendingDeferredControlRestore = false
+            return
+        }
+
+        guard phase == .ready && !phase.isBusy && !switchingModel && !switchingThoughtLevel else {
+            pendingDeferredControlRestore = true
+            return
+        }
+
+        pendingDeferredControlRestore = false
+        restoringControlsInFlight = true
+        Task.detached { [weak self, handle] in
+            let restored = Self.restorePreferredControlsOnBackground(handle: handle, preference: preference)
+            await MainActor.run { [weak self] in
+                guard let self, self.sessionGeneration == generation else { return }
+                self.restoringControlsInFlight = false
+                if restored.hitTurnBusy {
+                    if !self.userSelectedControlsInSession {
+                        self.pendingDeferredControlRestore = true
+                    }
+                    return
+                }
+                self.appliedDeferredControlRestore = true
+                self.pendingDeferredControlRestore = false
+                if !self.userSelectedControlsInSession {
+                    self.applySessionControls(restored.controls)
+                }
+            }
+        }
+    }
+
+    private static func supportsHotPermissionSwitch(
+        from current: AgentPermissionMode?,
+        to target: AgentPermissionMode
+    ) -> Bool {
+        guard let current else { return false }
+        return (current == .interactive || current == .autoApprove)
+            && (target == .interactive || target == .autoApprove)
+    }
 
     @ObservationIgnored private var activeTextSegmentID: UUID?
     @ObservationIgnored private var activeTraceGroupID: UUID?
@@ -681,20 +891,27 @@ final class AgentPanelModel {
     var currentModelDisplayName: String {
         if let modelID = sessionControls.currentModelId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !modelID.isEmpty {
-            if let option = sessionControls.models.first(where: { $0.id == modelID }) {
-                let trimmed = option.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed.isEmpty ? modelID : trimmed
-            }
-            return modelID
+            return Self.resolvedModelDisplayName(modelId: modelID, in: sessionControls)
         }
         if let confirmed = (turnModel ?? sessionModel)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !confirmed.isEmpty {
             return confirmed
         }
-        if let profileID = selectedProfile?.id,
-           let remembered = lastKnownModelByProfile[profileID],
-           !remembered.isEmpty {
-            return remembered
+        if let profileID = selectedProfile?.id {
+            if let persisted = persistedControlsByProfile[profileID] {
+                if let displayName = persisted.displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !displayName.isEmpty {
+                    return displayName
+                }
+                if let modelID = persisted.modelId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !modelID.isEmpty {
+                    return modelID
+                }
+            }
+            if let remembered = lastKnownModelByProfile[profileID],
+               !remembered.isEmpty {
+                return remembered
+            }
         }
         return L10n.string("Default")
     }
@@ -755,18 +972,16 @@ final class AgentPanelModel {
     // MARK: - Live Controls (Model & Thought Level)
 
     func applySessionControls(_ controls: AgentSessionControlsInfo) {
+        let previousModelID = sessionControls.currentModelId?.trimmingCharacters(in: .whitespacesAndNewlines)
         controlsRevision &+= 1
         sessionControls = controls
-        if let modelID = controls.currentModelId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !modelID.isEmpty {
+        let nextModelID = controls.currentModelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if previousModelID != nextModelID {
+            turnModel = nil
+        }
+        if let modelID = nextModelID, !modelID.isEmpty {
             sessionModel = modelID
-            let displayName: String
-            if let option = controls.models.first(where: { $0.id == modelID }) {
-                let trimmed = option.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                displayName = trimmed.isEmpty ? modelID : trimmed
-            } else {
-                displayName = modelID
-            }
+            let displayName = Self.resolvedModelDisplayName(modelId: modelID, in: controls)
             if let profileID = currentSessionProfileID ?? selectedProfile?.id {
                 lastKnownModelByProfile[profileID] = displayName
             }
@@ -785,8 +1000,11 @@ final class AgentPanelModel {
         if sessionControls.currentModelId == trimmed { return }
 
         switchingModel = true
+        userSelectedControlsInSession = true
+        pendingDeferredControlRestore = false
         errorMessage = nil
         let gen = sessionGeneration
+        let profileID = currentSessionProfileID ?? selectedProfile?.id
         Task.detached { [weak self, handle] in
             do {
                 try handle.setModel(modelId: trimmed)
@@ -795,6 +1013,11 @@ final class AgentPanelModel {
                     guard let self, self.sessionGeneration == gen else { return }
                     self.switchingModel = false
                     self.applySessionControls(confirmed)
+                    self.recordUserConfirmedControls(
+                        profileID: profileID,
+                        controls: confirmed,
+                        fallbackModelId: trimmed
+                    )
                 }
             } catch {
                 let confirmed = handle.controls()
@@ -820,8 +1043,11 @@ final class AgentPanelModel {
         if sessionControls.currentThoughtLevelId == trimmed { return }
 
         switchingThoughtLevel = true
+        userSelectedControlsInSession = true
+        pendingDeferredControlRestore = false
         errorMessage = nil
         let gen = sessionGeneration
+        let profileID = currentSessionProfileID ?? selectedProfile?.id
         Task.detached { [weak self, handle] in
             do {
                 try handle.setThoughtLevel(levelId: trimmed)
@@ -830,6 +1056,11 @@ final class AgentPanelModel {
                     guard let self, self.sessionGeneration == gen else { return }
                     self.switchingThoughtLevel = false
                     self.applySessionControls(confirmed)
+                    self.recordUserConfirmedControls(
+                        profileID: profileID,
+                        controls: confirmed,
+                        fallbackThoughtLevelId: trimmed
+                    )
                 }
             } catch {
                 let confirmed = handle.controls()
@@ -924,20 +1155,64 @@ final class AgentPanelModel {
     func setPermissionMode(_ mode: AgentPermissionMode) {
         guard permissionMode != mode else { return }
         permissionMode = mode
-        let shouldRecycle = (activeBox.currentHandle() != nil && !phase.isBusy)
-            || isPreConnectingWithoutPendingPrompt
-            || phase == .failed
-            || phase == .exited
-        if shouldRecycle {
+
+        if let handle = activeBox.currentHandle(), !handle.isClosed() {
+            if Self.supportsHotPermissionSwitch(from: sessionPermissionMode, to: mode) {
+                sessionPermissionMode = mode
+                let gen = sessionGeneration
+                let previousTask = permissionSwitchTask
+                permissionSwitchTask = Task { [weak self, handle] in
+                    await previousTask?.value
+                    guard !Task.isCancelled else { return }
+                    let result: Result<Void, Error> = await Task.detached {
+                        Result { try handle.setPermissionMode(mode: mode) }
+                    }.value
+                    guard let self, self.sessionGeneration == gen else { return }
+                    if case let .failure(error) = result {
+                        let kind = AgentProtocolBridge.errorKind(of: error)
+                        if kind != "agent.transport_closed" && !handle.isClosed() {
+                            self.errorMessage = AgentProtocolBridge.localizeError(error)
+                        }
+                    }
+                }
+                return
+            }
+            if !phase.isBusy {
+                Task { [weak self] in
+                    guard let self else { return }
+                    let teardownGen = await self.stopActiveSessionKeepingTimeline(resetFailed: true)
+                    guard self.sessionGeneration == teardownGen else { return }
+                    self.preConnectIfNeeded()
+                }
+            }
+            return
+        }
+
+        if isPreConnectingWithoutPendingPrompt {
+            if Self.supportsHotPermissionSwitch(from: connectingPermissionMode, to: mode) {
+                connectingPermissionMode = mode
+                return
+            }
             Task { [weak self] in
                 guard let self else { return }
                 let teardownGen = await self.stopActiveSessionKeepingTimeline(resetFailed: true)
                 guard self.sessionGeneration == teardownGen else { return }
                 self.preConnectIfNeeded()
             }
-        } else {
-            preConnectIfNeeded()
+            return
         }
+
+        if phase == .failed || phase == .exited {
+            Task { [weak self] in
+                guard let self else { return }
+                let teardownGen = await self.stopActiveSessionKeepingTimeline(resetFailed: true)
+                guard self.sessionGeneration == teardownGen else { return }
+                self.preConnectIfNeeded()
+            }
+            return
+        }
+
+        preConnectIfNeeded()
     }
 
     func requestInputFocus() {
@@ -1327,6 +1602,8 @@ final class AgentPanelModel {
         startupTask = nil
         pollTask?.cancel()
         pollTask = nil
+        permissionSwitchTask?.cancel()
+        permissionSwitchTask = nil
         throttledRefreshTask?.cancel()
         throttledRefreshTask = nil
         pendingInitialPrompt = nil
@@ -1354,6 +1631,10 @@ final class AgentPanelModel {
         sessionControls = Self.emptyControls
         switchingModel = false
         switchingThoughtLevel = false
+        userSelectedControlsInSession = false
+        pendingDeferredControlRestore = false
+        appliedDeferredControlRestore = false
+        restoringControlsInFlight = false
         loadedLocalTranscript = false
         isResumingExistingSession = false
         errorMessage = nil
@@ -1373,6 +1654,8 @@ final class AgentPanelModel {
         startupTask = nil
         pollTask?.cancel()
         pollTask = nil
+        permissionSwitchTask?.cancel()
+        permissionSwitchTask = nil
         throttledRefreshTask?.cancel()
         throttledRefreshTask = nil
         pendingInitialPrompt = nil
@@ -1417,6 +1700,8 @@ final class AgentPanelModel {
         startupTask = nil
         pollTask?.cancel()
         pollTask = nil
+        permissionSwitchTask?.cancel()
+        permissionSwitchTask = nil
         pendingInitialPrompt = nil
         connectingProfileID = nil
         connectingPermissionMode = nil
@@ -1427,11 +1712,17 @@ final class AgentPanelModel {
         guard sessionGeneration == gen else { return gen }
         currentExternalSessionID = nil
         currentSessionAdapter = nil
+        sessionModel = nil
+        turnModel = nil
         activeTurnID = nil
         sessionPermissionMode = nil
         sessionControls = Self.emptyControls
         switchingModel = false
         switchingThoughtLevel = false
+        userSelectedControlsInSession = false
+        pendingDeferredControlRestore = false
+        appliedDeferredControlRestore = false
+        restoringControlsInFlight = false
         sealOpenTailItems()
         if resetFailed {
             errorMessage = nil
@@ -1487,10 +1778,16 @@ final class AgentPanelModel {
         startupTask?.cancel()
         pollTask?.cancel()
         pollTask = nil
+        permissionSwitchTask?.cancel()
+        permissionSwitchTask = nil
         pendingInitialPrompt = nil
 
         isResumingExistingSession = false
         loadedLocalTranscript = false
+        userSelectedControlsInSession = false
+        pendingDeferredControlRestore = false
+        appliedDeferredControlRestore = false
+        restoringControlsInFlight = false
 
         let previousSnapshot = activeBox.takeForTeardown(shutdown: false)
         Self.enqueueTeardown(previousSnapshot, transcript: encodedTranscriptSnapshotForCurrentSession())
@@ -1498,6 +1795,7 @@ final class AgentPanelModel {
         activeBox.beginAttempt(cancellation: cancellation, reusedExistingSession: false)
 
         let chosenPermission = permissionMode
+        let savedPreference = persistedControls(for: profile.id)
         phase = .connecting
         connectingProfileID = profile.id
         connectingPermissionMode = chosenPermission
@@ -1587,17 +1885,20 @@ final class AgentPanelModel {
                 return
             }
 
-            let connectResult: Result<(AgentRuntimeHandle, AgentSessionHandle, AgentSessionControlsInfo), Error> = await Task.detached {
+            let connectResult: Result<(AgentRuntimeHandle, AgentSessionHandle, AgentSessionControlsInfo, Bool, Bool), Error> = await Task.detached {
                 Result {
                     let runtime = try factory.makeRuntime()
                     let handle = try runtime.startSession(config: startConfig)
-                    let initialControls = handle.controls()
-                    return (runtime, handle, initialControls)
+                    let restored = Self.restorePreferredControlsOnBackground(
+                        handle: handle,
+                        preference: savedPreference
+                    )
+                    return (runtime, handle, restored.controls, restored.evaluatedCatalog, restored.hitTurnBusy)
                 }
             }.value
 
             guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
-                if case let .success((_, handle, _)) = connectResult {
+                if case let .success((_, handle, _, _, _)) = connectResult {
                     await Task.detached {
                         try? handle.closeSession()
                     }.value
@@ -1606,7 +1907,40 @@ final class AgentPanelModel {
             }
 
             switch connectResult {
-            case let .success((runtime, handle, initialControls)):
+            case let .success((runtime, handle, initialControls, evaluatedCatalog, hitTurnBusy)):
+                var effectivePermission = chosenPermission
+                if self.permissionMode != chosenPermission {
+                    let desiredPermission = self.permissionMode
+                    if Self.supportsHotPermissionSwitch(from: chosenPermission, to: desiredPermission) {
+                        let switched = await Task.detached {
+                            (try? handle.setPermissionMode(mode: desiredPermission)) != nil
+                        }.value
+                        guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
+                            await Task.detached {
+                                try? handle.closeSession()
+                            }.value
+                            return
+                        }
+                        if switched {
+                            effectivePermission = desiredPermission
+                        }
+                    } else {
+                        let queuedPrompt = self.pendingInitialPrompt
+                        self.pendingInitialPrompt = nil
+                        self.activeBox.markTerminalHandled()
+                        await Task.detached {
+                            try? handle.closeSession()
+                        }.value
+                        guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
+                        self.phase = .idle
+                        if let queuedPrompt {
+                            self.startSessionFlow(profile: profile, resumeTarget: nil, initialPrompt: queuedPrompt)
+                        } else {
+                            self.preConnectIfNeeded()
+                        }
+                        return
+                    }
+                }
                 guard self.activeBox.attachLive(runtime: runtime, handle: handle) else {
                     self.activeBox.markTerminalHandled()
                     await Task.detached {
@@ -1614,7 +1948,9 @@ final class AgentPanelModel {
                     }.value
                     return
                 }
-                self.sessionPermissionMode = chosenPermission
+                self.sessionPermissionMode = effectivePermission
+                self.appliedDeferredControlRestore = evaluatedCatalog && !hitTurnBusy
+                self.pendingDeferredControlRestore = hitTurnBusy
                 self.applySessionControls(initialControls)
                 self.startEventPollLoop(handle: handle, generation: gen)
             case let .failure(error):
@@ -1755,6 +2091,8 @@ final class AgentPanelModel {
         startupTask?.cancel()
         pollTask?.cancel()
         pollTask = nil
+        permissionSwitchTask?.cancel()
+        permissionSwitchTask = nil
         pendingInitialPrompt = initialPrompt
         connectingProfileID = nil
         connectingPermissionMode = nil
@@ -1762,6 +2100,11 @@ final class AgentPanelModel {
         let isResuming = resumeTarget != nil
         isResumingExistingSession = isResuming
         loadedLocalTranscript = false
+        userSelectedControlsInSession = false
+        pendingDeferredControlRestore = false
+        appliedDeferredControlRestore = isResuming
+        restoringControlsInFlight = false
+        let savedPreference = isResuming ? nil : persistedControls(for: profile.id)
 
         let previousSnapshot = activeBox.takeForTeardown(shutdown: false)
         Self.enqueueTeardown(previousSnapshot, transcript: savedPreviousTranscript)
@@ -1972,21 +2315,26 @@ final class AgentPanelModel {
 
             // 阶段 3：在后台启动或恢复协议会话。
             let resumeExternalID = resumeTarget?.externalSessionID
-            let connectResult: Result<(AgentRuntimeHandle, AgentSessionHandle), Error> = await Task.detached {
+            let connectResult: Result<(AgentRuntimeHandle, AgentSessionHandle, AgentSessionControlsInfo, Bool, Bool), Error> = await Task.detached {
                 Result {
                     let runtime = try factory.makeRuntime()
                     let handle: AgentSessionHandle
                     if let resumeExternalID {
                         handle = try runtime.resumeSession(config: startConfig, externalSessionId: resumeExternalID)
+                        return (runtime, handle, handle.controls(), true, false)
                     } else {
                         handle = try runtime.startSession(config: startConfig)
+                        let restored = Self.restorePreferredControlsOnBackground(
+                            handle: handle,
+                            preference: savedPreference
+                        )
+                        return (runtime, handle, restored.controls, restored.evaluatedCatalog, restored.hitTurnBusy)
                     }
-                    return (runtime, handle)
                 }
             }.value
 
             guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
-                if case let .success((_, handle)) = connectResult {
+                if case let .success((_, handle, _, _, _)) = connectResult {
                     await Task.detached {
                         try? handle.closeSession()
                     }.value
@@ -1995,7 +2343,25 @@ final class AgentPanelModel {
             }
 
             switch connectResult {
-            case let .success((runtime, handle)):
+            case let .success((runtime, handle, initialControls, evaluatedCatalog, hitTurnBusy)):
+                var effectivePermission = chosenPermission
+                if self.permissionMode != chosenPermission {
+                    let desiredPermission = self.permissionMode
+                    if Self.supportsHotPermissionSwitch(from: chosenPermission, to: desiredPermission) {
+                        let switched = await Task.detached {
+                            (try? handle.setPermissionMode(mode: desiredPermission)) != nil
+                        }.value
+                        guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
+                            await Task.detached {
+                                try? handle.closeSession()
+                            }.value
+                            return
+                        }
+                        if switched {
+                            effectivePermission = desiredPermission
+                        }
+                    }
+                }
                 guard self.activeBox.attachLive(runtime: runtime, handle: handle) else {
                     self.activeBox.markTerminalHandled()
                     Self.persistence.enqueue {
@@ -2004,7 +2370,10 @@ final class AgentPanelModel {
                     }
                     return
                 }
-                self.sessionPermissionMode = chosenPermission
+                self.sessionPermissionMode = effectivePermission
+                self.appliedDeferredControlRestore = isResuming || (evaluatedCatalog && !hitTurnBusy)
+                self.pendingDeferredControlRestore = !isResuming && hitTurnBusy
+                self.applySessionControls(initialControls)
                 self.startEventPollLoop(handle: handle, generation: gen)
             case let .failure(error):
                 self.activeBox.markTerminalHandled()
@@ -2097,16 +2466,23 @@ final class AgentPanelModel {
         switch event {
         case let .controlsUpdated(controls):
             applySessionControls(controls)
+            maybeRestoreDeferredControls(handle: handle, generation: generation)
 
         case let .ready(adapter, externalSessionId, sessionModel, turnModel, capabilities):
-            self.sessionModel = sessionModel
+            let existingControlModel = self.sessionControls.currentModelId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let existingControlModel, !existingControlModel.isEmpty {
+                self.sessionModel = existingControlModel
+            } else {
+                self.sessionModel = sessionModel
+            }
             self.turnModel = turnModel
             self.capabilities = capabilities
             self.currentExternalSessionID = externalSessionId
             self.currentSessionAdapter = adapter
             self.phase = .ready
 
-            if let confirmed = (turnModel ?? sessionModel)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if existingControlModel?.isEmpty != false,
+               let confirmed = (turnModel ?? sessionModel)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !confirmed.isEmpty,
                let profileID = currentSessionProfileID ?? selectedProfile?.id {
                 lastKnownModelByProfile[profileID] = confirmed
@@ -2137,6 +2513,7 @@ final class AgentPanelModel {
                     guard let self, self.sessionGeneration == generation else { return }
                     if self.controlsRevision == readyControlsRevision {
                         self.applySessionControls(initialControls)
+                        self.maybeRestoreDeferredControls(handle: handle, generation: generation)
                     }
                     if shouldCheckReplay && !self.loadedLocalTranscript && !replayedEntries.isEmpty {
                         let rebuilt = Self.timelineItems(fromReplayedEntries: replayedEntries)
@@ -2355,6 +2732,9 @@ final class AgentPanelModel {
             turnUsage = nil
             if phase != .exited && phase != .failed {
                 phase = .ready
+                if pendingDeferredControlRestore {
+                    maybeRestoreDeferredControls(handle: handle, generation: generation)
+                }
             }
             persistTranscriptIfPossible()
             notifyChangesRefresh(immediate: true)
@@ -2376,6 +2756,8 @@ final class AgentPanelModel {
         snapshotSerial &+= 1
         snapshotTask?.cancel()
         snapshotTask = nil
+        permissionSwitchTask?.cancel()
+        permissionSwitchTask = nil
         activeBox.cancelSnapshotOnly()
         sealOpenTailItems()
         collapseUnresolvedApprovalsAsCancelled()
@@ -2386,6 +2768,8 @@ final class AgentPanelModel {
         connectingPermissionMode = nil
         switchingModel = false
         switchingThoughtLevel = false
+        pendingDeferredControlRestore = false
+        restoringControlsInFlight = false
         phase = requested ? .idle : .exited
 
         if let record = activeBox.markExitedHandled() {

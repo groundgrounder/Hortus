@@ -15,10 +15,10 @@ final class WindowRecord: @MainActor Identifiable {
     var lastUsed: UInt64 = 0
     var lastVisible: [String: Bool] = [:]
 
-    init(id: String = UUID().uuidString, layout: Layout) {
+    init(id: String = UUID().uuidString, layout: Layout, userDefaults: UserDefaults = .standard) {
         self.id = id
         self.layout = layout
-        workspace = Workspace()
+        workspace = Workspace(userDefaults: userDefaults)
     }
 }
 
@@ -88,7 +88,7 @@ final class ApplicationWorkspace {
     @ObservationIgnored private var opening: Task<Void, Never>?
     @ObservationIgnored private var inspectionLaunch = false
     @ObservationIgnored private let openFilePanelDelegate = OpenFilePanelDelegate()
-    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored let userDefaults: UserDefaults
 
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
@@ -98,7 +98,7 @@ final class ApplicationWorkspace {
         } else {
             showFormatToolbar = userDefaults.bool(forKey: Self.showFormatToolbarDefaultsKey)
         }
-        records = [WindowRecord(layout: Layout())]
+        records = [WindowRecord(layout: Layout(), userDefaults: userDefaults)]
         activeID = records[0].id
         bootstrapID = records[0].id
     }
@@ -522,7 +522,11 @@ final class ApplicationWorkspace {
                 record = initial
                 reused = true
             } else {
-                record = WindowRecord(id: state?.id ?? UUID().uuidString, layout: makeLayout(saved: state?.layout))
+                record = WindowRecord(
+                    id: state?.id ?? UUID().uuidString,
+                    layout: makeLayout(saved: state?.layout),
+                    userDefaults: userDefaults
+                )
                 configure(record)
                 records.append(record)
                 reused = false
@@ -567,7 +571,7 @@ final class ApplicationWorkspace {
                 return nil
             }
             let target = source.flatMap { source in records.first { $0.workspace === source } } ?? {
-                let record = WindowRecord(layout: makeLayout())
+                let record = WindowRecord(layout: makeLayout(), userDefaults: userDefaults)
                 configure(record); records.append(record); showWindow?(record.id)
                 return record
             }()

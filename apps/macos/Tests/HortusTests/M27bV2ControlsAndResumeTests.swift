@@ -40,10 +40,18 @@ struct M27bV2ControlsAndResumeTests {
         let vault: URL
         let dataDir: URL
         let core: WorkspaceCore
+        let defaultsSuiteName: String
+        let userDefaults: UserDefaults
         private let previousDataDir: String?
 
         init() throws {
             _ = NSApplication.shared
+            defaultsSuiteName = "app.hortus.tests.m27bv2.\(UUID().uuidString)"
+            guard let defaults = UserDefaults(suiteName: defaultsSuiteName) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            defaults.removePersistentDomain(forName: defaultsSuiteName)
+            userDefaults = defaults
             directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("hortus-m27bv2-\(UUID().uuidString)", isDirectory: true)
             vault = directory.appendingPathComponent("vault", isDirectory: true)
@@ -67,7 +75,7 @@ struct M27bV2ControlsAndResumeTests {
             profiles: [StructuredAgentProfileInfo],
             defaultProfile: String? = nil
         ) async throws -> (ApplicationWorkspace, Workspace) {
-            let application = ApplicationWorkspace()
+            let application = ApplicationWorkspace(userDefaults: userDefaults)
             application.core = core
             await application.bootstrapCoreIfNeeded(core: core)
             application.applyAgentProfiles(profiles, defaultProfile: defaultProfile ?? profiles.first?.id)
@@ -102,6 +110,7 @@ struct M27bV2ControlsAndResumeTests {
             } else {
                 unsetenv("HORTUS_DATA_DIR")
             }
+            userDefaults.removePersistentDomain(forName: defaultsSuiteName)
             try? FileManager.default.removeItem(at: directory)
         }
     }
@@ -764,7 +773,11 @@ struct M27bV2ControlsAndResumeTests {
     // MARK: - A5: Welcome page caps displayed recent folders at 6 while keeping full history
 
     @Test func welcomeRecentFoldersPolicyCapsDisplayAtSixWhileKeepingFullList() {
-        let application = ApplicationWorkspace()
+        let suiteName = "app.hortus.tests.m27bv2.welcome.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let application = ApplicationWorkspace(userDefaults: defaults)
         let workspace = application.initial.workspace
         workspace.application = application
         let syntheticRecent = (1...12).map { index in
@@ -797,7 +810,11 @@ struct M27bV2ControlsAndResumeTests {
         #expect(AgentProtocolBridge.rawThoughtLevelDisplayName(id: "high", name: "High") == "High")
         #expect(AgentProtocolBridge.rawThoughtLevelDisplayName(id: "xhigh", name: "   ") == "xhigh")
 
-        let panel = AgentPanelModel()
+        let suiteName = "app.hortus.tests.m27bv2.thought.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let panel = AgentPanelModel(userDefaults: defaults)
         panel.applySessionControls(AgentSessionControlsInfo(
             models: [
                 AgentModelOptionInfo(
@@ -1019,12 +1036,14 @@ struct M27bV2ControlsAndResumeTests {
         #expect(panel.currentThoughtLevelDisplayName == "High")
         #expect(fixture.snapshotDirectoryCount() == 0)
 
+        // 预连接态下 询问 <-> 自动允许 就地热切：零重连、零空快照、保留会话与控制状态。
         let spawnsBeforePerm = acpFactory.handle.mockSpawnCount()
         panel.setPermissionMode(.autoApprove)
-        let permSwitchedReady = await waitUntil {
-            panel.phase == .ready && acpFactory.handle.mockSpawnCount() > spawnsBeforePerm
-        }
-        #expect(permSwitchedReady)
+        try? await Task.sleep(for: .milliseconds(80))
+        #expect(panel.phase == .ready)
+        #expect(panel.permissionMode == .autoApprove)
+        #expect(acpFactory.handle.mockSpawnCount() == spawnsBeforePerm)
+        #expect(panel.currentExternalSessionID == "preconnect-acp-1")
         #expect(panel.currentSessionID == nil)
         #expect(fixture.snapshotDirectoryCount() == 0)
 
