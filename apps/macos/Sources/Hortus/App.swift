@@ -361,6 +361,7 @@ struct HortusApp: App {
         .defaultSize(width: 1320, height: 840)
         .windowToolbarStyle(.unified(showsTitle: false))
         .handlesExternalEvents(matching: [])
+        .commandsRemoved()
 
         WindowGroup("Hortus", id: "standalone", for: String.self) { $id in
             if let controller = application.standaloneRecord(id) {
@@ -376,6 +377,7 @@ struct HortusApp: App {
         )
         .windowToolbarStyle(.unified(showsTitle: false))
         .handlesExternalEvents(matching: [])
+        .commandsRemoved()
 
         Settings {
             SettingsView(application: application)
@@ -467,6 +469,7 @@ private struct HortusCommands: Commands {
             .keyboardShortcut("s", modifiers: .command)
             .disabled(!availability.canSave)
         }
+        CommandGroup(replacing: .saveItem) {}
         CommandGroup(after: .textEditing) {
             Button("Copy Markdown Source") { format.copyMarkdownSource() }
                 .disabled(!availability.canCopyMarkdownSource)
