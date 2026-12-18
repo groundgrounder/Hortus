@@ -605,7 +605,7 @@ fn compose_container_scene(
             .iter()
             .zip(&measured)
             .map(|(edge, measured)| {
-                RouteEdge::simple(
+                let mut route = RouteEdge::simple(
                     route_index[&edge.from],
                     route_index[&edge.to],
                     PortRule::Auto,
@@ -613,7 +613,10 @@ fn compose_container_scene(
                     measured
                         .as_ref()
                         .map(|measured| (measured.width, EDGE_LABEL_HEIGHT)),
-                )
+                );
+                route.start_marker = edge.connector.start != crate::Marker::None;
+                route.end_marker = edge.connector.end != crate::Marker::None;
+                route
             })
             .collect();
         let mut soft = container_title_rects.clone();
