@@ -181,6 +181,32 @@ struct MarkdownMenuTarget {
 }
 
 @MainActor
+enum FileMenuCloseItems {
+    private static var cleanupScheduled = false
+
+    static func scheduleCleanup() {
+        guard !cleanupScheduled else { return }
+        cleanupScheduled = true
+        DispatchQueue.main.async {
+            cleanupScheduled = false
+            removeSwiftUICloseItems()
+        }
+    }
+
+    static func removeSwiftUICloseItems() {
+        guard let file = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { menu in
+            menu.items.contains { $0.keyEquivalent == "w" && $0.keyEquivalentModifierMask == .command }
+                && menu.items.contains { $0.keyEquivalent == "n" && $0.keyEquivalentModifierMask == .command }
+        }) else { return }
+        let nativeCloseActions = [#selector(NSWindow.performClose(_:)), NSSelectorFromString("closeAll:")]
+        for item in file.items where item.target == nil {
+            if let action = item.action, nativeCloseActions.contains(action) { file.removeItem(item) }
+        }
+        while let last = file.items.last, last.isSeparatorItem { file.removeItem(last) }
+    }
+}
+
+@MainActor
 enum FormatMenuShortcuts {
     static func route(
         _ event: NSEvent, in menu: NSMenu?, target: MarkdownMenuTarget, firstResponder: NSResponder?
@@ -249,15 +275,18 @@ enum MenuBarInspection {
         }
     }
 
-    static func schedule(arguments: [String]) {
+    static func schedule(arguments: [String], ready: @escaping @MainActor () -> Bool) {
         let prefix = "--menubar-inspection="
         guard let argument = arguments.first(where: { $0.hasPrefix(prefix) }) else { return }
         let url = URL(fileURLWithPath: String(argument.dropFirst(prefix.count)))
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+        Task { @MainActor in
             do {
-                guard InspectionWindowPolicy.isBackground, let menu = NSApp.mainMenu else {
+                for _ in 0..<100 where !ready() { try await Task.sleep(for: .milliseconds(50)) }
+                guard InspectionWindowPolicy.isBackground, let menu = NSApp.mainMenu, ready() else {
                     throw CocoaError(.fileWriteUnknown)
                 }
+                // Allow SwiftUI's menu graph to publish the window-specific commands.
+                try await Task.sleep(for: .milliseconds(250))
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
                 try encoder.encode(menu.items.map(Item.init)).write(to: url)

@@ -467,8 +467,6 @@ private struct HortusCommands: Commands {
             .keyboardShortcut("s", modifiers: .command)
             .disabled(!availability.canSave)
         }
-        // SwiftUI puts native Close and Close All in this group alongside document saves.
-        CommandGroup(replacing: .saveItem) {}
         CommandGroup(after: .textEditing) {
             Button("Copy Markdown Source") { format.copyMarkdownSource() }
                 .disabled(!availability.canCopyMarkdownSource)
@@ -803,7 +801,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DiagramInspection.startScrollStabilityRecorder(arguments: args)
         EditorCommandInspection.start(arguments: args)
         #if DEBUG
-        MenuBarInspection.schedule(arguments: args)
+        MenuBarInspection.schedule(arguments: args) { [weak self] in
+            guard let self else { return false }
+            return self.ready || self.application?.activeStandalone != nil
+        }
         #endif
         formatShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             nonisolated(unsafe) let keyEvent = event
@@ -819,7 +820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
                      NSWindow.willCloseNotification,
                      NSWindow.didUpdateNotification, NSText.didChangeNotification,
-                     NSTextView.didChangeSelectionNotification,
+                     NSTextView.didChangeSelectionNotification, NSMenu.didAddItemNotification,
                      NSMenu.didChangeItemNotification] {
             commandAvailabilityObservers.append(NotificationCenter.default.addObserver(
                 forName: name, object: nil, queue: .main
@@ -835,6 +836,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     default: break
                     }
                     if menuChanged { FocusMenuState.invalidateCache() }
+                    if name == NSMenu.didAddItemNotification || name == NSMenu.didChangeItemNotification
+                        || name == NSWindow.didBecomeKeyNotification {
+                        FileMenuCloseItems.scheduleCleanup()
+                    }
                     UndoMenuState.scheduleRefresh()
                     self?.scheduleSyncFocusDiagramMenu()
                     SendToTerminalMenuState.scheduleRefresh()
@@ -879,6 +884,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        FileMenuCloseItems.scheduleCleanup()
         didFinishLaunching = true
         let cliTargets = OpenTargetParser.parse(arguments: args)
         let explicitFolderOrInspection = OpenTargetParser.hasExplicitFolderOrInspectionLaunch(arguments: args)
