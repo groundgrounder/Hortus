@@ -431,9 +431,19 @@ struct M32dTests {
         let core: WorkspaceCore
         let defaultsName = "hortus.m32d.\(UUID().uuidString)"
 
+        @MainActor
         init() throws {
             root = FileManager.default.temporaryDirectory.appendingPathComponent("hortus-m32d-\(UUID().uuidString)")
             cache = root.appendingPathComponent("cache")
+            let previousDataDir = ProcessInfo.processInfo.environment["HORTUS_DATA_DIR"]
+            setenv("HORTUS_DATA_DIR", root.appendingPathComponent("data").path, 1)
+            defer {
+                if let previousDataDir {
+                    setenv("HORTUS_DATA_DIR", previousDataDir, 1)
+                } else {
+                    unsetenv("HORTUS_DATA_DIR")
+                }
+            }
             core = try WorkspaceCore.inDirectories(config: root.appendingPathComponent("config").path, cache: cache.path)
         }
 
