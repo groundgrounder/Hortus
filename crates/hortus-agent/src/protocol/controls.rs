@@ -40,20 +40,39 @@ fn options(option: &Value) -> impl Iterator<Item = &Value> {
         })
 }
 
-fn acp_option(value: &Value) -> AcpOption {
-    AcpOption {
-        id: string(&value["id"]),
-        current: string(&value["currentValue"]),
-        choices: options(value)
-            .filter_map(|choice| {
-                let id = string(&choice["value"])?;
-                Some(ThoughtLevelOption {
-                    name: string(&choice["name"]).unwrap_or_else(|| id.clone()),
-                    description: string(&choice["description"]),
-                    id,
+fn acp_option(value: &Value) -> (AcpOption, bool) {
+    let has_options = value.get("options").and_then(Value::as_array).is_some();
+    (
+        AcpOption {
+            id: string(&value["id"]),
+            current: string(&value["currentValue"]),
+            choices: options(value)
+                .filter_map(|choice| {
+                    let id = string(&choice["value"])?;
+                    Some(ThoughtLevelOption {
+                        name: string(&choice["name"]).unwrap_or_else(|| id.clone()),
+                        description: string(&choice["description"]),
+                        id,
+                    })
                 })
-            })
-            .collect(),
+                .collect(),
+        },
+        has_options,
+    )
+}
+
+fn apply_acp_option(slot: &mut Option<AcpOption>, incoming: AcpOption, has_options: bool) {
+    if has_options {
+        *slot = Some(incoming);
+    } else if let Some(existing) = slot.as_mut() {
+        if incoming.id.is_some() {
+            existing.id = incoming.id;
+        }
+        if incoming.current.is_some() {
+            existing.current = incoming.current;
+        }
+    } else {
+        *slot = Some(incoming);
     }
 }
 
@@ -80,14 +99,29 @@ impl AcpControls {
             self.legacy_current_model = Some(model);
         }
         if let Some(config) = value["configOptions"].as_array() {
-            self.model = config
+            let incoming_model = config
                 .iter()
                 .find(|option| option["category"] == "model")
                 .map(acp_option);
-            self.thought_level = config
+            let incoming_thought = config
                 .iter()
                 .find(|option| option["category"] == "thought_level")
                 .map(acp_option);
+            let full_model_snapshot = incoming_model
+                .as_ref()
+                .is_some_and(|(option, has_options)| *has_options && !option.choices.is_empty());
+
+            if let Some((model, has_options)) = incoming_model {
+                if let Some(current) = &model.current {
+                    self.legacy_current_model = Some(current.clone());
+                }
+                apply_acp_option(&mut self.model, model, has_options);
+            }
+            if let Some((thought, has_options)) = incoming_thought {
+                apply_acp_option(&mut self.thought_level, thought, has_options);
+            } else if full_model_snapshot {
+                self.thought_level = None;
+            }
         }
     }
 

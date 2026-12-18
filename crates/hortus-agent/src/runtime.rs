@@ -175,6 +175,7 @@ enum Command {
     Cancel(TurnId, Reply<()>),
     Decide(ApprovalId, ApprovalDecision, Reply<()>),
     SetControl(Control, String, Reply<()>),
+    SetPermissionMode(PermissionMode, Reply<()>),
 }
 
 impl SessionHandle {
@@ -223,6 +224,10 @@ impl SessionHandle {
 
     pub fn set_thought_level(&self, level_id: impl Into<String>) -> RuntimeResult<()> {
         self.call(|reply| Command::SetControl(Control::ThoughtLevel, level_id.into(), reply))
+    }
+
+    pub fn set_permission_mode(&self, mode: PermissionMode) -> RuntimeResult<()> {
+        self.call(|reply| Command::SetPermissionMode(mode, reply))
     }
 
     pub fn replayed_entries(&self) -> Vec<ReplayedEntry> {
@@ -427,7 +432,52 @@ impl Worker {
             Command::SetControl(control, value, reply) => {
                 let _ = reply.send(self.set_control(control, value));
             }
+            Command::SetPermissionMode(mode, reply) => {
+                let _ = reply.send(self.set_permission_mode(mode));
+            }
         }
+    }
+
+    fn set_permission_mode(&mut self, mode: PermissionMode) -> RuntimeResult<()> {
+        if self.protocol.mode == mode {
+            return Ok(());
+        }
+        if !matches!(
+            (self.protocol.mode, mode),
+            (PermissionMode::Interactive, PermissionMode::AutoApprove)
+                | (PermissionMode::AutoApprove, PermissionMode::Interactive)
+        ) {
+            return Err(RuntimeError::new(
+                ErrorCode::UnsupportedCapability,
+                "set_permission_mode",
+            ));
+        }
+        self.protocol.mode = mode;
+        if mode == PermissionMode::AutoApprove {
+            let now = self.clock.now();
+            let pending_ids: Vec<ApprovalId> = self
+                .active
+                .as_ref()
+                .filter(|active| active.cancelling.is_none())
+                .map(|active| {
+                    active
+                        .approvals
+                        .iter()
+                        .filter(|(_, pending)| {
+                            now.duration_since(pending.begun) < self.timeouts.approval
+                                && pending.approval.choices.iter().any(|choice| {
+                                    choice.option.kind == ApprovalOptionKind::AllowOnce
+                                })
+                        })
+                        .map(|(id, _)| *id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for id in pending_ids {
+                self.decide(id, ApprovalDecision::AllowOnce)?;
+            }
+        }
+        Ok(())
     }
 
     fn set_control(&mut self, control: Control, value: String) -> RuntimeResult<()> {

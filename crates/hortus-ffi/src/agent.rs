@@ -643,6 +643,17 @@ impl AgentSessionHandle {
         guard.set_thought_level(level_id).map_err(map_runtime_error)
     }
 
+    pub fn set_permission_mode(&self, mode: AgentPermissionMode) -> Result<(), CoreError> {
+        let _waiter = CommandWaiter::enter(&self.command_waiters);
+        let guard = self
+            .session
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        guard
+            .set_permission_mode(convert_permission_mode(mode))
+            .map_err(map_runtime_error)
+    }
+
     pub fn replayed_entries(&self) -> Vec<AgentReplayedEntryInfo> {
         self.session
             .lock()

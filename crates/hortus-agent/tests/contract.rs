@@ -1537,3 +1537,283 @@ fn codex_transient_retry_is_suppressed_and_terminal_errors_are_classified() {
     ));
     finished(&session, turn5, TurnStatus::Failed);
 }
+
+#[test]
+fn acp_partial_config_option_update_preserves_switched_model_and_never_reverts_to_legacy() {
+    let (mut engine, peer) = mock(ACP);
+    let model_opt = |current: &str| {
+        json!({
+            "id": "model",
+            "category": "model",
+            "currentValue": current,
+            "options": [
+                {"value": "gemini-4-neon", "name": "Gemini Neon"},
+                {"value": "gemini-helium", "name": "Gemini Helium"}
+            ]
+        })
+    };
+    let thought_opt = |current: &str| {
+        json!({
+            "id": "thought_level",
+            "category": "thought_level",
+            "currentValue": current,
+            "options": [
+                {"value": "low", "name": "Low"},
+                {"value": "high", "name": "High"},
+                {"value": "xhigh", "name": "Extra"}
+            ]
+        })
+    };
+    let mode_opt = |current: &str| {
+        json!({
+            "id": "mode",
+            "category": "mode",
+            "currentValue": current,
+            "options": [
+                {"value": "default", "name": "Default"},
+                {"value": "auto", "name": "Auto"}
+            ]
+        })
+    };
+    engine.opening = Some((
+        "session/new",
+        json!({
+            "sessionId": "acp-engine",
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+                    {"modelId": "gemini-helium-high", "name": "Gemini Helium (High)"}
+                ]
+            },
+            "configOptions": [model_opt("gemini-4-neon"), thought_opt("high"), mode_opt("default")]
+        }),
+        vec![],
+    ));
+    let session = runtime([engine]).start(config(Adapter::Acp)).unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+    assert_eq!(
+        session.controls().current_model_id.as_deref(),
+        Some("gemini-4-neon")
+    );
+
+    let peer = std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let call = peer.call("session/set_config_option");
+            assert_eq!(call["params"]["value"], "gemini-helium");
+            peer.frame(json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "result": {
+                    "configOptions": [model_opt("gemini-helium"), thought_opt("high"), mode_opt("default")]
+                }
+            }));
+            let call = peer.call("session/set_config_option");
+            assert_eq!(call["params"]["value"], "xhigh");
+            peer.frame(json!({
+                "jsonrpc": "2.0",
+                "id": call["id"],
+                "result": {
+                    "configOptions": [model_opt("gemini-helium"), thought_opt("xhigh"), mode_opt("default")]
+                }
+            }));
+            peer
+        });
+        session.set_model("gemini-helium").unwrap();
+        assert_eq!(
+            control_update(&session).current_model_id.as_deref(),
+            Some("gemini-helium")
+        );
+        session.set_thought_level("xhigh").unwrap();
+        assert_eq!(
+            control_update(&session).current_thought_level_id.as_deref(),
+            Some("xhigh")
+        );
+        worker.join().unwrap()
+    });
+
+    // 1) mode-only partial config_option_update must keep switched model and thought level.
+    peer.update(
+        "acp-engine",
+        json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [mode_opt("auto")]
+        }),
+    );
+    // 2) empty configOptions array must keep both model and thought level.
+    peer.update(
+        "acp-engine",
+        json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": []
+        }),
+    );
+    // 3) thought_level-only update must keep switched model (never reverting to legacy gemini-4-neon-high).
+    peer.update(
+        "acp-engine",
+        json!({
+            "sessionUpdate": "config_option_update",
+            "configOptions": [thought_opt("low")]
+        }),
+    );
+    let updated = control_update(&session);
+    assert_eq!(updated.current_model_id.as_deref(), Some("gemini-helium"));
+    assert_eq!(updated.current_thought_level_id.as_deref(), Some("low"));
+    assert_eq!(updated.models.len(), 2);
+    assert_eq!(
+        session.identity().model.session_confirmed,
+        Some(ModelId("gemini-helium".into()))
+    );
+    peer.close_acp(&session);
+}
+
+#[test]
+fn set_permission_mode_hot_switches_interactive_auto_approve_and_rejects_read_only() {
+    // 1) ACP Interactive <-> AutoApprove in-place switch + auto-allowing pending AllowOnce approval
+    let (session, peer) = acp();
+    assert_eq!(
+        session
+            .set_permission_mode(PermissionMode::Interactive)
+            .unwrap(),
+        ()
+    );
+    assert_eq!(
+        session
+            .set_permission_mode(PermissionMode::ReadOnly)
+            .unwrap_err(),
+        RuntimeError::new(ErrorCode::UnsupportedCapability, "set_permission_mode")
+    );
+
+    let turn = started(&session, "run tool requiring approval");
+    let prompt = peer.call("session/prompt");
+    peer.approval(json!("perm-1"), "tool-1");
+    let req1 = approval(&session, turn);
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
+
+    // Hot-switch to AutoApprove while pending: immediately allows perm-1 without tearing down session.
+    session
+        .set_permission_mode(PermissionMode::AutoApprove)
+        .unwrap();
+    let allow_reply = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(allow_reply["id"], "perm-1");
+    assert_eq!(
+        allow_reply["result"]["outcome"]["optionId"],
+        "approve-example"
+    );
+    assert_eq!(
+        next(&session),
+        AgentEvent::ApprovalResolved {
+            id: req1.id,
+            disposition: ApprovalDisposition::Allowed,
+        }
+    );
+    assert_eq!(session.state(), SessionState::Running);
+
+    // Subsequent approval while AutoApprove is auto-allowed immediately.
+    peer.approval(json!("perm-2"), "tool-2");
+    let req2 = match next(&session) {
+        AgentEvent::ApprovalRequested(request) => request,
+        other => panic!("expected ApprovalRequested, got {other:?}"),
+    };
+    let auto_reply = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(auto_reply["id"], "perm-2");
+    assert_eq!(
+        auto_reply["result"]["outcome"]["optionId"],
+        "approve-example"
+    );
+    assert_eq!(
+        next(&session),
+        AgentEvent::ApprovalResolved {
+            id: req2.id,
+            disposition: ApprovalDisposition::Allowed,
+        }
+    );
+
+    // Hot-switch back to Interactive mid-turn: approval without AllowOnce stays pending when switched again.
+    session
+        .set_permission_mode(PermissionMode::Interactive)
+        .unwrap();
+    peer.frame(json!({
+        "jsonrpc": "2.0",
+        "id": "perm-always-only",
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "acp-engine",
+            "toolCall": {"toolCallId": "tool-3", "title": "Always-only tool"},
+            "options": [
+                {"optionId": "always-id", "name": "Always", "kind": "allow_always"},
+                {"optionId": "deny-id", "name": "Deny", "kind": "reject_once"}
+            ]
+        }
+    }));
+    let req3 = approval(&session, turn);
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
+    session
+        .set_permission_mode(PermissionMode::AutoApprove)
+        .unwrap();
+    // Must NOT mistakenly deny a pending approval that lacks AllowOnce; still awaits manual decision.
+    assert!(
+        peer.outbound
+            .recv_timeout(Duration::from_millis(60))
+            .is_err()
+    );
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
+    session
+        .decide(req3.id, ApprovalDecision::AllowAlways)
+        .unwrap();
+    let always_reply = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(always_reply["id"], "perm-always-only");
+    assert_eq!(always_reply["result"]["outcome"]["optionId"], "always-id");
+    assert_eq!(
+        next(&session),
+        AgentEvent::ApprovalResolved {
+            id: req3.id,
+            disposition: ApprovalDisposition::Allowed,
+        }
+    );
+
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+
+    // 2) Codex: ReadOnly <-> Interactive/AutoApprove rejected; same mode ReadOnly -> ReadOnly ok;
+    // Interactive <-> AutoApprove ok.
+    let (codex_ro_engine, codex_ro_peer) = mock(Handshake::Codex);
+    let mut ro_cfg = config(Adapter::Codex);
+    ro_cfg.permission_mode = PermissionMode::ReadOnly;
+    let ro_session = runtime([codex_ro_engine]).start(ro_cfg).unwrap();
+    codex_ro_peer.init(Adapter::Codex, "thread/start");
+    ready(&ro_session);
+    ro_session
+        .set_permission_mode(PermissionMode::ReadOnly)
+        .unwrap();
+    assert_eq!(
+        ro_session
+            .set_permission_mode(PermissionMode::Interactive)
+            .unwrap_err(),
+        RuntimeError::new(ErrorCode::UnsupportedCapability, "set_permission_mode")
+    );
+    assert_eq!(
+        ro_session
+            .set_permission_mode(PermissionMode::AutoApprove)
+            .unwrap_err(),
+        RuntimeError::new(ErrorCode::UnsupportedCapability, "set_permission_mode")
+    );
+    ro_session.close().unwrap();
+
+    let (codex_session, _codex_peer) = codex();
+    codex_session
+        .set_permission_mode(PermissionMode::AutoApprove)
+        .unwrap();
+    codex_session
+        .set_permission_mode(PermissionMode::Interactive)
+        .unwrap();
+    assert_eq!(
+        codex_session
+            .set_permission_mode(PermissionMode::ReadOnly)
+            .unwrap_err(),
+        RuntimeError::new(ErrorCode::UnsupportedCapability, "set_permission_mode")
+    );
+    codex_session.close().unwrap();
+}

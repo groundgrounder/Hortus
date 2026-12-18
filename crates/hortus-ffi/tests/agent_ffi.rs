@@ -875,3 +875,130 @@ fn workspace_ffi_discovers_protocols_and_reopens_the_same_transcript_and_snapsho
     assert!(sessions[0].updated_at_ms.is_some());
     assert_eq!(fs::read_dir(&vault).unwrap().count(), 1);
 }
+
+#[test]
+fn ffi_set_permission_mode_hot_switches_pending_approval_and_rejects_read_only() {
+    let model = json!({
+        "id": "model",
+        "category": "model",
+        "currentValue": "default-model",
+        "options": [
+            {"value": "default-model", "name": "Default"},
+            {"value": "helium", "name": "Helium"}
+        ]
+    });
+    let mut helium = model.clone();
+    helium["currentValue"] = json!("helium");
+    let script = json!({
+        "rules": [
+            {
+                "method": "initialize",
+                "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "protocolVersion": 1, "agentCapabilities": {} } }
+            },
+            {
+                "method": "session/new",
+                "reply": {
+                    "jsonrpc": "2.0",
+                    "id": "$id",
+                    "result": {
+                        "sessionId": "ffi-perm-1",
+                        "configOptions": [model]
+                    }
+                }
+            },
+            {
+                "method": "session/set_config_option",
+                "contains": "helium",
+                "reply": {
+                    "jsonrpc": "2.0",
+                    "id": "$id",
+                    "result": { "configOptions": [helium] }
+                }
+            },
+            {
+                "method": "session/prompt",
+                "once": true,
+                "frames": [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/request_permission",
+                        "id": 91,
+                        "params": {
+                            "sessionId": "ffi-perm-1",
+                            "toolCall": { "toolCallId": "call-perm", "title": "Run command" },
+                            "options": [
+                                { "optionId": "allow-1", "kind": "allow_once", "name": "Allow" },
+                                { "optionId": "deny-1", "kind": "reject_once", "name": "Deny" }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "response_id": 91,
+                "frames": [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "$method_id:session/prompt",
+                        "result": { "stopReason": "end_turn" }
+                    }
+                ]
+            }
+        ]
+    });
+
+    let runtime = AgentRuntimeHandle::new_mock(script.to_string()).unwrap();
+    let session = runtime
+        .start_session(start_config(
+            AgentAdapterKind::Acp,
+            AgentPermissionMode::Interactive,
+        ))
+        .unwrap();
+    let _ = drain_until(&session, |ev| {
+        ev.iter().any(|e| matches!(e, AgentEventInfo::Ready { .. }))
+    });
+    session.set_model("helium".into()).unwrap();
+    assert_eq!(
+        session.controls().current_model_id.as_deref(),
+        Some("helium")
+    );
+
+    // ReadOnly cannot be hot-switched.
+    let err = session
+        .set_permission_mode(AgentPermissionMode::ReadOnly)
+        .unwrap_err();
+    assert_eq!(err.to_string(), "agent.unsupported_capability");
+
+    let _turn = session.submit_turn("needs approval".into()).unwrap();
+    let _ = drain_until(&session, |ev| {
+        ev.iter()
+            .any(|e| matches!(e, AgentEventInfo::ApprovalRequested { .. }))
+    });
+
+    // Hot-switching Interactive -> AutoApprove resolves pending AllowOnce approval in place.
+    session
+        .set_permission_mode(AgentPermissionMode::AutoApprove)
+        .unwrap();
+    let finished = drain_until(&session, |ev| {
+        ev.iter()
+            .any(|e| matches!(e, AgentEventInfo::TurnFinished { .. }))
+    });
+    assert!(finished.iter().any(|e| matches!(
+        e,
+        AgentEventInfo::ApprovalResolved { disposition, .. } if disposition == "allowed"
+    )));
+    assert!(finished.iter().any(|e| matches!(
+        e,
+        AgentEventInfo::TurnFinished { status, .. } if status == "completed"
+    )));
+    assert_eq!(runtime.mock_spawn_count(), 1);
+    assert_eq!(
+        session.controls().current_model_id.as_deref(),
+        Some("helium")
+    );
+
+    session
+        .set_permission_mode(AgentPermissionMode::Interactive)
+        .unwrap();
+    session.close_session().unwrap();
+}
