@@ -21,11 +21,8 @@ enum ChromeMetrics {
     nonisolated static let compactRowRadius: CGFloat = 6.0
     /// 紧凑搜索输入槽与工具图标按钮圆角。
     nonisolated static let controlRadius: CGFloat = 7.0
-    /// 侧栏标签条内工具标签与 `+` 按钮统一视觉高度。
+    /// 侧栏标签与紧凑按钮视觉高度基准。
     nonisolated static let tabItemHeight: CGFloat = 26.0
-    /// 底部面板悬浮胶囊标签栏高度与单项胶囊高度。
-    nonisolated static let bottomTabBarHeight: CGFloat = 28.0
-    nonisolated static let bottomTabItemHeight: CGFloat = 22.0
     /// 顶栏单层液态玻璃全胶囊与圆钮统一高度（对齐 macOS 27 原生 NSToolbar 36 pt 液态玻璃光学高度）。
     nonisolated static let topbarTabHeight: CGFloat = 36.0
     /// 顶栏纯图标工具切换胶囊内单项按钮宽度与高度（外胶囊 36 pt 内上下各留 4 pt 正圆高亮）。
@@ -175,7 +172,7 @@ enum ChromePalette {
         Color(nsColor: nsBottomPanelSurface(dark: dark, increasedContrast: increasedContrast))
     }
 
-    /// 侧栏、底栏与拆分面板组的主结构分隔线：
+    /// 侧栏与正文列间的主结构分隔线：
     /// 暗色模式采用苹果邮件同款深黑细缝（#070709 级沉稳暗缝，告别亮白竖线），增强对比度保持高可读边界；
     /// 浅色模式保持细腻柔和发丝线。
     nonisolated static func nsChromeHairline(dark: Bool, increasedContrast: Bool) -> NSColor {

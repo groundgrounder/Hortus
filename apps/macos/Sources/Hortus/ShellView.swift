@@ -175,7 +175,7 @@ struct ShellView: View {
             .font(.callout.weight(.medium)).foregroundStyle(.tint)
             .frame(maxWidth: Self.edgeZoneWidth, maxHeight: .infinity)
             .modifier(DropZone(name: "edge:" + region.rawValue, enabled: true, idleVisible: true,
-                               shape: .rect(cornerRadius: 16, style: .continuous)) { layout.split($0, to: region) })
+                               shape: .rect(cornerRadius: 16, style: .continuous)) { layout.moveToRegion($0, region) })
             .frame(maxWidth: .infinity, maxHeight: .infinity,
                    alignment: region == .left ? .leading : .trailing)
     }
@@ -396,7 +396,7 @@ struct ShellView: View {
         // 也是放置目标：把标签拖到按钮上，就移到这个区域
         .dropDestination(for: String.self) { items, _ in
             guard let raw = items.first, let tool = ToolID(dragPayload: raw), layout.locateTool(tool) != nil else { return }
-            layout.split(tool, to: region)
+            layout.moveToRegion(tool, region)
             layout.dragging = nil
             scheduleToolbarSync()
         }

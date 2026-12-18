@@ -359,10 +359,10 @@ final class Workspace {
     func showStaticTool(_ tool: StaticTool, in region: Region = .left) {
         guard let layout else { return }
         if layout.reveal(.tool(tool)) { return }
-        if layout.availableGroups(in: region).isEmpty {
-            layout.add(.tool(tool), in: region)
+        if let group = layout.availableGroups(in: region).first {
+            layout.add(.tool(tool), to: group.id)
         } else {
-            layout.add(.tool(tool), to: layout.availableGroups(in: region).last?.id)
+            layout.add(.tool(tool), in: region)
         }
     }
 

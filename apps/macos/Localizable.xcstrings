@@ -2401,22 +2401,6 @@
         }
       }
     },
-    "Split into a new group": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Split into a new group"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "拆成新的一组"
-          }
-        }
-      }
-    },
     "Tags": {
       "localizations": {
         "en": {

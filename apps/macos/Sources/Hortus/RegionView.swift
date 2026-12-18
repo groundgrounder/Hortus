@@ -2,33 +2,14 @@ import AppKit
 import ObjectiveC
 import SwiftUI
 
-/// 一个侧栏停靠区域：若干组工具上下排列，组间以统一结构细缝衔接。
+/// 一个侧栏停靠区域：左右每侧仅承载单一工具组，工具切换统一收进顶栏悬浮玻璃胶囊。
 struct RegionView: View {
     @Environment(Layout.self) private var layout
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
     let region: Region
 
     var body: some View {
-        let groups = layout.availableGroups(in: region)
-        let dark = colorScheme == .dark
-        let increased = contrast == .increased
-        let seamWidth = ChromeMetrics.paneSeamWidth(dark: dark, increasedContrast: increased)
-        let dividerColor = ChromePalette.chromeHairline(dark: dark, increasedContrast: increased)
-        VStack(spacing: 0) {
-            ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                if index > 0 {
-                    Rectangle()
-                        .fill(dividerColor)
-                        .frame(height: seamWidth)
-                }
-                GroupView(
-                    region: region,
-                    group: group,
-                    isPrimaryGroup: index == 0,
-                    isTrailingGroup: index == groups.count - 1
-                )
-            }
+        if let group = layout.availableGroups(in: region).first {
+            GroupView(region: region, group: group)
         }
     }
 }
@@ -37,46 +18,28 @@ struct GroupView: View {
     @Environment(Layout.self) private var layout
     let region: Region
     let group: PanelGroup
-    let isPrimaryGroup: Bool
+    var isPrimaryGroup: Bool = true
     var isTrailingGroup: Bool = true
 
-    /// 左右侧栏主组工具切换已收进唯一悬浮玻璃顶栏，仅次级拆分组保留组内 `TabStrip`。
+    /// 左右侧栏均收敛为单组工具并由顶栏悬浮胶囊切换，侧栏内部不再渲染组内标签栏。
     nonisolated static func showsHeaderTabStrip(region: Region, isPrimaryGroup: Bool) -> Bool {
-        _ = region
-        return !isPrimaryGroup
+        _ = (region, isPrimaryGroup)
+        return false
     }
 
-    /// macOS 27 统一轻量化设计：次级拆分组顶条采用悬浮胶囊栏，下方不再画全宽硬横线。
+    /// macOS 27 统一轻量化设计：侧栏顶部不画全宽硬横线。
     nonisolated static let showsHeaderDivider = false
 
     var body: some View {
-        let showsTabStrip = Self.showsHeaderTabStrip(region: region, isPrimaryGroup: isPrimaryGroup)
-        VStack(spacing: 0) {
-            if showsTabStrip {
-                TabStrip(
-                    region: region,
-                    group: group,
-                    showsInlineAddButton: true
-                )
-                .padding(.horizontal, 10)
-                .padding(.top, 7)
-                .padding(.bottom, 5)
-                // 拖到标签栏：并入这一组
-                .modifier(DropZone(name: "merge:" + group.id.uuidString,
-                                   enabled: layout.canMerge(layout.dragging, into: group), shape: .capsule) {
-                    layout.move($0, into: group.id)
-                })
-            }
-            PanelContent(tool: group.selected, isInPrimarySidebar: isPrimaryGroup)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background(ContentFrameProbe(name: "group-content-" + group.id.uuidString))
-                // 拖到内容区：在这一组后面新开一组。高亮只盖住新组会出现的那一半
-                .modifier(DropZone(name: "split:" + group.id.uuidString,
-                                   enabled: layout.canSplit(layout.dragging, after: group), shape: .rect(cornerRadius: 10),
-                                   preview: .bottom) {
-                    layout.split($0, to: region, after: group.id)
-                })
-        }
+        PanelContent(tool: group.selected, isInPrimarySidebar: true)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(ContentFrameProbe(name: "group-content-" + group.id.uuidString))
+            // 拖到内容区：并入目标侧栏唯一工具组。
+            .modifier(DropZone(name: "merge-body:" + group.id.uuidString,
+                               enabled: layout.canMerge(layout.dragging, into: group),
+                               shape: .rect(cornerRadius: 10)) {
+                layout.move($0, into: group.id)
+            })
     }
 }
 
@@ -147,7 +110,7 @@ struct DropZone<S: Shape>: ViewModifier {
     }
 }
 
-/// 顶栏工具胶囊、底栏胶囊标签栏与 `+` 按钮共用的 macOS 27 原生液态玻璃表面（增强对比度平滑回退清晰描边实底）。
+/// 顶栏工具胶囊与笔记标签轨道共用的 macOS 27 原生液态玻璃表面（增强对比度平滑回退清晰描边实底）。
 struct ToolbarGlassCapsuleModifier: ViewModifier {
     let dark: Bool
     let increasedContrast: Bool
@@ -280,7 +243,7 @@ struct ToolbarGlassCircleButton: View {
     }
 }
 
-/// 工具标题与图标解析单一真源，供顶栏切换器、原生右键菜单与底栏/次级拆分组 `TabStrip` 共用。
+/// 工具标题与图标解析单一真源，供顶栏切换器与原生右键菜单共用。
 @MainActor
 enum ToolDisplayInfo {
     static func title(for tool: ToolID, workspace: Workspace) -> String {
@@ -298,138 +261,7 @@ enum ToolDisplayInfo {
     }
 }
 
-/// 次级拆分组的 macOS 27 悬浮胶囊标签栏：保留铺满宽度的悬浮胶囊分段器与 `+` 按钮，下方无硬横线。
-struct TabStrip: View {
-    @Environment(Layout.self) private var layout
-    @Environment(Workspace.self) private var workspace
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let region: Region
-    let group: PanelGroup
-    let showsInlineAddButton: Bool
-
-    var body: some View {
-        let dark = colorScheme == .dark
-        let increased = contrast == .increased
-        HStack(spacing: 6) {
-            HStack(spacing: 2) {
-                ForEach(group.tabs) { tool in
-                    SecondaryTabStripItemView(
-                        tool: tool,
-                        title: ToolDisplayInfo.title(for: tool, workspace: workspace),
-                        symbol: ToolDisplayInfo.symbol(for: tool),
-                        selected: tool == group.selected,
-                        groupID: group.id,
-                        contextMenu: { menu(for: tool) }
-                    )
-                }
-            }
-            .padding(.horizontal, 3)
-            .frame(maxWidth: .infinity)
-            .frame(height: ChromeMetrics.bottomTabBarHeight)
-            .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increased))
-            if showsInlineAddButton {
-                TabStripAddMenuButton(group: group, circularGlass: true)
-            }
-        }
-        .lineLimit(1)
-        .background(ContentFrameProbe(name: "group-tabs-" + group.id.uuidString))
-    }
-
-    /// 不拖动也能移动、拆分或关闭工具
-    @ViewBuilder private func menu(for tool: ToolID) -> some View {
-        let title = ToolDisplayInfo.title(for: tool, workspace: workspace)
-        Menu(L10n.string("Move to")) {
-            ForEach(Region.allCases) { targetRegion in
-                Button(targetRegion.title) { layout.moveToRegion(tool, targetRegion) }
-            }
-        }
-        Menu(L10n.string("Split into a new group")) {
-            ForEach(Region.allCases) { targetRegion in
-                Button(targetRegion.title) { layout.split(tool, to: targetRegion) }
-            }
-        }
-        Divider()
-        Button(L10n.string("Close %@", title)) { workspace.closeTool(tool) }
-    }
-}
-
-/// 次级拆分组悬浮胶囊内的单个工具标签：宽时完整标题、极窄时平滑退回图标，与顶栏共享同源选中高亮。
-private struct SecondaryTabStripItemView<MenuContent: View>: View {
-    @Environment(Layout.self) private var layout
-    @Environment(Workspace.self) private var workspace
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let tool: ToolID
-    let title: String
-    let symbol: String
-    let selected: Bool
-    let groupID: UUID
-    @ViewBuilder let contextMenu: () -> MenuContent
-    @State private var hovered = false
-
-    var body: some View {
-        let dark = colorScheme == .dark
-        let increased = contrast == .increased
-        ViewThatFits(in: .horizontal) {
-            Text(title)
-                .background(ContentFrameProbe(name: tool.probeName + "-title"))
-                .fixedSize(horizontal: true, vertical: false)
-            Image(systemName: symbol)
-        }
-        .font(.callout.weight(selected ? .semibold : .regular))
-        .foregroundStyle(selected || hovered ? .primary : .secondary)
-        .padding(.horizontal, 6)
-        .frame(maxWidth: .infinity, minHeight: ChromeMetrics.bottomTabItemHeight)
-        .background {
-            if selected {
-                Capsule()
-                    .fill(ChromePalette.toolbarSegmentActiveFill(dark: dark, increasedContrast: increased))
-                    .overlay {
-                        if increased {
-                            Capsule()
-                                .strokeBorder(
-                                    ChromePalette.topbarActiveTabBorder(dark: dark, increasedContrast: true),
-                                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: true)
-                                )
-                        }
-                    }
-            } else if hovered {
-                Capsule()
-                    .fill(ChromePalette.toolbarSegmentHoverFill(dark: dark, increasedContrast: increased))
-            }
-        }
-        .contentShape(.capsule)
-        .onHover { hovered = $0 }
-        .onTapGesture { layout.select(tool, in: groupID) }
-        .draggable(tool.token)
-        .onDragSessionUpdated { session in
-            #if DEBUG
-            let before = layout.dragging
-            #endif
-            switch session.phase {
-            case .initial, .active: layout.dragging = tool
-            default: layout.dragging = nil
-            }
-            #if DEBUG
-            DragInspection.recordDrag(session, tool: tool, groupID: groupID,
-                                      before: before, after: layout.dragging)
-            #endif
-        }
-        .contextMenu { contextMenu() }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-        .accessibilityAction { layout.select(tool, in: groupID) }
-        .accessibilityAction(named: L10n.string("Close %@", title)) { workspace.closeTool(tool) }
-        .help(title)
-        .background(ContentFrameProbe(name: tool.probeName))
-        .animation(.easeOut(duration: 0.12), value: selected)
-        .animation(.easeOut(duration: 0.12), value: hovered)
-    }
-}
-
-/// 顶栏管理/添加菜单与底栏/次级拆分组 `+` 按钮共用的工具添加菜单项。
+/// 顶栏管理/添加菜单共用的工具添加菜单项。
 struct AddToolMenuItems: View {
     @Environment(Workspace.self) private var workspace
     let groupID: UUID
@@ -445,7 +277,7 @@ struct AddToolMenuItems: View {
 }
 
 /// 顶栏 `···`、`[当前图标 ▾]` 与宽态 `+` 菜单共用的「管理当前工具 + 添加工具」双通道显式菜单内容，
-/// 确保不依赖右键也能移动、拆分为新组或关闭当前工具。
+/// 确保不依赖右键也能移动或关闭当前工具。
 struct ToolbarToolManageAndAddMenuContent: View {
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
@@ -500,14 +332,6 @@ struct ToolbarToolManageAndAddMenuContent: View {
                     }
                 }
             }
-            Menu(L10n.string("Split into a new group")) {
-                ForEach(Region.allCases) { targetRegion in
-                    Button(targetRegion.title) {
-                        layout.split(currentTool, to: targetRegion)
-                        scheduleToolbarSync()
-                    }
-                }
-            }
             Button(L10n.string("Close %@", currentTitle)) {
                 workspace.closeTool(currentTool)
                 scheduleToolbarSync()
@@ -529,7 +353,7 @@ struct ToolbarToolManageAndAddMenuContent: View {
 
 /// AppKit 原生右键拦截桥接：
 /// 解决 macOS `NSToolbarView` 在工具栏区域抢先拦截右键弹出系统「自定工具栏」菜单、吞掉 SwiftUI `.contextMenu` 的问题。
-/// 左键、悬停、提示与拖拽完全透传给下层 SwiftUI 按钮；右键与 Control+左键直接弹出原生「移动到 / 拆成新的一组 / 关闭」`NSMenu`。
+/// 左键、悬停、提示与拖拽完全透传给下层 SwiftUI 按钮；右键与 Control+左键直接弹出原生「移动到 / 关闭」`NSMenu`。
 struct ToolbarToolContextMenuBridge: NSViewRepresentable {
     let tool: ToolID
     let title: String
@@ -563,20 +387,58 @@ final class ToolbarToolContextMenuView: NSView {
     private static let rightClickMonitor: Any? = NSEvent.addLocalMonitorForEvents(
         matching: [.rightMouseDown, .leftMouseDown]
     ) { event in
-        let isSecondary = event.type == .rightMouseDown
-            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
-        guard isSecondary, let eventWindow = event.window else { return event }
-        let screenPoint = eventWindow.convertPoint(toScreen: event.locationInWindow)
-        let matched = registeredViews.allObjects.first { view in
-            guard let viewWindow = view.window, !view.isHiddenOrHasHiddenAncestor else { return false }
-            let pointInViewWindow = viewWindow === eventWindow
-                ? event.locationInWindow
-                : viewWindow.convertPoint(fromScreen: screenPoint)
-            let localPoint = view.convert(pointInViewWindow, from: nil)
-            return view.visibleRect.contains(localPoint)
-        }
-        guard let matched else { return event }
+        guard let matched = targetView(for: event) else { return event }
         matched.rightMouseDown(with: event)
+        return nil
+    }
+
+    static func isSecondaryClickEvent(_ event: NSEvent) -> Bool {
+        event.type == .rightMouseDown
+            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+    }
+
+    /// 查找真正被右键或 Control+左键命中的顶栏工具按钮：严格限定同窗口、可见、落在 `bounds ∩ visibleRect` 内，
+    /// 并核验窗口根视图 `hitTest` 属于当前工具栏项而非侧栏/正文区或其它窗口。
+    static func targetView(for event: NSEvent) -> ToolbarToolContextMenuView? {
+        guard isSecondaryClickEvent(event), let eventWindow = event.window else { return nil }
+        return registeredViews.allObjects.first {
+            $0.matchesSecondaryClick(at: event.locationInWindow, in: eventWindow)
+        }
+    }
+
+    func matchesSecondaryClick(at locationInWindow: NSPoint, in eventWindow: NSWindow) -> Bool {
+        guard let viewWindow = window,
+              viewWindow === eventWindow,
+              !isHiddenOrHasHiddenAncestor,
+              alphaValue > 0.001,
+              !bounds.isEmpty else { return false }
+        let visible = visibleRect
+        guard !visible.isEmpty else { return false }
+        let hitRect = bounds.intersection(visible)
+        guard !hitRect.isEmpty else { return false }
+        let localPoint = convert(locationInWindow, from: nil)
+        guard hitRect.contains(localPoint) else { return false }
+        var rootView: NSView = self
+        while let parent = rootView.superview { rootView = parent }
+        guard let hit = rootView.hitTest(locationInWindow) else { return false }
+        if hit === self || hit.isDescendant(of: self) {
+            return true
+        }
+        if let host = enclosingToolbarHostView() {
+            return hit === host || hit.isDescendant(of: host)
+        }
+        return self.isDescendant(of: hit) && hit !== rootView
+    }
+
+    private func enclosingToolbarHostView() -> NSView? {
+        var current = superview
+        while let view = current {
+            let name = NSStringFromClass(type(of: view))
+            if name.contains("ToolbarItemHostingView") || name.contains("NSToolbarItemViewer") {
+                return view
+            }
+            current = view.superview
+        }
         return nil
     }
 
@@ -603,6 +465,13 @@ final class ToolbarToolContextMenuView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            Self.registeredViews.remove(self)
+        }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
@@ -615,12 +484,11 @@ final class ToolbarToolContextMenuView: NSView {
 
     /// 仅在右键或 Control+左键命中本视图，普通左键点击、悬停提示与 SwiftUI 拖拽全部透传给底层按钮。
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let event = NSApp?.currentEvent else { return nil }
-        let isSecondary = event.type == .rightMouseDown
-            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
-        guard isSecondary else { return nil }
+        guard let event = NSApp?.currentEvent,
+              Self.isSecondaryClickEvent(event) else { return nil }
         let local = convert(point, from: superview)
-        return bounds.contains(local) ? self : nil
+        let hitRect = bounds.intersection(visibleRect)
+        return (!hitRect.isEmpty && hitRect.contains(local)) ? self : nil
     }
 
     @MainActor
@@ -641,13 +509,6 @@ final class ToolbarToolContextMenuView: NSView {
             guard let raw = sender.representedObject as? String,
                   let region = Region(rawValue: raw) else { return }
             layoutModel?.moveToRegion(tool, region)
-            syncToolbars()
-        }
-
-        @objc func splitToRegion(_ sender: NSMenuItem) {
-            guard let raw = sender.representedObject as? String,
-                  let region = Region(rawValue: raw) else { return }
-            layoutModel?.split(tool, to: region)
             syncToolbars()
         }
 
@@ -695,22 +556,6 @@ final class ToolbarToolContextMenuView: NSView {
         }
         moveParent.submenu = moveSubmenu
         menu.addItem(moveParent)
-
-        let splitParent = NSMenuItem(title: L10n.string("Split into a new group"), action: nil, keyEquivalent: "")
-        let splitSubmenu = NSMenu()
-        splitSubmenu.autoenablesItems = false
-        for targetRegion in Region.allCases {
-            let item = NSMenuItem(
-                title: targetRegion.title,
-                action: #selector(MenuActionTarget.splitToRegion(_:)),
-                keyEquivalent: ""
-            )
-            item.target = target
-            item.representedObject = targetRegion.rawValue
-            splitSubmenu.addItem(item)
-        }
-        splitParent.submenu = splitSubmenu
-        menu.addItem(splitParent)
 
         menu.addItem(.separator())
 
@@ -1022,56 +867,5 @@ private struct ToolbarToolSegmentButton: View {
         .background(ContentFrameProbe(name: tool.probeName))
         .animation(.easeOut(duration: 0.12), value: selected)
         .animation(.easeOut(duration: 0.12), value: hovered)
-    }
-}
-
-private struct TabStripAddMenuButton: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    let group: PanelGroup
-    var circularGlass: Bool = false
-    @State private var hovered = false
-
-    var body: some View {
-        let dark = colorScheme == .dark
-        let increased = contrast == .increased
-        let dimension = circularGlass ? ChromeMetrics.bottomTabBarHeight : ChromeMetrics.tabItemHeight
-        Menu {
-            AddToolMenuItems(groupID: group.id)
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(hovered ? .primary : .secondary)
-                .frame(width: dimension, height: dimension)
-                .background {
-                    if circularGlass {
-                        if increased {
-                            Circle()
-                                .fill(ChromePalette.topbarActiveTabFill(dark: dark, increasedContrast: true))
-                                .overlay {
-                                    Circle()
-                                        .strokeBorder(
-                                            ChromePalette.topbarActiveTabBorder(dark: dark, increasedContrast: true),
-                                            lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: true)
-                                        )
-                                }
-                        } else {
-                            Color.clear
-                                .glassEffect(.regular, in: .circle)
-                        }
-                    } else if hovered {
-                        Circle().fill(ChromePalette.controlHoverFill(increasedContrast: increased))
-                    }
-                }
-                .contentShape(.circle)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .onHover { hovered = $0 }
-        .help(L10n.string("Add Tool"))
-        .accessibilityLabel(L10n.string("Add Tool"))
-        .accessibilityIdentifier("group-add-button")
-        .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
     }
 }

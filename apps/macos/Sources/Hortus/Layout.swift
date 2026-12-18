@@ -256,8 +256,8 @@ final class Layout {
         let present = Set(staticTools)
         let tool = preferred.first { !present.contains($0) }
             .map(ToolID.tool) ?? .terminal(UUID())
-        if let last = groups(in: region).last {
-            add(tool, to: last.id)
+        if let first = groups(in: region).first {
+            add(tool, to: first.id)
         } else {
             add(tool, in: region)
         }
@@ -271,10 +271,10 @@ final class Layout {
         return !availableTabs(group).isEmpty && !group.tabs.contains(tool)
     }
 
-    /// 在这一组后面新开一组：把一组里唯一的工具拆到它自己后面，没有意义。
+    /// 左右侧栏单组架构下不支持组内多组拆分，恒返回 `false`。
     func canSplit(_ tool: ToolID?, after group: PanelGroup) -> Bool {
-        guard let tool, locateTool(tool) != nil, locate(groupID: group.id) != nil else { return false }
-        return !availableTabs(group).isEmpty && availableTabs(group) != [tool]
+        _ = (tool, group)
+        return false
     }
 
     // MARK: 操作
@@ -303,17 +303,23 @@ final class Layout {
         return true
     }
 
+    /// 添加工具到指定侧栏：若该侧已有工具组则直接并入唯一首组，为空时创建唯一组。
     @discardableResult
     func add(_ tool: ToolID, in region: Region) -> Bool {
-        var list = groups(in: region)
-        list.append(PanelGroup(tabs: [tool], selected: tool))
-        groups[region] = list
+        if let staticTool = tool.staticTool, let existing = staticTools.first(where: { $0 == staticTool }) {
+            reveal(.tool(existing))
+            return false
+        }
+        if let existingGroup = groups(in: region).first {
+            return add(tool, to: existingGroup.id)
+        }
+        groups[region] = [PanelGroup(tabs: [tool], selected: tool)]
         visible[region] = true
         noteSelection(tool)
         return true
     }
 
-    /// 拖到某组的标签栏：并入该组。
+    /// 拖到某组的标签栏或内容区：并入该组。
     func move(_ tool: ToolID, into groupID: UUID) {
         guard locateTool(tool) != nil, locate(groupID: groupID) != nil else { return }
         if let (region, index) = locate(groupID: groupID), groups(in: region)[index].tabs.contains(tool) {
@@ -328,26 +334,25 @@ final class Layout {
         noteSelection(tool)
     }
 
-    /// 拖到某组的内容区或窗口边缘：在该区域新开一组（侧栏里上下分开，底部左右分开）。
+    /// 兼容入口：单组架构下收敛为并入目标侧栏唯一组，绝不在同侧创建第 2 组。
     func split(_ tool: ToolID, to region: Region, after groupID: UUID? = nil) {
         guard locateTool(tool) != nil else { return }
         if let id = groupID {
-            guard let (targetRegion, index) = locate(groupID: id), targetRegion == region,
-                  availableTabs(groups(in: targetRegion)[index]) != [tool] else { return }
+            guard let (targetRegion, _) = locate(groupID: id), targetRegion == region else { return }
         }
-        detach(tool)
-        var list = groups(in: region)
-        let at = groupID.flatMap { id in list.firstIndex { $0.id == id }.map { $0 + 1 } } ?? list.count
-        list.insert(PanelGroup(tabs: [tool], selected: tool), at: min(at, list.count))
-        groups[region] = list
-        visible[region] = true
-        noteSelection(tool)
+        moveToRegion(tool, region)
     }
 
-    /// "移动到…"菜单：并入目标区域最后一组；区域为空时新开一组。
+    /// "移动到…"菜单及侧栏拖放落点：并入目标区域唯一组；区域为空时创建唯一组。
     func moveToRegion(_ tool: ToolID, _ region: Region) {
         guard locateTool(tool) != nil else { return }
-        if let last = availableGroups(in: region).last { move(tool, into: last.id) } else { split(tool, to: region) }
+        if let primary = availableGroups(in: region).first {
+            move(tool, into: primary.id)
+        } else {
+            detach(tool)
+            groups[region] = [PanelGroup(tabs: [tool], selected: tool)]
+            noteSelection(tool)
+        }
         visible[region] = true
     }
 
@@ -529,25 +534,36 @@ extension Layout {
         var seenStatic = Set<StaticTool>()
         for region in Region.allCases {
             guard let value = state.regions[region.rawValue] else { continue }
-            var list: [PanelGroup] = []
+            var mergedTabs: [ToolID] = []
+            var primaryID: UUID?
+            var primarySelectedName: String?
+            // 旧多组配置按组顺序与组内标签顺序无损合并平铺为该侧单一工具组，
+            // 保留首个非空主组的 id 与原选中项（若不在标签内则回退首项）。
             for group in value.groups {
-                var tabs: [ToolID] = []
+                var groupTabs: [ToolID] = []
                 for raw in group.tabs {
                     if let tool = StaticTool(rawValue: raw) {
-                        if seenStatic.insert(tool).inserted { tabs.append(.tool(tool)) }
+                        if seenStatic.insert(tool).inserted { groupTabs.append(.tool(tool)) }
                     } else if raw == "terminal" {
                         if !usedTerminal {
                             usedTerminal = true
-                            tabs.append(.terminal(UUID()))
+                            groupTabs.append(.terminal(UUID()))
                         }
                     }
                 }
-                guard !tabs.isEmpty else { continue }
-                let selected = tabs.first { persistedName($0) == group.selected }
-                    ?? tabs[0]
-                list.append(PanelGroup(id: group.id, tabs: tabs, selected: selected))
+                guard !groupTabs.isEmpty else { continue }
+                if primaryID == nil {
+                    primaryID = group.id
+                    primarySelectedName = group.selected
+                }
+                mergedTabs.append(contentsOf: groupTabs)
             }
-            if !list.isEmpty { restored[region] = list }
+            if !mergedTabs.isEmpty, let id = primaryID {
+                let selected = primarySelectedName.flatMap { name in
+                    mergedTabs.first { persistedName($0) == name }
+                } ?? mergedTabs[0]
+                restored[region] = [PanelGroup(id: id, tabs: mergedTabs, selected: selected)]
+            }
             if let shown = value.visible { visible[region] = shown }
             size[region] = CGFloat(value.size)
         }
@@ -596,7 +612,7 @@ extension Layout {
         }
         groups = restored
         lastTerminalID = terminalIDs.first
-        lastSelectedTool = groups(in: .left).first?.selected
+        lastSelectedTool = groups(in: .left).first?.selected ?? groups(in: .right).first?.selected
         terminalAnchor = nil
         rememberTerminalPosition()
     }
