@@ -28,7 +28,7 @@
       hero_badge: "One Rust Core · No WebView · 3 Platforms",
       hero_title: "Native offline Markdown app",
       hero_subtitle:
-        "One Rust core across macOS, Linux, and Android without a WebView, combining folder workspaces, standalone single-file editing, 22 Mermaid diagram types, a built-in terminal, and folder snapshots.",
+        "Hortus brings Markdown workspaces and 22 Mermaid diagram types to macOS, Linux, and Android. On macOS and Linux, edit single files, talk to Agents in a native panel, or open the built-in terminal.",
       hero_cta_download: "Download Hortus",
       hero_cta_download_os: "Download for {os}",
       hero_cta_github: "View on GitHub",
@@ -60,10 +60,10 @@
       why_eyebrow: "Comparison",
       why_title: "One native workspace",
       why_lead:
-        "Typical web or Electron note apps bundle a browser engine, shrink large Mermaid diagrams until labels become hard to read, and leave AI Agent workflows to external terminals and manual Git commits. Hortus puts them in one app backed by a single Rust core.",
+        "Typical web or Electron note apps bundle a browser engine, shrink large Mermaid diagrams, and leave Agent workflows to external terminals and manual Git commits. Hortus combines reading, editing, diagram layout, and native Agent conversations in one workspace.",
       pillar1_title: "Live Preview editing",
       pillar1_body:
-        "Double-click or press ⌘E / Ctrl+E for Live Preview without shifting the page. Edit code blocks and tables in place, or press ⌘/ / Ctrl+/ for Source Mode. On macOS and Linux, both modes offer a native bottom format toolbar and independent Body, Code, and Terminal font settings.",
+        "While reading, click </> or use ⌘/ on macOS or Ctrl+/ on Linux to view read-only source. Double-click to edit in place. Use ⌥⌘B on macOS or Ctrl+Alt+B on Linux to show or hide the format toolbar. Body, Code, and Terminal fonts are set independently.",
       pillar2_title: "Single-file mode",
       pillar2_body:
         "Open Markdown folders, existing Obsidian folders (ignoring .obsidian), or individual files directly from Finder or Linux file managers. Desktop apps also edit .txt, .yaml, .yml, .toml, .json, .csv, and .tsv files.",
@@ -84,13 +84,13 @@
       cmp_row1_k: "Editing model",
       cmp_row1_a: "Plain editor or browser preview",
       cmp_row1_b:
-        "Centered reading view by default; double-click or press ⌘E / Ctrl+E for Live Preview, code block, and table editing, or ⌘/ / Ctrl+/ for Source Mode",
+        "Centered reading view with read-only Source Mode. Double-click or press ⌘E on macOS or Ctrl+E on Linux for in-place editing",
       cmp_row2_k: "Agent workflows",
       cmp_row2_a: "External terminal or plugin",
-      cmp_row2_b: "Built-in terminal at the folder root, multi-profile launch, bundled hortus CLI, and read-only MCP",
+      cmp_row2_b: "Native Agent panel for ACP and Codex, built-in terminal, bundled hortus CLI, and read-only MCP",
       cmp_row3_k: "Change recovery",
       cmp_row3_a: "Manual Git commits",
-      cmp_row3_b: "Folder snapshot before launch; restore by block, file, or session after digest verification",
+      cmp_row3_b: "Folder snapshot before the first Agent message. Restore by block, file, or session after digest verification",
       cmp_row4_k: "Large Mermaid diagrams",
       cmp_row4_a: "Shrunk down or scrolled sideways",
       cmp_row4_b: "22 Mermaid diagram types laid out in Rust; large trees wrap into columns at body text size",
@@ -146,15 +146,15 @@
         "Supports up to 8 levels of nested subgraphs, Mermaid v11 @{ shape } syntax, YAML frontmatter across all 22 types, Focus Mode (25%–400% zoom, minimap, node search), and SVG, 2× PNG, or vector PDF export.",
 
       agent_eyebrow: "AI Agent Workflows",
-      agent_title: "Built-in terminal with snapshot restore",
+      agent_title: "Native Agent panel",
       agent_lead:
-        "Run terminal AI Agents directly at your folder root. Hortus snapshots the folder before launch so every change can be inspected and restored.",
-      step1_title: "Built-in terminal",
+        "Use a locally installed Agent on macOS or Linux. Replies stream as native Markdown, code, math, and Mermaid diagrams. The built-in terminal opens separately in the right sidebar.",
+      step1_title: "Start a conversation",
       step1_body:
-        "Press ⌃` on macOS or Ctrl+J on Linux to open a terminal at the folder root with HORTUS_VAULT set and bundled hortus in PATH. Manage named profiles or run a custom command.",
+        "Press ⌘⇧A on macOS or Ctrl+Shift+A on Linux to open the panel. Use an ACP client such as agy or omp, or use codex app-server. Hortus connects its read-only MCP server automatically.",
       step2_title: "Folder snapshot",
       step2_body:
-        "Before an Agent starts, Hortus takes a copy-on-write snapshot (APFS or reflink) inside the app data directory. If snapshotting fails, Hortus refuses to launch the Agent.",
+        "Hortus saves a folder snapshot in the app data directory before the first Agent message. It uses APFS or reflink copy-on-write where supported and blocks the message if the snapshot fails.",
       step3_title: "Change restore",
       step3_body:
         "External edits refresh open notes in place. Inspect line-level changes in Changes and restore a block, file, or full session after digest verification.",
@@ -234,7 +234,7 @@
       hero_badge: "单核 Rust · 无 WebView · 三端原生",
       hero_title: "本地原生 Markdown 笔记应用",
       hero_subtitle:
-        "三端共用一套 Rust 内核，不使用 WebView，支持 macOS, Linux 和 Android，集文件夹工作区、轻量单文件编辑、22 类 Mermaid 图表、内置终端与文件夹快照于一体。",
+        "Hortus 在 macOS、Linux 和 Android 上提供 Markdown 工作区和 22 类 Mermaid 图表。macOS 和 Linux 还支持单文件编辑、原生 Agent 对话面板和内置终端。",
       hero_cta_download: "下载 Hortus",
       hero_cta_download_os: "下载 {os} 版",
       hero_cta_github: "查看 GitHub",
@@ -266,10 +266,10 @@
       why_eyebrow: "方案差异",
       why_title: "原生一体的 Markdown 工作区",
       why_lead:
-        "常见 Web 或 Electron 笔记软件内置浏览器内核，绘制大幅 Mermaid 图表时会缩小文字或出现横向滚动，运行 AI Agent 时也需要额外打开终端并手动提交 Git 备份。Hortus 基于一套 Rust 原生内核，将读写、图表、终端和快照整合在同一应用中。",
+        "常见 Web 或 Electron 笔记软件内置浏览器内核，绘制大幅 Mermaid 图表时容易缩小文字，使用 Agent 时也需要额外打开终端并手动提交 Git 备份。Hortus 在同一工作区提供阅读、编辑、图表排版和原生 Agent 对话。",
       pillar1_title: "实时预览编辑",
       pillar1_body:
-        "双击或按 ⌘E / Ctrl+E 进入实时预览，页面位置保持不变。可原地编辑代码块和表格，或按 ⌘/ / Ctrl+/ 切换到源码模式。在 macOS 和 Linux 上，两种模式均提供原生底部格式工具栏，正文、代码和终端字体可独立配置。",
+        "阅读时，点击 </>，或在 macOS 按 ⌘/、在 Linux 按 Ctrl+/，可查看只读源码。双击可原位编辑。macOS 按 ⌥⌘B、Linux 按 Ctrl+Alt+B 可显示或隐藏格式工具栏。正文、代码和终端字体可分别设置。",
       pillar2_title: "轻量单文件",
       pillar2_body:
         "支持直接打开本地 Markdown 文件夹、现有 Obsidian 文件夹（自动忽略 .obsidian），或在 macOS 和 Linux 上从系统直接打开单个文件独立编辑。桌面端同时支持 .txt, .yaml, .yml, .toml, .json, .csv 和 .tsv 文件。",
@@ -289,13 +289,13 @@
         "文件夹模式与单文件模式并存：打开文件夹走完整工作区，从系统打开单文件直接独立编辑",
       cmp_row1_k: "读写模式",
       cmp_row1_a: "纯编辑框或浏览器预览",
-      cmp_row1_b: "默认居中阅读；双击或按 ⌘E / Ctrl+E 切入实时预览、代码块和表格编辑，按 ⌘/ / Ctrl+/ 切入源码模式",
+      cmp_row1_b: "默认居中阅读，可切换只读源码。双击，或在 macOS 按 ⌘E、在 Linux 按 Ctrl+E，可原位编辑",
       cmp_row2_k: "Agent 协作",
       cmp_row2_a: "额外打开终端或安装插件",
-      cmp_row2_b: "文件夹根目录内置终端、多配置档启动、自带 hortus CLI 与只读 MCP",
+      cmp_row2_b: "支持 ACP 和 Codex 的原生 Agent 对话面板、内置终端、hortus CLI 和只读 MCP",
       cmp_row3_k: "改动恢复",
       cmp_row3_a: "手动提交 Git 备份",
-      cmp_row3_b: "启动前创建文件夹快照；校验摘要后按块、单文件或整场会话恢复",
+      cmp_row3_b: "发送首条 Agent 消息前创建文件夹快照。校验摘要后可按块、单文件或整场会话恢复",
       cmp_row4_k: "大幅 Mermaid 图",
       cmp_row4_a: "整体缩成小字或横向滚动",
       cmp_row4_b: "原生支持 22 类 Mermaid 图型，Rust 引擎排版，大图按正文字号分栏",
@@ -343,18 +343,18 @@
         "支持最多 8 层嵌套 subgraph, Mermaid v11 @{ shape } 语法、全部 22 类图型的 YAML Frontmatter、专注模式（25%–400% 缩放、小地图、节点搜索），以及 SVG, 2× PNG 和矢量 PDF 导出。",
 
       agent_eyebrow: "AI Agent 协作",
-      agent_title: "内置终端配合文件夹快照",
+      agent_title: "原生 Agent 对话面板",
       agent_lead:
-        "在文件夹根目录直接运行终端 AI Agent。启动前自动创建文件夹快照，结束后逐块查看改动，按需恢复。",
-      step1_title: "内置终端",
+        "macOS 和 Linux 可在面板中使用本机已安装的 Agent。回复流式显示为原生 Markdown、代码、公式和 Mermaid 图表。内置终端可在右侧栏单独打开。",
+      step1_title: "开始对话",
       step1_body:
-        "macOS 按 ⌃`、Linux 按 Ctrl+J 在文件夹根目录打开终端，自动设置 HORTUS_VAULT 并将内置 hortus 加入 PATH；支持管理命名配置档或临时自定义命令。",
+        "macOS 按 ⌘⇧A、Linux 按 Ctrl+Shift+A 打开面板。可使用 agy, omp 等 ACP 客户端或 codex app-server。Hortus 会自动连接内置的只读 MCP 服务。",
       step2_title: "文件夹快照",
       step2_body:
-        "启动 Agent 前自动使用 APFS 或 reflink 写时复制创建文件夹快照并存放在应用数据目录中；快照未完整建立时，Hortus 拒绝启动 Agent。",
+        "发送首条 Agent 消息前，Hortus 会在应用数据目录中保存文件夹快照。系统支持时使用 APFS 或 reflink 写时复制。快照创建失败时会阻止发送。",
       step3_title: "改动恢复",
       step3_body:
-        "外部改动原地刷新打开中的笔记；在「改动」面板查看行级增删，校验摘要后按块、单文件或整场会话恢复。",
+        "外部改动会原地刷新已打开的笔记。可在「改动」面板查看行级改动，校验摘要后按块、单文件或整场会话恢复。",
       alt_changes_light:
         "Hortus Linux GTK4 浅色「改动」面板，展示行级增删与按块、单文件、整场会话恢复按钮",
       alt_changes_dark:
@@ -752,7 +752,7 @@
         }
       }
     } catch (_) {
-      // Offline or API rate-limited: keep valid static v1.4.0 / releases/latest links silently.
+      // Offline or API rate-limited: keep valid static v1.5.0 / releases/latest links silently.
     } finally {
       clearTimeout(timeoutId);
     }

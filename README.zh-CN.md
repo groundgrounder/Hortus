@@ -34,19 +34,19 @@
   <sub>同一张 81 节点 Mermaid 树形图在 700 px 宽度下：左为 Mermaid 默认布局，右为 Hortus 原生 Rust 分栏排版</sub>
 </p>
 
-Hortus 覆盖 **macOS 26.0+**、**Linux（GTK4）** 和 **Android**。三端共用一套 Rust 内核，不使用 WebView，可直接打开本地 Markdown 文件夹、现有 Obsidian 文件夹（自动忽略 `.obsidian`），或在 macOS 和 Linux 上直接打开单个文件独立编辑，在同一应用中提供阅读、编辑、22 类 Mermaid 图表和 AI Agent 终端协作。
+Hortus 是一款离线 Markdown 笔记应用，支持 **macOS 26.0+**、**Linux（GTK4）** 和 **Android**。三端共用一套 Rust 内核，支持阅读、编辑和 22 类 Mermaid 图表，无需 WebView。macOS 和 Linux 可打开 Markdown 或 Obsidian 文件夹（忽略 `.obsidian`），也可独立编辑单个文件。桌面工作区提供支持 ACP 和 Codex 的原生 Agent 对话面板、内置终端，并在发送首条 Agent 消息前创建文件夹快照。
 
 ## 方案差异
 
-常见 Web 或 Electron 笔记软件内置浏览器内核，绘制大幅 Mermaid 图表时容易缩小文字或出现横向滚动，运行 AI Agent 时也需要额外打开终端并手动提交 Git 备份。Hortus 基于一套 Rust 原生内核，将文件夹工作区、轻量单文件编辑、大图排版、内置终端和会话快照整合在同一应用中。
+常见 Web 或 Electron 笔记软件内置浏览器内核，绘制大幅 Mermaid 图表时容易缩小文字，使用 Agent 时也需要额外打开终端并手动提交 Git 备份。Hortus 在同一应用中提供文件夹工作区、单文件编辑、大图排版和原生 Agent 对话。
 
 | 维度 | 常见 Web 或 Electron 笔记软件 | Hortus |
 | --- | --- | --- |
 | 打开方式 | 通常需要先打开整个文件夹工作区 | 文件夹模式与单文件模式并存：打开文件夹走完整工作区，从系统打开单文件直接独立编辑 |
-| 读写模式 | 纯编辑框或浏览器预览 | 文件夹模式默认居中阅读，双击或按 `⌘E` / `Ctrl+E` 切入实时预览、代码块和表格编辑，按 `⌘/` / `Ctrl+/` 切入源码模式；单文件默认直接进入编辑视图 |
+| 读写模式 | 纯编辑框或浏览器预览 | 文件夹模式默认进入阅读态，可按 `⌘/` / `Ctrl+/` 查看只读源码，也可原位切入实时预览编辑。单文件默认进入编辑态 |
 | 大幅 Mermaid 图 | 整体缩成小字或横向滚动 | 原生支持 22 类 Mermaid 图型，Rust 引擎排版，大图按正文字号分栏 |
-| Agent 协作 | 额外打开终端或安装插件 | 文件夹根目录内置终端、多配置档启动、自带 `hortus` CLI 与只读 MCP |
-| 改动恢复 | 手动提交 Git 备份 | 启动前创建文件夹快照；校验摘要后按块、单文件或整场会话恢复 |
+| Agent 协作 | 额外打开终端或安装插件 | 支持 ACP 和 Codex 的原生 Agent 对话面板、内置终端、`hortus` CLI 和只读 MCP |
+| 改动恢复 | 手动提交 Git 备份 | 发送首条 Agent 消息前创建文件夹快照。校验摘要后可按块、单文件或整场会话恢复 |
 | 运行形态 | 自带浏览器内核 | 三端使用各自系统框架绘制，共用一套 Rust 内核，不使用 WebView |
 | 文件夹边界 | 混入应用状态与配置 | 兼容现有 Obsidian 文件夹并自动忽略 `.obsidian`；应用设置存放在 `~/.config/hortus` |
 
@@ -68,8 +68,10 @@ Hortus 在同一个标签页中提供阅读、编辑和本地知识图谱浏览�
 打开笔记后，Hortus 默认在居中列宽中展示正文，隐藏 Markdown 标记符以及 `<!-- … -->`、`%% … %%` 注释。
 
 - 界面直接渲染标题、列表、任务复选框、引用、Callout、脚注、代码块、列对齐表格、本地图片和紧凑 YAML Frontmatter 属性条。
-- 行内公式（`$…$`）和块级公式（`$$…$$`）通过 RaTeX 与内置 KaTeX 字体排版；复制公式时还原原始 `$` 或 `$$` 源码，公式出错时在原地显示原因。
+- 行内公式（`$…$`）和块级公式（`$$…$$`）通过 RaTeX 和内置 KaTeX 字体排版。复制公式可得到原始 `$` 或 `$$` 源码，公式出错时在原地显示原因。
 - 当外部程序修改已打开的笔记文件时，阅读界面会自动刷新并保持当前滚动位置。
+
+- 在 macOS 和 Linux 上，点击 `</>` 或按 `⌘/` / `Ctrl+/` 可查看只读语法高亮源码。双击源码可在点击位置切入编辑，页面位置不变。
 
 ### 编辑
 
@@ -86,7 +88,7 @@ Hortus 在同一个标签页中提供阅读、编辑和本地知识图谱浏览�
 
 - 编辑视图与阅读视图共用同一套排版：光标所在行展开 Markdown 源码，公式、图片、Mermaid 图表和嵌入卡片继续在原地显示，YAML Frontmatter 收为单行。
 - 单击或双击代码块和表格单元格后，可以直接在原地修改内容；代码块支持实时词法高亮，表格支持格内编辑。编辑状态下，macOS 按 `⌘/`、Linux 按 `Ctrl+/` 可在实时预览与源码模式之间切换。
-- macOS 和 Linux 的实时预览与源码模式均提供原生底部格式工具栏，覆盖文件夹工作区与单文件轻量窗。工具栏分 5 组提供 25 项格式动作，窗口变窄时将部分动作收进溢出菜单，支持原生单步撤销与表格单元格内的行内格式。受保护区域和输入法组字期间自动禁用动作。macOS 可用 `⌘B` / `⌘I`，Linux 可用 `Ctrl+B` / `Ctrl+I` 切换粗体与斜体。
+- 编辑时，macOS 按 `⌥⌘B`、Linux 按 `Ctrl+Alt+B` 可显示或隐藏底部格式工具栏，适用于文件夹和单文件窗口的实时预览和源码模式。工具栏分 5 组提供 25 项动作，支持单步撤销和表格单元格内的行内格式。窗口变窄时，部分动作收进溢出菜单。受保护区域或输入法组字期间禁用动作。macOS 可用 `⌘B` / `⌘I`、Linux 可用 `Ctrl+B` / `Ctrl+I` 切换粗体和斜体。
 - 在 **设置** 中可独立配置 **正文字体**、**代码字体**和 **终端字体**。字体选择器支持搜索和实时预览，并校验代码字体和终端字体是否等宽。选择后在所有已打开的窗口即时生效，阅读和编辑切换时保持滚动位置，且不影响 Mermaid 图表与 KaTeX 公式。
 - macOS 和 Linux 支持打开并编辑文件夹中的 7 种伴随纯文本文件（`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`）。这类文件采用等宽排版，YAML, TOML 和 JSON 支持词法高亮；快速打开和全文搜索收录这些文件，知识图谱不纳入这些文件。
 - 编辑支持 `[[` 双链补全和列表续写；重命名笔记或文件夹时，Hortus 会自动更新文件夹内的双链。
@@ -147,13 +149,18 @@ Hortus 内置 Rust 编写的 Mermaid 排版引擎，原生支持 22 类图型，
 
 ## AI Agent 协作
 
-Hortus 在桌面端提供内置终端、启动前文件夹快照、会话改动恢复以及离线只读命令行与 MCP 接口，方便在不破坏原有文件结构的前提下让命令行 Agent 协助整理笔记。
+### 原生 Agent 对话面板
+
+在 macOS 按 `⌘⇧A` 或在 Linux 按 `Ctrl+Shift+A`，可打开右侧栏的对话面板。Hortus 通过标准 ACP（`agy`, `omp` 等兼容客户端）或 Codex（`codex app-server`）协议启动本机已安装的命令行程序。
+
+- 回复流式显示为原生 Markdown、语法高亮代码、LaTeX 公式和 Mermaid 图表。可展开思考步骤和工具调用轨迹、处理权限请求，并在命令行程序支持时切换模型和思考强度。
+- 可将当前笔记或选区附为上下文片段，复制回复或将其插入光标位置，插入后可单步撤销。按 `Esc` 可中止当前轮次。Agent 或终端命令仍在运行时，关闭窗口或退出应用会弹出确认提示。
+- 发送首条消息前，Hortus 会创建文件夹快照并自动连接只读 `hortus` MCP。会话记录以 `0600` 权限保存在本机应用数据目录中。重新打开历史会话可继续对话并沿用原有快照。
 
 ### 终端
 
-macOS 按 `⌃\``、Linux 按 `Ctrl+J` 后，Hortus 会在当前文件夹根目录打开内置终端，自动注入 `HORTUS_VAULT` 环境变量，并将内置 `hortus` 命令加入 `PATH`。
+在 macOS 按 `` ⌃` `` 或在 Linux 按 `Ctrl+J`，可在右侧栏打开工作目录为文件夹根目录的内置终端。Hortus 会设置 `HORTUS_VAULT` 并将内置 `hortus` 加入 `PATH`。
 
-- 打开 **设置 → Agent** 后，应用无需执行外部程序即可扫描已安装的 CLI（`omp`, `codex`, `claude`, `gemini`, `opencode`, `aider`, `goose`），支持管理多套命名 `[[agent.profiles]]` 配置档或通过**自定义命令**弹窗临时启动。
 - 按 `⌃⌘L`（Linux 按 `Ctrl+Shift+L`）可发送当前笔记相对路径到终端，按 `⇧⌃⌘L`（Linux 按 `Ctrl+Shift+K`）可将选区经 bracketed paste 发送到终端，发送后不会自动按回车执行。
 
 ### 快照恢复
@@ -167,9 +174,9 @@ macOS 按 `⌃\``、Linux 按 `Ctrl+J` 后，Hortus 会在当前文件夹根目�
   <sub>Linux GTK4「改动」面板：在笔记旁逐块核对差异并按需恢复</sub>
 </p>
 
-启动独立 Agent 标签前，Hortus 会自动为整个文件夹创建快照并存放在应用数据目录中；在支持写时复制的系统上优先使用 APFS 或 reflink，保留附件权限，跳过 `.git`，不跟随符号链接。
+发送首条 Agent 消息前，Hortus 会为整个文件夹创建快照，存放在应用数据目录中。系统支持时使用 APFS 或 reflink 写时复制。快照保留附件权限，跳过 `.git`，不跟随符号链接。
 
-- 当快照未能完整建立时，Hortus 会拒绝启动该 Agent 会话。
+- 快照创建失败时，Hortus 会阻止发送首条消息。
 - 外部改动会原地刷新打开中的笔记；打开右侧**改动**面板可逐块查看行级增删与重命名记录，在校验文件摘要后按块、单文件或整场会话恢复内容。
 
 ### 命令行
@@ -180,7 +187,7 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 
 
 ### MCP
 
-通过 stdio 可以将 `hortus` 接入任意支持 MCP 的 Agent：
+支持 MCP 的 Agent 可通过 stdio 连接 `hortus`。
 
 ```json
 {
@@ -199,8 +206,8 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 
 
 三端原生应用共用一套 Rust 内核与相同的 22 类 Mermaid 图型，均不依赖 WebView。
 
-- **macOS**：基于 AppKit 和 SwiftUI，采用贴边半透明侧栏与单层液态玻璃顶栏，支持多窗口文件夹工作区、轻量单文件编辑、访达文件关联、工具标签停靠以及简体中文和英文界面。
-- **Linux**：基于 GTK4, libadwaita 和 VTE4，支持文件夹工作区、轻量单文件编辑、桌面文件关联、单实例路由、独立的正文、代码和终端字体选择器、Portal 文件对话框和 `fcitx5` 输入法。
+- **macOS**：基于 AppKit 和 SwiftUI，采用对称的 36 pt 液态玻璃顶栏。玻璃标签栏随标签增多而变窄，侧栏向内拖过最小宽度时自动收起，文件夹窗口无底部面板。支持多文件夹窗口、单文件编辑、访达文件关联、简体中文和英文界面。
+- **Linux**：基于 GTK4, libadwaita 和 VTE4，提供原生 Agent 对话面板、单图标侧栏控件、文件夹工作区、单文件编辑、桌面文件关联、单实例路由、独立的正文、代码和终端字体选择器、Portal 文件对话框以及 `fcitx5` 输入法。
 - **Android**：基于 Jetpack Compose 打开本地同步文件夹，支持阅读、编辑、内嵌卡片和知识图谱浏览，不申请 `INTERNET` 权限。
 
 ## 实测数据
@@ -229,21 +236,21 @@ macOS 版在 `Hortus.app` 中内置了 `Contents/Helpers/hortus`（在 **设置 
 
 ## 安装
 
-最新版本 `v1.4.0` 全部安装包及原生 SHA-256 摘要均发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
+最新版本 `v1.5.0` 全部安装包及原生 SHA-256 摘要均发布在 [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest)：
 
-| 平台 | 系统要求 | 下载包（`v1.4.0`） |
+| 平台 | 系统要求 | 下载包（`v1.5.0`） |
 | --- | --- | --- |
-| **macOS** | macOS 26.0+，Apple 芯片 | [`Hortus-1.4.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.4.0-arm64.tar.gz`][dl-mac-cli] |
-| **Linux** | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.4.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.4.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.4.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.4.0-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **Android** | Android 10+（API 29+），`arm64-v8a` | [`Hortus-1.4.0-android-arm64.apk`][dl-android] |
+| **macOS** | macOS 26.0+，Apple 芯片 | [`Hortus-1.5.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.5.0-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | `x86_64`，GTK4 ≥ 4.16，libadwaita ≥ 1.6，VTE4 ≥ 0.76 | [`hortus-linux_1.5.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.5.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.5.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.5.0-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Android 10+（API 29+），`arm64-v8a` | [`Hortus-1.5.0-android-arm64.apk`][dl-android] |
 
-[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/Hortus-1.4.0-arm64.dmg
-[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-cli-1.4.0-arm64.tar.gz
-[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux_1.4.0_amd64.deb
-[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux-1.4.0-1.x86_64.rpm
-[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux-1.4.0-x86_64-linux.tar.gz
-[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-cli-1.4.0-x86_64-linux.tar.gz
-[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/Hortus-1.4.0-android-arm64.apk
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/Hortus-1.5.0-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-cli-1.5.0-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-linux_1.5.0_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-linux-1.5.0-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-linux-1.5.0-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-cli-1.5.0-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/Hortus-1.5.0-android-arm64.apk
 
 ### macOS
 
@@ -277,7 +284,7 @@ nix profile add github:groundgrounder/Hortus
 
 ## 架构
 
-共享 Rust 工作区（`crates/`）负责目录监听、文件管理、Markdown 解析、内嵌展开、双链与标签索引、22 类 Mermaid 图型排版、RaTeX 公式排版、全文搜索、会话快照、配置读写以及离线 CLI 和 MCP 查询。三个原生应用（`apps/macos/`、`apps/linux/`、`apps/android/`）直接调用各自的系统框架绘制，不使用 WebView。下图由 `hortus mermaid render` 生成。
+共享 Rust 工作区（`crates/`）负责目录监听、文件管理、Markdown 解析、内嵌展开、双链和标签索引、22 类 Mermaid 图型排版、RaTeX 公式排版、全文搜索、会话快照、配置读写以及离线 CLI 和 MCP 查询。桌面 Agent 面板通过共享 Rust 运行时使用 ACP 和 Codex 协议。三个原生应用（`apps/macos/`、`apps/linux/`、`apps/android/`）直接调用各自的系统框架绘制，无需 WebView。下图由 `hortus mermaid render` 生成。
 
 <p align="center">
   <picture>

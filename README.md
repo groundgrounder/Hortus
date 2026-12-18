@@ -34,19 +34,19 @@
   <sub>The same 81-node Mermaid tree at 700 px: Mermaid default layout (left) beside Hortus native Rust columns (right)</sub>
 </p>
 
-Hortus runs on **macOS 26.0+**, **Linux (GTK4)**, and **Android**. All three apps share one Rust core without a WebView, opening plain Markdown folders, existing Obsidian folders (ignoring `.obsidian`), or standalone single files on macOS and Linux while combining reading, editing, 22 Mermaid diagram types, and built-in AI Agent terminal workflows.
+Hortus is an offline Markdown app for **macOS 26.0+**, **Linux (GTK4)**, and **Android**. The three apps share one Rust core for reading, editing, and 22 Mermaid diagram types without a WebView. On macOS and Linux, open Markdown or Obsidian folders (ignoring `.obsidian`) or edit single files. Desktop workspaces include a native Agent panel for ACP and Codex, a built-in terminal, and a folder snapshot before the first Agent message.
 
 ## Comparison
 
-Typical web or Electron note apps bundle a browser engine, shrink large Mermaid diagrams until labels become hard to read, and leave AI Agent workflows to external terminals and manual Git commits. Hortus puts folder workspaces, lightweight single-file editing, diagram layout, a built-in terminal, and session snapshots in one app backed by a single Rust core.
+Typical web or Electron note apps bundle a browser engine, shrink large Mermaid diagrams, and leave Agent workflows to external terminals and manual Git commits. Hortus combines folder workspaces, single-file editing, diagram layout, and native Agent conversations in one app.
 
 | Dimension | Typical web or Electron note app | Hortus |
 | --- | --- | --- |
 | Opening model | Usually requires opening a full folder workspace first | Folder Mode and single-file editing coexist: open a folder for the full workspace, or open individual files directly from the system |
-| Editing model | Plain editor or browser preview | Folder Mode opens in a centered reading view (double-click or press `⌘E` / `Ctrl+E` for Live Preview, code block, and table editing, or `⌘/` / `Ctrl+/` for Source Mode); single files open directly in editing view |
+| Editing model | Plain editor or browser preview | Folder Mode opens in reading view with read-only Source Mode (`⌘/` / `Ctrl+/`) and in-place Live Preview editing. Single files open directly in editing view |
 | Large Mermaid diagrams | Shrunk down or scrolled sideways | 22 native Mermaid diagram types laid out in Rust; large trees wrap into columns at body text size |
-| Agent workflows | External terminal or plugin | Built-in terminal at the folder root, multi-profile launch, bundled `hortus` CLI, and read-only MCP |
-| Change recovery | Manual Git commits | Folder snapshot taken before launch; restore by block, file, or session after digest verification |
+| Agent workflows | External terminal or plugin | Native Agent panel for ACP and Codex, built-in terminal, bundled `hortus` CLI, and read-only MCP |
+| Change recovery | Manual Git commits | Folder snapshot before the first Agent message. Restore by block, file, or session after digest verification |
 | Runtime model | Bundled browser engine | Platform UI frameworks over one Rust core, without a WebView |
 | Folder boundary | Mixed with app state | Opens existing Obsidian folders directly (ignoring `.obsidian`); settings live in `~/.config/hortus` |
 
@@ -71,6 +71,8 @@ When you open a note, Hortus displays it in a centered column by default, hiding
 - Inline (`$…$`) and display (`$$…$$`) LaTeX formulas typeset through RaTeX with bundled KaTeX fonts; copying restores the original `$` or `$$` source, and syntax errors show their cause in place.
 - When an external program updates an open note on disk, reading view refreshes automatically and preserves the current scroll position.
 
+- On macOS and Linux, click `</>` or press `⌘/` / `Ctrl+/` to view syntax-highlighted source in read-only mode. Double-click the source to edit at that position without shifting the page.
+
 ### Editing
 
 <p align="center">
@@ -86,7 +88,7 @@ On macOS and Linux, double-click anywhere in reading view or press `⌘E` (`Ctrl
 
 - Editing shares the same typography as reading: the active line expands its Markdown source while formulas, images, Mermaid cards, and embeds remain rendered in place, and YAML frontmatter collapses to a single line.
 - Click or double-click code blocks and table cells to edit them in place; code blocks provide live syntax highlighting and tables offer in-cell editing. While editing, press `⌘/` on macOS or `Ctrl+/` on Linux to toggle between Live Preview and Source Mode.
-- On macOS and Linux, the native bottom format toolbar is available in Live Preview and Source Mode in both Folder Mode and single-file windows. It offers 25 actions in 5 groups, an overflow menu for narrow windows, single-step native undo, and inline formatting in table cells. Actions disable in protected regions and during input method composition. Use `⌘B` / `⌘I` on macOS or `Ctrl+B` / `Ctrl+I` on Linux for bold and italic.
+- In Live Preview and Source Mode, press `⌥⌘B` on macOS or `Ctrl+Alt+B` on Linux to show or hide the bottom format toolbar in folder and single-file windows. Its 25 actions in 5 groups support single-step undo and inline formatting in table cells. Narrow windows use an overflow menu. Actions disable in protected regions and during input method composition. Use `⌘B` / `⌘I` on macOS or `Ctrl+B` / `Ctrl+I` on Linux for bold and italic.
 - In **Settings**, choose **Body Font**, **Code Font**, and **Terminal Font** independently. The searchable pickers provide live previews and verify that Code Font and Terminal Font selections are monospace. Changes apply immediately across all open windows. Switching between reading and editing keeps the scroll position steady, and font settings leave Mermaid and KaTeX unchanged.
 - macOS and Linux open and edit 7 companion plain-text formats inside the folder (`.txt`, `.yaml`, `.yml`, `.toml`, `.json`, `.csv`, `.tsv`) in monospace, with syntax highlighting for YAML, TOML, and JSON. Quick Open and full-text search index these files, while the knowledge graph excludes them.
 - Editing supports `[[` wikilink completion and list continuation; renaming a note or folder automatically updates links across the folder.
@@ -147,13 +149,18 @@ All 8 edge-based diagram types share one orthogonal routing and edge label place
 
 ## AI Agent workflows
 
-On desktop platforms, Hortus pairs a built-in terminal with pre-launch folder snapshots, in-app change restore, and offline read-only CLI and MCP interfaces so terminal Agents can work directly on your local Markdown folder safely.
+### Native Agent panel
+
+Press `⌘⇧A` on macOS or `Ctrl+Shift+A` on Linux to open the panel in the right sidebar. Hortus launches a locally installed CLI over standard ACP (`agy`, `omp`, or another compatible CLI) or Codex (`codex app-server`).
+
+- Replies stream as native Markdown, highlighted code, LaTeX math, and Mermaid diagrams. Expand thinking and tool traces as needed, respond to permission requests, and switch models or reasoning effort when the CLI supports it.
+- Attach the active note or selection as context. Copy a reply or insert it at the cursor with single-step undo. Press `Esc` to stop the current turn. Hortus asks for confirmation before closing a window or quitting while a turn or terminal command is running.
+- Before sending the first message, Hortus snapshots the folder and automatically connects the read-only `hortus` MCP server. Session transcripts are stored in the local app data directory with `0600` permissions. Reopen a session to continue it with its existing snapshot.
 
 ### Terminal
 
-Press `⌃\`` on macOS or `Ctrl+J` on Linux to open the built-in terminal at the folder root; Hortus sets `HORTUS_VAULT` automatically and adds the bundled `hortus` binary to `PATH`.
+Press `` ⌃` `` on macOS or `Ctrl+J` on Linux to open the built-in terminal in the right sidebar at the folder root. Hortus sets `HORTUS_VAULT` and adds the bundled `hortus` binary to `PATH`.
 
-- **Settings → Agent** detects installed CLIs (`omp`, `codex`, `claude`, `gemini`, `opencode`, `aider`, `goose`) without executing them, manages named `[[agent.profiles]]`, and provides a **Custom Command** dialog for one-off launches.
 - Send the active note's relative path to the terminal (`⌃⌘L` on macOS, `Ctrl+Shift+L` on Linux) or send the selection via bracketed paste (`⇧⌃⌘L` on macOS, `Ctrl+Shift+K` on Linux) without pressing Enter automatically.
 
 ### Snapshot restore
@@ -167,9 +174,9 @@ Press `⌃\`` on macOS or `Ctrl+J` on Linux to open the built-in terminal at the
   <sub>Linux GTK4 Changes panel: inspect line-level diffs beside the note and restore individually</sub>
 </p>
 
-Before starting an Agent tab, Hortus captures a snapshot of the entire folder inside the app data directory, using APFS or reflink copy-on-write when supported, preserving attachment permissions, skipping `.git`, and never following symlinks.
+Before the first Agent message, Hortus snapshots the entire folder in the app data directory. It uses APFS or reflink copy-on-write where supported, preserves attachment permissions, skips `.git`, and never follows symlinks.
 
-- If snapshotting does not complete cleanly, Hortus refuses to start the Agent session.
+- If the snapshot fails, Hortus blocks the first message.
 - External edits refresh open notes in place; the **Changes** panel displays line-level additions, removals, and renames, allowing you to restore by block, single file, or full session after digest verification.
 
 ### CLI
@@ -199,8 +206,8 @@ Connect any MCP-compatible Agent over stdio:
 
 All three native apps share one Rust core and the same 22 Mermaid diagram types without a WebView.
 
-- **macOS**: built with AppKit and SwiftUI featuring edge-to-edge translucent sidebars and a single-layer Liquid Glass top bar, multi-window folder workspaces, standalone single-file editing, Finder file associations, dockable tool tabs, and English and Simplified Chinese interfaces.
-- **Linux**: built with GTK4, libadwaita, and VTE4 with folder workspaces, standalone single-file editing, desktop file associations, single-instance routing, independent Body, Code, and Terminal font pickers, Portal file dialogs, and `fcitx5` input.
+- **macOS**: AppKit and SwiftUI provide a symmetric 36 pt Liquid Glass top bar, a glass tab strip that narrows as tabs open, and sidebars that collapse when dragged inward past their minimum width. Folder windows have no bottom panel. Hortus supports multiple folder windows, single-file editing, Finder file associations, and English and Simplified Chinese interfaces.
+- **Linux**: GTK4, libadwaita, and VTE4 provide the native Agent panel, single-icon sidebar controls, folder workspaces, single-file editing, desktop file associations, single-instance routing, independent Body, Code, and Terminal font pickers, Portal file dialogs, and `fcitx5` input.
 - **Android**: uses Jetpack Compose to open local synced folders for reading, editing, embeds, and knowledge graph browsing, requesting no `INTERNET` permission.
 
 ## Performance
@@ -229,21 +236,21 @@ Measured on the original [CC0 demo folder](fixtures/demo-vault/README.md); each 
 
 ## Install
 
-All `v1.4.0` packages and native SHA-256 digests are published on [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
+All `v1.5.0` packages and native SHA-256 digests are published on [GitHub Releases](https://github.com/groundgrounder/Hortus/releases/latest):
 
-| Platform | Requirements | Packages (`v1.4.0`) |
+| Platform | Requirements | Packages (`v1.5.0`) |
 | --- | --- | --- |
-| **macOS** | macOS 26.0+, Apple Silicon | [`Hortus-1.4.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.4.0-arm64.tar.gz`][dl-mac-cli] |
-| **Linux** | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.4.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.4.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.4.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.4.0-x86_64-linux.tar.gz`][dl-linux-cli] |
-| **Android** | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.4.0-android-arm64.apk`][dl-android] |
+| **macOS** | macOS 26.0+, Apple Silicon | [`Hortus-1.5.0-arm64.dmg`][dl-mac-dmg] · [`hortus-cli-1.5.0-arm64.tar.gz`][dl-mac-cli] |
+| **Linux** | `x86_64`, GTK4 ≥ 4.16, libadwaita ≥ 1.6, VTE4 ≥ 0.76 | [`hortus-linux_1.5.0_amd64.deb`][dl-linux-deb] · [`hortus-linux-1.5.0-1.x86_64.rpm`][dl-linux-rpm] · [`hortus-linux-1.5.0-x86_64-linux.tar.gz`][dl-linux-tar] · [`hortus-cli-1.5.0-x86_64-linux.tar.gz`][dl-linux-cli] |
+| **Android** | Android 10+ (API 29+), `arm64-v8a` | [`Hortus-1.5.0-android-arm64.apk`][dl-android] |
 
-[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/Hortus-1.4.0-arm64.dmg
-[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-cli-1.4.0-arm64.tar.gz
-[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux_1.4.0_amd64.deb
-[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux-1.4.0-1.x86_64.rpm
-[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux-1.4.0-x86_64-linux.tar.gz
-[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-cli-1.4.0-x86_64-linux.tar.gz
-[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/Hortus-1.4.0-android-arm64.apk
+[dl-mac-dmg]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/Hortus-1.5.0-arm64.dmg
+[dl-mac-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-cli-1.5.0-arm64.tar.gz
+[dl-linux-deb]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-linux_1.5.0_amd64.deb
+[dl-linux-rpm]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-linux-1.5.0-1.x86_64.rpm
+[dl-linux-tar]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-linux-1.5.0-x86_64-linux.tar.gz
+[dl-linux-cli]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-cli-1.5.0-x86_64-linux.tar.gz
+[dl-android]: https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/Hortus-1.5.0-android-arm64.apk
 
 ### macOS
 
@@ -277,7 +284,7 @@ Install the signed APK and grant folder access to open a local synced folder. Th
 
 ## Architecture
 
-One Rust workspace (`crates/`) handles directory watching, file management, Markdown parsing, embeds, link and tag indexing, layout for 22 Mermaid diagram types, RaTeX math, full-text search, session snapshots, configuration, and offline CLI and MCP queries. Three native apps (`apps/macos/`, `apps/linux/`, `apps/android/`) draw directly with platform frameworks without a WebView. Hortus generated the diagram below with `hortus mermaid render`.
+One Rust workspace (`crates/`) handles directory watching, file management, Markdown parsing, embeds, link and tag indexing, layout for 22 Mermaid diagram types, RaTeX math, full-text search, session snapshots, configuration, and offline CLI and MCP queries. The desktop Agent panel uses the shared Rust runtime for ACP and Codex. Three native apps (`apps/macos/`, `apps/linux/`, `apps/android/`) draw directly with platform frameworks without a WebView. Hortus generated the diagram below with `hortus mermaid render`.
 
 <p align="center">
   <picture>

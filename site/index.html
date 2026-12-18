@@ -23,20 +23,20 @@
     })();
   </script>
   <title>Hortus: Native Markdown app</title>
-  <meta name="description" content="Hortus is an offline Markdown app for folder workspaces, single-file editing, 22 Mermaid diagram types, and AI Agent terminal workflows on macOS, Linux, and Android. One Rust core, no WebView.">
+  <meta name="description" content="Offline Markdown app for macOS, Linux, and Android with 22 Mermaid diagram types. macOS and Linux have a native Agent panel for ACP and Codex and a built-in terminal.">
   <link rel="icon" type="image/svg+xml" href="assets/hortus-icon.svg">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Hortus">
   <meta property="og:title" content="Hortus: Native Markdown app">
-  <meta property="og:description" content="One Rust core, no WebView. Folder workspaces, standalone single-file editing, 22 Mermaid diagram types, RaTeX math, built-in terminal, and folder snapshots on macOS, Linux, and Android.">
+  <meta property="og:description" content="Offline Markdown app for macOS, Linux, and Android with 22 Mermaid diagram types. macOS and Linux have a native Agent panel for ACP and Codex and a built-in terminal.">
   <meta property="og:url" content="https://groundgrounder.github.io/Hortus/">
   <meta property="og:image" content="https://groundgrounder.github.io/Hortus/assets/og-preview.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Hortus: Native Markdown app">
-  <meta name="twitter:description" content="Offline Markdown app for folder workspaces, single-file editing, 22 Mermaid diagram types, and AI Agent workflows on macOS, Linux, and Android. One Rust core, no WebView.">
+  <meta name="twitter:description" content="Offline Markdown app for macOS, Linux, and Android with 22 Mermaid diagram types. macOS and Linux have a native Agent panel for ACP and Codex and a built-in terminal.">
   <meta name="twitter:image" content="https://groundgrounder.github.io/Hortus/assets/og-preview.png">
 
   <link rel="stylesheet" href="styles.css">
@@ -94,7 +94,7 @@
         <div class="hero-copy">
           <p class="hero-badge" data-i18n="hero_badge">One Rust Core · No WebView · 3 Platforms</p>
           <h1 class="hero-title" id="main-heading" tabindex="-1" data-i18n="hero_title">Native offline Markdown app</h1>
-          <p class="hero-subtitle" data-i18n="hero_subtitle">One Rust core across macOS, Linux, and Android without a WebView, combining folder workspaces, standalone single-file editing, 22 Mermaid diagram types, a built-in terminal, and folder snapshots.</p>
+          <p class="hero-subtitle" data-i18n="hero_subtitle">Hortus brings Markdown workspaces and 22 Mermaid diagram types to macOS, Linux, and Android. On macOS and Linux, edit single files, talk to Agents in a native panel, or open the built-in terminal.</p>
           <div class="hero-actions">
             <a class="btn btn-primary" id="hero-download-btn" href="#download" data-i18n="hero_cta_download">Download Hortus</a>
             <a class="btn btn-secondary" href="https://github.com/groundgrounder/Hortus" target="_blank" rel="noopener noreferrer" data-i18n="hero_cta_github">View on GitHub</a>
@@ -144,7 +144,7 @@
         <div class="section-header">
           <p class="section-eyebrow" data-i18n="why_eyebrow">Comparison</p>
           <h2 class="section-title" data-i18n="why_title">One native workspace</h2>
-          <p class="section-lead" data-i18n="why_lead">Typical web or Electron note apps bundle a browser engine, shrink large Mermaid diagrams until labels become hard to read, and leave AI Agent workflows to external terminals and manual Git commits. Hortus puts them in one app backed by a single Rust core.</p>
+          <p class="section-lead" data-i18n="why_lead">Typical web or Electron note apps bundle a browser engine, shrink large Mermaid diagrams, and leave Agent workflows to external terminals and manual Git commits. Hortus combines reading, editing, diagram layout, and native Agent conversations in one workspace.</p>
         </div>
 
         <div class="pillars-grid">
@@ -153,7 +153,7 @@
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
             </div>
             <h3 data-i18n="pillar1_title">Live Preview editing</h3>
-            <p data-i18n="pillar1_body">Double-click or press ⌘E / Ctrl+E for Live Preview without shifting the page. Edit code blocks and tables in place, or press ⌘/ / Ctrl+/ for Source Mode. On macOS and Linux, both modes offer a native bottom format toolbar and independent Body, Code, and Terminal font settings.</p>
+            <p data-i18n="pillar1_body">While reading, click &lt;/&gt; or use ⌘/ on macOS or Ctrl+/ on Linux to view read-only source. Double-click to edit in place. Use ⌥⌘B on macOS or Ctrl+Alt+B on Linux to show or hide the format toolbar. Body, Code, and Terminal fonts are set independently.</p>
           </article>
 
           <article class="pillar-card">
@@ -200,17 +200,17 @@
               <tr>
                 <th scope="row" data-i18n="cmp_row1_k">Editing model</th>
                 <td data-i18n="cmp_row1_a">Plain editor or browser preview</td>
-                <td data-i18n="cmp_row1_b">Centered reading view by default; double-click or press ⌘E / Ctrl+E for Live Preview, code block, and table editing, or ⌘/ / Ctrl+/ for Source Mode</td>
+                <td data-i18n="cmp_row1_b">Centered reading view with read-only Source Mode. Double-click or press ⌘E on macOS or Ctrl+E on Linux for in-place editing</td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="cmp_row2_k">Agent workflows</th>
                 <td data-i18n="cmp_row2_a">External terminal or plugin</td>
-                <td data-i18n="cmp_row2_b">Built-in terminal at the folder root, multi-profile launch, bundled hortus CLI, and read-only MCP</td>
+                <td data-i18n="cmp_row2_b">Native Agent panel for ACP and Codex, built-in terminal, bundled hortus CLI, and read-only MCP</td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="cmp_row3_k">Change recovery</th>
                 <td data-i18n="cmp_row3_a">Manual Git commits</td>
-                <td data-i18n="cmp_row3_b">Folder snapshot before launch; restore by block, file, or session after digest verification</td>
+                <td data-i18n="cmp_row3_b">Folder snapshot before the first Agent message. Restore by block, file, or session after digest verification</td>
               </tr>
               <tr>
                 <th scope="row" data-i18n="cmp_row4_k">Large Mermaid diagrams</th>
@@ -393,21 +393,21 @@
       <div class="container">
         <div class="section-header">
           <p class="section-eyebrow" data-i18n="agent_eyebrow">AI Agent Workflows</p>
-          <h2 class="section-title" data-i18n="agent_title">Built-in terminal with snapshot restore</h2>
-          <p class="section-lead" data-i18n="agent_lead">Run terminal AI Agents directly at your folder root. Hortus snapshots the folder before launch so every change can be inspected and restored.</p>
+          <h2 class="section-title" data-i18n="agent_title">Native Agent panel</h2>
+          <p class="section-lead" data-i18n="agent_lead">Use a locally installed Agent on macOS or Linux. Replies stream as native Markdown, code, math, and Mermaid diagrams. The built-in terminal opens separately in the right sidebar.</p>
         </div>
 
         <div class="steps-grid">
           <article class="step-card">
             <span class="step-num">01</span>
-            <h3 data-i18n="step1_title">Built-in terminal</h3>
-            <p data-i18n="step1_body">Press ⌃` on macOS or Ctrl+J on Linux to open a terminal at the folder root with HORTUS_VAULT set and bundled hortus in PATH. Manage named profiles or run a custom command.</p>
+            <h3 data-i18n="step1_title">Start a conversation</h3>
+            <p data-i18n="step1_body">Press ⌘⇧A on macOS or Ctrl+Shift+A on Linux to open the panel. Use an ACP client such as agy or omp, or use codex app-server. Hortus connects its read-only MCP server automatically.</p>
           </article>
 
           <article class="step-card">
             <span class="step-num">02</span>
             <h3 data-i18n="step2_title">Folder snapshot</h3>
-            <p data-i18n="step2_body">Before an Agent starts, Hortus takes a copy-on-write snapshot (APFS or reflink) inside the app data directory. If snapshotting fails, Hortus refuses to launch the Agent.</p>
+            <p data-i18n="step2_body">Hortus saves a folder snapshot in the app data directory before the first Agent message. It uses APFS or reflink copy-on-write where supported and blocks the message if the snapshot fails.</p>
           </article>
 
           <article class="step-card">
@@ -532,7 +532,7 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
         <div class="download-head-row">
           <div class="release-pill">
             <span data-i18n="dl_latest_label">Latest release</span>
-            <span class="release-version" id="release-version">v1.4.0</span>
+            <span class="release-version" id="release-version">v1.5.0</span>
           </div>
           <a id="all-releases-link" href="https://github.com/groundgrounder/Hortus/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="dl_all_releases">All release assets (with SHA-256 digests) →</a>
         </div>
@@ -547,11 +547,11 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
             <p class="platform-req" data-i18n="mac_req">macOS 26.0+ · Apple Silicon</p>
             <p class="platform-desc" data-i18n="mac_desc">AppKit and SwiftUI multi-window workspace. Ad-hoc signed DMG with bundled hortus CLI.</p>
             <div class="platform-links">
-              <a class="btn btn-primary btn-sm" id="dl-macos-dmg" href="https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/Hortus-1.4.0-arm64.dmg" data-i18n="mac_btn">Download .dmg</a>
+              <a class="btn btn-primary btn-sm" id="dl-macos-dmg" href="https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/Hortus-1.5.0-arm64.dmg" data-i18n="mac_btn">Download .dmg</a>
             </div>
             <div class="platform-extra">
               <div class="platform-sublinks">
-                <a id="dl-macos-cli" href="https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-cli-1.4.0-arm64.tar.gz" data-i18n="mac_cli">Standalone CLI (.tar.gz)</a>
+                <a id="dl-macos-cli" href="https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-cli-1.5.0-arm64.tar.gz" data-i18n="mac_cli">Standalone CLI (.tar.gz)</a>
               </div>
               <p class="platform-note">
                 <span data-i18n="mac_note">Ad-hoc signed; first launch requires approval—see</span>
@@ -569,13 +569,13 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
             <p class="platform-req" data-i18n="linux_req">x86_64 · GTK4 ≥ 4.16 · libadwaita ≥ 1.6 · VTE4 ≥ 0.76</p>
             <p class="platform-desc" data-i18n="linux_desc">GTK4, libadwaita, and VTE4 desktop app with bundled hortus CLI, Portal dialogs, and fcitx5 input.</p>
             <div class="platform-links">
-              <a class="btn btn-primary btn-sm" id="dl-linux-deb" href="https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux_1.4.0_amd64.deb" data-i18n="linux_btn">Download .deb</a>
+              <a class="btn btn-primary btn-sm" id="dl-linux-deb" href="https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-linux_1.5.0_amd64.deb" data-i18n="linux_btn">Download .deb</a>
             </div>
             <div class="platform-extra">
               <div class="platform-sublinks">
-                <a id="dl-linux-rpm" href="https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux-1.4.0-1.x86_64.rpm">.rpm</a>
-                <a id="dl-linux-tar" href="https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-linux-1.4.0-x86_64-linux.tar.gz">.tar.gz</a>
-                <a id="dl-linux-cli" href="https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/hortus-cli-1.4.0-x86_64-linux.tar.gz" data-i18n="linux_cli">CLI</a>
+                <a id="dl-linux-rpm" href="https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-linux-1.5.0-1.x86_64.rpm">.rpm</a>
+                <a id="dl-linux-tar" href="https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-linux-1.5.0-x86_64-linux.tar.gz">.tar.gz</a>
+                <a id="dl-linux-cli" href="https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/hortus-cli-1.5.0-x86_64-linux.tar.gz" data-i18n="linux_cli">CLI</a>
               </div>
               <div class="nix-snippet">
                 <code id="nix-cmd">nix run github:groundgrounder/Hortus</code>
@@ -596,7 +596,7 @@ hortus mermaid render "diagram.mmd" --theme dark --out out.svg</code></pre>
             <p class="platform-req" data-i18n="android_req">Android 10+ · arm64-v8a</p>
             <p class="platform-desc" data-i18n="android_desc">Jetpack Compose app for local synced folders with 22 Mermaid types and no INTERNET permission.</p>
             <div class="platform-links">
-              <a class="btn btn-primary btn-sm" id="dl-android-apk" href="https://github.com/groundgrounder/Hortus/releases/download/v1.4.0/Hortus-1.4.0-android-arm64.apk" data-i18n="android_btn">Download .apk</a>
+              <a class="btn btn-primary btn-sm" id="dl-android-apk" href="https://github.com/groundgrounder/Hortus/releases/download/v1.5.0/Hortus-1.5.0-android-arm64.apk" data-i18n="android_btn">Download .apk</a>
             </div>
             <div class="platform-extra">
               <p class="platform-note" data-i18n="android_note">Signed Release APK. Zero network permissions requested.</p>
