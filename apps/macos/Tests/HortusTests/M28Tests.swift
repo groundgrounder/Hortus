@@ -578,7 +578,7 @@ struct M28Tests {
         window.isReleasedWhenClosed = false
         window.setFrame(NSRect(x: 100, y: 100, width: 1280, height: 720), display: true)
         application.register(window, record: record)
-        window.makeKeyAndOrderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
 
         func settle(_ ms: Int = 220) async throws {

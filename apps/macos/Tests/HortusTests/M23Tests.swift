@@ -866,7 +866,7 @@ struct M23Tests {
         await controller.stopWatchingAndWait()
         let window = makeWindow()
         window.contentView = NSHostingView(rootView: StandaloneWindowRoot(application: application, controller: controller))
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
 
         func retarget(to target: URL) throws {

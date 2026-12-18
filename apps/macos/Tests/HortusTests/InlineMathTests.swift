@@ -528,7 +528,7 @@ struct InlineMathTests {
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             f.view.appearance = NSAppearance(named: appearance)
             for focusBody in [true, false] {
-                f.editing.window.makeKeyAndOrderFront(nil)
+                TestWindowSupport.present(f.editing.window)
                 f.view.setSelectedRange(NSRange(location: 0, length: f.view.sourceUTF16Length))
                 f.editing.window.makeFirstResponder(focusBody ? f.view : field)
                 #expect((f.editing.window.firstResponder === f.view) == focusBody)

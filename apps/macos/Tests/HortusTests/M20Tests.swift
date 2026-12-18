@@ -527,8 +527,7 @@ struct M20Tests {
         #expect(abs(visibleAfter - visibleBefore) <= 2.0, "双击切编辑视口跳动超限：before=\(visibleBefore), after=\(visibleAfter)")
 
         // 3. 列表不自动续写、任务复选框不切换、`[[` 不弹双链补全
-        harness.window.makeKeyAndOrderFront(nil)
-        harness.window.makeFirstResponder(editView)
+        TestWindowSupport.present(harness.window, firstResponder: editView)
 
         let dashRange = (editView.string as NSString).range(of: "- plain dash line")
         let dashEnd = NSMaxRange(dashRange)

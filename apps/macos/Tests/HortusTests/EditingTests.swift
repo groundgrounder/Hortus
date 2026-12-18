@@ -42,8 +42,7 @@ struct EditingTests {
             window.contentView = scroll
             scroll.documentView = view
             scroll.layoutSubtreeIfNeeded()
-            window.makeKeyAndOrderFront(nil); window.orderFrontRegardless(); window.makeKey()
-            window.makeFirstResponder(view)
+            TestWindowSupport.present(window, firstResponder: view)
             window.contentView?.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
             coordinator.view = view
@@ -67,10 +66,8 @@ struct EditingTests {
         /// 先完成窗口显示、TextKit 全文布局和滚动视图排版，再开始测试可见位置。
         func layoutHost() {
             if window.isMiniaturized { window.deminiaturize(nil) }
-            if !window.isVisible || !window.isKeyWindow {
-                window.makeKeyAndOrderFront(nil)
-                window.orderFrontRegardless()
-                window.makeKey()
+            if !window.isVisible {
+                TestWindowSupport.present(window, firstResponder: view)
             }
             window.contentView?.layoutSubtreeIfNeeded()
             scroll.layoutSubtreeIfNeeded()
@@ -274,8 +271,7 @@ struct EditingTests {
         window.isReleasedWhenClosed = false
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 28))
         window.contentView = field
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(field)
+        TestWindowSupport.present(window, firstResponder: field)
         let editor = try #require(field.currentEditor() as? NSTextView)
         editor.insertText("note", replacementRange: editor.selectedRange())
         editor.breakUndoCoalescing()

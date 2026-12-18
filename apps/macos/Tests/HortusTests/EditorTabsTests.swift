@@ -19,7 +19,7 @@ struct EditorTabsTests {
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = host
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
         try await settle(host)
         // M22 单层胶囊标签条占满中间列可用宽度以居中单标签胶囊，绝不超出 maximumWidth。

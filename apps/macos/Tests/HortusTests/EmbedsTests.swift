@@ -178,7 +178,7 @@ import Testing
         let previousMenu = NSApp.mainMenu
         NSApp.mainMenu = menu
         defer { NSApp.mainMenu = previousMenu }
-        host.window.makeKey()
+        TestWindowSupport.present(host.window)
         #expect(host.window.makeFirstResponder(view))
         view.setSelectedRange(linkRange)
         SendToTerminalMenuState.sync(workspace: workspace)
@@ -218,7 +218,7 @@ import Testing
         outer.setFrameOrigin(NSPoint(x: 480, y: 0))
         window.contentView?.addSubview(mmd)
         window.contentView?.addSubview(outer)
-        window.orderFrontRegardless()
+        TestWindowSupport.present(window)
         defer { mmd.cancel(); outer.cancel(); window.close() }
         try await wait(window) {
             mmd.inspectionDiagramView != nil && outer.inspectionEmbeddedCards.first?.inspectionDiagramCount == 1

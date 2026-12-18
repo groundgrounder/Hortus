@@ -220,7 +220,7 @@ struct M30Tests {
             )
             window.isReleasedWhenClosed = false
             window.contentView = host
-            window.orderFront(nil)
+            TestWindowSupport.present(window)
             defer { window.close() }
             try await Task.sleep(for: .milliseconds(80))
             host.layoutSubtreeIfNeeded()
@@ -276,7 +276,7 @@ struct M30Tests {
         )
         window.isReleasedWhenClosed = false
         window.contentView = host
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
         try await Task.sleep(for: .milliseconds(90))
         host.layoutSubtreeIfNeeded()
@@ -370,7 +370,7 @@ struct M30Tests {
         )
         window.isReleasedWhenClosed = false
         window.contentView = host
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
         try await Task.sleep(for: .milliseconds(100))
         host.layoutSubtreeIfNeeded()
@@ -531,7 +531,7 @@ struct M30Tests {
             )
             window.isReleasedWhenClosed = false
             window.contentView = host
-            window.orderFront(nil)
+            TestWindowSupport.present(window)
             defer { window.close() }
             try await Task.sleep(for: .milliseconds(120))
             host.layoutSubtreeIfNeeded()
@@ -711,7 +711,7 @@ struct M30Tests {
         let folderWindow = NSWindow(contentViewController: editorHost)
         folderWindow.isReleasedWhenClosed = false
         folderWindow.setFrame(NSRect(x: 100, y: 100, width: 760, height: 520), display: true)
-        folderWindow.makeKeyAndOrderFront(nil)
+        TestWindowSupport.present(folderWindow)
         defer { folderWindow.close() }
 
         for _ in 0..<200 {
@@ -841,7 +841,7 @@ struct M30Tests {
         standaloneWindow.isReleasedWhenClosed = false
         standaloneWindow.setFrame(NSRect(x: 140, y: 140, width: 760, height: 520), display: true)
         controller.window = standaloneWindow
-        standaloneWindow.makeKeyAndOrderFront(nil)
+        TestWindowSupport.present(standaloneWindow)
         defer { standaloneWindow.close() }
 
         for _ in 0..<200 {
@@ -970,7 +970,7 @@ struct M30Tests {
         window.isReleasedWhenClosed = false
         window.setFrame(NSRect(x: 60, y: 60, width: 1340, height: 760), display: true)
         application.register(window, record: record)
-        window.makeKeyAndOrderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
 
         func settle(_ ms: Int = 280) async throws {
@@ -1133,7 +1133,7 @@ struct M30Tests {
         standaloneWindow.isReleasedWhenClosed = false
         standaloneWindow.setFrame(NSRect(x: 100, y: 100, width: 960, height: 640), display: true)
         standaloneController.window = standaloneWindow
-        standaloneWindow.makeKeyAndOrderFront(nil)
+        TestWindowSupport.present(standaloneWindow)
         defer { standaloneWindow.close() }
         try await Task.sleep(for: .milliseconds(260))
         standaloneWindow.layoutIfNeeded()

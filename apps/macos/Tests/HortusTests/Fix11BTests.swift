@@ -490,7 +490,7 @@ struct Fix11BTests {
             window.isReleasedWhenClosed = false
             window.contentView = scroll
             scroll.documentView = view
-            window.makeKeyAndOrderFront(nil)
+            TestWindowSupport.present(window)
             let coordinator = NoteText.EditorCoordinator()
             coordinator.view = view
             view.editingCoordinator = coordinator

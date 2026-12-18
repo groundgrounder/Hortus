@@ -50,17 +50,25 @@ struct M26Tests {
     }
 
     @Test func standaloneMountActivatesTargetAfterRegistrationAndDeduplicates() async throws {
+        InspectionWindowPolicy.modeOverrideForTesting = .interactive
+        InspectionWindowPolicy.suppressAppActivationForTesting = true
+        defer {
+            InspectionWindowPolicy.modeOverrideForTesting = nil
+            InspectionWindowPolicy.suppressAppActivationForTesting = false
+        }
         let fixture = try Fixture()
         defer { fixture.cleanup() }
         let note = try fixture.writeFile("outside/readme.md", "# Readme\n")
         let application = try await fixture.makeApplication()
         let oldWindow = TrackingWindow(title: "Folder")
+        defer { oldWindow.close() }
         application.mainWindowPresented = true
         application.initial.window = oldWindow
         application.register(oldWindow, record: application.initial)
-        oldWindow.makeKeyAndOrderFront(nil)
+        TestWindowSupport.present(oldWindow)
 
         var mountedWindow: NSWindow?
+        defer { mountedWindow?.close() }
         var activationCountBeforeRegistration: Int?
         var callbackCount = 0
         application.showStandaloneWindow = { id in
@@ -98,12 +106,19 @@ struct M26Tests {
     }
 
     @Test func folderVisibleMarkdownRouteRaisesOwningFolderWindow() async throws {
+        InspectionWindowPolicy.modeOverrideForTesting = .interactive
+        InspectionWindowPolicy.suppressAppActivationForTesting = true
+        defer {
+            InspectionWindowPolicy.modeOverrideForTesting = nil
+            InspectionWindowPolicy.suppressAppActivationForTesting = false
+        }
         let fixture = try Fixture()
         defer { fixture.cleanup() }
         let note = try fixture.writeFile("vault/in_vault.md", "# In folder\n")
         let application = try await fixture.makeApplication()
         let record = try #require(await application.openFolderReturningRecord(fixture.vault.path))
         let window = TrackingWindow(title: "Folder")
+        defer { window.close() }
         record.window = window
         application.register(window, record: record)
         let activationsBeforeOpen = window.makeKeyCount
@@ -218,7 +233,7 @@ struct M26Tests {
 
         override func makeKeyAndOrderFront(_ sender: Any?) {
             makeKeyCount += 1
-            super.makeKeyAndOrderFront(sender)
+            TestWindowSupport.present(self)
         }
     }
 

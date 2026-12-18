@@ -63,7 +63,7 @@ struct DiagramTests {
         let window = NSWindow(contentRect: scroll.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = scroll
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
         let coordinator = NoteText.EditorCoordinator()
         coordinator.view = view
@@ -125,7 +125,7 @@ struct DiagramTests {
         let window = NSWindow(contentRect: scroll.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = scroll
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
         let coordinator = NoteText.EditorCoordinator()
         coordinator.view = view
@@ -515,7 +515,7 @@ struct DiagramTests {
             let window = NSWindow(contentRect: scroll.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = scroll
-            window.orderFront(nil)
+            TestWindowSupport.present(window)
             let coordinator = NoteText.EditorCoordinator()
             coordinator.view = view
             return (window, view, coordinator)
@@ -572,7 +572,7 @@ struct DiagramTests {
         let window = NSWindow(contentRect: scroll.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = scroll
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         let coordinator = NoteText.EditorCoordinator()
         defer {
             coordinator.detach()

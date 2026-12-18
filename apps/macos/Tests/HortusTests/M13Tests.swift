@@ -111,9 +111,7 @@ struct M13Tests {
             try await Task.sleep(for: .milliseconds(30))
             scroll.frame = NSRect(x: 0, y: 0, width: 820, height: 560)
             window.contentView = scroll
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
-            window.makeKey()
+            TestWindowSupport.present(window)
             window.contentView?.layoutSubtreeIfNeeded()
             scroll.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
@@ -615,7 +613,7 @@ struct M13Tests {
         returnCoord.view = returnView
         returnView.readingCoordinator = returnCoord
         returnWindow.contentView = returnScroll
-        returnWindow.makeKeyAndOrderFront(nil)
+        TestWindowSupport.present(returnWindow)
         returnWindow.layoutIfNeeded()
         returnCoord.update(ReadingText(
             mathService: MathTests.service(),
@@ -927,8 +925,7 @@ struct M13Tests {
         container.addSubview(focus)
         focus.frame = container.bounds
         focus.autoresizingMask = [.width, .height]
-        window.makeKeyAndOrderFront(nil)
-        window.makeKey()
+        TestWindowSupport.present(window)
         focus.layoutSubtreeIfNeeded()
         for _ in 0..<500 where !focus.canvas.inspectionReady {
             focus.layoutSubtreeIfNeeded()

@@ -59,10 +59,7 @@ struct M14Tests {
             window.contentView = scroll
             scroll.documentView = view
             scroll.layoutSubtreeIfNeeded()
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
-            window.makeKey()
-            window.makeFirstResponder(view)
+            TestWindowSupport.present(window, firstResponder: view)
             window.contentView?.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
             coordinator.view = view
@@ -96,10 +93,8 @@ struct M14Tests {
 
         func layoutHost() {
             if window.isMiniaturized { window.deminiaturize(nil) }
-            if !window.isVisible || !window.isKeyWindow {
-                window.makeKeyAndOrderFront(nil)
-                window.orderFrontRegardless()
-                window.makeKey()
+            if !window.isVisible {
+                TestWindowSupport.present(window, firstResponder: view)
             }
             window.contentView?.layoutSubtreeIfNeeded()
             scroll.layoutSubtreeIfNeeded()

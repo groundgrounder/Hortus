@@ -207,8 +207,7 @@ struct DiagramFocusTests {
             container.addSubview(focus)
             focus.frame = container.bounds
             focus.autoresizingMask = [.width, .height]
-            window.makeKeyAndOrderFront(nil)
-            window.makeKey()
+            TestWindowSupport.present(window)
             focus.needsLayout = true
             focus.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
@@ -347,7 +346,7 @@ struct DiagramFocusTests {
         }
         let external = ResponderView(frame: NSRect(x: 0, y: 0, width: 80, height: 22))
         fixture.window.contentView?.addSubview(external)
-        fixture.window.makeKey()
+        TestWindowSupport.present(fixture.window)
         #expect(fixture.window.makeFirstResponder(external))
         let search = try #require(keyEvent("f", .command))
         let outsideSearch = fixture.focus.performKeyEquivalent(with: search)

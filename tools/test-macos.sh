@@ -3,6 +3,7 @@ set -euo pipefail
 cd "${0:A:h:h}"
 python3 -B tools/test-math-checks.py
 ./tools/build-macos.sh
+export HORTUS_TEST_BACKGROUND=1
 test_cmd=(
   swift test --package-path apps/macos -Xswiftc -warnings-as-errors
   -Xlinker "$PWD/target/release/libhortus_ffi.a"

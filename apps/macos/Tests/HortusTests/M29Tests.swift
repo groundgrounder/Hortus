@@ -91,7 +91,7 @@ struct M29Tests {
             _ = NSApplication.shared
             window = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 360),
                                styleMask: [.titled], backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
+            TestWindowSupport.configure(window)
             window.contentView?.addSubview(panel)
             router = AgentPanelEscapeRouter(workspace: workspace, popupPresented: { false })
             router.install(in: panel)
@@ -162,7 +162,7 @@ struct M29Tests {
                                styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: AgentPanelView(model: agent).environment(workspace))
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
         func findComposer(in view: NSView) -> ComposerNSTextView? {
             (view as? ComposerNSTextView) ?? view.subviews.lazy.compactMap(findComposer(in:)).first
@@ -216,7 +216,7 @@ struct M29Tests {
         let rootHost = NSHostingView(rootView: MountedAgentPanelHarness(model: agent, popupState: popupState)
             .environment(workspace))
         window.contentView = rootHost
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
 
         func allViews(in view: NSView) -> [NSView] {
@@ -316,7 +316,7 @@ struct M29Tests {
         let anchorHost = NSHostingView(rootView: AnchorPopupHarness(router: anchorRouter, workspace: workspace,
                                                                     popupState: anchorPopup))
         anchorWindow.contentView = anchorHost
-        anchorWindow.orderFront(nil)
+        TestWindowSupport.present(anchorWindow)
         defer { anchorWindow.close() }
         let anchorEscape = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
             timestamp: 0, windowNumber: anchorWindow.windowNumber, context: nil,
@@ -393,7 +393,7 @@ struct M29Tests {
         window.isReleasedWhenClosed = false
         let rootHost = NSHostingView(rootView: AgentPanelView(model: agent).environment(workspace))
         window.contentView = rootHost
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
 
         func allViews(in view: NSView) -> [NSView] {
@@ -424,8 +424,7 @@ struct M29Tests {
                 isARepeat: false, keyCode: keyCode))
         }
         func withVisibleChild<T>(_ child: NSWindow, _ body: () throws -> T) rethrows -> T {
-            window.addChildWindow(child, ordered: .above)
-            child.orderFront(nil)
+            TestWindowSupport.presentChild(child, of: window)
             defer {
                 window.removeChildWindow(child)
                 child.orderOut(nil)
@@ -562,7 +561,7 @@ struct M29Tests {
         _ = NSApplication.shared
         let fixture = EscapeFixture()
         defer { fixture.close() }
-        fixture.window.orderFront(nil)
+        TestWindowSupport.present(fixture.window)
         try #require(fixture.window.makeFirstResponder(fixture.window))
         let agent = fixture.workspace.agentPanel
         let event = try fixture.event()
@@ -600,7 +599,7 @@ struct M29Tests {
     @Test func fullscreenToolbarChildWindowDoesNotBlockEscapeWhileOtherChildWindowsDo() throws {
         let fixture = EscapeFixture()
         defer { fixture.close() }
-        fixture.window.orderFront(nil)
+        TestWindowSupport.present(fixture.window)
         try #require(fixture.window.makeFirstResponder(fixture.window))
         let agent = fixture.workspace.agentPanel
         let event = try fixture.event()
@@ -612,8 +611,7 @@ struct M29Tests {
             defer: false
         )
         toolbarWindow.isReleasedWhenClosed = false
-        fixture.window.addChildWindow(toolbarWindow, ordered: .above)
-        toolbarWindow.orderFront(nil)
+        TestWindowSupport.presentChild(toolbarWindow, of: fixture.window)
         defer {
             fixture.window.removeChildWindow(toolbarWindow)
             toolbarWindow.close()
@@ -632,8 +630,7 @@ struct M29Tests {
             defer: false
         )
         popupChild.isReleasedWhenClosed = false
-        fixture.window.addChildWindow(popupChild, ordered: .above)
-        popupChild.orderFront(nil)
+        TestWindowSupport.presentChild(popupChild, of: fixture.window)
         defer {
             fixture.window.removeChildWindow(popupChild)
             popupChild.close()
@@ -723,7 +720,7 @@ struct M29Tests {
         window.isReleasedWhenClosed = false
         let rootHost = NSHostingView(rootView: AgentPanelView(model: agent).environment(workspace))
         window.contentView = rootHost
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
 
         func findTimelineScroll(in root: NSView) -> NSScrollView? {
@@ -913,6 +910,7 @@ struct M29Tests {
         #expect(!fixture.router.route(event))
         NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: menu)
         let sheet = NSWindow(contentRect: fixture.panel.bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        TestWindowSupport.configure(sheet)
         fixture.window.beginSheet(sheet)
         try #require(fixture.window.attachedSheet === sheet)
         #expect(!fixture.router.route(event))

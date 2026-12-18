@@ -820,7 +820,7 @@ struct M25Tests {
         let mdHosting = NSHostingView(rootView: StandaloneWindowView(controller: mdController))
         mdHosting.frame = NSRect(x: 0, y: 0, width: 620, height: 500)
         mdWindow.contentView = mdHosting
-        mdWindow.makeKeyAndOrderFront(nil)
+        TestWindowSupport.present(mdWindow)
         mdHosting.layoutSubtreeIfNeeded()
         defer {
             mdWindow.contentView = nil
@@ -872,7 +872,7 @@ struct M25Tests {
         let tomlHosting = NSHostingView(rootView: StandaloneWindowView(controller: tomlController))
         tomlHosting.frame = NSRect(x: 0, y: 0, width: 620, height: 500)
         tomlWindow.contentView = tomlHosting
-        tomlWindow.makeKeyAndOrderFront(nil)
+        TestWindowSupport.present(tomlWindow)
         tomlHosting.layoutSubtreeIfNeeded()
         defer {
             tomlWindow.contentView = nil

@@ -610,7 +610,7 @@ struct M22Tests {
         let window = NSWindow(contentViewController: controller)
         window.isReleasedWhenClosed = false
         window.setFrame(NSRect(x: 80, y: 80, width: 1320, height: 640), display: true)
-        window.orderFront(nil)
+        TestWindowSupport.present(window)
         defer { window.close() }
 
         func settle() async throws {
