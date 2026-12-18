@@ -884,6 +884,8 @@ fn lr_container_plan(
 
 /// 单个连续长英文/代码标识符在画布允许时的单行内容展宽上限。
 const IDENTIFIER_MAX_CONTENT_WIDTH: f64 = 336.0;
+/// ELK 分层管线启用标识符展宽的最小可见宽度（对应 480px 画布扣除两侧 30px 外边距）。
+const LAYERED_IDENTIFIER_MIN_VISIBLE: f64 = 420.0;
 
 fn shape_extra_width(shape: Shape, narrow: bool) -> f64 {
     match shape {
@@ -963,6 +965,7 @@ pub(super) fn build_boxes(
     container_members: bool,
     rank_count: usize,
     visible_width: f64,
+    layered: bool,
 ) -> Vec<BoxedNode> {
     let mut boxes = Vec::with_capacity(graph.nodes.len());
     let lr_container = container_members && graph.direction == Direction::LeftToRight;
@@ -1013,7 +1016,10 @@ pub(super) fn build_boxes(
             } else {
                 limit
             };
-            if !narrow && lr_plan.is_none() {
+            // ELK 分层管线仅在常规宽度（画布 >= 480px）展宽；更窄时交给反孤儿折行，
+            // 让同层节点与虚拟通道优先收敛在一行内。
+            let widen = !layered || visible_width >= LAYERED_IDENTIFIER_MIN_VISIBLE;
+            if !narrow && lr_plan.is_none() && widen {
                 let ident_cap = shape_cap.min(IDENTIFIER_MAX_CONTENT_WIDTH);
                 if ident_cap > word_width {
                     for token in body.split_whitespace() {
@@ -1170,7 +1176,8 @@ pub(super) fn build_boxes(
         let incoming = graph.edges.iter().filter(|edge| edge.to == index).count();
         let outgoing = graph.edges.iter().filter(|edge| edge.from == index).count();
         let degree = outgoing.max(incoming);
-        if degree >= 4 && graph.nodes.len() <= 48 {
+        // ELK 分层管线的 TB/BT 端口只在顶/底边分布，无需为侧边端口加高卡片。
+        if degree >= 4 && graph.nodes.len() <= 48 && !(layered && vertical_graph) {
             boxed.rect.height = boxed.rect.height.max((degree - 1) as f64 * 12.0 + 20.0);
         }
         if vertical_graph && degree >= 3 && graph.nodes.len() <= 48 && visible_width >= 180.0 {

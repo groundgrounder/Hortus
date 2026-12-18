@@ -10,6 +10,8 @@ pub(super) struct LayoutState {
     pub rank_count: usize,
     pub height: f64,
     pub column_paths: Option<Vec<Vec<Point>>>,
+    /// ELK Layered 管线给出的完整正交路径与骑线标签；节点未被 previous 移动时直接使用。
+    pub layered_routes: Option<crate::graph_router::Routes>,
     pub retained_nodes: usize,
     pub stability_reason: String,
 }
@@ -31,6 +33,7 @@ pub(super) fn assemble_scene(
         rank_count,
         height,
         column_paths,
+        layered_routes,
         retained_nodes,
         stability_reason,
     } = state;
@@ -46,7 +49,9 @@ pub(super) fn assemble_scene(
                 .map(|label| fonts.measure(label.trim_end(), EDGE_LABEL_SIZE, 400).width)
         })
         .collect::<Vec<_>>();
-    let routed = if let Some(paths) = column_paths {
+    let routed = if let Some(routes) = layered_routes {
+        routes
+    } else if let Some(paths) = column_paths {
         crate::graph_router::Routes {
             paths,
             labels: vec![None; graph.edges.len()],

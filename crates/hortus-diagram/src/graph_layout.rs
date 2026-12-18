@@ -17,7 +17,7 @@ mod render;
 mod retain;
 mod scene;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 use crate::graph_router::label::marker_clearance;
 use column::column_tree_layout;
 use container::layout_container_graph;
@@ -145,6 +145,47 @@ pub(super) fn layout_graph_inner(
     if !graph.containers.is_empty() {
         return layout_container_graph(graph, options, fonts);
     }
+    if !container_members
+        && let Some(layered) = layout_graph_layered(graph, options, fonts, visible_width_override)?
+    {
+        // 带标签图一律采用 ELK（骑线标签契约）；无标签小图沿用既有“交叉数优先”
+        // 契约：与既有排列搜索比较，交叉严格更少者胜，平局取 ELK。
+        let labeled = graph.edges.iter().any(|edge| edge.label.is_some());
+        if labeled || graph.nodes.len() > 16 || layered.metrics.edge_crossings == 0 {
+            return Ok(layered);
+        }
+        let legacy = layout_graph_legacy(
+            graph,
+            options,
+            fonts,
+            container_members,
+            visible_width_override,
+        )?;
+        return Ok(
+            if legacy.metrics.edge_crossings < layered.metrics.edge_crossings {
+                legacy
+            } else {
+                layered
+            },
+        );
+    }
+    layout_graph_legacy(
+        graph,
+        options,
+        fonts,
+        container_members,
+        visible_width_override,
+    )
+}
+
+/// 既有分层换行布局与共享几何布线（含小图层内排列枚举）。
+fn layout_graph_legacy(
+    graph: &Graph,
+    options: &LayoutOptions,
+    fonts: &mut dyn FontMetrics,
+    container_members: bool,
+    visible_width_override: Option<f64>,
+) -> Result<GraphScene, LayoutError> {
     let initial = layout_graph_with_order(
         graph,
         options,
@@ -221,6 +262,7 @@ fn layout_graph_with_order(
         container_members,
         rank_count,
         visible_width,
+        false,
     );
 
     align_feedback_ranks(graph, &mut ranks, &accepted);
@@ -293,11 +335,180 @@ fn layout_graph_with_order(
             rank_count,
             height,
             column_paths,
+            layered_routes: None,
             retained_nodes,
             stability_reason,
         },
         container_members,
     )
+}
+
+/// LR/RL 由 ELK 接管的真实列数上限；更长的横向链仍按整段均衡折行。
+const LAYERED_MAX_HORIZONTAL_LAYERS: usize = 4;
+
+/// ELK Layered 主力引擎：无容器的 TB/BT/LR/RL 流程图先走五阶段分层管线。
+/// 近树分列契约、超宽横向长链或无法在当前宽度收敛时返回 `None`，
+/// 由既有布局处理。
+fn layout_graph_layered(
+    graph: &Graph,
+    options: &LayoutOptions,
+    fonts: &mut dyn FontMetrics,
+    visible_width_override: Option<f64>,
+) -> Result<Option<GraphScene>, LayoutError> {
+    let started = Instant::now();
+    if !options.width.is_finite() || options.width < 120.0 || graph.nodes.is_empty() {
+        return Ok(None);
+    }
+    // 带标签的隐形边没有可骑的线；容器骨架图（顶层子图外框作为节点）的跨边界
+    // 路由由容器合成器负责：二者都交给既有布局。
+    if graph
+        .edges
+        .iter()
+        .any(|edge| !edge.visible && edge.label.is_some())
+        || graph
+            .nodes
+            .iter()
+            .any(|node| node.kind == crate::GraphNodeKind::Container)
+    {
+        return Ok(None);
+    }
+    let theme = DiagramTheme::new(options.theme);
+    let outer = outer_margin(options.width);
+    let visible_width = visible_width_override.unwrap_or(options.width - outer * 2.0);
+    let (ranks, rank_count, _) = assign_ranks(graph);
+    if visible_width >= 240.0 {
+        let legacy = build_boxes(
+            graph,
+            fonts,
+            &theme,
+            false,
+            rank_count,
+            visible_width,
+            false,
+        );
+        if column_tree_layout(
+            graph,
+            &legacy,
+            &ranks,
+            visible_width,
+            options.previous.as_ref(),
+        )
+        .is_some()
+        {
+            return Ok(None);
+        }
+    }
+    let mut boxes = build_boxes(graph, fonts, &theme, false, rank_count, visible_width, true);
+    let nodes: Vec<elk::ElkNode> = boxes
+        .iter()
+        .map(|boxed| elk::ElkNode {
+            width: boxed.rect.width,
+            height: boxed.rect.height,
+            shape: boxed.shape,
+        })
+        .collect();
+    let edges: Vec<elk::ElkEdge> = graph
+        .edges
+        .iter()
+        .map(|edge| elk::ElkEdge {
+            from: edge.from,
+            to: edge.to,
+            label: edge.label.as_ref().map(|label| {
+                let width = fonts.measure(label.trim_end(), EDGE_LABEL_SIZE, 400).width;
+                (width + theme::EDGE_LABEL_PAD_X * 2.0, EDGE_LABEL_HEIGHT)
+            }),
+            visible: edge.visible,
+            start_marker: edge.connector.start != crate::Marker::None,
+            end_marker: edge.connector.end != crate::Marker::None,
+        })
+        .collect();
+    let Some(layered) = elk::layout(
+        &nodes,
+        &edges,
+        &elk::ElkOptions {
+            direction: graph.direction,
+            available: visible_width,
+            left: outer,
+            top: outer,
+        },
+    ) else {
+        return Ok(None);
+    };
+    let horizontal = matches!(
+        graph.direction,
+        Direction::LeftToRight | Direction::RightToLeft
+    );
+    if horizontal && layered.layer_count > LAYERED_MAX_HORIZONTAL_LAYERS {
+        return Ok(None);
+    }
+    for (boxed, rect) in boxes.iter_mut().zip(&layered.rects) {
+        boxed.rect = *rect;
+    }
+    let mut groups = if horizontal {
+        layered.components.clone()
+    } else {
+        layered.layers.clone()
+    };
+    let ranks = layered.layers.clone();
+    let accepted: Vec<bool> = graph
+        .edges
+        .iter()
+        .zip(&layered.reversed)
+        .map(|(edge, reversed)| edge.from != edge.to && !reversed)
+        .collect();
+    let width_changed = options.previous.as_ref().is_some_and(|previous| {
+        previous.direction == graph.direction && (previous.width - options.width).abs() > 0.25
+    });
+    let (retained_nodes, stability_reason) = if width_changed {
+        // 改宽时以当前宽度的分层初排为准，层序与分组仍由同一结构决定。
+        (0, "width_layered_relayout".to_string())
+    } else {
+        // 同宽 previous：分层结果与旧位置一致时沿用保位统计；若保位需要挪动节点，
+        // 则以确定性的分层初排为准，避免把旧坐标与新通道拼接成交叉走线。
+        let mut retained_boxes = boxes.clone();
+        let mut retained_groups = groups.clone();
+        let (count, reason) =
+            retain_positions(graph, options, &mut retained_boxes, &mut retained_groups);
+        if retained_boxes
+            .iter()
+            .zip(&layered.rects)
+            .all(|(boxed, rect)| boxed.rect == *rect)
+        {
+            groups = retained_groups;
+            (count, reason)
+        } else {
+            (0, "layered_relayout".to_string())
+        }
+    };
+    let height = boxes
+        .iter()
+        .map(|node| node.rect.y + node.rect.height + outer)
+        .fold(layered.bottom + outer, f64::max);
+    let layered_routes = Some(crate::graph_router::Routes {
+        paths: layered.paths.clone(),
+        labels: layered.labels.clone(),
+    });
+    assemble_scene(
+        graph,
+        options,
+        fonts,
+        started,
+        &theme,
+        LayoutState {
+            boxes,
+            ranks,
+            groups,
+            accepted,
+            rank_count: layered.layer_count,
+            height,
+            column_paths: None,
+            layered_routes,
+            retained_nodes,
+            stability_reason,
+        },
+        false,
+    )
+    .map(Some)
 }
 
 #[cfg(test)]
@@ -647,171 +858,156 @@ mod tests {
         assert!(result.metrics.edge_crossings <= 1);
     }
 
+    /// research.mmd 的 ELK 分层结构质量契约（跨平台、确定性与系统字体双口径）：
+    /// 主轴竖直对齐、零交叉/零重叠/零溢出、回环走右侧通道不穿卡、3 枚标签骑线
+    /// 且零碰撞/零遮箭/零压他边，总高紧凑。
     #[test]
-    #[cfg(target_os = "macos")]
-    fn research_ports_and_labels_use_centered_generic_rules() {
+    fn research_layered_contract_keeps_axis_feedback_and_riding_labels() {
         let graph = graph(include_str!(
             "../../../fixtures/mermaid/flowchart/research.mmd"
         ));
-        let mut fonts = crate::SystemFonts::new().unwrap();
-        let result = layout_graph(
-            &graph,
-            &LayoutOptions {
-                width: 700.0,
-                ..Default::default()
-            },
-            &mut fonts,
-        )
-        .unwrap();
-        assert_eq!((result.scene.width, result.scene.height), (700.0, 644.0));
-        assert_eq!(result.scene.hit_regions.len(), 10);
-
-        let nodes = result
-            .scene
-            .hit_regions
-            .iter()
-            .map(|hit| (hit.node_id.as_str(), hit.rect))
-            .collect::<BTreeMap<_, _>>();
-        let expected_nodes = [
-            ("A", 252.0, 30.0, 84.0, 40.0),
-            ("B", 252.0, 98.0, 84.0, 40.0),
-            ("C", 252.0, 166.0, 84.0, 40.0),
-            ("D", 252.0, 234.0, 84.0, 40.0),
-            ("E", 252.0, 302.0, 84.0, 40.0),
-            ("F", 252.0, 370.0, 84.0, 40.0),
-            ("G", 219.5, 438.0, 149.0, 40.0),
-            ("H", 252.0, 506.0, 84.0, 40.0),
-            ("J", 252.0, 574.0, 84.0, 40.0),
-            ("I", 396.5, 438.0, 84.0, 40.0),
-        ];
-        for (id, x, y, width, height) in expected_nodes {
-            assert_eq!(
-                nodes[id],
-                Rect {
-                    x,
-                    y,
-                    width,
-                    height
+        let mut fonts: Vec<Box<dyn FontMetrics>> = vec![Box::new(crate::DeterministicMetrics)];
+        if let Ok(system) = crate::SystemFonts::new() {
+            fonts.push(Box::new(system));
+        }
+        for font in &mut fonts {
+            let result = layout_graph(
+                &graph,
+                &LayoutOptions {
+                    width: 700.0,
+                    ..Default::default()
                 },
-                "{id}"
+                font.as_mut(),
+            )
+            .unwrap();
+            assert_eq!(result.scene.width, 700.0);
+            assert!(result.scene.height <= 720.0, "{}", result.scene.height);
+            assert_eq!(result.scene.hit_regions.len(), 10);
+            assert_eq!(result.metrics.edge_crossings, 0);
+            assert_eq!(result.metrics.node_overlaps, 0);
+            assert!(!result.metrics.horizontal_overflow);
+
+            let nodes = result
+                .scene
+                .hit_regions
+                .iter()
+                .map(|hit| (hit.node_id.as_str(), hit.rect))
+                .collect::<BTreeMap<_, _>>();
+            let center = |id: &str| nodes[id].x + nodes[id].width / 2.0;
+            for id in ["B", "C", "D", "E", "F", "G", "H", "J"] {
+                assert!(
+                    (center(id) - center("A")).abs() < 0.5,
+                    "axis broken at {id}"
+                );
+            }
+            for pair in ["A", "B", "C", "D", "E", "F", "G", "H", "J"].windows(2) {
+                assert!(nodes[pair[0]].y + nodes[pair[0]].height < nodes[pair[1]].y);
+            }
+
+            let paths = result
+                .scene
+                .primitives
+                .iter()
+                .filter_map(|primitive| match primitive {
+                    Primitive::GraphPath {
+                        edge_id, points, ..
+                    } => Some((*edge_id, points)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(paths.len(), graph.edges.len());
+            // 回环 I -> D：自 I 出发、在 D 落箭头，全程位于主轴右侧且不穿任何卡片。
+            let feedback = paths[9].1;
+            let (i, d) = (nodes["I"], nodes["D"]);
+            assert!(feedback[0].x >= i.x && feedback[0].x <= i.x + i.width);
+            let tip = feedback.last().unwrap();
+            assert!(tip.x >= d.x && tip.x <= d.x + d.width);
+            let column = nodes["G"].x + nodes["G"].width;
+            assert!(
+                feedback[1..feedback.len() - 1]
+                    .iter()
+                    .any(|point| point.x > column)
             );
-        }
+            for (id, rect) in &nodes {
+                if *id == "I" || *id == "D" {
+                    continue;
+                }
+                assert!(
+                    feedback
+                        .windows(2)
+                        .all(|pair| !segment_intersects(pair[0], pair[1], *rect)),
+                    "feedback crosses {id}"
+                );
+            }
 
-        let paths = result
-            .scene
-            .primitives
-            .iter()
-            .filter_map(|primitive| match primitive {
-                Primitive::GraphPath {
-                    edge_id, points, ..
-                } => Some((*edge_id, points)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(paths.len(), graph.edges.len());
-        let point = |x, y| Point { x, y };
-        assert_eq!(paths[2].1, &[point(294.0, 206.0), point(294.0, 234.0)]);
-        assert_eq!(paths[6].1, &[point(294.0, 478.0), point(294.0, 506.0)]);
-        assert_eq!(paths[8].1, &[point(368.5, 458.0), point(396.5, 458.0)]);
-        assert_eq!(
-            paths[9].1,
-            &[
-                point(438.5, 438.0),
-                point(438.5, 254.0),
-                point(336.0, 254.0)
-            ]
-        );
-
-        let label = |text: &str| {
-            result
-                .scene
-                .primitives
+            let backgrounds = paths
                 .iter()
-                .find_map(|primitive| match primitive {
-                    Primitive::Text(span) if span.text == text => Some(span),
-                    _ => None,
+                .filter_map(|(edge_id, _)| {
+                    result
+                        .scene
+                        .primitives
+                        .iter()
+                        .find_map(|primitive| match primitive {
+                            Primitive::LabelBackground {
+                                edge_id: id, rect, ..
+                            } if id == edge_id => Some((*edge_id, *rect)),
+                            _ => None,
+                        })
                 })
-                .unwrap_or_else(|| panic!("missing label {text}"))
-        };
-        let background = |edge_id| {
-            result
-                .scene
-                .primitives
-                .iter()
-                .find_map(|primitive| match primitive {
-                    Primitive::LabelBackground {
-                        edge_id: id, rect, ..
-                    } if *id == edge_id => Some(*rect),
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("missing label background {edge_id}"))
-        };
-        for text in ["是", "否", "重新检验"] {
-            let span = label(text);
-            assert_eq!((span.font_size, span.font_weight), (EDGE_LABEL_SIZE, 400));
-        }
-        for (text, edge) in [("是", 6), ("重新检验", 9)] {
-            let span = label(text);
-            let rect = background(paths[edge].0);
-            let line_x = paths[edge]
-                .1
-                .windows(2)
-                .filter(|pair| (pair[0].x - pair[1].x).abs() < 0.001)
-                .max_by(|a, b| (a[0].y - a[1].y).abs().total_cmp(&(b[0].y - b[1].y).abs()))
-                .unwrap()[0]
-                .x;
-            assert!(rect.x > line_x + 4.0, "{text}: {rect:?} crosses x={line_x}");
-            assert!(span.baseline.x > line_x + 4.0);
-            assert!(span.baseline.x + span.width <= rect.x + rect.width);
-        }
-        let horizontal = label("否");
-        let horizontal_rect = background(paths[8].0);
-        assert!(horizontal_rect.y < 458.0 && horizontal_rect.y + horizontal_rect.height > 458.0);
-        assert!((horizontal_rect.x + horizontal_rect.width / 2.0 - 382.5).abs() <= 5.0);
-        assert!(horizontal.baseline.x >= horizontal_rect.x);
-        assert!(
-            horizontal.baseline.x + horizontal.width <= horizontal_rect.x + horizontal_rect.width
-        );
-
-        let backgrounds = paths
-            .iter()
-            .filter_map(|(edge_id, _)| {
-                result
+                .collect::<Vec<_>>();
+            assert_eq!(backgrounds.len(), 3);
+            for text in ["是", "否", "重新检验"] {
+                let span = result
                     .scene
                     .primitives
                     .iter()
                     .find_map(|primitive| match primitive {
-                        Primitive::LabelBackground {
-                            edge_id: id, rect, ..
-                        } if id == edge_id => Some((*edge_id, *rect)),
+                        Primitive::Text(span) if span.text == text => Some(span),
                         _ => None,
                     })
-            })
-            .collect::<Vec<_>>();
-        for (index, (edge_id, rect)) in backgrounds.iter().enumerate() {
-            assert!(nodes.values().all(|node| !rect.intersects(*node)));
-            assert!(
-                backgrounds[index + 1..]
-                    .iter()
-                    .all(|(_, other)| !rect.intersects(*other))
-            );
-            let path = paths
-                .iter()
-                .find(|(other_id, _)| other_id == edge_id)
-                .unwrap()
-                .1;
-            if let Some(marker) = marker_clearance(
-                path.last(),
-                path.len().checked_sub(2).and_then(|index| path.get(index)),
-            ) {
-                assert!(!rect.intersects(marker));
+                    .unwrap_or_else(|| panic!("missing label {text}"));
+                assert_eq!((span.font_size, span.font_weight), (EDGE_LABEL_SIZE, 400));
             }
-            assert!(paths.iter().all(|(other_id, path)| {
-                other_id == edge_id
-                    || path
-                        .windows(2)
-                        .all(|pair| !segment_intersects(pair[0], pair[1], *rect))
-            }));
+            let markers = paths
+                .iter()
+                .filter_map(|(_, path)| {
+                    marker_clearance(
+                        path.last(),
+                        path.len().checked_sub(2).and_then(|index| path.get(index)),
+                    )
+                })
+                .collect::<Vec<_>>();
+            for (index, (edge_id, rect)) in backgrounds.iter().enumerate() {
+                assert!(nodes.values().all(|node| !rect.intersects(*node)));
+                for (_, other) in &backgrounds[index + 1..] {
+                    let gap_x = (other.x - rect.x - rect.width).max(rect.x - other.x - other.width);
+                    let gap_y =
+                        (other.y - rect.y - rect.height).max(rect.y - other.y - other.height);
+                    assert!(gap_x.max(gap_y) >= 6.0);
+                }
+                for marker in &markers {
+                    assert!(!rect.intersects(*marker));
+                }
+                let own = paths
+                    .iter()
+                    .find(|(other_id, _)| other_id == edge_id)
+                    .unwrap()
+                    .1;
+                // 骑线：胶囊中心落在所属边的某条线段上。
+                let (cx, cy) = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+                assert!(own.windows(2).any(|pair| {
+                    cx >= pair[0].x.min(pair[1].x) - 1.0
+                        && cx <= pair[0].x.max(pair[1].x) + 1.0
+                        && cy >= pair[0].y.min(pair[1].y) - 1.0
+                        && cy <= pair[0].y.max(pair[1].y) + 1.0
+                }));
+                assert!(paths.iter().all(|(other_id, path)| {
+                    other_id == edge_id
+                        || path
+                            .windows(2)
+                            .all(|pair| !segment_intersects(pair[0], pair[1], *rect))
+                }));
+            }
         }
     }
 
