@@ -679,6 +679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var inspectionDeadline: DispatchWorkItem?
     private var inspectionStarted = false
     private var launchTime = ContinuousClock.now
+    private let fileMenuCloseItems = FileMenuCloseItems()
     private var formatShortcutMonitor: Any?
     private var focusObserver: NSObjectProtocol?
     private var toolbarFocusObserver: NSObjectProtocol?
@@ -838,7 +839,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if menuChanged { FocusMenuState.invalidateCache() }
                     if name == NSMenu.didAddItemNotification || name == NSMenu.didChangeItemNotification
                         || name == NSWindow.didBecomeKeyNotification {
-                        FileMenuCloseItems.scheduleCleanup()
+                        self?.fileMenuCloseItems.installAfterMenuUpdate()
                     }
                     UndoMenuState.scheduleRefresh()
                     self?.scheduleSyncFocusDiagramMenu()
@@ -884,7 +885,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        FileMenuCloseItems.scheduleCleanup()
+        fileMenuCloseItems.installAfterMenuUpdate()
         didFinishLaunching = true
         let cliTargets = OpenTargetParser.parse(arguments: args)
         let explicitFolderOrInspection = OpenTargetParser.hasExplicitFolderOrInspectionLaunch(arguments: args)
