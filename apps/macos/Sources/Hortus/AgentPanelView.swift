@@ -231,6 +231,7 @@ struct AgentPanelView: View {
     @State private var composerHeight: CGFloat = 38
     @State private var stickToBottom = true
     @State private var lastHandledForceScrollRequest = 0
+    @State private var leftBottomDuringForceScroll = false
     @State private var panelWidth: CGFloat = 368
     @State private var modelButtonHovered = false
     @State private var thoughtButtonHovered = false
@@ -679,6 +680,9 @@ struct AgentPanelView: View {
                         contentOffsetY: geometry.contentOffset.y.rounded()
                     )
                 } action: { old, new in
+                    if old.nearBottom, !new.nearBottom, new.contentOffsetY < old.contentOffsetY - 1 {
+                        leftBottomDuringForceScroll = true
+                    }
                     if stickToBottom,
                        !new.nearBottom,
                        new.contentHeight > old.contentHeight + 1,
@@ -694,10 +698,13 @@ struct AgentPanelView: View {
                     let request = model.forceScrollToBottomRequest
                     guard request > 0 else { return }
                     lastHandledForceScrollRequest = request
+                    leftBottomDuringForceScroll = false
                     stickToBottom = true
                     proxy.scrollTo("agent-timeline-bottom", anchor: .bottom)
                     await Task.yield()
-                    guard !Task.isCancelled, stickToBottom else { return }
+                    // 视口尚未落底时也会短暂失去跟随，只有实际向上离开底部才取消补滚。
+                    guard !Task.isCancelled, !leftBottomDuringForceScroll else { return }
+                    stickToBottom = true
                     proxy.scrollTo("agent-timeline-bottom", anchor: .bottom)
                 }
                 .onChange(of: model.scrollToBottomRequest) { _, _ in
