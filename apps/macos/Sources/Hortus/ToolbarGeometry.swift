@@ -68,7 +68,6 @@ enum ToolbarToolSwitcherLayout {
     nonisolated static let addButtonWidth: CGFloat = ChromeMetrics.topbarTabHeight
     nonisolated static let capsuleToAddSpacing: CGFloat = 6
     nonisolated static let compactPickerPreferredWidth: CGFloat = 44
-    nonisolated static let compactPickerMinimumWidth: CGFloat = 32
 
     nonisolated static func capsuleWidth(segmentCount: Int) -> CGFloat {
         guard segmentCount > 0 else { return 0 }
@@ -86,7 +85,7 @@ enum ToolbarToolSwitcherLayout {
     }
 
     nonisolated static func compactPickerWidth(forBudget budget: CGFloat) -> CGFloat {
-        min(compactPickerPreferredWidth, max(compactPickerMinimumWidth, floor(budget)))
+        min(compactPickerPreferredWidth, max(0, floor(budget)))
     }
 
     /// 计算侧栏顶栏工具控件在竖缝内侧的可用宽度预算（已扣除固定顶栏项与 >= 8 pt 竖缝安全余量）。
@@ -182,8 +181,10 @@ final class ToolbarGeometry {
     /// 仅当所需对齐偏移 >= 36 pt 时才挂载 `editor-alignment`，彻底消除窄左栏强塞 36 pt 假空洞的问题。
     nonisolated static let minimumAlignmentSpacerWidth: CGFloat = 36
     /// AppKit `NSToolbarItemViewer` 在不同 macOS 版本上可能包裹对称水平系统内边距
-    /// （macOS 27 实测 0 pt，macOS 26 实测左右各 4 pt / 合计 8 pt）。
+    /// （macOS 27.3 实测 0 pt，macOS 27.0.1 / 26 实测合计 8 pt）。
     nonisolated static let maxContainerHorizontalPadding: CGFloat = 16
+    /// ShellView 为工具切换器在两侧各留 3 pt。
+    nonisolated static let toolSwitcherHorizontalPadding: CGFloat = 6
     /// 首次实测提交前的保守安全起点，避免冷启动时双侧栏收起或左右工具切换胶囊尚未完成测量导致工具栏溢出折叠。
     nonisolated static let defaultAlignedOrigin: CGFloat = 240
     nonisolated static let defaultCompactOrigin: CGFloat = 152
@@ -216,6 +217,11 @@ final class ToolbarGeometry {
         let id: String
         let minX: CGFloat
         let maxX: CGFloat
+    }
+
+    struct ItemFrames {
+        let container: CGRect
+        let content: CGRect
     }
 
     struct ValidatedOrigin: Equatable, Sendable {
@@ -254,7 +260,7 @@ final class ToolbarGeometry {
     }
 
     /// 校验宿主视图是否对称落在 `NSToolbarItemViewer` 容器内部且未溢出：
-    /// 兼容 macOS 26 的 4+4 pt 与 macOS 27 的 0 pt 系统水平内边距，同时拦截容器冻结导致的负偏移溢出或超额留白。
+    /// 兼容 0 pt 和非零系统水平内边距，同时拦截容器冻结导致的负偏移溢出或超额留白。
     nonisolated static func isContentConvergedInContainer(
         containerFrame: CGRect,
         contentFrame: CGRect,
@@ -269,6 +275,26 @@ final class ToolbarGeometry {
             && totalPadding >= -tolerance
             && totalPadding <= maxContainerHorizontalPadding + tolerance
             && abs(leadingInset - trailingInset) <= tolerance
+    }
+
+    nonisolated static func measuredContainerHorizontalPadding(_ frames: ItemFrames?) -> CGFloat? {
+        guard let frames, isContentConvergedInContainer(
+            containerFrame: frames.container,
+            contentFrame: frames.content
+        ) else { return nil }
+        return min(maxContainerHorizontalPadding, max(0, frames.container.width - frames.content.width))
+    }
+
+    nonisolated static func computeFixedChromeWidth(
+        panelClearance: CGFloat,
+        gap: CGFloat,
+        tools: ItemFrames?,
+        panel: ItemFrames
+    ) -> CGFloat {
+        let viewerPadding = measuredContainerHorizontalPadding(tools)
+            ?? measuredContainerHorizontalPadding(panel)
+            ?? 0
+        return panelClearance + gap + toolSwitcherHorizontalPadding + viewerPadding
     }
 
     /// 基于真实 `NSToolbarItemViewer` 容器与内容坐标校验并计算对齐起点；当宿主视图相对容器溢出或尚未收敛时返回 `nil` 拒绝写入。
@@ -404,7 +430,8 @@ final class ToolbarGeometry {
     /// 按当前左侧展开态与工具控件宽返回即时起点，防止左栏变窄或工具关闭后沿用旧宽缓存。
     func effectiveAlignedOrigin(leftShown: Bool, leftToolsWidth: CGFloat) -> CGFloat {
         guard leftShown else { return compactOrigin }
-        let estimated = leftFixedChromeWidth + leftToolsWidth + Self.defaultInterItemGap
+        let estimated = leftFixedChromeWidth + max(0, leftToolsWidth - Self.toolSwitcherHorizontalPadding)
+            + Self.defaultInterItemGap
         return max(estimated - 4, min(alignedOrigin, estimated + 16))
     }
 
@@ -424,7 +451,8 @@ final class ToolbarGeometry {
         rightToolsWidth: CGFloat
     ) {
         if leftShown {
-            alignedOrigin = leftFixedChromeWidth + leftToolsWidth + Self.defaultInterItemGap
+            alignedOrigin = leftFixedChromeWidth + max(0, leftToolsWidth - Self.toolSwitcherHorizontalPadding)
+                + Self.defaultInterItemGap
         }
         if rightShown {
             trailingClearance = collapsedTrailingClearance + rightToolsWidth + Self.defaultInterItemGap
@@ -801,70 +829,71 @@ struct ToolbarProbe: NSViewRepresentable {
             var needsFollowUp = false
             let visibleItems = toolbar.visibleItems ?? []
 
+            func itemFrames(_ identifier: String) -> ToolbarGeometry.ItemFrames? {
+                guard let view = visibleItems.first(where: { $0.itemIdentifier.rawValue == identifier })?.view,
+                      let content = Self.rectInWindow(view, targetWindow: activeWindow),
+                      let container = Self.rectInWindow(
+                          ToolbarGeometry.toolbarItemContainer(for: view), targetWindow: activeWindow
+                      ) else { return nil }
+                return ToolbarGeometry.ItemFrames(container: container, content: content)
+            }
+
             // 1. 始终从常驻按钮（left-panel / right-panel）测量真实左右固定顶栏占用，空标签页下同样有效。
-            let leftPanelRect: CGRect? = visibleItems
-                .first(where: { $0.itemIdentifier.rawValue == "left-panel" })?
-                .view
-                .flatMap { Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: $0), targetWindow: activeWindow) }
-            let leftToolsRect: CGRect? = visibleItems
-                .first(where: { $0.itemIdentifier.rawValue == "left-tools" })?
-                .view
-                .flatMap { Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: $0), targetWindow: activeWindow) }
-            if let leftPanelRect, leftPanelRect.maxX > 0 {
+            let leftPanel = itemFrames("left-panel")
+            let leftTools = itemFrames("left-tools")
+            if let leftPanel, leftPanel.container.maxX > 0 {
+                let leftPanelMaxX = leftPanel.container.maxX
                 let leftGap: CGFloat
-                if let leftToolsRect, leftToolsRect.minX >= leftPanelRect.maxX {
-                    leftGap = min(16, max(0, leftToolsRect.minX - leftPanelRect.maxX))
+                if let leftTools, leftTools.container.minX >= leftPanelMaxX {
+                    leftGap = min(16, leftTools.container.minX - leftPanelMaxX)
                 } else {
                     leftGap = ToolbarGeometry.defaultInterItemGap
                 }
-                let measuredLeftFixed = leftPanelRect.maxX + leftGap + 3
-                if measuredLeftFixed >= 90, measuredLeftFixed <= 190,
+                let measuredLeftFixed = ToolbarGeometry.computeFixedChromeWidth(
+                    panelClearance: leftPanelMaxX, gap: leftGap, tools: leftTools, panel: leftPanel
+                )
+                if (90...220).contains(measuredLeftFixed),
                    abs(geometry.leftFixedChromeWidth - measuredLeftFixed) > 0.5 {
                     geometry.leftFixedChromeWidth = measuredLeftFixed
+                    needsFollowUp = true
                 }
             }
-            if leftShown, expectedLeftToolsWidth > 0, let leftToolsRect,
-               abs(leftToolsRect.width - expectedLeftToolsWidth) > ToolbarGeometry.maxContainerHorizontalPadding + 1 {
+            if leftShown, expectedLeftToolsWidth > 0, let leftTools,
+               abs(leftTools.content.width - expectedLeftToolsWidth) > 0.5
+                    || ToolbarGeometry.measuredContainerHorizontalPadding(leftTools) == nil {
                 needsFollowUp = true
             }
 
-            let rightFixedFrames: [ToolbarGeometry.TrailingItemFrame] = visibleItems.compactMap { item in
-                let id = item.itemIdentifier.rawValue
-                guard id == "right-panel",
-                      let view = item.view else { return nil }
-                let container = ToolbarGeometry.toolbarItemContainer(for: view)
-                guard let rect = Self.rectInWindow(container, targetWindow: activeWindow),
-                      rect.minX > 0, rect.width > 0 else { return nil }
-                return ToolbarGeometry.TrailingItemFrame(id: id, minX: rect.minX, maxX: rect.maxX)
-            }
-            let rightToolsRect: CGRect? = visibleItems
-                .first(where: { $0.itemIdentifier.rawValue == "right-tools" })?
-                .view
-                .flatMap { Self.rectInWindow(ToolbarGeometry.toolbarItemContainer(for: $0), targetWindow: activeWindow) }
-            if let collapsedClearance = ToolbarGeometry.computeValidatedTrailingClearance(
-                windowWidth: activeWindow.frame.width,
-                items: rightFixedFrames,
-                identifiers: ["right-panel"]
-            ) {
+            let rightTools = itemFrames("right-tools")
+            if let rightPanel = itemFrames("right-panel"),
+               let collapsedClearance = ToolbarGeometry.computeValidatedTrailingClearance(
+                   windowWidth: activeWindow.frame.width,
+                   items: [.init(id: "right-panel", minX: rightPanel.container.minX, maxX: rightPanel.container.maxX)],
+                   identifiers: ["right-panel"]
+               ) {
                 if abs(geometry.collapsedTrailingClearance - collapsedClearance) > 0.25 {
                     geometry.collapsedTrailingClearance = collapsedClearance
                 }
-                if let rightFixedMinX = rightFixedFrames.map(\.minX).min() {
-                    let rightGap: CGFloat
-                    if let rightToolsRect, rightFixedMinX >= rightToolsRect.maxX {
-                        rightGap = min(16, max(0, rightFixedMinX - rightToolsRect.maxX))
-                    } else {
-                        rightGap = ToolbarGeometry.defaultInterItemGap
-                    }
-                    let measuredRightFixed = (activeWindow.frame.width - rightFixedMinX) + rightGap + 3
-                    if measuredRightFixed >= 36, measuredRightFixed <= 140,
-                       abs(geometry.rightFixedChromeWidth - measuredRightFixed) > 0.5 {
-                        geometry.rightFixedChromeWidth = measuredRightFixed
-                    }
+                let rightPanelMinX = rightPanel.container.minX
+                let rightGap: CGFloat
+                if let rightTools, rightPanelMinX >= rightTools.container.maxX {
+                    rightGap = min(16, rightPanelMinX - rightTools.container.maxX)
+                } else {
+                    rightGap = ToolbarGeometry.defaultInterItemGap
+                }
+                let measuredRightFixed = ToolbarGeometry.computeFixedChromeWidth(
+                    panelClearance: activeWindow.frame.width - rightPanelMinX,
+                    gap: rightGap, tools: rightTools, panel: rightPanel
+                )
+                if (36...160).contains(measuredRightFixed),
+                   abs(geometry.rightFixedChromeWidth - measuredRightFixed) > 0.5 {
+                    geometry.rightFixedChromeWidth = measuredRightFixed
+                    needsFollowUp = true
                 }
             }
-            if rightShown, expectedRightToolsWidth > 0, let rightToolsRect,
-               abs(rightToolsRect.width - expectedRightToolsWidth) > ToolbarGeometry.maxContainerHorizontalPadding + 1 {
+            if rightShown, expectedRightToolsWidth > 0, let rightTools,
+               abs(rightTools.content.width - expectedRightToolsWidth) > 0.5
+                    || ToolbarGeometry.measuredContainerHorizontalPadding(rightTools) == nil {
                 needsFollowUp = true
             }
 

@@ -114,6 +114,67 @@ struct M30Tests {
 
     // MARK: - A2: 左右顶栏镜像对称与单按钮右侧固定占位
 
+    @Test(arguments: [0, 8, 12, 16])
+    func measuredToolbarPaddingPreservesBothSeams(viewerPadding: Int) {
+        let padding = CGFloat(viewerPadding)
+        let panel = ToolbarGeometry.ItemFrames(
+            container: CGRect(x: 0, y: 0, width: 42, height: 36),
+            content: CGRect(x: 0, y: 0, width: 42, height: 36)
+        )
+        let tools = ToolbarGeometry.ItemFrames(
+            container: CGRect(x: 150, y: 0, width: 100 + padding, height: 36),
+            content: CGRect(x: 150 + padding / 2, y: 0, width: 100, height: 36)
+        )
+        let sides: [(Region, CGFloat, [ToolID])] = [
+            (.left, 134, [.tool(.files), .tool(.search), .tool(.tags)]),
+            (.right, 33, [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)]),
+        ]
+        let widths: [CGFloat] = [180, 215, 225, 290, 310, 315, 360]
+        for (region, panelClearance, group) in sides {
+            let fixed = ToolbarGeometry.computeFixedChromeWidth(
+                panelClearance: panelClearance, gap: 8, tools: tools, panel: panel
+            )
+            let physicalFixedWidth = panelClearance + 8 + 2 * 3 + padding
+            #expect(fixed == physicalFixedWidth)
+            var minimumMargin = CGFloat.infinity
+            for width in widths {
+                let resolution = ToolbarToolSwitcherLayout.resolve(
+                    availableWidth: ToolbarToolSwitcherLayout.availableWidth(
+                        for: region, sidebarWidth: width, fixedChromeWidth: fixed
+                    ),
+                    tools: group, selected: group.last
+                )
+                let margin = width - physicalFixedWidth - resolution.requiredWidth
+                #expect(margin >= 8, "\(region) \(width) pt，系统内边距 \(padding) pt，竖缝余量 \(margin) pt")
+                minimumMargin = min(minimumMargin, margin)
+            }
+            print("顶栏预算 \(region) viewer_pad=\(padding) min_margin=\(minimumMargin) widths=\(widths)")
+        }
+    }
+
+    @Test func toolbarPaddingUsesPanelUntilToolsConvergeAndClampsMeasurement() {
+        let panel = ToolbarGeometry.ItemFrames(
+            container: CGRect(x: 0, y: 0, width: 50, height: 36),
+            content: CGRect(x: 4, y: 0, width: 42, height: 36)
+        )
+        let staleTools = ToolbarGeometry.ItemFrames(
+            container: CGRect(x: 100, y: 0, width: 80, height: 36),
+            content: CGRect(x: 98, y: 0, width: 84, height: 36)
+        )
+        for tools in [nil, staleTools] {
+            #expect(ToolbarGeometry.computeFixedChromeWidth(
+                panelClearance: 134, gap: 8, tools: tools, panel: panel
+            ) == 156)
+        }
+        for (measured, clamped): (CGFloat, CGFloat) in [(-0.5, 0), (16.5, 16)] {
+            let tools = ToolbarGeometry.ItemFrames(
+                container: CGRect(x: 100, y: 0, width: 84 + measured, height: 36),
+                content: CGRect(x: 100 + measured / 2, y: 0, width: 84, height: 36)
+            )
+            #expect(ToolbarGeometry.measuredContainerHorizontalPadding(tools) == clamped)
+        }
+    }
+
     @Test func a2RightToolbarSwitcherMirrorsLeftAndPreservesSeamMarginAcrossWidths() async throws {
         _ = NSApplication.shared
 
@@ -957,7 +1018,7 @@ struct M30Tests {
         workspace.selected = "Beta.md"
         layout.visible[.left] = true
         layout.visible[.right] = true
-        layout.size[.left] = 290
+        layout.size[.left] = 310
         layout.size[.right] = 315
 
         let rootView = ShellView()
@@ -1015,51 +1076,60 @@ struct M30Tests {
         let leftGroupID = try #require(layout.availableGroups(in: .left).first?.id.uuidString)
         let rightGroupID = try #require(layout.availableGroups(in: .right).first?.id.uuidString)
 
-        let leftPanel = try measureControl("left-panel", probeID: "toolbar-left-panel")
-        let leftTools = try measureControl("left-tools", probeID: "toolbar-left-tools-capsule")
-        let leftAdd = try measureControl("left-tools", probeID: "group-add-\(leftGroupID)")
-        let sourceMode = try measureControl("source-mode", probeID: "toolbar-source-mode")
-        let editorTabs = try measureControl("editor-tabs", probeID: "editor-tabs-capsule")
-        let readEdit = try measureControl("read-edit-toggle", probeID: "toolbar-read-edit-toggle")
-        let rightAdd = try measureControl("right-tools", probeID: "group-add-\(rightGroupID)")
-        let rightTools = try measureControl("right-tools", probeID: "toolbar-right-tools-capsule")
-        let rightPanel = try measureControl("right-panel", probeID: "toolbar-right-panel")
+        func checkFullToolbar() throws {
+            let leftPanel = try measureControl("left-panel", probeID: "toolbar-left-panel")
+            let leftTools = try measureControl("left-tools", probeID: "toolbar-left-tools-capsule")
+            let leftAdd = try measureControl("left-tools", probeID: "group-add-\(leftGroupID)")
+            let sourceMode = try measureControl("source-mode", probeID: "toolbar-source-mode")
+            let editorTabs = try measureControl("editor-tabs", probeID: "editor-tabs-capsule")
+            let readEdit = try measureControl("read-edit-toggle", probeID: "toolbar-read-edit-toggle")
+            let rightAdd = try measureControl("right-tools", probeID: "group-add-\(rightGroupID)")
+            let rightTools = try measureControl("right-tools", probeID: "toolbar-right-tools-capsule")
+            let rightPanel = try measureControl("right-panel", probeID: "toolbar-right-panel")
 
-        let circles: [(String, CGRect)] = [
-            ("left-panel", leftPanel),
-            ("left-add", leftAdd),
-            ("source-mode", sourceMode),
-            ("read-edit-toggle", readEdit),
-            ("right-add", rightAdd),
-            ("right-panel", rightPanel),
-        ]
-        for (name, rect) in circles {
-            #expect(abs(rect.width - 36) <= 1.0, "\(name) width 必须为 36 ± 1 pt，实测 \(rect.width)")
-            #expect(abs(rect.height - 36) <= 1.0, "\(name) height 必须为 36 ± 1 pt，实测 \(rect.height)")
-            #expect(abs(rect.width - rect.height) <= 1.0, "\(name) 必须为正圆，实测 \(rect.width)×\(rect.height)")
+            let circles: [(String, CGRect)] = [
+                ("left-panel", leftPanel),
+                ("left-add", leftAdd),
+                ("source-mode", sourceMode),
+                ("read-edit-toggle", readEdit),
+                ("right-add", rightAdd),
+                ("right-panel", rightPanel),
+            ]
+            for (name, rect) in circles {
+                #expect(abs(rect.width - 36) <= 1.0, "\(name) width 必须为 36 ± 1 pt，实测 \(rect.width)")
+                #expect(abs(rect.height - 36) <= 1.0, "\(name) height 必须为 36 ± 1 pt，实测 \(rect.height)")
+                #expect(abs(rect.width - rect.height) <= 1.0, "\(name) 必须为正圆，实测 \(rect.width)×\(rect.height)")
+            }
+
+            let capsules: [(String, CGRect)] = [
+                ("left-tools", leftTools),
+                ("editor-tabs", editorTabs),
+                ("right-tools", rightTools),
+            ]
+            for (name, rect) in capsules {
+                #expect(abs(rect.height - 36) <= 1.0, "\(name) 胶囊高度必须为 36 ± 1 pt，实测 \(rect.height)")
+            }
+
+            let allMidYs = (circles + capsules).map(\.1.midY)
+            let maxMidY = try #require(allMidYs.max())
+            let minMidY = try #require(allMidYs.min())
+            let midYSpread = maxMidY - minMidY
+            #expect(midYSpread <= 1.0, "同排 9 项顶栏控件垂直中线偏差必须 <= 1 pt，实测 \(midYSpread)")
+            print("顶栏全量模式圆钮尺寸=\(circles.map { $0.1.size }) 胶囊高度=\(capsules.map { $0.1.height }) 中线偏差=\(midYSpread)")
         }
 
-        let capsules: [(String, CGRect)] = [
-            ("left-tools", leftTools),
-            ("editor-tabs", editorTabs),
-            ("right-tools", rightTools),
-        ]
-        for (name, rect) in capsules {
-            #expect(abs(rect.height - 36) <= 1.0, "\(name) 胶囊高度必须为 36 ± 1 pt，实测 \(rect.height)")
+        func checkSeamMargins(leftWidth: CGFloat, rightWidth: CGFloat) throws {
+            let leftToolsContainer = try measureContainer("left-tools")
+            let rightToolsContainer = try measureContainer("right-tools")
+            let leftMargin = leftWidth - leftToolsContainer.maxX
+            let rightMargin = rightToolsContainer.minX - (window.frame.width - rightWidth)
+            #expect(leftMargin >= 8.0, "左栏 \(leftWidth) pt 竖缝余量必须 >= 8 pt，实测 \(leftMargin)")
+            #expect(rightMargin >= 8.0, "右栏 \(rightWidth) pt 竖缝余量必须 >= 8 pt，实测 \(rightMargin)")
+            print("顶栏实际竖缝 left_width=\(leftWidth) left_margin=\(leftMargin) right_width=\(rightWidth) right_margin=\(rightMargin)")
         }
 
-        let allMidYs = (circles + capsules).map(\.1.midY)
-        let maxMidY = try #require(allMidYs.max())
-        let minMidY = try #require(allMidYs.min())
-        let midYSpread = maxMidY - minMidY
-        #expect(midYSpread <= 1.0, "同排 9 项顶栏控件垂直中线偏差必须 <= 1 pt，实测 \(midYSpread)")
-
-        let leftToolsContainer = try measureContainer("left-tools")
-        let rightToolsContainer = try measureContainer("right-tools")
-        let leftMargin = (layout.size[.left] ?? 0) - leftToolsContainer.maxX
-        let rightMargin = rightToolsContainer.minX - (window.frame.width - (layout.size[.right] ?? 0))
-        #expect(leftMargin >= 8.0, "宽栏左侧竖缝余量必须 >= 8 pt，实测 \(leftMargin)")
-        #expect(rightMargin >= 8.0, "宽栏右侧竖缝余量必须 >= 8 pt，实测 \(rightMargin)")
+        try checkFullToolbar()
+        try checkSeamMargins(leftWidth: 310, rightWidth: 315)
 
         let toolbar = try #require(window.toolbar)
         let focusInToolbar = (window.firstResponder as? NSView).map { view in
@@ -1074,20 +1144,21 @@ struct M30Tests {
         #expect(abs(activeSourceMode.width - 36) <= 1.0 && abs(activeSourceMode.height - 36) <= 1.0)
         await workspace.toggleCurrentSourceMode()
 
-        // 2c. 窄栏（左 215 / 右 225）竖缝余量与 36 pt 等高保持零回归
+        // 2c. 分别测量中宽左栏和双窄栏的真实容器，避开 .full 圆钮断言的档位假设。
+        layout.size[.left] = 290
+        try await settle(260)
+        try checkSeamMargins(leftWidth: 290, rightWidth: 315)
+
         layout.size[.left] = 215
         layout.size[.right] = 225
         try await settle(260)
-        let narrowLeftContainer = try measureContainer("left-tools")
-        let narrowRightContainer = try measureContainer("right-tools")
-        #expect(215 - narrowLeftContainer.maxX >= 8.0, "窄左栏 215 pt 竖缝余量必须 >= 8 pt")
-        #expect(narrowRightContainer.minX - (window.frame.width - 225) >= 8.0, "窄右栏 225 pt 竖缝余量必须 >= 8 pt")
+        try checkSeamMargins(leftWidth: 215, rightWidth: 225)
         let narrowLeftCap = try measureControl("left-tools", probeID: "toolbar-left-tools-capsule")
         let narrowRightCap = try measureControl("right-tools", probeID: "toolbar-right-tools-capsule")
         #expect(abs(narrowLeftCap.height - 36) <= 1.0 && abs(narrowRightCap.height - 36) <= 1.0)
 
         // 2d. 开启「显示工具栏文字标签（.iconAndLabel）」：全部文字标签齐全且 6 圆钮保持 36 × 36 pt
-        layout.size[.left] = 290
+        layout.size[.left] = 310
         layout.size[.right] = 315
         application.applyShowToolbarLabels(true)
         try await settle(280)
@@ -1104,15 +1175,8 @@ struct M30Tests {
             let item = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == itemID })
             #expect(item.label == expectedLabel, "\(itemID) 文字标签应为 \(expectedLabel)，实测 \(item.label)")
         }
-        for (itemID, probeID) in [
-            ("left-panel", "toolbar-left-panel"),
-            ("source-mode", "toolbar-source-mode"),
-            ("read-edit-toggle", "toolbar-read-edit-toggle"),
-            ("right-panel", "toolbar-right-panel"),
-        ] {
-            let rect = try measureControl(itemID, probeID: probeID)
-            #expect(abs(rect.width - 36) <= 1.0 && abs(rect.height - 36) <= 1.0, ".iconAndLabel 模式下 \(itemID) 必须保持 36×36 pt")
-        }
+        try checkFullToolbar()
+        try checkSeamMargins(leftWidth: 310, rightWidth: 315)
         application.applyShowToolbarLabels(false)
 
         await workspace.releaseDocuments()
