@@ -680,18 +680,14 @@ struct AgentPanelView: View {
                         contentOffsetY: geometry.contentOffset.y.rounded()
                     )
                 } action: { old, new in
-                    if old.nearBottom, !new.nearBottom, new.contentOffsetY < old.contentOffsetY - 1 {
-                        leftBottomDuringForceScroll = true
-                    }
-                    if stickToBottom,
-                       !new.nearBottom,
-                       new.contentHeight > old.contentHeight + 1,
-                       abs(new.contentOffsetY - old.contentOffsetY) <= 1 {
+                    if new.nearBottom {
+                        stickToBottom = true
+                    } else if new.contentOffsetY < old.contentOffsetY - 1 {
+                        if old.nearBottom { leftBottomDuringForceScroll = true }
+                        stickToBottom = false
+                    } else if stickToBottom, new.contentHeight > old.contentHeight + 1 {
+                        // 内容增长时，向下移动的视口也可能暂时落后于新底部。
                         proxy.scrollTo("agent-timeline-bottom", anchor: .bottom)
-                        return
-                    }
-                    if stickToBottom != new.nearBottom {
-                        stickToBottom = new.nearBottom
                     }
                 }
                 .task(id: model.forceScrollToBottomRequest) {

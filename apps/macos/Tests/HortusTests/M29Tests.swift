@@ -815,15 +815,14 @@ struct M29Tests {
 
         agent.submitPrompt("Scroll back to bottom on new prompt")
         #expect(agent.forceScrollToBottomRequest == forceBeforePassive + 1)
-        let landedAfterSend = await waitUntil {
-            rootHost.layoutSubtreeIfNeeded()
+        try #require(await waitUntil { agent.phase == .ready })
+        let landedAfterSend = await waitForStableScroll {
             guard let scroll = findTimelineScroll(in: rootHost),
                   let metrics = scrollMetrics(scroll) else { return false }
             return metrics.originY > metrics.minY + 100
                 && metrics.maxY - metrics.originY <= 36
         }
         try #require(landedAfterSend, "发送后应回到底部，滚动位置：\(String(describing: scrollMetrics(timelineScroll)))")
-        try #require(await waitUntil { agent.phase == .ready })
 
         // 恢复第二层引擎回放长对话：递增 forceScrollToBottomRequest 且真实滚动视图落底。
         let replayFrames = (1...14).flatMap { turn -> [String] in
