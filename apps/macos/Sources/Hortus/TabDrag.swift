@@ -108,13 +108,40 @@ struct TabDragButton: NSViewRepresentable {
     final class Button: NSButton {
         private static let windowButtons = NSHashTable<Button>.weakObjects()
         private static let rightClickMonitor = NSEvent.addLocalMonitorForEvents(matching: .rightMouseDown) { event in
-            guard let window = event.window, let button = windowButtons.allObjects.first(where: {
-                $0.window === window && !$0.isHiddenOrHasHiddenAncestor &&
-                    $0.visibleRect.contains($0.convert(event.locationInWindow, from: nil))
-            }) else { return event }
+            guard let button = targetButton(for: event) else { return event }
             button.rightMouseDown(with: event)
             return nil
         }
+
+        /// 查找真正被右键命中的顶栏笔记标签按钮：严格限定同窗口、可见、落在 `bounds ∩ visibleRect` 内，
+        /// 并通过根视图 `hitTest` 核验事件点未被其它区域或浮层遮挡。
+        static func targetButton(for event: NSEvent) -> Button? {
+            guard event.type == .rightMouseDown, let eventWindow = event.window else { return nil }
+            return windowButtons.allObjects.first {
+                $0.matchesRightClick(at: event.locationInWindow, in: eventWindow)
+            }
+        }
+
+        /// macOS 14+ 默认 `clipsToBounds == false`，`NSToolbar` 子视图的 `visibleRect` 会放大至整个 `NSThemeFrame`；
+        /// 必须与 `bounds` 求交并配合根视图 `hitTest`，绝不跨区吞并侧栏或正文区的右键。
+        func matchesRightClick(at locationInWindow: NSPoint, in eventWindow: NSWindow) -> Bool {
+            guard let viewWindow = window,
+                  viewWindow === eventWindow,
+                  !isHiddenOrHasHiddenAncestor,
+                  alphaValue > 0.001,
+                  !bounds.isEmpty else { return false }
+            let visible = visibleRect
+            guard !visible.isEmpty else { return false }
+            let hitRect = bounds.intersection(visible)
+            guard !hitRect.isEmpty else { return false }
+            let localPoint = convert(locationInWindow, from: nil)
+            guard hitRect.contains(localPoint) else { return false }
+            var rootView: NSView = self
+            while let parent = rootView.superview { rootView = parent }
+            guard let hit = rootView.hitTest(locationInWindow) else { return false }
+            return hit === self || hit.isDescendant(of: self)
+        }
+
         weak var workspace: Workspace?
         var path = ""
         override init(frame: NSRect) {
@@ -126,6 +153,13 @@ struct TabDragButton: NSViewRepresentable {
             target = self; action = #selector(open)
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil {
+                Self.windowButtons.remove(self)
+            }
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
