@@ -10,6 +10,7 @@ use std::time::Instant;
 
 mod column;
 mod container;
+pub(crate) mod elk;
 mod place;
 mod rank;
 mod render;
