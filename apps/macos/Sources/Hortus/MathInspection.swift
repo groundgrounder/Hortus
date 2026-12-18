@@ -163,10 +163,12 @@ enum MathInspection {
         if arguments.contains("--inline-select"),
            let attachment = view.inlineMath.values.min(by: { $0.item.range.location < $1.item.range.location }) {
             coordinator.reveal(source: Int(attachment.item.prepared.block.sourceStart))
-            NSApp.activate(ignoringOtherApps: true); view.window?.makeKeyAndOrderFront(nil)
-            for _ in 0..<100 {
-                if NSApp.isActive, view.window?.isKeyWindow == true { break }
-                try await Task.sleep(for: .milliseconds(10))
+            InspectionWindowPolicy.present(view.window, ignoringOtherApps: true)
+            if !InspectionWindowPolicy.isBackground {
+                for _ in 0..<100 {
+                    if NSApp.isActive, view.window?.isKeyWindow == true { break }
+                    try await Task.sleep(for: .milliseconds(10))
+                }
             }
             view.setSelectedRange((view.string as NSString).lineRange(for: attachment.item.range))
             view.needsLayout = true; view.layoutSubtreeIfNeeded(); view.displayIfNeeded()

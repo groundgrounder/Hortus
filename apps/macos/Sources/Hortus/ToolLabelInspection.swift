@@ -157,8 +157,7 @@ enum ToolLabelInspection {
 
     private static func rightClick(name: String, window: NSWindow) async throws -> Bool {
         guard CGPreflightPostEventAccess() else { return false }
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        InspectionWindowPolicy.present(window, ignoringOtherApps: true)
         guard let rect = frame(name, in: window) else { return false }
         let screen = window.convertToScreen(rect)
         let height = CGDisplayBounds(CGMainDisplayID()).height
@@ -225,8 +224,7 @@ enum ToolLabelInspection {
         let probeName = "group-add-" + groupID.uuidString
         var clicked = try await ToolDragInspection.click(probeName, window: window)
         if !clicked, CGPreflightPostEventAccess(), let view = probe(probeName, in: window) {
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
+            InspectionWindowPolicy.present(window, ignoringOtherApps: true)
             let rect = window.convertToScreen(view.convert(view.bounds, to: nil))
             let height = CGDisplayBounds(CGMainDisplayID()).height
             let point = CGPoint(x: rect.midX, y: height - rect.midY)

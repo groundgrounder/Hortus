@@ -58,7 +58,7 @@ enum SettingsInspection {
         }
         try await wait { settingsWindow(excluding: existing) != nil }
         let window = try require(settingsWindow(excluding: existing))
-        window.makeKeyAndOrderFront(nil)
+        InspectionWindowPolicy.present(window)
         return window
     }
 
@@ -304,7 +304,7 @@ enum SettingsInspection {
                                     (.terminal, "terminal"), (.agent, "agent")] {
                     model.tab = tab
                     try await Task.sleep(for: .milliseconds(250))
-                    window.makeKeyAndOrderFront(nil)
+                    InspectionWindowPolicy.present(window)
                     let file = directory.appendingPathComponent("settings-\(label)-\(name).png")
                     try await AppDelegate.snapshot(to: file.path, window: window)
                     shots.append(file.path)
@@ -353,7 +353,7 @@ enum SettingsInspection {
             ?? model.bodyFontFamilies.first { $0.caseInsensitiveCompare("Georgia") == .orderedSame }
         model.codeFont = model.fontFamilies.first { $0.caseInsensitiveCompare("Menlo") == .orderedSame }
             ?? model.fontFamilies.first
-        window.makeKeyAndOrderFront(nil)
+        InspectionWindowPolicy.present(window)
         try await Task.sleep(for: .milliseconds(350))
         let generalPath = directory.appendingPathComponent("\(prefix)-settings-general-light.png").path
         try await AppDelegate.snapshot(to: generalPath, window: window)
@@ -362,7 +362,7 @@ enum SettingsInspection {
         stage = "font settings dark popover"
         NSApp.appearance = NSAppearance(named: .darkAqua)
         model.tab = .general
-        window.makeKeyAndOrderFront(nil)
+        InspectionWindowPolicy.present(window)
         try await Task.sleep(for: .milliseconds(300))
         model.inspectionBodyFontPopoverPresented = true
         try await Task.sleep(for: .milliseconds(500))
@@ -377,7 +377,7 @@ enum SettingsInspection {
         model.tab = .general
         model.bodyFont = "MissingSerifFont"
         model.codeFont = "Georgia"
-        window.makeKeyAndOrderFront(nil)
+        InspectionWindowPolicy.present(window)
         try await Task.sleep(for: .milliseconds(350))
         let warningPath = directory.appendingPathComponent("\(prefix)-settings-fallback-warning.png").path
         try await AppDelegate.snapshot(to: warningPath, window: window)

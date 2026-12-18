@@ -343,6 +343,7 @@ struct HortusApp: App {
         WindowGroup("Hortus", id: "standalone", for: String.self) { $id in
             if let controller = application.standaloneRecord(id) {
                 StandaloneWindowRoot(application: application, controller: controller)
+                    .background(InspectionWindowProbe())
             }
         }
         .defaultLaunchBehavior(.suppressed)
@@ -356,6 +357,7 @@ struct HortusApp: App {
 
         Settings {
             SettingsView(application: application)
+                .background(InspectionWindowProbe())
         }
     }
 }
@@ -692,21 +694,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             file[.link] = url
             credits.append(NSAttributedString(string: title, attributes: file))
         }
+        let existingWindowNumbers = Set(NSApp.windows.map(\.windowNumber))
         NSApp.orderFrontStandardAboutPanel(options: [
             .applicationName: "Hortus",
             .applicationVersion: "v\(version)",
             .version: build,
             .credits: credits,
         ])
+        if InspectionWindowPolicy.isBackground {
+            for window in NSApp.windows where !existingWindowNumbers.contains(window.windowNumber) {
+                InspectionWindowPolicy.present(window)
+            }
+        }
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         launchEvent = LaunchEventKind.current()
+        InspectionWindowPolicy.configureApplication()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = false
-        NSApp.setActivationPolicy(.regular)
+        InspectionWindowPolicy.configureApplication()
         let args = ProcessInfo.processInfo.arguments
         if args.contains("--dark") { NSApp.appearance = NSAppearance(named: .darkAqua) }
         if args.contains("--light") { NSApp.appearance = NSAppearance(named: .aqua) }
@@ -848,7 +857,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launchDecided = true
         application.mainWindowPresented = true
         presentInitialWindow?()
-        NSApp.activate()
+        InspectionWindowPolicy.activateAppIfNeeded()
         return true
     }
 
@@ -857,7 +866,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launchDecided = true
         application?.mainWindowPresented = true
         presentInitialWindow?()
-        NSApp.activate()
+        InspectionWindowPolicy.activateAppIfNeeded()
+        if InspectionWindowPolicy.isBackground {
+            InspectionWindowPolicy.prepareWindow(application?.initial.window)
+        }
         application?.syncKeyWindow()
         UndoMenuState.scheduleRefresh()
     }
@@ -1025,8 +1037,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     try await Task.sleep(for: .milliseconds(300))
                 }
             }
-            standalone.window?.makeKeyAndOrderFront(nil)
-            NSApp.activate()
+            InspectionWindowPolicy.present(standalone.window)
             try await Task.sleep(for: .milliseconds(250))
             if let arg = args.first(where: { $0.hasPrefix("--snapshot=") }) {
                 try await Self.snapshot(to: String(arg.dropFirst("--snapshot=".count)), window: standalone.window)
@@ -1360,7 +1371,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     static func snapshot(to path: String, window: NSWindow? = nil) async throws {
-        guard let window = window ?? NSApp.keyWindow ?? NSApp.windows.first(where: \.isVisible) else { throw CocoaError(.fileWriteUnknown) }
+        let delegate = NSApp.delegate as? AppDelegate
+        guard let window = window
+            ?? delegate?.application?.active?.window
+            ?? delegate?.application?.initial.window
+            ?? NSApp.keyWindow
+            ?? NSApp.windows.first(where: { $0.isVisible && $0.styleMask.contains(.titled) })
+            ?? NSApp.windows.first(where: \.isVisible) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
         // 只枚举本进程的窗口，无需申请屏幕录制权限；保留系统合成的玻璃效果。
         let content = try await SCShareableContent.currentProcess
         guard let source = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else {

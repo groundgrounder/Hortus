@@ -578,6 +578,7 @@ final class ApplicationWorkspace {
 
     func register(_ window: NSWindow, record: WindowRecord) {
         guard record.window !== window else { return }
+        InspectionWindowPolicy.prepareWindow(window)
         record.window = window
         let delegate = VaultWindowDelegate(application: self, record: record, forwarding: window.delegate)
         record.delegate = delegate
@@ -612,6 +613,7 @@ final class ApplicationWorkspace {
 
     func registerStandalone(_ window: NSWindow, controller: StandaloneDocumentController) {
         guard controller.window !== window else { return }
+        InspectionWindowPolicy.prepareWindow(window)
         controller.window = window
         let delegate = StandaloneWindowDelegate(application: self, controller: controller, forwarding: window.delegate)
         controller.delegate = delegate
@@ -643,8 +645,7 @@ final class ApplicationWorkspace {
 
     func activateStandalone(_ controller: StandaloneDocumentController) {
         becameActiveStandalone(controller)
-        controller.window?.makeKeyAndOrderFront(nil)
-        NSApp?.activate()
+        InspectionWindowPolicy.present(controller.window)
         syncKeyWindow()
     }
 
@@ -656,8 +657,7 @@ final class ApplicationWorkspace {
 
     func activate(_ record: WindowRecord) {
         becameActive(record)
-        record.window?.makeKeyAndOrderFront(nil)
-        NSApp?.activate()
+        InspectionWindowPolicy.present(record.window)
         syncKeyWindow()
     }
 
@@ -1128,7 +1128,11 @@ struct WindowRegistration: NSViewRepresentable {
             self.application = application; self.record = record; super.init(frame: .zero)
         }
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); register() }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            InspectionWindowPolicy.prepareWindow(window)
+            register()
+        }
         func register() {
             guard let window, let record else { return }
             DispatchQueue.main.async { [weak self, weak window] in

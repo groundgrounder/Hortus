@@ -230,7 +230,7 @@ enum EditingInspection {
         view.window?.resignKey()
         try await wait { !document.dirty }
         let focusSave = try diskMatches(document, view)
-        view.window?.makeKey()
+        InspectionWindowPolicy.makeKeyIfAllowed(view.window)
         fputs("编辑验收：失焦保存完成\n", stderr)
         view.insertText("切换标签", replacementRange: NSRange(location: 0, length: 0))
         workspace.openNote("other.md")
@@ -1171,8 +1171,8 @@ enum EditingInspection {
     }
 
     private static func activate(_ window: NSWindow) async -> Bool {
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        InspectionWindowPolicy.present(window, ignoringOtherApps: true)
+        if InspectionWindowPolicy.isBackground { return window.isVisible }
         return await waitUntil(8) { NSApp.isActive && window.isKeyWindow }
     }
 

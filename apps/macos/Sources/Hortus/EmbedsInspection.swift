@@ -73,8 +73,7 @@ enum EmbedsInspection {
     private static func click(_ rect: NSRect, window: NSWindow) async throws {
         let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
         let point = CGPoint(x: rect.midX, y: primaryHeight - rect.midY)
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        InspectionWindowPolicy.present(window, ignoringOtherApps: true)
         for type in [CGEventType.leftMouseDown, .leftMouseUp] {
             let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
             event?.post(tap: .cghidEventTap)

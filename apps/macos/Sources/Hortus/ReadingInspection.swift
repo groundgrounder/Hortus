@@ -935,8 +935,8 @@ enum ReadingInspection {
 
     private static func activateInspectionWindow(_ window: NSWindow?) async -> Bool {
         guard let window else { return false }
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        InspectionWindowPolicy.present(window, ignoringOtherApps: true)
+        if InspectionWindowPolicy.isBackground { return window.isVisible }
         for _ in 0..<160 {
             if NSApp.isActive && window.isKeyWindow { return true }
             try? await Task.sleep(for: .milliseconds(50))

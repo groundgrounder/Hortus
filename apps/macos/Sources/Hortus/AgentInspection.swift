@@ -564,8 +564,7 @@ enum AgentInspection {
 
         // 1. 浅色模式：完整富文本 Agent 面板
         NSApp.appearance = NSAppearance(named: .aqua)
-        mainWindow.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        InspectionWindowPolicy.present(mainWindow)
         try await Task.sleep(for: .milliseconds(400))
         let lightViews = try await waitRichRendered()
         let lightCodeBlocks = lightViews.first?.inspectionCodeBlockCount ?? 0
@@ -577,7 +576,7 @@ enum AgentInspection {
 
         // 2. 深色模式：完整富文本 Agent 面板（同步验证深色输入框零灰底盒）
         NSApp.appearance = NSAppearance(named: .darkAqua)
-        mainWindow.makeKeyAndOrderFront(nil)
+        InspectionWindowPolicy.present(mainWindow)
         try await Task.sleep(for: .milliseconds(500))
         let darkViews = try await waitRichRendered()
         let darkCodeBlocks = darkViews.first?.inspectionCodeBlockCount ?? 0
@@ -754,8 +753,7 @@ enum AgentInspection {
         }) else {
             throw CocoaError(.fileWriteUnknown)
         }
-        settingsWindow.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        InspectionWindowPolicy.present(settingsWindow)
         try await Task.sleep(for: .milliseconds(400))
         if let settingsModel = SettingsInspectionBridge.current {
             settingsModel.probe = AgentProbeInfo(
@@ -772,8 +770,7 @@ enum AgentInspection {
 
         // 4b. 深色模式：方案 A Settings -> Agent（重点验证全宽顶栏与左栏圆角卡片零穿透）
         NSApp.appearance = NSAppearance(named: .darkAqua)
-        settingsWindow.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        InspectionWindowPolicy.present(settingsWindow)
         try await Task.sleep(for: .milliseconds(450))
         settingsWindow.layoutIfNeeded()
         settingsWindow.displayIfNeeded()
@@ -798,8 +795,7 @@ enum AgentInspection {
         }
         mainWindow.setContentSize(NSSize(width: 960, height: 740))
         mainWindow.center()
-        mainWindow.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        InspectionWindowPolicy.present(mainWindow)
         try await Task.sleep(for: .milliseconds(550))
         mainWindow.layoutIfNeeded()
         mainWindow.displayIfNeeded()
@@ -1039,8 +1035,7 @@ enum AgentInspection {
         }
 
         func settle(_ ms: Int = 450) async throws {
-            mainWindow.makeKeyAndOrderFront(nil)
-            NSApp.activate()
+            InspectionWindowPolicy.present(mainWindow)
             mainWindow.layoutIfNeeded()
             mainWindow.displayIfNeeded()
             try await Task.sleep(for: .milliseconds(ms))
@@ -1110,8 +1105,7 @@ enum AgentInspection {
             throw CocoaError(.fileWriteUnknown)
         }
         SettingsInspectionBridge.current?.tab = .general
-        settingsWindow.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        InspectionWindowPolicy.present(settingsWindow)
         try await Task.sleep(for: .milliseconds(500))
         settingsWindow.layoutIfNeeded()
         settingsWindow.displayIfNeeded()
@@ -1342,8 +1336,7 @@ enum AgentInspection {
 
         func clearFocusAndSettle(_ ms: Int = 500) async throws {
             mainWindow.makeFirstResponder(nil)
-            mainWindow.makeKeyAndOrderFront(nil)
-            NSApp.activate()
+            InspectionWindowPolicy.present(mainWindow)
             mainWindow.layoutIfNeeded()
             mainWindow.displayIfNeeded()
             try await Task.sleep(for: .milliseconds(ms))
@@ -1812,8 +1805,7 @@ enum AgentInspection {
 
         func clearFocusAndSettle(_ window: NSWindow, ms: Int = 500) async throws {
             window.makeFirstResponder(nil)
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate()
+            InspectionWindowPolicy.present(window)
             window.layoutIfNeeded()
             window.displayIfNeeded()
             try await Task.sleep(for: .milliseconds(ms))

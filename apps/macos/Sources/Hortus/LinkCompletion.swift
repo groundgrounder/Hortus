@@ -172,8 +172,7 @@ final class LinkCompletion {
             if let view { self?.accept(index, in: view) }
         })
         popup.setFrame(rect, display: true)
-        if popup.parent == nil { window.addChildWindow(popup, ordered: .above) }
-        popup.orderFront(nil)
+        InspectionWindowPolicy.orderPopup(popup, relativeTo: window)
     }
 }
 

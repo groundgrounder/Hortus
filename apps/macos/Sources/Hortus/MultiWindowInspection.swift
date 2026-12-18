@@ -338,10 +338,11 @@ enum MultiWindowInspection {
             throw NSError(domain: "HortusInspection", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
         }
         application.activate(first)
-        NSApp.activate(ignoringOtherApps: true)
-        first.window?.makeKeyAndOrderFront(nil)
+        InspectionWindowPolicy.present(first.window, ignoringOtherApps: true)
         guard CGPreflightPostEventAccess() else { throw CocoaError(.fileWriteNoPermission) }
-        try await wait { NSApp.isActive && first.window?.isKeyWindow == true }
+        if !InspectionWindowPolicy.isBackground {
+            try await wait { NSApp.isActive && first.window?.isKeyWindow == true }
+        }
         // 等实际拖动源与工具栏落点安装完毕，再发送真实鼠标事件。
         try await wait {
             guard let window = first.window, let content = window.contentView else { return false }

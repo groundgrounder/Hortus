@@ -407,7 +407,16 @@ struct ShellView: View {
 struct SidebarVisualEffectView: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .sidebar
     var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
-    var state: NSVisualEffectView.State = .followsWindowActiveState
+    var state: NSVisualEffectView.State = SidebarVisualEffectView.defaultState()
+
+    @MainActor static func defaultState(
+        for mode: InspectionWindowMode? = nil
+    ) -> NSVisualEffectView.State {
+        if let mode {
+            return InspectionWindowPolicy.sidebarEffectState(for: mode)
+        }
+        return InspectionWindowPolicy.defaultSidebarEffectState
+    }
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
@@ -423,7 +432,7 @@ struct SidebarVisualEffectView: NSViewRepresentable {
         _ view: NSVisualEffectView,
         material: NSVisualEffectView.Material = .sidebar,
         blendingMode: NSVisualEffectView.BlendingMode = .behindWindow,
-        state: NSVisualEffectView.State = .followsWindowActiveState
+        state: NSVisualEffectView.State = SidebarVisualEffectView.defaultState()
     ) {
         if view.material != material { view.material = material }
         if view.blendingMode != blendingMode { view.blendingMode = blendingMode }
