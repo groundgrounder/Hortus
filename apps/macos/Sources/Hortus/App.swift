@@ -679,7 +679,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var inspectionDeadline: DispatchWorkItem?
     private var inspectionStarted = false
     private var launchTime = ContinuousClock.now
-    private let fileMenuCloseItems = FileMenuCloseItems()
     private var formatShortcutMonitor: Any?
     private var focusObserver: NSObjectProtocol?
     private var toolbarFocusObserver: NSObjectProtocol?
@@ -821,7 +820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
                      NSWindow.willCloseNotification,
                      NSWindow.didUpdateNotification, NSText.didChangeNotification,
-                     NSTextView.didChangeSelectionNotification, NSMenu.didAddItemNotification,
+                     NSTextView.didChangeSelectionNotification,
                      NSMenu.didChangeItemNotification] {
             commandAvailabilityObservers.append(NotificationCenter.default.addObserver(
                 forName: name, object: nil, queue: .main
@@ -837,10 +836,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     default: break
                     }
                     if menuChanged { FocusMenuState.invalidateCache() }
-                    if name == NSMenu.didAddItemNotification || name == NSMenu.didChangeItemNotification
-                        || name == NSWindow.didBecomeKeyNotification {
-                        self?.fileMenuCloseItems.installAfterMenuUpdate()
-                    }
                     UndoMenuState.scheduleRefresh()
                     self?.scheduleSyncFocusDiagramMenu()
                     SendToTerminalMenuState.scheduleRefresh()
@@ -885,7 +880,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        fileMenuCloseItems.installAfterMenuUpdate()
         didFinishLaunching = true
         let cliTargets = OpenTargetParser.parse(arguments: args)
         let explicitFolderOrInspection = OpenTargetParser.hasExplicitFolderOrInspectionLaunch(arguments: args)

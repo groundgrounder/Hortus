@@ -181,53 +181,6 @@ struct MarkdownMenuTarget {
 }
 
 @MainActor
-final class FileMenuCloseItems: NSObject, NSMenuDelegate {
-    private var installationScheduled = false
-    nonisolated(unsafe) private weak var forwarding: (any NSMenuDelegate)?
-
-    func installAfterMenuUpdate() {
-        guard !installationScheduled else { return }
-        installationScheduled = true
-        DispatchQueue.main.async {
-            self.installationScheduled = false
-            self.install()
-        }
-    }
-
-    private func install() {
-        guard let file = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { menu in
-            menu.items.contains { $0.keyEquivalent == "w" && $0.keyEquivalentModifierMask == .command }
-                && menu.items.contains { $0.keyEquivalent == "n" && $0.keyEquivalentModifierMask == .command }
-        }) else { return }
-        if file.delegate !== self {
-            forwarding = file.delegate
-            file.delegate = self
-        }
-        removeSwiftUICloseItems(from: file)
-    }
-
-    override func responds(to selector: Selector!) -> Bool {
-        if super.responds(to: selector) { return true }
-        return MainActor.assumeIsolated { forwarding?.responds(to: selector) ?? false }
-    }
-
-    override func forwardingTarget(for selector: Selector!) -> Any? { forwarding }
-
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        forwarding?.menuNeedsUpdate?(menu)
-        removeSwiftUICloseItems(from: menu)
-    }
-
-    private func removeSwiftUICloseItems(from file: NSMenu) {
-        let nativeCloseActions = [#selector(NSWindow.performClose(_:)), NSSelectorFromString("closeAll:")]
-        for item in file.items where item.target == nil {
-            if let action = item.action, nativeCloseActions.contains(action) { file.removeItem(item) }
-        }
-        while let last = file.items.last, last.isSeparatorItem { file.removeItem(last) }
-    }
-}
-
-@MainActor
 enum FormatMenuShortcuts {
     static func route(
         _ event: NSEvent, in menu: NSMenu?, target: MarkdownMenuTarget, firstResponder: NSResponder?
