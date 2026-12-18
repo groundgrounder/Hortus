@@ -170,12 +170,18 @@ impl CliOptions {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        enum OpenArgument {
+            Target(PathBuf),
+            Note(String),
+        }
+
         let mut options = Self::default();
+        let mut open_arguments = Vec::new();
         let mut iter = args.into_iter().map(Into::into).skip(1);
         let mut positional_only = false;
         while let Some(arg) = iter.next() {
             if positional_only {
-                options.open_targets.push(parse_open_target(&arg)?);
+                open_arguments.push(OpenArgument::Target(parse_open_target(&arg)?));
                 continue;
             }
             match arg.as_str() {
@@ -196,7 +202,7 @@ impl CliOptions {
                     let value = iter.next().ok_or_else(|| {
                         crate::i18n::tr(crate::i18n::Key::CliMissingOpenArg).to_string()
                     })?;
-                    options.open_notes.push(value);
+                    open_arguments.push(OpenArgument::Note(value));
                 }
                 "--width" => {
                     let value = iter.next().ok_or_else(|| {
@@ -387,8 +393,17 @@ impl CliOptions {
                     return Err(crate::i18n::fmt1(crate::i18n::Key::CliUnknownArg, other));
                 }
                 positional => {
-                    options.open_targets.push(parse_open_target(positional)?);
+                    open_arguments.push(OpenArgument::Target(parse_open_target(positional)?));
                 }
+            }
+        }
+        for argument in open_arguments {
+            match argument {
+                OpenArgument::Target(path) => options.open_targets.push(path),
+                OpenArgument::Note(note) if options.vault.is_some() => {
+                    options.open_notes.push(note)
+                }
+                OpenArgument::Note(path) => options.open_targets.push(parse_open_target(&path)?),
             }
         }
         Ok(options)
@@ -540,6 +555,51 @@ mod tests {
         assert_eq!(with_new_inst.open_targets, vec![PathBuf::from("/tmp/a.md")]);
 
         assert!(CliOptions::parse(["hortus-gtk", "file://remote-host/share/a.md"]).is_err());
+    }
+
+    #[test]
+    fn fix_f45_open_without_vault_uses_ordered_single_instance_targets() {
+        let cwd = std::env::current_dir().unwrap();
+        let parsed = CliOptions::parse([
+            "hortus-gtk",
+            "--open",
+            "first.md",
+            "./second.md",
+            "--open",
+            "file:///tmp/%E7%AC%94%E8%AE%B0%20third.md",
+            "--",
+            "-dash.md",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.open_targets,
+            [
+                cwd.join("first.md"),
+                cwd.join("second.md"),
+                PathBuf::from("/tmp/笔记 third.md"),
+                cwd.join("-dash.md"),
+            ]
+        );
+        assert!(parsed.open_notes.is_empty());
+        assert!(!parsed.wants_non_unique());
+        assert!(CliOptions::parse(["hortus-gtk", "--open", "file://remote/share/a.md"]).is_err());
+    }
+
+    #[test]
+    fn fix_f45_open_keeps_vault_relative_notes_when_vault_follows() {
+        let parsed = CliOptions::parse([
+            "hortus-gtk",
+            "--open",
+            "relative/note.md",
+            "--vault",
+            "/tmp/example",
+            "--open",
+            "second.md",
+        ])
+        .unwrap();
+        assert_eq!(parsed.open_notes, ["relative/note.md", "second.md"]);
+        assert!(parsed.open_targets.is_empty());
+        assert!(parsed.wants_non_unique());
     }
 
     #[cfg(feature = "automation")]

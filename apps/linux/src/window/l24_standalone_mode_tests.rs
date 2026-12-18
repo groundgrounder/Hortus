@@ -335,6 +335,55 @@ fn l24_02_unified_router_folder_hit_hidden_outside_dedup_and_multi_window() {
 }
 
 #[test]
+fn fix_f45_open_with_new_instance_routes_valid_notes_and_reports_missing_file() {
+    let name = "fix_f45_open_with_new_instance_routes_valid_notes_and_reports_missing_file";
+    run_on_gtk_test_thread(name, move || {
+        let log_guard = GtkLogGuard::install();
+        run_isolated_app("org.hortus.test.FixF45Open", |app| {
+            let tmp = tempfile::tempdir().unwrap();
+            let services = make_test_services(&tmp);
+            let first = tmp.path().join("笔记 with space.md");
+            let second = tmp.path().join("-dash.md");
+            let missing = tmp.path().join("missing.md");
+            std::fs::write(&first, "# First note\n").unwrap();
+            std::fs::write(&second, "# Second note\n").unwrap();
+            let first_uri = gio::File::for_path(&first).uri();
+            let options = CliOptions::parse([
+                "hortus-gtk",
+                "--new-instance",
+                "--open",
+                first_uri.as_str(),
+                "--open",
+                missing.to_str().unwrap(),
+                "--",
+                second.to_str().unwrap(),
+            ])
+            .unwrap();
+            assert!(options.wants_non_unique());
+
+            let report = route_open_targets(app, &options.open_targets, Some(services), &options);
+            assert_eq!(report.errors.len(), 1);
+            assert!(matches!(
+                report.outcomes.as_slice(),
+                [RouteOutcome::OpenedStandalone(a), RouteOutcome::Failed { target, .. },
+                    RouteOutcome::OpenedStandalone(b)]
+                    if a == &first && target == &missing && b == &second
+            ));
+            crate::window::open_router::present_routing_errors(app, &report, true);
+            assert_eq!(report.opened_windows.len(), 2);
+            for window in report.opened_windows {
+                let key = wait_standalone_loaded(&window);
+                assert!(window.inner.is_standalone());
+                assert!(with_tab(&window, &key, |tab| tab.editing));
+                close_and_assert_zero_leak(window);
+            }
+            assert_eq!(live_standalone_watch_threads(), 0);
+        });
+        log_guard.assert_zero_warnings(name);
+    });
+}
+
+#[test]
 fn l24_03_default_edit_mode_rendering_hidden_symlink_readonly_and_chrome() {
     run_on_gtk_test_thread(
         "l24_03_default_edit_mode_rendering_hidden_symlink_readonly_and_chrome",
