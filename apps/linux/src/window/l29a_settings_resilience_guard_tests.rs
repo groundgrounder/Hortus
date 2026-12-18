@@ -760,7 +760,7 @@ fn l29a_a4_agent_escape_cancel_precision_and_zero_collateral_interference() {
                 let tid = win
                     .inner
                     .terminal_host
-                    .open_shell_in_region(PanelRegion::Bottom);
+                    .open_shell_in_region(PanelRegion::Right);
                 pump_ms(60);
                 let vte = win.inner.terminal_host.tab_vte(tid).unwrap();
                 vte.grab_focus();
@@ -881,7 +881,7 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                 let tid = win
                     .inner
                     .terminal_host
-                    .open_shell_in_region(PanelRegion::Bottom);
+                    .open_shell_in_region(PanelRegion::Right);
                 assert!(
                     pump_until(4000, || {
                         win.inner
@@ -954,7 +954,7 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                 let idle_tid = win
                     .inner
                     .terminal_host
-                    .open_shell_in_region(PanelRegion::Bottom);
+                    .open_shell_in_region(PanelRegion::Right);
                 assert!(pump_until(3000, || {
                     win.inner
                         .terminal_host
@@ -972,7 +972,7 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                 let busy_tid = win
                     .inner
                     .terminal_host
-                    .open_shell_in_region(PanelRegion::Bottom);
+                    .open_shell_in_region(PanelRegion::Right);
                 assert!(pump_until(3000, || {
                     win.inner
                         .terminal_host
@@ -1047,7 +1047,7 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                 let tid_sw = win
                     .inner
                     .terminal_host
-                    .open_shell_in_region(PanelRegion::Bottom);
+                    .open_shell_in_region(PanelRegion::Right);
                 assert!(pump_until(3000, || {
                     win.inner
                         .terminal_host
@@ -1392,7 +1392,7 @@ fn l29a_a5_real_pty_proc_detection_and_three_active_task_close_guards() {
                     let tid = win
                         .inner
                         .terminal_host
-                        .open_shell_in_region(PanelRegion::Bottom);
+                        .open_shell_in_region(PanelRegion::Right);
                     assert!(pump_until(3000, || {
                         win.inner
                             .terminal_host

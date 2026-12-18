@@ -191,15 +191,13 @@ fn l26_a1_visibility_policy_responsive_layout_and_real_window_geometry() {
                 h.win.inner.toggle_source_mode();
                 pump_ms(80);
 
-                // 展开底部终端面板：工具栏与分隔线不撑宽、不遮挡
-                h.win.inner.set_bottom_panel_revealed(true);
+                // 展开右侧终端面板：工具栏与侧栏不撑宽、不遮挡
+                h.win.inner.right_split.set_show_sidebar(true);
+                h.win
+                    .inner
+                    .terminal_host
+                    .open_shell_in_region(crate::core::PanelRegion::Right);
                 pump_ms(120);
-                let paned_h = h.win.inner.center_paned.height();
-                let pos = h.win.inner.center_paned.position();
-                assert!(
-                    pos > 100 && pos < paned_h - 80,
-                    "bottom paned must stay resizable"
-                );
                 assert!(tb.is_visible());
                 assert!(tb.host_allocated_width() <= h.win.inner.window.width());
 

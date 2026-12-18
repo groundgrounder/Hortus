@@ -446,13 +446,13 @@ fn l26_a3_guards_ime_table_cell_code_block_shortcuts_and_standalone() {
                 find.close();
                 pump_ms(40);
 
-                // 焦点位于底部 VTE 终端：Ctrl+B / Ctrl+I 不得改动外层正文
+                // 焦点位于侧栏 VTE 终端：Ctrl+B / Ctrl+I 不得改动外层正文
                 let tab_id = h
                     .win
                     .inner
                     .terminal_host
-                    .open_shell_in_region(PanelRegion::Bottom);
-                h.win.inner.set_region_revealed(PanelRegion::Bottom, true);
+                    .open_shell_in_region(PanelRegion::Right);
+                h.win.inner.set_region_revealed(PanelRegion::Right, true);
                 pump_ms(140);
                 let vte = h
                     .win

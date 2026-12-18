@@ -39,17 +39,15 @@ impl ColorSchemeChoice {
 pub enum PanelRegion {
     Left,
     Right,
-    Bottom,
 }
 
 impl PanelRegion {
-    pub const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Bottom];
+    pub const ALL: [Self; 2] = [Self::Left, Self::Right];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Left => "left",
             Self::Right => "right",
-            Self::Bottom => "bottom",
         }
     }
 
@@ -57,7 +55,6 @@ impl PanelRegion {
         match value {
             "left" => Some(Self::Left),
             "right" => Some(Self::Right),
-            "bottom" => Some(Self::Bottom),
             _ => None,
         }
     }
@@ -66,7 +63,6 @@ impl PanelRegion {
         match self {
             Self::Left => tr(Key::RegionLeft),
             Self::Right => tr(Key::RegionRight),
-            Self::Bottom => tr(Key::RegionBottom),
         }
     }
 }

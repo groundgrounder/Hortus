@@ -819,7 +819,7 @@ fn l27b_a2_theme_typography_and_narrow_sidebar_hot_sync() {
                 // 将预存的 ChangesPanel 移出右侧栏后，右侧栏（Outline + Backlinks + 富渲染 Agent）应实际缩至 180px。
                 win.inner.tool_dock.move_tab(
                     crate::dock::DockTabId::Static(StaticToolKind::Changes),
-                    PanelRegion::Bottom,
+                    PanelRegion::Left,
                 );
                 win.inner
                     .tool_dock
@@ -2292,7 +2292,7 @@ fn l27b_v3_a2_permission_combo_right_group_adjacent_and_narrow_safe() {
                 open_and_wait_note(&win, "Alpha.md");
                 win.inner.tool_dock.move_tab(
                     crate::dock::DockTabId::Static(StaticToolKind::Changes),
-                    PanelRegion::Bottom,
+                    PanelRegion::Left,
                 );
                 win.inner
                     .tool_dock
@@ -3301,7 +3301,7 @@ fn l28_v2_a1_minimal_inline_approval_four_and_two_options_and_narrow_width() {
                 open_and_wait_note(&win, "Overview.md");
                 win.inner.tool_dock.move_tab(
                     crate::dock::DockTabId::Static(StaticToolKind::Changes),
-                    PanelRegion::Bottom,
+                    PanelRegion::Left,
                 );
                 win.inner
                     .tool_dock

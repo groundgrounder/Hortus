@@ -300,8 +300,8 @@ fn l25_01_three_font_independence_and_full_view_hot_reload() {
                     .win
                     .inner
                     .terminal_host
-                    .open_shell_in_region(PanelRegion::Bottom);
-                env.win.inner.set_region_revealed(PanelRegion::Bottom, true);
+                    .open_shell_in_region(PanelRegion::Right);
+                env.win.inner.set_region_revealed(PanelRegion::Right, true);
                 pump_ms(140);
                 let vte = env.win.inner.terminal_host.tab_vte(tid).unwrap();
                 assert_eq!(
@@ -617,8 +617,8 @@ fn l25_03_settings_appearance_dual_font_pickers_roundtrip_and_zero_leaks() {
                     .win
                     .inner
                     .terminal_host
-                    .open_shell_in_region(PanelRegion::Bottom);
-                env.win.inner.set_region_revealed(PanelRegion::Bottom, true);
+                    .open_shell_in_region(PanelRegion::Right);
+                env.win.inner.set_region_revealed(PanelRegion::Right, true);
                 pump_ms(120);
                 let vte = env.win.inner.terminal_host.tab_vte(tid).unwrap();
                 let init_vte_fam = vte.font().and_then(|f| f.family()).map(|s| s.to_string());

@@ -257,8 +257,8 @@ fn l23_04_real_vte_cell_aspect_and_terminal_zoom_shortcuts() {
                         .win
                         .inner
                         .terminal_host
-                        .open_shell_in_region(PanelRegion::Bottom);
-                    h.win.inner.set_region_revealed(PanelRegion::Bottom, true);
+                        .open_shell_in_region(PanelRegion::Right);
+                    h.win.inner.set_region_revealed(PanelRegion::Right, true);
                     pump_ms(180);
 
                     let resolved = h
@@ -625,8 +625,8 @@ fn l23_06_settings_terminal_font_selector_roundtrip_and_zero_leaks() {
                         .win
                         .inner
                         .terminal_host
-                        .open_shell_in_region(PanelRegion::Bottom);
-                    h.win.inner.set_region_revealed(PanelRegion::Bottom, true);
+                        .open_shell_in_region(PanelRegion::Right);
+                    h.win.inner.set_region_revealed(PanelRegion::Right, true);
                     pump_ms(120);
 
                     h.win

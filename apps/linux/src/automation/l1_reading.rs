@@ -90,15 +90,13 @@ async fn run_reading_checks(win: &Rc<WindowInner>) -> ReadingSelfCheckReport {
         }
     }
 
-    win.set_bottom_panel_revealed(false);
-    let _ = gtk4::prelude::WidgetExt::activate_action(&win.window, "win.toggle-bottom-panel", None);
-    let opened_sync = win.state.borrow().bottom_revealed
-        && win.bottom_toggle.is_active()
-        && win.is_bottom_panel_revealed();
-    let _ = gtk4::prelude::WidgetExt::activate_action(&win.window, "win.toggle-bottom-panel", None);
-    let closed_sync = !win.state.borrow().bottom_revealed
-        && !win.bottom_toggle.is_active()
-        && !win.is_bottom_panel_revealed();
+    win.right_split.set_show_sidebar(false);
+    let _ =
+        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.toggle-right-sidebar", None);
+    let opened_sync = win.right_split.shows_sidebar();
+    let _ =
+        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.toggle-right-sidebar", None);
+    let closed_sync = !win.right_split.shows_sidebar();
     let ctrl_j_sync_ok = opened_sync && closed_sync;
 
     let (

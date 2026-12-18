@@ -46,7 +46,6 @@ impl WindowInner {
         let weak_close_t = Rc::downgrade(self);
         let weak_emptied = Rc::downgrade(self);
         let weak_reveal = Rc::downgrade(self);
-        let weak_collapse = Rc::downgrade(self);
         let weak_term_sel = Rc::downgrade(self);
         let weak_term_mov = Rc::downgrade(self);
         let weak_chg = Rc::downgrade(self);
@@ -66,11 +65,6 @@ impl WindowInner {
             on_region_reveal: Rc::new(move |region| {
                 if let Some(win) = weak_reveal.upgrade() {
                     win.set_region_revealed(region, true);
-                }
-            }),
-            on_region_collapse: Rc::new(move |region| {
-                if let Some(win) = weak_collapse.upgrade() {
-                    win.set_region_revealed(region, false);
                 }
             }),
             on_terminal_selected: Rc::new(move |tid| {

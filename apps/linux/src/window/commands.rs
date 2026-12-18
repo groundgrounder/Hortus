@@ -40,7 +40,6 @@ pub enum WindowCommand {
         choice: SaveChoice,
         announce: bool,
     },
-    ToggleBottomPanel(bool),
     DockNewShell(PanelRegion),
     DockAddTool {
         region: PanelRegion,
@@ -100,7 +99,6 @@ impl WindowInner {
                 choice,
                 announce,
             } => self.request_save(&path, choice, announce),
-            WindowCommand::ToggleBottomPanel(revealed) => self.set_bottom_panel_revealed(revealed),
             WindowCommand::DockNewShell(region) => {
                 self.terminal_host.open_shell_in_region(region);
             }

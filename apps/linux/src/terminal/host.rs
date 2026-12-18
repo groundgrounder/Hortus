@@ -720,7 +720,7 @@ impl TerminalHost {
         term_box.append(&status_bar);
         term_box.append(&viewport);
 
-        let title = crate::i18n::fmt1(crate::i18n::Key::TermTabShellTitle, id);
+        let title = crate::i18n::tr(crate::i18n::Key::TermTabSingleTitle).to_string();
         let icon_name = "utilities-terminal-symbolic";
 
         {
@@ -1097,7 +1097,7 @@ mod tests {
                 crate::platform::style::install_css();
                 let host = TerminalHost::new();
                 let weak = Rc::downgrade(&host.inner);
-                let _id = host.open_shell_in_region(PanelRegion::Bottom);
+                let _id = host.open_shell_in_region(PanelRegion::Right);
                 host.apply_theme();
                 host.teardown();
                 drop(host);

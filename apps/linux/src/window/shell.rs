@@ -64,7 +64,6 @@ pub struct WindowInner {
     pub right_split: adw::OverlaySplitView,
     pub left_resize_handle: gtk4::Box,
     pub right_resize_handle: gtk4::Box,
-    pub center_paned: gtk4::Paned,
     pub center_stack: gtk4::Stack,
     pub empty_status: adw::StatusPage,
     #[cfg(test)]
@@ -73,7 +72,6 @@ pub struct WindowInner {
     pub standalone_chrome: StandaloneChrome,
     pub vault_tree: VaultTree,
     pub outline_box: gtk4::Box,
-    pub bottom_toggle: gtk4::ToggleButton,
     pub source_mode_toggle: gtk4::ToggleButton,
     pub mode_toggle_btn: gtk4::Button,
     pub primary_menu_button: gtk4::MenuButton,
@@ -193,9 +191,6 @@ impl HortusWindow {
             .primary(true)
             .menu_model(&build_primary_menu())
             .build();
-        let bottom_toggle = crate::platform::icons::create_bottom_panel_toggle(crate::i18n::tr(
-            crate::i18n::Key::TooltipToggleBottomPanel,
-        ));
         toolbar_view.add_top_bar(&header_bar);
 
         #[cfg(feature = "automation")]
@@ -271,19 +266,10 @@ impl HortusWindow {
         tool_dock.apply_default_layout();
 
         let folder_toggles = (!is_standalone).then(|| {
-            let left_add_btn = tool_dock
-                .sidebar_add_button(PanelRegion::Left)
-                .expect("left sidebar add button");
-            let right_add_btn = tool_dock
-                .sidebar_add_button(PanelRegion::Right)
-                .expect("right sidebar add button");
             build_folder_header_bar(
                 &header_bar,
-                &left_add_btn,
-                &right_add_btn,
                 &source_mode_toggle,
                 &mode_toggle_btn,
-                &bottom_toggle,
                 &menu_button,
             )
         });
@@ -297,7 +283,7 @@ impl HortusWindow {
         tab_bar.add_css_class("hortus-tab-bar");
         tab_bar.set_view(Some(&tab_view));
         tab_bar.set_autohide(false);
-        tab_bar.set_expand_tabs(false);
+        tab_bar.set_expand_tabs(true);
 
         let tabs_container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         tabs_container.add_css_class("hortus-content-surface");
@@ -330,24 +316,8 @@ impl HortusWindow {
         center_stack.add_named(&tabs_container, Some("tabs"));
         center_stack.set_visible_child_name("empty");
 
-        let bottom_panel_box = tool_dock.region_widget(PanelRegion::Bottom);
-        bottom_panel_box.set_visible(false);
-        bottom_panel_box.set_size_request(-1, 120);
-
-        let center_paned = gtk4::Paned::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .vexpand(true)
-            .hexpand(true)
-            .resize_start_child(true)
-            .shrink_start_child(false)
-            .resize_end_child(false)
-            .shrink_end_child(false)
-            .start_child(&center_stack)
-            .end_child(bottom_panel_box)
-            .build();
-
         let right_split = adw::OverlaySplitView::builder()
-            .content(&center_paned)
+            .content(&center_stack)
             .sidebar_position(gtk4::PackType::End)
             .min_sidebar_width(MIN_SIDEBAR_WIDTH)
             .max_sidebar_width(MAX_SIDEBAR_WIDTH)
@@ -472,7 +442,6 @@ impl HortusWindow {
             right_split,
             left_resize_handle,
             right_resize_handle,
-            center_paned,
             center_stack,
             empty_status,
             #[cfg(test)]
@@ -481,7 +450,6 @@ impl HortusWindow {
             standalone_chrome,
             vault_tree,
             outline_box,
-            bottom_toggle,
             source_mode_toggle,
             mode_toggle_btn,
             primary_menu_button: menu_button,
@@ -604,45 +572,6 @@ impl WindowInner {
         self.tab_view.connect_page_detached(move |_, page, _| {
             if let Some(win) = weak.upgrade() {
                 win.handle_tab_closed(page);
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.bottom_toggle.connect_toggled(move |btn| {
-            let Some(win) = weak.upgrade() else { return };
-            let active = btn.is_active();
-            if win.state.borrow().bottom_revealed != active {
-                win.send_command(WindowCommand::ToggleBottomPanel(active));
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.center_paned.connect_position_notify(move |paned| {
-            let Some(win) = weak.upgrade() else { return };
-            let total_h = paned.height();
-            let (changed, user_drag) = {
-                let mut st = win.state.borrow_mut();
-                let prev_h = st.last_center_paned_height;
-                if total_h > 200 {
-                    st.last_center_paned_height = total_h;
-                }
-                if !st.bottom_revealed || st.suppressing_bottom_pos || total_h <= 200 {
-                    (false, false)
-                } else {
-                    let new_bh = f64::from(total_h - paned.position()).clamp(120.0, 520.0);
-                    if (new_bh - st.bottom_height).abs() >= 2.0 {
-                        st.bottom_height = new_bh;
-                        (true, prev_h > 0 && prev_h == total_h)
-                    } else {
-                        (false, false)
-                    }
-                }
-            };
-            if changed {
-                if user_drag {
-                    win.mark_user_layout_changed();
-                }
-                win.schedule_layout_save();
             }
         });
 

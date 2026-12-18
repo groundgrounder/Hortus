@@ -397,7 +397,13 @@ fn l24_03_default_edit_mode_rendering_hidden_symlink_readonly_and_chrome() {
                 );
                 assert!(!md_win.inner.tab_bar.is_visible());
                 assert!(!md_win.inner.left_split.shows_sidebar());
-                assert!(!md_win.inner.state.borrow().bottom_revealed);
+                assert!(
+                    md_win
+                        .inner
+                        .window
+                        .lookup_action("toggle-bottom-panel")
+                        .is_none()
+                );
                 assert!(!md_win.inner.right_split.shows_sidebar());
                 assert!(
                     md_win
@@ -422,7 +428,6 @@ fn l24_03_default_edit_mode_rendering_hidden_symlink_readonly_and_chrome() {
                     "new-folder",
                     "rename-active",
                     "toggle-left-sidebar",
-                    "toggle-bottom-panel",
                     "toggle-tab-overview",
                     "close-all-tabs",
                     "open-agent-panel",

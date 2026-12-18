@@ -158,14 +158,13 @@ fn measure_three_column_bottom_ys(inner: &Rc<WindowInner>) -> (f32, f32, f32) {
 struct StripChipMetrics {
     text: String,
     label_visible: bool,
-    label_width: i32,
     x: f32,
     width: f32,
     tooltip: Option<String>,
     selected: bool,
 }
 
-/// 读取指定侧栏标签条的可见宽度与每枚芯片的名称、标签、几何范围与提示文本。
+/// 读取指定侧栏纯图标标签条的可见宽度与每枚图标按钮的名称、几何范围与提示文本。
 fn measure_strip_chips(
     inner: &Rc<WindowInner>,
     region: PanelRegion,
@@ -188,15 +187,21 @@ fn measure_strip_chips(
     while let Some(chip) = c {
         let bounds = chip.compute_bounds(&scroll).expect("chip bounds");
         let mut lbls = Vec::new();
-        find_descendants_matching(&chip, &|w| w.is::<gtk4::Label>(), &mut lbls);
-        let label = lbls[0].clone().downcast::<gtk4::Label>().unwrap();
+        find_descendants_matching(
+            &chip,
+            &|w| {
+                w.downcast_ref::<gtk4::Label>()
+                    .is_some_and(|l| l.is_visible() && !l.has_css_class("hortus-term-idx-badge"))
+            },
+            &mut lbls,
+        );
+        let tooltip = chip.tooltip_text().map(|t| t.to_string());
         chips.push(StripChipMetrics {
-            text: label.text().to_string(),
-            label_visible: label.is_visible(),
-            label_width: label.width(),
+            text: tooltip.clone().unwrap_or_default(),
+            label_visible: !lbls.is_empty(),
             x: bounds.x(),
             width: bounds.width(),
-            tooltip: chip.tooltip_text().map(|t| t.to_string()),
+            tooltip,
             selected: chip.has_css_class("selected"),
         });
         c = chip.next_sibling();
@@ -231,8 +236,7 @@ fn assert_chips_within_strip(
     }
 }
 
-/// 默认 280px 侧栏：左栏 3 枚芯片全展；右栏 4 枚芯片零溢出，激活项 `Outline`
-/// 保留完整标签，其余 3 项响应式收起为图标并保留悬停提示。
+/// 默认 280px 纯图标侧栏：左栏 3 枚纯图标按钮、右栏 4 枚纯图标按钮均零溢出、零文字标签且保留悬停提示。
 fn assert_default_strips(tag: &str, inner: &Rc<WindowInner>) {
     let (left_w, left) = measure_strip_chips(inner, PanelRegion::Left);
     assert_eq!(
@@ -242,8 +246,11 @@ fn assert_default_strips(tag: &str, inner: &Rc<WindowInner>) {
     );
     assert_chips_within_strip(tag, PanelRegion::Left, left_w, &left);
     assert!(
-        left.iter().all(|c| c.label_visible && c.label_width > 0),
-        "{tag}: default 280px sidebar in Left should show all 3 labels: {left:?}"
+        left.iter().all(|c| !c.label_visible
+            && c.width >= 24.0
+            && c.width <= 44.0
+            && c.tooltip.as_deref().is_some_and(|t| !t.trim().is_empty())),
+        "{tag}: Left sidebar chips must be pure icon buttons with tooltips: {left:?}"
     );
 
     let (right_w, right) = measure_strip_chips(inner, PanelRegion::Right);
@@ -262,41 +269,24 @@ fn assert_default_strips(tag: &str, inner: &Rc<WindowInner>) {
         active.selected,
         "{tag}: Outline should be the active chip: {right:?}"
     );
-    assert!(
-        active.label_visible && active.label_width > 0,
-        "{tag}: active Outline chip should keep its full label: {right:?}"
-    );
-    let collapsed: Vec<&StripChipMetrics> =
-        right.iter().filter(|c| c.text != outline_title).collect();
-    assert_eq!(
-        collapsed.len(),
-        3,
-        "{tag}: expected 3 collapsed chips in Right, got {collapsed:?}"
-    );
-    for chip in collapsed {
+    for chip in &right {
         assert!(
-            !chip.label_visible,
-            "{tag}: chip `{}` should collapse to an icon at 280px: {right:?}",
+            !chip.label_visible && chip.width >= 24.0 && chip.width <= 44.0,
+            "{tag}: chip `{}` must stay pure icon without text label: {right:?}",
             chip.text
-        );
-        assert!(
-            chip.width >= 20.0,
-            "{tag}: collapsed chip `{}` should stay compact but visible, w={}",
-            chip.text,
-            chip.width
         );
         assert!(
             chip.tooltip
                 .as_deref()
                 .is_some_and(|t| !t.trim().is_empty()),
-            "{tag}: collapsed chip `{}` should expose a tooltip: {right:?}",
+            "{tag}: chip `{}` should expose a tooltip: {right:?}",
             chip.text
         );
     }
     eprintln!("L20b strips ({tag}): left={left:?} right={right:?}");
 }
 
-fn assert_right_strip_expanded(tag: &str, inner: &Rc<WindowInner>) {
+fn assert_right_strip_pure_icons(tag: &str, inner: &Rc<WindowInner>) {
     let (right_w, right) = measure_strip_chips(inner, PanelRegion::Right);
     assert_eq!(
         right.len(),
@@ -305,8 +295,10 @@ fn assert_right_strip_expanded(tag: &str, inner: &Rc<WindowInner>) {
     );
     assert_chips_within_strip(tag, PanelRegion::Right, right_w, &right);
     assert!(
-        right.iter().all(|c| c.label_visible && c.label_width > 0),
-        "{tag}: widened right sidebar should show all 4 full labels: {right:?}"
+        right
+            .iter()
+            .all(|c| !c.label_visible && c.width >= 24.0 && c.width <= 44.0),
+        "{tag}: widened right sidebar must remain pure single-icon strip: {right:?}"
     );
     eprintln!("L20b strips ({tag}): right={right:?}");
 }
@@ -318,7 +310,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
         || {
             let log_guard = GtkLogGuard::install();
             run_isolated_window("org.hortus.test.L20bHeader", 1320, 840, |win| {
-                // 1. 左侧顶栏控件（自左向右 4 枚）：left_toggle -> left_add_btn (+) -> open_vault_btn -> overview_btn
+                // 1. 左侧顶栏控件（自左向右 3 枚）：left_toggle -> open_vault_btn -> overview_btn（无 + 按钮）
                 let mut left_toggles = Vec::new();
                 find_descendants_matching(
                     win.inner.header_bar.upcast_ref(),
@@ -339,29 +331,19 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     .downcast::<gtk4::ToggleButton>()
                     .unwrap();
 
-                let left_add_btn = win
-                    .inner
-                    .tool_dock
-                    .sidebar_add_button(PanelRegion::Left)
-                    .expect("left sidebar add button");
-                assert_eq!(
-                    win.inner.tool_dock.add_button_widget(PanelRegion::Left),
-                    Some(left_add_btn.clone())
+                let mut header_add_btns = Vec::new();
+                find_descendants_matching(
+                    win.inner.header_bar.upcast_ref(),
+                    &|w| {
+                        w.downcast_ref::<gtk4::MenuButton>()
+                            .is_some_and(|b| b.icon_name().as_deref() == Some("list-add-symbolic"))
+                    },
+                    &mut header_add_btns,
                 );
                 assert!(
-                    left_add_btn.is_ancestor(&win.inner.header_bar),
-                    "left_add_btn must be mounted in header_bar"
+                    header_add_btns.is_empty(),
+                    "slimmed header bar must not mount sidebar + buttons"
                 );
-                assert_eq!(
-                    left_add_btn.icon_name().as_deref(),
-                    Some("list-add-symbolic")
-                );
-                assert_eq!(
-                    left_add_btn.tooltip_text().as_deref(),
-                    Some(tr(Key::DockAddLeftTooltip))
-                );
-                assert!(left_add_btn.has_css_class("flat"));
-                assert!(!left_add_btn.has_css_class("hortus-tool-action-btn"));
 
                 let mut open_btns = Vec::new();
                 find_descendants_matching(
@@ -418,9 +400,6 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 let left_toggle_b = left_toggle
                     .compute_bounds(&win.inner.header_bar)
                     .expect("left_toggle bounds");
-                let left_add_b = left_add_btn
-                    .compute_bounds(&win.inner.header_bar)
-                    .expect("left_add_btn bounds");
                 let open_b = open_btn
                     .compute_bounds(&win.inner.header_bar)
                     .expect("open_vault_btn bounds");
@@ -428,11 +407,10 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     .compute_bounds(&win.inner.header_bar)
                     .expect("overview_btn bounds");
                 assert!(
-                    left_toggle_b.x() + left_toggle_b.width() <= left_add_b.x() + 0.5
-                        && left_add_b.x() + left_add_b.width() <= open_b.x() + 0.5
+                    left_toggle_b.x() + left_toggle_b.width() <= open_b.x() + 0.5
                         && open_b.x() + open_b.width() <= overview_b.x() + 0.5
                         && overview_b.x() + overview_b.width() < header_mid,
-                    "left header icons must be ordered left-to-right on left half (mid={header_mid}): toggle={left_toggle_b:?} add={left_add_b:?} open={open_b:?} overview={overview_b:?}"
+                    "left header icons must be ordered left-to-right on left half (mid={header_mid}): toggle={left_toggle_b:?} open={open_b:?} overview={overview_b:?}"
                 );
 
                 // 空状态页主按钮文案保持不变
@@ -490,37 +468,6 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     .downcast::<gtk4::ToggleButton>()
                     .unwrap();
 
-                let right_add_btn = win
-                    .inner
-                    .tool_dock
-                    .sidebar_add_button(PanelRegion::Right)
-                    .expect("right sidebar add button");
-                assert_eq!(
-                    win.inner.tool_dock.add_button_widget(PanelRegion::Right),
-                    Some(right_add_btn.clone())
-                );
-                assert!(
-                    right_add_btn.is_ancestor(&win.inner.header_bar),
-                    "right_add_btn must be mounted in header_bar"
-                );
-                assert_eq!(
-                    right_add_btn.icon_name().as_deref(),
-                    Some("list-add-symbolic")
-                );
-                assert_eq!(
-                    right_add_btn.tooltip_text().as_deref(),
-                    Some(tr(Key::DockAddRightTooltip))
-                );
-                assert!(right_add_btn.has_css_class("flat"));
-                assert!(!right_add_btn.has_css_class("hortus-tool-action-btn"));
-                assert!(
-                    win.inner
-                        .tool_dock
-                        .sidebar_add_button(PanelRegion::Bottom)
-                        .is_none(),
-                    "bottom add button must remain in bottom strip, not sidebar_add_button"
-                );
-
                 let mode_b = win
                     .inner
                     .mode_toggle_btn
@@ -532,14 +479,6 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 let right_toggle_b = right_toggle
                     .compute_bounds(&win.inner.header_bar)
                     .expect("right_toggle bounds");
-                let right_add_b = right_add_btn
-                    .compute_bounds(&win.inner.header_bar)
-                    .expect("right_add_btn bounds");
-                let bottom_b = win
-                    .inner
-                    .bottom_toggle
-                    .compute_bounds(&win.inner.header_bar)
-                    .expect("bottom_toggle bounds");
                 let menu_b = win
                     .inner
                     .primary_menu_button
@@ -549,87 +488,41 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     mode_b.x() > header_mid
                         && mode_b.x() + mode_b.width() <= sep_b.x() + 0.5
                         && sep_b.x() + sep_b.width() <= right_toggle_b.x() + 0.5
-                        && right_toggle_b.x() + right_toggle_b.width() <= right_add_b.x() + 0.5
-                        && right_add_b.x() + right_add_b.width() <= bottom_b.x() + 0.5
-                        && bottom_b.x() + bottom_b.width() <= menu_b.x() + 0.5,
-                    "right header icons must follow [mode | right_toggle right_add bottom menu] on right half (mid={header_mid}): mode={mode_b:?} sep={sep_b:?} right_toggle={right_toggle_b:?} right_add={right_add_b:?} bottom={bottom_b:?} menu={menu_b:?}"
+                        && right_toggle_b.x() + right_toggle_b.width() <= menu_b.x() + 0.5,
+                    "right header icons must follow [mode | right_toggle menu] on right half (mid={header_mid}): mode={mode_b:?} sep={sep_b:?} right_toggle={right_toggle_b:?} menu={menu_b:?}"
                 );
 
-                // 3. 左右侧栏 strip_bar 不再包含 +（list-add-symbolic）；底栏 strip_bar 仍保留 + 与折叠按钮
-                for region in [PanelRegion::Left, PanelRegion::Right] {
+                // 3. 左右侧栏 strip_bar 各自内联承载行末 `+` 按钮（list-add-symbolic），位于 ScrolledWindow 外侧
+                for (region, expected_tip) in [
+                    (PanelRegion::Left, Key::DockAddLeftTooltip),
+                    (PanelRegion::Right, Key::DockAddRightTooltip),
+                ] {
                     let strip = win
                         .inner
                         .tool_dock
                         .strip_bar_widget(region)
                         .expect("sidebar strip bar");
-                    let mut strip_add_btns = Vec::new();
-                    find_descendants_matching(
-                        strip.upcast_ref(),
-                        &|w| {
-                            w.downcast_ref::<gtk4::MenuButton>().is_some_and(|b| {
-                                b.icon_name().as_deref() == Some("list-add-symbolic")
-                            })
-                        },
-                        &mut strip_add_btns,
-                    );
+                    let add_btn = win
+                        .inner
+                        .tool_dock
+                        .add_button_widget(region)
+                        .expect("inline strip add button");
                     assert!(
-                        strip_add_btns.is_empty(),
-                        "{region:?} strip_bar must not contain list-add-symbolic MenuButton"
+                        add_btn.is_ancestor(&strip),
+                        "{region:?} inline + button must be mounted inside strip_bar"
                     );
+                    assert_eq!(add_btn.icon_name().as_deref(), Some("list-add-symbolic"));
+                    assert_eq!(add_btn.tooltip_text().as_deref(), Some(tr(expected_tip)));
+                    assert!(add_btn.has_css_class("hortus-tool-action-btn"));
                 }
-
-                let bottom_strip = win
-                    .inner
-                    .tool_dock
-                    .strip_bar_widget(PanelRegion::Bottom)
-                    .expect("bottom strip bar");
-                let mut bottom_add_btns = Vec::new();
-                find_descendants_matching(
-                    bottom_strip.upcast_ref(),
-                    &|w| {
-                        w.downcast_ref::<gtk4::MenuButton>()
-                            .is_some_and(|b| b.icon_name().as_deref() == Some("list-add-symbolic"))
-                    },
-                    &mut bottom_add_btns,
-                );
-                assert_eq!(
-                    bottom_add_btns.len(),
-                    1,
-                    "bottom strip_bar must retain its list-add-symbolic MenuButton"
-                );
-                let bottom_add_btn = bottom_add_btns[0]
-                    .clone()
-                    .downcast::<gtk4::MenuButton>()
-                    .unwrap();
-                assert!(bottom_add_btn.has_css_class("hortus-tool-action-btn"));
-                assert_eq!(
-                    bottom_add_btn.tooltip_text().as_deref(),
-                    Some(tr(Key::DockAddTooltip))
-                );
-                let mut bottom_collapse_btns = Vec::new();
-                find_descendants_matching(
-                    bottom_strip.upcast_ref(),
-                    &|w| {
-                        w.downcast_ref::<gtk4::Button>().is_some_and(|b| {
-                            b.widget_name() == "hortus-bottom-collapse"
-                                && b.icon_name().as_deref() == Some("pan-down-symbolic")
-                        })
-                    },
-                    &mut bottom_collapse_btns,
-                );
-                assert_eq!(
-                    bottom_collapse_btns.len(),
-                    1,
-                    "bottom strip_bar must retain its collapse button"
-                );
                 assert!(
                     PanelRegion::ALL
                         .iter()
                         .all(|r| win.inner.tool_dock.region_has_add_button(*r)),
-                    "all regions must keep their live add MenuButton mounted"
+                    "all regions must keep their live inline add MenuButton mounted"
                 );
 
-                // 4. 弹出顶栏左/右 + 菜单并验证菜单项与 win.dock-add-tool / win.dock-new-shell 动作生效
+                // 4. 弹出左右侧栏内联 + 菜单并验证菜单项与 win.dock-add-tool / win.dock-new-shell 动作生效
                 for region in [PanelRegion::Left, PanelRegion::Right] {
                     let labels = win.inner.tool_dock.add_menu_labels(region);
                     assert!(
@@ -653,11 +546,11 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                     let btn = win
                         .inner
                         .tool_dock
-                        .sidebar_add_button(region)
-                        .expect("sidebar add button");
+                        .add_button_widget(region)
+                        .expect("inline strip add button");
                     assert!(
                         btn.popover().is_some_and(|p| p.is_visible()),
-                        "{region:?} header add button popover should open"
+                        "{region:?} inline strip add button popover should open"
                     );
                     win.inner.tool_dock.popdown_add_menu(region);
                     pump_ms(40);
@@ -784,27 +677,7 @@ fn l20b_01_header_bar_icon_open_folder_and_right_group_separator() {
                 );
                 assert!(
                     solo_add_btns.is_empty(),
-                    "standalone header bar must not mount left/right + add buttons"
-                );
-                assert!(
-                    solo_win
-                        .inner
-                        .tool_dock
-                        .sidebar_add_button(PanelRegion::Left)
-                        .expect("left add")
-                        .parent()
-                        .is_none(),
-                    "standalone left_add_btn must stay unparented"
-                );
-                assert!(
-                    solo_win
-                        .inner
-                        .tool_dock
-                        .sidebar_add_button(PanelRegion::Right)
-                        .expect("right add")
-                        .parent()
-                        .is_none(),
-                    "standalone right_add_btn must stay unparented"
+                    "standalone header bar must not mount + add buttons"
                 );
                 let mut solo_overview_btns = Vec::new();
                 find_descendants_matching(
@@ -980,35 +853,19 @@ fn l20b_03_three_column_top_baseline_alignment_and_balanced_strips() {
                     "three-column top baseline mismatch (2 tabs): left={ly2:.2}, center={cy2:.2}, right={ry2:.2}, diff={max_diff2:.2}"
                 );
 
-                // 默认 280px 右侧栏：4 枚芯片零溢出/零重叠，激活项保留标签，其余折叠为图标。
+                // 默认 280px 纯图标左右侧栏：零溢出/零重叠、无可见文字标签
                 assert_default_strips("1320x840", &win.inner);
 
-                // 右侧栏拉宽至 380px 后 4 枚芯片全部恢复完整文字标签。
+                // 右侧栏拉宽至 380px 后仍保持纯单图标排布、无宽度跳变
                 win.inner.apply_sidebar_widths(DEFAULT_SIDEBAR_WIDTH, 380.0);
-                assert!(
-                    pump_until(2000, || {
-                        let (_, chips) = measure_strip_chips(&win.inner, PanelRegion::Right);
-                        chips.len() == 4
-                            && chips.iter().all(|c| c.label_visible && c.label_width > 0)
-                    }),
-                    "widening right sidebar to 380px should expand all 4 chip labels: {:?}",
-                    measure_strip_chips(&win.inner, PanelRegion::Right).1
-                );
-                assert_right_strip_expanded("right@380", &win.inner);
+                pump_ms(120);
+                assert_right_strip_pure_icons("right@380", &win.inner);
 
-                // 恢复默认 280px 并等待响应式折叠回归后再缩窗。
+                // 恢复默认 280px 并缩至 1280x800 复检三栏顶线对齐与纯图标排布
                 win.inner
                     .apply_sidebar_widths(DEFAULT_SIDEBAR_WIDTH, DEFAULT_SIDEBAR_WIDTH);
-                assert!(
-                    pump_until(2000, || {
-                        let (_, chips) = measure_strip_chips(&win.inner, PanelRegion::Right);
-                        chips.len() == 4 && chips.iter().filter(|c| c.label_visible).count() == 1
-                    }),
-                    "restoring 280px right sidebar should collapse non-active labels: {:?}",
-                    measure_strip_chips(&win.inner, PanelRegion::Right).1
-                );
+                pump_ms(100);
 
-                // 缩至 1280x800 复检三栏顶线对齐与标签均衡
                 win.inner.window.set_default_size(1280, 800);
                 pump_ms(140);
                 let (ly3, cy3, ry3) = measure_three_column_bottom_ys(&win.inner);

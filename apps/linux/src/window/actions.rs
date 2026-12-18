@@ -2,7 +2,7 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! 窗口动作、知识面板联动、三区统一工具面板显隐及布局持久化。
+//! 窗口动作、知识面板联动、左右双栏工具面板显隐及布局持久化。
 
 use crate::core::{ColorSchemeChoice, PanelRegion, StaticToolKind};
 use crate::dock::DockTabId;
@@ -82,16 +82,6 @@ impl WindowInner {
             }
         });
         self.window.add_action(&toggle_right);
-
-        let weak = Rc::downgrade(self);
-        let toggle_bottom = gio::SimpleAction::new("toggle-bottom-panel", None);
-        toggle_bottom.connect_activate(move |_, _| {
-            if let Some(win) = weak.upgrade() {
-                let next = !win.state.borrow().bottom_revealed;
-                win.send_command(WindowCommand::ToggleBottomPanel(next));
-            }
-        });
-        self.window.add_action(&toggle_bottom);
         self.register_tab_overview_actions();
 
         let weak = Rc::downgrade(self);
@@ -178,9 +168,14 @@ impl WindowInner {
         let dock_new_shell =
             gio::SimpleAction::new("dock-new-shell", Some(glib::VariantTy::STRING));
         dock_new_shell.connect_activate(move |_, param| {
-            if let Some(reg) = param.and_then(|v| v.str()).and_then(PanelRegion::parse)
-                && let Some(win) = weak.upgrade()
-            {
+            let Some(win) = weak.upgrade() else { return };
+            let target_str = param.and_then(|v| v.str()).unwrap_or("");
+            let reg = if target_str.is_empty() || target_str == "preferred" {
+                Some(win.tool_dock.preferred_terminal_region())
+            } else {
+                PanelRegion::parse(target_str)
+            };
+            if let Some(reg) = reg {
                 win.send_command(WindowCommand::DockNewShell(reg));
             }
         });
@@ -505,7 +500,6 @@ impl WindowInner {
         let revealed = match region {
             PanelRegion::Left => self.left_split.shows_sidebar(),
             PanelRegion::Right => self.right_split.shows_sidebar(),
-            PanelRegion::Bottom => self.state.borrow().bottom_revealed,
         };
         revealed && self.tool_dock.active_tab_in_region(region) == Some(DockTabId::Static(kind))
     }
@@ -547,15 +541,6 @@ impl WindowInner {
         }
     }
 
-    #[cfg(feature = "automation")]
-    pub fn is_bottom_panel_revealed(&self) -> bool {
-        self.state.borrow().bottom_revealed
-            && self
-                .tool_dock
-                .region_widget(PanelRegion::Bottom)
-                .is_visible()
-    }
-
     pub fn set_region_revealed(self: &Rc<Self>, region: PanelRegion, revealed: bool) {
         self.mark_user_layout_changed();
         match region {
@@ -571,66 +556,7 @@ impl WindowInner {
                     self.flush_visible_static_tool(PanelRegion::Right);
                 }
             }
-            PanelRegion::Bottom => self.set_bottom_panel_revealed(revealed),
         }
-    }
-
-    pub fn set_bottom_panel_revealed(self: &Rc<Self>, revealed: bool) {
-        self.mark_user_layout_changed();
-        let bottom_height = {
-            let mut st = self.state.borrow_mut();
-            st.bottom_revealed = revealed;
-            st.bottom_height
-        };
-        if self.bottom_toggle.is_active() != revealed {
-            self.bottom_toggle.set_active(revealed);
-        }
-        let bottom_box = self.tool_dock.region_widget(PanelRegion::Bottom);
-        if revealed {
-            bottom_box.set_visible(true);
-            self.apply_bottom_paned_position(bottom_height);
-            if self.tool_dock.tab_count(PanelRegion::Bottom) == 0 {
-                self.terminal_host.open_shell_in_region(PanelRegion::Bottom);
-            }
-            self.flush_visible_static_tool(PanelRegion::Bottom);
-        } else {
-            bottom_box.set_visible(false);
-            self.state.borrow_mut().pending_bottom_position = false;
-        }
-        self.schedule_layout_save();
-    }
-
-    fn apply_bottom_paned_position(self: &Rc<Self>, bottom_height: f64) {
-        let total_h = self.center_paned.height();
-        if total_h > 200 {
-            {
-                let mut st = self.state.borrow_mut();
-                st.suppressing_bottom_pos = true;
-                st.last_center_paned_height = total_h;
-            }
-            let pos = (total_h - bottom_height.round() as i32).max(120);
-            self.center_paned.set_position(pos);
-            let mut st = self.state.borrow_mut();
-            st.suppressing_bottom_pos = false;
-            st.pending_bottom_position = false;
-            return;
-        }
-        self.state.borrow_mut().pending_bottom_position = true;
-        let weak = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
-            let Some(win) = weak.upgrade() else { return };
-            let (revealed, pending, bh) = {
-                let st = win.state.borrow();
-                (
-                    st.bottom_revealed,
-                    st.pending_bottom_position,
-                    st.bottom_height,
-                )
-            };
-            if revealed && pending && win.center_paned.height() > 200 {
-                win.apply_bottom_paned_position(bh);
-            }
-        });
     }
 
     fn enter_layout_load_degraded(&self) {
@@ -695,12 +621,8 @@ impl WindowInner {
         let right_show = applied
             .right_visible
             .unwrap_or_else(|| self.tool_dock.tab_count(PanelRegion::Right) > 0);
-        self.state.borrow_mut().bottom_height = applied.bottom_size.clamp(120.0, 520.0);
         self.left_split.set_show_sidebar(left_show);
         self.right_split.set_show_sidebar(right_show);
-        if let Some(bottom_show) = applied.bottom_visible {
-            self.set_bottom_panel_revealed(bottom_show);
-        }
         self.apply_sidebar_widths(applied.left_size, applied.right_size);
         self.state.borrow_mut().suppressing_layout_save = false;
     }
@@ -742,14 +664,12 @@ impl WindowInner {
         if self.is_standalone() {
             return;
         }
-        let (core, left_w, right_w, bottom_height, bottom_visible, blocked) = {
+        let (core, left_w, right_w, blocked) = {
             let st = self.state.borrow();
             (
                 st.services.as_ref().map(|s| Arc::clone(&s.core)),
                 st.desired_left_width,
                 st.desired_right_width,
-                st.bottom_height,
-                st.bottom_revealed,
                 st.disposing
                     || st.suppressing_layout_save
                     || !st.layout_loaded
@@ -765,8 +685,6 @@ impl WindowInner {
             self.left_split.shows_sidebar(),
             right_w,
             self.right_split.shows_sidebar(),
-            bottom_height,
-            bottom_visible,
         );
         if let Ok(json) = serde_json::to_string(&layout) {
             gio::spawn_blocking(move || {

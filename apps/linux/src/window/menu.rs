@@ -178,8 +178,8 @@ pub fn build_primary_menu() -> gio::Menu {
         Some("win.open-agent-panel"),
     );
     agent_sec.append(
-        Some(tr(Key::MenuNewTerminalBottom)),
-        Some("win.dock-new-shell('bottom')"),
+        Some(tr(Key::MenuNewTerminal)),
+        Some("win.dock-new-shell('preferred')"),
     );
     agent_sec.append(
         Some(tr(Key::MenuSendPathToTerminal)),
@@ -205,10 +205,6 @@ pub fn build_primary_menu() -> gio::Menu {
     view_sec.append(
         Some(tr(Key::MenuToggleRightSidebar)),
         Some("win.toggle-right-sidebar"),
-    );
-    view_sec.append(
-        Some(tr(Key::MenuToggleBottomPanel)),
-        Some("win.toggle-bottom-panel"),
     );
     view_sec.append(Some(tr(Key::MenuToggleTopBar)), Some("win.toggle-top-bar"));
     view_sec.append(
@@ -304,14 +300,12 @@ pub fn build_standalone_primary_menu() -> gio::Menu {
     menu
 }
 
-/// 组装文件夹模式的顶栏控件与侧栏绑定。
+/// 组装文件夹模式的精简顶栏控件与侧栏绑定：
+/// 左侧 `[左栏切换][打开文件夹][标签概览]`，右侧 `[</>][编辑/阅读] | [右栏切换][主菜单]`。
 pub fn build_folder_header_bar(
     header_bar: &adw::HeaderBar,
-    left_add_btn: &gtk4::MenuButton,
-    right_add_btn: &gtk4::MenuButton,
     source_mode_toggle: &gtk4::ToggleButton,
     mode_toggle_btn: &gtk4::Button,
-    bottom_toggle: &gtk4::ToggleButton,
     menu_button: &gtk4::MenuButton,
 ) -> (gtk4::ToggleButton, gtk4::ToggleButton) {
     let left_toggle = gtk4::ToggleButton::builder()
@@ -332,7 +326,6 @@ pub fn build_folder_header_bar(
         .build();
     overview_btn.add_css_class("flat");
     header_bar.pack_start(&left_toggle);
-    header_bar.pack_start(left_add_btn);
     header_bar.pack_start(&open_vault_btn);
     header_bar.pack_start(&overview_btn);
 
@@ -347,8 +340,6 @@ pub fn build_folder_header_bar(
     header_sep.set_valign(gtk4::Align::Center);
 
     header_bar.pack_end(menu_button);
-    header_bar.pack_end(bottom_toggle);
-    header_bar.pack_end(right_add_btn);
     header_bar.pack_end(&right_toggle);
     header_bar.pack_end(&header_sep);
     header_bar.pack_end(mode_toggle_btn);
