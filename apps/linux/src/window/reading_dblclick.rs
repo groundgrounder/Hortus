@@ -14,6 +14,7 @@ use crate::window::mode_anchor::{
     launch_reading_dblclick_anchor_sync,
 };
 use crate::window::shell::WindowInner;
+use gtk4::glib;
 use gtk4::prelude::*;
 use std::rc::Rc;
 
@@ -289,7 +290,7 @@ impl WindowInner {
             let Some(tab) = st.tabs.get_mut(&req.note_path) else {
                 return;
             };
-            if tab.editing || !tab.reading_loaded || !tab.source_loaded {
+            if tab.editing || tab.source_mode || !tab.reading_loaded || !tab.source_loaded {
                 return;
             }
             let current_surface_id = tab.reading.as_ref().map(|r| r.surface_id());
@@ -453,5 +454,114 @@ impl WindowInner {
         );
         self.sync_active_outline_highlight();
         self.persist_window_session();
+    }
+
+    /// 阅读态只读源码视图（`!editing && source_mode`）双击原位切入编辑态：
+    /// 保持 `source_mode == true` 与当前 `edit_view` 滚动位置不变，按双击坐标精确落位光标并获焦。
+    pub(crate) fn handle_readonly_source_double_click_at(
+        self: &Rc<Self>,
+        path: &str,
+        x: f64,
+        y: f64,
+    ) -> bool {
+        if self.focus.is_open() || self.tab_overview.is_open() {
+            return false;
+        }
+        if self.active_tab_path().as_deref() != Some(path) {
+            return false;
+        }
+
+        let info = {
+            let mut st = self.state.borrow_mut();
+            let open_gen = st.vault_open_gen;
+            let Some(tab) = st.tabs.get_mut(path) else {
+                return false;
+            };
+            if !tab.is_readonly_source() || !tab.is_markdown() || !tab.source_loaded {
+                return false;
+            }
+            let (bx, by) = tab.edit_view.window_to_buffer_coords(
+                gtk4::TextWindowType::Widget,
+                x.round() as i32,
+                y.round() as i32,
+            );
+            let target_iter = tab
+                .edit_view
+                .iter_at_location(bx, by)
+                .or_else(|| tab.edit_view.iter_at_position(bx, by).map(|(it, _)| it))
+                .unwrap_or_else(|| tab.edit_view.line_at_y(by.max(0)).0);
+            let target_char = target_iter.offset().clamp(0, tab.edit_buffer.char_count());
+            let saved_vadj = tab.edit_scrolled.vadjustment().value();
+            let locked = tab.edit_state.borrow().is_edit_locked();
+
+            tab.mode_anchor.cancel();
+            tab.editing = true;
+            tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
+            (
+                tab.tab_id,
+                open_gen,
+                tab.edit_scroll_gen,
+                target_char,
+                saved_vadj,
+                locked,
+                tab.edit_view.clone(),
+                tab.edit_buffer.clone(),
+                tab.edit_scrolled.clone(),
+                tab.live_preview.clone(),
+                tab.find.clone(),
+            )
+        };
+
+        let (
+            tab_id,
+            vault_open_gen,
+            scroll_gen,
+            target_char,
+            saved_vadj,
+            locked,
+            edit_view,
+            edit_buffer,
+            edit_scrolled,
+            live_preview,
+            find,
+        ) = info;
+
+        live_preview.reset_preedit();
+        edit_view.set_editable(!locked);
+        edit_view.set_cursor_visible(true);
+        let cursor_it = edit_buffer.iter_at_offset(target_char);
+        edit_buffer.place_cursor(&cursor_it);
+
+        if find.is_open() || find.has_targets() {
+            find.bind(&edit_view, &edit_buffer, edit_view.is_editable());
+            find.recompute_if_open();
+        }
+
+        self.sync_active_tab_ui();
+        edit_view.grab_focus();
+
+        let adj = edit_scrolled.vadjustment();
+        let max_y = (adj.upper() - adj.page_size()).max(0.0);
+        adj.set_value(saved_vadj.clamp(0.0, max_y));
+
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let scrolled = {
+                let st = win.state.borrow();
+                st.tab_by_identity(tab_id, vault_open_gen, None)
+                    .filter(|t| t.edit_scroll_gen == scroll_gen)
+                    .map(|t| t.edit_scrolled.clone())
+            };
+            if let Some(sc) = scrolled {
+                let adj = sc.vadjustment();
+                let max_y = (adj.upper() - adj.page_size()).max(0.0);
+                adj.set_value(saved_vadj.clamp(0.0, max_y));
+            }
+        });
+
+        self.sync_active_outline_highlight();
+        self.persist_window_session();
+        true
     }
 }

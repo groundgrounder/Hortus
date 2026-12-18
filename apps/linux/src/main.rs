@@ -59,30 +59,7 @@ fn main() -> std::process::ExitCode {
         .flags(flags)
         .build();
 
-    app.set_accels_for_action("win.open-vault", &["<Control>o"]);
-    app.set_accels_for_action("win.close-tab", &["<Control>w"]);
-    app.set_accels_for_action("win.save-note", &["<Control>s"]);
-    app.set_accels_for_action("win.new-note", &["<Control>n"]);
-    app.set_accels_for_action("win.find-in-note", &["<Control>f"]);
-    app.set_accels_for_action("win.replace-in-note", &["<Control>h"]);
-    app.set_accels_for_action("win.quick-open", &["<Control>p"]);
-    app.set_accels_for_action("win.focus-search", &["<Control><Shift>f"]);
-    app.set_accels_for_action("win.align-table", &["<Control><Shift>t"]);
-    app.set_accels_for_action("win.toggle-task", &["<Control>Return"]);
-    app.set_accels_for_action("win.toggle-edit-mode", &["<Control>e"]);
-    app.set_accels_for_action("win.toggle-source-mode", &["<Control>slash"]);
-    app.set_accels_for_action("win.focus-diagram", &["<Control><Shift>d"]);
-    app.set_accels_for_action("win.toggle-left-sidebar", &["<Control><Shift>s"]);
-    app.set_accels_for_action("win.toggle-right-sidebar", &["<Control><Shift>i"]);
-    app.set_accels_for_action("win.toggle-bottom-panel", &["<Control>j"]);
-    app.set_accels_for_action("win.toggle-tab-overview", &["<Control><Shift>o"]);
-    app.set_accels_for_action("win.toggle-top-bar", &["<Control><Shift>h"]);
-    app.set_accels_for_action("win.toggle-fullscreen", &["F11"]);
-    app.set_accels_for_action("win.new-window", &["<Control><Shift>n"]);
-    app.set_accels_for_action("win.open-settings", &["<Control>comma"]);
-    app.set_accels_for_action("win.open-agent-panel", &["<Control><Shift>a"]);
-    app.set_accels_for_action("win.send-path-to-terminal", &["<Control><Shift>l"]);
-    app.set_accels_for_action("win.send-selection-to-terminal", &["<Control><Shift>k"]);
+    register_app_accelerators(&app);
 
     let options_cell: Rc<RefCell<Option<CliOptions>>> = Rc::new(RefCell::new(Some(options)));
     let shared_services: Rc<RefCell<Option<Arc<AppServices>>>> = Rc::new(RefCell::new(None));
@@ -145,4 +122,31 @@ fn main() -> std::process::ExitCode {
         app.run_with_args(&gtk_args);
     }
     std::process::ExitCode::SUCCESS
+}
+
+pub(crate) fn register_app_accelerators(app: &adw::Application) {
+    app.set_accels_for_action("win.open-vault", &["<Control>o"]);
+    app.set_accels_for_action("win.close-tab", &["<Control>w"]);
+    app.set_accels_for_action("win.save-note", &["<Control>s"]);
+    app.set_accels_for_action("win.new-note", &["<Control>n"]);
+    app.set_accels_for_action("win.find-in-note", &["<Control>f"]);
+    app.set_accels_for_action("win.replace-in-note", &["<Control>h"]);
+    app.set_accels_for_action("win.quick-open", &["<Control>p"]);
+    app.set_accels_for_action("win.focus-search", &["<Control><Shift>f"]);
+    app.set_accels_for_action("win.align-table", &["<Control><Shift>t"]);
+    app.set_accels_for_action("win.toggle-task", &["<Control>Return"]);
+    app.set_accels_for_action("win.toggle-edit-mode", &["<Control>e"]);
+    app.set_accels_for_action("win.toggle-source-mode", &["<Control>slash"]);
+    app.set_accels_for_action("win.focus-diagram", &["<Control><Shift>d"]);
+    app.set_accels_for_action("win.toggle-left-sidebar", &["<Control><Shift>s"]);
+    app.set_accels_for_action("win.toggle-right-sidebar", &["<Control><Shift>i"]);
+    app.set_accels_for_action("win.toggle-format-toolbar", &["<Control><Alt>b"]);
+    app.set_accels_for_action("win.toggle-tab-overview", &["<Control><Shift>o"]);
+    app.set_accels_for_action("win.toggle-top-bar", &["<Control><Shift>h"]);
+    app.set_accels_for_action("win.toggle-fullscreen", &["F11"]);
+    app.set_accels_for_action("win.new-window", &["<Control><Shift>n"]);
+    app.set_accels_for_action("win.open-settings", &["<Control>comma"]);
+    app.set_accels_for_action("win.open-agent-panel", &["<Control><Shift>a"]);
+    app.set_accels_for_action("win.send-path-to-terminal", &["<Control><Shift>l"]);
+    app.set_accels_for_action("win.send-selection-to-terminal", &["<Control><Shift>k"]);
 }

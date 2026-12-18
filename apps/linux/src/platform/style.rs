@@ -22,6 +22,16 @@ pub(crate) const BASE_CSS: &str = r#"
     border-bottom: 1px solid alpha(currentColor, 0.07);
 }
 
+.hortus-header-bar togglebutton.hortus-source-mode-toggle:checked {
+    background-color: alpha(@accent_bg_color, 0.15);
+    color: @accent_color;
+}
+
+.hortus-header-bar togglebutton.hortus-source-mode-toggle:checked:hover {
+    background-color: alpha(@accent_bg_color, 0.22);
+    color: @accent_color;
+}
+
 .hortus-header-sep {
     min-width: 1px;
     min-height: 16px;
@@ -42,14 +52,14 @@ pub(crate) const BASE_CSS: &str = r#"
 }
 
 .hortus-tab-bar tabbox {
-    min-height: 32px;
+    min-height: 27px;
     padding-top: 4px;
     padding-bottom: 4px;
 }
 
 .hortus-tab-bar tab {
     min-height: 24px;
-    padding: 4px;
+    padding: 2px 6px;
     border-radius: 8px;
 }
 
@@ -156,15 +166,6 @@ pub(crate) const BASE_CSS: &str = r#"
 
 .hortus-files-actions button:hover {
     opacity: 1.0;
-}
-
-.hortus-bottom-panel {
-    border-top: 1px solid alpha(currentColor, 0.10);
-    background-color: @window_bg_color;
-}
-
-.hortus-bottom-panel separator {
-    background-color: alpha(currentColor, 0.07);
 }
 
 .hortus-sidebar-resize-handle {
@@ -661,28 +662,19 @@ pub(crate) const BASE_CSS: &str = r#"
 }
 
 .hortus-tool-strip {
-    min-height: 32px;
-    padding: 4px 3px;
+    min-height: 28px;
+    padding: 4px 6px;
     background-color: transparent;
     border-bottom: 1px solid alpha(currentColor, 0.08);
 }
 
 .hortus-tool-tab {
-    min-width: 0;
-    min-height: 24px;
-    padding: 3px 8px;
+    min-width: 28px;
+    min-height: 26px;
+    padding: 0px;
     border-radius: 7px;
     color: alpha(@window_fg_color, 0.72);
     transition: background-color 140ms ease, color 140ms ease;
-}
-
-.hortus-tool-tab.hortus-tool-tab-sidebar {
-    min-width: 16px;
-    padding: 3px 5px;
-}
-
-.hortus-tool-tab.hortus-tool-tab-bottom {
-    padding: 3px 9px;
 }
 
 .hortus-tool-tab:hover {
@@ -696,6 +688,31 @@ pub(crate) const BASE_CSS: &str = r#"
     font-weight: 600;
 }
 
+.hortus-tool-tab.selected:hover {
+    background-color: alpha(@accent_bg_color, 0.22);
+    color: @accent_color;
+}
+
+.hortus-term-idx-badge {
+    min-width: 11px;
+    min-height: 11px;
+    padding: 0px 2px;
+    margin: 0px 1px 0px 0px;
+    border-radius: 999px;
+    background-color: @sidebar_bg_color;
+    color: alpha(@window_fg_color, 0.74);
+    font-size: 9px;
+    font-weight: 700;
+    font-feature-settings: "tnum" 1;
+    box-shadow: 0 0 0 1px alpha(currentColor, 0.22);
+}
+
+.hortus-tool-tab.selected .hortus-term-idx-badge {
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    box-shadow: none;
+}
+
 menubutton.hortus-tool-action-btn {
     min-width: 0;
     min-height: 0;
@@ -706,9 +723,9 @@ menubutton.hortus-tool-action-btn {
 button.hortus-tool-action-btn,
 .hortus-tool-action-btn > button,
 .hortus-tool-action-btn button {
-    min-width: 24px;
+    min-width: 26px;
     min-height: 26px;
-    padding: 2px;
+    padding: 0px;
     margin: 0;
     border-radius: 6px;
 }
@@ -838,6 +855,77 @@ button.hortus-tool-action-btn,
     font-size: 0.82em;
 }
 
+.hortus-settings-default-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background-color: alpha(@accent_color, 0.14);
+    color: @accent_color;
+    font-size: 0.80em;
+    font-weight: 600;
+}
+
+.hortus-settings-radio-dot {
+    min-width: 14px;
+    min-height: 14px;
+    border-radius: 999px;
+    border: 1.5px solid alpha(@window_fg_color, 0.30);
+    background-color: transparent;
+}
+
+.hortus-settings-radio-dot.selected {
+    border-color: @accent_color;
+    background-color: @accent_color;
+    box-shadow: inset 0 0 0 3px @window_bg_color;
+}
+
+row.hortus-settings-selected-row {
+    background-color: alpha(@accent_color, 0.08);
+}
+
+.hortus-settings-probe-row {
+    min-height: 0px;
+}
+
+.hortus-settings-probe-box {
+    padding: 6px 12px 8px 12px;
+}
+
+.hortus-settings-probe-ok {
+    color: @success_color;
+}
+
+.hortus-settings-probe-err {
+    color: @error_color;
+}
+
+.hortus-settings-proto-toggle {
+    min-height: 28px;
+}
+
+.hortus-settings-proto-toggle button {
+    min-height: 26px;
+    padding: 2px 12px;
+    font-size: 0.88em;
+}
+
+.hortus-settings-add-popover {
+    padding: 4px;
+}
+
+.hortus-settings-add-popover button {
+    padding: 6px 10px;
+    border-radius: 6px;
+}
+
+.hortus-settings-add-tag {
+    font-size: 0.78em;
+    opacity: 0.62;
+}
+
+.hortus-settings-error-label {
+    color: @error_color;
+}
+
 .hortus-agent-topbar {
     min-height: 40px;
     padding: 6px 12px;
@@ -942,6 +1030,33 @@ menubutton.flat.hortus-agent-topbar-btn > button:hover {
 
 .hortus-agent-more-menu-item:hover {
     background-color: alpha(currentColor, 0.065);
+}
+
+.hortus-agent-error-banner {
+    padding: 7px 10px;
+    background-color: alpha(@error_color, 0.10);
+    border-bottom: 1px solid alpha(currentColor, 0.07);
+    color: @window_fg_color;
+    font-size: 0.86em;
+}
+
+button.hortus-agent-retry-btn {
+    min-height: 24px;
+    min-width: 0px;
+    padding: 1px 9px;
+    border-radius: 6px;
+    border: 1px solid alpha(currentColor, 0.16);
+    background-color: @card_bg_color;
+    background-image: none;
+    box-shadow: none;
+    color: @window_fg_color;
+    font-size: 0.88em;
+    font-weight: 600;
+    transition: background-color 120ms ease;
+}
+
+button.hortus-agent-retry-btn:hover {
+    background-color: alpha(currentColor, 0.07);
 }
 
 .hortus-agent-user-card {
@@ -1270,14 +1385,14 @@ button.flat.hortus-agent-approval-always-btn:disabled {
 }
 
 .hortus-agent-composer {
-    padding: 6px 12px 12px 12px;
+    padding: 6px 10px 10px 10px;
 }
 
 .hortus-agent-composer-card {
     border-radius: 14px;
     border: 1px solid alpha(currentColor, 0.09);
     background-color: alpha(currentColor, 0.045);
-    padding: 8px 12px 7px 12px;
+    padding: 8px 8px 7px 8px;
     transition: border-color 140ms ease, background-color 140ms ease;
 }
 
@@ -1369,30 +1484,27 @@ textview.inline > text:backdrop {
     margin-top: 4px;
 }
 
-button.hortus-agent-context-add-btn {
-    min-height: 24px;
+menubutton.hortus-agent-mt-btn,
+menubutton.flat.hortus-agent-mt-btn,
+menubutton.hortus-agent-ctrl-flat-btn,
+menubutton.flat.hortus-agent-ctrl-flat-btn {
     min-width: 0px;
-    padding: 1px 6px;
-    border-radius: 6px;
-    border: none;
-    background-color: transparent;
-    background-image: none;
-    box-shadow: none;
-    color: alpha(@window_fg_color, 0.68);
-    font-size: 0.80em;
-    font-weight: 500;
-    transition: background-color 120ms ease, color 120ms ease;
+    min-height: 0px;
+    padding: 0px;
+    margin: 0px;
 }
 
-button.hortus-agent-context-add-btn:hover {
-    background-color: alpha(currentColor, 0.07);
-    color: @window_fg_color;
-}
-
-dropdown.hortus-agent-perm-combo > button {
+menubutton.hortus-agent-mt-btn > button,
+menubutton.flat.hortus-agent-mt-btn > button,
+menubutton.hortus-agent-mt-btn > button.toggle,
+menubutton.hortus-agent-ctrl-flat-btn > button,
+menubutton.flat.hortus-agent-ctrl-flat-btn > button,
+menubutton.hortus-agent-ctrl-flat-btn > button.toggle,
+menubutton.hortus-agent-ctrl-flat-btn > button.image-button {
     min-height: 24px;
     min-width: 0px;
     padding: 1px 4px;
+    margin: 0px;
     border-radius: 6px;
     border: none;
     background-color: transparent;
@@ -1401,11 +1513,103 @@ dropdown.hortus-agent-perm-combo > button {
     color: alpha(@window_fg_color, 0.68);
     font-size: 0.80em;
     font-weight: 500;
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
 }
 
-dropdown.hortus-agent-perm-combo > button:hover {
+menubutton.hortus-agent-mt-btn > button:hover,
+menubutton.flat.hortus-agent-mt-btn > button:hover,
+menubutton.hortus-agent-ctrl-flat-btn > button:hover,
+menubutton.flat.hortus-agent-ctrl-flat-btn > button:hover {
     background-color: alpha(currentColor, 0.07);
     color: @window_fg_color;
+}
+
+menubutton.hortus-agent-mt-btn > button:active,
+menubutton.flat.hortus-agent-mt-btn > button:active,
+menubutton.hortus-agent-ctrl-flat-btn > button:active,
+menubutton.flat.hortus-agent-ctrl-flat-btn > button:active {
+    background-color: alpha(currentColor, 0.11);
+}
+
+menubutton.hortus-agent-mt-btn.hortus-agent-mt-muted > button,
+menubutton.flat.hortus-agent-mt-btn.hortus-agent-mt-muted > button,
+menubutton.hortus-agent-mt-btn > button:disabled,
+menubutton.flat.hortus-agent-mt-btn > button:disabled {
+    opacity: 0.48;
+}
+
+menubutton.hortus-agent-attach-btn > button,
+menubutton.flat.hortus-agent-attach-btn > button,
+menubutton.flat.hortus-agent-attach-btn > button.image-button,
+menubutton.hortus-agent-perm-compact > button,
+menubutton.flat.hortus-agent-perm-compact > button {
+    min-width: 24px;
+    padding: 0px;
+}
+
+menubutton.hortus-agent-perm-auto > button {
+    color: @accent_color;
+}
+
+menubutton.hortus-agent-perm-readonly > button {
+    color: @warning_color;
+}
+
+.hortus-agent-mt-chevron {
+    opacity: 0.64;
+}
+
+popover.hortus-agent-composer-popover > contents {
+    padding: 5px;
+}
+
+.hortus-agent-popover-section {
+    font-size: 0.78em;
+    font-weight: 600;
+    color: alpha(@window_fg_color, 0.50);
+    padding: 3px 8px 2px 8px;
+}
+
+button.hortus-agent-popover-item {
+    min-height: 28px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    font-weight: 400;
+}
+
+button.hortus-agent-popover-item:hover {
+    background-color: alpha(currentColor, 0.065);
+}
+
+.hortus-agent-popover-tag {
+    font-size: 0.78em;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background-color: alpha(currentColor, 0.075);
+    color: alpha(@window_fg_color, 0.66);
+}
+
+.hortus-agent-popover-sep {
+    margin: 3px 4px;
+}
+
+.hortus-agent-popover-search {
+    min-height: 28px;
+    margin: 1px 2px 3px 2px;
+    font-size: 0.88em;
+}
+
+.hortus-agent-popover-scroll,
+.hortus-agent-popover-scroll > viewport {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+
+.hortus-agent-popover-empty {
+    font-size: 0.84em;
+    color: alpha(@window_fg_color, 0.52);
+    padding: 8px 8px;
 }
 
 button.hortus-agent-send-btn {
@@ -1435,6 +1639,11 @@ button.hortus-agent-send-idle:hover {
 
 .hortus-agent-history-row:hover {
     background-color: alpha(currentColor, 0.06);
+}
+
+.hortus-agent-history-title {
+    font-size: 0.90em;
+    font-weight: 500;
 }
 
 .hortus-format-toolbar {

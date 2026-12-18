@@ -72,11 +72,24 @@ fn resize_toolbar_host_to(window: &adw::ApplicationWindow, tb: &FormatToolbar, t
 #[test]
 fn l26_a1_visibility_policy_responsive_layout_and_real_window_geometry() {
     // 1. 显隐纯函数完整覆盖矩阵
-    assert!(FormatToolbarPolicy::is_visible(true, true, true, false));
-    assert!(!FormatToolbarPolicy::is_visible(false, true, true, false));
-    assert!(!FormatToolbarPolicy::is_visible(true, false, true, false));
-    assert!(!FormatToolbarPolicy::is_visible(true, true, false, false));
-    assert!(!FormatToolbarPolicy::is_visible(true, true, true, true));
+    assert!(FormatToolbarPolicy::is_visible(
+        true, true, true, false, true
+    ));
+    assert!(!FormatToolbarPolicy::is_visible(
+        false, true, true, false, true
+    ));
+    assert!(!FormatToolbarPolicy::is_visible(
+        true, false, true, false, true
+    ));
+    assert!(!FormatToolbarPolicy::is_visible(
+        true, true, false, false, true
+    ));
+    assert!(!FormatToolbarPolicy::is_visible(
+        true, true, true, true, true
+    ));
+    assert!(!FormatToolbarPolicy::is_visible(
+        true, true, true, false, false
+    ));
 
     let non_md_samples = [
         "chart.mmd",
@@ -91,7 +104,9 @@ fn l26_a1_visibility_policy_responsive_layout_and_real_window_geometry() {
     for name in non_md_samples {
         let is_md = file_kind_for_path(name) == Some(FileKind::Markdown);
         assert!(!is_md, "{name} must not be Markdown");
-        assert!(!FormatToolbarPolicy::is_visible(true, true, is_md, false));
+        assert!(!FormatToolbarPolicy::is_visible(
+            true, true, is_md, false, true
+        ));
     }
 
     // 2. 窄宽响应式分区纯函数逐档断言（1200 / 720 / 620 / 480 / 380 / 280 / 200 px）
@@ -191,15 +206,13 @@ fn l26_a1_visibility_policy_responsive_layout_and_real_window_geometry() {
                 h.win.inner.toggle_source_mode();
                 pump_ms(80);
 
-                // 展开底部终端面板：工具栏与分隔线不撑宽、不遮挡
-                h.win.inner.set_bottom_panel_revealed(true);
+                // 展开右侧终端面板：工具栏与侧栏不撑宽、不遮挡
+                h.win.inner.right_split.set_show_sidebar(true);
+                h.win
+                    .inner
+                    .terminal_host
+                    .open_shell_in_region(crate::core::PanelRegion::Right);
                 pump_ms(120);
-                let paned_h = h.win.inner.center_paned.height();
-                let pos = h.win.inner.center_paned.position();
-                assert!(
-                    pos > 100 && pos < paned_h - 80,
-                    "bottom paned must stay resizable"
-                );
                 assert!(tb.is_visible());
                 assert!(tb.host_allocated_width() <= h.win.inner.window.width());
 

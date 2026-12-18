@@ -28,9 +28,9 @@ pub fn add_active_note_chip(chips: &mut Vec<ContextChip>, relpath: String) -> bo
         return false;
     }
     let normalized = trimmed.to_string();
-    let exists = chips.iter().any(|c| {
-        matches!(c, ContextChip::ActiveNote { relpath: existing } if existing == &normalized)
-    });
+    let exists = chips.iter().any(
+        |c| matches!(c, ContextChip::ActiveNote { relpath: existing } if existing == &normalized),
+    );
     if exists {
         return false;
     }

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::automation::driver::capture_widget_png;
-use crate::core::StaticToolKind;
+use crate::core::{PanelRegion, StaticToolKind};
 use crate::files;
 use crate::window::shell::WindowInner;
 use gtk4::prelude::*;
@@ -110,7 +110,7 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         "terminal-theme" => {
             win.left_split.set_show_sidebar(true);
             win.right_split.set_show_sidebar(true);
-            win.set_bottom_panel_revealed(true);
+            win.terminal_host.open_shell_in_region(PanelRegion::Right);
             win.terminal_host.apply_theme();
             let weak = Rc::downgrade(win);
             gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
@@ -439,12 +439,8 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         }
         "l23-terminal-dark" => {
             win.left_split.set_show_sidebar(false);
-            win.right_split.set_show_sidebar(false);
-            win.set_bottom_panel_revealed(true);
-            let paned_h = win.center_paned.height();
-            if paned_h > 460 {
-                win.center_paned.set_position(paned_h - 460);
-            }
+            win.right_split.set_show_sidebar(true);
+            win.terminal_host.open_shell_in_region(PanelRegion::Right);
             win.terminal_host.apply_theme();
             let weak = Rc::downgrade(win);
             gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(380), move || {
@@ -478,12 +474,8 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         }
         "l23-terminal-code-light" => {
             win.left_split.set_show_sidebar(true);
-            win.right_split.set_show_sidebar(false);
-            win.set_bottom_panel_revealed(true);
-            let paned_h = win.center_paned.height();
-            if paned_h > 340 {
-                win.center_paned.set_position(paned_h - 260);
-            }
+            win.right_split.set_show_sidebar(true);
+            win.terminal_host.open_shell_in_region(PanelRegion::Right);
             win.terminal_host.apply_theme();
             let weak = Rc::downgrade(win);
             gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(380), move || {
@@ -509,18 +501,17 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         "l25-settings-appearance-fonts" => {
             win.open_settings_dialog(Some(crate::settings::SettingsPage::Appearance));
         }
+        "settings-agent" => {
+            win.open_settings_dialog(Some(crate::settings::SettingsPage::Agent));
+        }
         "l24-standalone-outline" if win.is_standalone() => {
             win.right_split.set_show_sidebar(true);
             win.sync_standalone_chrome_ui();
         }
         "l26-folder-live-preview-light" => {
             win.left_split.set_show_sidebar(true);
-            win.right_split.set_show_sidebar(false);
-            win.set_bottom_panel_revealed(true);
-            let paned_h = win.center_paned.height();
-            if paned_h > 360 {
-                win.center_paned.set_position(paned_h - 210);
-            }
+            win.right_split.set_show_sidebar(true);
+            win.terminal_host.open_shell_in_region(PanelRegion::Right);
             win.terminal_host.apply_theme();
             let editing = win
                 .state
@@ -569,7 +560,6 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         "l26-folder-source-mode-dark" => {
             win.left_split.set_show_sidebar(true);
             win.right_split.set_show_sidebar(false);
-            win.set_bottom_panel_revealed(false);
             let editing = win
                 .state
                 .borrow()
@@ -636,7 +626,6 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         "l26-table-cell-inline-editing" => {
             win.left_split.set_show_sidebar(false);
             win.right_split.set_show_sidebar(false);
-            win.set_bottom_panel_revealed(false);
             let editing = win
                 .state
                 .borrow()
@@ -690,7 +679,6 @@ pub fn setup_l2_scene(win: &Rc<WindowInner>, scene: &str) {
         "l26-disabled-guard-in-code-block" => {
             win.left_split.set_show_sidebar(false);
             win.right_split.set_show_sidebar(false);
-            win.set_bottom_panel_revealed(false);
             let editing = win
                 .state
                 .borrow()
@@ -753,7 +741,7 @@ pub fn capture_scene_pngs(win: &WindowInner, output_path: &Path) -> Result<Vec<P
     }
     if matches!(
         win.options.edit_knowledge_scene.as_deref(),
-        Some("l23-settings-terminal-font" | "l25-settings-appearance-fonts")
+        Some("l23-settings-terminal-font" | "l25-settings-appearance-fonts" | "settings-agent")
     ) {
         let own: gtk4::Window = win.window.clone().upcast();
         for widget in gtk4::Window::list_toplevels() {

@@ -120,6 +120,27 @@ pub fn run_command_with_timeout(
     }
 }
 
+pub const PROXY_ENV_KEYS: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+const LOGIN_ENV_BEGIN_SENTINEL: &str = "__HORTUS_ENV_BEGIN__";
+const LOGIN_ENV_END_SENTINEL: &str = "__HORTUS_ENV_END__";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoginShellEnvironment {
+    pub path: Option<String>,
+    pub proxy_env: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
 pub(crate) fn login_path_command_args(shell_name: &str) -> Option<&'static [&'static str]> {
     match shell_name {
         "fish" => Some(&["-lc", "string join : -- $PATH"]),
@@ -128,20 +149,83 @@ pub(crate) fn login_path_command_args(shell_name: &str) -> Option<&'static [&'st
     }
 }
 
-/// 探测登录 shell PATH（供桌面菜单启动等缺失终端 PATH 的场景使用；非关键路径，1.5s 超时保护）。
-pub fn resolve_login_path() -> Option<String> {
+pub(crate) fn login_env_command_args(shell_name: &str) -> Option<&'static [&'static str]> {
+    match shell_name {
+        "fish" => Some(&[
+            "-lc",
+            "printf '\\n__HORTUS_ENV_BEGIN__\\nPATH=%s\\n' (string join : -- $PATH); for k in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; if set -q $k; printf '%s=%s\\n' $k (string join ',' -- $$k); end; end; printf '__HORTUS_ENV_END__\\n'",
+        ]),
+        "sh" | "bash" | "zsh" => Some(&[
+            "-lc",
+            "printf '\\n__HORTUS_ENV_BEGIN__\\nPATH=%s\\nHTTP_PROXY=%s\\nHTTPS_PROXY=%s\\nALL_PROXY=%s\\nNO_PROXY=%s\\nhttp_proxy=%s\\nhttps_proxy=%s\\nall_proxy=%s\\nno_proxy=%s\\n__HORTUS_ENV_END__\\n' \"${PATH-}\" \"${HTTP_PROXY-}\" \"${HTTPS_PROXY-}\" \"${ALL_PROXY-}\" \"${NO_PROXY-}\" \"${http_proxy-}\" \"${https_proxy-}\" \"${all_proxy-}\" \"${no_proxy-}\"",
+        ]),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_login_shell_env_output(raw: &str) -> LoginShellEnvironment {
+    let mut env = LoginShellEnvironment::default();
+    let lines: Vec<&str> = raw.lines().collect();
+    let Some(begin_idx) = lines
+        .iter()
+        .rposition(|line| line.trim() == LOGIN_ENV_BEGIN_SENTINEL)
+    else {
+        return env;
+    };
+    let Some(end_rel) = lines[begin_idx + 1..]
+        .iter()
+        .position(|line| line.trim() == LOGIN_ENV_END_SENTINEL)
+    else {
+        return env;
+    };
+    for line in &lines[begin_idx + 1..begin_idx + 1 + end_rel] {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if val.is_empty() || val.contains(['\0', '\r', '\n']) {
+            continue;
+        }
+        if key == "PATH" {
+            env.path = Some(val.to_string());
+        } else if PROXY_ENV_KEYS.contains(&key) {
+            env.proxy_env.insert(key.to_string(), val.to_string());
+        }
+    }
+    env
+}
+
+/// 单次登录 Shell 探测同时提取 `PATH` 与代理环境变量（零额外子进程开销，1.5s 超时保护）。
+pub fn resolve_login_shell_env() -> LoginShellEnvironment {
     let shell = user_shell_program();
-    let name = Path::new(&shell)
+    resolve_login_shell_env_for(&shell)
+}
+
+pub(crate) fn resolve_login_shell_env_for(shell: &str) -> LoginShellEnvironment {
+    let name = Path::new(shell)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("sh");
-    let args = login_path_command_args(name)?;
-    let mut cmd = Command::new(&shell);
+    let Some(args) = login_env_command_args(name) else {
+        return LoginShellEnvironment::default();
+    };
+    let mut cmd = Command::new(shell);
     cmd.args(args);
-    let bytes = run_command_with_timeout(&mut cmd, std::time::Duration::from_millis(1500))?;
-    let path = String::from_utf8(bytes).ok()?;
-    let trimmed = path.trim().to_string();
-    (!trimmed.is_empty()).then_some(trimmed)
+    let Some(bytes) = run_command_with_timeout(&mut cmd, std::time::Duration::from_millis(1500))
+    else {
+        return LoginShellEnvironment::default();
+    };
+    let Ok(raw) = String::from_utf8(bytes) else {
+        return LoginShellEnvironment::default();
+    };
+    parse_login_shell_env_output(&raw)
+}
+
+/// 探测登录 shell PATH（供桌面菜单启动等缺失终端 PATH 的场景使用；非关键路径，1.5s 超时保护）。
+#[allow(dead_code)]
+pub fn resolve_login_path() -> Option<String> {
+    resolve_login_shell_env().path
 }
 
 fn has_utf8_locale(val: Option<&String>) -> bool {
@@ -151,28 +235,16 @@ fn has_utf8_locale(val: Option<&String>) -> bool {
     })
 }
 
-/// 构造子进程环境变量列表（`KEY=VALUE`）：保证 UTF-8、`TERM=xterm-256color`，并将 `hortus` CLI 目录追加至 `PATH` 尾部。
-pub fn build_terminal_env(
-    vault_root: Option<&str>,
-    agent_session_id: Option<&str>,
-    effective_path: Option<&str>,
-    agent_guide_file: Option<&str>,
-) -> Vec<String> {
-    build_terminal_env_from_vars(
-        std::env::vars_os(),
-        vault_root,
-        agent_session_id,
-        effective_path,
-        agent_guide_file,
-    )
+/// 构造纯粹交互终端子进程环境变量列表（`KEY=VALUE`）：
+/// 保证 UTF-8、`TERM=xterm-256color`，剥离父进程遗留的 `HORTUS_AGENT_*` 变量，并将 `hortus` CLI 目录追加至 `PATH` 尾部。
+pub fn build_terminal_env(vault_root: Option<&str>, effective_path: Option<&str>) -> Vec<String> {
+    build_terminal_env_from_vars(std::env::vars_os(), vault_root, effective_path)
 }
 
 pub fn build_terminal_env_from_vars(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
     vault_root: Option<&str>,
-    agent_session_id: Option<&str>,
     effective_path: Option<&str>,
-    agent_guide_file: Option<&str>,
 ) -> Vec<String> {
     let mut env_map: BTreeMap<String, String> = vars
         .into_iter()
@@ -183,7 +255,7 @@ pub fn build_terminal_env_from_vars(
         })
         .collect();
 
-    // 剥离父进程遗留的多余隔离变量，防止污染普通 Shell 或普通配置档会话
+    // 剥离父进程遗留的隔离变量，防止污染纯粹交互 Shell 会话
     env_map.remove("HORTUS_AGENT_SESSION");
     env_map.remove("HORTUS_AGENT_GUIDE_FILE");
 
@@ -212,12 +284,6 @@ pub fn build_terminal_env_from_vars(
     if let Some(root) = vault_root.filter(|r| !r.is_empty()) {
         env_map.insert("HORTUS_VAULT".into(), root.to_string());
     }
-    if let Some(id) = agent_session_id.filter(|s| !s.is_empty()) {
-        env_map.insert("HORTUS_AGENT_SESSION".into(), id.to_string());
-    }
-    if let Some(guide_file) = agent_guide_file.filter(|g| !g.is_empty()) {
-        env_map.insert("HORTUS_AGENT_GUIDE_FILE".into(), guide_file.to_string());
-    }
 
     env_map
         .into_iter()
@@ -237,6 +303,50 @@ pub(crate) fn parse_proc_stat_alive(stat: &str) -> bool {
         return false;
     };
     !matches!(state, b'Z' | b'X' | b'x')
+}
+
+/// 从 `/proc/{pid}/stat` 解析 `(pgrp, tpgid)`（字段 5 与字段 8）。
+/// 通过定位最后一个 `)` 兼容含空格与括号的进程名，并排除僵尸/已死亡状态（`Z`/`X`/`x`）。
+pub(crate) fn parse_proc_stat_pgrp_and_tpgid(stat: &str) -> Option<(i32, i32)> {
+    let close_paren = stat.rfind(')')?;
+    let mut fields = stat[close_paren + 1..].split_ascii_whitespace();
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X" | "x") {
+        return None;
+    }
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse::<i32>().ok()?;
+    let _session = fields.next()?;
+    let _tty_nr = fields.next()?;
+    let tpgid = fields.next()?.parse::<i32>().ok()?;
+    Some((pgrp, tpgid))
+}
+
+/// 纯 Linux O(1) 检测指定终端 Shell 是否存在活跃前台任务：
+/// 仅当 `tpgid > 0 && tpgid != pgrp` 且前台进程组仍存活时返回 `true`；
+/// 停在提示符的空闲 Shell（即便存在后台守护进程）返回 `false`。
+pub fn pid_has_foreground_task(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((pgrp, tpgid)) = parse_proc_stat_pgrp_and_tpgid(&stat) else {
+            return false;
+        };
+        if tpgid <= 0 || tpgid == pgrp {
+            return false;
+        }
+        let rc = unsafe { libc::kill(-tpgid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 pub(crate) fn should_signal_pgid(pgid: i32, self_pgid: i32) -> bool {
@@ -356,22 +466,15 @@ mod tests {
             ),
             (OsString::from("OK_VAR"), OsString::from("value")),
         ];
-        let env = build_terminal_env_from_vars(
-            vars,
-            Some("/tmp/vault"),
-            Some("sess-1"),
-            Some("/usr/bin:/bin"),
-            None,
-        );
+        let env = build_terminal_env_from_vars(vars, Some("/tmp/vault"), Some("/usr/bin:/bin"));
         assert!(env.iter().any(|item| item == "OK_VAR=value"));
         assert!(env.iter().any(|item| item.starts_with("BAD_VAL=a/")));
         assert!(env.iter().any(|item| item == "HORTUS_VAULT=/tmp/vault"));
-        assert!(env.iter().any(|item| item == "HORTUS_AGENT_SESSION=sess-1"));
         assert!(!env.iter().any(|item| item.contains("ignored")));
     }
 
     #[test]
-    fn build_terminal_env_strips_and_injects_agent_guide_file() {
+    fn build_terminal_env_strips_inherited_agent_vars() {
         let inherited = vec![
             (
                 OsString::from("HORTUS_AGENT_GUIDE_FILE"),
@@ -384,9 +487,8 @@ mod tests {
             (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
         ];
 
-        // 普通 Shell 与普通配置档：必须剥离父进程遗留的 HORTUS_AGENT_GUIDE_FILE
-        let plain =
-            build_terminal_env_from_vars(inherited.clone(), Some("/tmp/vault"), None, None, None);
+        // 普通 Shell 必须剥离父进程遗留的 HORTUS_AGENT_GUIDE_FILE 与 HORTUS_AGENT_SESSION
+        let plain = build_terminal_env_from_vars(inherited, Some("/tmp/vault"), None);
         assert!(
             !plain
                 .iter()
@@ -396,25 +498,6 @@ mod tests {
             !plain
                 .iter()
                 .any(|item| item.starts_with("HORTUS_AGENT_SESSION="))
-        );
-
-        // 自定义命令启动 Agent：注入指定只读指南路径
-        let custom = build_terminal_env_from_vars(
-            inherited,
-            Some("/tmp/vault"),
-            Some("sess-custom"),
-            None,
-            Some("/tmp/cache/agent-guide-active.md"),
-        );
-        assert!(
-            custom
-                .iter()
-                .any(|item| item == "HORTUS_AGENT_GUIDE_FILE=/tmp/cache/agent-guide-active.md")
-        );
-        assert!(
-            custom
-                .iter()
-                .any(|item| item == "HORTUS_AGENT_SESSION=sess-custom")
         );
     }
 
@@ -555,6 +638,116 @@ mod tests {
         }
         eprintln!(
             "PASS [non-skipped]: l17b_f30_fish_path_args_pgid_guard_proc_stat_and_nonblocking_reap"
+        );
+    }
+
+    #[test]
+    fn proc_stat_pgrp_and_tpgid_handles_parens_spaces_zombies_and_foreground() {
+        // 空闲 shell：pgrp == tpgid
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid("1234 (bash) S 100 1234 1234 34816 1234 4194304"),
+            Some((1234, 1234))
+        );
+        // 前台运行子任务且进程名包含空格和嵌套括号
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid(
+                "2000 (my (custom) sh 2) S 100 2000 2000 34816 2099 4194304"
+            ),
+            Some((2000, 2099))
+        );
+        // 僵尸 / 死亡状态必须拒绝
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid("1234 (bash) Z 100 1234 1234 34816 2099"),
+            None
+        );
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid("1234 (bash) X 100 1234 1234 34816 2099"),
+            None
+        );
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid("1234 (bash) x 100 1234 1234 34816 2099"),
+            None
+        );
+        // 无控制终端（tpgid = -1）与残缺内容
+        assert_eq!(
+            parse_proc_stat_pgrp_and_tpgid("1234 (bash) S 100 1234 1234 0 -1"),
+            Some((1234, -1))
+        );
+        assert_eq!(parse_proc_stat_pgrp_and_tpgid("1234 (bash) S 100"), None);
+        assert_eq!(parse_proc_stat_pgrp_and_tpgid("malformed"), None);
+        assert!(!pid_has_foreground_task(0));
+        assert!(!pid_has_foreground_task(-42));
+    }
+
+    #[test]
+    fn login_shell_env_parser_extracts_path_and_proxy_keys_ignoring_noise() {
+        let raw = concat!(
+            "Welcome banner with PATH=/bad\n",
+            "__HORTUS_ENV_BEGIN__\n",
+            "PATH=/usr/local/bin:/usr/bin\n",
+            "HTTP_PROXY=http://127.0.0.1:7890\n",
+            "HTTPS_PROXY=\n",
+            "ALL_PROXY=socks5://127.0.0.1:7891\n",
+            "NO_PROXY=localhost,127.0.0.1,.internal\n",
+            "http_proxy=http://127.0.0.1:7890\n",
+            "UNRELATED_SECRET=must-be-ignored\n",
+            "__HORTUS_ENV_END__\n",
+            "trailing noise\n",
+        );
+        let parsed = parse_login_shell_env_output(raw);
+        assert_eq!(parsed.path.as_deref(), Some("/usr/local/bin:/usr/bin"));
+        assert_eq!(
+            parsed.proxy_env.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert!(!parsed.proxy_env.contains_key("HTTPS_PROXY"));
+        assert_eq!(
+            parsed.proxy_env.get("ALL_PROXY").map(String::as_str),
+            Some("socks5://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parsed.proxy_env.get("NO_PROXY").map(String::as_str),
+            Some("localhost,127.0.0.1,.internal")
+        );
+        assert_eq!(
+            parsed.proxy_env.get("http_proxy").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert!(!parsed.proxy_env.contains_key("UNRELATED_SECRET"));
+        assert!(login_env_command_args("sh").is_some());
+        assert!(login_env_command_args("bash").is_some());
+        assert!(login_env_command_args("zsh").is_some());
+        assert!(login_env_command_args("fish").is_some());
+        assert!(login_env_command_args("nushell").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_env_single_probe_reads_injected_proxy_vars() {
+        if !Path::new("/bin/sh").exists() {
+            return;
+        }
+        let args = login_env_command_args("sh").expect("sh args");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(args);
+        cmd.env("HTTP_PROXY", "http://127.0.0.1:8118");
+        cmd.env("https_proxy", "http://127.0.0.1:8119");
+        cmd.env("NO_PROXY", "localhost,10.0.0.0/8");
+        let out =
+            run_command_with_timeout(&mut cmd, std::time::Duration::from_millis(1500)).expect("ok");
+        let parsed = parse_login_shell_env_output(&String::from_utf8(out).expect("utf8"));
+        assert!(parsed.path.is_some());
+        assert_eq!(
+            parsed.proxy_env.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:8118")
+        );
+        assert_eq!(
+            parsed.proxy_env.get("https_proxy").map(String::as_str),
+            Some("http://127.0.0.1:8119")
+        );
+        assert_eq!(
+            parsed.proxy_env.get("NO_PROXY").map(String::as_str),
+            Some("localhost,10.0.0.0/8")
         );
     }
 }

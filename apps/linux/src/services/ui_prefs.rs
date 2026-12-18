@@ -2,13 +2,21 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! 外观配色持久化：统一读写 `config.toml` 的 `color_scheme`，并保留一次性从旧 `linux-ui.toml` 迁移的能力。
+//! 外观配色与 Linux 壳层本地偏好持久化：
+//! - `color_scheme` 统一读写 `config.toml`，并保留一次性从旧 `linux-ui.toml` 迁移的能力；
+//! - 底部格式工具栏显隐偏好（`show_format_toolbar`）读写同配置目录下的 `linux-prefs.toml`，
+//!   缺省 `true`，损坏时安全回退 `true` 且不静默覆写原盘，写盘采用同目录临时文件原子替换。
 
 use crate::core::ColorSchemeChoice;
 use hortus_ffi::WorkspaceCore;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const LEGACY_UI_PREFS_FILE: &str = "linux-ui.toml";
+const LINUX_PREFS_FILE: &str = "linux-prefs.toml";
+const SHOW_FORMAT_TOOLBAR_KEY: &str = "show_format_toolbar";
+static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn env_path(key: &str) -> Option<PathBuf> {
     if key == "HOME" {
@@ -19,22 +27,207 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub fn ui_prefs_path_with(lookup: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+fn config_dir_with(lookup: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
     let get = |key: &str| lookup(key).filter(|p| !p.as_os_str().is_empty());
-    let config_dir = if let Some(dir) = get("HORTUS_CONFIG_DIR") {
-        dir
+    if let Some(dir) = get("HORTUS_CONFIG_DIR") {
+        Some(dir)
     } else if let Some(xdg) = get("XDG_CONFIG_HOME") {
-        xdg.join("hortus")
-    } else if let Some(home) = get("HOME") {
-        home.join(".config").join("hortus")
+        Some(xdg.join("hortus"))
     } else {
-        return None;
-    };
-    Some(config_dir.join(LEGACY_UI_PREFS_FILE))
+        get("HOME").map(|home| home.join(".config").join("hortus"))
+    }
+}
+
+pub fn ui_prefs_path_with(lookup: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    config_dir_with(lookup).map(|dir| dir.join(LEGACY_UI_PREFS_FILE))
 }
 
 pub fn ui_prefs_path() -> Option<PathBuf> {
     ui_prefs_path_with(env_path)
+}
+
+pub fn linux_prefs_path_with(lookup: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    config_dir_with(lookup).map(|dir| dir.join(LINUX_PREFS_FILE))
+}
+
+pub fn linux_prefs_path() -> Option<PathBuf> {
+    linux_prefs_path_with(env_path)
+}
+
+pub fn linux_prefs_path_with_core(core: &WorkspaceCore) -> Option<PathBuf> {
+    let cfg_path = core
+        .editable_config()
+        .ok()
+        .map(|info| PathBuf::from(info.config_path))?;
+    cfg_path.parent().map(|dir| dir.join(LINUX_PREFS_FILE))
+}
+
+/// 严格解析 `linux-prefs.toml` 中的 `show_format_toolbar`（缺省为 `true`）。
+/// 若文件语法损坏或值非法则返回 `Err`，调用方回退 `true` 且绝不覆写损坏原件。
+pub fn parse_show_format_toolbar_toml(raw: &str) -> Result<bool, String> {
+    let mut in_root = true;
+    let mut found: Option<bool> = None;
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = strip_unquoted_comment(line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let valid_table = if trimmed.starts_with("[[") && trimmed.ends_with("]]") {
+                let inner = trimmed[2..trimmed.len() - 2].trim();
+                !inner.is_empty() && !inner.contains('[') && !inner.contains(']')
+            } else if trimmed.ends_with(']') {
+                let inner = trimmed[1..trimmed.len() - 1].trim();
+                !inner.is_empty() && !inner.contains('[') && !inner.contains(']')
+            } else {
+                false
+            };
+            if !valid_table {
+                return Err(format!("invalid table header at line {}", idx + 1));
+            }
+            in_root = false;
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            return Err(format!("invalid assignment at line {}", idx + 1));
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key.is_empty() || val.is_empty() {
+            return Err(format!("empty key or value at line {}", idx + 1));
+        }
+        if in_root
+            && (key == SHOW_FORMAT_TOOLBAR_KEY
+                || unquote_toml_string(key) == Some(SHOW_FORMAT_TOOLBAR_KEY))
+        {
+            match val {
+                "true" => found = Some(true),
+                "false" => found = Some(false),
+                _ => {
+                    return Err(format!(
+                        "invalid boolean value for {SHOW_FORMAT_TOOLBAR_KEY} at line {}",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(found.unwrap_or(true))
+}
+
+pub fn load_show_format_toolbar_from(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    match parse_show_format_toolbar_toml(&raw) {
+        Ok(show) => show,
+        Err(err) => {
+            eprintln!(
+                "hortus: malformed {}: {err}; defaulting show_format_toolbar=true",
+                path.display()
+            );
+            true
+        }
+    }
+}
+
+pub fn load_show_format_toolbar_with_core(core: &WorkspaceCore) -> bool {
+    linux_prefs_path_with_core(core)
+        .or_else(linux_prefs_path)
+        .map(|p| load_show_format_toolbar_from(&p))
+        .unwrap_or(true)
+}
+
+pub fn load_saved_show_format_toolbar() -> bool {
+    linux_prefs_path()
+        .map(|p| load_show_format_toolbar_from(&p))
+        .unwrap_or(true)
+}
+
+fn format_linux_prefs_with_show_format_toolbar(existing: Option<&str>, show: bool) -> String {
+    let assignment = format!("{SHOW_FORMAT_TOOLBAR_KEY} = {show}");
+    let Some(raw) = existing.filter(|s| parse_show_format_toolbar_toml(s).is_ok()) else {
+        return format!("{assignment}\n");
+    };
+    let mut in_root = true;
+    let mut replaced = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = strip_unquoted_comment(line).trim();
+        if trimmed.starts_with('[') {
+            if in_root && !replaced {
+                out_lines.push(assignment.clone());
+                replaced = true;
+            }
+            in_root = false;
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if in_root && let Some((key, _)) = trimmed.split_once('=') {
+            let key = key.trim();
+            if key == SHOW_FORMAT_TOOLBAR_KEY
+                || unquote_toml_string(key) == Some(SHOW_FORMAT_TOOLBAR_KEY)
+            {
+                if !replaced {
+                    out_lines.push(assignment.clone());
+                    replaced = true;
+                }
+                continue;
+            }
+        }
+        out_lines.push(line.to_string());
+    }
+    if !replaced {
+        out_lines.push(assignment);
+    }
+    let mut content = out_lines.join("\n");
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content
+}
+
+pub fn save_show_format_toolbar_to(path: &Path, show: bool) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("invalid prefs path: {}", path.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let existing = std::fs::read_to_string(path).ok();
+    let content = format_linux_prefs_with_show_format_toolbar(existing.as_deref(), show);
+    let seq = TEMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{LINUX_PREFS_FILE}.tmp.{}.{}",
+        std::process::id(),
+        seq
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+pub fn save_show_format_toolbar_with_core(core: &WorkspaceCore, show: bool) -> Result<(), String> {
+    let path = linux_prefs_path_with_core(core)
+        .or_else(linux_prefs_path)
+        .ok_or_else(|| "cannot resolve linux-prefs.toml path".to_string())?;
+    save_show_format_toolbar_to(&path, show)
+}
+
+pub fn save_show_format_toolbar(show: bool) -> Result<(), String> {
+    let path =
+        linux_prefs_path().ok_or_else(|| "cannot resolve linux-prefs.toml path".to_string())?;
+    save_show_format_toolbar_to(&path, show)
 }
 
 /// 经 `WorkspaceCore` 读取外观配色；若 `config.toml` 尚未显式设置 `color_scheme` 且旧 `linux-ui.toml`
@@ -387,5 +580,95 @@ mod tests {
         }
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o755))
             .expect("restore perms");
+    }
+
+    #[test]
+    fn linux_prefs_path_priority_and_roundtrip_atomic_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let h_dir = dir.path().join("custom-hortus");
+        let xdg_dir = dir.path().join("xdg");
+        let home_dir = dir.path().join("home");
+
+        assert_eq!(
+            linux_prefs_path_with(|k| match k {
+                "HORTUS_CONFIG_DIR" => Some(h_dir.clone()),
+                "XDG_CONFIG_HOME" => Some(xdg_dir.clone()),
+                "HOME" => Some(home_dir.clone()),
+                _ => None,
+            }),
+            Some(h_dir.join("linux-prefs.toml"))
+        );
+        assert_eq!(
+            linux_prefs_path_with(|k| match k {
+                "XDG_CONFIG_HOME" => Some(xdg_dir.clone()),
+                "HOME" => Some(home_dir.clone()),
+                _ => None,
+            }),
+            Some(xdg_dir.join("hortus/linux-prefs.toml"))
+        );
+
+        let cfg = dir.path().join("cfg");
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cfg).expect("mkdir cfg");
+        let core = WorkspaceCore::in_directories(
+            cfg.to_string_lossy().into_owned(),
+            cache.to_string_lossy().into_owned(),
+        )
+        .expect("core");
+        let prefs_path = linux_prefs_path_with_core(&core).expect("prefs path");
+        assert_eq!(prefs_path, cfg.join("linux-prefs.toml"));
+
+        // 缺省为 true 且不创建空文件
+        assert!(load_show_format_toolbar_with_core(&core));
+        assert!(!prefs_path.exists());
+
+        // 原子写入 false -> 读回 false -> 写回 true -> 读回 true，且目录无残留 .tmp 文件
+        save_show_format_toolbar_with_core(&core, false).expect("save false");
+        assert!(!load_show_format_toolbar_with_core(&core));
+        assert_eq!(
+            std::fs::read_to_string(&prefs_path).expect("read"),
+            "show_format_toolbar = false\n"
+        );
+        save_show_format_toolbar_with_core(&core, true).expect("save true");
+        assert!(load_show_format_toolbar_with_core(&core));
+        let leftover_tmp = std::fs::read_dir(&cfg)
+            .expect("readdir")
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!leftover_tmp, "atomic save must not leave .tmp files");
+    }
+
+    #[test]
+    fn malformed_linux_prefs_falls_back_to_true_without_overwriting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefs_path = dir.path().join("linux-prefs.toml");
+        for bad in [
+            "[[[ broken toml ===",
+            "show_format_toolbar = \"false\"\n",
+            "show_format_toolbar = 0\n",
+            "not_an_assignment\nshow_format_toolbar = false\n",
+        ] {
+            std::fs::write(&prefs_path, bad).expect("write bad");
+            assert!(
+                parse_show_format_toolbar_toml(bad).is_err(),
+                "must reject malformed: {bad:?}"
+            );
+            assert!(load_show_format_toolbar_from(&prefs_path));
+            assert_eq!(
+                std::fs::read_to_string(&prefs_path).expect("read bad"),
+                bad,
+                "malformed linux-prefs.toml must not be overwritten on load"
+            );
+        }
+
+        // 合法注释与未来其他键共存时正确读写并保留其他键
+        let valid = "# user comment\nother_opt = 1\nshow_format_toolbar = false # hide\n";
+        std::fs::write(&prefs_path, valid).expect("write valid");
+        assert!(!load_show_format_toolbar_from(&prefs_path));
+        save_show_format_toolbar_to(&prefs_path, true).expect("update true");
+        let updated = std::fs::read_to_string(&prefs_path).expect("read updated");
+        assert!(updated.contains("# user comment"));
+        assert!(updated.contains("other_opt = 1"));
+        assert!(load_show_format_toolbar_from(&prefs_path));
     }
 }

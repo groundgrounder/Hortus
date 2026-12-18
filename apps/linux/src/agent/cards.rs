@@ -25,9 +25,7 @@ type DecideCallbackSlot = Rc<RefCell<Option<Rc<dyn Fn(ApprovalId, ApprovalDecisi
 #[derive(Clone)]
 pub struct UserMessageCard {
     root: gtk4::Box,
-    #[cfg_attr(not(test), allow(dead_code))]
     body_label: gtk4::Label,
-    #[cfg_attr(not(test), allow(dead_code))]
     context_badges: Vec<String>,
 }
 
@@ -86,12 +84,10 @@ impl UserMessageCard {
         &self.root
     }
 
-    #[cfg(test)]
     pub fn text(&self) -> String {
         self.body_label.text().to_string()
     }
 
-    #[cfg(test)]
     pub fn context_badges(&self) -> &[String] {
         &self.context_badges
     }
@@ -332,7 +328,6 @@ impl AssistantMessageCard {
         self.rendered_surface.borrow().clone()
     }
 
-    #[cfg(test)]
     pub fn meta_text(&self) -> String {
         self.meta_label.text().to_string()
     }
@@ -419,7 +414,6 @@ impl ThoughtCard {
         self.expander.set_expanded(expanded);
     }
 
-    #[cfg(test)]
     pub fn text(&self) -> String {
         let (start, end) = self.buffer.bounds();
         self.buffer.text(&start, &end, true).to_string()
@@ -434,6 +428,7 @@ pub struct ToolCard {
     expander: gtk4::Expander,
     title_label: gtk4::Label,
     status_label: gtk4::Label,
+    raw_kind: Rc<RefCell<Option<String>>>,
     raw_status: Rc<RefCell<String>>,
     buffer: gtk4::TextBuffer,
     last_output: Rc<RefCell<String>>,
@@ -497,11 +492,35 @@ impl ToolCard {
             expander,
             title_label,
             status_label,
+            raw_kind: Rc::new(RefCell::new(None)),
             raw_status: Rc::new(RefCell::new(String::new())),
             buffer,
             last_output: Rc::new(RefCell::new(String::new())),
         };
         card.apply_update(initial);
+        card
+    }
+
+    /// 从本地持久化或历史回放恢复工具步骤行（含标题、状态与限高输出正文）。
+    pub fn new_from_transcript(
+        title: &str,
+        tool_kind: Option<String>,
+        status: Option<String>,
+        output: &str,
+    ) -> Self {
+        let update = ToolUpdate {
+            turn: hortus_agent::TurnId(0),
+            item: hortus_agent::ItemId(0),
+            kind: tool_kind,
+            title: Some(title.to_string()),
+            status,
+            structured_content: Vec::new(),
+        };
+        let card = Self::new(&update);
+        if !output.trim().is_empty() {
+            *card.last_output.borrow_mut() = output.to_string();
+            card.buffer.set_text(output);
+        }
         card
     }
 
@@ -514,6 +533,14 @@ impl ToolCard {
     }
 
     pub fn apply_update(&self, update: &ToolUpdate) {
+        if let Some(kind) = update
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *self.raw_kind.borrow_mut() = Some(kind.to_string());
+        }
         if let Some(title) = update
             .title
             .as_deref()
@@ -580,17 +607,18 @@ impl ToolCard {
         self.expander.set_expanded(expanded);
     }
 
-    #[cfg(test)]
     pub fn title(&self) -> String {
         self.title_label.text().to_string()
     }
 
-    #[cfg(test)]
+    pub fn tool_kind(&self) -> Option<String> {
+        self.raw_kind.borrow().clone()
+    }
+
     pub fn status(&self) -> String {
         self.raw_status.borrow().clone()
     }
 
-    #[cfg(test)]
     pub fn output_text(&self) -> String {
         let (start, end) = self.buffer.bounds();
         self.buffer.text(&start, &end, true).to_string()
@@ -1037,8 +1065,29 @@ impl ApprovalCard {
         }
     }
 
+    pub fn new_resolved_from_transcript(title: &str, disp: ApprovalDisposition) -> Self {
+        let req = ApprovalRequest {
+            id: ApprovalId(0),
+            turn: hortus_agent::TurnId(0),
+            item: Some(hortus_agent::ItemId(0)),
+            title: Some(title.to_string()),
+            options: Vec::new(),
+        };
+        let card = Self::new(&req, Rc::new(|_, _| {}));
+        card.mark_resolved(disp);
+        card
+    }
+
     pub fn root(&self) -> &gtk4::Box {
         &self.root
+    }
+
+    pub fn title_text(&self) -> String {
+        self.title_label.text().to_string()
+    }
+
+    pub fn disposition_value(&self) -> Option<ApprovalDisposition> {
+        self.disposition.get()
     }
 
     pub fn user_interacted(&self) -> bool {

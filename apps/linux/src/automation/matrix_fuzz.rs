@@ -1011,24 +1011,18 @@ async fn run_fuzz(
             detail = format!("{active} frac={frac:.2}");
         } else if roll < 67 {
             action_name = "toggle_panel";
-            match rng.next_usize(3) {
+            match rng.next_usize(2) {
                 0 => {
                     let next = !win.left_split.shows_sidebar();
                     win.left_split.set_show_sidebar(next);
                     glib::timeout_future(Duration::from_millis(280)).await;
                     detail = format!("left={next}");
                 }
-                1 => {
+                _ => {
                     let next = !win.right_split.shows_sidebar();
                     win.right_split.set_show_sidebar(next);
                     glib::timeout_future(Duration::from_millis(280)).await;
                     detail = format!("right={next}");
-                }
-                _ => {
-                    let next = !win.state.borrow().bottom_revealed;
-                    win.set_bottom_panel_revealed(next);
-                    glib::timeout_future(Duration::from_millis(80)).await;
-                    detail = format!("bottom={next}");
                 }
             }
         } else if roll < 75 {

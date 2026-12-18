@@ -25,6 +25,7 @@ use crate::window::standalone::{
     build_standalone_chrome,
 };
 use crate::window::state::WindowState;
+use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -63,7 +64,6 @@ pub struct WindowInner {
     pub right_split: adw::OverlaySplitView,
     pub left_resize_handle: gtk4::Box,
     pub right_resize_handle: gtk4::Box,
-    pub center_paned: gtk4::Paned,
     pub center_stack: gtk4::Stack,
     pub empty_status: adw::StatusPage,
     #[cfg(test)]
@@ -72,7 +72,6 @@ pub struct WindowInner {
     pub standalone_chrome: StandaloneChrome,
     pub vault_tree: VaultTree,
     pub outline_box: gtk4::Box,
-    pub bottom_toggle: gtk4::ToggleButton,
     pub source_mode_toggle: gtk4::ToggleButton,
     pub mode_toggle_btn: gtk4::Button,
     pub primary_menu_button: gtk4::MenuButton,
@@ -177,7 +176,7 @@ impl HortusWindow {
 
         let mode_toggle_btn = gtk4::Button::builder()
             .icon_name("document-edit-symbolic")
-            .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipToggleEditMode))
+            .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipSwitchToEditing))
             .action_name("win.toggle-edit-mode")
             .build();
         mode_toggle_btn.add_css_class("flat");
@@ -190,11 +189,8 @@ impl HortusWindow {
             .icon_name("open-menu-symbolic")
             .tooltip_text(crate::i18n::tr(crate::i18n::Key::TooltipMainMenu))
             .primary(true)
-            .menu_model(&build_primary_menu(&[]))
+            .menu_model(&build_primary_menu())
             .build();
-        let bottom_toggle = crate::platform::icons::create_bottom_panel_toggle(crate::i18n::tr(
-            crate::i18n::Key::TooltipToggleBottomPanel,
-        ));
         toolbar_view.add_top_bar(&header_bar);
 
         #[cfg(feature = "automation")]
@@ -270,19 +266,10 @@ impl HortusWindow {
         tool_dock.apply_default_layout();
 
         let folder_toggles = (!is_standalone).then(|| {
-            let left_add_btn = tool_dock
-                .sidebar_add_button(PanelRegion::Left)
-                .expect("left sidebar add button");
-            let right_add_btn = tool_dock
-                .sidebar_add_button(PanelRegion::Right)
-                .expect("right sidebar add button");
             build_folder_header_bar(
                 &header_bar,
-                &left_add_btn,
-                &right_add_btn,
                 &source_mode_toggle,
                 &mode_toggle_btn,
-                &bottom_toggle,
                 &menu_button,
             )
         });
@@ -296,7 +283,7 @@ impl HortusWindow {
         tab_bar.add_css_class("hortus-tab-bar");
         tab_bar.set_view(Some(&tab_view));
         tab_bar.set_autohide(false);
-        tab_bar.set_expand_tabs(false);
+        tab_bar.set_expand_tabs(true);
 
         let tabs_container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         tabs_container.add_css_class("hortus-content-surface");
@@ -329,24 +316,8 @@ impl HortusWindow {
         center_stack.add_named(&tabs_container, Some("tabs"));
         center_stack.set_visible_child_name("empty");
 
-        let bottom_panel_box = tool_dock.region_widget(PanelRegion::Bottom);
-        bottom_panel_box.set_visible(false);
-        bottom_panel_box.set_size_request(-1, 120);
-
-        let center_paned = gtk4::Paned::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .vexpand(true)
-            .hexpand(true)
-            .resize_start_child(true)
-            .shrink_start_child(false)
-            .resize_end_child(false)
-            .shrink_end_child(false)
-            .start_child(&center_stack)
-            .end_child(bottom_panel_box)
-            .build();
-
         let right_split = adw::OverlaySplitView::builder()
-            .content(&center_paned)
+            .content(&center_stack)
             .sidebar_position(gtk4::PackType::End)
             .min_sidebar_width(MIN_SIDEBAR_WIDTH)
             .max_sidebar_width(MAX_SIDEBAR_WIDTH)
@@ -407,14 +378,14 @@ impl HortusWindow {
         breakpoint.add_setter(&right_split, "collapsed", Some(&true.to_value()));
         window.add_breakpoint(breakpoint);
 
-        if let Some((left_toggle, right_toggle)) = folder_toggles {
+        if let Some((left_toggle, right_toggle)) = &folder_toggles {
             left_split
-                .bind_property("show-sidebar", &left_toggle, "active")
+                .bind_property("show-sidebar", left_toggle, "active")
                 .bidirectional()
                 .sync_create()
                 .build();
             right_split
-                .bind_property("show-sidebar", &right_toggle, "active")
+                .bind_property("show-sidebar", right_toggle, "active")
                 .bidirectional()
                 .sync_create()
                 .build();
@@ -442,6 +413,10 @@ impl HortusWindow {
             .as_ref()
             .map(|s| Arc::clone(&s.math_service))
             .unwrap_or_else(|| Arc::new(MathRenderService::new()));
+        let initial_show_format_toolbar = preloaded_services
+            .as_ref()
+            .map(|s| crate::services::ui_prefs::load_show_format_toolbar_with_core(&s.core))
+            .unwrap_or_else(crate::services::ui_prefs::load_saved_show_format_toolbar);
         let window_num = NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
         let mut init_state = WindowState::new(
             format!("win-{window_num}"),
@@ -449,6 +424,7 @@ impl HortusWindow {
             pending_open_notes,
             math_service,
         );
+        init_state.show_format_toolbar = initial_show_format_toolbar;
         init_state.standalone = standalone_ctx;
         if !is_standalone {
             init_state.pending_vault_root = options
@@ -471,7 +447,6 @@ impl HortusWindow {
             right_split,
             left_resize_handle,
             right_resize_handle,
-            center_paned,
             center_stack,
             empty_status,
             #[cfg(test)]
@@ -480,7 +455,6 @@ impl HortusWindow {
             standalone_chrome,
             vault_tree,
             outline_box,
-            bottom_toggle,
             source_mode_toggle,
             mode_toggle_btn,
             primary_menu_button: menu_button,
@@ -509,6 +483,17 @@ impl HortusWindow {
         }
 
         inner.bind_signals();
+        if let Some((left_toggle, right_toggle)) = folder_toggles {
+            for toggle in [left_toggle, right_toggle] {
+                let weak = Rc::downgrade(&inner);
+                toggle.connect_clicked(move |_| {
+                    if let Some(win) = weak.upgrade() {
+                        win.mark_user_layout_changed();
+                        win.schedule_layout_save();
+                    }
+                });
+            }
+        }
         inner.install_sidebar_resize_handlers();
         inner.install_width_probe(&resize_probe);
         inner.apply_sidebar_widths(DEFAULT_SIDEBAR_WIDTH, DEFAULT_SIDEBAR_WIDTH);
@@ -596,38 +581,6 @@ impl WindowInner {
         });
 
         let weak = Rc::downgrade(self);
-        self.bottom_toggle.connect_toggled(move |btn| {
-            let Some(win) = weak.upgrade() else { return };
-            let active = btn.is_active();
-            if win.state.borrow().bottom_revealed != active {
-                win.send_command(WindowCommand::ToggleBottomPanel(active));
-            }
-        });
-
-        let weak = Rc::downgrade(self);
-        self.center_paned.connect_position_notify(move |paned| {
-            let Some(win) = weak.upgrade() else { return };
-            let total_h = paned.height();
-            let changed = {
-                let mut st = win.state.borrow_mut();
-                if !st.bottom_revealed || st.suppressing_bottom_pos || total_h <= 200 {
-                    false
-                } else {
-                    let new_bh = f64::from(total_h - paned.position()).clamp(120.0, 520.0);
-                    if (new_bh - st.bottom_height).abs() >= 2.0 {
-                        st.bottom_height = new_bh;
-                        true
-                    } else {
-                        false
-                    }
-                }
-            };
-            if changed {
-                win.schedule_layout_save();
-            }
-        });
-
-        let weak = Rc::downgrade(self);
         self.window.connect_fullscreened_notify(move |win| {
             let Some(this) = weak.upgrade() else { return };
             let fs = win.is_fullscreen();
@@ -645,7 +598,46 @@ impl WindowInner {
                 .map(|win| win.handle_window_close())
                 .unwrap_or(glib::Propagation::Proceed)
         });
+
+        let esc_ctrl = gtk4::EventControllerKey::new();
+        let weak = Rc::downgrade(self);
+        esc_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            weak.upgrade()
+                .map(|win| win.handle_agent_escape_key(key, mods))
+                .unwrap_or(glib::Propagation::Proceed)
+        });
+        self.window.add_controller(esc_ctrl);
+
         self.bind_format_toolbar_focus_sync();
+    }
+
+    pub fn handle_agent_escape_key(
+        &self,
+        key: gdk::Key,
+        mods: gdk::ModifierType,
+    ) -> glib::Propagation {
+        if !crate::agent::panel::is_unmodified_escape(key, mods) {
+            return glib::Propagation::Proceed;
+        }
+        if self.is_standalone()
+            || self.focus.is_open()
+            || self.window.visible_dialog().is_some()
+            || !self.is_static_tool_visible(StaticToolKind::Agent)
+            || self.agent_panel.has_visible_popover()
+            || self.agent_panel.is_ime_preediting()
+            || !self.agent_panel.can_cancel_with_escape()
+        {
+            return glib::Propagation::Proceed;
+        }
+        let Some(focus_widget) = gtk4::prelude::GtkWindowExt::focus(&self.window) else {
+            return glib::Propagation::Proceed;
+        };
+        let agent_root: &gtk4::Widget = self.agent_panel.root().upcast_ref();
+        if focus_widget != *agent_root && !focus_widget.is_ancestor(agent_root) {
+            return glib::Propagation::Proceed;
+        }
+        self.agent_panel.stop_or_cancel();
+        glib::Propagation::Stop
     }
 
     pub fn teardown(&self) {
@@ -658,6 +650,7 @@ impl WindowInner {
             st.cancel_global_timers();
             st.outline_items.clear();
             st.active_outline_index = None;
+            let pending_alert = st.last_alert_dialog.upgrade();
             st.last_alert_dialog.set(None);
             st.tab_menu_target.set(None);
             self.commands.clear();
@@ -669,8 +662,8 @@ impl WindowInner {
                 st.vault_sub_id.take(),
                 std::mem::take(&mut st.tabs),
                 st.settings_dialog.take(),
-                st.custom_agent_dialog.take(),
                 st.standalone.take(),
+                pending_alert,
             )
         };
         let (
@@ -681,18 +674,18 @@ impl WindowInner {
             vault_sub_id,
             tabs,
             settings_dlg,
-            custom_dlg,
             standalone_ctx,
+            pending_alert,
         ) = taken;
+        if let Some(alert) = pending_alert {
+            alert.force_close();
+        }
         if let Some(mut ctx) = standalone_ctx
             && let Some(mut watch) = ctx.watch.take()
         {
             watch.close();
         }
         if let Some(dlg) = settings_dlg {
-            dlg.force_close();
-        }
-        if let Some(dlg) = custom_dlg {
             dlg.force_close();
         }
         if let (Some(ctx), Some(sub_id)) = (&vault_ctx, vault_sub_id) {

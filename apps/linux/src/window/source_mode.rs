@@ -6,7 +6,11 @@
 //! 及顶栏源码模式按钮与主菜单状态同步。
 
 use crate::window::commands::WindowCommand;
-use crate::window::mode_anchor::{capture_source_mode_anchor, launch_source_mode_anchor_sync};
+use crate::window::mode_anchor::{
+    ModeSwitchAnchor, capture_edit_anchor, capture_reading_anchor, capture_source_mode_anchor,
+    launch_edit_anchor_sync, launch_source_mode_anchor_sync, restore_reading_anchor_now_or_settle,
+};
+use crate::window::reading_layout::ReadingScrollTarget;
 use crate::window::shell::WindowInner;
 use gtk4::gdk;
 use gtk4::gio;
@@ -93,9 +97,9 @@ impl WindowInner {
         false
     }
 
-    /// 切换当前标签页的类 Typora 源码模式：
-    /// - `.mmd` 图表文件忽略；
-    /// - 阅读态按 `Ctrl+/` 直入编辑态并开启源码模式（零跳动保留阅读锚点）；
+    /// 切换当前标签页的类 Typora 源码模式（`editing` 与 `source_mode` 正交）：
+    /// - 非 Markdown 文件忽略；
+    /// - 阅读态渲染视图 ↔ 阅读态只读源码视图（保持 `editing == false`，禁用编辑与光标，不展示底部格式工具栏，保锚零跳动）；
     /// - 编辑态实时预览 → 源码模式：先原子提交并关闭活动代码/表格卡、精确交接光标/选区并归还焦点至 `edit_view`，
     ///   再清全缓冲折叠标签、卸载 overlay slot、作废旧块池并保锚；
     /// - 编辑态源码模式 → 实时预览：先记最新 revision 门槛，重新启用实时预览、恢复 FindBar 命中展开并触发新 revision 块刷新与保锚。
@@ -106,7 +110,7 @@ impl WindowInner {
         let Some(path) = self.active_tab_path() else {
             return;
         };
-        let is_editing = {
+        let (is_editing, was_source_mode) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(&path) else {
                 return;
@@ -114,27 +118,147 @@ impl WindowInner {
             if !tab.is_markdown() {
                 return;
             }
-            tab.editing
+            (tab.editing, tab.source_mode)
         };
 
         if !is_editing {
-            let lp = {
-                let mut st = self.state.borrow_mut();
-                let Some(tab) = st.tabs.get_mut(&path) else {
-                    return;
+            if !was_source_mode {
+                let (
+                    anchor,
+                    scroll_gen,
+                    live_preview,
+                    edit_view,
+                    edit_buffer,
+                    content_stack,
+                    edit_host,
+                    vp_w,
+                    find,
+                ) = {
+                    let mut st = self.state.borrow_mut();
+                    let Some(tab) = st.tabs.get_mut(&path) else {
+                        return;
+                    };
+                    let anchor = tab
+                        .reading
+                        .as_ref()
+                        .map(capture_reading_anchor)
+                        .unwrap_or(ModeSwitchAnchor::TOP);
+                    tab.source_mode = true;
+                    tab.mode_anchor.cancel();
+                    tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
+                    let mut edit = tab.edit_state.borrow_mut();
+                    if let Some(src) = edit.blocks_refresh_source.take() {
+                        src.remove();
+                    }
+                    edit.blocks_refresh_gen = edit.blocks_refresh_gen.wrapping_add(1);
+                    drop(edit);
+                    (
+                        anchor,
+                        tab.edit_scroll_gen,
+                        tab.live_preview.clone(),
+                        tab.edit_view.clone(),
+                        tab.edit_buffer.clone(),
+                        tab.content_stack.clone(),
+                        tab.edit_host.clone(),
+                        tab.reading_viewport.width(),
+                        tab.find.clone(),
+                    )
                 };
-                tab.source_mode = true;
-                let mut edit = tab.edit_state.borrow_mut();
-                if let Some(src) = edit.blocks_refresh_source.take() {
-                    src.remove();
+                live_preview.reset_preedit();
+                live_preview.set_enabled(false);
+                edit_view.set_editable(false);
+                edit_view.set_cursor_visible(false);
+                let sync_w = if edit_host.width() > 0 {
+                    edit_host.width()
+                } else if vp_w > 0 {
+                    vp_w
+                } else {
+                    self.reading_viewport_width_hint()
+                };
+                edit_host.sync_margins_for_width(sync_w);
+                content_stack.set_visible_child_name("edit");
+                if find.is_open() || find.has_targets() {
+                    find.bind(&edit_view, &edit_buffer, false);
+                    find.recompute_if_open();
                 }
-                edit.blocks_refresh_gen = edit.blocks_refresh_gen.wrapping_add(1);
-                drop(edit);
-                tab.live_preview.clone()
-            };
-            lp.reset_preedit();
-            lp.set_enabled(false);
-            self.switch_edit_mode();
+                self.sync_source_mode_ui();
+                self.sync_format_toolbar_for_tab(&path, true);
+                launch_edit_anchor_sync(self, &path, anchor, scroll_gen, true, 14);
+                self.sync_active_outline_highlight();
+            } else {
+                let (
+                    anchor,
+                    needs_reading_refresh,
+                    edit_rev,
+                    locked,
+                    live_preview,
+                    blocks_ctrl,
+                    edit_view,
+                    content_stack,
+                    find,
+                    reading,
+                ) = {
+                    let mut st = self.state.borrow_mut();
+                    let Some(tab) = st.tabs.get_mut(&path) else {
+                        return;
+                    };
+                    tab.mode_anchor.cancel();
+                    let edit = tab.edit_state.borrow();
+                    let anchor = capture_edit_anchor(
+                        &tab.edit_view,
+                        &tab.edit_buffer,
+                        &tab.edit_scrolled,
+                        &tab.live_preview_blocks,
+                        &edit.text,
+                    );
+                    let edit_text = edit.text.clone();
+                    let edit_rev = edit.revision;
+                    let locked = edit.is_edit_locked();
+                    drop(edit);
+                    tab.text = edit_text;
+                    tab.source_mode = false;
+                    tab.edit_scroll_gen = tab.edit_scroll_gen.wrapping_add(1);
+                    let needs_refresh = edit_rev != tab.reading_revision || !tab.reading_loaded;
+                    (
+                        anchor,
+                        needs_refresh,
+                        edit_rev,
+                        locked,
+                        tab.live_preview.clone(),
+                        tab.live_preview_blocks.clone(),
+                        tab.edit_view.clone(),
+                        tab.content_stack.clone(),
+                        tab.find.clone(),
+                        tab.reading.clone(),
+                    )
+                };
+                blocks_ctrl.require_revision_at_least(edit_rev);
+                live_preview.set_enabled(true);
+                edit_view.set_editable(!locked);
+                edit_view.set_cursor_visible(true);
+                crate::editor::live_preview_blocks_sync::refresh_edit_blocks_now(self, &path);
+                content_stack.set_visible_child_name("reading");
+                if find.is_open() || find.has_targets() {
+                    if !needs_reading_refresh && let Some(ref surface) = reading {
+                        find.bind_reading(surface);
+                        find.recompute_if_open();
+                    } else {
+                        find.unbind_and_clear();
+                    }
+                }
+                self.sync_source_mode_ui();
+                self.sync_format_toolbar_for_tab(&path, true);
+                if needs_reading_refresh {
+                    self.refresh_reading_tab(&path, Some(ReadingScrollTarget::Anchor(anchor)));
+                } else {
+                    self.check_active_tab_width_alignment();
+                    if let Some(surface) = reading {
+                        surface.content_box.queue_resize();
+                        restore_reading_anchor_now_or_settle(self, &path, &surface, anchor);
+                    }
+                }
+                self.sync_active_outline_highlight();
+            }
             return;
         }
 
@@ -247,9 +371,10 @@ impl WindowInner {
 
         self.sync_source_mode_ui();
         self.sync_format_toolbar_for_tab(&path, true);
+        self.sync_active_outline_highlight();
     }
 
-    /// 同步顶栏源码模式开关按钮与主菜单 `win.toggle-source-mode` 勾选/可用态。
+    /// 同步顶栏源码模式开关按钮、编辑/阅读按钮动态提示与主菜单 `win.toggle-source-mode` 勾选/可用态。
     pub fn sync_source_mode_ui(&self) {
         let active_info = self.active_tab_path().and_then(|path| {
             let st = self.state.borrow();
@@ -258,14 +383,18 @@ impl WindowInner {
                 .map(|tab| (tab.editing, tab.source_mode, tab.is_markdown()))
         });
 
-        let (toggle_visible, action_enabled, action_checked) = match active_info {
-            None => (false, false, false),
-            Some((editing, source_mode, is_md)) => {
-                (editing && is_md, is_md, editing && source_mode && is_md)
-            }
+        let (toggle_visible, action_enabled, action_checked, is_editing) = match active_info {
+            None => (false, false, false, false),
+            Some((editing, source_mode, is_md)) => (is_md, is_md, source_mode && is_md, editing),
         };
 
         self.source_mode_toggle.set_visible(toggle_visible);
+        self.mode_toggle_btn
+            .set_tooltip_text(Some(crate::i18n::tr(if is_editing {
+                crate::i18n::Key::TooltipSwitchToReading
+            } else {
+                crate::i18n::Key::TooltipSwitchToEditing
+            })));
         if let Some(action) = self
             .window
             .lookup_action("toggle-source-mode")

@@ -34,7 +34,7 @@ pub fn active_heading_index(headings: &[HeadingItem], current_utf16: u64) -> Opt
 }
 
 fn tab_current_utf16(tab: &crate::window::state::OpenNoteTab) -> u64 {
-    if !tab.editing {
+    if !tab.editing && !tab.source_mode {
         tab.reading
             .as_ref()
             .map(crate::reading::ReadingSurfaceHandle::current_source_utf16)
@@ -217,19 +217,20 @@ impl WindowInner {
     }
 
     pub fn scroll_to_utf16_offset(&self, note_path: &str, start_utf16: u64) {
-        let (editing, edit_scrolled, edit_view, edit_buffer, reading, char_off) = {
+        let (using_edit_surface, edit_scrolled, edit_view, edit_buffer, reading, char_off) = {
             let st = self.state.borrow();
             let Some(tab) = st.tabs.get(note_path) else {
                 return;
             };
-            let char_off = if tab.editing {
+            let using_edit_surface = tab.editing || tab.source_mode;
+            let char_off = if using_edit_surface {
                 let edit = tab.edit_state.borrow();
                 utf16_offset_to_char_offset(&edit.text, start_utf16 as usize)
             } else {
                 utf16_offset_to_char_offset(&tab.text, start_utf16 as usize)
             };
             (
-                tab.editing,
+                using_edit_surface,
                 tab.edit_scrolled.clone(),
                 tab.edit_view.clone(),
                 tab.edit_buffer.clone(),
@@ -237,7 +238,7 @@ impl WindowInner {
                 char_off,
             )
         };
-        if !editing && let Some(reading) = reading {
+        if !using_edit_surface && let Some(reading) = reading {
             reading.scroll_to_source_utf16(start_utf16);
             return;
         }
@@ -416,7 +417,7 @@ pub(crate) fn schedule_reading_scroll_restore(
         let reading = {
             let st = win.state.borrow();
             st.tab_by_identity(tab_id, vault_open_gen, None)
-                .filter(|tab| !tab.editing)
+                .filter(|tab| !tab.editing && !tab.source_mode)
                 .and_then(|tab| tab.reading.clone())
         };
         let Some(reading) = reading else {

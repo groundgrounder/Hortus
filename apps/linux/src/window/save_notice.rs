@@ -534,11 +534,17 @@ impl WindowInner {
                 Err(reason) => session.failed_save(reason),
             };
             let Some(win) = weak.upgrade() else { return };
-            let Some((path_now, view_now)) = win
+            let Some((path_now, view_now, readonly_source)) = win
                 .state
                 .borrow()
                 .tab_by_identity(tab_id, vault_open_gen, Some(&session_id))
-                .map(|tab| (tab.path.clone(), tab.edit_view.clone()))
+                .map(|tab| {
+                    (
+                        tab.path.clone(),
+                        tab.edit_view.clone(),
+                        tab.is_readonly_source(),
+                    )
+                })
             else {
                 return;
             };
@@ -552,7 +558,7 @@ impl WindowInner {
                     edit.close_inflight = false;
                     edit.is_edit_locked()
                 };
-                view_now.set_editable(!locked);
+                view_now.set_editable(!locked && !readonly_source);
                 if allow_retry {
                     win.request_close_tab_inner(page_bg, false);
                 } else {

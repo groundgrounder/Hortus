@@ -35,7 +35,7 @@ const SUPPORTED_FILE_SUFFIXES: [&str; 10] = [
     "md", "markdown", "mmd", "txt", "yaml", "yml", "toml", "json", "csv", "tsv",
 ];
 
-const STANDALONE_DISABLED_ACTIONS: [&str; 26] = [
+const STANDALONE_DISABLED_ACTIONS: [&str; 25] = [
     "open-vault",
     "new-window",
     "quick-open",
@@ -44,7 +44,6 @@ const STANDALONE_DISABLED_ACTIONS: [&str; 26] = [
     "new-folder",
     "rename-active",
     "toggle-left-sidebar",
-    "toggle-bottom-panel",
     "toggle-tab-overview",
     "close-tab-overview",
     "close-all-tabs",

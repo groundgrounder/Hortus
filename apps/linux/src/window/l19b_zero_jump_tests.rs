@@ -452,7 +452,7 @@ fn l19b_a3_long_doc_zero_jump_links_source_mode_and_stale_guards_xtest() {
                     switch_back_to_reading(h, "long.md");
                 }
 
-                // 4. 源码模式兼容：tab.source_mode == true 时阅读态双击代码块/表格/正文均走源码精准定位且零跳动
+                // 4. 阅读态只读源码模式双击原位切编辑：保持 source_mode == true，精准落位光标且零跳动
                 h.win.inner.toggle_source_mode();
                 assert!(pump_until(2500, || {
                     h.win
@@ -461,153 +461,89 @@ fn l19b_a3_long_doc_zero_jump_links_source_mode_and_stale_guards_xtest() {
                         .borrow()
                         .tabs
                         .get("long.md")
-                        .is_some_and(|t| t.editing && t.source_mode)
+                        .is_some_and(|t| !t.editing && t.source_mode && !t.edit_view.is_editable())
                 }));
-                switch_back_to_reading(h, "long.md");
-                assert!(
-                    h.win
-                        .inner
-                        .state
-                        .borrow()
-                        .tabs
-                        .get("long.md")
-                        .unwrap()
-                        .source_mode
-                );
+                pump_ms(120);
 
-                // 4a. 源码模式双击代码块
-                {
-                    let (card, scrolled) = {
+                for needle in ["mid_code_target", "第一行"] {
+                    let (edit_view, edit_buf, edit_scrolled) = {
                         let st = h.win.inner.state.borrow();
                         let tab = st.tabs.get("long.md").unwrap();
-                        let c = tab
-                            .reading
-                            .as_ref()
-                            .unwrap()
-                            .segments
-                            .iter()
-                            .find_map(|s| match s {
-                                ReadingSegment::CodeBlock { card, .. } => Some(card.clone()),
-                                _ => None,
-                            })
-                            .unwrap();
-                        (c, tab.reading_scrolled.clone())
+                        (
+                            tab.edit_view.clone(),
+                            tab.edit_buffer.clone(),
+                            tab.edit_scrolled.clone(),
+                        )
                     };
-                    let tv = card.text_view().clone();
-                    let buf = card.buffer().clone();
-                    let (lx, ly) =
-                        find_text_point_for_substring(&tv, &buf, "mid_code_target").unwrap();
-                    scroll_reading_widget_into_middle(&scrolled, tv.upcast_ref(), ly);
-                    pump_ms(80);
-                    let text_s = buf
-                        .text(&buf.start_iter(), &buf.end_iter(), false)
+                    let full = edit_buf
+                        .text(&edit_buf.start_iter(), &edit_buf.end_iter(), false)
                         .to_string();
-                    let ch = text_s[..text_s.find("mid_code_target").unwrap()]
-                        .chars()
-                        .count() as i32;
-                    let rect = tv.iter_location(&buf.iter_at_offset(ch));
-                    let (_, wy) = tv.buffer_to_window_coords(
-                        gtk4::TextWindowType::Widget,
-                        rect.x(),
-                        rect.y(),
-                    );
-                    let before_vp_y = f64::from(
-                        tv.compute_point(&scrolled, &graphene::Point::new(0.0, wy as f32))
-                            .unwrap()
-                            .y(),
-                    );
-                    let (rx, ry) = xtest.widget_point_to_root(&tv, lx, ly);
+                    let ch = full[..full.find(needle).unwrap()].chars().count() as i32;
+                    let target_it = edit_buf.iter_at_offset(ch);
+                    let target_loc = edit_view.iter_location(&target_it);
+                    let target_doc_y =
+                        f64::from(edit_view.top_margin()) + f64::from(target_loc.y());
+                    let adj = edit_scrolled.vadjustment();
+                    let max_y = (adj.upper() - adj.page_size()).max(0.0);
+                    adj.set_value((target_doc_y - adj.page_size() * 0.45).clamp(0.0, max_y));
+                    pump_ms(80);
+
+                    let before_vp_y = target_doc_y - adj.value();
+                    let (lx, ly) =
+                        find_text_point_for_substring(&edit_view, &edit_buf, needle).unwrap();
+                    let (rx, ry) = xtest.widget_point_to_root(&edit_view, lx, ly);
                     xtest.double_click_at(rx, ry, pump_ms);
-                    let ok = pump_until(3000, || {
+                    assert!(
+                        pump_until(3000, || {
+                            h.win
+                                .inner
+                                .state
+                                .borrow()
+                                .tabs
+                                .get("long.md")
+                                .is_some_and(|t| {
+                                    t.editing && t.source_mode && t.edit_view.is_editable()
+                                })
+                        }),
+                        "double-click on {needle} in read-only source must switch to editing in place"
+                    );
+                    pump_ms(160);
+                    let (src_mode, inline_active) = {
+                        let st = h.win.inner.state.borrow();
+                        let tab = st.tabs.get("long.md").unwrap();
+                        (
+                            tab.source_mode,
+                            tab.live_preview_blocks.is_code_editing()
+                                || tab.live_preview_blocks.is_table_editing(),
+                        )
+                    };
+                    assert!(src_mode && !inline_active);
+                    assert!(
+                        current_edit_cursor_line_text(h, "long.md")
+                            .2
+                            .contains(needle)
+                    );
+                    let after_vp_y = edit_cursor_viewport_y(h, "long.md");
+                    assert!(
+                        (after_vp_y - before_vp_y).abs() <= 2.0,
+                        "readonly source dblclick ({needle}) drift={:.2} (before={before_vp_y:.2}, after={after_vp_y:.2})",
+                        (after_vp_y - before_vp_y).abs()
+                    );
+
+                    // Ctrl+E 原位切回阅读态只读源码模式
+                    h.win.inner.switch_edit_mode();
+                    assert!(pump_until(2000, || {
                         h.win
                             .inner
                             .state
                             .borrow()
                             .tabs
                             .get("long.md")
-                            .is_some_and(|t| t.editing)
-                    });
-                    assert!(
-                        ok,
-                        "long.md mid prose dblclick did not enter edit: lx={lx}, ly={ly}, rx={rx}, ry={ry}, before_vp_y={before_vp_y}, scroll={}",
-                        scrolled.vadjustment().value()
-                    );
-                    pump_ms(300);
-                    let (src_mode, inline_code) = {
-                        let st = h.win.inner.state.borrow();
-                        let tab = st.tabs.get("long.md").unwrap();
-                        (tab.source_mode, tab.live_preview_blocks.is_code_editing())
-                    };
-                    assert!(src_mode && !inline_code);
-                    assert!(
-                        current_edit_cursor_line_text(h, "long.md")
-                            .2
-                            .contains("mid_code_target")
-                    );
-                    let after_vp_y = edit_cursor_viewport_y(h, "long.md");
-                    assert!(
-                        (after_vp_y - before_vp_y).abs() <= 2.0,
-                        "source_mode code drift={:.2}",
-                        (after_vp_y - before_vp_y).abs()
-                    );
-                }
-                switch_back_to_reading(h, "long.md");
-
-                // 4b. 源码模式双击表格单元格 `(1, 1)`
-                {
-                    let (frame, scrolled) = {
-                        let st = h.win.inner.state.borrow();
-                        let tab = st.tabs.get("long.md").unwrap();
-                        let f = tab
-                            .reading
-                            .as_ref()
-                            .unwrap()
-                            .segments
-                            .iter()
-                            .find_map(|s| match s {
-                                ReadingSegment::Table { table, .. } => table
-                                    .cells()
-                                    .iter()
-                                    .find(|c| c.row == 1 && c.col == 1)
-                                    .map(|c| c.frame.clone()),
-                                _ => None,
+                            .is_some_and(|t| {
+                                !t.editing && t.source_mode && !t.edit_view.is_editable()
                             })
-                            .unwrap();
-                        (f, tab.reading_scrolled.clone())
-                    };
-                    scroll_reading_widget_into_middle(&scrolled, frame.upcast_ref(), 10.0);
+                    }));
                     pump_ms(80);
-                    let before_vp_y = f64::from(
-                        frame
-                            .compute_point(&scrolled, &graphene::Point::new(0.0, 0.0))
-                            .unwrap()
-                            .y(),
-                    );
-                    let (rx, ry) = xtest.widget_point_to_root(
-                        &frame,
-                        (frame.width() as f32 * 0.5).max(8.0),
-                        (frame.height() as f32 * 0.5).max(8.0),
-                    );
-                    xtest.double_click_at(rx, ry, pump_ms);
-                    wait_tab_editing(h, "long.md");
-                    pump_ms(300);
-                    let (src_mode, inline_tbl) = {
-                        let st = h.win.inner.state.borrow();
-                        let tab = st.tabs.get("long.md").unwrap();
-                        (tab.source_mode, tab.live_preview_blocks.is_table_editing())
-                    };
-                    assert!(src_mode && !inline_tbl);
-                    assert!(
-                        current_edit_cursor_line_text(h, "long.md")
-                            .2
-                            .contains("第一行")
-                    );
-                    let after_vp_y = edit_cursor_viewport_y(h, "long.md");
-                    assert!(
-                        (after_vp_y - before_vp_y).abs() <= 2.0,
-                        "source_mode table drift={:.2}",
-                        (after_vp_y - before_vp_y).abs()
-                    );
                 }
             });
             log_guard.assert_zero_warnings(

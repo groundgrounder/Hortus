@@ -2,15 +2,14 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! 统一单层工具标签容器：左/右/底三区共用一套原生 GTK4 动态宽度标签条（`ToolTabStrip`）
-//! 与底层 `adw::TabView` 内容宿主；静态工具与终端/Agent 实例平级同层、支持 `+` 添加、
-//! 右键菜单 / 中键关闭、独立 PopoverMenu 右键迁移以及三区无损迁移（`transfer_page`）。
+//! 统一单层工具标签容器：左右侧栏共用一套原生 GTK4 纯单图标工具条（内联末尾 `+`）
+//! 与底层 `adw::TabView` 内容宿主；静态工具与终端实例平级同层、支持 `+` 添加、
+//! 同侧多终端轻序号角标、右键菜单 / 中键关闭以及左右双栏无损迁移（`transfer_page`）。
 
 use crate::core::{PanelRegion, StaticToolKind};
 use crate::i18n::{Key, fmt1, tr};
 use gtk4::gio;
 use gtk4::glib;
-use gtk4::pango;
 use gtk4::prelude::*;
 use hortus_config::{LayoutState, PanelGroup, RegionLayout};
 use libadwaita as adw;
@@ -47,18 +46,16 @@ impl DockTabId {
 pub struct AppliedLayoutState {
     pub left_size: f64,
     pub right_size: f64,
-    pub bottom_size: f64,
     pub left_visible: Option<bool>,
     pub right_visible: Option<bool>,
-    pub bottom_visible: Option<bool>,
 }
 
 #[derive(Clone)]
 pub struct DockCallbacks {
-    pub on_request_close_terminal: Rc<dyn Fn(u64)>,
+    /// 返回 `true` 立即关闭该终端标签页；返回 `false` 保持标签页与子进程打开（由调用方弹确认后再调用 `force_close_terminal_tab`）。
+    pub on_request_close_terminal: Rc<dyn Fn(u64) -> bool>,
     pub on_region_emptied: Rc<dyn Fn(PanelRegion)>,
     pub on_region_reveal: Rc<dyn Fn(PanelRegion)>,
-    pub on_region_collapse: Rc<dyn Fn(PanelRegion)>,
     pub on_terminal_selected: Rc<dyn Fn(u64)>,
     pub on_terminal_moved: Rc<dyn Fn(u64, PanelRegion)>,
     pub on_static_tool_shown: Rc<dyn Fn(StaticToolKind)>,
@@ -68,9 +65,7 @@ pub struct DockCallbacks {
 struct TabStripChipInner {
     region: Cell<PanelRegion>,
     root: gtk4::Box,
-    center_box: gtk4::Box,
-    icon: gtk4::Image,
-    label: gtk4::Label,
+    term_badge: Option<gtk4::Label>,
     selected: Cell<bool>,
 }
 
@@ -94,38 +89,30 @@ impl TabStripChip {
         self.sync_visual();
     }
 
-    fn configure_for_region(&self, region: PanelRegion) {
+    fn set_region(&self, region: PanelRegion) {
         self.inner.region.set(region);
-        let is_bottom = region == PanelRegion::Bottom;
-        self.inner.label.set_ellipsize(pango::EllipsizeMode::None);
-        self.inner.label.set_max_width_chars(-1);
-        if is_bottom {
-            self.inner.root.remove_css_class("hortus-tool-tab-sidebar");
-            self.inner.root.add_css_class("hortus-tool-tab-bottom");
-            self.inner.root.set_hexpand(false);
-            self.inner.center_box.set_hexpand(false);
-            self.inner.label.set_visible(true);
-        } else {
-            self.inner.root.remove_css_class("hortus-tool-tab-bottom");
-            self.inner.root.add_css_class("hortus-tool-tab-sidebar");
-            self.inner.root.set_hexpand(true);
-            self.inner.center_box.set_hexpand(true);
-        }
     }
 
-    fn apply_sidebar_fit(&self, label_visible: bool, root_hexpand: bool) {
-        if self.inner.label.is_visible() != label_visible {
-            self.inner.label.set_visible(label_visible);
-        }
-        if self.inner.root.hexpands() != root_hexpand {
-            self.inner.root.set_hexpand(root_hexpand);
-        }
-    }
-
-    fn update(&self, title: &str, icon_name: &str) {
-        self.inner.icon.set_icon_name(Some(icon_name));
-        self.inner.label.set_text(title);
+    fn set_tooltip_and_a11y(&self, title: &str) {
         self.inner.root.set_tooltip_text(Some(title));
+        self.inner
+            .root
+            .update_property(&[gtk4::accessible::Property::Label(title)]);
+    }
+
+    fn set_terminal_badge(&self, ordinal: Option<usize>) {
+        if let Some(ref badge) = self.inner.term_badge {
+            match ordinal {
+                Some(n) => {
+                    badge.set_text(&n.to_string());
+                    badge.set_visible(true);
+                }
+                None => {
+                    badge.set_text("");
+                    badge.set_visible(false);
+                }
+            }
+        }
     }
 
     fn widget(&self) -> &gtk4::Box {
@@ -150,9 +137,6 @@ struct RegionWidgets {
     content_stack: gtk4::Stack,
     add_btn: gtk4::MenuButton,
     add_menu: gio::Menu,
-    collapse_btn: Option<gtk4::Button>,
-    last_strip_width: Cell<i32>,
-    relayout_scheduled: Cell<bool>,
 }
 
 struct ActiveContextMenu {
@@ -165,8 +149,8 @@ struct ActiveContextMenu {
 struct ToolDockState {
     static_widgets: HashMap<StaticToolKind, gtk4::Widget>,
     entries: HashMap<DockTabId, DockTabEntry>,
+    force_close_terminals: std::collections::HashSet<u64>,
     preferred_terminal_region: PanelRegion,
-    agent_profiles: Vec<(String, String)>,
     callbacks: Option<DockCallbacks>,
     suppress_callbacks: bool,
     disposing: bool,
@@ -220,8 +204,8 @@ impl ToolDock {
             state: RefCell::new(ToolDockState {
                 static_widgets,
                 entries: HashMap::new(),
-                preferred_terminal_region: PanelRegion::Bottom,
-                agent_profiles: Vec::new(),
+                force_close_terminals: std::collections::HashSet::new(),
+                preferred_terminal_region: PanelRegion::Right,
                 callbacks: None,
                 suppress_callbacks: false,
                 disposing: false,
@@ -239,27 +223,24 @@ impl ToolDock {
         root.set_vexpand(true);
         root.set_hexpand(true);
         root.add_css_class("hortus-tool-region");
-        if region == PanelRegion::Bottom {
-            root.add_css_class("hortus-bottom-panel");
-        } else {
-            root.add_css_class("hortus-sidebar-region");
-        }
+        root.add_css_class("hortus-sidebar-region");
 
         let tab_view = adw::TabView::new();
         tab_view.set_vexpand(true);
         tab_view.set_hexpand(true);
         tab_view.remove_shortcuts(adw::TabViewShortcuts::ALL_SHORTCUTS);
 
-        // 原生 GTK4 动态宽度单层工具标签条：左右侧栏仅放标签芯片（+ 挂载至主窗口顶栏），底栏保留 [ tabs_host | + | v ]
-        let strip_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        // 纯单图标侧栏工具条 + 固定于末尾的内联 `+` 按钮（图标溢出滚动时 `+` 始终固定可见）
+        let strip_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         strip_bar.add_css_class("hortus-tool-strip");
         strip_bar.set_widget_name(&format!("hortus-tool-strip-{}", region.id()));
         strip_bar.set_hexpand(true);
 
         let tabs_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         tabs_box.add_css_class("hortus-tool-tabs-box");
-        tabs_box.set_hexpand(true);
-        tabs_box.set_valign(gtk4::Align::Fill);
+        tabs_box.set_hexpand(false);
+        tabs_box.set_halign(gtk4::Align::Start);
+        tabs_box.set_valign(gtk4::Align::Center);
 
         let strip_scroll = gtk4::ScrolledWindow::new();
         strip_scroll.set_hexpand(true);
@@ -274,39 +255,20 @@ impl ToolDock {
         let add_tooltip = match region {
             PanelRegion::Left => tr(Key::DockAddLeftTooltip),
             PanelRegion::Right => tr(Key::DockAddRightTooltip),
-            PanelRegion::Bottom => tr(Key::DockAddTooltip),
         };
         let add_btn = gtk4::MenuButton::builder()
             .icon_name("list-add-symbolic")
             .tooltip_text(add_tooltip)
             .menu_model(&add_menu)
+            .valign(gtk4::Align::Center)
+            .hexpand(false)
             .build();
         add_btn.add_css_class("flat");
+        add_btn.add_css_class("hortus-tool-action-btn");
+        add_btn.set_widget_name(&format!("hortus-tool-add-{}", region.id()));
 
         strip_bar.append(&strip_scroll);
-
-        let collapse_btn = if region == PanelRegion::Bottom {
-            add_btn.set_valign(gtk4::Align::Center);
-            add_btn.add_css_class("hortus-tool-action-btn");
-
-            let end_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
-            end_actions.set_valign(gtk4::Align::Center);
-            end_actions.append(&add_btn);
-
-            let btn = gtk4::Button::builder()
-                .icon_name("pan-down-symbolic")
-                .tooltip_text(tr(Key::DockCollapseBottomTooltip))
-                .valign(gtk4::Align::Center)
-                .build();
-            btn.add_css_class("flat");
-            btn.add_css_class("hortus-tool-action-btn");
-            btn.set_widget_name("hortus-bottom-collapse");
-            end_actions.append(&btn);
-            strip_bar.append(&end_actions);
-            Some(btn)
-        } else {
-            None
-        };
+        strip_bar.append(&add_btn);
 
         let empty_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         empty_box.set_valign(gtk4::Align::Center);
@@ -360,9 +322,6 @@ impl ToolDock {
             content_stack,
             add_btn,
             add_menu,
-            collapse_btn,
-            last_strip_width: Cell::new(-1),
-            relayout_scheduled: Cell::new(false),
         }
     }
 
@@ -375,41 +334,49 @@ impl ToolDock {
     ) -> TabStripChip {
         let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         root.add_css_class("hortus-tool-tab");
+        root.set_hexpand(false);
         root.set_overflow(gtk4::Overflow::Hidden);
         root.set_valign(gtk4::Align::Center);
         root.set_tooltip_text(Some(title));
-
-        let center_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-        center_box.set_halign(gtk4::Align::Center);
-        center_box.set_valign(gtk4::Align::Center);
+        root.update_property(&[gtk4::accessible::Property::Label(title)]);
 
         let icon = gtk4::Image::from_icon_name(icon_name);
-        icon.set_pixel_size(14);
+        icon.set_pixel_size(16);
+        icon.set_halign(gtk4::Align::Center);
         icon.set_valign(gtk4::Align::Center);
+        icon.set_hexpand(true);
+        icon.set_vexpand(true);
 
-        let label = gtk4::Label::new(Some(title));
-        label.set_single_line_mode(true);
-        label.set_ellipsize(pango::EllipsizeMode::None);
-        label.set_xalign(0.5);
-        label.set_valign(gtk4::Align::Center);
-        label.add_css_class("caption");
+        let term_badge = if matches!(tab_id, DockTabId::Terminal(_)) {
+            let overlay = gtk4::Overlay::new();
+            overlay.set_hexpand(true);
+            overlay.set_vexpand(true);
+            overlay.set_child(Some(&icon));
 
-        center_box.append(&icon);
-        center_box.append(&label);
+            let badge = gtk4::Label::new(None);
+            badge.add_css_class("hortus-term-idx-badge");
+            badge.set_halign(gtk4::Align::End);
+            badge.set_valign(gtk4::Align::End);
+            badge.set_can_target(false);
+            badge.set_visible(false);
+            overlay.add_overlay(&badge);
+            overlay.set_measure_overlay(&badge, false);
 
-        root.append(&center_box);
+            root.append(&overlay);
+            Some(badge)
+        } else {
+            root.append(&icon);
+            None
+        };
 
         let chip = TabStripChip {
             inner: Rc::new(TabStripChipInner {
                 region: Cell::new(region),
                 root: root.clone(),
-                center_box,
-                icon,
-                label,
+                term_badge,
                 selected: Cell::new(false),
             }),
         };
-        chip.configure_for_region(region);
 
         // 左键点击切换标签页（不注册悬停布局控制器，确保鼠标滑过标签栏纹丝不动）
         let left_click = gtk4::GestureClick::new();
@@ -508,17 +475,6 @@ impl ToolDock {
                     }
                 });
             }
-            if let Some(ref collapse_btn) = rw.collapse_btn {
-                let weak = Rc::downgrade(inner);
-                collapse_btn.connect_clicked(move |_| {
-                    let cbs = weak
-                        .upgrade()
-                        .and_then(|this| this.state.borrow().callbacks.clone());
-                    if let Some(ref cbs) = cbs {
-                        (cbs.on_region_collapse)(PanelRegion::Bottom);
-                    }
-                });
-            }
             if let Some(popover) = rw.add_btn.popover() {
                 let weak = Rc::downgrade(inner);
                 popover.connect_show(move |_| {
@@ -527,146 +483,53 @@ impl ToolDock {
                     }
                 });
             }
-            if region != PanelRegion::Bottom {
-                let weak = Rc::downgrade(inner);
-                rw.strip_scroll
-                    .hadjustment()
-                    .connect_page_size_notify(move |adj| {
-                        let Some(this) = weak.upgrade() else { return };
-                        if this.state.borrow().disposing {
-                            return;
-                        }
-                        let w = adj.page_size().round() as i32;
-                        if let Some(rw_cur) = this.regions.get(&region)
-                            && (w - rw_cur.last_strip_width.get()).abs() >= 1
-                        {
-                            rw_cur.last_strip_width.set(w);
-                            Self::schedule_strip_reconcile(&this, region);
-                        }
-                    });
-            }
         }
     }
 
-    fn schedule_strip_reconcile(inner: &Rc<ToolDockInner>, region: PanelRegion) {
-        if region == PanelRegion::Bottom {
-            return;
-        }
+    /// 刷新指定侧栏内全部终端标签的轻序号角标与 tooltip：
+    /// - 仅有 1 个终端时隐藏角标，tooltip 显示「终端」/「Terminal」；
+    /// - 存在 >= 2 个终端时按当前侧栏顺序显示 `1`, `2`, … 角标，tooltip 显示「终端 1」/「Terminal 1」等。
+    fn sync_terminal_badges(inner: &Rc<ToolDockInner>, region: PanelRegion) {
         let Some(rw) = inner.regions.get(&region) else {
             return;
         };
-        if rw.relayout_scheduled.replace(true) {
-            return;
-        }
-        let weak = Rc::downgrade(inner);
-        glib::idle_add_local_once(move || {
-            let Some(this) = weak.upgrade() else { return };
-            if let Some(rw) = this.regions.get(&region) {
-                rw.relayout_scheduled.set(false);
-            }
-            if !this.state.borrow().disposing {
-                Self::reconcile_strip_labels(&this, region, None);
-            }
-        });
-    }
-
-    fn reconcile_strip_labels(
-        inner: &Rc<ToolDockInner>,
-        region: PanelRegion,
-        width_override: Option<i32>,
-    ) {
-        let Some(rw) = inner.regions.get(&region) else {
-            return;
-        };
-        if region == PanelRegion::Bottom {
+        let n_pages = rw.tab_view.n_pages();
+        let mut ordered_terms: Vec<(DockTabId, adw::TabPage, TabStripChip)> = Vec::new();
+        {
             let st = inner.state.borrow();
-            for entry in st.entries.values() {
-                if entry.region == region {
-                    entry.chip.apply_sidebar_fit(true, false);
+            for idx in 0..n_pages {
+                let page = rw.tab_view.nth_page(idx);
+                if let Some((&tab_id, entry)) = st
+                    .entries
+                    .iter()
+                    .find(|(id, e)| matches!(id, DockTabId::Terminal(_)) && e.page == page)
+                {
+                    ordered_terms.push((tab_id, entry.page.clone(), entry.chip.clone()));
                 }
             }
-            return;
         }
-        let avail = width_override.unwrap_or_else(|| {
-            let sw = rw.strip_scroll.width();
-            if sw > 0 {
-                sw
+        let multi = ordered_terms.len() >= 2;
+        let mut updates: Vec<(DockTabId, String)> = Vec::with_capacity(ordered_terms.len());
+        for (idx, (tab_id, page, chip)) in ordered_terms.into_iter().enumerate() {
+            let (badge_ord, title) = if multi {
+                let ord = idx + 1;
+                (Some(ord), fmt1(Key::TermTabShellTitle, ord))
             } else {
-                rw.strip_scroll.hadjustment().page_size().round() as i32
-            }
-        });
-        if avail <= 0 {
-            return;
-        }
-
-        let n_pages = rw.tab_view.n_pages();
-        if n_pages == 0 {
-            return;
-        }
-        let selected_page = rw.tab_view.selected_page();
-
-        let st = inner.state.borrow();
-        struct ChipMeasure {
-            chip: TabStripChip,
-            selected: bool,
-            full_w: i32,
-            icon_w: i32,
-        }
-        let mut items = Vec::with_capacity(n_pages as usize);
-        for idx in 0..n_pages {
-            let page = rw.tab_view.nth_page(idx);
-            let Some(entry) = st.entries.values().find(|e| e.page == page) else {
-                continue;
+                (None, tr(Key::TermTabSingleTitle).to_string())
             };
-            let is_sel = selected_page.as_ref() == Some(&entry.page);
-            let layout = entry
-                .chip
-                .inner
-                .label
-                .create_pango_layout(Some(&entry.title));
-            let text_w = layout.pixel_size().0 + 2;
-            // padding(10) + icon(14) + center gap(4) + bold slack(2)
-            let full_w = text_w + 10 + 14 + 4 + 2;
-            let icon_w = 10 + 14 + 4;
-            items.push(ChipMeasure {
-                chip: entry.chip.clone(),
-                selected: is_sel,
-                full_w,
-                icon_w,
-            });
+            chip.set_terminal_badge(badge_ord);
+            chip.set_tooltip_and_a11y(&title);
+            page.set_title(&title);
+            page.set_tooltip(&title);
+            updates.push((tab_id, title));
         }
-        drop(st);
-
-        let n = items.len();
-        if n == 0 {
-            return;
-        }
-        let spacing = 2 * (n as i32 - 1);
-        let all_full_sum: i32 = items.iter().map(|m| m.full_w).sum::<i32>() + spacing;
-        if all_full_sum <= avail {
-            for item in items {
-                item.chip.apply_sidebar_fit(true, true);
+        if !updates.is_empty() {
+            let mut st = inner.state.borrow_mut();
+            for (tab_id, title) in updates {
+                if let Some(entry) = st.entries.get_mut(&tab_id) {
+                    entry.title = title;
+                }
             }
-            return;
-        }
-
-        let active_idx = items.iter().position(|m| m.selected).unwrap_or(0);
-        let active_full_sum: i32 = items
-            .iter()
-            .enumerate()
-            .map(|(i, m)| if i == active_idx { m.full_w } else { m.icon_w })
-            .sum::<i32>()
-            + spacing;
-        if active_full_sum <= avail {
-            for (i, item) in items.into_iter().enumerate() {
-                let keep_label = i == active_idx;
-                item.chip.apply_sidebar_fit(keep_label, keep_label);
-            }
-            return;
-        }
-
-        for item in items {
-            item.chip.apply_sidebar_fit(false, true);
         }
     }
 
@@ -688,7 +551,6 @@ impl ToolDock {
                 }
             }
         }
-        Self::reconcile_strip_labels(inner, region, None);
         if let Some(chip_widget) = selected_chip {
             Self::ensure_chip_visible(rw, &chip_widget);
         }
@@ -823,36 +685,17 @@ impl ToolDock {
         menu.append_section(None, &close_sec);
     }
 
-    pub fn set_agent_profiles(&self, profiles: Vec<(String, String)>) {
-        let changed = {
-            let mut st = self.inner.state.borrow_mut();
-            if st.agent_profiles == profiles {
-                false
-            } else {
-                st.agent_profiles = profiles;
-                true
-            }
-        };
-        if changed {
-            Self::rebuild_add_menus(&self.inner);
-        }
-    }
-
     fn rebuild_add_menus(inner: &Rc<ToolDockInner>) {
-        let (locations, agent_profiles): (
-            HashMap<StaticToolKind, PanelRegion>,
-            Vec<(String, String)>,
-        ) = {
+        let locations: HashMap<StaticToolKind, PanelRegion> = {
             let st = inner.state.borrow();
-            let locs = StaticToolKind::ALL
+            StaticToolKind::ALL
                 .into_iter()
                 .filter_map(|k| {
                     st.entries
                         .get(&DockTabId::Static(k))
                         .map(|entry| (k, entry.region))
                 })
-                .collect();
-            (locs, st.agent_profiles.clone())
+                .collect()
         };
         for (&region, rw) in &inner.regions {
             rw.add_menu.remove_all();
@@ -864,32 +707,6 @@ impl ToolDock {
                 Some(&region.id().to_variant()),
             );
             term_sec.append_item(&shell_item);
-
-            let agent_item = gio::MenuItem::new(Some(tr(Key::MenuLaunchAgent)), None);
-            agent_item.set_action_and_target_value(
-                Some("win.dock-launch-agent"),
-                Some(&region.id().to_variant()),
-            );
-            term_sec.append_item(&agent_item);
-
-            if agent_profiles.len() > 1 {
-                for (id, name) in &agent_profiles {
-                    let item =
-                        gio::MenuItem::new(Some(&fmt1(Key::MenuLaunchAgentProfile, name)), None);
-                    item.set_action_and_target_value(
-                        Some("win.dock-launch-agent-profile"),
-                        Some(&format!("{}:{id}", region.id()).to_variant()),
-                    );
-                    term_sec.append_item(&item);
-                }
-            }
-
-            let custom_item = gio::MenuItem::new(Some(tr(Key::MenuCustomAgentCommand)), None);
-            custom_item.set_action_and_target_value(
-                Some("win.dock-launch-custom-agent"),
-                Some(&region.id().to_variant()),
-            );
-            term_sec.append_item(&custom_item);
             rw.add_menu.append_section(None, &term_sec);
 
             let tools_sec = gio::Menu::new();
@@ -917,16 +734,6 @@ impl ToolDock {
 
     pub fn region_widget(&self, region: PanelRegion) -> &gtk4::Box {
         &self.inner.regions[&region].root
-    }
-
-    /// 返回左右侧栏供主窗口顶栏挂载的 `+` 添加工具菜单按钮（底栏 `+` 仍留驻底栏标签条）。
-    pub fn sidebar_add_button(&self, region: PanelRegion) -> Option<gtk4::MenuButton> {
-        match region {
-            PanelRegion::Left | PanelRegion::Right => {
-                self.inner.regions.get(&region).map(|rw| rw.add_btn.clone())
-            }
-            PanelRegion::Bottom => None,
-        }
     }
 
     pub fn apply_default_layout(&self) {
@@ -967,12 +774,14 @@ impl ToolDock {
         for region in PanelRegion::ALL {
             Self::sync_strip_selection(&self.inner, region);
         }
-        self.inner.state.borrow_mut().preferred_terminal_region = PanelRegion::Bottom;
+        self.inner.state.borrow_mut().preferred_terminal_region = PanelRegion::Right;
         self.inner.state.borrow_mut().suppress_callbacks = false;
         Self::rebuild_add_menus(&self.inner);
     }
 
     /// 恢复已保存的 `LayoutState`（仅静态工具与 `"terminal"` 区域偏好，绝不恢复动态终端 PTY）。
+    /// 若旧 `layout.toml` 的 `"bottom"` 含有静态工具或 `"terminal"`，自动无损迁入 `PanelRegion::Right`
+    /// （去重且保留右栏原有有效选中静态工具，仅当右栏原本无选中项时采用迁移项选中态）。
     pub fn apply_layout_state(&self, layout: &LayoutState) -> AppliedLayoutState {
         self.inner.state.borrow_mut().suppress_callbacks = true;
         // 先关闭全部静态工具页（保留 static_widgets），再按布局文件重新挂载。
@@ -993,7 +802,9 @@ impl ToolDock {
             }
         }
 
-        let mut preferred_term = PanelRegion::Bottom;
+        let mut preferred_term = PanelRegion::Right;
+        let mut left_selected_static: Option<StaticToolKind> = None;
+        let mut right_selected_static: Option<StaticToolKind> = None;
         for region in PanelRegion::ALL {
             let Some(rl) = layout.regions.get(region.id()) else {
                 continue;
@@ -1013,7 +824,49 @@ impl ToolDock {
                     }
                 }
             }
-            if let Some(sel_kind) = selected_static
+            match region {
+                PanelRegion::Left => left_selected_static = selected_static,
+                PanelRegion::Right => right_selected_static = selected_static,
+            }
+        }
+
+        // 旧 layout.toml 的 `"bottom"` 静态工具与 `"terminal"` 无损迁入右侧栏
+        let mut migrated_right_selected: Option<StaticToolKind> = None;
+        if let Some(bottom_rl) = layout.regions.get("bottom") {
+            for group in &bottom_rl.groups {
+                for tab_name in &group.tabs {
+                    if tab_name == "terminal" {
+                        preferred_term = PanelRegion::Right;
+                        continue;
+                    }
+                    if let Some(kind) = StaticToolKind::parse(tab_name) {
+                        if self.static_tool_region(kind).is_none() {
+                            Self::insert_or_move_static_impl(
+                                &self.inner,
+                                kind,
+                                PanelRegion::Right,
+                                false,
+                                false,
+                            );
+                        }
+                        if tab_name == &group.selected
+                            && self.static_tool_region(kind) == Some(PanelRegion::Right)
+                        {
+                            migrated_right_selected = Some(kind);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (region, selected_opt) in [
+            (PanelRegion::Left, left_selected_static),
+            (
+                PanelRegion::Right,
+                right_selected_static.or(migrated_right_selected),
+            ),
+        ] {
+            if let Some(sel_kind) = selected_opt
                 && let Some(page) = self
                     .inner
                     .state
@@ -1037,14 +890,11 @@ impl ToolDock {
 
         let left = layout.regions.get("left");
         let right = layout.regions.get("right");
-        let bottom = layout.regions.get("bottom");
         AppliedLayoutState {
             left_size: left.map(|r| r.size.clamp(180.0, 480.0)).unwrap_or(280.0),
             right_size: right.map(|r| r.size.clamp(180.0, 480.0)).unwrap_or(280.0),
-            bottom_size: bottom.map(|r| r.size.clamp(120.0, 520.0)).unwrap_or(260.0),
             left_visible: left.and_then(|r| r.visible),
             right_visible: right.and_then(|r| r.visible),
-            bottom_visible: bottom.and_then(|r| r.visible),
         }
     }
 
@@ -1054,8 +904,6 @@ impl ToolDock {
         left_visible: bool,
         right_size: f64,
         right_visible: bool,
-        bottom_size: f64,
-        bottom_visible: bool,
     ) -> LayoutState {
         let st = self.inner.state.borrow();
         let mut regions = BTreeMap::new();
@@ -1096,7 +944,6 @@ impl ToolDock {
             let (size, visible) = match region {
                 PanelRegion::Left => (left_size.clamp(180.0, 480.0), Some(left_visible)),
                 PanelRegion::Right => (right_size.clamp(180.0, 480.0), Some(right_visible)),
-                PanelRegion::Bottom => (bottom_size.clamp(120.0, 520.0), Some(bottom_visible)),
             };
             regions.insert(
                 region.id().to_string(),
@@ -1107,6 +954,15 @@ impl ToolDock {
                 },
             );
         }
+        // 保持与共享 crates/hortus-config LayoutState::validate() 及 macOS 跨端兼容的合法空占位
+        regions.insert(
+            "bottom".to_string(),
+            RegionLayout {
+                groups: Vec::new(),
+                visible: Some(false),
+                size: 230.0,
+            },
+        );
         LayoutState { regions }
     }
 
@@ -1248,7 +1104,7 @@ impl ToolDock {
         src_rw
             .tab_view
             .transfer_page(&page, &target_rw.tab_view, pos);
-        chip.configure_for_region(target_region);
+        chip.set_region(target_region);
         target_rw.tabs_box.append(chip.widget());
         if let Some(entry) = inner.state.borrow_mut().entries.get_mut(&tab_id) {
             entry.region = target_region;
@@ -1257,6 +1113,10 @@ impl ToolDock {
             inner.state.borrow_mut().preferred_terminal_region = target_region;
         }
         target_rw.tab_view.set_selected_page(&page);
+        if matches!(tab_id, DockTabId::Terminal(_)) {
+            Self::sync_terminal_badges(inner, src_region);
+            Self::sync_terminal_badges(inner, target_region);
+        }
         Self::sync_strip_selection(inner, src_region);
         Self::sync_strip_selection(inner, target_region);
         Self::sync_region_empty_stack(inner, src_region);
@@ -1311,39 +1171,51 @@ impl ToolDock {
         view: &adw::TabView,
         page: &adw::TabPage,
     ) {
-        let closed = {
+        let (tab_id, suppress_callbacks, forced_terminal, cbs) = {
             let mut st = inner.state.borrow_mut();
             let id = st
                 .entries
                 .iter()
                 .find(|(_, entry)| &entry.page == page)
                 .map(|(k, _)| *k);
-            id.and_then(|k| st.entries.remove(&k).map(|e| (k, e.chip)))
+            let forced = match id {
+                Some(DockTabId::Terminal(tid)) => st.force_close_terminals.remove(&tid),
+                _ => false,
+            };
+            (id, st.suppress_callbacks, forced, st.callbacks.clone())
         };
-        let tab_id = closed.as_ref().map(|(k, _)| *k);
-        if let Some((_, chip)) = closed
+
+        if !suppress_callbacks
+            && !forced_terminal
+            && let Some(DockTabId::Terminal(tid)) = tab_id
+            && let Some(ref cbs) = cbs
+            && !(cbs.on_request_close_terminal)(tid)
+        {
+            view.close_page_finish(page, false);
+            return;
+        }
+
+        let removed_chip =
+            tab_id.and_then(|k| inner.state.borrow_mut().entries.remove(&k).map(|e| e.chip));
+        if let Some(chip) = removed_chip
             && let Some(rw) = inner.regions.get(&region)
         {
             rw.tabs_box.remove(chip.widget());
         }
         view.close_page_finish(page, true);
+        if matches!(tab_id, Some(DockTabId::Terminal(_))) {
+            Self::sync_terminal_badges(inner, region);
+        }
         Self::sync_strip_selection(inner, region);
         Self::sync_region_empty_stack(inner, region);
-        if inner.state.borrow().suppress_callbacks {
+        if suppress_callbacks {
             return;
         }
         Self::rebuild_add_menus(inner);
 
-        let cbs = inner.state.borrow().callbacks.clone();
         if let Some(ref cbs) = cbs {
-            match tab_id {
-                Some(DockTabId::Terminal(tid)) => {
-                    (cbs.on_request_close_terminal)(tid);
-                }
-                Some(DockTabId::Static(_)) => {
-                    (cbs.on_layout_changed)();
-                }
-                None => {}
+            if matches!(tab_id, Some(DockTabId::Static(_))) {
+                (cbs.on_layout_changed)();
             }
             if view.n_pages() == 0 {
                 (cbs.on_region_emptied)(region);
@@ -1384,6 +1256,7 @@ impl ToolDock {
                 st.preferred_terminal_region = region;
             }
         }
+        Self::sync_terminal_badges(&self.inner, region);
         Self::sync_region_empty_stack(&self.inner, region);
         rw.tab_view.set_selected_page(&page);
         Self::sync_strip_selection(&self.inner, region);
@@ -1391,25 +1264,6 @@ impl ToolDock {
         if let Some(ref cbs) = cbs {
             (cbs.on_region_reveal)(region);
             (cbs.on_layout_changed)();
-        }
-    }
-
-    pub fn update_terminal_tab(&self, term_id: u64, title: &str, icon_name: &str) {
-        let region = {
-            let mut st = self.inner.state.borrow_mut();
-            if let Some(entry) = st.entries.get_mut(&DockTabId::Terminal(term_id)) {
-                entry.title = title.to_string();
-                entry.page.set_title(title);
-                entry.page.set_icon(Some(&gio::ThemedIcon::new(icon_name)));
-                entry.page.set_tooltip(title);
-                entry.chip.update(title, icon_name);
-                Some(entry.region)
-            } else {
-                None
-            }
-        };
-        if let Some(region) = region {
-            Self::reconcile_strip_labels(&self.inner, region, None);
         }
     }
 
@@ -1436,6 +1290,15 @@ impl ToolDock {
 
     pub fn close_terminal_tab(&self, term_id: u64) {
         self.close_tab(DockTabId::Terminal(term_id));
+    }
+
+    pub fn force_close_terminal_tab(&self, term_id: u64) {
+        self.inner
+            .state
+            .borrow_mut()
+            .force_close_terminals
+            .insert(term_id);
+        Self::close_tab_impl(&self.inner, DockTabId::Terminal(term_id));
     }
 
     fn sync_region_empty_stack(inner: &Rc<ToolDockInner>, region: PanelRegion) {
@@ -1516,11 +1379,67 @@ impl ToolDock {
     }
 
     #[cfg(test)]
+    pub fn tabs_in_region(&self, region: PanelRegion) -> Vec<DockTabId> {
+        let Some(rw) = self.inner.regions.get(&region) else {
+            return Vec::new();
+        };
+        let st = self.inner.state.borrow();
+        let mut out = Vec::new();
+        for idx in 0..rw.tab_view.n_pages() {
+            let page = rw.tab_view.nth_page(idx);
+            if let Some((&tab_id, _)) = st.entries.iter().find(|(_, e)| e.page == page) {
+                out.push(tab_id);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
     pub fn strip_bar_widget(&self, region: PanelRegion) -> Option<gtk4::Box> {
         self.inner
             .regions
             .get(&region)
             .map(|rw| rw.strip_bar.clone())
+    }
+
+    #[cfg(test)]
+    pub fn tab_chip_widget(&self, tab_id: DockTabId) -> Option<gtk4::Box> {
+        self.inner
+            .state
+            .borrow()
+            .entries
+            .get(&tab_id)
+            .map(|e| e.chip.widget().clone())
+    }
+
+    #[cfg(test)]
+    pub fn tab_tooltip(&self, tab_id: DockTabId) -> Option<String> {
+        self.inner
+            .state
+            .borrow()
+            .entries
+            .get(&tab_id)
+            .and_then(|e| e.chip.widget().tooltip_text().map(|s| s.to_string()))
+    }
+
+    #[cfg(test)]
+    pub fn tab_terminal_badge_text(&self, tab_id: DockTabId) -> Option<String> {
+        self.inner
+            .state
+            .borrow()
+            .entries
+            .get(&tab_id)
+            .and_then(|e| e.chip.inner.term_badge.as_ref())
+            .filter(|b| b.is_visible())
+            .map(|b| b.text().to_string())
+    }
+
+    #[cfg(test)]
+    pub fn tab_has_visible_text_label(&self, tab_id: DockTabId) -> bool {
+        let Some(chip) = self.tab_chip_widget(tab_id) else {
+            return false;
+        };
+        widget_has_visible_non_badge_label(chip.upcast_ref())
     }
 
     #[cfg(feature = "automation")]
@@ -1538,7 +1457,10 @@ impl ToolDock {
         self.inner.regions.get(&region).is_some_and(|rw| {
             rw.add_btn.property::<bool>("visible")
                 && rw.strip_bar.property::<bool>("visible")
-                && rw.add_btn.parent().is_some()
+                && rw
+                    .add_btn
+                    .parent()
+                    .is_some_and(|p| p == rw.strip_bar.upcast_ref::<gtk4::Widget>().clone())
         })
     }
 
@@ -1663,8 +1585,8 @@ impl ToolDock {
                     selected: entry.chip.inner.selected.get(),
                     has_close_button: widget_has_button_descendant(chip_w.upcast_ref()),
                     has_motion_controller: widget_has_motion_controller(chip_w.upcast_ref()),
-                    label_visible: entry.chip.inner.label.is_visible(),
-                    ellipsized: entry.chip.inner.label.ellipsize() != pango::EllipsizeMode::None,
+                    label_visible: false,
+                    ellipsized: false,
                 });
             }
         }
@@ -1696,6 +1618,24 @@ impl ToolDock {
     pub fn add_button_widget(&self, region: PanelRegion) -> Option<gtk4::MenuButton> {
         self.inner.regions.get(&region).map(|rw| rw.add_btn.clone())
     }
+}
+
+#[cfg(test)]
+fn widget_has_visible_non_badge_label(root: &gtk4::Widget) -> bool {
+    if let Some(lbl) = root.downcast_ref::<gtk4::Label>()
+        && lbl.is_visible()
+        && !lbl.has_css_class("hortus-term-idx-badge")
+    {
+        return true;
+    }
+    let mut child = root.first_child();
+    while let Some(c) = child {
+        if widget_has_visible_non_badge_label(&c) {
+            return true;
+        }
+        child = c.next_sibling();
+    }
+    false
 }
 
 #[cfg(any(test, feature = "automation"))]
@@ -1875,10 +1815,9 @@ mod tests {
                     Rc::new(RefCell::new(Vec::new()));
                 let emptied_cb = Rc::clone(&emptied_regions);
                 dock.set_callbacks(DockCallbacks {
-                    on_request_close_terminal: Rc::new(|_| {}),
+                    on_request_close_terminal: Rc::new(|_| true),
                     on_region_emptied: Rc::new(move |r| emptied_cb.borrow_mut().push(r)),
                     on_region_reveal: Rc::new(|_| {}),
-                    on_region_collapse: Rc::new(|_| {}),
                     on_terminal_selected: Rc::new(|_| {}),
                     on_terminal_moved: Rc::new(|_, _| {}),
                     on_static_tool_shown: Rc::new(|_| {}),
@@ -1889,17 +1828,17 @@ mod tests {
                     dock.static_tool_region(StaticToolKind::Backlinks),
                     Some(PanelRegion::Right)
                 );
-                dock.move_tab(
-                    DockTabId::Static(StaticToolKind::Backlinks),
-                    PanelRegion::Bottom,
-                );
-                assert_eq!(
-                    dock.static_tool_region(StaticToolKind::Backlinks),
-                    Some(PanelRegion::Bottom)
-                );
-                assert_eq!(dock.tab_count(PanelRegion::Bottom), 1);
+                // 将左栏所有工具迁到右栏，左栏清空后必须触发自动收起回调
+                for tool in [
+                    StaticToolKind::Files,
+                    StaticToolKind::Search,
+                    StaticToolKind::Tags,
+                ] {
+                    dock.move_tab(DockTabId::Static(tool), PanelRegion::Right);
+                }
+                assert_eq!(dock.tab_count(PanelRegion::Left), 0);
+                assert_eq!(&*emptied_regions.borrow(), &[PanelRegion::Left]);
 
-                // 移动回去后清空 Bottom，必须触发 Bottom 自动收起回调。
                 dock.move_tab(
                     DockTabId::Static(StaticToolKind::Backlinks),
                     PanelRegion::Left,
@@ -1908,8 +1847,7 @@ mod tests {
                     dock.static_tool_region(StaticToolKind::Backlinks),
                     Some(PanelRegion::Left)
                 );
-                assert_eq!(dock.tab_count(PanelRegion::Bottom), 0);
-                assert_eq!(&*emptied_regions.borrow(), &[PanelRegion::Bottom]);
+                assert_eq!(dock.tab_count(PanelRegion::Left), 1);
 
                 let page_child_ptr = dock.inner.state.borrow().entries
                     [&DockTabId::Static(StaticToolKind::Backlinks)]
@@ -1924,40 +1862,147 @@ mod tests {
     }
 
     #[test]
-    fn tool_dock_layout_state_roundtrip_excludes_dynamic_terminals() {
+    fn tool_dock_layout_state_roundtrip_excludes_dynamic_terminals_and_migrates_legacy_bottom() {
         crate::platform::style::run_on_gtk_test_thread(
-            "tool_dock_layout_state_roundtrip_excludes_dynamic_terminals",
+            "tool_dock_layout_state_roundtrip_excludes_dynamic_terminals_and_migrates_legacy_bottom",
             || {
                 let dock = ToolDock::new(dummy_static_widgets());
                 dock.apply_default_layout();
+                assert_eq!(dock.preferred_terminal_region(), PanelRegion::Right);
+
                 let term_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
                 dock.insert_terminal_tab(
                     99,
                     PanelRegion::Right,
                     term_box.upcast_ref(),
-                    "Terminal 99",
+                    "Terminal",
                     "utilities-terminal-symbolic",
                 );
 
-                let layout = dock.export_layout_state(300.0, false, 340.0, true, 260.0, false);
+                let layout = dock.export_layout_state(300.0, false, 340.0, true);
                 assert!(layout.validate().is_ok());
+                let bottom = layout.regions.get("bottom").expect("bottom placeholder");
+                assert!(bottom.groups.is_empty());
+                assert_eq!(bottom.visible, Some(false));
+                assert!((bottom.size - 230.0).abs() < 0.01);
                 let json = serde_json::to_string(&layout).unwrap();
                 assert!(!json.contains("99"));
                 assert!(json.contains("\"terminal\""));
                 let applied = dock.apply_layout_state(&layout);
                 assert_eq!(applied.left_visible, Some(false));
                 assert_eq!(applied.right_visible, Some(true));
-                assert_eq!(applied.bottom_visible, Some(false));
+
+                // 旧 layout.toml 含 bottom 静态工具与 terminal：迁入右栏且保留右栏原有选中项
+                let legacy_with_bottom = LayoutState {
+                    regions: BTreeMap::from([
+                        (
+                            "left".into(),
+                            RegionLayout {
+                                groups: vec![PanelGroup {
+                                    id: "left-main".into(),
+                                    tabs: vec!["files".into(), "search".into(), "tags".into()],
+                                    selected: "files".into(),
+                                }],
+                                visible: Some(true),
+                                size: 260.0,
+                            },
+                        ),
+                        (
+                            "right".into(),
+                            RegionLayout {
+                                groups: vec![PanelGroup {
+                                    id: "right-main".into(),
+                                    tabs: vec!["outline".into(), "backlinks".into()],
+                                    selected: "backlinks".into(),
+                                }],
+                                visible: Some(true),
+                                size: 300.0,
+                            },
+                        ),
+                        (
+                            "bottom".into(),
+                            RegionLayout {
+                                groups: vec![PanelGroup {
+                                    id: "bottom-main".into(),
+                                    tabs: vec!["changes".into(), "agent".into(), "terminal".into()],
+                                    selected: "changes".into(),
+                                }],
+                                visible: Some(true),
+                                size: 240.0,
+                            },
+                        ),
+                    ]),
+                };
+                assert!(legacy_with_bottom.validate().is_ok());
+                let _ = dock.apply_layout_state(&legacy_with_bottom);
+                assert_eq!(
+                    dock.static_tool_region(StaticToolKind::Changes),
+                    Some(PanelRegion::Right)
+                );
+                assert_eq!(
+                    dock.static_tool_region(StaticToolKind::Agent),
+                    Some(PanelRegion::Right)
+                );
+                assert_eq!(
+                    dock.active_tab_in_region(PanelRegion::Right),
+                    Some(DockTabId::Static(StaticToolKind::Backlinks)),
+                    "right sidebar existing selected static tool must be preserved"
+                );
+                assert_eq!(dock.preferred_terminal_region(), PanelRegion::Right);
+
+                // 当右栏原本无静态工具选中项时，采用迁移项选中态
+                let legacy_empty_right = LayoutState {
+                    regions: BTreeMap::from([
+                        (
+                            "left".into(),
+                            RegionLayout {
+                                groups: vec![PanelGroup {
+                                    id: "left-main".into(),
+                                    tabs: vec!["files".into()],
+                                    selected: "files".into(),
+                                }],
+                                visible: Some(true),
+                                size: 260.0,
+                            },
+                        ),
+                        (
+                            "right".into(),
+                            RegionLayout {
+                                groups: Vec::new(),
+                                visible: Some(true),
+                                size: 280.0,
+                            },
+                        ),
+                        (
+                            "bottom".into(),
+                            RegionLayout {
+                                groups: vec![PanelGroup {
+                                    id: "bottom-main".into(),
+                                    tabs: vec!["changes".into(), "agent".into()],
+                                    selected: "agent".into(),
+                                }],
+                                visible: Some(true),
+                                size: 240.0,
+                            },
+                        ),
+                    ]),
+                };
+                assert!(legacy_empty_right.validate().is_ok());
+                let _ = dock.apply_layout_state(&legacy_empty_right);
+                assert_eq!(
+                    dock.active_tab_in_region(PanelRegion::Right),
+                    Some(DockTabId::Static(StaticToolKind::Agent))
+                );
 
                 let closed_count = Rc::new(Cell::new(0usize));
                 let closed_cb = Rc::clone(&closed_count);
                 dock.set_callbacks(DockCallbacks {
                     on_request_close_terminal: Rc::new(move |_| {
                         closed_cb.set(closed_cb.get() + 1);
+                        true
                     }),
                     on_region_emptied: Rc::new(|_| {}),
                     on_region_reveal: Rc::new(|_| {}),
-                    on_region_collapse: Rc::new(|_| {}),
                     on_terminal_selected: Rc::new(|_| {}),
                     on_terminal_moved: Rc::new(|_, _| {}),
                     on_static_tool_shown: Rc::new(|_| {}),
@@ -1971,14 +2016,14 @@ mod tests {
     }
 
     #[test]
-    fn tool_dock_strip_chips_and_context_menu_all_tools() {
+    fn tool_dock_pure_icon_strip_inline_add_and_multi_terminal_badges() {
         crate::platform::style::run_on_gtk_test_thread(
-            "tool_dock_strip_chips_and_context_menu_all_tools",
+            "tool_dock_pure_icon_strip_inline_add_and_multi_terminal_badges",
             || {
                 let dock = ToolDock::new(dummy_static_widgets());
                 dock.apply_default_layout();
 
-                // 所有工具标签芯片均无内联 × 关闭按钮与悬停布局控制器，保持居中对称且悬停零位移
+                // 纯单图标工具条：无内联关闭按钮、无悬停布局控制器、无可见文字标签、tooltip 完整
                 let st = dock.inner.state.borrow();
                 let files_entry = &st.entries[&DockTabId::Static(StaticToolKind::Files)];
                 let search_entry = &st.entries[&DockTabId::Static(StaticToolKind::Search)];
@@ -1986,28 +2031,36 @@ mod tests {
                 assert!(files_entry.chip.widget().has_css_class("selected"));
                 assert!(!search_entry.chip.inner.selected.get());
                 assert!(!search_entry.chip.widget().has_css_class("selected"));
-                for entry in st.entries.values() {
+                for (&tab_id, entry) in &st.entries {
                     assert!(!widget_has_button_descendant(
                         entry.chip.widget().upcast_ref()
                     ));
                     assert!(!widget_has_motion_controller(
                         entry.chip.widget().upcast_ref()
                     ));
-                    assert_eq!(entry.chip.inner.center_box.halign(), gtk4::Align::Center);
+                    assert!(!widget_has_visible_non_badge_label(
+                        entry.chip.widget().upcast_ref()
+                    ));
+                    if let DockTabId::Static(kind) = tab_id {
+                        assert_eq!(
+                            entry.chip.widget().tooltip_text().as_deref(),
+                            Some(kind.title())
+                        );
+                    }
                 }
-                assert!(
-                    files_entry
-                        .chip
-                        .widget()
-                        .has_css_class("hortus-tool-tab-sidebar")
-                );
                 drop(st);
 
-                // 全部 6 个静态工具右键菜单均包含其余两区移动项与关闭项
+                // `+` 按钮直接位于左右侧栏 strip_bar 末尾
+                for region in PanelRegion::ALL {
+                    assert!(dock.region_has_add_button(region));
+                }
+
+                // 全部静态工具右键菜单仅包含另一侧栏移动项与关闭项（无底栏项）
                 for kind in StaticToolKind::ALL {
                     let id = DockTabId::Static(kind);
                     let region = dock.static_tool_region(kind).expect("tool in layout");
                     let labels = dock.context_menu_labels_for(id);
+                    assert_eq!(labels.len(), 2);
                     assert!(labels.iter().any(|l| l == tr(Key::DockCloseTab)));
                     for target in PanelRegion::ALL {
                         let move_lbl = fmt1(Key::DockMoveTabTo, target.title());
@@ -2019,87 +2072,55 @@ mod tests {
                     }
                 }
 
-                // D2 动态宽度分级：宽条带全文字，窄条带激活保留全文字、非激活折叠为仅图标（无省略号），极窄全图标
-                ToolDock::reconcile_strip_labels(&dock.inner, PanelRegion::Left, Some(520));
-                {
-                    let st = dock.inner.state.borrow();
-                    for tool in [
-                        StaticToolKind::Files,
-                        StaticToolKind::Search,
-                        StaticToolKind::Tags,
-                    ] {
-                        let entry = &st.entries[&DockTabId::Static(tool)];
-                        assert!(entry.chip.inner.label.is_visible());
-                        assert_eq!(
-                            entry.chip.inner.label.ellipsize(),
-                            pango::EllipsizeMode::None
-                        );
-                    }
-                }
-                ToolDock::reconcile_strip_labels(&dock.inner, PanelRegion::Left, Some(180));
-                {
-                    let st = dock.inner.state.borrow();
-                    assert!(
-                        st.entries[&DockTabId::Static(StaticToolKind::Files)]
-                            .chip
-                            .inner
-                            .label
-                            .is_visible()
-                    );
-                    assert!(
-                        !st.entries[&DockTabId::Static(StaticToolKind::Search)]
-                            .chip
-                            .inner
-                            .label
-                            .is_visible()
-                    );
-                    assert!(
-                        !st.entries[&DockTabId::Static(StaticToolKind::Tags)]
-                            .chip
-                            .inner
-                            .label
-                            .is_visible()
-                    );
-                }
-                ToolDock::reconcile_strip_labels(&dock.inner, PanelRegion::Left, Some(90));
-                {
-                    let st = dock.inner.state.borrow();
-                    for tool in [
-                        StaticToolKind::Files,
-                        StaticToolKind::Search,
-                        StaticToolKind::Tags,
-                    ] {
-                        assert!(
-                            !st.entries[&DockTabId::Static(tool)]
-                                .chip
-                                .inner
-                                .label
-                                .is_visible()
-                        );
-                    }
-                }
-
-                // 移动到 Bottom 后芯片切换为底部紧凑模式（hexpand=false），移回 Right 恢复自适应（hexpand=true）
-                dock.move_tab(
-                    DockTabId::Static(StaticToolKind::Changes),
-                    PanelRegion::Bottom,
-                );
-                {
-                    let st = dock.inner.state.borrow();
-                    let chg = &st.entries[&DockTabId::Static(StaticToolKind::Changes)];
-                    assert!(!chg.chip.widget().hexpands());
-                    assert!(chg.chip.widget().has_css_class("hortus-tool-tab-bottom"));
-                }
-                dock.move_tab(
-                    DockTabId::Static(StaticToolKind::Changes),
+                // 多终端轻序号角标：1 个终端无角标 -> 2 个终端显示 1/2 -> 关闭其一退回无角标
+                let t1_w: gtk4::Widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0).upcast();
+                dock.insert_terminal_tab(
+                    101,
                     PanelRegion::Right,
+                    &t1_w,
+                    "Terminal",
+                    "utilities-terminal-symbolic",
                 );
-                {
-                    let st = dock.inner.state.borrow();
-                    let chg = &st.entries[&DockTabId::Static(StaticToolKind::Changes)];
-                    assert!(chg.chip.widget().hexpands());
-                    assert!(chg.chip.widget().has_css_class("hortus-tool-tab-sidebar"));
-                }
+                assert_eq!(dock.tab_terminal_badge_text(DockTabId::Terminal(101)), None);
+                assert_eq!(
+                    dock.tab_tooltip(DockTabId::Terminal(101)).as_deref(),
+                    Some(tr(Key::TermTabSingleTitle))
+                );
+
+                let t2_w: gtk4::Widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0).upcast();
+                dock.insert_terminal_tab(
+                    102,
+                    PanelRegion::Right,
+                    &t2_w,
+                    "Terminal",
+                    "utilities-terminal-symbolic",
+                );
+                assert_eq!(
+                    dock.tab_terminal_badge_text(DockTabId::Terminal(101))
+                        .as_deref(),
+                    Some("1")
+                );
+                assert_eq!(
+                    dock.tab_terminal_badge_text(DockTabId::Terminal(102))
+                        .as_deref(),
+                    Some("2")
+                );
+                assert_eq!(
+                    dock.tab_tooltip(DockTabId::Terminal(101)).as_deref(),
+                    Some(fmt1(Key::TermTabShellTitle, 1).as_str())
+                );
+                assert_eq!(
+                    dock.tab_tooltip(DockTabId::Terminal(102)).as_deref(),
+                    Some(fmt1(Key::TermTabShellTitle, 2).as_str())
+                );
+
+                dock.close_terminal_tab(101);
+                assert_eq!(dock.tab_terminal_badge_text(DockTabId::Terminal(102)), None);
+                assert_eq!(
+                    dock.tab_tooltip(DockTabId::Terminal(102)).as_deref(),
+                    Some(tr(Key::TermTabSingleTitle))
+                );
+
                 dock.teardown();
             },
         );
@@ -2120,14 +2141,13 @@ mod tests {
                 let shown_hits_cb = Rc::clone(&shown_hits);
                 let dock_reenter2 = dock.clone();
                 dock.set_callbacks(DockCallbacks {
-                    on_request_close_terminal: Rc::new(|_| {}),
+                    on_request_close_terminal: Rc::new(|_| true),
                     on_region_emptied: Rc::new(|_| {}),
                     on_region_reveal: Rc::new(move |_| {
                         reveal_hits_cb.set(reveal_hits_cb.get() + 1);
                         // 回调内同步可变借用 ToolDock state，若外层持 borrow() 将立即 BorrowMutError panic
                         let _ = dock_reenter.inner.state.borrow_mut();
                     }),
-                    on_region_collapse: Rc::new(|_| {}),
                     on_terminal_selected: Rc::new(|_| {}),
                     on_terminal_moved: Rc::new(|_, _| {}),
                     on_static_tool_shown: Rc::new(move |_| {
@@ -2143,7 +2163,7 @@ mod tests {
                 let term_w: gtk4::Widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0).upcast();
                 dock.insert_terminal_tab(
                     99,
-                    PanelRegion::Bottom,
+                    PanelRegion::Right,
                     &term_w,
                     "sh",
                     "utilities-terminal-symbolic",
@@ -2172,6 +2192,12 @@ mod tests {
 
                 let dock = ToolDock::new(dummy_static_widgets());
                 dock.apply_default_layout();
+                for kind in StaticToolKind::ALL {
+                    let id = DockTabId::Static(kind);
+                    assert!(dock.tab_chip_widget(id).is_some());
+                    assert!(!dock.tab_has_visible_text_label(id));
+                    assert_eq!(dock.tab_tooltip(id).as_deref(), Some(kind.title()));
+                }
                 assert_eq!(
                     dock.static_tool_region(StaticToolKind::Agent),
                     Some(PanelRegion::Right)
@@ -2181,29 +2207,26 @@ mod tests {
                     Some(DockTabId::Static(StaticToolKind::Outline))
                 );
 
-                // Move Agent to Left and Bottom and roundtrip layout.
+                // Move Agent to Left and back to Right and roundtrip layout.
                 dock.move_tab(DockTabId::Static(StaticToolKind::Agent), PanelRegion::Left);
                 assert_eq!(
                     dock.static_tool_region(StaticToolKind::Agent),
                     Some(PanelRegion::Left)
                 );
-                let layout_left = dock.export_layout_state(280.0, true, 280.0, true, 240.0, false);
+                let layout_left = dock.export_layout_state(280.0, true, 280.0, true);
                 assert!(layout_left.validate().is_ok());
 
-                dock.move_tab(
-                    DockTabId::Static(StaticToolKind::Agent),
-                    PanelRegion::Bottom,
-                );
+                dock.move_tab(DockTabId::Static(StaticToolKind::Agent), PanelRegion::Right);
                 assert_eq!(
                     dock.static_tool_region(StaticToolKind::Agent),
-                    Some(PanelRegion::Bottom)
+                    Some(PanelRegion::Right)
                 );
-                let layout_bottom = dock.export_layout_state(280.0, true, 280.0, true, 240.0, true);
-                assert!(layout_bottom.validate().is_ok());
-                dock.apply_layout_state(&layout_bottom);
+                let layout_right = dock.export_layout_state(280.0, true, 280.0, true);
+                assert!(layout_right.validate().is_ok());
+                dock.apply_layout_state(&layout_right);
                 assert_eq!(
                     dock.static_tool_region(StaticToolKind::Agent),
-                    Some(PanelRegion::Bottom)
+                    Some(PanelRegion::Right)
                 );
 
                 // Load a 1.4.0 legacy layout without "agent", then activate Agent.
@@ -2255,14 +2278,14 @@ mod tests {
                 let applied = dock.apply_layout_state(&legacy_layout);
                 assert_eq!(applied.right_visible, Some(false));
                 assert_eq!(dock.static_tool_region(StaticToolKind::Agent), None);
+                assert_eq!(dock.preferred_terminal_region(), PanelRegion::Right);
 
                 let revealed: Rc<RefCell<Vec<PanelRegion>>> = Rc::new(RefCell::new(Vec::new()));
                 let revealed_cb = Rc::clone(&revealed);
                 dock.set_callbacks(DockCallbacks {
-                    on_request_close_terminal: Rc::new(|_| {}),
+                    on_request_close_terminal: Rc::new(|_| true),
                     on_region_emptied: Rc::new(|_| {}),
                     on_region_reveal: Rc::new(move |region| revealed_cb.borrow_mut().push(region)),
-                    on_region_collapse: Rc::new(|_| {}),
                     on_terminal_selected: Rc::new(|_| {}),
                     on_terminal_moved: Rc::new(|_, _| {}),
                     on_static_tool_shown: Rc::new(|_| {}),

@@ -17,7 +17,7 @@ use gtk4::glib;
 use hortus_ffi::DocumentSession;
 use libadwaita as adw;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -90,6 +90,14 @@ impl OpenNoteTab {
     pub fn is_mmd(&self) -> bool {
         self.file_kind == FileKind::Mermaid
     }
+
+    pub fn is_readonly_source(&self) -> bool {
+        !self.editing && self.source_mode
+    }
+
+    pub fn should_edit_view_be_editable(&self, locked: bool) -> bool {
+        !locked && !self.is_readonly_source()
+    }
 }
 
 pub struct RestoredTabsOverride {
@@ -111,6 +119,7 @@ pub struct WindowState {
     pub window_reg_id: Option<u64>,
     pub window_id: String,
     pub login_path: Option<String>,
+    pub login_proxy_env: BTreeMap<String, String>,
     pub initial_tabs_override: Option<RestoredTabsOverride>,
     pub initial_tab_views: HashMap<String, String>,
     pub suppressing_session_save: bool,
@@ -127,12 +136,15 @@ pub struct WindowState {
     pub right_sidebar_width: f64,
     pub pending_sidebar_widths: bool,
     pub resize_clamp_source: Option<glib::SourceId>,
-    pub bottom_revealed: bool,
-    pub bottom_height: f64,
-    pub pending_bottom_position: bool,
-    pub suppressing_bottom_pos: bool,
     pub suppressing_layout_save: bool,
+    pub layout_loaded: bool,
+    pub layout_load_degraded: bool,
+    pub degraded_baseline_left_width: f64,
+    pub degraded_baseline_right_width: f64,
     pub layout_save_source: Option<glib::SourceId>,
+    /// 用户级底部格式工具栏显隐开关（持久化于 `linux-prefs.toml`，默认 `true`）。
+    pub show_format_toolbar: bool,
+    pub format_toolbar_pref_user_set: bool,
     #[cfg(feature = "automation")]
     pub automation_triggered: bool,
     /// 原子保存与冲突副本的临时目录，始终位于笔记库之外。
@@ -150,12 +162,20 @@ pub struct WindowState {
     pub overview_source: Option<glib::SourceId>,
     pub close_approved: bool,
     pub window_close_inflight: bool,
+    pub active_tasks_close_confirmed: bool,
+    pub active_tasks_prompt_inflight: bool,
+    #[cfg(test)]
+    pub active_task_guard_log: Vec<(
+        crate::window::vault_lifecycle::ActiveTaskGuardKind,
+        crate::window::vault_lifecycle::ActiveTasksSummary,
+        String,
+        String,
+    )>,
     pub last_alert: Option<String>,
     pub last_alert_dialog: glib::WeakRef<adw::AlertDialog>,
     pub tab_menu_target: glib::WeakRef<adw::TabPage>,
     pub tab_menu_gen: u64,
     pub settings_dialog: Option<crate::settings::SettingsDialog>,
-    pub custom_agent_dialog: Option<crate::agent::CustomAgentDialog>,
     /// 窗口销毁期间不再拦截 close-page，避免对已关闭页面调用 close_page_finish。
     pub disposing: bool,
     #[cfg(feature = "automation")]
@@ -240,6 +260,7 @@ impl WindowState {
             window_reg_id: None,
             window_id,
             login_path: None,
+            login_proxy_env: BTreeMap::new(),
             initial_tabs_override: None,
             initial_tab_views: HashMap::new(),
             suppressing_session_save: false,
@@ -256,12 +277,14 @@ impl WindowState {
             right_sidebar_width: default_w,
             pending_sidebar_widths: false,
             resize_clamp_source: None,
-            bottom_revealed: false,
-            bottom_height: 260.0,
-            pending_bottom_position: false,
-            suppressing_bottom_pos: false,
             suppressing_layout_save: false,
+            layout_loaded: false,
+            layout_load_degraded: false,
+            degraded_baseline_left_width: default_w,
+            degraded_baseline_right_width: default_w,
             layout_save_source: None,
+            show_format_toolbar: true,
+            format_toolbar_pref_user_set: false,
             #[cfg(feature = "automation")]
             automation_triggered: false,
             temp_dir: crate::files::operations::default_edit_temp_candidate(),
@@ -277,12 +300,15 @@ impl WindowState {
             overview_source: None,
             close_approved: false,
             window_close_inflight: false,
+            active_tasks_close_confirmed: false,
+            active_tasks_prompt_inflight: false,
+            #[cfg(test)]
+            active_task_guard_log: Vec::new(),
             last_alert: None,
             last_alert_dialog: glib::WeakRef::new(),
             tab_menu_target: glib::WeakRef::new(),
             tab_menu_gen: 0,
             settings_dialog: None,
-            custom_agent_dialog: None,
             disposing: false,
             #[cfg(feature = "automation")]
             last_stage: String::new(),

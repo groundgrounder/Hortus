@@ -175,18 +175,21 @@ pub fn execute_smoke_checks(win: &Rc<WindowInner>, smoke_path: PathBuf) {
         })
         .unwrap_or(false);
 
-    let _ = gtk4::prelude::WidgetExt::activate_action(&win.window, "win.toggle-bottom-panel", None);
-    let bottom_synced_on = win.bottom_toggle.is_active() && win.is_bottom_panel_revealed();
-    let _ = gtk4::prelude::WidgetExt::activate_action(&win.window, "win.toggle-bottom-panel", None);
-    let bottom_synced_off = !win.bottom_toggle.is_active() && !win.is_bottom_panel_revealed();
+    let prev_right = win.right_split.shows_sidebar();
+    let _ =
+        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.toggle-right-sidebar", None);
+    let right_toggled = win.right_split.shows_sidebar() != prev_right;
+    let _ =
+        gtk4::prelude::WidgetExt::activate_action(&win.window, "win.toggle-right-sidebar", None);
+    let right_restored = win.right_split.shows_sidebar() == prev_right;
 
     win.tool_dock.move_tab(
         DockTabId::Static(StaticToolKind::Backlinks),
-        PanelRegion::Bottom,
+        PanelRegion::Left,
     );
-    let moved_to_bottom = win.tool_dock.static_tool_region(StaticToolKind::Backlinks)
-        == Some(PanelRegion::Bottom)
-        && win.bottom_toggle.is_active();
+    let moved_to_left = win.tool_dock.static_tool_region(StaticToolKind::Backlinks)
+        == Some(PanelRegion::Left)
+        && win.left_split.shows_sidebar();
     win.tool_dock.move_tab(
         DockTabId::Static(StaticToolKind::Backlinks),
         PanelRegion::Right,
@@ -194,7 +197,7 @@ pub fn execute_smoke_checks(win: &Rc<WindowInner>, smoke_path: PathBuf) {
     let moved_back_to_right =
         win.tool_dock.static_tool_region(StaticToolKind::Backlinks) == Some(PanelRegion::Right);
     let panel_move_verified =
-        moved_to_bottom && moved_back_to_right && bottom_synced_on && bottom_synced_off;
+        moved_to_left && moved_back_to_right && right_toggled && right_restored;
 
     let wide_width = win.window.width();
     let wide_left_collapsed = win.left_split.is_collapsed();

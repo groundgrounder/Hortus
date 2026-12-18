@@ -313,6 +313,7 @@ impl WindowInner {
                 tab.editing,
                 tab.is_markdown(),
                 focus_open,
+                st.show_format_toolbar,
             );
             let edit = tab.edit_state.borrow();
             let is_composing = tab.live_preview.is_preedit_active()
@@ -475,6 +476,7 @@ impl WindowInner {
             tab.editing,
             tab.is_markdown(),
             focus_open,
+            st.show_format_toolbar,
         ) {
             return None;
         }
@@ -573,6 +575,7 @@ impl WindowInner {
                         tab.editing,
                         tab.is_markdown(),
                         focus_open_now,
+                        st.show_format_toolbar,
                     )
                 {
                     return;

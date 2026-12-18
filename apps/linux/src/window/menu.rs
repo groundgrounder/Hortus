@@ -69,14 +69,17 @@ impl WindowInner {
                         .map(|tab| {
                             let mut edit = tab.edit_state.borrow_mut();
                             edit.close_inflight = false;
-                            (tab.edit_view.clone(), edit.is_edit_locked())
+                            (
+                                tab.edit_view.clone(),
+                                tab.should_edit_view_be_editable(edit.is_edit_locked()),
+                            )
                         })
                 };
                 if response == "close" {
                     win.finish_closing_tab_page(&page, true);
                 } else {
-                    if let Some((view, locked)) = unlock {
-                        view.set_editable(!locked);
+                    if let Some((view, editable)) = unlock {
+                        view.set_editable(editable);
                     }
                     win.tab_view.close_page_finish(&page, false);
                 }
@@ -140,9 +143,7 @@ pub fn current_color_scheme() -> ColorSchemeChoice {
     }
 }
 
-pub fn build_primary_menu(
-    profiles: &[crate::services::config_service::AgentProfileSummary],
-) -> gio::Menu {
+pub fn build_primary_menu() -> gio::Menu {
     use crate::i18n::{Key, fmt1, tr};
     let menu = gio::Menu::new();
 
@@ -180,26 +181,8 @@ pub fn build_primary_menu(
         Some("win.open-agent-panel"),
     );
     agent_sec.append(
-        Some(tr(Key::MenuNewTerminalBottom)),
-        Some("win.dock-new-shell('bottom')"),
-    );
-    agent_sec.append(Some(tr(Key::MenuLaunchAgent)), Some("win.launch-agent"));
-    if profiles.len() > 1 {
-        for profile in profiles {
-            let item = gio::MenuItem::new(
-                Some(&fmt1(Key::MenuLaunchAgentProfile, &profile.name)),
-                None,
-            );
-            item.set_action_and_target_value(
-                Some("win.launch-agent-profile"),
-                Some(&profile.id.to_variant()),
-            );
-            agent_sec.append_item(&item);
-        }
-    }
-    agent_sec.append(
-        Some(tr(Key::MenuCustomAgentCommand)),
-        Some("win.launch-custom-agent"),
+        Some(tr(Key::MenuNewTerminal)),
+        Some("win.dock-new-shell('preferred')"),
     );
     agent_sec.append(
         Some(tr(Key::MenuSendPathToTerminal)),
@@ -227,8 +210,8 @@ pub fn build_primary_menu(
         Some("win.toggle-right-sidebar"),
     );
     view_sec.append(
-        Some(tr(Key::MenuToggleBottomPanel)),
-        Some("win.toggle-bottom-panel"),
+        Some(tr(Key::MenuFormatToolbar)),
+        Some("win.toggle-format-toolbar"),
     );
     view_sec.append(Some(tr(Key::MenuToggleTopBar)), Some("win.toggle-top-bar"));
     view_sec.append(
@@ -301,6 +284,10 @@ pub fn build_standalone_primary_menu() -> gio::Menu {
         Some(tr(Key::MenuToggleOutline)),
         Some("win.toggle-right-sidebar"),
     );
+    view_sec.append(
+        Some(tr(Key::MenuFormatToolbar)),
+        Some("win.toggle-format-toolbar"),
+    );
     view_sec.append(Some(tr(Key::MenuToggleTopBar)), Some("win.toggle-top-bar"));
     view_sec.append(
         Some(tr(Key::MenuToggleFullscreen)),
@@ -324,14 +311,12 @@ pub fn build_standalone_primary_menu() -> gio::Menu {
     menu
 }
 
-/// 组装文件夹模式的顶栏控件与侧栏绑定。
+/// 组装文件夹模式的精简顶栏控件与侧栏绑定：
+/// 左侧 `[左栏切换][打开文件夹][标签概览]`，右侧 `[</>][编辑/阅读] | [右栏切换][主菜单]`。
 pub fn build_folder_header_bar(
     header_bar: &adw::HeaderBar,
-    left_add_btn: &gtk4::MenuButton,
-    right_add_btn: &gtk4::MenuButton,
     source_mode_toggle: &gtk4::ToggleButton,
     mode_toggle_btn: &gtk4::Button,
-    bottom_toggle: &gtk4::ToggleButton,
     menu_button: &gtk4::MenuButton,
 ) -> (gtk4::ToggleButton, gtk4::ToggleButton) {
     let left_toggle = gtk4::ToggleButton::builder()
@@ -352,7 +337,6 @@ pub fn build_folder_header_bar(
         .build();
     overview_btn.add_css_class("flat");
     header_bar.pack_start(&left_toggle);
-    header_bar.pack_start(left_add_btn);
     header_bar.pack_start(&open_vault_btn);
     header_bar.pack_start(&overview_btn);
 
@@ -367,8 +351,6 @@ pub fn build_folder_header_bar(
     header_sep.set_valign(gtk4::Align::Center);
 
     header_bar.pack_end(menu_button);
-    header_bar.pack_end(bottom_toggle);
-    header_bar.pack_end(right_add_btn);
     header_bar.pack_end(&right_toggle);
     header_bar.pack_end(&header_sep);
     header_bar.pack_end(mode_toggle_btn);

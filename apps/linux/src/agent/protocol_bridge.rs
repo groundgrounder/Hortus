@@ -6,6 +6,7 @@
 //! 并提供可注入的 `RuntimeFactory` 接缝以支持离线确定性 Mock 测试。
 
 use crate::i18n::{Key, fmt1, tr};
+use crate::terminal::process::PROXY_ENV_KEYS;
 use hortus_agent::{
     Adapter, AgentRuntime, ErrorCode, HomeMode, McpServer, PermissionMode, ProxyEndpoint,
     ProxyPolicy, RuntimeError, SessionConfig,
@@ -30,11 +31,7 @@ impl RuntimeFactory for ProcessRuntimeFactory {
 }
 
 pub fn parse_profile_adapter(raw: Option<&str>) -> Option<Adapter> {
-    match raw
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("acp") => Some(Adapter::Acp),
         Some("codex") => Some(Adapter::Codex),
         _ => None,
@@ -72,12 +69,51 @@ pub fn resolve_proxy_policy(proxy: Option<&AgentProxyConfig>) -> Result<ProxyPol
     }
 }
 
-/// 组装 `hortus-agent` 会话配置：自动注入登录 `PATH`（不覆盖用户显式 `PATH`）与内置 `hortus` stdio MCP。
+/// 组装 `hortus-agent` 会话配置：自动注入登录 `PATH`（不覆盖用户显式 `PATH`）、
+/// `ProxyPolicy::Follow` 下按需回落登录 Shell 代理变量（尊重进程环境与用户配置），并挂载内置 `hortus` stdio MCP。
+#[cfg(test)]
 pub fn build_session_config(
     profile: &AgentProfile,
     resolved_executable: Option<&str>,
     vault_root: &str,
     effective_path: &str,
+    hortus_cli_command: &str,
+    permission_mode: PermissionMode,
+) -> Result<SessionConfig, String> {
+    let empty_proxy = BTreeMap::new();
+    build_session_config_with_proxy_fallback(
+        profile,
+        resolved_executable,
+        vault_root,
+        effective_path,
+        &empty_proxy,
+        &current_process_proxy_env(),
+        hortus_cli_command,
+        permission_mode,
+    )
+}
+
+pub fn current_process_proxy_env() -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for key in PROXY_ENV_KEYS {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                out.insert(key.to_string(), trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_session_config_with_proxy_fallback(
+    profile: &AgentProfile,
+    resolved_executable: Option<&str>,
+    vault_root: &str,
+    effective_path: &str,
+    login_proxy_env: &BTreeMap<String, String>,
+    process_env: &BTreeMap<String, String>,
     hortus_cli_command: &str,
     permission_mode: PermissionMode,
 ) -> Result<SessionConfig, String> {
@@ -100,6 +136,30 @@ pub fn build_session_config(
         profile.env.contains_key("PATH") || profile.env_unset.iter().any(|k| k == "PATH");
     if !user_touches_path && !effective_path.trim().is_empty() {
         env.insert(OsString::from("PATH"), Some(OsString::from(effective_path)));
+    }
+
+    if matches!(proxy, ProxyPolicy::Follow) {
+        for key in PROXY_ENV_KEYS {
+            let user_touches =
+                profile.env.contains_key(key) || profile.env_unset.iter().any(|k| k == key);
+            if user_touches {
+                continue;
+            }
+            let process_has_value = process_env
+                .get(key)
+                .map(|v| v.trim())
+                .is_some_and(|v| !v.is_empty());
+            if process_has_value {
+                continue;
+            }
+            if let Some(val) = login_proxy_env
+                .get(key)
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty() && !v.contains(['\0', '\r', '\n']))
+            {
+                env.insert(OsString::from(key), Some(OsString::from(val)));
+            }
+        }
     }
 
     let mcp_cmd = hortus_cli_command.trim();
@@ -147,10 +207,21 @@ pub fn localize_runtime_error(err: &RuntimeError) -> String {
         ErrorCode::InvalidConfig | ErrorCode::InvalidInput => {
             fmt1(Key::AgentErrInvalidConfig, err.stage)
         }
+        ErrorCode::ProtocolError if err.stage == "codex_network" => {
+            tr(Key::AgentErrCodexNetwork).to_string()
+        }
         ErrorCode::ProtocolError | ErrorCode::InvalidFrame | ErrorCode::QueueFull => {
             fmt1(Key::AgentErrProtocol, err.stage)
         }
     }
+}
+
+/// 判断运行时错误是否适合向用户展示内联「重试连接」按钮。
+pub fn is_retryable_runtime_error(err: &RuntimeError) -> bool {
+    matches!(
+        err.code,
+        ErrorCode::SpawnFailed | ErrorCode::Timeout | ErrorCode::TransportClosed
+    ) || (err.code == ErrorCode::ProtocolError && err.stage == "codex_network")
 }
 
 #[cfg(test)]
@@ -187,7 +258,10 @@ mod tests {
 
         assert_eq!(cfg.adapter, Adapter::Acp);
         assert_eq!(cfg.command, PathBuf::from("/usr/local/bin/agy"));
-        assert_eq!(cfg.args, vec![OsString::from("acp"), OsString::from("--stdio")]);
+        assert_eq!(
+            cfg.args,
+            vec![OsString::from("acp"), OsString::from("--stdio")]
+        );
         assert_eq!(cfg.cwd, PathBuf::from("/tmp/my-folder"));
         assert_eq!(
             cfg.env.get(&OsString::from("PATH")),
@@ -215,9 +289,7 @@ mod tests {
 
         // Explicit PATH in profile.env must not be overwritten.
         let mut custom_path = profile.clone();
-        custom_path
-            .env
-            .insert("PATH".into(), "/custom/bin".into());
+        custom_path.env.insert("PATH".into(), "/custom/bin".into());
         let cfg2 = build_session_config(
             &custom_path,
             None,
@@ -245,5 +317,93 @@ mod tests {
             profile: None,
         };
         assert!(resolve_proxy_policy(Some(&missing_proxy)).is_err());
+
+        let codex_net = RuntimeError::new(ErrorCode::ProtocolError, "codex_network");
+        let codex_msg = localize_runtime_error(&codex_net);
+        assert!(codex_msg.contains("Codex"));
+        assert!(!codex_msg.contains("http://") && !codex_msg.contains("pass"));
+        assert!(is_retryable_runtime_error(&codex_net));
+        assert!(!is_retryable_runtime_error(&RuntimeError::new(
+            ErrorCode::TurnBusy,
+            "submit"
+        )));
+    }
+
+    #[test]
+    fn proxy_follow_uses_login_shell_fallback_and_respects_process_and_profile_overrides() {
+        let mut profile = AgentProfile {
+            id: "codex-1".into(),
+            name: "Codex".into(),
+            command: "codex".into(),
+            args: vec!["app-server".into(), "--stdio".into()],
+            adapter: Some("codex".into()),
+            home_mode: Some("native".into()),
+            env: BTreeMap::from([("HTTP_PROXY".into(), "http://127.0.0.1:9000".into())]),
+            env_unset: vec!["ALL_PROXY".into()],
+            proxy: Some(AgentProxyConfig {
+                mode: "follow".into(),
+                url: None,
+                profile: None,
+            }),
+        };
+        let login_proxy = BTreeMap::from([
+            ("HTTP_PROXY".into(), "http://127.0.0.1:7890".into()),
+            ("HTTPS_PROXY".into(), "http://127.0.0.1:7890".into()),
+            ("ALL_PROXY".into(), "socks5://127.0.0.1:7891".into()),
+            ("https_proxy".into(), "http://127.0.0.1:7890".into()),
+            ("NO_PROXY".into(), "localhost,.corp".into()),
+        ]);
+        let process_env = BTreeMap::from([("https_proxy".into(), "http://127.0.0.1:8888".into())]);
+
+        let cfg = build_session_config_with_proxy_fallback(
+            &profile,
+            None,
+            "/tmp/vault",
+            "/usr/bin",
+            &login_proxy,
+            &process_env,
+            "",
+            PermissionMode::Interactive,
+        )
+        .expect("follow config");
+
+        // Explicit profile.env wins over login shell fallback.
+        assert_eq!(
+            cfg.env.get(&OsString::from("HTTP_PROXY")),
+            Some(&Some(OsString::from("http://127.0.0.1:9000")))
+        );
+        // Explicit profile.env_unset wins over login shell fallback.
+        assert_eq!(cfg.env.get(&OsString::from("ALL_PROXY")), Some(&None));
+        // Missing in process env + untouched by profile -> injected from login shell.
+        assert_eq!(
+            cfg.env.get(&OsString::from("HTTPS_PROXY")),
+            Some(&Some(OsString::from("http://127.0.0.1:7890")))
+        );
+        assert_eq!(
+            cfg.env.get(&OsString::from("NO_PROXY")),
+            Some(&Some(OsString::from("localhost,.corp")))
+        );
+        // Present in GUI process env -> NOT overridden by login shell fallback.
+        assert!(!cfg.env.contains_key(&OsString::from("https_proxy")));
+
+        // ForceDirect must not inject login shell proxy fallback.
+        profile.proxy = Some(AgentProxyConfig {
+            mode: "force_direct".into(),
+            url: None,
+            profile: None,
+        });
+        let direct_cfg = build_session_config_with_proxy_fallback(
+            &profile,
+            None,
+            "/tmp/vault",
+            "/usr/bin",
+            &login_proxy,
+            &BTreeMap::new(),
+            "",
+            PermissionMode::Interactive,
+        )
+        .expect("direct config");
+        assert!(!direct_cfg.env.contains_key(&OsString::from("HTTPS_PROXY")));
+        assert!(!direct_cfg.env.contains_key(&OsString::from("NO_PROXY")));
     }
 }

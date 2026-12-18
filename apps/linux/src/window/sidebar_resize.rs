@@ -37,7 +37,6 @@ pub fn wrap_sidebar_with_resize_handle(
     handle.set_widget_name(match region {
         PanelRegion::Left => "hortus-left-sidebar-resize-handle",
         PanelRegion::Right => "hortus-right-sidebar-resize-handle",
-        PanelRegion::Bottom => "hortus-bottom-resize-handle",
     });
     handle.set_size_request(HANDLE_HIT_WIDTH, -1);
     handle.set_vexpand(true);
@@ -45,7 +44,6 @@ pub fn wrap_sidebar_with_resize_handle(
     let edge_align = match region {
         PanelRegion::Left => gtk4::Align::End,
         PanelRegion::Right => gtk4::Align::Start,
-        PanelRegion::Bottom => gtk4::Align::Fill,
     };
     handle.set_halign(edge_align);
 
@@ -141,7 +139,6 @@ impl WindowInner {
                     }),
                 self.state.borrow().right_sidebar_width,
             ),
-            PanelRegion::Bottom => return self.state.borrow().bottom_height,
         };
         if split.shows_sidebar() && widget.width() > 0 {
             f64::from(widget.width()).clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
@@ -261,7 +258,6 @@ impl WindowInner {
         match region {
             PanelRegion::Left => self.apply_sidebar_widths(DEFAULT_SIDEBAR_WIDTH, cur_right),
             PanelRegion::Right => self.apply_sidebar_widths(cur_left, DEFAULT_SIDEBAR_WIDTH),
-            PanelRegion::Bottom => return,
         }
         self.schedule_layout_save();
     }
@@ -454,7 +450,6 @@ impl WindowInner {
                 let desired_left = self.state.borrow().desired_left_width;
                 self.apply_sidebar_widths(desired_left, next_right);
             }
-            PanelRegion::Bottom => {}
         }
     }
 
@@ -468,7 +463,6 @@ impl WindowInner {
         let handle = match region {
             PanelRegion::Left => &self.left_resize_handle,
             PanelRegion::Right => &self.right_resize_handle,
-            PanelRegion::Bottom => return false,
         };
         let Some(origin_pt) = handle.compute_point(&self.window, &graphene::Point::new(3.0, 40.0))
         else {

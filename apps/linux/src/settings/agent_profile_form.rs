@@ -2,20 +2,31 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Agent 结构化配置档的表单辅助逻辑：模式/预设/代理/环境变量解析、格式化与保存前校验。
+//! Agent 协议配置档表单辅助逻辑：协议归一化、单行参数引号解析/格式化、本机已安装去重匹配、
+//! 1.4.0 旧配置无损分离与回写、代理/环境变量解析与保存前校验。
 
 use crate::i18n::{Key, fmt1, tr};
 use hortus_config::{AgentProfile, AgentProxyConfig};
-use std::collections::BTreeMap;
+use hortus_ffi::DiscoveredProtocolAgentInfo;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StructuredAgentPreset {
+pub enum ProtocolAgentPreset {
     Antigravity,
     Omp,
     Codex,
 }
 
-impl StructuredAgentPreset {
+impl ProtocolAgentPreset {
+    pub fn id_base(self) -> &'static str {
+        match self {
+            Self::Antigravity => "agy",
+            Self::Omp => "omp",
+            Self::Codex => "codex",
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Antigravity => tr(Key::SettingsPresetAntigravity),
@@ -24,10 +35,10 @@ impl StructuredAgentPreset {
         }
     }
 
-    pub fn adapter_combo_index(self) -> u32 {
+    pub fn adapter(self) -> &'static str {
         match self {
-            Self::Antigravity | Self::Omp => 1,
-            Self::Codex => 2,
+            Self::Antigravity | Self::Omp => "acp",
+            Self::Codex => "codex",
         }
     }
 
@@ -48,24 +59,193 @@ impl StructuredAgentPreset {
     }
 }
 
-pub fn adapter_from_combo_index(idx: u32) -> Option<String> {
-    match idx {
-        1 => Some("acp".to_string()),
-        2 => Some("codex".to_string()),
+pub fn normalize_protocol_adapter(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("acp") => Some("acp"),
+        Some("codex") => Some("codex"),
         _ => None,
     }
 }
 
-pub fn combo_index_from_adapter(adapter: Option<&str>) -> u32 {
-    match adapter
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("acp") => 1,
-        Some("codex") => 2,
+pub fn protocol_index_from_adapter(adapter: Option<&str>) -> u32 {
+    match normalize_protocol_adapter(adapter) {
+        Some("codex") => 1,
         _ => 0,
     }
+}
+
+pub fn adapter_from_protocol_index(idx: u32) -> &'static str {
+    match idx {
+        1 => "codex",
+        _ => "acp",
+    }
+}
+
+/// 分离可在 UI 编辑的协议配置档与 1.4.0 旧终端配置档（静默保留、不在 UI 暴露）。
+pub fn partition_protocol_and_legacy_profiles(
+    all: &[AgentProfile],
+) -> (Vec<AgentProfile>, Vec<AgentProfile>) {
+    let mut protocol = Vec::new();
+    let mut legacy = Vec::new();
+    for profile in all {
+        if let Some(adapter) = normalize_protocol_adapter(profile.adapter.as_deref()) {
+            let mut normalized = profile.clone();
+            normalized.adapter = Some(adapter.to_string());
+            if normalized
+                .home_mode
+                .as_deref()
+                .is_none_or(|m| m.trim().is_empty())
+            {
+                normalized.home_mode = Some("native".to_string());
+            }
+            protocol.push(normalized);
+        } else {
+            legacy.push(profile.clone());
+        }
+    }
+    (protocol, legacy)
+}
+
+pub fn make_unique_profile_id(
+    base: &str,
+    protocol_profiles: &[AgentProfile],
+    preserved_legacy: &[AgentProfile],
+) -> String {
+    let existing: BTreeSet<&str> = protocol_profiles
+        .iter()
+        .chain(preserved_legacy.iter())
+        .map(|p| p.id.as_str())
+        .collect();
+    let base = base.trim();
+    let base = if base.is_empty() { "custom" } else { base };
+    if !existing.contains(base) {
+        return base.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !existing.contains(candidate.as_str()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// 判断本机检测到的官方协议 CLI 是否已出现在「已配置」列表中（同协议且命令/二进制名/符号链接目标匹配）。
+pub fn is_detected_agent_configured(
+    agent: &DiscoveredProtocolAgentInfo,
+    profiles: &[AgentProfile],
+) -> bool {
+    let target_adapter = normalize_protocol_adapter(Some(agent.adapter.as_str()));
+    let target_exec = std::fs::canonicalize(&agent.executable)
+        .unwrap_or_else(|_| Path::new(&agent.executable).to_path_buf());
+    profiles.iter().any(|profile| {
+        if normalize_protocol_adapter(profile.adapter.as_deref()) != target_adapter {
+            return false;
+        }
+        let cmd = profile.command.trim();
+        if cmd.is_empty() {
+            return false;
+        }
+        if cmd == agent.executable || cmd == agent.binary_name {
+            return true;
+        }
+        if Path::new(cmd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|base| base == agent.binary_name)
+        {
+            return true;
+        }
+        if let Ok(resolved) = std::fs::canonicalize(cmd) {
+            return resolved == target_exec;
+        }
+        false
+    })
+}
+
+/// 将参数数组格式化为单行可编辑字符串；含空白、引号或反斜杠的参数自动加双引号转义。
+pub fn format_arguments(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty() {
+                return "\"\"".to_string();
+            }
+            let needs_quote = arg
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+            if !needs_quote {
+                return arg.clone();
+            }
+            let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\"")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 解析单行参数字符串为参数数组（支持空格分隔、单/双引号与反斜杠转义，绝不调用子进程）。
+pub fn parse_arguments(raw: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaping = false;
+    let mut has_token = false;
+
+    for ch in raw.chars() {
+        if escaping {
+            current.push(ch);
+            escaping = false;
+            has_token = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            has_token = true;
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                escaping = true;
+            } else {
+                current.push(ch);
+            }
+            has_token = true;
+            continue;
+        }
+        if ch == '\\' {
+            escaping = true;
+            has_token = true;
+        } else if ch == '\'' {
+            in_single = true;
+            has_token = true;
+        } else if ch == '"' {
+            in_double = true;
+            has_token = true;
+        } else if ch.is_whitespace() {
+            if has_token {
+                result.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else {
+            current.push(ch);
+            has_token = true;
+        }
+    }
+    if escaping {
+        current.push('\\');
+    }
+    if has_token {
+        result.push(current);
+    }
+    result
 }
 
 pub fn proxy_combo_index(proxy: Option<&AgentProxyConfig>) -> u32 {
@@ -184,38 +364,31 @@ pub fn parse_env_unset(raw: &str) -> Result<Vec<String>, usize> {
 }
 
 pub fn format_profile_subtitle(profile: &AgentProfile) -> String {
-    let tag = match profile
-        .adapter
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("acp") => Some(tr(Key::SettingsProfileModeAcp)),
-        Some("codex") => Some(tr(Key::SettingsProfileModeCodex)),
-        _ => None,
+    let tag = match normalize_protocol_adapter(profile.adapter.as_deref()) {
+        Some("codex") => tr(Key::SettingsProfileModeCodex),
+        _ => tr(Key::SettingsProfileModeAcp),
     };
     let cmd = profile.command.trim();
-    match (tag, cmd.is_empty()) {
-        (Some(t), false) => format!("{t} · {cmd}"),
-        (Some(t), true) => t.to_string(),
-        (None, _) => profile.command.clone(),
+    if cmd.is_empty() {
+        format!("{tag} · {}", tr(Key::SettingsProfileCommandUnset))
+    } else {
+        format!("{tag} · {cmd}")
     }
 }
 
-/// 保存前严格校验当前选中档的文本缓冲区与全量配置档，并按实际选中模式清洗字段。
+/// 保存前严格校验当前选中档与全量协议配置档，并将 1.4.0 旧配置档无损拼回写盘。
 pub fn finalize_profiles_for_save(
-    profiles: &[AgentProfile],
+    protocol_profiles: &[AgentProfile],
+    preserved_legacy: &[AgentProfile],
     selected_idx: Option<usize>,
     active_env_text: &str,
     active_env_unset_text: &str,
     active_proxy_mode_idx: u32,
     active_proxy_url: &str,
 ) -> Result<Vec<AgentProfile>, String> {
-    let mut out = profiles.to_vec();
+    let mut working = protocol_profiles.to_vec();
     if let Some(idx) = selected_idx
-        && let Some(active) = out.get_mut(idx)
-        && active.adapter.is_some()
+        && let Some(active) = working.get_mut(idx)
     {
         active.env = parse_env_overrides(active_env_text)
             .map_err(|line| fmt1(Key::SettingsValidationEnvInvalid, line))?;
@@ -239,34 +412,42 @@ pub fn finalize_profiles_for_save(
         }
     }
 
-    for profile in &mut out {
-        if let Some(adapter) = profile.adapter.as_deref() {
-            let normalized = adapter.trim().to_ascii_lowercase();
-            profile.adapter = Some(normalized);
-            if profile.home_mode.is_none() {
-                profile.home_mode = Some("native".to_string());
-            }
-            if let Some(ref mut proxy) = profile.proxy {
-                let mode_norm = match proxy.mode.trim().to_ascii_lowercase().as_str() {
-                    "force_direct" | "direct" => "force_direct",
-                    "force_proxy" | "proxy" => "force_proxy",
-                    _ => "follow",
-                };
-                proxy.mode = mode_norm.to_string();
-                if mode_norm == "force_proxy" {
-                    let valid = validate_proxy_url(proxy.url.as_deref().unwrap_or_default())
-                        .map_err(|()| tr(Key::SettingsValidationProxyUrlMissing).to_string())?;
-                    proxy.url = Some(valid);
-                } else {
-                    proxy.url = None;
-                }
-            }
-        } else {
-            profile.home_mode = None;
-            profile.proxy = None;
-            profile.env.clear();
-            profile.env_unset.clear();
+    let mut out = preserved_legacy.to_vec();
+    out.reserve(working.len());
+    for mut profile in working {
+        profile.name = profile.name.trim().to_string();
+        profile.command = profile.command.trim().to_string();
+        if profile.name.is_empty() {
+            return Err(tr(Key::SettingsValidationProfileNameMissing).to_string());
         }
+        if profile.command.is_empty() {
+            return Err(tr(Key::SettingsValidationProfileCmdMissing).to_string());
+        }
+        let adapter = normalize_protocol_adapter(profile.adapter.as_deref()).unwrap_or("acp");
+        profile.adapter = Some(adapter.to_string());
+        if profile
+            .home_mode
+            .as_deref()
+            .is_none_or(|m| m.trim().is_empty())
+        {
+            profile.home_mode = Some("native".to_string());
+        }
+        if let Some(ref mut proxy) = profile.proxy {
+            let mode_norm = match proxy.mode.trim().to_ascii_lowercase().as_str() {
+                "force_direct" | "direct" => "force_direct",
+                "force_proxy" | "proxy" => "force_proxy",
+                _ => "follow",
+            };
+            proxy.mode = mode_norm.to_string();
+            if mode_norm == "force_proxy" {
+                let valid = validate_proxy_url(proxy.url.as_deref().unwrap_or_default())
+                    .map_err(|()| tr(Key::SettingsValidationProxyUrlMissing).to_string())?;
+                proxy.url = Some(valid);
+            } else {
+                proxy.url = None;
+            }
+        }
+        out.push(profile);
     }
     Ok(out)
 }
@@ -276,15 +457,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arguments_parse_and_format_support_quotes_spaces_and_escapes() {
+        assert_eq!(
+            parse_arguments("app-server --stdio"),
+            vec!["app-server", "--stdio"]
+        );
+        assert_eq!(
+            parse_arguments(r#"--prompt "hello \"world\"" --tag 'my note' --empty """#),
+            vec![
+                "--prompt",
+                r#"hello "world""#,
+                "--tag",
+                "my note",
+                "--empty",
+                ""
+            ]
+        );
+        assert_eq!(parse_arguments("   "), Vec::<String>::new());
+
+        let args = vec![
+            "acp".to_string(),
+            "--note".to_string(),
+            "folder/my note.md".to_string(),
+            "a\"b".to_string(),
+            "".to_string(),
+        ];
+        let formatted = format_arguments(&args);
+        assert_eq!(parse_arguments(&formatted), args);
+    }
+
+    #[test]
     fn env_parsing_validates_format_and_preserves_values_with_equals() {
         let parsed =
             parse_env_overrides("NO_COLOR=1\nTOKEN=abc=def==\n  \nKEY_2=hello world\n").unwrap();
         assert_eq!(parsed.get("NO_COLOR").map(String::as_str), Some("1"));
         assert_eq!(parsed.get("TOKEN").map(String::as_str), Some("abc=def=="));
-        assert_eq!(
-            parsed.get("KEY_2").map(String::as_str),
-            Some("hello world")
-        );
+        assert_eq!(parsed.get("KEY_2").map(String::as_str), Some("hello world"));
 
         assert_eq!(parse_env_overrides("MISSING_EQ"), Err(1));
         assert_eq!(parse_env_overrides("OK=1\n=empty_key"), Err(2));
@@ -302,49 +510,32 @@ mod tests {
     }
 
     #[test]
-    fn finalize_clears_structured_fields_for_terminal_and_validates_proxy() {
-        let terminal = AgentProfile {
-            id: "t1".into(),
-            name: "Term".into(),
+    fn partition_and_finalize_preserve_legacy_profiles_losslessly() {
+        let legacy = AgentProfile {
+            id: "legacy-term".into(),
+            name: "Legacy".into(),
             command: "/bin/sh".into(),
             args: vec!["{guide}".into()],
             adapter: None,
-            home_mode: Some("native".into()),
-            env: BTreeMap::from([("A".into(), "1".into())]),
-            env_unset: vec!["B".into()],
-            proxy: Some(AgentProxyConfig {
-                mode: "force_direct".into(),
-                url: None,
-                profile: None,
-            }),
-        };
-        let cleaned = finalize_profiles_for_save(&[terminal], Some(0), "", "", 0, "").unwrap();
-        assert_eq!(cleaned[0].home_mode, None);
-        assert!(cleaned[0].env.is_empty());
-        assert!(cleaned[0].env_unset.is_empty());
-        assert_eq!(cleaned[0].proxy, None);
-
-        let structured = AgentProfile {
-            id: "s1".into(),
-            name: "ACP".into(),
-            command: "agy".into(),
-            args: vec!["acp".into(), "--stdio".into()],
-            adapter: Some("acp".into()),
             ..Default::default()
         };
-        assert!(
-            finalize_profiles_for_save(
-                std::slice::from_ref(&structured),
-                Some(0),
-                "",
-                "",
-                2,
-                "  "
-            )
-            .is_err()
-        );
+        let codex = AgentProfile {
+            id: "codex".into(),
+            name: "Codex".into(),
+            command: "codex".into(),
+            args: vec!["app-server".into(), "--stdio".into()],
+            adapter: Some("codex".into()),
+            ..Default::default()
+        };
+        let (proto, preserved) = partition_protocol_and_legacy_profiles(&[legacy.clone(), codex]);
+        assert_eq!(proto.len(), 1);
+        assert_eq!(proto[0].id, "codex");
+        assert_eq!(preserved, vec![legacy]);
+
+        assert!(finalize_profiles_for_save(&proto, &preserved, Some(0), "", "", 2, "  ").is_err());
         let saved = finalize_profiles_for_save(
-            &[structured],
+            &proto,
+            &preserved,
             Some(0),
             "FOO=bar",
             "OLD_VAR",
@@ -352,16 +543,58 @@ mod tests {
             "http://127.0.0.1:7890",
         )
         .unwrap();
-        assert_eq!(saved[0].home_mode.as_deref(), Some("native"));
-        assert_eq!(saved[0].env.get("FOO").map(String::as_str), Some("bar"));
-        assert_eq!(saved[0].env_unset, vec!["OLD_VAR"]);
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].id, "legacy-term");
+        assert_eq!(saved[0].adapter, None);
+        assert_eq!(saved[1].id, "codex");
+        assert_eq!(saved[1].home_mode.as_deref(), Some("native"));
+        assert_eq!(saved[1].env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(saved[1].env_unset, vec!["OLD_VAR"]);
         assert_eq!(
-            saved[0].proxy,
+            saved[1].proxy,
             Some(AgentProxyConfig {
                 mode: "force_proxy".into(),
                 url: Some("http://127.0.0.1:7890".into()),
                 profile: None,
             })
         );
+    }
+
+    #[test]
+    fn detected_agent_matching_checks_adapter_and_binary_or_path() {
+        let detected = DiscoveredProtocolAgentInfo {
+            id: "codex".into(),
+            display_name: "Codex".into(),
+            binary_name: "codex".into(),
+            executable: "/usr/local/bin/codex".into(),
+            adapter: "codex".into(),
+            suggested_args: vec!["app-server".into(), "--stdio".into()],
+        };
+        let wrong_adapter = AgentProfile {
+            id: "p1".into(),
+            name: "Codex".into(),
+            command: "codex".into(),
+            adapter: Some("acp".into()),
+            ..Default::default()
+        };
+        assert!(!is_detected_agent_configured(&detected, &[wrong_adapter]));
+
+        let bare_cmd = AgentProfile {
+            id: "p2".into(),
+            name: "Codex".into(),
+            command: "codex".into(),
+            adapter: Some("codex".into()),
+            ..Default::default()
+        };
+        assert!(is_detected_agent_configured(&detected, &[bare_cmd]));
+
+        let abs_cmd = AgentProfile {
+            id: "p3".into(),
+            name: "Codex".into(),
+            command: "/opt/bin/codex".into(),
+            adapter: Some("codex".into()),
+            ..Default::default()
+        };
+        assert!(is_detected_agent_configured(&detected, &[abs_cmd]));
     }
 }

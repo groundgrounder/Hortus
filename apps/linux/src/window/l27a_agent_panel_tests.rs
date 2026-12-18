@@ -26,6 +26,7 @@ use hortus_ffi::WorkspaceCore;
 use hortus_history::SessionState as HistorySessionState;
 use hortus_vault::note::resolve_standalone_path;
 use libadwaita as adw;
+use libadwaita::prelude::AdwDialogExt;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
@@ -485,6 +486,7 @@ fn open_window_with_vault(
         Some(services),
     );
     win.present();
+    win.inner.agent_panel.set_auto_preconnect_enabled(false);
     win.inner.open_vault_path(vault_dir.to_path_buf());
     assert!(
         pump_until(4000, || {
@@ -1246,33 +1248,39 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_with_new_snapshot() {
                     .expect("list sessions after resume");
                 assert_eq!(
                     all_sessions.len(),
-                    2,
-                    "resuming a session must create a brand-new pre-launch snapshot record"
+                    1,
+                    "resuming a valid local session must reuse its snapshot in place (0 proliferation)"
                 );
 
-                // 3. 顺带验证 Codex 协议同样可在原生面板端到端建链与流式回复。
+                // 3. 顺带验证 Codex 协议同样可在原生面板端到端建链与流式回复（无效本地快照回退新建快照）。
                 let (codex_mock, codex_peer) = make_mock(MockHandshake::Codex {
                     thread_id: "codex-thread-a7".into(),
                     model_id: "codex-confirmed-v1".into(),
                 });
                 factory.push_transport(codex_mock);
-                let codex_rec = hortus_history::SessionRecord {
-                    format: 1,
-                    id: "dummy-local".into(),
-                    vault: vault_str,
-                    created_at_ms: 1_700_000_000_000,
-                    started_at_ms: None,
-                    ended_at_ms: None,
-                    state: HistorySessionState::Exited,
-                    snapshot: "snapshot".into(),
-                    stats: None,
-                    exit_code: Some(0),
-                    error: None,
+                let codex_rec = hortus_ffi::AgentSessionDetailInfo {
+                    base: hortus_ffi::AgentSessionInfo {
+                        id: "dummy-local".into(),
+                        vault: vault_str.clone(),
+                        state: "exited".into(),
+                        snapshot_path: String::new(),
+                        created_at_ms: 1_700_000_000_000,
+                        started_at_ms: None,
+                        ended_at_ms: None,
+                        entries: 0,
+                        bytes: 0,
+                        method: "copy".into(),
+                        error: None,
+                        usable: false,
+                        snapshot_at_ms: 1_700_000_000_000,
+                        exit_code: Some(0),
+                    },
                     adapter: Some("codex".into()),
                     external_session_id: Some("codex-thread-a7".into()),
                     profile_id: None,
                     title: None,
                     updated_at_ms: None,
+                    has_transcript: false,
                 };
                 win.inner.agent_panel.resume_session(codex_rec);
                 codex_peer.call_while_pumping("initialize");
@@ -1285,6 +1293,14 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_with_new_snapshot() {
                             && win.inner.agent_panel.confirmed_model_text() == "codex-confirmed-v1"
                     }),
                     "Codex session should converge to Ready"
+                );
+                let after_fallback_sessions = core
+                    .list_agent_sessions_full(Some(vault_str))
+                    .expect("list sessions after invalid snapshot fallback");
+                assert_eq!(
+                    after_fallback_sessions.len(),
+                    2,
+                    "invalid/unusable local snapshot must fall back to creating a new snapshot"
                 );
                 assert!(
                     win.inner
@@ -1382,8 +1398,28 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                 }));
                 assert_eq!(live_agent_session_threads(), 1);
 
-                // 切换文件夹 -> 立即关闭库 A 会话
+                // 切换文件夹 -> 活跃任务确认后立即关闭库 A 会话
                 win.inner.open_vault_path(vault_b.clone());
+                assert!(
+                    pump_until(2000, || {
+                        win.inner
+                            .state
+                            .borrow()
+                            .last_alert_dialog
+                            .upgrade()
+                            .is_some()
+                    }),
+                    "switching vault with active Agent must prompt confirmation"
+                );
+                let switch_dlg = win
+                    .inner
+                    .state
+                    .borrow()
+                    .last_alert_dialog
+                    .upgrade()
+                    .unwrap();
+                switch_dlg.emit_by_name::<()>("response", &[&"confirm"]);
+                switch_dlg.force_close();
                 assert!(
                     pump_until(4000, || {
                         win.inner.state.borrow().scan_complete
@@ -1432,13 +1468,37 @@ fn l27a_a8_vault_switch_and_window_close_clean_threads_and_zero_cycles() {
                 let close_started = Instant::now();
                 let prop = win.inner.handle_window_close();
                 let close_elapsed = close_started.elapsed();
-                assert_eq!(prop, glib::Propagation::Proceed);
+                assert_eq!(prop, glib::Propagation::Stop);
                 assert!(
                     close_elapsed < Duration::from_millis(500),
                     "handle_window_close must not block GTK main thread (took {close_elapsed:?})"
                 );
-                win.inner.window.destroy();
+                assert!(
+                    pump_until(2000, || {
+                        win.inner
+                            .state
+                            .borrow()
+                            .last_alert_dialog
+                            .upgrade()
+                            .is_some()
+                    }),
+                    "closing window with active Agent must prompt confirmation"
+                );
+                let close_dlg = win
+                    .inner
+                    .state
+                    .borrow()
+                    .last_alert_dialog
+                    .upgrade()
+                    .unwrap();
                 drop(win);
+                let confirm_started = Instant::now();
+                close_dlg.emit_by_name::<()>("response", &[&"confirm"]);
+                close_dlg.force_close();
+                assert!(
+                    confirm_started.elapsed() < Duration::from_millis(500),
+                    "confirming active-task close must not block GTK main thread"
+                );
                 assert!(
                     pump_until(4000, || live_agent_session_threads() == 0),
                     "vault B session thread must exit after window close"

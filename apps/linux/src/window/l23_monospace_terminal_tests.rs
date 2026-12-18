@@ -257,8 +257,8 @@ fn l23_04_real_vte_cell_aspect_and_terminal_zoom_shortcuts() {
                         .win
                         .inner
                         .terminal_host
-                        .open_shell_in_region(PanelRegion::Bottom);
-                    h.win.inner.set_region_revealed(PanelRegion::Bottom, true);
+                        .open_shell_in_region(PanelRegion::Right);
+                    h.win.inner.set_region_revealed(PanelRegion::Right, true);
                     pump_ms(180);
 
                     let resolved = h
@@ -625,8 +625,8 @@ fn l23_06_settings_terminal_font_selector_roundtrip_and_zero_leaks() {
                         .win
                         .inner
                         .terminal_host
-                        .open_shell_in_region(PanelRegion::Bottom);
-                    h.win.inner.set_region_revealed(PanelRegion::Bottom, true);
+                        .open_shell_in_region(PanelRegion::Right);
+                    h.win.inner.set_region_revealed(PanelRegion::Right, true);
                     pump_ms(120);
 
                     h.win
@@ -701,6 +701,14 @@ fn l23_06_settings_terminal_font_selector_roundtrip_and_zero_leaks() {
                         }),
                         "saving selected monospace family should update ConfigSnapshot"
                     );
+                    drop(dlg);
+                    assert!(
+                        pump_until(2000, || {
+                            h.win.inner.state.borrow().settings_dialog.is_none()
+                                && dlg_strong_count() == 0
+                        }),
+                        "SettingsDialog should auto-close and drop cleanly after saving"
+                    );
                     let saved_toml = std::fs::read_to_string(&h.config_path).unwrap();
                     assert!(
                         saved_toml.contains("# L23-PRESERVED-COMMENT"),
@@ -719,6 +727,21 @@ fn l23_06_settings_terminal_font_selector_roundtrip_and_zero_leaks() {
                     );
 
                     // 2. 未安装字体与非等宽字体均保留原值并显示清晰回退提示
+                    h.win
+                        .inner
+                        .open_settings_dialog(Some(SettingsPage::Terminal));
+                    let dlg = h
+                        .win
+                        .inner
+                        .state
+                        .borrow()
+                        .settings_dialog
+                        .clone()
+                        .expect("settings dialog should reopen");
+                    let dlg_strong_count = dlg.strong_count_probe();
+                    assert!(pump_until(4000, || {
+                        dlg.terminal_fonts_loaded() && dlg.config_loaded_for_test()
+                    }));
                     dlg.set_terminal_font_spec("Menlo");
                     pump_ms(30);
                     let missing_lbl = dlg.terminal_font_selected_label().unwrap_or_default();
@@ -757,8 +780,28 @@ fn l23_06_settings_terminal_font_selector_roundtrip_and_zero_leaks() {
                         }),
                         "Monospace 13 roundtrip must succeed"
                     );
+                    drop(dlg);
+                    assert!(pump_until(2000, || {
+                        h.win.inner.state.borrow().settings_dialog.is_none()
+                            && dlg_strong_count() == 0
+                    }));
 
                     // 4. 选回系统默认并保存，清除 terminal_font 并保留注释
+                    h.win
+                        .inner
+                        .open_settings_dialog(Some(SettingsPage::Terminal));
+                    let dlg = h
+                        .win
+                        .inner
+                        .state
+                        .borrow()
+                        .settings_dialog
+                        .clone()
+                        .expect("settings dialog should reopen for reset");
+                    let dlg_strong_count = dlg.strong_count_probe();
+                    assert!(pump_until(4000, || {
+                        dlg.terminal_fonts_loaded() && dlg.config_loaded_for_test()
+                    }));
                     dlg.select_terminal_font_index(0);
                     pump_ms(30);
                     assert!(!dlg.terminal_font_fallback_visible());
@@ -775,14 +818,14 @@ fn l23_06_settings_terminal_font_selector_roundtrip_and_zero_leaks() {
                     let cleared_toml = std::fs::read_to_string(&h.config_path).unwrap();
                     assert!(cleared_toml.contains("# L23-PRESERVED-COMMENT"));
 
-                    // 5. 关闭设置窗与主窗，验证双零引用循环
-                    dlg.force_close();
+                    // 5. 自动关闭设置窗与关闭主窗，验证双零引用循环
                     drop(dlg);
-                    pump_ms(120);
-                    assert_eq!(
-                        dlg_strong_count(),
-                        0,
-                        "SettingsDialog leaked strong reference after close"
+                    assert!(
+                        pump_until(2000, || {
+                            h.win.inner.state.borrow().settings_dialog.is_none()
+                                && dlg_strong_count() == 0
+                        }),
+                        "SettingsDialog leaked strong reference after auto-close"
                     );
                     h.close_and_assert_zero_leaks();
                 },
