@@ -166,6 +166,9 @@ pub(super) fn layout_graph_inner(
         let mut values = base[rank].clone();
         permutations_of(&mut values, 0, &mut permutations);
         for permutation in permutations {
+            if permutation == base[rank] {
+                continue;
+            }
             let mut order = base.clone();
             order[rank] = permutation;
             if let Ok(candidate) = layout_graph_with_order(
