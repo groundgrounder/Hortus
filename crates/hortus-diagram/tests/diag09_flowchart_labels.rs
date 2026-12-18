@@ -1,5 +1,6 @@
-//! DIAG-09 专项回归：复杂 TB/BT 流程图边标签防重叠/防遮箭头/归属清晰、
-//! 长英文与代码标识符单行展宽与防孤儿尾字智能断词、以及窄宽多端口路由分布。
+//! DIAG-09 专项回归（ELK Layered 管线）：3 份公开样本全宽双主题矩阵上的
+//! 骑线居中标签、标签净空与避箭、零穿卡/零压线、长标识符单行与反孤儿断词、
+//! 窄宽端口有序对称与零异常回折小钩，以及确定性与布局性能。
 
 use hortus_diagram::{
     DeterministicMetrics, Diagram, FontMetrics, LayoutOptions, Marker, Point, Primitive, Rect,
@@ -10,12 +11,69 @@ use std::time::Instant;
 
 const DENSE_LABELED: &str =
     include_str!("../../../fixtures/mermaid/flowchart/dense-labeled-identifiers.mmd");
+const ISSUE1_PIPELINE: &str =
+    include_str!("../../../fixtures/mermaid/flowchart/issue1-complex-pipeline.mmd");
 const NARROW_FANOUT: &str =
     include_str!("../../../fixtures/mermaid/flowchart/narrow-port-fanout.mmd");
 const RESEARCH: &str = include_str!("../../../fixtures/mermaid/flowchart/research.mmd");
 
 const DIAG09_WIDTHS: [f64; 8] = [160.0, 240.0, 360.0, 480.0, 700.0, 760.0, 900.0, 1100.0];
 const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
+/// 标签胶囊离任意箭头三角形外接框的最小净空。
+const MARKER_CLEARANCE: f64 = 9.0;
+/// 任意两标签外框的最小间距。
+const LABEL_GAP: f64 = 6.0;
+/// 骑线标签：胶囊与所属边线段的最大距离。
+const RIDE_DISTANCE: f64 = 1.0;
+
+/// `(节点 ID, 完整标识符, 断词规则)`：`Camel` 不得在小写字母之间断开，
+/// `Snake` 必须在 `_` 之后断开，`Any` 只校验反孤儿尾行。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rule {
+    Camel,
+    Snake,
+    Any,
+}
+
+struct Sample {
+    name: &'static str,
+    source: &'static str,
+    identifiers: &'static [(&'static str, &'static str, Rule)],
+}
+
+const SAMPLES: [Sample; 3] = [
+    Sample {
+        name: "dense-labeled",
+        source: DENSE_LABELED,
+        identifiers: &[
+            ("S", "OfflineSampleBufferSource", Rule::Camel),
+            ("D", "OfflineFeatureStreamManager", Rule::Camel),
+            ("A", "StreamMetricsAggregatorService", Rule::Camel),
+            ("C", "checkpoint_shard_manifest_registry", Rule::Snake),
+        ],
+    },
+    Sample {
+        name: "issue1-pipeline",
+        source: ISSUE1_PIPELINE,
+        identifiers: &[
+            ("Ingest", "RawEventIngestionGateway", Rule::Camel),
+            ("Parse", "SchemaNormalizationWorker", Rule::Camel),
+            ("Sample", "stream_sampling_policy_registry", Rule::Snake),
+            ("Enrich", "FeatureEnrichmentCoordinator", Rule::Camel),
+            ("Score", "ModelScoringInferencePool", Rule::Camel),
+            ("Store", "feature_snapshot_archive_store", Rule::Snake),
+            ("Merge", "ResultAggregationServiceHub", Rule::Camel),
+        ],
+    },
+    Sample {
+        name: "narrow-fanout",
+        source: NARROW_FANOUT,
+        identifiers: &[
+            ("Root", "pipeline/batch-scheduler:sync", Rule::Any),
+            ("Retry", "unbreakablelowercasetokenvalue", Rule::Any),
+        ],
+    },
+];
 
 struct EdgeRoute {
     edge: usize,
@@ -24,14 +82,18 @@ struct EdgeRoute {
     end: Marker,
 }
 
-fn render_flowchart(source: &str, width: f64, theme: Theme, fonts: &mut dyn FontMetrics) -> Scene {
+fn graph_of(source: &str) -> hortus_diagram::Graph {
     let Diagram::Graph(graph) =
         parse_diagram(source).unwrap_or_else(|e| panic!("parse failed: {e}"))
     else {
         panic!("expected flowchart Graph");
     };
+    graph
+}
+
+fn render_flowchart(source: &str, width: f64, theme: Theme, fonts: &mut dyn FontMetrics) -> Scene {
     layout_graph(
-        &graph,
+        &graph_of(source),
         &LayoutOptions {
             width,
             theme,
@@ -338,14 +400,76 @@ fn contains_point(rect: Rect, point: Point, tol: f64) -> bool {
         && point.y <= rect.y + rect.height + tol
 }
 
-fn check_dense_scene_geometry(scene: &Scene, context: &str, check_strict_labels: bool) {
+fn point_to_segment_distance(p: Point, a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-9 {
+        return (p.x - a.x).hypot(p.y - a.y);
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
+    let proj = Point {
+        x: a.x + t * dx,
+        y: a.y + t * dy,
+    };
+    (p.x - proj.x).hypot(p.y - proj.y)
+}
+
+fn path_distance(rect: Rect, points: &[Point]) -> f64 {
+    shortest_connector(rect, points).map_or(f64::INFINITY, |(_, _, d)| d)
+}
+
+fn crossing_count(routes: &[EdgeRoute]) -> usize {
+    let mut count = 0;
+    for (i, a) in routes.iter().enumerate() {
+        for b in &routes[i + 1..] {
+            for sa in a.points.windows(2) {
+                for sb in b.points.windows(2) {
+                    let ah = (sa[0].y - sa[1].y).abs() < 0.001;
+                    let bh = (sb[0].y - sb[1].y).abs() < 0.001;
+                    if ah == bh {
+                        continue;
+                    }
+                    let (h, v) = if ah { (sa, sb) } else { (sb, sa) };
+                    if v[0].x > h[0].x.min(h[1].x) + 0.001
+                        && v[0].x < h[0].x.max(h[1].x) - 0.001
+                        && h[0].y > v[0].y.min(v[1].y) + 0.001
+                        && h[0].y < v[0].y.max(v[1].y) - 0.001
+                    {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+#[derive(Default, Debug)]
+struct SceneReport {
+    min_label_gap: f64,
+    min_marker_clearance: f64,
+    max_ride_distance: f64,
+    crossings: usize,
+    max_vertices: usize,
+}
+
+/// 统一几何核验。`strict`（≥ 360px）启用全部标签契约；`ride`（≥ 480px）
+/// 要求全部标签胶囊骑在所属边线上。
+fn check_scene(scene: &Scene, context: &str, strict: bool, ride: bool) -> SceneReport {
     assert!(!scene.metrics.horizontal_overflow, "{context}: overflow");
     assert_eq!(scene.metrics.node_overlaps, 0, "{context}: node overlaps");
     let routes = edge_routes(scene);
     let pills = label_pills(scene);
     let cards: Vec<Rect> = scene.hit_regions.iter().map(|h| h.rect).collect();
+    let mut report = SceneReport {
+        min_label_gap: f64::INFINITY,
+        min_marker_clearance: f64::INFINITY,
+        crossings: crossing_count(&routes),
+        max_vertices: routes.iter().map(|r| r.points.len()).max().unwrap_or(0),
+        ..SceneReport::default()
+    };
 
-    // 画布边界与零穿卡检查。
     for route in &routes {
         for pt in &route.points {
             assert!(
@@ -357,6 +481,14 @@ fn check_dense_scene_geometry(scene: &Scene, context: &str, check_strict_labels:
                     && pt.y <= scene.height + 0.5,
                 "{context}: edge {} out of canvas: {pt:?}",
                 route.edge
+            );
+        }
+        for pair in route.points.windows(2) {
+            assert!(
+                (pair[0].x - pair[1].x).abs() < 0.001 || (pair[0].y - pair[1].y).abs() < 0.001,
+                "{context}: edge {} not orthogonal: {:?}",
+                route.edge,
+                route.points
             );
         }
         let first = route.points[0];
@@ -376,12 +508,10 @@ fn check_dense_scene_geometry(scene: &Scene, context: &str, check_strict_labels:
             );
         }
     }
-
-    if !check_strict_labels {
-        return;
+    if !strict {
+        return report;
     }
 
-    // 收集全部箭头三角形外接矩形。
     let mut markers: Vec<(usize, Rect)> = Vec::new();
     for route in &routes {
         if route.start != Marker::None
@@ -402,25 +532,16 @@ fn check_dense_scene_geometry(scene: &Scene, context: &str, check_strict_labels:
             markers.push((route.edge, m));
         }
     }
-
-    // 1. 零标签重叠 & 任意两标签最小外框间距 >= 6.0 px。
-    let mut min_gap = f64::INFINITY;
     for (i, (edge_a, rect_a)) in pills.iter().enumerate() {
         for (edge_b, rect_b) in &pills[i + 1..] {
-            assert!(
-                !shrink(*rect_a, 0.25).intersects(*rect_b),
-                "{context}: labels of edges {edge_a} ({rect_a:?}) and {edge_b} ({rect_b:?}) overlap"
-            );
             let gap = rect_distance(*rect_a, *rect_b);
-            min_gap = min_gap.min(gap);
+            report.min_label_gap = report.min_label_gap.min(gap);
             assert!(
-                gap >= 6.0 - 0.01,
-                "{context}: labels of edges {edge_a} ({rect_a:?}) and {edge_b} ({rect_b:?}) too close: {gap:.2}px < 6.0px"
+                gap >= LABEL_GAP - 0.01,
+                "{context}: labels of edges {edge_a} ({rect_a:?}) and {edge_b} ({rect_b:?}) too close: {gap:.2}px"
             );
         }
     }
-
-    // 2. 零标签压节点、零压盖任意箭头、零压盖他边、零归属视线穿他边或卡片。
     for (edge_id, rect) in &pills {
         let inner = shrink(*rect, 0.5);
         assert!(
@@ -428,9 +549,11 @@ fn check_dense_scene_geometry(scene: &Scene, context: &str, check_strict_labels:
             "{context}: label of edge {edge_id} {rect:?} hits a card"
         );
         for (marker_edge, marker) in &markers {
+            let clearance = rect_distance(*rect, *marker);
+            report.min_marker_clearance = report.min_marker_clearance.min(clearance);
             assert!(
-                !shrink(*rect, 0.25).intersects(*marker),
-                "{context}: label of edge {edge_id} {rect:?} covers marker of edge {marker_edge} {marker:?}"
+                clearance >= MARKER_CLEARANCE - 0.01,
+                "{context}: label of edge {edge_id} {rect:?} only {clearance:.2}px from marker of edge {marker_edge} {marker:?}"
             );
         }
         for other in &routes {
@@ -451,24 +574,24 @@ fn check_dense_scene_geometry(scene: &Scene, context: &str, check_strict_labels:
             attribution_clear(*rect, *edge_id, &routes, &cards),
             "{context}: label of edge {edge_id} {rect:?} has obstructed attribution sightline"
         );
+        let own = routes
+            .iter()
+            .filter(|r| r.edge == *edge_id)
+            .map(|r| path_distance(*rect, &r.points))
+            .fold(f64::INFINITY, f64::min);
+        report.max_ride_distance = report.max_ride_distance.max(own);
+        if ride {
+            assert!(
+                own <= RIDE_DISTANCE,
+                "{context}: label of edge {edge_id} {rect:?} floats {own:.2}px away from its edge"
+            );
+        }
     }
-
-    println!(
-        "{context}: {}x{}, {} pills, min_label_gap={min_gap:.2}px",
-        scene.width,
-        scene.height,
-        pills.len()
-    );
+    report
 }
 
-fn check_identifier_wrapping(scene: &Scene, width: f64, context: &str) {
-    let identifiers = [
-        ("S", "OfflineSampleBufferSource", true),
-        ("D", "OfflineFeatureStreamManager", true),
-        ("A", "StreamMetricsAggregatorService", true),
-        ("C", "checkpoint_shard_manifest_registry", false),
-    ];
-    for (id, full, is_camel) in identifiers {
+fn check_identifier_wrapping(scene: &Scene, width: f64, sample: &Sample, context: &str) {
+    for &(id, full, rule) in sample.identifiers {
         let lines = node_text_lines(scene, id);
         assert!(!lines.is_empty(), "{context}: node {id} missing text");
         assert_eq!(
@@ -482,42 +605,42 @@ fn check_identifier_wrapping(scene: &Scene, width: f64, context: &str) {
                 1,
                 "{context}: node {id} ({full}) must stay single-line at width={width}: {lines:?}"
             );
-        } else if lines.len() > 1 {
-            let last = lines.last().unwrap();
-            let last_alnum = last.chars().filter(|c| c.is_ascii_alphanumeric()).count();
-            assert!(
-                last_alnum >= 3,
-                "{context}: node {id} ({full}) produced orphan tail `{last}`: {lines:?}"
-            );
-            // 校验词边界断开：CamelCase 不得在单词内部折断，snake_case 优先在 `_` 后断开。
-            for pair in lines.windows(2) {
-                let prev_last = pair[0].chars().last().unwrap();
-                let next_first = pair[1].chars().next().unwrap();
-                if is_camel {
-                    assert!(
-                        !(prev_last.is_ascii_lowercase() && next_first.is_ascii_lowercase()),
-                        "{context}: CamelCase {id} split mid-word `{}` | `{}`",
-                        pair[0],
-                        pair[1]
-                    );
-                } else {
-                    assert!(
-                        prev_last == '_',
-                        "{context}: snake_case {id} did not break after `_`: `{}` | `{}`",
-                        pair[0],
-                        pair[1]
-                    );
-                }
+            continue;
+        }
+        if lines.len() < 2 {
+            continue;
+        }
+        let tail = lines.last().unwrap();
+        let tail_alnum = tail.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+        assert!(
+            tail_alnum >= 3,
+            "{context}: node {id} ({full}) produced orphan tail `{tail}`: {lines:?}"
+        );
+        for pair in lines.windows(2) {
+            let prev_last = pair[0].chars().last().unwrap();
+            let next_first = pair[1].chars().next().unwrap();
+            match rule {
+                Rule::Camel => assert!(
+                    !(prev_last.is_ascii_lowercase() && next_first.is_ascii_lowercase()),
+                    "{context}: CamelCase {id} split mid-word `{}` | `{}`",
+                    pair[0],
+                    pair[1]
+                ),
+                Rule::Snake => assert!(
+                    prev_last == '_',
+                    "{context}: snake_case {id} did not break after `_`: `{}` | `{}`",
+                    pair[0],
+                    pair[1]
+                ),
+                Rule::Any => {}
             }
         }
     }
 }
 
-/// 校验多入/多出节点同侧端口：全部落在节点轮廓内且按对端坐标有序无反转。
+/// 同侧多端口：落在真实轮廓上、互不重合、首段短段不交叉。
 fn check_same_side_ports(scene: &Scene, source: &str, context: &str) {
-    let Diagram::Graph(graph) = parse_diagram(source).unwrap() else {
-        panic!("expected graph");
-    };
+    let graph = graph_of(source);
     let routes = edge_routes(scene);
     let route_by_id: HashMap<usize, &EdgeRoute> = routes.iter().map(|r| (r.edge, r)).collect();
     let hit_by_id: HashMap<&str, Rect> = scene
@@ -525,208 +648,341 @@ fn check_same_side_ports(scene: &Scene, source: &str, context: &str) {
         .iter()
         .map(|h| (h.node_id.as_str(), h.rect))
         .collect();
-    let shape_outline: HashMap<&str, (Rect, Vec<Point>)> = scene
+    let outline_by_id: HashMap<&str, Vec<Point>> = scene
         .hit_regions
         .iter()
         .filter_map(|hit| {
-            let outline = scene.primitives.iter().find_map(|p| match p {
+            scene.primitives.iter().find_map(|p| match p {
                 Primitive::GraphShape { rect, outline, .. }
-                    if (*rect == hit.rect) && !outline.is_empty() =>
+                    if *rect == hit.rect && !outline.is_empty() =>
                 {
-                    Some(outline.clone())
+                    Some((hit.node_id.as_str(), outline.clone()))
                 }
                 _ => None,
-            })?;
-            Some((hit.node_id.as_str(), (hit.rect, outline)))
+            })
         })
         .collect();
-
-    // (node_id, side, outgoing) -> Vec<(port_axis_coord, other_center_coord, edge_id, stub_a, stub_b)>
-    type PortEntry = (f64, f64, usize, Point, Point);
-    let mut side_ports: BTreeMap<(&str, u8, bool), Vec<PortEntry>> = BTreeMap::new();
-    for edge in &graph.edges {
-        if !edge.visible {
-            continue;
-        }
+    type PortEntry = (Point, Point, usize);
+    let mut side_ports: BTreeMap<(&str, u8), Vec<PortEntry>> = BTreeMap::new();
+    for edge in graph.edges.iter().filter(|e| e.visible && e.from != e.to) {
         let route = route_by_id[&edge.id];
         let n = route.points.len();
-        let from_id = graph.nodes[edge.from].id.as_str();
-        let to_id = graph.nodes[edge.to].id.as_str();
-        let from_rect = hit_by_id[from_id];
-        let to_rect = hit_by_id[to_id];
-        for (outgoing, node_id, node_rect, other_rect, port, adj) in [
+        for (node, port, adjacent) in [
             (
-                true,
-                from_id,
-                from_rect,
-                to_rect,
+                graph.nodes[edge.from].id.as_str(),
                 route.points[0],
                 route.points[1],
             ),
             (
-                false,
-                to_id,
-                to_rect,
-                from_rect,
+                graph.nodes[edge.to].id.as_str(),
                 route.points[n - 1],
                 route.points[n - 2],
             ),
         ] {
-            // 1. 端口必须落在节点边界包络与真实矢量轮廓上（不越轮廓）。
+            let rect = hit_by_id[node];
             assert!(
-                contains_point(node_rect, port, 1.0),
-                "{context}: port {port:?} of edge {} outside node {node_id} rect {node_rect:?}",
+                contains_point(rect, port, 1.0),
+                "{context}: port {port:?} of edge {} outside node {node} {rect:?}",
                 edge.id
             );
-            if let Some((_, outline)) = shape_outline.get(node_id) {
-                let min_dist = outline
+            if let Some(outline) = outline_by_id.get(node) {
+                let distance = outline
                     .iter()
                     .zip(outline.iter().cycle().skip(1))
                     .take(outline.len())
                     .map(|(a, b)| point_to_segment_distance(port, *a, *b))
                     .fold(f64::INFINITY, f64::min);
                 assert!(
-                    min_dist <= 1.5,
-                    "{context}: port {port:?} of edge {} detached from {node_id} outline (dist={min_dist:.2})",
+                    distance <= 1.5,
+                    "{context}: port {port:?} of edge {} detached from {node} outline ({distance:.2})",
                     edge.id
                 );
             }
-            let dx = adj.x - port.x;
-            let dy = adj.y - port.y;
+            let (dx, dy) = (adjacent.x - port.x, adjacent.y - port.y);
             let side = if dy.abs() > dx.abs() {
-                if dy < 0.0 { 0u8 } else { 1u8 } // Top / Bottom
+                u8::from(dy > 0.0)
             } else if dx < 0.0 {
-                2u8 // Left
+                2
             } else {
-                3u8 // Right
-            };
-            let (port_coord, other_coord) = if side < 2 {
-                (port.x, other_rect.x + other_rect.width * 0.5)
-            } else {
-                (port.y, other_rect.y + other_rect.height * 0.5)
+                3
             };
             side_ports
-                .entry((node_id, side, outgoing))
+                .entry((node, side))
                 .or_default()
-                .push((port_coord, other_coord, edge.id, port, adj));
+                .push((port, adjacent, edge.id));
         }
     }
-
-    // 2. 同侧同向多端口：顶/底面按对端 X 单调有序；左/右面首段短段无交叉且端口不重合堆叠。
-    for ((node_id, side, outgoing), mut list) in side_ports {
-        if list.len() < 2 {
-            continue;
-        }
-        list.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if side < 2 {
-            for pair in list.windows(2) {
-                if (pair[1].0 - pair[0].0).abs() > 0.5 && (pair[1].1 - pair[0].1).abs() > 1.0 {
-                    assert!(
-                        pair[0].1 <= pair[1].1 + 1.0,
-                        "{context}: inverted top/bottom ports on {node_id} side={side} out={outgoing}: {list:?}"
-                    );
-                }
-            }
-        }
+    for ((node, side), list) in side_ports {
         for i in 0..list.len() {
             for j in i + 1..list.len() {
-                let (_, _, e1, a0, a1) = list[i];
-                let (_, _, e2, b0, b1) = list[j];
-                // 不同端口的引出短段不得在端点外交叉。
-                if (a0.x - b0.x).hypot(a0.y - b0.y) > 0.5 {
-                    assert!(
-                        !segments_intersect(a0, a1, b0, b1),
-                        "{context}: crossing stubs on {node_id} side={side}: edge {e1} ({a0:?}->{a1:?}) vs edge {e2} ({b0:?}->{b1:?})"
-                    );
-                }
+                let (a0, a1, e1) = list[i];
+                let (b0, b1, e2) = list[j];
+                let distance = (a0.x - b0.x).hypot(a0.y - b0.y);
+                assert!(
+                    distance >= 6.0 - 0.01,
+                    "{context}: ports of edges {e1} and {e2} on {node} side={side} overlap ({distance:.2}px)"
+                );
+                assert!(
+                    !segments_intersect(a0, a1, b0, b1),
+                    "{context}: crossing stubs on {node} side={side}: edges {e1} / {e2}"
+                );
             }
         }
     }
 }
 
-fn point_to_segment_distance(p: Point, a: Point, b: Point) -> f64 {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let len2 = dx * dx + dy * dy;
-    if len2 < 1e-9 {
-        return (p.x - a.x).hypot(p.y - a.y);
-    }
-    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
-    let proj = Point {
-        x: a.x + t * dx,
-        y: a.y + t * dy,
+/// 窄宽扇出：5 路菱形入边在顶边有序、对称、不越轮廓；任意边 ≤ 6 个顶点；
+/// 出边首段不贴着本卡绕向对侧（零卡片边缘异常回折小钩）。
+fn check_fanout_symmetry_and_hooks(scene: &Scene, context: &str) {
+    let graph = graph_of(NARROW_FANOUT);
+    let routes = edge_routes(scene);
+    let rect_of = |id: &str| {
+        scene
+            .hit_regions
+            .iter()
+            .find(|h| h.node_id == id)
+            .unwrap()
+            .rect
     };
-    (p.x - proj.x).hypot(p.y - proj.y)
-}
-
-#[test]
-fn dense_labeled_identifiers_meets_a1_across_all_widths_and_themes() {
-    let run_suite = |font_tag: &str, fonts: &mut dyn FontMetrics| {
-        for &width in &DIAG09_WIDTHS {
-            for theme in THEMES {
-                let context = format!("dense-labeled ({font_tag}) w={width} {theme:?}");
-                let scene = render_flowchart(DENSE_LABELED, width, theme, fonts);
-                check_identifier_wrapping(&scene, width, &context);
-                check_dense_scene_geometry(&scene, &context, width >= 360.0);
-                if matches!(width as i32, 240 | 360) {
-                    check_same_side_ports(&scene, DENSE_LABELED, &context);
-                }
+    let merge = rect_of("Merge");
+    let mut incoming: Vec<(f64, f64)> = graph
+        .edges
+        .iter()
+        .filter(|e| graph.nodes[e.to].id == "Merge")
+        .map(|e| {
+            let route = routes.iter().find(|r| r.edge == e.id).unwrap();
+            let port = *route.points.last().unwrap();
+            let from = rect_of(&graph.nodes[e.from].id);
+            assert!(
+                port.y <= merge.y + merge.height / 2.0 + 0.5,
+                "{context}: merge input {port:?} not on the upper half"
+            );
+            (from.x + from.width / 2.0, port.x)
+        })
+        .collect();
+    assert_eq!(incoming.len(), 5);
+    incoming.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(
+        incoming.windows(2).all(|pair| pair[0].1 < pair[1].1),
+        "{context}: merge inputs not ordered by source: {incoming:?}"
+    );
+    let mean = incoming.iter().map(|p| p.1).sum::<f64>() / 5.0;
+    assert!(
+        (mean - (merge.x + merge.width / 2.0)).abs() <= 1.0,
+        "{context}: merge inputs asymmetric (mean {mean:.2}, center {:.2})",
+        merge.x + merge.width / 2.0
+    );
+    for route in &routes {
+        assert!(
+            route.points.len() <= 6,
+            "{context}: edge {} has {} vertices: {:?}",
+            route.edge,
+            route.points.len(),
+            route.points
+        );
+        for (port, next, after) in [
+            (route.points[0], route.points[1], route.points.get(2)),
+            (
+                route.points[route.points.len() - 1],
+                route.points[route.points.len() - 2],
+                route.points.len().checked_sub(3).map(|i| &route.points[i]),
+            ),
+        ] {
+            let Some(card) = scene
+                .hit_regions
+                .iter()
+                .map(|h| h.rect)
+                .find(|rect| contains_point(*rect, port, 1.0))
+            else {
+                continue;
+            };
+            let stub = (next.x - port.x).abs() + (next.y - port.y).abs();
+            assert!(
+                stub >= 8.0,
+                "{context}: edge {} stub {stub:.2}px",
+                route.edge
+            );
+            if let Some(after) = after
+                && (next.y - after.y).abs() < 0.001
+            {
+                // 首个横段若紧贴本卡（离卡缘 < 6px）并横越卡宽一半以上，即为回折小钩。
+                let hugging = next.y > card.y - 6.0 && next.y < card.y + card.height + 6.0;
+                let span =
+                    next.x.max(after.x).min(card.x + card.width) - next.x.min(after.x).max(card.x);
+                assert!(
+                    !(hugging && span > card.width / 2.0),
+                    "{context}: edge {} hooks around its own card {card:?}: {:?}",
+                    route.edge,
+                    route.points
+                );
             }
         }
-    };
-
-    let mut det = DeterministicMetrics;
-    run_suite("deterministic", &mut det);
-    if let Ok(mut sys) = SystemFonts::new() {
-        run_suite("system-fonts", &mut sys);
     }
 }
 
 #[test]
-fn narrow_port_fanout_and_unbreakable_identifiers_stay_clean() {
-    let run_suite = |font_tag: &str, fonts: &mut dyn FontMetrics| {
-        for width in [120.0, 160.0, 240.0, 360.0, 480.0, 700.0] {
-            for theme in THEMES {
-                let context = format!("narrow-fanout ({font_tag}) w={width} {theme:?}");
-                let scene = render_flowchart(NARROW_FANOUT, width, theme, fonts);
-                check_dense_scene_geometry(&scene, &context, width >= 360.0);
-                if matches!(width as i32, 240 | 360) {
-                    check_same_side_ports(&scene, NARROW_FANOUT, &context);
-                }
-                // 校验分隔符路径标识与无分隔符纯小写长词均无 1–2 字符孤儿尾行。
-                for (id, full) in [
-                    ("Root", "pipeline/batch-scheduler:sync"),
-                    ("Retry", "unbreakablelowercasetokenvalue"),
-                ] {
-                    let lines = node_text_lines(&scene, id);
-                    assert_eq!(lines.concat(), full, "{context}: {id} text corrupted");
-                    if width >= 480.0 {
-                        assert_eq!(
-                            lines.len(),
-                            1,
-                            "{context}: {id} wrapped at {width}: {lines:?}"
-                        );
-                    } else if lines.len() > 1 {
-                        let last_alnum = lines
-                            .last()
-                            .unwrap()
-                            .chars()
-                            .filter(|c| c.is_ascii_alphanumeric())
-                            .count();
+fn three_samples_meet_elk_label_and_identifier_contracts_across_matrix() {
+    let mut summary = Vec::new();
+    let mut run_suite = |font_tag: &str, fonts: &mut dyn FontMetrics| {
+        for sample in &SAMPLES {
+            for &width in &DIAG09_WIDTHS {
+                for theme in THEMES {
+                    let context = format!("{} ({font_tag}) w={width} {theme:?}", sample.name);
+                    let scene = render_flowchart(sample.source, width, theme, fonts);
+                    check_identifier_wrapping(&scene, width, sample, &context);
+                    let report = check_scene(&scene, &context, width >= 360.0, width >= 480.0);
+                    if matches!(width as i32, 240 | 360 | 480 | 700) {
+                        check_same_side_ports(&scene, sample.source, &context);
+                    }
+                    if sample.name == "narrow-fanout" && matches!(width as i32, 240 | 360 | 700) {
+                        check_fanout_symmetry_and_hooks(&scene, &context);
+                    }
+                    if sample.name == "dense-labeled" && width == 700.0 {
                         assert!(
-                            last_alnum >= 3,
-                            "{context}: {id} produced orphan tail: {lines:?}"
+                            report.crossings <= 2,
+                            "{context}: {} crossings",
+                            report.crossings
                         );
+                    }
+                    if theme == Theme::Light {
+                        summary.push(format!(
+                            "{context}: {}x{} crossings={} max_vertices={} min_label_gap={:.2} min_marker_clearance={:.2} max_ride={:.2}",
+                            scene.width,
+                            scene.height,
+                            report.crossings,
+                            report.max_vertices,
+                            report.min_label_gap,
+                            report.min_marker_clearance,
+                            report.max_ride_distance
+                        ));
                     }
                 }
             }
         }
     };
-
     let mut det = DeterministicMetrics;
     run_suite("deterministic", &mut det);
     if let Ok(mut sys) = SystemFonts::new() {
         run_suite("system-fonts", &mut sys);
+    }
+    for line in summary {
+        println!("{line}");
+    }
+}
+
+#[test]
+fn back_edges_and_labels_keep_direction_and_ownership() {
+    // 回边逻辑反转后仍从原起点出发、在原终点落箭头；带标签的回边标签同样骑在自身线上。
+    let mut det = DeterministicMetrics;
+    for sample in &SAMPLES {
+        let graph = graph_of(sample.source);
+        let scene = render_flowchart(sample.source, 700.0, Theme::Light, &mut det);
+        let routes = edge_routes(&scene);
+        let rect_of = |index: usize| {
+            scene
+                .hit_regions
+                .iter()
+                .find(|h| h.node_id == graph.nodes[index].id)
+                .unwrap()
+                .rect
+        };
+        for edge in graph.edges.iter().filter(|e| e.visible) {
+            let route = routes.iter().find(|r| r.edge == edge.id).unwrap();
+            assert!(
+                contains_point(rect_of(edge.from), route.points[0], 1.0),
+                "{}: edge {} does not start at its source",
+                sample.name,
+                edge.id
+            );
+            assert!(
+                contains_point(rect_of(edge.to), *route.points.last().unwrap(), 1.0),
+                "{}: edge {} does not end at its target",
+                sample.name,
+                edge.id
+            );
+        }
+    }
+}
+
+#[test]
+fn research_flow_keeps_compact_vertical_axis_and_right_side_feedback() {
+    let mut det = DeterministicMetrics;
+    let scene = render_flowchart(RESEARCH, 700.0, Theme::Light, &mut det);
+    assert!(scene.height <= 720.0, "research height {}", scene.height);
+    let by_id: HashMap<&str, Rect> = scene
+        .hit_regions
+        .iter()
+        .map(|h| (h.node_id.as_str(), h.rect))
+        .collect();
+    let center = |id: &str| by_id[id].x + by_id[id].width / 2.0;
+    for id in ["B", "C", "D", "E", "F", "G", "H", "J"] {
+        assert!(
+            (center(id) - center("A")).abs() < 0.5,
+            "research main axis broken at {id}"
+        );
+    }
+    assert!(by_id["I"].x > by_id["G"].x + by_id["G"].width / 2.0);
+    let report = check_scene(&scene, "research 700", true, true);
+    assert_eq!(report.crossings, 0);
+    assert_eq!(label_pills(&scene).len(), 3);
+}
+
+#[test]
+fn layered_samples_are_deterministic_and_fast_at_700() {
+    for (name, source) in [
+        ("dense-labeled", DENSE_LABELED),
+        ("issue1-pipeline", ISSUE1_PIPELINE),
+    ] {
+        let graph = graph_of(source);
+        let options = LayoutOptions {
+            width: 700.0,
+            theme: Theme::Light,
+            ..LayoutOptions::default()
+        };
+        // 连续 3 次确定性字节级一致（路径、端口、标签与最终 SVG）。
+        let mut det = DeterministicMetrics;
+        let first = layout_graph(&graph, &options, &mut det).unwrap();
+        let first_svg = first.scene.to_svg();
+        let first_paths: Vec<_> = edge_routes(&first.scene)
+            .into_iter()
+            .map(|r| (r.edge, r.points))
+            .collect();
+        let first_labels = label_pills(&first.scene);
+        for run in 1..3 {
+            let next = layout_graph(&graph, &options, &mut det).unwrap();
+            let next_paths: Vec<_> = edge_routes(&next.scene)
+                .into_iter()
+                .map(|r| (r.edge, r.points))
+                .collect();
+            assert_eq!(next_paths, first_paths, "{name}: run {run} path drift");
+            assert_eq!(
+                label_pills(&next.scene),
+                first_labels,
+                "{name}: run {run} label drift"
+            );
+            assert_eq!(
+                next.scene.to_svg(),
+                first_svg,
+                "{name}: run {run} SVG drift"
+            );
+        }
+        let measure = |fonts: &mut dyn FontMetrics, tag: &str| {
+            let _ = layout_graph(&graph, &options, fonts).unwrap();
+            let mut times = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let started = Instant::now();
+                let _ = layout_graph(&graph, &options, fonts).unwrap();
+                times.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            let median = times[2];
+            println!("{name} 700px {tag} 5 runs (ms): {times:?}, median={median:.2}ms");
+            assert!(median < 100.0, "{name} {tag} median {median:.2}ms >= 100ms");
+        };
+        measure(&mut det, "deterministic");
+        if let Ok(mut sys) = SystemFonts::new() {
+            measure(&mut sys, "system-fonts");
+        }
     }
 }
 
@@ -765,121 +1021,5 @@ fn emergency_grapheme_rebalance_and_cjk_kinsoku_prevent_orphan_tails() {
                 "w={width}: CJK forbidden end in {c_lines:?}"
             );
         }
-    }
-}
-
-#[test]
-fn sparse_rank_gaps_stay_compact_and_research_contract_holds() {
-    let mut det = DeterministicMetrics;
-    // research.mmd 每对相邻层至多 1 条带标签边，必须维持原紧凑层距与侧置标签契约。
-    let research = render_flowchart(RESEARCH, 700.0, Theme::Light, &mut det);
-    assert_eq!((research.width, research.height), (700.0, 644.0));
-    let by_id: HashMap<&str, Rect> = research
-        .hit_regions
-        .iter()
-        .map(|h| (h.node_id.as_str(), h.rect))
-        .collect();
-    for pair in ["A", "B", "C", "D", "E", "F", "G", "H", "J"].windows(2) {
-        let gap = by_id[pair[1]].y - (by_id[pair[0]].y + by_id[pair[0]].height);
-        assert!(
-            (gap - 28.0).abs() < 0.01,
-            "research gap {}->{} changed to {gap:.2} (expected 28.0)",
-            pair[0],
-            pair[1]
-        );
-    }
-
-    // dense-labeled-identifiers.mmd 尾部单标签稀疏层隙 A -> O 保持紧凑，
-    // 而中段 6 标签密集层隙（P/C -> W/D）按需显著增高。
-    let dense = render_flowchart(DENSE_LABELED, 700.0, Theme::Light, &mut det);
-    let dense_by_id: HashMap<&str, Rect> = dense
-        .hit_regions
-        .iter()
-        .map(|h| (h.node_id.as_str(), h.rect))
-        .collect();
-    let sparse_gap = dense_by_id["O"].y - (dense_by_id["A"].y + dense_by_id["A"].height);
-    let dense_gap = dense_by_id["W"].y.min(dense_by_id["D"].y)
-        - (dense_by_id["P"].y + dense_by_id["P"].height)
-            .max(dense_by_id["C"].y + dense_by_id["C"].height);
-    assert!(
-        sparse_gap <= 44.5,
-        "sparse tail gap A->O unexpectedly inflated: {sparse_gap:.2}"
-    );
-    assert!(
-        dense_gap > sparse_gap + 40.0,
-        "dense 6-label gap ({dense_gap:.2}) did not expand over sparse gap ({sparse_gap:.2})"
-    );
-}
-
-#[test]
-fn dense_labeled_identifiers_determinism_and_performance_a4() {
-    let Diagram::Graph(graph) = parse_diagram(DENSE_LABELED).unwrap() else {
-        panic!("expected graph");
-    };
-    let options = LayoutOptions {
-        width: 700.0,
-        theme: Theme::Light,
-        ..LayoutOptions::default()
-    };
-
-    // 连续 3 次确定性字节级一致（含路径、端口、标签与最终 SVG）。
-    let mut det = DeterministicMetrics;
-    let first = layout_graph(&graph, &options, &mut det).unwrap();
-    let first_svg = first.scene.to_svg();
-    let first_paths: Vec<_> = edge_routes(&first.scene)
-        .into_iter()
-        .map(|r| (r.edge, r.points))
-        .collect();
-    let first_labels = label_pills(&first.scene);
-    for run in 1..3 {
-        let next = layout_graph(&graph, &options, &mut det).unwrap();
-        let next_paths: Vec<_> = edge_routes(&next.scene)
-            .into_iter()
-            .map(|r| (r.edge, r.points))
-            .collect();
-        assert_eq!(next_paths, first_paths, "run {run} path drift");
-        assert_eq!(
-            label_pills(&next.scene),
-            first_labels,
-            "run {run} label drift"
-        );
-        assert_eq!(next.scene.to_svg(), first_svg, "run {run} SVG drift");
-    }
-
-    // 5 次纯布局耗时中位数 < 100ms（确定性与系统字体双口径）。
-    let mut det_times = Vec::with_capacity(5);
-    for _ in 0..5 {
-        let started = Instant::now();
-        let _ = layout_graph(&graph, &options, &mut det).unwrap();
-        det_times.push(started.elapsed().as_secs_f64() * 1000.0);
-    }
-    det_times.sort_by(f64::total_cmp);
-    let det_median = det_times[2];
-    println!(
-        "dense-labeled 700px deterministic 5 runs (ms): {det_times:?}, median={det_median:.2}ms"
-    );
-    assert!(
-        det_median < 100.0,
-        "deterministic median {det_median:.2}ms >= 100ms"
-    );
-
-    if let Ok(mut sys) = SystemFonts::new() {
-        // 预热字体发现后测 5 次纯布局耗时。
-        let _ = layout_graph(&graph, &options, &mut sys).unwrap();
-        let mut sys_times = Vec::with_capacity(5);
-        for _ in 0..5 {
-            let started = Instant::now();
-            let _ = layout_graph(&graph, &options, &mut sys).unwrap();
-            sys_times.push(started.elapsed().as_secs_f64() * 1000.0);
-        }
-        sys_times.sort_by(f64::total_cmp);
-        let sys_median = sys_times[2];
-        println!(
-            "dense-labeled 700px system-fonts 5 runs (ms): {sys_times:?}, median={sys_median:.2}ms"
-        );
-        assert!(
-            sys_median < 100.0,
-            "system-fonts median {sys_median:.2}ms >= 100ms"
-        );
     }
 }
