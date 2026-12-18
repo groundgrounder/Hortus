@@ -1765,12 +1765,12 @@ fn l27b_v2_a4_structured_launch_routing_empty_dock_and_terminal_fallback() {
                 );
                 assert_eq!(win.inner.state.borrow().last_alert, None);
 
-                // 3. 新建纯粹终端标签零告警。
+                // 3. 新建纯粹终端标签零告警（无底栏后按 preferred 归入右侧栏）。
                 assert_eq!(win.inner.terminal_host.last_active_tab_id(), None);
                 gio::prelude::ActionGroupExt::activate_action(
                     &win.inner.window,
                     "dock-new-shell",
-                    Some(&"bottom".to_variant()),
+                    Some(&"preferred".to_variant()),
                 );
                 assert!(
                     pump_until(3000, || {
@@ -1778,9 +1778,9 @@ fn l27b_v2_a4_structured_launch_routing_empty_dock_and_terminal_fallback() {
                             .terminal_host
                             .last_active_tab_id()
                             .and_then(|id| win.inner.terminal_host.tab_region(id))
-                            .is_some()
+                            == Some(PanelRegion::Right)
                     }),
-                    "dock-new-shell must open a pure shell terminal tab"
+                    "dock-new-shell must open a pure shell terminal tab in Right sidebar"
                 );
                 assert_eq!(win.inner.state.borrow().last_alert, None);
 

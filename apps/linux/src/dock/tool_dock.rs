@@ -129,6 +129,7 @@ struct DockTabEntry {
 
 struct RegionWidgets {
     root: gtk4::Box,
+    #[cfg(any(test, feature = "automation"))]
     strip_bar: gtk4::Box,
     strip_scroll: gtk4::ScrolledWindow,
     tabs_box: gtk4::Box,
@@ -313,6 +314,7 @@ impl ToolDock {
 
         RegionWidgets {
             root,
+            #[cfg(any(test, feature = "automation"))]
             strip_bar,
             strip_scroll,
             tabs_box,
@@ -1377,6 +1379,22 @@ impl ToolDock {
     }
 
     #[cfg(test)]
+    pub fn tabs_in_region(&self, region: PanelRegion) -> Vec<DockTabId> {
+        let Some(rw) = self.inner.regions.get(&region) else {
+            return Vec::new();
+        };
+        let st = self.inner.state.borrow();
+        let mut out = Vec::new();
+        for idx in 0..rw.tab_view.n_pages() {
+            let page = rw.tab_view.nth_page(idx);
+            if let Some((&tab_id, _)) = st.entries.iter().find(|(_, e)| e.page == page) {
+                out.push(tab_id);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
     pub fn strip_bar_widget(&self, region: PanelRegion) -> Option<gtk4::Box> {
         self.inner
             .regions
@@ -1424,7 +1442,7 @@ impl ToolDock {
         widget_has_visible_non_badge_label(chip.upcast_ref())
     }
 
-    #[cfg(any(test, feature = "automation"))]
+    #[cfg(feature = "automation")]
     pub fn region_tab_titles(&self, region: PanelRegion) -> Vec<String> {
         let Some(rw) = self.inner.regions.get(&region) else {
             return Vec::new();
