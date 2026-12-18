@@ -987,6 +987,14 @@ impl WorkspaceCore {
             .save_windows(snapshot)?)
     }
 
+    pub fn clear_recent(&self) -> Result<(), CoreError> {
+        Ok(self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear_recent()?)
+    }
+
     pub fn default_view(&self) -> Result<String, CoreError> {
         Ok(match self
             .store

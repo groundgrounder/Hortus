@@ -126,3 +126,35 @@ fn complete_session_snapshot_keeps_views_across_exit_and_restart() {
     assert_eq!(session["recent"][0]["views"]["a.md"], "editing");
     assert_eq!(session["recent"][0]["tabs"], serde_json::json!(["b.md"]));
 }
+
+#[test]
+fn clear_recent_persists_across_core_instances() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = |name| temp.path().join(name).to_string_lossy().into_owned();
+    let open = || {
+        WorkspaceCore::in_directories_with_data(path("config"), path("cache"), path("data"))
+            .unwrap()
+    };
+    let core = open();
+    let root = path("notes");
+    fs::create_dir(&root).unwrap();
+    core.remember(root.clone(), vec!["note.md".into()], Some("note.md".into()))
+        .unwrap();
+    core.remember_diagram(root.clone(), "note.md".into(), 1, vec!["A".into()])
+        .unwrap();
+
+    let read = |core: &WorkspaceCore| -> serde_json::Value {
+        serde_json::from_str(&core.session_json().unwrap()).unwrap()
+    };
+    let mut expected = read(&core);
+    expected["default_visible"] = serde_json::json!({ "left": false });
+    core.save_window_session(expected.to_string()).unwrap();
+    expected["recent"] = serde_json::json!([]);
+    core.clear_recent().unwrap();
+    drop(core);
+
+    let core = open();
+    assert_eq!(read(&core), expected);
+    core.remember(root.clone(), vec![], None).unwrap();
+    assert_eq!(read(&core)["recent"][0]["path"], root);
+}

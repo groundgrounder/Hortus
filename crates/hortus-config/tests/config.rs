@@ -1546,3 +1546,55 @@ selected = 'agent'
     assert_eq!(layout.regions["bottom"].groups[0].selected, "terminal");
     assert_ne!(layout.regions["bottom"].groups[0].id, "g1");
 }
+
+#[test]
+fn clearing_recent_preserves_open_windows_and_allows_new_history() {
+    let temp = TempDir::new().unwrap();
+    let store = store(&temp);
+    let vault = VaultState {
+        path: "/notes".into(),
+        ..Default::default()
+    };
+    let mut snapshot = store.remember(vault.clone()).unwrap();
+    snapshot.default_visible.insert("left".into(), false);
+    store.save_windows(snapshot).unwrap();
+    store
+        .remember_diagram(DiagramState {
+            vault: vault.path.clone(),
+            note: "diagram.md".into(),
+            collapsed: vec!["A".into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut expected = store.session().unwrap();
+    store.clear_recent().unwrap();
+    expected.recent.clear();
+    assert_eq!(store.session().unwrap(), expected);
+    assert_eq!(
+        store.remember(vault.clone()).unwrap().recent,
+        vec![vault.clone()]
+    );
+
+    expected.windows = Some(vec![]);
+    store.save_windows(expected).unwrap();
+    store.clear_recent().unwrap();
+    let mut cleared = store.session().unwrap();
+    assert!(cleared.recent.is_empty());
+    assert_eq!(cleared.last_vault, None);
+    cleared.last_vault = Some(vault.path.clone());
+    cleared.recent.push(vault.clone());
+    store.save_windows(cleared.clone()).unwrap();
+    assert_eq!(store.session().unwrap(), cleared);
+}
+
+#[test]
+fn clearing_recent_recovers_a_corrupt_session() {
+    let temp = TempDir::new().unwrap();
+    let store = store(&temp);
+    fs::write(store.directories.cache.join("session.toml"), "[").unwrap();
+    store.clear_recent().unwrap();
+    let state = store.session().unwrap();
+    assert!(state.recent.is_empty());
+    assert_eq!(state.last_vault, None);
+}

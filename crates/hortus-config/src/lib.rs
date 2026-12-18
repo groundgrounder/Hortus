@@ -1915,6 +1915,19 @@ impl Store {
         write_toml(&self.directories.cache.join("session.toml"), &state)
     }
 
+    pub fn clear_recent(&self) -> io::Result<()> {
+        let mut state = match self.session() {
+            Ok(state) => state,
+            Err(error) if error.kind() == io::ErrorKind::Other => SessionState::default(),
+            Err(error) => return Err(error),
+        };
+        state.recent.clear();
+        if state.windows.as_ref().is_none_or(Vec::is_empty) {
+            state.last_vault = None;
+        }
+        write_toml(&self.directories.cache.join("session.toml"), &state)
+    }
+
     pub fn remember(&self, state: VaultState) -> io::Result<SessionState> {
         let mut session = self.session()?;
         session.last_vault = Some(state.path.clone());
