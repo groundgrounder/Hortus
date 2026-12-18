@@ -413,6 +413,10 @@ impl HortusWindow {
             .as_ref()
             .map(|s| Arc::clone(&s.math_service))
             .unwrap_or_else(|| Arc::new(MathRenderService::new()));
+        let initial_show_format_toolbar = preloaded_services
+            .as_ref()
+            .map(|s| crate::services::ui_prefs::load_show_format_toolbar_with_core(&s.core))
+            .unwrap_or_else(crate::services::ui_prefs::load_saved_show_format_toolbar);
         let window_num = NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
         let mut init_state = WindowState::new(
             format!("win-{window_num}"),
@@ -420,6 +424,7 @@ impl HortusWindow {
             pending_open_notes,
             math_service,
         );
+        init_state.show_format_toolbar = initial_show_format_toolbar;
         init_state.standalone = standalone_ctx;
         if !is_standalone {
             init_state.pending_vault_root = options

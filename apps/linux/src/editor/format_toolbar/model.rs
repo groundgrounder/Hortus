@@ -189,8 +189,9 @@ impl FormatToolbarPolicy {
         editing: bool,
         is_markdown: bool,
         focus_open: bool,
+        user_enabled: bool,
     ) -> bool {
-        loaded_valid && editing && is_markdown && !focus_open
+        loaded_valid && editing && is_markdown && !focus_open && user_enabled
     }
 }
 

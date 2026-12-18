@@ -127,6 +127,75 @@ impl WindowInner {
         });
         self.window.add_action(&toggle_top_bar);
 
+        let initial_format_toolbar = self.state.borrow().show_format_toolbar;
+        let toggle_format_toolbar = gio::SimpleAction::new_stateful(
+            "toggle-format-toolbar",
+            None,
+            &initial_format_toolbar.to_variant(),
+        );
+        let weak_activate = Rc::downgrade(self);
+        toggle_format_toolbar.connect_activate(move |action, _| {
+            let Some(win) = weak_activate.upgrade() else {
+                return;
+            };
+            let cur = action
+                .state()
+                .and_then(|v| v.get::<bool>())
+                .unwrap_or_else(|| win.state.borrow().show_format_toolbar);
+            let next = !cur;
+            win.state.borrow_mut().format_toolbar_pref_user_set = true;
+            let core = win
+                .state
+                .borrow()
+                .services
+                .as_ref()
+                .map(|s| Arc::clone(&s.core));
+            let save_res = if let Some(core) = core {
+                crate::services::ui_prefs::save_show_format_toolbar_with_core(&core, next)
+            } else {
+                crate::services::ui_prefs::save_show_format_toolbar(next)
+            };
+            if let Err(err) = save_res {
+                eprintln!("hortus: failed to save linux-prefs.toml: {err}");
+            }
+            if let Some(app) = win.window.application() {
+                let self_win: gtk4::Window = win.window.clone().upcast();
+                let mut updated_self = false;
+                for w in app.windows() {
+                    if let Some(app_win) = w.downcast_ref::<gtk4::ApplicationWindow>()
+                        && let Some(act) = app_win.lookup_action("toggle-format-toolbar")
+                        && let Ok(simple) = act.downcast::<gio::SimpleAction>()
+                    {
+                        if w == self_win {
+                            updated_self = true;
+                        }
+                        simple.change_state(&next.to_variant());
+                    }
+                }
+                if !updated_self {
+                    action.change_state(&next.to_variant());
+                }
+            } else {
+                action.change_state(&next.to_variant());
+            }
+        });
+        let weak_change = Rc::downgrade(self);
+        toggle_format_toolbar.connect_change_state(move |action, value| {
+            let Some(next) = value.and_then(|v| v.get::<bool>()) else {
+                return;
+            };
+            action.set_state(&next.to_variant());
+            if let Some(win) = weak_change.upgrade() {
+                {
+                    let mut st = win.state.borrow_mut();
+                    st.show_format_toolbar = next;
+                    st.format_toolbar_pref_user_set = true;
+                }
+                win.sync_all_format_toolbars(true);
+            }
+        });
+        self.window.add_action(&toggle_format_toolbar);
+
         let weak = Rc::downgrade(self);
         let toggle_fullscreen = gio::SimpleAction::new("toggle-fullscreen", None);
         toggle_fullscreen.connect_activate(move |_, _| {
@@ -394,6 +463,25 @@ impl WindowInner {
             }
         });
         self.window.add_action(&about);
+    }
+
+    pub(crate) fn apply_format_toolbar_pref_without_saving(self: &Rc<Self>, show: bool) {
+        let changed = {
+            let mut st = self.state.borrow_mut();
+            let prev = st.show_format_toolbar;
+            st.show_format_toolbar = show;
+            prev != show
+        };
+        if let Some(action) = self
+            .window
+            .lookup_action("toggle-format-toolbar")
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&show.to_variant());
+        }
+        if changed {
+            self.sync_all_format_toolbars(true);
+        }
     }
 
     pub fn init_knowledge_panels(self: &Rc<Self>) {

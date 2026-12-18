@@ -209,6 +209,10 @@ pub fn build_primary_menu() -> gio::Menu {
         Some(tr(Key::MenuToggleRightSidebar)),
         Some("win.toggle-right-sidebar"),
     );
+    view_sec.append(
+        Some(tr(Key::MenuFormatToolbar)),
+        Some("win.toggle-format-toolbar"),
+    );
     view_sec.append(Some(tr(Key::MenuToggleTopBar)), Some("win.toggle-top-bar"));
     view_sec.append(
         Some(tr(Key::MenuToggleFullscreen)),
@@ -279,6 +283,10 @@ pub fn build_standalone_primary_menu() -> gio::Menu {
     view_sec.append(
         Some(tr(Key::MenuToggleOutline)),
         Some("win.toggle-right-sidebar"),
+    );
+    view_sec.append(
+        Some(tr(Key::MenuFormatToolbar)),
+        Some("win.toggle-format-toolbar"),
     );
     view_sec.append(Some(tr(Key::MenuToggleTopBar)), Some("win.toggle-top-bar"));
     view_sec.append(

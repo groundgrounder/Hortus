@@ -268,6 +268,13 @@ impl WindowInner {
                         st.login_path = login_env.path;
                         st.login_proxy_env = login_env.proxy_env;
                     }
+                    if !win.state.borrow().format_toolbar_pref_user_set {
+                        let saved_show =
+                            crate::services::ui_prefs::load_show_format_toolbar_with_core(
+                                &services.core,
+                            );
+                        win.apply_format_toolbar_pref_without_saving(saved_show);
+                    }
                     if is_standalone {
                         if let Some(warn) = font_warning {
                             win.show_toast(&crate::i18n::fmt1(

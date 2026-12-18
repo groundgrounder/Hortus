@@ -72,11 +72,24 @@ fn resize_toolbar_host_to(window: &adw::ApplicationWindow, tb: &FormatToolbar, t
 #[test]
 fn l26_a1_visibility_policy_responsive_layout_and_real_window_geometry() {
     // 1. 显隐纯函数完整覆盖矩阵
-    assert!(FormatToolbarPolicy::is_visible(true, true, true, false));
-    assert!(!FormatToolbarPolicy::is_visible(false, true, true, false));
-    assert!(!FormatToolbarPolicy::is_visible(true, false, true, false));
-    assert!(!FormatToolbarPolicy::is_visible(true, true, false, false));
-    assert!(!FormatToolbarPolicy::is_visible(true, true, true, true));
+    assert!(FormatToolbarPolicy::is_visible(
+        true, true, true, false, true
+    ));
+    assert!(!FormatToolbarPolicy::is_visible(
+        false, true, true, false, true
+    ));
+    assert!(!FormatToolbarPolicy::is_visible(
+        true, false, true, false, true
+    ));
+    assert!(!FormatToolbarPolicy::is_visible(
+        true, true, false, false, true
+    ));
+    assert!(!FormatToolbarPolicy::is_visible(
+        true, true, true, true, true
+    ));
+    assert!(!FormatToolbarPolicy::is_visible(
+        true, true, true, false, false
+    ));
 
     let non_md_samples = [
         "chart.mmd",
@@ -91,7 +104,9 @@ fn l26_a1_visibility_policy_responsive_layout_and_real_window_geometry() {
     for name in non_md_samples {
         let is_md = file_kind_for_path(name) == Some(FileKind::Markdown);
         assert!(!is_md, "{name} must not be Markdown");
-        assert!(!FormatToolbarPolicy::is_visible(true, true, is_md, false));
+        assert!(!FormatToolbarPolicy::is_visible(
+            true, true, is_md, false, true
+        ));
     }
 
     // 2. 窄宽响应式分区纯函数逐档断言（1200 / 720 / 620 / 480 / 380 / 280 / 200 px）

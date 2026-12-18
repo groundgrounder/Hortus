@@ -74,6 +74,7 @@ fn main() -> std::process::ExitCode {
     app.set_accels_for_action("win.focus-diagram", &["<Control><Shift>d"]);
     app.set_accels_for_action("win.toggle-left-sidebar", &["<Control><Shift>s"]);
     app.set_accels_for_action("win.toggle-right-sidebar", &["<Control><Shift>i"]);
+    app.set_accels_for_action("win.toggle-format-toolbar", &["<Control><Alt>b"]);
     app.set_accels_for_action("win.toggle-tab-overview", &["<Control><Shift>o"]);
     app.set_accels_for_action("win.toggle-top-bar", &["<Control><Shift>h"]);
     app.set_accels_for_action("win.toggle-fullscreen", &["F11"]);

@@ -142,6 +142,9 @@ pub struct WindowState {
     pub degraded_baseline_left_width: f64,
     pub degraded_baseline_right_width: f64,
     pub layout_save_source: Option<glib::SourceId>,
+    /// 用户级底部格式工具栏显隐开关（持久化于 `linux-prefs.toml`，默认 `true`）。
+    pub show_format_toolbar: bool,
+    pub format_toolbar_pref_user_set: bool,
     #[cfg(feature = "automation")]
     pub automation_triggered: bool,
     /// 原子保存与冲突副本的临时目录，始终位于笔记库之外。
@@ -280,6 +283,8 @@ impl WindowState {
             degraded_baseline_left_width: default_w,
             degraded_baseline_right_width: default_w,
             layout_save_source: None,
+            show_format_toolbar: true,
+            format_toolbar_pref_user_set: false,
             #[cfg(feature = "automation")]
             automation_triggered: false,
             temp_dir: crate::files::operations::default_edit_temp_candidate(),
