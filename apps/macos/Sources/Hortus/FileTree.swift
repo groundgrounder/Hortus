@@ -25,7 +25,9 @@ struct FileTree: NSViewRepresentable {
         outline.selectionHighlightStyle = .regular
         outline.backgroundColor = .clear
         outline.allowsEmptySelection = true
+        outline.autoresizesOutlineColumn = false
         outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        column.minWidth = 0
         outline.delegate = context.coordinator
         outline.dataSource = context.coordinator
         outline.setAccessibilityLabel(L10n.string("File tree"))
@@ -39,6 +41,7 @@ struct FileTree: NSViewRepresentable {
         scroll.additionalSafeAreaInsets = NSEdgeInsets(top: topInset, left: 6, bottom: 8, right: 6)
         scroll.onScrollOffsetChange = onScrollOffsetChange
         scroll.installScrollObserver()
+        scroll.syncOutlineWidth()
         return scroll
     }
 
@@ -47,11 +50,15 @@ struct FileTree: NSViewRepresentable {
             treeScroll.onScrollOffsetChange = onScrollOffsetChange
         }
         let desired = NSEdgeInsets(top: topInset, left: 6, bottom: 8, right: 6)
-        if abs(scroll.additionalSafeAreaInsets.top - desired.top) > 0.25 {
+        if abs(scroll.additionalSafeAreaInsets.top - desired.top) > 0.25
+            || abs(scroll.additionalSafeAreaInsets.left - desired.left) > 0.25
+            || abs(scroll.additionalSafeAreaInsets.bottom - desired.bottom) > 0.25
+            || abs(scroll.additionalSafeAreaInsets.right - desired.right) > 0.25 {
             scroll.additionalSafeAreaInsets = desired
         }
         guard let outline = scroll.documentView as? DrawingOutlineView else { return }
         context.coordinator.update(outline, version: workspace.treeVersion, selected: workspace.folderSelection ?? workspace.selected, root: workspace.root)
+        (scroll as? FileTreeScrollView)?.syncOutlineWidth()
     }
 
     @MainActor final class Node: NSObject {
@@ -127,6 +134,7 @@ struct FileTree: NSViewRepresentable {
                     pendingSelection = false
                 }
             }
+            (outline.enclosingScrollView as? FileTreeScrollView)?.syncOutlineWidth()
         }
 
         func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
@@ -255,8 +263,15 @@ struct FileTree: NSViewRepresentable {
  @MainActor final class FileTreeScrollView: NSScrollView {
      private var lastTopInset: CGFloat = 0
      private var lastReportedScrollOffset: CGFloat = -1
+     private var syncingOutlineWidth = false
      private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
      var onScrollOffsetChange: ((CGFloat) -> Void)?
+
+     var availableDocumentWidth: CGFloat {
+         let left = max(contentInsets.left, additionalSafeAreaInsets.left)
+         let right = max(contentInsets.right, additionalSafeAreaInsets.right)
+         return max(0, contentView.bounds.width - left - right)
+     }
 
      deinit {
          if let boundsObserver {
@@ -286,6 +301,37 @@ struct FileTree: NSViewRepresentable {
          onScrollOffsetChange?(offset)
      }
 
+     func syncOutlineWidth() {
+         guard !syncingOutlineWidth, let outline = documentView as? DrawingOutlineView else { return }
+         let targetWidth = availableDocumentWidth
+         guard targetWidth > 0 else { return }
+         syncingOutlineWidth = true
+         defer { syncingOutlineWidth = false }
+
+         if let column = outline.outlineTableColumn ?? outline.tableColumns.first {
+             if column.minWidth > 0 { column.minWidth = 0 }
+             if abs(column.maxWidth - targetWidth) > 0.25 { column.maxWidth = targetWidth }
+             if abs(column.width - targetWidth) > 0.25 { column.width = targetWidth }
+         }
+         if abs(outline.frame.origin.x) > 0.25 {
+             outline.setFrameOrigin(NSPoint(x: 0, y: outline.frame.origin.y))
+         }
+         if abs(outline.frame.width - targetWidth) > 0.25 {
+             outline.setFrameSize(NSSize(width: targetWidth, height: outline.frame.height))
+         }
+         let desiredOriginX = -contentInsets.left
+         if abs(contentView.bounds.origin.x - desiredOriginX) > 0.25 {
+             contentView.scroll(to: NSPoint(x: desiredOriginX, y: contentView.bounds.origin.y))
+             reflectScrolledClipView(contentView)
+         }
+         outline.enumerateAvailableRowViews { rowView, _ in
+             if abs(rowView.frame.origin.x) > 0.25 || abs(rowView.frame.width - targetWidth) > 0.25 {
+                 rowView.frame = NSRect(x: 0, y: rowView.frame.origin.y, width: targetWidth, height: rowView.frame.height)
+                 rowView.needsDisplay = true
+             }
+         }
+     }
+
      override func tile() {
          super.tile()
          let currentTopInset = contentInsets.top
@@ -293,16 +339,67 @@ struct FileTree: NSViewRepresentable {
              let wasAtTop = abs(contentView.bounds.origin.y + lastTopInset) <= 1.0
              lastTopInset = currentTopInset
              if wasAtTop {
-                 contentView.scroll(to: NSPoint(x: contentView.bounds.origin.x, y: -currentTopInset))
+                 contentView.scroll(to: NSPoint(x: -contentInsets.left, y: -currentTopInset))
                  reflectScrolledClipView(contentView)
              }
          }
+         syncOutlineWidth()
          reportScrollOffset()
+     }
+
+     override func layout() {
+         super.layout()
+         syncOutlineWidth()
+     }
+
+     override func setFrameSize(_ newSize: NSSize) {
+         super.setFrameSize(newSize)
+         syncOutlineWidth()
+     }
+
+     override func viewDidMoveToWindow() {
+         super.viewDidMoveToWindow()
+         syncOutlineWidth()
+         if window != nil {
+             DispatchQueue.main.async { [weak self] in
+                 self?.syncOutlineWidth()
+             }
+         }
      }
  }
 
  @MainActor final class DrawingOutlineView: NSOutlineView {
      var didDraw: (() -> Void)?
+     override func setFrameSize(_ newSize: NSSize) {
+         var adjusted = newSize
+         if let scroll = enclosingScrollView as? FileTreeScrollView {
+             let targetWidth = scroll.availableDocumentWidth
+             if targetWidth > 0 {
+                 adjusted.width = targetWidth
+             }
+         }
+         super.setFrameSize(adjusted)
+     }
+     override func tile() {
+         super.tile()
+         (enclosingScrollView as? FileTreeScrollView)?.syncOutlineWidth()
+     }
+     override func resize(withOldSuperviewSize oldSize: NSSize) {
+         super.resize(withOldSuperviewSize: oldSize)
+         (enclosingScrollView as? FileTreeScrollView)?.syncOutlineWidth()
+     }
+     override func reloadData() {
+         super.reloadData()
+         (enclosingScrollView as? FileTreeScrollView)?.syncOutlineWidth()
+     }
+     override func expandItem(_ item: Any?, expandChildren: Bool) {
+         super.expandItem(item, expandChildren: expandChildren)
+         (enclosingScrollView as? FileTreeScrollView)?.syncOutlineWidth()
+     }
+     override func collapseItem(_ item: Any?, collapseChildren: Bool) {
+         super.collapseItem(item, collapseChildren: collapseChildren)
+         (enclosingScrollView as? FileTreeScrollView)?.syncOutlineWidth()
+     }
     override func menu(for event: NSEvent) -> NSMenu? {
         (delegate as? FileTree.Coordinator)?.menu(for: event, outline: self) ?? super.menu(for: event)
     }
