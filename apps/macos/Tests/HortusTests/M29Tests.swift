@@ -742,6 +742,20 @@ struct M29Tests {
             let maxY = max(minY, docHeight + insets.bottom - visibleHeight)
             return (scroll.contentView.bounds.origin.y, minY, maxY, docHeight, visibleHeight)
         }
+        func waitForStableScroll(_ matches: @MainActor () -> Bool) async -> Bool {
+            var stableSince: ContinuousClock.Instant?
+            return await waitUntil {
+                rootHost.layoutSubtreeIfNeeded()
+                guard matches() else {
+                    stableSince = nil
+                    return false
+                }
+                let now = ContinuousClock.now
+                let start = stableSince ?? now
+                stableSince = start
+                return now - start >= .milliseconds(160)
+            }
+        }
 
         try #require(await waitUntil {
             rootHost.layoutSubtreeIfNeeded()
@@ -769,8 +783,7 @@ struct M29Tests {
                 && agent.timeline.count == longTimeline.count
                 && agent.forceScrollToBottomRequest == forceBeforeLocal + 1
         })
-        try #require(await waitUntil {
-            rootHost.layoutSubtreeIfNeeded()
+        try #require(await waitForStableScroll {
             guard let scroll = findTimelineScroll(in: rootHost),
                   let metrics = scrollMetrics(scroll) else { return false }
             return metrics.docHeight > metrics.visibleHeight + 200
@@ -783,13 +796,22 @@ struct M29Tests {
         let topMetrics = try #require(scrollMetrics(timelineScroll))
         timelineScroll.contentView.scroll(to: NSPoint(x: 0, y: topMetrics.minY))
         timelineScroll.reflectScrolledClipView(timelineScroll.contentView)
-        try await Task.sleep(for: .milliseconds(80))
+        // 跨多轮布局确认视口停在顶部，等 SwiftUI 同步滚动几何后再发出被动请求。
+        try #require(await waitForStableScroll {
+            guard let metrics = scrollMetrics(timelineScroll) else { return false }
+            return abs(metrics.originY - metrics.minY) <= 1
+        })
         let forceBeforePassive = agent.forceScrollToBottomRequest
         agent.scrollToBottomRequest &+= 1
-        try await Task.sleep(for: .milliseconds(120))
+        var stayedAtTop = true
+        try #require(await waitForStableScroll {
+            guard let metrics = scrollMetrics(timelineScroll) else { return false }
+            stayedAtTop = stayedAtTop && metrics.originY <= metrics.minY + 40
+            return true
+        })
         #expect(agent.forceScrollToBottomRequest == forceBeforePassive)
         let afterPassive = try #require(scrollMetrics(timelineScroll))
-        #expect(afterPassive.originY <= afterPassive.minY + 40)
+        #expect(stayedAtTop && afterPassive.originY <= afterPassive.minY + 40)
 
         agent.submitPrompt("Scroll back to bottom on new prompt")
         #expect(agent.forceScrollToBottomRequest == forceBeforePassive + 1)

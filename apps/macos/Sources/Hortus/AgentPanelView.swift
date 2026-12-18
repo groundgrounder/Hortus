@@ -697,8 +697,7 @@ struct AgentPanelView: View {
                     stickToBottom = true
                     proxy.scrollTo("agent-timeline-bottom", anchor: .bottom)
                     await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    stickToBottom = true
+                    guard !Task.isCancelled, stickToBottom else { return }
                     proxy.scrollTo("agent-timeline-bottom", anchor: .bottom)
                 }
                 .onChange(of: model.scrollToBottomRequest) { _, _ in
