@@ -309,6 +309,7 @@ struct AgentPanelInner {
     placeholder_label: gtk4::Label,
     ime_preediting: Cell<bool>,
     perm_btn: gtk4::MenuButton,
+    perm_icon: gtk4::Image,
     perm_label: gtk4::Label,
     perm_chevron: gtk4::Image,
     perm_popover: gtk4::Popover,
@@ -705,8 +706,13 @@ impl AgentPanel {
         attach_menu_box.append(&add_selection_btn);
         attach_popover.set_child(Some(&attach_menu_box));
 
+        let attach_icon = gtk4::Image::from_icon_name("list-add-symbolic");
+        attach_icon.set_pixel_size(12);
+        attach_icon.set_halign(gtk4::Align::Center);
+        attach_icon.set_valign(gtk4::Align::Center);
+
         let attach_btn = gtk4::MenuButton::builder()
-            .icon_name("list-add-symbolic")
+            .child(&attach_icon)
             .tooltip_text(tr(Key::AgentContextAttachTooltip))
             .popover(&attach_popover)
             .valign(gtk4::Align::Center)
@@ -740,8 +746,9 @@ impl AgentPanel {
 
         let perm_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         perm_row.set_valign(gtk4::Align::Center);
-        let perm_icon = gtk4::Image::from_icon_name("security-high-symbolic");
-        perm_icon.set_pixel_size(13);
+        perm_row.set_halign(gtk4::Align::Center);
+        let perm_icon = crate::platform::icons::create_permission_shield_image();
+        perm_icon.set_visible(false);
         let perm_label = gtk4::Label::new(Some(tr(Key::AgentPanelPermAsk)));
         perm_label.set_single_line_mode(true);
         perm_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -840,6 +847,7 @@ impl AgentPanel {
             placeholder_label,
             ime_preediting: Cell::new(false),
             perm_btn,
+            perm_icon,
             perm_label,
             perm_chevron,
             perm_popover: perm_popover.clone(),
@@ -1715,6 +1723,7 @@ impl AgentPanel {
                 tr(Key::AgentPanelPermMenuReadOnly),
             ),
         };
+        self.inner.perm_icon.set_visible(compact);
         self.inner.perm_label.set_text(short_label);
         self.inner.perm_label.set_visible(!compact);
         self.inner.perm_chevron.set_visible(!compact);
@@ -4470,8 +4479,18 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
+    pub fn perm_icon(&self) -> &gtk4::Image {
+        &self.inner.perm_icon
+    }
+
+    #[cfg(test)]
     pub fn perm_label(&self) -> &gtk4::Label {
         &self.inner.perm_label
+    }
+
+    #[cfg(test)]
+    pub fn perm_chevron(&self) -> &gtk4::Image {
+        &self.inner.perm_chevron
     }
 
     #[cfg(test)]
@@ -5024,6 +5043,25 @@ mod tests {
                 });
                 assert!(panel.context_chips().is_empty());
                 assert!(panel.user_cards().is_empty());
+                assert!(!panel.perm_icon().is_visible());
+                assert!(panel.perm_label().is_visible());
+                assert!(panel.perm_chevron().is_visible());
+                assert!(panel.perm_icon().icon_name().is_none());
+                assert!(panel.perm_icon().paintable().is_some());
+                let attach_img = panel
+                    .attach_button()
+                    .child()
+                    .and_downcast::<gtk4::Image>()
+                    .expect("attach_btn child should be gtk4::Image");
+                assert_eq!(attach_img.pixel_size(), 12);
+                panel.apply_composer_breakpoints_for_test(240);
+                assert!(panel.perm_icon().is_visible());
+                assert!(!panel.perm_label().is_visible());
+                assert!(!panel.perm_chevron().is_visible());
+                panel.apply_composer_breakpoints_for_test(360);
+                assert!(!panel.perm_icon().is_visible());
+                assert!(panel.perm_label().is_visible());
+                assert!(panel.perm_chevron().is_visible());
                 let _ = (panel.add_note_button(), panel.add_selection_button());
                 panel.teardown();
                 assert!(panel.assistant_cards().is_empty());

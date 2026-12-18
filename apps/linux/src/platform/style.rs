@@ -22,12 +22,32 @@ pub(crate) const BASE_CSS: &str = r#"
     border-bottom: 1px solid alpha(currentColor, 0.07);
 }
 
-.hortus-header-bar togglebutton.hortus-source-mode-toggle:checked {
+.hortus-header-bar button.toggle.hortus-source-mode-toggle {
+    color: inherit;
+    background-color: transparent;
+    background-image: none;
+}
+
+.hortus-header-bar button.toggle.hortus-source-mode-toggle > image {
+    color: inherit;
+}
+
+.hortus-header-bar button.toggle.hortus-source-mode-toggle:hover {
+    background-color: alpha(currentColor, 0.08);
+    color: inherit;
+}
+
+.hortus-header-bar button.toggle.hortus-source-mode-toggle:active {
+    background-color: alpha(currentColor, 0.14);
+    color: inherit;
+}
+
+.hortus-header-bar button.toggle.hortus-source-mode-toggle:checked {
     background-color: alpha(@accent_bg_color, 0.15);
     color: @accent_color;
 }
 
-.hortus-header-bar togglebutton.hortus-source-mode-toggle:checked:hover {
+.hortus-header-bar button.toggle.hortus-source-mode-toggle:checked:hover {
     background-color: alpha(@accent_bg_color, 0.22);
     color: @accent_color;
 }
@@ -1540,18 +1560,33 @@ menubutton.flat.hortus-agent-mt-btn > button:disabled {
 
 menubutton.hortus-agent-attach-btn > button,
 menubutton.flat.hortus-agent-attach-btn > button,
+menubutton.flat.hortus-agent-ctrl-flat-btn.hortus-agent-attach-btn > button,
+menubutton.flat.hortus-agent-ctrl-flat-btn.hortus-agent-attach-btn > button.toggle,
 menubutton.flat.hortus-agent-attach-btn > button.image-button,
 menubutton.hortus-agent-perm-compact > button,
-menubutton.flat.hortus-agent-perm-compact > button {
+menubutton.flat.hortus-agent-perm-compact > button,
+menubutton.flat.hortus-agent-ctrl-flat-btn.hortus-agent-perm-compact > button,
+menubutton.flat.hortus-agent-ctrl-flat-btn.hortus-agent-perm-compact > button.toggle {
     min-width: 24px;
+    min-height: 24px;
     padding: 0px;
 }
 
-menubutton.hortus-agent-perm-auto > button {
+menubutton.hortus-agent-attach-btn > button image {
+    -gtk-icon-size: 12px;
+}
+
+menubutton.hortus-agent-perm-auto > button,
+menubutton.flat.hortus-agent-ctrl-flat-btn.hortus-agent-perm-auto > button,
+menubutton.flat.hortus-agent-ctrl-flat-btn.hortus-agent-perm-auto > button.toggle,
+menubutton.flat.hortus-agent-ctrl-flat-btn.hortus-agent-perm-auto > button:hover {
     color: @accent_color;
 }
 
-menubutton.hortus-agent-perm-readonly > button {
+menubutton.hortus-agent-perm-readonly > button,
+menubutton.flat.hortus-agent-ctrl-flat-btn.hortus-agent-perm-readonly > button,
+menubutton.flat.hortus-agent-ctrl-flat-btn.hortus-agent-perm-readonly > button.toggle,
+menubutton.flat.hortus-agent-ctrl-flat-btn.hortus-agent-perm-readonly > button:hover {
     color: @warning_color;
 }
 
@@ -1768,6 +1803,12 @@ menubutton.hortus-format-more-btn {
 }
 
 @media (prefers-contrast: more) {
+    .hortus-header-bar button.toggle.hortus-source-mode-toggle:checked {
+        background-color: alpha(@accent_bg_color, 0.24);
+        color: @accent_color;
+        box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.65);
+    }
+
     .hortus-header-sep {
         background-color: alpha(currentColor, 0.35);
     }
