@@ -65,6 +65,10 @@ jobs:
             git \
             python3 \
             dpkg-dev \
+            dbus-daemon \
+            xauth \
+            xdotool \
+            xvfb \
             libgtk-4-dev \
             libadwaita-1-dev \
             libvte-2.91-gtk4-dev \
@@ -117,7 +121,7 @@ jobs:
         run: |
           set -euo pipefail
           expected_version="$(python3 -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("apps/linux/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')"
-          deb_path="$(ls -1 build/linux/dist/hortus-linux_*_amd64.deb | head -n 1)"
+          deb_path="build/linux/dist/hortus-linux_${expected_version}_amd64.deb"
           dpkg-deb -I "$deb_path"
           dpkg-deb -c "$deb_path"
 
@@ -145,8 +149,9 @@ jobs:
             echo "ERROR: production hortus-gtk accepted --smoke-json" >&2
             exit 1
           fi
+          bash tools/package-linux.sh --smoke-single-file
 
-          cli_tgz="$(ls -1 build/linux/dist/hortus-cli-*-x86_64-linux.tar.gz | head -n 1)"
+          cli_tgz="build/linux/dist/hortus-cli-${expected_version}-x86_64-linux.tar.gz"
           tmp_cli="$(mktemp -d)"
           tar -xzf "$cli_tgz" -C "$tmp_cli"
           cli_bin="$(find "$tmp_cli" -maxdepth 3 -type f -name hortus | head -n 1)"
@@ -181,6 +186,10 @@ jobs:
             git \
             python3 \
             rpm-build \
+            dbus-daemon \
+            xorg-x11-server-Xvfb \
+            xorg-x11-xauth \
+            xdotool \
             gtk4-devel \
             libadwaita-devel \
             vte291-gtk4-devel \
@@ -226,7 +235,7 @@ jobs:
         run: |
           set -euo pipefail
           expected_version="$(python3 -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("apps/linux/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')"
-          rpm_path="$(ls -1 build/linux/dist/hortus-linux-*.x86_64.rpm | head -n 1)"
+          rpm_path="build/linux/dist/hortus-linux-${expected_version}-1.x86_64.rpm"
           rpm -qpi "$rpm_path"
           rpm -qpl "$rpm_path"
           rpm -qpR "$rpm_path"
@@ -255,6 +264,7 @@ jobs:
             echo "ERROR: production hortus-gtk accepted --smoke-json" >&2
             exit 1
           fi
+          bash tools/package-linux.sh --smoke-single-file
 
       - name: Upload .rpm artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -262,3 +272,40 @@ jobs:
           name: hortus-linux-rpm
           path: build/linux/dist/*.rpm
           if-no-files-found: error
+
+  linux-rpm-fedora45:
+    name: Linux .rpm compatibility (Fedora 45)
+    needs: linux-rpm
+    runs-on: ubuntu-24.04
+    container:
+      image: registry.fedoraproject.org/fedora:45
+    timeout-minutes: 15
+    steps:
+      - name: Install smoke test tools
+        run: dnf install -y git dbus-daemon xorg-x11-server-Xvfb xorg-x11-xauth xdotool
+
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Download Fedora 43 RPM
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: hortus-linux-rpm
+          path: build/linux/dist
+
+      - name: Install RPM and verify single-file launch
+        run: |
+          set -euo pipefail
+          test "$(rpm -E '%fedora')" = 45
+          dnf install -y ./build/linux/dist/hortus-linux-*.x86_64.rpm
+          for bin in /usr/bin/hortus-gtk /usr/bin/hortus; do
+            ldd_out="$(ldd "$bin")"
+            printf '=== ldd %s ===\n%s\n' "$bin" "$ldd_out"
+            if grep -qiE 'not found|/nix/store|webkit|javascriptcore' <<< "$ldd_out"; then
+              echo "ERROR: forbidden dynamic link in ${bin}" >&2
+              exit 1
+            fi
+          done
+          bash tools/package-linux.sh --smoke-single-file

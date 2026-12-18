@@ -2,6 +2,71 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 set -euo pipefail
 
+smoke_installed_single_file() (
+  set -euo pipefail
+  cd "$XDG_RUNTIME_DIR"
+  printf '# Cold start\n' > note.md
+  printf '# Hot handoff\n' > handoff.md
+  printf '# Desktop launch\n' > desktop.md
+
+  find_window() {
+    local pattern="$1" window
+    if ! window="$(timeout 15s xdotool search --sync --onlyvisible --name "$pattern")" ||
+       [[ ! "$window" =~ ^[0-9]+$ ]]; then
+      printf 'Expected one visible window matching %s, got %q\n' "$pattern" "$window" >&2
+      return 1
+    fi
+    printf '%s\n' "$window"
+  }
+
+  local primary_pid="" initial_window hot_window desktop_window
+  touch cli.log hot.log desktop.log
+  trap 'if [[ -n "$primary_pid" ]]; then kill "$primary_pid" 2>/dev/null || true; fi; cat cli.log hot.log desktop.log' EXIT
+
+  /usr/bin/hortus-gtk note.md >cli.log 2>&1 &
+  primary_pid=$!
+  initial_window="$(find_window '^note\.md$')"
+  kill -0 "$primary_pid"
+  printf 'Cold CLI opened note.md in window %s\n' "$initial_window"
+
+  timeout 15s /usr/bin/hortus-gtk --open note.md --open handoff.md >hot.log 2>&1
+  hot_window="$(find_window '^handoff\.md$')"
+  test "$(find_window '^note\.md$')" = "$initial_window"
+  kill -0 "$primary_pid"
+  printf 'Hot CLI kept note.md in window %s and opened handoff.md in window %s\n' "$initial_window" "$hot_window"
+
+  kill "$primary_pid"
+  wait "$primary_pid" || test "$?" -eq 143
+  primary_pid=""
+  timeout 15s gio launch /usr/share/applications/io.github.groundgrounder.Hortus.desktop "$PWD/desktop.md" >desktop.log 2>&1
+  desktop_window="$(find_window '^desktop\.md$')"
+  primary_pid="$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.GetConnectionUnixProcessID io.github.groundgrounder.Hortus |
+    sed -n 's/^(uint32 \([0-9][0-9]*\),)$/\1/p')"
+  test -n "$primary_pid"
+  kill -0 "$primary_pid"
+  printf 'Desktop launch opened desktop.md in window %s\n' "$desktop_window"
+  if grep -En 'Gtk-WARNING|GLib[^:]*-CRITICAL' cli.log hot.log desktop.log; then
+    exit 1
+  fi
+)
+
+if [[ "$#" -eq 1 && "$1" == --smoke-single-file ]]; then
+  smoke_dir="$(mktemp -d)"
+  trap 'rm -rf -- "$smoke_dir"' EXIT
+  export XDG_CONFIG_HOME="$smoke_dir/config" XDG_CACHE_HOME="$smoke_dir/cache"
+  export XDG_DATA_HOME="$smoke_dir/data" XDG_STATE_HOME="$smoke_dir/state" XDG_RUNTIME_DIR="$smoke_dir/run"
+  mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+  mkdir -m 700 "$XDG_RUNTIME_DIR"
+  unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY DBUS_SESSION_BUS_ADDRESS HORTUS_ALLOW_REAL_DISPLAY
+  export HORTUS_CONFIG_DIR="$XDG_CONFIG_HOME/hortus" HORTUS_CACHE_DIR="$XDG_CACHE_HOME/hortus"
+  export HORTUS_DATA_DIR="$XDG_DATA_HOME/hortus"
+  export GDK_BACKEND=x11 GSK_RENDERER=cairo GSETTINGS_BACKEND=memory GTK_A11Y=none GTK_USE_PORTAL=0
+  export -f smoke_installed_single_file
+  xvfb-run -a -s '-screen 0 1440x1000x24 -nolisten tcp' dbus-run-session -- bash -c smoke_installed_single_file
+  exit
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
@@ -14,6 +79,7 @@ mkdir -p "$DIST_DIR"
 usage() {
   cat <<'EOF'
 Usage: tools/package-linux.sh [--version X.Y.Z] [--nix] [--tarball] [--deb] [--rpm] [--all]
+       tools/package-linux.sh --smoke-single-file
 EOF
 }
 
