@@ -15,7 +15,7 @@ python3 -B tools/check-public-tree.py
 
 ## Platform builds
 
-- **macOS (Apple Silicon, macOS 26.0+, Xcode 27.1 / Swift 6.4):** `./tools/build-macos.sh`, `./tools/test-macos.sh`. Build with warnings treated as errors; output lands at `build/Hortus.app`.
+- **macOS (Apple Silicon, macOS 26.0+, Xcode 27.1 / Swift 6.4):** `./tools/build-macos.sh`, `./tools/test-macos.sh` (runs tests in the background without popping windows or stealing focus; automated screenshot/inspection runs default to background capture and accept `--inspect-foreground` / `HORTUS_INSPECT_FOREGROUND=1` when foreground `CGEvent` input is required). Build with warnings treated as errors; output lands at `build/Hortus.app`.
 - **Linux (GTK4 / libadwaita / VTE4, `apps/linux/`):** `./tools/test-linux.sh` (runs GTK4 tests inside an isolated Xvfb virtual screen without opening desktop windows) or `nix flake check`.
 - **Android (`arm64-v8a`, API 29+):** `./tools/build-android.sh`.
 
