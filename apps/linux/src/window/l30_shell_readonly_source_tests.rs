@@ -1849,3 +1849,892 @@ fn l30_a5_capture_demo_vault_screenshots() {
         log_guard.assert_zero_warnings("l30_a5_capture_demo_vault_screenshots");
     });
 }
+
+#[derive(Debug, Clone, Copy)]
+struct WidgetPixelMetrics {
+    delta_luma: f64,
+    fg_pixels: usize,
+    max_chroma: i32,
+}
+
+fn measure_widget_pixels_in_rgba(
+    window: &adw::ApplicationWindow,
+    bg_ref_widget: &impl IsA<gtk4::Widget>,
+    target_widget: &impl IsA<gtk4::Widget>,
+    tw: i32,
+    th: i32,
+    rgba: &[u8],
+    inset: i32,
+) -> WidgetPixelMetrics {
+    let bg_b = bg_ref_widget
+        .compute_bounds(window)
+        .expect("bg_ref_widget bounds inside window");
+    let bx0 = (bg_b.x().floor() as i32).clamp(0, tw - 1);
+    let by0 = (bg_b.y().floor() as i32).clamp(0, th - 1);
+    let bx1 = ((bg_b.x() + bg_b.width()).ceil() as i32).clamp(bx0 + 1, tw);
+    let by1 = ((bg_b.y() + bg_b.height()).ceil() as i32).clamp(by0 + 1, th);
+
+    let mut border_sum = 0.0f64;
+    let mut border_n = 0usize;
+    for y in by0..by1 {
+        for x in bx0..bx1 {
+            if x == bx0 || x == bx1 - 1 || y == by0 || y == by1 - 1 {
+                let idx = ((y * tw + x) * 4) as usize;
+                let luma = 0.2126 * f64::from(rgba[idx])
+                    + 0.7152 * f64::from(rgba[idx + 1])
+                    + 0.0722 * f64::from(rgba[idx + 2]);
+                border_sum += luma;
+                border_n += 1;
+            }
+        }
+    }
+    let bg_luma = border_sum / border_n.max(1) as f64;
+
+    let tb = target_widget
+        .compute_bounds(window)
+        .expect("target_widget bounds inside window");
+    let tx0 = (tb.x().floor() as i32 + inset).clamp(0, tw - 1);
+    let ty0 = (tb.y().floor() as i32 + inset).clamp(0, th - 1);
+    let tx1 = ((tb.x() + tb.width()).ceil() as i32 - inset).clamp(tx0 + 1, tw);
+    let ty1 = ((tb.y() + tb.height()).ceil() as i32 - inset).clamp(ty0 + 1, th);
+
+    let mut min_luma = 255.0f64;
+    let mut max_luma = 0.0f64;
+    let mut fg_pixels = 0usize;
+    let mut max_chroma = 0i32;
+    for y in ty0..ty1 {
+        for x in tx0..tx1 {
+            let idx = ((y * tw + x) * 4) as usize;
+            let (r, g, b) = (rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+            let luma = 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+            min_luma = min_luma.min(luma);
+            max_luma = max_luma.max(luma);
+            if (luma - bg_luma).abs() >= 40.0 {
+                fg_pixels += 1;
+            }
+            let chroma = (i32::from(r) - i32::from(g))
+                .abs()
+                .max((i32::from(g) - i32::from(b)).abs())
+                .max((i32::from(r) - i32::from(b)).abs());
+            max_chroma = max_chroma.max(chroma);
+        }
+    }
+    let delta_luma = (max_luma - bg_luma).abs().max((bg_luma - min_luma).abs());
+    WidgetPixelMetrics {
+        delta_luma,
+        fg_pixels,
+        max_chroma,
+    }
+}
+
+fn configure_demo_agent_profile(core: &WorkspaceCore) {
+    let full_cfg = core.editable_config_full().unwrap();
+    let demo_profile = AgentProfile {
+        id: "demo-agent".into(),
+        name: "Demo Agent".into(),
+        command: "demo-agent".into(),
+        args: vec!["acp".into(), "--stdio".into()],
+        adapter: Some("acp".into()),
+        home_mode: Some("native".into()),
+        env: BTreeMap::new(),
+        env_unset: Vec::new(),
+        proxy: Some(AgentProxyConfig {
+            mode: "follow".into(),
+            url: None,
+            profile: None,
+        }),
+    };
+    core.save_editable_config_full(
+        EditableConfigInput {
+            settings: full_cfg.settings,
+            agent_command: full_cfg.agent_command,
+            agent_args: full_cfg.agent_args,
+        },
+        vec![demo_profile],
+        Some("demo-agent".into()),
+        Some(full_cfg.digest),
+    )
+    .unwrap();
+}
+
+fn scan_rs_files_for_needle(dir: &Path, needle: &str, hits: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            scan_rs_files_for_needle(&path, needle, hits);
+        } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            let content = std::fs::read_to_string(&path).unwrap();
+            if content.contains(needle) {
+                hits.push(path);
+            }
+        }
+    }
+}
+
+/// L30b A1：深色未选中态、浅→深切换、暗色用户 `gtk.css` 覆写与选中态/浅色态在文件夹主窗与单文件窗下的真实像素可见性。
+#[test]
+fn l30b_a1_source_mode_toggle_visibility_across_themes_and_windows() {
+    // 静态验证 BASE_CSS 已修复 GTK4 `button.toggle.hortus-source-mode-toggle` 选择器（不再使用无效 `togglebutton`）。
+    let css = crate::platform::style::BASE_CSS;
+    assert!(
+        !css.contains("togglebutton.hortus-source-mode-toggle"),
+        "BASE_CSS must not use invalid GTK4 `togglebutton.hortus-source-mode-toggle` selector"
+    );
+    assert!(css.contains(".hortus-header-bar button.toggle.hortus-source-mode-toggle"));
+    assert!(css.contains(".hortus-header-bar button.toggle.hortus-source-mode-toggle:checked"));
+    let hc_section = css
+        .split("@media (prefers-contrast: more)")
+        .nth(1)
+        .expect("BASE_CSS must include @media (prefers-contrast: more)");
+    assert!(
+        hc_section.contains(".hortus-header-bar button.toggle.hortus-source-mode-toggle:checked"),
+        "high-contrast media block must style checked source mode toggle"
+    );
+
+    run_on_gtk_test_thread(
+        "l30b_a1_source_mode_toggle_visibility_across_themes_and_windows",
+        || {
+            let log_guard = GtkLogGuard::install();
+            run_adw_app("org.hortus.test.L30bA1", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Doc.md"), "# Doc\n\nBody paragraph.\n").unwrap();
+                let solo_md = tmp.path().join("Solo.md");
+                std::fs::write(&solo_md, "# Solo\n\nStandalone paragraph.\n").unwrap();
+
+                let core = WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                let services = AppServices::init_for_test(core);
+
+                let assert_toggle_visible =
+                    |tag: &str, win: &HortusWindow, expect_checked: bool| {
+                        let btn = &win.inner.source_mode_toggle;
+                        assert!(
+                            btn.is_visible(),
+                            "{tag}: source_mode_toggle must be visible"
+                        );
+                        assert!(btn.is_mapped(), "{tag}: source_mode_toggle must be mapped");
+                        assert_eq!(
+                            btn.is_active(),
+                            expect_checked,
+                            "{tag}: unexpected checked state"
+                        );
+                        let img = btn
+                            .child()
+                            .and_downcast::<gtk4::Image>()
+                            .expect("source_mode_toggle child must be gtk4::Image");
+                        assert!(img.paintable().is_some(), "{tag}: paintable missing");
+                        let shot_path = tmp.path().join(format!("{tag}.png"));
+                        let (tw, th, rgba) = capture_window_rgba(&win.inner.window, &shot_path)
+                            .unwrap_or_else(|e| panic!("{tag}: capture failed: {e}"));
+                        let m = measure_widget_pixels_in_rgba(
+                            &win.inner.window,
+                            btn,
+                            btn,
+                            tw,
+                            th,
+                            &rgba,
+                            2,
+                        );
+                        assert!(
+                            m.delta_luma >= 40.0 && m.fg_pixels > 0,
+                            "{tag}: source toggle invisible (metrics={m:?})"
+                        );
+                        if expect_checked {
+                            assert!(
+                                m.max_chroma >= 40,
+                                "{tag}: checked source toggle must render accent tint + accent icon (metrics={m:?})"
+                            );
+                        }
+                        m
+                    };
+
+                let verify_window_matrix = |prefix: &str, win: &HortusWindow| {
+                    // ① 深色冷启动未选中态
+                    assert_toggle_visible(&format!("{prefix}_dark_cold_unselected"), win, false);
+
+                    // ④a 深色选中态（柔蓝底 + @accent_color）
+                    win.inner.toggle_source_mode();
+                    pump_ms(140);
+                    assert_toggle_visible(&format!("{prefix}_dark_selected"), win, true);
+
+                    // 切回未选中，再验证浅色未选中 / 浅色选中
+                    win.inner.toggle_source_mode();
+                    pump_ms(120);
+                    apply_color_scheme(ColorSchemeChoice::Light);
+                    pump_ms(160);
+                    assert_toggle_visible(&format!("{prefix}_light_unselected"), win, false);
+
+                    win.inner.toggle_source_mode();
+                    pump_ms(140);
+                    assert_toggle_visible(&format!("{prefix}_light_selected"), win, true);
+
+                    // ② 浅→深运行期切换后未选中态
+                    win.inner.toggle_source_mode();
+                    pump_ms(120);
+                    apply_color_scheme(ColorSchemeChoice::Dark);
+                    pump_ms(180);
+                    assert_toggle_visible(
+                        &format!("{prefix}_light_to_dark_unselected"),
+                        win,
+                        false,
+                    );
+
+                    // ③ 模拟常见暗色用户 gtk.css 覆写（优先于 APPLICATION 的 USER 级样式表）
+                    let display = gdk::Display::default().unwrap();
+                    let overrides = [
+                        (
+                            "user_dark_palette",
+                            "@define-color window_bg_color #1e1e2e;\n\
+                             @define-color window_fg_color #cdd6f4;\n\
+                             @define-color headerbar_bg_color #181825;\n\
+                             @define-color headerbar_fg_color #cdd6f4;\n\
+                             headerbar { background-color: #181825; color: #cdd6f4; }\n\
+                             button.flat { background-color: transparent; }",
+                        ),
+                        (
+                            "user_dark_bad_flat_fg",
+                            "headerbar { background-color: #1f1f24; color: #ececf0; }\n\
+                             headerbar button.flat { color: #222226; }\n\
+                             button.toggle:not(:checked) { color: #1e1e2e; }",
+                        ),
+                        (
+                            "user_icon_style_regular",
+                            "image { -gtk-icon-style: regular; }",
+                        ),
+                    ];
+                    for (name, rule) in overrides {
+                        let provider = gtk4::CssProvider::new();
+                        provider.load_from_string(rule);
+                        gtk4::style_context_add_provider_for_display(
+                            &display,
+                            &provider,
+                            gtk4::STYLE_PROVIDER_PRIORITY_USER,
+                        );
+                        pump_ms(140);
+                        assert_toggle_visible(&format!("{prefix}_{name}"), win, false);
+                        gtk4::style_context_remove_provider_for_display(&display, &provider);
+                        pump_ms(60);
+                    }
+                };
+
+                // 1. 文件夹主窗（深色冷启动）
+                apply_color_scheme(ColorSchemeChoice::Dark);
+                let folder_win = HortusWindow::new_with_services(
+                    app,
+                    CliOptions {
+                        width: Some(1200),
+                        height: Some(800),
+                        ..CliOptions::default()
+                    },
+                    Some(std::sync::Arc::clone(&services)),
+                );
+                folder_win.present();
+                folder_win.inner.open_vault_path(vault);
+                assert!(pump_until(4000, || {
+                    folder_win.inner.state.borrow().scan_complete
+                }));
+                folder_win.inner.open_note_at("Doc.md", None);
+                assert!(pump_until(4000, || {
+                    folder_win
+                        .inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("Doc.md")
+                        .is_some_and(|t| t.reading_loaded && t.source_loaded)
+                }));
+                pump_ms(160);
+                verify_window_matrix("folder", &folder_win);
+                close_window_and_verify_zero_leaks(folder_win);
+
+                // 2. 单文件轻量窗（深色冷启动）
+                apply_color_scheme(ColorSchemeChoice::Dark);
+                let report = route_open_targets(
+                    app,
+                    std::slice::from_ref(&solo_md),
+                    Some(services),
+                    &CliOptions {
+                        width: Some(920),
+                        height: Some(740),
+                        color_scheme: Some(ColorSchemeChoice::Dark),
+                        ..CliOptions::default()
+                    },
+                );
+                assert!(report.errors.is_empty(), "{:?}", report.errors);
+                let solo_win = report.opened_windows.into_iter().next().unwrap();
+                assert!(pump_until(4000, || {
+                    let st = solo_win.inner.state.borrow();
+                    !st.tabs.is_empty()
+                        && st
+                            .tabs
+                            .values()
+                            .all(|t| t.source_loaded && t.reading_loaded)
+                }));
+                pump_ms(160);
+                verify_window_matrix("standalone", &solo_win);
+                close_window_and_verify_zero_leaks(solo_win);
+
+                apply_color_scheme(ColorSchemeChoice::Light);
+            });
+            log_guard.assert_zero_warnings(
+                "l30b_a1_source_mode_toggle_visibility_across_themes_and_windows",
+            );
+        },
+    );
+}
+
+/// L30b A2：彻底移除旧系统盾牌图标依赖、宽栏纯文字零左空白、极窄栏自绘矢量盾牌全语义态渲染与弹窗三态切换。
+#[test]
+fn l30b_a2_agent_permission_pure_text_wide_and_vector_shield_narrow() {
+    // ① 全仓 apps/linux/src 检索旧图标名命中数必须严格为 0
+    let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let forbidden_icon = concat!("security-high", "-symbolic");
+    let mut hits = Vec::new();
+    scan_rs_files_for_needle(&src_root, forbidden_icon, &mut hits);
+    assert!(
+        hits.is_empty(),
+        "apps/linux/src must have zero references to `{forbidden_icon}`, found: {hits:?}"
+    );
+
+    run_on_gtk_test_thread(
+        "l30b_a2_agent_permission_pure_text_wide_and_vector_shield_narrow",
+        || {
+            let log_guard = GtkLogGuard::install();
+            run_adw_app("org.hortus.test.L30bA2", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(vault.join("Guide.md"), "# Guide\n\nAgent check.\n").unwrap();
+
+                let core = WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                configure_demo_agent_profile(&core);
+                let services = AppServices::init_for_test(core);
+
+                apply_color_scheme(ColorSchemeChoice::Light);
+                let win = HortusWindow::new_with_services(
+                    app,
+                    CliOptions {
+                        width: Some(1320),
+                        height: Some(820),
+                        ..CliOptions::default()
+                    },
+                    Some(services),
+                );
+                win.inner.agent_panel.set_auto_preconnect_enabled(false);
+                win.present();
+                win.inner.open_vault_path(vault);
+                assert!(pump_until(4000, || {
+                    win.inner.state.borrow().scan_complete
+                        && win.inner.agent_panel.visible_stack_page() == "chat"
+                }));
+                win.inner.open_note_at("Guide.md", None);
+                win.inner
+                    .tool_dock
+                    .activate_static_tool(StaticToolKind::Agent);
+                win.inner.apply_sidebar_widths(220.0, 360.0);
+                pump_ms(180);
+
+                let panel = &win.inner.agent_panel;
+                let perm_btn = panel.perm_button();
+                let perm_icon = panel.perm_icon();
+                let perm_label = panel.perm_label();
+                let perm_chevron = panel.perm_chevron();
+
+                // 自绘矢量盾牌不依赖任何系统图标名
+                assert!(perm_icon.icon_name().is_none());
+                assert!(perm_icon.paintable().is_some());
+                assert_eq!(perm_icon.pixel_size(), 13);
+
+                // ② 宽栏（360px > 300px）：隐藏盾牌图标，仅展示纯文字 + 下拉箭头，文字左侧零 13px 空白占位
+                assert!(!perm_icon.is_visible());
+                assert!(perm_label.is_visible());
+                assert!(perm_chevron.is_visible());
+                assert!(!perm_btn.has_css_class("hortus-agent-perm-compact"));
+                let btn_bounds = perm_btn
+                    .compute_bounds(&win.inner.window)
+                    .expect("wide perm_btn bounds");
+                let label_bounds = perm_label
+                    .compute_bounds(&win.inner.window)
+                    .expect("wide perm_label bounds");
+                let left_inset = label_bounds.x() - btn_bounds.x();
+                assert!(
+                    (0.0..=8.0).contains(&left_inset),
+                    "wide perm_label must sit flush at left padding with zero 13px icon blank (left_inset={left_inset:.2}px)"
+                );
+
+                // ③ 极窄栏（240px <= 300px）：隐藏文字与下拉箭头，显示 13×13 自绘矢量盾牌并在浅/深/Auto/ReadOnly 全态像素校验通过
+                win.inner.apply_sidebar_widths(220.0, 240.0);
+                pump_ms(200);
+                assert!(perm_icon.is_visible());
+                assert!(!perm_label.is_visible());
+                assert!(!perm_chevron.is_visible());
+                assert!(perm_btn.has_css_class("hortus-agent-perm-compact"));
+
+                let states = [
+                    (
+                        "narrow_light_ask",
+                        ColorSchemeChoice::Light,
+                        hortus_agent::PermissionMode::Interactive,
+                        false,
+                    ),
+                    (
+                        "narrow_dark_ask",
+                        ColorSchemeChoice::Dark,
+                        hortus_agent::PermissionMode::Interactive,
+                        false,
+                    ),
+                    (
+                        "narrow_dark_auto",
+                        ColorSchemeChoice::Dark,
+                        hortus_agent::PermissionMode::AutoApprove,
+                        true,
+                    ),
+                    (
+                        "narrow_light_auto",
+                        ColorSchemeChoice::Light,
+                        hortus_agent::PermissionMode::AutoApprove,
+                        true,
+                    ),
+                    (
+                        "narrow_dark_readonly",
+                        ColorSchemeChoice::Dark,
+                        hortus_agent::PermissionMode::ReadOnly,
+                        true,
+                    ),
+                    (
+                        "narrow_light_readonly",
+                        ColorSchemeChoice::Light,
+                        hortus_agent::PermissionMode::ReadOnly,
+                        true,
+                    ),
+                ];
+                for (name, scheme, mode, expect_semantic_chroma) in states {
+                    apply_color_scheme(scheme);
+                    panel.set_permission_mode_for_test(mode);
+                    pump_ms(160);
+                    let shot = tmp.path().join(format!("{name}.png"));
+                    let (tw, th, rgba) = capture_window_rgba(&win.inner.window, &shot)
+                        .unwrap_or_else(|e| panic!("{name}: capture failed: {e}"));
+                    let m = measure_widget_pixels_in_rgba(
+                        &win.inner.window,
+                        perm_btn,
+                        perm_icon,
+                        tw,
+                        th,
+                        &rgba,
+                        0,
+                    );
+                    assert!(
+                        m.delta_luma >= 40.0 && m.fg_pixels > 0,
+                        "{name}: compact vector shield invisible (metrics={m:?})"
+                    );
+                    if expect_semantic_chroma {
+                        assert!(
+                            m.max_chroma >= 30,
+                            "{name}: compact shield must reflect semantic accent/warning color (metrics={m:?})"
+                        );
+                    }
+                }
+
+                // ④ 点击弹窗与三态切换零回归（窄态 + 恢复宽态）
+                perm_btn.popup();
+                pump_ms(80);
+                let (ask_btn, auto_btn, ro_btn) = panel.perm_menu_buttons();
+                auto_btn.emit_clicked();
+                pump_ms(60);
+                assert_eq!(
+                    panel.selected_permission_mode(),
+                    hortus_agent::PermissionMode::AutoApprove
+                );
+                assert!(perm_btn.has_css_class("hortus-agent-perm-auto"));
+                assert!(
+                    perm_btn
+                        .tooltip_text()
+                        .unwrap_or_default()
+                        .contains(tr(Key::AgentPanelPermMenuAuto))
+                );
+
+                ro_btn.emit_clicked();
+                pump_ms(60);
+                assert_eq!(
+                    panel.selected_permission_mode(),
+                    hortus_agent::PermissionMode::ReadOnly
+                );
+                assert!(perm_btn.has_css_class("hortus-agent-perm-readonly"));
+                assert!(
+                    perm_btn
+                        .tooltip_text()
+                        .unwrap_or_default()
+                        .contains(tr(Key::AgentPanelPermMenuReadOnly))
+                );
+
+                ask_btn.emit_clicked();
+                pump_ms(60);
+                assert_eq!(
+                    panel.selected_permission_mode(),
+                    hortus_agent::PermissionMode::Interactive
+                );
+                assert!(!perm_btn.has_css_class("hortus-agent-perm-auto"));
+                assert!(!perm_btn.has_css_class("hortus-agent-perm-readonly"));
+                perm_btn.popdown();
+                pump_ms(60);
+
+                // 恢复宽栏：盾牌重新隐藏、文字与箭头恢复可见
+                win.inner.apply_sidebar_widths(220.0, 360.0);
+                pump_ms(180);
+                assert!(!perm_icon.is_visible());
+                assert!(perm_label.is_visible());
+                assert!(perm_chevron.is_visible());
+                assert_eq!(perm_label.text().as_str(), tr(Key::AgentPanelPermAsk));
+
+                close_window_and_verify_zero_leaks(win);
+                apply_color_scheme(ColorSchemeChoice::Light);
+            });
+            log_guard
+                .assert_zero_warnings("l30b_a2_agent_permission_pure_text_wide_and_vector_shield");
+        },
+    );
+}
+
+/// L30b A3：Agent 底栏附加上下文 `+` 图标缩至 `12–13 px`、`>= 24×24 px` 热区、垂直居中对齐与弹窗动作零回归。
+#[test]
+fn l30b_a3_agent_attach_icon_scale_alignment_and_actions() {
+    run_on_gtk_test_thread(
+        "l30b_a3_agent_attach_icon_scale_alignment_and_actions",
+        || {
+            let log_guard = GtkLogGuard::install();
+            run_adw_app("org.hortus.test.L30bA3", |app| {
+                let tmp = tempfile::tempdir().unwrap();
+                let vault = tmp.path().join("vault");
+                std::fs::create_dir_all(&vault).unwrap();
+                std::fs::write(
+                    vault.join("Guide.md"),
+                    "# Guide\n\nSelectable phrase for Agent context.\n",
+                )
+                .unwrap();
+
+                let core = WorkspaceCore::in_directories(
+                    tmp.path().join("cfg").to_string_lossy().into_owned(),
+                    tmp.path().join("cache").to_string_lossy().into_owned(),
+                )
+                .unwrap();
+                configure_demo_agent_profile(&core);
+                let services = AppServices::init_for_test(core);
+
+                let win = HortusWindow::new_with_services(
+                    app,
+                    CliOptions {
+                        width: Some(1320),
+                        height: Some(820),
+                        ..CliOptions::default()
+                    },
+                    Some(services),
+                );
+                win.inner.agent_panel.set_auto_preconnect_enabled(false);
+                win.present();
+                win.inner.open_vault_path(vault);
+                assert!(pump_until(4000, || {
+                    win.inner.state.borrow().scan_complete
+                        && win.inner.agent_panel.visible_stack_page() == "chat"
+                }));
+                win.inner.open_note_at("Guide.md", None);
+                assert!(pump_until(4000, || {
+                    win.inner
+                        .state
+                        .borrow()
+                        .tabs
+                        .get("Guide.md")
+                        .is_some_and(|t| t.source_loaded && t.reading_loaded)
+                }));
+                win.inner
+                    .tool_dock
+                    .activate_static_tool(StaticToolKind::Agent);
+                win.inner.apply_sidebar_widths(220.0, 360.0);
+                pump_ms(180);
+
+                let panel = &win.inner.agent_panel;
+                let attach_btn = panel.attach_button();
+                let perm_btn = panel.perm_button();
+                let send_btn = panel.send_stop_button();
+                let model_btn = panel.model_button();
+
+                // 1. 校验 `+` 按钮内部 Image 像素尺寸为 12..=13 px（严禁 16 px 或未设置 -1）
+                let attach_img = attach_btn
+                    .child()
+                    .and_downcast::<gtk4::Image>()
+                    .expect("attach_btn child must be explicit gtk4::Image");
+                assert_eq!(attach_img.icon_name().as_deref(), Some("list-add-symbolic"));
+                assert!(
+                    (12..=13).contains(&attach_img.pixel_size()),
+                    "attach icon pixel_size must be in 12..=13, got {}",
+                    attach_img.pixel_size()
+                );
+                assert_ne!(attach_img.pixel_size(), 16);
+                assert!(
+                    (12..=13).contains(&attach_img.width())
+                        && (12..=13).contains(&attach_img.height()),
+                    "attach icon allocated size must be 12..=13, got {}x{}",
+                    attach_img.width(),
+                    attach_img.height()
+                );
+
+                let assert_hitbox_and_alignment = |label: &str, left_ctrl: &gtk4::MenuButton| {
+                    let ab = attach_btn
+                        .compute_bounds(&win.inner.window)
+                        .expect("attach_btn bounds");
+                    let pb = perm_btn
+                        .compute_bounds(&win.inner.window)
+                        .expect("perm_btn bounds");
+                    let sb = send_btn
+                        .compute_bounds(&win.inner.window)
+                        .expect("send_btn bounds");
+                    let lb = left_ctrl
+                        .compute_bounds(&win.inner.window)
+                        .expect("left control bounds");
+                    assert!(
+                        ab.width() >= 24.0 && ab.height() >= 24.0,
+                        "{label}: attach_btn hitbox must be >= 24x24, got {}x{}",
+                        ab.width(),
+                        ab.height()
+                    );
+                    let ay = ab.y() + ab.height() * 0.5;
+                    let py = pb.y() + pb.height() * 0.5;
+                    let sy = sb.y() + sb.height() * 0.5;
+                    let ly = lb.y() + lb.height() * 0.5;
+                    assert!(
+                        (ay - py).abs() <= 2.0,
+                        "{label}: attach/perm vertical center diff {:.2}px > 2px",
+                        (ay - py).abs()
+                    );
+                    assert!(
+                        (ay - ly).abs() <= 2.0,
+                        "{label}: attach/left-control vertical center diff {:.2}px > 2px",
+                        (ay - ly).abs()
+                    );
+                    assert!(
+                        (ay - sy).abs() <= 2.0,
+                        "{label}: attach/send vertical center diff {:.2}px > 2px",
+                        (ay - sy).abs()
+                    );
+                };
+
+                // 2. 宽栏与窄栏均保持 >= 24×24 热区且垂直中心对齐 <= 2px
+                assert_hitbox_and_alignment("wide_360", model_btn);
+                win.inner.apply_sidebar_widths(220.0, 240.0);
+                pump_ms(180);
+                let left_narrow = if panel.combined_mt_button().is_visible() {
+                    panel.combined_mt_button()
+                } else {
+                    model_btn
+                };
+                assert_hitbox_and_alignment("narrow_240", left_narrow);
+
+                // 3. 弹出菜单添加当前笔记与当前选区动作正常
+                win.inner.apply_sidebar_widths(220.0, 360.0);
+                pump_ms(140);
+                win.inner.toggle_source_mode();
+                pump_ms(100);
+                {
+                    let st = win.inner.state.borrow();
+                    let buf = &st.tabs["Guide.md"].edit_buffer;
+                    let full = buffer_text(buf);
+                    let byte_off = full.find("Selectable phrase").unwrap();
+                    let start_ch = full[..byte_off].chars().count() as i32;
+                    let end_ch = start_ch + "Selectable phrase".chars().count() as i32;
+                    let s_it = buf.iter_at_offset(start_ch);
+                    let e_it = buf.iter_at_offset(end_ch);
+                    buf.select_range(&e_it, &s_it);
+                }
+                attach_btn.popup();
+                pump_ms(80);
+                panel.add_note_button().emit_clicked();
+                pump_ms(60);
+                assert_eq!(panel.context_chips().len(), 1);
+                attach_btn.popup();
+                pump_ms(80);
+                panel.add_selection_button().emit_clicked();
+                pump_ms(60);
+                assert_eq!(panel.context_chips().len(), 2);
+                attach_btn.popdown();
+                pump_ms(60);
+
+                close_window_and_verify_zero_leaks(win);
+            });
+            log_guard.assert_zero_warnings("l30b_a3_agent_attach_icon_scale_alignment_and_actions");
+        },
+    );
+}
+
+/// L30b A4：使用公开 `fixtures/demo-vault` 副本在私有 `Xvfb` 采集 3 张视觉自证 PNG。
+#[test]
+fn l30b_a4_capture_demo_vault_screenshots() {
+    run_on_gtk_test_thread("l30b_a4_capture_demo_vault_screenshots", || {
+        let log_guard = GtkLogGuard::install();
+        run_adw_app("org.hortus.test.L30bA4Screenshots", |app| {
+            let demo_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("fixtures")
+                .join("demo-vault");
+            assert!(
+                demo_src.join("Start here.md").is_file(),
+                "public demo-vault missing at {}",
+                demo_src.display()
+            );
+
+            let tmp = tempfile::tempdir().unwrap();
+            let demo_copy = tmp.path().join("demo-vault");
+            copy_dir_recursive(&demo_src, &demo_copy);
+
+            let out_dir = std::env::var("HORTUS_L30B_EVIDENCE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| tmp.path().join("screenshots"));
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let core = WorkspaceCore::in_directories(
+                tmp.path().join("cfg").to_string_lossy().into_owned(),
+                tmp.path().join("cache").to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            configure_demo_agent_profile(&core);
+            let services = AppServices::init_for_test(core);
+
+            // --- 1. 01-dark-unselected-source-toggle.png（深色冷启动未选中态顶栏 `</>` 清晰可见） ---
+            apply_color_scheme(ColorSchemeChoice::Dark);
+            let win = HortusWindow::new_with_services(
+                app,
+                CliOptions {
+                    width: Some(1320),
+                    height: Some(840),
+                    ..CliOptions::default()
+                },
+                Some(services),
+            );
+            win.inner.agent_panel.set_auto_preconnect_enabled(false);
+            win.present();
+            win.inner.open_vault_path(demo_copy);
+            assert!(pump_until(5000, || {
+                win.inner.state.borrow().scan_complete
+                    && win.inner.agent_panel.visible_stack_page() == "chat"
+            }));
+            for rel in ["Start here.md", "Markdown field guide.md"] {
+                win.inner.open_note_at(rel, None);
+            }
+            win.inner.open_note_at("Start here.md", None);
+            assert!(pump_until(5000, || {
+                let st = win.inner.state.borrow();
+                st.tabs
+                    .get("Start here.md")
+                    .is_some_and(|t| t.reading_loaded && t.source_loaded)
+                    && win.inner.window.width() >= 1280
+            }));
+            win.inner
+                .tool_dock
+                .activate_static_tool(StaticToolKind::Agent);
+            win.inner.apply_sidebar_widths(240.0, 380.0);
+            pump_ms(240);
+
+            assert!(win.inner.source_mode_toggle.is_visible());
+            assert!(!win.inner.source_mode_toggle.is_active());
+            let p1 = out_dir.join("01-dark-unselected-source-toggle.png");
+            let (w1, h1, rgba1) = capture_window_rgba(&win.inner.window, &p1).unwrap();
+            let (luma1, var1) = mean_luminance_and_variance(&rgba1);
+            let src_m1 = measure_widget_pixels_in_rgba(
+                &win.inner.window,
+                &win.inner.source_mode_toggle,
+                &win.inner.source_mode_toggle,
+                w1,
+                h1,
+                &rgba1,
+                2,
+            );
+            assert!(w1 >= 1200 && h1 >= 760, "shot 1 unexpected size {w1}x{h1}");
+            assert!(
+                var1 > 20.0 && luma1 < 110.0,
+                "shot 1 luma={luma1:.1} var={var1:.1}"
+            );
+            assert!(
+                src_m1.delta_luma >= 40.0 && src_m1.fg_pixels > 0,
+                "shot 1 dark unselected source toggle not visible: {src_m1:?}"
+            );
+            assert!(std::fs::metadata(&p1).unwrap().len() > 15_000);
+
+            // --- 2. 02-agent-wide-pure-text-perm-and-plus.png（宽右栏 380px：12px `+` 与无左空白纯文字权限钮） ---
+            apply_color_scheme(ColorSchemeChoice::Light);
+            win.inner.apply_sidebar_widths(240.0, 380.0);
+            win.inner
+                .agent_panel
+                .set_permission_mode_for_test(hortus_agent::PermissionMode::Interactive);
+            pump_ms(240);
+
+            let panel = &win.inner.agent_panel;
+            assert!(!panel.perm_icon().is_visible());
+            assert!(panel.perm_label().is_visible());
+            assert!(panel.perm_chevron().is_visible());
+            let attach_img = panel
+                .attach_button()
+                .child()
+                .and_downcast::<gtk4::Image>()
+                .unwrap();
+            assert!((12..=13).contains(&attach_img.pixel_size()));
+
+            let p2 = out_dir.join("02-agent-wide-pure-text-perm-and-plus.png");
+            let (w2, h2, rgba2) = capture_window_rgba(&win.inner.window, &p2).unwrap();
+            let (luma2, var2) = mean_luminance_and_variance(&rgba2);
+            assert!(w2 >= 1200 && h2 >= 760, "shot 2 unexpected size {w2}x{h2}");
+            assert!(
+                var2 > 30.0 && luma2 > 160.0,
+                "shot 2 luma={luma2:.1} var={var2:.1}"
+            );
+            assert!(std::fs::metadata(&p2).unwrap().len() > 15_000);
+
+            // --- 3. 03-agent-narrow-vector-shield-and-plus.png（<= 300px 窄右栏：12px `+` 与自绘矢量盾牌） ---
+            apply_color_scheme(ColorSchemeChoice::Dark);
+            win.inner.apply_sidebar_widths(240.0, 260.0);
+            panel.set_permission_mode_for_test(hortus_agent::PermissionMode::AutoApprove);
+            pump_ms(260);
+
+            assert!(panel.perm_icon().is_visible());
+            assert!(!panel.perm_label().is_visible());
+            assert!(!panel.perm_chevron().is_visible());
+            let p3 = out_dir.join("03-agent-narrow-vector-shield-and-plus.png");
+            let (w3, h3, rgba3) = capture_window_rgba(&win.inner.window, &p3).unwrap();
+            let (luma3, var3) = mean_luminance_and_variance(&rgba3);
+            let shield_m3 = measure_widget_pixels_in_rgba(
+                &win.inner.window,
+                panel.perm_button(),
+                panel.perm_icon(),
+                w3,
+                h3,
+                &rgba3,
+                0,
+            );
+            assert!(w3 >= 1200 && h3 >= 760, "shot 3 unexpected size {w3}x{h3}");
+            assert!(
+                var3 > 20.0 && luma3 < 110.0,
+                "shot 3 luma={luma3:.1} var={var3:.1}"
+            );
+            assert!(
+                shield_m3.delta_luma >= 40.0 && shield_m3.fg_pixels > 0,
+                "shot 3 compact vector shield not visible: {shield_m3:?}"
+            );
+            assert!(std::fs::metadata(&p3).unwrap().len() > 15_000);
+
+            close_window_and_verify_zero_leaks(win);
+            apply_color_scheme(ColorSchemeChoice::Light);
+        });
+        log_guard.assert_zero_warnings("l30b_a4_capture_demo_vault_screenshots");
+    });
+}
