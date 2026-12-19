@@ -63,7 +63,9 @@ enum AgentToolStatusTone: Equatable, Sendable {
         if lower == "completed" || lower == "done" || lower == "succeeded" || lower == "success" || lower == "ok" {
             return .done
         }
-        if lower == "failed" || lower == "error" || lower == "denied" || lower == "cancelled" || lower == "canceled" {
+        if lower == "failed" || lower == "error" || lower == "denied" || lower == "declined" || lower == "rejected"
+            || lower == "cancelled" || lower == "canceled" || lower == "aborted"
+            || lower == "timeout" || lower == "timed_out" || lower == "expired" {
             return .error
         }
         return .running
@@ -89,12 +91,32 @@ struct AgentToolStep: Identifiable, Equatable {
     var output: String
     var expanded: Bool = false
 
+    @MainActor
     var displayStatus: String? {
         switch statusTone {
-        case .none: nil
-        case .running: "…"
-        case .done: "✓"
-        case .error: rawStatus.isEmpty ? nil : rawStatus
+        case .none:
+            return nil
+        case .running:
+            return "…"
+        case .done:
+            return "✓"
+        case .error:
+            let trimmed = rawStatus.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            switch trimmed.lowercased() {
+            case "failed", "error":
+                return L10n.string("Failed")
+            case "denied", "declined", "rejected":
+                return L10n.string("Denied")
+            case "cancelled", "canceled", "aborted":
+                return L10n.string("Cancelled")
+            case "timeout", "timed_out":
+                return L10n.string("Timed Out")
+            case "expired":
+                return L10n.string("Expired")
+            default:
+                return trimmed
+            }
         }
     }
 }
@@ -224,12 +246,9 @@ struct AgentApprovalItem: Identifiable, Equatable {
         }
 
         let allowIndex = specs.firstIndex(where: { $0.kind == .allowOnce })
-            ?? specs.firstIndex(where: { $0.kind == .allowAlways })
         let denyIndex = specs.firstIndex(where: { $0.kind == .rejectOnce })
             ?? specs.firstIndex(where: { $0.kind == .rejectAlways })
-        let alwaysIndex = specs.indices.first(where: { idx in
-            specs[idx].kind == .allowAlways && idx != allowIndex
-        })
+        let alwaysIndex = specs.firstIndex(where: { $0.kind == .allowAlways })
 
         let allowControl: AgentApprovalControl? = allowIndex.map { idx in
             let trimmed = specs[idx].label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -240,15 +259,23 @@ struct AgentApprovalItem: Identifiable, Equatable {
                 decision: specs[idx].decision
             )
         }
-        let denyControl: AgentApprovalControl? = denyIndex.map { idx in
-            let trimmed = specs[idx].label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let denyControl: AgentApprovalControl = {
+            if let idx = denyIndex {
+                let trimmed = specs[idx].label.trimmingCharacters(in: .whitespacesAndNewlines)
+                return AgentApprovalControl(
+                    id: "deny",
+                    role: .deny,
+                    label: trimmed.isEmpty ? L10n.string("Deny") : trimmed,
+                    decision: specs[idx].decision
+                )
+            }
             return AgentApprovalControl(
                 id: "deny",
                 role: .deny,
-                label: trimmed.isEmpty ? L10n.string("Deny") : trimmed,
-                decision: specs[idx].decision
+                label: L10n.string("Deny"),
+                decision: .deny
             )
-        }
+        }()
         let alwaysAllowControl: AgentApprovalControl? = alwaysIndex.map { idx in
             let trimmed = specs[idx].label.trimmingCharacters(in: .whitespacesAndNewlines)
             return AgentApprovalControl(
@@ -316,11 +343,12 @@ private struct AgentItemKey: Hashable {
     let itemId: UInt64
 }
 
-/// 线程安全持有活跃快照取消令牌与协议句柄，供 `TerminationGate` 嵌套事件循环零 MainActor 依赖同步回收。
+/// 线程安全持有活跃快照/建链取消令牌与协议句柄，供 `TerminationGate` 嵌套事件循环零 MainActor 依赖同步回收。
 private final class ActiveAgentSessionBox: @unchecked Sendable {
     struct Snapshot {
         let runtime: AgentRuntimeHandle?
         let handle: AgentSessionHandle?
+        let openInFlightGroup: DispatchGroup?
         let localSessionID: String?
         let core: WorkspaceCore?
         let shouldMarkCancelled: Bool
@@ -329,6 +357,8 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
 
     private let lock = NSLock()
     private var cancellation: ReviewCancellation?
+    private var openCancellation: AgentOpenCancellation?
+    private var openInFlightGroup: DispatchGroup?
     private var runtime: AgentRuntimeHandle?
     private var handle: AgentSessionHandle?
     private var localSessionID: String?
@@ -338,10 +368,16 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
     private var markedTerminal = false
     private var shuttingDown = false
 
-    func beginAttempt(cancellation: ReviewCancellation, reusedExistingSession: Bool = false) {
+    func beginAttempt(
+        cancellation: ReviewCancellation,
+        openCancellation: AgentOpenCancellation,
+        reusedExistingSession: Bool = false
+    ) {
         lock.lock()
         shuttingDown = false
         self.cancellation = cancellation
+        self.openCancellation = openCancellation
+        self.openInFlightGroup = nil
         self.runtime = nil
         self.handle = nil
         self.localSessionID = nil
@@ -350,6 +386,27 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
         self.reusedExistingSession = reusedExistingSession
         self.markedTerminal = false
         lock.unlock()
+    }
+
+    func beginOpenInFlight(matching openCancellation: AgentOpenCancellation) -> DispatchGroup? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !shuttingDown, self.openCancellation === openCancellation, !openCancellation.isCancelled() else {
+            return nil
+        }
+        let group = DispatchGroup()
+        group.enter()
+        self.openInFlightGroup = group
+        return group
+    }
+
+    func finishOpenInFlight(_ group: DispatchGroup) {
+        lock.lock()
+        if self.openInFlightGroup === group {
+            self.openInFlightGroup = nil
+        }
+        lock.unlock()
+        group.leave()
     }
 
     @discardableResult
@@ -383,6 +440,7 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
         self.handle = handle
         self.sessionStarted = true
         self.cancellation = nil
+        self.openCancellation = nil
         return true
     }
 
@@ -414,6 +472,7 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
         handle = nil
         runtime = nil
         cancellation = nil
+        openCancellation = nil
         guard let localSessionID, let core else { return nil }
         return (localSessionID, core)
     }
@@ -426,6 +485,7 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
         localSessionID = nil
         core = nil
         cancellation = nil
+        openCancellation = nil
         lock.unlock()
     }
 
@@ -436,9 +496,13 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
         }
         let cancel = cancellation
         cancellation = nil
+        let openCancel = openCancellation
+        openCancellation = nil
+        let inFlight = openInFlightGroup
         let snap = Snapshot(
             runtime: runtime,
             handle: handle,
+            openInFlightGroup: inFlight,
             localSessionID: localSessionID,
             core: core,
             shouldMarkCancelled: !markedTerminal && localSessionID != nil && !sessionStarted && !reusedExistingSession,
@@ -451,6 +515,7 @@ private final class ActiveAgentSessionBox: @unchecked Sendable {
         markedTerminal = true
         lock.unlock()
         cancel?.cancel()
+        openCancel?.cancel()
         return snap
     }
 }
@@ -491,11 +556,17 @@ private final class AgentSessionPersistence: @unchecked Sendable {
         await perform {}
     }
 
-    func save(_ transcript: Transcript?) {
+    func save(_ transcript: Transcript?, onTruncated: (@Sendable (String) -> Void)? = nil) {
         dispatchPrecondition(condition: .onQueue(queue))
         guard let transcript, transcript.version > savedVersions[transcript.sessionID, default: 0] else { return }
-        if (try? transcript.core.saveAgentTranscript(id: transcript.sessionID, json: transcript.json)) != nil {
+        if let truncated = try? transcript.core.saveAgentTranscriptBounded(
+            id: transcript.sessionID,
+            json: transcript.json
+        ) {
             savedVersions[transcript.sessionID] = transcript.version
+            if truncated {
+                onTruncated?(transcript.sessionID)
+            }
         }
     }
 }
@@ -556,6 +627,13 @@ private struct PersistedAgentTranscript: Codable, Equatable {
 
     let version: Int
     let items: [Entry]
+    let truncated: Bool?
+
+    init(version: Int, items: [Entry], truncated: Bool? = nil) {
+        self.version = version
+        self.items = items
+        self.truncated = truncated
+    }
 }
 
 struct PersistedAgentProfileControls: Codable, Equatable, Sendable {
@@ -568,13 +646,34 @@ private struct AgentResumeTarget: Sendable {
     let localSessionID: String
     let externalSessionID: String
     let existingTitle: String?
+    let preserveCurrentTimeline: Bool
+
+    init(
+        localSessionID: String,
+        externalSessionID: String,
+        existingTitle: String?,
+        preserveCurrentTimeline: Bool = false
+    ) {
+        self.localSessionID = localSessionID
+        self.externalSessionID = externalSessionID
+        self.existingTitle = existingTitle
+        self.preserveCurrentTimeline = preserveCurrentTimeline
+    }
+}
+
+private struct PendingPromptSubmission {
+    let timelineItemID: UUID
+    let rawText: String
+    let chips: [AgentContextChip]
+    let previousTitle: String?
+    let restoreDraftOnFailure: Bool
 }
 
 /// 窗口级原生 Agent 对话面板状态机。
 @Observable @MainActor
 final class AgentPanelModel {
     nonisolated static let profileControlsDefaultsKey = "HortusAgentProfileControls"
-    nonisolated private static let persistence = AgentSessionPersistence()
+    @ObservationIgnored private let persistence = AgentSessionPersistence()
 
     private static let emptyControls = AgentSessionControlsInfo(
         models: [],
@@ -595,6 +694,8 @@ final class AgentPanelModel {
     var contextChips: [AgentContextChip] = []
     var timeline: [AgentTimelineItem] = []
     var errorMessage: String?
+    var transcriptTruncated = false
+    var sessionResumeBlocked = false
     var recoverableSessions: [AgentSessionDetailInfo] = []
     var loadingHistory = false
     var focusInputRequest = 0
@@ -632,9 +733,14 @@ final class AgentPanelModel {
 
     @ObservationIgnored private var sessionGeneration: UInt64 = 0
     @ObservationIgnored private var controlsRevision: UInt64 = 0
+    @ObservationIgnored private var controlSelectionSerial: UInt64 = 0
+    @ObservationIgnored private var submitTokenSerial: UInt64 = 0
+    @ObservationIgnored private var pendingSubmitToken: UInt64?
+    @ObservationIgnored private var pendingPromptSubmission: PendingPromptSubmission?
     @ObservationIgnored private let activeBox = ActiveAgentSessionBox()
     @ObservationIgnored private var currentSessionAdapter: AgentAdapterKind?
     @ObservationIgnored private var sessionPermissionMode: AgentPermissionMode?
+    @ObservationIgnored private var connectedProfileSnapshot: StructuredAgentProfileInfo?
     @ObservationIgnored private var connectingProfileID: String?
     @ObservationIgnored private var connectingPermissionMode: AgentPermissionMode?
     @ObservationIgnored private var startupTask: Task<Void, Never>?
@@ -642,6 +748,7 @@ final class AgentPanelModel {
     @ObservationIgnored private var snapshotSerial: UInt64 = 0
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var permissionSwitchTask: Task<Void, Never>?
+    @ObservationIgnored private var permissionSwitchSerial: UInt64 = 0
     @ObservationIgnored private var throttledRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var lastChangesRefreshAt: ContinuousClock.Instant?
     @ObservationIgnored private var pendingInitialPrompt: String?
@@ -654,6 +761,7 @@ final class AgentPanelModel {
     @ObservationIgnored private var restoringControlsInFlight = false
     @ObservationIgnored private var loadedLocalTranscript = false
     @ObservationIgnored private var isResumingExistingSession = false
+    @ObservationIgnored private var sessionResumeUnavailable = false
 
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
@@ -794,6 +902,11 @@ final class AgentPanelModel {
             return
         }
 
+        let savedThoughtID = preference.thoughtLevelId?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSavedThought = savedThoughtID.map { !$0.isEmpty } ?? false
+        let waitingForThoughtCatalog = hasSavedThought && sessionControls.thoughtLevels.isEmpty
+
         let needsModelSwitch = preference.modelId
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { savedID -> Bool? in
@@ -801,8 +914,7 @@ final class AgentPanelModel {
                 return sessionControls.models.contains(where: { $0.id == savedID })
                     && sessionControls.currentModelId != savedID
             } ?? false
-        let needsThoughtSwitch = preference.thoughtLevelId
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let needsThoughtSwitch = savedThoughtID
             .flatMap { savedID -> Bool? in
                 guard !savedID.isEmpty else { return nil }
                 return sessionControls.thoughtLevels.contains(where: { $0.id == savedID })
@@ -810,8 +922,12 @@ final class AgentPanelModel {
             } ?? false
 
         guard needsModelSwitch || needsThoughtSwitch else {
-            appliedDeferredControlRestore = true
-            pendingDeferredControlRestore = false
+            if waitingForThoughtCatalog {
+                pendingDeferredControlRestore = true
+            } else {
+                appliedDeferredControlRestore = true
+                pendingDeferredControlRestore = false
+            }
             return
         }
 
@@ -822,20 +938,25 @@ final class AgentPanelModel {
 
         pendingDeferredControlRestore = false
         restoringControlsInFlight = true
+        let expectedSelectionSerial = controlSelectionSerial
         Task.detached { [weak self, handle] in
             let restored = Self.restorePreferredControlsOnBackground(handle: handle, preference: preference)
             await MainActor.run { [weak self] in
                 guard let self, self.sessionGeneration == generation else { return }
                 self.restoringControlsInFlight = false
                 if restored.hitTurnBusy {
-                    if !self.userSelectedControlsInSession {
+                    if !self.userSelectedControlsInSession && self.controlSelectionSerial == expectedSelectionSerial {
                         self.pendingDeferredControlRestore = true
                     }
                     return
                 }
-                self.appliedDeferredControlRestore = true
-                self.pendingDeferredControlRestore = false
-                if !self.userSelectedControlsInSession {
+                if waitingForThoughtCatalog {
+                    self.pendingDeferredControlRestore = true
+                } else {
+                    self.appliedDeferredControlRestore = true
+                    self.pendingDeferredControlRestore = false
+                }
+                if !self.userSelectedControlsInSession && self.controlSelectionSerial == expectedSelectionSerial {
                     self.applySessionControls(restored.controls)
                 }
             }
@@ -855,10 +976,19 @@ final class AgentPanelModel {
     @ObservationIgnored private var activeTraceGroupID: UUID?
     @ObservationIgnored private var turnLastAssistantSegmentID: UUID?
     @ObservationIgnored private var turnUsage: AgentUsageInfo?
+    @ObservationIgnored private var sessionUsage: AgentUsageInfo?
     @ObservationIgnored private var thoughtLocations: [AgentItemKey: (groupID: UUID, stepID: UUID)] = [:]
     @ObservationIgnored private var toolLocations: [AgentItemKey: (groupID: UUID, stepID: UUID)] = [:]
     @ObservationIgnored private var approvalLocations: [UInt64: UUID] = [:]
     @ObservationIgnored private var hiddenAutoApprovals: [UInt64: AgentApprovalItem] = [:]
+
+    var hasBoundSession: Bool {
+        currentSessionID != nil && currentExternalSessionID != nil
+    }
+
+    var needsNewSessionAction: Bool {
+        sessionResumeBlocked
+    }
 
     var selectedProfile: StructuredAgentProfileInfo? {
         if let id = selectedProfileID,
@@ -955,6 +1085,7 @@ final class AgentPanelModel {
             && selectedProfile != nil
             && !hasActiveSessionHandle
             && startupTask == nil
+            && !sessionResumeUnavailable
             && (phase == .failed || phase == .exited)
     }
 
@@ -996,12 +1127,13 @@ final class AgentPanelModel {
             return
         }
         guard let handle = activeBox.currentHandle(), !handle.isClosed() else { return }
-        guard !switchingModel else { return }
+        guard !switchingModel && !switchingThoughtLevel && !restoringControlsInFlight else { return }
         if sessionControls.currentModelId == trimmed { return }
 
         switchingModel = true
         userSelectedControlsInSession = true
         pendingDeferredControlRestore = false
+        controlSelectionSerial &+= 1
         errorMessage = nil
         let gen = sessionGeneration
         let profileID = currentSessionProfileID ?? selectedProfile?.id
@@ -1039,12 +1171,13 @@ final class AgentPanelModel {
             return
         }
         guard let handle = activeBox.currentHandle(), !handle.isClosed() else { return }
-        guard !switchingThoughtLevel else { return }
+        guard !switchingModel && !switchingThoughtLevel && !restoringControlsInFlight else { return }
         if sessionControls.currentThoughtLevelId == trimmed { return }
 
         switchingThoughtLevel = true
         userSelectedControlsInSession = true
         pendingDeferredControlRestore = false
+        controlSelectionSerial &+= 1
         errorMessage = nil
         let gen = sessionGeneration
         let profileID = currentSessionProfileID ?? selectedProfile?.id
@@ -1094,39 +1227,91 @@ final class AgentPanelModel {
         startPreConnectFlow(profile: profile)
     }
 
-    /// 连接失败或意外退出后的显式重试入口（绝不自动死循环重试）。
+    /// 连接失败或意外退出后的显式重试入口（绝不自动死循环重试；已绑定会话必须原位恢复）。
     func retryConnection() {
         guard workspace?.root != nil, workspace?.core != nil else { return }
         guard let profile = selectedProfile else { return }
         guard activeBox.currentHandle() == nil, startupTask == nil else { return }
         guard phase == .failed || phase == .exited || phase == .idle else { return }
+        if hasBoundSession {
+            guard canResumeBoundSession(with: profile) else {
+                blockResumeWithNewSessionGuidance()
+                return
+            }
+            guard let localID = currentSessionID, let externalID = currentExternalSessionID else { return }
+            errorMessage = nil
+            sessionResumeBlocked = false
+            startSessionFlow(
+                profile: profile,
+                resumeTarget: AgentResumeTarget(
+                    localSessionID: localID,
+                    externalSessionID: externalID,
+                    existingTitle: currentSessionTitle,
+                    preserveCurrentTimeline: true
+                ),
+                initialPrompt: nil,
+                previousTranscript: nil
+            )
+            return
+        }
         errorMessage = nil
+        sessionResumeBlocked = false
         phase = .idle
         startPreConnectFlow(profile: profile)
+    }
+
+    private static func profileRuntimeConfigChanged(
+        _ lhs: StructuredAgentProfileInfo?,
+        _ rhs: StructuredAgentProfileInfo?
+    ) -> Bool {
+        guard let lhs, let rhs else { return lhs != rhs }
+        return lhs.command != rhs.command
+            || lhs.args != rhs.args
+            || AgentProtocolBridge.normalizedAdapter(lhs.adapter) != AgentProtocolBridge.normalizedAdapter(rhs.adapter)
+            || lhs.homeMode != rhs.homeMode
+            || lhs.env != rhs.env
+            || lhs.envUnset != rhs.envUnset
+            || lhs.proxyMode != rhs.proxyMode
+            || lhs.proxyUrl != rhs.proxyUrl
+            || lhs.proxyProfile != rhs.proxyProfile
     }
 
     func syncProfiles(_ allProfiles: [StructuredAgentProfileInfo], defaultProfile: String?) {
         let previousSelected = selectedProfile
         let filtered = allProfiles.filter { AgentProtocolBridge.isStructuredProfile($0) }
         structuredProfiles = filtered
-        if let currentID = selectedProfileID,
-           filtered.contains(where: { $0.id == currentID }) {
-            let updatedSelected = filtered.first(where: { $0.id == currentID })
-            if phase == .failed, previousSelected != updatedSelected {
-                errorMessage = nil
-                phase = .idle
-            }
-            preConnectIfNeeded()
-            return
-        }
-        if let defaultProfile,
-           filtered.contains(where: { $0.id == defaultProfile }) {
+        let previousID = selectedProfileID
+        let matchedCurrent = previousID.flatMap { id in filtered.first(where: { $0.id == id }) }
+        if let matchedCurrent {
+            selectedProfileID = matchedCurrent.id
+        } else if let defaultProfile,
+                  filtered.contains(where: { $0.id == defaultProfile }) {
             selectedProfileID = defaultProfile
         } else {
             selectedProfileID = filtered.first?.id
         }
-        if phase == .failed, previousSelected != selectedProfile {
+
+        let updatedSelected = selectedProfile
+        let profileDeleted = previousID != nil && matchedCurrent == nil
+        let runtimeChanged = profileDeleted
+            || Self.profileRuntimeConfigChanged(connectedProfileSnapshot ?? previousSelected, updatedSelected)
+        let isIdlePreConnect = currentSessionID == nil
+            && !hasBoundSession
+            && (isPreConnectingWithoutPendingPrompt || (activeBox.currentHandle() != nil && !phase.isBusy))
+
+        if runtimeChanged && isIdlePreConnect {
+            Task { [weak self] in
+                guard let self else { return }
+                let teardownGen = await self.stopActiveSessionKeepingTimeline(resetFailed: true)
+                guard self.sessionGeneration == teardownGen else { return }
+                self.preConnectIfNeeded()
+            }
+            return
+        }
+
+        if phase == .failed && !hasBoundSession && runtimeChanged {
             errorMessage = nil
+            sessionResumeBlocked = false
             phase = .idle
         }
         preConnectIfNeeded()
@@ -1136,6 +1321,12 @@ final class AgentPanelModel {
         guard structuredProfiles.contains(where: { $0.id == id }) else { return }
         if selectedProfileID == id { return }
         selectedProfileID = id
+        if hasBoundSession {
+            if id == currentSessionProfileID && !sessionResumeUnavailable {
+                sessionResumeBlocked = false
+            }
+            return
+        }
         let shouldRecycle = (activeBox.currentHandle() != nil && !phase.isBusy)
             || isPreConnectingWithoutPendingPrompt
             || phase == .failed
@@ -1152,13 +1343,49 @@ final class AgentPanelModel {
         }
     }
 
+    private func canResumeBoundSession(with profile: StructuredAgentProfileInfo) -> Bool {
+        if sessionResumeUnavailable { return false }
+        if let boundProfileID = currentSessionProfileID, profile.id != boundProfileID {
+            return false
+        }
+        if let boundAdapter = currentSessionAdapter,
+           AgentProtocolBridge.parseAdapter(profile.adapter) != boundAdapter {
+            return false
+        }
+        if let caps = capabilities, !caps.loadSession && !caps.resumeSession {
+            return false
+        }
+        return true
+    }
+
+    private func blockResumeWithNewSessionGuidance(message: String? = nil) {
+        sessionResumeBlocked = true
+        errorMessage = message ?? L10n.string("The previous session ended and cannot be resumed. Start a new session to continue.")
+    }
+
+    private func revealHiddenAutoApprovals() {
+        guard !hiddenAutoApprovals.isEmpty else { return }
+        sealOpenTailItems()
+        let ordered = hiddenAutoApprovals.values.sorted { $0.approvalId < $1.approvalId }
+        hiddenAutoApprovals.removeAll()
+        for item in ordered {
+            timeline.append(.approval(item))
+            approvalLocations[item.approvalId] = item.id
+        }
+        if phase != .cancelling && phase != .exited && phase != .failed {
+            phase = .awaitingApproval
+        }
+    }
+
     func setPermissionMode(_ mode: AgentPermissionMode) {
         guard permissionMode != mode else { return }
-        permissionMode = mode
 
         if let handle = activeBox.currentHandle(), !handle.isClosed() {
             if Self.supportsHotPermissionSwitch(from: sessionPermissionMode, to: mode) {
-                sessionPermissionMode = mode
+                let previousDesired = permissionMode
+                permissionMode = mode
+                permissionSwitchSerial &+= 1
+                let switchSerial = permissionSwitchSerial
                 let gen = sessionGeneration
                 let previousTask = permissionSwitchTask
                 permissionSwitchTask = Task { [weak self, handle] in
@@ -1168,8 +1395,18 @@ final class AgentPanelModel {
                         Result { try handle.setPermissionMode(mode: mode) }
                     }.value
                     guard let self, self.sessionGeneration == gen else { return }
-                    if case let .failure(error) = result {
+                    switch result {
+                    case .success:
+                        self.sessionPermissionMode = mode
+                        if mode == .interactive {
+                            self.revealHiddenAutoApprovals()
+                        }
+                    case let .failure(error):
                         let kind = AgentProtocolBridge.errorKind(of: error)
+                        if self.permissionSwitchSerial == switchSerial {
+                            self.permissionMode = self.sessionPermissionMode ?? previousDesired
+                        }
+                        self.revealHiddenAutoApprovals()
                         if kind != "agent.transport_closed" && !handle.isClosed() {
                             self.errorMessage = AgentProtocolBridge.localizeError(error)
                         }
@@ -1177,16 +1414,55 @@ final class AgentPanelModel {
                 }
                 return
             }
-            if !phase.isBusy {
-                Task { [weak self] in
-                    guard let self else { return }
-                    let teardownGen = await self.stopActiveSessionKeepingTimeline(resetFailed: true)
-                    guard self.sessionGeneration == teardownGen else { return }
-                    self.preConnectIfNeeded()
+            if phase == .snapshotting || phase == .connecting {
+                permissionMode = mode
+                return
+            }
+            if phase.isBusy {
+                errorMessage = L10n.string("Stop the current turn before changing Read-Only mode.")
+                return
+            }
+            permissionMode = mode
+            if hasBoundSession,
+               let profile = selectedProfile,
+               let localID = currentSessionID,
+               let externalID = currentExternalSessionID {
+                guard canResumeBoundSession(with: profile) else {
+                    blockResumeWithNewSessionGuidance()
+                    return
                 }
+                startSessionFlow(
+                    profile: profile,
+                    resumeTarget: AgentResumeTarget(
+                        localSessionID: localID,
+                        externalSessionID: externalID,
+                        existingTitle: currentSessionTitle,
+                        preserveCurrentTimeline: true
+                    ),
+                    initialPrompt: nil,
+                    previousTranscript: nil
+                )
+                return
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                let teardownGen = await self.stopActiveSessionKeepingTimeline(resetFailed: true)
+                guard self.sessionGeneration == teardownGen else { return }
+                self.preConnectIfNeeded()
             }
             return
         }
+
+        if phase.isBusy && !isPreConnectingWithoutPendingPrompt && (mode == .readOnly || permissionMode == .readOnly) {
+            if phase == .snapshotting || phase == .connecting {
+                permissionMode = mode
+                return
+            }
+            errorMessage = L10n.string("Stop the current turn before changing Read-Only mode.")
+            return
+        }
+
+        permissionMode = mode
 
         if isPreConnectingWithoutPendingPrompt {
             if Self.supportsHotPermissionSwitch(from: connectingPermissionMode, to: mode) {
@@ -1202,7 +1478,7 @@ final class AgentPanelModel {
             return
         }
 
-        if phase == .failed || phase == .exited {
+        if (phase == .failed || phase == .exited) && !hasBoundSession {
             Task { [weak self] in
                 guard let self else { return }
                 let teardownGen = await self.stopActiveSessionKeepingTimeline(resetFailed: true)
@@ -1297,6 +1573,23 @@ final class AgentPanelModel {
             return
         }
 
+        let liveHandle = activeBox.currentHandle().flatMap { $0.isClosed() ? nil : $0 }
+        let hotSwitchingNow = liveHandle != nil
+            && permissionSwitchTask != nil
+            && Self.supportsHotPermissionSwitch(from: sessionPermissionMode, to: permissionMode)
+        let reuseLiveHandle = phase == .ready
+            && liveHandle != nil
+            && (sessionPermissionMode == permissionMode || hotSwitchingNow)
+            && currentSessionProfileID == profile.id
+
+        // 已绑定会话在断开/退出/失败/换档/切换只读时，必须优先原位恢复或明确阻断，严禁静默新建空白会话。
+        if hasBoundSession && !reuseLiveHandle {
+            guard canResumeBoundSession(with: profile) else {
+                blockResumeWithNewSessionGuidance()
+                return
+            }
+        }
+
         let attachedChips = contextChips
         let badges = attachedChips.map(\.badge)
         let wirePrompt = composePromptWithContext(chips: attachedChips, userText: trimmed)
@@ -1306,28 +1599,33 @@ final class AgentPanelModel {
             composerText = ""
         }
         errorMessage = nil
+        sessionResumeBlocked = false
         sealOpenTailItems()
-        timeline.append(.user(AgentUserMessage(id: UUID(), text: trimmed, contextBadges: badges)))
+        let userItemID = UUID()
+        let previousTitle = currentSessionTitle
+        timeline.append(.user(AgentUserMessage(id: userItemID, text: trimmed, contextBadges: badges)))
+        pendingPromptSubmission = PendingPromptSubmission(
+            timelineItemID: userItemID,
+            rawText: raw,
+            chips: attachedChips,
+            previousTitle: previousTitle,
+            restoreDraftOnFailure: explicitText == nil
+        )
         scrollToBottomRequest &+= 1
         forceScrollToBottomRequest &+= 1
 
         if currentSessionTitle == nil, let derived = Self.deriveSessionTitle(from: trimmed) {
             currentSessionTitle = derived
             if let core = workspace?.core, let localID = currentSessionID {
-                Self.persistence.enqueue {
+                persistence.enqueue {
                     _ = try? core.updateAgentSessionTitle(id: localID, title: derived)
                 }
             }
         }
 
-        if phase == .ready,
-           let handle = activeBox.currentHandle(),
-           !handle.isClosed(),
-           sessionPermissionMode == permissionMode,
-           currentSessionProfileID == profile.id {
+        if reuseLiveHandle, let handle = liveHandle {
             let gen = sessionGeneration
             if currentSessionID != nil {
-                persistTranscriptIfPossible()
                 phase = .running
                 submitTurnToHandle(handle, text: wirePrompt, generation: gen)
             } else {
@@ -1335,11 +1633,43 @@ final class AgentPanelModel {
             }
         } else if preConnectingIdle,
                   connectingProfileID == profile.id,
-                  connectingPermissionMode == permissionMode {
+                  (connectingPermissionMode == permissionMode
+                      || Self.supportsHotPermissionSwitch(from: connectingPermissionMode, to: permissionMode)) {
             pendingInitialPrompt = wirePrompt
+        } else if hasBoundSession,
+                  let localID = currentSessionID,
+                  let externalID = currentExternalSessionID {
+            startSessionFlow(
+                profile: profile,
+                resumeTarget: AgentResumeTarget(
+                    localSessionID: localID,
+                    externalSessionID: externalID,
+                    existingTitle: previousTitle,
+                    preserveCurrentTimeline: true
+                ),
+                initialPrompt: wirePrompt,
+                previousTranscript: nil
+            )
         } else {
             currentSessionProfileID = profile.id
             startSessionFlow(profile: profile, resumeTarget: nil, initialPrompt: wirePrompt)
+        }
+    }
+
+    private func revertPendingPromptSubmission(restoreDraft: Bool = true) {
+        guard let pending = pendingPromptSubmission else { return }
+        pendingPromptSubmission = nil
+        timeline.removeAll { $0.id == pending.timelineItemID }
+        if currentSessionTitle != pending.previousTitle {
+            currentSessionTitle = pending.previousTitle
+        }
+        if restoreDraft && pending.restoreDraftOnFailure {
+            if composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                composerText = pending.rawText
+            }
+            if contextChips.isEmpty && !pending.chips.isEmpty {
+                contextChips = pending.chips
+            }
         }
     }
 
@@ -1351,6 +1681,7 @@ final class AgentPanelModel {
             snapshotTask = nil
             activeBox.cancelSnapshotOnly()
             pendingInitialPrompt = nil
+            revertPendingPromptSubmission()
             if let handle = activeBox.currentHandle(), !handle.isClosed() {
                 phase = .ready
             } else {
@@ -1365,6 +1696,8 @@ final class AgentPanelModel {
         }
         if phase == .connecting {
             phase = .cancelling
+            pendingInitialPrompt = nil
+            revertPendingPromptSubmission()
             // Ignore a ready event already on its way to the main actor.
             sessionGeneration &+= 1
             let generation = sessionGeneration
@@ -1388,6 +1721,17 @@ final class AgentPanelModel {
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self, self.sessionGeneration == gen else { return }
+                    let kind = AgentProtocolBridge.errorKind(of: error)
+                    if self.phase == .cancelling {
+                        if handle.isClosed() || kind == "agent.transport_closed" {
+                            self.handleExited(code: nil, requested: false)
+                        } else if self.activeTurnID == nil || kind == "agent.invalid_input" {
+                            self.activeTurnID = nil
+                            self.phase = self.hasPendingVisibleApproval() ? .awaitingApproval : .ready
+                        } else {
+                            self.phase = self.hasPendingVisibleApproval() ? .awaitingApproval : .running
+                        }
+                    }
                     self.errorMessage = AgentProtocolBridge.localizeError(error)
                 }
             }
@@ -1411,6 +1755,15 @@ final class AgentPanelModel {
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self, self.sessionGeneration == gen else { return }
+                    let kind = AgentProtocolBridge.errorKind(of: error)
+                    if kind != "agent.approval_expired" && kind != "agent.transport_closed",
+                       let currentItemID = self.approvalLocations[approvalId],
+                       let currentIdx = self.timeline.firstIndex(where: { $0.id == currentItemID }),
+                       case var .approval(currentItem) = self.timeline[currentIdx],
+                       currentItem.disposition == nil {
+                        currentItem.submittedOrResolved = false
+                        self.timeline[currentIdx] = .approval(currentItem)
+                    }
                     self.errorMessage = AgentProtocolBridge.localizeError(error)
                 }
             }
@@ -1484,7 +1837,8 @@ final class AgentPanelModel {
             guard let adapter = AgentProtocolBridge.normalizedAdapter(record.adapter),
                   let externalID = record.externalSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !externalID.isEmpty else { continue }
-            let key = "\(adapter)::\(externalID)"
+            let profileID = record.profileId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let key = "\(adapter)::\(profileID)::\(externalID)"
             if seen.insert(key).inserted {
                 unique.append(record)
             }
@@ -1548,8 +1902,16 @@ final class AgentPanelModel {
         }
         let matchingProfile: StructuredAgentProfileInfo?
         if let recordProfileID = record.profileId?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !recordProfileID.isEmpty,
-           let exact = structuredProfiles.first(where: { $0.id == recordProfileID }) {
+           !recordProfileID.isEmpty {
+            guard let exact = structuredProfiles.first(where: {
+                $0.id == recordProfileID && AgentProtocolBridge.normalizedAdapter($0.adapter) == targetAdapter
+            }) else {
+                sessionResumeUnavailable = true
+                blockResumeWithNewSessionGuidance(
+                    message: L10n.string("The Agent profile used by this session has been deleted.")
+                )
+                return
+            }
             matchingProfile = exact
         } else if let current = selectedProfile,
                   AgentProtocolBridge.normalizedAdapter(current.adapter) == targetAdapter {
@@ -1560,23 +1922,31 @@ final class AgentPanelModel {
             }
         }
         guard let profile = matchingProfile else {
-            errorMessage = L10n.string("No matching Agent profile found in Settings.")
+            sessionResumeUnavailable = true
+            blockResumeWithNewSessionGuidance(
+                message: L10n.string("The Agent profile used by this session has been deleted.")
+            )
             return
         }
 
         let previousTranscript = encodedTranscriptSnapshotForCurrentSession()
         selectedProfileID = profile.id
         currentSessionProfileID = profile.id
+        currentSessionAdapter = AgentProtocolBridge.parseAdapter(targetAdapter)
         let trimmedTitle = record.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         currentSessionTitle = trimmedTitle?.isEmpty == false ? trimmedTitle : nil
         clearConversationTimeline()
+        transcriptTruncated = false
+        sessionResumeUnavailable = false
+        sessionResumeBlocked = false
         errorMessage = nil
         startSessionFlow(
             profile: profile,
             resumeTarget: AgentResumeTarget(
                 localSessionID: record.base.id,
                 externalSessionID: externalID,
-                existingTitle: currentSessionTitle
+                existingTitle: currentSessionTitle,
+                preserveCurrentTimeline: false
             ),
             initialPrompt: nil,
             previousTranscript: previousTranscript
@@ -1607,13 +1977,16 @@ final class AgentPanelModel {
         throttledRefreshTask?.cancel()
         throttledRefreshTask = nil
         pendingInitialPrompt = nil
+        pendingPromptSubmission = nil
+        pendingSubmitToken = nil
         connectingProfileID = nil
         connectingPermissionMode = nil
+        connectedProfileSnapshot = nil
 
         let snapshot = activeBox.takeForTeardown(shutdown: false)
         currentSessionID = nil
-        Self.enqueueTeardown(snapshot, transcript: pendingTranscript)
-        await Self.persistence.flush()
+        Self.enqueueTeardown(snapshot, transcript: pendingTranscript, persistence: persistence)
+        await persistence.flush()
 
         guard sessionGeneration == gen else { return gen }
 
@@ -1637,6 +2010,9 @@ final class AgentPanelModel {
         restoringControlsInFlight = false
         loadedLocalTranscript = false
         isResumingExistingSession = false
+        sessionResumeUnavailable = false
+        sessionResumeBlocked = false
+        transcriptTruncated = false
         errorMessage = nil
         recoverableSessions = []
         phase = .idle
@@ -1659,24 +2035,32 @@ final class AgentPanelModel {
         throttledRefreshTask?.cancel()
         throttledRefreshTask = nil
         pendingInitialPrompt = nil
+        pendingPromptSubmission = nil
+        pendingSubmitToken = nil
         connectingProfileID = nil
         connectingPermissionMode = nil
+        connectedProfileSnapshot = nil
 
         let snapshot = activeBox.takeForTeardown(shutdown: true)
         currentSessionID = nil
-        Self.enqueueTeardown(snapshot, transcript: pendingTranscript, completion: completion)
+        Self.enqueueTeardown(snapshot, transcript: pendingTranscript, persistence: persistence, completion: completion)
     }
 
     nonisolated private static func enqueueTeardown(
         _ snapshot: ActiveAgentSessionBox.Snapshot,
         transcript: AgentSessionPersistence.Transcript?,
+        persistence: AgentSessionPersistence,
+        onTruncated: (@Sendable (String) -> Void)? = nil,
         completion: @escaping @Sendable () -> Void = {}
     ) {
         persistence.enqueue {
+            if let inFlight = snapshot.openInFlightGroup {
+                _ = inFlight.wait(timeout: .now() + .seconds(2))
+            }
             if let handle = snapshot.handle {
                 try? handle.closeSession()
             }
-            persistence.save(transcript)
+            persistence.save(transcript, onTruncated: onTruncated)
             if let core = snapshot.core, let localID = snapshot.localSessionID {
                 if snapshot.shouldMarkCancelled {
                     _ = try? core.markAgentSession(id: localID, state: "cancelled", exitCode: nil)
@@ -1703,17 +2087,25 @@ final class AgentPanelModel {
         permissionSwitchTask?.cancel()
         permissionSwitchTask = nil
         pendingInitialPrompt = nil
+        pendingPromptSubmission = nil
+        pendingSubmitToken = nil
         connectingProfileID = nil
         connectingPermissionMode = nil
+        connectedProfileSnapshot = nil
         let snapshot = activeBox.takeForTeardown(shutdown: false)
         currentSessionID = nil
-        Self.enqueueTeardown(snapshot, transcript: pendingTranscript)
-        await Self.persistence.flush()
+        Self.enqueueTeardown(snapshot, transcript: pendingTranscript, persistence: persistence)
+        await persistence.flush()
         guard sessionGeneration == gen else { return gen }
         currentExternalSessionID = nil
         currentSessionAdapter = nil
+        currentSessionProfileID = nil
+        if timeline.isEmpty {
+            currentSessionTitle = nil
+        }
         sessionModel = nil
         turnModel = nil
+        capabilities = nil
         activeTurnID = nil
         sessionPermissionMode = nil
         sessionControls = Self.emptyControls
@@ -1723,7 +2115,10 @@ final class AgentPanelModel {
         pendingDeferredControlRestore = false
         appliedDeferredControlRestore = false
         restoringControlsInFlight = false
+        sessionResumeUnavailable = false
+        sessionResumeBlocked = false
         sealOpenTailItems()
+        resetActiveTimelineIndices()
         if resetFailed {
             errorMessage = nil
             phase = .idle
@@ -1733,16 +2128,21 @@ final class AgentPanelModel {
         return gen
     }
 
-    private func clearConversationTimeline() {
-        timeline = []
+    private func resetActiveTimelineIndices() {
         activeTextSegmentID = nil
         activeTraceGroupID = nil
         turnLastAssistantSegmentID = nil
         turnUsage = nil
+        sessionUsage = nil
         thoughtLocations = [:]
         toolLocations = [:]
         approvalLocations = [:]
         hiddenAutoApprovals = [:]
+    }
+
+    private func clearConversationTimeline() {
+        timeline = []
+        resetActiveTimelineIndices()
     }
 
     // MARK: - Auto Pre-Connect (Zero Snapshot) + Snapshot Hard Gate + In-Place Resume + Poll Loop
@@ -1781,6 +2181,7 @@ final class AgentPanelModel {
         permissionSwitchTask?.cancel()
         permissionSwitchTask = nil
         pendingInitialPrompt = nil
+        pendingSubmitToken = nil
 
         isResumingExistingSession = false
         loadedLocalTranscript = false
@@ -1788,21 +2189,33 @@ final class AgentPanelModel {
         pendingDeferredControlRestore = false
         appliedDeferredControlRestore = false
         restoringControlsInFlight = false
+        sessionResumeUnavailable = false
+        sessionResumeBlocked = false
+        resetActiveTimelineIndices()
 
         let previousSnapshot = activeBox.takeForTeardown(shutdown: false)
-        Self.enqueueTeardown(previousSnapshot, transcript: encodedTranscriptSnapshotForCurrentSession())
+        Self.enqueueTeardown(previousSnapshot, transcript: encodedTranscriptSnapshotForCurrentSession(), persistence: persistence)
         let cancellation = ReviewCancellation()
-        activeBox.beginAttempt(cancellation: cancellation, reusedExistingSession: false)
+        let openCancellation = AgentOpenCancellation()
+        activeBox.beginAttempt(
+            cancellation: cancellation,
+            openCancellation: openCancellation,
+            reusedExistingSession: false
+        )
 
         let chosenPermission = permissionMode
         let savedPreference = persistedControls(for: profile.id)
         phase = .connecting
         connectingProfileID = profile.id
         connectingPermissionMode = chosenPermission
+        connectedProfileSnapshot = profile
         currentSessionID = nil
         currentSessionProfileID = profile.id
         currentExternalSessionID = nil
         currentSessionAdapter = nil
+        if timeline.isEmpty {
+            currentSessionTitle = nil
+        }
         sessionModel = nil
         turnModel = nil
         capabilities = nil
@@ -1818,6 +2231,8 @@ final class AgentPanelModel {
         let loginProxyOverride = loginProxyEnvironmentOverride
         let sysProxyOverride = systemProxyOverride
         let procEnvOverride = processEnvironmentOverride
+        let activeBox = self.activeBox
+        let persistence = self.persistence
 
         startupTask = Task { [weak self] in
             defer {
@@ -1828,15 +2243,15 @@ final class AgentPanelModel {
                 }
             }
 
-            await Self.persistence.flush()
+            await persistence.flush()
 
-            guard let self, self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
+            guard let self, self.sessionGeneration == gen, !activeBox.isShuttingDown() else { return }
 
             let loginSnapshot = await Self.resolveLoginSnapshot(
                 loginPathOverride: loginOverride,
                 loginProxyOverride: loginProxyOverride
             )
-            guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
+            guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else { return }
 
             let preparedConfigResult: Result<AgentSessionStartConfig, Error> = await Task.detached {
                 Result {
@@ -1870,7 +2285,7 @@ final class AgentPanelModel {
                 }
             }.value
 
-            guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
+            guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else { return }
 
             let startConfig: AgentSessionStartConfig
             switch preparedConfigResult {
@@ -1878,17 +2293,29 @@ final class AgentPanelModel {
                 startConfig = cfg
                 self.lastBuiltStartConfig = cfg
             case let .failure(error):
-                self.activeBox.markTerminalHandled()
+                activeBox.markTerminalHandled()
                 self.pendingInitialPrompt = nil
+                self.revertPendingPromptSubmission()
                 self.phase = .failed
                 self.errorMessage = AgentProtocolBridge.localizeError(error)
                 return
             }
 
             let connectResult: Result<(AgentRuntimeHandle, AgentSessionHandle, AgentSessionControlsInfo, Bool, Bool), Error> = await Task.detached {
-                Result {
+                guard let inFlight = activeBox.beginOpenInFlight(matching: openCancellation) else {
+                    return .failure(CoreError.Failure(kind: "agent.transport_closed"))
+                }
+                defer { activeBox.finishOpenInFlight(inFlight) }
+                return Result {
                     let runtime = try factory.makeRuntime()
-                    let handle = try runtime.startSession(config: startConfig)
+                    let handle = try runtime.startSessionCancellable(
+                        config: startConfig,
+                        cancellation: openCancellation
+                    )
+                    if openCancellation.isCancelled() || activeBox.isShuttingDown() {
+                        try? handle.closeSession()
+                        throw CoreError.Failure(kind: "agent.transport_closed")
+                    }
                     let restored = Self.restorePreferredControlsOnBackground(
                         handle: handle,
                         preference: savedPreference
@@ -1897,7 +2324,7 @@ final class AgentPanelModel {
                 }
             }.value
 
-            guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
+            guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else {
                 if case let .success((_, handle, _, _, _)) = connectResult {
                     await Task.detached {
                         try? handle.closeSession()
@@ -1915,7 +2342,7 @@ final class AgentPanelModel {
                         let switched = await Task.detached {
                             (try? handle.setPermissionMode(mode: desiredPermission)) != nil
                         }.value
-                        guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
+                        guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else {
                             await Task.detached {
                                 try? handle.closeSession()
                             }.value
@@ -1923,17 +2350,24 @@ final class AgentPanelModel {
                         }
                         if switched {
                             effectivePermission = desiredPermission
+                        } else {
+                            self.permissionMode = chosenPermission
                         }
                     } else {
                         let queuedPrompt = self.pendingInitialPrompt
+                        let savedPendingSubmission = self.pendingPromptSubmission
                         self.pendingInitialPrompt = nil
-                        self.activeBox.markTerminalHandled()
+                        activeBox.markTerminalHandled()
                         await Task.detached {
                             try? handle.closeSession()
                         }.value
-                        guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
+                        guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else { return }
+                        self.startupTask = nil
+                        self.connectingProfileID = nil
+                        self.connectingPermissionMode = nil
                         self.phase = .idle
                         if let queuedPrompt {
+                            self.pendingPromptSubmission = savedPendingSubmission
                             self.startSessionFlow(profile: profile, resumeTarget: nil, initialPrompt: queuedPrompt)
                         } else {
                             self.preConnectIfNeeded()
@@ -1941,21 +2375,23 @@ final class AgentPanelModel {
                         return
                     }
                 }
-                guard self.activeBox.attachLive(runtime: runtime, handle: handle) else {
-                    self.activeBox.markTerminalHandled()
+                guard activeBox.attachLive(runtime: runtime, handle: handle) else {
+                    activeBox.markTerminalHandled()
                     await Task.detached {
                         try? handle.closeSession()
                     }.value
                     return
                 }
+                self.resetActiveTimelineIndices()
                 self.sessionPermissionMode = effectivePermission
                 self.appliedDeferredControlRestore = evaluatedCatalog && !hitTurnBusy
                 self.pendingDeferredControlRestore = hitTurnBusy
                 self.applySessionControls(initialControls)
                 self.startEventPollLoop(handle: handle, generation: gen)
             case let .failure(error):
-                self.activeBox.markTerminalHandled()
+                activeBox.markTerminalHandled()
                 self.pendingInitialPrompt = nil
+                self.revertPendingPromptSubmission()
                 self.phase = .failed
                 self.errorMessage = AgentProtocolBridge.localizeError(error)
             }
@@ -1987,6 +2423,8 @@ final class AgentPanelModel {
         }
         let externalSessionID = currentExternalSessionID
         let profileID = currentSessionProfileID ?? selectedProfile?.id
+        let activeBox = self.activeBox
+        let persistence = self.persistence
 
         snapshotTask = Task { [weak self, handle] in
             defer {
@@ -2007,10 +2445,10 @@ final class AgentPanelModel {
             guard let self,
                   self.sessionGeneration == generation,
                   self.snapshotSerial == snapSeq,
-                  !self.activeBox.isShuttingDown(),
+                  !activeBox.isShuttingDown(),
                   !handle.isClosed() else {
                 if case let .success(record) = snapshotResult {
-                    Self.persistence.enqueue {
+                    persistence.enqueue {
                         _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
                     }
                 }
@@ -2020,40 +2458,155 @@ final class AgentPanelModel {
             switch snapshotResult {
             case let .success(record):
                 guard record.usable && record.state == "ready" else {
-                    Self.persistence.enqueue {
-                        _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
-                    }
-                    self.phase = .failed
-                    self.errorMessage = L10n.string(
-                        "Snapshot failed: %@. Agent was not started.",
-                        L10n.string("This session has no complete snapshot and cannot be reviewed")
+                    self.failLivePreConnectAfterSnapshotError(
+                        message: L10n.string(
+                            "Snapshot failed: %@. Agent was not started.",
+                            L10n.string("This session has no complete snapshot and cannot be reviewed")
+                        ),
+                        localIDToCancel: record.id,
+                        core: core
                     )
                     return
                 }
 
-                self.currentSessionID = record.id
-                self.activeBox.recordSnapshotReady(
-                    localSessionID: record.id,
-                    core: core,
-                    reusedExistingSession: false
-                )
+                // 若快照期间权限模式变化为跨只读模式，必须立即关闭旧句柄并复用同一快照重建，绝不向旧句柄提交。
+                if let liveMode = self.sessionPermissionMode, self.permissionMode != liveMode {
+                    if Self.supportsHotPermissionSwitch(from: liveMode, to: self.permissionMode) {
+                        let desiredMode = self.permissionMode
+                        if let previousSwitch = self.permissionSwitchTask {
+                            await previousSwitch.value
+                        }
+                        if self.sessionPermissionMode != desiredMode {
+                            let switchResult: Result<Void, Error> = await Task.detached {
+                                Result { try handle.setPermissionMode(mode: desiredMode) }
+                            }.value
+                            guard self.sessionGeneration == generation,
+                                  self.snapshotSerial == snapSeq,
+                                  !activeBox.isShuttingDown(),
+                                  !handle.isClosed() else {
+                                persistence.enqueue {
+                                    _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
+                                }
+                                return
+                            }
+                            switch switchResult {
+                            case .success:
+                                self.sessionPermissionMode = desiredMode
+                            case let .failure(error):
+                                self.failLivePreConnectAfterSnapshotError(
+                                    message: AgentProtocolBridge.localizeError(error),
+                                    localIDToCancel: record.id,
+                                    core: core
+                                )
+                                return
+                            }
+                        }
+                    } else if let profile = self.selectedProfile {
+                        let savedSubmission = self.pendingPromptSubmission
+                        self.sessionGeneration &+= 1
+                        let rebuildGen = self.sessionGeneration
+                        let teardown = activeBox.takeForTeardown(shutdown: false)
+                        Self.enqueueTeardown(teardown, transcript: nil, persistence: persistence)
+                        await persistence.flush()
+                        guard self.sessionGeneration == rebuildGen,
+                              self.snapshotSerial == snapSeq,
+                              !activeBox.isShuttingDown() else {
+                            persistence.enqueue {
+                                _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
+                            }
+                            return
+                        }
+                        self.pendingPromptSubmission = savedSubmission
+                        self.startSessionFlow(
+                            profile: profile,
+                            resumeTarget: nil,
+                            initialPrompt: text,
+                            previousTranscript: nil,
+                            reusedLocalSessionID: record.id
+                        )
+                        return
+                    }
+                }
 
-                self.enqueueRunningSession(
+                await persistence.flush()
+
+                guard self.sessionGeneration == generation,
+                      self.snapshotSerial == snapSeq,
+                      !activeBox.isShuttingDown(),
+                      !handle.isClosed() else {
+                    persistence.enqueue {
+                        _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
+                    }
+                    return
+                }
+
+                // 再次校验快照后刷盘期间是否切换了只读模式。
+                if let liveMode = self.sessionPermissionMode,
+                   self.permissionMode != liveMode,
+                   !Self.supportsHotPermissionSwitch(from: liveMode, to: self.permissionMode),
+                   let profile = self.selectedProfile {
+                    let savedSubmission = self.pendingPromptSubmission
+                    self.sessionGeneration &+= 1
+                    let rebuildGen = self.sessionGeneration
+                    let teardown = activeBox.takeForTeardown(shutdown: false)
+                    Self.enqueueTeardown(teardown, transcript: nil, persistence: persistence)
+                    await persistence.flush()
+                    guard self.sessionGeneration == rebuildGen,
+                          self.snapshotSerial == snapSeq,
+                          !activeBox.isShuttingDown() else {
+                        persistence.enqueue {
+                            _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
+                        }
+                        return
+                    }
+                    self.pendingPromptSubmission = savedSubmission
+                    self.startSessionFlow(
+                        profile: profile,
+                        resumeTarget: nil,
+                        initialPrompt: text,
+                        previousTranscript: nil,
+                        reusedLocalSessionID: record.id
+                    )
+                    return
+                }
+
+                let transcript = self.encodedTranscriptSnapshotForCurrentSession(overrideSessionID: record.id)
+                let bindResult = await self.bindAndMarkRunning(
                     core: core,
                     localID: record.id,
                     adapter: adapterStr,
                     externalID: externalSessionID,
                     profileID: profileID,
-                    transcript: self.encodedTranscriptSnapshotForCurrentSession()
+                    transcript: transcript
                 )
-                await Self.persistence.flush()
 
                 guard self.sessionGeneration == generation,
                       self.snapshotSerial == snapSeq,
-                      !self.activeBox.isShuttingDown(),
+                      !activeBox.isShuttingDown(),
                       !handle.isClosed() else {
+                    if case .success = bindResult {
+                        persistence.enqueue {
+                            _ = try? core.markAgentSession(id: record.id, state: "exited", exitCode: nil)
+                        }
+                    }
                     return
                 }
+
+                if case let .failure(error) = bindResult {
+                    self.failLivePreConnectAfterSnapshotError(
+                        message: AgentProtocolBridge.localizeError(error),
+                        localIDToCancel: record.id,
+                        core: core
+                    )
+                    return
+                }
+
+                self.currentSessionID = record.id
+                activeBox.recordSnapshotReady(
+                    localSessionID: record.id,
+                    core: core,
+                    reusedExistingSession: false
+                )
 
                 self.phase = .running
                 self.notifyChangesRefresh(immediate: true)
@@ -2062,27 +2615,68 @@ final class AgentPanelModel {
             case let .failure(error):
                 let kind = AgentProtocolBridge.errorKind(of: error)
                 if kind == "history.cancelled" || kind == "review.cancelled" {
-                    self.phase = (self.activeBox.currentHandle() != nil && !handle.isClosed()) ? .ready : .idle
+                    self.revertPendingPromptSubmission()
+                    self.phase = (activeBox.currentHandle() != nil && !handle.isClosed()) ? .ready : .idle
                 } else {
-                    self.phase = .failed
-                    self.errorMessage = L10n.string(
-                        "Snapshot failed: %@. Agent was not started.",
-                        AgentProtocolBridge.localizeError(error)
+                    self.failLivePreConnectAfterSnapshotError(
+                        message: L10n.string(
+                            "Snapshot failed: %@. Agent was not started.",
+                            AgentProtocolBridge.localizeError(error)
+                        ),
+                        localIDToCancel: nil,
+                        core: core
                     )
                 }
             }
         }
     }
 
+    private func failLivePreConnectAfterSnapshotError(
+        message: String,
+        localIDToCancel: String?,
+        core: WorkspaceCore
+    ) {
+        sessionGeneration &+= 1
+        let teardown = activeBox.takeForTeardown(shutdown: false)
+        Self.enqueueTeardown(teardown, transcript: nil, persistence: persistence)
+        if let localIDToCancel {
+            persistence.enqueue {
+                _ = try? core.markAgentSession(id: localIDToCancel, state: "cancelled", exitCode: nil)
+            }
+        }
+        pollTask?.cancel()
+        pollTask = nil
+        permissionSwitchTask?.cancel()
+        permissionSwitchTask = nil
+        connectedProfileSnapshot = nil
+        currentSessionID = nil
+        currentExternalSessionID = nil
+        currentSessionAdapter = nil
+        sessionPermissionMode = nil
+        sessionModel = nil
+        turnModel = nil
+        capabilities = nil
+        activeTurnID = nil
+        sessionControls = Self.emptyControls
+        switchingModel = false
+        switchingThoughtLevel = false
+        resetActiveTimelineIndices()
+        revertPendingPromptSubmission()
+        phase = .failed
+        errorMessage = message
+    }
+
     private func startSessionFlow(
         profile: StructuredAgentProfileInfo,
         resumeTarget: AgentResumeTarget?,
         initialPrompt: String?,
-        previousTranscript: AgentSessionPersistence.Transcript? = nil
+        previousTranscript: AgentSessionPersistence.Transcript? = nil,
+        reusedLocalSessionID: String? = nil
     ) {
         guard let vaultRoot = workspace?.root, let core = workspace?.core else { return }
 
-        let savedPreviousTranscript = previousTranscript ?? encodedTranscriptSnapshotForCurrentSession()
+        let savedPreviousTranscript = previousTranscript ?? (resumeTarget?.preserveCurrentTimeline == true ? nil : encodedTranscriptSnapshotForCurrentSession())
+        let savedPendingSubmission = initialPrompt != nil ? pendingPromptSubmission : nil
         sessionGeneration &+= 1
         let gen = sessionGeneration
         snapshotSerial &+= 1
@@ -2094,31 +2688,50 @@ final class AgentPanelModel {
         permissionSwitchTask?.cancel()
         permissionSwitchTask = nil
         pendingInitialPrompt = initialPrompt
+        pendingPromptSubmission = savedPendingSubmission
+        pendingSubmitToken = nil
         connectingProfileID = nil
         connectingPermissionMode = nil
 
         let isResuming = resumeTarget != nil
+        let preservingBoundSession = resumeTarget?.preserveCurrentTimeline == true
+        let reusingReadySnapshot = reusedLocalSessionID != nil
         isResumingExistingSession = isResuming
-        loadedLocalTranscript = false
+        loadedLocalTranscript = preservingBoundSession
         userSelectedControlsInSession = false
         pendingDeferredControlRestore = false
         appliedDeferredControlRestore = isResuming
         restoringControlsInFlight = false
+        if !preservingBoundSession {
+            sessionResumeUnavailable = false
+            sessionResumeBlocked = false
+        }
+        resetActiveTimelineIndices()
         let savedPreference = isResuming ? nil : persistedControls(for: profile.id)
 
         let previousSnapshot = activeBox.takeForTeardown(shutdown: false)
-        Self.enqueueTeardown(previousSnapshot, transcript: savedPreviousTranscript)
+        Self.enqueueTeardown(previousSnapshot, transcript: savedPreviousTranscript, persistence: persistence)
         let cancellation = ReviewCancellation()
-        activeBox.beginAttempt(cancellation: cancellation, reusedExistingSession: isResuming)
+        let openCancellation = AgentOpenCancellation()
+        activeBox.beginAttempt(
+            cancellation: cancellation,
+            openCancellation: openCancellation,
+            reusedExistingSession: isResuming || reusingReadySnapshot
+        )
 
-        phase = isResuming ? .connecting : .snapshotting
-        currentSessionID = nil
+        phase = (isResuming || reusingReadySnapshot) ? .connecting : .snapshotting
+        if !preservingBoundSession {
+            currentSessionID = nil
+            currentExternalSessionID = nil
+            currentSessionAdapter = nil
+        }
         currentSessionProfileID = profile.id
-        currentExternalSessionID = nil
-        currentSessionAdapter = nil
+        connectedProfileSnapshot = profile
         sessionModel = nil
         turnModel = nil
-        capabilities = nil
+        if !preservingBoundSession {
+            capabilities = nil
+        }
         activeTurnID = nil
         sessionControls = Self.emptyControls
         switchingModel = false
@@ -2133,6 +2746,8 @@ final class AgentPanelModel {
         let procEnvOverride = processEnvironmentOverride
         let snapshotOverride = snapshotBeginOverride
         let abortState = isResuming ? "exited" : "cancelled"
+        let activeBox = self.activeBox
+        let persistence = self.persistence
 
         startupTask = Task { [weak self] in
             defer {
@@ -2142,16 +2757,24 @@ final class AgentPanelModel {
             }
 
             // 等旧句柄关闭并刷盘后，才开始新会话或原位恢复。
-            await Self.persistence.flush()
+            await persistence.flush()
 
-            guard let self, self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
+            guard let self, self.sessionGeneration == gen, !activeBox.isShuttingDown() else { return }
 
             let resolvedLocalSessionID: String
 
-            if let resumeTarget {
+            if let reusedLocalSessionID {
+                resolvedLocalSessionID = reusedLocalSessionID
+                self.currentSessionID = reusedLocalSessionID
+                activeBox.recordSnapshotReady(
+                    localSessionID: reusedLocalSessionID,
+                    core: core,
+                    reusedExistingSession: false
+                )
+                self.phase = .connecting
+            } else if let resumeTarget {
                 // 恢复模式：调用 resumeLocalAgentSession 原位复用原会话与基线快照，绝不新建快照目录。
-                let activeBox = self.activeBox
-                let resumeResult: Result<(AgentSessionDetailInfo, String?), Error> = await Self.persistence.perform {
+                let resumeResult: Result<(AgentSessionDetailInfo, String?), Error> = await persistence.perform {
                     Result {
                         let detail = try core.resumeLocalAgentSession(id: resumeTarget.localSessionID)
                         // 登记成功后由 teardown 负责关闭。若切换已取走本次尝试，则在队列上就地收尾。
@@ -2164,11 +2787,14 @@ final class AgentPanelModel {
                             _ = try? core.markAgentSession(id: detail.base.id, state: "exited", exitCode: nil)
                             throw CancellationError()
                         }
+                        if resumeTarget.preserveCurrentTimeline {
+                            return (detail, nil)
+                        }
                         return (detail, try? core.loadAgentTranscript(id: detail.base.id))
                     }
                 }
 
-                guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
+                guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else { return }
 
                 switch resumeResult {
                 case let .success((detail, localTranscriptJSON)):
@@ -2180,20 +2806,32 @@ final class AgentPanelModel {
                         self.currentSessionTitle = storedTitle
                     }
                     // 第一层回放：优先加载脱敏本地对话记录 transcript.json；缺失或损坏时回退至第二层引擎回放。
-                    if let localTranscriptJSON,
-                       let restored = Self.decodeTranscriptTimeline(from: localTranscriptJSON),
-                       !restored.isEmpty {
-                        self.timeline = restored
+                    if !resumeTarget.preserveCurrentTimeline,
+                       let localTranscriptJSON,
+                       let decoded = Self.decodeTranscriptResult(from: localTranscriptJSON),
+                       !decoded.items.isEmpty {
+                        self.timeline = decoded.items
+                        self.transcriptTruncated = decoded.truncated
                         self.loadedLocalTranscript = true
                         self.scrollToBottomRequest &+= 1
                         self.forceScrollToBottomRequest &+= 1
                     }
                 case let .failure(error):
-                    self.activeBox.markTerminalHandled()
+                    activeBox.markTerminalHandled()
                     self.pendingInitialPrompt = nil
-                    self.currentSessionID = nil
+                    self.revertPendingPromptSubmission()
+                    let kind = AgentProtocolBridge.errorKind(of: error)
+                    if !preservingBoundSession {
+                        self.currentSessionID = nil
+                        self.currentExternalSessionID = nil
+                    }
+                    if kind == "history.incomplete_session" || kind == "history.invalid_state_transition" {
+                        self.sessionResumeUnavailable = true
+                        self.blockResumeWithNewSessionGuidance(message: AgentProtocolBridge.localizeError(error))
+                    } else {
+                        self.errorMessage = AgentProtocolBridge.localizeError(error)
+                    }
                     self.phase = .failed
-                    self.errorMessage = AgentProtocolBridge.localizeError(error)
                     return
                 }
             } else {
@@ -2207,9 +2845,9 @@ final class AgentPanelModel {
                     }
                 }.value
 
-                guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
+                guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else {
                     if case let .success(record) = snapshotResult {
-                        Self.persistence.enqueue {
+                        persistence.enqueue {
                             _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
                         }
                     }
@@ -2219,11 +2857,12 @@ final class AgentPanelModel {
                 switch snapshotResult {
                 case let .success(record):
                     guard record.usable && record.state == "ready" else {
-                        self.activeBox.markTerminalHandled()
-                        Self.persistence.enqueue {
+                        activeBox.markTerminalHandled()
+                        persistence.enqueue {
                             _ = try? core.markAgentSession(id: record.id, state: "cancelled", exitCode: nil)
                         }
                         self.pendingInitialPrompt = nil
+                        self.revertPendingPromptSubmission()
                         self.phase = .failed
                         self.errorMessage = L10n.string(
                             "Snapshot failed: %@. Agent was not started.",
@@ -2233,15 +2872,16 @@ final class AgentPanelModel {
                     }
                     resolvedLocalSessionID = record.id
                     self.currentSessionID = record.id
-                    self.activeBox.recordSnapshotReady(
+                    activeBox.recordSnapshotReady(
                         localSessionID: record.id,
                         core: core,
                         reusedExistingSession: false
                     )
                     self.phase = .connecting
                 case let .failure(error):
-                    self.activeBox.markTerminalHandled()
+                    activeBox.markTerminalHandled()
                     self.pendingInitialPrompt = nil
+                    self.revertPendingPromptSubmission()
                     let kind = AgentProtocolBridge.errorKind(of: error)
                     if kind == "history.cancelled" || kind == "review.cancelled" {
                         self.phase = .idle
@@ -2261,7 +2901,7 @@ final class AgentPanelModel {
                 loginPathOverride: loginOverride,
                 loginProxyOverride: loginProxyOverride
             )
-            guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
+            guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else { return }
 
             let preparedConfigResult: Result<AgentSessionStartConfig, Error> = await Task.detached {
                 Result {
@@ -2295,7 +2935,7 @@ final class AgentPanelModel {
                 }
             }.value
 
-            guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else { return }
+            guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else { return }
 
             let startConfig: AgentSessionStartConfig
             switch preparedConfigResult {
@@ -2303,27 +2943,51 @@ final class AgentPanelModel {
                 startConfig = cfg
                 self.lastBuiltStartConfig = cfg
             case let .failure(error):
-                self.activeBox.markTerminalHandled()
-                Self.persistence.enqueue {
+                activeBox.markTerminalHandled()
+                persistence.enqueue {
                     _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
                 }
                 self.pendingInitialPrompt = nil
+                self.revertPendingPromptSubmission()
+                if !preservingBoundSession {
+                    self.currentSessionID = nil
+                    self.currentExternalSessionID = nil
+                }
                 self.phase = .failed
                 self.errorMessage = AgentProtocolBridge.localizeError(error)
                 return
             }
 
-            // 阶段 3：在后台启动或恢复协议会话。
+            // 阶段 3：在后台以可取消方式启动或恢复协议会话。
             let resumeExternalID = resumeTarget?.externalSessionID
             let connectResult: Result<(AgentRuntimeHandle, AgentSessionHandle, AgentSessionControlsInfo, Bool, Bool), Error> = await Task.detached {
-                Result {
+                guard let inFlight = activeBox.beginOpenInFlight(matching: openCancellation) else {
+                    return .failure(CoreError.Failure(kind: "agent.transport_closed"))
+                }
+                defer { activeBox.finishOpenInFlight(inFlight) }
+                return Result {
                     let runtime = try factory.makeRuntime()
                     let handle: AgentSessionHandle
                     if let resumeExternalID {
-                        handle = try runtime.resumeSession(config: startConfig, externalSessionId: resumeExternalID)
+                        handle = try runtime.resumeSessionCancellable(
+                            config: startConfig,
+                            externalSessionId: resumeExternalID,
+                            cancellation: openCancellation
+                        )
+                        if openCancellation.isCancelled() || activeBox.isShuttingDown() {
+                            try? handle.closeSession()
+                            throw CoreError.Failure(kind: "agent.transport_closed")
+                        }
                         return (runtime, handle, handle.controls(), true, false)
                     } else {
-                        handle = try runtime.startSession(config: startConfig)
+                        handle = try runtime.startSessionCancellable(
+                            config: startConfig,
+                            cancellation: openCancellation
+                        )
+                        if openCancellation.isCancelled() || activeBox.isShuttingDown() {
+                            try? handle.closeSession()
+                            throw CoreError.Failure(kind: "agent.transport_closed")
+                        }
                         let restored = Self.restorePreferredControlsOnBackground(
                             handle: handle,
                             preference: savedPreference
@@ -2333,7 +2997,7 @@ final class AgentPanelModel {
                 }
             }.value
 
-            guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
+            guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else {
                 if case let .success((_, handle, _, _, _)) = connectResult {
                     await Task.detached {
                         try? handle.closeSession()
@@ -2351,7 +3015,7 @@ final class AgentPanelModel {
                         let switched = await Task.detached {
                             (try? handle.setPermissionMode(mode: desiredPermission)) != nil
                         }.value
-                        guard self.sessionGeneration == gen, !self.activeBox.isShuttingDown() else {
+                        guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else {
                             await Task.detached {
                                 try? handle.closeSession()
                             }.value
@@ -2359,30 +3023,75 @@ final class AgentPanelModel {
                         }
                         if switched {
                             effectivePermission = desiredPermission
+                        } else {
+                            self.permissionMode = chosenPermission
                         }
+                    } else {
+                        // 建链中途切换至/离开 .readOnly：立即关闭不兼容句柄并复用同一本地快照重建，绝不向旧句柄提交。
+                        let queuedPrompt = self.pendingInitialPrompt
+                        let savedSubmission = self.pendingPromptSubmission
+                        self.pendingInitialPrompt = nil
+                        activeBox.markTerminalHandled()
+                        await Task.detached {
+                            try? handle.closeSession()
+                        }.value
+                        guard self.sessionGeneration == gen, !activeBox.isShuttingDown() else { return }
+                        self.startupTask = nil
+                        self.pendingPromptSubmission = savedSubmission
+                        if let resumeTarget {
+                            self.startSessionFlow(
+                                profile: profile,
+                                resumeTarget: resumeTarget,
+                                initialPrompt: queuedPrompt,
+                                previousTranscript: nil
+                            )
+                        } else {
+                            self.startSessionFlow(
+                                profile: profile,
+                                resumeTarget: nil,
+                                initialPrompt: queuedPrompt,
+                                previousTranscript: nil,
+                                reusedLocalSessionID: resolvedLocalSessionID
+                            )
+                        }
+                        return
                     }
                 }
-                guard self.activeBox.attachLive(runtime: runtime, handle: handle) else {
-                    self.activeBox.markTerminalHandled()
-                    Self.persistence.enqueue {
+                guard activeBox.attachLive(runtime: runtime, handle: handle) else {
+                    activeBox.markTerminalHandled()
+                    persistence.enqueue {
                         try? handle.closeSession()
                         _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
                     }
                     return
                 }
+                self.resetActiveTimelineIndices()
                 self.sessionPermissionMode = effectivePermission
                 self.appliedDeferredControlRestore = isResuming || (evaluatedCatalog && !hitTurnBusy)
                 self.pendingDeferredControlRestore = !isResuming && hitTurnBusy
                 self.applySessionControls(initialControls)
                 self.startEventPollLoop(handle: handle, generation: gen)
             case let .failure(error):
-                self.activeBox.markTerminalHandled()
-                Self.persistence.enqueue {
+                activeBox.markTerminalHandled()
+                persistence.enqueue {
                     _ = try? core.markAgentSession(id: resolvedLocalSessionID, state: abortState, exitCode: nil)
                 }
                 self.pendingInitialPrompt = nil
+                self.revertPendingPromptSubmission()
+                let kind = AgentProtocolBridge.errorKind(of: error)
+                if !preservingBoundSession {
+                    self.currentSessionID = nil
+                    self.currentExternalSessionID = nil
+                }
+                if isResuming && (kind == "agent.resume_unavailable"
+                                      || kind == "agent.unsupported_capability"
+                                      || kind == "history.incomplete_session") {
+                    self.sessionResumeUnavailable = true
+                    self.blockResumeWithNewSessionGuidance()
+                } else {
+                    self.errorMessage = AgentProtocolBridge.localizeError(error)
+                }
                 self.phase = .failed
-                self.errorMessage = AgentProtocolBridge.localizeError(error)
             }
         }
     }
@@ -2417,23 +3126,40 @@ final class AgentPanelModel {
     }
 
     private func submitTurnToHandle(_ handle: AgentSessionHandle, text: String, generation: UInt64) {
-        Task.detached { [weak self] in
-            do {
-                let turnId = try handle.submitTurn(text: text)
-                await MainActor.run { [weak self] in
-                    guard let self, self.sessionGeneration == generation else { return }
-                    if self.activeTurnID == nil, self.phase.isBusy {
-                        self.activeTurnID = turnId
-                        if self.phase == .cancelling { self.sendTurnCancellation(to: handle, turnId: turnId) }
-                    }
+        submitTokenSerial &+= 1
+        let token = submitTokenSerial
+        pendingSubmitToken = token
+        let pendingSwitch = permissionSwitchTask
+        turnModel = nil
+        Task { [weak self, handle] in
+            if let pendingSwitch {
+                await pendingSwitch.value
+            }
+            guard let self, self.sessionGeneration == generation, self.pendingSubmitToken == token else { return }
+            if let liveMode = self.sessionPermissionMode, liveMode != self.permissionMode {
+                self.pendingSubmitToken = nil
+                self.revertPendingPromptSubmission()
+                self.phase = handle.isClosed() ? .exited : .ready
+                return
+            }
+            self.persistTranscriptIfPossible()
+            let submitResult: Result<UInt64, Error> = await Task.detached {
+                Result { try handle.submitTurn(text: text) }
+            }.value
+            guard self.sessionGeneration == generation, self.pendingSubmitToken == token else { return }
+            self.pendingSubmitToken = nil
+            switch submitResult {
+            case let .success(turnId):
+                self.pendingPromptSubmission = nil
+                if self.activeTurnID == nil, self.phase.isBusy {
+                    self.activeTurnID = turnId
+                    if self.phase == .cancelling { self.sendTurnCancellation(to: handle, turnId: turnId) }
                 }
-            } catch {
-                await MainActor.run { [weak self] in
-                    guard let self, self.sessionGeneration == generation else { return }
-                    self.errorMessage = AgentProtocolBridge.localizeError(error)
-                    if self.phase == .running || self.phase == .cancelling {
-                        self.phase = .ready
-                    }
+            case let .failure(error):
+                self.revertPendingPromptSubmission()
+                self.errorMessage = AgentProtocolBridge.localizeError(error)
+                if self.phase == .running || self.phase == .cancelling {
+                    self.phase = handle.isClosed() ? .exited : .ready
                 }
             }
         }
@@ -2491,75 +3217,116 @@ final class AgentPanelModel {
             let core = workspace?.core
             let localID = currentSessionID
             let shouldCheckReplay = isResumingExistingSession && !loadedLocalTranscript
-            if let core, let localID {
-                enqueueRunningSession(
-                    core: core,
-                    localID: localID,
-                    adapter: AgentProtocolBridge.adapterName(adapter),
-                    externalID: externalSessionId,
-                    profileID: currentSessionProfileID ?? selectedProfile?.id,
-                    transcript: isResumingExistingSession ? nil : encodedTranscriptSnapshotForCurrentSession()
-                )
-            }
-
             let readyControlsRevision = controlsRevision
-            Task.detached { [weak self, handle] in
-                if localID != nil {
-                    await Self.persistence.flush()
-                }
-                let initialControls = handle.controls()
-                let replayedEntries = shouldCheckReplay ? handle.replayedEntries() : []
-                await MainActor.run { [weak self] in
-                    guard let self, self.sessionGeneration == generation else { return }
+            let initialPrompt = pendingInitialPrompt
+            pendingInitialPrompt = nil
+            let transcriptSnapshot = isResumingExistingSession ? nil : encodedTranscriptSnapshotForCurrentSession()
+            let profileID = currentSessionProfileID ?? selectedProfile?.id
+            let persistence = self.persistence
+            let adapterName = AgentProtocolBridge.adapterName(adapter)
+            let titleSnapshot = currentSessionTitle
+
+            if let initialPrompt, localID != nil, let core {
+                phase = .running
+                Task { [weak self, handle] in
+                    guard let self else { return }
+                    let bindResult = await self.bindAndMarkRunning(
+                        core: core,
+                        localID: localID!,
+                        adapter: adapterName,
+                        externalID: externalSessionId,
+                        profileID: profileID,
+                        transcript: transcriptSnapshot
+                    )
+                    guard self.sessionGeneration == generation else { return }
+                    if case let .failure(error) = bindResult {
+                        self.failLivePreConnectAfterSnapshotError(
+                            message: AgentProtocolBridge.localizeError(error),
+                            localIDToCancel: nil,
+                            core: core
+                        )
+                        return
+                    }
+                    let initialControls = await Task.detached { handle.controls() }.value
+                    guard self.sessionGeneration == generation else { return }
                     if self.controlsRevision == readyControlsRevision {
                         self.applySessionControls(initialControls)
                         self.maybeRestoreDeferredControls(handle: handle, generation: generation)
                     }
-                    if shouldCheckReplay && !self.loadedLocalTranscript && !replayedEntries.isEmpty {
-                        let rebuilt = Self.timelineItems(fromReplayedEntries: replayedEntries)
-                        if !rebuilt.isEmpty {
-                            if self.timeline.isEmpty {
-                                self.timeline = rebuilt
-                            } else {
-                                self.timeline.insert(contentsOf: rebuilt, at: 0)
-                            }
-                            self.loadedLocalTranscript = true
-                            self.scrollToBottomRequest &+= 1
-                            self.forceScrollToBottomRequest &+= 1
-                            if self.currentSessionTitle == nil,
-                               let firstUser = rebuilt.first(where: { if case .user = $0 { return true }; return false }),
-                               case let .user(msg) = firstUser,
-                               let derived = Self.deriveSessionTitle(from: msg.text) {
-                                self.currentSessionTitle = derived
-                                if let core, let localID {
-                                    Self.persistence.enqueue {
-                                        _ = try? core.updateAgentSessionTitle(id: localID, title: derived)
-                                    }
-                                }
-                            }
-                            self.persistTranscriptIfPossible()
+                    self.notifyChangesRefresh(immediate: true)
+                    self.submitTurnToHandle(handle, text: initialPrompt, generation: generation)
+                }
+            } else {
+                if let core, let localID {
+                    persistence.enqueue {
+                        if !externalSessionId.isEmpty {
+                            _ = try? core.bindAgentSessionMeta(
+                                id: localID,
+                                adapter: adapterName,
+                                externalSessionId: externalSessionId,
+                                profileId: profileID,
+                                title: titleSnapshot
+                            )
                         }
-                    }
-                    if localID != nil {
-                        self.notifyChangesRefresh(immediate: true)
+                        _ = try? core.markAgentSession(id: localID, state: "running", exitCode: nil)
+                        persistence.save(transcriptSnapshot)
                     }
                 }
-            }
 
-            if let initialPrompt = pendingInitialPrompt {
-                pendingInitialPrompt = nil
-                if currentSessionID != nil {
-                    phase = .running
-                    submitTurnToHandle(handle, text: initialPrompt, generation: generation)
-                } else {
+                Task.detached { [weak self, handle] in
+                    if localID != nil {
+                        await persistence.flush()
+                    }
+                    let initialControls = handle.controls()
+                    let replayedEntries = shouldCheckReplay ? handle.replayedEntries() : []
+                    await MainActor.run { [weak self] in
+                        guard let self, self.sessionGeneration == generation else { return }
+                        if self.controlsRevision == readyControlsRevision {
+                            self.applySessionControls(initialControls)
+                            self.maybeRestoreDeferredControls(handle: handle, generation: generation)
+                        }
+                        if shouldCheckReplay && !self.loadedLocalTranscript && !replayedEntries.isEmpty {
+                            let rebuilt = Self.timelineItems(fromReplayedEntries: replayedEntries)
+                            if !rebuilt.isEmpty {
+                                if self.timeline.isEmpty {
+                                    self.timeline = rebuilt
+                                } else {
+                                    self.timeline.insert(contentsOf: rebuilt, at: 0)
+                                }
+                                self.loadedLocalTranscript = true
+                                self.scrollToBottomRequest &+= 1
+                                self.forceScrollToBottomRequest &+= 1
+                                if self.currentSessionTitle == nil,
+                                   let firstUser = rebuilt.first(where: { if case .user = $0 { return true }; return false }),
+                                   case let .user(msg) = firstUser,
+                                   let derived = Self.deriveSessionTitle(from: msg.text) {
+                                    self.currentSessionTitle = derived
+                                    if let core, let localID {
+                                        self.persistence.enqueue {
+                                            _ = try? core.updateAgentSessionTitle(id: localID, title: derived)
+                                        }
+                                    }
+                                }
+                                self.persistTranscriptIfPossible()
+                            }
+                        }
+                        if localID != nil {
+                            self.notifyChangesRefresh(immediate: true)
+                        }
+                    }
+                }
+
+                if let initialPrompt {
                     beginSnapshotAndSubmitOnLiveHandle(handle: handle, text: initialPrompt, generation: generation)
                 }
             }
 
         case let .turnStarted(turnId):
             sealOpenTailItems()
+            pendingPromptSubmission = nil
             let needsCancellation = phase == .cancelling && activeTurnID == nil
             activeTurnID = turnId
+            turnModel = nil
             turnUsage = nil
             turnLastAssistantSegmentID = nil
             if needsCancellation { sendTurnCancellation(to: handle, turnId: turnId) }
@@ -2571,11 +3338,13 @@ final class AgentPanelModel {
             if let segID = activeTextSegmentID,
                let idx = timeline.firstIndex(where: { $0.id == segID }),
                case var .assistant(seg) = timeline[idx],
-               seg.turnId == turnId {
+               seg.turnId == turnId,
+               seg.itemId == itemId {
                 seg.text.append(text)
                 seg.isStreaming = true
                 timeline[idx] = .assistant(seg)
             } else {
+                sealActiveTextSegment()
                 let seg = AgentAssistantSegment(
                     id: UUID(),
                     turnId: turnId,
@@ -2598,6 +3367,7 @@ final class AgentPanelModel {
                existing.groupID == groupID,
                let gIdx = timeline.firstIndex(where: { $0.id == groupID }),
                case var .traceGroup(group) = timeline[gIdx],
+               group.steps.last?.id == existing.stepID,
                let sIdx = group.steps.firstIndex(where: { $0.id == existing.stepID }),
                case var .thought(step) = group.steps[sIdx] {
                 step.text.append(text)
@@ -2612,11 +3382,12 @@ final class AgentPanelModel {
                 thoughtLocations[key] = (groupID, step.id)
             }
 
-        case let .toolUpdated(turnId, itemId, kind, title, status, structuredContent, _):
-            // 工具事件立即封口当前正文段，避免 ACP 复用固定 ItemId 造成回复倒灌到工具上方。
-            sealActiveTextSegment()
+        case let .toolUpdated(turnId, itemId, kind, title, status, structuredContent, content):
             let key = AgentItemKey(turnId: turnId, itemId: itemId)
-            let formattedOutput = Self.formatStructuredContent(structuredContent)
+            let formattedOutput = Self.formatToolOutput(
+                structuredContent: structuredContent,
+                content: content
+            )
             let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedStatus = status?.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -2625,6 +3396,7 @@ final class AgentPanelModel {
                case var .traceGroup(group) = timeline[gIdx],
                let sIdx = group.steps.firstIndex(where: { $0.id == existing.stepID }),
                case var .tool(step) = group.steps[sIdx] {
+                // 更新已存在的历史工具步骤不打断当前正在流式输出的正文段。
                 if let kind, !kind.isEmpty { step.kind = kind }
                 if let trimmedTitle, !trimmedTitle.isEmpty {
                     step.title = trimmedTitle
@@ -2642,6 +3414,9 @@ final class AgentPanelModel {
                 group.steps[sIdx] = .tool(step)
                 timeline[gIdx] = .traceGroup(group)
             } else {
+                // 仅在新建工具步骤时封口当前正文段，避免 ACP 复用固定 ItemId 造成回复倒灌。
+                sealActiveTextSegment()
+                thoughtLocations = [:]
                 let groupID = ensureActiveTraceGroup()
                 if let gIdx = timeline.firstIndex(where: { $0.id == groupID }),
                    case var .traceGroup(group) = timeline[gIdx] {
@@ -2673,16 +3448,18 @@ final class AgentPanelModel {
                 }
                 return
             }
-            sealOpenTailItems()
             let item = AgentApprovalItem.make(
                 approvalId: approvalId,
                 turnId: turnId,
                 title: title,
                 options: options
             )
-            if permissionMode == .autoApprove {
+            let allowsOnce = options.isEmpty || options.contains(where: { $0.kind == .allowOnce })
+            if sessionPermissionMode == .autoApprove && allowsOnce {
+                // 静默自动审批绝不提前封口 TraceGroup，保持思考与工具轨迹连续。
                 hiddenAutoApprovals[approvalId] = item
             } else {
+                sealOpenTailItems()
                 timeline.append(.approval(item))
                 approvalLocations[approvalId] = item.id
                 if phase != .cancelling { phase = .awaitingApproval }
@@ -2691,6 +3468,7 @@ final class AgentPanelModel {
         case let .approvalResolved(approvalId, disposition):
             if var hidden = hiddenAutoApprovals.removeValue(forKey: approvalId) {
                 if disposition != "allowed" {
+                    sealOpenTailItems()
                     hidden.submittedOrResolved = true
                     hidden.disposition = disposition
                     timeline.append(.approval(hidden))
@@ -2708,15 +3486,35 @@ final class AgentPanelModel {
             }
 
         case let .usageUpdated(_, usage):
-            turnUsage = usage
+            switch usage.scope {
+            case "turn":
+                turnUsage = usage
+            case "session":
+                sessionUsage = usage
+            default:
+                if turnUsage?.scope != "turn" {
+                    turnUsage = usage
+                }
+            }
 
-        case let .turnFinished(_, status, usage, resolvedModel):
+        case let .turnFinished(turnId, status, usage, resolvedModel):
             sealOpenTailItems()
+            pendingPromptSubmission = nil
             if let resolvedModel, !resolvedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 turnModel = resolvedModel
             }
             let effectiveModel = resolvedModel ?? turnModel ?? sessionModel
-            let effectiveUsage = usage ?? turnUsage
+            let effectiveUsage: AgentUsageInfo?
+            if let usage {
+                if usage.scope == "session" {
+                    sessionUsage = usage
+                    effectiveUsage = (turnUsage?.scope == "session") ? nil : turnUsage
+                } else {
+                    effectiveUsage = usage
+                }
+            } else {
+                effectiveUsage = (turnUsage?.scope == "session") ? nil : turnUsage
+            }
             let meta = AgentProtocolBridge.formatTurnMeta(
                 model: effectiveModel,
                 usage: effectiveUsage,
@@ -2727,6 +3525,15 @@ final class AgentPanelModel {
                case var .assistant(seg) = timeline[idx] {
                 seg.meta = meta
                 timeline[idx] = .assistant(seg)
+            } else if status != "completed" && !meta.isEmpty {
+                timeline.append(.assistant(AgentAssistantSegment(
+                    id: UUID(),
+                    turnId: turnId,
+                    itemId: 0,
+                    text: "",
+                    meta: meta,
+                    isStreaming: false
+                )))
             }
             activeTurnID = nil
             turnUsage = nil
@@ -2761,21 +3568,32 @@ final class AgentPanelModel {
         activeBox.cancelSnapshotOnly()
         sealOpenTailItems()
         collapseUnresolvedApprovalsAsCancelled()
-        hiddenAutoApprovals.removeAll()
+        resetActiveTimelineIndices()
         activeTurnID = nil
         pendingInitialPrompt = nil
+        pendingSubmitToken = nil
+        revertPendingPromptSubmission()
         connectingProfileID = nil
         connectingPermissionMode = nil
         switchingModel = false
         switchingThoughtLevel = false
         pendingDeferredControlRestore = false
         restoringControlsInFlight = false
-        phase = requested ? .idle : .exited
+        if requested {
+            currentSessionID = nil
+            currentExternalSessionID = nil
+            currentSessionAdapter = nil
+            phase = .idle
+        } else {
+            phase = .exited
+        }
 
+        let transcript = encodedTranscriptSnapshotForCurrentSession()
+        let onTruncated = makeTruncationHandler()
+        let persistence = self.persistence
         if let record = activeBox.markExitedHandled() {
-            let transcript = encodedTranscriptSnapshotForCurrentSession()
-            Self.persistence.enqueue {
-                Self.persistence.save(transcript)
+            persistence.enqueue {
+                persistence.save(transcript, onTruncated: onTruncated)
                 _ = try? record.core.markAgentSession(
                     id: record.localSessionID,
                     state: "exited",
@@ -2784,7 +3602,7 @@ final class AgentPanelModel {
             }
             let generation = sessionGeneration
             Task { [weak self] in
-                await Self.persistence.flush()
+                await persistence.flush()
                 guard let self, self.sessionGeneration == generation else { return }
                 self.notifyChangesRefresh(immediate: true)
             }
@@ -2797,44 +3615,67 @@ final class AgentPanelModel {
 
     // MARK: - Sanitized Local Transcript & Engine Replay Mapping (A3)
 
-    private func enqueueRunningSession(
+    private func makeTruncationHandler() -> @Sendable (String) -> Void {
+        let generation = sessionGeneration
+        return { [weak self] sessionID in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.sessionGeneration == generation,
+                      self.currentSessionID == sessionID else { return }
+                self.transcriptTruncated = true
+            }
+        }
+    }
+
+    private func bindAndMarkRunning(
         core: WorkspaceCore,
         localID: String,
         adapter: String,
         externalID: String?,
         profileID: String?,
         transcript: AgentSessionPersistence.Transcript?
-    ) {
+    ) async -> Result<Void, Error> {
         let title = currentSessionTitle
-        Self.persistence.enqueue {
-            if let externalID, !externalID.isEmpty {
-                _ = try? core.bindAgentSessionMeta(
-                    id: localID,
-                    adapter: adapter,
-                    externalSessionId: externalID,
-                    profileId: profileID,
-                    title: title
-                )
+        let onTruncated = makeTruncationHandler()
+        let persistence = self.persistence
+        return await persistence.perform {
+            do {
+                if let externalID, !externalID.isEmpty {
+                    _ = try core.bindAgentSessionMeta(
+                        id: localID,
+                        adapter: adapter,
+                        externalSessionId: externalID,
+                        profileId: profileID,
+                        title: title
+                    )
+                }
+                try core.markAgentSession(id: localID, state: "running", exitCode: nil)
+                persistence.save(transcript, onTruncated: onTruncated)
+                return .success(())
+            } catch {
+                return .failure(error)
             }
-            _ = try? core.markAgentSession(id: localID, state: "running", exitCode: nil)
-            Self.persistence.save(transcript)
         }
     }
 
-    private func encodedTranscriptSnapshotForCurrentSession() -> AgentSessionPersistence.Transcript? {
+    private func encodedTranscriptSnapshotForCurrentSession(
+        overrideSessionID: String? = nil
+    ) -> AgentSessionPersistence.Transcript? {
         guard let core = workspace?.core,
-              let localID = currentSessionID,
+              let localID = overrideSessionID ?? currentSessionID,
               !timeline.isEmpty,
               let json = Self.encodeTranscriptJSON(from: timeline) else {
             return nil
         }
-        return Self.persistence.transcript(core: core, sessionID: localID, json: json)
+        return persistence.transcript(core: core, sessionID: localID, json: json)
     }
 
     private func persistTranscriptIfPossible() {
         guard let snapshot = encodedTranscriptSnapshotForCurrentSession() else { return }
-        Self.persistence.enqueue {
-            Self.persistence.save(snapshot)
+        let onTruncated = makeTruncationHandler()
+        let persistence = self.persistence
+        persistence.enqueue {
+            persistence.save(snapshot, onTruncated: onTruncated)
         }
     }
 
@@ -2887,7 +3728,7 @@ final class AgentPanelModel {
                 }
 
             case let .assistant(segment):
-                if !segment.text.isEmpty {
+                if !segment.text.isEmpty || !segment.meta.isEmpty {
                     entries.append(.assistant(PersistedAgentTranscript.AssistantItem(
                         text: segment.text,
                         meta: segment.meta
@@ -2905,6 +3746,10 @@ final class AgentPanelModel {
     }
 
     nonisolated static func decodeTranscriptTimeline(from json: String) -> [AgentTimelineItem]? {
+        decodeTranscriptResult(from: json)?.items
+    }
+
+    nonisolated static func decodeTranscriptResult(from json: String) -> (items: [AgentTimelineItem], truncated: Bool)? {
         guard let data = json.data(using: .utf8),
               let doc = try? JSONDecoder().decode(PersistedAgentTranscript.self, from: data),
               doc.version == PersistedAgentTranscript.currentVersion else {
@@ -2997,7 +3842,7 @@ final class AgentPanelModel {
                 )))
             }
         }
-        return items
+        return (items, doc.truncated == true)
     }
 
     static func timelineItems(fromReplayedEntries entries: [AgentReplayedEntryInfo]) -> [AgentTimelineItem] {
@@ -3097,6 +3942,7 @@ final class AgentPanelModel {
     private func sealOpenTailItems() {
         sealActiveTextSegment()
         finalizeAndSealActiveTraceGroup()
+        thoughtLocations = [:]
     }
 
     private func finalizeAndSealActiveTraceGroup() {
@@ -3184,10 +4030,18 @@ final class AgentPanelModel {
         workspace?.refreshCleanOpenDocuments()
     }
 
+    private static func formatToolOutput(structuredContent: [String], content: [String]) -> String {
+        var seen: Set<String> = []
+        var merged: [String] = []
+        for raw in content + structuredContent {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            merged.append(trimmed)
+        }
+        return merged.joined(separator: "\n")
+    }
+
     private static func formatStructuredContent(_ items: [String]) -> String {
-        items
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+        formatToolOutput(structuredContent: items, content: [])
     }
 }

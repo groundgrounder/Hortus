@@ -33,6 +33,134 @@
         }
       }
     },
+    "Timed Out": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Timed Out"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已超时"
+          }
+        }
+      }
+    },
+    "The previous session ended and cannot be resumed. Start a new session to continue.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The previous session ended and cannot be resumed. Start a new session to continue."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原会话已结束且无法恢复，请新建会话继续。"
+          }
+        }
+      }
+    },
+    "The Agent profile used by this session has been deleted.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Agent profile used by this session has been deleted."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该历史会话使用的 Agent 配置档已删除。"
+          }
+        }
+      }
+    },
+    "Stop the current turn before changing Read-Only mode.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop the current turn before changing Read-Only mode."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先停止当前回复，再切换只读模式。"
+          }
+        }
+      }
+    },
+    "Older process details were trimmed to keep recent messages.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Older process details were trimmed to keep recent messages."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "较早的过程细节已精简以保留最近对话。"
+          }
+        }
+      }
+    },
+    "The message is too large or contains invalid input.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The message is too large or contains invalid input."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息过长或包含无效输入。"
+          }
+        }
+      }
+    },
+    "This session state no longer allows this action.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This session state no longer allows this action."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前会话状态不允许执行此操作。"
+          }
+        }
+      }
+    },
+    "Could not restore the file; your current copy was kept.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not restore the file; your current copy was kept."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法恢复文件，已保留当前副本。"
+          }
+        }
+      }
+    },
     "Reveal in Finder": {
       "localizations": {
         "en": {
@@ -8669,22 +8797,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "尚未配置 Agent"
-          }
-        }
-      }
-    },
-    "No matching Agent profile found in Settings.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No matching Agent profile found in Settings."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未在「设置」中找到匹配的 Agent 配置。"
           }
         }
       }

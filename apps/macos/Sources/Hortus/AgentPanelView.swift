@@ -267,6 +267,9 @@ struct AgentPanelView: View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
                     headerBar
+                    if model.transcriptTruncated {
+                        truncationBanner
+                    }
                     if let error = model.errorMessage {
                         errorBanner(error)
                     }
@@ -558,7 +561,37 @@ struct AgentPanelView: View {
         }
     }
 
-    // MARK: - Error Banner
+    // MARK: - Error & Truncation Banners
+
+    private var truncationBanner: some View {
+        HStack(alignment: .center, spacing: 6) {
+            Image(systemName: "info.circle")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(L10n.string("Older process details were trimmed to keep recent messages."))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                model.transcriptTruncated = false
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(L10n.string("Dismiss"))
+            .accessibilityLabel(L10n.string("Dismiss"))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                .fill(ChromePalette.badgeFill(increasedContrast: increasedContrast))
+        )
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
+    }
 
     private func errorBanner(_ message: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -583,14 +616,23 @@ struct AgentPanelView: View {
                 .help(L10n.string("Dismiss"))
                 .accessibilityLabel(L10n.string("Dismiss"))
             }
-            if model.canRetryConnection {
-                HStack {
+            if model.needsNewSessionAction || model.canRetryConnection {
+                HStack(spacing: 8) {
                     Spacer(minLength: 0)
-                    Button(L10n.string("Retry Connection")) {
-                        model.retryConnection()
+                    if model.needsNewSessionAction {
+                        Button(L10n.string("New Session")) {
+                            model.newSession()
+                        }
+                        .controlSize(.small)
+                        .accessibilityLabel(L10n.string("New Session"))
                     }
-                    .controlSize(.small)
-                    .accessibilityLabel(L10n.string("Retry Connection"))
+                    if model.canRetryConnection {
+                        Button(L10n.string("Retry Connection")) {
+                            model.retryConnection()
+                        }
+                        .controlSize(.small)
+                        .accessibilityLabel(L10n.string("Retry Connection"))
+                    }
                 }
             }
         }
@@ -965,7 +1007,7 @@ struct AgentPanelView: View {
                     .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .onHover { modelButtonHovered = $0 }
-                    .disabled(model.switchingModel)
+                    .disabled(model.switchingModel || model.switchingThoughtLevel)
                     .help(L10n.string("Model"))
                     .accessibilityLabel(L10n.string("Model"))
                 }
@@ -1004,7 +1046,7 @@ struct AgentPanelView: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .onHover { thoughtButtonHovered = $0 }
-                    .disabled(model.switchingThoughtLevel)
+                    .disabled(model.switchingModel || model.switchingThoughtLevel)
                     .help(L10n.string("Thought Level"))
                     .accessibilityLabel(L10n.string("Thought Level"))
                 }
@@ -1328,66 +1370,78 @@ private struct AgentAssistantSegmentView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            AgentMessageBodyView(
-                segment: segment,
-                vault: vault,
-                vaultRoot: vaultRoot,
-                knowledgeVersion: knowledgeVersion
-            )
-
+        if segment.text.isEmpty && !segment.meta.isEmpty {
             HStack(spacing: 4) {
-                if !segment.meta.isEmpty {
-                    Text(segment.meta)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                Spacer(minLength: 4)
-                Button {
-                    Task {
-                        let ok = await onInsert()
-                        guard ok else { return }
-                        inserted = true
-                        try? await Task.sleep(for: .milliseconds(1200))
-                        inserted = false
-                    }
-                } label: {
-                    Image(systemName: inserted ? "checkmark" : "text.insert")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(canInsert ? .secondary : .quaternary)
-                        .frame(width: 22, height: 22)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .disabled(!canInsert)
-                .help(L10n.string("Insert at Cursor"))
-                .accessibilityLabel(L10n.string("Insert at Cursor"))
-
-                Button {
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    pasteboard.setString(segment.text, forType: .string)
-                    copied = true
-                    Task {
-                        try? await Task.sleep(for: .milliseconds(1200))
-                        copied = false
-                    }
-                } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(segment.text.isEmpty ? .quaternary : .secondary)
-                        .frame(width: 22, height: 22)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .disabled(segment.text.isEmpty)
-                .help(L10n.string("Copy Reply"))
-                .accessibilityLabel(L10n.string("Copy Reply"))
+                Text(segment.meta)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                AgentMessageBodyView(
+                    segment: segment,
+                    vault: vault,
+                    vaultRoot: vaultRoot,
+                    knowledgeVersion: knowledgeVersion
+                )
+
+                HStack(spacing: 4) {
+                    if !segment.meta.isEmpty {
+                        Text(segment.meta)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        Task {
+                            let ok = await onInsert()
+                            guard ok else { return }
+                            inserted = true
+                            try? await Task.sleep(for: .milliseconds(1200))
+                            inserted = false
+                        }
+                    } label: {
+                        Image(systemName: inserted ? "checkmark" : "text.insert")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(canInsert ? .secondary : .quaternary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canInsert)
+                    .help(L10n.string("Insert at Cursor"))
+                    .accessibilityLabel(L10n.string("Insert at Cursor"))
+
+                    Button {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString(segment.text, forType: .string)
+                        copied = true
+                        Task {
+                            try? await Task.sleep(for: .milliseconds(1200))
+                            copied = false
+                        }
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(segment.text.isEmpty ? .quaternary : .secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(segment.text.isEmpty)
+                    .help(L10n.string("Copy Reply"))
+                    .accessibilityLabel(L10n.string("Copy Reply"))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -1486,6 +1540,7 @@ private struct AgentTraceGroupView: View {
                                 .font(.caption2)
                                 .foregroundStyle(tool.statusTone == .error ? Color.red.opacity(0.85) : Color.secondary.opacity(0.75))
                                 .lineLimit(1)
+                                .help(tool.statusTone == .error && !tool.rawStatus.isEmpty ? tool.rawStatus : status)
                         }
                     }
                     .padding(.vertical, 2)

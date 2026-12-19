@@ -595,6 +595,8 @@ enum AgentProtocolBridge {
             return L10n.string("Enter an Agent command first.")
         case "agent.proxy_url_missing":
             return L10n.string("Custom proxy mode requires a valid proxy URL.")
+        case "agent.invalid_input":
+            return L10n.string("The message is too large or contains invalid input.")
         case "agent.invalid_config":
             return L10n.string("Invalid Agent profile configuration.")
         case "agent.network_error":
@@ -605,6 +607,12 @@ enum AgentProtocolBridge {
             return L10n.string("This session snapshot is incomplete or missing and cannot be resumed.")
         case "history.session_not_bindable":
             return L10n.string("This session could not be bound.")
+        case "history.invalid_state_transition":
+            return L10n.string("This session state no longer allows this action.")
+        case "history.session_active":
+            return L10n.string("Stop the agent before rolling back or deleting this snapshot")
+        case "history.rollback_backup_retained":
+            return L10n.string("Could not restore the file; your current copy was kept.")
         case "history.invalid_transcript", "history.transcript_too_large":
             return L10n.string("Saved conversation transcript could not be read.")
         default:
@@ -643,8 +651,13 @@ enum AgentProtocolBridge {
             parts.append(L10n.string("Stopped"))
         case "failed":
             parts.append(L10n.string("Failed"))
-        default:
+        case "completed":
             break
+        default:
+            let trimmed = status.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                parts.append(trimmed)
+            }
         }
         return parts.joined(separator: " · ")
     }
