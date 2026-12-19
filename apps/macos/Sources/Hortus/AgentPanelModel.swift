@@ -2612,7 +2612,7 @@ final class AgentPanelModel {
                 thoughtLocations[key] = (groupID, step.id)
             }
 
-        case let .toolUpdated(turnId, itemId, kind, title, status, structuredContent):
+        case let .toolUpdated(turnId, itemId, kind, title, status, structuredContent, _):
             // 工具事件立即封口当前正文段，避免 ACP 复用固定 ItemId 造成回复倒灌到工具上方。
             sealActiveTextSegment()
             let key = AgentItemKey(turnId: turnId, itemId: itemId)

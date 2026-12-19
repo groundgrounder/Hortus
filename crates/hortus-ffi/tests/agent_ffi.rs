@@ -1002,3 +1002,200 @@ fn ffi_set_permission_mode_hot_switches_pending_approval_and_rejects_read_only()
         .unwrap();
     session.close_session().unwrap();
 }
+
+fn wait_for_mock_request(runtime: &AgentRuntimeHandle, method: &str) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    while !runtime.mock_outbound_lines().iter().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line).is_ok_and(|frame| frame["method"] == method)
+    }) {
+        assert!(Instant::now() < deadline, "missing request for {method}");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn ffi_close_releases_a_pending_control_call_without_waiting_for_polling() {
+    use std::time::Duration;
+    let runtime = AgentRuntimeHandle::new_mock(json!({"rules":[
+        {"method":"initialize","reply":{"jsonrpc":"2.0","id":"$id","result":{"protocolVersion":1}}},
+        {"method":"session/new","reply":{"jsonrpc":"2.0","id":"$id","result":{
+            "sessionId":"close-control","configOptions":[{"id":"model","category":"model",
+            "currentValue":"initial","options":[{"value":"initial"},{"value":"other"}]}]
+        }}},
+        {"method":"session/set_config_option","delay_ms":5000,
+         "reply":{"jsonrpc":"2.0","id":"$id","result":{}}}
+    ]}).to_string()).unwrap();
+    let session = runtime
+        .start_session(start_config(
+            AgentAdapterKind::Acp,
+            AgentPermissionMode::Interactive,
+        ))
+        .unwrap();
+    session.poll_events(0, 0);
+    std::thread::scope(|scope| {
+        let polling = scope.spawn(|| session.poll_events(5000, 0));
+        let setting = scope.spawn(|| {
+            let result = session.set_model("other".into());
+            (result, Instant::now())
+        });
+        wait_for_mock_request(&runtime, "session/set_config_option");
+        let started = Instant::now();
+        assert_eq!(
+            session.controls().current_model_id.as_deref(),
+            Some("initial")
+        );
+        assert!(session.replayed_entries().is_empty());
+        assert_eq!(
+            session.cancel_turn(42).unwrap_err().to_string(),
+            "agent.invalid_input"
+        );
+        session
+            .set_permission_mode(AgentPermissionMode::AutoApprove)
+            .unwrap();
+        assert!(
+            started.elapsed() <= Duration::from_millis(150),
+            "{:?}",
+            started.elapsed()
+        );
+        let started = Instant::now();
+        session.close_session().unwrap();
+        let (setting_result, released) = setting.join().unwrap();
+        assert_eq!(
+            setting_result.unwrap_err().to_string(),
+            "agent.transport_closed"
+        );
+        assert!(released.duration_since(started) <= Duration::from_millis(50));
+        assert!(
+            started.elapsed() <= Duration::from_millis(200),
+            "{:?}",
+            started.elapsed()
+        );
+        polling.join().unwrap();
+    });
+    assert!(session.is_closed());
+    assert_eq!(runtime.mock_shutdown_count(), 1);
+}
+
+#[test]
+fn ffi_cancellable_start_and_resume_abort_pending_open_requests() {
+    use hortus_ffi::AgentOpenCancellation;
+    use std::time::Duration;
+    for (method, script) in [
+        ("initialize", json!({})),
+        (
+            "session/resume",
+            json!({"rules":[{"method":"initialize","reply":{
+                "jsonrpc":"2.0","id":"$id","result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}
+            }}]}),
+        ),
+    ] {
+        let runtime = AgentRuntimeHandle::new_mock(script.to_string()).unwrap();
+        let cancel = AgentOpenCancellation::new();
+        assert!(!cancel.is_cancelled());
+        std::thread::scope(|scope| {
+            let opening = scope.spawn(|| {
+                let config = start_config(AgentAdapterKind::Acp, AgentPermissionMode::Interactive);
+                if method == "initialize" {
+                    runtime.start_session_cancellable(config, cancel.clone())
+                } else {
+                    runtime.resume_session_cancellable(config, "prior".into(), cancel.clone())
+                }
+            });
+            wait_for_mock_request(&runtime, method);
+            let started = Instant::now();
+            cancel.cancel();
+            assert!(cancel.is_cancelled());
+            assert_eq!(
+                opening.join().unwrap().err().unwrap().to_string(),
+                "agent.transport_closed"
+            );
+            assert!(
+                started.elapsed() <= Duration::from_millis(200),
+                "{:?}",
+                started.elapsed()
+            );
+        });
+        assert_eq!(runtime.mock_shutdown_count(), 1);
+        assert!(
+            runtime
+                .start_session_cancellable(
+                    start_config(AgentAdapterKind::Acp, AgentPermissionMode::Interactive),
+                    cancel,
+                )
+                .is_err()
+        );
+        assert_eq!(runtime.mock_spawn_count(), 1);
+    }
+}
+
+#[test]
+fn ffi_preserves_cwd_and_forwards_acp_tool_text_and_structured_content() {
+    let runtime = AgentRuntimeHandle::new_mock(json!({"rules":[
+        {"method":"initialize","reply":{"jsonrpc":"2.0","id":"$id","result":{"protocolVersion":1}}},
+        {"method":"session/new","reply":{"jsonrpc":"2.0","id":"$id","result":{"sessionId":"tool-text"}}},
+        {"method":"session/prompt","frames":[
+            {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"tool-text","update":{
+                "sessionUpdate":"tool_call_update","toolCallId":"example","status":"completed",
+                "content":[{"type":"content","content":{"type":"text","text":"line"}},
+                           {"type":"content","content":{"type":"image","data":"ignored"}},
+                           {"type":"content","content":{"type":"text","text":""}}],
+                "rawOutput":{"structuredContent":{"count":1}}
+            }}},
+            {"jsonrpc":"2.0","id":"$id","result":{"stopReason":"end_turn"}}
+        ]}
+    ]}).to_string()).unwrap();
+    let mut config = start_config(AgentAdapterKind::Acp, AgentPermissionMode::Interactive);
+    config.cwd = " leading and trailing ".into();
+    let session = runtime.start_session(config).unwrap();
+    let open = runtime
+        .mock_outbound_lines()
+        .into_iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .find(|frame| frame["method"] == "session/new")
+        .unwrap();
+    assert_eq!(open["params"]["cwd"], " leading and trailing ");
+    assert_eq!(
+        session.submit_turn("   ".into()).unwrap_err().to_string(),
+        "agent.invalid_input"
+    );
+    session.submit_turn("inspect".into()).unwrap();
+    let events = drain_until(&session, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, AgentEventInfo::TurnFinished { .. }))
+    });
+    assert!(events.iter().any(|event| matches!(event,
+        AgentEventInfo::ToolUpdated { content, structured_content, .. }
+        if content == &["line"] && structured_content == &[r#"{"count":1}"#]
+    )));
+    session.close_session().unwrap();
+}
+
+#[test]
+fn ffi_bounded_transcript_saves_and_loads_truncation_marker() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = root.path().join("vault");
+    fs::create_dir(&vault).unwrap();
+    let path_string = |path: &Path| path.to_string_lossy().into_owned();
+    let core = WorkspaceCore::in_directories_with_data(
+        path_string(&root.path().join("config")),
+        path_string(&root.path().join("cache")),
+        path_string(&root.path().join("data")),
+    )
+    .unwrap();
+    let record = core.begin_agent_session(path_string(&vault)).unwrap();
+    let json = json!({"version":1,"items":[
+        {"kind":"user","text":"x".repeat(8 * 1024 * 1024)},
+        {"kind":"assistant","text":"recent"}
+    ]})
+    .to_string();
+    assert!(
+        core.save_agent_transcript_bounded(record.id.clone(), json)
+            .unwrap()
+    );
+    let loaded = core.load_agent_transcript(record.id).unwrap().unwrap();
+    assert!(loaded.len() <= 8 * 1024 * 1024);
+    let loaded: serde_json::Value = serde_json::from_str(&loaded).unwrap();
+    assert_eq!(loaded["truncated"], true);
+    assert_eq!(loaded["items"][0]["text"], "recent");
+}

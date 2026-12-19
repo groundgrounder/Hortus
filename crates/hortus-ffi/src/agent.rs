@@ -6,15 +6,16 @@ use hortus_agent::{
     Adapter, AgentEvent, AgentRuntime, ApprovalDecision, ApprovalDisposition, ApprovalId,
     ApprovalOptionKind, Capabilities, EngineSessionId, ErrorCode, ExitOutcome, HomeMode, ItemId,
     McpServer, PermissionMode, ProxyEndpoint, ProxyPolicy, ReplayedEntry, ReplayedEntryKind,
-    RuntimeError, RuntimeResult, SessionConfig, SessionControls, SessionHandle, ThoughtLevelOption,
-    Timeouts, Transport, TransportEvent, TurnId, TurnInput, TurnStatus, TurnUsage, UsageScope,
+    RuntimeError, RuntimeResult, SessionConfig, SessionControl, SessionControls, SessionHandle,
+    ThoughtLevelOption, Timeouts, Transport, TransportEvent, TurnId, TurnInput, TurnStatus,
+    TurnUsage, UsageScope,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -178,6 +179,7 @@ pub enum AgentEventInfo {
         title: Option<String>,
         status: Option<String>,
         structured_content: Vec<String>,
+        content: Vec<String>,
     },
     ApprovalRequested {
         approval_id: u64,
@@ -285,7 +287,8 @@ fn runtime_error_key(error: &RuntimeError) -> &'static str {
         ErrorCode::TransportClosed => "agent.transport_closed",
         ErrorCode::TurnBusy => "agent.turn_busy",
         ErrorCode::ApprovalExpired => "agent.approval_expired",
-        ErrorCode::InvalidConfig | ErrorCode::InvalidInput => "agent.invalid_config",
+        ErrorCode::InvalidConfig => "agent.invalid_config",
+        ErrorCode::InvalidInput => "agent.invalid_input",
         ErrorCode::ProtocolError if error.stage == "codex_network" => "agent.network_error",
         ErrorCode::ProtocolError | ErrorCode::InvalidFrame | ErrorCode::QueueFull => {
             "agent.protocol_error"
@@ -415,6 +418,7 @@ fn convert_event(event: AgentEvent) -> AgentEventInfo {
             title: update.title,
             status: update.status,
             structured_content: update.structured_content.into_iter().map(|c| c.0).collect(),
+            content: update.content,
         },
         AgentEvent::ApprovalRequested(request) => AgentEventInfo::ApprovalRequested {
             approval_id: request.id.0,
@@ -482,7 +486,7 @@ fn build_session_config(config: AgentSessionStartConfig) -> Result<SessionConfig
     if config.args.iter().any(|arg| arg.contains('\0')) {
         return Err(CoreError::failure("agent.invalid_config"));
     }
-    let cwd = config.cwd.trim();
+    let cwd = config.cwd;
     if cwd.is_empty() || cwd.contains('\0') {
         return Err(CoreError::failure("agent.invalid_config"));
     }
@@ -558,106 +562,64 @@ fn build_session_config(config: AgentSessionStartConfig) -> Result<SessionConfig
     })
 }
 
-struct CommandWaiter<'a>(&'a AtomicUsize);
-
-impl<'a> CommandWaiter<'a> {
-    fn enter(counter: &'a AtomicUsize) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self(counter)
-    }
-}
-
-impl Drop for CommandWaiter<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 #[derive(uniffi::Object)]
 pub struct AgentSessionHandle {
-    session: Mutex<SessionHandle>,
-    poll_lock: Mutex<()>,
-    command_waiters: AtomicUsize,
+    control: SessionControl,
+    events: Mutex<Receiver<AgentEvent>>,
     closing: AtomicBool,
     disconnected: AtomicBool,
 }
 
 impl AgentSessionHandle {
     fn new(session: SessionHandle) -> Arc<Self> {
+        let (control, events) = session.split();
         Arc::new(Self {
-            session: Mutex::new(session),
-            poll_lock: Mutex::new(()),
-            command_waiters: AtomicUsize::new(0),
+            control,
+            events: Mutex::new(events),
             closing: AtomicBool::new(false),
             disconnected: AtomicBool::new(false),
         })
     }
+}
 
-    fn recv_once(&self, timeout: Duration) -> Result<AgentEvent, RecvTimeoutError> {
-        if self.command_waiters.load(Ordering::Acquire) > 0 {
-            thread::yield_now();
-        }
-        let guard = self
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if timeout.is_zero() {
-            match guard.events().try_recv() {
-                Ok(event) => Ok(event),
-                Err(std::sync::mpsc::TryRecvError::Empty) => Err(RecvTimeoutError::Timeout),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err(RecvTimeoutError::Disconnected)
-                }
-            }
-        } else {
-            guard.events().recv_timeout(timeout)
-        }
+fn recv_once(
+    events: &Receiver<AgentEvent>,
+    timeout: Duration,
+) -> Result<AgentEvent, RecvTimeoutError> {
+    if timeout.is_zero() {
+        events.try_recv().map_err(|error| match error {
+            std::sync::mpsc::TryRecvError::Empty => RecvTimeoutError::Timeout,
+            std::sync::mpsc::TryRecvError::Disconnected => RecvTimeoutError::Disconnected,
+        })
+    } else {
+        events.recv_timeout(timeout)
     }
 }
 
 #[uniffi::export]
 impl AgentSessionHandle {
     pub fn controls(&self) -> AgentSessionControlsInfo {
-        self.session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .controls()
-            .into()
+        self.control.controls().into()
     }
 
     pub fn set_model(&self, model_id: String) -> Result<(), CoreError> {
-        let _waiter = CommandWaiter::enter(&self.command_waiters);
-        let guard = self
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        guard.set_model(model_id).map_err(map_runtime_error)
+        self.control.set_model(model_id).map_err(map_runtime_error)
     }
 
     pub fn set_thought_level(&self, level_id: String) -> Result<(), CoreError> {
-        let _waiter = CommandWaiter::enter(&self.command_waiters);
-        let guard = self
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        guard.set_thought_level(level_id).map_err(map_runtime_error)
+        self.control
+            .set_thought_level(level_id)
+            .map_err(map_runtime_error)
     }
 
     pub fn set_permission_mode(&self, mode: AgentPermissionMode) -> Result<(), CoreError> {
-        let _waiter = CommandWaiter::enter(&self.command_waiters);
-        let guard = self
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        guard
+        self.control
             .set_permission_mode(convert_permission_mode(mode))
             .map_err(map_runtime_error)
     }
 
     pub fn replayed_entries(&self) -> Vec<AgentReplayedEntryInfo> {
-        self.session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        self.control
             .replayed_entries()
             .into_iter()
             .map(Into::into)
@@ -665,24 +627,16 @@ impl AgentSessionHandle {
     }
 
     pub fn submit_turn(&self, text: String) -> Result<u64, CoreError> {
-        let _waiter = CommandWaiter::enter(&self.command_waiters);
-        let guard = self
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        guard
+        self.control
             .submit(TurnInput { text })
             .map(|turn| turn.0)
             .map_err(map_runtime_error)
     }
 
     pub fn cancel_turn(&self, turn_id: u64) -> Result<(), CoreError> {
-        let _waiter = CommandWaiter::enter(&self.command_waiters);
-        let guard = self
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        guard.cancel(TurnId(turn_id)).map_err(map_runtime_error)
+        self.control
+            .cancel(TurnId(turn_id))
+            .map_err(map_runtime_error)
     }
 
     pub fn decide_approval(
@@ -690,12 +644,7 @@ impl AgentSessionHandle {
         approval_id: u64,
         decision: AgentApprovalDecisionInput,
     ) -> Result<(), CoreError> {
-        let _waiter = CommandWaiter::enter(&self.command_waiters);
-        let guard = self
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        guard
+        self.control
             .decide(ApprovalId(approval_id), convert_decision(decision))
             .map_err(map_runtime_error)
     }
@@ -703,8 +652,8 @@ impl AgentSessionHandle {
     /// 阻塞等待首个事件最多 `max_wait_ms`；若为文本/思考增量则在 `batch_window_ms` 内合并同 `(turn_id, item_id)`
     /// 相邻增量，遇到非增量或不同变体立即附入批尾并返回。
     pub fn poll_events(&self, max_wait_ms: u32, batch_window_ms: u32) -> Vec<AgentEventInfo> {
-        let _poll = self
-            .poll_lock
+        let events = self
+            .events
             .lock()
             .unwrap_or_else(|error| error.into_inner());
 
@@ -718,7 +667,7 @@ impl AgentSessionHandle {
                     deadline.saturating_duration_since(Instant::now())
                 };
                 let wait = remaining.min(POLL_SLICE);
-                match self.recv_once(wait) {
+                match recv_once(&events, wait) {
                     Ok(event) => break Some(event),
                     Err(RecvTimeoutError::Disconnected) => {
                         self.disconnected.store(true, Ordering::Release);
@@ -780,7 +729,7 @@ impl AgentSessionHandle {
                 batch_deadline.saturating_duration_since(Instant::now())
             };
             let wait = remaining.min(POLL_SLICE);
-            match self.recv_once(wait) {
+            match recv_once(&events, wait) {
                 Ok(AgentEvent::TextDelta { turn, item, text }) => {
                     if let PendingDelta::Text {
                         turn: cur_turn,
@@ -855,12 +804,8 @@ impl AgentSessionHandle {
     /// 显式命名避免与 Kotlin `AutoCloseable.close` 冲突。
     pub fn close_session(&self) -> Result<(), CoreError> {
         self.closing.store(true, Ordering::Release);
-        let _waiter = CommandWaiter::enter(&self.command_waiters);
-        let guard = self
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        guard.close().map_err(map_runtime_error)
+        self.control.request_close();
+        self.control.close().map_err(map_runtime_error)
     }
 }
 
@@ -1244,6 +1189,29 @@ fn parse_mock_script(script_json: &str) -> Result<MockScript, CoreError> {
 }
 
 #[derive(uniffi::Object)]
+pub struct AgentOpenCancellation {
+    flag: Arc<AtomicBool>,
+}
+
+#[uniffi::export]
+impl AgentOpenCancellation {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            flag: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+}
+
+#[derive(uniffi::Object)]
 pub struct AgentRuntimeHandle {
     runtime: AgentRuntime,
     recorder: Option<Arc<MockRecorder>>,
@@ -1330,6 +1298,35 @@ impl AgentRuntimeHandle {
             .resume(session_config, EngineSessionId(external_session_id))
             .map_err(map_runtime_error)?;
         Ok(AgentSessionHandle::new(handle))
+    }
+
+    pub fn start_session_cancellable(
+        &self,
+        config: AgentSessionStartConfig,
+        cancellation: Arc<AgentOpenCancellation>,
+    ) -> Result<Arc<AgentSessionHandle>, CoreError> {
+        let config = build_session_config(config)?;
+        self.runtime
+            .start_cancellable(config, Arc::clone(&cancellation.flag))
+            .map(AgentSessionHandle::new)
+            .map_err(map_runtime_error)
+    }
+
+    pub fn resume_session_cancellable(
+        &self,
+        config: AgentSessionStartConfig,
+        external_session_id: String,
+        cancellation: Arc<AgentOpenCancellation>,
+    ) -> Result<Arc<AgentSessionHandle>, CoreError> {
+        let config = build_session_config(config)?;
+        self.runtime
+            .resume_cancellable(
+                config,
+                EngineSessionId(external_session_id),
+                Arc::clone(&cancellation.flag),
+            )
+            .map(AgentSessionHandle::new)
+            .map_err(map_runtime_error)
     }
 }
 

@@ -1796,6 +1796,14 @@ impl WorkspaceCore {
         Ok(self.agent_history().save_transcript(&id, &json)?)
     }
 
+    pub fn save_agent_transcript_bounded(
+        &self,
+        id: String,
+        json: String,
+    ) -> Result<bool, CoreError> {
+        Ok(self.agent_history().save_transcript_bounded(&id, &json)?)
+    }
+
     pub fn load_agent_transcript(&self, id: String) -> Result<Option<String>, CoreError> {
         Ok(self.agent_history().load_transcript(&id)?)
     }
