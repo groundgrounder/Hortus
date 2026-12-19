@@ -2,7 +2,7 @@
 // Copyright (C) 2026  groundgrounder
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! 历史可恢复会话弹层：按需异步消费 `list_agent_sessions_detail`（内核去重、附带 `profile_id` /
+//! 历史可恢复会话弹层：按需异步加载完整历史（按协议、配置档及外部 ID 去重、附带 `profile_id` /
 //! `title` / `updated_at_ms` / `has_transcript`），展示人类可读标题、配置档或协议标签及本地时间，
 //! 点击任意条目回调主面板走原位复用快照 + 双层历史回放。
 
@@ -160,12 +160,9 @@ impl HistoryPopover {
 
         let weak = Rc::downgrade(&self.inner);
         glib::MainContext::default().spawn_local(async move {
-            let loaded = gio::spawn_blocking(move || {
-                core.list_agent_sessions_detail(Some(vault_root))
-                    .map(filter_recoverable_detail_sessions)
-            })
-            .await
-            .unwrap_or_else(|_| Ok(Vec::new()));
+            let loaded = gio::spawn_blocking(move || load_profile_history(&core, vault_root))
+                .await
+                .unwrap_or_else(|_| Ok(Vec::new()));
 
             let Some(inner) = weak.upgrade() else { return };
             if inner.state.borrow().load_gen != gen_id {
@@ -270,10 +267,53 @@ impl HistoryPopover {
     }
 }
 
+// list_agent_sessions_detail 在返回前已按协议和外部 ID 合并了记录。
+// 从完整列表取回快照路径和状态，再附上同一本地 ID 的配置档及标题。
+pub(crate) fn load_profile_history(
+    core: &WorkspaceCore,
+    vault: String,
+) -> Result<Vec<AgentSessionDetailInfo>, hortus_ffi::CoreError> {
+    let history = hortus_history::HistoryStore::new(core.data_directory());
+    let mut records = Vec::new();
+    for base in core.list_agent_sessions(Some(vault))? {
+        if !base.usable {
+            continue;
+        }
+        let Ok(record) = history.record(&base.id) else {
+            continue;
+        };
+        if record.external_session_id.is_none() {
+            continue;
+        }
+        records.push(AgentSessionDetailInfo {
+            has_transcript: history.has_transcript(&base.id),
+            base,
+            adapter: record.adapter,
+            external_session_id: record.external_session_id,
+            profile_id: record.profile_id,
+            updated_at_ms: record.updated_at_ms,
+            title: record.title,
+        });
+    }
+    let activity = |r: &AgentSessionDetailInfo| {
+        std::cmp::Reverse(
+            r.updated_at_ms
+                .or(r.base.ended_at_ms)
+                .or(r.base.started_at_ms)
+                .unwrap_or(r.base.created_at_ms),
+        )
+    };
+    records.sort_by_key(|r| (!r.has_transcript, activity(r)));
+    let mut filtered = filter_recoverable_detail_sessions(records);
+    filtered.sort_by_key(activity);
+    Ok(filtered)
+}
+
 /// 仅保留具备有效协议适配器（`acp` / `codex`）与非空 `external_session_id` 的历史会话详情。
 pub fn filter_recoverable_detail_sessions(
     records: Vec<AgentSessionDetailInfo>,
 ) -> Vec<AgentSessionDetailInfo> {
+    let mut seen = std::collections::HashSet::new();
     records
         .into_iter()
         .filter(|rec| {
@@ -282,7 +322,14 @@ pub fn filter_recoverable_detail_sessions(
                     .external_session_id
                     .as_deref()
                     .map(str::trim)
-                    .is_some_and(|id| !id.is_empty())
+                    .is_some_and(|id| {
+                        !id.is_empty()
+                            && seen.insert((
+                                rec.profile_id.clone(),
+                                rec.adapter.clone(),
+                                id.to_owned(),
+                            ))
+                    })
         })
         .collect()
 }

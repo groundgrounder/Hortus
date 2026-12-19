@@ -757,6 +757,17 @@ pub enum Key {
     AgentErrInvalidConfig,
     AgentErrProxyUrlMissing,
     AgentErrNoProfileSelected,
+    AgentStopBeforePermission,
+    AgentTranscriptTruncated,
+    AgentTranscriptWriteError,
+    AgentPrefsWriteError,
+    AgentTerminalFailed,
+    AgentTurnSeconds,
+    AgentToolTimedOut,
+    AgentHistoryActive,
+    AgentBackupRetained,
+    AgentInvalidInput,
+    ChangesDirtyEditor,
     AgentErrProfileMissing,
     AgentRetryConnectionBtn,
     AgentDismissTooltip,
@@ -1685,6 +1696,38 @@ fn pair(key: Key) -> (&'static str, &'static str) {
         Key::AgentErrNoProfileSelected => {
             ("Select an Agent profile first.", "请先选择 Agent 配置档。")
         }
+        Key::AgentStopBeforePermission => (
+            "Stop the current turn before switching read-only mode.",
+            "请先停止当前回合，再切换只读模式。",
+        ),
+        Key::AgentTranscriptTruncated => (
+            "Only the most recent conversation history was saved.",
+            "会话较长，仅保留了近期记录。",
+        ),
+        Key::AgentTranscriptWriteError => (
+            "Could not save the conversation. Check the available disk space.",
+            "无法保存会话，请检查可用磁盘空间。",
+        ),
+        Key::AgentPrefsWriteError => (
+            "Could not save the model and reasoning preferences.",
+            "无法保存模型和思考强度设置。",
+        ),
+        Key::AgentTerminalFailed => ("Turn Failed", "本轮失败"),
+        Key::AgentTurnSeconds => ("{0} s", "{0} 秒"),
+        Key::AgentToolTimedOut => ("Timed Out", "已超时"),
+        Key::AgentHistoryActive => (
+            "Stop the session before restoring changes.",
+            "会话仍在运行，请先停止会话再恢复。",
+        ),
+        Key::AgentBackupRetained => (
+            "Could not finish restoring changes. The backup was kept.",
+            "未能完成恢复，已保留备份。",
+        ),
+        Key::AgentInvalidInput => ("Check the input and try again.", "请检查输入后重试。"),
+        Key::ChangesDirtyEditor => (
+            "Save or discard unsaved edits before restoring changes.",
+            "请先保存或放弃未保存的修改，再恢复。",
+        ),
         Key::AgentErrProfileMissing => (
             "The profile used by this session is no longer available. Re-add it in Settings → Agent or start a new session.",
             "该历史会话对应的配置档已不存在，请在「设置 → Agent」中重新添加或新建会话。",
@@ -1717,6 +1760,28 @@ fn pair(key: Key) -> (&'static str, &'static str) {
 /// 将内核错误码（如 `vault.file_too_large`、`document.unsupported_file`）映射为指定语言的用户友好提示。
 pub fn localize_core_error_for(lang: Lang, raw: &str) -> String {
     let trimmed = raw.trim();
+    for (code, key) in [
+        ("history.session_active", Key::AgentHistoryActive),
+        ("history.rollback_backup_retained", Key::AgentBackupRetained),
+        (
+            "history.invalid_state_transition",
+            Key::AgentErrResumeUnavailable,
+        ),
+        ("history.incomplete_session", Key::AgentErrResumeUnavailable),
+        (
+            "history.session_not_bindable",
+            Key::AgentErrResumeUnavailable,
+        ),
+        ("agent.invalid_input", Key::AgentInvalidInput),
+        (
+            "agent.unsupported_read_only",
+            Key::AgentErrUnsupportedReadOnly,
+        ),
+    ] {
+        if trimmed.contains(code) {
+            return tr_for(lang, key).to_owned();
+        }
+    }
     if trimmed == "vault.file_too_large" || trimmed.contains("vault.file_too_large") {
         tr_for(lang, Key::ErrVaultFileTooLarge).to_string()
     } else if trimmed == "document.unsupported_file"
@@ -2321,6 +2386,17 @@ mod tests {
         Key::AgentErrInvalidConfig,
         Key::AgentErrProxyUrlMissing,
         Key::AgentErrNoProfileSelected,
+        Key::AgentStopBeforePermission,
+        Key::AgentTranscriptTruncated,
+        Key::AgentTranscriptWriteError,
+        Key::AgentPrefsWriteError,
+        Key::AgentTerminalFailed,
+        Key::AgentTurnSeconds,
+        Key::AgentToolTimedOut,
+        Key::AgentHistoryActive,
+        Key::AgentBackupRetained,
+        Key::AgentInvalidInput,
+        Key::ChangesDirtyEditor,
         Key::AgentErrProfileMissing,
         Key::AgentRetryConnectionBtn,
         Key::AgentDismissTooltip,

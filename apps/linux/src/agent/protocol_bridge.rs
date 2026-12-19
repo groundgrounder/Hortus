@@ -94,16 +94,91 @@ pub fn build_session_config(
 }
 
 pub fn current_process_proxy_env() -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for key in PROXY_ENV_KEYS {
-        if let Ok(val) = std::env::var(key) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                out.insert(key.to_string(), trimmed.to_string());
+    std::env::vars_os()
+        .filter_map(|(key, value)| {
+            let key = key.to_str()?;
+            if !PROXY_ENV_KEYS.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+                return None;
             }
-        }
+            let value = value.to_str()?.trim();
+            (!value.is_empty()).then(|| (key.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+// 仅读取桌面本地手动配置。无可用 schema 或 PAC 自动模式时不发起探测。
+fn desktop_proxy_env() -> BTreeMap<String, String> {
+    use gtk4::gio::{Settings, SettingsSchemaSource, prelude::*};
+    let mut env = BTreeMap::new();
+    let Some(source) = SettingsSchemaSource::default() else {
+        return env;
+    };
+    let root = "org.gnome.system.proxy";
+    let Some(schema) = source.lookup(root, true) else {
+        return env;
+    };
+    if !schema.has_key("mode") {
+        return env;
     }
-    out
+    let settings = Settings::new(root);
+    if settings.string("mode") != "manual" {
+        return env;
+    }
+    for (kind, key, scheme) in [
+        ("http", "http_proxy", "http"),
+        ("https", "https_proxy", "http"),
+        ("socks", "all_proxy", "socks5"),
+    ] {
+        let name = format!("{root}.{kind}");
+        let Some(schema) = source.lookup(&name, true) else {
+            continue;
+        };
+        if !schema.has_key("host") || !schema.has_key("port") {
+            continue;
+        }
+        let child = Settings::new(&name);
+        let raw = child.string("host");
+        let host = raw.trim();
+        let port = child.int("port");
+        if host.is_empty()
+            || host.contains(['@', '/', '\r', '\n', ' '])
+            || !(1..=65535).contains(&port)
+        {
+            continue;
+        }
+        let host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]")
+        } else {
+            host.into()
+        };
+        env.insert(key.into(), format!("{scheme}://{host}:{port}"));
+    }
+    if !env.is_empty() && schema.has_key("ignore-hosts") {
+        let ignored = settings.strv("ignore-hosts");
+        env.insert(
+            "no_proxy".into(),
+            ignored
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    env
+}
+
+pub(crate) fn proxy_fallback(
+    process: &BTreeMap<String, String>,
+    login: &BTreeMap<String, String>,
+    desktop: impl FnOnce() -> BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    if process.iter().chain(login).any(|(k, v)| {
+        PROXY_ENV_KEYS.iter().any(|p| k.eq_ignore_ascii_case(p)) && !v.trim().is_empty()
+    }) {
+        login.clone()
+    } else {
+        desktop()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -139,20 +214,36 @@ pub fn build_session_config_with_proxy_fallback(
     }
 
     if matches!(proxy, ProxyPolicy::Follow) {
+        let fallback = proxy_fallback(process_env, login_proxy_env, desktop_proxy_env);
+        for inherited in process_env.keys() {
+            if PROXY_ENV_KEYS
+                .iter()
+                .any(|k| inherited.eq_ignore_ascii_case(k))
+                && profile
+                    .env
+                    .keys()
+                    .chain(profile.env_unset.iter())
+                    .any(|k| k.eq_ignore_ascii_case(inherited))
+            {
+                env.entry(OsString::from(inherited)).or_insert(None);
+            }
+        }
         for key in PROXY_ENV_KEYS {
-            let user_touches =
-                profile.env.contains_key(key) || profile.env_unset.iter().any(|k| k == key);
+            let user_touches = profile
+                .env
+                .keys()
+                .chain(profile.env_unset.iter())
+                .any(|k| k.eq_ignore_ascii_case(key));
             if user_touches {
                 continue;
             }
             let process_has_value = process_env
-                .get(key)
-                .map(|v| v.trim())
-                .is_some_and(|v| !v.is_empty());
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.trim().is_empty());
             if process_has_value {
                 continue;
             }
-            if let Some(val) = login_proxy_env
+            if let Some(val) = fallback
                 .get(key)
                 .map(|v| v.trim())
                 .filter(|v| !v.is_empty() && !v.contains(['\0', '\r', '\n']))
@@ -204,9 +295,8 @@ pub fn localize_runtime_error(err: &RuntimeError) -> String {
         ErrorCode::TransportClosed => tr(Key::AgentErrTransportClosed).to_string(),
         ErrorCode::TurnBusy => tr(Key::AgentErrTurnBusy).to_string(),
         ErrorCode::ApprovalExpired => tr(Key::AgentErrApprovalExpired).to_string(),
-        ErrorCode::InvalidConfig | ErrorCode::InvalidInput => {
-            fmt1(Key::AgentErrInvalidConfig, err.stage)
-        }
+        ErrorCode::InvalidInput => tr(Key::AgentInvalidInput).to_string(),
+        ErrorCode::InvalidConfig => fmt1(Key::AgentErrInvalidConfig, err.stage),
         ErrorCode::ProtocolError if err.stage == "codex_network" => {
             tr(Key::AgentErrCodexNetwork).to_string()
         }
@@ -221,7 +311,9 @@ pub fn is_retryable_runtime_error(err: &RuntimeError) -> bool {
     matches!(
         err.code,
         ErrorCode::SpawnFailed | ErrorCode::Timeout | ErrorCode::TransportClosed
-    ) || (err.code == ErrorCode::ProtocolError && err.stage == "codex_network")
+    ) || (err.code == ErrorCode::ProtocolError
+        && (err.stage == "codex_network"
+            || (err.stage == "initialize" && err.protocol_code == Some(-32000))))
 }
 
 #[cfg(test)]
@@ -374,11 +466,8 @@ mod tests {
         );
         // Explicit profile.env_unset wins over login shell fallback.
         assert_eq!(cfg.env.get(&OsString::from("ALL_PROXY")), Some(&None));
-        // Missing in process env + untouched by profile -> injected from login shell.
-        assert_eq!(
-            cfg.env.get(&OsString::from("HTTPS_PROXY")),
-            Some(&Some(OsString::from("http://127.0.0.1:7890")))
-        );
+        // The lowercase process override covers uppercase login keys too.
+        assert!(!cfg.env.contains_key(&OsString::from("HTTPS_PROXY")));
         assert_eq!(
             cfg.env.get(&OsString::from("NO_PROXY")),
             Some(&Some(OsString::from("localhost,.corp")))

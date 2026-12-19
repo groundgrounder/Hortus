@@ -67,6 +67,7 @@ pub fn linux_prefs_path_with_core(core: &WorkspaceCore) -> Option<PathBuf> {
 pub fn parse_show_format_toolbar_toml(raw: &str) -> Result<bool, String> {
     let mut in_root = true;
     let mut found: Option<bool> = None;
+    let mut keys = std::collections::HashSet::new();
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = strip_unquoted_comment(line).trim();
         if trimmed.is_empty() {
@@ -95,6 +96,15 @@ pub fn parse_show_format_toolbar_toml(raw: &str) -> Result<bool, String> {
         let val = val.trim();
         if key.is_empty() || val.is_empty() {
             return Err(format!("empty key or value at line {}", idx + 1));
+        }
+        if in_root {
+            let normalized = unquote_toml_string(key).unwrap_or(key);
+            if !keys.insert(normalized) {
+                return Err(format!("duplicate key at line {}", idx + 1));
+            }
+            if normalized.starts_with(AGENT_PREFIX) {
+                parse_agent_controls(val)?;
+            }
         }
         if in_root
             && (key == SHOW_FORMAT_TOOLBAR_KEY
@@ -187,13 +197,96 @@ fn format_linux_prefs_with_show_format_toolbar(existing: Option<&str>, show: boo
     content
 }
 
+const AGENT_PREFIX: &str = "agent_controls_";
+static PREFS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct AgentChoices {
+    pub model: Option<String>,
+    pub thought: Option<String>,
+}
+
+fn controls_key(id: &str) -> String {
+    // 配置档 ID 可含点、空格或引号，编码为单个 TOML 裸键。
+    let mut key = AGENT_PREFIX.to_owned();
+    for byte in id.bytes() {
+        use std::fmt::Write;
+        write!(&mut key, "{byte:02x}").unwrap();
+    }
+    key
+}
+
+fn parse_agent_controls(value: &str) -> Result<AgentChoices, String> {
+    let [model, thought]: [String; 2] = serde_json::from_str(value).map_err(|e| e.to_string())?;
+    Ok(AgentChoices {
+        model: (!model.is_empty()).then_some(model),
+        thought: (!thought.is_empty()).then_some(thought),
+    })
+}
+
+fn read_valid_prefs(path: &Path) -> Result<String, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err.to_string()),
+    };
+    parse_show_format_toolbar_toml(&raw)?;
+    Ok(raw)
+}
+
+fn agent_assignment(raw: &str, id: &str) -> Option<(usize, AgentChoices)> {
+    let key = controls_key(id);
+    raw.lines()
+        .map(strip_unquoted_comment)
+        .take_while(|l| !l.trim_start().starts_with('['))
+        .enumerate()
+        .find_map(|(idx, l)| {
+            let (k, val) = l.split_once('=')?;
+            if unquote_toml_string(k.trim()).unwrap_or(k.trim()) != key {
+                return None;
+            }
+            Some((idx, parse_agent_controls(val.trim()).ok()?))
+        })
+}
+
+pub fn load_agent_choices(path: &Path, id: &str) -> AgentChoices {
+    read_valid_prefs(path)
+        .ok()
+        .and_then(|raw| agent_assignment(&raw, id))
+        .map(|(_, choices)| choices)
+        .unwrap_or_default()
+}
+
+pub fn save_agent_choices(path: &Path, id: &str, choices: &AgentChoices) -> Result<(), String> {
+    let _guard = PREFS_WRITE.lock().unwrap();
+    let raw = read_valid_prefs(path)?;
+    let values = serde_json::to_string(&[
+        choices.model.as_deref().unwrap_or_default(),
+        choices.thought.as_deref().unwrap_or_default(),
+    ])
+    .map_err(|e| e.to_string())?;
+    let line = format!("{} = {values}", controls_key(id));
+    let mut lines = raw.lines().collect::<Vec<_>>();
+    if let Some((idx, _)) = agent_assignment(&raw, id) {
+        lines[idx] = &line;
+    } else {
+        lines.insert(0, &line);
+    }
+    atomic_write_prefs(path, &(lines.join("\n") + "\n"))
+}
+
 pub fn save_show_format_toolbar_to(path: &Path, show: bool) -> Result<(), String> {
+    let _guard = PREFS_WRITE.lock().unwrap();
+    let raw = read_valid_prefs(path)?;
+    let content = format_linux_prefs_with_show_format_toolbar(Some(&raw), show);
+    atomic_write_prefs(path, &content)
+}
+
+fn atomic_write_prefs(path: &Path, content: &str) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("invalid prefs path: {}", path.display()))?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let existing = std::fs::read_to_string(path).ok();
-    let content = format_linux_prefs_with_show_format_toolbar(existing.as_deref(), show);
     let seq = TEMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(
         ".{LINUX_PREFS_FILE}.tmp.{}.{}",
