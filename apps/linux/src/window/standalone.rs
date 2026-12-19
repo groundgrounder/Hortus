@@ -31,8 +31,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const STANDALONE_DEFAULT_WIDTH: i32 = 920;
 pub const STANDALONE_DEFAULT_HEIGHT: i32 = 760;
 
-const SUPPORTED_FILE_SUFFIXES: [&str; 10] = [
-    "md", "markdown", "mmd", "txt", "yaml", "yml", "toml", "json", "csv", "tsv",
+pub(crate) const SUPPORTED_FILE_SUFFIXES: [&str; 13] = [
+    "md", "markdown", "mkd", "mdown", "mkdn", "mmd", "txt", "yaml", "yml", "toml", "json", "csv",
+    "tsv",
 ];
 
 const STANDALONE_DISABLED_ACTIONS: [&str; 25] = [
@@ -747,7 +748,7 @@ impl WindowInner {
         closed
     }
 
-    /// 「打开文件…」菜单入口：支持 10 种扩展名过滤，选定文件后走统一路由器。
+    /// 「打开文件…」菜单入口：支持 13 种扩展名过滤，选定文件后走统一路由器。
     pub fn prompt_open_file(self: &Rc<Self>) {
         let filter = gtk4::FileFilter::new();
         filter.set_name(Some(tr(Key::SupportedFilesFilter)));

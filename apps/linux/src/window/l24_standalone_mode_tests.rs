@@ -14,8 +14,8 @@ use crate::window::HortusWindow;
 use crate::window::audit_l17b_lifecycle_tests::{pump_ms, pump_until};
 use crate::window::open_router::{RouteOutcome, route_open_targets};
 use crate::window::standalone::{
-    STANDALONE_DEFAULT_HEIGHT, STANDALONE_DEFAULT_WIDTH, format_friendly_parent_dir,
-    live_standalone_watch_threads,
+    STANDALONE_DEFAULT_HEIGHT, STANDALONE_DEFAULT_WIDTH, SUPPORTED_FILE_SUFFIXES,
+    format_friendly_parent_dir, live_standalone_watch_threads,
 };
 use gtk4::gio;
 use gtk4::prelude::*;
@@ -152,6 +152,185 @@ fn make_test_services(tmp: &tempfile::TempDir) -> Arc<AppServices> {
     )
     .unwrap();
     AppServices::init_for_test(core)
+}
+
+#[test]
+fn core03_01_standalone_markdown_aliases_open_edit_and_save() {
+    let name = "core03_01_standalone_markdown_aliases_open_edit_and_save";
+    run_on_gtk_test_thread(name, move || {
+        let log_guard = GtkLogGuard::install();
+        run_isolated_app("org.hortus.test.Core03Standalone", |app| {
+            let tmp = tempfile::tempdir().unwrap();
+            let services = make_test_services(&tmp);
+            assert_eq!(SUPPORTED_FILE_SUFFIXES.len(), 13);
+            for suffix in ["md", "markdown", "mkd", "mdown", "mkdn"] {
+                assert!(
+                    SUPPORTED_FILE_SUFFIXES.contains(&suffix),
+                    "missing suffix {suffix}"
+                );
+            }
+            let docs = tmp.path().join("docs");
+            std::fs::create_dir_all(&docs).unwrap();
+            let files = [
+                ("legacy.mkd", "# Legacy\n\nBody.\n"),
+                ("UPPER.MKD", "# Upper\n\nBody.\n"),
+                ("outline.mdown", "# Outline\n\nBody.\n"),
+                ("field.mkdn", "# Field\n\nBody.\n"),
+            ]
+            .into_iter()
+            .map(|(file_name, text)| {
+                let path = docs.join(file_name);
+                std::fs::write(&path, text).unwrap();
+                (file_name, path)
+            })
+            .collect::<Vec<_>>();
+
+            // 前两个走位置参数，后两个走 --open file:// URI。
+            let options = CliOptions::parse([
+                "hortus-gtk",
+                "--",
+                files[0].1.to_str().unwrap(),
+                files[1].1.to_str().unwrap(),
+            ])
+            .unwrap();
+            let first = route_open_targets(
+                app,
+                &options.open_targets,
+                Some(Arc::clone(&services)),
+                &options,
+            );
+            assert!(first.errors.is_empty(), "{:?}", first.errors);
+            assert_eq!(first.opened_windows.len(), 2);
+
+            let uri_mdown = gio::File::for_path(&files[2].1).uri();
+            let uri_mkdn = gio::File::for_path(&files[3].1).uri();
+            let options = CliOptions::parse([
+                "hortus-gtk",
+                "--open",
+                uri_mdown.as_str(),
+                "--open",
+                uri_mkdn.as_str(),
+            ])
+            .unwrap();
+            let second = route_open_targets(
+                app,
+                &options.open_targets,
+                Some(Arc::clone(&services)),
+                &options,
+            );
+            assert!(second.errors.is_empty(), "{:?}", second.errors);
+            assert_eq!(second.opened_windows.len(), 2);
+
+            let windows = first
+                .opened_windows
+                .into_iter()
+                .chain(second.opened_windows)
+                .collect::<Vec<_>>();
+            for (index, win) in windows.into_iter().enumerate() {
+                let (file_name, path) = &files[index];
+                assert!(win.inner.is_standalone());
+                let key = wait_standalone_loaded(&win);
+                assert_eq!(win.inner.window_title.title().as_str(), *file_name);
+                with_tab(&win, &key, |tab| {
+                    assert!(
+                        tab.editing
+                            && tab.file_kind == FileKind::Markdown
+                            && tab.live_preview.is_enabled(),
+                        "{file_name}"
+                    );
+                });
+                let marker = format!("\nSaved alias {file_name}.\n");
+                append_text_in_tab(&win, &key, &marker);
+                pump_ms(60);
+                let weak = win.downgrade();
+                let gtk_win = win.inner.window.clone();
+                drop(win);
+                activate_win_action(&gtk_win, "close-tab");
+                drop(gtk_win);
+                assert!(pump_until(4000, || weak.strong_count() == 0));
+                assert!(
+                    std::fs::read_to_string(path).unwrap().contains(&marker),
+                    "{file_name} edit not saved"
+                );
+            }
+            assert_eq!(live_standalone_watch_threads(), 0);
+        });
+        log_guard.assert_zero_warnings(name);
+    });
+}
+
+#[test]
+fn core03_02_folder_routes_markdown_aliases_to_tree_and_tabs() {
+    let name = "core03_02_folder_routes_markdown_aliases_to_tree_and_tabs";
+    run_on_gtk_test_thread(name, move || {
+        let log_guard = GtkLogGuard::install();
+        run_isolated_app("org.hortus.test.Core03Folder", |app| {
+            let tmp = tempfile::tempdir().unwrap();
+            let services = make_test_services(&tmp);
+            let vault = tmp.path().join("vault");
+            std::fs::create_dir_all(vault.join("notes")).unwrap();
+            let aliases = [
+                ("notes/legacy.mkd", "# Legacy\n\nBody.\n"),
+                ("notes/outline.mdown", "# Outline\n\nBody.\n"),
+                ("notes/field.mkdn", "# Field\n\nBody.\n"),
+                ("notes/UPPER.MKDN", "# Upper\n\nBody.\n"),
+            ];
+            for (rel, text) in aliases {
+                std::fs::write(vault.join(rel), text).unwrap();
+            }
+            let folder_win = HortusWindow::new_with_services(
+                app,
+                CliOptions {
+                    vault: Some(vault.clone()),
+                    ..Default::default()
+                },
+                Some(Arc::clone(&services)),
+            );
+            folder_win.present();
+            assert!(pump_until(5000, || {
+                folder_win.inner.state.borrow().scan_complete
+            }));
+            let tree_paths = folder_win.inner.vault_tree.test_entry_paths();
+            for (rel, _) in aliases {
+                assert!(
+                    tree_paths.iter().any(|path| path == rel),
+                    "missing {rel} in file tree"
+                );
+            }
+            let report = route_targets(
+                app,
+                &services,
+                &[
+                    vault.join("notes/legacy.mkd"),
+                    vault.join("notes/UPPER.MKDN"),
+                ],
+            );
+            assert!(report.opened_windows.is_empty());
+            assert!(matches!(
+                report.outcomes.as_slice(),
+                [
+                    RouteOutcome::RoutedToFolder(_),
+                    RouteOutcome::RoutedToFolder(_)
+                ]
+            ));
+            assert!(pump_until(4000, || {
+                let state = folder_win.inner.state.borrow();
+                ["notes/legacy.mkd", "notes/UPPER.MKDN"].iter().all(|rel| {
+                    state
+                        .tabs
+                        .get(*rel)
+                        .is_some_and(|tab| tab.source_loaded && tab.reading_loaded)
+                })
+            }));
+            assert_eq!(
+                folder_win.inner.active_tab_path().as_deref(),
+                Some("notes/UPPER.MKDN")
+            );
+            close_and_assert_zero_leak(folder_win);
+            assert_eq!(live_standalone_watch_threads(), 0);
+        });
+        log_guard.assert_zero_warnings(name);
+    });
 }
 
 #[test]
