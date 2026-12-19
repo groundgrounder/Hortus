@@ -89,6 +89,9 @@ final class SettingsModel {
     @ObservationIgnored private var preservedLegacyProfiles: [StructuredAgentProfileInfo] = []
     @ObservationIgnored private var legacyAgentCommand: String?
     @ObservationIgnored private var legacyAgentArgs: [String] = []
+    @ObservationIgnored private var loadedHadProtocolProfiles = false
+    /// 保留未通过解析的各配置档环境变量草稿，防止切换/新增/保存时静默丢弃用户输入。
+    @ObservationIgnored private var rawEnvDraftByProfile: [String: (env: String, unset: String)] = [:]
 
     init(application: ApplicationWorkspace) {
         self.application = application
@@ -231,6 +234,27 @@ final class SettingsModel {
         if case let .success(parsedUnset) = AgentProtocolBridge.parseEnvUnset(agentEnvUnsetText) {
             agentProfiles[index].envUnset = parsedUnset
         }
+        if envValidationErrorMessage(envText: agentEnvText, unsetText: agentEnvUnsetText) != nil {
+            rawEnvDraftByProfile[id] = (env: agentEnvText, unset: agentEnvUnsetText)
+        } else {
+            rawEnvDraftByProfile.removeValue(forKey: id)
+        }
+    }
+
+    private func envValidationErrorMessage(envText: String, unsetText: String) -> String? {
+        if case let .failure(err) = AgentProtocolBridge.parseEnvOverrides(envText) {
+            return L10n.string(
+                "Invalid environment entry on line %d. Use KEY=VALUE with a non-empty key.",
+                err.line
+            )
+        }
+        if case let .failure(err) = AgentProtocolBridge.parseEnvUnset(unsetText) {
+            return L10n.string(
+                "Invalid variable name to remove on line %d.",
+                err.line
+            )
+        }
+        return nil
     }
 
     private func loadFields(from profile: EditableAgentProfile) {
@@ -240,9 +264,15 @@ final class SettingsModel {
         agentAdapter = AgentProtocolBridge.normalizedAdapter(profile.adapter) ?? "acp"
         agentProxyMode = AgentProtocolBridge.proxyModeKey(for: profile.proxyMode)
         agentProxyURL = profile.proxyUrl ?? ""
-        agentEnvText = AgentProtocolBridge.formatEnvOverrides(profile.env)
-        agentEnvUnsetText = AgentProtocolBridge.formatEnvUnset(profile.envUnset)
-        envValidationError = nil
+        if let draft = rawEnvDraftByProfile[profile.id] {
+            agentEnvText = draft.env
+            agentEnvUnsetText = draft.unset
+            envValidationError = envValidationErrorMessage(envText: draft.env, unsetText: draft.unset)
+        } else {
+            agentEnvText = AgentProtocolBridge.formatEnvOverrides(profile.env)
+            agentEnvUnsetText = AgentProtocolBridge.formatEnvUnset(profile.envUnset)
+            envValidationError = nil
+        }
     }
 
     private func clearEditorFields() {
@@ -259,6 +289,14 @@ final class SettingsModel {
     }
 
     func selectProfile(_ id: String) {
+        if id == selectedProfileID { return }
+        if selectedProfileID != nil,
+           let err = envValidationErrorMessage(envText: agentEnvText, unsetText: agentEnvUnsetText) {
+            envValidationError = err
+            statusMessage = err
+            statusIsError = true
+            return
+        }
         syncCurrentProfileFromFields()
         guard let profile = agentProfiles.first(where: { $0.id == id }) else { return }
         selectedProfileID = id
@@ -357,13 +395,17 @@ final class SettingsModel {
     }
 
     func deleteProfile(_ id: String) {
-        syncCurrentProfileFromFields()
+        let deletingSelected = selectedProfileID == id
+        if !deletingSelected {
+            syncCurrentProfileFromFields()
+        }
+        rawEnvDraftByProfile.removeValue(forKey: id)
         let removedIndex = agentProfiles.firstIndex { $0.id == id }
         agentProfiles.removeAll { $0.id == id }
         if agentDefaultProfile == id {
             agentDefaultProfile = agentProfiles.first?.id
         }
-        if selectedProfileID == id {
+        if deletingSelected {
             if !agentProfiles.isEmpty {
                 let nextIndex = min(removedIndex ?? 0, agentProfiles.count - 1)
                 let next = agentProfiles[nextIndex]
@@ -494,6 +536,8 @@ final class SettingsModel {
         }
         agentProfiles = protocolProfiles
         preservedLegacyProfiles = legacyProfiles
+        loadedHadProtocolProfiles = !protocolProfiles.isEmpty
+        rawEnvDraftByProfile.removeAll()
 
         if let preferredDefault = info.agentDefaultProfile,
            protocolProfiles.contains(where: { $0.id == preferredDefault }) {
@@ -566,6 +610,11 @@ final class SettingsModel {
         var output: [StructuredAgentProfileInfo] = preservedLegacyProfiles
         output.reserveCapacity(preservedLegacyProfiles.count + working.count)
         for profile in working {
+            if profile.id != selectedProfileID,
+               let draft = rawEnvDraftByProfile[profile.id],
+               let err = envValidationErrorMessage(envText: draft.env, unsetText: draft.unset) {
+                return .failure(ValidationError(message: err))
+            }
             let normalizedAdapter = AgentProtocolBridge.normalizedAdapter(profile.adapter) ?? "acp"
             let modeKey = AgentProtocolBridge.proxyModeKey(for: profile.proxyMode)
             let finalProxyMode: String?
@@ -628,14 +677,16 @@ final class SettingsModel {
             statusIsError = true
             return false
         }
+        // 当原配置含有协议配置档且全部协议配置档与旧配置档均已清空时，不再把 `[agent]` 兼容镜像当作旧单命令写回。
+        let clearLegacyMirror = profilesToSave.isEmpty && loadedHadProtocolProfiles
         let input = EditableConfigInputInfo(
             fontSize: fontSize,
             defaultView: defaultView == "editing" ? "editing" : "reading",
             bodyFont: Self.normalizedFontInput(bodyFont),
             codeFont: Self.normalizedFontInput(codeFont),
             terminalFont: Self.normalizedFontInput(terminalFont),
-            agentCommand: legacyAgentCommand,
-            agentArgs: legacyAgentArgs
+            agentCommand: clearLegacyMirror ? nil : legacyAgentCommand,
+            agentArgs: clearLegacyMirror ? [] : legacyAgentArgs
         )
         let defaultProfileToSave = effectiveDefaultProfileID
         do {

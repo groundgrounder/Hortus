@@ -430,6 +430,11 @@ private struct AgentSettingsView: View {
         .onChange(of: model.agentEnvUnsetText) {
             model.syncCurrentProfileFromFields()
         }
+        .onChange(of: model.envValidationError) { _, newValue in
+            if newValue != nil {
+                envExpanded = true
+            }
+        }
     }
 
     // MARK: - Left Inset Master Card (204 pt, Plan A)
