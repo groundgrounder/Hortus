@@ -8,7 +8,7 @@
 use crate::agent::diff_view::render_entry_detail;
 use crate::core::is_note_file_name;
 use crate::files::operations::save_temp_for;
-use crate::i18n::{Key, fmt1, fmt2, fmt3, fmt5, tr};
+use crate::i18n::{Key, fmt1, fmt2, fmt3, fmt5, localize_core_error, tr};
 use crate::knowledge::widgets::{clear_box, dim_label, panel_scroll};
 use gtk4::gio;
 use gtk4::glib;
@@ -26,10 +26,27 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct ChangesCallbacks {
+    pub is_dirty: Rc<dyn Fn(&str) -> bool>,
     pub on_open_note: Rc<dyn Fn(String)>,
     pub on_rolled_back: Rc<dyn Fn(Vec<String>)>,
     pub on_toast: Rc<dyn Fn(String)>,
     pub parent_window: Rc<dyn Fn() -> Option<adw::ApplicationWindow>>,
+}
+
+#[derive(Clone)]
+struct PendingRollback {
+    vault: String,
+    session_id: String,
+    expectations: Vec<RollbackExpectationInfo>,
+    paths: Vec<String>,
+}
+
+fn affected_paths(entry: &ReviewEntryInfo) -> Vec<String> {
+    std::iter::once(&entry.id)
+        .chain(entry.old_path.iter())
+        .chain(entry.new_path.iter())
+        .cloned()
+        .collect()
 }
 
 #[derive(Default)]
@@ -42,6 +59,8 @@ struct ChangesState {
     reviewed_session_id: Option<String>,
     selected_entry_id: Option<String>,
     summary: Option<Arc<SessionReviewSummary>>,
+    restore_buttons: std::collections::HashMap<String, glib::WeakRef<gtk4::Button>>,
+    watched_edits: std::collections::HashSet<String>,
     detail: Option<Arc<ReviewEntryDetail>>,
     review_gen: u64,
     detail_gen: u64,
@@ -255,10 +274,13 @@ impl ChangesPanel {
             if let Some(old) = st.active_cancel.take() {
                 old.cancel();
             }
+            st.sessions.clear();
             st.core = Some(core);
             st.vault_root = vault_root;
             st.temp_dir = temp_dir;
             st.review_gen = st.review_gen.wrapping_add(1);
+            st.restore_buttons.clear();
+            st.watched_edits.clear();
             st.detail_gen = st.detail_gen.wrapping_add(1);
             st.selected_session_id = None;
             st.reviewed_session_id = None;
@@ -271,6 +293,78 @@ impl ChangesPanel {
             .detail_title
             .set_text(tr(Key::ChangesDetailTitle));
         Self::refresh_impl(&self.inner);
+    }
+
+    pub fn teardown(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        if let Some(cancel) = st.active_cancel.take() {
+            cancel.cancel();
+        }
+        *st = ChangesState {
+            review_gen: st.review_gen.wrapping_add(1),
+            detail_gen: st.detail_gen.wrapping_add(1),
+            ..Default::default()
+        };
+        drop(st);
+        Self::render_no_sessions(&self.inner, tr(Key::ChangesNoFolder));
+    }
+
+    // 输入时只更新受影响的按钮，不触发仓库扫描。保存或放弃后再刷新一次。
+    pub fn note_edited(&self, path: &str) {
+        let mut st = self.inner.state.borrow_mut();
+        if st.summary.is_none() || st.watched_edits.contains(path) {
+            return;
+        }
+        let Some(button) = st
+            .restore_buttons
+            .get(path)
+            .and_then(glib::WeakRef::upgrade)
+        else {
+            return;
+        };
+        let Some(cb) = &st.callbacks else { return };
+        if !(cb.is_dirty)(path) {
+            return;
+        }
+        let generation = st.review_gen;
+        let selected = st
+            .detail
+            .as_ref()
+            .is_some_and(|d| affected_paths(&d.entry).iter().any(|p| p == path));
+        st.watched_edits.insert(path.to_string());
+        drop(st);
+        for target in [&button, &self.inner.rollback_all_btn] {
+            target.set_sensitive(false);
+            target.set_tooltip_text(Some(tr(Key::ChangesDirtyEditor)));
+        }
+        if selected {
+            Self::set_detail_buttons(
+                self.inner.detail_box.upcast_ref(),
+                Some(Key::ChangesDirtyEditor),
+            );
+        }
+        let weak = Rc::downgrade(&self.inner);
+        let path = path.to_string();
+        glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
+            let Some(inner) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let mut st = inner.state.borrow_mut();
+            if st.review_gen != generation || st.callbacks.is_none() {
+                return glib::ControlFlow::Break;
+            }
+            if inner.root.is_mapped()
+                && st.callbacks.as_ref().is_some_and(|cb| (cb.is_dirty)(&path))
+            {
+                return glib::ControlFlow::Continue;
+            }
+            st.watched_edits.remove(&path);
+            drop(st);
+            if inner.root.is_mapped() {
+                Self::refresh_impl(&inner);
+            }
+            glib::ControlFlow::Break
+        });
     }
 
     pub fn refresh(&self) {
@@ -376,6 +470,8 @@ impl ChangesPanel {
             let cancel = ReviewCancellation::new();
             st.active_cancel = Some(Arc::clone(&cancel));
             st.review_gen = st.review_gen.wrapping_add(1);
+            st.restore_buttons.clear();
+            st.watched_edits.clear();
             let session_changed = st.reviewed_session_id.as_deref() != Some(session_id);
             st.reviewed_session_id = Some(session_id.to_string());
             if session_changed {
@@ -445,11 +541,24 @@ impl ChangesPanel {
                 Err(err) => {
                     this.state.borrow_mut().last_error = Some(err.to_string());
                     clear_box(&this.entries_box);
-                    this.entries_box
-                        .append(&dim_label(&fmt1(Key::ChangesReviewFailed, err)));
+                    this.entries_box.append(&dim_label(&fmt1(
+                        Key::ChangesReviewFailed,
+                        localize_core_error(&err.to_string()),
+                    )));
                 }
             }
         });
+    }
+
+    #[cfg(all(test, feature = "automation"))]
+    pub fn test_rollback_all(&self) -> &gtk4::Button {
+        &self.inner.rollback_all_btn
+    }
+
+    #[cfg(all(test, feature = "automation"))]
+    pub fn test_scan_state(&self) -> (Option<Arc<ReviewCancellation>>, bool) {
+        let st = self.inner.state.borrow();
+        (st.active_cancel.clone(), st.callbacks.is_some())
     }
 
     #[cfg(test)]
@@ -477,9 +586,17 @@ impl ChangesPanel {
             c.renamed,
         ));
         inner.session_meta.set_visible(true);
+        let paths = summary
+            .entries
+            .iter()
+            .flat_map(affected_paths)
+            .collect::<Vec<_>>();
+        let reason = Self::block_reason(inner, &summary.session_id, &paths);
+        let active = matches!(summary.state.as_str(), "preparing" | "running");
         inner
             .rollback_all_btn
-            .set_sensitive(!summary.entries.is_empty());
+            .set_sensitive(!paths.is_empty() && !active && reason.is_none());
+        inner.rollback_all_btn.set_tooltip_text(reason.map(tr));
 
         let prev_entry = inner.state.borrow().selected_entry_id.clone();
         if summary.entries.is_empty() {
@@ -549,6 +666,19 @@ impl ChangesPanel {
                 .tooltip_text(tr(Key::ChangesRestoreFileTooltip))
                 .build();
             rb_btn.add_css_class("flat");
+            let paths = affected_paths(entry);
+            let reason = Self::block_reason(inner, &sid, &paths);
+            for path in paths {
+                inner
+                    .state
+                    .borrow_mut()
+                    .restore_buttons
+                    .insert(path, rb_btn.downgrade());
+            }
+            rb_btn.set_sensitive(reason.is_none());
+            if let Some(key) = reason {
+                rb_btn.set_tooltip_text(Some(tr(key)));
+            }
             let weak = Rc::downgrade(inner);
             let sid_r = sid.clone();
             let entry_r = entry.clone();
@@ -560,6 +690,15 @@ impl ChangesPanel {
             row.append(&rb_btn);
 
             inner.entries_box.append(&row);
+        }
+
+        if reason == Some(Key::ChangesDirtyEditor) && inner.root.is_mapped() {
+            let panel = Self {
+                inner: Rc::clone(inner),
+            };
+            for path in paths {
+                panel.note_edited(&path);
+            }
         }
 
         let target_entry = prev_entry
@@ -615,8 +754,10 @@ impl ChangesPanel {
                 Ok(detail) => Self::render_detail(&this, &sid_for_render, detail),
                 Err(err) => {
                     clear_box(&this.detail_box);
-                    this.detail_box
-                        .append(&dim_label(&fmt1(Key::ChangesDetailFailed, err)));
+                    this.detail_box.append(&dim_label(&fmt1(
+                        Key::ChangesDetailFailed,
+                        localize_core_error(&err.to_string()),
+                    )));
                 }
             }
         });
@@ -624,6 +765,7 @@ impl ChangesPanel {
 
     fn render_detail(inner: &Rc<ChangesPanelInner>, session_id: &str, detail: ReviewEntryDetail) {
         let entry = detail.entry.clone();
+        let reason = Self::block_reason(inner, session_id, &affected_paths(&entry));
         let session_id = session_id.to_string();
         let detail_arc = Arc::new(detail);
         inner.state.borrow_mut().detail = Some(Arc::clone(&detail_arc));
@@ -643,6 +785,54 @@ impl ChangesPanel {
                 }
             }),
         );
+        Self::set_detail_buttons(inner.detail_box.upcast_ref(), reason);
+    }
+
+    fn set_detail_buttons(widget: &gtk4::Widget, reason: Option<Key>) {
+        if let Some(button) = widget.downcast_ref::<gtk4::Button>() {
+            button.set_sensitive(reason.is_none());
+            button.set_tooltip_text(reason.map(tr));
+            return;
+        }
+        let mut child = widget.first_child();
+        while let Some(w) = child {
+            child = w.next_sibling();
+            Self::set_detail_buttons(&w, reason);
+        }
+    }
+
+    fn block_reason(inner: &Rc<ChangesPanelInner>, sid: &str, paths: &[String]) -> Option<Key> {
+        let st = inner.state.borrow();
+        let active = |s: &str| matches!(s, "preparing" | "running");
+        if st.sessions.iter().any(|s| s.id == sid && active(&s.state))
+            || st
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.session_id == sid && active(&s.state))
+        {
+            return Some(Key::AgentHistoryActive);
+        }
+        let callbacks = st.callbacks.clone();
+        drop(st);
+        callbacks
+            .filter(|cb| paths.iter().any(|path| (cb.is_dirty)(path)))
+            .map(|_| Key::ChangesDirtyEditor)
+    }
+
+    fn allow_rollback(inner: &Rc<ChangesPanelInner>, sid: &str, paths: &[String]) -> bool {
+        if let Some(reason) = Self::block_reason(inner, sid, paths) {
+            let message = tr(reason).to_string();
+            let callbacks = {
+                let mut st = inner.state.borrow_mut();
+                st.last_error = Some(message.clone());
+                st.callbacks.clone()
+            };
+            if let Some(cb) = callbacks {
+                (cb.on_toast)(message);
+            }
+            return false;
+        }
+        true
     }
 
     fn rollback_temp_dir(inner: &Rc<ChangesPanelInner>) -> Option<String> {
@@ -673,11 +863,15 @@ impl ChangesPanel {
         let Some(core) = inner.state.borrow().core.clone() else {
             return;
         };
+        let affected = affected_paths(&entry);
+        if !Self::allow_rollback(inner, &session_id, &affected) {
+            return;
+        }
         let temp = Self::rollback_temp_dir(inner);
         let expectation = Self::expectation_for(&entry);
         let cancel = ReviewCancellation::new();
         let weak = Rc::downgrade(inner);
-        let path_for_cb = entry.id.clone();
+
         glib::MainContext::default().spawn_local(async move {
             let res = gio::spawn_blocking(move || {
                 core.rollback_agent_session_hunk(
@@ -698,7 +892,7 @@ impl ChangesPanel {
                 })
             });
             let Some(this) = weak.upgrade() else { return };
-            Self::handle_single_rollback_result(&this, res, vec![path_for_cb]);
+            Self::handle_single_rollback_result(&this, res, affected);
         });
     }
 
@@ -710,13 +904,14 @@ impl ChangesPanel {
         let Some(core) = inner.state.borrow().core.clone() else {
             return;
         };
+        let affected = affected_paths(&entry);
+        if !Self::allow_rollback(inner, &session_id, &affected) {
+            return;
+        }
         let temp = Self::rollback_temp_dir(inner);
         let expectation = Self::expectation_for(&entry);
         let cancel = ReviewCancellation::new();
-        let mut affected = vec![entry.id.clone()];
-        if let Some(ref old) = entry.old_path {
-            affected.push(old.clone());
-        }
+
         let weak = Rc::downgrade(inner);
         glib::MainContext::default().spawn_local(async move {
             let res = gio::spawn_blocking(move || {
@@ -762,7 +957,7 @@ impl ChangesPanel {
                 let msg = if code == "history.review_stale" {
                     tr(Key::ChangesStaleToast).into()
                 } else {
-                    fmt1(Key::ChangesRestoreFailed, &code)
+                    fmt1(Key::ChangesRestoreFailed, localize_core_error(&code))
                 };
                 if let Some(ref cbs) = cbs {
                     (cbs.on_toast)(msg);
@@ -771,20 +966,34 @@ impl ChangesPanel {
         }
     }
 
+    fn freeze(inner: &Rc<ChangesPanelInner>) -> Option<PendingRollback> {
+        let st = inner.state.borrow();
+        let summary = st.summary.as_ref()?;
+        if summary.entries.is_empty()
+            || st.selected_session_id.as_ref() != Some(&summary.session_id)
+        {
+            return None;
+        }
+        Some(PendingRollback {
+            vault: st.vault_root.clone()?,
+            session_id: summary.session_id.clone(),
+            paths: summary.entries.iter().flat_map(affected_paths).collect(),
+            expectations: summary.entries.iter().map(Self::expectation_for).collect(),
+        })
+    }
+
     fn prompt_rollback_session(inner: &Rc<ChangesPanelInner>) {
-        let (sid, count, cbs) = {
-            let st = inner.state.borrow();
-            let sid = st.selected_session_id.clone();
-            let count = st.summary.as_ref().map(|s| s.entries.len()).unwrap_or(0);
-            (sid, count, st.callbacks.clone())
-        };
-        let parent = cbs.as_ref().and_then(|c| (c.parent_window)());
-        let (Some(sid), Some(win)) = (sid, parent) else {
+        let Some(pending) = Self::freeze(inner) else {
             return;
         };
-        if count == 0 {
+        if !Self::allow_rollback(inner, &pending.session_id, &pending.paths) {
             return;
         }
+        let count = pending.expectations.len();
+        let cbs = inner.state.borrow().callbacks.clone();
+        let Some(win) = cbs.and_then(|cb| (cb.parent_window)()) else {
+            return;
+        };
         let dialog = adw::AlertDialog::builder()
             .heading(tr(Key::ChangesRestoreAllHeading))
             .body(fmt1(Key::ChangesRestoreAllBody, count))
@@ -799,23 +1008,27 @@ impl ChangesPanel {
             if resp == "rollback"
                 && let Some(this) = weak.upgrade()
             {
-                Self::rollback_session_impl(&this, sid.clone());
+                Self::rollback_session_impl(&this, pending.clone());
             }
         });
         dialog.present(Some(&win));
     }
 
-    fn rollback_session_impl(inner: &Rc<ChangesPanelInner>, session_id: String) {
-        let (core, expectations) = {
-            let st = inner.state.borrow();
-            let Some(ref summary) = st.summary else {
-                return;
-            };
-            let list: Vec<RollbackExpectationInfo> =
-                summary.entries.iter().map(Self::expectation_for).collect();
-            (st.core.clone(), list)
+    fn rollback_session_impl(inner: &Rc<ChangesPanelInner>, pending: PendingRollback) {
+        let PendingRollback {
+            vault,
+            session_id,
+            expectations,
+            paths,
+        } = pending;
+        if inner.state.borrow().vault_root.as_ref() != Some(&vault)
+            || !Self::allow_rollback(inner, &session_id, &paths)
+        {
+            return;
+        }
+        let Some(core) = inner.state.borrow().core.clone() else {
+            return;
         };
-        let Some(core) = core else { return };
         let temp = Self::rollback_temp_dir(inner);
         let cancel = ReviewCancellation::new();
         let weak = Rc::downgrade(inner);
@@ -839,7 +1052,10 @@ impl ChangesPanel {
                         st.callbacks.clone()
                     };
                     if let Some(ref cbs) = cbs {
-                        (cbs.on_toast)(fmt1(Key::ChangesSessionRestoreFailed, err));
+                        (cbs.on_toast)(fmt1(
+                            Key::ChangesSessionRestoreFailed,
+                            localize_core_error(&err.to_string()),
+                        ));
                     }
                 }
             }
@@ -869,13 +1085,21 @@ impl ChangesPanel {
             if !report.skipped_stale.is_empty() {
                 detail.push_str(tr(Key::ChangesReportStaleHeader));
                 for item in &report.skipped_stale {
-                    detail.push_str(&format!("· {} ({})\n", item.path, item.reason));
+                    detail.push_str(&format!(
+                        "· {} ({})\n",
+                        item.path,
+                        localize_core_error(&item.reason)
+                    ));
                 }
             }
             if !report.failed.is_empty() {
                 detail.push_str(tr(Key::ChangesReportFailedHeader));
                 for item in &report.failed {
-                    detail.push_str(&format!("· {} ({})\n", item.path, item.reason));
+                    detail.push_str(&format!(
+                        "· {} ({})\n",
+                        item.path,
+                        localize_core_error(&item.reason)
+                    ));
                 }
             }
             let alert = adw::AlertDialog::builder()
@@ -970,7 +1194,10 @@ impl ChangesPanel {
                         st.callbacks.clone()
                     };
                     if let Some(ref cbs) = cbs {
-                        (cbs.on_toast)(fmt1(Key::ChangesDeleteFailed, err));
+                        (cbs.on_toast)(fmt1(
+                            Key::ChangesDeleteFailed,
+                            localize_core_error(&err.to_string()),
+                        ));
                     }
                 }
             }
@@ -1039,10 +1266,10 @@ impl ChangesPanel {
     }
 
     pub fn rollback_session_now(&self) -> bool {
-        let Some(sid) = self.inner.state.borrow().selected_session_id.clone() else {
+        let Some(pending) = Self::freeze(&self.inner) else {
             return false;
         };
-        ChangesPanel::rollback_session_impl(&self.inner, sid);
+        ChangesPanel::rollback_session_impl(&self.inner, pending);
         true
     }
 
@@ -1121,6 +1348,7 @@ mod tests {
                 let hits1 = Rc::clone(&hits);
                 let hits2 = Rc::clone(&hits);
                 panel.set_callbacks(ChangesCallbacks {
+                    is_dirty: Rc::new(|_| false),
                     on_open_note: Rc::new(|_| {}),
                     on_rolled_back: Rc::new(move |_| {
                         hits1.set(hits1.get() + 1);

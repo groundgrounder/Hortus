@@ -710,6 +710,7 @@ impl WindowInner {
         self.focus.teardown();
         self.quick_open.close_if_open();
         self.tool_dock.teardown();
+        self.changes_panel.teardown();
         self.agent_panel.teardown();
         self.terminal_host.teardown();
         self.vault_tree.clear();

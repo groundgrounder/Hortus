@@ -94,7 +94,19 @@ impl WindowInner {
         let weak_rb = Rc::downgrade(self);
         let weak_c_toast = Rc::downgrade(self);
         let weak_win = Rc::downgrade(self);
+        let weak_dirty = Rc::downgrade(self);
         self.changes_panel.set_callbacks(ChangesCallbacks {
+            is_dirty: Rc::new(move |path| {
+                weak_dirty.upgrade().is_some_and(|win| {
+                    win.state.borrow().tabs.get(path).is_some_and(|tab| {
+                        tab.edit_state.borrow().dirty
+                            || (tab.editing && tab.live_preview_blocks.is_inline_editing())
+                            || tab.session.as_ref().is_some_and(|s| {
+                                s.persistence() != hortus_ffi::DocumentPersistence::Persisted
+                            })
+                    })
+                })
+            }),
             on_open_note: Rc::new(move |relpath| {
                 if let Some(win) = weak_open.upgrade() {
                     win.send_command(WindowCommand::OpenNote {

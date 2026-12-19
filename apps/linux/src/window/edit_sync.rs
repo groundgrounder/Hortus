@@ -297,6 +297,9 @@ impl WindowInner {
     }
 
     fn note_edited(self: &Rc<Self>, path: &str) {
+        if self.changes_panel.root().is_mapped() {
+            self.changes_panel.note_edited(path);
+        }
         self.update_tab_title(path);
         self.schedule_restyle(path);
         crate::editor::live_preview_blocks_sync::schedule_edit_blocks_refresh(self, path, 380);
