@@ -661,7 +661,7 @@ fn lr_subgraph_dag_keeps_forward_ranks_bands_and_sink_ports() {
             let target = graph_hit(result, &graph.nodes[edge.to].id).rect;
             let last = points.last().unwrap();
             let before = points[points.len() - 2];
-            let vertical_end = (last.x - before.x).abs() < 0.01;
+            let vertical_end = (last.y - before.y).abs() > (last.x - before.x).abs();
             if vertical_end {
                 down_entries += 1;
                 assert!((last.y - target.y).abs() < 0.01);
@@ -675,9 +675,7 @@ fn lr_subgraph_dag_keeps_forward_ranks_bands_and_sink_ports() {
                 assert!((points[0].x - (source.x + source.width)).abs() < 0.01);
                 assert!((last.x - target.x).abs() < 0.01);
             }
-            assert!(points.windows(2).all(|pair| {
-                (pair[0].x - pair[1].x).abs() < 0.01 || (pair[0].y - pair[1].y).abs() < 0.01
-            }));
+            assert_smooth_spline(result, edge.id, points);
             for (segment, pair) in points.windows(2).enumerate() {
                 for node in &graph.nodes {
                     if node.id == graph.nodes[edge.from].id || node.id == graph.nodes[edge.to].id {
@@ -687,27 +685,225 @@ fn lr_subgraph_dag_keeps_forward_ranks_bands_and_sink_ports() {
                         continue;
                     }
                     let rect = graph_hit(result, &node.id).rect;
-                    let intersects = if (pair[0].x - pair[1].x).abs() < 0.01 {
-                        pair[0].x > rect.x + 0.01
-                            && pair[0].x < rect.x + rect.width - 0.01
-                            && pair[0].y.min(pair[1].y) < rect.y + rect.height - 0.01
-                            && pair[0].y.max(pair[1].y) > rect.y + 0.01
-                    } else {
-                        pair[0].y > rect.y + 0.01
-                            && pair[0].y < rect.y + rect.height - 0.01
-                            && pair[0].x.min(pair[1].x) < rect.x + rect.width - 0.01
-                            && pair[0].x.max(pair[1].x) > rect.x + 0.01
-                    };
                     assert!(
-                        !intersects,
+                        !segment_crosses_rect(pair[0], pair[1], rect),
                         "edge {} segment {segment} crosses {}",
-                        edge.id, node.id
+                        edge.id,
+                        node.id
                     );
                 }
             }
         }
         assert_eq!(down_entries, expected_down_entries);
     }
+}
+
+fn assert_smooth_spline(scene: &GraphScene, edge_id: usize, points: &[Point]) {
+    let corner_radius = scene
+        .scene
+        .primitives
+        .iter()
+        .find_map(|primitive| match primitive {
+            Primitive::GraphPath {
+                edge_id: id,
+                corner_radius,
+                ..
+            } if *id == edge_id => Some(*corner_radius),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing edge path {edge_id}"));
+    assert_eq!(
+        corner_radius, 0.0,
+        "edge {edge_id} spline must have corner_radius == 0.0"
+    );
+    assert!(
+        points.len() >= 2,
+        "edge {edge_id} path must have at least 2 points"
+    );
+    let mut prev: Option<(f64, f64, f64)> = None;
+    for pair in points.windows(2) {
+        let dx = pair[1].x - pair[0].x;
+        let dy = pair[1].y - pair[0].y;
+        let len = dx.hypot(dy);
+        if len < 1e-6 {
+            continue;
+        }
+        if let Some((px, py, plen)) = prev {
+            let cos = ((px * dx + py * dy) / (plen * len)).clamp(-1.0, 1.0);
+            let turn = cos.acos().to_degrees();
+            assert!(
+                turn < 45.0,
+                "edge {edge_id} has sharp turn {turn:.1}deg (points={})",
+                points.len()
+            );
+        }
+        prev = Some((dx, dy, len));
+    }
+}
+
+fn segment_crosses_rect(a: Point, b: Point, rect: Rect) -> bool {
+    let x0 = rect.x + 0.01;
+    let x1 = rect.x + rect.width - 0.01;
+    let y0 = rect.y + 0.01;
+    let y1 = rect.y + rect.height - 0.01;
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    if dx.hypot(dy) < 1e-9 {
+        return a.x > x0 && a.x < x1 && a.y > y0 && a.y < y1;
+    }
+    let mut t_lo = 0.0_f64;
+    let mut t_hi = 1.0_f64;
+    if dx.abs() < 1e-12 {
+        if a.x <= x0 || a.x >= x1 {
+            return false;
+        }
+    } else {
+        let (tx0, tx1) = if dx > 0.0 {
+            ((x0 - a.x) / dx, (x1 - a.x) / dx)
+        } else {
+            ((x1 - a.x) / dx, (x0 - a.x) / dx)
+        };
+        t_lo = t_lo.max(tx0);
+        t_hi = t_hi.min(tx1);
+    }
+    if dy.abs() < 1e-12 {
+        if a.y <= y0 || a.y >= y1 {
+            return false;
+        }
+    } else {
+        let (ty0, ty1) = if dy > 0.0 {
+            ((y0 - a.y) / dy, (y1 - a.y) / dy)
+        } else {
+            ((y1 - a.y) / dy, (y0 - a.y) / dy)
+        };
+        t_lo = t_lo.max(ty0);
+        t_hi = t_hi.min(ty1);
+    }
+    t_lo < t_hi - 1e-9
+}
+
+fn segments_collinear_overlap(a0: Point, a1: Point, b0: Point, b1: Point) -> bool {
+    let la = (a1.x - a0.x).hypot(a1.y - a0.y);
+    let lb = (b1.x - b0.x).hypot(b1.y - b0.y);
+    if la < 1e-6 || lb < 1e-6 {
+        return false;
+    }
+    let (a0, a1, b0, b1, la, lb) = if lb > la {
+        (b0, b1, a0, a1, lb, la)
+    } else {
+        (a0, a1, b0, b1, la, lb)
+    };
+    let dax = a1.x - a0.x;
+    let day = a1.y - a0.y;
+    let dbx = b1.x - b0.x;
+    let dby = b1.y - b0.y;
+    if (dax * dby - day * dbx).abs() > 1e-3 * la * lb {
+        return false;
+    }
+    let dist_to_line = |p: Point| ((p.x - a0.x) * day - (p.y - a0.y) * dax).abs() / la;
+    if dist_to_line(b0) > 0.01 || dist_to_line(b1) > 0.01 {
+        return false;
+    }
+    let ux = dax / la;
+    let uy = day / la;
+    let p0 = (b0.x - a0.x) * ux + (b0.y - a0.y) * uy;
+    let p1 = (b1.x - a0.x) * ux + (b1.y - a0.y) * uy;
+    la.min(p0.max(p1)) - 0.0_f64.max(p0.min(p1)) > 0.001
+}
+
+fn orient(a: Point, b: Point, c: Point) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn shared_vertex_crosses(
+    vertex: Point,
+    prev_a: Point,
+    next_a: Point,
+    prev_b: Point,
+    next_b: Point,
+) -> bool {
+    let base = (prev_a.y - vertex.y).atan2(prev_a.x - vertex.x);
+    let rel = |p: Point| {
+        let angle = (p.y - vertex.y).atan2(p.x - vertex.x) - base;
+        angle.rem_euclid(std::f64::consts::TAU)
+    };
+    let a_end = rel(next_a);
+    let b0 = rel(prev_b);
+    let b1 = rel(next_b);
+    let eps = 1e-4;
+    if a_end <= eps || a_end >= std::f64::consts::TAU - eps {
+        return false;
+    }
+    let in_first = |angle: f64| angle > eps && angle < a_end - eps;
+    let in_second = |angle: f64| angle > a_end + eps && angle < std::f64::consts::TAU - eps;
+    (in_first(b0) && in_second(b1)) || (in_second(b0) && in_first(b1))
+}
+
+fn dedup_points(points: &[Point]) -> Vec<Point> {
+    let mut out = Vec::with_capacity(points.len());
+    for &p in points {
+        if out
+            .last()
+            .is_none_or(|prev: &Point| (p.x - prev.x).hypot(p.y - prev.y) >= 1e-9)
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn find_path_crossing(first: &[Point], second: &[Point]) -> Option<(Point, Point, Point, Point)> {
+    let first = dedup_points(first);
+    let second = dedup_points(second);
+    let eps = 1e-4;
+    for (sa_idx, a) in first.windows(2).enumerate() {
+        let (a0, a1) = (a[0], a[1]);
+        let dax = a1.x - a0.x;
+        let day = a1.y - a0.y;
+        for (sb_idx, b) in second.windows(2).enumerate() {
+            let (b0, b1) = (b[0], b[1]);
+            if a0.x.max(a1.x) < b0.x.min(b1.x) - 1e-6
+                || b0.x.max(b1.x) < a0.x.min(a1.x) - 1e-6
+                || a0.y.max(a1.y) < b0.y.min(b1.y) - 1e-6
+                || b0.y.max(b1.y) < a0.y.min(a1.y) - 1e-6
+            {
+                continue;
+            }
+            let dbx = b1.x - b0.x;
+            let dby = b1.y - b0.y;
+            let denom = dax * dby - day * dbx;
+            if denom.abs() < 1e-9 {
+                continue;
+            }
+            let rx = b0.x - a0.x;
+            let ry = b0.y - a0.y;
+            let t = (rx * dby - ry * dbx) / denom;
+            let u = (rx * day - ry * dax) / denom;
+            let strict_interior = t > eps && t < 1.0 - eps && u > eps && u < 1.0 - eps;
+            let vertex_a_cross = sa_idx > 0
+                && t.abs() <= eps
+                && u > eps
+                && u < 1.0 - eps
+                && orient(b0, b1, first[sa_idx - 1]) * orient(b0, b1, a1) < -1e-6;
+            let vertex_b_cross = sb_idx > 0
+                && u.abs() <= eps
+                && t > eps
+                && t < 1.0 - eps
+                && orient(a0, a1, second[sb_idx - 1]) * orient(a0, a1, b1) < -1e-6;
+            let shared_vertex_cross = sa_idx > 0
+                && sb_idx > 0
+                && t.abs() <= eps
+                && u.abs() <= eps
+                && shared_vertex_crosses(a0, first[sa_idx - 1], a1, second[sb_idx - 1], b1);
+            if strict_interior || vertex_a_cross || vertex_b_cross || shared_vertex_cross {
+                return Some((a0, a1, b0, b1));
+            }
+        }
+    }
+    None
 }
 
 #[test]
@@ -760,21 +956,8 @@ fn lr_subgraph_edge_cases_separate_sink_ports_and_duplicate_channels() {
     };
     let shared_segment = |a: &[Point], b: &[Point]| {
         a.windows(2).any(|first| {
-            b.windows(2).any(|second| {
-                let (a0, a1) = (first[0], first[1]);
-                let (b0, b1) = (second[0], second[1]);
-                if (a0.y - a1.y).abs() < 0.01 && (b0.y - b1.y).abs() < 0.01 {
-                    (a0.y - b0.y).abs() < 0.01
-                        && a0.x.min(a1.x) < b0.x.max(b1.x) - 0.01
-                        && b0.x.min(b1.x) < a0.x.max(a1.x) - 0.01
-                } else if (a0.x - a1.x).abs() < 0.01 && (b0.x - b1.x).abs() < 0.01 {
-                    (a0.x - b0.x).abs() < 0.01
-                        && a0.y.min(a1.y) < b0.y.max(b1.y) - 0.01
-                        && b0.y.min(b1.y) < a0.y.max(a1.y) - 0.01
-                } else {
-                    false
-                }
-            })
+            b.windows(2)
+                .any(|second| segments_collinear_overlap(first[0], first[1], second[0], second[1]))
         })
     };
     for (result, cross_band) in [(&narrow, true), (&wide, false)] {
@@ -854,9 +1037,7 @@ fn lr_subgraph_edge_cases_separate_sink_ports_and_duplicate_channels() {
         }
         for edge in &graph.edges {
             let path = graph_path(result, edge.id);
-            assert!(path.windows(2).all(|pair| {
-                (pair[0].x - pair[1].x).abs() < 0.01 || (pair[0].y - pair[1].y).abs() < 0.01
-            }));
+            assert_smooth_spline(result, edge.id, path);
             for (segment, pair) in path.windows(2).enumerate() {
                 for node in &graph.nodes {
                     if node.id == graph.nodes[edge.from].id || node.id == graph.nodes[edge.to].id {
@@ -866,21 +1047,11 @@ fn lr_subgraph_edge_cases_separate_sink_ports_and_duplicate_channels() {
                         continue;
                     }
                     let rect = graph_hit(result, &node.id).rect;
-                    let intersects = if (pair[0].x - pair[1].x).abs() < 0.01 {
-                        pair[0].x > rect.x + 0.01
-                            && pair[0].x < rect.x + rect.width - 0.01
-                            && pair[0].y.min(pair[1].y) < rect.y + rect.height - 0.01
-                            && pair[0].y.max(pair[1].y) > rect.y + 0.01
-                    } else {
-                        pair[0].y > rect.y + 0.01
-                            && pair[0].y < rect.y + rect.height - 0.01
-                            && pair[0].x.min(pair[1].x) < rect.x + rect.width - 0.01
-                            && pair[0].x.max(pair[1].x) > rect.x + 0.01
-                    };
                     assert!(
-                        !intersects,
+                        !segment_crosses_rect(pair[0], pair[1], rect),
                         "edge {} segment {segment} crosses {}",
-                        edge.id, node.id
+                        edge.id,
+                        node.id
                     );
                 }
             }
@@ -892,32 +1063,11 @@ fn lr_subgraph_edge_cases_separate_sink_ports_and_duplicate_channels() {
             .collect::<Vec<_>>();
         for (index, (first_id, first)) in paths.iter().enumerate() {
             for (second_id, second) in &paths[index + 1..] {
-                for a in first.windows(2) {
-                    for b in second.windows(2) {
-                        let horizontal =
-                            (a[0].y - a[1].y).abs() < 0.01 && (b[0].x - b[1].x).abs() < 0.01;
-                        let vertical =
-                            (a[0].x - a[1].x).abs() < 0.01 && (b[0].y - b[1].y).abs() < 0.01;
-                        let crossing = if horizontal {
-                            a[0].y > b[0].y.min(b[1].y) + 0.01
-                                && a[0].y < b[0].y.max(b[1].y) - 0.01
-                                && b[0].x > a[0].x.min(a[1].x) + 0.01
-                                && b[0].x < a[0].x.max(a[1].x) - 0.01
-                        } else if vertical {
-                            a[0].x > b[0].x.min(b[1].x) + 0.01
-                                && a[0].x < b[0].x.max(b[1].x) - 0.01
-                                && b[0].y > a[0].y.min(a[1].y) + 0.01
-                                && b[0].y < a[0].y.max(a[1].y) - 0.01
-                        } else {
-                            false
-                        };
-                        assert!(
-                            !crossing,
-                            "edge {first_id} crosses edge {second_id}: \
-                             {:?}-{:?} / {:?}-{:?}",
-                            a[0], a[1], b[0], b[1]
-                        );
-                    }
+                if let Some((a0, a1, b0, b1)) = find_path_crossing(first, second) {
+                    panic!(
+                        "edge {first_id} crosses edge {second_id}: \
+                         {a0:?}-{a1:?} / {b0:?}-{b1:?}"
+                    );
                 }
             }
         }
