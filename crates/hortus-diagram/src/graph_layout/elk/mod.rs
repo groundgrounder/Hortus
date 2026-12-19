@@ -20,6 +20,7 @@ use crate::graph::{Direction, Shape};
 use crate::{Point, Rect};
 
 pub(crate) mod coords;
+pub(crate) mod corridor;
 pub(crate) mod crossing;
 pub(crate) mod cycle;
 pub(crate) mod layer;

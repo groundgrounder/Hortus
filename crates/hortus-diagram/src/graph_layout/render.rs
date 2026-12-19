@@ -49,7 +49,8 @@ pub(super) fn assemble_scene(
                 .map(|label| fonts.measure(label.trim_end(), EDGE_LABEL_SIZE, 400).width)
         })
         .collect::<Vec<_>>();
-    let is_spline = layered_routes.is_some();
+    let is_column_tree = column_paths.is_some();
+    let is_spline = !is_column_tree;
     let routed = if let Some(routes) = layered_routes {
         routes
     } else if let Some(paths) = column_paths {
@@ -65,7 +66,7 @@ pub(super) fn assemble_scene(
             Direction::LeftToRight | Direction::RightToLeft
         )
         .then_some(groups.as_slice());
-        crate::graph_router::route(
+        let mut routes = crate::graph_router::route(
             graph,
             &boxes
                 .iter()
@@ -82,7 +83,109 @@ pub(super) fn assemble_scene(
             height,
             &label_widths,
             options.previous.as_ref().filter(|_| retained_nodes > 0),
-        )?
+        )?;
+        // 将多带折行子图与容器骨架图中的折线统一拟合为避障平滑样条（保留 2 点直连直线）。
+        let top_card_y = boxes
+            .iter()
+            .map(|node| node.rect.y)
+            .fold(f64::INFINITY, f64::min);
+        let mut smoothed = routes.paths.clone();
+        for (idx, edge) in graph.edges.iter().enumerate() {
+            if !edge.visible || smoothed[idx].len() <= 2 {
+                continue;
+            }
+            let obstacles: Vec<Rect> = boxes
+                .iter()
+                .enumerate()
+                .filter(|&(n, _)| n != edge.from && n != edge.to)
+                .map(|(_, b)| b.rect)
+                .collect();
+            let avoid_paths: Vec<Vec<Point>> = smoothed
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != idx && graph.edges[j].visible)
+                .map(|(_, p)| p.clone())
+                .collect();
+            let avoid_labels: Vec<Rect> = routes
+                .labels
+                .iter()
+                .enumerate()
+                .filter_map(|(j, rect)| (j != idx).then_some(*rect).flatten())
+                .collect();
+            let orig_min_y = smoothed[idx]
+                .iter()
+                .map(|p| p.y)
+                .fold(f64::INFINITY, f64::min);
+            let min_y = if top_card_y.is_finite() && orig_min_y >= top_card_y - 0.5 {
+                Some(top_card_y - 0.25)
+            } else {
+                None
+            };
+            smoothed[idx] = elk::corridor::smooth_corridor_spline(
+                &smoothed[idx],
+                &elk::corridor::CorridorSmoothOptions {
+                    obstacles: &obstacles,
+                    canvas: (options.width, height),
+                    min_y,
+                    avoid_paths: &avoid_paths,
+                    avoid_labels: &avoid_labels,
+                    clearance: 2.0,
+                },
+            );
+        }
+        routes.paths = smoothed;
+        if routes.labels.iter().any(Option::is_some) {
+            let cards: Vec<Rect> = boxes.iter().map(|b| b.rect).collect();
+            let label_sizes: Vec<Option<(f64, f64)>> = label_widths
+                .iter()
+                .map(|w| w.map(|width| (width, EDGE_LABEL_HEIGHT)))
+                .collect();
+            let start_markers: Vec<bool> = graph
+                .edges
+                .iter()
+                .map(|e| e.connector.start != crate::Marker::None)
+                .collect();
+            let end_markers: Vec<bool> = graph
+                .edges
+                .iter()
+                .map(|e| e.connector.end != crate::Marker::None)
+                .collect();
+            let cross = if matches!(
+                graph.direction,
+                Direction::TopToBottom | Direction::BottomToTop
+            ) {
+                Point { x: 1.0, y: 0.0 }
+            } else {
+                Point { x: 0.0, y: 1.0 }
+            };
+            let bow_hints = vec![0.0; graph.edges.len()];
+            let loop_apexes = vec![None; graph.edges.len()];
+            routes.labels = elk::corridor::verify_or_replace_spline_labels(
+                routes.labels,
+                &elk::corridor::GeneralLabelInput {
+                    paths: &routes.paths,
+                    external_paths: &[],
+                    label_sizes: &label_sizes,
+                    pads: &crate::graph_router::label::FLOWCHART_PADS,
+                    obstacles: &cards,
+                    cards: &cards,
+                    existing_labels: &[],
+                    start_markers: &start_markers,
+                    end_markers: &end_markers,
+                    symbol_clearance: 0.0,
+                    bow_hints: &bow_hints,
+                    loop_apexes: &loop_apexes,
+                    cross,
+                    bounds: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: options.width,
+                        height,
+                    },
+                },
+            );
+        }
+        routes
     };
     let edge_paths = routed.paths;
     let corner_radius = if is_spline {
