@@ -7,7 +7,7 @@ use gtk4::gdk;
 use gtk4::pango;
 use gtk4::prelude::*;
 use libadwaita as adw;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Once;
 
 pub use crate::platform::source_styles::{
@@ -1801,66 +1801,72 @@ menubutton.hortus-format-more-btn {
     margin: 4px 6px;
     background-color: alpha(currentColor, 0.10);
 }
+"#;
 
-@media (prefers-contrast: more) {
-    .hortus-header-bar button.toggle.hortus-source-mode-toggle:checked {
-        background-color: alpha(@accent_bg_color, 0.24);
-        color: @accent_color;
-        box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.65);
-    }
+/// 高对比度增量样式表。
+///
+/// 不使用 GTK 4.20 新增的 `@media (prefers-contrast: more)` 语法，以便兼容 Debian 13 等 GTK 4.18 运行时，
+/// 由 `install_css()` 通过 `adw::StyleManager::is_high_contrast()` 与 `connect_high_contrast_notify` 动态加载。
+pub(crate) const HIGH_CONTRAST_CSS: &str = r#"
+.hortus-header-bar button.toggle.hortus-source-mode-toggle:checked {
+    background-color: alpha(@accent_bg_color, 0.24);
+    color: @accent_color;
+    box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.65);
+}
 
-    .hortus-header-sep {
-        background-color: alpha(currentColor, 0.35);
-    }
+.hortus-header-sep {
+    background-color: alpha(currentColor, 0.35);
+}
 
-    .hortus-tab-bar,
-    .hortus-tool-strip {
-        border-bottom: 1px solid alpha(currentColor, 0.28);
-    }
+.hortus-tab-bar,
+.hortus-tool-strip {
+    border-bottom: 1px solid alpha(currentColor, 0.28);
+}
 
-    .hortus-format-toolbar {
-        border-top: 1px solid alpha(currentColor, 0.28);
-    }
+.hortus-format-toolbar {
+    border-top: 1px solid alpha(currentColor, 0.28);
+}
 
-    .hortus-format-btn.hortus-format-active,
-    .hortus-format-btn:checked,
-    .hortus-format-heading-btn.hortus-format-active > button {
-        box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.55);
-    }
+.hortus-format-btn.hortus-format-active,
+.hortus-format-btn:checked,
+.hortus-format-heading-btn.hortus-format-active > button {
+    box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.55);
+}
 
-    .hortus-format-sep {
-        background-color: alpha(currentColor, 0.32);
-    }
+.hortus-format-sep {
+    background-color: alpha(currentColor, 0.32);
+}
 
-    .hortus-mode-badge {
-        border: 1px solid alpha(@accent_color, 0.55);
-    }
+.hortus-mode-badge {
+    border: 1px solid alpha(@accent_color, 0.55);
+}
 
-    .hortus-focus-bar {
-        border: 1px solid alpha(currentColor, 0.36);
-    }
+.hortus-focus-bar {
+    border: 1px solid alpha(currentColor, 0.36);
+}
 
-    .hortus-focus-sep {
-        background-color: alpha(currentColor, 0.32);
-    }
+.hortus-focus-sep {
+    background-color: alpha(currentColor, 0.32);
+}
 
-    .hortus-agent-composer-card {
-        border: 1px solid alpha(currentColor, 0.16);
-    }
+.hortus-agent-composer-card {
+    border: 1px solid alpha(currentColor, 0.16);
+}
 
-    .hortus-agent-trace-body {
-        border-left: 1.5px solid alpha(currentColor, 0.34);
-    }
+.hortus-agent-trace-body {
+    border-left: 1.5px solid alpha(currentColor, 0.34);
+}
 
-    .hortus-agent-approval-card {
-        border-left: 1.5px solid alpha(@accent_color, 0.85);
-    }
+.hortus-agent-approval-card {
+    border-left: 1.5px solid alpha(@accent_color, 0.85);
 }
 "#;
 
 static CSS_INSTALL_ONCE: Once = Once::new();
 
 thread_local! {
+    static HIGH_CONTRAST_PROVIDER: RefCell<Option<gtk4::CssProvider>> = const { RefCell::new(None) };
+    static HIGH_CONTRAST_WATCH_ATTACHED: Cell<bool> = const { Cell::new(false) };
     static DYNAMIC_FONT_PROVIDER: RefCell<Option<gtk4::CssProvider>> = const { RefCell::new(None) };
     static CURRENT_BODY_FONT: RefCell<Option<String>> = const { RefCell::new(None) };
     static CURRENT_CODE_MONOSPACE: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -1948,11 +1954,35 @@ pub fn format_typography_css(
     css
 }
 
-/// 全局幂等安装基础 CSS 与可动态更新字号/正文/代码字体栈的 CSS Provider（G-08 修复）。
+fn apply_high_contrast_css(high_contrast: bool) {
+    HIGH_CONTRAST_PROVIDER.with(|slot| {
+        if let Some(provider) = slot.borrow().as_ref() {
+            provider.load_from_string(if high_contrast { HIGH_CONTRAST_CSS } else { "" });
+        }
+    });
+}
+
+fn sync_high_contrast_css() {
+    if !adw::is_initialized() {
+        return;
+    }
+    let mgr = adw::StyleManager::default();
+    apply_high_contrast_css(mgr.is_high_contrast());
+    HIGH_CONTRAST_WATCH_ATTACHED.with(|attached| {
+        if !attached.replace(true) {
+            mgr.connect_high_contrast_notify(|mgr| {
+                apply_high_contrast_css(mgr.is_high_contrast());
+            });
+        }
+    });
+}
+
+/// 全局幂等安装基础 CSS、高对比度增量 CSS 与可动态更新字号/正文/代码字体栈的 CSS Provider（G-08 修复）。
 pub fn install_css() {
     CSS_INSTALL_ONCE.call_once(|| {
         let base_provider = gtk4::CssProvider::new();
         base_provider.load_from_string(BASE_CSS);
+        let high_contrast_provider = gtk4::CssProvider::new();
         let font_provider = gtk4::CssProvider::new();
         let initial_body = current_body_font_family();
         let initial_code = current_code_monospace_family();
@@ -1970,14 +2000,23 @@ pub fn install_css() {
             );
             gtk4::style_context_add_provider_for_display(
                 &display,
-                &font_provider,
+                &high_contrast_provider,
                 gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
             );
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &font_provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+            );
         }
+        HIGH_CONTRAST_PROVIDER.with(|slot| {
+            *slot.borrow_mut() = Some(high_contrast_provider);
+        });
         DYNAMIC_FONT_PROVIDER.with(|slot| {
             *slot.borrow_mut() = Some(font_provider);
         });
     });
+    sync_high_contrast_css();
 }
 
 /// 实时刷新动态字号、正文字体栈与代码真等宽字体栈 `CssProvider`，不重复挂载全局样式表。
@@ -2859,10 +2898,20 @@ mod tests {
                     err
                 ));
             });
+            assert!(
+                !BASE_CSS.contains("@media") && !HIGH_CONTRAST_CSS.contains("@media"),
+                "GTK 4.18 (Debian 13) does not support CSS @media rules; toggle HIGH_CONTRAST_CSS via StyleManager instead"
+            );
             provider.load_from_string(BASE_CSS);
             assert!(
                 errors.borrow().is_empty(),
                 "BASE_CSS parse errors: {:?}",
+                errors.borrow()
+            );
+            provider.load_from_string(HIGH_CONTRAST_CSS);
+            assert!(
+                errors.borrow().is_empty(),
+                "HIGH_CONTRAST_CSS parse errors: {:?}",
                 errors.borrow()
             );
             let approval_start = BASE_CSS

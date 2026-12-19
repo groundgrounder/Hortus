@@ -1983,13 +1983,18 @@ fn l30b_a1_source_mode_toggle_visibility_across_themes_and_windows() {
     );
     assert!(css.contains(".hortus-header-bar button.toggle.hortus-source-mode-toggle"));
     assert!(css.contains(".hortus-header-bar button.toggle.hortus-source-mode-toggle:checked"));
-    let hc_section = css
-        .split("@media (prefers-contrast: more)")
-        .nth(1)
-        .expect("BASE_CSS must include @media (prefers-contrast: more)");
     assert!(
-        hc_section.contains(".hortus-header-bar button.toggle.hortus-source-mode-toggle:checked"),
-        "high-contrast media block must style checked source mode toggle"
+        !css.contains("@media"),
+        "BASE_CSS must remain compatible with GTK 4.18 (no @media rules)"
+    );
+    let hc_css = crate::platform::style::HIGH_CONTRAST_CSS;
+    assert!(
+        !hc_css.contains("togglebutton.hortus-source-mode-toggle"),
+        "HIGH_CONTRAST_CSS must not use invalid GTK4 `togglebutton.hortus-source-mode-toggle` selector"
+    );
+    assert!(
+        hc_css.contains(".hortus-header-bar button.toggle.hortus-source-mode-toggle:checked"),
+        "HIGH_CONTRAST_CSS must style checked source mode toggle"
     );
 
     run_on_gtk_test_thread(
