@@ -662,29 +662,5 @@ pub(super) fn count_node_overlaps(nodes: &[BoxedNode]) -> usize {
 }
 
 pub(super) fn count_edge_crossings(paths: &[Vec<Point>]) -> usize {
-    let mut crossings = 0;
-    for i in 0..paths.len() {
-        for j in i + 1..paths.len() {
-            for a in paths[i].windows(2) {
-                for b in paths[j].windows(2) {
-                    let ah = (a[0].y - a[1].y).abs() < 0.001;
-                    let bh = (b[0].y - b[1].y).abs() < 0.001;
-                    if ah == bh {
-                        continue;
-                    }
-                    let (h, v) = if ah { (a, b) } else { (b, a) };
-                    let x = v[0].x;
-                    let y = h[0].y;
-                    if x > h[0].x.min(h[1].x) + 0.001
-                        && x < h[0].x.max(h[1].x) - 0.001
-                        && y > v[0].y.min(v[1].y) + 0.001
-                        && y < v[0].y.max(v[1].y) - 0.001
-                    {
-                        crossings += 1;
-                    }
-                }
-            }
-        }
-    }
-    crossings
+    crate::geometry::count_path_crossings(paths)
 }

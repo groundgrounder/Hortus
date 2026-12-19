@@ -197,35 +197,13 @@ pub(crate) fn max_distance_for(canvas_width: f64) -> f64 {
     }
 }
 
-/// 计算胶囊边缘到正交折线最近点的连线 `(p_rect, p_path, dist)`。
+/// 计算胶囊边缘到折线（正交或任意斜率）最近点的连线 `(p_rect, p_path, dist)`。
 pub(crate) fn shortest_connector(rect: Rect, path: &[Point]) -> Option<(Point, Point, f64)> {
     let mut best: Option<(Point, Point, f64)> = None;
     for pair in path.windows(2) {
-        let (sx0, sx1) = (pair[0].x.min(pair[1].x), pair[0].x.max(pair[1].x));
-        let (sy0, sy1) = (pair[0].y.min(pair[1].y), pair[0].y.max(pair[1].y));
-        let (rx0, rx1) = (rect.x, rect.x + rect.width);
-        let (ry0, ry1) = (rect.y, rect.y + rect.height);
-        let (px, qx) = if rx1 < sx0 {
-            (rx1, sx0)
-        } else if sx1 < rx0 {
-            (rx0, sx1)
-        } else {
-            let m = (rx0.max(sx0) + rx1.min(sx1)) * 0.5;
-            (m, m)
-        };
-        let (py, qy) = if ry1 < sy0 {
-            (ry1, sy0)
-        } else if sy1 < ry0 {
-            (ry0, sy1)
-        } else {
-            let m = (ry0.max(sy0) + ry1.min(sy1)) * 0.5;
-            (m, m)
-        };
-        let p = Point { x: px, y: py };
-        let q = Point { x: qx, y: qy };
-        let dist = (px - qx).hypot(py - qy);
-        if best.is_none_or(|(_, _, old)| dist < old) {
-            best = Some((p, q, dist));
+        let candidate = crate::geometry::rect_to_segment(rect, pair[0], pair[1]);
+        if best.is_none_or(|(_, _, old)| candidate.2 < old) {
+            best = Some(candidate);
         }
     }
     best

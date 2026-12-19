@@ -479,6 +479,46 @@ fn retained_paths(
             if points.len() < 2 {
                 return None;
             }
+            let is_orthogonal = points.windows(2).all(|pair| {
+                (pair[0].x - pair[1].x).abs() <= 0.001 || (pair[0].y - pair[1].y).abs() <= 0.001
+            });
+            if !is_orthogonal {
+                let unchanged = [edge.from, edge.to].into_iter().all(|node| {
+                    previous
+                        .nodes
+                        .iter()
+                        .find(|n| n.node_id == graph.nodes[node].id)
+                        .is_some_and(|old| {
+                            let rect = nodes[node].0;
+                            (rect.x - old.rect.x).abs() < 0.01
+                                && (rect.y - old.rect.y).abs() < 0.01
+                                && (rect.width - old.rect.width).abs() < 0.01
+                                && (rect.height - old.rect.height).abs() < 0.01
+                        })
+                });
+                if !unchanged {
+                    return None;
+                }
+                if points.iter().any(|p| {
+                    !p.x.is_finite()
+                        || !p.y.is_finite()
+                        || p.x < 1.0
+                        || p.x > width - 1.0
+                        || p.y < 1.0
+                        || p.y > height - 1.0
+                }) {
+                    return None;
+                }
+                for (i, pair) in points.windows(2).enumerate() {
+                    if nodes.iter().enumerate().any(|(n, (rect, _))| {
+                        !(i == 0 && n == edge.from || i == points.len() - 2 && n == edge.to)
+                            && segment_intersects(pair[0], pair[1], *rect)
+                    }) {
+                        return None;
+                    }
+                }
+                return Some(points);
+            }
             for (node, at, adjacent) in [
                 (edge.from, 0, 1),
                 (edge.to, points.len() - 1, points.len() - 2),
