@@ -383,9 +383,17 @@ struct M29Tests {
         agent.hortusCLIOverride = .forced(nil)
         agent.loginPathOverride = ""
         agent.syncProfiles([Self.mockProfile], defaultProfile: Self.mockProfile.id)
-        agent.snapshotBeginOverride = { _, _ in
-            throw CoreError.Failure(kind: "io.permission_denied")
+        let branchSwitchScript = #"""
+        {
+          "rules": [
+            { "method": "initialize", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } } } },
+            { "method": "session/new", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "sessionId": "m29-branch-1" } } },
+            { "method": "session/prompt", "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "stopReason": "end_turn" } } }
+          ]
         }
+        """#
+        let branchRuntime = try AgentRuntimeHandle.newMock(scriptJson: branchSwitchScript)
+        agent.runtimeFactory = MockRuntime(runtime: branchRuntime)
         #expect(agent.timeline.isEmpty)
 
         let window = KeyWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 480),
@@ -452,7 +460,7 @@ struct M29Tests {
             rootHost.layoutSubtreeIfNeeded()
             return agent.timeline.count == 1
                 && findTimelineScroll(in: rootHost) != nil
-                && agent.phase == .failed
+                && agent.phase == .ready
         })
         try await Task.sleep(for: .milliseconds(120))
         rootHost.layoutSubtreeIfNeeded()
@@ -472,13 +480,13 @@ struct M29Tests {
         let escape = try keyEvent(53, characters: "\u{1b}")
         agent.phase = .snapshotting
         window.sendEvent(escape)
-        #expect(agent.phase == .idle)
+        #expect(agent.phase == .ready)
         #expect(window.firstResponder === composer)
 
         try #require(window.makeFirstResponder(window))
         agent.phase = .snapshotting
         NSApp.sendEvent(escape)
-        #expect(agent.phase == .idle)
+        #expect(agent.phase == .ready)
         try #require(window.makeFirstResponder(composer))
         #expect(window.firstResponder === composer)
 
@@ -497,7 +505,7 @@ struct M29Tests {
             rootHost.layoutSubtreeIfNeeded()
             return agent.timeline.count == 1
                 && findTimelineScroll(in: rootHost) != nil
-                && agent.phase == .failed
+                && agent.phase == .ready
         })
         try await Task.sleep(for: .milliseconds(120))
         rootHost.layoutSubtreeIfNeeded()
@@ -506,13 +514,13 @@ struct M29Tests {
         #expect(window.firstResponder === composer)
         agent.phase = .snapshotting
         window.sendEvent(escape)
-        #expect(agent.phase == .idle)
+        #expect(agent.phase == .ready)
 
         // 5. Caps Lock 开启时 Esc 正常中止；主动修饰键严格不中止。
         try #require(window.makeFirstResponder(composer))
         agent.phase = .snapshotting
         window.sendEvent(try keyEvent(53, characters: "\u{1b}", modifiers: .capsLock))
-        #expect(agent.phase == .idle)
+        #expect(agent.phase == .ready)
         for modifier in [NSEvent.ModifierFlags.shift, .command, .control, .option] {
             let modified = try keyEvent(53, characters: "\u{1b}", modifiers: modifier)
             #expect(!AgentPanelEscapeRouter.isEscape(modified))
@@ -521,7 +529,7 @@ struct M29Tests {
         try #require(window.makeFirstResponder(window))
         agent.phase = .snapshotting
         NSApp.sendEvent(try keyEvent(53, characters: "\u{1b}", modifiers: .capsLock))
-        #expect(agent.phase == .idle)
+        #expect(agent.phase == .ready)
 
         // 6. 系统非阻塞辅助子窗放行 Esc，常规弹出子窗继续严格阻断。
         try #require(window.makeFirstResponder(composer))
@@ -537,7 +545,7 @@ struct M29Tests {
                 #expect(!AgentPanelEscapeRouter.isBlockingChildWindow(auxiliary))
                 agent.phase = .snapshotting
                 window.sendEvent(escape)
-                #expect(agent.phase == .idle)
+                #expect(agent.phase == .ready)
             }
         }
         let popup = NSWindow(contentRect: NSRect(x: 40, y: 40, width: 220, height: 180),
@@ -552,7 +560,7 @@ struct M29Tests {
         }
         agent.phase = .snapshotting
         window.sendEvent(escape)
-        #expect(agent.phase == .idle)
+        #expect(agent.phase == .ready)
 
         await application.detach(workspace)
     }

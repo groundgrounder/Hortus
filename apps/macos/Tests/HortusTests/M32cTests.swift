@@ -91,6 +91,18 @@ struct M32cTests {
             return (application, workspace)
         }
 
+        func snapshotDirectoryCount() -> Int {
+            let root = dataDir.appendingPathComponent("agent-sessions", isDirectory: true)
+            let entries = (try? FileManager.default.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            return entries.filter {
+                (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            }.count
+        }
+
         func shutdown(_ application: ApplicationWorkspace) async {
             await withCheckedContinuation { continuation in
                 application.beginShutdownCleanup { continuation.resume() }
@@ -241,6 +253,38 @@ struct M32cTests {
                   "options": [
                     { "value": "default", "name": "Default" },
                     { "value": "auto", "name": "Auto" }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "method": "session/load",
+          "reply": {
+            "jsonrpc": "2.0",
+            "id": "$id",
+            "result": {
+              "sessionId": "agy-sess-1",
+              "configOptions": [
+                {
+                  "id": "model",
+                  "category": "model",
+                  "currentValue": "gemini-helium",
+                  "options": [
+                    { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                    { "value": "gemini-4-carbon", "name": "Gemini Carbon" },
+                    { "value": "gemini-helium", "name": "Gemini Helium" }
+                  ]
+                },
+                {
+                  "id": "thought_level",
+                  "category": "thought_level",
+                  "currentValue": "xhigh",
+                  "options": [
+                    { "value": "low", "name": "Low" },
+                    { "value": "high", "name": "High" },
+                    { "value": "xhigh", "name": "Extra" }
                   ]
                 }
               ]
@@ -707,9 +751,11 @@ struct M32cTests {
         }
         #expect(afterNew)
 
-        // 4) 意外退出后 retryConnection 自动恢复 Helium + xhigh
+        // 4) 意外退出后 retryConnection 必须原位恢复（session/load、快照增量严格为 0）并保持 Helium + xhigh
         panel2.submitPrompt("trigger-eof")
         #expect(await waitUntil { panel2.phase == .exited })
+        let snapsBeforeRetry = fixture.snapshotDirectoryCount()
+        let sessionNewBeforeRetry = relaunchFactory.handle.mockOutboundLines().filter { $0.contains("\"session/new\"") }.count
         panel2.retryConnection()
         let retried = await waitUntil {
             panel2.phase == .ready
@@ -717,6 +763,10 @@ struct M32cTests {
                 && panel2.sessionControls.currentThoughtLevelId == "xhigh"
         }
         #expect(retried)
+        #expect(fixture.snapshotDirectoryCount() == snapsBeforeRetry, "retryConnection on bound session MUST reuse snapshot (+0)")
+        let retryOutbound = relaunchFactory.handle.mockOutboundLines()
+        #expect(retryOutbound.contains { $0.contains("\"session/load\"") && $0.contains("agy-sess-1") })
+        #expect(retryOutbound.filter { $0.contains("\"session/new\"") }.count == sessionNewBeforeRetry)
 
         await fixture.shutdown(app2)
 
@@ -1037,7 +1087,47 @@ struct M32cTests {
           "rules": [
             {
               "method": "initialize",
-              "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "protocolVersion": 1, "agentCapabilities": {} } }
+              "reply": {
+                "jsonrpc": "2.0",
+                "id": "$id",
+                "result": {
+                  "protocolVersion": 1,
+                  "agentCapabilities": {
+                    "loadSession": true,
+                    "sessionCapabilities": { "resume": {}, "close": {} }
+                  }
+                }
+              }
+            },
+            {
+              "method": "session/load",
+              "reply": {
+                "jsonrpc": "2.0",
+                "id": "$id",
+                "result": {
+                  "sessionId": "agy-perm-1",
+                  "configOptions": [
+                    {
+                      "id": "model",
+                      "category": "model",
+                      "currentValue": "gemini-helium",
+                      "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                        { "value": "gemini-helium", "name": "Gemini Helium" }
+                      ]
+                    },
+                    {
+                      "id": "thought_level",
+                      "category": "thought_level",
+                      "currentValue": "xhigh",
+                      "options": [
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "Extra" }
+                      ]
+                    }
+                  ]
+                }
+              }
             },
             {
               "method": "session/new",
@@ -1268,10 +1358,12 @@ struct M32cTests {
         #expect(panel.sessionControls.currentModelId == "gemini-helium")
         #expect(panel.sessionControls.currentThoughtLevelId == "xhigh")
 
-        // 4) 审批过期 / 意外退出后重连与续发均恢复 Helium + xhigh（绝不刷新回默认 Neon High）
+        // 4) 意外退出后续发必须调用 session/load 原位恢复（快照增量严格为 0、绝不静默 session/new）并保留 Helium + xhigh
         panel.submitPrompt("crash-after-expiry")
         #expect(await waitUntil { panel.phase == .exited })
         #expect(panel.currentModelDisplayName == "Gemini Helium")
+        let snapsBeforeReconnect = fixture.snapshotDirectoryCount()
+        let sessionNewBeforeReconnect = factory.handle.mockOutboundLines().filter { $0.contains("\"session/new\"") }.count
 
         panel.submitPrompt("continue-after-exit")
         let reconnected = await waitUntil {
@@ -1282,6 +1374,10 @@ struct M32cTests {
         }
         #expect(reconnected)
         #expect(factory.handle.mockSpawnCount() == baselineSpawns + 1)
+        #expect(fixture.snapshotDirectoryCount() == snapsBeforeReconnect, "Follow-up after exit MUST NOT create a new snapshot")
+        let reconnectOutbound = factory.handle.mockOutboundLines()
+        #expect(reconnectOutbound.contains { $0.contains("\"session/load\"") && $0.contains("agy-perm-1") })
+        #expect(reconnectOutbound.filter { $0.contains("\"session/new\"") }.count == sessionNewBeforeReconnect)
         #expect(panel.sessionControls.currentModelId == "gemini-helium")
         #expect(panel.sessionControls.currentThoughtLevelId == "xhigh")
 
@@ -1293,7 +1389,47 @@ struct M32cTests {
           "rules": [
             {
               "method": "initialize",
-              "reply": { "jsonrpc": "2.0", "id": "$id", "result": { "protocolVersion": 1, "agentCapabilities": {} } }
+              "reply": {
+                "jsonrpc": "2.0",
+                "id": "$id",
+                "result": {
+                  "protocolVersion": 1,
+                  "agentCapabilities": {
+                    "loadSession": true,
+                    "sessionCapabilities": { "resume": {}, "close": {} }
+                  }
+                }
+              }
+            },
+            {
+              "method": "session/load",
+              "reply": {
+                "jsonrpc": "2.0",
+                "id": "$id",
+                "result": {
+                  "sessionId": "agy-perm-1",
+                  "configOptions": [
+                    {
+                      "id": "model",
+                      "category": "model",
+                      "currentValue": "gemini-helium",
+                      "options": [
+                        { "value": "gemini-4-neon", "name": "Gemini Neon" },
+                        { "value": "gemini-helium", "name": "Gemini Helium" }
+                      ]
+                    },
+                    {
+                      "id": "thought_level",
+                      "category": "thought_level",
+                      "currentValue": "xhigh",
+                      "options": [
+                        { "value": "high", "name": "High" },
+                        { "value": "xhigh", "name": "Extra" }
+                      ]
+                    }
+                  ]
+                }
+              }
             },
             {
               "method": "session/new",
