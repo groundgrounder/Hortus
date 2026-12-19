@@ -148,26 +148,7 @@ pub(super) fn layout_graph_inner(
     if !container_members
         && let Some(layered) = layout_graph_layered(graph, options, fonts, visible_width_override)?
     {
-        // 带标签图一律采用 ELK（骑线标签契约）；无标签小图沿用既有“交叉数优先”
-        // 契约：与既有排列搜索比较，交叉严格更少者胜，平局取 ELK。
-        let labeled = graph.edges.iter().any(|edge| edge.label.is_some());
-        if labeled || graph.nodes.len() > 16 || layered.metrics.edge_crossings == 0 {
-            return Ok(layered);
-        }
-        let legacy = layout_graph_legacy(
-            graph,
-            options,
-            fonts,
-            container_members,
-            visible_width_override,
-        )?;
-        return Ok(
-            if legacy.metrics.edge_crossings < layered.metrics.edge_crossings {
-                legacy
-            } else {
-                layered
-            },
-        );
+        return Ok(layered);
     }
     layout_graph_legacy(
         graph,
@@ -849,13 +830,57 @@ mod tests {
     }
 
     #[test]
-    fn dense_dag_layout_has_no_crossing() {
+    fn dense_dag_layout_uses_splines_with_minimal_layered_crossings() {
         let graph = graph(include_str!(
             "../../../fixtures/mermaid/flowchart/dense-dag.mmd"
         ));
-        let mut fonts = crate::SystemFonts::new().unwrap();
-        let result = layout_graph(&graph, &LayoutOptions::default(), &mut fonts).unwrap();
-        assert!(result.metrics.edge_crossings <= 1);
+        let mut fonts: Vec<Box<dyn FontMetrics>> = vec![Box::new(crate::DeterministicMetrics)];
+        if let Ok(system) = crate::SystemFonts::new() {
+            fonts.push(Box::new(system));
+        }
+        for font in &mut fonts {
+            let result = layout_graph(&graph, &LayoutOptions::default(), font.as_mut()).unwrap();
+            assert!(
+                result.metrics.edge_crossings <= 2,
+                "dense-dag layered crossings {}",
+                result.metrics.edge_crossings
+            );
+            assert_eq!(result.metrics.node_overlaps, 0);
+            assert!(!result.metrics.horizontal_overflow);
+            let cards: Vec<Rect> = result.scene.hit_regions.iter().map(|h| h.rect).collect();
+            let mut path_count = 0usize;
+            for primitive in &result.scene.primitives {
+                if let Primitive::GraphPath {
+                    corner_radius,
+                    points,
+                    ..
+                } = primitive
+                {
+                    path_count += 1;
+                    assert_eq!(*corner_radius, 0.0, "dense-dag must use style 3 splines");
+                    let first = points[0];
+                    let last = *points.last().unwrap();
+                    for card in &cards {
+                        let touches = |p: Point| {
+                            p.x >= card.x - 1.5
+                                && p.x <= card.x + card.width + 1.5
+                                && p.y >= card.y - 1.5
+                                && p.y <= card.y + card.height + 1.5
+                        };
+                        if touches(first) || touches(last) {
+                            continue;
+                        }
+                        assert!(
+                            points
+                                .windows(2)
+                                .all(|pair| !segment_intersects(pair[0], pair[1], *card)),
+                            "dense-dag spline penetrates card {card:?}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(path_count, graph.edges.len());
+        }
     }
 
     /// research.mmd 的 ELK 分层结构质量契约（跨平台、确定性与系统字体双口径）：
@@ -945,6 +970,32 @@ mod tests {
                     "feedback crosses {id}"
                 );
             }
+            // 跨层长回边必须形成连续柔和的整条外拱三次贝塞尔大弧，无折肩与长竖直直干。
+            assert!(
+                elk::spline::max_turn_angle_deg(feedback) < 25.0,
+                "feedback arch turn too sharp: {:.1}deg",
+                elk::spline::max_turn_angle_deg(feedback)
+            );
+            let fb_min_y = feedback.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let fb_max_y = feedback
+                .iter()
+                .map(|p| p.y)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let mut max_v_run = 0.0_f64;
+            let mut cur_v_run = 0.0_f64;
+            for pair in feedback.windows(2) {
+                if (pair[1].x - pair[0].x).abs() < 0.5 && (pair[1].y - pair[0].y).abs() > 0.5 {
+                    cur_v_run += (pair[1].y - pair[0].y).abs();
+                    max_v_run = max_v_run.max(cur_v_run);
+                } else {
+                    cur_v_run = 0.0;
+                }
+            }
+            assert!(
+                max_v_run / (fb_max_y - fb_min_y).max(1.0) < 0.30,
+                "feedback arch still has straight vertical trunk: {max_v_run:.1} / {:.1}",
+                fb_max_y - fb_min_y
+            );
 
             let backgrounds = paths
                 .iter()

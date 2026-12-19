@@ -52,27 +52,84 @@ fn orient(a: Point, b: Point, c: Point) -> f64 {
     (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
 }
 
+fn path_bounds(path: &[Point]) -> (f64, f64, f64, f64) {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in path {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    (min_x, max_x, min_y, max_y)
+}
+
+/// 统计两条折线（正交或任意斜率样条）之间的真交叉数。
+pub(crate) fn count_pair_crossings(pa: &[Point], pb: &[Point]) -> usize {
+    if pa.len() < 2 || pb.len() < 2 {
+        return 0;
+    }
+    let ba = path_bounds(pa);
+    let bb = path_bounds(pb);
+    if ba.1 < bb.0 - 1e-6 || bb.1 < ba.0 - 1e-6 || ba.3 < bb.2 - 1e-6 || bb.3 < ba.2 - 1e-6 {
+        return 0;
+    }
+    let mut crossings = 0;
+    for (sa_idx, a) in pa.windows(2).enumerate() {
+        let (a0, a1) = (a[0], a[1]);
+        let ax_lo = a0.x.min(a1.x);
+        let ax_hi = a0.x.max(a1.x);
+        let ay_lo = a0.y.min(a1.y);
+        let ay_hi = a0.y.max(a1.y);
+        let dax = a1.x - a0.x;
+        let day = a1.y - a0.y;
+        for (sb_idx, b) in pb.windows(2).enumerate() {
+            let (b0, b1) = (b[0], b[1]);
+            if ax_hi < b0.x.min(b1.x) - 1e-6
+                || b0.x.max(b1.x) < ax_lo - 1e-6
+                || ay_hi < b0.y.min(b1.y) - 1e-6
+                || b0.y.max(b1.y) < ay_lo - 1e-6
+            {
+                continue;
+            }
+            let dbx = b1.x - b0.x;
+            let dby = b1.y - b0.y;
+            let denom = dax * dby - day * dbx;
+            if denom.abs() < 1e-9 {
+                continue;
+            }
+            let rx = b0.x - a0.x;
+            let ry = b0.y - a0.y;
+            let t = (rx * dby - ry * dbx) / denom;
+            let u = (rx * day - ry * dax) / denom;
+            let eps = 1e-4;
+            let strict_interior = t > eps && t < 1.0 - eps && u > eps && u < 1.0 - eps;
+            let vertex_a_cross = sa_idx > 0
+                && t.abs() <= eps
+                && u > eps
+                && u < 1.0 - eps
+                && orient(b0, b1, pa[sa_idx - 1]) * orient(b0, b1, a1) < -1e-6;
+            let vertex_b_cross = sb_idx > 0
+                && u.abs() <= eps
+                && t > eps
+                && t < 1.0 - eps
+                && orient(a0, a1, pb[sb_idx - 1]) * orient(a0, a1, b1) < -1e-6;
+            if strict_interior || vertex_a_cross || vertex_b_cross {
+                crossings += 1;
+            }
+        }
+    }
+    crossings
+}
+
 /// 统计多条折线（正交或任意斜率样条）之间的真交叉数。
 ///
 /// 排除共端口与正交 T 形汇合；当采样曲线的内点恰好落在另一线段内部时，
 /// 仅当其前后相邻点严格位于另一线段两侧才计为 1 次交叉（不漏计、不重复）。
 pub(crate) fn count_path_crossings(paths: &[Vec<Point>]) -> usize {
-    let bounds: Vec<(f64, f64, f64, f64)> = paths
-        .iter()
-        .map(|path| {
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            for p in path {
-                min_x = min_x.min(p.x);
-                max_x = max_x.max(p.x);
-                min_y = min_y.min(p.y);
-                max_y = max_y.max(p.y);
-            }
-            (min_x, max_x, min_y, max_y)
-        })
-        .collect();
+    let bounds: Vec<(f64, f64, f64, f64)> = paths.iter().map(|p| path_bounds(p)).collect();
     let mut crossings = 0;
     for i in 0..paths.len() {
         let pa = &paths[i];
@@ -90,50 +147,7 @@ pub(crate) fn count_path_crossings(paths: &[Vec<Point>]) -> usize {
             {
                 continue;
             }
-            for (sa_idx, a) in pa.windows(2).enumerate() {
-                let (a0, a1) = (a[0], a[1]);
-                let ax_lo = a0.x.min(a1.x);
-                let ax_hi = a0.x.max(a1.x);
-                let ay_lo = a0.y.min(a1.y);
-                let ay_hi = a0.y.max(a1.y);
-                let dax = a1.x - a0.x;
-                let day = a1.y - a0.y;
-                for (sb_idx, b) in pb.windows(2).enumerate() {
-                    let (b0, b1) = (b[0], b[1]);
-                    if ax_hi < b0.x.min(b1.x) - 1e-6
-                        || b0.x.max(b1.x) < ax_lo - 1e-6
-                        || ay_hi < b0.y.min(b1.y) - 1e-6
-                        || b0.y.max(b1.y) < ay_lo - 1e-6
-                    {
-                        continue;
-                    }
-                    let dbx = b1.x - b0.x;
-                    let dby = b1.y - b0.y;
-                    let denom = dax * dby - day * dbx;
-                    if denom.abs() < 1e-9 {
-                        continue;
-                    }
-                    let rx = b0.x - a0.x;
-                    let ry = b0.y - a0.y;
-                    let t = (rx * dby - ry * dbx) / denom;
-                    let u = (rx * day - ry * dax) / denom;
-                    let eps = 1e-4;
-                    let strict_interior = t > eps && t < 1.0 - eps && u > eps && u < 1.0 - eps;
-                    let vertex_a_cross = sa_idx > 0
-                        && t.abs() <= eps
-                        && u > eps
-                        && u < 1.0 - eps
-                        && orient(b0, b1, pa[sa_idx - 1]) * orient(b0, b1, a1) < -1e-6;
-                    let vertex_b_cross = sb_idx > 0
-                        && u.abs() <= eps
-                        && t > eps
-                        && t < 1.0 - eps
-                        && orient(a0, a1, pb[sb_idx - 1]) * orient(a0, a1, b1) < -1e-6;
-                    if strict_interior || vertex_a_cross || vertex_b_cross {
-                        crossings += 1;
-                    }
-                }
-            }
+            crossings += count_pair_crossings(pa, pb);
         }
     }
     crossings
