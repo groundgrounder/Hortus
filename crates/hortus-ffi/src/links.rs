@@ -295,7 +295,7 @@ fn embed_title(path: &str) -> String {
     if dot == 0
         || !matches!(
             name[dot + 1..].to_ascii_lowercase().as_str(),
-            "md" | "markdown" | "mmd"
+            "md" | "markdown" | "mkd" | "mdown" | "mkdn" | "mmd"
         )
     {
         return name.to_owned();

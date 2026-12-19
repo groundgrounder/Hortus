@@ -613,7 +613,17 @@ fn plain_text_extensions_size_guardrails_create_and_rename() {
         assert!(!is_knowledge_note(name), "{name}");
         assert_eq!(syntax_language(name), expected_lang, "{name}");
     }
-    for name in ["note.md", "doc.markdown", "NOTE.MD"] {
+    for name in [
+        "note.md",
+        "doc.markdown",
+        "old.mkd",
+        "guide.mdown",
+        "draft.mkdn",
+        "NOTE.MD",
+        "ARCHIVE.MKD",
+        "PLAN.MDOWN",
+        "FIELD.MKDN",
+    ] {
         assert_eq!(file_kind(name), Some(FileKind::Markdown), "{name}");
         assert!(is_knowledge_note(name), "{name}");
         assert!(!is_plain_text(name), "{name}");
@@ -652,6 +662,10 @@ fn plain_text_extensions_size_guardrails_create_and_rename() {
         "table.csv",
         "grid.tsv",
         "guide.md",
+        "old.mkd",
+        "guide.mdown",
+        "draft.mkdn",
+        "UPPER.MKDN",
     ] {
         fs::write(dir.path().join(name), "sample\r\n").unwrap();
     }
@@ -682,6 +696,10 @@ fn plain_text_extensions_size_guardrails_create_and_rename() {
         "table.csv",
         "grid.tsv",
         "guide.md",
+        "old.mkd",
+        "guide.mdown",
+        "draft.mkdn",
+        "UPPER.MKDN",
     ] {
         assert!(tree.contains_key(name), "missing {name}");
     }
@@ -706,13 +724,23 @@ fn plain_text_extensions_size_guardrails_create_and_rename() {
     // 新建：无受支持扩展名默认补 .md，带 7 种受支持伴随后缀保留原名。
     let default_md = vault.create_note("", "draft").unwrap();
     assert_eq!(default_md.path, "draft.md");
+    for alias in ["planned.mkd", "archive.mdown", "history.mkdn", "UPPER.MKD"] {
+        let created = vault.create_note("", alias).unwrap();
+        assert_eq!(created.path, alias);
+    }
     let created_yaml = vault.create_note("", "config.yaml").unwrap();
     assert_eq!(created_yaml.path, "config.yaml");
     let created_txt = vault.create_note("", "scratch.txt").unwrap();
     assert_eq!(created_txt.path, "scratch.txt");
 
     // 重命名：允许在全部受支持后缀间改名，拒绝改为非白名单后缀。
-    let renamed = vault.rename_entry("draft.md", "draft.txt").unwrap();
+    let renamed_mkd = vault.rename_entry("draft.md", "renamed.mkd").unwrap();
+    assert_eq!(renamed_mkd.path, "renamed.mkd");
+    let renamed_mdown = vault.rename_entry("renamed.mkd", "renamed.mdown").unwrap();
+    assert_eq!(renamed_mdown.path, "renamed.mdown");
+    let renamed_mkdn = vault.rename_entry("renamed.mdown", "renamed.mkdn").unwrap();
+    assert_eq!(renamed_mkdn.path, "renamed.mkdn");
+    let renamed = vault.rename_entry("renamed.mkdn", "draft.txt").unwrap();
     assert_eq!(renamed.path, "draft.txt");
     let renamed_back = vault.rename_entry("draft.txt", "draft.yaml").unwrap();
     assert_eq!(renamed_back.path, "draft.yaml");

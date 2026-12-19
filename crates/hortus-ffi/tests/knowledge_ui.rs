@@ -285,6 +285,49 @@ fn confirmed_rename_rewrites_exact_bytes_and_reports_skips() {
 }
 
 #[test]
+fn markdown_extension_aliases_resolve_and_strip_embed_titles() {
+    let (_temporary, _root, handle) = fixture(&[
+        ("legacy.mkd", b"# Legacy\n"),
+        ("outline.mdown", b"# Outline\n"),
+        ("field.mkdn", b"# Field\n"),
+        ("probe.md", b""),
+    ]);
+    for (target, expected_path, expected_title) in [
+        ("legacy", "legacy.mkd", "legacy"),
+        ("legacy.mkd", "legacy.mkd", "legacy"),
+        ("outline.mdown", "outline.mdown", "outline"),
+        ("field.MKDN", "field.mkdn", "field"),
+    ] {
+        let embed = handle
+            .resolve_embed(
+                "probe.md".into(),
+                target.into(),
+                None,
+                None,
+                vec!["probe.md".into()],
+                3,
+                640.0,
+                15.0,
+            )
+            .unwrap();
+        assert_eq!(embed.kind, "note", "{target}");
+        assert_eq!(
+            embed.resolved_path.as_deref(),
+            Some(expected_path),
+            "{target}"
+        );
+        assert_eq!(embed.display_title, expected_title, "{target}");
+    }
+    assert_eq!(
+        handle
+            .resolve_link("probe.md".into(), "legacy.mkd".into())
+            .resolution_kind,
+        "note"
+    );
+    handle.close();
+}
+
+#[test]
 fn standalone_mermaid_markup_backlinks_and_rename_share_one_projection() {
     let graph =
         "stateDiagram-v2\r\nstate check [[choice]]\r\nstate \"[[Target|跳转]] #fake\" as T\r\n";

@@ -335,6 +335,9 @@ impl Vault {
         if !is_supported_file(query) {
             forms.push(format!("{query}.md"));
             forms.push(format!("{query}.markdown"));
+            forms.push(format!("{query}.mkd"));
+            forms.push(format!("{query}.mdown"));
+            forms.push(format!("{query}.mkdn"));
             forms.push(format!("{query}.mmd"));
         }
         let mut exact = forms.iter().filter(|form| self.notes.contains_key(*form));

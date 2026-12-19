@@ -384,6 +384,58 @@ fn dotted_note_names_resolve_before_attachments() {
 }
 
 #[test]
+fn markdown_extension_aliases_resolve_as_notes_and_rename_consistently() {
+    let index = index(&[
+        ("notes/legacy.mkd", ""),
+        ("notes/outline.mdown", ""),
+        ("notes/field.mkdn", ""),
+        (
+            "source.md",
+            "[[legacy]] [[legacy.mkd]] ![[outline.mdown]] [[field.MKDN]] [[asset.pdf]]",
+        ),
+    ]);
+    let parsed = parse_note("[[notes/legacy.mkd]] ![[outline.mdown]] [[asset.pdf]]");
+    assert!(!parsed.links[0].is_attachment());
+    assert!(!parsed.links[1].is_attachment());
+    assert!(parsed.links[2].is_attachment());
+    let links = index.links("source.md").unwrap();
+    assert_eq!(
+        links
+            .iter()
+            .map(|link| link.resolution.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            LinkResolution::Note("notes/legacy.mkd".into()),
+            LinkResolution::Note("notes/legacy.mkd".into()),
+            LinkResolution::Note("notes/outline.mdown".into()),
+            LinkResolution::Note("notes/field.mkdn".into()),
+            LinkResolution::Attachment,
+        ]
+    );
+    assert!(!links[1].attachment);
+    assert!(links[4].attachment);
+    for (target, expected) in [
+        ("legacy", "notes/legacy.mkd"),
+        ("LEGACY.MKD", "notes/legacy.mkd"),
+        ("outline", "notes/outline.mdown"),
+        ("field.MKDN", "notes/field.mkdn"),
+    ] {
+        assert_eq!(
+            index.resolve("source.md", target),
+            LinkResolution::Note(expected.into()),
+            "{target}"
+        );
+    }
+    assert_eq!(index.backlinks("notes/legacy.mkd").unwrap().len(), 2);
+    let plan = index.plan_rename_links("notes/legacy.mkd", "notes/archive.mkd");
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan[0].before, "[[legacy]]");
+    assert_eq!(plan[0].after, "[[archive]]");
+    assert_eq!(plan[1].before, "[[legacy.mkd]]");
+    assert_eq!(plan[1].after, "[[notes/archive.mkd]]");
+}
+
+#[test]
 fn utf8_and_emoji_boundaries_are_safe_for_every_prefix() {
     let text = concat!(
         "---\n",

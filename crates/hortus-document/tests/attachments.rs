@@ -172,7 +172,13 @@ fn unsafe_paths_never_fall_back_and_wiki_non_images_have_specific_reasons() {
         ),
         ImagePath::Rejected("image.remote")
     );
-    for target in ["某篇笔记", "missing.md"] {
+    for target in [
+        "某篇笔记",
+        "missing.md",
+        "missing.mkd",
+        "missing.mdown",
+        "missing.MKDN",
+    ] {
         assert_eq!(
             resolver.resolve(&vault.0, Path::new("n.md"), target, true),
             ImagePath::Rejected("embed.note")

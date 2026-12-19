@@ -651,6 +651,63 @@ fn explicit_paths_prefer_the_exact_case_before_folded_matches() {
 }
 
 #[test]
+fn markdown_extension_aliases_resolve_in_cli_queries() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = dir.path().join("vault");
+    fs::create_dir_all(vault.join("guides")).unwrap();
+    write(&vault.join("index.md"), "[[legacy]] [[legacy.mkd]]\n");
+    write(
+        &vault.join("guides/legacy.mkd"),
+        "# Legacy\n\n## Detail\n\nBack [[index]].\n",
+    );
+    write(&vault.join("guides/outline.mdown"), "# Outline\n");
+    write(&vault.join("guides/field.mkdn"), "# Field\n");
+    let vault_arg = vault.to_str().unwrap();
+    for (query, expected) in [
+        ("guides/legacy", "guides/legacy.mkd"),
+        ("guides/LEGACY.MKD", "guides/legacy.mkd"),
+        ("guides/outline", "guides/outline.mdown"),
+        ("guides/field.mkdn", "guides/field.mkdn"),
+        ("guides/FIELD.MKDN", "guides/field.mkdn"),
+    ] {
+        let outline = json(&run(
+            dir.path(),
+            &["outline", query, "--vault", vault_arg],
+            &[],
+        ));
+        assert_eq!(outline["note"], expected, "{query}");
+    }
+    let outline = json(&run(
+        dir.path(),
+        &["outline", "guides/legacy", "--vault", vault_arg],
+        &[],
+    ));
+    assert_eq!(outline["headings"].as_array().unwrap().len(), 2);
+    let backlinks = json(&run(
+        dir.path(),
+        &["backlinks", "guides/legacy.mkd", "--vault", vault_arg],
+        &[],
+    ));
+    assert_eq!(backlinks["note"], "guides/legacy.mkd");
+    assert_eq!(backlinks["count"], 2);
+    let backlinks_stem = json(&run(
+        dir.path(),
+        &["backlinks", "guides/legacy", "--vault", vault_arg],
+        &[],
+    ));
+    assert_eq!(backlinks_stem["note"], "guides/legacy.mkd");
+    assert_eq!(backlinks_stem["count"], 2);
+    let links = json(&run(
+        dir.path(),
+        &["links", "legacy", "--vault", vault_arg],
+        &[],
+    ));
+    assert_eq!(links["note"], "guides/legacy.mkd");
+    assert_eq!(links["count"], 1);
+    assert_eq!(links["links"][0]["resolution"]["path"], "index.md");
+}
+
+#[test]
 fn plain_text_files_are_searchable_without_polluting_knowledge_queries() {
     let dir = tempfile::TempDir::new().unwrap();
     let vault = dir.path().join("vault");

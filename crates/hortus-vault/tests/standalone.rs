@@ -1,5 +1,5 @@
 use hortus_vault::{
-    FileKind, PLAIN_TEXT_MAX_BYTES, Vault, file_kind,
+    FileKind, MARKDOWN_EXTENSIONS, PLAIN_TEXT_MAX_BYTES, Vault, file_kind, is_markdown_extension,
     note::{WriteFailure, atomic_replace_standalone, read, resolve_standalone_path},
     resolve_vault_relative_path, standalone_file_kind, standalone_syntax_language,
 };
@@ -11,9 +11,21 @@ fn standalone_classifies_all_extensions_and_honors_size_limit() {
     let base = tempfile::tempdir().unwrap();
     let hidden = base.path().join(".config/hortus");
     fs::create_dir_all(&hidden).unwrap();
+    assert_eq!(
+        MARKDOWN_EXTENSIONS,
+        ["md", "markdown", "mkd", "mdown", "mkdn"]
+    );
+    for extension in ["md", "markdown", "mkd", "mdown", "MKDN", "MKD"] {
+        assert!(is_markdown_extension(extension), "{extension}");
+    }
+    assert!(!is_markdown_extension("mmd"));
+    assert!(!is_markdown_extension("txt"));
     for (extension, kind, syntax) in [
         ("md", FileKind::Markdown, None),
         ("markdown", FileKind::Markdown, None),
+        ("mkd", FileKind::Markdown, None),
+        ("mdown", FileKind::Markdown, None),
+        ("mkdn", FileKind::Markdown, None),
         ("mmd", FileKind::Mermaid, None),
         ("txt", FileKind::PlainText, None),
         ("yaml", FileKind::PlainText, Some("yaml")),
@@ -79,6 +91,9 @@ fn standalone_resolves_links_using_input_suffix_first() {
     fs::write(base.path().join("other/test.toml"), []).unwrap();
     for (input, destination, kind) in [
         ("link.md", "actual.md", FileKind::Markdown),
+        ("alias.mkd", "actual.md", FileKind::Markdown),
+        ("alias.MDOWN", "actual.md", FileKind::Markdown),
+        ("alias.mkdn", "actual.md", FileKind::Markdown),
         ("link-no-extension", "other/test.toml", FileKind::PlainText),
         ("link.rs", "other/test.toml", FileKind::PlainText),
         ("plain.md", "other/no-extension", FileKind::Markdown),

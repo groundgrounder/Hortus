@@ -215,7 +215,7 @@ pub fn is_attachment_target(target: &str) -> bool {
     }
     !matches!(
         name[dot + 1..].to_ascii_lowercase().as_str(),
-        "md" | "markdown" | "mmd"
+        "md" | "markdown" | "mkd" | "mdown" | "mkdn" | "mmd"
     )
 }
 
@@ -228,7 +228,7 @@ fn note_extension(path: &str) -> Option<&str> {
     let extension = &name[dot + 1..];
     matches!(
         extension.to_ascii_lowercase().as_str(),
-        "md" | "markdown" | "mmd"
+        "md" | "markdown" | "mkd" | "mdown" | "mkdn" | "mmd"
     )
     .then_some(extension)
 }
@@ -784,6 +784,9 @@ impl KnowledgeIndex {
         if note_extension(&normalized).is_none() {
             forms.push(format!("{normalized}.md"));
             forms.push(format!("{normalized}.markdown"));
+            forms.push(format!("{normalized}.mkd"));
+            forms.push(format!("{normalized}.mdown"));
+            forms.push(format!("{normalized}.mkdn"));
             forms.push(format!("{normalized}.mmd"));
         }
         let mut exact = forms.iter().filter(|form| self.notes.contains_key(*form));

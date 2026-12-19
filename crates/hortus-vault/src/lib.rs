@@ -24,6 +24,16 @@ pub const PLAIN_TEXT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// 伴随纯文本文件纳入全文搜索索引的单文件上限（2 MiB）。
 pub const PLAIN_TEXT_SEARCH_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
+/// 受支持的标准 Markdown 扩展名（ASCII 大小写不敏感）。
+pub const MARKDOWN_EXTENSIONS: [&str; 5] = ["md", "markdown", "mkd", "mdown", "mkdn"];
+
+/// 判断扩展名（不含点）是否属于受支持的 Markdown 扩展名。
+pub fn is_markdown_extension(extension: &str) -> bool {
+    MARKDOWN_EXTENSIONS
+        .iter()
+        .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+}
+
 /// 集中判定文件类别（大小写不敏感；`.` 开头的隐藏文件一律返回 `None`）。
 pub fn file_kind(path: impl AsRef<Path>) -> Option<FileKind> {
     let path = path.as_ref();
@@ -38,7 +48,7 @@ pub fn file_kind(path: impl AsRef<Path>) -> Option<FileKind> {
 pub fn standalone_file_kind(path: impl AsRef<Path>) -> Option<FileKind> {
     let path = path.as_ref();
     let ext = path.extension().and_then(|ext| ext.to_str())?;
-    if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+    if is_markdown_extension(ext) {
         Some(FileKind::Markdown)
     } else if ext.eq_ignore_ascii_case("mmd") {
         Some(FileKind::Mermaid)

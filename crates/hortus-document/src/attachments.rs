@@ -185,7 +185,10 @@ impl ImageResolver {
             .unwrap_or("")
             .to_lowercase();
         if wiki && !image_extension(&extension) {
-            let reason = if matches!(extension.as_str(), "" | "md" | "markdown" | "mmd") {
+            let reason = if matches!(
+                extension.as_str(),
+                "" | "md" | "markdown" | "mkd" | "mdown" | "mkdn" | "mmd"
+            ) {
                 "embed.note"
             } else {
                 "embed.file"
