@@ -49,11 +49,16 @@ final class ChangesModel {
         return true
     }
 
-    /// 只有当前详情仍匹配选中条目、且是文本文件时才提供按处回滚。
+    /// 只有当前详情仍匹配选中条目、且是文本文件、会话不在运行时才提供按处回滚。
     var canRevertHunks: Bool {
-        guard let entry = selectedEntry, let detail, detail.entry.id == entry.id else { return false }
+        guard !sessionIsActive, !rollbackBusy,
+              let entry = selectedEntry, let detail, detail.entry.id == entry.id else { return false }
         return detail.text && !detail.binary && !detail.large && !detail.hunks.isEmpty
             && entry.change != "type_changed" && entry.after?.kind == "file"
+    }
+
+    var canRevertSelectedEntry: Bool {
+        selectedEntry != nil && !sessionIsActive && !rollbackBusy && selectedSession?.usable == true
     }
 
     var sessionIsActive: Bool {
@@ -62,7 +67,7 @@ final class ChangesModel {
     }
 
     var canRollBackAll: Bool {
-        hasChanges && !sessionIsActive && !rollbackBusy && selectedSession?.usable == true
+        hasChanges && !sessionIsActive && !rollbackBusy && !loadingSummary && selectedSession?.usable == true
     }
 
     var canDeleteSnapshot: Bool {
@@ -220,11 +225,23 @@ final class ChangesModel {
         }
     }
 
+    private func isSessionActive(id: String) -> Bool {
+        guard let state = sessions.first(where: { $0.id == id })?.state else {
+            return sessionIsActive
+        }
+        return state == "running" || state == "preparing"
+    }
+
     /// 按处回滚当前 hunk；成功后刷新摘要与详情。
     @discardableResult
     func rollbackHunk(_ hunk: ReviewDiffHunk, index: Int) async -> Bool {
         guard !rollbackBusy, let core = workspace?.core, let session = selectedSession,
               let entry = selectedEntry, let detail, detail.entry.id == entry.id else { return false }
+        guard !sessionIsActive else {
+            notice = L10n.string("Stop the agent before rolling back or deleting this snapshot")
+            noticeIsError = true
+            return false
+        }
         let affected = Self.affectedPaths(entry)
         guard !blockIfUnsaved(affected) else { return false }
         let temporary = Self.replacementDirectory(for: root)
@@ -268,15 +285,30 @@ final class ChangesModel {
     /// 按文件回滚当前选中条目。
     @discardableResult
     func rollbackSelectedEntry() async -> Bool {
-        guard !rollbackBusy, let core = workspace?.core, let session = selectedSession, let entry = selectedEntry else {
+        guard let session = selectedSession, let entry = selectedEntry else { return false }
+        return await rollbackEntry(
+            sessionID: session.id,
+            expectation: Self.expectation(entry),
+            affectedPaths: Self.affectedPaths(entry)
+        )
+    }
+
+    /// 按确认弹窗冻结的条目快照回滚单个文件。
+    @discardableResult
+    func rollbackEntry(
+        sessionID: String,
+        expectation: RollbackExpectationInfo,
+        affectedPaths: Set<String>
+    ) async -> Bool {
+        guard !rollbackBusy, let core = workspace?.core else { return false }
+        guard !isSessionActive(id: sessionID) else {
+            notice = L10n.string("Stop the agent before rolling back or deleting this snapshot")
+            noticeIsError = true
             return false
         }
-        let affected = Self.affectedPaths(entry)
-        guard !blockIfUnsaved(affected) else { return false }
+        guard !blockIfUnsaved(affectedPaths) else { return false }
         let temporary = Self.replacementDirectory(for: root)
-        let expectation = Self.expectation(entry)
         let cancellation = ReviewCancellation()
-        let sessionID = session.id
         rollbackBusy = true
         notice = nil
         let result = await Task.detached { () async -> Result<Void, Error> in
@@ -293,8 +325,8 @@ final class ChangesModel {
         rollbackBusy = false
         switch result {
         case .success:
-            workspace?.refreshAfterRollback(affected)
-            notice = L10n.string("Reverted %@", entry.id)
+            workspace?.refreshAfterRollback(affectedPaths)
+            notice = L10n.string("Reverted %@", expectation.path)
             noticeIsError = false
             await refreshSummary()
             return true
@@ -308,19 +340,32 @@ final class ChangesModel {
     /// 按会话回滚全部已审阅条目；部分失败或 stale 如实显示。
     @discardableResult
     func rollbackAll() async -> Bool {
-        guard !rollbackBusy, let core = workspace?.core, let session = selectedSession, let summary else { return false }
-        guard !sessionIsActive else {
+        guard let session = selectedSession, let summary, !summary.entries.isEmpty else { return false }
+        let expectations = summary.entries.map(Self.expectation)
+        let affected = Set(summary.entries.flatMap { Self.affectedPaths($0) })
+        return await rollbackAll(
+            sessionID: session.id,
+            expectations: expectations,
+            affectedPaths: affected
+        )
+    }
+
+    /// 仅回滚确认弹窗打开时冻结的 `sessionID` 与 `expectations` 集合，绝不重读期间刷新变化的 `summary`。
+    @discardableResult
+    func rollbackAll(
+        sessionID: String,
+        expectations: [RollbackExpectationInfo],
+        affectedPaths: Set<String>
+    ) async -> Bool {
+        guard !rollbackBusy, let core = workspace?.core, !expectations.isEmpty else { return false }
+        guard !isSessionActive(id: sessionID) else {
             notice = L10n.string("Stop the agent before rolling back or deleting this snapshot")
             noticeIsError = true
             return false
         }
-        guard !summary.entries.isEmpty else { return false }
-        let affected = Set(summary.entries.flatMap { Self.affectedPaths($0) })
-        guard !blockIfUnsaved(affected) else { return false }
-        let expectations = summary.entries.map(Self.expectation)
+        guard !blockIfUnsaved(affectedPaths) else { return false }
         let temporary = Self.replacementDirectory(for: root)
         let cancellation = ReviewCancellation()
-        let sessionID = session.id
         rollbackBusy = true
         notice = nil
         let result = await Task.detached { () async -> Result<SessionRollbackReportInfo, Error> in
@@ -338,7 +383,7 @@ final class ChangesModel {
         switch result {
         case .success(let report):
             lastReport = report
-            workspace?.refreshAfterRollback(affected)
+            workspace?.refreshAfterRollback(affectedPaths)
             notice = Self.reportMessage(report)
             noticeIsError = !report.failed.isEmpty
             await refreshSummary()
@@ -353,15 +398,21 @@ final class ChangesModel {
     /// 显式删除当前会话快照；活动会话只提示，不发请求。
     @discardableResult
     func deleteSelectedSnapshot() async -> Bool {
-        guard !rollbackBusy, let core = workspace?.core, let session = selectedSession else { return false }
-        guard !sessionIsActive else {
+        guard let session = selectedSession else { return false }
+        return await deleteSnapshot(sessionID: session.id)
+    }
+
+    /// 显式删除确认弹窗冻结的会话快照。
+    @discardableResult
+    func deleteSnapshot(sessionID: String) async -> Bool {
+        guard !rollbackBusy, let core = workspace?.core else { return false }
+        guard !isSessionActive(id: sessionID) else {
             notice = L10n.string("Stop the agent before rolling back or deleting this snapshot")
             noticeIsError = true
             return false
         }
         rollbackBusy = true
         notice = nil
-        let sessionID = session.id
         let result = await Task.detached { () async -> Result<Void, Error> in
             Result { try core.deleteAgentSession(id: sessionID) }
         }.value
@@ -369,15 +420,21 @@ final class ChangesModel {
         switch result {
         case .success:
             sessions.removeAll { $0.id == sessionID }
-            summary = nil
-            selectedEntryID = nil
-            detail = nil
-            let next = sessions.first(where: \.usable) ?? sessions.first
-            selectedSessionID = next?.id
-            notice = L10n.string("Snapshot deleted")
-            noticeIsError = false
-            await refreshSessions(preferred: next?.id)
-            if selectedSession?.usable == true { await refreshSummary() }
+            if selectedSessionID == sessionID {
+                summary = nil
+                selectedEntryID = nil
+                detail = nil
+                let next = sessions.first(where: \.usable) ?? sessions.first
+                selectedSessionID = next?.id
+                notice = L10n.string("Snapshot deleted")
+                noticeIsError = false
+                await refreshSessions(preferred: next?.id)
+                if selectedSession?.usable == true { await refreshSummary() }
+            } else {
+                notice = L10n.string("Snapshot deleted")
+                noticeIsError = false
+                await refreshSessions(preferred: selectedSessionID)
+            }
             return true
         case .failure(let failure):
             notice = L10n.error(failure)
@@ -393,7 +450,7 @@ final class ChangesModel {
         return true
     }
 
-    private static func expectation(_ entry: ReviewEntryInfo) -> RollbackExpectationInfo {
+    static func expectation(_ entry: ReviewEntryInfo) -> RollbackExpectationInfo {
         RollbackExpectationInfo(
             path: entry.id,
             oldPath: entry.oldPath,
@@ -404,7 +461,7 @@ final class ChangesModel {
         )
     }
 
-    private static func affectedPaths(_ entry: ReviewEntryInfo) -> Set<String> {
+    static func affectedPaths(_ entry: ReviewEntryInfo) -> Set<String> {
         var paths = Set<String>([entry.id])
         if let old = entry.oldPath { paths.insert(old) }
         if let new = entry.newPath { paths.insert(new) }

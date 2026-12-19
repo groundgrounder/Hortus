@@ -54,17 +54,29 @@ struct ChangesPanel: View {
             presenting: pendingRollback
         ) { action in
             switch action {
-            case .entry:
+            case let .entry(sessionID, expectation, affectedPaths):
                 Button(L10n.string("Revert File"), role: .destructive) {
-                    Task { await model.rollbackSelectedEntry() }
+                    Task {
+                        await model.rollbackEntry(
+                            sessionID: sessionID,
+                            expectation: expectation,
+                            affectedPaths: affectedPaths
+                        )
+                    }
                 }
-            case .session:
+            case let .session(sessionID, expectations, affectedPaths):
                 Button(L10n.string("Roll Back All"), role: .destructive) {
-                    Task { await model.rollbackAll() }
+                    Task {
+                        await model.rollbackAll(
+                            sessionID: sessionID,
+                            expectations: expectations,
+                            affectedPaths: affectedPaths
+                        )
+                    }
                 }
-            case .delete:
+            case let .delete(sessionID):
                 Button(L10n.string("Delete Snapshot"), role: .destructive) {
-                    Task { await model.deleteSelectedSnapshot() }
+                    Task { await model.deleteSnapshot(sessionID: sessionID) }
                 }
             }
         } message: { action in
@@ -102,7 +114,12 @@ struct ChangesPanel: View {
                 if let session = model.selectedSession {
                     HStack(spacing: 12) {
                         Button(L10n.string("Roll Back All")) {
-                            pendingRollback = .session(session, model.summary?.entries.count ?? 0)
+                            let entries = model.summary?.entries ?? []
+                            pendingRollback = .session(
+                                sessionID: session.id,
+                                expectations: entries.map(ChangesModel.expectation),
+                                affectedPaths: Set(entries.flatMap(ChangesModel.affectedPaths))
+                            )
                         }
                         .buttonStyle(.link)
                         .font(.caption)
@@ -110,7 +127,7 @@ struct ChangesPanel: View {
                         .help(L10n.string("Restore every reviewed change from the session snapshot"))
                         .accessibilityLabel(L10n.string("Roll Back All"))
                         Button(L10n.string("Delete Snapshot")) {
-                            pendingRollback = .delete(session)
+                            pendingRollback = .delete(sessionID: session.id)
                         }
                         .buttonStyle(.link)
                         .font(.caption)
@@ -364,11 +381,16 @@ struct ChangesPanel: View {
                             ProgressView().controlSize(.mini)
                         }
                         Button(L10n.string("Revert File")) {
-                            pendingRollback = .entry(entry)
+                            guard let sessionID = model.selectedSession?.id else { return }
+                            pendingRollback = .entry(
+                                sessionID: sessionID,
+                                expectation: ChangesModel.expectation(entry),
+                                affectedPaths: ChangesModel.affectedPaths(entry)
+                            )
                         }
                         .buttonStyle(.link)
                         .font(.caption)
-                        .disabled(model.rollbackBusy)
+                        .disabled(!model.canRevertSelectedEntry)
                         .help(L10n.string("Restore this file from the session snapshot"))
                         .accessibilityLabel(L10n.string("Revert File"))
                         if model.canOpenSelectedNote {
@@ -664,17 +686,17 @@ struct ChangesPanel: View {
 }
 
 
-/// 显式确认的回滚/清理动作；标题与作用域在弹窗中一次说清。
+/// 显式确认的回滚/清理动作；打开弹窗时冻结会话 ID、条目集合与预期指纹，防止刷新期间变更目标。
 private enum PendingRollback: Identifiable {
-    case entry(ReviewEntryInfo)
-    case session(AgentSessionInfo, Int)
-    case delete(AgentSessionInfo)
+    case entry(sessionID: String, expectation: RollbackExpectationInfo, affectedPaths: Set<String>)
+    case session(sessionID: String, expectations: [RollbackExpectationInfo], affectedPaths: Set<String>)
+    case delete(sessionID: String)
 
     var id: String {
         switch self {
-        case .entry(let entry): "entry-\(entry.id)"
-        case .session(let session, _): "session-\(session.id)"
-        case .delete(let session): "delete-\(session.id)"
+        case let .entry(sessionID, expectation, _): "entry-\(sessionID)-\(expectation.path)"
+        case let .session(sessionID, _, _): "session-\(sessionID)"
+        case let .delete(sessionID): "delete-\(sessionID)"
         }
     }
 
@@ -688,12 +710,12 @@ private enum PendingRollback: Identifiable {
 
     var message: String {
         switch self {
-        case .entry(let entry):
-            return L10n.string("Restore %@ from the session snapshot? Unsaved edits are never overwritten.", entry.id)
-        case .session(let session, let count):
-            return L10n.string("Session %@: restore every reviewed change? This affects %d changes.", session.id, count)
-        case .delete(let session):
-            return L10n.string("Delete the snapshot for session %@? The note folder is not changed, but this session can no longer be reviewed or rolled back.", session.id)
+        case let .entry(_, expectation, _):
+            return L10n.string("Restore %@ from the session snapshot? Unsaved edits are never overwritten.", expectation.path)
+        case let .session(sessionID, expectations, _):
+            return L10n.string("Session %@: restore every reviewed change? This affects %d changes.", sessionID, expectations.count)
+        case let .delete(sessionID):
+            return L10n.string("Delete the snapshot for session %@? The note folder is not changed, but this session can no longer be reviewed or rolled back.", sessionID)
         }
     }
 }
