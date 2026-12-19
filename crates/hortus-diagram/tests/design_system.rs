@@ -194,7 +194,7 @@ fn all_twenty_two_diagram_types_share_canvas_and_edge_design_tokens() {
                     .collect();
                 assert!(!paths.is_empty(), "{kind}: missing GraphPath");
                 for (r, w, c, line) in paths {
-                    let expected_r = if kind == "flowchart" {
+                    let expected_r = if matches!(kind, "flowchart" | "state") {
                         0.0
                     } else {
                         EDGE_CORNER_RADIUS
@@ -208,7 +208,36 @@ fn all_twenty_two_diagram_types_share_canvas_and_edge_design_tokens() {
                     assert_eq!(w, expected_w, "{kind} edge width");
                     assert_eq!(c, dt.edge, "{kind} edge color");
                 }
-                if matches!(kind, "state" | "class" | "er") {
+                if kind == "state" {
+                    let halo_labels: Vec<_> = scene
+                        .primitives
+                        .iter()
+                        .filter_map(|p| match p {
+                            Primitive::LabelBackground { rect, color, .. } => Some((*rect, *color)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(!halo_labels.is_empty(), "{kind}: missing edge label");
+                    for (rect, color) in halo_labels {
+                        assert_eq!(color, Color::TRANSPARENT, "{kind} label hit rect");
+                        assert!(
+                            scene.primitives.iter().any(|p| matches!(
+                                p,
+                                Primitive::RoundedRect { rect: r, color: c, .. }
+                                    if *r == rect && dt.edge_label_text.contrast_ratio(*c) >= 5.5
+                            )),
+                            "{kind} {theme_mode:?}: spline label must draw high-contrast halo"
+                        );
+                        assert!(
+                            !scene.primitives.iter().any(|p| matches!(
+                                p,
+                                Primitive::RoundedRect { rect: r, color: c, .. }
+                                    if *r == rect && *c == dt.edge_label_border
+                            )),
+                            "{kind} {theme_mode:?}: spline label must not draw bordered pill"
+                        );
+                    }
+                } else if matches!(kind, "class" | "er") {
                     let orth_labels: Vec<_> = scene
                         .primitives
                         .iter()

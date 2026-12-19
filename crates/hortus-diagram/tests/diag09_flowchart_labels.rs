@@ -6,7 +6,7 @@
 use hortus_diagram::theme::DiagramTheme;
 use hortus_diagram::{
     Color, DeterministicMetrics, Diagram, FontMetrics, LayoutOptions, Marker, Point, Primitive,
-    Rect, Scene, SystemFonts, Theme, layout_graph, parse_diagram,
+    Rect, Scene, Shape, SystemFonts, Theme, layout_graph, layout_state, parse_diagram,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
@@ -18,6 +18,14 @@ const ISSUE1_PIPELINE: &str =
 const NARROW_FANOUT: &str =
     include_str!("../../../fixtures/mermaid/flowchart/narrow-port-fanout.mmd");
 const RESEARCH: &str = include_str!("../../../fixtures/mermaid/flowchart/research.mmd");
+const DENSE_DAG: &str = include_str!("../../../fixtures/mermaid/flowchart/dense-dag.mmd");
+const SUBGRAPHS: &str = include_str!("../../../fixtures/mermaid/flowchart/subgraphs.mmd");
+const TD_LR_ROADMAP: &str = include_str!("../../../fixtures/mermaid/flowchart/td-lr-roadmap.mmd");
+const STATE_PARALLEL: &str =
+    include_str!("../../../fixtures/mermaid/state/parallel-transitions.mmd");
+const STATE_LIFECYCLE: &str = include_str!("../../../fixtures/mermaid/state/lifecycle.mmd");
+const STATE_COMPOSITE: &str = include_str!("../../../fixtures/mermaid/state/composite.mmd");
+const STATE_ANNOTATED_LR: &str = include_str!("../../../fixtures/mermaid/state/annotated-lr.mmd");
 
 const DIAG09_WIDTHS: [f64; 8] = [160.0, 240.0, 360.0, 480.0, 700.0, 760.0, 900.0, 1100.0];
 const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
@@ -1071,48 +1079,69 @@ fn research_flow_keeps_compact_vertical_axis_and_right_side_feedback() {
 
 #[test]
 fn layered_samples_are_deterministic_and_fast_at_700() {
-    for (name, source) in [
-        ("dense-labeled", DENSE_LABELED),
-        ("issue1-pipeline", ISSUE1_PIPELINE),
-    ] {
-        let graph = graph_of(source);
+    enum Case {
+        Flow(&'static str, &'static str),
+        State(&'static str, &'static str),
+    }
+    let cases = [
+        Case::Flow("dense-labeled", DENSE_LABELED),
+        Case::Flow("issue1-pipeline", ISSUE1_PIPELINE),
+        Case::Flow("td-lr-roadmap", TD_LR_ROADMAP),
+        Case::State("state-parallel-transitions", STATE_PARALLEL),
+    ];
+    for case in cases {
         let options = LayoutOptions {
             width: 700.0,
             theme: Theme::Light,
             ..LayoutOptions::default()
         };
+        type RenderCase = Box<dyn Fn(&mut dyn FontMetrics) -> Scene>;
+        let (name, render): (&str, RenderCase) = match case {
+            Case::Flow(name, source) => {
+                let graph = graph_of(source);
+                (
+                    name,
+                    Box::new(move |fonts| layout_graph(&graph, &options, fonts).unwrap().scene),
+                )
+            }
+            Case::State(name, source) => {
+                let Diagram::State(diagram) = parse_diagram(source).unwrap() else {
+                    panic!("expected state diagram");
+                };
+                (
+                    name,
+                    Box::new(move |fonts| layout_state(&diagram, &options, fonts).unwrap()),
+                )
+            }
+        };
         let mut det = DeterministicMetrics;
-        let first = layout_graph(&graph, &options, &mut det).unwrap();
-        let first_svg = first.scene.to_svg();
-        let first_paths: Vec<_> = edge_routes(&first.scene)
+        let first = render(&mut det);
+        let first_svg = first.to_svg();
+        let first_paths: Vec<_> = edge_routes(&first)
             .into_iter()
             .map(|r| (r.edge, r.points))
             .collect();
-        let first_labels = label_halos(&first.scene);
+        let first_labels = label_halos(&first);
         for run in 1..3 {
-            let next = layout_graph(&graph, &options, &mut det).unwrap();
-            let next_paths: Vec<_> = edge_routes(&next.scene)
+            let next = render(&mut det);
+            let next_paths: Vec<_> = edge_routes(&next)
                 .into_iter()
                 .map(|r| (r.edge, r.points))
                 .collect();
             assert_eq!(next_paths, first_paths, "{name}: run {run} path drift");
             assert_eq!(
-                label_halos(&next.scene),
+                label_halos(&next),
                 first_labels,
                 "{name}: run {run} label drift"
             );
-            assert_eq!(
-                next.scene.to_svg(),
-                first_svg,
-                "{name}: run {run} SVG drift"
-            );
+            assert_eq!(next.to_svg(), first_svg, "{name}: run {run} SVG drift");
         }
         let measure = |fonts: &mut dyn FontMetrics, tag: &str| {
-            let _ = layout_graph(&graph, &options, fonts).unwrap();
+            let _ = render(fonts);
             let mut times = Vec::with_capacity(5);
             for _ in 0..5 {
                 let started = Instant::now();
-                let _ = layout_graph(&graph, &options, fonts).unwrap();
+                let _ = render(fonts);
                 times.push(started.elapsed().as_secs_f64() * 1000.0);
             }
             times.sort_by(f64::total_cmp);
@@ -1123,6 +1152,335 @@ fn layered_samples_are_deterministic_and_fast_at_700() {
         measure(&mut det, "deterministic");
         if let Ok(mut sys) = SystemFonts::new() {
             measure(&mut sys, "system-fonts");
+        }
+    }
+}
+
+fn max_straight_vertical_run(points: &[Point]) -> f64 {
+    let mut best = 0.0_f64;
+    let mut cur = 0.0_f64;
+    for pair in points.windows(2) {
+        if (pair[1].x - pair[0].x).abs() < 0.5 && (pair[1].y - pair[0].y).abs() > 0.5 {
+            cur += (pair[1].y - pair[0].y).abs();
+            best = best.max(cur);
+        } else {
+            cur = 0.0;
+        }
+    }
+    best
+}
+
+fn leaf_cards(scene: &Scene) -> Vec<Rect> {
+    let mut cards = Vec::new();
+    for primitive in &scene.primitives {
+        if let Primitive::GraphShape { rect, shape, .. } = primitive
+            && !matches!(shape, Shape::Container)
+            && scene.hit_regions.iter().any(|h| h.rect == *rect)
+        {
+            cards.push(*rect);
+        }
+    }
+    cards
+}
+
+fn check_style3_unified_scene(
+    scene: &Scene,
+    theme: Theme,
+    context: &str,
+    strict_labels: bool,
+    min_marker_clear: f64,
+    max_curve_dist: f64,
+) -> SceneReport {
+    assert!(!scene.metrics.horizontal_overflow, "{context}: overflow");
+    assert_eq!(scene.metrics.node_overlaps, 0, "{context}: node overlaps");
+    let routes = edge_routes(scene);
+    let halos = label_halos(scene);
+    let cards = leaf_cards(scene);
+    let mut report = SceneReport {
+        min_label_gap: f64::INFINITY,
+        min_marker_clearance: f64::INFINITY,
+        crossings: crossing_count(&routes),
+        ..SceneReport::default()
+    };
+
+    for route in &routes {
+        assert_eq!(
+            route.corner_radius, 0.0,
+            "{context}: style 3 edge {} must have corner_radius == 0.0",
+            route.edge
+        );
+        for pt in &route.points {
+            assert!(
+                pt.x.is_finite()
+                    && pt.y.is_finite()
+                    && pt.x >= -0.5
+                    && pt.y >= -0.5
+                    && pt.x <= scene.width + 0.5
+                    && pt.y <= scene.height + 0.5,
+                "{context}: edge {} out of canvas: {pt:?}",
+                route.edge
+            );
+        }
+        let turn = max_turn_angle_deg(&route.points);
+        report.max_turn_deg = report.max_turn_deg.max(turn);
+        assert!(
+            turn < 45.0,
+            "{context}: edge {} has sharp corner {turn:.1}deg (points={})",
+            route.edge,
+            route.points.len()
+        );
+        let first = route.points[0];
+        let last = *route.points.last().unwrap();
+        for card in &cards {
+            if contains_point(*card, first, 1.5) || contains_point(*card, last, 1.5) {
+                continue;
+            }
+            assert!(
+                !route.points.windows(2).any(|pair| segment_hits(
+                    pair[0],
+                    pair[1],
+                    shrink(*card, 1.0)
+                )),
+                "{context}: edge {} penetrates card {card:?}",
+                route.edge
+            );
+        }
+    }
+
+    let dt = DiagramTheme::new(theme);
+    for (edge_id, rect) in &halos {
+        assert!(
+            scene.primitives.iter().any(|p| matches!(
+                p,
+                Primitive::LabelBackground {
+                    edge_id: id,
+                    rect: r,
+                    color,
+                } if *id == *edge_id && *r == *rect && *color == Color::TRANSPARENT
+            )),
+            "{context}: label {edge_id} missing transparent hit rect"
+        );
+        assert!(
+            scene.primitives.iter().any(|p| matches!(
+                p,
+                Primitive::RoundedRect { rect: r, color: c, .. }
+                    if *r == *rect && dt.edge_label_text.contrast_ratio(*c) >= 5.5
+            )),
+            "{context}: label {edge_id} missing high-contrast halo"
+        );
+        assert!(
+            !scene.primitives.iter().any(|p| matches!(
+                p,
+                Primitive::RoundedRect { rect: r, color: c, .. }
+                    if *r == *rect && *c == dt.edge_label_border
+            )),
+            "{context}: style 3 label {edge_id} must not draw bordered pill"
+        );
+    }
+
+    if !strict_labels {
+        return report;
+    }
+
+    let mut markers: Vec<(usize, Rect)> = Vec::new();
+    for route in &routes {
+        if route.start != Marker::None
+            && let Some(m) = marker_clearance(route.points.first(), route.points.get(1))
+        {
+            markers.push((route.edge, m));
+        }
+        if route.end != Marker::None
+            && let Some(m) = marker_clearance(
+                route.points.last(),
+                route
+                    .points
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|i| route.points.get(i)),
+            )
+        {
+            markers.push((route.edge, m));
+        }
+    }
+    for (i, (edge_a, rect_a)) in halos.iter().enumerate() {
+        for (edge_b, rect_b) in &halos[i + 1..] {
+            let gap = rect_distance(*rect_a, *rect_b);
+            report.min_label_gap = report.min_label_gap.min(gap);
+            assert!(
+                gap >= LABEL_GAP - 0.01,
+                "{context}: labels {edge_a} and {edge_b} too close: {gap:.2}px"
+            );
+        }
+    }
+    for (edge_id, rect) in &halos {
+        let inner = shrink(*rect, 0.5);
+        assert!(
+            cards.iter().all(|c| !inner.intersects(*c)),
+            "{context}: label {edge_id} {rect:?} hits a card"
+        );
+        for (marker_edge, marker) in &markers {
+            let clearance = rect_distance(*rect, *marker);
+            report.min_marker_clearance = report.min_marker_clearance.min(clearance);
+            assert!(
+                clearance >= min_marker_clear - 0.01,
+                "{context}: label {edge_id} only {clearance:.2}px from marker of edge {marker_edge}"
+            );
+        }
+        for other in &routes {
+            if other.edge == *edge_id {
+                continue;
+            }
+            assert!(
+                !other.points.windows(2).any(|pair| segment_hits(
+                    pair[0],
+                    pair[1],
+                    shrink(*rect, 1.0)
+                )),
+                "{context}: label {edge_id} covers path of edge {}",
+                other.edge
+            );
+        }
+        assert!(
+            attribution_clear(*rect, *edge_id, &routes, &cards),
+            "{context}: label {edge_id} has obstructed attribution sightline"
+        );
+        let own = routes
+            .iter()
+            .filter(|r| r.edge == *edge_id)
+            .map(|r| path_distance(*rect, &r.points))
+            .fold(f64::INFINITY, f64::min);
+        report.max_curve_distance = report.max_curve_distance.max(own);
+        assert!(
+            own <= max_curve_dist + 0.01,
+            "{context}: label {edge_id} floats {own:.2}px away from its spline"
+        );
+    }
+    report
+}
+
+/// 跨层长回边与无标签流程图统一走风格 3 舒展大弧，消除直线竖干与正交回退。
+#[test]
+fn unlabeled_flowcharts_and_sweeping_back_edges_stay_smooth() {
+    let mut det = DeterministicMetrics;
+    for width in [360.0, 480.0, 700.0, 900.0] {
+        for theme in THEMES {
+            let ctx = format!("dense-dag w={width} {theme:?}");
+            let scene = render_flowchart(DENSE_DAG, width, theme, &mut det);
+            let report = check_scene(&scene, theme, &ctx, true);
+            if width == 700.0 {
+                assert!(
+                    report.crossings <= 2,
+                    "{ctx}: dense-dag crossings {}",
+                    report.crossings
+                );
+            }
+        }
+    }
+    // research 与 narrow-port-fanout 的跨层外拱回边不得退化为长竖直直干。
+    for (name, source) in [
+        ("research", RESEARCH),
+        ("narrow-fanout", NARROW_FANOUT),
+        ("issue1-pipeline", ISSUE1_PIPELINE),
+    ] {
+        let scene = render_flowchart(source, 700.0, Theme::Light, &mut det);
+        let routes = edge_routes(&scene);
+        let mut checked_long = 0usize;
+        for route in &routes {
+            let min_y = route
+                .points
+                .iter()
+                .map(|p| p.y)
+                .fold(f64::INFINITY, f64::min);
+            let max_y = route
+                .points
+                .iter()
+                .map(|p| p.y)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let span_y = max_y - min_y;
+            let is_back = route.points.last().unwrap().y < route.points[0].y - 120.0;
+            if is_back && span_y >= 150.0 {
+                checked_long += 1;
+                let turn = max_turn_angle_deg(&route.points);
+                assert!(
+                    turn < 30.0,
+                    "{name}: long back edge {} turn {turn:.1}deg",
+                    route.edge
+                );
+                let v_ratio = max_straight_vertical_run(&route.points) / span_y;
+                assert!(
+                    v_ratio < 0.30,
+                    "{name}: long back edge {} has straight vertical trunk ratio {v_ratio:.2}",
+                    route.edge
+                );
+            }
+        }
+        assert!(
+            checked_long >= 1,
+            "{name}: expected at least one long back edge"
+        );
+    }
+}
+
+/// 含 subgraph 流程图与 stateDiagram-v2 全面统一至风格 3 样条 + 无外框光晕标签。
+#[test]
+fn subgraphs_and_state_diagrams_unify_on_style3_splines_and_halo_labels() {
+    let mut det = DeterministicMetrics;
+    for (name, source, widths) in [
+        ("subgraphs", SUBGRAPHS, &[480.0, 700.0, 900.0][..]),
+        ("td-lr-roadmap", TD_LR_ROADMAP, &[480.0, 700.0, 900.0][..]),
+    ] {
+        for &width in widths {
+            for theme in THEMES {
+                let ctx = format!("{name} w={width} {theme:?}");
+                let scene = render_flowchart(source, width, theme, &mut det);
+                let report =
+                    check_style3_unified_scene(&scene, theme, &ctx, width >= 700.0, 8.0, 10.0);
+                println!(
+                    "{ctx}: {}x{} crossings={} max_turn={:.1}deg",
+                    scene.width, scene.height, report.crossings, report.max_turn_deg
+                );
+            }
+        }
+    }
+
+    for (name, source, widths) in [
+        (
+            "state/parallel-transitions",
+            STATE_PARALLEL,
+            &[240.0, 360.0, 480.0, 700.0, 900.0][..],
+        ),
+        ("state/lifecycle", STATE_LIFECYCLE, &[360.0, 700.0][..]),
+        ("state/composite", STATE_COMPOSITE, &[480.0, 700.0][..]),
+        ("state/annotated-lr", STATE_ANNOTATED_LR, &[700.0][..]),
+    ] {
+        let Diagram::State(diagram) = parse_diagram(source).unwrap() else {
+            panic!("expected state diagram for {name}");
+        };
+        for &width in widths {
+            for theme in THEMES {
+                let ctx = format!("{name} w={width} {theme:?}");
+                let scene = layout_state(
+                    &diagram,
+                    &LayoutOptions {
+                        width,
+                        theme,
+                        ..LayoutOptions::default()
+                    },
+                    &mut det,
+                )
+                .unwrap();
+                let report =
+                    check_style3_unified_scene(&scene, theme, &ctx, width >= 360.0, 0.5, 12.0);
+                if name == "state/parallel-transitions" && width == 700.0 {
+                    assert_eq!(report.crossings, 0, "{ctx}: parallel-transitions crossings");
+                }
+                if theme == Theme::Light && width == 700.0 {
+                    println!(
+                        "{ctx}: {}x{} crossings={} max_turn={:.1}deg",
+                        scene.width, scene.height, report.crossings, report.max_turn_deg
+                    );
+                }
+            }
         }
     }
 }

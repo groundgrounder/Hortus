@@ -300,32 +300,72 @@ fn all_directions_mirror_rank_positions() {
 }
 
 fn crosses(a: Point, b: Point, r: Rect) -> bool {
-    let inside = |v, low, length| v > low + 0.01 && v < low + length - 0.01;
-    if (a.x - b.x).abs() < 0.001 {
-        inside(a.x, r.x, r.width)
-            && a.y.min(b.y) < r.y + r.height - 0.01
-            && a.y.max(b.y) > r.y + 0.01
-    } else {
-        assert!((a.y - b.y).abs() < 0.001);
-        inside(a.y, r.y, r.height)
-            && a.x.min(b.x) < r.x + r.width - 0.01
-            && a.x.max(b.x) > r.x + 0.01
+    let x0 = r.x + 0.01;
+    let x1 = r.x + r.width - 0.01;
+    let y0 = r.y + 0.01;
+    let y1 = r.y + r.height - 0.01;
+    if x1 <= x0 || y1 <= y0 {
+        return false;
     }
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    if dx.hypot(dy) < 1e-9 {
+        return a.x > x0 && a.x < x1 && a.y > y0 && a.y < y1;
+    }
+    let mut t_lo = 0.0_f64;
+    let mut t_hi = 1.0_f64;
+    if dx.abs() < 1e-12 {
+        if a.x <= x0 || a.x >= x1 {
+            return false;
+        }
+    } else {
+        let (tx0, tx1) = if dx > 0.0 {
+            ((x0 - a.x) / dx, (x1 - a.x) / dx)
+        } else {
+            ((x1 - a.x) / dx, (x0 - a.x) / dx)
+        };
+        t_lo = t_lo.max(tx0);
+        t_hi = t_hi.min(tx1);
+    }
+    if dy.abs() < 1e-12 {
+        if a.y <= y0 || a.y >= y1 {
+            return false;
+        }
+    } else {
+        let (ty0, ty1) = if dy > 0.0 {
+            ((y0 - a.y) / dy, (y1 - a.y) / dy)
+        } else {
+            ((y1 - a.y) / dy, (y0 - a.y) / dy)
+        };
+        t_lo = t_lo.max(ty0);
+        t_hi = t_hi.min(ty1);
+    }
+    t_lo < t_hi - 1e-9
 }
 
 fn segments_overlap(a: &[Point], b: &[Point]) -> bool {
-    let (a, end_a, b, end_b) = (a[0], a[1], b[0], b[1]);
-    let overlap =
-        |a: f64, b: f64, c: f64, d: f64| a.max(b).min(c.max(d)) - a.min(b).max(c.min(d)) > 0.001;
-    let equal = |a: f64, b: f64| (a - b).abs() < 0.001;
-    (equal(a.x, end_a.x)
-        && equal(b.x, end_b.x)
-        && equal(a.x, b.x)
-        && overlap(a.y, end_a.y, b.y, end_b.y))
-        || (equal(a.y, end_a.y)
-            && equal(b.y, end_b.y)
-            && equal(a.y, b.y)
-            && overlap(a.x, end_a.x, b.x, end_b.x))
+    let (a0, a1, b0, b1) = (a[0], a[1], b[0], b[1]);
+    let dax = a1.x - a0.x;
+    let day = a1.y - a0.y;
+    let dbx = b1.x - b0.x;
+    let dby = b1.y - b0.y;
+    let la = dax.hypot(day);
+    let lb = dbx.hypot(dby);
+    if la < 1e-6 || lb < 1e-6 {
+        return false;
+    }
+    if (dax * dby - day * dbx).abs() > 1e-3 * la * lb {
+        return false;
+    }
+    let dist_to_line = |p: Point| ((p.x - a0.x) * day - (p.y - a0.y) * dax).abs() / la;
+    if dist_to_line(b0) > 0.01 || dist_to_line(b1) > 0.01 {
+        return false;
+    }
+    let ux = dax / la;
+    let uy = day / la;
+    let p0 = (b0.x - a0.x) * ux + (b0.y - a0.y) * uy;
+    let p1 = (b1.x - a0.x) * ux + (b1.y - a0.y) * uy;
+    la.min(p0.max(p1)) - 0.0_f64.max(p0.min(p1)) > 0.001
 }
 
 #[test]
@@ -423,9 +463,24 @@ fn fixture_scenes_preserve_geometry_and_regions_in_both_themes() {
                             .windows(2)
                             .any(|a| reverse.windows(2).any(|b| segments_overlap(a, b)))
                     );
-                    assert_eq!(loop_path.len(), 4);
-                    assert!((loop_path[0].x - loop_path[3].x).abs() < 1.0);
-                    assert!((loop_path[0].y - loop_path[3].y).abs() > 10.0);
+                    assert!(loop_path.len() >= 8, "smooth spline self-loop expected");
+                    let first = loop_path[0];
+                    let last = *loop_path.last().unwrap();
+                    assert!((first.x - last.x).abs() < 1.0);
+                    assert!((first.y - last.y).abs() > 10.0);
+                    for triple in loop_path.windows(3) {
+                        let (ax, ay) = (triple[1].x - triple[0].x, triple[1].y - triple[0].y);
+                        let (bx, by) = (triple[2].x - triple[1].x, triple[2].y - triple[1].y);
+                        let la = ax.hypot(ay);
+                        let lb = bx.hypot(by);
+                        if la > 1e-6 && lb > 1e-6 {
+                            let turn = ((ax * bx + ay * by) / (la * lb))
+                                .clamp(-1.0, 1.0)
+                                .acos()
+                                .to_degrees();
+                            assert!(turn < 45.0, "self-loop corner too sharp: {turn:.1}deg");
+                        }
+                    }
                 }
                 for primitive in &scene.primitives {
                     if let Primitive::GraphPath {

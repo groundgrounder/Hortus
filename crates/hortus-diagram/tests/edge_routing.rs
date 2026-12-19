@@ -55,6 +55,7 @@ fn render(source: &str, width: f64, theme: Theme) -> Scene {
 
 struct Path {
     edge: usize,
+    corner_radius: f64,
     points: Vec<Point>,
 }
 
@@ -65,9 +66,13 @@ fn paths(scene: &Scene) -> Vec<Path> {
         .filter_map(|primitive| match primitive {
             // 首尾相接的虚线外框（如 C4 边界）不是连线。
             Primitive::GraphPath {
-                edge_id, points, ..
+                edge_id,
+                corner_radius,
+                points,
+                ..
             } if points.len() >= 2 && !same(points[0], points[points.len() - 1]) => Some(Path {
                 edge: *edge_id,
+                corner_radius: *corner_radius,
                 points: points.clone(),
             }),
             _ => None,
@@ -1036,13 +1041,28 @@ fn check_symbols(
     for path in &routes {
         let p = &path.points;
         let last = p.len() - 1;
+        let orthogonal = path.corner_radius > 0.0;
+        if !orthogonal {
+            let arc_len: f64 = p
+                .windows(2)
+                .map(|pair| (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y))
+                .sum();
+            if arc_len < gap - 0.01 {
+                return Err(format!("{context}: spline arc length {arc_len} < {gap}"));
+            }
+        }
         let mut cards = Vec::new();
         for (a, b) in [(p[0], p[1]), (p[last], p[last - 1])] {
             let dx = b.x - a.x;
             let dy = b.y - a.y;
-            stub = stub.min(dx.hypot(dy));
-            if !(dx.abs() < 0.01 || dy.abs() < 0.01) {
-                return Err(format!("{context}: diagonal stub"));
+            let seg_len = dx.hypot(dy);
+            if orthogonal {
+                stub = stub.min(seg_len);
+                if !(dx.abs() < 0.01 || dy.abs() < 0.01) {
+                    return Err(format!("{context}: diagonal stub"));
+                }
+            } else if seg_len < 1e-6 {
+                return Err(format!("{context}: degenerate spline endpoint"));
             }
             let vertical = dy.abs() > dx.abs();
             let Some(hit) = scene
@@ -1067,19 +1087,64 @@ fn check_symbols(
             }
             cards.push(&hit.node_id);
             ports.push((hit.node_id.as_str(), side, a));
-            let clearance = if vertical {
-                Rect {
-                    x: a.x - 6.,
-                    y: if dy > 0. { a.y } else { a.y - gap },
-                    width: 12.,
-                    height: gap,
+            let clearance = if orthogonal {
+                if vertical {
+                    Rect {
+                        x: a.x - 6.,
+                        y: if dy > 0. { a.y } else { a.y - gap },
+                        width: 12.,
+                        height: gap,
+                    }
+                } else {
+                    Rect {
+                        x: if dx > 0. { a.x } else { a.x - gap },
+                        y: a.y - 6.,
+                        width: gap,
+                        height: 12.,
+                    }
                 }
             } else {
+                let ux = dx / seg_len;
+                let uy = dy / seg_len;
+                let p1 = Point {
+                    x: a.x + ux * gap,
+                    y: a.y + uy * gap,
+                };
+                let px = -uy * 6.0;
+                let py = ux * 6.0;
+                let corners = [
+                    Point {
+                        x: a.x + px,
+                        y: a.y + py,
+                    },
+                    Point {
+                        x: a.x - px,
+                        y: a.y - py,
+                    },
+                    Point {
+                        x: p1.x + px,
+                        y: p1.y + py,
+                    },
+                    Point {
+                        x: p1.x - px,
+                        y: p1.y - py,
+                    },
+                ];
+                let min_x = corners.iter().map(|c| c.x).fold(f64::INFINITY, f64::min);
+                let max_x = corners
+                    .iter()
+                    .map(|c| c.x)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let min_y = corners.iter().map(|c| c.y).fold(f64::INFINITY, f64::min);
+                let max_y = corners
+                    .iter()
+                    .map(|c| c.y)
+                    .fold(f64::NEG_INFINITY, f64::max);
                 Rect {
-                    x: if dx > 0. { a.x } else { a.x - gap },
-                    y: a.y - 6.,
-                    width: gap,
-                    height: 12.,
+                    x: min_x,
+                    y: min_y,
+                    width: max_x - min_x,
+                    height: max_y - min_y,
                 }
             };
             if let Some((edge, r)) = labels(scene)

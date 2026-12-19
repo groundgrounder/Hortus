@@ -415,3 +415,154 @@ fn narrow_widths_split_overfull_layers_inside_the_canvas() {
     assert!(rows.len() >= 2, "five shards cannot share one 208px row");
     assert_eq!(spline_crossings(&layout.paths), 0);
 }
+
+/// ⑨ 跨多层长回边：自动升级为整条舒展单三次贝塞尔大弧，消除长竖直直干与直角折肩。
+#[test]
+fn sweeping_long_back_edge_forms_continuous_arch_without_vertical_trunk() {
+    let nodes = vec![node(100.0, 42.0); 5];
+    let edges = vec![
+        edge(0, 1, None),
+        edge(1, 2, None),
+        edge(2, 3, None),
+        edge(3, 4, None),
+        edge(4, 1, Some(64.0)),
+    ];
+    let layout = layout(&nodes, &edges, &options(Direction::TopToBottom, 640.0)).unwrap();
+    let back = &layout.paths[4];
+    assert!(back.len() >= 16, "sweeping arch should be finely sampled");
+    assert!(
+        max_turn_angle_deg(back) < 25.0,
+        "sweeping arch turn too sharp: {:.1}deg",
+        max_turn_angle_deg(back)
+    );
+    let min_y = back.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let max_y = back.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    let mut best_v = 0.0_f64;
+    let mut cur_v = 0.0_f64;
+    for pair in back.windows(2) {
+        if (pair[1].x - pair[0].x).abs() < 0.5 && (pair[1].y - pair[0].y).abs() > 0.5 {
+            cur_v += (pair[1].y - pair[0].y).abs();
+            best_v = best_v.max(cur_v);
+        } else {
+            cur_v = 0.0;
+        }
+    }
+    assert!(
+        best_v / (max_y - min_y).max(1.0) < 0.30,
+        "back edge kept straight vertical trunk ({best_v:.1} / {:.1})",
+        max_y - min_y
+    );
+    for mid in [2usize, 3] {
+        assert!(back.windows(2).all(|pair| !segment_intersects(
+            pair[0],
+            pair[1],
+            layout.rects[mid]
+        )));
+    }
+    assert_eq!(spline_crossings(&layout.paths), 0);
+}
+
+/// ⑩ 共享走廊避障平滑样条（`corridor::smooth_corridor_spline`）：
+/// 2 点直线保真、L 形单弯、Z 形对称 S 弯、多折 U 弯、紧邻障碍自适应收紧与 `min_y` 保底。
+#[test]
+fn corridor_spline_smooths_bends_while_respecting_obstacles_and_min_y() {
+    use super::corridor::{CorridorSmoothOptions, smooth_corridor_spline};
+
+    let canvas = (600.0, 500.0);
+    // 1) 2 点直连保持直线。
+    let straight = vec![Point { x: 100.0, y: 50.0 }, Point { x: 100.0, y: 180.0 }];
+    let out_straight = smooth_corridor_spline(
+        &straight,
+        &CorridorSmoothOptions {
+            obstacles: &[],
+            canvas,
+            min_y: None,
+            avoid_paths: &[],
+            avoid_labels: &[],
+            clearance: 2.0,
+        },
+    );
+    assert_eq!(out_straight, straight);
+
+    // 2) 3 点 L 形单弯平滑为柔和单三次曲线。
+    let l_bend = vec![
+        Point { x: 100.0, y: 60.0 },
+        Point { x: 100.0, y: 160.0 },
+        Point { x: 240.0, y: 160.0 },
+    ];
+    let out_l = smooth_corridor_spline(
+        &l_bend,
+        &CorridorSmoothOptions {
+            obstacles: &[],
+            canvas,
+            min_y: None,
+            avoid_paths: &[],
+            avoid_labels: &[],
+            clearance: 2.0,
+        },
+    );
+    assert!(out_l.len() >= 10);
+    assert_eq!(out_l[0], l_bend[0]);
+    assert_eq!(*out_l.last().unwrap(), l_bend[2]);
+    assert!(max_turn_angle_deg(&out_l) < 25.0);
+
+    // 3) 4 点 Z 形折线平滑为对称 S 形曲线。
+    let z_bend = vec![
+        Point { x: 120.0, y: 60.0 },
+        Point { x: 120.0, y: 140.0 },
+        Point { x: 260.0, y: 140.0 },
+        Point { x: 260.0, y: 220.0 },
+    ];
+    let out_z = smooth_corridor_spline(
+        &z_bend,
+        &CorridorSmoothOptions {
+            obstacles: &[],
+            canvas,
+            min_y: None,
+            avoid_paths: &[],
+            avoid_labels: &[],
+            clearance: 2.0,
+        },
+    );
+    assert!(out_z.len() >= 14);
+    assert_eq!(out_z[0], z_bend[0]);
+    assert_eq!(*out_z.last().unwrap(), z_bend[3]);
+    assert!(max_turn_angle_deg(&out_z) < 25.0);
+
+    // 4) 紧邻内侧障碍的 U 形多折路径自动收紧张力，零穿障且严守 min_y。
+    let u_bend = vec![
+        Point { x: 80.0, y: 220.0 },
+        Point { x: 80.0, y: 100.0 },
+        Point { x: 320.0, y: 100.0 },
+        Point { x: 320.0, y: 220.0 },
+    ];
+    let tight_obstacle = Rect {
+        x: 92.0,
+        y: 112.0,
+        width: 216.0,
+        height: 120.0,
+    };
+    let out_u = smooth_corridor_spline(
+        &u_bend,
+        &CorridorSmoothOptions {
+            obstacles: &[tight_obstacle],
+            canvas,
+            min_y: Some(98.0),
+            avoid_paths: &[],
+            avoid_labels: &[],
+            clearance: 2.0,
+        },
+    );
+    assert!(out_u.len() >= 10);
+    assert!(max_turn_angle_deg(&out_u) < 45.0);
+    assert!(
+        out_u.iter().all(|p| p.y >= 97.5),
+        "min_y violated by corridor spline"
+    );
+    assert!(
+        out_u
+            .windows(2)
+            .all(|pair| !segment_intersects(pair[0], pair[1], tight_obstacle)),
+        "corridor spline penetrated tight obstacle"
+    );
+}
