@@ -622,7 +622,8 @@ internal class ReaderViewModel(application: Application) : AndroidViewModel(appl
     }
 
     private fun isReadablePath(path: String): Boolean =
-        path.endsWith(".md", ignoreCase = true) || path.endsWith(".mmd", ignoreCase = true)
+        listOf(".md", ".markdown", ".mkd", ".mdown", ".mkdn", ".mmd")
+            .any { path.endsWith(it, ignoreCase = true) }
 
     internal suspend fun awaitSearchIdle() = searchKnowledgeController.awaitSearchIdle()
     internal suspend fun awaitKnowledgeIdle() = searchKnowledgeController.awaitKnowledgeIdle()

@@ -18,7 +18,7 @@ class DebugPreviewProvider : ContentProvider() {
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         if (mode != "r") throw FileNotFoundException("read-only")
         val name = uri.lastPathSegment ?: throw FileNotFoundException("missing name")
-        if (!name.matches(Regex("[A-Za-z0-9_.-]{1,120}\\.(md|markdown|mmd)"))) {
+        if (!name.matches(Regex("(?i)[A-Za-z0-9_.-]{1,120}\\.(md|markdown|mkd|mdown|mkdn|mmd)"))) {
             throw FileNotFoundException("invalid name")
         }
         val directory = context?.getExternalFilesDir(null) ?: throw FileNotFoundException("no dir")

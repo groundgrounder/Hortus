@@ -279,8 +279,9 @@ internal class DocumentRepository(
             val base = fileName.substringAfterLast('/').ifBlank { "preview.md" }
             val cleaned = base.replace(Regex("[^\\p{L}\\p{N}._ -]"), "_").take(100)
                 .ifBlank { "preview.md" }
-            val safe = if (cleaned.lowercase().endsWith(".md") ||
-                cleaned.lowercase().endsWith(".mmd")
+            val lower = cleaned.lowercase()
+            val safe = if (listOf(".md", ".markdown", ".mkd", ".mdown", ".mkdn", ".mmd")
+                .any { lower.endsWith(it) }
             ) {
                 cleaned
             } else {

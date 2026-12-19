@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.dp
 import io.github.groundgrounder.hortus.DebugProbes.debugPanel
 import io.github.groundgrounder.hortus.core.TreeEntry
 
+private val READABLE_EXTENSIONS = listOf(".md", ".markdown", ".mkd", ".mdown", ".mkdn", ".mmd")
+
 @Composable
 internal fun FileTreeList(
     entries: List<TreeEntry>,
@@ -36,8 +38,7 @@ internal fun FileTreeList(
     val grouped = remember(entries) {
         entries
             .filter { entry ->
-                entry.directory || entry.path.lowercase().endsWith(".md") ||
-                    entry.path.lowercase().endsWith(".mmd")
+                entry.directory || READABLE_EXTENSIONS.any { entry.path.endsWith(it, ignoreCase = true) }
             }
             .groupBy { it.parent }
             .mapValues { (_, children) ->
