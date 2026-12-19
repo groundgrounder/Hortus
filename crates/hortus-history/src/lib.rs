@@ -15,6 +15,9 @@ mod digest;
 pub mod review;
 pub mod rollback;
 pub mod snapshot;
+mod transcript;
+
+pub use transcript::trim_transcript_json;
 
 pub const FORMAT_VERSION: u32 = 1;
 pub const SESSIONS_DIRECTORY: &str = "agent-sessions";
@@ -22,7 +25,7 @@ const METADATA_FILE: &str = "session.json";
 const MANIFEST_FILE: &str = "manifest.json";
 const SNAPSHOT_DIRECTORY: &str = "snapshot";
 const TRANSCRIPT_FILE: &str = "transcript.json";
-const MAX_TRANSCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_TRANSCRIPT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,13 +249,14 @@ impl HistoryStore {
 
     /// 只有完整快照发布出的 `ready` 才能进入 `running`；迟到的 running 不改终态。
     pub fn mark_running(&self, id: &str) -> io::Result<SessionRecord> {
-        self.update(id, |record| {
-            if record.state != SessionState::Ready {
-                return Ok(false);
+        self.update(id, |record| match record.state {
+            SessionState::Running => Ok(false),
+            SessionState::Ready => {
+                record.state = SessionState::Running;
+                record.started_at_ms = Some(now_ms());
+                Ok(true)
             }
-            record.state = SessionState::Running;
-            record.started_at_ms = Some(now_ms());
-            Ok(true)
+            _ => Err(io::Error::other("history.invalid_state_transition")),
         })
     }
 
@@ -327,11 +331,23 @@ impl HistoryStore {
     pub fn save_transcript(&self, id: &str, json: &str) -> io::Result<()> {
         let path = self.transcript_path(id)?;
         validate_transcript(json)?;
+        self.write_transcript(id, &path, json)
+    }
+
+    /// Save the most recent conversation entries within the shared size limit.
+    pub fn save_transcript_bounded(&self, id: &str, json: &str) -> io::Result<bool> {
+        let path = self.transcript_path(id)?;
+        let (json, truncated) = trim_transcript_json(json, MAX_TRANSCRIPT_BYTES as usize)?;
+        self.write_transcript(id, &path, &json)?;
+        Ok(truncated)
+    }
+
+    fn write_transcript(&self, id: &str, path: &Path, json: &str) -> io::Result<()> {
         let record = self.record(id)?;
         if fs::canonicalize(self.sessions_directory())?.starts_with(&record.vault) {
             return Err(io::Error::other("history.transcript_in_vault"));
         }
-        atomic_write(&path, json.as_bytes())
+        atomic_write(path, json.as_bytes())
     }
 
     pub fn load_transcript(&self, id: &str) -> io::Result<Option<String>> {
@@ -423,22 +439,7 @@ impl HistoryStore {
 
     /// 完整快照必须同时具备统计、快照目录与条目数一致的清单。
     fn snapshot_complete(&self, record: &SessionRecord) -> bool {
-        let Some(stats) = record.stats.as_ref() else {
-            return false;
-        };
-        let (Ok(directory), Ok(manifest)) = (
-            self.snapshot_directory(&record.id),
-            self.manifest_path(&record.id),
-        ) else {
-            return false;
-        };
-        let Ok(data) = fs::read(manifest) else {
-            return false;
-        };
-        let Ok(entries) = serde_json::from_slice::<Vec<snapshot::ManifestEntry>>(&data) else {
-            return false;
-        };
-        directory.is_dir() && entries.len() as u64 == stats.entries
+        record.stats.is_some() && self.load_snapshot(record, None, true).is_ok()
     }
 
     /// 按创建时间倒序列出会话；可按规范化库根筛选。

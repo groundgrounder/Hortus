@@ -9,11 +9,6 @@ use std::path::Path;
 
 use crate::review::{safe_join, validate_relative};
 
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(not(target_os = "macos"))]
-const O_NOFOLLOW: i32 = 0x2_0000;
-
 const SHA256_INITIAL: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -196,10 +191,10 @@ impl Sha256 {
     }
 }
 
-fn open_read(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn open_read(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
 }
 
@@ -218,6 +213,14 @@ fn kind_name(metadata: &fs::Metadata) -> Option<&'static str> {
 
 fn prefix(kind: &str, mode: u32) -> Vec<u8> {
     format!("{kind}\0{mode:o}\0").into_bytes()
+}
+
+pub(crate) fn file_state_digest(bytes: &[u8], mode: u32) -> String {
+    let mut hash = Sha256::new();
+    hash.update(&prefix("file", mode));
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+    format!("sha256:{}", hash.finish())
 }
 
 /// 当前磁盘状态的强指纹；条目缺失返回 `None`。
@@ -268,6 +271,20 @@ pub(crate) fn state_digest(root: &Path, relative: &str) -> io::Result<Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_read_rejects_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        let link = root.path().join("link");
+        fs::write(&file, "original").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(open_read(&file).is_ok());
+        assert_eq!(
+            open_read(&link).unwrap_err().raw_os_error(),
+            Some(libc::ELOOP)
+        );
+    }
 
     #[test]
     fn sha256_matches_known_vectors() {

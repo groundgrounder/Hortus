@@ -614,6 +614,7 @@ name = "hortus-history"
 version = "1.5.0"
 dependencies = [
  "hortus-vault",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

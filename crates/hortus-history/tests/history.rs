@@ -415,7 +415,11 @@ fn late_running_never_overrides_a_terminal_state() {
         .finish(&record.id, SessionState::Exited, Some(0))
         .unwrap();
     assert_eq!(
-        store.mark_running(&record.id).unwrap().state,
+        store.mark_running(&record.id).unwrap_err().to_string(),
+        "history.invalid_state_transition"
+    );
+    assert_eq!(
+        store.record(&record.id).unwrap().state,
         SessionState::Exited
     );
     assert_eq!(
@@ -432,7 +436,11 @@ fn late_running_never_overrides_a_terminal_state() {
         .finish(&cancelled.id, SessionState::Cancelled, None)
         .unwrap();
     assert_eq!(
-        store.mark_running(&cancelled.id).unwrap().state,
+        store.mark_running(&cancelled.id).unwrap_err().to_string(),
+        "history.invalid_state_transition"
+    );
+    assert_eq!(
+        store.record(&cancelled.id).unwrap().state,
         SessionState::Cancelled
     );
 }

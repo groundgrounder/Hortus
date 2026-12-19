@@ -724,3 +724,51 @@ fn read_only_parent_directories_are_restored_after_rollback() {
         0o555
     );
 }
+
+#[test]
+fn active_session_can_be_reviewed_but_rejects_all_rollback_entry_points() {
+    let fixture = Fixture::new(|vault| fs::write(vault.join("note.md"), "before\n").unwrap());
+    fixture.store.mark_running(&fixture.session).unwrap();
+    fs::write(fixture.vault.join("note.md"), "after\n").unwrap();
+    assert_eq!(fixture.review().len(), 1);
+    let detail = fixture
+        .store
+        .review_entry(&fixture.session, "note.md", None, None)
+        .unwrap();
+    let expectation = expectation_of(&detail.entry);
+    let temporary = fixture.temporary.path();
+    assert_eq!(
+        fixture
+            .store
+            .rollback_hunk(
+                &fixture.session,
+                "note.md",
+                None,
+                &expectation,
+                0,
+                &detail.hunks[0],
+                temporary,
+                None,
+            )
+            .unwrap_err()
+            .to_string(),
+        "history.session_active"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .rollback_entry(&fixture.session, &expectation, temporary, None)
+            .unwrap_err()
+            .to_string(),
+        "history.session_active"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .rollback_session(&fixture.session, &[expectation], temporary, None)
+            .unwrap_err()
+            .to_string(),
+        "history.session_active"
+    );
+    assert_eq!(fixture.read("note.md"), b"after\n");
+}

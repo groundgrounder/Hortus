@@ -30,11 +30,6 @@ const READ_CHUNK: usize = 64 * 1024;
 const RENAME_SIMILARITY_MIN: f64 = 0.5;
 const RENAME_SHARED_LINES_MIN: usize = 2;
 
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(not(target_os = "macos"))]
-const O_NOFOLLOW: i32 = 0x2_0000;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeKind {
@@ -367,7 +362,7 @@ impl HistoryStore {
         verify: bool,
     ) -> io::Result<(PathBuf, BTreeMap<String, ManifestEntry>)> {
         let snapshot = self.snapshot_directory(&record.id)?;
-        match fs::metadata(&snapshot) {
+        match fs::symlink_metadata(&snapshot) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Err(key_error("history.missing_snapshot")),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -953,7 +948,7 @@ pub(crate) fn disk_entry(root: &Path, relative: &str) -> io::Result<ManifestEntr
     })
 }
 
-fn kind_name(metadata: &fs::Metadata) -> Option<&'static str> {
+pub(crate) fn kind_name(metadata: &fs::Metadata) -> Option<&'static str> {
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
         Some("symlink")
@@ -969,7 +964,7 @@ fn kind_name(metadata: &fs::Metadata) -> Option<&'static str> {
 fn open_read(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
 }
 
@@ -1284,6 +1279,20 @@ pub(crate) fn check_cancel(cancel: Option<&AtomicBool>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_read_rejects_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        let link = root.path().join("link");
+        fs::write(&file, "original").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(open_read(&file).is_ok());
+        assert_eq!(
+            open_read(&link).unwrap_err().raw_os_error(),
+            Some(libc::ELOOP)
+        );
+    }
 
     #[test]
     fn diff_hunks_keep_context_and_line_numbers() {

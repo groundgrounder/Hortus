@@ -130,7 +130,7 @@ fn transcript_is_atomic_private_bounded_and_stays_out_of_the_vault() {
             .to_string(),
         "history.invalid_transcript"
     );
-    let too_large = format!("\"{}\"", "x".repeat(4 * 1024 * 1024 - 1));
+    let too_large = format!("\"{}\"", "x".repeat(8 * 1024 * 1024 - 1));
     assert_eq!(
         store
             .save_transcript(id, &too_large)
@@ -145,7 +145,7 @@ fn transcript_is_atomic_private_bounded_and_stays_out_of_the_vault() {
     assert_eq!(fs::read_to_string(&path).unwrap(), transcript);
 
     // The byte ceiling is inclusive and replacement keeps the file private.
-    let maximum = format!("\"{}\"", "x".repeat(4 * 1024 * 1024 - 2));
+    let maximum = format!("\"{}\"", "x".repeat(8 * 1024 * 1024 - 2));
     store.save_transcript(id, &maximum).unwrap();
     assert_eq!(store.load_transcript(id).unwrap().unwrap(), maximum);
     assert_eq!(
@@ -225,4 +225,116 @@ fn recoverable_sessions_prefer_transcripts_then_activity_and_keep_adapters_disti
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn bounded_transcript_compacts_both_desktop_formats_and_keeps_the_newest_items() {
+    use hortus_history::trim_transcript_json;
+    use serde_json::{Value, json};
+    const BUDGET: usize = 8 * 1024 * 1024;
+    let (_root, store, vault) = fixture();
+    let record = store.begin(&vault, None).unwrap();
+    let original = " { \"items\" : [] } ";
+    assert_eq!(
+        trim_transcript_json(original, BUDGET).unwrap(),
+        (original.into(), false)
+    );
+    assert!(!store.save_transcript_bounded(&record.id, original).unwrap());
+
+    let tool = "汉".repeat(1800);
+    let thought = "日".repeat(1900);
+    let timeline = json!({"version":1,"items":[
+        {"kind":"trace_group","steps":[{"step_kind":"thought","text":thought},{"step_kind":"tool","output":tool}]},
+        {"traceGroup":{"_0":{"steps":[{"tool":{"_0":{"output":tool}}},{"thought":{"_0":{"text":thought}}}]}}},
+        {"kind":"assistant","text":"recent"}
+    ]});
+    let timeline = timeline.to_string();
+    let (tools_only, _) = trim_transcript_json(&timeline, timeline.len() - 2000).unwrap();
+    let tools_only: Value = serde_json::from_str(&tools_only).unwrap();
+    assert!(
+        tools_only["items"][0]["steps"][1]["output"]
+            .as_str()
+            .unwrap()
+            .ends_with('…')
+    );
+    assert!(
+        tools_only["items"][1]["traceGroup"]["_0"]["steps"][0]["tool"]["_0"]["output"]
+            .as_str()
+            .unwrap()
+            .ends_with('…')
+    );
+    assert_eq!(tools_only["items"][0]["steps"][0]["text"], thought);
+    let (thoughts_too, _) = trim_transcript_json(&timeline, timeline.len() - 4500).unwrap();
+    let thoughts_too: Value = serde_json::from_str(&thoughts_too).unwrap();
+    assert!(
+        thoughts_too["items"][0]["steps"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with('…')
+    );
+    assert!(
+        thoughts_too["items"][1]["traceGroup"]["_0"]["steps"][1]["thought"]["_0"]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with('…')
+    );
+
+    let oversized = json!({"version":1,"items":[
+        {"kind":"user","text":"x".repeat(BUDGET)},
+        {"kind":"user","text":"recent user"},
+        {"kind":"assistant","text":"recent assistant"}
+    ]})
+    .to_string();
+    let (trimmed, true) = trim_transcript_json(&oversized, BUDGET).unwrap() else {
+        panic!("expected truncation");
+    };
+    assert_eq!(
+        trim_transcript_json(&oversized, BUDGET).unwrap(),
+        (trimmed.clone(), true)
+    );
+    assert!(
+        store
+            .save_transcript_bounded(&record.id, &oversized)
+            .unwrap()
+    );
+    let path = session_file(&store, &record.id, "transcript.json");
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(store.has_transcript(&record.id));
+    let saved = store.load_transcript(&record.id).unwrap().unwrap();
+    assert_eq!(saved, trimmed);
+    assert!(saved.len() <= BUDGET);
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved["truncated"], true);
+    assert_eq!(saved["items"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["items"][1]["text"], "recent assistant");
+    assert!(trim_transcript_json(&oversized, 2).is_err());
+    assert!(trim_transcript_json("not JSON", 100).is_err());
+}
+
+#[test]
+fn recovery_rejects_a_missing_snapshot_entry_and_a_replaced_type() {
+    let (_root, store, vault) = fixture();
+    let first = store.begin(&vault, None).unwrap();
+    let second = store.begin(&vault, None).unwrap();
+    store.mark_running(&first.id).unwrap();
+    fs::remove_file(store.snapshot_directory(&first.id).unwrap().join("note.md")).unwrap();
+    let replaced = store
+        .snapshot_directory(&second.id)
+        .unwrap()
+        .join("note.md");
+    fs::remove_file(&replaced).unwrap();
+    fs::create_dir(&replaced).unwrap();
+    assert_eq!(
+        store.resume_session(&second.id).unwrap_err().to_string(),
+        "history.incomplete_session"
+    );
+    assert_eq!(store.recover().unwrap(), 0);
+    for record in [first, second] {
+        let record = store.record(&record.id).unwrap();
+        assert_eq!(record.state, SessionState::Failed);
+        assert_eq!(record.error.as_deref(), Some("history.incomplete_session"));
+    }
 }
