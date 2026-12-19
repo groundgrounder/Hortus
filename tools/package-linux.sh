@@ -51,7 +51,13 @@ smoke_installed_single_file() (
   fi
 )
 
+if [[ "$#" -eq 1 && "$1" == --smoke-single-file-inner ]]; then
+  smoke_installed_single_file
+  exit
+fi
+
 if [[ "$#" -eq 1 && "$1" == --smoke-single-file ]]; then
+  script_path="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
   smoke_dir="$(mktemp -d)"
   trap 'rm -rf -- "$smoke_dir"' EXIT
   export XDG_CONFIG_HOME="$smoke_dir/config" XDG_CACHE_HOME="$smoke_dir/cache"
@@ -62,8 +68,7 @@ if [[ "$#" -eq 1 && "$1" == --smoke-single-file ]]; then
   export HORTUS_CONFIG_DIR="$XDG_CONFIG_HOME/hortus" HORTUS_CACHE_DIR="$XDG_CACHE_HOME/hortus"
   export HORTUS_DATA_DIR="$XDG_DATA_HOME/hortus"
   export GDK_BACKEND=x11 GSK_RENDERER=cairo GSETTINGS_BACKEND=memory GTK_A11Y=none GTK_USE_PORTAL=0
-  export -f smoke_installed_single_file
-  xvfb-run -a -s '-screen 0 1440x1000x24 -nolisten tcp' dbus-run-session -- bash -c smoke_installed_single_file
+  xvfb-run -a -s '-screen 0 1440x1000x24 -nolisten tcp' dbus-run-session -- bash "$script_path" --smoke-single-file-inner
   exit
 fi
 

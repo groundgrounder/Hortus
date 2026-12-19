@@ -175,7 +175,7 @@ pub(crate) fn bilayer_crossings(graph: &Layered, position: &[usize], layer: usiz
             let mut cursor = pair.1 + 1;
             while cursor > 0 {
                 not_greater += tree[cursor];
-                cursor -= cursor & cursor.wrapping_neg();
+                cursor -= 1usize << cursor.trailing_zeros();
             }
             count += seen - not_greater;
         }
@@ -183,7 +183,7 @@ pub(crate) fn bilayer_crossings(graph: &Layered, position: &[usize], layer: usiz
             let mut cursor = pair.1 + 1;
             while cursor <= size {
                 tree[cursor] += 1;
-                cursor += cursor & cursor.wrapping_neg();
+                cursor += 1usize << cursor.trailing_zeros();
             }
             seen += 1;
         }
