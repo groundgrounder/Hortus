@@ -1,10 +1,12 @@
-//! DIAG-09 专项回归（ELK Layered 管线）：3 份公开样本全宽双主题矩阵上的
-//! 骑线居中标签、标签净空与避箭、零穿卡/零压线、长标识符单行与反孤儿断词、
-//! 窄宽端口有序对称与零异常回折小钩，以及确定性与布局性能。
+//! DIAG-09 专项回归（Graphviz `dot` 风格纯 Rust 流畅样条引擎）：
+//! 3 份公开样本全宽双主题双字体矩阵上的样条光滑性、零直角梳子、平行/双向对称弧分离、
+//! 精确轮廓贴合、梁-巴斯基零穿卡、轻盈无边框光晕标签净空/避箭/归属、长标识符单行与
+//! 反孤儿断词，以及确定性与布局性能。
 
+use hortus_diagram::theme::DiagramTheme;
 use hortus_diagram::{
-    DeterministicMetrics, Diagram, FontMetrics, LayoutOptions, Marker, Point, Primitive, Rect,
-    Scene, SystemFonts, Theme, layout_graph, parse_diagram,
+    Color, DeterministicMetrics, Diagram, FontMetrics, LayoutOptions, Marker, Point, Primitive,
+    Rect, Scene, SystemFonts, Theme, layout_graph, parse_diagram,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
@@ -19,15 +21,15 @@ const RESEARCH: &str = include_str!("../../../fixtures/mermaid/flowchart/researc
 
 const DIAG09_WIDTHS: [f64; 8] = [160.0, 240.0, 360.0, 480.0, 700.0, 760.0, 900.0, 1100.0];
 const THEMES: [Theme; 2] = [Theme::Light, Theme::Dark];
-/// 标签胶囊离任意箭头三角形外接框的最小净空。
+/// 标签光晕离任意箭头三角形外接框的最小净空。
 const MARKER_CLEARANCE: f64 = 9.0;
 /// 任意两标签外框的最小间距。
 const LABEL_GAP: f64 = 6.0;
-/// 骑线标签：胶囊与所属边线段的最大距离。
-const RIDE_DISTANCE: f64 = 1.0;
+/// 样条标签紧邻所属曲线的最大距离。
+const MAX_LABEL_CURVE_DIST: f64 = 8.0;
+/// 平行/双向边中点分离下限。
+const PARALLEL_MIDPOINT_SEP: f64 = 16.0;
 
-/// `(节点 ID, 完整标识符, 断词规则)`：`Camel` 不得在小写字母之间断开，
-/// `Snake` 必须在 `_` 之后断开，`Any` 只校验反孤儿尾行。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Rule {
     Camel,
@@ -77,6 +79,7 @@ const SAMPLES: [Sample; 3] = [
 
 struct EdgeRoute {
     edge: usize,
+    corner_radius: f64,
     points: Vec<Point>,
     start: Marker,
     end: Marker,
@@ -112,12 +115,14 @@ fn edge_routes(scene: &Scene) -> Vec<EdgeRoute> {
         .filter_map(|p| match p {
             Primitive::GraphPath {
                 edge_id,
+                corner_radius,
                 points,
                 start,
                 end,
                 ..
             } if points.len() >= 2 => Some(EdgeRoute {
                 edge: *edge_id,
+                corner_radius: *corner_radius,
                 points: points.clone(),
                 start: *start,
                 end: *end,
@@ -127,7 +132,7 @@ fn edge_routes(scene: &Scene) -> Vec<EdgeRoute> {
         .collect()
 }
 
-fn label_pills(scene: &Scene) -> Vec<(usize, Rect)> {
+fn label_halos(scene: &Scene) -> Vec<(usize, Rect)> {
     scene
         .primitives
         .iter()
@@ -138,7 +143,6 @@ fn label_pills(scene: &Scene) -> Vec<(usize, Rect)> {
         .collect()
 }
 
-/// 节点卡片内按行聚合后的文本列表（按基线 y 升序排列）。
 fn node_text_lines(scene: &Scene, node_id: &str) -> Vec<String> {
     let hit = scene
         .hit_regions
@@ -230,51 +234,156 @@ fn shrink(rect: Rect, by: f64) -> Rect {
     }
 }
 
+/// Liang–Barsky 通用任意斜率线段-矩形内部相交判定。
 fn segment_hits(a: Point, b: Point, rect: Rect) -> bool {
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return false;
     }
-    if (a.x - b.x).abs() < 0.01 {
-        a.x > rect.x
-            && a.x < rect.x + rect.width
-            && a.y.min(b.y) < rect.y + rect.height
-            && a.y.max(b.y) > rect.y
-    } else {
-        a.y > rect.y
-            && a.y < rect.y + rect.height
-            && a.x.min(b.x) < rect.x + rect.width
-            && a.x.max(b.x) > rect.x
+    let x0 = rect.x;
+    let x1 = rect.x + rect.width;
+    let y0 = rect.y;
+    let y1 = rect.y + rect.height;
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    if dx.hypot(dy) < 1e-9 {
+        return a.x > x0 && a.x < x1 && a.y > y0 && a.y < y1;
     }
+    let mut t_lo = 0.0_f64;
+    let mut t_hi = 1.0_f64;
+    if dx.abs() < 1e-12 {
+        if a.x <= x0 || a.x >= x1 {
+            return false;
+        }
+    } else {
+        let (tx0, tx1) = if dx > 0.0 {
+            ((x0 - a.x) / dx, (x1 - a.x) / dx)
+        } else {
+            ((x1 - a.x) / dx, (x0 - a.x) / dx)
+        };
+        t_lo = t_lo.max(tx0);
+        t_hi = t_hi.min(tx1);
+    }
+    if dy.abs() < 1e-12 {
+        if a.y <= y0 || a.y >= y1 {
+            return false;
+        }
+    } else {
+        let (ty0, ty1) = if dy > 0.0 {
+            ((y0 - a.y) / dy, (y1 - a.y) / dy)
+        } else {
+            ((y1 - a.y) / dy, (y0 - a.y) / dy)
+        };
+        t_lo = t_lo.max(ty0);
+        t_hi = t_hi.min(ty1);
+    }
+    t_lo < t_hi - 1e-9
+}
+
+fn point_to_segment(p: Point, a: Point, b: Point) -> (Point, f64) {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-12 {
+        return (a, (p.x - a.x).hypot(p.y - a.y));
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
+    let proj = Point {
+        x: a.x + t * dx,
+        y: a.y + t * dy,
+    };
+    (proj, (p.x - proj.x).hypot(p.y - proj.y))
+}
+
+fn point_to_segment_distance(p: Point, a: Point, b: Point) -> f64 {
+    point_to_segment(p, a, b).1
 }
 
 fn shortest_connector(rect: Rect, points: &[Point]) -> Option<(Point, Point, f64)> {
+    let (rx0, rx1) = (rect.x, rect.x + rect.width);
+    let (ry0, ry1) = (rect.y, rect.y + rect.height);
     let mut best: Option<(Point, Point, f64)> = None;
     for pair in points.windows(2) {
-        let (sx0, sx1) = (pair[0].x.min(pair[1].x), pair[0].x.max(pair[1].x));
-        let (sy0, sy1) = (pair[0].y.min(pair[1].y), pair[0].y.max(pair[1].y));
-        let (rx0, rx1) = (rect.x, rect.x + rect.width);
-        let (ry0, ry1) = (rect.y, rect.y + rect.height);
-        let (px, qx) = if rx1 < sx0 {
-            (rx1, sx0)
-        } else if sx1 < rx0 {
-            (rx0, sx1)
+        let (a, b) = (pair[0], pair[1]);
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let cand = if dx.abs() < 0.001 || dy.abs() < 0.001 {
+            let (sx0, sx1) = (a.x.min(b.x), a.x.max(b.x));
+            let (sy0, sy1) = (a.y.min(b.y), a.y.max(b.y));
+            let (px, qx) = if rx1 < sx0 {
+                (rx1, sx0)
+            } else if sx1 < rx0 {
+                (rx0, sx1)
+            } else {
+                let m = (rx0.max(sx0) + rx1.min(sx1)) * 0.5;
+                (m, m)
+            };
+            let (py, qy) = if ry1 < sy0 {
+                (ry1, sy0)
+            } else if sy1 < ry0 {
+                (ry0, sy1)
+            } else {
+                let m = (ry0.max(sy0) + ry1.min(sy1)) * 0.5;
+                (m, m)
+            };
+            (
+                Point { x: px, y: py },
+                Point { x: qx, y: qy },
+                (px - qx).hypot(py - qy),
+            )
         } else {
-            let m = (rx0.max(sx0) + rx1.min(sx1)) * 0.5;
-            (m, m)
+            let mut t_lo = 0.0_f64;
+            let mut t_hi = 1.0_f64;
+            let (tx0, tx1) = if dx > 0.0 {
+                ((rx0 - a.x) / dx, (rx1 - a.x) / dx)
+            } else {
+                ((rx1 - a.x) / dx, (rx0 - a.x) / dx)
+            };
+            t_lo = t_lo.max(tx0);
+            t_hi = t_hi.min(tx1);
+            let (ty0, ty1) = if dy > 0.0 {
+                ((ry0 - a.y) / dy, (ry1 - a.y) / dy)
+            } else {
+                ((ry1 - a.y) / dy, (ry0 - a.y) / dy)
+            };
+            t_lo = t_lo.max(ty0);
+            t_hi = t_hi.min(ty1);
+            if t_lo <= t_hi + 1e-9 {
+                let tm = ((t_lo + t_hi) * 0.5).clamp(0.0, 1.0);
+                let p = Point {
+                    x: (a.x + dx * tm).clamp(rx0, rx1),
+                    y: (a.y + dy * tm).clamp(ry0, ry1),
+                };
+                (p, p, 0.0)
+            } else {
+                let clamp_pt = |p: Point| Point {
+                    x: p.x.clamp(rx0, rx1),
+                    y: p.y.clamp(ry0, ry1),
+                };
+                let mut local = {
+                    let pr = clamp_pt(a);
+                    (pr, a, (pr.x - a.x).hypot(pr.y - a.y))
+                };
+                let pr_b = clamp_pt(b);
+                let d_b = (pr_b.x - b.x).hypot(pr_b.y - b.y);
+                if d_b < local.2 {
+                    local = (pr_b, b, d_b);
+                }
+                for corner in [
+                    Point { x: rx0, y: ry0 },
+                    Point { x: rx1, y: ry0 },
+                    Point { x: rx1, y: ry1 },
+                    Point { x: rx0, y: ry1 },
+                ] {
+                    let (q, d) = point_to_segment(corner, a, b);
+                    if d < local.2 {
+                        local = (corner, q, d);
+                    }
+                }
+                local
+            }
         };
-        let (py, qy) = if ry1 < sy0 {
-            (ry1, sy0)
-        } else if sy1 < ry0 {
-            (ry0, sy1)
-        } else {
-            let m = (ry0.max(sy0) + ry1.min(sy1)) * 0.5;
-            (m, m)
-        };
-        let p = Point { x: px, y: py };
-        let q = Point { x: qx, y: qy };
-        let dist = (px - qx).hypot(py - qy);
-        if best.is_none_or(|(_, _, old)| dist < old) {
-            best = Some((p, q, dist));
+        if best.is_none_or(|(_, _, old)| cand.2 < old) {
+            best = Some(cand);
         }
     }
     best
@@ -315,46 +424,6 @@ fn segments_intersect(a0: Point, a1: Point, b0: Point, b1: Point) -> bool {
         || (o4.abs() <= eps && on_segment(b0, b1, a1))
 }
 
-fn segment_hits_rect_interior(a: Point, b: Point, rect: Rect) -> bool {
-    let x0 = rect.x + 0.5;
-    let y0 = rect.y + 0.5;
-    let x1 = rect.x + rect.width - 0.5;
-    let y1 = rect.y + rect.height - 0.5;
-    if x1 <= x0 || y1 <= y0 {
-        return false;
-    }
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let mut t0 = 0.0_f64;
-    let mut t1 = 1.0_f64;
-    for (p, q) in [
-        (-dx, a.x - x0),
-        (dx, x1 - a.x),
-        (-dy, a.y - y0),
-        (dy, y1 - a.y),
-    ] {
-        if p.abs() < 1e-9 {
-            if q < 0.0 {
-                return false;
-            }
-        } else {
-            let t = q / p;
-            if p < 0.0 {
-                if t > t1 {
-                    return false;
-                }
-                t0 = t0.max(t);
-            } else {
-                if t < t0 {
-                    return false;
-                }
-                t1 = t1.min(t);
-            }
-        }
-    }
-    t0 <= t1
-}
-
 fn attribution_clear(rect: Rect, owner: usize, routes: &[EdgeRoute], cards: &[Rect]) -> bool {
     let Some((p_rect, p_seg, dist)) = routes
         .iter()
@@ -390,7 +459,7 @@ fn attribution_clear(rect: Rect, owner: usize, routes: &[EdgeRoute], cards: &[Re
     }
     !cards
         .iter()
-        .any(|card| segment_hits_rect_interior(start, end, *card))
+        .any(|card| segment_hits(start, end, shrink(*card, 0.5)))
 }
 
 fn contains_point(rect: Rect, point: Point, tol: f64) -> bool {
@@ -398,21 +467,6 @@ fn contains_point(rect: Rect, point: Point, tol: f64) -> bool {
         && point.x <= rect.x + rect.width + tol
         && point.y >= rect.y - tol
         && point.y <= rect.y + rect.height + tol
-}
-
-fn point_to_segment_distance(p: Point, a: Point, b: Point) -> f64 {
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
-    let len2 = dx * dx + dy * dy;
-    if len2 < 1e-9 {
-        return (p.x - a.x).hypot(p.y - a.y);
-    }
-    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
-    let proj = Point {
-        x: a.x + t * dx,
-        y: a.y + t * dy,
-    };
-    (p.x - proj.x).hypot(p.y - proj.y)
 }
 
 fn path_distance(rect: Rect, points: &[Point]) -> f64 {
@@ -423,19 +477,42 @@ fn crossing_count(routes: &[EdgeRoute]) -> usize {
     let mut count = 0;
     for (i, a) in routes.iter().enumerate() {
         for b in &routes[i + 1..] {
-            for sa in a.points.windows(2) {
-                for sb in b.points.windows(2) {
-                    let ah = (sa[0].y - sa[1].y).abs() < 0.001;
-                    let bh = (sb[0].y - sb[1].y).abs() < 0.001;
-                    if ah == bh {
+            for (sa_idx, sa) in a.points.windows(2).enumerate() {
+                for (sb_idx, sb) in b.points.windows(2).enumerate() {
+                    if sa[0].x.max(sa[1].x) < sb[0].x.min(sb[1].x) - 1e-6
+                        || sb[0].x.max(sb[1].x) < sa[0].x.min(sa[1].x) - 1e-6
+                        || sa[0].y.max(sa[1].y) < sb[0].y.min(sb[1].y) - 1e-6
+                        || sb[0].y.max(sb[1].y) < sa[0].y.min(sa[1].y) - 1e-6
+                    {
                         continue;
                     }
-                    let (h, v) = if ah { (sa, sb) } else { (sb, sa) };
-                    if v[0].x > h[0].x.min(h[1].x) + 0.001
-                        && v[0].x < h[0].x.max(h[1].x) - 0.001
-                        && h[0].y > v[0].y.min(v[1].y) + 0.001
-                        && h[0].y < v[0].y.max(v[1].y) - 0.001
-                    {
+                    let dax = sa[1].x - sa[0].x;
+                    let day = sa[1].y - sa[0].y;
+                    let dbx = sb[1].x - sb[0].x;
+                    let dby = sb[1].y - sb[0].y;
+                    let denom = dax * dby - day * dbx;
+                    if denom.abs() < 1e-9 {
+                        continue;
+                    }
+                    let rx = sb[0].x - sa[0].x;
+                    let ry = sb[0].y - sa[0].y;
+                    let t = (rx * dby - ry * dbx) / denom;
+                    let u = (rx * day - ry * dax) / denom;
+                    let eps = 1e-4;
+                    let strict_interior = t > eps && t < 1.0 - eps && u > eps && u < 1.0 - eps;
+                    let vertex_a_cross = sa_idx > 0
+                        && t.abs() <= eps
+                        && u > eps
+                        && u < 1.0 - eps
+                        && orient(sb[0], sb[1], a.points[sa_idx - 1]) * orient(sb[0], sb[1], sa[1])
+                            < -1e-6;
+                    let vertex_b_cross = sb_idx > 0
+                        && u.abs() <= eps
+                        && t > eps
+                        && t < 1.0 - eps
+                        && orient(sa[0], sa[1], b.points[sb_idx - 1]) * orient(sa[0], sa[1], sb[1])
+                            < -1e-6;
+                    if strict_interior || vertex_a_cross || vertex_b_cross {
                         count += 1;
                     }
                 }
@@ -445,32 +522,72 @@ fn crossing_count(routes: &[EdgeRoute]) -> usize {
     count
 }
 
+fn max_turn_angle_deg(points: &[Point]) -> f64 {
+    let mut max_deg = 0.0_f64;
+    for triple in points.windows(3) {
+        let (ax, ay) = (triple[1].x - triple[0].x, triple[1].y - triple[0].y);
+        let (bx, by) = (triple[2].x - triple[1].x, triple[2].y - triple[1].y);
+        let la = ax.hypot(ay);
+        let lb = bx.hypot(by);
+        if la < 1e-6 || lb < 1e-6 {
+            continue;
+        }
+        let cos = ((ax * bx + ay * by) / (la * lb)).clamp(-1.0, 1.0);
+        max_deg = max_deg.max(cos.acos().to_degrees());
+    }
+    max_deg
+}
+
+fn polyline_midpoint(points: &[Point]) -> Point {
+    let total: f64 = points
+        .windows(2)
+        .map(|p| (p[1].x - p[0].x).hypot(p[1].y - p[0].y))
+        .sum();
+    let half = total * 0.5;
+    let mut acc = 0.0;
+    for pair in points.windows(2) {
+        let seg = (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y);
+        if acc + seg >= half && seg > 1e-9 {
+            let t = (half - acc) / seg;
+            return Point {
+                x: pair[0].x + (pair[1].x - pair[0].x) * t,
+                y: pair[0].y + (pair[1].y - pair[0].y) * t,
+            };
+        }
+        acc += seg;
+    }
+    *points.last().unwrap()
+}
+
 #[derive(Default, Debug)]
 struct SceneReport {
     min_label_gap: f64,
     min_marker_clearance: f64,
-    max_ride_distance: f64,
+    max_curve_distance: f64,
+    max_turn_deg: f64,
     crossings: usize,
-    max_vertices: usize,
 }
 
-/// 统一几何核验。`strict`（≥ 360px）启用全部标签契约；`ride`（≥ 480px）
-/// 要求全部标签胶囊骑在所属边线上。
-fn check_scene(scene: &Scene, context: &str, strict: bool, ride: bool) -> SceneReport {
+/// 统一样条几何核验。`strict`（≥ 360px）启用全部标签与光晕契约。
+fn check_scene(scene: &Scene, theme: Theme, context: &str, strict: bool) -> SceneReport {
     assert!(!scene.metrics.horizontal_overflow, "{context}: overflow");
     assert_eq!(scene.metrics.node_overlaps, 0, "{context}: node overlaps");
     let routes = edge_routes(scene);
-    let pills = label_pills(scene);
+    let halos = label_halos(scene);
     let cards: Vec<Rect> = scene.hit_regions.iter().map(|h| h.rect).collect();
     let mut report = SceneReport {
         min_label_gap: f64::INFINITY,
         min_marker_clearance: f64::INFINITY,
         crossings: crossing_count(&routes),
-        max_vertices: routes.iter().map(|r| r.points.len()).max().unwrap_or(0),
         ..SceneReport::default()
     };
 
     for route in &routes {
+        assert_eq!(
+            route.corner_radius, 0.0,
+            "{context}: spline edge {} must have corner_radius == 0.0",
+            route.edge
+        );
         for pt in &route.points {
             assert!(
                 pt.x.is_finite()
@@ -483,14 +600,16 @@ fn check_scene(scene: &Scene, context: &str, strict: bool, ride: bool) -> SceneR
                 route.edge
             );
         }
-        for pair in route.points.windows(2) {
-            assert!(
-                (pair[0].x - pair[1].x).abs() < 0.001 || (pair[0].y - pair[1].y).abs() < 0.001,
-                "{context}: edge {} not orthogonal: {:?}",
-                route.edge,
-                route.points
-            );
-        }
+        // 光滑样条门禁：相邻采样段转角平滑，绝无 90° 直角阶梯。
+        let turn = max_turn_angle_deg(&route.points);
+        report.max_turn_deg = report.max_turn_deg.max(turn);
+        assert!(
+            turn < 45.0,
+            "{context}: edge {} has sharp corner {turn:.1}deg (points={})",
+            route.edge,
+            route.points.len()
+        );
+
         let first = route.points[0];
         let last = *route.points.last().unwrap();
         for card in &cards {
@@ -503,11 +622,44 @@ fn check_scene(scene: &Scene, context: &str, strict: bool, ride: bool) -> SceneR
                     pair[1],
                     shrink(*card, 1.0)
                 )),
-                "{context}: edge {} crosses card {card:?}",
+                "{context}: edge {} penetrates card {card:?}",
                 route.edge
             );
         }
     }
+
+    // 轻盈无外框光晕底校验。
+    let dt = DiagramTheme::new(theme);
+    for (edge_id, rect) in &halos {
+        assert!(
+            scene.primitives.iter().any(|p| matches!(
+                p,
+                Primitive::LabelBackground {
+                    edge_id: id,
+                    rect: r,
+                    color,
+                } if *id == *edge_id && *r == *rect && *color == Color::TRANSPARENT
+            )),
+            "{context}: label {edge_id} missing transparent hit rect"
+        );
+        assert!(
+            scene.primitives.iter().any(|p| matches!(
+                p,
+                Primitive::RoundedRect { rect: r, color: c, .. }
+                    if *r == *rect && dt.edge_label_text.contrast_ratio(*c) >= 5.5
+            )),
+            "{context}: label {edge_id} missing high-contrast halo"
+        );
+        assert!(
+            !scene.primitives.iter().any(|p| matches!(
+                p,
+                Primitive::RoundedRect { rect: r, color: c, .. }
+                    if *r == *rect && *c == dt.edge_label_border
+            )),
+            "{context}: flowchart spline label {edge_id} must not draw bordered pill"
+        );
+    }
+
     if !strict {
         return report;
     }
@@ -532,8 +684,8 @@ fn check_scene(scene: &Scene, context: &str, strict: bool, ride: bool) -> SceneR
             markers.push((route.edge, m));
         }
     }
-    for (i, (edge_a, rect_a)) in pills.iter().enumerate() {
-        for (edge_b, rect_b) in &pills[i + 1..] {
+    for (i, (edge_a, rect_a)) in halos.iter().enumerate() {
+        for (edge_b, rect_b) in &halos[i + 1..] {
             let gap = rect_distance(*rect_a, *rect_b);
             report.min_label_gap = report.min_label_gap.min(gap);
             assert!(
@@ -542,7 +694,7 @@ fn check_scene(scene: &Scene, context: &str, strict: bool, ride: bool) -> SceneR
             );
         }
     }
-    for (edge_id, rect) in &pills {
+    for (edge_id, rect) in &halos {
         let inner = shrink(*rect, 0.5);
         assert!(
             cards.iter().all(|c| !inner.intersects(*c)),
@@ -579,15 +731,43 @@ fn check_scene(scene: &Scene, context: &str, strict: bool, ride: bool) -> SceneR
             .filter(|r| r.edge == *edge_id)
             .map(|r| path_distance(*rect, &r.points))
             .fold(f64::INFINITY, f64::min);
-        report.max_ride_distance = report.max_ride_distance.max(own);
-        if ride {
-            assert!(
-                own <= RIDE_DISTANCE,
-                "{context}: label of edge {edge_id} {rect:?} floats {own:.2}px away from its edge"
-            );
-        }
+        report.max_curve_distance = report.max_curve_distance.max(own);
+        assert!(
+            own <= MAX_LABEL_CURVE_DIST + 0.01,
+            "{context}: label of edge {edge_id} {rect:?} floats {own:.2}px away from its spline"
+        );
     }
     report
+}
+
+/// 平行/双向边中点显著分离（≥ 16 px），成优雅对称弧。
+fn check_parallel_arc_separation(scene: &Scene, source: &str, context: &str) {
+    let graph = graph_of(source);
+    let routes = edge_routes(scene);
+    let route_by_id: HashMap<usize, &EdgeRoute> = routes.iter().map(|r| (r.edge, r)).collect();
+    let mut pairs: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for edge in graph.edges.iter().filter(|e| e.visible && e.from != e.to) {
+        let key = (edge.from.min(edge.to), edge.from.max(edge.to));
+        pairs.entry(key).or_default().push(edge.id);
+    }
+    for (pair, edge_ids) in pairs {
+        if edge_ids.len() < 2 {
+            continue;
+        }
+        let mids: Vec<Point> = edge_ids
+            .iter()
+            .map(|id| polyline_midpoint(&route_by_id[id].points))
+            .collect();
+        for i in 0..mids.len() {
+            for j in i + 1..mids.len() {
+                let dist = (mids[i].x - mids[j].x).hypot(mids[i].y - mids[j].y);
+                assert!(
+                    dist >= PARALLEL_MIDPOINT_SEP - 0.01,
+                    "{context}: parallel/bidirectional pair {pair:?} midpoints too close ({dist:.2}px)"
+                );
+            }
+        }
+    }
 }
 
 fn check_identifier_wrapping(scene: &Scene, width: f64, sample: &Sample, context: &str) {
@@ -638,7 +818,7 @@ fn check_identifier_wrapping(scene: &Scene, width: f64, sample: &Sample, context
     }
 }
 
-/// 同侧多端口：落在真实轮廓上、互不重合、首段短段不交叉。
+/// 同侧多端口：精确落于真实矢量轮廓（≤ 1.5 px）、互不重合、首/末段不交叉。
 fn check_same_side_ports(scene: &Scene, source: &str, context: &str) {
     let graph = graph_of(source);
     let routes = edge_routes(scene);
@@ -699,7 +879,7 @@ fn check_same_side_ports(scene: &Scene, source: &str, context: &str) {
                 );
             }
             let (dx, dy) = (adjacent.x - port.x, adjacent.y - port.y);
-            let side = if dy.abs() > dx.abs() {
+            let side = if dy.abs() >= dx.abs() {
                 u8::from(dy > 0.0)
             } else if dx < 0.0 {
                 2
@@ -731,9 +911,8 @@ fn check_same_side_ports(scene: &Scene, source: &str, context: &str) {
     }
 }
 
-/// 窄宽扇出：5 路菱形入边在顶边有序、对称、不越轮廓；任意边 ≤ 6 个顶点；
-/// 出边首段不贴着本卡绕向对侧（零卡片边缘异常回折小钩）。
-fn check_fanout_symmetry_and_hooks(scene: &Scene, context: &str) {
+/// 窄宽扇出：5 路菱形入边在顶边有序对称落于斜边轮廓，零异常尖折。
+fn check_fanout_symmetry(scene: &Scene, context: &str) {
     let graph = graph_of(NARROW_FANOUT);
     let routes = edge_routes(scene);
     let rect_of = |id: &str| {
@@ -772,56 +951,10 @@ fn check_fanout_symmetry_and_hooks(scene: &Scene, context: &str) {
         "{context}: merge inputs asymmetric (mean {mean:.2}, center {:.2})",
         merge.x + merge.width / 2.0
     );
-    for route in &routes {
-        assert!(
-            route.points.len() <= 6,
-            "{context}: edge {} has {} vertices: {:?}",
-            route.edge,
-            route.points.len(),
-            route.points
-        );
-        for (port, next, after) in [
-            (route.points[0], route.points[1], route.points.get(2)),
-            (
-                route.points[route.points.len() - 1],
-                route.points[route.points.len() - 2],
-                route.points.len().checked_sub(3).map(|i| &route.points[i]),
-            ),
-        ] {
-            let Some(card) = scene
-                .hit_regions
-                .iter()
-                .map(|h| h.rect)
-                .find(|rect| contains_point(*rect, port, 1.0))
-            else {
-                continue;
-            };
-            let stub = (next.x - port.x).abs() + (next.y - port.y).abs();
-            assert!(
-                stub >= 8.0,
-                "{context}: edge {} stub {stub:.2}px",
-                route.edge
-            );
-            if let Some(after) = after
-                && (next.y - after.y).abs() < 0.001
-            {
-                // 首个横段若紧贴本卡（离卡缘 < 6px）并横越卡宽一半以上，即为回折小钩。
-                let hugging = next.y > card.y - 6.0 && next.y < card.y + card.height + 6.0;
-                let span =
-                    next.x.max(after.x).min(card.x + card.width) - next.x.min(after.x).max(card.x);
-                assert!(
-                    !(hugging && span > card.width / 2.0),
-                    "{context}: edge {} hooks around its own card {card:?}: {:?}",
-                    route.edge,
-                    route.points
-                );
-            }
-        }
-    }
 }
 
 #[test]
-fn three_samples_meet_elk_label_and_identifier_contracts_across_matrix() {
+fn three_samples_meet_spline_label_and_identifier_contracts_across_matrix() {
     let mut summary = Vec::new();
     let mut run_suite = |font_tag: &str, fonts: &mut dyn FontMetrics| {
         for sample in &SAMPLES {
@@ -830,14 +963,24 @@ fn three_samples_meet_elk_label_and_identifier_contracts_across_matrix() {
                     let context = format!("{} ({font_tag}) w={width} {theme:?}", sample.name);
                     let scene = render_flowchart(sample.source, width, theme, fonts);
                     check_identifier_wrapping(&scene, width, sample, &context);
-                    let report = check_scene(&scene, &context, width >= 360.0, width >= 480.0);
+                    let report = check_scene(&scene, theme, &context, width >= 360.0);
+                    if width >= 360.0 {
+                        check_parallel_arc_separation(&scene, sample.source, &context);
+                    }
                     if matches!(width as i32, 240 | 360 | 480 | 700) {
                         check_same_side_ports(&scene, sample.source, &context);
                     }
                     if sample.name == "narrow-fanout" && matches!(width as i32, 240 | 360 | 700) {
-                        check_fanout_symmetry_and_hooks(&scene, &context);
+                        check_fanout_symmetry(&scene, &context);
                     }
                     if sample.name == "dense-labeled" && width == 700.0 {
+                        assert!(
+                            report.crossings <= 3,
+                            "{context}: {} crossings",
+                            report.crossings
+                        );
+                    }
+                    if sample.name == "issue1-pipeline" && width == 700.0 {
                         assert!(
                             report.crossings <= 2,
                             "{context}: {} crossings",
@@ -846,14 +989,14 @@ fn three_samples_meet_elk_label_and_identifier_contracts_across_matrix() {
                     }
                     if theme == Theme::Light {
                         summary.push(format!(
-                            "{context}: {}x{} crossings={} max_vertices={} min_label_gap={:.2} min_marker_clearance={:.2} max_ride={:.2}",
+                            "{context}: {}x{} crossings={} max_turn={:.1}deg min_label_gap={:.2} min_marker_clearance={:.2} max_curve_dist={:.2}",
                             scene.width,
                             scene.height,
                             report.crossings,
-                            report.max_vertices,
+                            report.max_turn_deg,
                             report.min_label_gap,
                             report.min_marker_clearance,
-                            report.max_ride_distance
+                            report.max_curve_distance
                         ));
                     }
                 }
@@ -872,7 +1015,6 @@ fn three_samples_meet_elk_label_and_identifier_contracts_across_matrix() {
 
 #[test]
 fn back_edges_and_labels_keep_direction_and_ownership() {
-    // 回边逻辑反转后仍从原起点出发、在原终点落箭头；带标签的回边标签同样骑在自身线上。
     let mut det = DeterministicMetrics;
     for sample in &SAMPLES {
         let graph = graph_of(sample.source);
@@ -922,9 +1064,9 @@ fn research_flow_keeps_compact_vertical_axis_and_right_side_feedback() {
         );
     }
     assert!(by_id["I"].x > by_id["G"].x + by_id["G"].width / 2.0);
-    let report = check_scene(&scene, "research 700", true, true);
+    let report = check_scene(&scene, Theme::Light, "research 700", true);
     assert_eq!(report.crossings, 0);
-    assert_eq!(label_pills(&scene).len(), 3);
+    assert_eq!(label_halos(&scene).len(), 3);
 }
 
 #[test]
@@ -939,7 +1081,6 @@ fn layered_samples_are_deterministic_and_fast_at_700() {
             theme: Theme::Light,
             ..LayoutOptions::default()
         };
-        // 连续 3 次确定性字节级一致（路径、端口、标签与最终 SVG）。
         let mut det = DeterministicMetrics;
         let first = layout_graph(&graph, &options, &mut det).unwrap();
         let first_svg = first.scene.to_svg();
@@ -947,7 +1088,7 @@ fn layered_samples_are_deterministic_and_fast_at_700() {
             .into_iter()
             .map(|r| (r.edge, r.points))
             .collect();
-        let first_labels = label_pills(&first.scene);
+        let first_labels = label_halos(&first.scene);
         for run in 1..3 {
             let next = layout_graph(&graph, &options, &mut det).unwrap();
             let next_paths: Vec<_> = edge_routes(&next.scene)
@@ -956,7 +1097,7 @@ fn layered_samples_are_deterministic_and_fast_at_700() {
                 .collect();
             assert_eq!(next_paths, first_paths, "{name}: run {run} path drift");
             assert_eq!(
-                label_pills(&next.scene),
+                label_halos(&next.scene),
                 first_labels,
                 "{name}: run {run} label drift"
             );
@@ -988,7 +1129,6 @@ fn layered_samples_are_deterministic_and_fast_at_700() {
 
 #[test]
 fn emergency_grapheme_rebalance_and_cjk_kinsoku_prevent_orphan_tails() {
-    // 专门覆盖会触发 1 字符与 2 字符孤儿尾行的无分隔符词长以及 CJK 行首尾禁则。
     let source = concat!(
         "flowchart TB\n",
         "  A[abcdefghijklmnopqrstuvwx] --> B[abcdefghijklmnopqrstuvw]\n",

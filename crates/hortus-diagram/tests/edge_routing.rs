@@ -166,22 +166,49 @@ fn shrink(rect: Rect, by: f64) -> Rect {
     }
 }
 
-/// 正交线段是否穿过矩形内部（贴边不算）。
+/// 任意斜率线段（含正交与样条采样段）是否穿过矩形内部（贴边与擦角不算）。
 fn segment_hits(a: Point, b: Point, rect: Rect) -> bool {
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return false;
     }
-    if (a.x - b.x).abs() < 0.01 {
-        a.x > rect.x
-            && a.x < rect.x + rect.width
-            && a.y.min(b.y) < rect.y + rect.height
-            && a.y.max(b.y) > rect.y
-    } else {
-        a.y > rect.y
-            && a.y < rect.y + rect.height
-            && a.x.min(b.x) < rect.x + rect.width
-            && a.x.max(b.x) > rect.x
+    let x0 = rect.x;
+    let x1 = rect.x + rect.width;
+    let y0 = rect.y;
+    let y1 = rect.y + rect.height;
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    if dx.hypot(dy) < 1e-9 {
+        return a.x > x0 && a.x < x1 && a.y > y0 && a.y < y1;
     }
+    let mut t_lo = 0.0_f64;
+    let mut t_hi = 1.0_f64;
+    if dx.abs() < 1e-12 {
+        if a.x <= x0 || a.x >= x1 {
+            return false;
+        }
+    } else {
+        let (tx0, tx1) = if dx > 0.0 {
+            ((x0 - a.x) / dx, (x1 - a.x) / dx)
+        } else {
+            ((x1 - a.x) / dx, (x0 - a.x) / dx)
+        };
+        t_lo = t_lo.max(tx0);
+        t_hi = t_hi.min(tx1);
+    }
+    if dy.abs() < 1e-12 {
+        if a.y <= y0 || a.y >= y1 {
+            return false;
+        }
+    } else {
+        let (ty0, ty1) = if dy > 0.0 {
+            ((y0 - a.y) / dy, (y1 - a.y) / dy)
+        } else {
+            ((y1 - a.y) / dy, (y0 - a.y) / dy)
+        };
+        t_lo = t_lo.max(ty0);
+        t_hi = t_hi.min(ty1);
+    }
+    t_lo < t_hi - 1e-9
 }
 
 fn length(points: &[Point]) -> f64 {
@@ -191,34 +218,107 @@ fn length(points: &[Point]) -> f64 {
         .sum()
 }
 
+fn point_to_segment(p: Point, a: Point, b: Point) -> (Point, f64) {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-12 {
+        return (a, (p.x - a.x).hypot(p.y - a.y));
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
+    let proj = Point {
+        x: a.x + t * dx,
+        y: a.y + t * dy,
+    };
+    (proj, (p.x - proj.x).hypot(p.y - proj.y))
+}
+
 fn shortest_connector(rect: Rect, points: &[Point]) -> Option<(Point, Point, f64)> {
+    let (rx0, rx1) = (rect.x, rect.x + rect.width);
+    let (ry0, ry1) = (rect.y, rect.y + rect.height);
     let mut best: Option<(Point, Point, f64)> = None;
     for pair in points.windows(2) {
-        let (sx0, sx1) = (pair[0].x.min(pair[1].x), pair[0].x.max(pair[1].x));
-        let (sy0, sy1) = (pair[0].y.min(pair[1].y), pair[0].y.max(pair[1].y));
-        let (rx0, rx1) = (rect.x, rect.x + rect.width);
-        let (ry0, ry1) = (rect.y, rect.y + rect.height);
-        let (px, qx) = if rx1 < sx0 {
-            (rx1, sx0)
-        } else if sx1 < rx0 {
-            (rx0, sx1)
+        let (a, b) = (pair[0], pair[1]);
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let cand = if dx.abs() < 0.001 || dy.abs() < 0.001 {
+            let (sx0, sx1) = (a.x.min(b.x), a.x.max(b.x));
+            let (sy0, sy1) = (a.y.min(b.y), a.y.max(b.y));
+            let (px, qx) = if rx1 < sx0 {
+                (rx1, sx0)
+            } else if sx1 < rx0 {
+                (rx0, sx1)
+            } else {
+                let m = (rx0.max(sx0) + rx1.min(sx1)) * 0.5;
+                (m, m)
+            };
+            let (py, qy) = if ry1 < sy0 {
+                (ry1, sy0)
+            } else if sy1 < ry0 {
+                (ry0, sy1)
+            } else {
+                let m = (ry0.max(sy0) + ry1.min(sy1)) * 0.5;
+                (m, m)
+            };
+            (
+                Point { x: px, y: py },
+                Point { x: qx, y: qy },
+                (px - qx).hypot(py - qy),
+            )
         } else {
-            let m = (rx0.max(sx0) + rx1.min(sx1)) * 0.5;
-            (m, m)
+            let mut t_lo = 0.0_f64;
+            let mut t_hi = 1.0_f64;
+            let (tx0, tx1) = if dx > 0.0 {
+                ((rx0 - a.x) / dx, (rx1 - a.x) / dx)
+            } else {
+                ((rx1 - a.x) / dx, (rx0 - a.x) / dx)
+            };
+            t_lo = t_lo.max(tx0);
+            t_hi = t_hi.min(tx1);
+            let (ty0, ty1) = if dy > 0.0 {
+                ((ry0 - a.y) / dy, (ry1 - a.y) / dy)
+            } else {
+                ((ry1 - a.y) / dy, (ry0 - a.y) / dy)
+            };
+            t_lo = t_lo.max(ty0);
+            t_hi = t_hi.min(ty1);
+            if t_lo <= t_hi + 1e-9 {
+                let tm = ((t_lo + t_hi) * 0.5).clamp(0.0, 1.0);
+                let p = Point {
+                    x: (a.x + dx * tm).clamp(rx0, rx1),
+                    y: (a.y + dy * tm).clamp(ry0, ry1),
+                };
+                (p, p, 0.0)
+            } else {
+                let clamp_pt = |p: Point| Point {
+                    x: p.x.clamp(rx0, rx1),
+                    y: p.y.clamp(ry0, ry1),
+                };
+                let mut local = {
+                    let pr = clamp_pt(a);
+                    (pr, a, (pr.x - a.x).hypot(pr.y - a.y))
+                };
+                let pr_b = clamp_pt(b);
+                let d_b = (pr_b.x - b.x).hypot(pr_b.y - b.y);
+                if d_b < local.2 {
+                    local = (pr_b, b, d_b);
+                }
+                for corner in [
+                    Point { x: rx0, y: ry0 },
+                    Point { x: rx1, y: ry0 },
+                    Point { x: rx1, y: ry1 },
+                    Point { x: rx0, y: ry1 },
+                ] {
+                    let (q, d) = point_to_segment(corner, a, b);
+                    if d < local.2 {
+                        local = (corner, q, d);
+                    }
+                }
+                local
+            }
         };
-        let (py, qy) = if ry1 < sy0 {
-            (ry1, sy0)
-        } else if sy1 < ry0 {
-            (ry0, sy1)
-        } else {
-            let m = (ry0.max(sy0) + ry1.min(sy1)) * 0.5;
-            (m, m)
-        };
-        let p = Point { x: px, y: py };
-        let q = Point { x: qx, y: qy };
-        let dist = (px - qx).hypot(py - qy);
-        if best.is_none_or(|(_, _, old)| dist < old) {
-            best = Some((p, q, dist));
+        if best.is_none_or(|(_, _, old)| cand.2 < old) {
+            best = Some(cand);
         }
     }
     best
@@ -429,33 +529,98 @@ fn inspect(scene: &Scene) -> Report {
                 && !labelled(b.edge)
                 && (same_node(a.points[0], b.points[0])
                     || same_node(*a.points.last().unwrap(), *b.points.last().unwrap()));
-            for sa in a.points.windows(2) {
-                for sb in b.points.windows(2) {
-                    let ah = (sa[0].y - sa[1].y).abs() < 0.01;
-                    let bh = (sb[0].y - sb[1].y).abs() < 0.01;
-                    if ah == bh {
-                        let shared = if ah {
-                            (sa[0].y - sb[0].y).abs() < 0.5
-                                && overlap(sa[0].x, sa[1].x, sb[0].x, sb[1].x) > 1.0
-                        } else {
-                            (sa[0].x - sb[0].x).abs() < 0.5
-                                && overlap(sa[0].y, sa[1].y, sb[0].y, sb[1].y) > 1.0
-                        };
-                        if shared && !trunk {
-                            report.overlaps += 1;
-                            report
-                                .details
-                                .push(format!("edges {} and {} overlap", a.edge, b.edge));
+            for (sa_idx, sa) in a.points.windows(2).enumerate() {
+                for (sb_idx, sb) in b.points.windows(2).enumerate() {
+                    let a_orth =
+                        (sa[0].x - sa[1].x).abs() < 0.01 || (sa[0].y - sa[1].y).abs() < 0.01;
+                    let b_orth =
+                        (sb[0].x - sb[1].x).abs() < 0.01 || (sb[0].y - sb[1].y).abs() < 0.01;
+                    if a_orth && b_orth {
+                        let ah = (sa[0].y - sa[1].y).abs() < 0.01;
+                        let bh = (sb[0].y - sb[1].y).abs() < 0.01;
+                        if ah == bh {
+                            let shared = if ah {
+                                (sa[0].y - sb[0].y).abs() < 0.5
+                                    && overlap(sa[0].x, sa[1].x, sb[0].x, sb[1].x) > 1.0
+                            } else {
+                                (sa[0].x - sb[0].x).abs() < 0.5
+                                    && overlap(sa[0].y, sa[1].y, sb[0].y, sb[1].y) > 1.0
+                            };
+                            if shared && !trunk {
+                                report.overlaps += 1;
+                                report
+                                    .details
+                                    .push(format!("edges {} and {} overlap", a.edge, b.edge));
+                            }
+                            continue;
+                        }
+                        let (h, v) = if ah { (sa, sb) } else { (sb, sa) };
+                        if v[0].x > h[0].x.min(h[1].x) + 0.01
+                            && v[0].x < h[0].x.max(h[1].x) - 0.01
+                            && h[0].y > v[0].y.min(v[1].y) + 0.01
+                            && h[0].y < v[0].y.max(v[1].y) - 0.01
+                        {
+                            report.crossings += 1;
                         }
                         continue;
                     }
-                    let (h, v) = if ah { (sa, sb) } else { (sb, sa) };
-                    if v[0].x > h[0].x.min(h[1].x) + 0.01
-                        && v[0].x < h[0].x.max(h[1].x) - 0.01
-                        && h[0].y > v[0].y.min(v[1].y) + 0.01
-                        && h[0].y < v[0].y.max(v[1].y) - 0.01
+                    // 通用任意斜率线段（样条采样段）：检测共线重叠与真交叉。
+                    if sa[0].x.max(sa[1].x) < sb[0].x.min(sb[1].x) - 0.5
+                        || sb[0].x.max(sb[1].x) < sa[0].x.min(sa[1].x) - 0.5
+                        || sa[0].y.max(sa[1].y) < sb[0].y.min(sb[1].y) - 0.5
+                        || sb[0].y.max(sb[1].y) < sa[0].y.min(sa[1].y) - 0.5
                     {
-                        report.crossings += 1;
+                        continue;
+                    }
+                    let dax = sa[1].x - sa[0].x;
+                    let day = sa[1].y - sa[0].y;
+                    let dbx = sb[1].x - sb[0].x;
+                    let dby = sb[1].y - sb[0].y;
+                    let denom = dax * dby - day * dbx;
+                    let la = dax.hypot(day);
+                    let lb = dbx.hypot(dby);
+                    if la < 1e-6 || lb < 1e-6 {
+                        continue;
+                    }
+                    if denom.abs() <= 1e-3 * la * lb {
+                        let (_, d0) = point_to_segment(sb[0], sa[0], sa[1]);
+                        let (_, d1) = point_to_segment(sb[1], sa[0], sa[1]);
+                        if d0 < 0.5 && d1 < 0.5 {
+                            let ux = dax / la;
+                            let uy = day / la;
+                            let p0 = (sb[0].x - sa[0].x) * ux + (sb[0].y - sa[0].y) * uy;
+                            let p1 = (sb[1].x - sa[0].x) * ux + (sb[1].y - sa[0].y) * uy;
+                            if overlap(0.0, la, p0, p1) > 1.0 && !trunk {
+                                report.overlaps += 1;
+                                report
+                                    .details
+                                    .push(format!("edges {} and {} overlap", a.edge, b.edge));
+                            }
+                        }
+                    } else {
+                        let rx = sb[0].x - sa[0].x;
+                        let ry = sb[0].y - sa[0].y;
+                        let t = (rx * dby - ry * dbx) / denom;
+                        let u = (rx * day - ry * dax) / denom;
+                        let eps = 1e-4;
+                        let strict_interior = t > eps && t < 1.0 - eps && u > eps && u < 1.0 - eps;
+                        let vertex_a_cross = sa_idx > 0
+                            && t.abs() <= eps
+                            && u > eps
+                            && u < 1.0 - eps
+                            && orient(sb[0], sb[1], a.points[sa_idx - 1])
+                                * orient(sb[0], sb[1], sa[1])
+                                < -1e-6;
+                        let vertex_b_cross = sb_idx > 0
+                            && u.abs() <= eps
+                            && t > eps
+                            && t < 1.0 - eps
+                            && orient(sa[0], sa[1], b.points[sb_idx - 1])
+                                * orient(sa[0], sa[1], sb[1])
+                                < -1e-6;
+                        if strict_interior || vertex_a_cross || vertex_b_cross {
+                            report.crossings += 1;
+                        }
                     }
                 }
             }
