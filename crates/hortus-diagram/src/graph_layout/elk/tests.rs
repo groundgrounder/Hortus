@@ -126,7 +126,7 @@ fn phase1_cycle_breaking_restores_direction_and_builds_smooth_self_loop() {
         );
         assert_eq!(layout.labels[index].is_some(), e.label.is_some());
     }
-    // 回边 2 -> 0 在 TB 中自下而上，末段切线指向上方目标底边。
+    // Back-edge 2 -> 0 runs bottom-to-top in TB layout; its terminal tangent points upward into the target.
     let back = &layout.paths[2];
     assert!(back.len() >= 10, "back edge should be a smooth spline");
     assert!(back[0].y > back.last().unwrap().y);
