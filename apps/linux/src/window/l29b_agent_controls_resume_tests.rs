@@ -50,7 +50,7 @@ fn line_bytes(value: Value) -> Vec<u8> {
 }
 
 #[derive(Clone)]
-enum MockSpec {
+pub(super) enum MockSpec {
     Acp {
         session_id: String,
         config_options: Value,
@@ -66,7 +66,8 @@ enum MockSpec {
     },
 }
 
-struct MockTransport {
+pub(super) struct MockTransport {
+    pub(super) defer_reply: Option<&'static str>,
     inbound: mpsc::Receiver<TransportEvent>,
     inject: mpsc::Sender<TransportEvent>,
     outbound: mpsc::Sender<Value>,
@@ -81,6 +82,9 @@ impl Transport for MockTransport {
         let method = frame["method"].as_str().unwrap_or_default();
         let _ = self.outbound.send(frame.clone());
 
+        if self.defer_reply == Some(method) {
+            return Ok(());
+        }
         match &self.spec {
             MockSpec::Acp {
                 session_id,
@@ -244,7 +248,7 @@ impl Transport for MockTransport {
     }
 }
 
-struct MockPeer {
+pub(super) struct MockPeer {
     inbound: mpsc::Sender<TransportEvent>,
     outbound: mpsc::Receiver<Value>,
     shutdowns: Arc<AtomicUsize>,
@@ -253,7 +257,10 @@ struct MockPeer {
 }
 
 impl MockPeer {
-    fn send(&self, msg: Value) {
+    pub(super) fn exit(&self) {
+        self.inbound.send(TransportEvent::Eof).unwrap();
+    }
+    pub(super) fn send(&self, msg: Value) {
         let _ = self.inbound.send(TransportEvent::Bytes(line_bytes(msg)));
     }
 
@@ -276,7 +283,7 @@ impl MockPeer {
         panic!("timed out waiting for mock outbound JSON-RPC frame");
     }
 
-    fn expect_call(&self, expected: &str) -> Value {
+    pub(super) fn expect_call(&self, expected: &str) -> Value {
         let deadline = Instant::now() + Duration::from_millis(4000);
         let ctx = glib::MainContext::default();
         while Instant::now() < deadline {
@@ -297,7 +304,7 @@ impl MockPeer {
         panic!("timed out waiting for outbound method {expected}");
     }
 
-    fn expect_response_id(&self, expected_id: &Value, timeout_ms: u64) -> Value {
+    pub(super) fn expect_response_id(&self, expected_id: &Value, timeout_ms: u64) -> Value {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let ctx = glib::MainContext::default();
         while Instant::now() < deadline {
@@ -334,7 +341,7 @@ impl MockPeer {
         }
     }
 
-    fn shutdown_count(&self) -> usize {
+    pub(super) fn shutdown_count(&self) -> usize {
         self.shutdowns.load(Ordering::Acquire)
     }
 
@@ -346,7 +353,7 @@ impl MockPeer {
         }));
     }
 
-    fn acp_update(&self, update: Value) {
+    pub(super) fn acp_update(&self, update: Value) {
         self.send(json!({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -368,7 +375,7 @@ impl MockPeer {
         }));
     }
 
-    fn acp_tool(&self, id: &str, title: &str, kind: &str, status: &str, output: &str) {
+    pub(super) fn acp_tool(&self, id: &str, title: &str, kind: &str, status: &str, output: &str) {
         self.acp_update(json!({
             "sessionUpdate": "tool_call",
             "toolCallId": id,
@@ -379,7 +386,13 @@ impl MockPeer {
         }));
     }
 
-    fn acp_finish(&self, prompt_req: &Value, model: &str, input_tokens: u64, output_tokens: u64) {
+    pub(super) fn acp_finish(
+        &self,
+        prompt_req: &Value,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) {
         self.reply_ok(
             prompt_req,
             json!({
@@ -394,7 +407,7 @@ impl MockPeer {
         );
     }
 
-    fn codex_ack_turn(&self, req: &Value, turn_id: &str) {
+    pub(super) fn codex_ack_turn(&self, req: &Value, turn_id: &str) {
         self.send(json!({
             "id": req["id"],
             "result": { "turn": { "id": turn_id } }
@@ -418,7 +431,7 @@ impl MockPeer {
         }));
     }
 
-    fn codex_text(&self, turn_id: &str, item_id: &str, text: &str) {
+    pub(super) fn codex_text(&self, turn_id: &str, item_id: &str, text: &str) {
         self.send(json!({
             "method": "item/agentMessage/delta",
             "params": {
@@ -430,7 +443,7 @@ impl MockPeer {
         }));
     }
 
-    fn codex_finish(&self, turn_id: &str, status: &str) {
+    pub(super) fn codex_finish(&self, turn_id: &str, status: &str) {
         self.send(json!({
             "method": "turn/completed",
             "params": {
@@ -441,7 +454,7 @@ impl MockPeer {
     }
 }
 
-fn make_mock(spec: MockSpec) -> (MockTransport, MockPeer) {
+pub(super) fn make_mock(spec: MockSpec) -> (MockTransport, MockPeer) {
     let (inject, inbound) = mpsc::channel();
     let (outbound, rx_from_rt) = mpsc::channel();
     let shutdowns = Arc::new(AtomicUsize::new(0));
@@ -454,6 +467,7 @@ fn make_mock(spec: MockSpec) -> (MockTransport, MockPeer) {
         MockSpec::Codex { .. } => Value::Null,
     };
     let transport = MockTransport {
+        defer_reply: None,
         inbound,
         inject: inject.clone(),
         outbound,
@@ -471,14 +485,14 @@ fn make_mock(spec: MockSpec) -> (MockTransport, MockPeer) {
     (transport, peer)
 }
 
-struct ScriptedRuntimeFactory {
+pub(super) struct ScriptedRuntimeFactory {
     queue: Arc<Mutex<VecDeque<MockTransport>>>,
     configs: Arc<Mutex<Vec<SessionConfig>>>,
     spawns: Arc<AtomicUsize>,
 }
 
 impl ScriptedRuntimeFactory {
-    fn new(transports: impl IntoIterator<Item = MockTransport>) -> Arc<Self> {
+    pub(super) fn new(transports: impl IntoIterator<Item = MockTransport>) -> Arc<Self> {
         Arc::new(Self {
             queue: Arc::new(Mutex::new(transports.into_iter().collect())),
             configs: Arc::new(Mutex::new(Vec::new())),
@@ -486,15 +500,15 @@ impl ScriptedRuntimeFactory {
         })
     }
 
-    fn push_transport(&self, transport: MockTransport) {
+    pub(super) fn push_transport(&self, transport: MockTransport) {
         self.queue.lock().unwrap().push_back(transport);
     }
 
-    fn captured_configs(&self) -> Vec<SessionConfig> {
+    pub(super) fn captured_configs(&self) -> Vec<SessionConfig> {
         self.configs.lock().unwrap().clone()
     }
 
-    fn spawn_count(&self) -> usize {
+    pub(super) fn spawn_count(&self) -> usize {
         self.spawns.load(Ordering::Acquire)
     }
 }
@@ -517,7 +531,7 @@ impl RuntimeFactory for ScriptedRuntimeFactory {
 
 // ── 通用测试夹具辅助函数 ──
 
-fn run_app(id: &str, f: impl FnOnce(&adw::Application) + 'static) {
+pub(super) fn run_app(id: &str, f: impl FnOnce(&adw::Application) + 'static) {
     let app = adw::Application::builder()
         .application_id(id)
         .flags(gio::ApplicationFlags::NON_UNIQUE)
@@ -542,7 +556,7 @@ fn run_app(id: &str, f: impl FnOnce(&adw::Application) + 'static) {
     }
 }
 
-fn acp_profile(id: &str, name: &str, cmd: &str) -> AgentProfile {
+pub(super) fn acp_profile(id: &str, name: &str, cmd: &str) -> AgentProfile {
     AgentProfile {
         id: id.into(),
         name: name.into(),
@@ -560,7 +574,7 @@ fn acp_profile(id: &str, name: &str, cmd: &str) -> AgentProfile {
     }
 }
 
-fn codex_profile(id: &str, name: &str) -> AgentProfile {
+pub(super) fn codex_profile(id: &str, name: &str) -> AgentProfile {
     AgentProfile {
         id: id.into(),
         name: name.into(),
@@ -578,7 +592,7 @@ fn codex_profile(id: &str, name: &str) -> AgentProfile {
     }
 }
 
-fn sample_codex_models_payload() -> Value {
+pub(super) fn sample_codex_models_payload() -> Value {
     json!({
         "data": [
             {
@@ -601,7 +615,7 @@ fn sample_codex_models_payload() -> Value {
     })
 }
 
-fn sample_acp_config_options() -> Value {
+pub(super) fn sample_acp_config_options() -> Value {
     json!([
         {
             "id": "model",
@@ -627,7 +641,7 @@ fn sample_acp_config_options() -> Value {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn open_window_with_vault(
+pub(super) fn open_window_with_vault(
     app: &adw::Application,
     cfg_dir: &Path,
     data_dir: &Path,
@@ -858,9 +872,10 @@ fn l29b_a1_auto_preconnect_zero_snapshots_approval_auto_deny_hard_gate_and_proxy
                 assert_eq!(cfgs.len(), 1);
                 assert!(matches!(cfgs[0].proxy, ProxyPolicy::Follow));
                 for (key, expected_val) in &proxy_env {
-                    let proc_present = std::env::var(key)
-                        .ok()
-                        .is_some_and(|v| !v.trim().is_empty());
+                    let proc_present = std::env::vars_os().any(|(k, v)| {
+                        k.to_string_lossy().eq_ignore_ascii_case(key)
+                            && !v.to_string_lossy().trim().is_empty()
+                    });
                     if proc_present {
                         assert!(
                             !cfgs[0].env.contains_key(&OsString::from(key)),
@@ -1034,7 +1049,18 @@ fn l29b_a2_frameless_model_thought_controls_attach_menu_and_narrow_breakpoints()
                     replay_updates: Vec::new(),
                     fail_init: false,
                 });
-                let factory = ScriptedRuntimeFactory::new([codex_t, acp_t]);
+                let reconnect = || {
+                    make_mock(MockSpec::Codex {
+                        thread_id: "codex-a2".into(),
+                        initial_model: "gpt-5.3-codex".into(),
+                        initial_effort: Some("high".into()),
+                        models_payload: sample_codex_models_payload(),
+                        fail_init: false,
+                    })
+                };
+                let (ro, _ro_peer) = reconnect();
+                let (ask, _ask_peer) = reconnect();
+                let factory = ScriptedRuntimeFactory::new([codex_t, ro, ask, acp_t]);
 
                 let (_core, win) = open_window_with_vault(
                     app,
@@ -1157,13 +1183,19 @@ fn l29b_a2_frameless_model_thought_controls_attach_menu_and_narrow_breakpoints()
 
                 let (ask_btn, auto_btn, ro_btn) = panel.perm_menu_buttons();
                 auto_btn.emit_clicked();
+                assert!(pump_until(3000, || panel.selected_permission_mode()
+                    == PermissionMode::AutoApprove));
                 assert_eq!(
                     panel.selected_permission_mode(),
                     PermissionMode::AutoApprove
                 );
                 ro_btn.emit_clicked();
+                assert!(pump_until(3000, || panel.phase() == PanelSessionPhase::Ready));
                 assert_eq!(panel.selected_permission_mode(), PermissionMode::ReadOnly);
                 ask_btn.emit_clicked();
+                assert!(pump_until(3000, || panel.phase()
+                    == PanelSessionPhase::Ready
+                    && panel.thought_label_text() == "xhigh"));
                 assert_eq!(
                     panel.selected_permission_mode(),
                     PermissionMode::Interactive
@@ -1179,7 +1211,9 @@ fn l29b_a2_frameless_model_thought_controls_attach_menu_and_narrow_breakpoints()
                 assert!(combined_items.contains(&"xhigh".to_string()));
 
                 // 5. 切 ACP 配置档并验证 ACP 原名档位（Low/Medium/High/Max）与实测侧栏缩放无 Gtk-WARNING。
+                panel.set_auto_preconnect_enabled(false);
                 panel.new_session();
+                panel.set_auto_preconnect_enabled(true);
                 panel.profile_combo().set_selected(1);
                 assert!(pump_until(4000, || {
                     panel.phase() == PanelSessionPhase::Ready
@@ -1542,7 +1576,7 @@ fn l29b_a4_in_place_history_resume_dual_replay_serial_persistence_and_autoscroll
                     "missing profile_id must abort without spawning another engine"
                 );
 
-                // 6. 无效本地快照回退新建快照 + 高频多轮立刻切换会话串行持久化压力测试。
+                // 6. 无效快照阻断，显式准备有效会话 + 高频多轮立刻切换会话串行持久化压力测试。
                 let (codex_stress_t, codex_stress_peer) = make_mock(MockSpec::Codex {
                     thread_id: "codex-stress-1".into(),
                     initial_model: "gpt-5.3-codex".into(),
@@ -1576,6 +1610,28 @@ fn l29b_a4_in_place_history_resume_dual_replay_serial_persistence_and_autoscroll
                     has_transcript: false,
                 };
                 panel.resume_session(invalid_codex);
+                assert_eq!(
+                    panel.last_error().as_deref(),
+                    Some(tr(Key::AgentErrResumeUnavailable))
+                );
+                assert_eq!(factory.spawn_count(), spawns_before);
+                assert_eq!(
+                    core.list_agent_sessions_full(Some(vault_str.clone()))
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                let valid = core.begin_agent_session(vault_str.clone()).unwrap();
+                let detail = core
+                    .bind_agent_session_meta(
+                        valid.id,
+                        "codex".into(),
+                        "codex-stress-1".into(),
+                        Some("codex-1".into()),
+                        None,
+                    )
+                    .unwrap();
+                panel.resume_session(detail);
                 assert!(pump_until(4000, || {
                     panel.phase() == PanelSessionPhase::Ready
                         && core
@@ -2355,6 +2411,10 @@ fn l29b_v2_large_model_list_popover_bounded_scrollable_searchable_and_disambigua
 
                 // 验证搜索框内按 Esc：Running 态不中止 Agent 轮次，stop-search 正常关闭弹层。
                 panel.set_phase_for_test(PanelSessionPhase::Running);
+                assert!(!panel.model_button().is_sensitive());
+                // GTK 会收起被禁用的下拉。模拟已经打开的搜索弹层仍在处理最后一个按键。
+                panel.model_button().set_sensitive(true);
+                panel.model_popover().popup();
                 panel.model_search_entry().grab_focus();
                 pump_ms(40);
                 assert!(panel.has_visible_popover());

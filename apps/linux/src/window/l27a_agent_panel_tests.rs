@@ -1100,9 +1100,9 @@ fn l27a_a6_native_approval_card_allow_and_deny_paths() {
 }
 
 #[test]
-fn l27a_a7_cancel_followup_turn_and_history_resume_with_new_snapshot() {
+fn l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot() {
     run_on_gtk_test_thread(
-        "l27a_a7_cancel_followup_turn_and_history_resume_with_new_snapshot",
+        "l27a_a7_cancel_followup_turn_and_history_resume_without_new_snapshot",
         || {
             run_app_test("org.hortus.test.L27aA7", |app| {
                 let tmp = tempfile::tempdir().expect("tempdir");
@@ -1252,7 +1252,7 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_with_new_snapshot() {
                     "resuming a valid local session must reuse its snapshot in place (0 proliferation)"
                 );
 
-                // 3. 顺带验证 Codex 协议同样可在原生面板端到端建链与流式回复（无效本地快照回退新建快照）。
+                // 3. 顺带验证 Codex 协议同样可在原生面板端到端建链与流式回复（拒绝无效快照后恢复有效快照）。
                 let (codex_mock, codex_peer) = make_mock(MockHandshake::Codex {
                     thread_id: "codex-thread-a7".into(),
                     model_id: "codex-confirmed-v1".into(),
@@ -1283,6 +1283,24 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_with_new_snapshot() {
                     has_transcript: false,
                 };
                 win.inner.agent_panel.resume_session(codex_rec);
+                assert!(win.inner.agent_panel.error_banner_visible());
+                assert_eq!(
+                    core.list_agent_sessions_full(Some(vault_str.clone()))
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                let valid = core.begin_agent_session(vault_str.clone()).unwrap();
+                let detail = core
+                    .bind_agent_session_meta(
+                        valid.id,
+                        "codex".into(),
+                        "codex-thread-a7".into(),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                win.inner.agent_panel.resume_session(detail);
                 codex_peer.call_while_pumping("initialize");
                 codex_peer.call_while_pumping("initialized");
                 let thread_resume = codex_peer.call_while_pumping("thread/resume");
@@ -1294,13 +1312,13 @@ fn l27a_a7_cancel_followup_turn_and_history_resume_with_new_snapshot() {
                     }),
                     "Codex session should converge to Ready"
                 );
-                let after_fallback_sessions = core
+                let after_resume_sessions = core
                     .list_agent_sessions_full(Some(vault_str))
-                    .expect("list sessions after invalid snapshot fallback");
+                    .expect("list sessions after valid resume");
                 assert_eq!(
-                    after_fallback_sessions.len(),
+                    after_resume_sessions.len(),
                     2,
-                    "invalid/unusable local snapshot must fall back to creating a new snapshot"
+                    "valid resume must use the explicitly prepared snapshot"
                 );
                 assert!(
                     win.inner

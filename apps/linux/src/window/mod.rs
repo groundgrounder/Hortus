@@ -64,5 +64,7 @@ mod l29a_settings_resilience_guard_tests;
 mod l29b_agent_controls_resume_tests;
 #[cfg(test)]
 mod l30_shell_readonly_source_tests;
+#[cfg(test)]
+mod l30c_agent_hardening_tests;
 
 pub use shell::HortusWindow;
