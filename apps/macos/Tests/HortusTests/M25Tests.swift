@@ -98,8 +98,10 @@ struct M25Tests {
             ))
         }
 
-        // .md 与 .markdown 编辑态显示
-        for path in ["note.md", "guide.markdown"] {
+        // 5 种 Markdown 后缀编辑态显示
+        for path in [
+            "note.md", "guide.markdown", "legacy.mkd", "UPPER.MKD", "plan.mdown", "draft.mkdn",
+        ] {
             let isMd = HortusFile.isMarkdown(path)
             #expect(isMd)
             #expect(FormatToolbarPolicy.isVisible(

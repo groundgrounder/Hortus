@@ -20,7 +20,7 @@ struct DiagramTests {
                 .filter { !["unsupported.mmd", "class-styles.mmd"].contains($0.lastPathComponent) }
             let vault = root.appendingPathComponent("fixtures/vault-sample")
             let enumerator = manager.enumerator(at: vault, includingPropertiesForKeys: nil)!
-            while let file = enumerator.nextObject() as? URL { if ["md", "markdown", "mmd"].contains(file.pathExtension) { files.append(file) } }
+            while let file = enumerator.nextObject() as? URL { if ["md", "markdown", "mkd", "mdown", "mkdn", "mmd"].contains(file.pathExtension) { files.append(file) } }
             let privateURL = root.appendingPathComponent("fixtures/mermaid/tree")
             if manager.fileExists(atPath: privateURL.path) {
                 files += try manager.contentsOfDirectory(at: privateURL, includingPropertiesForKeys: nil).filter { $0.pathExtension == "md" }

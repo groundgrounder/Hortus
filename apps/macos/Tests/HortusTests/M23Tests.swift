@@ -54,7 +54,8 @@ struct M23Tests {
             "public.tab-separated-values-text",
         ]
         let requiredExtensions: Set<String> = [
-            "md", "markdown", "mmd", "txt", "yaml", "yml", "toml", "json", "csv", "tsv",
+            "md", "markdown", "mkd", "mdown", "mkdn", "mmd", "txt", "yaml", "yml", "toml",
+            "json", "csv", "tsv",
         ]
 
         for plistURL in plistPaths {
