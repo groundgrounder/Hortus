@@ -910,8 +910,14 @@ mod tests {
                 .iter()
                 .filter_map(|primitive| match primitive {
                     Primitive::GraphPath {
-                        edge_id, points, ..
-                    } => Some((*edge_id, points)),
+                        edge_id,
+                        corner_radius,
+                        points,
+                        ..
+                    } => {
+                        assert_eq!(*corner_radius, 0.0, "flowchart spline corner_radius");
+                        Some((*edge_id, points))
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -919,9 +925,9 @@ mod tests {
             // 回环 I -> D：自 I 出发、在 D 落箭头，全程位于主轴右侧且不穿任何卡片。
             let feedback = paths[9].1;
             let (i, d) = (nodes["I"], nodes["D"]);
-            assert!(feedback[0].x >= i.x && feedback[0].x <= i.x + i.width);
+            assert!(feedback[0].x >= i.x - 1.0 && feedback[0].x <= i.x + i.width + 1.0);
             let tip = feedback.last().unwrap();
-            assert!(tip.x >= d.x && tip.x <= d.x + d.width);
+            assert!(tip.x >= d.x - 1.0 && tip.x <= d.x + d.width + 1.0);
             let column = nodes["G"].x + nodes["G"].width;
             assert!(
                 feedback[1..feedback.len() - 1]
@@ -956,6 +962,18 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(backgrounds.len(), 3);
+            let dt = DiagramTheme::new(crate::Theme::Light);
+            for (_, rect) in &backgrounds {
+                // 轻盈无边框光晕底：无 edge_label_border 描边。
+                assert!(
+                    !result.scene.primitives.iter().any(|p| matches!(
+                        p,
+                        Primitive::RoundedRect { rect: r, color: c, .. }
+                            if *r == *rect && *c == dt.edge_label_border
+                    )),
+                    "flowchart spline label must not draw heavy bordered pill"
+                );
+            }
             for text in ["是", "否", "重新检验"] {
                 let span = result
                     .scene
@@ -993,14 +1011,12 @@ mod tests {
                     .find(|(other_id, _)| other_id == edge_id)
                     .unwrap()
                     .1;
-                // 骑线：胶囊中心落在所属边的某条线段上。
-                let (cx, cy) = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
-                assert!(own.windows(2).any(|pair| {
-                    cx >= pair[0].x.min(pair[1].x) - 1.0
-                        && cx <= pair[0].x.max(pair[1].x) + 1.0
-                        && cy >= pair[0].y.min(pair[1].y) - 1.0
-                        && cy <= pair[0].y.max(pair[1].y) + 1.0
-                }));
+                // 紧贴所属样条（≤ 8 px）且零压其它边。
+                let own_dist = own
+                    .windows(2)
+                    .map(|pair| crate::geometry::rect_to_segment(*rect, pair[0], pair[1]).2)
+                    .fold(f64::INFINITY, f64::min);
+                assert!(own_dist <= 8.0, "label {edge_id} detached: {own_dist:.2}px");
                 assert!(paths.iter().all(|(other_id, path)| {
                     other_id == edge_id
                         || path

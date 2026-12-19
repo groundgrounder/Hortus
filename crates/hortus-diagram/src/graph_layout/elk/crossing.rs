@@ -3,17 +3,17 @@
 //! 真实节点、长边虚拟节点、标签虚拟节点与反转回边全部参与：双向重心扫描后
 //! 做相邻贪心交换直至不动点，保留全程最优序；小层再以有界穷举保底。
 
-use super::layer::Layered;
+use super::layer::{Kind, Layered};
 
 /// 返回 `(初始交叉数, 最终交叉数)`；初始交叉数以构建时的插入序计。
 /// 以插入序为首个起点，并用固定种子的确定性重排做有限次重启，保留全局最优。
 pub(crate) fn minimize(graph: &mut Layered) -> (usize, usize) {
-    let restarts = if graph.nodes.len() <= 120 {
-        8
-    } else if graph.nodes.len() <= 320 {
-        3
+    let restarts = if graph.nodes.len() <= 80 {
+        16
+    } else if graph.nodes.len() <= 240 {
+        6
     } else {
-        1
+        2
     };
     minimize_with(graph, restarts)
 }
@@ -21,6 +21,63 @@ pub(crate) fn minimize(graph: &mut Layered) -> (usize, usize) {
 /// 宽度自适应迭代中的快速排序：只从当前序做一轮扫描。
 pub(crate) fn minimize_quick(graph: &mut Layered) -> (usize, usize) {
     minimize_with(graph, 1)
+}
+
+fn layout_tie_cost(graph: &Layered, position: &[usize]) -> f64 {
+    let mut sum = 0.0;
+    for layer in 0..graph.layers.len().saturating_sub(1) {
+        let lu = graph.layers[layer].len().max(1) as f64;
+        let lv = graph.layers[layer + 1].len().max(1) as f64;
+        for &u in &graph.layers[layer] {
+            let pu = (position[u] as f64 + 0.5) / lu;
+            for &v in &graph.lower[u] {
+                let pv = (position[v] as f64 + 0.5) / lv;
+                sum += (pu - pv).abs();
+            }
+        }
+    }
+    // 交叉数打平时：
+    // 1) 同端点对的平行/双向长边保持同侧成对，不拆到真实卡片两侧；
+    // 2) 避免把带标签长边夹在两侧长边中间（三明治夹心挤压标签空间）。
+    let endpoints = |node: usize| -> Option<(usize, usize)> {
+        let Kind::LongEdge(e) = graph.nodes[node].kind else {
+            return None;
+        };
+        let chain = graph.chains[e].as_ref()?;
+        Some((chain[0], *chain.last()?))
+    };
+    for nodes in &graph.layers {
+        let n = nodes.len();
+        for i in 0..n {
+            let Some(ep_i) = endpoints(nodes[i]) else {
+                continue;
+            };
+            if i > 0
+                && i + 1 < n
+                && matches!(graph.nodes[nodes[i - 1]].kind, Kind::LongEdge(_))
+                && matches!(graph.nodes[nodes[i + 1]].kind, Kind::LongEdge(_))
+                && let Kind::LongEdge(e) = graph.nodes[nodes[i]].kind
+                && graph.edge_labeled[e]
+            {
+                sum += 0.6;
+            }
+            for j in i + 1..n {
+                if endpoints(nodes[j]) == Some(ep_i) {
+                    let has_real_between =
+                        (i + 1..j).any(|k| matches!(graph.nodes[nodes[k]].kind, Kind::Real(_)));
+                    if has_real_between {
+                        sum += 2.5;
+                    }
+                }
+            }
+        }
+    }
+    sum
+}
+
+fn normalized_span(graph: &Layered) -> f64 {
+    let position = graph.positions();
+    layout_tie_cost(graph, &position)
 }
 
 fn minimize_with(graph: &mut Layered, restarts: usize) -> (usize, usize) {
@@ -31,8 +88,9 @@ fn minimize_with(graph: &mut Layered, restarts: usize) -> (usize, usize) {
     let start = graph.layers.clone();
     let mut best = start.clone();
     let mut best_count = initial;
+    let mut best_span = normalized_span(graph);
     for restart in 0..restarts {
-        if best_count == 0 {
+        if best_count == 0 && restart > 0 {
             break;
         }
         graph.layers = start.clone();
@@ -54,13 +112,16 @@ fn minimize_with(graph: &mut Layered, restarts: usize) -> (usize, usize) {
         }
         let mut local_best = graph.layers.clone();
         let mut local_count = total_crossings(graph);
+        let mut local_span = normalized_span(graph);
         let mut stale = 0;
         for iteration in 0..32 {
             sweep(graph, iteration % 2 == 0);
             transpose(graph);
             let count = total_crossings(graph);
-            if count < local_count {
+            let span = normalized_span(graph);
+            if count < local_count || (count == local_count && span + 1e-6 < local_span) {
                 local_count = count;
+                local_span = span;
                 local_best = graph.layers.clone();
                 stale = 0;
             } else {
@@ -70,8 +131,10 @@ fn minimize_with(graph: &mut Layered, restarts: usize) -> (usize, usize) {
                 break;
             }
         }
-        if local_count < best_count {
+        if local_count < best_count || (local_count == best_count && local_span + 1e-6 < best_span)
+        {
             best_count = local_count;
+            best_span = local_span;
             best = local_best;
         }
     }
@@ -246,9 +309,7 @@ fn exact_polish(graph: &mut Layered) {
             let original = graph.layers[layer].clone();
             let mut best = original.clone();
             let mut best_count = local_crossings(graph, &position, layer);
-            if best_count == 0 {
-                continue;
-            }
+            let mut best_tie = layout_tie_cost(graph, &position);
             let mut indices: Vec<usize> = (0..size).collect();
             let mut permutations = Vec::new();
             permute(&mut indices, 0, &mut permutations);
@@ -258,11 +319,18 @@ fn exact_polish(graph: &mut Layered) {
                     position[*node] = index;
                 }
                 let count = local_crossings(graph, &position, layer);
-                if count < best_count {
+                if count > best_count {
+                    continue;
+                }
+                graph.layers[layer] = candidate.clone();
+                let tie = layout_tie_cost(graph, &position);
+                if count < best_count || tie + 1e-6 < best_tie {
                     best_count = count;
+                    best_tie = tie;
                     best = candidate;
                 }
             }
+            graph.layers[layer] = original.clone();
             if best != original {
                 graph.layers[layer] = best;
                 improved = true;

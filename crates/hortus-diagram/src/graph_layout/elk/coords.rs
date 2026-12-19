@@ -414,6 +414,115 @@ pub(crate) fn refine(graph: &Layered, sep: &dyn Separation, xs: &mut [f64]) {
             break;
         }
     }
+    // 二阶段居中：对于扇出根或汇合点这类具有对称加权中位数区间 `[low, high]` 的刚性块，
+    // 沿区间中点柔和拉至其上下游正中（保持直链主轴纹丝不动、严格遵守层内间距与包络）。
+    for _ in 0..16 {
+        let mut parent: Vec<usize> = (0..count).collect();
+        fn find_center(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for node in 0..count {
+            for &below in &graph.lower[node] {
+                if (xs[node] - xs[below]).abs() < 0.01 {
+                    let (a, b) = (
+                        find_center(&mut parent, node),
+                        find_center(&mut parent, below),
+                    );
+                    if a != b {
+                        parent[a.max(b)] = a.min(b);
+                    }
+                }
+            }
+        }
+        let mut blocks: Vec<Vec<usize>> = vec![Vec::new(); count];
+        for node in 0..count {
+            let root = find_center(&mut parent, node);
+            blocks[root].push(node);
+        }
+        let mut max_shift = 0.0_f64;
+        for root in 0..count {
+            let members = &blocks[root];
+            if members.is_empty() {
+                continue;
+            }
+            let mut deltas: Vec<(f64, f64)> = Vec::new();
+            for &member in members {
+                for (adjacent, edges) in [
+                    (&graph.upper[member], &graph.upper_edge[member]),
+                    (&graph.lower[member], &graph.lower_edge[member]),
+                ] {
+                    for (&other, &edge) in adjacent.iter().zip(edges) {
+                        if find_center(&mut parent, other) == root {
+                            continue;
+                        }
+                        deltas.push((xs[other] - xs[member], weight(member, other, edge)));
+                    }
+                }
+            }
+            if deltas.len() < 2 {
+                continue;
+            }
+            deltas.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let total: f64 = deltas.iter().map(|d| d.1).sum();
+            let mut cumulative = 0.0;
+            let mut low = deltas[0].0;
+            let mut high = deltas[deltas.len() - 1].0;
+            for (index, (delta, w)) in deltas.iter().enumerate() {
+                cumulative += w;
+                if cumulative >= total / 2.0 - 1e-9 {
+                    low = *delta;
+                    high = if (cumulative - total / 2.0).abs() < 1e-9 {
+                        deltas.get(index + 1).map_or(*delta, |next| next.0)
+                    } else {
+                        *delta
+                    };
+                    break;
+                }
+            }
+            if high - low < 0.05 {
+                continue;
+            }
+            let desired = (low + high) * 0.5;
+            if desired.abs() < 0.02 {
+                continue;
+            }
+            let mut lo = f64::NEG_INFINITY;
+            let mut hi = f64::INFINITY;
+            for &member in members {
+                let layer = &graph.layers[graph.nodes[member].layer];
+                let index = position[member];
+                let (lo_ext, hi_ext) = sep.extent(member);
+                lo = lo.max(min + lo_ext - xs[member]);
+                hi = hi.min(max - hi_ext - xs[member]);
+                if index > 0 {
+                    let left = layer[index - 1];
+                    lo = lo.max(xs[left] + sep.separation(left, member) - xs[member]);
+                }
+                if index + 1 < layer.len() {
+                    let right = layer[index + 1];
+                    hi = hi.min(xs[right] - sep.separation(member, right) - xs[member]);
+                }
+            }
+            if lo > hi + 1e-9 {
+                continue;
+            }
+            let shift = (desired * 0.75).clamp(lo.min(0.0), hi.max(0.0));
+            if shift.abs() < 0.02 {
+                continue;
+            }
+            for &member in members {
+                xs[member] += shift;
+            }
+            max_shift = max_shift.max(shift.abs());
+        }
+        if max_shift < 0.05 {
+            break;
+        }
+    }
 }
 
 /// 每层独立紧排（左对齐），仅作防御性回退。

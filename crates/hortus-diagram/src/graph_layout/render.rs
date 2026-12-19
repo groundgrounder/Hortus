@@ -49,6 +49,7 @@ pub(super) fn assemble_scene(
                 .map(|label| fonts.measure(label.trim_end(), EDGE_LABEL_SIZE, 400).width)
         })
         .collect::<Vec<_>>();
+    let is_spline = layered_routes.is_some();
     let routed = if let Some(routes) = layered_routes {
         routes
     } else if let Some(paths) = column_paths {
@@ -84,13 +85,18 @@ pub(super) fn assemble_scene(
         )?
     };
     let edge_paths = routed.paths;
+    let corner_radius = if is_spline {
+        0.0
+    } else {
+        theme::EDGE_CORNER_RADIUS
+    };
     for (edge, points) in graph.edges.iter().zip(&edge_paths) {
         if !edge.visible {
             continue;
         }
         primitives.push(Primitive::GraphPath {
             edge_id: edge.id,
-            corner_radius: theme::EDGE_CORNER_RADIUS,
+            corner_radius,
             points: points.clone(),
             source_range: edge.source_range.clone(),
             label_range: edge.label_range.clone(),
@@ -111,7 +117,11 @@ pub(super) fn assemble_scene(
             let measured = fonts.measure(label, EDGE_LABEL_SIZE, 400);
             let rect =
                 routed.labels[index].ok_or_else(|| LayoutError("Missing edge label".into()))?;
-            theme.push_edge_label_pill(&mut primitives, edge.id, rect);
+            if is_spline {
+                theme.push_edge_label_halo(&mut primitives, edge.id, rect);
+            } else {
+                theme.push_edge_label_pill(&mut primitives, edge.id, rect);
+            }
             let mut x = rect.x + (rect.width - measured.width) / 2.0;
             for run in measured.runs {
                 primitives.push(Primitive::Text(TextSpan {

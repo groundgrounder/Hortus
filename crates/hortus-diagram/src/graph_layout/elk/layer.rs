@@ -1,14 +1,13 @@
-//! Phase 2 · 分层与中间处理器（长边拆分、边标签虚拟节点注入）。
+//! Phase 2 · 紧凑分层与跨层长边虚拟节点注入（Graphviz `dot` 分层思路）。
 //!
 //! 先按最长路径给出可行分层，再做局部边长收紧：入度多于出度的节点贴近上游、
-//! 出度多于入度的节点贴近下游，消除无谓的跨多层长边。随后由
-//! [`Expansion`] 把“基础层”展开为最终层序：
+//! 出度多于入度的节点贴近下游，消除无谓的跨多层长边。随后由 [`Expansion`]
+//! 把“基础层”展开为最终层序：
 //!
-//! - 每个跨越相邻基础层且带标签的短边，在两层之间获得专属标签层
-//!   （Center-Label 模型），标签以真实测量尺寸作为一等占位节点参与排序与坐标；
-//! - 跨越多层的边在每个中间层插入长边虚拟节点，带标签的长边把标签节点挂在
-//!   中间层；
-//! - 窄宽下同层节点或标签放不下时，可把某一基础层或标签层交错拆成多行。
+//! - 不再为相邻层带标签边强建“整排全宽标签虚拟墙”，让真实节点保持自然紧凑排布；
+//! - 跨越多层的长边与跨层回边在每个中间层插入 `Kind::LongEdge` 虚拟通道节点，
+//!   为后续 `C^1` 分段样条保留无阻挡的平滑曲线走廊；
+//! - 窄宽下同层节点放不下时，把该基础层交错拆成多行以收敛在可见宽度内。
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -18,10 +17,8 @@ use std::collections::BinaryHeap;
 pub(crate) enum Kind {
     /// 真实节点（组件内局部序号）。
     Real(usize),
-    /// 长边虚拟节点（所属边序号）。
+    /// 长边虚拟通道节点（所属边序号）。
     LongEdge(usize),
-    /// 边标签虚拟节点（所属边序号）。
-    Label(usize),
 }
 
 impl Kind {
@@ -48,8 +45,8 @@ pub(crate) struct LNode {
 pub(crate) struct LayerEdge {
     pub upper: usize,
     pub lower: usize,
-    /// 标签占位尺寸 `(size_u, size_v)`。
-    pub label: Option<(f64, f64)>,
+    /// 该边是否携带边标签（用于在相邻长边虚拟通道之间留出适度呼吸空间）。
+    pub has_label: bool,
     /// 是否进入分层图布线（可见且非自环）。
     pub routed: bool,
     /// 是否为逻辑反转的回边。
@@ -71,9 +68,9 @@ pub(crate) struct Layered {
     /// 每条原始边是否为“弱对齐”边：反转回边，或通向反馈支路的边
     /// （下端节点只经回边返回上游、没有继续向下的边）。弱边不抢占主轴对齐。
     pub edge_weak: Vec<bool>,
-    /// 每层是否为标签层。
-    pub label_layer: Vec<bool>,
-    /// 每层对应的基础层（标签层取其上方基础层）。
+    /// 每条原始边是否携带标签。
+    pub edge_labeled: Vec<bool>,
+    /// 每层对应的基础层。
     pub base_of_layer: Vec<usize>,
 }
 
@@ -150,36 +147,21 @@ pub(crate) fn assign_layers(count: usize, arcs: &[(usize, usize)]) -> Vec<usize>
     rank
 }
 
-/// 基础层到最终层序的展开方案。
+/// 基础层到最终层序的展开方案（仅在窄宽溢出时拆行，不注入整排标签虚拟层）。
 #[derive(Clone, Debug)]
 pub(crate) struct Expansion {
     /// 每个基础层拆成的物理行数（≥ 1）。
     pub sub_rows: Vec<usize>,
     /// 每个真实节点所在物理行。
     pub row_of: Vec<usize>,
-    /// 每个基础层隙（`g` 与 `g + 1` 之间）的标签行数。
-    pub label_rows: Vec<usize>,
-    /// 每条短标签边所在标签行。
-    pub label_row_of: Vec<usize>,
-    /// 长边标签被指定到某个层隙标签行 `(层隙, 行)`（窄宽拆行时使用）。
-    pub long_label_slot: Vec<Option<(usize, usize)>>,
 }
 
 impl Expansion {
-    pub(crate) fn initial(base: &[usize], edges: &[LayerEdge]) -> Self {
+    pub(crate) fn initial(base: &[usize]) -> Self {
         let layers = base.iter().copied().max().map_or(0, |max| max + 1);
-        let mut label_rows = vec![0usize; layers.saturating_sub(1)];
-        for edge in edges {
-            if edge.routed && edge.label.is_some() && base[edge.lower] == base[edge.upper] + 1 {
-                label_rows[base[edge.upper]] = 1;
-            }
-        }
         Self {
             sub_rows: vec![1; layers],
             row_of: vec![0; base.len()],
-            label_rows,
-            label_row_of: vec![0; edges.len()],
-            long_label_slot: vec![None; edges.len()],
         }
     }
 }
@@ -187,29 +169,21 @@ impl Expansion {
 /// 展开后的最终层信息。
 pub(crate) struct Plan {
     pub rank: Vec<usize>,
-    pub label_layer: Vec<Option<usize>>,
     pub layer_count: usize,
-    pub is_label_layer: Vec<bool>,
     pub base_of_layer: Vec<usize>,
 }
 
-pub(crate) fn plan(base: &[usize], edges: &[LayerEdge], expansion: &Expansion) -> Plan {
+pub(crate) fn plan(base: &[usize], expansion: &Expansion) -> Plan {
     let layers = expansion.sub_rows.len();
     let mut offset = vec![0usize; layers + 1];
     for r in 0..layers {
-        let labels = expansion.label_rows.get(r).copied().unwrap_or(0);
-        offset[r + 1] = offset[r] + expansion.sub_rows[r] + labels;
+        offset[r + 1] = offset[r] + expansion.sub_rows[r];
     }
     let layer_count = offset[layers];
-    let mut is_label_layer = vec![false; layer_count];
     let mut base_of_layer = vec![0usize; layer_count];
     for r in 0..layers {
         for layer in offset[r]..offset[r + 1] {
             base_of_layer[layer] = r;
-        }
-        let labels = expansion.label_rows.get(r).copied().unwrap_or(0);
-        for j in 0..labels {
-            is_label_layer[offset[r] + expansion.sub_rows[r] + j] = true;
         }
     }
     let rank: Vec<usize> = base
@@ -217,53 +191,15 @@ pub(crate) fn plan(base: &[usize], edges: &[LayerEdge], expansion: &Expansion) -
         .zip(&expansion.row_of)
         .map(|(b, row)| offset[*b] + row)
         .collect();
-    let label_layer = edges
-        .iter()
-        .enumerate()
-        .map(|(index, edge)| {
-            if !edge.routed || edge.label.is_none() {
-                return None;
-            }
-            let (bu, bl) = (base[edge.upper], base[edge.lower]);
-            if bl == bu + 1 && expansion.label_rows.get(bu).copied().unwrap_or(0) > 0 {
-                let row = expansion.label_row_of[index].min(expansion.label_rows[bu] - 1);
-                return Some(offset[bu] + expansion.sub_rows[bu] + row);
-            }
-            let (lo, hi) = (rank[edge.upper] + 1, rank[edge.lower]);
-            if lo >= hi {
-                return None;
-            }
-            if let Some((gap, row)) = expansion.long_label_slot[index]
-                && expansion.label_rows.get(gap).copied().unwrap_or(0) > row
-            {
-                let layer = offset[gap] + expansion.sub_rows[gap] + row;
-                if (lo..hi).contains(&layer) {
-                    return Some(layer);
-                }
-            }
-            // 长边标签挂在最靠中间的中间层，优先选择标签层。
-            let middle = (lo + hi - 1) / 2;
-            let candidates: Vec<usize> = (lo..hi).collect();
-            candidates
-                .iter()
-                .copied()
-                .filter(|layer| is_label_layer[*layer])
-                .min_by_key(|layer| layer.abs_diff(middle))
-                .filter(|layer| layer.abs_diff(middle) <= 1)
-                .or(Some(middle))
-        })
-        .collect();
     Plan {
         rank,
-        label_layer,
         layer_count,
-        is_label_layer,
         base_of_layer,
     }
 }
 
 /// 按最终层序构建分层图：真实节点在前（序号与组件局部序号一致），
-/// 随后按边序插入长边虚拟节点与标签虚拟节点。
+/// 随后按边序仅在跨多层边中间插入 `LongEdge` 虚拟通道节点。
 pub(crate) fn build(
     sizes: &[(f64, f64)],
     margins: &[(f64, f64)],
@@ -300,17 +236,12 @@ pub(crate) fn build(
         debug_assert!(top < bottom);
         let mut chain = vec![edge.upper];
         for layer in top + 1..bottom {
-            let label_here = plan.label_layer[index] == Some(layer);
-            let (kind, size_u, size_v) = match (label_here, edge.label) {
-                (true, Some((u, v))) => (Kind::Label(index), u, v),
-                _ => (Kind::LongEdge(index), 0.0, 0.0),
-            };
             let id = nodes.len();
             nodes.push(LNode {
-                kind,
+                kind: Kind::LongEdge(index),
                 layer,
-                size_u,
-                size_v,
+                size_u: 0.0,
+                size_v: 0.0,
                 margin_lo: 0.0,
                 margin_hi: 0.0,
             });
@@ -345,6 +276,7 @@ pub(crate) fn build(
                 || (edge.upper != edge.lower && feeds_back[edge.lower] && !has_down[edge.lower])
         })
         .collect();
+    let edge_labeled = edges.iter().map(|edge| edge.has_label).collect();
     // 初始层内序：真实节点按源码序；虚拟节点取“更专属”的真实端点（该侧度数更小，
     // 平局取层距更近者，再平局取下端）的源码序，使扇出与汇合的长边通道落在
     // 其专属端点附近；回边虚拟链初始靠右。
@@ -386,7 +318,7 @@ pub(crate) fn build(
         upper_edge,
         lower_edge,
         edge_weak,
-        label_layer: plan.is_label_layer.clone(),
+        edge_labeled,
         base_of_layer: plan.base_of_layer.clone(),
     }
 }

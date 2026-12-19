@@ -1,13 +1,14 @@
-//! 纯 Rust 原生 **ELK Layered** 五阶段分层布局与层间正交轨道布线管线。
+//! 纯 Rust 原生 **Graphviz `dot` 风格** 分层布局与流畅样条曲线管线。
 //!
-//! 参考 Eclipse Layout Kernel `Layered` 的经典五阶段与中间处理器架构，作为
-//! TB/BT/LR/RL 流程图的主力引擎；全部为确定性自研实现，零外部依赖：
+//! 结合经典 Sugiyama / Gansner–Koutsofios–North–Vo (`dot`) 五阶段架构，作为
+//! 无容器 TB/BT/LR/RL 流程图的主力引擎；全部为确定性自研实现，零外部依赖：
 //!
 //! 1. [`cycle`]：贪心破环，回边逻辑反转（保留，不丢弃）；
-//! 2. [`layer`]：最长路径分层 + 边长收紧，长边虚拟节点与边标签虚拟节点注入；
-//! 3. [`crossing`]：含全部虚拟节点的逐层交叉最小化；
-//! 4. [`coords`]：Brandes–Köpf 四向对齐与平衡，并按可见宽度自适应；
-//! 5. [`routing`]：层间正交轨道布线、有序端口与骑线居中标签。
+//! 2. [`layer`]：最长路径紧凑分层 + 边长收紧，仅对跨多层长边插入 `LongEdge` 虚拟通道；
+//! 3. [`crossing`]：含长边虚拟节点的逐层交叉最小化（多起点 + 小层精确优化）；
+//! 4. [`coords`]：Brandes–Köpf 四向对齐、块拉直与扇出/汇合对称居中；
+//! 5. [`spline`]：精确形状轮廓端口、流畅三次贝塞尔/单调 $C^1$ Hermite 样条、
+//!    严格避卡外推与轻盈无外框光晕标签排布。
 //!
 //! 各连通分量独立布局后打包：TB/BT 自左向右成行，LR/RL 自上而下堆叠。
 //! 任何阶段无法在给定宽度内收敛时返回 `None`，由调用方回退到既有布局。
@@ -22,13 +23,13 @@ pub(crate) mod coords;
 pub(crate) mod crossing;
 pub(crate) mod cycle;
 pub(crate) mod layer;
-pub(crate) mod routing;
+pub(crate) mod spline;
 #[cfg(test)]
 mod tests;
 
 use coords::Separation;
 use layer::{Expansion, Kind, LayerEdge, Layered};
-use routing::{RouteEdgeInfo, RouteInput};
+use spline::{RouteEdgeInfo, RouteInput};
 
 /// 输入节点：真实宽高与形状。
 #[derive(Clone, Copy, Debug)]
@@ -38,7 +39,7 @@ pub(crate) struct ElkNode {
     pub shape: Shape,
 }
 
-/// 输入边：`label` 为标签胶囊真实宽高。
+/// 输入边：`label` 为标签光晕真实宽高。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ElkEdge {
     pub from: usize,
@@ -65,7 +66,7 @@ pub(crate) struct ElkLayout {
     pub rects: Vec<Rect>,
     pub paths: Vec<Vec<Point>>,
     pub labels: Vec<Option<Rect>>,
-    /// 每个真实节点所在的真实层序号（分量内，不含标签层，按出现顺序压实）。
+    /// 每个真实节点所在的真实层序号（分量内，按出现顺序压实）。
     pub layers: Vec<usize>,
     pub layer_count: usize,
     /// 每个真实节点所属连通分量（按首个节点的源码序编号）。
@@ -83,83 +84,106 @@ pub(crate) struct ElkLayout {
 pub(crate) struct ElkStats {
     pub initial_crossings: usize,
     pub final_crossings: usize,
-    pub label_dummies: usize,
     pub long_edge_dummies: usize,
 }
 
-/// 间距档位：常规、紧凑、窄宽。
+/// 间距档位：常规（`dot` 风格 `nodesep ~ 36 px`）、中等、紧凑、极窄。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Spacing {
     pub node: f64,
     pub node_dummy: f64,
+    pub node_dummy_labeled: f64,
     pub dummy: f64,
-    pub label: f64,
+    pub dummy_labeled: f64,
     pub layer: f64,
-    pub track: f64,
-    pub stub: f64,
-    pub label_stub: f64,
-    pub arrow_stub: f64,
-    pub label_gap: f64,
-    pub label_arrow_gap: f64,
 }
 
 impl Spacing {
     pub(crate) fn tier(tier: usize) -> Self {
         match tier {
             0 => Self {
-                node: 28.0,
-                node_dummy: 14.0,
-                dummy: 10.0,
-                label: 12.0,
-                layer: 28.0,
-                track: 10.0,
-                stub: 12.0,
-                label_stub: 10.0,
-                arrow_stub: 16.0,
-                label_gap: 12.0,
-                label_arrow_gap: 19.0,
+                node: 34.0,
+                node_dummy: 18.0,
+                node_dummy_labeled: 26.0,
+                dummy: 18.0,
+                dummy_labeled: 28.0,
+                layer: 30.0,
             },
             1 => Self {
-                node: 20.0,
+                node: 22.0,
                 node_dummy: 12.0,
-                dummy: 10.0,
-                label: 10.0,
+                node_dummy_labeled: 18.0,
+                dummy: 12.0,
+                dummy_labeled: 22.0,
+                layer: 28.0,
+            },
+            2 => Self {
+                node: 14.0,
+                node_dummy: 8.0,
+                node_dummy_labeled: 12.0,
+                dummy: 8.0,
+                dummy_labeled: 20.0,
                 layer: 26.0,
-                track: 10.0,
-                stub: 11.0,
-                label_stub: 10.0,
-                arrow_stub: 16.0,
-                label_gap: 12.0,
-                label_arrow_gap: 19.0,
+            },
+            3 => Self {
+                node: 8.0,
+                node_dummy: 4.0,
+                node_dummy_labeled: 10.0,
+                dummy: 4.0,
+                dummy_labeled: 19.0,
+                layer: 24.0,
+            },
+            4 => Self {
+                node: 4.0,
+                node_dummy: 1.5,
+                node_dummy_labeled: 1.5,
+                dummy: 1.0,
+                dummy_labeled: 1.0,
+                layer: 24.0,
             },
             _ => Self {
-                node: 12.0,
-                node_dummy: 10.0,
-                dummy: 10.0,
-                label: 8.0,
+                node: 2.0,
+                node_dummy: 0.4,
+                node_dummy_labeled: 0.4,
+                dummy: 0.2,
+                dummy_labeled: 0.2,
                 layer: 24.0,
-                track: 10.0,
-                stub: 10.0,
-                label_stub: 10.0,
-                arrow_stub: 16.0,
-                label_gap: 10.0,
-                label_arrow_gap: 19.0,
             },
         }
     }
 
-    fn gap(&self, a: Kind, b: Kind) -> f64 {
+    fn gap(&self, graph: &Layered, a: Kind, b: Kind) -> f64 {
         match (a, b) {
             (Kind::Real(_), Kind::Real(_)) => self.node,
-            (Kind::Label(_), Kind::Label(_)) => self.label,
-            (Kind::LongEdge(_), Kind::LongEdge(_)) => self.dummy,
-            (Kind::Label(_), Kind::LongEdge(_)) | (Kind::LongEdge(_), Kind::Label(_)) => self.dummy,
-            _ => self.node_dummy,
+            (Kind::LongEdge(ea), Kind::LongEdge(eb)) => {
+                let mut g = if graph.edge_labeled[ea] || graph.edge_labeled[eb] {
+                    self.dummy_labeled
+                } else {
+                    self.dummy
+                };
+                // 同一节点对的平行/双向跨层长边在斜向过渡段会按正弦投影缩距，
+                // 在常规/中等档位保留 ≥ 24 px 车道间距，保证平行双弧清晰分离。
+                if self.dummy_labeled >= 15.0
+                    && let (Some(ca), Some(cb)) = (&graph.chains[ea], &graph.chains[eb])
+                    && ca.first() == cb.first()
+                    && ca.last() == cb.last()
+                {
+                    g = g.max(26.0);
+                }
+                g
+            }
+            (Kind::Real(_), Kind::LongEdge(e)) | (Kind::LongEdge(e), Kind::Real(_)) => {
+                if graph.edge_labeled[e] {
+                    self.node_dummy_labeled
+                } else {
+                    self.node_dummy
+                }
+            }
         }
     }
 }
 
-const MAX_TIER: usize = 2;
+const MAX_TIER: usize = 5;
 
 /// 分层坐标 `(u, v)` 到画布坐标的方向变换。
 #[derive(Clone, Copy, Debug)]
@@ -207,15 +231,6 @@ impl Transform {
             Direction::RightToLeft => (false, !lower),
         }
     }
-
-    /// 自环所在的层内轴正向侧。
-    pub(crate) fn loop_side(&self) -> (bool, bool) {
-        if self.vertical() {
-            (false, true)
-        } else {
-            (true, true)
-        }
-    }
 }
 
 struct Sep<'a> {
@@ -229,7 +244,7 @@ impl Separation for Sep<'_> {
         let b = &self.graph.nodes[right];
         a.size_u / 2.0
             + a.margin_hi
-            + self.spacing.gap(a.kind, b.kind)
+            + self.spacing.gap(self.graph, a.kind, b.kind)
             + b.size_u / 2.0
             + b.margin_lo
     }
@@ -323,7 +338,6 @@ pub(crate) fn layout(
         }
         stats.initial_crossings += component.stats.initial_crossings;
         stats.final_crossings += component.stats.final_crossings;
-        stats.label_dummies += component.stats.label_dummies;
         stats.long_edge_dummies += component.stats.long_edge_dummies;
         results.push((members.clone(), edge_ids, component));
     }
@@ -489,7 +503,7 @@ fn layout_component(
         if edge.visible && edge.from == edge.to {
             loop_index[index] = loops_seen[edge.from];
             loops_seen[edge.from] += 1;
-            let (_, margin) = routing::loop_reach(loop_index[index], edge.label, vertical);
+            let (_, margin) = spline::loop_reach(loop_index[index], edge.label, vertical);
             margins[edge.from].1 = margins[edge.from].1.max(margin);
         }
     }
@@ -505,28 +519,28 @@ fn layout_component(
             LayerEdge {
                 upper,
                 lower,
-                label: edge
-                    .label
-                    .map(|(w, h)| if vertical { (w, h) } else { (h, w) }),
+                has_label: edge.label.is_some(),
                 routed: edge.visible && edge.from != edge.to,
                 reversed: *rev,
             }
         })
         .collect();
-    let mut tier = if !vertical || options.available >= 400.0 {
+    let mut tier = if !vertical || options.available >= 420.0 {
         0
-    } else if options.available >= 200.0 {
+    } else if options.available >= 260.0 {
         1
+    } else if options.available >= 180.0 {
+        2
     } else {
-        MAX_TIER
+        3
     };
-    let mut expansion = Expansion::initial(&base, &layer_edges);
+    let mut expansion = Expansion::initial(&base);
     let mut graph;
     let mut crossings;
     let mut attempts = 0;
     loop {
         attempts += 1;
-        let plan = layer::plan(&base, &layer_edges, &expansion);
+        let plan = layer::plan(&base, &expansion);
         graph = layer::build(&sizes, &margins, &layer_edges, &plan);
         if graph.nodes.len() > MAX_NODES * 6 {
             return None;
@@ -551,8 +565,14 @@ fn layout_component(
         if attempts > 32 {
             return None;
         }
-        // 先收紧间距档位；仍放不下时拆分该层。
-        if tier < MAX_TIER {
+        // 常规宽度优先维持带标签长边通道净空（至多先收紧到 tier 3，保留 node=8/dummy_labeled=14），
+        // 再拆分过宽层；仅在无法继续拆层时才进一步压缩至 tier 4（极窄画布兜底）。
+        let pre_split_max_tier = if options.available >= 300.0 {
+            3
+        } else {
+            MAX_TIER
+        };
+        if tier < pre_split_max_tier {
             let tighter = Sep {
                 graph: &graph,
                 spacing: Spacing::tier(tier + 1),
@@ -564,10 +584,26 @@ fn layout_component(
                 continue;
             }
         }
-        if !split_layer(&graph, &base, &layer_edges, &mut expansion, layer) {
+        if !split_layer(&graph, &base, &mut expansion, layer) {
             if tier < MAX_TIER {
                 tier += 1;
                 continue;
+            }
+            // 极窄画布（如 160 px）：若单张真实卡片本身不越界，允许长边紧贴卡片外缘收敛，
+            // 避免因极窄画布退回正交。
+            let real_fits = graph.layers.iter().all(|nodes| {
+                let real_width: f64 = nodes
+                    .iter()
+                    .filter(|&&n| !graph.nodes[n].kind.is_dummy())
+                    .map(|&n| {
+                        let nd = &graph.nodes[n];
+                        nd.size_u + nd.margin_lo + nd.margin_hi
+                    })
+                    .sum();
+                real_width <= options.available + 0.01
+            });
+            if options.available < 200.0 && real_fits {
+                break;
             }
             return None;
         }
@@ -576,16 +612,28 @@ fn layout_component(
     let refined = crossing::minimize(&mut graph);
     crossings.1 = refined.1;
     if vertical {
-        // 全量重排只调整层内次序；若换序后的相邻间距让某层越界，退回快速序。
-        let check = Sep {
-            graph: &graph,
-            spacing: Spacing::tier(tier),
+        // 全量重排优先保留低交叉序：若换序后当前间距档位略超宽，先在合理档位内收紧，
+        // 避免在常规宽度把带标签长边压缩到极窄通道。
+        let refine_max_tier = if options.available >= 300.0 {
+            3.max(tier)
+        } else {
+            MAX_TIER
         };
-        if (0..graph.layers.len())
-            .any(|layer| layer_min_width(&graph, &check, layer) > options.available + 0.01)
-        {
-            graph.layers = quick_layers;
-            crossings.1 = crossing::total_crossings(&graph);
+        let fits_tier = |t: usize| {
+            let check = Sep {
+                graph: &graph,
+                spacing: Spacing::tier(t),
+            };
+            (0..graph.layers.len())
+                .all(|layer| layer_min_width(&graph, &check, layer) <= options.available + 0.01)
+        };
+        if !fits_tier(tier) {
+            if let Some(tighter) = (tier + 1..=refine_max_tier).find(|&t| fits_tier(t)) {
+                tier = tighter;
+            } else {
+                graph.layers = quick_layers;
+                crossings.1 = crossing::total_crossings(&graph);
+            }
         }
     }
     let spacing = Spacing::tier(tier);
@@ -664,7 +712,7 @@ fn layout_component(
             loop_index: loop_index[index],
         })
         .collect();
-    let output = routing::route(&RouteInput {
+    let output = spline::route(&RouteInput {
         graph: &graph,
         u: &u,
         shapes: &shapes,
@@ -673,8 +721,9 @@ fn layout_component(
         edges: &infos,
         spacing,
         transform,
+        available_width: options.available,
     });
-    if !vertical && output.size.0 > options.available + 0.01 {
+    if output.size.0 > options.available + 0.01 {
         return None;
     }
     if output
@@ -685,7 +734,7 @@ fn layout_component(
     {
         return None;
     }
-    // 真实层压实编号（标签层不计）。
+    // 真实层压实编号。
     let mut real_layer_ids: Vec<usize> = (0..count).map(|n| graph.nodes[n].layer).collect();
     let mut distinct = real_layer_ids.clone();
     distinct.sort_unstable();
@@ -696,11 +745,6 @@ fn layout_component(
     let stats = ElkStats {
         initial_crossings: crossings.0,
         final_crossings: crossings.1,
-        label_dummies: graph
-            .nodes
-            .iter()
-            .filter(|node| matches!(node.kind, Kind::Label(_)))
-            .count(),
         long_edge_dummies: graph
             .nodes
             .iter()
@@ -749,81 +793,26 @@ fn project_into(graph: &Layered, sep: &Sep<'_>, u: &mut [f64], available: f64) {
 }
 
 /// 把溢出的层交错拆成更多行；返回是否成功拆分。
-fn split_layer(
-    graph: &Layered,
-    base: &[usize],
-    edges: &[LayerEdge],
-    expansion: &mut Expansion,
-    layer: usize,
-) -> bool {
+fn split_layer(graph: &Layered, base: &[usize], expansion: &mut Expansion, layer: usize) -> bool {
     let position = graph.positions();
     let key = |node: usize| {
         let layer = graph.nodes[node].layer;
         (position[node] as f64 + 0.5) / graph.layers[layer].len().max(1) as f64
     };
     let base_layer = graph.base_of_layer[layer];
-    let spans_gap = |edge: usize| {
-        let e = edges[edge];
-        base[e.upper] <= base_layer && base[e.lower] > base_layer
-    };
-    if graph.label_layer[layer] {
-        // 该层隙全部标签（短边专属标签与挂入此处的长边标签）交错分配到更多标签行。
-        let mut members: Vec<(f64, usize, usize)> = Vec::new();
-        for (index, node) in graph.nodes.iter().enumerate() {
-            if let Kind::Label(edge) = node.kind
-                && graph.label_layer[node.layer]
-                && graph.base_of_layer[node.layer] == base_layer
-            {
-                members.push((key(index), node.layer, edge));
-            }
-        }
-        let rows = expansion.label_rows[base_layer];
-        if members.len() <= rows {
-            return false;
-        }
-        let rows = rows + 1;
-        members.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        for (index, (_, _, edge)) in members.iter().enumerate() {
-            let e = edges[*edge];
-            if base[e.upper] == base_layer && base[e.lower] == base_layer + 1 {
-                expansion.label_row_of[*edge] = index % rows;
-            } else {
-                expansion.long_label_slot[*edge] = Some((base_layer, index % rows));
-            }
-        }
-        expansion.label_rows[base_layer] = rows;
-        true
-    } else {
-        let mut members: Vec<(f64, usize, usize)> = (0..base.len())
-            .filter(|node| base[*node] == base_layer)
-            .map(|node| (key(node), graph.nodes[node].layer, node))
-            .collect();
-        let rows = expansion.sub_rows[base_layer];
-        if members.len() <= rows {
-            // 真实节点无法再拆：把挂在本层的长边标签移入本层隙的标签行。
-            let long_labels: Vec<usize> = graph.layers[layer]
-                .iter()
-                .filter_map(|node| match graph.nodes[*node].kind {
-                    Kind::Label(edge) if spans_gap(edge) => Some(edge),
-                    _ => None,
-                })
-                .collect();
-            if long_labels.is_empty() || base_layer + 1 >= expansion.sub_rows.len() {
-                return false;
-            }
-            let row = expansion.label_rows[base_layer];
-            expansion.label_rows[base_layer] = row + 1;
-            for edge in long_labels {
-                expansion.long_label_slot[edge] = Some((base_layer, row));
-            }
-            return true;
-        }
-        let rows = rows + 1;
-        members.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        for (index, (_, _, node)) in members.iter().enumerate() {
-            expansion.row_of[*node] = index % rows;
-        }
-        expansion.sub_rows[base_layer] = rows;
-        true
+    let mut members: Vec<(f64, usize, usize)> = (0..base.len())
+        .filter(|node| base[*node] == base_layer)
+        .map(|node| (key(node), graph.nodes[node].layer, node))
+        .collect();
+    let rows = expansion.sub_rows[base_layer];
+    if members.len() <= rows {
+        return false;
     }
+    let rows = rows + 1;
+    members.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    for (index, (_, _, node)) in members.iter().enumerate() {
+        expansion.row_of[*node] = index % rows;
+    }
+    expansion.sub_rows[base_layer] = rows;
+    true
 }
