@@ -19,6 +19,13 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub(super) fn external_agent_link(url: &str) -> bool {
+    ["https://", "http://", "mailto:"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+    })
+}
+
 impl WindowInner {
     pub fn init_terminal_and_changes_panels(self: &Rc<Self>) {
         let weak_create = Rc::downgrade(self);
@@ -184,7 +191,7 @@ impl WindowInner {
             }),
             on_open_external: Rc::new(move |url: String| {
                 if let Some(win) = weak_ag_ext.upgrade()
-                    && (url.starts_with("http://") || url.starts_with("https://"))
+                    && external_agent_link(&url)
                 {
                     let launcher = gtk4::UriLauncher::new(&url);
                     launcher.launch(Some(&win.window), gio::Cancellable::NONE, |_| {});
@@ -203,7 +210,13 @@ impl WindowInner {
             on_query_active_selection: Rc::new(move || {
                 let win = weak_ag_query_sel.upgrade()?;
                 let text = win.active_note_selection()?;
-                Some((win.active_tab_path(), text))
+                let source_path = win.active_tab_path();
+                let lines = win.active_selection_lines(&text);
+                Some(crate::agent::context_chips::NoteSelection {
+                    source_path,
+                    text,
+                    lines,
+                })
             }),
             on_insert_reply: Rc::new(move |raw_md: String| {
                 if let Some(win) = weak_ag_insert.upgrade() {

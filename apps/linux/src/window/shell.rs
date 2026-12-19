@@ -712,6 +712,23 @@ impl WindowInner {
         self.tool_dock.teardown();
         self.changes_panel.teardown();
         self.agent_panel.teardown();
+        // 最后一扇窗口关闭后仍给后台会话回收和转录落盘留出时间，窗口之间并发收尾。
+        if crate::agent::panel::background_work_pending()
+            && let Some(app) = self.window.application()
+        {
+            let hold = app.hold();
+            let start = std::time::Instant::now();
+            glib::timeout_add_local(std::time::Duration::from_millis(10), move || {
+                let _keep_alive = &hold;
+                if crate::agent::panel::background_work_pending()
+                    && start.elapsed() < std::time::Duration::from_secs(2)
+                {
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
+                }
+            });
+        }
         self.terminal_host.teardown();
         self.vault_tree.clear();
         drop(keepalive);

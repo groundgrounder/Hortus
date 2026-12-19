@@ -919,6 +919,7 @@ fn l27b_a3_context_chips_dedup_prompt_composition_and_boundaries() {
                     &win.inner.agent_panel.context_chips()[1],
                     ContextChip::Selection {
                         source_path: Some(p),
+                        lines: Some(_),
                         text
                     } if p == "Alpha.md" && text.contains("Second selected line")
                 ));
@@ -944,6 +945,11 @@ fn l27b_a3_context_chips_dedup_prompt_composition_and_boundaries() {
                     win.inner.agent_panel.context_chips().is_empty(),
                     "context chips must auto-clear after submit"
                 );
+                assert!(pump_until(3000, || !win
+                    .inner
+                    .agent_panel
+                    .user_cards()
+                    .is_empty()));
                 let user_cards = win.inner.agent_panel.user_cards();
                 assert_eq!(user_cards.len(), 1);
                 assert_eq!(user_cards[0].text(), "Summarize this excerpt.");

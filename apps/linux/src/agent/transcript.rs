@@ -7,6 +7,8 @@
 //! `update_agent_session_title`、`mark_agent_session` 与 `save_agent_transcript` 落盘，
 //! 彻底杜绝乱序覆写与后台线程泄漏。
 
+use crate::core::NotifyQueue;
+use crate::services::ui_prefs::{self, AgentChoices};
 use hortus_agent::{ApprovalDisposition, ReplayedEntry, ReplayedEntryKind};
 use hortus_ffi::WorkspaceCore;
 use serde::{Deserialize, Serialize};
@@ -28,7 +30,6 @@ impl Drop for PersistenceThreadGuard {
     }
 }
 
-#[cfg(test)]
 pub fn live_agent_persistence_threads() -> usize {
     LIVE_AGENT_PERSISTENCE_THREADS.load(Ordering::Acquire)
 }
@@ -36,6 +37,8 @@ pub fn live_agent_persistence_threads() -> usize {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedTranscript {
     pub version: u32,
+    #[serde(default)]
+    pub truncated: bool,
     pub items: Vec<TranscriptEntry>,
 }
 
@@ -121,7 +124,7 @@ pub fn parse_transcript(raw: &str) -> Option<PersistedTranscript> {
         return None;
     }
     let parsed: PersistedTranscript = serde_json::from_str(trimmed).ok()?;
-    if parsed.version != TRANSCRIPT_VERSION || parsed.items.is_empty() {
+    if parsed.version != TRANSCRIPT_VERSION || (parsed.items.is_empty() && !parsed.truncated) {
         return None;
     }
     Some(parsed)
@@ -206,6 +209,7 @@ pub fn transcript_from_replayed_entries(entries: &[ReplayedEntry]) -> PersistedT
 
     PersistedTranscript {
         version: TRANSCRIPT_VERSION,
+        truncated: false,
         items,
     }
 }
@@ -221,12 +225,39 @@ pub fn first_user_title_from_transcript(transcript: &PersistedTranscript) -> Opt
     })
 }
 
+pub enum TranscriptWrite {
+    #[cfg(test)]
+    Json(String),
+    Timeline(PersistedTranscript),
+}
+
+#[cfg(test)]
+impl From<String> for TranscriptWrite {
+    fn from(json: String) -> Self {
+        Self::Json(json)
+    }
+}
+
+pub enum SaveNotice {
+    Transcript {
+        id: String,
+        result: Result<bool, ()>,
+    },
+    PreferencesFailed,
+}
+
 enum PersistOp {
+    SavePreferences {
+        core: Arc<WorkspaceCore>,
+        profile_id: String,
+        choices: AgentChoices,
+    },
     ClaimSession {
         local_session_id: String,
         gen_id: u64,
     },
     BindMeta {
+        done: mpsc::SyncSender<Result<(), String>>,
         core: Arc<WorkspaceCore>,
         local_session_id: String,
         gen_id: u64,
@@ -246,7 +277,7 @@ enum PersistOp {
         local_session_id: String,
         gen_id: u64,
         version: u64,
-        json: String,
+        json: TranscriptWrite,
     },
     MarkState {
         core: Arc<WorkspaceCore>,
@@ -266,6 +297,8 @@ struct WorkerSlot {
 }
 
 struct PersistenceShared {
+    notices: Arc<NotifyQueue<SaveNotice>>,
+    claimed: Mutex<HashMap<String, u64>>,
     worker: Mutex<WorkerSlot>,
     versions: Arc<Mutex<HashMap<String, u64>>>,
     session_gens: Arc<Mutex<HashMap<String, u64>>>,
@@ -279,6 +312,7 @@ impl Drop for PersistenceShared {
             slot.tx.take();
             slot.join.take()
         };
+        self.notices.close();
         if let Some(handle) = join {
             let _ = handle.join();
         }
@@ -302,6 +336,8 @@ impl AgentPersistenceHandle {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(PersistenceShared {
+                notices: NotifyQueue::new(),
+                claimed: Mutex::default(),
                 worker: Mutex::new(WorkerSlot {
                     tx: None,
                     join: None,
@@ -315,6 +351,9 @@ impl AgentPersistenceHandle {
     /// 按 FIFO 顺序声明 `local_session_id` 的最新会话代次：
     /// 先于本次声明入队的旧代次写操作正常落盘，后于本次声明入队的旧代次延迟写入自动忽略。
     pub fn claim_session(&self, local_session_id: &str, gen_id: u64) {
+        let mut claims = self.shared.claimed.lock().unwrap();
+        let latest = claims.entry(local_session_id.to_owned()).or_default();
+        *latest = (*latest).max(gen_id);
         if let Some(tx) = self.ensure_sender() {
             let _ = tx.send(PersistOp::ClaimSession {
                 local_session_id: local_session_id.to_string(),
@@ -323,12 +362,17 @@ impl AgentPersistenceHandle {
         }
     }
 
+    pub fn notices(&self) -> Arc<NotifyQueue<SaveNotice>> {
+        self.shared.notices.clone()
+    }
+
     fn ensure_sender(&self) -> Option<mpsc::Sender<PersistOp>> {
         let mut slot = self.shared.worker.lock().unwrap();
         if let Some(ref tx) = slot.tx {
             return Some(tx.clone());
         }
         let (tx, rx) = mpsc::channel();
+        let notices = self.notices();
         let versions = Arc::clone(&self.shared.versions);
         let session_gens = Arc::clone(&self.shared.session_gens);
         LIVE_AGENT_PERSISTENCE_THREADS.fetch_add(1, Ordering::Release);
@@ -336,7 +380,7 @@ impl AgentPersistenceHandle {
             .name("hortus-agent-persist".to_string())
             .spawn(move || {
                 let _guard = PersistenceThreadGuard;
-                run_persistence_worker(rx, versions, session_gens);
+                run_persistence_worker(rx, versions, session_gens, notices);
             }) {
             Ok(handle) => {
                 slot.tx = Some(tx.clone());
@@ -360,10 +404,12 @@ impl AgentPersistenceHandle {
         external_session_id: String,
         profile_id: Option<String>,
         title: Option<String>,
-    ) {
+    ) -> Result<(), String> {
         self.claim_session(&local_session_id, gen_id);
+        let (done, reply) = mpsc::sync_channel(1);
         if let Some(tx) = self.ensure_sender() {
             let _ = tx.send(PersistOp::BindMeta {
+                done,
                 core,
                 local_session_id,
                 gen_id,
@@ -372,7 +418,11 @@ impl AgentPersistenceHandle {
                 profile_id,
                 title,
             });
+            return reply
+                .recv()
+                .unwrap_or_else(|_| Err("history.session_not_bindable".into()));
         }
+        Err("history.session_not_bindable".into())
     }
 
     pub fn update_title(
@@ -401,24 +451,58 @@ impl AgentPersistenceHandle {
         core: Arc<WorkspaceCore>,
         local_session_id: String,
         gen_id: u64,
-        json: String,
+        json: impl Into<TranscriptWrite>,
     ) -> u64 {
+        // 和 claim_session 共用临界区，避免新代次声明插入校验和版本分配之间。
+        let claims = self.shared.claimed.lock().unwrap();
+        if claims
+            .get(&local_session_id)
+            .is_some_and(|&latest| gen_id < latest)
+        {
+            return 0;
+        }
+        let json = json.into();
         let version = {
             let mut map = self.shared.versions.lock().unwrap();
             let entry = map.entry(local_session_id.clone()).or_insert(0);
             *entry = entry.wrapping_add(1).max(1);
             *entry
         };
-        if let Some(tx) = self.ensure_sender() {
-            let _ = tx.send(PersistOp::SaveTranscript {
+        let sent = self.ensure_sender().is_some_and(|tx| {
+            tx.send(PersistOp::SaveTranscript {
                 core,
-                local_session_id,
+                local_session_id: local_session_id.clone(),
                 gen_id,
                 version,
                 json,
+            })
+            .is_ok()
+        });
+        if !sent {
+            self.shared.notices.push(SaveNotice::Transcript {
+                id: local_session_id,
+                result: Err(()),
             });
         }
         version
+    }
+
+    pub fn save_preferences(
+        &self,
+        core: Arc<WorkspaceCore>,
+        profile_id: String,
+        choices: AgentChoices,
+    ) {
+        if !self.ensure_sender().is_some_and(|tx| {
+            tx.send(PersistOp::SavePreferences {
+                core,
+                profile_id,
+                choices,
+            })
+            .is_ok()
+        }) {
+            self.shared.notices.push(SaveNotice::PreferencesFailed);
+        }
     }
 
     pub fn mark_state(
@@ -472,9 +556,22 @@ fn run_persistence_worker(
     rx: mpsc::Receiver<PersistOp>,
     versions: Arc<Mutex<HashMap<String, u64>>>,
     session_gens: Arc<Mutex<HashMap<String, u64>>>,
+    notices: Arc<NotifyQueue<SaveNotice>>,
 ) {
     while let Ok(op) = rx.recv() {
         match op {
+            PersistOp::SavePreferences {
+                core,
+                profile_id,
+                choices,
+            } => {
+                let saved = ui_prefs::linux_prefs_path_with_core(&core).is_some_and(|path| {
+                    ui_prefs::save_agent_choices(&path, &profile_id, &choices).is_ok()
+                });
+                if !saved {
+                    notices.push(SaveNotice::PreferencesFailed);
+                }
+            }
             PersistOp::ClaimSession {
                 local_session_id,
                 gen_id,
@@ -486,6 +583,7 @@ fn run_persistence_worker(
                 }
             }
             PersistOp::BindMeta {
+                done,
                 core,
                 local_session_id,
                 gen_id,
@@ -494,16 +592,20 @@ fn run_persistence_worker(
                 profile_id,
                 title,
             } => {
-                if is_stale_gen(&session_gens, &local_session_id, gen_id) {
-                    continue;
-                }
-                let _ = core.bind_agent_session_meta(
-                    local_session_id,
-                    adapter,
-                    external_session_id,
-                    profile_id,
-                    title,
-                );
+                let result = if is_stale_gen(&session_gens, &local_session_id, gen_id) {
+                    Err("history.invalid_state_transition".into())
+                } else {
+                    core.bind_agent_session_meta(
+                        local_session_id.clone(),
+                        adapter,
+                        external_session_id,
+                        profile_id,
+                        title,
+                    )
+                    .and_then(|_| core.mark_agent_session(local_session_id, "running".into(), None))
+                    .map_err(|err| err.to_string())
+                };
+                let _ = done.send(result);
             }
             PersistOp::UpdateTitle {
                 core,
@@ -535,7 +637,21 @@ fn run_persistence_worker(
                 if version < latest {
                     continue;
                 }
-                let _ = core.save_agent_transcript(local_session_id, json);
+                let json = match json {
+                    #[cfg(test)]
+                    TranscriptWrite::Json(raw) => Some(raw),
+                    TranscriptWrite::Timeline(transcript) => serialize_transcript(&transcript),
+                };
+                let result = json.ok_or(()).and_then(|raw| {
+                    core.save_agent_transcript_bounded(local_session_id.clone(), raw)
+                        .map_err(|_| ())
+                });
+                if result != Ok(false) {
+                    notices.push(SaveNotice::Transcript {
+                        id: local_session_id,
+                        result,
+                    });
+                }
             }
             PersistOp::MarkState {
                 core,
@@ -654,15 +770,17 @@ mod tests {
             .expect("begin session");
 
         let handle = AgentPersistenceHandle::new();
-        handle.bind_meta(
-            Arc::clone(&core),
-            session.id.clone(),
-            1,
-            "acp".into(),
-            "ext-serial-1".into(),
-            Some("profile-a".into()),
-            Some("Initial title".into()),
-        );
+        handle
+            .bind_meta(
+                Arc::clone(&core),
+                session.id.clone(),
+                1,
+                "acp".into(),
+                "ext-serial-1".into(),
+                Some("profile-a".into()),
+                Some("Initial title".into()),
+            )
+            .unwrap();
         handle.mark_state(
             Arc::clone(&core),
             session.id.clone(),
@@ -674,6 +792,7 @@ mod tests {
         for turn in 1..=25u32 {
             let t = PersistedTranscript {
                 version: TRANSCRIPT_VERSION,
+                truncated: false,
                 items: vec![
                     TranscriptEntry::User {
                         text: format!("Prompt {turn}"),

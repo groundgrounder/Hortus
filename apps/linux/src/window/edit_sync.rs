@@ -21,7 +21,33 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(super) fn selection_lines(buffer: &gtk4::TextBuffer) -> Option<(i32, i32)> {
+    let (start, end) = buffer.selection_bounds()?;
+    // GTK 的右端点不属于选区，选到下一行行首时仍只计上一行。
+    let first = start.line() + 1;
+    let last = end.line() + i32::from(end.line_offset() != 0);
+    Some((first, last.max(first)))
+}
+
 impl WindowInner {
+    pub(super) fn active_selection_lines(&self, text: &str) -> Option<(i32, i32)> {
+        let path = self.active_tab_path()?;
+        let st = self.state.borrow();
+        let tab = st.tabs.get(&path)?;
+        if tab.editing || tab.source_mode {
+            return selection_lines(&tab.edit_buffer);
+        }
+        // 阅读视图可能省略 Markdown 标记。仅在源码中能唯一定位时显示行号。
+        let edit = tab.edit_state.borrow();
+        let mut matches = edit.text.match_indices(text);
+        let (offset, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let first = edit.text[..offset].bytes().filter(|&b| b == b'\n').count() as i32 + 1;
+        Some((first, first + (text.lines().count() as i32 - 1).max(0)))
+    }
+
     pub fn bind_edit_sync(self: &Rc<Self>, rel: &str) {
         let (
             tab_id,

@@ -24,26 +24,26 @@ use crate::agent::protocol_bridge::{
     localize_runtime_error, parse_profile_adapter,
 };
 use crate::agent::session_controller::{
-    ActiveSessionClient, ControllerEvent, PanelSessionPhase, SessionStartMode, SessionStartRequest,
-    spawn_session_actor,
+    ActiveSessionClient, CommandKind, ControllerEvent, PanelSessionPhase, SessionStartMode,
+    SessionStartRequest, spawn_session_actor,
 };
 use crate::agent::transcript::{
     AgentPersistenceHandle, PersistedTranscript, TRANSCRIPT_VERSION, TranscriptEntry,
-    TranscriptTraceStep, disposition_from_str, disposition_to_str,
-    first_user_title_from_transcript, parse_transcript, sanitize_step_text, serialize_transcript,
-    transcript_from_replayed_entries,
+    TranscriptTraceStep, TranscriptWrite, disposition_from_str, disposition_to_str,
+    first_user_title_from_transcript, sanitize_step_text, transcript_from_replayed_entries,
 };
 use crate::i18n::{Key, fmt1, localize_core_error, tr};
 use crate::knowledge::widgets::clear_box;
 use crate::platform::style::ThemeContext;
 use crate::render::diagram::{DiagramExportKind, DiagramExportMeta};
 use crate::render::math::MathRenderService;
+use crate::services::ui_prefs::AgentChoices;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use hortus_agent::{
-    AgentEvent, ApprovalDecision, ApprovalDisposition, ApprovalId, ItemId, ModelId, PermissionMode,
-    SessionControls, TurnId, TurnStatus, TurnUsage,
+    AgentEvent, ApprovalDecision, ApprovalDisposition, ApprovalId, ApprovalOptionKind, ItemId,
+    ModelId, PermissionMode, SessionControls, TurnId, TurnStatus, TurnUsage, UsageScope,
 };
 use hortus_config::AgentProfile;
 use hortus_ffi::{AgentSessionDetailInfo, DiagramEngine, VaultHandle, WorkspaceCore};
@@ -52,8 +52,25 @@ use libadwaita::prelude::AdwApplicationWindowExt;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+static LIVE_SNAPSHOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct SnapshotGuard;
+
+impl Drop for SnapshotGuard {
+    fn drop(&mut self) {
+        LIVE_SNAPSHOTS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn background_work_pending() -> bool {
+    LIVE_SNAPSHOTS.load(Ordering::Acquire) != 0
+        || super::session_controller::live_agent_session_threads() != 0
+        || super::transcript::live_agent_persistence_threads() != 0
+}
 
 const CHANGES_DIRTY_THROTTLE: Duration = Duration::from_millis(1000);
 const NARROW_MERGE_CONTROLS_WIDTH: i32 = 250;
@@ -78,7 +95,8 @@ pub struct AgentPanelCallbacks {
     pub on_open_external: Rc<dyn Fn(String)>,
     pub on_export_diagram: Rc<dyn Fn(DiagramExportKind, DiagramExportMeta)>,
     pub on_query_active_note: Rc<dyn Fn() -> Option<String>>,
-    pub on_query_active_selection: Rc<dyn Fn() -> Option<(Option<String>, String)>>,
+    pub on_query_active_selection:
+        Rc<dyn Fn() -> Option<crate::agent::context_chips::NoteSelection>>,
     pub on_insert_reply: Rc<dyn Fn(String)>,
 }
 
@@ -94,18 +112,18 @@ struct ModelMenuEntry {
 struct PendingTurnDraft {
     raw_text: String,
     chips: Vec<ContextChip>,
-    optimistic_user_card: Option<UserMessageCard>,
 }
 
 enum TraceStepRef {
-    Thought(SegmentKey),
-    Tool((TurnId, ItemId)),
+    Thought(ThoughtCard),
+    Tool(ToolCard),
 }
 
 enum TimelineItemRef {
     User(UserMessageCard),
     TraceGroup { steps: Vec<TraceStepRef> },
-    Approval(ApprovalId),
+    Approval(ApprovalCard),
+    Terminal(String),
     Assistant(SegmentKey),
 }
 
@@ -136,6 +154,23 @@ struct AgentPanelState {
     callbacks: Option<AgentPanelCallbacks>,
     phase: PanelSessionPhase,
     session_gen: u64,
+    session_lock: Arc<Mutex<()>>,
+    active_session_profile_id: Option<String>,
+    active_adapter: Option<hortus_agent::Adapter>,
+    resume_blocked: bool,
+    needs_resume: bool,
+    snapshot_cancel_flag: Option<Arc<AtomicBool>>,
+    prepared_local_id: Option<String>,
+    pending_permission: bool,
+    controls_busy: bool,
+    remember_control: bool,
+    restore: AgentChoices,
+    protocol_ready: bool,
+    pending_cancel: bool,
+    hidden_auto_approvals: Vec<ApprovalId>,
+    truncated: bool,
+    turn_started: Option<Instant>,
+    deferred_profiles: Option<(Vec<AgentProfile>, Option<String>)>,
     selected_permission_mode: PermissionMode,
     session_permission_mode: PermissionMode,
     narrow_merge_controls: bool,
@@ -185,7 +220,7 @@ impl Default for AgentPanelState {
     fn default() -> Self {
         Self {
             core: None,
-            persistence: Some(AgentPersistenceHandle::new()),
+            persistence: None,
             vault_root: None,
             handle: None,
             diagram_engine: None,
@@ -210,6 +245,23 @@ impl Default for AgentPanelState {
             callbacks: None,
             phase: PanelSessionPhase::Idle,
             session_gen: 0,
+            session_lock: Arc::default(),
+            active_session_profile_id: None,
+            active_adapter: None,
+            resume_blocked: false,
+            needs_resume: false,
+            snapshot_cancel_flag: None,
+            prepared_local_id: None,
+            pending_permission: false,
+            controls_busy: false,
+            remember_control: false,
+            restore: AgentChoices::default(),
+            protocol_ready: false,
+            pending_cancel: false,
+            hidden_auto_approvals: Vec::new(),
+            truncated: false,
+            turn_started: None,
+            deferred_profiles: None,
             selected_permission_mode: PermissionMode::Interactive,
             session_permission_mode: PermissionMode::Interactive,
             narrow_merge_controls: false,
@@ -276,6 +328,8 @@ struct AgentPanelInner {
     error_revealer: gtk4::Revealer,
     error_label: gtk4::Label,
     retry_err_btn: gtk4::Button,
+    start_new_btn: gtk4::Button,
+    truncated_banner: gtk4::Box,
     scroll: gtk4::ScrolledWindow,
     messages_box: gtk4::Box,
     welcome_box: gtk4::Box,
@@ -504,6 +558,29 @@ impl AgentPanel {
         dismiss_err_btn.add_css_class("flat");
         error_box.append(&error_label);
         error_box.append(&retry_err_btn);
+        let start_new_btn = gtk4::Button::with_label(tr(Key::AgentPanelNewSessionTooltip));
+        start_new_btn.set_visible(false);
+        error_box.append(&start_new_btn);
+        let truncated_banner = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let hint = gtk4::Label::new(Some(tr(Key::AgentTranscriptTruncated)));
+        hint.set_wrap(true);
+        hint.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        hint.set_hexpand(true);
+        hint.add_css_class("caption");
+        let dismiss = gtk4::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text(tr(Key::AgentDismissTooltip))
+            .build();
+        dismiss.add_css_class("flat");
+        truncated_banner.append(&hint);
+        truncated_banner.append(&dismiss);
+        truncated_banner.set_visible(false);
+        let weak_banner = truncated_banner.downgrade();
+        dismiss.connect_clicked(move |_| {
+            if let Some(b) = weak_banner.upgrade() {
+                b.set_visible(false);
+            }
+        });
         error_box.append(&dismiss_err_btn);
         error_revealer.set_child(Some(&error_box));
 
@@ -791,6 +868,7 @@ impl AgentPanel {
         composer.append(&composer_card);
 
         chat_page.append(&error_revealer);
+        chat_page.append(&truncated_banner);
         chat_page.append(&scroll_overlay);
         chat_page.append(&composer);
 
@@ -816,6 +894,8 @@ impl AgentPanel {
             error_revealer,
             error_label,
             retry_err_btn: retry_err_btn.clone(),
+            start_new_btn: start_new_btn.clone(),
+            truncated_banner,
             scroll,
             messages_box,
             welcome_box,
@@ -887,38 +967,45 @@ impl AgentPanel {
                 let Some(inner) = weak_prof.upgrade() else {
                     return;
                 };
-                let changed_and_idle = {
-                    let mut st = inner.state.borrow_mut();
-                    if st.suppress_profile_combo {
-                        return;
-                    }
-                    let idx = dd.selected() as usize;
-                    let Some(prof) = st.structured_profiles.get(idx) else {
-                        return;
-                    };
-                    let next_id = prof.id.clone();
-                    let changed = st.selected_profile_id.as_deref() != Some(next_id.as_str());
-                    st.selected_profile_id = Some(next_id);
-                    changed && !st.phase.has_active_turn()
-                };
-                if changed_and_idle {
-                    let this = AgentPanel { inner };
-                    this.flush_and_finalize_before_switch(true);
-                    this.close_active_session_internal();
-                    this.clear_error_banner();
-                    {
-                        let mut st = this.inner.state.borrow_mut();
-                        st.phase = PanelSessionPhase::Idle;
-                        st.session_model = None;
-                        st.session_controls = SessionControls::default();
-                        st.last_rendered_controls = None;
-                        st.turn_usage = None;
-                        st.pending_first_turn_draft = None;
-                    }
-                    this.sync_phase_ui();
-                    this.preconnect_if_needed();
+                let panel = AgentPanel { inner };
+                let mut st = panel.inner.state.borrow_mut();
+                if st.suppress_profile_combo {
+                    return;
                 }
+                if st.phase.has_active_turn() {
+                    let idx = st
+                        .structured_profiles
+                        .iter()
+                        .position(|p| Some(&p.id) == st.selected_profile_id.as_ref());
+                    st.suppress_profile_combo = true;
+                    drop(st);
+                    if let Some(i) = idx {
+                        dd.set_selected(i as u32);
+                    }
+                    panel.inner.state.borrow_mut().suppress_profile_combo = false;
+                    return;
+                }
+                let Some(next) = st
+                    .structured_profiles
+                    .get(dd.selected() as usize)
+                    .map(|p| p.id.clone())
+                else {
+                    return;
+                };
+                if st.selected_profile_id.as_ref() == Some(&next) {
+                    return;
+                }
+                st.selected_profile_id = Some(next);
+                drop(st);
+                panel.profile_changed();
+                panel.preconnect_if_needed();
             });
+        let weak = Rc::downgrade(&panel.inner);
+        start_new_btn.connect_clicked(move |_| {
+            if let Some(inner) = weak.upgrade() {
+                (AgentPanel { inner }).new_session();
+            }
+        });
 
         let weak_new = Rc::downgrade(&panel.inner);
         new_session_btn.connect_clicked(move |_| {
@@ -1349,7 +1436,7 @@ impl AgentPanel {
         };
         let mut rerender_keys = Vec::new();
         for (key, card) in cards {
-            if card.apply_theme(ctx) {
+            if card.apply_theme(ctx) || card.render_pending() {
                 rerender_keys.push(key);
             }
         }
@@ -1362,7 +1449,8 @@ impl AgentPanel {
     pub fn apply_typography(&self, font_size: f64, code_font_family: &str) {
         let (size_changed, keys, cards) = {
             let mut st = self.inner.state.borrow_mut();
-            let changed = (st.font_size - font_size).abs() > 0.1;
+            let changed =
+                (st.font_size - font_size).abs() > 0.1 || st.code_font_family != code_font_family;
             st.font_size = font_size;
             st.code_font_family = code_font_family.to_string();
             let list: Vec<(SegmentKey, AssistantMessageCard)> = st
@@ -1372,7 +1460,7 @@ impl AgentPanel {
                 .collect();
             let keys: Vec<SegmentKey> = list
                 .iter()
-                .filter(|(_, c)| c.is_rich_rendered())
+                .filter(|(_, c)| c.current_render_generation() > 0)
                 .map(|(k, _)| *k)
                 .collect();
             (changed, keys, list)
@@ -1402,6 +1490,10 @@ impl AgentPanel {
     }
 
     pub fn set_profiles(&self, profiles: Vec<AgentProfile>, default_profile: Option<String>) {
+        if self.has_active_turn() {
+            self.inner.state.borrow_mut().deferred_profiles = Some((profiles, default_profile));
+            return;
+        }
         let filtered: Vec<AgentProfile> =
             profiles.into_iter().filter(is_structured_profile).collect();
         let (selected_idx, should_reset_idle_session) = {
@@ -1426,12 +1518,7 @@ impl AgentPanel {
             let next_selected = idx.and_then(|i| st.structured_profiles.get(i)).cloned();
             st.selected_profile_id = next_selected.as_ref().map(|p| p.id.clone());
             st.suppress_profile_combo = true;
-            let profile_changed = prev_selected != next_selected;
-            let reset = profile_changed
-                && !st.phase.has_active_turn()
-                && ((st.active_local_session_id.is_none() && !st.has_messages)
-                    || st.phase == PanelSessionPhase::Failed);
-            (idx, reset)
+            (idx, prev_selected != next_selected)
         };
 
         let (labels, profile_names): (Vec<String>, HashMap<String, String>) = {
@@ -1456,22 +1543,48 @@ impl AgentPanel {
         if let Some(idx) = selected_idx {
             self.inner.profile_combo.set_selected(idx as u32);
         }
-        self.inner.profile_combo.set_sensitive(!labels.is_empty());
         self.inner.state.borrow_mut().suppress_profile_combo = false;
+        self.sync_controls_ui();
         self.sync_stack_page();
         if should_reset_idle_session {
-            self.flush_and_finalize_before_switch(true);
-            self.close_active_session_internal();
-            self.clear_error_banner();
-            {
-                let mut st = self.inner.state.borrow_mut();
-                st.phase = PanelSessionPhase::Idle;
-                st.session_model = None;
-                st.session_controls = SessionControls::default();
-                st.last_rendered_controls = None;
-            }
-            self.sync_phase_ui();
+            self.profile_changed();
         }
+        if self.inner.root.is_mapped() {
+            self.preconnect_if_needed();
+        }
+    }
+
+    fn profile_changed(&self) {
+        self.persist_active_transcript();
+        self.detach_client();
+        self.clear_error_banner();
+        let bound = {
+            let mut st = self.inner.state.borrow_mut();
+            let bound = st.active_local_session_id.is_some();
+            st.phase = if bound {
+                PanelSessionPhase::Exited
+            } else {
+                PanelSessionPhase::Idle
+            };
+            st.session_model = None;
+            st.session_controls = SessionControls::default();
+            st.last_rendered_controls = None;
+            bound
+        };
+        if bound && !self.can_resume() {
+            let st = self.inner.state.borrow();
+            let missing = !st.structured_profiles.iter().any(|profile| {
+                Some(&profile.id) == st.active_session_profile_id.as_ref()
+                    && parse_profile_adapter(profile.adapter.as_deref()) == st.active_adapter
+            });
+            drop(st);
+            self.show_resume_block(tr(if missing {
+                Key::AgentErrProfileMissing
+            } else {
+                Key::AgentErrResumeUnavailable
+            }));
+        }
+        self.sync_phase_ui();
     }
 
     /// 面板可见时按需后台预连接当前选中配置档（0 快照、失败后不自动死循环重试）。
@@ -1514,7 +1627,7 @@ impl AgentPanel {
 
     /// 切换文件夹前主动关闭活跃会话并清空当前对话状态，避免跨库写入或线程泄漏。
     pub fn reset_for_vault_switch(&self) {
-        self.flush_and_finalize_before_switch(true);
+        self.persist_active_transcript();
         self.close_active_session_internal();
         {
             let mut st = self.inner.state.borrow_mut();
@@ -1545,7 +1658,7 @@ impl AgentPanel {
 
     /// 窗口关闭/销毁时非阻塞终止后台会话线程并解除全部回调与引用环。
     pub fn teardown(&self) {
-        self.flush_and_finalize_before_switch(true);
+        self.persist_active_transcript();
         self.close_active_session_internal();
         let (handlers, resize_src) = {
             let mut st = self.inner.state.borrow_mut();
@@ -1573,7 +1686,10 @@ impl AgentPanel {
         let mut st = self.inner.state.borrow_mut();
         st.callbacks = None;
         st.core = None;
-        st.persistence = None;
+        if let Some(handle) = st.persistence.take() {
+            // 最后一个句柄会等待队列排空，移到后台释放。
+            gtk4::gio::spawn_blocking(move || drop(handle));
+        }
         st.vault_root = None;
         st.handle = None;
         st.diagram_engine = None;
@@ -1602,7 +1718,7 @@ impl AgentPanel {
     }
 
     pub fn new_session(&self) {
-        self.flush_and_finalize_before_switch(true);
+        self.persist_active_transcript();
         self.close_active_session_internal();
         self.clear_conversation_cards();
         self.clear_context_chips();
@@ -1620,6 +1736,7 @@ impl AgentPanel {
             st.pending_first_turn_draft = None;
             st.last_error = None;
         }
+        self.sync_stack_page();
         self.sync_phase_ui();
         if self.inner.stack.visible_child_name().as_deref() == Some("chat") {
             self.preconnect_if_needed();
@@ -1683,8 +1800,73 @@ impl AgentPanel {
     }
 
     pub fn set_permission_mode(&self, mode: PermissionMode) {
-        self.inner.state.borrow_mut().selected_permission_mode = mode;
+        let Some(profile) = self.selected_profile() else {
+            self.inner.state.borrow_mut().selected_permission_mode = mode;
+            self.sync_permission_ui();
+            return;
+        };
+        let can_resume = self.can_resume();
+        let mut st = self.inner.state.borrow_mut();
+        if mode == st.selected_permission_mode || st.pending_permission {
+            return;
+        }
+        let rebuild = mode == PermissionMode::ReadOnly
+            || st.selected_permission_mode == PermissionMode::ReadOnly;
+        if rebuild
+            && matches!(
+                st.phase,
+                PanelSessionPhase::Running
+                    | PanelSessionPhase::AwaitingApproval
+                    | PanelSessionPhase::Cancelling
+            )
+        {
+            drop(st);
+            self.show_error_banner(tr(Key::AgentStopBeforePermission));
+            return;
+        }
+        if mode == PermissionMode::ReadOnly
+            && parse_profile_adapter(profile.adapter.as_deref()) == Some(hortus_agent::Adapter::Acp)
+        {
+            drop(st);
+            self.show_error_banner(tr(Key::AgentErrUnsupportedReadOnly));
+            return;
+        }
+        if rebuild && st.active_local_session_id.is_some() && !can_resume {
+            drop(st);
+            self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
+            return;
+        }
+        if !rebuild && let Some(client) = st.active_client.as_ref() {
+            if !client.set_permission_mode(mode) {
+                drop(st);
+                self.show_error_banner(tr(Key::AgentErrTransportClosed));
+                return;
+            }
+            st.pending_permission = true;
+            drop(st);
+            self.sync_phase_ui();
+            return;
+        }
+        st.selected_permission_mode = mode;
+        let has_client = st.active_client.is_some();
+        let snapshotting = st.snapshot_cancel_flag.is_some();
+        let prepared = st.prepared_local_id.clone();
+        let title = st.active_session_title.clone();
+        let bound = st.active_local_session_id.is_some();
+        drop(st);
         self.sync_permission_ui();
+        if !has_client {
+            return;
+        }
+        if snapshotting {
+            self.detach_client();
+        } else if bound {
+            self.resume_bound(profile, false);
+        } else if let Some(local_id) = prepared {
+            self.start_session_actor(profile, SessionStartMode::Start { local_id, title });
+        } else {
+            self.start_session_actor(profile, SessionStartMode::Preconnect);
+        }
     }
 
     fn apply_composer_breakpoints(&self, width: i32) {
@@ -1803,38 +1985,79 @@ impl AgentPanel {
     }
 
     pub fn request_set_model(&self, model_id: String) {
-        let (client_opt, is_busy) = {
-            let st = self.inner.state.borrow();
-            (
-                st.active_client
-                    .as_ref()
-                    .map(|client| client.set_model(model_id)),
-                st.phase.is_busy(),
-            )
-        };
-        match client_opt {
-            Some(true) => {}
-            Some(false) => self.show_error_banner(tr(Key::AgentErrTransportClosed)),
-            None if is_busy => self.show_error_banner(tr(Key::AgentErrTurnBusy)),
-            None => self.show_error_banner(tr(Key::AgentErrTransportClosed)),
-        }
+        self.change_control(model_id, true, true);
     }
 
     pub fn request_set_thought_level(&self, level_id: String) {
-        let (client_opt, is_busy) = {
-            let st = self.inner.state.borrow();
-            (
-                st.active_client
-                    .as_ref()
-                    .map(|client| client.set_thought_level(level_id)),
-                st.phase.is_busy(),
+        self.change_control(level_id, false, true);
+    }
+
+    fn change_control(&self, id: String, model: bool, user: bool) {
+        let mut st = self.inner.state.borrow_mut();
+        if st.controls_busy || (user && st.phase != PanelSessionPhase::Ready) {
+            drop(st);
+            self.show_error_banner(tr(Key::AgentErrTurnBusy));
+            return;
+        }
+        if user {
+            st.restore = AgentChoices::default();
+        }
+        let sent = st.active_client.as_ref().is_some_and(|c| {
+            if model {
+                c.set_model(id)
+            } else {
+                c.set_thought_level(id)
+            }
+        });
+        if !sent {
+            drop(st);
+            self.show_error_banner(tr(Key::AgentErrTransportClosed));
+            return;
+        }
+        st.controls_busy = true;
+        st.remember_control = user;
+        drop(st);
+        self.sync_controls_ui();
+    }
+
+    fn restore_controls(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        if !st.protocol_ready
+            || st.controls_busy
+            || !matches!(
+                st.phase,
+                PanelSessionPhase::Ready | PanelSessionPhase::Connecting
             )
-        };
-        match client_opt {
-            Some(true) => {}
-            Some(false) => self.show_error_banner(tr(Key::AgentErrTransportClosed)),
-            None if is_busy => self.show_error_banner(tr(Key::AgentErrTurnBusy)),
-            None => self.show_error_banner(tr(Key::AgentErrTransportClosed)),
+        {
+            return;
+        }
+        if let Some(id) = st.restore.model.clone() {
+            if st.session_controls.models.is_empty() {
+                return;
+            }
+            st.restore.model = None;
+            if !st.session_controls.models.iter().any(|m| m.id == id) {
+                st.restore.thought = None;
+                return;
+            }
+            if st.session_controls.current_model_id.as_ref() != Some(&id) {
+                drop(st);
+                self.change_control(id, true, false);
+                return;
+            }
+        }
+        // 模型列表和思考档可能分帧到达。未收到档位时保留待恢复值。
+        if !st.session_controls.thought_levels.is_empty()
+            && let Some(id) = st.restore.thought.take()
+            && st.session_controls.current_thought_level_id.as_ref() != Some(&id)
+            && st
+                .session_controls
+                .thought_levels
+                .iter()
+                .any(|t| t.id == id)
+        {
+            drop(st);
+            self.change_control(id, false, false);
         }
     }
 
@@ -1852,7 +2075,14 @@ impl AgentPanel {
             )
         };
         let model_display = resolve_current_model_display(&controls, session_model.as_deref());
+        let enabled = phase == PanelSessionPhase::Ready && !self.inner.state.borrow().controls_busy;
         let has_thoughts = !controls.thought_levels.is_empty();
+        self.inner.profile_combo.set_sensitive(
+            !self.inner.state.borrow().structured_profiles.is_empty()
+                && !phase.is_busy()
+                && !matches!(phase, PanelSessionPhase::Failed | PanelSessionPhase::Exited)
+                && !self.inner.state.borrow().controls_busy,
+        );
         let thought_display = if has_thoughts {
             resolve_current_thought_display(&controls)
         } else {
@@ -1896,7 +2126,7 @@ impl AgentPanel {
         }
         self.inner
             .model_btn
-            .set_sensitive(!controls.models.is_empty());
+            .set_sensitive(enabled && !controls.models.is_empty());
 
         if let Some(ref thought) = thought_display {
             self.inner.thought_label.set_text(thought);
@@ -1904,13 +2134,19 @@ impl AgentPanel {
                 "{} · {thought}",
                 tr(Key::AgentControlSwitchThoughtTooltip)
             )));
-            self.inner.thought_btn.set_sensitive(true);
+            self.inner.thought_btn.set_sensitive(enabled);
         } else {
-            self.inner.thought_label.set_text("");
+            self.inner.thought_label.set_text(if has_thoughts {
+                tr(Key::AgentControlThoughtLabel)
+            } else {
+                ""
+            });
             self.inner
                 .thought_btn
                 .set_tooltip_text(Some(tr(Key::AgentControlSwitchThoughtTooltip)));
-            self.inner.thought_btn.set_sensitive(false);
+            self.inner
+                .thought_btn
+                .set_sensitive(enabled && has_thoughts);
         }
 
         let combined_text = match (&model_display, &thought_display) {
@@ -1929,7 +2165,7 @@ impl AgentPanel {
         }
         self.inner
             .combined_mt_btn
-            .set_sensitive(!controls.models.is_empty() || has_thoughts);
+            .set_sensitive(enabled && (!controls.models.is_empty() || has_thoughts));
         let combined_tip = if let Some(ref m) = model_display {
             if let Some(ref t) = thought_display {
                 format!("{} · {m} · {t}", tr(Key::AgentControlCombinedTooltip))
@@ -2351,7 +2587,12 @@ impl AgentPanel {
             .callbacks
             .as_ref()
             .map(|c| Rc::clone(&c.on_query_active_selection));
-        let Some((source_path, text)) = cb.and_then(|f| f()) else {
+        let Some(crate::agent::context_chips::NoteSelection {
+            source_path,
+            lines,
+            text,
+        }) = cb.and_then(|f| f())
+        else {
             self.emit_toast(tr(Key::AgentContextNoSelectionToast));
             return false;
         };
@@ -2362,6 +2603,7 @@ impl AgentPanel {
         let changed = add_selection_chip(
             &mut self.inner.state.borrow_mut().context_chips,
             source_path,
+            lines,
             text,
         );
         if changed {
@@ -2440,111 +2682,207 @@ impl AgentPanel {
         if text.trim().is_empty() {
             return false;
         }
-        let selected_perm = self.selected_permission_mode();
-        let (phase, has_vault, has_live_client, has_local_snapshot, perm_matches, chips) = {
-            let st = self.inner.state.borrow();
-            (
-                st.phase,
-                st.core.is_some() && st.vault_root.is_some(),
-                st.active_client.is_some(),
-                st.active_local_session_id.is_some(),
-                st.session_permission_mode == selected_perm,
-                st.context_chips.clone(),
-            )
+        let Some(profile) = self.selected_profile() else {
+            self.show_resume_block(tr(Key::AgentErrNoProfileSelected));
+            return false;
         };
-        if !has_vault {
+        let st = self.inner.state.borrow();
+        if st.core.is_none() || st.vault_root.is_none() {
             return false;
         }
-        if phase.is_busy() {
+        let phase = st.phase;
+        let bound = st.active_local_session_id.is_some();
+        if phase.is_busy() || st.pending_first_turn_draft.is_some() {
+            drop(st);
             self.show_error_banner(tr(Key::AgentErrTurnBusy));
             return false;
         }
-
-        self.clear_error_banner();
-        let wire_prompt = compose_prompt_with_context(&chips, &text);
-        let context_badges: Vec<String> = chips.iter().map(chip_compact_label).collect();
-        let initial_title = derive_session_title(&text);
-
-        if phase == PanelSessionPhase::Ready && has_live_client && has_local_snapshot {
-            let _ = self.append_user_card(&text, &context_badges);
-            let sent = {
-                let mut st = self.inner.state.borrow_mut();
-                let ok = st
-                    .active_client
-                    .as_ref()
-                    .is_some_and(|client| client.submit(wire_prompt));
-                if ok {
-                    st.phase = PanelSessionPhase::Running;
-                }
-                ok
-            };
-            self.sync_phase_ui();
-            if !sent {
-                self.show_error_banner(tr(Key::AgentErrTransportClosed));
-                return false;
-            }
-            self.clear_context_chips();
-            self.persist_active_transcript();
-            return true;
-        }
-
-        if phase == PanelSessionPhase::Ready
-            && has_live_client
-            && !has_local_snapshot
-            && perm_matches
-        {
-            // 存活的预连接会话尚未建立本地快照：必须先过全库快照硬闸门，达 Ready 后再 submit。
-            let user_card = self.append_user_card(&text, &context_badges);
-            let sent = {
-                let mut st = self.inner.state.borrow_mut();
-                st.active_session_title =
-                    (!initial_title.trim().is_empty()).then(|| initial_title.clone());
-                st.pending_first_turn_draft = Some(PendingTurnDraft {
-                    raw_text: text,
-                    chips,
-                    optimistic_user_card: Some(user_card),
-                });
-                let ok = st.active_client.as_ref().is_some_and(|client| {
-                    client.ensure_snapshot_and_submit(wire_prompt, initial_title)
-                });
-                if ok {
-                    st.phase = PanelSessionPhase::Snapshotting;
-                }
-                ok
-            };
-            self.sync_phase_ui();
-            if !sent {
-                self.restore_pending_first_turn_draft();
-                self.show_error_banner(tr(Key::AgentErrTransportClosed));
-                return false;
-            }
-            self.clear_context_chips();
-            return true;
-        }
-
-        let Some(profile) = self.selected_profile() else {
-            self.show_error_banner(tr(Key::AgentErrNoProfileSelected));
+        let resume = bound && (phase != PanelSessionPhase::Ready || st.needs_resume);
+        drop(st);
+        if resume && !self.can_resume() {
+            self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
             return false;
-        };
-
-        let user_card = self.append_user_card(&text, &context_badges);
-        self.inner.state.borrow_mut().pending_first_turn_draft = Some(PendingTurnDraft {
+        }
+        self.clear_error_banner();
+        let mut st = self.inner.state.borrow_mut();
+        let chips = std::mem::take(&mut st.context_chips);
+        st.pending_first_turn_draft = Some(PendingTurnDraft {
             raw_text: text,
             chips,
-            optimistic_user_card: Some(user_card),
         });
-        self.clear_context_chips();
-        self.start_session_actor(
-            profile,
-            SessionStartMode::ColdStartWithPrompt {
-                prompt: wire_prompt,
-                title: initial_title,
-            },
-        );
+        drop(st);
+        self.inner.welcome_box.set_visible(false);
+        self.rebuild_context_chips_ui();
+        match phase {
+            PanelSessionPhase::Preconnecting => {
+                self.inner.state.borrow_mut().phase = PanelSessionPhase::Connecting;
+                self.sync_phase_ui();
+            }
+            _ if resume => self.resume_bound(profile, false),
+            PanelSessionPhase::Ready => self.advance_pending(),
+            _ => self.begin_snapshot(),
+        }
         true
     }
 
+    // 仅在建链、快照和权限确认后提交。收到 TurnStarted 前不改旧标题或时间线。
+    fn advance_pending(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        let Some(draft) = st.pending_first_turn_draft.as_ref() else {
+            return;
+        };
+        if st.pending_permission
+            || st.controls_busy
+            || !st.protocol_ready
+            || st.snapshot_cancel_flag.is_some()
+            || st.phase == PanelSessionPhase::Running
+        {
+            return;
+        }
+        if st.active_local_session_id.is_none() {
+            drop(st);
+            self.begin_snapshot();
+            return;
+        }
+        let prompt = compose_prompt_with_context(&draft.chips, &draft.raw_text);
+        if st.active_client.as_ref().is_some_and(|c| c.submit(prompt)) {
+            st.phase = PanelSessionPhase::Running;
+            drop(st);
+        } else {
+            drop(st);
+            self.connect_failed(tr(Key::AgentErrTransportClosed), true);
+        }
+        self.sync_phase_ui();
+    }
+
+    fn begin_snapshot(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        let (Some(core), Some(vault)) = (st.core.clone(), st.vault_root.clone()) else {
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        st.snapshot_cancel_flag = Some(flag.clone());
+        st.phase = PanelSessionPhase::Snapshotting;
+        drop(st);
+        self.sync_phase_ui();
+        let weak = Rc::downgrade(&self.inner);
+        LIVE_SNAPSHOTS.fetch_add(1, Ordering::Release);
+        let guard = SnapshotGuard;
+        glib::MainContext::default().spawn_local(async move {
+            let _guard = guard;
+            let cancel = flag.clone();
+            let worker = core.clone();
+            let result = gtk4::gio::spawn_blocking(move || {
+                worker.begin_agent_session_cancellable(vault, cancel)
+            })
+            .await
+            .map_err(|_| tr(Key::ErrThread).to_owned())
+            .and_then(|r| r.map_err(|e| localize_core_error(&e.to_string())));
+            let inner = weak.upgrade();
+            let cancelled = flag.load(Ordering::Acquire) || inner.is_none();
+            if let Ok(record) = &result
+                && (cancelled || record.state != hortus_history::SessionState::Ready)
+            {
+                let id = record.id.clone();
+                let _ = gtk4::gio::spawn_blocking(move || {
+                    core.mark_agent_session(id, "cancelled".into(), None)
+                })
+                .await;
+            }
+            if cancelled || flag.load(Ordering::Acquire) {
+                return;
+            }
+            let panel = AgentPanel {
+                inner: inner.unwrap(),
+            };
+            let mut st = panel.inner.state.borrow_mut();
+            st.snapshot_cancel_flag = None;
+            match result {
+                Ok(record) if record.state == hortus_history::SessionState::Ready => {
+                    let local_id = record.id;
+                    let title = st
+                        .pending_first_turn_draft
+                        .as_ref()
+                        .map(|draft| derive_session_title(&draft.raw_text));
+                    st.active_session_title = title.clone();
+                    st.prepared_local_id = Some(local_id.clone());
+                    st.phase = PanelSessionPhase::Connecting;
+                    let sent = st
+                        .active_client
+                        .as_ref()
+                        .map(|c| c.bind_snapshot(local_id.clone(), title.clone()));
+                    drop(st);
+                    match sent {
+                        None => {
+                            if let Some(profile) = panel.selected_profile() {
+                                panel.start_session_actor(
+                                    profile,
+                                    SessionStartMode::Start { local_id, title },
+                                );
+                            }
+                        }
+                        Some(false) => panel.connect_failed(tr(Key::AgentErrTransportClosed), true),
+                        Some(true) => panel.sync_phase_ui(),
+                    }
+                }
+                failure => {
+                    st.phase = if st.preconnected_handle_live {
+                        PanelSessionPhase::Ready
+                    } else {
+                        PanelSessionPhase::Failed
+                    };
+                    drop(st);
+                    panel.restore_pending_first_turn_draft();
+                    let error = failure
+                        .err()
+                        .unwrap_or_else(|| tr(Key::AgentErrResumeUnavailable).into());
+                    panel.show_error_banner(&fmt1(Key::AgentErrSnapshotFailed, error));
+                    panel.sync_phase_ui();
+                }
+            }
+        });
+    }
+
+    fn can_resume(&self) -> bool {
+        let st = self.inner.state.borrow();
+        !st.resume_blocked
+            && st.active_external_session_id.is_some()
+            && st.active_session_profile_id == st.selected_profile_id
+            && self
+                .selected_profile()
+                .is_some_and(|p| parse_profile_adapter(p.adapter.as_deref()) == st.active_adapter)
+    }
+
+    fn resume_bound(&self, profile: AgentProfile, load_history: bool) {
+        if !self.can_resume() {
+            self.detach_client();
+            self.restore_pending_first_turn_draft();
+            self.inner.state.borrow_mut().phase = PanelSessionPhase::Failed;
+            self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
+            self.sync_phase_ui();
+            return;
+        }
+        let st = self.inner.state.borrow();
+        let mode = SessionStartMode::Resume {
+            local_id: st.active_local_session_id.clone().unwrap(),
+            external_session_id: st.active_external_session_id.clone().unwrap(),
+            load_history: load_history || !st.has_messages,
+        };
+        drop(st);
+        self.start_session_actor(profile, mode);
+    }
+
     pub fn resume_session(&self, detail: AgentSessionDetailInfo) {
+        if self.has_active_turn() {
+            self.show_error_banner(tr(Key::AgentErrTurnBusy));
+            return;
+        }
+        if !detail.base.usable
+            || self.inner.state.borrow().vault_root.as_deref() != Some(detail.base.vault.as_str())
+        {
+            self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
+            return;
+        }
         let Some(ext_id) = detail
             .external_session_id
             .as_deref()
@@ -2552,7 +2890,7 @@ impl AgentPanel {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
         else {
-            self.show_error_banner(tr(Key::AgentErrResumeUnavailable));
+            self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
             return;
         };
 
@@ -2570,11 +2908,15 @@ impl AgentPanel {
             st.structured_profiles
                 .iter()
                 .enumerate()
-                .find(|(_, p)| p.id == *pid)
+                .find(|(_, p)| {
+                    p.id == *pid
+                        && parse_profile_adapter(p.adapter.as_deref())
+                            == parse_profile_adapter(detail.adapter.as_deref())
+                })
                 .map(|(idx, p)| (idx, p.clone()))
         } else {
             let Some(target_adapter) = parse_profile_adapter(detail.adapter.as_deref()) else {
-                self.show_error_banner(tr(Key::AgentErrResumeUnavailable));
+                self.show_resume_block(tr(Key::AgentErrResumeUnavailable));
                 return;
             };
             let st = self.inner.state.borrow();
@@ -2601,14 +2943,14 @@ impl AgentPanel {
 
         let Some((idx, profile)) = matched else {
             if requested_profile_id.is_some() {
-                self.show_error_banner(tr(Key::AgentErrProfileMissing));
+                self.show_resume_block(tr(Key::AgentErrProfileMissing));
             } else {
                 self.show_error_banner(tr(Key::AgentErrNoProfileSelected));
             }
             return;
         };
 
-        self.flush_and_finalize_before_switch(true);
+        self.persist_active_transcript();
         self.close_active_session_internal();
 
         {
@@ -2623,107 +2965,83 @@ impl AgentPanel {
         self.clear_context_chips();
         self.clear_error_banner();
 
-        // 双层回放第一层：优先读取本地持久化版本化 `transcript.json` 立即渲染并吸底。
-        let local_transcript = self
-            .inner
-            .state
-            .borrow()
-            .core
-            .clone()
-            .and_then(|core| core.load_agent_transcript(detail.base.id.clone()).ok())
-            .flatten()
-            .and_then(|raw| parse_transcript(&raw));
-        let restored_from_local = if let Some(ref transcript) = local_transcript {
-            self.render_persisted_transcript(transcript);
-            true
-        } else {
-            false
-        };
-
+        {
+            let mut st = self.inner.state.borrow_mut();
+            st.active_local_session_id = Some(detail.base.id);
+            st.active_session_profile_id = Some(profile.id.clone());
+            st.active_adapter = parse_profile_adapter(profile.adapter.as_deref());
+            st.active_external_session_id = Some(ext_id.clone());
+            st.active_session_title = detail.title.filter(|t| !t.trim().is_empty());
+        }
         self.emit_toast(&fmt1(
             Key::AgentHistoryResumingToast,
             short_session_id(&ext_id),
         ));
-        self.start_session_actor(
-            profile,
-            SessionStartMode::Resume {
-                external_session_id: ext_id,
-                reuse_local_session_id: Some(detail.base.id),
-                snapshot_valid: detail.base.usable,
-                title: detail.title,
-                need_replay_fallback: !restored_from_local,
-            },
-        );
+        self.resume_bound(profile, true);
     }
 
     pub fn stop_or_cancel(&self) {
-        let (phase, active_turn, preconnected_live) = {
-            let st = self.inner.state.borrow();
-            (st.phase, st.active_turn, st.preconnected_handle_live)
-        };
-        match phase {
-            PanelSessionPhase::Snapshotting if preconnected_live => {
-                if let Some(client) = self.inner.state.borrow().active_client.as_ref() {
-                    client.cancel_pending_snapshot();
+        let mut st = self.inner.state.borrow_mut();
+        match st.phase {
+            PanelSessionPhase::Snapshotting
+            | PanelSessionPhase::Connecting
+            | PanelSessionPhase::Preconnecting => {
+                let keep = st.preconnected_handle_live && st.snapshot_cancel_flag.is_some();
+                let bound = st.active_local_session_id.is_some();
+                drop(st);
+                self.cancel_snapshot();
+                if !keep {
+                    self.persist_active_transcript();
+                    self.detach_client();
                 }
                 self.restore_pending_first_turn_draft();
-                self.inner.state.borrow_mut().phase = PanelSessionPhase::Ready;
-                self.sync_phase_ui();
-            }
-            PanelSessionPhase::Snapshotting | PanelSessionPhase::Connecting => {
-                self.close_active_session_internal();
-                self.restore_pending_first_turn_draft();
-                self.inner.state.borrow_mut().phase = PanelSessionPhase::Idle;
-                self.sync_phase_ui();
+                self.inner.state.borrow_mut().phase = if keep {
+                    PanelSessionPhase::Ready
+                } else if bound {
+                    PanelSessionPhase::Exited
+                } else {
+                    PanelSessionPhase::Idle
+                };
             }
             PanelSessionPhase::Running | PanelSessionPhase::AwaitingApproval => {
-                if let Some(turn) = active_turn {
-                    let sent = self
-                        .inner
-                        .state
-                        .borrow()
-                        .active_client
-                        .as_ref()
-                        .is_some_and(|c| c.cancel(turn));
-                    if sent {
-                        self.inner.state.borrow_mut().phase = PanelSessionPhase::Cancelling;
-                        self.sync_phase_ui();
+                if st.active_client.is_none() {
+                    st.phase = PanelSessionPhase::Idle;
+                    drop(st);
+                    self.sync_phase_ui();
+                    return;
+                }
+                if let Some(turn) = st.active_turn {
+                    if !st.active_client.as_ref().is_some_and(|c| c.cancel(turn)) {
+                        drop(st);
+                        self.show_error_banner(tr(Key::AgentErrTransportClosed));
                         return;
                     }
+                } else {
+                    st.pending_cancel = true;
                 }
-                self.close_active_session_internal();
-                self.inner.state.borrow_mut().phase = PanelSessionPhase::Idle;
-                self.sync_phase_ui();
+                st.phase = PanelSessionPhase::Cancelling;
+                drop(st);
             }
-            _ => {}
+            _ => return,
         }
+        self.sync_phase_ui();
     }
 
     fn start_session_actor(&self, profile: AgentProfile, mode: SessionStartMode) {
-        self.close_active_session_internal();
+        if let SessionStartMode::Start { local_id, .. } = &mode {
+            // 权限重建可能恰逢旧进程绑定完成，先转交快照，忽略迟到的旧退出状态。
+            let persistence = self.ensure_persistence();
+            let st = self.inner.state.borrow();
+            persistence.claim_session(local_id, st.session_gen.wrapping_add(1));
+        }
+        self.detach_client();
         let permission_mode = self.selected_permission_mode();
-        let initial_phase = match mode {
-            SessionStartMode::Preconnect => PanelSessionPhase::Preconnecting,
-            SessionStartMode::ColdStartWithPrompt { .. } | SessionStartMode::Resume { .. } => {
-                PanelSessionPhase::Snapshotting
-            }
-        };
-        let initial_title = match &mode {
-            SessionStartMode::Preconnect => None,
-            SessionStartMode::ColdStartWithPrompt { title, .. } => {
-                (!title.trim().is_empty()).then(|| title.clone())
-            }
-            SessionStartMode::Resume { title, .. } => {
-                title.clone().filter(|t| !t.trim().is_empty())
-            }
-        };
-        let reuse_id_for_claim = match &mode {
-            SessionStartMode::Resume {
-                reuse_local_session_id: Some(id),
-                snapshot_valid: true,
-                ..
-            } => Some(id.clone()),
-            _ => None,
+        let initial_phase = if matches!(mode, SessionStartMode::Preconnect)
+            && self.inner.state.borrow().pending_first_turn_draft.is_none()
+        {
+            PanelSessionPhase::Preconnecting
+        } else {
+            PanelSessionPhase::Connecting
         };
         let persistence = self.ensure_persistence();
         let (
@@ -2741,9 +3059,23 @@ impl AgentPanel {
             };
             st.session_gen = st.session_gen.wrapping_add(1);
             st.phase = initial_phase;
+            st.restore = AgentChoices::default();
             st.session_permission_mode = permission_mode;
-            st.active_local_session_id = None;
-            st.active_session_title = initial_title;
+            st.active_session_profile_id = Some(profile.id.clone());
+            st.active_adapter = parse_profile_adapter(profile.adapter.as_deref());
+            st.active_text_seg = None;
+            st.active_thought_seg = None;
+            st.active_trace_group = None;
+            st.active_trace_timeline_idx = None;
+            st.last_assistant_by_turn.clear();
+            st.thought_cards.clear();
+            st.thought_order.clear();
+            st.tool_cards.clear();
+            st.tool_order.clear();
+            st.tool_groups.clear();
+            st.approval_cards.clear();
+            st.approval_order.clear();
+            st.hidden_auto_approvals.clear();
             st.preconnected_handle_live = false;
             st.active_turn = None;
             st.session_model = None;
@@ -2765,12 +3097,10 @@ impl AgentPanel {
                 cli_override,
             )
         };
-        if let Some(ref reuse_id) = reuse_id_for_claim {
-            persistence.claim_session(reuse_id, gen_id);
-        }
         self.sync_phase_ui();
 
         let (client, queue) = spawn_session_actor(SessionStartRequest {
+            session_lock: self.inner.state.borrow().session_lock.clone(),
             gen_id,
             core,
             persistence,
@@ -2798,10 +3128,11 @@ impl AgentPanel {
 
     fn handle_controller_event(&self, event: ControllerEvent) {
         let ev_gen = match &event {
-            ControllerEvent::SnapshotReady { gen_id, .. }
+            ControllerEvent::Preferences { gen_id, .. }
             | ControllerEvent::SnapshotBound { gen_id, .. }
-            | ControllerEvent::SnapshotFailed { gen_id, .. }
-            | ControllerEvent::SnapshotCancelled { gen_id, .. }
+            | ControllerEvent::History { gen_id, .. }
+            | ControllerEvent::ControlChanged { gen_id, .. }
+            | ControllerEvent::PermissionChanged { gen_id, .. }
             | ControllerEvent::ConnectFailed { gen_id, .. }
             | ControllerEvent::ReplayedHistory { gen_id, .. }
             | ControllerEvent::Agent { gen_id, .. }
@@ -2812,77 +3143,60 @@ impl AgentPanel {
         }
 
         match event {
-            ControllerEvent::SnapshotReady { .. } => {
-                self.inner.state.borrow_mut().phase = PanelSessionPhase::Connecting;
-                self.sync_phase_ui();
+            ControllerEvent::Preferences { choices, .. } => {
+                self.inner.state.borrow_mut().restore = choices;
             }
             ControllerEvent::SnapshotBound {
                 local_session_id,
                 external_session_id,
                 ..
             } => {
-                {
-                    let mut st = self.inner.state.borrow_mut();
-                    st.active_local_session_id = Some(local_session_id);
-                    st.active_external_session_id = Some(external_session_id);
-                    st.preconnected_handle_live = false;
-                    st.pending_first_turn_draft = None;
-                }
-                self.persist_active_transcript();
+                let mut st = self.inner.state.borrow_mut();
+                let preconnected = st.preconnected_handle_live;
+                st.active_local_session_id = Some(local_session_id);
+                st.active_external_session_id = Some(external_session_id);
+                st.prepared_local_id = None;
+                st.preconnected_handle_live = false;
+                drop(st);
                 self.emit_changes_dirty();
-            }
-            ControllerEvent::SnapshotFailed {
-                error,
-                keep_preconnected,
-                ..
-            } => {
-                self.restore_pending_first_turn_draft();
-                {
-                    let mut st = self.inner.state.borrow_mut();
-                    if keep_preconnected {
-                        st.phase = PanelSessionPhase::Ready;
-                    } else {
-                        st.active_client = None;
-                        st.active_turn = None;
-                        st.preconnected_handle_live = false;
-                        st.phase = PanelSessionPhase::Failed;
-                    }
+                if preconnected {
+                    self.advance_pending();
                 }
-                let localized = localize_core_error(&error);
-                self.show_error_banner(&fmt1(Key::AgentErrSnapshotFailed, localized));
-                self.sync_phase_ui();
             }
-            ControllerEvent::SnapshotCancelled {
-                keep_preconnected, ..
-            } => {
-                self.restore_pending_first_turn_draft();
-                {
-                    let mut st = self.inner.state.borrow_mut();
-                    if keep_preconnected {
-                        st.phase = PanelSessionPhase::Ready;
-                    } else {
-                        st.active_client = None;
-                        st.active_turn = None;
-                        st.preconnected_handle_live = false;
-                        st.phase = PanelSessionPhase::Idle;
-                    }
-                }
-                self.sync_phase_ui();
+            ControllerEvent::History { transcript, .. } => {
+                self.render_persisted_transcript(&transcript)
             }
             ControllerEvent::ConnectFailed {
                 error, retryable, ..
-            } => {
-                self.restore_pending_first_turn_draft();
-                {
-                    let mut st = self.inner.state.borrow_mut();
-                    st.active_client = None;
-                    st.active_turn = None;
-                    st.active_local_session_id = None;
-                    st.preconnected_handle_live = false;
-                    st.phase = PanelSessionPhase::Failed;
+            } => self.connect_failed(&error, retryable),
+            ControllerEvent::PermissionChanged { mode, .. } => {
+                let mut st = self.inner.state.borrow_mut();
+                st.session_permission_mode = mode;
+                st.selected_permission_mode = mode;
+                st.pending_permission = false;
+                drop(st);
+                self.sync_permission_ui();
+                if mode != PermissionMode::AutoApprove {
+                    self.reveal_hidden();
                 }
-                self.show_error_banner_with_retry(&error, retryable);
-                self.sync_phase_ui();
+                self.after_control_change();
+            }
+            ControllerEvent::ControlChanged { controls, .. } => {
+                let mut st = self.inner.state.borrow_mut();
+                st.controls_busy = false;
+                if std::mem::take(&mut st.remember_control)
+                    && let (Some(core), Some(id)) = (&st.core, &st.active_session_profile_id)
+                    && let Some(h) = &st.persistence
+                {
+                    let choices = AgentChoices {
+                        model: controls.current_model_id.clone(),
+                        thought: controls.current_thought_level_id.clone(),
+                    };
+                    h.save_preferences(core.clone(), id.clone(), choices);
+                }
+                drop(st);
+                self.handle_agent_event(AgentEvent::ControlsUpdated(controls));
+                self.after_control_change();
             }
             ControllerEvent::ReplayedHistory { entries, .. } => {
                 let transcript = transcript_from_replayed_entries(&entries);
@@ -2920,12 +3234,65 @@ impl AgentPanel {
                 }
                 self.persist_active_transcript();
             }
-            ControllerEvent::CommandError { error, .. } => {
-                {
-                    let mut st = self.inner.state.borrow_mut();
-                    if st.phase == PanelSessionPhase::Running && st.active_turn.is_none() {
+            ControllerEvent::CommandError {
+                kind,
+                error,
+                retryable,
+                ..
+            } => {
+                match kind {
+                    CommandKind::Control => {
+                        let mut st = self.inner.state.borrow_mut();
+                        st.controls_busy = false;
+                        st.restore = AgentChoices::default();
+                        drop(st);
+                        self.after_control_change();
+                    }
+                    CommandKind::Submit => {
+                        self.restore_pending_first_turn_draft();
+                        let mut st = self.inner.state.borrow_mut();
+                        st.pending_cancel = false;
+                        st.needs_resume = true;
                         st.phase = PanelSessionPhase::Ready;
                     }
+                    CommandKind::Cancel => {
+                        let mut st = self.inner.state.borrow_mut();
+                        if st.phase == PanelSessionPhase::Cancelling {
+                            st.phase = if st.active_turn.is_none() {
+                                PanelSessionPhase::Ready
+                            } else if st
+                                .approval_cards
+                                .values()
+                                .any(|c| !c.is_resolved() && c.root().is_visible())
+                            {
+                                PanelSessionPhase::AwaitingApproval
+                            } else {
+                                PanelSessionPhase::Running
+                            };
+                        }
+                    }
+                    CommandKind::Permission => {
+                        let mut st = self.inner.state.borrow_mut();
+                        st.pending_permission = false;
+                        st.selected_permission_mode = st.session_permission_mode;
+                        drop(st);
+                        self.sync_permission_ui();
+                        self.reveal_hidden();
+                        self.restore_pending_first_turn_draft();
+                        let mut st = self.inner.state.borrow_mut();
+                        if st.phase == PanelSessionPhase::Connecting
+                            && st.protocol_ready
+                            && st.prepared_local_id.is_none()
+                        {
+                            st.phase = PanelSessionPhase::Ready;
+                        }
+                    }
+                    CommandKind::Decide(id) if retryable => {
+                        if let Some(card) = self.inner.state.borrow().approval_cards.get(&id) {
+                            card.unlock_decision();
+                        }
+                    }
+                    _ => {}
                 }
                 self.show_error_banner(&error);
                 self.sync_phase_ui();
@@ -2934,9 +3301,51 @@ impl AgentPanel {
         }
     }
 
+    fn connect_failed(&self, error: &str, retryable: bool) {
+        self.cancel_snapshot();
+        self.detach_client();
+        self.restore_pending_first_turn_draft();
+        let mut st = self.inner.state.borrow_mut();
+        st.phase = PanelSessionPhase::Failed;
+        let bound = st.active_local_session_id.is_some();
+        if !bound {
+            st.active_session_profile_id = None;
+            st.active_external_session_id = None;
+            st.active_session_title = None;
+        } else if !retryable {
+            st.resume_blocked = true;
+        }
+        drop(st);
+        if bound && !retryable {
+            self.show_resume_block(error);
+        } else {
+            self.show_error_banner_with_retry(error, retryable);
+        }
+        self.sync_phase_ui();
+    }
+
+    fn after_control_change(&self) {
+        let st = self.inner.state.borrow();
+        let advance = st.pending_first_turn_draft.is_some()
+            && matches!(
+                st.phase,
+                PanelSessionPhase::Connecting | PanelSessionPhase::Ready
+            )
+            && (st.preconnected_handle_live || st.active_local_session_id.is_some())
+            && st.prepared_local_id.is_none();
+        drop(st);
+        if advance {
+            self.advance_pending();
+        }
+        self.sync_phase_ui();
+    }
+
     fn handle_agent_event(&self, event: AgentEvent) {
         match event {
-            AgentEvent::Ready { identity, .. } => {
+            AgentEvent::Ready {
+                identity,
+                capabilities,
+            } => {
                 let confirmed_model = identity
                     .model
                     .turn_confirmed
@@ -2947,11 +3356,19 @@ impl AgentPanel {
                         st.session_model = confirmed_model;
                     }
                     let bound = st.active_local_session_id.is_some();
+                    st.protocol_ready = true;
+                    st.needs_resume = false;
                     st.preconnected_handle_live = !bound;
-                    st.phase = PanelSessionPhase::Ready;
+                    st.resume_blocked = !(capabilities.load_session || capabilities.resume_session);
+                    st.phase = if st.pending_first_turn_draft.is_some() {
+                        PanelSessionPhase::Connecting
+                    } else {
+                        PanelSessionPhase::Ready
+                    };
                     bound
                 };
-                self.sync_phase_ui();
+                self.restore_controls();
+                self.after_control_change();
                 if has_local_snapshot {
                     self.emit_changes_dirty();
                 }
@@ -2963,8 +3380,40 @@ impl AgentPanel {
                 {
                     let mut st = self.inner.state.borrow_mut();
                     st.active_turn = Some(turn);
+                    st.turn_started = Some(Instant::now());
                     st.turn_usage = None;
                     st.phase = PanelSessionPhase::Running;
+                    if std::mem::take(&mut st.pending_cancel)
+                        && st.active_client.as_ref().is_some_and(|c| c.cancel(turn))
+                    {
+                        st.phase = PanelSessionPhase::Cancelling;
+                    }
+                }
+                let draft = self
+                    .inner
+                    .state
+                    .borrow_mut()
+                    .pending_first_turn_draft
+                    .take();
+                if let Some(draft) = draft {
+                    let badges = draft
+                        .chips
+                        .iter()
+                        .map(chip_compact_label)
+                        .collect::<Vec<_>>();
+                    self.append_user_card(&draft.raw_text, &badges);
+                    let mut st = self.inner.state.borrow_mut();
+                    if st.active_session_title.is_none() {
+                        let title = derive_session_title(&draft.raw_text);
+                        if let (Some(core), Some(id), Some(h)) =
+                            (&st.core, &st.active_local_session_id, &st.persistence)
+                        {
+                            h.update_title(core.clone(), id.clone(), st.session_gen, title.clone());
+                        }
+                        st.active_session_title = Some(title);
+                    }
+                    drop(st);
+                    self.persist_active_transcript();
                 }
                 self.sync_phase_ui();
             }
@@ -3000,7 +3449,7 @@ impl AgentPanel {
                         && let Some(TimelineItemRef::TraceGroup { steps }) =
                             st.timeline_items.get_mut(idx)
                     {
-                        steps.push(TraceStepRef::Thought(key));
+                        steps.push(TraceStepRef::Thought(created.clone()));
                     }
                     created
                 };
@@ -3009,8 +3458,6 @@ impl AgentPanel {
             }
             AgentEvent::ToolUpdated(update) => {
                 self.ensure_messages_started();
-                self.seal_open_text_segment();
-                self.seal_open_thought_segment();
                 let key = (update.turn, update.item);
                 let existing = {
                     let st = self.inner.state.borrow();
@@ -3025,19 +3472,21 @@ impl AgentPanel {
                         group.update_live_title(&card.current_title());
                     }
                 } else {
+                    self.seal_open_text_segment();
+                    self.seal_open_thought_segment();
                     let created = ToolCard::new(&update);
                     let title = created.current_title();
                     let group = self.ensure_active_trace_group();
                     group.append_item(created.root().upcast_ref(), Some(&title));
                     let mut st = self.inner.state.borrow_mut();
-                    st.tool_cards.insert(key, created);
+                    st.tool_cards.insert(key, created.clone());
                     st.tool_order.push(key);
                     st.tool_groups.insert(key, group);
                     if let Some(idx) = st.active_trace_timeline_idx
                         && let Some(TimelineItemRef::TraceGroup { steps }) =
                             st.timeline_items.get_mut(idx)
                     {
-                        steps.push(TraceStepRef::Tool(key));
+                        steps.push(TraceStepRef::Tool(created));
                     }
                 }
                 self.scroll_to_bottom_if_sticky();
@@ -3101,9 +3550,6 @@ impl AgentPanel {
                 self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::ApprovalRequested(req) => {
-                self.ensure_messages_started();
-                self.seal_open_text_segment();
-                self.seal_open_thought_segment();
                 let weak = Rc::downgrade(&self.inner);
                 let card = ApprovalCard::new(
                     &req,
@@ -3113,79 +3559,55 @@ impl AgentPanel {
                         }
                     }),
                 );
-                let is_auto = self.inner.state.borrow().session_permission_mode
-                    == PermissionMode::AutoApprove;
-                if is_auto {
+                let mut st = self.inner.state.borrow_mut();
+                let hide = st.session_permission_mode == PermissionMode::AutoApprove
+                    && req
+                        .options
+                        .iter()
+                        .any(|o| o.kind == ApprovalOptionKind::AllowOnce);
+                st.approval_cards.insert(req.id, card.clone());
+                st.approval_order.push(req.id);
+                if hide {
                     card.root().set_visible(false);
-                    let mut st = self.inner.state.borrow_mut();
-                    st.approval_cards.insert(req.id, card);
-                    st.approval_order.push(req.id);
+                    st.hidden_auto_approvals.push(req.id);
                 } else {
-                    self.finalize_active_trace_group();
-                    {
-                        let mut st = self.inner.state.borrow_mut();
-                        st.approval_cards.insert(req.id, card.clone());
-                        st.approval_order.push(req.id);
-                        st.timeline_items.push(TimelineItemRef::Approval(req.id));
-                        st.phase = PanelSessionPhase::AwaitingApproval;
-                    }
-                    self.inner.messages_box.append(card.root());
-                    self.sync_phase_ui();
-                    self.scroll_to_bottom_if_sticky();
+                    drop(st);
+                    self.present_approval(card);
                 }
             }
             AgentEvent::ApprovalResolved { id, disposition } => {
-                let (card, is_auto) = {
-                    let st = self.inner.state.borrow();
-                    (
-                        st.approval_cards.get(&id).cloned(),
-                        st.session_permission_mode == PermissionMode::AutoApprove,
-                    )
+                let mut st = self.inner.state.borrow_mut();
+                let Some(card) = st.approval_cards.get(&id).cloned() else {
+                    return;
                 };
-                if let Some(card) = card {
-                    card.mark_resolved(disposition);
-                    if is_auto
-                        && disposition == ApprovalDisposition::Allowed
-                        && !card.user_interacted()
-                    {
-                        card.root().set_visible(false);
-                        if card.root().parent().as_ref()
-                            == Some(self.inner.messages_box.upcast_ref::<gtk4::Widget>())
-                        {
-                            self.inner.messages_box.remove(card.root());
-                        }
-                    } else if card.root().parent().is_none() {
-                        self.finalize_active_trace_group();
-                        card.root().set_visible(true);
-                        self.inner
-                            .state
-                            .borrow_mut()
-                            .timeline_items
-                            .push(TimelineItemRef::Approval(id));
-                        self.inner.messages_box.append(card.root());
-                        self.scroll_to_bottom_if_sticky();
-                    }
-                    if card.root().is_visible() {
-                        self.persist_active_transcript();
-                    }
+                let hidden = st.hidden_auto_approvals.contains(&id);
+                st.hidden_auto_approvals.retain(|&other| other != id);
+                drop(st);
+                card.mark_resolved(disposition);
+                if hidden && disposition != ApprovalDisposition::Allowed {
+                    self.present_approval(card.clone());
                 }
-                let should_resume_running = {
-                    let mut st = self.inner.state.borrow_mut();
-                    let still_pending = st.approval_cards.values().any(|c| !c.is_resolved());
-                    if !still_pending && st.phase == PanelSessionPhase::AwaitingApproval {
-                        st.phase = PanelSessionPhase::Running;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_resume_running {
+                if card.root().is_visible() {
+                    self.persist_active_transcript();
+                }
+                let mut st = self.inner.state.borrow_mut();
+                if st.phase == PanelSessionPhase::AwaitingApproval
+                    && !st
+                        .approval_cards
+                        .values()
+                        .any(|c| !c.is_resolved() && c.root().is_visible())
+                {
+                    st.phase = PanelSessionPhase::Running;
+                    drop(st);
                     self.sync_phase_ui();
                 }
             }
             AgentEvent::UsageUpdated { turn, usage } => {
                 let mut st = self.inner.state.borrow_mut();
-                if turn.is_none() || turn == st.active_turn {
+                if st.active_turn.is_some()
+                    && (turn.is_none() || turn == st.active_turn)
+                    && usage.scope == UsageScope::Turn
+                {
                     st.turn_usage = Some(usage);
                 }
             }
@@ -3200,11 +3622,10 @@ impl AgentPanel {
                 let (effective_model, effective_usage, target_card, turn_keys) = {
                     let mut st = self.inner.state.borrow_mut();
                     st.active_text_seg = None;
-                    if let Some(ref m) = resolved_model {
-                        st.session_model = Some(m.clone());
-                    }
                     let model = resolved_model.clone().or_else(|| st.session_model.clone());
-                    let merged_usage = usage.or_else(|| st.turn_usage.take());
+                    let merged_usage = usage
+                        .filter(|u| u.scope == UsageScope::Turn)
+                        .or(st.turn_usage.take());
                     let card = st
                         .last_assistant_by_turn
                         .get(&turn)
@@ -3224,20 +3645,30 @@ impl AgentPanel {
                         })
                         .collect();
                     st.active_turn = None;
+                    st.needs_resume |= status == TurnStatus::Failed;
                     st.phase = PanelSessionPhase::Ready;
                     (model, merged_usage, card, keys)
                 };
-                let meta =
-                    format_turn_meta(effective_model.as_ref(), effective_usage.as_ref(), status);
+                let meta = format_turn_meta(
+                    effective_model.as_ref(),
+                    effective_usage.as_ref(),
+                    status,
+                    target_card.is_none(),
+                );
                 if let Some(card) = target_card {
                     card.set_turn_meta(&meta);
                 } else if !meta.is_empty() && status != TurnStatus::Completed {
-                    self.ensure_messages_started();
-                    let note = gtk4::Label::new(Some(&meta));
-                    note.add_css_class("caption");
-                    note.add_css_class("dim-label");
-                    note.set_xalign(0.0);
-                    self.inner.messages_box.append(&note);
+                    let elapsed = self
+                        .inner
+                        .state
+                        .borrow()
+                        .turn_started
+                        .map(|t| t.elapsed().as_secs())
+                        .unwrap_or_default();
+                    self.append_terminal(&format!(
+                        "{meta} · {}",
+                        fmt1(Key::AgentTurnSeconds, elapsed)
+                    ));
                 }
                 for key in turn_keys {
                     self.schedule_rich_render_for_key(key);
@@ -3257,15 +3688,20 @@ impl AgentPanel {
                     }
                     st.session_controls = controls;
                 }
+                self.restore_controls();
                 self.sync_phase_ui();
             }
             AgentEvent::Error(err) => {
+                self.inner.state.borrow_mut().needs_resume = true;
                 self.show_error_banner_with_retry(
                     &localize_runtime_error(&err),
                     is_retryable_runtime_error(&err),
                 );
             }
             AgentEvent::Exited(_) => {
+                self.restore_pending_first_turn_draft();
+                self.cancel_snapshot();
+                self.inner.state.borrow_mut().pending_permission = false;
                 self.seal_open_thought_segment();
                 self.finalize_active_trace_group();
                 let (unresolved, unrendered_keys, had_local_snapshot): (
@@ -3311,6 +3747,50 @@ impl AgentPanel {
                     self.persist_active_transcript();
                     self.emit_turn_settled();
                 }
+            }
+        }
+    }
+
+    fn append_terminal(&self, meta: &str) {
+        self.ensure_messages_started();
+        let note = gtk4::Label::new(Some(meta));
+        note.add_css_class("caption");
+        note.add_css_class("dim-label");
+        note.set_xalign(0.0);
+        note.set_wrap(true);
+        self.inner.messages_box.append(&note);
+        self.inner
+            .state
+            .borrow_mut()
+            .timeline_items
+            .push(TimelineItemRef::Terminal(meta.into()));
+    }
+
+    fn present_approval(&self, card: ApprovalCard) {
+        self.ensure_messages_started();
+        self.seal_open_text_segment();
+        self.seal_open_thought_segment();
+        self.finalize_active_trace_group();
+        card.root().set_visible(true);
+        self.inner.messages_box.append(card.root());
+        let mut st = self.inner.state.borrow_mut();
+        if !card.is_resolved() && st.phase != PanelSessionPhase::Cancelling {
+            st.phase = PanelSessionPhase::AwaitingApproval;
+        }
+        st.timeline_items.push(TimelineItemRef::Approval(card));
+        drop(st);
+        self.sync_phase_ui();
+        self.scroll_to_bottom_if_sticky();
+    }
+
+    fn reveal_hidden(&self) {
+        let ids = std::mem::take(&mut self.inner.state.borrow_mut().hidden_auto_approvals);
+        for id in ids {
+            let card = self.inner.state.borrow().approval_cards.get(&id).cloned();
+            if let Some(c) = card
+                && !c.is_resolved()
+            {
+                self.present_approval(c);
             }
         }
     }
@@ -3508,28 +3988,36 @@ impl AgentPanel {
 
     fn ensure_persistence(&self) -> AgentPersistenceHandle {
         let mut st = self.inner.state.borrow_mut();
-        st.persistence
-            .get_or_insert_with(AgentPersistenceHandle::new)
-            .clone()
-    }
-
-    fn flush_and_finalize_before_switch(&self, mark_exited: bool) {
-        self.persist_active_transcript();
-        let (core, local_id, gen_id, persistence) = {
-            let st = self.inner.state.borrow();
-            (
-                st.core.clone(),
-                st.active_local_session_id.clone(),
-                st.session_gen,
-                st.persistence.clone(),
-            )
-        };
-        if let Some(persistence) = persistence {
-            if mark_exited && let (Some(core), Some(local_id)) = (core, local_id) {
-                persistence.mark_state(core, local_id, gen_id, "exited".to_string(), None);
-            }
-            persistence.flush_sync();
+        if let Some(ref h) = st.persistence {
+            return h.clone();
         }
+        let handle = AgentPersistenceHandle::new();
+        let queue = handle.notices();
+        let weak = Rc::downgrade(&self.inner);
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(notice) = queue.next().await {
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                let super::transcript::SaveNotice::Transcript { id, result } = notice else {
+                    (AgentPanel { inner }).emit_toast(tr(Key::AgentPrefsWriteError));
+                    continue;
+                };
+                let mut st = inner.state.borrow_mut();
+                if st.active_local_session_id.as_ref() != Some(&id) {
+                    continue;
+                }
+                if result.is_err() {
+                    drop(st);
+                    (AgentPanel { inner }).show_error_banner(tr(Key::AgentTranscriptWriteError));
+                } else if !st.truncated {
+                    st.truncated = true;
+                    inner.truncated_banner.set_visible(true);
+                }
+            }
+        });
+        st.persistence = Some(handle.clone());
+        handle
     }
 
     fn snapshot_transcript(&self) -> Option<PersistedTranscript> {
@@ -3551,25 +4039,21 @@ impl AgentPanel {
                     let mut out_steps = Vec::with_capacity(steps.len());
                     for step in steps {
                         match step {
-                            TraceStepRef::Thought(key) => {
-                                if let Some(card) = st.thought_cards.get(key) {
-                                    let text = card.text();
-                                    if !text.trim().is_empty() {
-                                        out_steps.push(TranscriptTraceStep::Thought {
-                                            text: sanitize_step_text(&text),
-                                        });
-                                    }
-                                }
-                            }
-                            TraceStepRef::Tool(key) => {
-                                if let Some(card) = st.tool_cards.get(key) {
-                                    out_steps.push(TranscriptTraceStep::Tool {
-                                        title: card.title(),
-                                        tool_kind: card.tool_kind(),
-                                        status: Some(card.status()),
-                                        output: sanitize_step_text(&card.output_text()),
+                            TraceStepRef::Thought(card) => {
+                                let text = card.text();
+                                if !text.trim().is_empty() {
+                                    out_steps.push(TranscriptTraceStep::Thought {
+                                        text: sanitize_step_text(&text),
                                     });
                                 }
+                            }
+                            TraceStepRef::Tool(card) => {
+                                out_steps.push(TranscriptTraceStep::Tool {
+                                    title: card.title(),
+                                    tool_kind: card.tool_kind(),
+                                    status: Some(card.status()),
+                                    output: sanitize_step_text(&card.output_text()),
+                                });
                             }
                         }
                     }
@@ -3577,10 +4061,12 @@ impl AgentPanel {
                         items.push(TranscriptEntry::TraceGroup { steps: out_steps });
                     }
                 }
-                TimelineItemRef::Approval(id) => {
-                    if let Some(card) = st.approval_cards.get(id)
-                        && card.root().is_visible()
-                    {
+                TimelineItemRef::Terminal(meta) => items.push(TranscriptEntry::Assistant {
+                    text: String::new(),
+                    meta: meta.clone(),
+                }),
+                TimelineItemRef::Approval(card) => {
+                    if card.root().is_visible() {
                         let disp = card
                             .disposition_value()
                             .unwrap_or(ApprovalDisposition::Cancelled);
@@ -3606,6 +4092,7 @@ impl AgentPanel {
         }
         (!items.is_empty()).then_some(PersistedTranscript {
             version: TRANSCRIPT_VERSION,
+            truncated: st.truncated,
             items,
         })
     }
@@ -3626,13 +4113,20 @@ impl AgentPanel {
         let Some(transcript) = self.snapshot_transcript() else {
             return;
         };
-        if let Some(json) = serialize_transcript(&transcript) {
-            persistence.save_transcript(core, local_id, gen_id, json);
-        }
+        persistence.save_transcript(
+            core,
+            local_id,
+            gen_id,
+            TranscriptWrite::Timeline(transcript),
+        );
     }
 
     fn render_persisted_transcript(&self, transcript: &PersistedTranscript) {
         self.clear_conversation_cards();
+        self.inner.state.borrow_mut().truncated = transcript.truncated;
+        self.inner
+            .truncated_banner
+            .set_visible(transcript.truncated);
         if transcript.items.is_empty() {
             return;
         }
@@ -3677,9 +4171,9 @@ impl AgentPanel {
                                 let seg = st.next_seg_id;
                                 st.next_seg_id = seg.wrapping_add(1);
                                 let key = (TurnId(u64::MAX), ItemId(seg), seg);
-                                st.thought_cards.insert(key, card);
+                                st.thought_cards.insert(key, card.clone());
                                 st.thought_order.push(key);
-                                step_refs.push(TraceStepRef::Thought(key));
+                                step_refs.push(TraceStepRef::Thought(card));
                             }
                             TranscriptTraceStep::Tool {
                                 title,
@@ -3699,10 +4193,10 @@ impl AgentPanel {
                                 let seg = st.next_seg_id;
                                 st.next_seg_id = seg.wrapping_add(1);
                                 let key = (TurnId(u64::MAX), ItemId(seg));
-                                st.tool_cards.insert(key, card);
+                                st.tool_cards.insert(key, card.clone());
                                 st.tool_order.push(key);
                                 st.tool_groups.insert(key, group.clone());
-                                step_refs.push(TraceStepRef::Tool(key));
+                                step_refs.push(TraceStepRef::Tool(card));
                             }
                         }
                     }
@@ -3727,12 +4221,16 @@ impl AgentPanel {
                         let id = ApprovalId(u64::MAX.saturating_sub(seg));
                         st.approval_cards.insert(id, card.clone());
                         st.approval_order.push(id);
-                        st.timeline_items.push(TimelineItemRef::Approval(id));
+                        st.timeline_items
+                            .push(TimelineItemRef::Approval(card.clone()));
                     }
                     self.inner.messages_box.append(card.root());
                 }
                 TranscriptEntry::Assistant { text, meta } => {
                     if text.trim().is_empty() {
+                        if !meta.is_empty() {
+                            self.append_terminal(meta);
+                        }
                         continue;
                     }
                     let weak_copy = Rc::downgrade(&self.inner);
@@ -3785,19 +4283,43 @@ impl AgentPanel {
         self.scroll_to_bottom_if_sticky();
     }
 
-    fn close_active_session_internal(&self) {
-        let old = {
-            let mut st = self.inner.state.borrow_mut();
-            st.session_gen = st.session_gen.wrapping_add(1);
-            st.active_turn = None;
-            st.active_local_session_id = None;
-            st.active_external_session_id = None;
-            st.preconnected_handle_live = false;
-            st.active_client.take()
-        };
-        if let Some(client) = old {
-            client.request_close();
+    fn cancel_snapshot(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        if let Some(flag) = st.snapshot_cancel_flag.take() {
+            flag.store(true, Ordering::Release);
         }
+        if let Some(id) = st.prepared_local_id.take()
+            && let (Some(core), Some(h)) = (&st.core, &st.persistence)
+        {
+            h.mark_state(core.clone(), id, st.session_gen, "cancelled".into(), None);
+        }
+    }
+
+    fn close_active_session_internal(&self) {
+        self.cancel_snapshot();
+        self.detach_client();
+        self.inner.truncated_banner.set_visible(false);
+        let mut st = self.inner.state.borrow_mut();
+        st.truncated = false;
+        st.active_local_session_id = None;
+        st.active_external_session_id = None;
+        st.active_session_profile_id = None;
+        st.active_adapter = None;
+        st.needs_resume = false;
+        st.resume_blocked = false;
+        st.deferred_profiles = None;
+    }
+
+    fn detach_client(&self) {
+        let mut st = self.inner.state.borrow_mut();
+        st.session_gen = st.session_gen.wrapping_add(1);
+        st.active_turn = None;
+        st.preconnected_handle_live = false;
+        st.pending_cancel = false;
+        st.pending_permission = false;
+        st.protocol_ready = false;
+        st.controls_busy = false;
+        st.active_client.take();
     }
 
     fn restore_pending_first_turn_draft(&self) {
@@ -3810,38 +4332,9 @@ impl AgentPanel {
         let Some(draft) = draft else {
             return;
         };
-        if let Some(card) = draft.optimistic_user_card {
-            let mut st = self.inner.state.borrow_mut();
-            if st
-                .user_cards
-                .last()
-                .is_some_and(|last| last.root() == card.root())
-            {
-                st.user_cards.pop();
-            }
-            if matches!(
-                st.timeline_items.last(),
-                Some(TimelineItemRef::User(last)) if last.root() == card.root()
-            ) {
-                st.timeline_items.pop();
-            }
-            let remaining_any = !st.user_cards.is_empty()
-                || !st.assistant_order.is_empty()
-                || !st.trace_groups.is_empty()
-                || !st.approval_order.is_empty();
-            if !remaining_any {
-                st.has_messages = false;
-            }
-            drop(st);
-            if card.root().parent().as_ref()
-                == Some(self.inner.messages_box.upcast_ref::<gtk4::Widget>())
-            {
-                self.inner.messages_box.remove(card.root());
-            }
-            if !remaining_any {
-                self.inner.welcome_box.set_visible(true);
-            }
-        }
+        self.inner
+            .welcome_box
+            .set_visible(!self.inner.state.borrow().has_messages);
         let buf = self.inner.input_view.buffer();
         let (s, e) = buf.bounds();
         if buf.text(&s, &e, true).trim().is_empty() && !draft.raw_text.trim().is_empty() {
@@ -3923,7 +4416,7 @@ impl AgentPanel {
             let st = self.inner.state.borrow();
             (
                 st.core.is_some() && st.vault_root.is_some(),
-                !st.structured_profiles.is_empty(),
+                !st.structured_profiles.is_empty() || st.active_local_session_id.is_some(),
             )
         };
         let page = if !has_vault {
@@ -4031,8 +4524,17 @@ impl AgentPanel {
         };
         self.inner.status_box.set_tooltip_text(Some(&tooltip));
         self.inner.profile_combo.set_tooltip_text(Some(&tooltip));
+        self.inner
+            .perm_btn
+            .set_sensitive(!self.inner.state.borrow().pending_permission);
         self.sync_controls_ui();
         self.sync_composer_input_state();
+        if !phase.has_active_turn() {
+            let deferred = self.inner.state.borrow_mut().deferred_profiles.take();
+            if let Some((profiles, default)) = deferred {
+                self.set_profiles(profiles, default);
+            }
+        }
     }
 
     fn sync_composer_input_state(&self) {
@@ -4092,39 +4594,20 @@ impl AgentPanel {
             self.show_error_banner(tr(Key::AgentErrNoProfileSelected));
             return;
         };
-        let (resume_local_id, resume_ext_id, resume_title) = {
-            let st = self.inner.state.borrow();
-            (
-                st.active_local_session_id.clone(),
-                st.active_external_session_id.clone(),
-                st.active_session_title.clone(),
-            )
-        };
-        self.clear_error_banner();
-        self.flush_and_finalize_before_switch(false);
-        self.close_active_session_internal();
-        {
-            let mut st = self.inner.state.borrow_mut();
-            st.phase = PanelSessionPhase::Idle;
-            st.session_model = None;
-            st.session_controls = SessionControls::default();
-            st.last_rendered_controls = None;
+        if self.has_active_turn() {
+            return;
         }
-        self.sync_phase_ui();
-        if let (Some(local_id), Some(ext_id)) = (resume_local_id, resume_ext_id) {
-            self.start_session_actor(
-                profile,
-                SessionStartMode::Resume {
-                    external_session_id: ext_id,
-                    reuse_local_session_id: Some(local_id),
-                    snapshot_valid: true,
-                    title: resume_title,
-                    need_replay_fallback: false,
-                },
-            );
+        self.clear_error_banner();
+        if self.inner.state.borrow().active_local_session_id.is_some() {
+            self.resume_bound(profile, false);
         } else {
             self.start_session_actor(profile, SessionStartMode::Preconnect);
         }
+    }
+
+    fn show_resume_block(&self, text: &str) {
+        self.show_error_banner(text);
+        self.inner.start_new_btn.set_visible(true);
     }
 
     fn show_error_banner(&self, text: &str) {
@@ -4134,6 +4617,7 @@ impl AgentPanel {
     fn show_error_banner_with_retry(&self, text: &str, show_retry: bool) {
         self.inner.state.borrow_mut().last_error = Some(text.to_string());
         self.inner.error_label.set_text(text);
+        self.inner.start_new_btn.set_visible(false);
         self.inner.retry_err_btn.set_visible(show_retry);
         self.inner.error_revealer.set_reveal_child(true);
     }
@@ -4141,6 +4625,7 @@ impl AgentPanel {
     fn clear_error_banner(&self) {
         self.inner.state.borrow_mut().last_error = None;
         self.inner.error_label.set_text("");
+        self.inner.start_new_btn.set_visible(false);
         self.inner.retry_err_btn.set_visible(false);
         self.inner.error_revealer.set_reveal_child(false);
     }
@@ -4250,6 +4735,11 @@ impl AgentPanel {
     }
 
     #[cfg(test)]
+    pub fn new_session_guidance_visible(&self) -> bool {
+        self.inner.start_new_btn.is_visible() && self.error_banner_visible()
+    }
+
+    #[cfg(test)]
     pub fn last_error(&self) -> Option<String> {
         self.inner.state.borrow().last_error.clone()
     }
@@ -4302,6 +4792,11 @@ impl AgentPanel {
 
     #[cfg(test)]
     pub fn flush_persistence_for_test(&self) {
+        let st = self.inner.state.borrow();
+        if st.active_client.is_none() {
+            // 等已关闭的会话发出最后的状态写入，仅供测试断言。
+            drop(st.session_lock.lock().unwrap());
+        }
         if let Some(p) = self.inner.state.borrow().persistence.clone() {
             p.flush_sync();
         }
@@ -4706,11 +5201,7 @@ fn resolve_current_thought_display(controls: &SessionControls) -> Option<String>
         }
         return Some(cur_id.to_string());
     }
-    controls
-        .thought_levels
-        .first()
-        .map(|opt| raw_thought_level_label(opt).to_string())
-        .filter(|s| !s.is_empty())
+    None
 }
 
 pub fn model_provider_prefix(model_id: &str) -> Option<&str> {
@@ -5074,5 +5565,236 @@ mod tests {
                 );
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use crate::platform::style::run_on_gtk_test_thread;
+    use hortus_agent::{ApprovalOption, ApprovalRequest, StructuredContent, ToolUpdate};
+
+    fn approval(id: u64) -> AgentEvent {
+        AgentEvent::ApprovalRequested(ApprovalRequest {
+            id: ApprovalId(id),
+            turn: TurnId(1),
+            item: None,
+            title: Some("test".into()),
+            options: vec![ApprovalOption {
+                kind: ApprovalOptionKind::AllowOnce,
+                label: "once".into(),
+            }],
+        })
+    }
+
+    #[test]
+    fn l30c_a2_failed_permission_and_decision_restore_pending_approval() {
+        run_on_gtk_test_thread("l30c_a2_failure", || {
+            let p = AgentPanel::new();
+            let mut st = p.inner.state.borrow_mut();
+            st.active_turn = Some(TurnId(1));
+            st.phase = PanelSessionPhase::Running;
+            st.session_permission_mode = PermissionMode::AutoApprove;
+            st.selected_permission_mode = PermissionMode::Interactive;
+            st.pending_permission = true;
+            drop(st);
+            p.handle_agent_event(approval(7));
+            let card = p.approval_cards().pop().unwrap();
+            assert!(!card.root().is_visible());
+            let fail = |kind| {
+                p.handle_controller_event(ControllerEvent::CommandError {
+                    gen_id: 0,
+                    kind,
+                    error: "temporary".into(),
+                    retryable: true,
+                })
+            };
+            fail(CommandKind::Permission);
+            assert!(card.root().is_visible());
+            assert_eq!(p.phase(), PanelSessionPhase::AwaitingApproval);
+            assert_eq!(p.selected_permission_mode(), PermissionMode::AutoApprove);
+            card.trigger_option(0);
+            assert!(!card.any_button_sensitive());
+            fail(CommandKind::Decide(ApprovalId(7)));
+            assert!(card.any_button_sensitive());
+            p.set_phase_for_test(PanelSessionPhase::Cancelling);
+            fail(CommandKind::Cancel);
+            assert_eq!(p.phase(), PanelSessionPhase::AwaitingApproval);
+            p.teardown();
+        });
+    }
+
+    #[test]
+    fn l30c_a4_order_hidden_approval_usage_and_terminal_roundtrip() {
+        run_on_gtk_test_thread("l30c_a4_trace", || {
+            let p = AgentPanel::new();
+            p.inner.state.borrow_mut().session_permission_mode = PermissionMode::AutoApprove;
+            let turn = TurnId(1);
+            let thought = |s: &str| {
+                p.handle_agent_event(AgentEvent::ThoughtDelta {
+                    turn,
+                    item: ItemId(1),
+                    text: s.into(),
+                })
+            };
+            let text = |id, s: &str| {
+                p.handle_agent_event(AgentEvent::TextDelta {
+                    turn,
+                    item: ItemId(id),
+                    text: s.into(),
+                })
+            };
+            let tool = |status: &str| {
+                p.handle_agent_event(AgentEvent::ToolUpdated(ToolUpdate {
+                    turn,
+                    item: ItemId(2),
+                    kind: None,
+                    title: Some("read".into()),
+                    status: Some(status.into()),
+                    content: vec!["Demo.md".into(), "Demo.md".into()],
+                    structured_content: vec![
+                        StructuredContent("\"Demo.md\"".into()),
+                        StructuredContent("\"count=1\"".into()),
+                    ],
+                }))
+            };
+            let usage = |scope, total| TurnUsage {
+                scope,
+                total: Some(total),
+                input: None,
+                output: None,
+                cache_write: None,
+                cache_read: None,
+                reasoning: None,
+                cost: None,
+            };
+            p.handle_agent_event(AgentEvent::TurnStarted { turn });
+            thought("a");
+            p.handle_agent_event(approval(1));
+            p.handle_agent_event(AgentEvent::ApprovalResolved {
+                id: ApprovalId(1),
+                disposition: ApprovalDisposition::Allowed,
+            });
+            thought("b");
+            tool("running");
+            thought("c");
+            text(3, "x");
+            tool("denied");
+            text(3, "y");
+            text(4, "z");
+            assert_eq!(p.trace_groups().len(), 1);
+            assert_eq!(p.assistant_cards_snapshot()[0].0, "xy");
+            assert_eq!(p.assistant_cards_snapshot()[1].0, "z");
+            let timeline = p.snapshot_transcript().unwrap();
+            let TranscriptEntry::TraceGroup { steps } = &timeline.items[0] else {
+                panic!()
+            };
+            assert!(
+                matches!(&steps[..],[TranscriptTraceStep::Thought{text:a},TranscriptTraceStep::Tool{output,..},TranscriptTraceStep::Thought{text:b}] if a=="ab" && b=="c" && output=="Demo.md\ncount=1")
+            );
+            for (scope, n) in [
+                (UsageScope::Turn, 42),
+                (UsageScope::Session, 222),
+                (UsageScope::Unspecified, 333),
+            ] {
+                p.handle_agent_event(AgentEvent::UsageUpdated {
+                    turn: Some(turn),
+                    usage: usage(scope, n),
+                });
+            }
+            p.handle_agent_event(AgentEvent::TurnFinished {
+                turn,
+                status: TurnStatus::Completed,
+                usage: Some(usage(UsageScope::Session, 999)),
+                resolved_model: Some(ModelId("only-first".into())),
+            });
+            let meta = p.assistant_cards_snapshot()[1].1.clone();
+            assert!(meta.contains("42") && !meta.contains("999"));
+            for (id, status) in [(2, TurnStatus::Failed), (3, TurnStatus::Cancelled)] {
+                p.handle_agent_event(AgentEvent::TurnStarted { turn: TurnId(id) });
+                p.handle_agent_event(AgentEvent::TurnFinished {
+                    turn: TurnId(id),
+                    status,
+                    usage: None,
+                    resolved_model: None,
+                });
+            }
+            let json =
+                crate::agent::transcript::serialize_transcript(&p.snapshot_transcript().unwrap())
+                    .unwrap();
+            let restored = crate::agent::transcript::parse_transcript(&json).unwrap();
+            assert!(
+                matches!(&restored.items[3],TranscriptEntry::Assistant{text,meta} if text.is_empty() && meta.contains(tr(Key::AgentTerminalFailed)) && !meta.contains("only-first") && !meta.contains("42"))
+            );
+            assert!(
+                matches!(&restored.items[4],TranscriptEntry::Assistant{text,meta} if text.is_empty() && meta.contains(tr(Key::AgentCardTurnCancelled)))
+            );
+            p.render_persisted_transcript(&restored);
+            assert_eq!(p.assistant_cards().len(), 2);
+            assert_eq!(restored, p.snapshot_transcript().unwrap());
+            p.teardown();
+        });
+    }
+
+    #[test]
+    fn l30c_a4_bounded_save_notice_dismiss_reload() {
+        use crate::agent::transcript::parse_transcript;
+        run_on_gtk_test_thread("l30c_a4_bounded", || {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = |s: &str| tmp.path().join(s).to_string_lossy().into_owned();
+            std::fs::create_dir_all(dir("notes")).unwrap();
+            let core =
+                WorkspaceCore::in_directories_with_data(dir("cfg"), dir("cache"), dir("data"))
+                    .unwrap();
+            let id = core.begin_agent_session(dir("notes")).unwrap().id;
+            let panel = AgentPanel::new();
+            panel.inner.stack.set_visible_child_name("chat");
+            panel.inner.state.borrow_mut().active_local_session_id = Some(id.clone());
+            let h = panel.ensure_persistence();
+            let json = serde_json::json!({
+                "version": 1,
+                "items": [
+                    {"kind": "user", "text": "x".repeat(8 * 1024 * 1024)},
+                    {"kind": "user", "text": "latest"}
+                ]
+            })
+            .to_string();
+            let bytes = json.len();
+            h.save_transcript(core.clone(), id.clone(), 1, json);
+            let ctx = glib::MainContext::default();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !panel.inner.state.borrow().truncated && Instant::now() < deadline {
+                while ctx.pending() {
+                    ctx.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                panel.inner.state.borrow().truncated,
+                "error={:?}, saved={:?}, bytes={}, id_active={}",
+                panel.last_error(),
+                core.load_agent_transcript(id.clone())
+                    .map(|v| v.map(|s| s.len())),
+                bytes,
+                panel.inner.state.borrow().active_local_session_id.is_some()
+            );
+            assert!(panel.inner.truncated_banner.is_visible());
+            panel
+                .inner
+                .truncated_banner
+                .last_child()
+                .and_downcast::<gtk4::Button>()
+                .unwrap()
+                .emit_clicked();
+            assert!(!panel.inner.truncated_banner.is_visible());
+            let raw = core.load_agent_transcript(id).unwrap().unwrap();
+            assert!(raw.len() <= 8 * 1024 * 1024 && raw.contains("latest"));
+            eprintln!("bounded transcript {bytes} -> {} bytes", raw.len());
+            let parsed = parse_transcript(&raw).unwrap();
+            assert!(parsed.truncated);
+            panel.render_persisted_transcript(&parsed);
+            assert!(panel.inner.truncated_banner.is_visible());
+            panel.teardown();
+        });
     }
 }

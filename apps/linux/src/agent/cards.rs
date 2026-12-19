@@ -111,6 +111,7 @@ pub struct AssistantMessageCard {
     on_insert: InsertCallbackSlot,
     rendered_surface: Rc<RefCell<Option<InlineMarkdownSurface>>>,
     render_gen: Rc<Cell<u64>>,
+    mounted_gen: Rc<Cell<u64>>,
     rendered_dark: Rc<Cell<Option<bool>>>,
     rendered_font_size: Rc<Cell<Option<f64>>>,
 }
@@ -211,6 +212,7 @@ impl AssistantMessageCard {
             on_insert: on_insert_slot,
             rendered_surface: Rc::new(RefCell::new(None)),
             render_gen: Rc::new(Cell::new(0)),
+            mounted_gen: Rc::default(),
             rendered_dark: Rc::new(Cell::new(None)),
             rendered_font_size: Rc::new(Cell::new(None)),
         }
@@ -235,6 +237,10 @@ impl AssistantMessageCard {
         next
     }
 
+    pub fn render_pending(&self) -> bool {
+        self.render_gen.get() != self.mounted_gen.get()
+    }
+
     pub fn current_render_generation(&self) -> u64 {
         self.render_gen.get()
     }
@@ -257,6 +263,7 @@ impl AssistantMessageCard {
         self.body_container.queue_resize();
         self.root.queue_resize();
         *self.rendered_surface.borrow_mut() = Some(surface);
+        self.mounted_gen.set(self.render_gen.get());
         self.rendered_dark.set(Some(dark));
         self.rendered_font_size.set(Some(font_size));
     }
@@ -573,12 +580,17 @@ impl ToolCard {
                         .add_css_class("hortus-agent-trace-status-running");
                 }
                 TraceStatusTone::Done => {
-                    self.status_label.set_text("✓");
+                    let done = matches!(
+                        status.to_ascii_lowercase().as_str(),
+                        "done" | "completed" | "complete" | "success" | "succeeded" | "ok"
+                    );
+                    self.status_label.set_text(if done { "✓" } else { status });
                     self.status_label
                         .add_css_class("hortus-agent-trace-status-done");
                 }
                 TraceStatusTone::Error => {
-                    self.status_label.set_text(status);
+                    self.status_label
+                        .set_text(tool_error_key(status).map(tr).unwrap_or(status));
                     self.status_label
                         .add_css_class("hortus-agent-trace-status-err");
                 }
@@ -586,14 +598,23 @@ impl ToolCard {
             self.status_label.set_tooltip_text(Some(status));
             self.status_label.set_visible(true);
         }
-        if !update.structured_content.is_empty() {
-            let formatted = format_structured_content(&update.structured_content);
-            if !formatted.is_empty() {
-                let mut current = self.last_output.borrow_mut();
-                if *current != formatted {
-                    *current = formatted.clone();
-                    self.buffer.set_text(&formatted);
+        if !update.content.is_empty() || !update.structured_content.is_empty() {
+            let mut chunks = Vec::new();
+            for text in update
+                .content
+                .iter()
+                .cloned()
+                .chain(format_structured_content(&update.structured_content))
+            {
+                if !text.trim().is_empty() && !chunks.contains(&text) {
+                    chunks.push(text);
                 }
+            }
+            let formatted = chunks.join("\n");
+            let mut current = self.last_output.borrow_mut();
+            if !formatted.is_empty() && *current != formatted {
+                self.buffer.set_text(&formatted);
+                *current = formatted;
             }
         }
     }
@@ -831,7 +852,6 @@ pub struct ApprovalCard {
     #[cfg_attr(not(test), allow(dead_code))]
     option_labels: Rc<Vec<String>>,
     submitted_or_resolved: Rc<Cell<bool>>,
-    user_interacted: Rc<Cell<bool>>,
     disposition: Rc<Cell<Option<ApprovalDisposition>>>,
     on_decide: DecideCallbackSlot,
 }
@@ -877,7 +897,6 @@ impl ApprovalCard {
         actions_row.set_hexpand(true);
 
         let submitted_or_resolved = Rc::new(Cell::new(false));
-        let user_interacted = Rc::new(Cell::new(false));
         let disposition = Rc::new(Cell::new(None));
         let on_decide_slot: DecideCallbackSlot = Rc::new(RefCell::new(Some(on_decide)));
 
@@ -888,7 +907,7 @@ impl ApprovalCard {
         }
 
         // 空选项请求回退到三枚本地化标准语义选项（左 ✓/× + 右 Always Allow）。
-        let specs: Vec<OptionSpec> = if request.options.is_empty() {
+        let mut specs: Vec<OptionSpec> = if request.options.is_empty() {
             vec![
                 OptionSpec {
                     kind: ApprovalOptionKind::AllowOnce,
@@ -919,14 +938,21 @@ impl ApprovalCard {
                 .collect()
         };
 
+        if !specs.iter().any(|s| {
+            matches!(
+                s.kind,
+                ApprovalOptionKind::RejectOnce | ApprovalOptionKind::RejectAlways
+            )
+        }) {
+            specs.push(OptionSpec {
+                kind: ApprovalOptionKind::RejectOnce,
+                label: tr(Key::AgentCardApprovalDeny).into(),
+                decision: ApprovalDecision::Deny,
+            });
+        }
         let allow_idx = specs
             .iter()
-            .position(|spec| spec.kind == ApprovalOptionKind::AllowOnce)
-            .or_else(|| {
-                specs
-                    .iter()
-                    .position(|spec| spec.kind == ApprovalOptionKind::AllowAlways)
-            });
+            .position(|s| s.kind == ApprovalOptionKind::AllowOnce);
         let deny_idx = specs
             .iter()
             .position(|spec| spec.kind == ApprovalOptionKind::RejectOnce)
@@ -977,7 +1003,7 @@ impl ApprovalCard {
                 b.add_css_class("hortus-agent-approval-deny-btn");
                 b
             } else if Some(idx) == always_idx {
-                let text = if spec.label.trim().is_empty() {
+                let text = if allow_idx.is_none() || spec.label.trim().is_empty() {
                     tr(Key::AgentCardApprovalAllowAlways)
                 } else {
                     spec.label.as_str()
@@ -1027,7 +1053,6 @@ impl ApprovalCard {
         let approval_id = request.id;
         for (idx, btn) in built_buttons.iter().enumerate() {
             let flag = Rc::clone(&submitted_or_resolved);
-            let interacted = Rc::clone(&user_interacted);
             let all_btns = Rc::clone(&weak_buttons);
             let cb_slot = Rc::clone(&on_decide_slot);
             let decision = specs[idx].decision;
@@ -1035,7 +1060,6 @@ impl ApprovalCard {
                 if flag.replace(true) {
                     return;
                 }
-                interacted.set(true);
                 for weak_btn in all_btns.iter() {
                     if let Some(b) = weak_btn.upgrade() {
                         b.set_sensitive(false);
@@ -1060,7 +1084,6 @@ impl ApprovalCard {
             buttons: Rc::new(built_buttons),
             option_labels: Rc::new(option_labels),
             submitted_or_resolved,
-            user_interacted,
             disposition,
             on_decide: on_decide_slot,
         }
@@ -1091,8 +1114,14 @@ impl ApprovalCard {
         self.disposition.get()
     }
 
-    pub fn user_interacted(&self) -> bool {
-        self.user_interacted.get()
+    pub fn unlock_decision(&self) {
+        if self.is_resolved() {
+            return;
+        }
+        self.submitted_or_resolved.set(false);
+        for btn in self.buttons.iter() {
+            btn.set_sensitive(true);
+        }
     }
 
     pub fn mark_resolved(&self, disp: ApprovalDisposition) {
@@ -1225,11 +1254,13 @@ pub fn format_turn_meta(
     model: Option<&ModelId>,
     usage: Option<&TurnUsage>,
     status: TurnStatus,
+    terminal_only: bool,
 ) -> String {
     let mut parts = Vec::new();
     match status {
         TurnStatus::Completed => {}
         TurnStatus::Cancelled => parts.push(tr(Key::AgentCardTurnCancelled).to_string()),
+        TurnStatus::Failed if terminal_only => parts.push(tr(Key::AgentTerminalFailed).to_string()),
         TurnStatus::Failed => parts.push(tr(Key::AgentCardTurnFailed).to_string()),
     }
     if let Some(model) = model
@@ -1259,9 +1290,28 @@ enum TraceStatusTone {
     Error,
 }
 
+fn tool_error_key(status: &str) -> Option<Key> {
+    let lower = status.to_ascii_lowercase();
+    [
+        (
+            Key::AgentCardApprovalDenied,
+            &["deny", "denied", "declined", "rejected"][..],
+        ),
+        (Key::AgentCardApprovalCancelled, &["cancel", "aborted"]),
+        (
+            Key::AgentToolTimedOut,
+            &["timeout", "timed_out", "timed out"],
+        ),
+        (Key::AgentCardApprovalExpired, &["expired"]),
+        (Key::AgentPanelStatusFailed, &["fail", "error"]),
+    ]
+    .into_iter()
+    .find_map(|(key, terms)| terms.iter().any(|t| lower.contains(t)).then_some(key))
+}
+
 fn classify_tool_status_tone(status: &str) -> TraceStatusTone {
     let lower = status.to_ascii_lowercase();
-    if lower.contains("fail") || lower.contains("error") || lower.contains("deny") {
+    if tool_error_key(status).is_some() {
         TraceStatusTone::Error
     } else if lower.contains("run") || lower.contains("progress") || lower.contains("pend") {
         TraceStatusTone::Running
@@ -1270,7 +1320,7 @@ fn classify_tool_status_tone(status: &str) -> TraceStatusTone {
     }
 }
 
-fn format_structured_content(items: &[hortus_agent::StructuredContent]) -> String {
+fn format_structured_content(items: &[hortus_agent::StructuredContent]) -> Vec<String> {
     let mut parts = Vec::with_capacity(items.len());
     for item in items {
         let raw = item.0.trim();
@@ -1289,7 +1339,7 @@ fn format_structured_content(items: &[hortus_agent::StructuredContent]) -> Strin
             parts.push(raw.to_string());
         }
     }
-    parts.join("\n")
+    parts
 }
 
 #[cfg(test)]
@@ -1299,7 +1349,10 @@ mod tests {
 
     #[test]
     fn format_turn_meta_only_includes_reported_fields() {
-        assert_eq!(format_turn_meta(None, None, TurnStatus::Completed), "");
+        assert_eq!(
+            format_turn_meta(None, None, TurnStatus::Completed, false),
+            ""
+        );
         let usage = TurnUsage {
             input: Some(120),
             output: Some(45),
@@ -1314,11 +1367,12 @@ mod tests {
             Some(&ModelId("confirmed-model".into())),
             Some(&usage),
             TurnStatus::Completed,
+            false,
         );
         assert!(meta.contains("confirmed-model"), "{meta}");
         assert!(meta.contains("120") && meta.contains("45"), "{meta}");
 
-        let cancelled = format_turn_meta(None, None, TurnStatus::Cancelled);
+        let cancelled = format_turn_meta(None, None, TurnStatus::Cancelled, true);
         assert!(!cancelled.is_empty());
     }
 
@@ -1751,7 +1805,7 @@ mod tests {
                     );
                 }
 
-                // 仅含 AllowAlways + RejectAlways 时的回退：✓ 绑定 AllowAlways、× 绑定 RejectAlways，不重复挂载右侧 Always allow。
+                // 仅含永久授权时须明确显示文字，拒绝按钮保留原选项索引。
                 let decisions = Rc::new(RefCell::new(Vec::new()));
                 let dec_clone = Rc::clone(&decisions);
                 let fallback_kind_card = ApprovalCard::new(
@@ -1775,12 +1829,13 @@ mod tests {
                 );
                 let vis = fallback_kind_card.visible_action_buttons();
                 assert_eq!(vis.len(), 2);
+                assert_eq!(vis[0].icon_name().as_deref(), Some("window-close-symbolic"));
+                assert!(vis[1].icon_name().is_none());
                 assert_eq!(
-                    vis[0].icon_name().as_deref(),
-                    Some("object-select-symbolic")
+                    vis[1].child().and_downcast::<gtk4::Label>().unwrap().text(),
+                    tr(Key::AgentCardApprovalAllowAlways)
                 );
-                assert_eq!(vis[1].icon_name().as_deref(), Some("window-close-symbolic"));
-                vis[0].emit_clicked();
+                vis[1].emit_clicked();
                 assert_eq!(
                     decisions.borrow().as_slice(),
                     &[(ApprovalId(43), ApprovalDecision::Select(0))]
@@ -1788,4 +1843,32 @@ mod tests {
             },
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn l30c_a4_tool_status_localization_and_raw_tooltip() {
+    crate::platform::style::run_on_gtk_test_thread("l30c_a4_status", || {
+        for (raw, key) in [
+            ("denied", Key::AgentCardApprovalDenied),
+            ("deny", Key::AgentCardApprovalDenied),
+            ("declined", Key::AgentCardApprovalDenied),
+            ("rejected", Key::AgentCardApprovalDenied),
+            ("error", Key::AgentPanelStatusFailed),
+            ("failed", Key::AgentPanelStatusFailed),
+            ("aborted", Key::AgentCardApprovalCancelled),
+            ("cancelled", Key::AgentCardApprovalCancelled),
+            ("timeout", Key::AgentToolTimedOut),
+            ("timed_out", Key::AgentToolTimedOut),
+            ("expired", Key::AgentCardApprovalExpired),
+        ] {
+            let card = ToolCard::new_from_transcript("test", None, Some(raw.into()), "");
+            assert!(
+                card.status_label
+                    .has_css_class("hortus-agent-trace-status-err")
+            );
+            assert_eq!(card.status_label.text(), tr(key));
+            assert_eq!(card.status_label.tooltip_text().as_deref(), Some(raw));
+        }
+    });
 }

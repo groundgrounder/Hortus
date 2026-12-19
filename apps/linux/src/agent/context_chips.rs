@@ -9,6 +9,12 @@ use std::path::Path;
 
 const TOOLTIP_PREVIEW_MAX_CHARS: usize = 160;
 
+pub struct NoteSelection {
+    pub source_path: Option<String>,
+    pub text: String,
+    pub lines: Option<(i32, i32)>,
+}
+
 /// 输入区附加到下一次发送的一次性上下文芯片。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextChip {
@@ -17,6 +23,7 @@ pub enum ContextChip {
     },
     Selection {
         source_path: Option<String>,
+        lines: Option<(i32, i32)>,
         text: String,
     },
 }
@@ -44,6 +51,7 @@ pub fn add_active_note_chip(chips: &mut Vec<ContextChip>, relpath: String) -> bo
 pub fn add_selection_chip(
     chips: &mut Vec<ContextChip>,
     source_path: Option<String>,
+    lines: Option<(i32, i32)>,
     text: String,
 ) -> bool {
     if text.trim().is_empty() {
@@ -54,6 +62,7 @@ pub fn add_selection_chip(
         .filter(|s| !s.is_empty());
     let next = ContextChip::Selection {
         source_path: clean_source,
+        lines,
         text,
     };
     if let Some(existing) = chips
@@ -79,6 +88,21 @@ pub fn chip_compact_label(chip: &ContextChip) -> String {
             .filter(|s| !s.is_empty())
             .unwrap_or(relpath)
             .to_string(),
+        ContextChip::Selection {
+            source_path: Some(path),
+            lines: Some((first, last)),
+            ..
+        } => {
+            let name = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path);
+            if first == last {
+                format!("{name} (L{first})")
+            } else {
+                format!("{name} (L{first}-L{last})")
+            }
+        }
         ContextChip::Selection { text, .. } => {
             let count = text.chars().filter(|c| !c.is_control()).count().max(1);
             fmt1(Key::AgentContextChipSelectionLabel, count)
@@ -90,7 +114,9 @@ pub fn chip_compact_label(chip: &ContextChip) -> String {
 pub fn chip_tooltip(chip: &ContextChip) -> String {
     match chip {
         ContextChip::ActiveNote { relpath } => relpath.clone(),
-        ContextChip::Selection { source_path, text } => {
+        ContextChip::Selection {
+            source_path, text, ..
+        } => {
             let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let mut preview: String = collapsed.chars().take(TOOLTIP_PREVIEW_MAX_CHARS).collect();
             if collapsed.chars().count() > TOOLTIP_PREVIEW_MAX_CHARS {
@@ -126,7 +152,9 @@ pub fn compose_prompt_with_context(chips: &[ContextChip], user_text: &str) -> St
                 out.push_str(relpath);
                 out.push_str("`\n");
             }
-            ContextChip::Selection { source_path, text } => {
+            ContextChip::Selection {
+                source_path, text, ..
+            } => {
                 match source_path.as_deref().filter(|s| !s.is_empty()) {
                     Some(path) => {
                         out.push_str("- Selection (`");
@@ -169,17 +197,20 @@ mod tests {
         assert!(add_selection_chip(
             &mut chips,
             Some("notes/Alpha.md".into()),
+            None,
             "first excerpt".into()
         ));
         assert_eq!(chips.len(), 3);
         assert!(!add_selection_chip(
             &mut chips,
             Some("notes/Alpha.md".into()),
+            None,
             "first excerpt".into()
         ));
         assert!(add_selection_chip(
             &mut chips,
             Some("notes/Beta.md".into()),
+            None,
             "updated excerpt".into()
         ));
         assert_eq!(chips.len(), 3);
@@ -187,6 +218,7 @@ mod tests {
             chips[2],
             ContextChip::Selection {
                 source_path: Some("notes/Beta.md".into()),
+                lines: None,
                 text: "updated excerpt".into(),
             }
         );
@@ -208,6 +240,7 @@ mod tests {
             },
             ContextChip::Selection {
                 source_path: Some("guide/Architecture.md".into()),
+                lines: None,
                 text: "Line one\n\nLine two".into(),
             },
         ];
