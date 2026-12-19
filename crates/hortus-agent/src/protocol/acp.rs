@@ -87,6 +87,7 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
                         title: string(&update["title"]),
                         status: string(&update["status"]),
                         structured,
+                        content: tool_content(&update["content"]),
                     },
                 }
             })
@@ -101,6 +102,32 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
         }
         _ => vec![],
     }
+}
+
+fn tool_content(content: &Value) -> Vec<String> {
+    const MAX_BLOCKS: usize = 256;
+    const MAX_BYTES: usize = 1024 * 1024;
+    let mut bytes_left = MAX_BYTES;
+    let mut output = Vec::new();
+    for text in content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| {
+            let content = &block["content"];
+            (content["type"] == "text").then_some(content["text"].as_str())?
+        })
+        .filter(|text| !text.is_empty())
+        .take(MAX_BLOCKS)
+    {
+        let end = text.floor_char_boundary(text.len().min(bytes_left));
+        if end == 0 {
+            break;
+        }
+        output.push(text[..end].to_owned());
+        bytes_left -= end;
+    }
+    output
 }
 
 fn capture(value: &Value, out: &mut Vec<StructuredContent>) {

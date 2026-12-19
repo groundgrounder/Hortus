@@ -514,6 +514,7 @@ impl ToolCard {
             kind: tool_kind,
             title: Some(title.to_string()),
             status,
+            content: Vec::new(),
             structured_content: Vec::new(),
         };
         let card = Self::new(&update);
@@ -1332,6 +1333,7 @@ mod tests {
                     kind: Some("read".into()),
                     title: Some("Read note".into()),
                     status: Some("completed".into()),
+                    content: Vec::new(),
                     structured_content: vec![hortus_agent::StructuredContent(
                         (0..400)
                             .map(|i| format!("\"line-{i}\""))
@@ -1501,6 +1503,7 @@ mod tests {
                     kind: Some("edit".into()),
                     title: Some("Update note".into()),
                     status: Some("in_progress".into()),
+                    content: Vec::new(),
                     structured_content: vec![],
                 });
                 assert_eq!(tool.title(), "Update note");
@@ -1511,6 +1514,7 @@ mod tests {
                     kind: None,
                     title: None,
                     status: Some("completed".into()),
+                    content: Vec::new(),
                     structured_content: vec![hortus_agent::StructuredContent(
                         "{\"ok\":true}".into(),
                     )],
@@ -1577,6 +1581,7 @@ mod tests {
                     kind: Some("read".into()),
                     title: Some("Read Overview.md".into()),
                     status: Some("in_progress".into()),
+                    content: Vec::new(),
                     structured_content: vec![],
                 });
                 group.append_item(tool2.root().upcast_ref(), Some("Read Overview.md"));

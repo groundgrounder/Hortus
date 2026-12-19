@@ -86,3 +86,107 @@ wait
         );
     }
 }
+
+#[test]
+fn short_lived_process_tail_is_drained_before_eof() {
+    let config = shell_config(r#"IFS= read -r line; printf '%016384d\nlast-frame\n' 1"#);
+    for _ in 0..48 {
+        let mut transport = ProcessTransport::spawn(&config).unwrap();
+        transport.send(b"{}\n".to_vec()).unwrap();
+        let mut output = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(std::time::Instant::now() < deadline);
+            match transport.receive(Duration::from_millis(1)).unwrap() {
+                Some(TransportEvent::Bytes(bytes)) => output.extend(bytes),
+                Some(TransportEvent::Eof) => break,
+                None => {}
+            }
+        }
+        assert_eq!(output.len(), 16_396);
+        assert!(output.ends_with(b"1\nlast-frame\n"));
+        assert!(
+            transport
+                .shutdown(&Timeouts::default())
+                .unwrap()
+                .group_reaped
+        );
+    }
+}
+
+fn shell_config(script: &str) -> SessionConfig {
+    SessionConfig {
+        adapter: Adapter::Acp,
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd: std::env::temp_dir(),
+        env: Default::default(),
+        proxy: ProxyPolicy::ForceDirect,
+        home_mode: HomeMode::Native,
+        permission_mode: PermissionMode::Interactive,
+        mcp: vec![],
+    }
+}
+
+#[test]
+fn cancellable_start_and_resume_reap_a_real_process_group_within_budget() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    for resume in [false, true] {
+        let dir = TestDirectory(
+            std::env::temp_dir().join(format!("hortus-agent-open-{}-{resume}", std::process::id())),
+        );
+        fs::create_dir(&dir.0).unwrap();
+        let mut config = shell_config(if resume {
+            r#"IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+IFS= read -r load
+printf '%s\n' "$$" > ready
+trap '' TERM
+while :; do :; done"#
+        } else {
+            r#"IFS= read -r initialize
+printf '%s\n' "$$" > ready
+trap '' TERM
+while :; do :; done"#
+        });
+        config.cwd = dir.0.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            let runtime = AgentRuntime::new();
+            if resume {
+                runtime.resume_cancellable(config, EngineSessionId("prior".into()), worker_cancel)
+            } else {
+                runtime.start_cancellable(config, worker_cancel)
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let pid = loop {
+            if let Ok(data) = fs::read_to_string(dir.0.join("ready"))
+                && let Ok(pid) = data.trim().parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let requested = Instant::now();
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            worker.join().unwrap().err().unwrap(),
+            RuntimeError::new(ErrorCode::TransportClosed, "cancelled")
+        );
+        assert!(
+            requested.elapsed() <= Duration::from_millis(200),
+            "{:?}",
+            requested.elapsed()
+        );
+        assert_eq!(unsafe { libc::kill(-pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+}

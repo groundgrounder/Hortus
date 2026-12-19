@@ -212,6 +212,19 @@ impl AcpControls {
         ))
     }
 
+    pub(crate) fn set_current(&mut self, control: Control, config_id: &str, value: String) {
+        let option = match control {
+            Control::Model => &mut self.model,
+            Control::ThoughtLevel => &mut self.thought_level,
+        };
+        if let Some(option) = option
+            .as_mut()
+            .filter(|option| option.id.as_deref() == Some(config_id))
+        {
+            option.current = Some(value);
+        }
+    }
+
     pub(crate) fn set_legacy_model(&mut self, value: String) {
         if let Some(option) = &mut self.model {
             option.current = None;
@@ -277,13 +290,17 @@ pub(crate) fn codex_thought_levels(controls: &mut SessionControls, model_changed
         .iter()
         .find(|model| Some(&model.id) == controls.current_model_id.as_ref());
     controls.thought_levels = model.map_or_else(Vec::new, |model| model.thought_levels.clone());
-    if model_changed
-        && !controls
-            .thought_levels
-            .iter()
-            .any(|level| Some(&level.id) == controls.current_thought_level_id.as_ref())
+    let supported = |id: &str| controls.thought_levels.iter().any(|level| level.id == id);
+    if controls.current_thought_level_id.is_none()
+        || (model_changed
+            && !controls
+                .current_thought_level_id
+                .as_deref()
+                .is_some_and(supported))
     {
-        controls.current_thought_level_id =
-            model.and_then(|model| model.default_thought_level_id.clone());
+        controls.current_thought_level_id = model
+            .and_then(|model| model.default_thought_level_id.as_deref())
+            .filter(|id| supported(id))
+            .map(str::to_owned);
     }
 }

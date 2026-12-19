@@ -20,7 +20,15 @@ impl Replay {
             Some("agent_thought_chunk") => ReplayedEntryKind::AgentThought,
             Some("tool_call" | "tool_call_update") => {
                 self.text_open = false;
-                self.tool(update);
+                self.tool(
+                    &update["toolCallId"],
+                    [&update["kind"], &update["title"], &update["status"]],
+                    update["content"].as_array().map(|blocks| {
+                        blocks
+                            .iter()
+                            .filter_map(|block| text_content(&block["content"]))
+                    }),
+                );
                 return;
             }
             _ => return,
@@ -28,6 +36,84 @@ impl Replay {
         let Some(text) = text_content(&update["content"]) else {
             return;
         };
+        self.text(kind, text);
+    }
+
+    pub fn capture_codex(&mut self, turns: &Value) {
+        for turn in turns.as_array().into_iter().flatten() {
+            for item in turn["items"].as_array().into_iter().flatten() {
+                if self.entries.len() >= MAX_ITEMS || self.bytes >= MAX_TEXT {
+                    return;
+                }
+                self.text_open = false;
+                match item["type"].as_str() {
+                    Some("userMessage") => {
+                        for text in item["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(text_content)
+                        {
+                            self.text(ReplayedEntryKind::UserMessage, text);
+                        }
+                    }
+                    Some("agentMessage") => {
+                        if let Some(text) = item["text"].as_str() {
+                            self.text(ReplayedEntryKind::AgentMessage, text);
+                        }
+                    }
+                    Some("reasoning") => {
+                        for text in ["summary", "content"].into_iter().flat_map(|key| {
+                            item[key]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                        }) {
+                            if self.text_open {
+                                self.text(ReplayedEntryKind::AgentThought, "\n");
+                            }
+                            self.text(ReplayedEntryKind::AgentThought, text);
+                        }
+                    }
+                    Some(
+                        "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall"
+                        | "webSearch",
+                    ) => {
+                        let title = ["command", "tool", "query"]
+                            .into_iter()
+                            .find_map(|key| item.get(key))
+                            .unwrap_or(&Value::Null);
+                        let output = item["aggregatedOutput"]
+                            .as_str()
+                            .into_iter()
+                            .chain(
+                                item["result"]["content"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(text_content),
+                            )
+                            .chain(
+                                item["contentItems"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|block| block["text"].as_str()),
+                            );
+                        self.tool(
+                            &item["id"],
+                            [&item["type"], title, &item["status"]],
+                            Some(output),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn text(&mut self, kind: ReplayedEntryKind, text: &str) {
         if self.text_open
             && let Some(last) = self.entries.last_mut()
             && last.kind == kind
@@ -61,8 +147,13 @@ impl Replay {
         }
     }
 
-    fn tool(&mut self, update: &Value) {
-        let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
+    fn tool<'a>(
+        &mut self,
+        id: &Value,
+        [kind, title, status]: [&Value; 3],
+        content: Option<impl Iterator<Item = &'a str>>,
+    ) {
+        let Some(id) = id.as_str().filter(|id| !id.is_empty()) else {
             return;
         };
         let index = match self.tools.get(id) {
@@ -89,24 +180,22 @@ impl Replay {
         };
         let entry = &mut self.entries[index];
         for (field, target) in [
-            ("kind", &mut entry.tool_kind),
-            ("title", &mut entry.title),
-            ("status", &mut entry.status),
+            (kind, &mut entry.tool_kind),
+            (title, &mut entry.title),
+            (status, &mut entry.status),
         ] {
-            if let Some(value) = update[field].as_str() {
+            if let Some(value) = field.as_str() {
                 self.bytes -= target.as_ref().map_or(0, String::len);
                 let mut bounded = String::new();
                 append(&mut bounded, value, &mut self.bytes);
                 *target = (!bounded.is_empty()).then_some(bounded);
             }
         }
-        if let Some(content) = update["content"].as_array() {
+        if let Some(content) = content {
             self.bytes -= entry.content.iter().map(String::len).sum::<usize>();
             self.tool_blocks -= entry.content.len();
             entry.content = Vec::new();
             for text in content
-                .iter()
-                .filter_map(|block| text_content(&block["content"]))
                 .filter(|text| !text.is_empty())
                 .take(MAX_ITEMS - self.tool_blocks)
             {

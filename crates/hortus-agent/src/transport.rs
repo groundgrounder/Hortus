@@ -172,13 +172,7 @@ mod unix {
             match self.output.recv_timeout(timeout) {
                 Ok(event) => Ok(Some(event)),
                 Err(RecvTimeoutError::Disconnected) => Ok(Some(TransportEvent::Eof)),
-                Err(RecvTimeoutError::Timeout) => {
-                    let exited = self
-                        .child
-                        .as_ref()
-                        .is_none_or(|child| root_exited(child.id() as i32));
-                    Ok(exited.then_some(TransportEvent::Eof))
-                }
+                Err(RecvTimeoutError::Timeout) => Ok(None),
             }
         }
 
@@ -275,20 +269,34 @@ mod unix {
         }
     }
 
-    fn read_stdout(mut stdout: impl Read, send: SyncSender<TransportEvent>, stop: &AtomicBool) {
+    fn read_stdout(
+        mut stdout: impl Read + AsRawFd,
+        send: SyncSender<TransportEvent>,
+        stop: &AtomicBool,
+    ) {
         let mut buffer = [0; CHUNK];
         while !stop.load(Ordering::Acquire) {
             let mut event = match stdout.read(&mut buffer) {
-                Ok(0) => TransportEvent::Eof,
+                Ok(0) => return,
                 Ok(n) => TransportEvent::Bytes(buffer[..n].to_vec()),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(POLL);
+                    let mut pipe = libc::pollfd {
+                        fd: stdout.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: pipe describes one live, owned fd for the duration of poll.
+                    let result =
+                        unsafe { libc::poll(&mut pipe, 1, POLL.as_millis() as libc::c_int) };
+                    if result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+                    {
+                        return;
+                    }
                     continue;
                 }
-                Err(_) => TransportEvent::Eof,
+                Err(_) => return,
             };
-            let eof = matches!(event, TransportEvent::Eof);
             loop {
                 match send.try_send(event) {
                     Ok(()) => break,
@@ -298,9 +306,6 @@ mod unix {
                     }
                     Err(_) => return,
                 }
-            }
-            if eof {
-                return;
             }
         }
     }

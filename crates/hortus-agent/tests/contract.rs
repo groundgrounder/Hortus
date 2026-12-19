@@ -390,7 +390,11 @@ impl ManualClock {
         }
     }
     fn advance(&self) {
-        *self.elapsed.lock().unwrap() += Duration::from_secs(120);
+        self.advance_by(120);
+    }
+
+    fn advance_by(&self, seconds: u64) {
+        *self.elapsed.lock().unwrap() += Duration::from_secs(seconds);
     }
 }
 
@@ -522,7 +526,7 @@ fn acp_native_approval_round_trips_original_id_and_rejects_duplicate_decision() 
 }
 
 #[test]
-fn cancel_rejects_waiting_approval_before_notifying_engine() {
+fn cancel_resolves_waiting_approval_before_notifying_engine() {
     let (session, peer) = acp();
     let turn = started(&session, "cancel permission");
     let prompt = peer.call("session/prompt");
@@ -531,7 +535,7 @@ fn cancel_rejects_waiting_approval_before_notifying_engine() {
     session.cancel(turn).unwrap();
     let denial = peer.outbound.recv_timeout(WAIT).unwrap();
     assert_eq!(denial["id"], 51);
-    assert_eq!(denial["result"]["outcome"]["optionId"], "deny-example");
+    assert_eq!(denial["result"]["outcome"], json!({"outcome":"cancelled"}));
     assert_eq!(
         peer.call("session/cancel")["params"]["sessionId"],
         "acp-engine"
@@ -676,6 +680,7 @@ fn mcp_parameters_and_read_only_structured_results_use_both_wire_shapes() {
             }));
             peer.update("acp-engine", json!({
                 "sessionUpdate":"tool_call_update","toolCallId":"tool-1","status":"completed",
+                "content":[{"content":{"type":"text","text":"output"}},{"content":{"type":"text","text":""}}],
                 "rawOutput":{"details":{"toolCommands":[{"inner":{"structuredContent":result}}]}}
             }));
             let AgentEvent::ToolUpdated(begin) = next(&session) else {
@@ -687,6 +692,7 @@ fn mcp_parameters_and_read_only_structured_results_use_both_wire_shapes() {
             assert_eq!(begin.item, end.item);
             assert_eq!(end.kind.as_deref(), Some("read"));
             assert_eq!(end.title.as_deref(), Some("Lookup"));
+            assert_eq!(end.content, ["output"]);
             assert_eq!(
                 end.structured_content,
                 [StructuredContent(result.to_string())]
@@ -885,7 +891,7 @@ fn close_and_timeout_decline_pending_acp_forms() {
     let (engine, peer) = mock(ACP);
     let clock = ManualClock::new();
     let timeouts = Timeouts {
-        approval: Duration::from_secs(10),
+        approval: Some(Duration::from_secs(10)),
         ..Timeouts::default()
     };
     let session = runtime([engine])
@@ -1816,4 +1822,279 @@ fn set_permission_mode_hot_switches_interactive_auto_approve_and_rejects_read_on
         RuntimeError::new(ErrorCode::UnsupportedCapability, "set_permission_mode")
     );
     codex_session.close().unwrap();
+}
+
+#[test]
+fn idle_clock_refreshes_and_pauses_for_manual_approval_then_interrupts_before_exit() {
+    let (engine, peer) = mock(ACP);
+    let clock = ManualClock::new();
+    assert_eq!(Timeouts::default().approval, None);
+    assert_eq!(Timeouts::default().turn, Duration::from_secs(300));
+    let session = runtime([engine])
+        .with_clock(clock.clone())
+        .start(config(Adapter::Acp))
+        .unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+
+    let turn = started(&session, "steady stream");
+    let prompt = peer.call("session/prompt");
+    peer.text("start");
+    assert!(matches!(next(&session), AgentEvent::TextDelta { .. }));
+    for output_tokens in 1..=3 {
+        clock.advance_by(299);
+        peer.update(
+            "acp-engine",
+            json!({"sessionUpdate":"usage_update","outputTokens":output_tokens}),
+        );
+        assert!(matches!(next(&session), AgentEvent::UsageUpdated { .. }));
+    }
+    peer.approval(json!("unlimited"), "tool");
+    let request = approval(&session, turn);
+    clock.advance_by(3600);
+    assert!(
+        peer.outbound
+            .recv_timeout(Duration::from_millis(35))
+            .is_err()
+    );
+    session
+        .decide(request.id, ApprovalDecision::AllowOnce)
+        .unwrap();
+    assert_eq!(peer.outbound.recv_timeout(WAIT).unwrap()["id"], "unlimited");
+    assert!(matches!(
+        next(&session),
+        AgentEvent::ApprovalResolved { .. }
+    ));
+    clock.advance_by(299);
+    assert!(
+        peer.outbound
+            .recv_timeout(Duration::from_millis(35))
+            .is_err()
+    );
+    clock.advance_by(1);
+    peer.call("session/cancel");
+    clock.advance_by(4);
+    assert_eq!(session.state(), SessionState::Cancelling);
+    peer.acp_finish(&prompt, "cancelled", None);
+    assert_eq!(
+        next(&session),
+        AgentEvent::Error(RuntimeError::new(ErrorCode::Timeout, "turn"))
+    );
+    finished(&session, turn, TurnStatus::Failed);
+
+    let turn = started(&session, "unresponsive");
+    peer.call("session/prompt");
+    peer.text("initial response");
+    assert!(matches!(next(&session), AgentEvent::TextDelta { .. }));
+    clock.advance_by(300);
+    peer.call("session/cancel");
+    clock.advance_by(5);
+    assert!(
+        matches!(next(&session), AgentEvent::TurnFinished { turn: id, status: TurnStatus::Failed, .. } if id == turn)
+    );
+    assert_eq!(
+        next(&session),
+        AgentEvent::Error(RuntimeError::new(ErrorCode::Timeout, "turn"))
+    );
+    assert!(matches!(next(&session), AgentEvent::Exited(exit) if exit.group_reaped));
+}
+
+#[test]
+fn auto_approve_never_resolves_an_always_only_request_on_arrival_or_hot_switch() {
+    for existing_mode in [PermissionMode::Interactive, PermissionMode::AutoApprove] {
+        let (engine, peer) = mock(ACP);
+        let mut config = config(Adapter::Acp);
+        config.permission_mode = existing_mode;
+        let session = runtime([engine]).start(config).unwrap();
+        peer.init(Adapter::Acp, "session/new");
+        ready(&session);
+        let turn = started(&session, "manual permanent permission");
+        let prompt = peer.call("session/prompt");
+        peer.frame(
+            json!({"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{
+                "sessionId":"acp-engine",
+                "toolCall":{"toolCallId":"tool"},
+                "options":[{"optionId":"remember","name":"Remember","kind":"allow_always"}]
+            }}),
+        );
+        let request = approval(&session, turn);
+        session
+            .set_permission_mode(PermissionMode::AutoApprove)
+            .unwrap();
+        assert!(
+            peer.outbound
+                .recv_timeout(Duration::from_millis(35))
+                .is_err()
+        );
+        assert_eq!(session.state(), SessionState::AwaitingApproval);
+        session
+            .decide(request.id, ApprovalDecision::AllowAlways)
+            .unwrap();
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap()["result"]["outcome"]["optionId"],
+            "remember"
+        );
+        assert!(matches!(
+            next(&session),
+            AgentEvent::ApprovalResolved { .. }
+        ));
+        peer.acp_finish(&prompt, "end_turn", None);
+        finished(&session, turn, TurnStatus::Completed);
+        peer.close_acp(&session);
+    }
+}
+
+#[test]
+fn large_frames_and_per_turn_text_budget_allow_multiple_long_turns() {
+    let (session, peer) = acp();
+    let text = "x".repeat(2 * 1024 * 1024);
+    for _ in 0..2 {
+        let turn = started(&session, "large output");
+        let prompt = peer.call("session/prompt");
+        for _ in 0..5 {
+            peer.text(&text);
+            assert!(
+                matches!(next(&session), AgentEvent::TextDelta { text: body, .. } if body == text)
+            );
+        }
+        peer.acp_finish(&prompt, "end_turn", None);
+        finished(&session, turn, TurnStatus::Completed);
+    }
+    peer.close_acp(&session);
+}
+
+#[test]
+fn acp_open_notifications_and_empty_config_response_update_controls_and_replay() {
+    let model = |id, current| {
+        json!({"sessionUpdate":"config_option_update","configOptions":[{
+            "id":id,"category":"model","currentValue":current,
+            "options":[{"value":"initial"},{"value":"selected"},{"value":"normalized"}]
+        }]})
+    };
+    for method in ["session/new", "session/resume"] {
+        let handshake = Handshake::Acp {
+            load: false,
+            resume: true,
+            close: true,
+            reject_resume: false,
+        };
+        let (mut engine, peer) = mock(handshake);
+        let update = |session, update| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":update}});
+        engine.opening = Some((
+            method,
+            json!({"sessionId":"acp-engine"}),
+            vec![
+                update("unrelated", model("other", "normalized")),
+                update("acp-engine", model("model", "initial")),
+                update(
+                    "acp-engine",
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"replay"}}),
+                ),
+            ],
+        ));
+        let runtime = runtime([engine]);
+        let session = if method == "session/new" {
+            runtime.start(config(Adapter::Acp))
+        } else {
+            runtime.resume(config(Adapter::Acp), EngineSessionId("acp-engine".into()))
+        }
+        .unwrap();
+        peer.init(Adapter::Acp, method);
+        ready(&session);
+        assert_eq!(
+            session.controls().current_model_id.as_deref(),
+            Some("initial")
+        );
+        if method == "session/resume" {
+            assert_eq!(
+                session.replayed_entries()[0].text.as_deref(),
+                Some("replay")
+            );
+        } else {
+            assert!(session.replayed_entries().is_empty());
+        }
+        let (control, events) = session.split();
+        for (requested, reported, expected) in [
+            ("selected", None, "selected"),
+            ("initial", Some("normalized"), "normalized"),
+        ] {
+            std::thread::scope(|scope| {
+                let task = scope.spawn(|| control.set_model(requested));
+                let rpc = peer.call("session/set_config_option");
+                assert_eq!(rpc["params"]["configId"], "model");
+                if let Some(reported) = reported {
+                    peer.frame(update("acp-engine", model("model", reported)));
+                }
+                peer.frame(json!({"jsonrpc":"2.0","id":rpc["id"],"result":{}}));
+                task.join().unwrap().unwrap();
+                assert_eq!(
+                    control.controls().current_model_id.as_deref(),
+                    Some(expected)
+                );
+                assert!(matches!(
+                    events.recv_timeout(WAIT).unwrap(),
+                    AgentEvent::ControlsUpdated(_)
+                ));
+            });
+        }
+        control.close().unwrap();
+    }
+}
+
+#[test]
+fn codex_resume_replays_items_and_discovers_paginated_models_with_default_effort() {
+    let (mut engine, peer) = mock(Handshake::Codex);
+    engine.opening = Some((
+        "thread/resume",
+        json!({"model":"confirmed-model","thread":{"id":"codex-engine","turns":[
+            {"items":[
+                {"type":"userMessage","content":[{"type":"text","text":"question"},{"type":"image","url":"ignored"}]},
+                {"type":"reasoning","summary":["thinking"],"content":["details"]},
+                {"type":"commandExecution","id":"tool-1","command":"echo","aggregatedOutput":"result","status":"completed"},
+                {"type":"agentMessage","text":"answer"}
+            ]},
+            {"items":[{"type":"agentMessage","text":"next turn"},{"type":"unknown"}]}
+        ]}}),
+        vec![],
+    ));
+    let session = runtime([engine])
+        .resume(
+            config(Adapter::Codex),
+            EngineSessionId("codex-engine".into()),
+        )
+        .unwrap();
+    peer.init(Adapter::Codex, "thread/resume");
+    ready(&session);
+    let entries = session.replayed_entries();
+    assert_eq!(
+        entries.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![
+            ReplayedEntryKind::UserMessage,
+            ReplayedEntryKind::AgentThought,
+            ReplayedEntryKind::Tool,
+            ReplayedEntryKind::AgentMessage,
+            ReplayedEntryKind::AgentMessage,
+        ]
+    );
+    assert_eq!(entries[0].text.as_deref(), Some("question"));
+    assert_eq!(entries[1].text.as_deref(), Some("thinking\ndetails"));
+    assert_eq!(entries[2].content, ["result"]);
+    assert_eq!(entries[3].text.as_deref(), Some("answer"));
+    assert_eq!(entries[4].text.as_deref(), Some("next turn"));
+    let first = peer.call("model/list");
+    peer.frame(
+        json!({"id":first["id"],"result":{"data":[{"id":"other"}],"nextCursor":"page-two"}}),
+    );
+    assert!(control_update(&session).current_thought_level_id.is_none());
+    let second = peer.call("model/list");
+    assert_eq!(second["params"]["cursor"], "page-two");
+    peer.frame(
+        json!({"id":second["id"],"result":{"data":[{"id":"other"},{"model":"confirmed-model",
+            "defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"high"}]
+        }]}}),
+    );
+    let controls = control_update(&session);
+    assert_eq!(controls.models.len(), 2);
+    assert_eq!(controls.current_thought_level_id.as_deref(), Some("high"));
+    session.close().unwrap();
 }

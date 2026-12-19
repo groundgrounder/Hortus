@@ -6,14 +6,15 @@ use crate::wire::{self, Lines, Message};
 use crate::*;
 use replay::Replay;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(10);
+const MAX_COMMANDS: usize = 16;
 const MAX_EVENTS: usize = 128;
 const MAX_APPROVALS: usize = 8;
 const MAX_ITEMS: usize = 4096;
@@ -70,7 +71,7 @@ impl AgentRuntime {
 
     /// Open and negotiate a session. Call this on a worker if the host owns a UI thread.
     pub fn start(&self, config: SessionConfig) -> RuntimeResult<SessionHandle> {
-        self.open(config, None)
+        self.open(config, None, None)
     }
 
     /// Negotiate a fresh process for the supplied engine identity.
@@ -79,17 +80,45 @@ impl AgentRuntime {
         config: SessionConfig,
         external_id: EngineSessionId,
     ) -> RuntimeResult<SessionHandle> {
+        self.resume_with_cancel(config, external_id, None)
+    }
+
+    pub fn start_cancellable(
+        &self,
+        config: SessionConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> RuntimeResult<SessionHandle> {
+        self.open(config, None, Some(&cancel))
+    }
+
+    pub fn resume_cancellable(
+        &self,
+        config: SessionConfig,
+        external_id: EngineSessionId,
+        cancel: Arc<AtomicBool>,
+    ) -> RuntimeResult<SessionHandle> {
+        self.resume_with_cancel(config, external_id, Some(&cancel))
+    }
+
+    fn resume_with_cancel(
+        &self,
+        config: SessionConfig,
+        external_id: EngineSessionId,
+        cancel: Option<&AtomicBool>,
+    ) -> RuntimeResult<SessionHandle> {
         if external_id.0.trim().is_empty() {
             return Err(RuntimeError::new(ErrorCode::InvalidInput, "resume_id"));
         }
-        self.open(config, Some(external_id))
+        self.open(config, Some(external_id), cancel)
     }
 
     fn open(
         &self,
         config: SessionConfig,
         resume: Option<EngineSessionId>,
+        cancel: Option<&AtomicBool>,
     ) -> RuntimeResult<SessionHandle> {
+        check_open_cancel(cancel)?;
         let protocol = Protocol::new(&config)?;
         let transport = self.factory.lock().unwrap().spawn(&config)?;
         let shared = Arc::new(Shared {
@@ -103,7 +132,7 @@ impl AgentRuntime {
             closing: AtomicBool::new(false),
         });
         let (send_event, events) = mpsc::sync_channel(32);
-        let (commands, receive_command) = mpsc::sync_channel(16);
+        let (commands, receive_command) = mpsc::sync_channel(MAX_COMMANDS);
         let mut worker = Worker {
             protocol,
             transport,
@@ -117,11 +146,11 @@ impl AgentRuntime {
             },
             lines: Lines::default(),
             incoming: VecDeque::new(),
+            deferred: VecDeque::new(),
             rpc_serial: 0,
             turn_serial: 0,
             item_serial: 0,
             approval_serial: 0,
-            text_bytes: 0,
             active: None,
             previous_turns: VecDeque::new(),
             identity: None,
@@ -129,10 +158,18 @@ impl AgentRuntime {
             controls: SessionControls::default(),
             acp_controls: AcpControls::default(),
             codex_model_list: None,
+            codex_model_pages: 0,
             codex_override: false,
         };
-        if let Err(error) = worker.open(resume.as_ref()) {
-            worker.terminate(false, Some(error.clone()));
+        if let Err(error) = worker.open(resume.as_ref(), cancel) {
+            let error = check_open_cancel(cancel).err().unwrap_or(error);
+            if error == closed("cancelled") {
+                worker.timeouts.exit_grace = Duration::from_millis(20);
+                worker.timeouts.term_grace = Duration::from_millis(60);
+                worker.terminate(true, None);
+            } else {
+                worker.terminate(false, Some(error.clone()));
+            }
             return Err(error);
         }
         let join = thread::Builder::new()
@@ -140,10 +177,12 @@ impl AgentRuntime {
             .spawn(move || worker.run(&receive_command))
             .map_err(|_| RuntimeError::new(ErrorCode::SpawnFailed, "session_worker"))?;
         Ok(SessionHandle {
-            commands,
+            control: SessionControl {
+                commands,
+                shared,
+                join: Mutex::new(Some(join)),
+            },
             events,
-            shared,
-            join: Mutex::new(Some(join)),
         })
     }
 }
@@ -162,8 +201,13 @@ struct Shared {
 }
 
 pub struct SessionHandle {
-    commands: SyncSender<Command>,
+    control: SessionControl,
     events: Receiver<AgentEvent>,
+}
+
+/// Command and lifecycle access independent of the session's event receiver.
+pub struct SessionControl {
+    commands: SyncSender<Command>,
     shared: Arc<Shared>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
@@ -180,6 +224,60 @@ enum Command {
 
 impl SessionHandle {
     pub fn submit(&self, input: TurnInput) -> RuntimeResult<TurnId> {
+        self.control.submit(input)
+    }
+
+    pub fn cancel(&self, turn: TurnId) -> RuntimeResult<()> {
+        self.control.cancel(turn)
+    }
+
+    pub fn decide(&self, id: ApprovalId, decision: ApprovalDecision) -> RuntimeResult<()> {
+        self.control.decide(id, decision)
+    }
+
+    pub fn close(&self) -> RuntimeResult<()> {
+        self.control.close()
+    }
+
+    pub fn events(&self) -> &Receiver<AgentEvent> {
+        &self.events
+    }
+
+    pub fn identity(&self) -> SessionIdentity {
+        self.control.identity()
+    }
+
+    pub fn controls(&self) -> SessionControls {
+        self.control.controls()
+    }
+
+    pub fn set_model(&self, model_id: impl Into<String>) -> RuntimeResult<()> {
+        self.control.set_model(model_id)
+    }
+
+    pub fn set_thought_level(&self, level_id: impl Into<String>) -> RuntimeResult<()> {
+        self.control.set_thought_level(level_id)
+    }
+
+    pub fn set_permission_mode(&self, mode: PermissionMode) -> RuntimeResult<()> {
+        self.control.set_permission_mode(mode)
+    }
+
+    pub fn replayed_entries(&self) -> Vec<ReplayedEntry> {
+        self.control.replayed_entries()
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.control.state()
+    }
+
+    pub fn split(self) -> (SessionControl, Receiver<AgentEvent>) {
+        (self.control, self.events)
+    }
+}
+
+impl SessionControl {
+    pub fn submit(&self, input: TurnInput) -> RuntimeResult<TurnId> {
         self.call(|reply| Command::Submit(input, reply))
     }
 
@@ -191,8 +289,12 @@ impl SessionHandle {
         self.call(|reply| Command::Decide(id, decision, reply))
     }
 
-    pub fn close(&self) -> RuntimeResult<()> {
+    pub fn request_close(&self) {
         self.shared.closing.store(true, Ordering::Release);
+    }
+
+    pub fn close(&self) -> RuntimeResult<()> {
+        self.request_close();
         let mut join = self.join.lock().unwrap();
         if let Some(join) = join.take() {
             join.join().map_err(|_| closed("session_worker"))?;
@@ -200,11 +302,7 @@ impl SessionHandle {
         self.shared.info.lock().unwrap().close_result.clone()
     }
 
-    pub fn events(&self) -> &Receiver<AgentEvent> {
-        &self.events
-    }
-
-    pub fn identity(&self) -> SessionIdentity {
+    fn identity(&self) -> SessionIdentity {
         self.shared
             .info
             .lock()
@@ -234,7 +332,7 @@ impl SessionHandle {
         self.shared.info.lock().unwrap().replay.clone()
     }
 
-    pub fn state(&self) -> SessionState {
+    fn state(&self) -> SessionState {
         self.shared.info.lock().unwrap().state
     }
 
@@ -244,14 +342,21 @@ impl SessionHandle {
         }
         let (reply, result) = mpsc::sync_channel(1);
         match self.commands.try_send(build(reply)) {
-            Ok(()) => result.recv().unwrap_or_else(|_| Err(closed("session"))),
+            Ok(()) => loop {
+                match result.recv_timeout(POLL) {
+                    Ok(reply) => return reply,
+                    Err(RecvTimeoutError::Timeout)
+                        if !self.shared.closing.load(Ordering::Acquire) => {}
+                    Err(_) => return Err(closed("session")),
+                }
+            },
             Err(TrySendError::Full(_)) => Err(RuntimeError::new(ErrorCode::QueueFull, "command")),
             Err(TrySendError::Disconnected(_)) => Err(closed("session")),
         }
     }
 }
 
-impl Drop for SessionHandle {
+impl Drop for SessionControl {
     fn drop(&mut self) {
         let _ = self.close();
     }
@@ -266,11 +371,11 @@ struct Worker {
     events: Publisher,
     lines: Lines,
     incoming: VecDeque<RuntimeResult<Message>>,
+    deferred: VecDeque<Command>,
     rpc_serial: u64,
     turn_serial: u64,
     item_serial: u64,
     approval_serial: u64,
-    text_bytes: usize,
     active: Option<Active>,
     previous_turns: VecDeque<String>,
     identity: Option<SessionIdentity>,
@@ -278,6 +383,7 @@ struct Worker {
     controls: SessionControls,
     acp_controls: AcpControls,
     codex_model_list: Option<u64>,
+    codex_model_pages: usize,
     codex_override: bool,
 }
 
@@ -287,6 +393,9 @@ struct Active {
     interrupt: Option<u64>,
     external: Option<String>,
     begun: Instant,
+    last_activity: Instant,
+    timed_out: bool,
+    text_bytes: usize,
     heard: bool,
     cancelling: Option<Instant>,
     usage: Option<TurnUsage>,
@@ -298,11 +407,24 @@ struct Active {
     error_emitted: bool,
 }
 
+impl Active {
+    fn activity(&mut self, now: Instant) {
+        self.last_activity = now;
+        self.heard = true;
+    }
+}
+
 struct Item {
     id: ItemId,
     kind: Option<String>,
     title: Option<String>,
     status: Option<String>,
+}
+
+enum WaitMode<'a> {
+    Open(Option<&'a AtomicBool>),
+    Control(&'a Receiver<Command>),
+    Close,
 }
 
 struct PendingApproval {
@@ -312,7 +434,12 @@ struct PendingApproval {
 }
 
 impl Worker {
-    fn open(&mut self, resume: Option<&EngineSessionId>) -> RuntimeResult<()> {
+    fn open(
+        &mut self,
+        resume: Option<&EngineSessionId>,
+        cancel: Option<&AtomicBool>,
+    ) -> RuntimeResult<()> {
+        check_open_cancel(cancel)?;
         self.set_state(SessionState::Handshaking);
         let initialize = self.request("initialize", self.protocol.initialize())?;
         let result = self
@@ -320,9 +447,11 @@ impl Worker {
                 initialize,
                 self.timeouts.handshake,
                 "initialize",
+                WaitMode::Open(cancel),
                 |_, _, _| {},
             )?
             .map_err(|code| remote_error(ErrorCode::ProtocolError, "initialize", code))?;
+        check_open_cancel(cancel)?;
         self.caps = self.protocol.capabilities(&result)?;
         if self.protocol.adapter == Adapter::Codex {
             self.send(json!({"method":"initialized"}))?;
@@ -331,18 +460,32 @@ impl Worker {
         let (method, params) = self.protocol.open(resume, &self.caps)?;
         let open = self.request(method, params)?;
         let mut replay = Replay::default();
+        let mut opening_controls: BTreeMap<String, AcpControls> = BTreeMap::new();
         let result = self
             .wait_response(
                 open,
                 self.timeouts.opening,
                 method,
+                WaitMode::Open(cancel),
                 |worker, name, params| {
-                    if method == "session/load"
-                        && name == "session/update"
-                        && worker.protocol.session_of(params) == resume.map(|id| id.0.as_str())
-                    {
-                        worker.acp_controls.notification(params);
-                        replay.capture(&params["update"]);
+                    if worker.protocol.adapter != Adapter::Acp || name != "session/update" {
+                        return;
+                    }
+                    let Some(session) = worker.protocol.session_of(params) else {
+                        return;
+                    };
+                    if let Some(id) = resume {
+                        if session == id.0 {
+                            worker.acp_controls.notification(params);
+                            replay.capture(&params["update"]);
+                        }
+                    } else if let Some(controls) = opening_controls.get_mut(session) {
+                        controls.notification(params);
+                    } else if opening_controls.len() < MAX_APPROVALS {
+                        let mut controls = AcpControls::default();
+                        if controls.notification(params) {
+                            opening_controls.insert(session.to_owned(), controls);
+                        }
                     }
                 },
             )?
@@ -357,12 +500,18 @@ impl Worker {
         let mut identity = self.protocol.identity(&result, resume)?;
         match self.protocol.adapter {
             Adapter::Acp => {
+                if let Some(controls) = opening_controls.remove(&identity.engine_session_id.0) {
+                    self.acp_controls = controls;
+                }
                 self.acp_controls.read(&result);
                 self.controls = self.acp_controls.controls();
                 identity.model.session_confirmed =
                     self.controls.current_model_id.clone().map(ModelId);
             }
             Adapter::Codex => {
+                if resume.is_some() {
+                    replay.capture_codex(&result["thread"]["turns"]);
+                }
                 self.controls.current_model_id = identity
                     .model
                     .session_confirmed
@@ -372,6 +521,7 @@ impl Worker {
                     result["reasoningEffort"].as_str().map(str::to_owned);
             }
         }
+        check_open_cancel(cancel)?;
         {
             let mut info = self.shared.info.lock().unwrap();
             info.identity = Some(identity.clone());
@@ -396,6 +546,7 @@ impl Worker {
     fn run_until_exit(&mut self, commands: &Receiver<Command>) -> RuntimeResult<()> {
         if self.protocol.adapter == Adapter::Codex && !self.shared.closing.load(Ordering::Acquire) {
             self.codex_model_list = self.request("model/list", json!({})).ok();
+            self.codex_model_pages = 1;
         }
         loop {
             self.events.flush();
@@ -405,11 +556,22 @@ impl Worker {
             if self.events.overflow {
                 return Err(RuntimeError::new(ErrorCode::QueueFull, "events"));
             }
-            if let Ok(command) = commands.try_recv() {
-                self.command(command);
+            if let Some(command) = self
+                .deferred
+                .pop_front()
+                .or_else(|| commands.try_recv().ok())
+            {
+                self.command(command, commands);
             }
             self.check_deadlines()?;
-            if let Some(result) = self.receive(POLL)? {
+            let received = self.receive(POLL).map_err(|error| {
+                if self.active.as_ref().is_some_and(|turn| turn.timed_out) {
+                    timeout("turn")
+                } else {
+                    error
+                }
+            })?;
+            if let Some(result) = received {
                 match result {
                     Ok(message) => self.message(message)?,
                     Err(error) => self.events.emit(AgentEvent::Error(error)),
@@ -418,7 +580,7 @@ impl Worker {
         }
     }
 
-    fn command(&mut self, command: Command) {
+    fn command(&mut self, command: Command, commands: &Receiver<Command>) {
         match command {
             Command::Submit(input, reply) => {
                 let _ = reply.send(self.submit(input));
@@ -430,7 +592,7 @@ impl Worker {
                 let _ = reply.send(self.decide(id, decision));
             }
             Command::SetControl(control, value, reply) => {
-                let _ = reply.send(self.set_control(control, value));
+                let _ = reply.send(self.set_control(control, value, commands));
             }
             Command::SetPermissionMode(mode, reply) => {
                 let _ = reply.send(self.set_permission_mode(mode));
@@ -464,10 +626,8 @@ impl Worker {
                         .approvals
                         .iter()
                         .filter(|(_, pending)| {
-                            now.duration_since(pending.begun) < self.timeouts.approval
-                                && pending.approval.choices.iter().any(|choice| {
-                                    choice.option.kind == ApprovalOptionKind::AllowOnce
-                                })
+                            !approval_expired(now, pending, self.timeouts.approval)
+                                && has_allow_once(&pending.approval)
                         })
                         .map(|(id, _)| *id)
                         .collect()
@@ -480,7 +640,12 @@ impl Worker {
         Ok(())
     }
 
-    fn set_control(&mut self, control: Control, value: String) -> RuntimeResult<()> {
+    fn set_control(
+        &mut self,
+        control: Control,
+        value: String,
+        commands: &Receiver<Command>,
+    ) -> RuntimeResult<()> {
         if self.active.is_some() {
             return Err(RuntimeError::new(ErrorCode::TurnBusy, control.stage()));
         }
@@ -488,14 +653,28 @@ impl Worker {
             Adapter::Acp => {
                 let (method, params) =
                     self.acp_controls.request(control, self.session(), &value)?;
+                let config_id = params["configId"].as_str().map(str::to_owned);
                 let id = self.request(method, params)?;
+                let mut config_reported = false;
                 let result = self
                     .wait_response(
                         id,
                         self.timeouts.handshake,
                         method,
+                        WaitMode::Control(commands),
                         |worker, name, params| {
-                            worker.acp_controls_notification(name, params);
+                            if worker.acp_controls_notification(name, params)
+                                && let Some(config_id) = &config_id
+                            {
+                                config_reported |= params["update"]["configOptions"]
+                                    .as_array()
+                                    .is_some_and(|options| {
+                                        options.iter().any(|option| {
+                                            option["id"] == config_id.as_str()
+                                                && option["currentValue"].is_string()
+                                        })
+                                    });
+                            }
                         },
                     )?
                     .map_err(|code| {
@@ -508,6 +687,11 @@ impl Worker {
                     })?;
                 if method == "session/set_model" {
                     self.acp_controls.set_legacy_model(value);
+                } else if result.get("configOptions").is_none()
+                    && !config_reported
+                    && let Some(config_id) = &config_id
+                {
+                    self.acp_controls.set_current(control, config_id, value);
                 }
                 self.acp_controls.read(&result);
                 self.publish_controls(self.acp_controls.controls());
@@ -561,13 +745,15 @@ impl Worker {
         self.events.emit(AgentEvent::ControlsUpdated(controls));
     }
 
-    fn acp_controls_notification(&mut self, method: &str, params: &Value) {
+    fn acp_controls_notification(&mut self, method: &str, params: &Value) -> bool {
         if method == "session/update"
             && self.protocol.session_of(params) == Some(self.session().0.as_str())
             && self.acp_controls.notification(params)
         {
             self.publish_controls(self.acp_controls.controls());
+            return true;
         }
+        false
     }
 
     fn submit(&mut self, input: TurnInput) -> RuntimeResult<TurnId> {
@@ -589,12 +775,16 @@ impl Worker {
         let prompt = self.request(method, params)?;
         self.turn_serial += 1;
         let id = TurnId(self.turn_serial);
+        let now = self.clock.now();
         self.active = Some(Active {
             id,
             prompt,
             interrupt: None,
             external: None,
-            begun: self.clock.now(),
+            begun: now,
+            last_activity: now,
+            timed_out: false,
+            text_bytes: 0,
             heard: false,
             cancelling: None,
             usage: None,
@@ -652,7 +842,7 @@ impl Worker {
         let active = self.active.as_ref().ok_or_else(expired)?;
         let pending = active.approvals.get(&id).ok_or_else(expired)?;
         if active.cancelling.is_some()
-            || self.clock.now().duration_since(pending.begun) >= self.timeouts.approval
+            || approval_expired(self.clock.now(), pending, self.timeouts.approval)
         {
             return Err(expired());
         }
@@ -685,6 +875,11 @@ impl Worker {
         let active = self.active.as_mut().unwrap();
         if let Some(pending) = active.approvals.remove(&id) {
             active.answered.push(pending.wire_id);
+            let now = self.clock.now();
+            active.last_activity = now;
+            if !active.heard {
+                active.begun = now;
+            }
             self.events
                 .emit(AgentEvent::ApprovalResolved { id, disposition });
         }
@@ -701,10 +896,12 @@ impl Worker {
     ) -> RuntimeResult<()> {
         let pending = &self.active.as_ref().unwrap().approvals[&id];
         let wire_id = pending.wire_id.clone();
-        let result = pending
-            .approval
-            .route
-            .result(denial(&pending.approval.choices));
+        let route = pending.approval.route;
+        let choice = match (disposition, route) {
+            (ApprovalDisposition::Cancelled, ApprovalRoute::AcpPermission) => None,
+            _ => denial(&pending.approval.choices),
+        };
+        let result = route.result(choice);
         let sent = if write {
             self.respond(&wire_id, result)
         } else {
@@ -737,28 +934,34 @@ impl Worker {
         };
         let now = self.clock.now();
         if let Some(cancelled) = active.cancelling {
-            return if now.duration_since(cancelled) >= self.timeouts.cancel {
-                Err(timeout("cancel"))
-            } else {
-                Ok(())
-            };
+            if now.duration_since(cancelled) >= self.timeouts.cancel {
+                return Err(timeout(if active.timed_out { "turn" } else { "cancel" }));
+            }
+            return Ok(());
         }
         let expired = active
             .approvals
             .iter()
-            .filter(|(_, pending)| now.duration_since(pending.begun) >= self.timeouts.approval)
+            .filter(|(_, pending)| approval_expired(now, pending, self.timeouts.approval))
             .map(|(id, _)| *id)
             .collect::<Vec<_>>();
-        let elapsed = now.duration_since(active.begun);
-        let heard = active.heard;
         for id in expired {
             self.reject(id, ApprovalDisposition::Expired, true)?;
         }
-        if !heard && elapsed >= self.timeouts.first_response {
+        let active = self.active.as_mut().unwrap();
+        if !active.approvals.is_empty() {
+            return Ok(());
+        }
+        if !active.heard
+            && now.saturating_duration_since(active.begun) >= self.timeouts.first_response
+        {
             return Err(timeout("first_response"));
         }
-        if elapsed >= self.timeouts.turn {
-            return Err(timeout("turn"));
+        if active.heard && now.saturating_duration_since(active.last_activity) >= self.timeouts.turn
+        {
+            active.timed_out = true;
+            let turn = active.id;
+            self.cancel(turn).map_err(|_| timeout("turn"))?;
         }
         Ok(())
     }
@@ -789,13 +992,31 @@ impl Worker {
     fn response(&mut self, id: u64, result: Result<Value, i64>) -> RuntimeResult<()> {
         if self.codex_model_list == Some(id) {
             self.codex_model_list = None;
-            if let Ok(result) = result
-                && let Some(models) = controls::codex_models(&result)
-            {
-                let mut controls = self.controls.clone();
-                controls.models = models;
-                controls::codex_thought_levels(&mut controls, false);
-                self.publish_controls(controls);
+            if let Ok(result) = result {
+                if let Some(models) = controls::codex_models(&result) {
+                    let mut controls = self.controls.clone();
+                    let mut seen: HashSet<_> = controls
+                        .models
+                        .iter()
+                        .map(|model| model.id.clone())
+                        .collect();
+                    controls.models.extend(
+                        models
+                            .into_iter()
+                            .filter(|model| seen.insert(model.id.clone())),
+                    );
+                    controls::codex_thought_levels(&mut controls, false);
+                    self.publish_controls(controls);
+                }
+                if self.codex_model_pages < 16
+                    && let Some(cursor) = result["nextCursor"]
+                        .as_str()
+                        .filter(|cursor| !cursor.is_empty())
+                {
+                    self.codex_model_list =
+                        self.request("model/list", json!({"cursor":cursor})).ok();
+                    self.codex_model_pages += 1;
+                }
             }
             return Ok(());
         }
@@ -815,7 +1036,7 @@ impl Worker {
         if id != active.prompt {
             return Ok(());
         }
-        active.heard = true;
+        active.activity(self.clock.now());
         match (self.protocol.adapter, result) {
             (_, Err(code)) => {
                 self.events.emit(AgentEvent::Error(remote_error(
@@ -858,7 +1079,11 @@ impl Worker {
         }
         let mut updates = match self.protocol.adapter {
             Adapter::Acp if method == "session/update" => {
-                self.acp_controls_notification(method, params);
+                if self.acp_controls_notification(method, params)
+                    && let Some(active) = self.active.as_mut()
+                {
+                    active.activity(self.clock.now());
+                }
                 protocol::acp_updates(params)
             }
             Adapter::Acp => return Ok(()),
@@ -879,14 +1104,14 @@ impl Worker {
                     && !self.previous_turns.iter().any(|past| past == id)
                 {
                     active.external = Some(id.into());
-                    active.heard = true;
+                    active.activity(self.clock.now());
                     return self.interrupt();
                 }
                 if active.external.as_deref() != Some(id) {
                     return Ok(());
                 }
                 if method == "error" {
-                    active.heard = true;
+                    active.activity(self.clock.now());
                     if params["willRetry"].as_bool() == Some(true) {
                         return Ok(());
                     }
@@ -910,7 +1135,7 @@ impl Worker {
         if !updates.is_empty()
             && let Some(active) = self.active.as_mut()
         {
-            active.heard = true;
+            active.activity(self.clock.now());
         }
         for update in updates.drain(..) {
             self.update(update)?;
@@ -956,8 +1181,10 @@ impl Worker {
             active.answered.push(id.clone());
             return self.respond(&id, route.result(None));
         };
-        active.heard = true;
+        active.activity(self.clock.now());
         let can_allow = approval.choices.iter().any(allowed);
+        let auto_allow =
+            self.protocol.mode == PermissionMode::AutoApprove && has_allow_once(&approval);
         if !can_allow
             || active.cancelling.is_some()
             || active.approvals.len() >= MAX_APPROVALS
@@ -995,17 +1222,8 @@ impl Worker {
         );
         self.set_state(SessionState::AwaitingApproval);
         self.events.emit(AgentEvent::ApprovalRequested(request));
-        if self.protocol.mode == PermissionMode::AutoApprove {
-            if self.active.as_ref().unwrap().approvals[&approval_id]
-                .approval
-                .choices
-                .iter()
-                .any(|choice| choice.option.kind == ApprovalOptionKind::AllowOnce)
-            {
-                self.decide(approval_id, ApprovalDecision::AllowOnce)?;
-            } else {
-                self.decide(approval_id, ApprovalDecision::Deny)?;
-            }
+        if auto_allow {
+            self.decide(approval_id, ApprovalDecision::AllowOnce)?;
         }
         Ok(())
     }
@@ -1019,11 +1237,12 @@ impl Worker {
                 text,
                 thought,
             } => {
-                self.text_bytes += text.len();
-                if self.text_bytes > MAX_TEXT {
+                let active = self.active.as_mut().unwrap();
+                active.text_bytes += text.len();
+                if active.text_bytes > MAX_TEXT {
                     return Err(RuntimeError::new(ErrorCode::QueueFull, "text"));
                 }
-                let turn = self.active.as_ref().unwrap().id;
+                let turn = active.id;
                 let item = self.item(&item)?.id;
                 self.events.emit(if thought {
                     AgentEvent::ThoughtDelta { turn, item, text }
@@ -1044,6 +1263,7 @@ impl Worker {
                     title: item.title.clone(),
                     status: item.status.clone(),
                     structured_content: tool.structured,
+                    content: tool.content,
                 };
                 self.events.emit(AgentEvent::ToolUpdated(update));
             }
@@ -1122,10 +1342,17 @@ impl Worker {
             self.turn_model(finish.model.clone());
             if self.state() != SessionState::Closing {
                 self.set_state(SessionState::Ready);
+                if active.timed_out {
+                    self.events.emit(AgentEvent::Error(timeout("turn")));
+                }
             }
             self.events.emit(AgentEvent::TurnFinished {
                 turn: active.id,
-                status: finish.status,
+                status: if active.timed_out {
+                    TurnStatus::Failed
+                } else {
+                    finish.status
+                },
                 usage: active.usage,
                 resolved_model: finish.model,
             });
@@ -1187,6 +1414,7 @@ impl Worker {
             id,
             self.timeouts.protocol_close,
             "session/close",
+            WaitMode::Close,
             |_, _, _| {},
         )?
         .map_err(|code| remote_error(ErrorCode::ProtocolError, "session/close", code))?;
@@ -1198,15 +1426,39 @@ impl Worker {
         id: u64,
         duration: Duration,
         stage: &'static str,
+        mode: WaitMode<'_>,
         mut on_notification: impl FnMut(&mut Self, &str, &Value),
     ) -> RuntimeResult<Result<Value, i64>> {
         let start = self.clock.now();
         loop {
-            if matches!(stage, "session/set_config_option" | "session/set_model")
-                && self.shared.closing.load(Ordering::Acquire)
-            {
-                return Err(closed(stage));
+            match mode {
+                WaitMode::Open(cancel) => check_open_cancel(cancel)?,
+                WaitMode::Control(commands) => {
+                    if self.shared.closing.load(Ordering::Acquire) {
+                        return Err(closed(stage));
+                    }
+                    if let Ok(command) = commands.try_recv() {
+                        match command {
+                            Command::Submit(_, _) | Command::SetControl(_, _, _)
+                                if self.deferred.len() < MAX_COMMANDS =>
+                            {
+                                self.deferred.push_back(command);
+                            }
+                            Command::Submit(_, reply) => {
+                                let _ = reply
+                                    .send(Err(RuntimeError::new(ErrorCode::QueueFull, "command")));
+                            }
+                            Command::SetControl(_, _, reply) => {
+                                let _ = reply
+                                    .send(Err(RuntimeError::new(ErrorCode::QueueFull, "command")));
+                            }
+                            command => self.command(command, commands),
+                        }
+                    }
+                }
+                WaitMode::Close => {}
             }
+            self.events.flush();
             if self.events.overflow {
                 return Err(RuntimeError::new(ErrorCode::QueueFull, "events"));
             }
@@ -1322,6 +1574,24 @@ impl Drop for Worker {
             let _ = self.transport.shutdown(&self.timeouts);
         }
     }
+}
+
+fn check_open_cancel(cancel: Option<&AtomicBool>) -> RuntimeResult<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(closed("cancelled"));
+    }
+    Ok(())
+}
+
+fn approval_expired(now: Instant, pending: &PendingApproval, limit: Option<Duration>) -> bool {
+    limit.is_some_and(|limit| now.saturating_duration_since(pending.begun) >= limit)
+}
+
+fn has_allow_once(approval: &Approval) -> bool {
+    approval
+        .choices
+        .iter()
+        .any(|choice| choice.option.kind == ApprovalOptionKind::AllowOnce)
 }
 
 fn timeout(stage: &'static str) -> RuntimeError {
@@ -1471,8 +1741,11 @@ impl Publisher {
             return;
         }
         if self.pending.len() >= MAX_EVENTS {
-            self.overflow = true;
-            if self.pending.len() >= MAX_EVENTS + MAX_APPROVALS + 8 || !essential(&event) {
+            if !essential(&event) {
+                return;
+            }
+            if self.pending.len() >= MAX_EVENTS + MAX_APPROVALS + 8 {
+                self.overflow = true;
                 return;
             }
         }
@@ -1497,22 +1770,15 @@ impl Publisher {
     }
 
     fn complete(&mut self) {
-        self.flush();
-        if !self.pending.is_empty() {
-            let sender = self.sender.clone();
-            let pending = std::mem::take(&mut self.pending);
-            // The process is already reaped. A slow consumer may drain the
-            // final events after close() returns without delaying cleanup.
-            let _ = thread::Builder::new()
-                .name("agent-events".into())
-                .spawn(move || {
-                    for event in pending {
-                        if sender.send(event).is_err() {
-                            break;
-                        }
-                    }
-                });
+        let deadline = Instant::now() + Duration::from_millis(125);
+        while !self.pending.is_empty() {
+            self.flush();
+            if self.pending.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
+        self.pending.clear();
     }
 }
 
@@ -1557,5 +1823,57 @@ fn merge_delta(left: &mut AgentEvent, right: &AgentEvent) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publisher_recovers_after_saturation_and_completes_with_a_stalled_receiver() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut publisher = Publisher {
+            sender,
+            pending: VecDeque::new(),
+            overflow: false,
+        };
+        let delta = |item| AgentEvent::TextDelta {
+            turn: TurnId(1),
+            item: ItemId(item),
+            text: "x".into(),
+        };
+        for item in 0..=MAX_EVENTS as u64 {
+            publisher.emit(delta(item));
+        }
+        assert_eq!(publisher.pending.len(), MAX_EVENTS);
+        publisher.emit(delta(MAX_EVENTS as u64));
+        assert!(
+            matches!(publisher.pending.back(), Some(AgentEvent::TextDelta { text, .. }) if text == "xx")
+        );
+        publisher.emit(delta(MAX_EVENTS as u64 + 1));
+        assert!(!publisher.overflow);
+        for _ in 0..=MAX_EVENTS {
+            receiver.try_recv().unwrap();
+            publisher.flush();
+        }
+        assert!(publisher.pending.is_empty());
+        publisher.emit(AgentEvent::Exited(ExitOutcome::default()));
+        assert!(matches!(
+            receiver.try_recv().unwrap(),
+            AgentEvent::Exited(_)
+        ));
+        for _ in 0..=MAX_EVENTS + MAX_APPROVALS + 8 {
+            publisher.emit(AgentEvent::Error(closed("test")));
+        }
+        assert!(!publisher.overflow);
+        publisher.emit(AgentEvent::Error(closed("test")));
+        assert!(publisher.overflow);
+        let started = Instant::now();
+        publisher.complete();
+        assert!(started.elapsed() < Duration::from_millis(250));
+        drop(publisher);
+        assert!(matches!(receiver.try_recv().unwrap(), AgentEvent::Error(_)));
+        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 }

@@ -2193,6 +2193,7 @@ fn l27b_v3_a1_all_transparent_textviews_inline_and_interaction_intact() {
                     kind: Some("read".into()),
                     title: Some("Read Alpha.md".into()),
                     status: Some("completed".into()),
+                    content: Vec::new(),
                     structured_content: Vec::new(),
                 });
                 tool.set_expanded(true);

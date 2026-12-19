@@ -250,6 +250,7 @@ pub struct ToolUpdate {
     pub title: Option<String>,
     pub status: Option<String>,
     pub structured_content: Vec<StructuredContent>,
+    pub content: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -403,7 +404,7 @@ pub struct Timeouts {
     pub opening: Duration,
     pub first_response: Duration,
     pub turn: Duration,
-    pub approval: Duration,
+    pub approval: Option<Duration>,
     pub cancel: Duration,
     pub protocol_close: Duration,
     pub exit_grace: Duration,
@@ -416,8 +417,8 @@ impl Default for Timeouts {
             handshake: Duration::from_secs(15),
             opening: Duration::from_secs(45),
             first_response: Duration::from_secs(60),
-            turn: Duration::from_secs(600),
-            approval: Duration::from_secs(120),
+            turn: Duration::from_secs(300),
+            approval: None,
             cancel: Duration::from_secs(5),
             protocol_close: Duration::from_secs(2),
             exit_grace: Duration::from_millis(300),
