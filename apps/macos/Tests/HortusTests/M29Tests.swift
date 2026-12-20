@@ -1224,13 +1224,8 @@ struct M29Tests {
         let terminal = try #require(target.workspace.addShell(in: .right))
         workload.configure(target.workspace, terminal: terminal.session)
         application.initial.workspace.agentPanel.phase = .running
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
-                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        let delegate = VaultWindowDelegate(application: application, record: target, forwarding: nil)
-        target.window = window
-        target.delegate = delegate
-        window.delegate = delegate
+        let window = try #require(application.vaultController(for: target).window)
+        #expect(window.delegate is VaultWindowController)
         var prompts = 0
         var proceed = false
         application.promptActiveTasks = { summary, action in

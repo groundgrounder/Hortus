@@ -491,16 +491,8 @@ struct M32cTests {
         }
         workspace.selected = nestedRel
 
-        let rootView = ShellView()
-            .environment(application)
-            .environment(layout)
-            .environment(workspace)
-            .frame(minWidth: 960, minHeight: 600)
-        let controller = NSHostingController(rootView: rootView)
-        let window = NSWindow(contentViewController: controller)
-        window.isReleasedWhenClosed = false
+        let window = try #require(application.vaultController(for: record).window)
         window.setFrame(NSRect(x: 60, y: 60, width: 1280, height: 800), display: true)
-        application.register(window, record: record)
         TestWindowSupport.present(window)
         defer { window.close() }
 

@@ -58,9 +58,41 @@ enum M33aInspection {
             scrolledCount = scrollScrollViewsDown(in: window, delta: scrollOffset)
             try await settle(window)
         }
+        if arguments.contains("--sidebar-active") {
+            // 后台核对自绘控件的激活态，不改变 WindowServer 焦点。
+            NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+            try await Task.sleep(for: .milliseconds(120))
+        }
         let photo = output.deletingPathExtension().appendingPathExtension("png")
         try await AppDelegate.snapshot(to: photo.path, window: window)
         var capture = measure(window, layout: layout)
+        capture["toolbar_active"] = (window.toolbar?.delegate as? ShellToolbarController)?.activityState.isActive
+        if arguments.contains("--sidebar-menu"), let menu = NSApp.mainMenu {
+            func describe(_ menu: NSMenu) -> [[String: Any]] {
+                menu.delegate?.menuNeedsUpdate?(menu)
+                return menu.items.filter { !$0.isSeparatorItem && !$0.isHidden }.map { item in
+                    var result: [String: Any] = [
+                        "title": item.title, "key": item.keyEquivalent,
+                        "modifiers": item.keyEquivalentModifierMask.rawValue,
+                        "enabled": item.isEnabled, "action": item.action.map(NSStringFromSelector) ?? "",
+                    ]
+                    if let child = item.submenu { result["items"] = describe(child) }
+                    return result
+                }
+            }
+            capture["menu"] = describe(menu)
+            if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                            timestamp: ProcessInfo.processInfo.systemUptime,
+                                            windowNumber: window.windowNumber, context: nil,
+                                            characters: ",", charactersIgnoringModifiers: ",",
+                                            isARepeat: false, keyCode: 43) {
+                capture["settings_key_handled"] = menu.performKeyEquivalent(with: event)
+                try await Task.sleep(for: .milliseconds(500))
+                let settings = NSApp.windows.first { $0.identifier == ToolbarFocusGuard.settingsIdentifier }
+                capture["settings_visible"] = settings?.isVisible == true
+                settings?.close()
+            }
+        }
         if let scrollOffset {
             capture["scroll_requested_delta"] = scrollOffset
             capture["scrolled_views_count"] = scrolledCount
@@ -79,7 +111,8 @@ enum M33aInspection {
                     layout.mergeGroups(in: .left)
                     layout.mergeGroups(in: .right)
                 }
-                for width in [180, 215, 260, 304, 420] as [CGFloat] {
+                let widths: [CGFloat] = labels ? [180, 200, 220, 340] : [180, 215, 260, 304, 420]
+                for width in widths {
                     let newFrame = NSRect(x: frame.minX, y: frame.maxY - 740,
                                           width: width <= 260 ? 900 : 1320, height: 740)
                     window.setFrame(newFrame, display: true)

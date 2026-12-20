@@ -3,6 +3,7 @@ import HortusCore
 import HortusApple
 
 struct TagsPanel: View {
+    var isTopGroup = true
     @Environment(Workspace.self) private var workspace
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var rows: [TagPanelRow] = []
@@ -61,7 +62,7 @@ struct TagsPanel: View {
                     .padding(.top, 4)
                     .padding(.bottom, 8)
                 }
-                .scrollEdgeEffectStyle(.soft, for: .vertical)
+                .sidebarScrollEdges(isTopGroup: isTopGroup)
                 .frame(minHeight: 45)
             }
             if let selected {
@@ -113,7 +114,7 @@ struct TagsPanel: View {
                         .padding(.horizontal, 8)
                         .padding(.bottom, 8)
                     }
-                    .scrollEdgeEffectStyle(.soft, for: .vertical)
+                    .sidebarScrollEdges(isTopGroup: isTopGroup)
                     .frame(minHeight: 30)
                 }
             }

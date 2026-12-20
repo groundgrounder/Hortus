@@ -150,7 +150,7 @@ enum MultiWindowInspection {
             }
             try await settled(application)
             result["visible_windows"] = application.records.filter { $0.window?.isVisible == true }.count
-            result["actual_vault_windows"] = NSApp.windows.filter { $0.isVisible && $0.delegate is VaultWindowDelegate }.count
+            result["actual_vault_windows"] = NSApp.windows.filter { $0.isVisible && $0.delegate is VaultWindowController }.count
             result["windows"] = application.records.map(describe)
             result["contexts"] = application.contexts.values.map { ["root": $0.root, "handles": 1, "listeners": $0.listenerCount, "trees": 1, "indexes": 1, "windows": $0.windowCount] as [String: Any] }
             let session = application.snapshot()

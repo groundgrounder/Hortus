@@ -96,6 +96,13 @@ final class StandaloneDocumentController: Identifiable {
     weak var window: NSWindow?
     @ObservationIgnored var delegate: StandaloneWindowDelegate?
     @ObservationIgnored var focusGuard: ToolbarFocusGuard?
+
+    func bindWindow(_ window: NSWindow) {
+        guard self.window !== window || focusGuard == nil else { return }
+        InspectionWindowPolicy.prepareWindow(window)
+        self.window = window
+        focusGuard = ToolbarFocusGuard(window: window, mode: .mainWindow)
+    }
     /// 测试注入未保存关闭确认决策；生产环境使用原生 `NSAlert`。
     @ObservationIgnored var promptUnsaved: (([String], Bool) -> UnsavedDecision)?
 
@@ -840,9 +847,11 @@ struct StandaloneWindowRegistration: NSViewRepresentable {
         }
 
         func register() {
-            guard let window, let controller else { return }
-            DispatchQueue.main.async { [weak self, weak window] in
-                guard let self, let window else { return }
+            guard let window, let controller, controller.window !== window || controller.delegate == nil else { return }
+            controller.bindWindow(window)
+            DispatchQueue.main.async { [weak self, weak window, weak controller] in
+                guard let self, let window, let controller, self.window === window,
+                      controller.window === window, !controller.closing else { return }
                 self.application?.registerStandalone(window, controller: controller)
             }
         }

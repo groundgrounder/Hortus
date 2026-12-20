@@ -529,6 +529,7 @@ struct EditorView: View {
                                  })
                         .id(session.id)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .textBackgroundColor).ignoresSafeArea(edges: .top))
                 }
             }
             if let document = readable?.document,

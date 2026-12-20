@@ -335,34 +335,8 @@ struct HortusApp: App {
         let open = openWindow
         let openSettingsAction = openSettings
         let _ = delegate.application = application
-        let _ = delegate.presentInitialWindow = { open(id: "main") }
-        let _ = application.showMainWindow = { open(id: "main") }
-        let _ = application.showWindow = { id in open(id: "vault", value: id) }
         let _ = application.showStandaloneWindow = { id in open(id: "standalone", value: id) }
         let _ = application.openSettingsHandler = { openSettingsAction() }
-        // 所有窗口都由应用请求创建；首窗在启动完成时打开，附加窗与轻量单文件窗按记录标识打开。
-        Window("Hortus", id: "main") {
-            VaultWindowRoot(application: application, record: application.initial, delegate: delegate)
-        }
-        .defaultLaunchBehavior(.suppressed)
-        .restorationBehavior(.disabled)
-        .defaultSize(width: 1320, height: 840)
-        .windowToolbarStyle(.unified(showsTitle: false))
-        .handlesExternalEvents(matching: [])
-        .commands { HortusCommands(application: application, delegate: delegate) }
-
-        WindowGroup("Hortus", id: "vault", for: String.self) { $id in
-            if let record = application.record(id) {
-                VaultWindowRoot(application: application, record: record, delegate: delegate)
-            }
-        }
-        .defaultLaunchBehavior(.suppressed)
-        .restorationBehavior(.disabled)
-        .defaultSize(width: 1320, height: 840)
-        .windowToolbarStyle(.unified(showsTitle: false))
-        .handlesExternalEvents(matching: [])
-        .commandsRemoved()
-
         WindowGroup("Hortus", id: "standalone", for: String.self) { $id in
             if let controller = application.standaloneRecord(id) {
                 StandaloneWindowRoot(application: application, controller: controller)
@@ -381,8 +355,9 @@ struct HortusApp: App {
 
         Settings {
             SettingsView(application: application)
-                .background(InspectionWindowProbe())
+                .background(SettingsWindowMarker())
         }
+        .commands { HortusCommands(application: application, delegate: delegate) }
     }
 }
 
@@ -655,7 +630,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         application.map { DockMenuBuilder.buildMenu(for: $0) }
     }
 
-    var presentInitialWindow: (() -> Void)?
     /// 显式自检只针对启动窗口；退出提示使用 ApplicationWorkspace.terminationHost。
     var inspectionWorkspace: Workspace? { application?.initial.workspace }
     var inspectionLayout: Layout? { application?.initial.layout }
@@ -860,29 +834,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // 观察者在主队列上回调；窗口对象只在主线程使用。
             nonisolated(unsafe) let object = note.object
             MainActor.assumeIsolated {
-                guard let self, let window = object as? NSWindow, let application = self.application else { return }
-                if let record = application.records.first(where: { $0.window === window }) {
-                    if record.focusGuard == nil {
-                        record.focusGuard = ToolbarFocusGuard(window: window)
-                    } else {
-                        record.focusGuard?.sweepIfNeeded()
-                    }
-                } else if let standalone = application.standaloneRecords.first(where: { $0.window === window }) {
-                    if standalone.focusGuard == nil {
-                        standalone.focusGuard = ToolbarFocusGuard(window: window)
-                    } else {
-                        standalone.focusGuard?.sweepIfNeeded()
-                    }
-                } else if window.styleMask.contains(.titled), !(window is NSPanel) {
-                    if self.settingsGuardedWindow !== window || self.settingsFocusGuard == nil {
-                        self.settingsGuardedWindow = window
-                        self.settingsFocusGuard = ToolbarFocusGuard(window: window, mode: .settings)
-                    } else {
-                        self.settingsFocusGuard?.sweepIfNeeded()
-                    }
+                guard let self, let window = object as? NSWindow,
+                      window.identifier == ToolbarFocusGuard.settingsIdentifier else { return }
+                if self.settingsGuardedWindow !== window || self.settingsFocusGuard == nil {
+                    self.settingsGuardedWindow = window
+                    self.settingsFocusGuard = ToolbarFocusGuard(window: window, mode: .settings)
+                } else {
+                    self.settingsFocusGuard?.sweepIfNeeded()
                 }
             }
         }
+        application?.presentsVaultWindows = true
         didFinishLaunching = true
         let cliTargets = OpenTargetParser.parse(arguments: args)
         let explicitFolderOrInspection = OpenTargetParser.hasExplicitFolderOrInspectionLaunch(arguments: args)
@@ -952,23 +914,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         guard !flag, let application, !application.hasAnyOpenWindow else { return true }
         launchDecided = true
-        application.mainWindowPresented = true
-        presentInitialWindow?()
-        InspectionWindowPolicy.activateAppIfNeeded()
+        application.presentVault(application.initial)
         return true
     }
 
     private func launchFolderMode() {
         guard !launchDecided else { return }
         launchDecided = true
-        application?.mainWindowPresented = true
-        presentInitialWindow?()
-        InspectionWindowPolicy.activateAppIfNeeded()
-        if InspectionWindowPolicy.isBackground {
-            InspectionWindowPolicy.prepareWindow(application?.initial.window)
+        guard let application else { return }
+        Task { @MainActor in
+            await self.startFolderSession(application)
         }
-        application?.syncKeyWindow()
+    }
+
+    private func startFolderSession(_ application: ApplicationWorkspace) async {
+        let record = application.initial
+        await application.start()
+        if record.window == nil { application.presentVault(record) }
+        application.syncKeyWindow()
         UndoMenuState.scheduleRefresh()
+        record.workspace.syncFocusDiagramMenu()
+        EditorCommandInspection.application = application
+        let workspace = record.workspace
+        let layout = record.layout
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("--reading-wait-for-scan") || args.contains("--search-wait-for-scan") {
+            while workspace.scanning { try? await Task.sleep(for: .milliseconds(10)) }
+        }
+        for arg in args where arg.hasPrefix("--note=") { workspace.openNote(String(arg.dropFirst("--note=".count))) }
+        if let arg = args.first(where: { $0.hasPrefix("--quick-open-query=") }) {
+            workspace.presentQuickOpen()
+            workspace.updateQuickOpen(query: String(arg.dropFirst("--quick-open-query=".count)), marked: false)
+        }
+        if let arg = args.first(where: { $0.hasPrefix("--search-query=") }) {
+            workspace.showSearchPanel()
+            workspace.updateSearch(query: String(arg.dropFirst("--search-query=".count)), marked: false)
+        }
+        if let arg = args.first(where: { $0.hasPrefix("--inspect-select-tool=") }) {
+            let raw = String(arg.dropFirst("--inspect-select-tool=".count))
+            if let tool = StaticTool(rawValue: raw) {
+                let id = ToolID.tool(tool)
+                if let region = layout.region(containing: id), let group = layout.group(containing: id) {
+                    layout.visible[region] = true
+                    layout.select(id, in: group.id)
+                }
+            }
+        }
+        if args.contains("--search-wait-for-scan") { await workspace.waitForSearchTasks() }
+        if args.contains("--inspect-hide-left") { layout.visible[.left] = false }
+        if let arg = args.first(where: { $0.hasPrefix("--inspect-left-width=") }), let width = Double(arg.dropFirst("--inspect-left-width=".count)) { layout.size[.left] = width }
+        ready = true
+        #if DEBUG
+        if let arg = args.first(where: { $0.hasPrefix("--settings-inspection=") }) {
+            await SettingsInspection.run(application: application, workspace: workspace,
+                                         output: String(arg.dropFirst("--settings-inspection=".count)))
+            return
+        }
+        #endif
+        if let arg = args.first(where: { $0.hasPrefix("--multi-window-inspection=") }) {
+            await MultiWindowInspection.baseline(workspace: workspace, output: String(arg.dropFirst("--multi-window-inspection=".count)))
+            return
+        }
+        if let arg = args.first(where: { $0.hasPrefix("--check-vault-lifecycle=") }) {
+            await WorkspaceInspection.checkLifecycle(workspace, output: String(arg.dropFirst("--check-vault-lifecycle=".count)))
+        }
+        inspectWhenReady()
     }
 
     private func launchWithTargets(_ urls: [URL]) {
@@ -1517,79 +1527,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-private struct VaultWindowRoot: View {
-    let application: ApplicationWorkspace
-    let record: WindowRecord
-    let delegate: AppDelegate
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
+private struct SettingsWindowMarker: NSViewRepresentable {
+    func makeNSView(context: Context) -> Marker { Marker() }
+    func updateNSView(_ view: Marker, context: Context) {}
 
-    var body: some View {
-        ShellView()
-            .environment(\.sidebarContrastOverride, M33aInspection.requestsIncreasedContrast)
-            .environment(application)
-            .environment(record.layout).environment(record.workspace)
-            .frame(minWidth: 900, minHeight: 560)
-            .background(WindowRegistration(application: application, record: record))
-            .alert("Error", isPresented: Binding(get: { record.workspace.error != nil },
-                                                set: { if !$0 { record.workspace.error = nil } })) {
-                Button("OK") { record.workspace.error = nil }
-            } message: { Text(record.workspace.error ?? "") }
-            .task {
-                let open = openWindow
-                let openSettingsAction = openSettings
-                application.showWindow = { id in open(id: "vault", value: id) }
-                application.openSettingsHandler = { openSettingsAction() }
-                let first = record === application.initial
-                if first {
-                    await application.start()
-                    record.workspace.syncFocusDiagramMenu()
-                    EditorCommandInspection.application = application
-                    let workspace = record.workspace
-                    let layout = record.layout
-                    let args = ProcessInfo.processInfo.arguments
-                    if args.contains("--reading-wait-for-scan") || args.contains("--search-wait-for-scan") {
-                        while workspace.scanning { try? await Task.sleep(for: .milliseconds(10)) }
-                    }
-                    for arg in args where arg.hasPrefix("--note=") { workspace.openNote(String(arg.dropFirst("--note=".count))) }
-                    if let arg = args.first(where: { $0.hasPrefix("--quick-open-query=") }) {
-                        workspace.presentQuickOpen()
-                        workspace.updateQuickOpen(query: String(arg.dropFirst("--quick-open-query=".count)), marked: false)
-                    }
-                    if let arg = args.first(where: { $0.hasPrefix("--search-query=") }) {
-                        workspace.showSearchPanel()
-                        workspace.updateSearch(query: String(arg.dropFirst("--search-query=".count)), marked: false)
-                    }
-                    if let arg = args.first(where: { $0.hasPrefix("--inspect-select-tool=") }) {
-                        let raw = String(arg.dropFirst("--inspect-select-tool=".count))
-                        if let tool = StaticTool(rawValue: raw) {
-                            let id = ToolID.tool(tool)
-                            if let region = layout.region(containing: id), let group = layout.group(containing: id) {
-                                layout.visible[region] = true
-                                layout.select(id, in: group.id)
-                            }
-                        }
-                    }
-                    if args.contains("--search-wait-for-scan") { await workspace.waitForSearchTasks() }
-                    if args.contains("--inspect-hide-left") { layout.visible[.left] = false }
-                    if let arg = args.first(where: { $0.hasPrefix("--inspect-left-width=") }), let width = Double(arg.dropFirst("--inspect-left-width=".count)) { layout.size[.left] = width }
-                    delegate.ready = true
-                    #if DEBUG
-                    if let arg = args.first(where: { $0.hasPrefix("--settings-inspection=") }) {
-                        await SettingsInspection.run(application: application, workspace: workspace,
-                                                     output: String(arg.dropFirst("--settings-inspection=".count)))
-                        return
-                    }
-                    #endif
-                    if let arg = args.first(where: { $0.hasPrefix("--multi-window-inspection=") }) {
-                        await MultiWindowInspection.baseline(workspace: workspace, output: String(arg.dropFirst("--multi-window-inspection=".count)))
-                        return
-                    }
-                    if let arg = args.first(where: { $0.hasPrefix("--check-vault-lifecycle=") }) {
-                        await WorkspaceInspection.checkLifecycle(workspace, output: String(arg.dropFirst("--check-vault-lifecycle=".count)))
-                    }
-                    delegate.inspectWhenReady()
-                }
-            }
+    final class Marker: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.identifier = ToolbarFocusGuard.settingsIdentifier
+            InspectionWindowPolicy.prepareWindow(window)
+        }
     }
 }

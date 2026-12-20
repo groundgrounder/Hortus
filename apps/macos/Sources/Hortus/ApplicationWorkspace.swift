@@ -8,7 +8,6 @@ final class WindowRecord: @MainActor Identifiable {
     let workspace: Workspace
     let layout: Layout
     weak var window: NSWindow?
-    @ObservationIgnored var delegate: VaultWindowDelegate?
     @ObservationIgnored var focusGuard: ToolbarFocusGuard?
     var closing = false
     var restoredFrame: WindowFrame?
@@ -43,7 +42,7 @@ final class ApplicationWorkspace {
     #if DEBUG
     @ObservationIgnored var tabDragTrace: [String] = []
     #endif
-    private var bootstrapID: String = ""
+    private(set) var initial: WindowRecord
     var ready = false
     private(set) var recoveredSessions = 0
     nonisolated static let showToolbarLabelsDefaultsKey = "HortusShowToolbarLabels"
@@ -68,10 +67,9 @@ final class ApplicationWorkspace {
     var defaultVisible: [String: Bool] = ["left": true, "right": true]
     var latestSize: [Region: CGFloat] = [.left: Layout.defaultSidebarWidth, .right: Layout.defaultSidebarWidth]
     @ObservationIgnored var core: WorkspaceCore?
-    /// 主窗展示请求发出后即视为存活，直到关窗。
-    @ObservationIgnored var mainWindowPresented = false
-    @ObservationIgnored var showMainWindow: (() -> Void)?
-    @ObservationIgnored var showWindow: ((String) -> Void)?
+    @ObservationIgnored private(set) var vaultWindowControllers: [String: VaultWindowController] = [:]
+    /// 仅由应用入口启用，纯模型调用不触发图形界面。
+    @ObservationIgnored var presentsVaultWindows = false
     @ObservationIgnored var showStandaloneWindow: ((String) -> Void)?
     /// 测试注入单文件打开错误提示回调；生产环境使用原生 `NSAlert`。
     @ObservationIgnored var presentOpenAlert: (([(path: String, message: String)]) -> Void)?
@@ -102,12 +100,12 @@ final class ApplicationWorkspace {
         } else {
             showFormatToolbar = userDefaults.bool(forKey: Self.showFormatToolbarDefaultsKey)
         }
-        records = [WindowRecord(layout: Layout(userDefaults: userDefaults), userDefaults: userDefaults)]
-        activeID = records[0].id
-        bootstrapID = records[0].id
+        let record = WindowRecord(layout: Layout(userDefaults: userDefaults), userDefaults: userDefaults)
+        initial = record
+        records = [record]
+        activeID = record.id
     }
 
-    var initial: WindowRecord { records[0] }
     var active: WindowRecord? {
         let focused = activeID
         if let window = NSApp?.keyWindow, let record = records.first(where: { $0.window === window }) { return record }
@@ -131,7 +129,7 @@ final class ApplicationWorkspace {
             .sorted { $0.lastUsed > $1.lastUsed }
     }
     var hasLiveFolderWindow: Bool {
-        mainWindowPresented || records.contains { !$0.closing && ($0.window != nil || $0.workspace.root != nil) }
+        records.contains { !$0.closing && ($0.window != nil || $0.workspace.root != nil) }
     }
     var hasAnyOpenWindow: Bool {
         hasLiveFolderWindow || !standaloneRecords.isEmpty
@@ -155,7 +153,7 @@ final class ApplicationWorkspace {
     }
 
     func record(_ id: String?) -> WindowRecord? {
-        records.first { $0.id == (id ?? bootstrapID) }
+        records.first { $0.id == (id ?? initial.id) }
     }
 
     func standaloneRecord(_ id: String?) -> StandaloneDocumentController? {
@@ -529,7 +527,7 @@ final class ApplicationWorkspace {
                 reused = true
             } else {
                 record = WindowRecord(
-                    id: state?.id ?? UUID().uuidString,
+                    id: state.map { self.record($0.id) == nil ? $0.id : UUID().uuidString } ?? UUID().uuidString,
                     layout: makeLayout(saved: state?.layout),
                     userDefaults: userDefaults
                 )
@@ -539,8 +537,11 @@ final class ApplicationWorkspace {
             }
             record.restoredFrame = state?.frame
             if let state {
-                if record.id == bootstrapID { bootstrapID = state.id }
-                record.id = state.id
+                if record.id != state.id, record.window == nil,
+                   !records.contains(where: { $0 !== record && $0.id == state.id }) {
+                    if activeID == record.id { activeID = state.id }
+                    record.id = state.id
+                }
                 // 复用空窗口时套用会话布局；新记录的布局已在 makeLayout 里。
                 if reused, let savedLayout = state.layout { record.layout.restore(savedLayout) }
             }
@@ -557,13 +558,7 @@ final class ApplicationWorkspace {
             await record.workspace.attach(context, state: saved)
             if state == nil { recentSuppressedRoots.remove(context.root) }
             if record.window == nil {
-                // 首个 Scene 已由 SwiftUI 创建时不再重复打开；纯轻量冷启动后再开文件夹则主动拉起 main 窗口。
-                if record !== initial {
-                    showWindow?(record.id)
-                } else if !mainWindowPresented {
-                    mainWindowPresented = true
-                    showMainWindow?()
-                }
+                if presentsVaultWindows { presentVault(record) }
             } else {
                 restoreFrame(record)
                 activate(record)
@@ -579,7 +574,8 @@ final class ApplicationWorkspace {
             }
             let target = source.flatMap { source in records.first { $0.workspace === source } } ?? {
                 let record = WindowRecord(layout: makeLayout(), userDefaults: userDefaults)
-                configure(record); records.append(record); showWindow?(record.id)
+                configure(record); records.append(record)
+                if presentsVaultWindows { presentVault(record) }
                 return record
             }()
             target.workspace.error = "\(path): \(L10n.error(error))"
@@ -593,27 +589,31 @@ final class ApplicationWorkspace {
         scheduleSessionSave()
     }
 
-    func register(_ window: NSWindow, record: WindowRecord) {
-        guard record.window !== window else { return }
-        InspectionWindowPolicy.prepareWindow(window)
-        record.window = window
-        let delegate = VaultWindowDelegate(application: self, record: record, forwarding: window.delegate)
-        record.delegate = delegate
-        window.delegate = delegate
-        window.titlebarAppearsTransparent = false
-        window.titlebarSeparatorStyle = .none
-        syncToolbarDisplayMode(for: window)
-        DispatchQueue.main.async { [weak self, weak window] in
-            guard let self, let window else { return }
-            self.syncToolbarDisplayMode(for: window)
+    func vaultController(for record: WindowRecord) -> VaultWindowController {
+        if let existing = vaultWindowControllers[record.id] {
+            precondition(existing.record === record)
+            return existing
         }
-        restoreFrame(record)
-        if activeID == record.id { activate(record) }
-        if record.focusGuard == nil { record.focusGuard = ToolbarFocusGuard(window: window) }
-        syncKeyWindow()
+        let controller = VaultWindowController(application: self, record: record)
+        vaultWindowControllers[record.id] = controller
+        return controller
     }
 
-    private func restoreFrame(_ record: WindowRecord) {
+    func presentVault(_ record: WindowRecord) {
+        guard !record.closing, records.contains(where: { $0 === record }) else { return }
+        _ = vaultController(for: record)
+        activate(record)
+    }
+
+    func unregister(_ controller: VaultWindowController) {
+        let record = controller.record
+        guard vaultWindowControllers[record.id] === controller else { return }
+        vaultWindowControllers.removeValue(forKey: record.id)
+        record.window = nil
+        record.focusGuard = nil
+    }
+
+    func restoreFrame(_ record: WindowRecord) {
         guard let window = record.window else { return }
         if let frame = record.restoredFrame {
             window.setFrame(frame.restored(in: NSScreen.screens.map(\.visibleFrame), cascade: records.firstIndex(where: { $0 === record }) ?? 0), display: true)
@@ -630,9 +630,8 @@ final class ApplicationWorkspace {
     }
 
     func registerStandalone(_ window: NSWindow, controller: StandaloneDocumentController) {
-        guard controller.window !== window else { return }
-        InspectionWindowPolicy.prepareWindow(window)
-        controller.window = window
+        guard controller.window !== window || controller.delegate == nil else { return }
+        controller.bindWindow(window)
         let delegate = StandaloneWindowDelegate(application: self, controller: controller, forwarding: window.delegate)
         controller.delegate = delegate
         window.delegate = delegate
@@ -651,9 +650,6 @@ final class ApplicationWorkspace {
         if standaloneRecords.count > 1 {
             let offset = standaloneRecords.count * 24
             window.cascadeTopLeft(from: NSPoint(x: 72 + offset, y: Int(NSScreen.main?.visibleFrame.maxY ?? 900) - 40 - offset))
-        }
-        if controller.focusGuard == nil {
-            controller.focusGuard = ToolbarFocusGuard(window: window)
         }
         if keyStandaloneID == controller.id {
             activateStandalone(controller)
@@ -778,9 +774,9 @@ final class ApplicationWorkspace {
         Self.syncToolbarItemLabels(in: toolbar, isReading: isReading)
     }
 
-    static func syncToolbarItemLabels(in toolbar: NSToolbar, isReading: Bool? = nil) {
+    static func syncToolbarItemLabels(in toolbar: NSToolbar, isReading: Bool? = nil, compactLeft: Bool = false) {
         var labels: [String: String] = [
-            "left-panel": L10n.string("Left Sidebar"),
+            "left-panel": compactLeft ? L10n.string("Sidebar") : L10n.string("Left Sidebar"),
             "left-tools": L10n.string("Tools"),
             "left-add": L10n.string("Add"),
             "editor-alignment": "",
@@ -1009,11 +1005,8 @@ final class ApplicationWorkspace {
             guard await record.workspace.prepareDocumentsForClose() == .ready else { record.closing = false; return }
             remember(record)
             await detach(record.workspace)
-            record.window?.delegate = record.delegate?.forwarding
-            // close() 可以同步触发 AppKit 的最后一个窗口退出判定。
-            if record === initial { mainWindowPresented = false }
             record.window?.close()
-            record.delegate = nil; record.focusGuard = nil
+            if let controller = vaultWindowControllers[record.id] { unregister(controller) }
             if records.count == 1 {
                 // 仍有轻量窗存活时保留初始占位记录，避免 `initial` 越界。
                 record.window = nil
@@ -1023,7 +1016,8 @@ final class ApplicationWorkspace {
                 }
             } else {
                 records.removeAll { $0 === record }
-                activeID = records.first?.id
+                if initial === record, let survivor = records.first { initial = survivor }
+                if activeID == record.id { activeID = records.first?.id }
             }
             await persistSession()
         }
@@ -1141,58 +1135,4 @@ private final class ShutdownFailures: @unchecked Sendable {
     private var paths: [String] = []
     func append(_ paths: [String]) { lock.lock(); self.paths += paths; lock.unlock() }
     var values: [String] { lock.lock(); defer { lock.unlock() }; return paths }
-}
-
-@MainActor
-final class VaultWindowDelegate: NSObject, NSWindowDelegate {
-    weak var application: ApplicationWorkspace?
-    weak var record: WindowRecord?
-    nonisolated(unsafe) weak var forwarding: (any NSWindowDelegate)?
-    init(application: ApplicationWorkspace, record: WindowRecord, forwarding: (any NSWindowDelegate)?) {
-        self.application = application; self.record = record; self.forwarding = forwarding
-    }
-    override func responds(to selector: Selector!) -> Bool {
-        if super.responds(to: selector) { return true }
-        return MainActor.assumeIsolated { forwarding?.responds(to: selector) ?? false }
-    }
-    override func forwardingTarget(for selector: Selector!) -> Any? {
-        forwarding
-    }
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if let record { application?.requestClose(record) }
-        return false
-    }
-    func windowDidBecomeKey(_ notification: Notification) {
-        if let record { application?.becameActive(record) }
-        forwarding?.windowDidBecomeKey?(notification)
-    }
-    func windowDidMove(_ notification: Notification) { application?.scheduleSessionSave(); forwarding?.windowDidMove?(notification) }
-    func windowDidResize(_ notification: Notification) { application?.scheduleSessionSave(); forwarding?.windowDidResize?(notification) }
-}
-
-struct WindowRegistration: NSViewRepresentable {
-    let application: ApplicationWorkspace
-    let record: WindowRecord
-    func makeNSView(context: Context) -> Probe { Probe(application: application, record: record) }
-    func updateNSView(_ view: Probe, context: Context) { view.register() }
-    final class Probe: NSView {
-        weak var application: ApplicationWorkspace?
-        weak var record: WindowRecord?
-        init(application: ApplicationWorkspace, record: WindowRecord) {
-            self.application = application; self.record = record; super.init(frame: .zero)
-        }
-        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            InspectionWindowPolicy.prepareWindow(window)
-            register()
-        }
-        func register() {
-            guard let window, let record else { return }
-            DispatchQueue.main.async { [weak self, weak window] in
-                guard let self, let window else { return }
-                self.application?.register(window, record: record)
-            }
-        }
-    }
 }

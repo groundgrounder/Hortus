@@ -204,20 +204,8 @@ struct M33aTests {
         layout.size[.left] = 304
         layout.size[.right] = 304
 
-        let rootView = ShellView()
-            .environment(application)
-            .environment(layout)
-            .environment(workspace)
-            .frame(minWidth: 900, minHeight: 560)
-        let host = NSHostingController(rootView: rootView)
-        let window = NSWindow(contentViewController: host)
-        window.styleMask.insert(.fullSizeContentView)
-        window.toolbarStyle = .unified
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.isReleasedWhenClosed = false
+        let window = try #require(application.vaultController(for: record).window)
         window.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 760), display: true)
-        application.register(window, record: record)
         TestWindowSupport.present(window)
         defer { window.close() }
 
@@ -241,7 +229,7 @@ struct M33aTests {
                 ancestor = current.superview
             }
             let splitController = try #require(
-                walkViews(content).compactMap { $0.nextResponder as? NativeShellSplitView.Controller }.first
+                walkViews(content).compactMap { $0.nextResponder as? VaultSplitViewController }.first
             )
             let hostingControllers = splitController.splitViewItems.compactMap { $0.viewController as? NSHostingController<AnyView> }
             #expect(hostingControllers.count == 3)
@@ -417,20 +405,8 @@ struct M33aTests {
         layout.size[.left] = 340
         layout.size[.right] = 340
 
-        let rootView = ShellView()
-            .environment(application)
-            .environment(layout)
-            .environment(workspace)
-            .frame(minWidth: 900, minHeight: 560)
-        let host = NSHostingController(rootView: rootView)
-        let window = NSWindow(contentViewController: host)
-        window.styleMask.insert(.fullSizeContentView)
-        window.toolbarStyle = .unified
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = false
-        window.isReleasedWhenClosed = false
+        let window = try #require(application.vaultController(for: record).window)
         window.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 760), display: true)
-        application.register(window, record: record)
         application.applyShowToolbarLabels(true)
         TestWindowSupport.present(window)
         defer {
@@ -503,7 +479,9 @@ struct M33aTests {
             .deletingLastPathComponent()
             .appendingPathComponent("Sources/Hortus", isDirectory: true)
 
-        let shellSource = try String(contentsOf: sourcesDir.appendingPathComponent("ShellView.swift"), encoding: .utf8)
+        let shellSource = try ["ShellView", "VaultWindowController", "VaultSplitViewController", "ShellToolbarController"]
+            .map { try String(contentsOf: sourcesDir.appendingPathComponent($0 + ".swift"), encoding: .utf8) }
+            .joined(separator: "\n")
         #expect(!shellSource.contains(".toolbar {"), "ShellView 不得挂载 SwiftUI .toolbar 跨层抢权")
         #expect(!shellSource.contains("ToolbarTrackingSeparatorDelegate"), "ShellView 不得残留 ToolbarTrackingSeparatorDelegate 转发代理")
         #expect(!shellSource.contains("synchronizeSidebarTrackingSeparator"), "ShellView 不得在运行期插删 sidebarTrackingSeparator")
@@ -512,13 +490,14 @@ struct M33aTests {
         #expect(shellSource.contains("leftHost.sizingOptions = []"))
         #expect(shellSource.contains("detailHost.sizingOptions = []"))
         #expect(shellSource.contains("rightHost.sizingOptions = []"))
-        #expect(NativeShellSplitView.Controller.minimumDetailWidth == 260)
+        #expect(VaultSplitViewController.minimumDetailWidth == 260)
         #expect(shellSource.contains("final class ShellToolbarController: NSObject, NSToolbarDelegate"))
         #expect(shellSource.contains("NSTrackingSeparatorToolbarItem("))
         #expect(shellSource.contains("identifier: .sidebarTrackingSeparator"))
         #expect(shellSource.contains("identifier: .inspectorTrackingSeparator"))
-        #expect(shellSource.contains("func sizeThatFits("), "NativeShellSplitView 必须实现 sizeThatFits 防止拖拽约束期按 fittingSize 收缩")
-        #expect(shellSource.contains(".frame(maxWidth: .infinity, maxHeight: .infinity)\n            .ignoresSafeArea()"), "ShellView 必须为 NativeShellSplitView 显式铺满父容器")
+        #expect(!shellSource.contains("NSViewControllerRepresentable"))
+        #expect(shellSource.contains("window.contentViewController = splitController"))
+        #expect(shellSource.contains("splitView = nativeSplit"))
 
         let standaloneSource = try String(contentsOf: sourcesDir.appendingPathComponent("StandaloneWindowView.swift"), encoding: .utf8)
         #expect(!standaloneSource.contains(".toolbarBackgroundVisibility(.hidden, for: .windowToolbar)"), "StandaloneWindowView 不得隐藏原生顶栏模糊背景")
@@ -942,7 +921,6 @@ struct M33aTests {
         liveApp.core = fixture.core
         liveApp.configure(liveApp.initial)
         let liveRecord = liveApp.initial
-        let liveLayout = liveRecord.layout
         let liveWorkspace = liveRecord.workspace
         try "# Live Dimming\n\nBody.\n".write(
             to: fixture.vault.appendingPathComponent("Live.md"), atomically: true, encoding: .utf8
@@ -963,16 +941,16 @@ struct M33aTests {
         }
         #expect(liveWorkspace.current?.document?.sourceMode == true)
 
-        let liveRoot = ShellView()
-            .environment(liveApp)
-            .environment(liveLayout)
-            .environment(liveWorkspace)
-            .frame(minWidth: 900, minHeight: 560)
-        let liveHost = NSHostingController(rootView: liveRoot)
-        let liveWindow = SimulatedKeyWindow(contentViewController: liveHost)
+        let liveSplit = VaultSplitViewController(application: liveApp, record: liveRecord)
+        let liveWindow = SimulatedKeyWindow(contentViewController: liveSplit)
+        liveWindow.styleMask.insert(.fullSizeContentView)
+        liveWindow.toolbarStyle = .unified
+        liveWindow.titleVisibility = .hidden
+        liveSplit.toolbarController?.attach(to: liveWindow)
+        liveSplit.requestSync()
         liveWindow.isReleasedWhenClosed = false
         liveWindow.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 760), display: true)
-        liveApp.register(liveWindow, record: liveRecord)
+        liveRecord.window = liveWindow
         TestWindowSupport.present(liveWindow)
         defer { liveWindow.close() }
         try await Task.sleep(for: .milliseconds(300))
@@ -1061,16 +1039,8 @@ struct M33aTests {
         layout.size[.left] = 304
         layout.size[.right] = 304
 
-        let rootView = ShellView()
-            .environment(application)
-            .environment(layout)
-            .environment(workspace)
-            .frame(minWidth: 900, minHeight: 560)
-        let host = NSHostingController(rootView: rootView)
-        let window = NSWindow(contentViewController: host)
-        window.isReleasedWhenClosed = false
+        let window = try #require(application.vaultController(for: record).window)
         window.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 760), display: true)
-        application.register(window, record: record)
         TestWindowSupport.present(window)
         defer { window.close() }
 
@@ -1081,8 +1051,8 @@ struct M33aTests {
         }
         try await settle(320)
 
-        func findSplitController(in view: NSView) -> NativeShellSplitView.Controller? {
-            if let hit = view.nextResponder as? NativeShellSplitView.Controller { return hit }
+        func findSplitController(in view: NSView) -> VaultSplitViewController? {
+            if let hit = view.nextResponder as? VaultSplitViewController { return hit }
             for child in view.subviews {
                 if let hit = findSplitController(in: child) { return hit }
             }
@@ -1336,21 +1306,21 @@ struct M33aTests {
         TestWindowSupport.ensureBackgroundHost()
 
         // 1. 纯函数三栏宽度约束核验：900 pt 窗 + 390/390 须对称收紧且严格保持 detail >= 260 pt
-        let clamped900 = NativeShellSplitView.Controller.resolveSidebarWidths(
+        let clamped900 = VaultSplitViewController.resolveSidebarWidths(
             totalWidth: 900, dividerThickness: 1, leftShown: true, rightShown: true,
             requestedLeft: 390, requestedRight: 390
         )
         #expect(clamped900.left == 319 && clamped900.right == 319)
         #expect(900 - clamped900.left - clamped900.right - 2 >= 260)
 
-        let asym900 = NativeShellSplitView.Controller.resolveSidebarWidths(
+        let asym900 = VaultSplitViewController.resolveSidebarWidths(
             totalWidth: 900, dividerThickness: 1, leftShown: true, rightShown: true,
             requestedLeft: 480, requestedRight: 200
         )
         #expect(asym900.left >= 180 && asym900.right >= 180)
         #expect(900 - asym900.left - asym900.right - 2 >= 260)
 
-        let wide1320 = NativeShellSplitView.Controller.resolveSidebarWidths(
+        let wide1320 = VaultSplitViewController.resolveSidebarWidths(
             totalWidth: 1320, dividerThickness: 1, leftShown: true, rightShown: true,
             requestedLeft: 390, requestedRight: 390
         )
@@ -1374,22 +1344,13 @@ struct M33aTests {
         let app = ApplicationWorkspace(userDefaults: defaults)
         await app.start(arguments: [], core: fixture.core)
         let record1 = try #require(await app.openFolderReturningRecord(vaultA.path))
-        let host1 = NSHostingController(
-            rootView: ShellView()
-                .environment(app)
-                .environment(record1.layout)
-                .environment(record1.workspace)
-                .frame(minWidth: 900, minHeight: 560)
-        )
-        let window1 = NSWindow(contentViewController: host1)
-        window1.isReleasedWhenClosed = false
+        let window1 = try #require(app.vaultController(for: record1).window)
         window1.setFrame(NSRect(x: 40, y: 40, width: 1320, height: 760), display: true)
-        app.register(window1, record: record1)
         TestWindowSupport.present(window1)
         defer { window1.close() }
 
-        func findSplit(in view: NSView) -> NativeShellSplitView.Controller? {
-            if let hit = view.nextResponder as? NativeShellSplitView.Controller { return hit }
+        func findSplit(in view: NSView) -> VaultSplitViewController? {
+            if let hit = view.nextResponder as? VaultSplitViewController { return hit }
             for child in view.subviews {
                 if let hit = findSplit(in: child) { return hit }
             }
@@ -1408,15 +1369,9 @@ struct M33aTests {
         #expect(record2 !== record1)
         #expect(record2.layout.size == [.left: 304, .right: 304])
 
-        // 模拟 WindowGroup("vault") 首帧窄过渡宽（480 pt），随后在残留 .leftMouseUp 期间撑开至 1320 pt
-        let host2 = NSHostingController(
-            rootView: ShellView()
-                .environment(app)
-                .environment(record2.layout)
-                .environment(record2.workspace)
-        )
-        let window2 = NSWindow(contentViewController: host2)
-        window2.isReleasedWhenClosed = false
+        // 主窗通常有 900 pt 下限，这里显式模拟过渡窄帧。
+        let window2 = try #require(app.vaultController(for: record2).window)
+        window2.minSize = .zero
         window2.setFrame(NSRect(x: 80, y: 80, width: 480, height: 560), display: true)
         TestWindowSupport.present(window2)
         defer { window2.close() }
@@ -1426,23 +1381,23 @@ struct M33aTests {
         let split2 = try #require(window2.contentView.flatMap(findSplit))
         #expect(split2.hostingSizingOptions == [[], [], []])
 
-        // 注入来自 NSOpenPanel / 窗口 1 的残留 .leftMouseUp（未按下鼠标左键）
-        var simulatedEvent: NativeShellSplitView.Controller.DividerDragEventSnapshot? = .init(
-            window: window1, type: .leftMouseUp, leftMouseButtonPressed: false
-        )
-        split2.currentDividerDragEventProvider = { simulatedEvent }
-
-        // 即使窄帧下触发布局或收到同窗残留 .leftMouseUp，也绝不得把 180 pt 写回 model.size / latestSize
-        split2.splitView.setPosition(180, ofDividerAt: 0)
-        split2.splitView.setPosition(480 - 180 - split2.splitView.dividerThickness, ofDividerAt: 1)
-        simulatedEvent = .init(window: window2, type: .leftMouseUp, leftMouseButtonPressed: false)
+        let native = try #require(split2.splitView as? HortusSplitView)
+        #expect(split2.requiredMinWidth == 620 + 2 * native.dividerThickness)
+        #expect(!split2.isReadyForLiveGeometry)
+        // 真实同窗与跨窗残留抬起事件不应开启拖动，也不能写回过渡帧的宽度。
+        for source in [window1, window2] {
+            let event = try #require(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [],
+                timestamp: 1, windowNumber: source.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0))
+            native.mouseUp(with: event)
+            #expect(!split2.isUserDraggingDivider)
+        }
         split2.splitView.adjustSubviews()
         try await Task.sleep(for: .milliseconds(60))
         #expect(record2.layout.size == [.left: 304, .right: 304], "残留 .leftMouseUp 绝不得污染第二窗口 layout.size")
         #expect(app.latestSize == [.left: 304, .right: 304], "残留 .leftMouseUp 绝不得污染 application.latestSize")
 
         // 注册窗口并将窗口 2 从窄过渡帧撑开至标准 1320 pt
-        app.register(window2, record: record2)
+        window2.minSize = NSSize(width: 900, height: 560)
         window2.setFrame(NSRect(x: 80, y: 80, width: 1320, height: 760), display: true)
         try await Task.sleep(for: .milliseconds(260))
         window2.layoutIfNeeded()
@@ -1456,32 +1411,33 @@ struct M33aTests {
 
         // 3. 验证真实交互拖拽双向顺滑改宽且拖拽中 sync 绝不反拉回弹
         let divider2 = split2.splitView.dividerThickness
-        simulatedEvent = .init(window: window2, type: .leftMouseDragged, leftMouseButtonPressed: true)
+        native.onDividerDragStateChanged?(true, 0)
         split2.splitView.setPosition(370, ofDividerAt: 0)
         #expect(split2.isUserDraggingDivider == true)
         #expect(abs(split2.splitView.arrangedSubviews[0].frame.width - 370) <= 1.0)
-        // 拖拽途中触发 SwiftUI updateNSViewController -> sync 不得把分栏缝反拉回 304
-        split2.sync(layout: record2.layout)
+        #expect(record2.layout.size[.left] == 304)
+        // 拖动中合批同步不得将分栏拉回模板宽度。
+        split2.requestSync()
+        try await Task.sleep(for: .milliseconds(25))
         #expect(abs(split2.splitView.arrangedSubviews[0].frame.width - 370) <= 1.0)
         // 反向拖窄至 240 pt
         split2.splitView.setPosition(240, ofDividerAt: 0)
         #expect(abs(split2.splitView.arrangedSubviews[0].frame.width - 240) <= 1.0)
-        simulatedEvent = .init(window: window2, type: .leftMouseUp, leftMouseButtonPressed: false)
-        split2.endUserDividerDrag(commitCurrentState: true)
+        native.onDividerDragStateChanged?(false, nil)
         #expect(split2.isUserDraggingDivider == false)
         #expect(abs((record2.layout.size[.left] ?? 0) - 240) <= 1.0)
 
         // 右侧分栏缝双向拖动（304 -> 230 -> 350）
-        simulatedEvent = .init(window: window2, type: .leftMouseDragged, leftMouseButtonPressed: true)
+        native.onDividerDragStateChanged?(true, 1)
         split2.splitView.setPosition(split2.splitView.bounds.width - 230 - divider2, ofDividerAt: 1)
         #expect(split2.isUserDraggingDivider == true)
         #expect(abs(split2.splitView.arrangedSubviews[2].frame.width - 230) <= 1.0)
-        split2.sync(layout: record2.layout)
+        split2.requestSync()
+        try await Task.sleep(for: .milliseconds(25))
         #expect(abs(split2.splitView.arrangedSubviews[2].frame.width - 230) <= 1.0)
         split2.splitView.setPosition(split2.splitView.bounds.width - 350 - divider2, ofDividerAt: 1)
         #expect(abs(split2.splitView.arrangedSubviews[2].frame.width - 350) <= 1.0)
-        simulatedEvent = .init(window: window2, type: .leftMouseUp, leftMouseButtonPressed: false)
-        split2.endUserDividerDrag(commitCurrentState: true)
+        native.onDividerDragStateChanged?(false, nil)
         #expect(split2.isUserDraggingDivider == false)
 
         try await Task.sleep(for: .milliseconds(80))
@@ -1539,10 +1495,11 @@ struct M33aTests {
         let standaloneSplit = try #require(standaloneWindow.contentView.flatMap(findStandaloneSplit))
         #expect(standaloneSplit.hostingSizingOptions == [[], []])
 
-        var standaloneEvent: NativeShellSplitView.Controller.DividerDragEventSnapshot? = .init(
-            window: standaloneWindow, type: .leftMouseUp, leftMouseButtonPressed: false
-        )
-        standaloneSplit.currentDividerDragEventProvider = { standaloneEvent }
+        let outlineSplit = try #require(standaloneSplit.splitView as? HortusSplitView)
+        #expect(standaloneSplit.requiredMinWidth == 420 + outlineSplit.dividerThickness)
+        let release = try #require(NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [],
+            timestamp: 1, windowNumber: standaloneWindow.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0))
+        outlineSplit.mouseUp(with: release)
         standaloneSplit.splitView.adjustSubviews()
         #expect(abs(standaloneController.outlineWidth - 280) <= 1.0)
 
@@ -1552,15 +1509,15 @@ struct M33aTests {
         standaloneWindow.layoutIfNeeded()
         #expect(abs(standaloneSplit.splitView.arrangedSubviews[1].frame.width - 280) <= 1.0)
 
-        standaloneEvent = .init(window: standaloneWindow, type: .leftMouseDragged, leftMouseButtonPressed: true)
+        outlineSplit.onDividerDragStateChanged?(true, 0)
         let sDiv = standaloneSplit.splitView.dividerThickness
         standaloneSplit.splitView.setPosition(standaloneSplit.splitView.bounds.width - 220 - sDiv, ofDividerAt: 0)
         #expect(standaloneSplit.isUserDraggingDivider == true)
         standaloneSplit.sync(controller: standaloneController)
         #expect(abs(standaloneSplit.splitView.arrangedSubviews[1].frame.width - 220) <= 1.0)
         standaloneSplit.splitView.setPosition(standaloneSplit.splitView.bounds.width - 320 - sDiv, ofDividerAt: 0)
-        standaloneEvent = .init(window: standaloneWindow, type: .leftMouseUp, leftMouseButtonPressed: false)
-        standaloneSplit.endUserDividerDrag(commitCurrentState: true)
+        #expect(standaloneController.outlineWidth == 280)
+        outlineSplit.onDividerDragStateChanged?(false, nil)
         #expect(standaloneSplit.isUserDraggingDivider == false)
         #expect(abs(standaloneController.outlineWidth - 320) <= 1.0)
 
@@ -1624,7 +1581,7 @@ struct M33aTests {
             }
         }
 
-        // 1. 主窗 NativeShellSplitView：在 1320×740（及 960×640）窗口上激活临时 .dragThatCannotResizeWindow 窄宽约束，
+        // 1. 原生主窗：在 1320×740（及 960×640）窗口上激活临时 .dragThatCannotResizeWindow 窄宽约束，
         // 触发 layout.size 刷新导致 ZStack 重排与窗口连续改宽（1320 → 960 → 1480 → 1320），严禁收缩居中出现双侧空边。
         let application = ApplicationWorkspace()
         application.core = fixture.core
@@ -1650,20 +1607,8 @@ struct M33aTests {
         layout.size[.left] = 304
         layout.size[.right] = 304
 
-        let mainHost = NSHostingController(
-            rootView: ShellView()
-                .environment(application)
-                .environment(layout)
-                .environment(workspace)
-                .frame(minWidth: 900, minHeight: 560)
-        )
-        let mainWindow = NSWindow(contentViewController: mainHost)
-        mainWindow.styleMask.insert(.fullSizeContentView)
-        mainWindow.toolbarStyle = .unified
-        mainWindow.titleVisibility = .hidden
-        mainWindow.isReleasedWhenClosed = false
+        let mainWindow = try #require(application.vaultController(for: record).window)
         mainWindow.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 740), display: true)
-        application.register(mainWindow, record: record)
         TestWindowSupport.present(mainWindow)
         defer { mainWindow.close() }
 
@@ -1677,7 +1622,7 @@ struct M33aTests {
 
         try await settle(mainWindow, ms: 320)
         let mainContent = try #require(mainWindow.contentView)
-        let mainSplitController = try #require(findViewController(NativeShellSplitView.Controller.self, in: mainContent))
+        let mainSplitController = try #require(findViewController(VaultSplitViewController.self, in: mainContent))
         let mainSplitView = mainSplitController.splitView
         #expect(mainSplitView.arrangedSubviews.count == 3)
         assertSplitFillsWindow(
@@ -1699,10 +1644,8 @@ struct M33aTests {
             "临时拖拽宽度约束必须实际压低 splitViewController.view.fittingSize.width，实测 \(mainSplitController.view.fittingSize.width)"
         )
 
-        var simulatedMainDrag: NativeShellSplitView.Controller.DividerDragEventSnapshot? = .init(
-            window: mainWindow, type: .leftMouseDragged, leftMouseButtonPressed: true
-        )
-        mainSplitController.currentDividerDragEventProvider = { simulatedMainDrag }
+        let nativeMain = try #require(mainSplitView as? HortusSplitView)
+        nativeMain.onDividerDragStateChanged?(true, 1)
         mainSplitView.setPosition(mainSplitView.bounds.width - 192 - mainSplitView.dividerThickness, ofDividerAt: 1)
         #expect(mainSplitController.isUserDraggingDivider == true)
 
@@ -1717,9 +1660,7 @@ struct M33aTests {
             )
         }
 
-        simulatedMainDrag = .init(window: mainWindow, type: .leftMouseUp, leftMouseButtonPressed: false)
-        mainSplitController.endUserDividerDrag(commitCurrentState: false)
-        mainSplitController.currentDividerDragEventProvider = nil
+        nativeMain.onDividerDragStateChanged?(false, nil)
 
         let mainResizeSequence: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
             (1320, 740, 202, 192),
@@ -1838,10 +1779,8 @@ struct M33aTests {
             "单文件窗临时拖拽宽度约束必须实际压低 fittingSize.width，实测 \(standaloneSplitHost.view.fittingSize.width)"
         )
 
-        var simulatedStandaloneDrag: NativeShellSplitView.Controller.DividerDragEventSnapshot? = .init(
-            window: standaloneWindow, type: .leftMouseDragged, leftMouseButtonPressed: true
-        )
-        standaloneSplitHost.currentDividerDragEventProvider = { simulatedStandaloneDrag }
+        let nativeStandalone = try #require(standaloneSplitView as? HortusSplitView)
+        nativeStandalone.onDividerDragStateChanged?(true, 0)
         standaloneSplitView.setPosition(
             standaloneSplitView.bounds.width - 192 - standaloneSplitView.dividerThickness,
             ofDividerAt: 0
@@ -1860,9 +1799,7 @@ struct M33aTests {
             )
         }
 
-        simulatedStandaloneDrag = .init(window: standaloneWindow, type: .leftMouseUp, leftMouseButtonPressed: false)
-        standaloneSplitHost.endUserDividerDrag(commitCurrentState: false)
-        standaloneSplitHost.currentDividerDragEventProvider = nil
+        nativeStandalone.onDividerDragStateChanged?(false, nil)
 
         let standaloneResizeSequence: [(CGFloat, CGFloat, CGFloat)] = [
             (1320, 740, 192),

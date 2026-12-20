@@ -233,7 +233,7 @@ struct SearchPanel: View {
                     .padding(.top, 4)
                     .padding(.bottom, 10)
                 }
-                .scrollEdgeEffectStyle(.soft, for: .vertical)
+                .sidebarScrollEdges(isTopGroup: isTopGroup)
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -268,7 +268,6 @@ struct SearchPanel: View {
             .padding(.horizontal, 10)
             .padding(.top, 6)
             .padding(.bottom, 6)
-            .modifier(SidebarPanelHeaderMenu())
             .background(Color.clear)
         }
     }

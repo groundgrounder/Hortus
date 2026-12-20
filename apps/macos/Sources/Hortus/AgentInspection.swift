@@ -690,7 +690,7 @@ enum AgentInspection {
         if !NSApp.windows.contains(where: {
             $0.isVisible && $0.styleMask.contains(.titled)
                 && !existingWindows.contains(ObjectIdentifier($0))
-                && !($0.delegate is VaultWindowDelegate)
+                && !($0.delegate is VaultWindowController)
         }) {
             _ = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
         }
@@ -699,7 +699,7 @@ enum AgentInspection {
             return NSApp.windows.contains {
                 $0.isVisible && $0.styleMask.contains(.titled)
                     && !existingWindows.contains(ObjectIdentifier($0))
-                    && !($0.delegate is VaultWindowDelegate)
+                    && !($0.delegate is VaultWindowController)
             }
         }
         if let settingsModel = SettingsInspectionBridge.current {
@@ -749,7 +749,7 @@ enum AgentInspection {
         guard let settingsWindow = NSApp.windows.first(where: {
             $0.isVisible && $0.styleMask.contains(.titled)
                 && !existingWindows.contains(ObjectIdentifier($0))
-                && !($0.delegate is VaultWindowDelegate)
+                && !($0.delegate is VaultWindowController)
         }) else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -1085,7 +1085,7 @@ enum AgentInspection {
         if !NSApp.windows.contains(where: {
             $0.isVisible && $0.styleMask.contains(.titled)
                 && !existingWindows.contains(ObjectIdentifier($0))
-                && !($0.delegate is VaultWindowDelegate)
+                && !($0.delegate is VaultWindowController)
         }) {
             _ = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
         }
@@ -1094,13 +1094,13 @@ enum AgentInspection {
             return NSApp.windows.contains {
                 $0.isVisible && $0.styleMask.contains(.titled)
                     && !existingWindows.contains(ObjectIdentifier($0))
-                    && !($0.delegate is VaultWindowDelegate)
+                    && !($0.delegate is VaultWindowController)
             }
         }
         guard let settingsWindow = NSApp.windows.first(where: {
             $0.isVisible && $0.styleMask.contains(.titled)
                 && !existingWindows.contains(ObjectIdentifier($0))
-                && !($0.delegate is VaultWindowDelegate)
+                && !($0.delegate is VaultWindowController)
         }) else {
             throw CocoaError(.fileWriteUnknown)
         }

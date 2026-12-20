@@ -4,6 +4,7 @@ import SwiftUI
 /// 文件夹模式与轻量模式共用的单文大纲标题列表。
 struct OutlineHeadingList: View {
     let document: NoteDocument
+    var isTopGroup = true
     let onSelect: (DocumentHeading) -> Void
 
     var body: some View {
@@ -43,7 +44,7 @@ struct OutlineHeadingList: View {
                     }.padding(.horizontal, 8).padding(.vertical, 8)
                         .onAppear { document.outlineDisplayedAt = ProcessInfo.processInfo.systemUptime }
                 }
-                .scrollEdgeEffectStyle(.soft, for: .vertical)
+                .sidebarScrollEdges(isTopGroup: isTopGroup)
                 .onChange(of: document.activeHeadingStart) { _, start in
                     guard let start else { return }
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -56,11 +57,12 @@ struct OutlineHeadingList: View {
 }
 
 struct OutlinePanel: View {
+    var isTopGroup = true
     @Environment(Workspace.self) private var workspace
 
     var body: some View {
         if let document = workspace.current?.document {
-            OutlineHeadingList(document: document) { heading in
+            OutlineHeadingList(document: document, isTopGroup: isTopGroup) { heading in
                 workspace.revealHeading(heading, path: workspace.current?.path)
             }
         } else {

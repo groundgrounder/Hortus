@@ -85,16 +85,8 @@ struct M32Tests {
         layout.size[.left] = 290
         layout.size[.right] = 315
 
-        let rootView = ShellView()
-            .environment(application)
-            .environment(layout)
-            .environment(workspace)
-            .frame(minWidth: 960, minHeight: 600)
-        let controller = NSHostingController(rootView: rootView)
-        let window = NSWindow(contentViewController: controller)
-        window.isReleasedWhenClosed = false
+        let window = try #require(application.vaultController(for: record).window)
         window.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 840), display: true)
-        application.register(window, record: record)
         TestWindowSupport.present(window)
 
         let otherWindow = NSWindow(
@@ -570,7 +562,6 @@ struct M32Tests {
         let application = ApplicationWorkspace()
         let record = application.initial
         let layout = record.layout
-        let workspace = record.workspace
         layout.restore(LayoutState(regions: [
             "left": .init(groups: [
                 .init(id: UUID(), tabs: ["files"], selected: "files"),
@@ -583,16 +574,8 @@ struct M32Tests {
             "bottom": .init(groups: [], visible: false, size: 230),
         ]))
 
-        let rootView = ShellView()
-            .environment(application)
-            .environment(layout)
-            .environment(workspace)
-            .frame(minWidth: 960, minHeight: 600)
-        let controller = NSHostingController(rootView: rootView)
-        let window = NSWindow(contentViewController: controller)
-        window.isReleasedWhenClosed = false
+        let window = try #require(application.vaultController(for: record).window)
         window.setFrame(NSRect(x: 60, y: 60, width: 1280, height: 760), display: true)
-        application.register(window, record: record)
         TestWindowSupport.present(window)
         defer { window.close() }
 

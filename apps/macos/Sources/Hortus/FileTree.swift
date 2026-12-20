@@ -7,6 +7,7 @@ struct FileTree: NSViewRepresentable {
     @Environment(Workspace.self) private var workspace
     /// 为顶部轻量库名与新建按钮行预留的额外安全区顶边距；保持 `automaticallyAdjustsContentInsets = true` 以便原生滚动穿透顶栏。
     var topInset: CGFloat = 0
+    var isTopGroup = true
     /// 文件树相对初始静止位置的向下滚动偏移（>= 0），用于让轻量库名行随列表同步平滑滚入顶栏背后并淡出。
     var onScrollOffsetChange: ((CGFloat) -> Void)? = nil
 
@@ -37,7 +38,7 @@ struct FileTree: NSViewRepresentable {
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.automaticallyAdjustsContentInsets = true
+        scroll.automaticallyAdjustsContentInsets = isTopGroup
         scroll.additionalSafeAreaInsets = NSEdgeInsets(top: topInset, left: 6, bottom: 8, right: 6)
         scroll.onScrollOffsetChange = onScrollOffsetChange
         scroll.installScrollObserver()
@@ -46,6 +47,9 @@ struct FileTree: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
+        if scroll.automaticallyAdjustsContentInsets != isTopGroup {
+            scroll.automaticallyAdjustsContentInsets = isTopGroup
+        }
         if let treeScroll = scroll as? FileTreeScrollView {
             treeScroll.onScrollOffsetChange = onScrollOffsetChange
         }
@@ -83,6 +87,7 @@ struct FileTree: NSViewRepresentable {
             defer { updating = false }
             if self.root != root {
                 nodes = [:]; roots = []; self.root = root
+                self.version = -1
                 self.selected = nil
                 pendingSelection = false
             }
@@ -260,6 +265,7 @@ struct FileTree: NSViewRepresentable {
  
  @MainActor final class FileTreeScrollView: NSScrollView {
      private var lastTopInset: CGFloat = 0
+     private var reportPending = false
      private var lastReportedScrollOffset: CGFloat = -1
      private var syncingOutlineWidth = false
      private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
@@ -293,10 +299,16 @@ struct FileTree: NSViewRepresentable {
      }
 
      func reportScrollOffset() {
-         let offset = max(0, contentView.bounds.origin.y + contentInsets.top)
-         guard abs(offset - lastReportedScrollOffset) > 0.25 else { return }
-         lastReportedScrollOffset = offset
-         onScrollOffsetChange?(offset)
+         guard !reportPending, onScrollOffsetChange != nil else { return }
+         reportPending = true
+         DispatchQueue.main.async { [weak self] in
+             guard let self else { return }
+             reportPending = false
+             let offset = max(0, contentView.bounds.origin.y + contentInsets.top)
+             guard abs(offset - lastReportedScrollOffset) > 0.25 else { return }
+             lastReportedScrollOffset = offset
+             onScrollOffsetChange?(offset)
+         }
      }
 
      func syncOutlineWidth() {

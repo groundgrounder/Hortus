@@ -12,7 +12,8 @@ final class ToolbarFocusGuard {
     }
 
     private weak var window: NSWindow?
-    private let mode: Mode
+    static let settingsIdentifier = NSUserInterfaceItemIdentifier("hortus-settings")
+    let mode: Mode
     private var observation: NSKeyValueObservation?
     private nonisolated(unsafe) var keyObserver: NSObjectProtocol?
     private var pending = false

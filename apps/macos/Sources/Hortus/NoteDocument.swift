@@ -119,9 +119,22 @@ final class NoteDocument {
         scheduleOutline(delay: .zero)
     }
 
+    private(set) var isClosingTab = false
+
+    func setClosingTab(_ closing: Bool) {
+        guard closing != isClosingTab, !closed else { return }
+        if closing {
+            mountedTextView?.finishComposition()
+            _ = commitPendingTableDraft(finishComposition: true)
+        }
+        isClosingTab = closing
+        syncFormatToolbarLocks()
+        onStateChange?()
+    }
+
     func syncFormatToolbarLocks() {
         formatToolbarState.update(
-            isReadOnlyOrLocked: readOnlyReason != nil || issue == .recovery || knowledgeRenameLocked || externalFormatLocked
+            isReadOnlyOrLocked: isClosingTab || readOnlyReason != nil || issue == .recovery || knowledgeRenameLocked || externalFormatLocked
         )
     }
     /// 输入只重置一次性防抖任务；解析与 FFI 都在文档原有队列上运行。
@@ -309,15 +322,28 @@ final class NoteDocument {
         do { try await io.perform { try $0.checkpoint() } }
         catch { message = "document.save_failed"; issue = .saveFailed }
     }
+    #if DEBUG
+    @ObservationIgnored var afterCloseIO: (() async -> Void)?
+    #endif
+
     /// 关闭与退出前的持久化。不先置为 closed：返回 `.unsaved` 时文档必须继续自动保存、可编辑。
     func prepareToClose() async -> DocumentPersistence {
-        _ = commitPendingTableDraft(finishComposition: true)
-        // 组合输入同样留在恢复稿中，但未提交的组合不写进用户笔记。
-        let update = await io.prepareForClose(noteWrite: !marked)
-        if isStandalone { syncStandaloneMetadata() }
-        apply(update)
-        if update.persistence == .unsaved, dirty, !marked { scheduleSave(delay: .seconds(2)) }
-        return update.persistence
+        while true {
+            _ = commitPendingTableDraft(finishComposition: true)
+            let startRevision = revision
+            let update = await io.prepareForClose(noteWrite: !marked)
+            #if DEBUG
+            await afterCloseIO?()
+            #endif
+            // 等待文档队列时可能收到最后一次原生编辑。旧快照不能覆盖新正文或放行关闭。
+            guard revision == startRevision else { continue }
+            guard update.revision == startRevision else { return .unsaved }
+            if isStandalone { syncStandaloneMetadata() }
+            apply(update)
+            if revision != startRevision { continue }
+            if update.persistence == .unsaved, dirty, !marked { scheduleSave(delay: .seconds(2)) }
+            return update.persistence
+        }
     }
     /// 用户明确选择放弃后：停止自动保存并删除该文档的恢复稿，不留垃圾。
     func abandon() {

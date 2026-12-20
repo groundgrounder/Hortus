@@ -69,7 +69,7 @@ extension ApplicationWorkspace {
         target.workspace.terminals.setInitialRoot(context.root)
         Task { await target.workspace.ensureTerminalTools() }
         becameActive(target)
-        showWindow?(target.id)
+        if presentsVaultWindows { presentVault(target) }
         scheduleSessionSave()
         return target
     }
@@ -132,7 +132,7 @@ struct TabDragButton: NSViewRepresentable {
         /// macOS 14+ 默认 `clipsToBounds == false`，`NSToolbar` 子视图的 `visibleRect` 会放大至整个 `NSThemeFrame`；
         /// 必须与 `bounds` 求交并配合根视图 `hitTest`，绝不跨区吞并侧栏或正文区的右键。
         func matchesRightClick(at locationInWindow: NSPoint, in eventWindow: NSWindow) -> Bool {
-            guard let viewWindow = window,
+            guard workspace?.quickOpenVisible != true, let viewWindow = window,
                   viewWindow === eventWindow,
                   !isHiddenOrHasHiddenAncestor,
                   alphaValue > 0.001,
@@ -225,10 +225,11 @@ struct TabDragButton: NSViewRepresentable {
         @objc private func closeOtherTabsFromMenu() { workspace?.closeOtherTabs(keeping: path) }
         @objc private func closeAllTabsFromMenu() { workspace?.closeAllTabs() }
 
-        override func menu(for event: NSEvent) -> NSMenu? { contextMenu() }
+        override func menu(for event: NSEvent) -> NSMenu? { workspace?.quickOpenVisible == true ? nil : contextMenu() }
 
         /// 右键只弹出菜单，绝不进入左键跟踪循环。
         override func rightMouseDown(with event: NSEvent) {
+            guard workspace?.quickOpenVisible != true else { return }
             NSMenu.popUpContextMenu(contextMenu(), with: event, for: self)
         }
 

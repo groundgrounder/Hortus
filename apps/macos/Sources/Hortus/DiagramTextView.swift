@@ -553,6 +553,7 @@ struct NoteText: NSViewRepresentable {
         private func computeIsEditable() -> Bool {
             guard let input, let document = input.document else { return false }
             return !loading
+                && !document.isClosingTab
                 && !input.readOnlySource
                 && document.readOnlyReason == nil
                 && document.issue != .recovery

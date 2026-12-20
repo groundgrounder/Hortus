@@ -118,7 +118,7 @@ enum FileOpsInspection {
         application.configure(second)
         application.records.append(second)
         await second.workspace.attach(context, state: nil)
-        application.showWindow?(second.id)
+        application.presentVault(second)
         try await settled(application)
         result["second_window_attached"] = second.window != nil && second.workspace.root == root
 

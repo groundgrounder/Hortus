@@ -150,8 +150,9 @@ struct M28Tests {
             window1.close()
             window2.close()
         }
-        application.register(window1, record: application.initial)
-        application.register(window2, record: secondRecord)
+        application.initial.window = window1
+        secondRecord.window = window2
+        application.syncAllWindowToolbars()
 
         #expect(window1.toolbar?.displayMode == .iconOnly)
         #expect(window2.toolbar?.displayMode == .iconOnly)
@@ -568,16 +569,8 @@ struct M28Tests {
         let record = application.initial
         #expect(record.workspace.tabs.isEmpty)
 
-        let rootView = ShellView()
-            .environment(application)
-            .environment(record.layout)
-            .environment(record.workspace)
-            .frame(minWidth: 960, minHeight: 600)
-        let controller = NSHostingController(rootView: rootView)
-        let window = NSWindow(contentViewController: controller)
-        window.isReleasedWhenClosed = false
+        let window = try #require(application.vaultController(for: record).window)
         window.setFrame(NSRect(x: 100, y: 100, width: 1280, height: 720), display: true)
-        application.register(window, record: record)
         TestWindowSupport.present(window)
         defer { window.close() }
 
@@ -695,7 +688,7 @@ struct M28Tests {
         _ = NSApplication.shared
 
         let layout = Layout()
-        let controller = NativeShellSplitView.Controller(
+        let controller = VaultSplitViewController(
             left: AnyView(Color.clear), detail: AnyView(Color.clear), right: AnyView(Color.clear), layout: layout
         )
         #expect(controller.splitViewItems.count == 3)

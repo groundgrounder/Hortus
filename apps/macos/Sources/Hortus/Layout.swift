@@ -161,6 +161,7 @@ final class Layout {
     /// 正在拖动的工具；不为空时显示所有可放置的位置。
     var dragging: ToolID?
     /// RegionView measures the space below the titlebar, before dividers are deducted.
+    @ObservationIgnored var liveSidebarHeight: ((Region) -> CGFloat)?
     var sidebarHeights: [Region: CGFloat] = [:]
     /// 最近选择过的工具与终端；只影响命令落到哪个终端，不替代组内的选中状态。
     private(set) var lastSelectedTool: ToolID?
@@ -325,7 +326,7 @@ final class Layout {
     }
 
     func usableHeightForSplit(in region: Region) -> CGFloat {
-        SidebarSplitPolicy.contentHeight(sidebarHeights[region] ?? 0, groupCount: groups(in: region).count + 1)
+        SidebarSplitPolicy.contentHeight(sidebarHeights[region] ?? liveSidebarHeight?(region) ?? 0, groupCount: groups(in: region).count + 1)
     }
 
     func canAddVerticalSplit(in region: Region, usableHeight: CGFloat) -> Bool {

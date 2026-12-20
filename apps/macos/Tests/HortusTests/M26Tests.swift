@@ -15,7 +15,9 @@ struct M26Tests {
             .deletingLastPathComponent()
             .appendingPathComponent("apps/macos/Sources/Hortus/App.swift")
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
-        #expect(source.components(separatedBy: ".handlesExternalEvents(matching: [])").count - 1 == 3)
+        #expect(source.components(separatedBy: ".handlesExternalEvents(matching: [])").count - 1 == 1)
+        #expect(!source.contains("id: \"main\""))
+        #expect(!source.contains("id: \"vault\""))
         #expect(!source.contains("launchGraceItem"))
         #expect(source.contains("applicationWillFinishLaunching"))
         #expect(source.contains("kAEOpenDocuments"))
@@ -62,9 +64,7 @@ struct M26Tests {
         let application = try await fixture.makeApplication()
         let oldWindow = TrackingWindow(title: "Folder")
         defer { oldWindow.close() }
-        application.mainWindowPresented = true
         application.initial.window = oldWindow
-        application.register(oldWindow, record: application.initial)
         TestWindowSupport.present(oldWindow)
 
         var mountedWindow: NSWindow?
@@ -89,7 +89,8 @@ struct M26Tests {
         } else {
             Issue.record("库外文件应打开轻量窗，实际为 \(first[0])")
         }
-        #expect(application.mainWindowPresented)
+        #expect(application.hasLiveFolderWindow)
+        #expect(application.initial.window === oldWindow)
         #expect(application.standaloneRecords.count == 1)
         #expect((mountedWindow as? TrackingWindow)?.makeKeyCount == 1)
 
@@ -120,7 +121,6 @@ struct M26Tests {
         let window = TrackingWindow(title: "Folder")
         defer { window.close() }
         record.window = window
-        application.register(window, record: record)
         let activationsBeforeOpen = window.makeKeyCount
 
         let outcomes = await application.openExternalURLs([note])

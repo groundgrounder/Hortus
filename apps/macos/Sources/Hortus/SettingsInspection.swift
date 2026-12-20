@@ -65,7 +65,7 @@ enum SettingsInspection {
     private static func settingsWindow(excluding existing: Set<ObjectIdentifier>) -> NSWindow? {
         NSApp.windows.first {
             $0.isVisible && $0.styleMask.contains(.titled)
-                && !existing.contains(ObjectIdentifier($0)) && !($0.delegate is VaultWindowDelegate)
+                && !existing.contains(ObjectIdentifier($0)) && !($0.delegate is VaultWindowController)
         }
     }
 
@@ -119,8 +119,8 @@ enum SettingsInspection {
             }
             var result: [String: Any] = [:]
             result["config_path"] = model.configPath
-            result["settings_window_is_vault"] = window.delegate is VaultWindowDelegate
-            result["vault_windows_before"] = NSApp.windows.filter { $0.isVisible && $0.delegate is VaultWindowDelegate }.count
+            result["settings_window_is_vault"] = window.delegate is VaultWindowController
+            result["vault_windows_before"] = NSApp.windows.filter { $0.isVisible && $0.delegate is VaultWindowController }.count
             result["diagnostics"] = model.diagnostics
             result["font_families"] = model.fontFamilies.count
 
@@ -320,7 +320,7 @@ enum SettingsInspection {
             result["settings_closed"] = !window.isVisible
             result["records_after_close"] = application.records.count
             result["vault_windows_after_close"] = NSApp.windows.filter {
-                $0.isVisible && $0.delegate is VaultWindowDelegate
+                $0.isVisible && $0.delegate is VaultWindowController
             }.count
 
             let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])

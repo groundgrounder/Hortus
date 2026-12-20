@@ -692,7 +692,7 @@ struct AgentPanelView: View {
                     .padding(.bottom, 12)
                 }
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
-                .scrollEdgeEffectStyle(.soft, for: .vertical)
+                .sidebarScrollEdges(isTopGroup: isTopGroup)
                 .onScrollGeometryChange(for: ScrollAnchorMetrics.self) { geometry in
                     let visibleBottom = geometry.visibleRect.maxY
                     let viewportHeight = max(geometry.visibleRect.height, geometry.containerSize.height)

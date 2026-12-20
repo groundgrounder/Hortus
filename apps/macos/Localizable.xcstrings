@@ -1537,6 +1537,22 @@
         }
       }
     },
+    "Sidebar": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sidebar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "左侧栏"
+          }
+        }
+      }
+    },
     "Left Sidebar": {
       "localizations": {
         "en": {

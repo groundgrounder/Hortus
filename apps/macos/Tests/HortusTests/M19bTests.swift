@@ -6,6 +6,31 @@ import Testing
 
 @Suite(.serialized) @MainActor
 struct M19bTests {
+    @Test func standaloneBindsMainFocusGuardOnFirstAttachment() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let fixture = try CloseTests.Fixture()
+        defer { fixture.cleanup() }
+        let application = ApplicationWorkspace()
+        application.core = fixture.core
+        _ = await application.openExternalURLs([fixture.url], presentAlerts: false)
+        let controller = try #require(application.standaloneRecords.first)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 640),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let probe = StandaloneWindowRegistration.Probe(application: application, controller: controller)
+        window.contentView?.addSubview(probe)
+        #expect(controller.window === window)
+        #expect(controller.focusGuard?.mode == .mainWindow)
+        let focusGuard = try #require(controller.focusGuard)
+        NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(controller.focusGuard === focusGuard)
+        #expect(window.delegate === controller.delegate)
+        #expect(window.identifier != ToolbarFocusGuard.settingsIdentifier)
+        await withCheckedContinuation { done in application.beginShutdownCleanup { done.resume() } }
+    }
+
     // MARK: - A2.1 Quick Open 自适应紧凑高度、焦点环清理与键盘交互零回归
 
     @Test func quickOpenCompactHeightFocusRingClearedAndKeyboardNavigation() async throws {

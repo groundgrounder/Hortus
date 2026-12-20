@@ -140,7 +140,7 @@ struct M31Tests {
     @Test func nativeSplitControllerIsIndependentOfInspectionActivationMode() throws {
         for mode in [InspectionWindowMode.interactive, .background] {
             InspectionWindowPolicy.modeOverrideForTesting = mode
-            let controller = NativeShellSplitView.Controller(
+            let controller = VaultSplitViewController(
                 left: AnyView(Color.clear), detail: AnyView(Color.clear), right: AnyView(Color.clear), layout: Layout()
             )
             #expect(controller.splitViewItems.count == 3)

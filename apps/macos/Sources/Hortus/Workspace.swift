@@ -931,7 +931,7 @@ final class Workspace {
 
     /// 只有最新正文至少落盘一处后才移除标签；失败时保留标签和可编辑状态。
     private func closeTabWhenPersisted(_ target: String, _ document: NoteDocument, epoch: UUID) {
-        _ = document.commitPendingTableDraft(finishComposition: true)
+        document.setClosingTab(true)
         Task { [weak self] in
             guard let self, self.epoch == epoch,
                   self.tabs.contains(where: { $0.document === document }) else { return }
@@ -990,6 +990,7 @@ final class Workspace {
         let requestEpoch = epoch
         defer { preparingClose = false }
         var pending = targets
+        var waitingForLoad = Set<String>()
         while true {
             let orderedPaths = tabs.map(\.path).filter { pending.contains($0) }
             guard orderedPaths.count == pending.count else {
@@ -1003,8 +1004,12 @@ final class Workspace {
                     closingTabs.subtract(targets)
                     return
                 }
-                guard !tabs[index].loading, let document = tabs[index].document else { continue }
-                _ = document.commitPendingTableDraft(finishComposition: true)
+                if tabs[index].loading {
+                    waitingForLoad.insert(path)
+                    continue
+                }
+                guard let document = tabs[index].document else { continue }
+                closingTabs.insert(path)
                 let persistence = await document.prepareToClose()
                 guard epoch == requestEpoch,
                       tabs.contains(where: { $0.path == path && $0.document === document }) else {
@@ -1013,20 +1018,22 @@ final class Workspace {
                 }
                 if persistence == .unsaved { unsaved.append((path, document)) }
             }
-            guard !unsaved.isEmpty else { break }
-            switch decideUnsaved(unsaved.map(\.0), quitting: false) {
-            case .retry:
-                // 只重试尚未落盘的目标文档；已持久化的目标不再重复准备。
-                pending = Set(unsaved.map(\.0))
-                continue
-            case .discard:
-                for (_, document) in unsaved { document.abandon() }
-            case .cancel:
-                // 中止批量关闭：目标标签保持可编辑，关闭锁定全部解除。
-                closingTabs.subtract(targets)
-                return
+            if !unsaved.isEmpty {
+                switch decideUnsaved(unsaved.map(\.0), quitting: false) {
+                case .retry:
+                    pending = Set(unsaved.map(\.0))
+                    continue
+                case .discard:
+                    for (_, document) in unsaved { document.abandon() }
+                case .cancel:
+                    closingTabs.subtract(targets)
+                    return
+                }
             }
-            break
+            // 等待其他标签落盘时，原先仍在加载的标签可能已挂载并收到输入。
+            pending = Set(tabs.lazy.filter { waitingForLoad.contains($0.path) && !$0.loading }.map(\.path))
+            guard !pending.isEmpty else { break }
+            waitingForLoad.subtract(pending)
         }
         commitClosingTabs(targets, keeping: keep)
     }
@@ -1186,7 +1193,13 @@ final class Workspace {
         scheduleSessionSave()
     }
 
-    @ObservationIgnored var closingTabs: Set<String> = []
+    @ObservationIgnored var closingTabs: Set<String> = [] {
+        didSet {
+            for tab in tabs where oldValue.contains(tab.path) != closingTabs.contains(tab.path) {
+                tab.document?.setClosingTab(closingTabs.contains(tab.path))
+            }
+        }
+    }
     @ObservationIgnored var preparingClose = false
     @ObservationIgnored private var toggleTask: Task<Void, Never>?
     /// 专注模式覆盖编辑区；正文表面保持原样以便退出时精确恢复。

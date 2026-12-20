@@ -2,6 +2,7 @@ import SwiftUI
 import HortusCore
 
 struct BacklinksPanel: View {
+    var isTopGroup = true
     @Environment(Workspace.self) private var workspace
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -105,7 +106,7 @@ struct BacklinksPanel: View {
                     .padding(.top, 4)
                     .padding(.bottom, 10)
                 }
-                .scrollEdgeEffectStyle(.soft, for: .vertical)
+                .sidebarScrollEdges(isTopGroup: isTopGroup)
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {

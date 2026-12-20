@@ -73,6 +73,17 @@ struct RegionView: View {
     }
 }
 
+extension View {
+    @ViewBuilder
+    func sidebarScrollEdges(isTopGroup: Bool) -> some View {
+        if isTopGroup {
+            scrollEdgeEffectStyle(.soft, for: .vertical)
+        } else {
+            scrollEdgeEffectHidden(true, for: .top)
+        }
+    }
+}
+
 struct GroupView: View {
     @Environment(Layout.self) private var layout
     let region: Region
@@ -87,6 +98,14 @@ struct GroupView: View {
     nonisolated static let showsHeaderDivider = false
 
     var body: some View {
+        if isTopGroup {
+            groupBody
+        } else {
+            groupBody.ignoresSafeArea(.container, edges: .top).clipped()
+        }
+    }
+
+    private var groupBody: some View {
         VStack(spacing: 0) {
             if groupCount > 1 && usesCompactTitle {
                 Text(group.selected.staticTool?.title ?? L10n.string("Terminal"))
@@ -123,13 +142,14 @@ extension EnvironmentValues {
 }
 
 struct SidebarPanelHeaderMenu: ViewModifier {
+    var enabled = true
     @Environment(\.sidebarHeaderTool) private var tool
     @Environment(Layout.self) private var layout: Layout?
     @Environment(Workspace.self) private var workspace
 
     func body(content: Content) -> some View {
         content.background {
-            if let tool, let layout {
+            if enabled, let tool, let layout {
                 ToolbarToolContextMenuBridge(
                     tool: tool, title: ToolDisplayInfo.title(for: tool, workspace: workspace),
                     layout: layout, workspace: workspace, application: workspace.application, isToolbarItem: false
@@ -569,7 +589,7 @@ final class ToolbarToolContextMenuView: NSView {
     }
 
     func matchesSecondaryClick(at locationInWindow: NSPoint, in eventWindow: NSWindow) -> Bool {
-        guard let viewWindow = window,
+        guard workspace?.quickOpenVisible != true, let viewWindow = window,
               viewWindow === eventWindow,
               !isHiddenOrHasHiddenAncestor,
               alphaValue > 0.001,
@@ -649,7 +669,7 @@ final class ToolbarToolContextMenuView: NSView {
 
     /// 仅在右键或 Control+左键命中本视图，普通左键点击、悬停提示与 SwiftUI 拖拽全部透传给底层按钮。
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let event = NSApp?.currentEvent,
+        guard workspace?.quickOpenVisible != true, let event = NSApp?.currentEvent,
               Self.isSecondaryClickEvent(event) else { return nil }
         let local = convert(point, from: superview)
         let hitRect = bounds.intersection(visibleRect)
@@ -664,10 +684,11 @@ final class ToolbarToolContextMenuView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        buildContextMenu()
+        workspace?.quickOpenVisible == true ? nil : buildContextMenu()
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard workspace?.quickOpenVisible != true else { return }
         NSMenu.popUpContextMenu(buildContextMenu(), with: event, for: self)
     }
 }

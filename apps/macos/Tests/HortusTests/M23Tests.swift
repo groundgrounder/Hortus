@@ -270,7 +270,7 @@ struct M23Tests {
             Issue.record("冷启动单文件应打开独立轻量窗")
         }
         #expect(!coldApp.isFolderSessionActive)
-        #expect(!coldApp.mainWindowPresented)
+        #expect(coldApp.vaultWindowControllers.isEmpty)
         #expect(coldApp.initial.workspace.root == nil)
         #expect(coldApp.records.count == 1)
         #expect(coldApp.standaloneRecords.count == 1)
@@ -795,17 +795,17 @@ struct M23Tests {
         let folderRecord = application.initial
         #expect(application.standaloneRecords.count == 1)
         #expect(folderRecord.window == nil)
-        #expect(!application.mainWindowPresented)
+        #expect(application.vaultWindowControllers.isEmpty)
 
-        var mainWindowRequests = 0
-        application.showMainWindow = { mainWindowRequests += 1 }
+        application.presentsVaultWindows = true
         var closeCount = 0
         standaloneWindow.didClose = {
             closeCount += 1
             #expect(!standaloneWindow.isVisible)
             #expect(application.standaloneRecords.isEmpty)
-            #expect(mainWindowRequests == 1)
-            #expect(folderRecord.window == nil)
+            #expect(application.vaultWindowControllers.count == 1)
+            #expect(folderRecord.window != nil)
+            #expect(folderRecord.window === application.vaultWindowControllers[folderRecord.id]?.window)
             #expect(folderRecord.workspace.selected == "readme.md")
             #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(sender))
         }
@@ -813,8 +813,7 @@ struct M23Tests {
         standaloneWindow.didClose = nil
         #expect(closeCount == 1)
 
-        let folderWindow = makeWindow()
-        application.register(folderWindow, record: folderRecord)
+        #expect(folderRecord.window?.delegate is VaultWindowController)
         try await settle { folderRecord.workspace.current?.document != nil }
         #expect(folderRecord.workspace.current?.document != nil)
         #expect(folderRecord.workspace.selected == "readme.md")
@@ -827,18 +826,17 @@ struct M23Tests {
         application.requestClose(folderRecord)
         try await settle { folderRecord.window == nil }
         #expect(folderRecord.window == nil)
-        #expect(!application.mainWindowPresented)
+        #expect(application.vaultWindowControllers.isEmpty)
         application.requestCloseStandalone(otherController, terminateIfLast: false)
         try await settle { otherController.window == nil }
         #expect(otherController.window == nil)
         #expect(delegate.applicationShouldTerminateAfterLastWindowClosed(sender))
 
-        // Dock 请求展示空主窗时也有窗口意图，哪怕根路径和窗口尚未赋值。
-        var reopenRequests = 0
-        delegate.presentInitialWindow = { reopenRequests += 1 }
+        // Dock 重开时空窗已经同步绑定。
         #expect(delegate.applicationShouldHandleReopen(sender, hasVisibleWindows: false))
-        #expect(reopenRequests == 1)
-        #expect(folderRecord.window == nil)
+        #expect(application.vaultWindowControllers.count == 1)
+        #expect(folderRecord.window != nil)
+        defer { folderRecord.window?.close() }
         #expect(folderRecord.workspace.root == nil)
         #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(sender))
 

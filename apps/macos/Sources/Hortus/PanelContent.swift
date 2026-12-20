@@ -13,13 +13,13 @@ struct PanelContent: View {
         case .tool(.search):
             SearchPanel(isTopGroup: isInPrimarySidebar)
         case .tool(.tags):
-            TagsPanel()
+            TagsPanel(isTopGroup: isInPrimarySidebar)
         case .tool(.backlinks):
-            BacklinksPanel()
+            BacklinksPanel(isTopGroup: isInPrimarySidebar)
         case .tool(.outline):
-            OutlinePanel()
+            OutlinePanel(isTopGroup: isInPrimarySidebar)
         case .tool(.changes):
-            ChangesPanel()
+            ChangesPanel(isTopGroup: isInPrimarySidebar)
         case .tool(.agent):
             AgentPanelView(model: workspace.agentPanel, isTopGroup: isInPrimarySidebar)
         case .terminal(let id):
@@ -42,6 +42,7 @@ struct PanelContent: View {
                                 fileTreeScrollOffset = offset
                             }
                         }
+                        .id(root)
                         .ignoresSafeArea(edges: .top)
                         .overlay {
                             if workspace.entries.isEmpty && !workspace.scanning {
@@ -62,7 +63,7 @@ struct PanelContent: View {
                 } else {
                     VStack(spacing: 0) {
                         fileTreeHeader(root: root, height: headerHeight)
-                        FileTree(topInset: 0)
+                        FileTree(topInset: 0, isTopGroup: false)
                             .overlay {
                                 if workspace.entries.isEmpty && !workspace.scanning {
                                     Text("No Markdown notes").font(.callout).foregroundStyle(.secondary)
@@ -109,7 +110,7 @@ struct PanelContent: View {
         .padding(.leading, 14)
         .padding(.trailing, 8)
         .frame(height: height)
-        .modifier(SidebarPanelHeaderMenu())
+        .modifier(SidebarPanelHeaderMenu(enabled: !isInPrimarySidebar || fileTreeScrollOffset < 10))
     }
 
     private var terminalEmptyState: some View {

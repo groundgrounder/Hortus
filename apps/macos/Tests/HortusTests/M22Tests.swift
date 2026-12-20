@@ -357,7 +357,7 @@ struct M22Tests {
 
     @Test func shellUsesNativeSidebarAndInspectorSplitItems() throws {
         let layout = Layout()
-        let controller = NativeShellSplitView.Controller(
+        let controller = VaultSplitViewController(
             left: AnyView(Color.clear), detail: AnyView(Color.clear), right: AnyView(Color.clear), layout: layout
         )
         #expect(controller.splitViewItems.count == 3)

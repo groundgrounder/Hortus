@@ -224,7 +224,7 @@ enum KnowledgeUIInspection {
         app.configure(second)
         app.records.append(second)
         await second.workspace.attach(context, state: nil)
-        app.showWindow?(second.id)
+        app.presentVault(second)
         second.workspace.openNote("dirty.md", savePrevious: false)
         try await wait("second window note") { second.window != nil && second.workspace.current?.document != nil }
         let dirty = try require(second.workspace.current?.document, "dirty note")

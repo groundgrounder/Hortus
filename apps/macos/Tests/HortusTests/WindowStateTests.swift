@@ -178,8 +178,8 @@ struct WindowStateTests {
             try fixture.core.saveWindowSession(json: String(decoding: JSONEncoder().encode(saved), as: UTF8.self))
             let application = ApplicationWorkspace()
             let first = application.initial
-            var requested: [String] = []
-            application.showWindow = { requested.append($0) }
+            application.presentsVaultWindows = true
+            defer { for record in application.records { record.window?.close() } }
             let args = mode == "explicit" ? ["--vault=" + fixture.vault.path] : mode == "empty" ? ["--empty"] : []
             await application.start(arguments: args, core: fixture.core)
             #expect(application.ready)
@@ -187,10 +187,13 @@ struct WindowStateTests {
             #expect(application.record(nil) === first)
             if mode == "restore" {
                 #expect(application.records.map(\.id) == windows.map(\.id))
-                #expect(requested == ["saved-1"])
+                #expect(Set(application.vaultWindowControllers.keys) == ["saved-0", "saved-1"])
+                #expect(first.window != nil)
+                #expect(first.window !== application.records.last?.window)
                 #expect(application.records.map { normalized($0.workspace.root) } == windows.map { normalized($0.path) })
             } else {
-                #expect(application.records.count == 1 && requested.isEmpty)
+                #expect(application.records.count == 1)
+                #expect(application.vaultWindowControllers.count == (mode == "empty" ? 0 : 1))
                 #expect(normalized(first.workspace.root) == (mode == "empty" ? nil : normalized(windows[0].path)))
             }
             let count = application.records.count

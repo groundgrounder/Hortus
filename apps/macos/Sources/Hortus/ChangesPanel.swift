@@ -5,6 +5,7 @@ import HortusCore
 /// 本次会话改动面板：以启动前快照为基线，展示当前磁盘上的增删改与重命名。
 /// 文案只说“本次会话改动”，不把磁盘变化全部归因于 Agent。
 struct ChangesPanel: View {
+    var isTopGroup = true
     @Environment(Workspace.self) private var workspace
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var pendingRollback: PendingRollback?
@@ -319,7 +320,7 @@ struct ChangesPanel: View {
             .padding(.horizontal, 6)
             .padding(.bottom, 6)
         }
-        .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .sidebarScrollEdges(isTopGroup: isTopGroup)
         .frame(minHeight: 90, maxHeight: 220)
     }
 
@@ -420,7 +421,7 @@ struct ChangesPanel: View {
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .scrollEdgeEffectStyle(.soft, for: .vertical)
+            .sidebarScrollEdges(isTopGroup: isTopGroup)
             .frame(maxHeight: .infinity)
         } else {
             Text(L10n.string("Select an entry to view details"))
