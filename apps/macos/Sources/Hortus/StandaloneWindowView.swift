@@ -176,10 +176,12 @@ private struct StandaloneToolbarTitleContent: View {
                     .opacity(opacity)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .background(ContentFrameProbe(name: "standalone-title-main"))
                 if dirty {
                     Circle()
                         .fill(Color.secondary.opacity(0.65 * opacity))
                         .frame(width: 6, height: 6)
+                        .background(ContentFrameProbe(name: "standalone-title-dirty-dot"))
                         .accessibilityHidden(true)
                 }
             }
@@ -189,6 +191,7 @@ private struct StandaloneToolbarTitleContent: View {
                 .opacity(opacity)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .background(ContentFrameProbe(name: "standalone-title-subtitle"))
         }
         .frame(maxWidth: maxWidth)
     }

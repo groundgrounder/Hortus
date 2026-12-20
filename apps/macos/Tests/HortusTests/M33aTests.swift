@@ -555,12 +555,13 @@ struct M33aTests {
 
         func allViews(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(allViews) }
 
-        /// 渲染真实挂载于 `NSHostingView` 的生产组件，并可按子视图探针框精准采样单个子元素（图标、`|`、`▾`、关闭 `×`）的局部对比度。
+        /// 渲染真实挂载于 `NSHostingView` 的生产组件，并可按子视图探针框精准采样单个子元素（图标、`|`、`▾`、关闭 `×`、主/副标题与未保存圆点）的局部对比度。
         func renderHostedRegions(
             _ rootView: AnyView,
             size: CGSize,
             appearance: NSAppearance.Name,
-            probeIDs: [String]
+            probeIDs: [String],
+            useCanvasBackground: Bool = false
         ) async throws -> (overall: Double, byProbe: [String: Double]) {
             let dark = appearance == .darkAqua
             let bgColor = dark
@@ -605,6 +606,21 @@ struct M33aTests {
             rep.size = host.bounds.size
             host.cacheDisplay(in: host.bounds, to: rep)
 
+            func pixelLuminance(x: Int, y: Int) -> Double? {
+                guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return nil }
+                return 0.2126 * Double(c.redComponent)
+                    + 0.7152 * Double(c.greenComponent)
+                    + 0.0722 * Double(c.blueComponent)
+            }
+
+            let cornerSamples = [
+                (1, 1),
+                (max(0, rep.pixelsWide - 2), 1),
+                (1, max(0, rep.pixelsHigh - 2)),
+                (max(0, rep.pixelsWide - 2), max(0, rep.pixelsHigh - 2)),
+            ].compactMap { pixelLuminance(x: $0.0, y: $0.1) }.sorted()
+            let canvasBg = try #require(cornerSamples.isEmpty ? nil : cornerSamples[cornerSamples.count / 2])
+
             func contrastInRect(_ rect: NSRect) -> Double {
                 let minX = max(0, Int(floor(rect.minX * scale)))
                 let maxX = min(rep.pixelsWide - 1, Int(ceil(rect.maxX * scale)))
@@ -625,16 +641,13 @@ struct M33aTests {
                 lumValues.reserveCapacity((maxX - minX + 1) * (maxY - minY + 1))
                 for y in minY...maxY {
                     for x in minX...maxX {
-                        guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                        let lum = 0.2126 * Double(c.redComponent)
-                            + 0.7152 * Double(c.greenComponent)
-                            + 0.0722 * Double(c.blueComponent)
+                        guard let lum = pixelLuminance(x: x, y: y) else { continue }
                         lumValues.append(lum)
                     }
                 }
                 guard !lumValues.isEmpty else { return 0 }
                 lumValues.sort()
-                let bg = lumValues[lumValues.count / 2]
+                let bg = useCanvasBackground ? canvasBg : lumValues[lumValues.count / 2]
                 let peak = dark ? lumValues[lumValues.count - 1] : lumValues[0]
                 return abs(peak - bg)
             }
@@ -826,7 +839,13 @@ struct M33aTests {
                     "生产标签关闭 × 在失焦态必须独立变暗 (\(appearance.rawValue): active=\(activeTab.closeContrast), inactive=\(inactiveTab.closeContrast))")
         }
 
-        // 4. 生产 StandaloneToolbarTitleView（标题 + 路径 + 未保存圆点）活跃 vs 失焦像素断言
+        // 4. 生产 StandaloneToolbarTitleView（主标题 + 未保存圆点 + 副标题路径）分区域独立活跃 vs 失焦像素断言
+        let standaloneTitleProbes: [(id: String, minActiveContrast: Double, label: String)] = [
+            ("standalone-title-main", 0.15, "主标题"),
+            ("standalone-title-dirty-dot", 0.04, "未保存圆点"),
+            ("standalone-title-subtitle", 0.08, "副标题路径"),
+        ]
+        let standaloneTitleProbeIDs = standaloneTitleProbes.map(\.id)
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             let titleSize = CGSize(width: 272, height: 44)
             let activeTitle = try await renderHostedRegions(
@@ -842,7 +861,8 @@ struct M33aTests {
                 ),
                 size: titleSize,
                 appearance: appearance,
-                probeIDs: []
+                probeIDs: standaloneTitleProbeIDs,
+                useCanvasBackground: true
             )
             let inactiveTitle = try await renderHostedRegions(
                 AnyView(
@@ -857,11 +877,20 @@ struct M33aTests {
                 ),
                 size: titleSize,
                 appearance: appearance,
-                probeIDs: []
+                probeIDs: standaloneTitleProbeIDs,
+                useCanvasBackground: true
             )
             #expect(activeTitle.overall > 0.15)
             #expect(inactiveTitle.overall < activeTitle.overall * 0.65,
-                    "StandaloneToolbarTitleView 失焦态对比度必须显著低于活跃态 (\(appearance.rawValue): active=\(activeTitle.overall), inactive=\(inactiveTitle.overall))")
+                    "StandaloneToolbarTitleView 整体失焦态对比度必须显著低于活跃态 (\(appearance.rawValue): active=\(activeTitle.overall), inactive=\(inactiveTitle.overall))")
+            for probe in standaloneTitleProbes {
+                let activeC = try #require(activeTitle.byProbe[probe.id])
+                let inactiveC = try #require(inactiveTitle.byProbe[probe.id])
+                #expect(activeC > probe.minActiveContrast,
+                        "StandaloneToolbarTitleView \(probe.label) (\(probe.id)) 在活跃态必须清晰可见 (\(appearance.rawValue): active=\(activeC))")
+                #expect(inactiveC < activeC * 0.65,
+                        "StandaloneToolbarTitleView \(probe.label) (\(probe.id)) 在失焦态必须显著变暗 (\(appearance.rawValue): active=\(activeC), inactive=\(inactiveC))")
+            }
         }
 
         // 5. 真实窗口观测器（ToolbarWindowActivityObserverModifier）验证非 key -> key -> 非 key 双态切换
