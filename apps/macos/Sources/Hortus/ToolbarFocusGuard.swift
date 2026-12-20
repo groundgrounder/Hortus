@@ -171,29 +171,14 @@ final class ToolbarFocusGuard {
 
     private func isTabStripAddButton(_ responder: NSResponder?, of window: NSWindow) -> Bool {
         guard let view = responder as? NSView, !(view is NSTextView) else { return false }
-        if view.identifier?.rawValue.hasPrefix("group-add-") == true { return true }
-        let axID = view.accessibilityIdentifier()
-        if axID == "group-add-button" || axID.hasPrefix("group-add-") { return true }
-        if view is NSControl,
-           view.accessibilityLabel() == L10n.string("Add Tool") { return true }
-        guard let contentView = window.contentView else { return false }
-        let viewFrame = view.convert(view.bounds, to: nil)
-        guard viewFrame.width > 0, viewFrame.height > 0,
-              viewFrame.width <= 48, viewFrame.height <= 48 else { return false }
-        return Self.matchesAddProbe(frameInWindow: viewFrame, in: contentView)
-    }
-
-    private static func matchesAddProbe(frameInWindow: CGRect, in root: NSView) -> Bool {
-        if let raw = root.identifier?.rawValue, raw.hasPrefix("group-add-"), !root.isHiddenOrHasHiddenAncestor {
-            let probeFrame = root.convert(root.bounds, to: nil)
-            if !probeFrame.isEmpty, probeFrame.insetBy(dx: -4, dy: -4).intersects(frameInWindow) {
-                return true
-            }
-        }
-        for child in root.subviews {
-            if matchesAddProbe(frameInWindow: frameInWindow, in: child) { return true }
-        }
-        return false
+        if view.accessibilityIdentifier() == "group-add-button" { return true }
+        if view is NSControl, view.accessibilityLabel() == L10n.string("Add Tool") { return true }
+        return window.toolbar?.items.contains { item in
+            guard item.itemIdentifier == ShellToolbarController.ItemID.leftAdd
+                || item.itemIdentifier == ShellToolbarController.ItemID.rightAdd,
+                let button = item.view else { return false }
+            return view === button || view.isDescendant(of: button)
+        } == true
     }
 
     private static func editor(in window: NSWindow) -> NSView? {

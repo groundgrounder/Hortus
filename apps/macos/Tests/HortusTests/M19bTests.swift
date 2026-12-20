@@ -14,19 +14,16 @@ struct M19bTests {
         application.core = fixture.core
         _ = await application.openExternalURLs([fixture.url], presentAlerts: false)
         let controller = try #require(application.standaloneRecords.first)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 640),
-                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        defer { window.close() }
-        let probe = StandaloneWindowRegistration.Probe(application: application, controller: controller)
-        window.contentView?.addSubview(probe)
+        let windowController = try #require(application.standaloneWindowControllers[controller.id])
+        let window = try #require(windowController.window)
+        defer { windowController.close() }
         #expect(controller.window === window)
         #expect(controller.focusGuard?.mode == .mainWindow)
         let focusGuard = try #require(controller.focusGuard)
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
         try await Task.sleep(for: .milliseconds(50))
         #expect(controller.focusGuard === focusGuard)
-        #expect(window.delegate === controller.delegate)
+        #expect(window.delegate === windowController)
         #expect(window.identifier != ToolbarFocusGuard.settingsIdentifier)
         await withCheckedContinuation { done in application.beginShutdownCleanup { done.resume() } }
     }
@@ -124,25 +121,21 @@ struct M19bTests {
         let window = fixture.window
         let contentView = try #require(window.contentView)
 
-        // 模拟左侧栏 TabStrip 的 `+` 按钮（含 accessibilityIdentifier 与 ContentFrameProbe 两种识别路径）
+        // 模拟左侧栏 TabStrip 的 `+` 按钮（含辅助功能标识符和标签两种识别路径）
         let addButtonByID = NSButton(title: "+", target: nil, action: nil)
         addButtonByID.frame = NSRect(x: 200, y: 540, width: 26, height: 26)
         addButtonByID.setAccessibilityIdentifier("group-add-button")
-        addButtonByID.setAccessibilityLabel(L10n.string("Add Tool"))
         contentView.addSubview(addButtonByID)
 
-        let probeID = UUID().uuidString
-        let addProbe = NSView(frame: NSRect(x: 240, y: 540, width: 26, height: 26))
-        addProbe.identifier = NSUserInterfaceItemIdentifier("group-add-" + probeID)
-        contentView.addSubview(addProbe)
-        let addButtonByProbe = NSButton(title: "", target: nil, action: nil)
-        addButtonByProbe.frame = NSRect(x: 240, y: 540, width: 26, height: 26)
-        contentView.addSubview(addButtonByProbe)
+        let addButtonByLabel = NSButton(title: "", target: nil, action: nil)
+        addButtonByLabel.frame = NSRect(x: 240, y: 540, width: 26, height: 26)
+        addButtonByLabel.setAccessibilityLabel(L10n.string("Add Tool"))
+        contentView.addSubview(addButtonByLabel)
 
         var simulatedEvent: NSEvent? = nil
         let guardObj = ToolbarFocusGuard(window: window, currentEventProvider: { simulatedEvent })
         #expect(guardObj.isGuardedChromeControl(addButtonByID, of: window))
-        #expect(guardObj.isGuardedChromeControl(addButtonByProbe, of: window))
+        #expect(guardObj.isGuardedChromeControl(addButtonByLabel, of: window))
         #expect(!guardObj.isGuardedChromeControl(fixture.view, of: window))
 
         // 1. 非用户主动触发（窗口启动 / 自动激活，currentEvent == nil）：焦点不得停留在 `+` 按钮上，应交回正文编辑器
@@ -152,10 +145,10 @@ struct M19bTests {
         #expect(window.firstResponder !== addButtonByID)
         #expect(window.firstResponder === fixture.view)
 
-        // 通过几何探针识别的 `+` 按钮同样被拦截并交回正文
-        window.makeFirstResponder(addButtonByProbe)
+        // 通过辅助功能标签识别的 `+` 按钮同样被拦截并交回正文
+        window.makeFirstResponder(addButtonByLabel)
         try await Task.sleep(for: .milliseconds(30))
-        #expect(window.firstResponder !== addButtonByProbe)
+        #expect(window.firstResponder !== addButtonByLabel)
         #expect(window.firstResponder === fixture.view)
 
         // 2. 用户主动按 Tab 导航时，允许 `+` 按钮获得并保持焦点
@@ -177,9 +170,9 @@ struct M19bTests {
             eventNumber: 1, clickCount: 1, pressure: 1
         ))
         simulatedEvent = clickEvent
-        window.makeFirstResponder(addButtonByProbe)
+        window.makeFirstResponder(addButtonByLabel)
         try await Task.sleep(for: .milliseconds(30))
-        #expect(window.firstResponder !== addButtonByProbe)
+        #expect(window.firstResponder !== addButtonByLabel)
         #expect(window.firstResponder === fixture.view)
 
         await fixture.close()
@@ -484,6 +477,11 @@ struct M19bTests {
         let handle = try fixture.core.openVault(path: fixture.vault.path)
         defer { handle.close() }
         handle.updateSearchIndex(upserted: ["architecture.md", "roadmap.md", "note.md"], removed: [])
+        fixture.coordinator.update(NoteText(
+            text: fixture.document.text, path: fixture.path, vault: fixture.vault.path, fontSize: 15,
+            service: fixture.service, core: nil, document: fixture.document,
+            remember: { _, _ in }, knowledgeHandle: handle
+        ))
         try await fixture.ready()
         fixture.window.makeFirstResponder(fixture.view)
         fixture.view.setSelectedRange(NSRange(location: (fixture.view.string as NSString).length, length: 0))
@@ -495,12 +493,24 @@ struct M19bTests {
         }
         #expect(fixture.view.linkCompletion.onScreen)
         let popup = try #require(fixture.view.linkCompletion.activePanel)
+        let host = try #require(popup.contentView)
         #expect(!popup.canBecomeKey)
         #expect(!popup.canBecomeMain)
         #expect(fixture.window.firstResponder === fixture.view)
         #expect(fixture.view.linkCompletion.results.count >= 2)
         #expect(fixture.view.linkCompletion.selected == 0)
 
+        // 更改查询并清空，候选宿主仍属于同一个非激活浮窗。
+        for query in ["a", ""] {
+            fixture.view.insertText(query, replacementRange: NSRange(location: 6, length: fixture.view.string.utf16.count - 6))
+            #expect(fixture.view.string == "See [[" + query)
+            for _ in 0..<100 where !fixture.view.linkCompletion.onScreen {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            #expect(fixture.view.linkCompletion.onScreen)
+            #expect(fixture.view.linkCompletion.activePanel === popup)
+            #expect(popup.contentView === host)
+        }
         // 下方向键移动选中项
         let downEvent = try #require(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [],
@@ -509,7 +519,9 @@ struct M19bTests {
         ))
         #expect(fixture.view.linkCompletion.keyDown(downEvent, in: fixture.view))
         #expect(fixture.view.linkCompletion.selected == 1)
-        let chosenTarget = fixture.view.linkCompletion.results[1].insertTarget
+        #expect(fixture.view.linkCompletion.activePanel === popup)
+        #expect(popup.contentView === host)
+        let chosenTarget = try #require(fixture.view.linkCompletion.results.dropFirst().first?.insertTarget)
 
         // 回车接受补全并关闭浮窗
         let returnEvent = try #require(NSEvent.keyEvent(

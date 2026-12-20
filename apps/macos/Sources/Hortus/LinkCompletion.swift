@@ -42,6 +42,7 @@ final class LinkCompletion {
     }
 
     private var panel: SuggestionPanel?
+    private var rowsHost: NSHostingView<LinkCompletionRows>?
     private weak var editor: DiagramTextView?
     private var request: Request?
     private var dismissed: Request?
@@ -96,6 +97,8 @@ final class LinkCompletion {
         editor?.onLinkCompletionState?(false)
         editor = nil
         hidePanel()
+        panel = nil
+        rowsHost = nil
     }
 
     private func hidePanel() {
@@ -103,7 +106,6 @@ final class LinkCompletion {
             panel.parent?.removeChildWindow(panel)
             panel.orderOut(nil)
         }
-        panel = nil
     }
 
     func keyDown(_ event: NSEvent, in view: DiagramTextView) -> Bool {
@@ -168,9 +170,16 @@ final class LinkCompletion {
             panel = popup
         }
         popup.appearance = view.effectiveAppearance
-        popup.contentView = NSHostingView(rootView: LinkCompletionRows(hits: results, selected: selected) { [weak self, weak view] index in
+        let rows = LinkCompletionRows(hits: results, selected: selected) { [weak self, weak view] index in
             if let view { self?.accept(index, in: view) }
-        })
+        }
+        if let rowsHost {
+            rowsHost.rootView = rows
+        } else {
+            let host = NSHostingView(rootView: rows)
+            rowsHost = host
+            popup.contentView = host
+        }
         popup.setFrame(rect, display: true)
         InspectionWindowPolicy.orderPopup(popup, relativeTo: window)
     }
