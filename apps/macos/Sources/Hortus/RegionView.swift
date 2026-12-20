@@ -256,10 +256,24 @@ private struct OptionalContentFrameProbe: ViewModifier {
     }
 }
 
+private struct OptionalAccentForeground: ViewModifier {
+    let active: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if active {
+            content.foregroundStyle(Color.accentColor)
+        } else {
+            content
+        }
+    }
+}
+
 /// 主窗顶栏统一 36 × 36 pt 液态玻璃单图标圆形按钮（与 `left-add` / `right-add` 同源材质与光学字号）。
 struct ToolbarControlButton: View {
     let systemImage: String
     let accessibilityLabel: String
+    var toolbarLabel: String? = nil
     let help: String
     var accessibilityID: String? = nil
     var probeName: String? = nil
@@ -268,10 +282,15 @@ struct ToolbarControlButton: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Label(accessibilityLabel, systemImage: systemImage)
-                .labelStyle(.iconOnly)
-                .font(.system(size: iconSize, weight: .medium))
-                .foregroundStyle(active ? Color.accentColor : Color.primary)
+            Label {
+                Text(toolbarLabel ?? accessibilityLabel)
+            } icon: {
+                Image(systemName: systemImage)
+                    .font(.system(size: iconSize, weight: .medium))
+                    .modifier(OptionalAccentForeground(active: active))
+                    .frame(width: ChromeMetrics.toolbarSymbolSize, height: ChromeMetrics.toolbarSymbolSize)
+            }
+            .labelStyle(.iconOnly)
         }
         .help(help)
         .accessibilityLabel(accessibilityLabel)
@@ -758,6 +777,7 @@ struct ToolbarSidebarMenuButton: View {
             icon
                 .contentShape(.capsule)
         }
+        .modifier(ToolbarSidebarMenuButtonStyle(isAdd: isAdd))
         .help(label)
         .accessibilityLabel(label)
         .accessibilityIdentifier(isAdd ? "group-add-button" : "toolbar-\(region.rawValue)-more-tools")
@@ -780,10 +800,14 @@ struct ToolbarSidebarMenuButton: View {
     @ViewBuilder private var icon: some View {
         switch kind {
         case .add:
-            Image(systemName: "plus")
-                .font(.system(size: ChromeMetrics.toolbarSymbolSize, weight: .medium))
-                .foregroundStyle(.primary)
-                .frame(width: ToolbarToolSwitcherLayout.addButtonWidth, height: ChromeMetrics.topbarTabHeight)
+            Label {
+                Text(label)
+            } icon: {
+                Image(systemName: "plus")
+                    .font(.system(size: ChromeMetrics.toolbarSymbolSize, weight: .medium))
+                    .frame(width: ChromeMetrics.toolbarSymbolSize, height: ChromeMetrics.toolbarSymbolSize)
+            }
+            .labelStyle(.iconOnly)
         case .overflow:
             chevron.frame(width: ToolbarToolSwitcherLayout.chevronWidth, height: ChromeMetrics.toolbarSwitcherItemHeight)
         case .compact(let tool, let ordinal):
@@ -801,6 +825,19 @@ struct ToolbarSidebarMenuButton: View {
         Image(systemName: "chevron.down")
             .font(.system(size: 9, weight: .semibold))
             .foregroundStyle(.primary)
+    }
+}
+
+private struct ToolbarSidebarMenuButtonStyle: ViewModifier {
+    let isAdd: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isAdd {
+            content
+        } else {
+            content.buttonStyle(.plain)
+        }
     }
 }
 

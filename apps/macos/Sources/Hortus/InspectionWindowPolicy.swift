@@ -129,6 +129,7 @@ enum InspectionWindowPolicy {
                 || arg.hasPrefix("--diagram-scroll-stability=")
                 || arg.hasPrefix("--toolbar-inspection=")
                 || arg.hasPrefix(M33aInspection.argument)
+                || arg.hasPrefix("--standalone-metrics=")
                 || arg.hasPrefix("--terminal-inspection=")
                 || arg.hasPrefix("--terminal-idle=")
                 || arg.hasPrefix("--multi-window-inspection=")

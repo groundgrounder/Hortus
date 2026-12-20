@@ -7,12 +7,13 @@ struct ShellView: View {
     @Environment(ApplicationWorkspace.self) private var application
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
     @State private var toolbarWidth: CGFloat = 1320
     @State private var geometry = ToolbarGeometry()
 
     var body: some View {
         let span = tabsSpan
-        let forceLeadingClearance = showsSourceModeButton
+        let forceLeadingClearance = showsSourceModeButton && !geometry.usesNativeSidebarTrackingSeparator
         let mountsAlignmentSpacer = ToolbarGeometry.shouldMountAlignmentSpacer(
             leftShown: layout.isShown(.left),
             alignmentWidth: span.alignmentWidth,
@@ -39,13 +40,12 @@ struct ShellView: View {
         let totalTabsItemWidth = residualLeadingInset + effectiveTabsWidth
         ZStack {
             NativeShellSplitView(
-                left: AnyView(RegionView(region: .left)
-                    .background(ContentFrameProbe(name: "left-panel"))),
-                detail: AnyView(EditorView(insets: .init())
-                    .background(Color(nsColor: .textBackgroundColor))),
-                right: AnyView(RegionView(region: .right)),
-                layout: layout
+                application: application,
+                layout: layout,
+                workspace: workspace,
+                contrastOverride: contrastOverride
             )
+            .ignoresSafeArea()
             edgeDropZones
             QuickOpenOverlay()
         }
@@ -202,7 +202,8 @@ struct ShellView: View {
             rightSidebarWidth: layout.size[.right] ?? 0,
             alignedOrigin: geometry.effectiveAlignedOrigin(
                 leftShown: layout.isShown(.left),
-                leftToolsWidth: leftToolsWidth
+                leftToolsWidth: leftToolsWidth,
+                leftSidebarWidth: layout.size[.left] ?? 0
             ),
             compactOrigin: geometry.compactOrigin,
             measuredTrailingClearance: geometry.effectiveTrailingClearance(
@@ -222,23 +223,23 @@ struct ShellView: View {
     }
 
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
-        ToolbarItem(id: "left-panel", placement: .navigation) {
+        ToolbarItem(id: "left-panel") {
             toggle(.left, symbol: "sidebar.left", help: "Left Sidebar ⌃⌘S")
         }
         if let resolution = leftToolsResolution {
-            ToolbarItem(id: "left-tools", placement: .navigation) {
+            ToolbarItem(id: "left-tools") {
                 ToolbarToolSwitcher(region: .left, groups: layout.availableGroups(in: .left), resolution: resolution)
             }
             .sharedBackgroundVisibility(.hidden)
             if resolution.mode == .full {
-                ToolbarItem(id: "left-add", placement: .navigation) {
+                ToolbarItem(id: "left-add") {
                     ToolbarSidebarMenuButton(region: .left, kind: .add)
                 }
             }
         }
         if !workspace.tabs.isEmpty {
             let span = tabsSpan
-            let forceLeadingClearance = showsSourceModeButton
+            let forceLeadingClearance = showsSourceModeButton && !geometry.usesNativeSidebarTrackingSeparator
             let mountsAlignmentSpacer = ToolbarGeometry.shouldMountAlignmentSpacer(
                 leftShown: layout.isShown(.left),
                 alignmentWidth: span.alignmentWidth,
@@ -266,12 +267,16 @@ struct ShellView: View {
                 ToolbarItem(id: "editor-alignment") {
                     Color.clear.frame(width: alignmentSpacerWidth, height: 1)
                 }
+                .sharedBackgroundVisibility(.hidden)
+            } else if showsSourceModeButton {
+                ToolbarSpacer(.fixed)
             }
             if let document = workspace.current?.document, document.isMarkdown {
                 ToolbarItem(id: "source-mode") {
                     ToolbarControlButton(
                         systemImage: "chevron.left.forwardslash.chevron.right",
                         accessibilityLabel: L10n.string("Source Mode"),
+                        toolbarLabel: L10n.string("Source"),
                         help: L10n.string("Source Mode ⌘/"),
                         accessibilityID: "source-mode-toggle",
                         probeName: "toolbar-source-mode",
@@ -293,6 +298,7 @@ struct ShellView: View {
                     ToolbarControlButton(
                         systemImage: reading ? "pencil" : "book",
                         accessibilityLabel: reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"),
+                        toolbarLabel: reading ? L10n.string("Editing") : L10n.string("Reading"),
                         help: reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"),
                         accessibilityID: "read-edit-toggle",
                         probeName: "toolbar-read-edit-toggle"
@@ -341,28 +347,86 @@ struct ShellView: View {
     }
 }
 
+private struct ShellSidebarPane: View {
+    let region: Region
+    let application: ApplicationWorkspace
+    let layout: Layout
+    let workspace: Workspace
+    let contrastOverride: Bool
+
+    var body: some View {
+        RegionView(region: region)
+            .background {
+                if region == .left {
+                    ContentFrameProbe(name: "left-panel")
+                }
+            }
+            .environment(\.sidebarContrastOverride, contrastOverride)
+            .environment(application)
+            .environment(layout)
+            .environment(workspace)
+    }
+}
+
+private struct ShellDetailPane: View {
+    let application: ApplicationWorkspace
+    let layout: Layout
+    let workspace: Workspace
+    let contrastOverride: Bool
+
+    var body: some View {
+        EditorView(insets: .init())
+            .background(Color(nsColor: .textBackgroundColor))
+            .environment(\.sidebarContrastOverride, contrastOverride)
+            .environment(application)
+            .environment(layout)
+            .environment(workspace)
+    }
+}
+
 /// AppKit owns the sidebar and inspector glass, dividers, safe areas and collapse behavior.
 struct NativeShellSplitView: NSViewControllerRepresentable {
-    let left: AnyView
-    let detail: AnyView
-    let right: AnyView
+    let application: ApplicationWorkspace
     let layout: Layout
+    let workspace: Workspace
+    let contrastOverride: Bool
 
     func makeNSViewController(context: Context) -> Controller {
-        Controller(left: left, detail: detail, right: right, layout: layout)
+        Controller(
+            left: AnyView(ShellSidebarPane(
+                region: .left, application: application, layout: layout, workspace: workspace,
+                contrastOverride: contrastOverride
+            )),
+            detail: AnyView(ShellDetailPane(
+                application: application, layout: layout, workspace: workspace,
+                contrastOverride: contrastOverride
+            )),
+            right: AnyView(ShellSidebarPane(
+                region: .right, application: application, layout: layout, workspace: workspace,
+                contrastOverride: contrastOverride
+            )),
+            layout: layout
+        )
     }
 
     func updateNSViewController(_ controller: Controller, context: Context) {
-        controller.update(left: left, detail: detail, right: right, layout: layout)
+        controller.sync(layout: layout)
     }
 
     @MainActor
     final class Controller: NSSplitViewController {
-        private var leftHost: NSHostingController<AnyView>
-        private var detailHost: NSHostingController<AnyView>
-        private var rightHost: NSHostingController<AnyView>
+        private static let minimumReadyWidth: CGFloat = 400
+        private static let minimumDetailWidth: CGFloat = 120
+
+        private let leftHost: NSHostingController<AnyView>
+        private let detailHost: NSHostingController<AnyView>
+        private let rightHost: NSHostingController<AnyView>
         private weak var model: Layout?
         private var applyingState = false
+        private var hasAppliedInitialLayout = false
+        private var dragStartWidths: [Region: CGFloat] = [:]
+        private var toolbarDelegateProxy: ToolbarTrackingSeparatorDelegate?
+        private weak var observedToolbar: NSToolbar?
 
         init(left: AnyView, detail: AnyView, right: AnyView, layout: Layout) {
             leftHost = NSHostingController(rootView: left)
@@ -373,15 +437,26 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
             let sidebar = NSSplitViewItem(sidebarWithViewController: leftHost)
             sidebar.minimumThickness = SidebarResizePolicy.minWidth
             sidebar.maximumThickness = SidebarResizePolicy.maxWidth
+            sidebar.canCollapse = true
+            sidebar.canCollapseFromWindowResize = false
             sidebar.allowsFullHeightLayout = true
             sidebar.automaticallyAdjustsSafeAreaInsets = true
+            sidebar.holdingPriority = .defaultLow + 10
+
             let detailItem = NSSplitViewItem(viewController: detailHost)
+            detailItem.minimumThickness = Self.minimumDetailWidth
             detailItem.automaticallyAdjustsSafeAreaInsets = true
+            detailItem.holdingPriority = .defaultLow
+
             let inspector = NSSplitViewItem(inspectorWithViewController: rightHost)
             inspector.minimumThickness = SidebarResizePolicy.minWidth
             inspector.maximumThickness = SidebarResizePolicy.maxWidth
+            inspector.canCollapse = true
+            inspector.canCollapseFromWindowResize = false
             inspector.allowsFullHeightLayout = true
             inspector.automaticallyAdjustsSafeAreaInsets = true
+            inspector.holdingPriority = .defaultLow + 10
+
             addSplitViewItem(sidebar)
             addSplitViewItem(detailItem)
             addSplitViewItem(inspector)
@@ -392,57 +467,231 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
-        func update(left: AnyView, detail: AnyView, right: AnyView, layout: Layout) {
-            leftHost.rootView = left
-            detailHost.rootView = detail
-            rightHost.rootView = right
+        func sync(layout: Layout) {
             model = layout
-            applyState()
+            guard splitView.bounds.width >= Self.minimumReadyWidth else { return }
+            applyState(force: !hasAppliedInitialLayout)
         }
 
         override func viewDidLayout() {
             super.viewDidLayout()
-            applyState()
+            installToolbarTrackingDelegateIfNeeded()
+            guard !hasAppliedInitialLayout, splitView.bounds.width >= Self.minimumReadyWidth else { return }
+            applyState(force: true)
+        }
+
+        override func viewDidAppear() {
+            super.viewDidAppear()
+            installToolbarTrackingDelegateIfNeeded()
+        }
+
+        private func installToolbarTrackingDelegateIfNeeded() {
+            guard let window = view.window,
+                  window.styleMask.contains(.fullSizeContentView),
+                  let toolbar = window.toolbar else { return }
+            if observedToolbar === toolbar, toolbar.delegate === toolbarDelegateProxy {
+                return
+            }
+            if toolbar.delegate is ToolbarTrackingSeparatorDelegate {
+                return
+            }
+            let proxy = ToolbarTrackingSeparatorDelegate(splitView: splitView, forwarding: toolbar.delegate)
+            toolbarDelegateProxy = proxy
+            observedToolbar = toolbar
+            toolbar.delegate = proxy
+            if let model {
+                _ = ToolbarGeometry.synchronizeSidebarTrackingSeparator(in: window, leftShown: model.isShown(.left))
+            }
+        }
+
+        private var isInteractiveDividerEvent: Bool {
+            guard let event = NSApp?.currentEvent else { return false }
+            let isPointer = event.type == .leftMouseDragged
+                || event.type == .leftMouseDown
+                || event.type == .leftMouseUp
+            return isPointer && !(view.window?.inLiveResize ?? false)
+        }
+
+        override func splitViewWillResizeSubviews(_ notification: Notification) {
+            guard !applyingState, hasAppliedInitialLayout, isInteractiveDividerEvent, let model else { return }
+            if dragStartWidths[.left] == nil, !splitViewItems[0].isCollapsed {
+                dragStartWidths[.left] = model.size[.left] ?? Layout.defaultSidebarWidth
+            }
+            if dragStartWidths[.right] == nil, !splitViewItems[2].isCollapsed {
+                dragStartWidths[.right] = model.size[.right] ?? Layout.defaultSidebarWidth
+            }
         }
 
         override func splitViewDidResizeSubviews(_ notification: Notification) {
             super.splitViewDidResizeSubviews(notification)
-            guard !applyingState, let model else { return }
+            guard !applyingState,
+                  hasAppliedInitialLayout,
+                  splitView.bounds.width >= Self.minimumReadyWidth,
+                  isInteractiveDividerEvent,
+                  let model else { return }
             let views = splitView.arrangedSubviews
-            if views.count == 3 {
-                if !splitViewItems[0].isCollapsed { model.size[.left] = views[0].frame.width }
-                if !splitViewItems[2].isCollapsed { model.size[.right] = views[2].frame.width }
+            guard views.count == 3 else { return }
+            let eventType = NSApp?.currentEvent?.type
+            let leftCollapsed = splitViewItems[0].isCollapsed
+            let rightCollapsed = splitViewItems[2].isCollapsed
+            let leftWidth = min(max(views[0].frame.width, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
+            let rightWidth = min(max(views[2].frame.width, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
+            let leftRestore = dragStartWidths[.left]
+            let rightRestore = dragStartWidths[.right]
+            if eventType == .leftMouseUp {
+                dragStartWidths.removeAll()
+            }
+            Task { @MainActor [weak self, weak model] in
+                guard let self, let model, !self.applyingState else { return }
+                if leftCollapsed {
+                    if model.isShown(.left) {
+                        if let restore = leftRestore {
+                            model.size[.left] = min(max(restore, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
+                        }
+                        model.visible[.left] = false
+                    }
+                } else if abs((model.size[.left] ?? 0) - leftWidth) > 0.5 {
+                    model.size[.left] = leftWidth
+                }
+                if rightCollapsed {
+                    if model.isShown(.right) {
+                        if let restore = rightRestore {
+                            model.size[.right] = min(max(restore, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
+                        }
+                        model.visible[.right] = false
+                    }
+                } else if abs((model.size[.right] ?? 0) - rightWidth) > 0.5 {
+                    model.size[.right] = rightWidth
+                }
             }
         }
 
         override func splitView(_ splitView: NSSplitView, constrainSplitPosition proposedPosition: CGFloat,
                                 ofSubviewAt dividerIndex: Int) -> CGFloat {
+            let totalWidth = splitView.bounds.width
+            guard totalWidth >= Self.minimumReadyWidth else { return proposedPosition }
             let divider = splitView.dividerThickness
             if dividerIndex == 0 {
-                return min(max(proposedPosition, SidebarResizePolicy.minWidth),
-                           splitView.bounds.width - SidebarResizePolicy.minWidth * 2 - divider)
+                if !applyingState, hasAppliedInitialLayout, isInteractiveDividerEvent,
+                   proposedPosition < SidebarResizePolicy.collapseThreshold {
+                    return 0
+                }
+                let rightOccupied: CGFloat = splitViewItems[2].isCollapsed
+                    ? 0
+                    : (splitView.arrangedSubviews.count == 3 ? max(SidebarResizePolicy.minWidth, splitView.arrangedSubviews[2].frame.width) + divider : SidebarResizePolicy.minWidth + divider)
+                let upper = min(SidebarResizePolicy.maxWidth, max(SidebarResizePolicy.minWidth, totalWidth - rightOccupied - Self.minimumDetailWidth - divider))
+                return min(max(proposedPosition, SidebarResizePolicy.minWidth), upper)
+            } else {
+                let proposedRight = totalWidth - proposedPosition - divider
+                if !applyingState, hasAppliedInitialLayout, isInteractiveDividerEvent,
+                   proposedRight < SidebarResizePolicy.collapseThreshold {
+                    return totalWidth
+                }
+                let leftOccupied: CGFloat = splitViewItems[0].isCollapsed
+                    ? 0
+                    : (splitView.arrangedSubviews.count == 3 ? max(SidebarResizePolicy.minWidth, splitView.arrangedSubviews[0].frame.width) + divider : SidebarResizePolicy.minWidth + divider)
+                let maxRight = min(SidebarResizePolicy.maxWidth, max(SidebarResizePolicy.minWidth, totalWidth - leftOccupied - Self.minimumDetailWidth - divider))
+                let clampedRight = min(max(proposedRight, SidebarResizePolicy.minWidth), maxRight)
+                return totalWidth - clampedRight - divider
             }
-            return min(max(proposedPosition, SidebarResizePolicy.minWidth),
-                       splitView.bounds.width - SidebarResizePolicy.minWidth - divider)
         }
 
-        private func applyState() {
-            guard let model, splitViewItems.count == 3 else { return }
+        private func applyState(force: Bool) {
+            guard let model, splitViewItems.count == 3, splitView.bounds.width >= Self.minimumReadyWidth else { return }
+            let wantLeftCollapsed = !model.isShown(.left)
+            let wantRightCollapsed = !model.isShown(.right)
+            let leftTarget = min(max(model.size[.left] ?? Layout.defaultSidebarWidth, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
+            let rightTarget = min(max(model.size[.right] ?? Layout.defaultSidebarWidth, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
+
+            let collapseChanged = splitViewItems[0].isCollapsed != wantLeftCollapsed
+                || splitViewItems[2].isCollapsed != wantRightCollapsed
+            let views = splitView.arrangedSubviews
+            let currentLeft = views.count == 3 ? views[0].frame.width : 0
+            let currentRight = views.count == 3 ? views[2].frame.width : 0
+            let leftDelta = !wantLeftCollapsed && abs(currentLeft - leftTarget) > 0.5
+            let rightDelta = !wantRightCollapsed && abs(currentRight - rightTarget) > 0.5
+
+            guard force || collapseChanged || leftDelta || rightDelta else {
+                hasAppliedInitialLayout = true
+                return
+            }
+
             applyingState = true
-            splitViewItems[0].isCollapsed = !model.isShown(.left)
-            splitViewItems[2].isCollapsed = !model.isShown(.right)
-            view.layoutSubtreeIfNeeded()
-            let leftWidth = model.size[.left] ?? Layout.defaultSidebarWidth
-            let rightWidth = model.size[.right] ?? Layout.defaultSidebarWidth
-            if !splitViewItems[0].isCollapsed {
-                splitView.setPosition(leftWidth, ofDividerAt: 0)
+            defer {
+                applyingState = false
+                hasAppliedInitialLayout = true
             }
-            if !splitViewItems[2].isCollapsed {
-                splitView.setPosition(splitView.bounds.width - rightWidth - splitView.dividerThickness,
-                                      ofDividerAt: splitViewItems[1].isCollapsed ? 0 : 1)
+            if splitViewItems[0].isCollapsed != wantLeftCollapsed {
+                splitViewItems[0].isCollapsed = wantLeftCollapsed
             }
-            applyingState = false
+            if splitViewItems[2].isCollapsed != wantRightCollapsed {
+                splitViewItems[2].isCollapsed = wantRightCollapsed
+            }
+            let totalWidth = splitView.bounds.width
+            let divider = splitView.dividerThickness
+            if !wantLeftCollapsed && (force || collapseChanged || leftDelta) {
+                splitView.setPosition(leftTarget, ofDividerAt: 0)
+            }
+            if !wantRightCollapsed && (force || collapseChanged || rightDelta) {
+                splitView.setPosition(totalWidth - rightTarget - divider, ofDividerAt: 1)
+            }
         }
+    }
+}
+
+/// 轻量 `NSToolbarDelegate` 转发代理：仅向系统工具栏补齐 `.sidebarTrackingSeparator` /
+/// `.inspectorTrackingSeparator` 两个公开分栏追踪分隔项，其余全部原样转发给 SwiftUI 工具栏代理。
+@MainActor
+private final class ToolbarTrackingSeparatorDelegate: NSObject, NSToolbarDelegate {
+    weak var splitView: NSSplitView?
+    nonisolated(unsafe) weak var forwarding: (any NSToolbarDelegate)?
+
+    init(splitView: NSSplitView, forwarding: (any NSToolbarDelegate)?) {
+        self.splitView = splitView
+        self.forwarding = forwarding
+        super.init()
+    }
+
+    override func responds(to selector: Selector!) -> Bool {
+        if super.responds(to: selector) { return true }
+        return MainActor.assumeIsolated { forwarding?.responds(to: selector) ?? false }
+    }
+
+    override func forwardingTarget(for selector: Selector!) -> Any? {
+        forwarding
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        if itemIdentifier == .sidebarTrackingSeparator, let splitView {
+            return NSTrackingSeparatorToolbarItem(
+                identifier: .sidebarTrackingSeparator,
+                splitView: splitView,
+                dividerIndex: 0
+            )
+        }
+        if itemIdentifier == .inspectorTrackingSeparator, let splitView, splitView.arrangedSubviews.count >= 3 {
+            return NSTrackingSeparatorToolbarItem(
+                identifier: .inspectorTrackingSeparator,
+                splitView: splitView,
+                dividerIndex: 1
+            )
+        }
+        return forwarding?.toolbar?(toolbar, itemForItemIdentifier: itemIdentifier, willBeInsertedIntoToolbar: flag)
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        var ids = forwarding?.toolbarAllowedItemIdentifiers?(toolbar) ?? []
+        if !ids.contains(.sidebarTrackingSeparator) { ids.append(.sidebarTrackingSeparator) }
+        if !ids.contains(.inspectorTrackingSeparator) { ids.append(.inspectorTrackingSeparator) }
+        return ids
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        forwarding?.toolbarDefaultItemIdentifiers?(toolbar) ?? []
     }
 }
 

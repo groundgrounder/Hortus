@@ -175,4 +175,166 @@ struct M33aTests {
         #expect(add.items.first?.title == L10n.string("Split"))
         #expect(!add.items.contains { $0.state == .on })
     }
+
+    @Test func nativeSplitViewAndToolbarPlatterTree() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let fixture = try CloseTests.Fixture()
+        defer { fixture.cleanup() }
+        let application = ApplicationWorkspace()
+        application.core = fixture.core
+        application.configure(application.initial)
+        let record = application.initial
+        let layout = record.layout
+        let workspace = record.workspace
+        try "# Note\n\n## Section\n\nBody.\n".write(
+            to: fixture.vault.appendingPathComponent("Alpha.md"), atomically: true, encoding: .utf8
+        )
+        let context = VaultContext(handle: try fixture.core.openVault(path: fixture.vault.path))
+        application.contexts[context.root] = context
+        await workspace.attach(context, state: nil)
+        for _ in 0..<100 where workspace.scanning {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        workspace.openNote("Alpha.md")
+        for _ in 0..<100 where workspace.current?.document == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        layout.visible[.left] = true
+        layout.visible[.right] = true
+        layout.size[.left] = 304
+        layout.size[.right] = 304
+
+        let rootView = ShellView()
+            .environment(application)
+            .environment(layout)
+            .environment(workspace)
+            .frame(minWidth: 900, minHeight: 560)
+        let host = NSHostingController(rootView: rootView)
+        let window = NSWindow(contentViewController: host)
+        window.styleMask.insert(.fullSizeContentView)
+        window.toolbarStyle = .unified
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 760), display: true)
+        application.register(window, record: record)
+        TestWindowSupport.present(window)
+        defer { window.close() }
+
+        func settle(_ ms: Int = 300) async throws {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(ms))
+            window.layoutIfNeeded()
+        }
+        try await settle(400)
+
+        let baseline = M33aInspection.measure(window, layout: layout)
+        #expect(baseline["split_view_controllers"] as? Int == 1)
+        #expect(baseline["split_item_behaviors"] as? [String] == ["sidebar", "default", "inspector"])
+        #expect((baseline["split_view_shadow_count"] as? Int ?? 0) >= 2)
+        #expect((baseline["split_divider_count"] as? Int ?? 0) >= 2)
+        #expect((baseline["sidebar_glass_effect_count"] as? Int ?? 0) >= 2)
+        #expect(baseline["distinct_item_platter_count"] as? Int == 6)
+        #expect((baseline["center_spread"] as? CGFloat ?? 99) <= 1.0)
+        #expect(baseline["first_responder_in_toolbar"] as? Bool == false)
+        #expect(baseline["window_constraints_reported"] as? Int == 0)
+        #expect((baseline["sidebar_depths"] as? [[String: CGFloat]])?.isEmpty == true)
+
+        let items = try #require(baseline["items"] as? [String: [String: Any]])
+        for standaloneID in ["left-panel", "left-add", "source-mode", "read-edit-toggle", "right-add", "right-panel"] {
+            let entry = try #require(items[standaloneID])
+            #expect(entry["in_platter"] as? Bool == true, "\(standaloneID) 必须挂载于原生 NSToolbarPlatterView")
+            #expect((entry["platter_center_delta"] as? CGFloat ?? 99) <= 1.0)
+            let control = try #require(entry["control"] as? [String: CGFloat])
+            #expect(abs((control["height"] ?? 0) - 36) <= 1.0)
+            #expect(abs((control["width"] ?? 0) - 36) <= 1.0)
+        }
+
+        // 左右收起后对应开关按钮始终保持可见且可重新展开
+        layout.visible[.left] = false
+        try await settle(260)
+        let leftCollapsed = M33aInspection.measure(window, layout: layout)
+        #expect(leftCollapsed["left_panel_visible"] as? Bool == true)
+
+        layout.visible[.left] = true
+        layout.visible[.right] = false
+        try await settle(260)
+        let rightCollapsed = M33aInspection.measure(window, layout: layout)
+        #expect(rightCollapsed["right_panel_visible"] as? Bool == true)
+
+        // 全宽矩阵（180 / 215 / 260 / 304 / 420 pt）严格守缝 >= 8 pt
+        layout.visible[.right] = true
+        for width in [180, 215, 260, 304, 420] as [CGFloat] {
+            let winW: CGFloat = width <= 260 ? 900 : 1320
+            window.setFrame(NSRect(x: 60, y: 60, width: winW, height: 760), display: true)
+            layout.size = [.left: width, .right: width]
+            try await settle(280)
+            let sample = M33aInspection.measure(window, layout: layout)
+            let leftClearance = try #require(sample["left_clearance"] as? CGFloat)
+            let rightClearance = try #require(sample["right_clearance"] as? CGFloat)
+            #expect(leftClearance >= 8.0, "w=\(width) left_clearance=\(leftClearance)")
+            #expect(rightClearance >= 8.0, "w=\(width) right_clearance=\(rightClearance)")
+            #expect(sample["window_constraints_reported"] as? Int == 0)
+        }
+
+        await workspace.releaseDocuments()
+        await context.close()
+
+        // 单文件轻量窗 2 栏原生 NSSplitViewController 与 4 枚独立原生 NSToolbarPlatterView
+        let standaloneFile = fixture.vault.appendingPathComponent("StandaloneNative.md")
+        try "# Standalone\n\n## Outline Heading\n\nBody.\n".write(to: standaloneFile, atomically: true, encoding: .utf8)
+        let standaloneApp = ApplicationWorkspace()
+        standaloneApp.core = fixture.core
+        _ = await standaloneApp.openExternalURLs([standaloneFile], presentAlerts: false)
+        let standaloneController = try #require(standaloneApp.standaloneRecords.first)
+        standaloneController.outlineVisible = true
+        let standaloneHost = NSHostingController(
+            rootView: StandaloneWindowView(controller: standaloneController)
+                .frame(width: 960, height: 640)
+        )
+        let standaloneWindow = NSWindow(contentViewController: standaloneHost)
+        standaloneWindow.styleMask.insert(.fullSizeContentView)
+        standaloneWindow.toolbarStyle = .unified
+        standaloneWindow.titleVisibility = .hidden
+        standaloneWindow.titlebarAppearsTransparent = true
+        standaloneWindow.isReleasedWhenClosed = false
+        standaloneWindow.setFrame(NSRect(x: 80, y: 80, width: 960, height: 640), display: true)
+        standaloneApp.registerStandalone(standaloneWindow, controller: standaloneController)
+        TestWindowSupport.present(standaloneWindow)
+        defer { standaloneWindow.close() }
+
+        standaloneWindow.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(320))
+        standaloneWindow.layoutIfNeeded()
+
+        let standaloneMetrics = M33aInspection.measureStandalone(standaloneWindow, controller: standaloneController)
+        #expect(standaloneMetrics["split_view_controllers"] as? Int == 1)
+        #expect(standaloneMetrics["split_item_behaviors"] as? [String] == ["default", "inspector"])
+        #expect((standaloneMetrics["split_divider_count"] as? Int ?? 0) >= 1)
+        #expect((standaloneMetrics["sidebar_glass_effect_count"] as? Int ?? 0) >= 1)
+        #expect(standaloneMetrics["distinct_item_platter_count"] as? Int == 4)
+        #expect((standaloneMetrics["center_spread"] as? CGFloat ?? 99) <= 1.0)
+        #expect(standaloneMetrics["window_constraints_reported"] as? Int == 0)
+
+        await standaloneApp.closeStandaloneAfterPromotion(standaloneController)
+    }
+
+    @Test func singleOpticalLayerSourceGuardHasNoLegacyHandPaintedSidebarsOrMaterials() throws {
+        let sourcesDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/Hortus", isDirectory: true)
+        let urls = try FileManager.default.contentsOfDirectory(at: sourcesDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" }
+        let forbidden = ["SidebarGlassEffectView", "EdgeSidebarBackdrop", "SoftScrollEdgeTopOverlay"]
+        for url in urls {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            for token in forbidden {
+                #expect(!text.contains(token), "\(url.lastPathComponent) 不应残留 \(token)")
+            }
+        }
+        let regionSource = try String(contentsOf: sourcesDir.appendingPathComponent("RegionView.swift"), encoding: .utf8)
+        #expect(!regionSource.contains(".tint(.black"), "ToolbarGlassCapsuleModifier 不得硬编码深色黑罩")
+    }
 }

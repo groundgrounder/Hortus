@@ -41,34 +41,123 @@ struct StandaloneWindowRoot: View {
 /// macOS 27 极简单行顶栏 + 可选贴边半透明单文大纲抽屉的轻量单文件编辑界面。
 struct StandaloneWindowView: View {
     @Bindable var controller: StandaloneDocumentController
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
     @State private var windowWidth: CGFloat = StandaloneToolbarLayout.defaultWindowWidth
 
     var body: some View {
-        StandaloneNativeSplitView(
-            detail: AnyView(editorColumn),
-            outline: AnyView(standaloneOutlineDrawer(dark: colorScheme == .dark,
-                                                     increasedContrast: contrast == .increased)),
-            controller: controller
-        )
-        .toolbar { toolbarItems }
-        .toolbar(removing: .title)
-        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-        .windowToolbarFullScreenVisibility(.onHover)
-        .navigationTitle(controller.displayFileName)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
-        .onChange(of: controller.document.reading) { _, _ in
-            controller.application?.syncAllWindowToolbars()
-        }
+        StandaloneNativeSplitView(controller: controller)
+            .ignoresSafeArea()
+            .toolbar { toolbarItems }
+            .toolbar(removing: .title)
+            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            .windowToolbarFullScreenVisibility(.onHover)
+            .navigationTitle(controller.displayFileName)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
+            .onChange(of: controller.document.reading) { _, _ in
+                controller.application?.syncAllWindowToolbars()
+            }
     }
 
-    private var editorColumn: some View {
+    @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
+        ToolbarItem(id: "standalone-open-folder") {
+            ToolbarControlButton(
+                systemImage: "folder",
+                accessibilityLabel: L10n.string("Open Containing Folder"),
+                help: L10n.string("Open Containing Folder"),
+                accessibilityID: "standalone-open-folder"
+            ) {
+                Task { await controller.openContainingFolder() }
+            }
+            .disabled(controller.preparingClose || controller.closing)
+        }
+
+        if controller.document.isMarkdown {
+            ToolbarSpacer(.fixed)
+            ToolbarItem(id: "standalone-source-mode") {
+                ToolbarControlButton(
+                    systemImage: "chevron.left.forwardslash.chevron.right",
+                    accessibilityLabel: L10n.string("Source Mode"),
+                    toolbarLabel: L10n.string("Source"),
+                    help: L10n.string("Source Mode ⌘/"),
+                    accessibilityID: "standalone-source-mode",
+                    active: controller.document.sourceMode
+                ) {
+                    controller.toggleSourceMode()
+                }
+            }
+        }
+
+        ToolbarSpacer(.flexible)
+
+        ToolbarItem(id: "standalone-title") {
+            VStack(spacing: 1) {
+                HStack(spacing: 5) {
+                    Text(verbatim: controller.displayFileName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if controller.document.dirty {
+                        Circle()
+                            .fill(Color.secondary.opacity(0.65))
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                    }
+                }
+                Text(verbatim: controller.shortenedParentDirectory)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(maxWidth: StandaloneToolbarLayout.maxTitleWidth(for: windowWidth))
+            .help(controller.displayPath)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("standalone-title")
+        }
+        .sharedBackgroundVisibility(.hidden)
+
+        ToolbarSpacer(.flexible)
+
+        ToolbarItem(id: "standalone-toggle-view") {
+            let reading = controller.document.reading
+            ToolbarControlButton(
+                systemImage: reading ? "pencil" : "book",
+                accessibilityLabel: reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"),
+                toolbarLabel: reading ? L10n.string("Editing") : L10n.string("Reading"),
+                help: reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"),
+                accessibilityID: "standalone-toggle-view"
+            ) {
+                controller.toggleView()
+            }
+        }
+
+        if controller.canToggleOutline {
+            ToolbarSpacer(.fixed)
+            ToolbarItem(id: "standalone-toggle-outline") {
+                ToolbarControlButton(
+                    systemImage: "sidebar.right",
+                    accessibilityLabel: L10n.string("Outline"),
+                    help: L10n.string("Outline ⌥⌘I"),
+                    accessibilityID: "standalone-toggle-outline",
+                    active: controller.outlineVisible
+                ) {
+                    withAnimation(.snappy) { controller.toggleOutline() }
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct StandaloneEditorPane: View {
+    @Bindable var controller: StandaloneDocumentController
+
+    var body: some View {
         let document = controller.document
         let path = controller.displayPath
         let imageRoot = controller.parentDir
         let hasNotice = document.issue != .none || document.readOnlyReason != nil
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             if hasNotice {
                 DocumentNotice(
                     document: document,
@@ -149,12 +238,6 @@ struct StandaloneWindowView: View {
                     )
                     .ignoresSafeArea(edges: hasNotice ? [] : .top)
                 }
-                if !hasNotice && controller.focusSession == nil {
-                    VStack(spacing: 0) {
-                        Spacer(minLength: 0)
-                    }
-                    .allowsHitTesting(false)
-                }
                 if let session = controller.focusSession {
                     FocusOverlay(
                         session: session,
@@ -197,11 +280,16 @@ struct StandaloneWindowView: View {
                     .accessibilityIdentifier("standalone-notice")
             }
         }
+        .background(Color(nsColor: .textBackgroundColor))
     }
+}
 
-    private func standaloneOutlineDrawer(dark: Bool, increasedContrast: Bool) -> some View {
-        let _ = (dark, increasedContrast)
-        return OutlineHeadingList(document: controller.document) { heading in
+@MainActor
+private struct StandaloneOutlinePane: View {
+    @Bindable var controller: StandaloneDocumentController
+
+    var body: some View {
+        OutlineHeadingList(document: controller.document) { heading in
             controller.revealHeading(heading)
         }
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -217,122 +305,51 @@ struct StandaloneWindowView: View {
         }
         .accessibilityIdentifier("standalone-outline-drawer")
     }
-
-    @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
-        ToolbarItem(id: "standalone-open-folder", placement: .navigation) {
-            ToolbarControlButton(
-                systemImage: "folder",
-                accessibilityLabel: L10n.string("Open Containing Folder"),
-                help: L10n.string("Open Containing Folder"),
-                accessibilityID: "standalone-open-folder"
-            ) {
-                Task { await controller.openContainingFolder() }
-            }
-            .disabled(controller.preparingClose || controller.closing)
-        }
-
-        if controller.document.isMarkdown {
-            ToolbarItem(id: "standalone-source-mode", placement: .navigation) {
-                ToolbarControlButton(
-                    systemImage: "chevron.left.forwardslash.chevron.right",
-                    accessibilityLabel: L10n.string("Source Mode"),
-                    help: L10n.string("Source Mode ⌘/"),
-                    accessibilityID: "standalone-source-mode",
-                    active: controller.document.sourceMode
-                ) {
-                    controller.toggleSourceMode()
-                }
-            }
-        }
-
-        ToolbarItem(id: "standalone-title", placement: .principal) {
-            VStack(spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(verbatim: controller.displayFileName)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if controller.document.dirty {
-                        Circle()
-                            .fill(Color.secondary.opacity(0.65))
-                            .frame(width: 6, height: 6)
-                            .accessibilityHidden(true)
-                    }
-                }
-                Text(verbatim: controller.shortenedParentDirectory)
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .frame(maxWidth: StandaloneToolbarLayout.maxTitleWidth(for: windowWidth))
-            .help(controller.displayPath)
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("standalone-title")
-        }
-        .sharedBackgroundVisibility(.hidden)
-
-        ToolbarItem(id: "standalone-toggle-view", placement: .primaryAction) {
-            let reading = controller.document.reading
-            ToolbarControlButton(
-                systemImage: reading ? "pencil" : "book",
-                accessibilityLabel: reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"),
-                help: reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"),
-                accessibilityID: "standalone-toggle-view"
-            ) {
-                controller.toggleView()
-            }
-        }
-
-        if controller.canToggleOutline {
-            ToolbarItem(id: "standalone-toggle-outline", placement: .primaryAction) {
-                ToolbarControlButton(
-                    systemImage: "sidebar.right",
-                    accessibilityLabel: L10n.string("Outline"),
-                    help: L10n.string("Outline ⌥⌘I"),
-                    accessibilityID: "standalone-toggle-outline",
-                    active: controller.outlineVisible
-                ) {
-                    withAnimation(.snappy) { controller.toggleOutline() }
-                }
-            }
-        }
-    }
 }
 
 @MainActor
 private struct StandaloneNativeSplitView: NSViewControllerRepresentable {
-    let detail: AnyView
-    let outline: AnyView
     let controller: StandaloneDocumentController
 
     func makeNSViewController(context: Context) -> Host {
-        Host(detail: detail, outline: outline, controller: controller)
+        Host(controller: controller)
     }
 
     func updateNSViewController(_ nsViewController: Host, context: Context) {
-        nsViewController.update(detail: detail, outline: outline, controller: controller)
+        nsViewController.sync(controller: controller)
     }
 
     @MainActor
     final class Host: NSSplitViewController {
-        private let detailHost: NSHostingController<AnyView>
-        private let outlineHost: NSHostingController<AnyView>
-        private weak var controller: StandaloneDocumentController?
+        private static let minimumReadyWidth: CGFloat = 320
+        private static let minimumDetailWidth: CGFloat = 240
 
-        init(detail: AnyView, outline: AnyView, controller: StandaloneDocumentController) {
-            detailHost = NSHostingController(rootView: detail)
-            outlineHost = NSHostingController(rootView: outline)
+        private let detailHost: NSHostingController<StandaloneEditorPane>
+        private let outlineHost: NSHostingController<StandaloneOutlinePane>
+        private weak var controller: StandaloneDocumentController?
+        private var applyingState = false
+        private var hasAppliedInitialLayout = false
+        private var dragStartOutlineWidth: CGFloat?
+
+        init(controller: StandaloneDocumentController) {
+            detailHost = NSHostingController(rootView: StandaloneEditorPane(controller: controller))
+            outlineHost = NSHostingController(rootView: StandaloneOutlinePane(controller: controller))
             self.controller = controller
             super.init(nibName: nil, bundle: nil)
             let detailItem = NSSplitViewItem(viewController: detailHost)
+            detailItem.minimumThickness = Self.minimumDetailWidth
             detailItem.automaticallyAdjustsSafeAreaInsets = true
+            detailItem.holdingPriority = .defaultLow
+
             let inspector = NSSplitViewItem(inspectorWithViewController: outlineHost)
             inspector.minimumThickness = StandaloneToolbarLayout.minOutlineWidth
             inspector.maximumThickness = StandaloneToolbarLayout.maxOutlineWidth
+            inspector.canCollapse = true
+            inspector.canCollapseFromWindowResize = false
             inspector.allowsFullHeightLayout = true
             inspector.automaticallyAdjustsSafeAreaInsets = true
+            inspector.holdingPriority = .defaultLow + 10
+
             addSplitViewItem(detailItem)
             addSplitViewItem(inspector)
             splitView.isVertical = true
@@ -342,21 +359,116 @@ private struct StandaloneNativeSplitView: NSViewControllerRepresentable {
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
-        func update(detail: AnyView, outline: AnyView, controller: StandaloneDocumentController) {
-            detailHost.rootView = detail
-            outlineHost.rootView = outline
+        func sync(controller: StandaloneDocumentController) {
             self.controller = controller
-            splitViewItems[1].isCollapsed = !controller.outlineVisible || !controller.canToggleOutline
-            view.layoutSubtreeIfNeeded()
-            if !splitViewItems[1].isCollapsed {
-                splitView.setPosition(splitView.bounds.width - controller.outlineWidth - splitView.dividerThickness, ofDividerAt: 0)
-            }
+            guard splitView.bounds.width >= Self.minimumReadyWidth else { return }
+            applyState(force: !hasAppliedInitialLayout)
         }
 
         override func viewDidLayout() {
             super.viewDidLayout()
-            guard let controller, !splitViewItems[1].isCollapsed else { return }
-            controller.outlineWidth = splitView.arrangedSubviews.last?.frame.width ?? controller.outlineWidth
+            guard !hasAppliedInitialLayout, splitView.bounds.width >= Self.minimumReadyWidth else { return }
+            applyState(force: true)
+        }
+
+        private var isInteractiveDividerEvent: Bool {
+            guard let event = NSApp?.currentEvent else { return false }
+            let isPointer = event.type == .leftMouseDragged
+                || event.type == .leftMouseDown
+                || event.type == .leftMouseUp
+            return isPointer && !(view.window?.inLiveResize ?? false)
+        }
+
+        override func splitViewWillResizeSubviews(_ notification: Notification) {
+            guard !applyingState, hasAppliedInitialLayout, isInteractiveDividerEvent, let controller else { return }
+            if dragStartOutlineWidth == nil, !splitViewItems[1].isCollapsed {
+                dragStartOutlineWidth = controller.outlineWidth
+            }
+        }
+
+        override func splitViewDidResizeSubviews(_ notification: Notification) {
+            super.splitViewDidResizeSubviews(notification)
+            guard !applyingState,
+                  hasAppliedInitialLayout,
+                  splitView.bounds.width >= Self.minimumReadyWidth,
+                  isInteractiveDividerEvent,
+                  let controller else { return }
+            let views = splitView.arrangedSubviews
+            guard views.count == 2 else { return }
+            let collapsed = splitViewItems[1].isCollapsed
+            let width = min(
+                max(views[1].frame.width, StandaloneToolbarLayout.minOutlineWidth),
+                StandaloneToolbarLayout.maxOutlineWidth
+            )
+            let restore = dragStartOutlineWidth
+            if NSApp?.currentEvent?.type == .leftMouseUp {
+                dragStartOutlineWidth = nil
+            }
+            Task { @MainActor [weak self, weak controller] in
+                guard let self, let controller, !self.applyingState else { return }
+                if collapsed {
+                    if controller.outlineVisible {
+                        if let restore {
+                            controller.outlineWidth = min(
+                                max(restore, StandaloneToolbarLayout.minOutlineWidth),
+                                StandaloneToolbarLayout.maxOutlineWidth
+                            )
+                        }
+                        controller.outlineVisible = false
+                    }
+                } else if abs(controller.outlineWidth - width) > 0.5 {
+                    controller.outlineWidth = width
+                }
+            }
+        }
+
+        override func splitView(_ splitView: NSSplitView, constrainSplitPosition proposedPosition: CGFloat,
+                                ofSubviewAt dividerIndex: Int) -> CGFloat {
+            let totalWidth = splitView.bounds.width
+            guard totalWidth >= Self.minimumReadyWidth else { return proposedPosition }
+            let divider = splitView.dividerThickness
+            let proposedOutline = totalWidth - proposedPosition - divider
+            if !applyingState, hasAppliedInitialLayout, isInteractiveDividerEvent,
+               proposedOutline < SidebarResizePolicy.collapseThreshold {
+                return totalWidth
+            }
+            let maxOutline = min(
+                StandaloneToolbarLayout.maxOutlineWidth,
+                max(StandaloneToolbarLayout.minOutlineWidth, totalWidth - Self.minimumDetailWidth - divider)
+            )
+            let clamped = min(max(proposedOutline, StandaloneToolbarLayout.minOutlineWidth), maxOutline)
+            return totalWidth - clamped - divider
+        }
+
+        private func applyState(force: Bool) {
+            guard let controller, splitViewItems.count == 2, splitView.bounds.width >= Self.minimumReadyWidth else { return }
+            let wantCollapsed = !controller.outlineVisible || !controller.canToggleOutline
+            let targetWidth = min(
+                max(controller.outlineWidth, StandaloneToolbarLayout.minOutlineWidth),
+                StandaloneToolbarLayout.maxOutlineWidth
+            )
+            let collapseChanged = splitViewItems[1].isCollapsed != wantCollapsed
+            let views = splitView.arrangedSubviews
+            let currentWidth = views.count == 2 ? views[1].frame.width : 0
+            let widthDelta = !wantCollapsed && abs(currentWidth - targetWidth) > 0.5
+            guard force || collapseChanged || widthDelta else {
+                hasAppliedInitialLayout = true
+                return
+            }
+            applyingState = true
+            defer {
+                applyingState = false
+                hasAppliedInitialLayout = true
+            }
+            if splitViewItems[1].isCollapsed != wantCollapsed {
+                splitViewItems[1].isCollapsed = wantCollapsed
+            }
+            if !wantCollapsed && (force || collapseChanged || widthDelta) {
+                splitView.setPosition(
+                    splitView.bounds.width - targetWidth - splitView.dividerThickness,
+                    ofDividerAt: 0
+                )
+            }
         }
     }
 }

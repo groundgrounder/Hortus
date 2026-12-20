@@ -160,6 +160,7 @@ final class ToolbarGeometry {
     var alignmentItemGap: CGFloat = 0
     var sourceModeReservation: CGFloat = defaultSourceModeReservation
     var readEditToggleReservation: CGFloat = defaultReadEditToggleReservation
+    var usesNativeSidebarTrackingSeparator: Bool = false
 
     struct TabsSpan: Equatable, Sendable {
         let alignmentWidth: CGFloat
@@ -383,8 +384,11 @@ final class ToolbarGeometry {
     }
 
     /// 按当前左侧展开态与工具控件宽返回即时起点，防止左栏变窄或工具关闭后沿用旧宽缓存。
-    func effectiveAlignedOrigin(leftShown: Bool, leftToolsWidth: CGFloat) -> CGFloat {
+    func effectiveAlignedOrigin(leftShown: Bool, leftToolsWidth: CGFloat, leftSidebarWidth: CGFloat = 0) -> CGFloat {
         guard leftShown else { return compactOrigin }
+        if usesNativeSidebarTrackingSeparator, leftSidebarWidth > 0 {
+            return max(alignedOrigin, leftSidebarWidth + ChromeMetrics.topbarHorizontalInset)
+        }
         let estimated = leftFixedChromeWidth + max(0, leftToolsWidth)
             + Self.defaultInterItemGap
         return max(estimated - 4, min(alignedOrigin, estimated + 16))
@@ -437,6 +441,53 @@ final class ToolbarGeometry {
             current = candidate.superview
         }
         return matched
+    }
+
+    /// 在包含原生 `NSSplitViewController` 侧栏的窗口中同步系统 `.sidebarTrackingSeparator`：
+    /// - 左侧栏展开时紧贴最后一个 `left-*` 项之后插入，使 `left-panel`/`left-tools`/`left-add` 归属左侧栏区域；
+    /// - 左侧栏收起时移除，确保 `left-panel` 始终停留在红绿灯右侧可见且可重新展开。
+    @discardableResult
+    static func synchronizeSidebarTrackingSeparator(in window: NSWindow, leftShown: Bool) -> Bool {
+        guard let toolbar = window.toolbar,
+              window.styleMask.contains(.fullSizeContentView) else { return false }
+        var changed = false
+        for item in toolbar.items where leadingAnchorIdentifiers.contains(item.itemIdentifier.rawValue) {
+            if item.isNavigational {
+                item.isNavigational = false
+                changed = true
+            }
+        }
+        let existingIndex = toolbar.items.firstIndex {
+            $0.itemIdentifier == .sidebarTrackingSeparator
+        }
+        guard leftShown else {
+            if let existingIndex {
+                toolbar.removeItem(at: existingIndex)
+                return true
+            }
+            return changed
+        }
+        let lastLeadingIndex = toolbar.items.lastIndex {
+            leadingAnchorIdentifiers.contains($0.itemIdentifier.rawValue)
+        }
+        guard let lastLeadingIndex else { return changed }
+        if let existingIndex {
+            if existingIndex == lastLeadingIndex + 1 {
+                return changed
+            }
+            toolbar.removeItem(at: existingIndex)
+            let updatedLastLeading = toolbar.items.lastIndex {
+                leadingAnchorIdentifiers.contains($0.itemIdentifier.rawValue)
+            } ?? lastLeadingIndex
+            toolbar.insertItem(withItemIdentifier: .sidebarTrackingSeparator, at: updatedLastLeading + 1)
+            return true
+        }
+        toolbar.insertItem(withItemIdentifier: .sidebarTrackingSeparator, at: lastLeadingIndex + 1)
+        return true
+    }
+
+    static func hasSidebarTrackingSeparator(in window: NSWindow) -> Bool {
+        window.toolbar?.items.contains { $0.itemIdentifier == .sidebarTrackingSeparator } ?? false
     }
 
     /// 当窗口放大/缩小、侧栏改宽或工具数变更未触发工具栏项增删时，SwiftUI `ToolbarItemHostingView` 的 `intrinsicContentSize`
@@ -764,6 +815,16 @@ struct ToolbarProbe: NSViewRepresentable {
         private func measureAndSynchronize() {
             guard let activeWindow = window ?? lastKnownWindow,
                   let toolbar = activeWindow.toolbar else { return }
+            let separatorChanged = ToolbarGeometry.synchronizeSidebarTrackingSeparator(
+                in: activeWindow, leftShown: leftShown
+            )
+            let hasNativeSeparator = ToolbarGeometry.hasSidebarTrackingSeparator(in: activeWindow)
+            if geometry.usesNativeSidebarTrackingSeparator != hasNativeSeparator {
+                geometry.usesNativeSidebarTrackingSeparator = hasNativeSeparator
+            }
+            if separatorChanged {
+                activeWindow.layoutIfNeeded()
+            }
             if let showToolbarLabels {
                 let desired: NSToolbar.DisplayMode = showToolbarLabels ? .iconAndLabel : .iconOnly
                 if toolbar.displayMode != desired {

@@ -1122,6 +1122,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func finishStandaloneInspection(_ standalone: StandaloneDocumentController) async {
         let args = ProcessInfo.processInfo.arguments
         do {
+            if args.contains("--standalone-style=light") {
+                let appearance = NSAppearance(named: .aqua)
+                NSApp.appearance = appearance
+                standalone.window?.appearance = appearance
+            } else if args.contains("--standalone-style=dark") {
+                let appearance = NSAppearance(named: .darkAqua)
+                NSApp.appearance = appearance
+                standalone.window?.appearance = appearance
+            }
             if args.contains("--inspect-standalone-outline"), standalone.canToggleOutline {
                 standalone.outlineVisible = true
                 try await Task.sleep(for: .milliseconds(300))
@@ -1136,6 +1145,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             InspectionWindowPolicy.present(standalone.window)
             try await Task.sleep(for: .milliseconds(250))
+            if let arg = args.first(where: { $0.hasPrefix("--standalone-metrics=") }),
+               let window = standalone.window {
+                let metrics = M33aInspection.measureStandalone(window, controller: standalone)
+                let data = try JSONSerialization.data(withJSONObject: metrics, options: [.prettyPrinted, .sortedKeys])
+                try data.write(to: URL(fileURLWithPath: String(arg.dropFirst("--standalone-metrics=".count))))
+            }
             if let arg = args.first(where: { $0.hasPrefix("--snapshot=") }) {
                 try await Self.snapshot(to: String(arg.dropFirst("--snapshot=".count)), window: standalone.window)
             }
