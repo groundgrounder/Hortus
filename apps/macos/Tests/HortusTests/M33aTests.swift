@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import Testing
 @testable import Hortus
 
@@ -39,7 +40,7 @@ struct M33aTests {
         let layout = Layout(userDefaults: defaults)
         #expect(layout.splitTool(in: .left, usableHeight: 640))
         layout.resizeAdjacentGroups(in: .left, upperIndex: 0, deltaY: 1000, totalHeight: 400)
-        func heights(_ layout: Layout) -> [CGFloat] {
+        func heights(_ layout: Hortus.Layout) -> [CGFloat] {
             SidebarSplitPolicy.heights(ratios: layout.groups(in: .left).map(\.ratio), totalHeight: 400)
         }
         #expect(heights(layout) == [304, 96])
@@ -111,6 +112,15 @@ struct M33aTests {
     }
 
     @Test func fileTreeKeepsSemanticTintWhenSelectionChanges() throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let host = NSHostingView(rootView: FileTree().environment(Workspace()))
+        host.frame = NSRect(x: 0, y: 0, width: 304, height: 512)
+        host.layoutSubtreeIfNeeded()
+        func findOutline(_ view: NSView) -> NSOutlineView? {
+            (view as? NSOutlineView) ?? view.subviews.lazy.compactMap(findOutline).first
+        }
+        #expect(try #require(findOutline(host)).rowHeight == 30)
+
         for kind in [FileTreeCellView.IconKind.folder, .diagram, .document] {
             let row = FileTreeRowView()
             let cell = FileTreeCellView()
