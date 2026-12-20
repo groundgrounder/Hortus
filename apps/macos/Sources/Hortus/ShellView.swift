@@ -178,7 +178,14 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
     @MainActor
     final class Controller: NSSplitViewController {
         private static let minimumReadyWidth: CGFloat = 400
-        private static let minimumDetailWidth: CGFloat = 120
+        private static let settledInitialWidth: CGFloat = 800
+        nonisolated static let minimumDetailWidth: CGFloat = 260
+
+        struct DividerDragEventSnapshot {
+            let window: NSWindow?
+            let type: NSEvent.EventType
+            let leftMouseButtonPressed: Bool
+        }
 
         private let leftHost: NSHostingController<AnyView>
         private let detailHost: NSHostingController<AnyView>
@@ -186,8 +193,63 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
         private weak var model: Layout?
         private var applyingState = false
         private var hasAppliedInitialLayout = false
+        private var hasSettledFullWidthLayout = false
+        private var userAdjustedWhileNarrow = false
+        private var pendingNarrowFallback = false
+        private var lastAppliedWidth: CGFloat = 0
+        private(set) var isUserDraggingDivider = false
+        private var activeDragDividerIndex: Int?
         private var dragStartWidths: [Region: CGFloat] = [:]
+        private var dragStartRenderedWidths: [Region: CGFloat] = [:]
+        private nonisolated(unsafe) var dragMouseUpMonitor: Any?
+        var currentDividerDragEventProvider: (() -> DividerDragEventSnapshot?)?
         private(set) var toolbarController: ShellToolbarController?
+
+        var hostingSizingOptions: [NSHostingSizingOptions] {
+            [leftHost.sizingOptions, detailHost.sizingOptions, rightHost.sizingOptions]
+        }
+
+        nonisolated static func resolveSidebarWidths(
+            totalWidth: CGFloat,
+            dividerThickness: CGFloat,
+            leftShown: Bool,
+            rightShown: Bool,
+            requestedLeft: CGFloat,
+            requestedRight: CGFloat
+        ) -> (left: CGFloat, right: CGFloat) {
+            let minW = SidebarResizePolicy.minWidth
+            let maxW = SidebarResizePolicy.maxWidth
+            let minDetail = minimumDetailWidth
+            guard leftShown || rightShown else { return (0, 0) }
+            if leftShown && !rightShown {
+                let maxLeft = min(maxW, max(minW, floor(totalWidth - minDetail - dividerThickness)))
+                return (min(max(requestedLeft, minW), maxLeft), 0)
+            }
+            if !leftShown && rightShown {
+                let maxRight = min(maxW, max(minW, floor(totalWidth - minDetail - dividerThickness)))
+                return (0, min(max(requestedRight, minW), maxRight))
+            }
+            var left = min(max(requestedLeft, minW), maxW)
+            var right = min(max(requestedRight, minW), maxW)
+            let budget = max(minW * 2, floor(totalWidth - minDetail - dividerThickness * 2))
+            let totalRequested = left + right
+            if totalRequested > budget {
+                let excess = totalRequested - budget
+                let leftSlack = max(0, left - minW)
+                let rightSlack = max(0, right - minW)
+                let totalSlack = leftSlack + rightSlack
+                if totalSlack > 0 {
+                    let initialLeftReduce = min(leftSlack, floor(excess * (leftSlack / totalSlack)))
+                    let initialRightReduce = min(rightSlack, excess - initialLeftReduce)
+                    let leftover = excess - initialLeftReduce - initialRightReduce
+                    let finalLeftReduce = min(leftSlack, initialLeftReduce + leftover)
+                    let finalRightReduce = min(rightSlack, excess - finalLeftReduce)
+                    left -= finalLeftReduce
+                    right -= finalRightReduce
+                }
+            }
+            return (left, right)
+        }
 
         init(
             left: AnyView,
@@ -201,6 +263,9 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
             leftHost = NSHostingController(rootView: left)
             detailHost = NSHostingController(rootView: detail)
             rightHost = NSHostingController(rootView: right)
+            leftHost.sizingOptions = []
+            detailHost.sizingOptions = []
+            rightHost.sizingOptions = []
             model = layout
             super.init(nibName: nil, bundle: nil)
             let sidebar = NSSplitViewItem(sidebarWithViewController: leftHost)
@@ -249,6 +314,12 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
+        deinit {
+            if let monitor = dragMouseUpMonitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+
         var isReadyForLiveGeometry: Bool {
             hasAppliedInitialLayout && splitView.bounds.width >= Self.minimumReadyWidth && splitView.arrangedSubviews.count == 3
         }
@@ -257,8 +328,9 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
             model = layout
             toolbarController?.contrastOverride = contrastOverride
             attachToolbarIfNeeded()
-            if splitView.bounds.width >= Self.minimumReadyWidth {
-                applyState(force: !hasAppliedInitialLayout)
+            finishDragIfPointerReleased()
+            if !isUserDraggingDivider {
+                applyLayoutForCurrentWidth(forceIfUnsettled: true)
             }
             toolbarController?.synchronize()
         }
@@ -271,8 +343,13 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
         override func viewDidLayout() {
             super.viewDidLayout()
             attachToolbarIfNeeded()
-            if !hasAppliedInitialLayout, splitView.bounds.width >= Self.minimumReadyWidth {
-                applyState(force: true)
+            finishDragIfPointerReleased()
+            if !isUserDraggingDivider {
+                let width = splitView.bounds.width
+                let widthChanged = hasAppliedInitialLayout && abs(width - lastAppliedWidth) > 0.5
+                if !hasSettledFullWidthLayout || widthChanged {
+                    applyLayoutForCurrentWidth(forceIfUnsettled: !hasAppliedInitialLayout)
+                }
             }
             toolbarController?.synchronize()
         }
@@ -280,6 +357,9 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
         override func viewDidAppear() {
             super.viewDidAppear()
             attachToolbarIfNeeded()
+            if !isUserDraggingDivider {
+                applyLayoutForCurrentWidth(forceIfUnsettled: !hasAppliedInitialLayout)
+            }
             toolbarController?.synchronize()
         }
 
@@ -288,21 +368,193 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
             toolbarController?.attach(to: window)
         }
 
-        private var isInteractiveDividerEvent: Bool {
-            guard let event = NSApp?.currentEvent else { return false }
-            let isPointer = event.type == .leftMouseDragged
-                || event.type == .leftMouseDown
-                || event.type == .leftMouseUp
-            return isPointer && !(view.window?.inLiveResize ?? false)
+        private func applyLayoutForCurrentWidth(forceIfUnsettled: Bool) {
+            let width = splitView.bounds.width
+            guard width >= Self.minimumReadyWidth else { return }
+            if width >= Self.settledInitialWidth {
+                let needsInitialSettle = !hasSettledFullWidthLayout && !userAdjustedWhileNarrow
+                applyState(force: forceIfUnsettled || needsInitialSettle, markSettled: true)
+            } else {
+                applyState(force: forceIfUnsettled, markSettled: false)
+                scheduleNarrowWindowFallbackIfNeeded()
+            }
+        }
+
+        private func scheduleNarrowWindowFallbackIfNeeded() {
+            guard !hasAppliedInitialLayout, !pendingNarrowFallback else { return }
+            pendingNarrowFallback = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                guard let self else { return }
+                self.pendingNarrowFallback = false
+                let width = self.splitView.bounds.width
+                guard !self.hasAppliedInitialLayout,
+                      width >= Self.minimumReadyWidth else { return }
+                if width >= Self.settledInitialWidth {
+                    self.applyState(force: true, markSettled: true)
+                    self.toolbarController?.synchronize()
+                } else if (self.view.window?.minSize.width ?? 0) < Self.settledInitialWidth {
+                    // 兼容显式构造的窄测试窗口，不永久卡死在未初始化态，且仍保留后续撑宽时按稳态重排。
+                    self.hasAppliedInitialLayout = true
+                    self.toolbarController?.synchronize()
+                }
+            }
+        }
+
+        private func currentDragEvent() -> DividerDragEventSnapshot? {
+            if let provider = currentDividerDragEventProvider {
+                return provider()
+            }
+            guard let event = NSApp?.currentEvent else { return nil }
+            return DividerDragEventSnapshot(
+                window: event.window,
+                type: event.type,
+                leftMouseButtonPressed: (NSEvent.pressedMouseButtons & 1) != 0
+            )
+        }
+
+        private var canBeginInteractiveDividerDrag: Bool {
+            guard !applyingState,
+                  hasAppliedInitialLayout,
+                  splitView.bounds.width >= Self.minimumReadyWidth,
+                  !(view.window?.inLiveResize ?? false),
+                  let hostWindow = view.window,
+                  let event = currentDragEvent() else {
+                return false
+            }
+            guard event.window === hostWindow else { return false }
+            let isPressOrDrag = event.type == .leftMouseDown || event.type == .leftMouseDragged
+            return isPressOrDrag && event.leftMouseButtonPressed
+        }
+
+        private func finishDragIfPointerReleased() {
+            guard isUserDraggingDivider else { return }
+            if let event = currentDragEvent() {
+                if !event.leftMouseButtonPressed || event.type == .leftMouseUp {
+                    endUserDividerDrag(commitCurrentState: true)
+                }
+            } else if currentDividerDragEventProvider == nil && (NSEvent.pressedMouseButtons & 1) == 0 {
+                endUserDividerDrag(commitCurrentState: true)
+            }
+        }
+
+        private func beginUserDividerDrag() {
+            guard !isUserDraggingDivider else { return }
+            isUserDraggingDivider = true
+            let views = splitView.arrangedSubviews
+            if let model {
+                if dragStartWidths[.left] == nil, !splitViewItems[0].isCollapsed {
+                    dragStartWidths[.left] = model.size[.left] ?? Layout.defaultSidebarWidth
+                }
+                if dragStartWidths[.right] == nil, !splitViewItems[2].isCollapsed {
+                    dragStartWidths[.right] = model.size[.right] ?? Layout.defaultSidebarWidth
+                }
+            }
+            if views.count == 3 {
+                dragStartRenderedWidths[.left] = splitViewItems[0].isCollapsed ? 0 : views[0].frame.width
+                dragStartRenderedWidths[.right] = splitViewItems[2].isCollapsed ? 0 : views[2].frame.width
+            }
+            if currentDividerDragEventProvider == nil {
+                installDragEndSafetyMonitors()
+            }
+        }
+
+        private func installDragEndSafetyMonitors() {
+            if dragMouseUpMonitor == nil {
+                dragMouseUpMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] event in
+                    DispatchQueue.main.async { [weak self] in
+                        self?.endUserDividerDrag(commitCurrentState: true)
+                    }
+                    return event
+                }
+            }
+            RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.isUserDraggingDivider else { return }
+                    if (NSEvent.pressedMouseButtons & 1) == 0 {
+                        self.endUserDividerDrag(commitCurrentState: true)
+                    }
+                }
+            }
+        }
+
+        func endUserDividerDrag(commitCurrentState: Bool = false) {
+            if let monitor = dragMouseUpMonitor {
+                NSEvent.removeMonitor(monitor)
+                dragMouseUpMonitor = nil
+            }
+            guard isUserDraggingDivider else { return }
+            if commitCurrentState {
+                commitDraggedSplitState()
+            }
+            isUserDraggingDivider = false
+            activeDragDividerIndex = nil
+            dragStartWidths.removeAll()
+            dragStartRenderedWidths.removeAll()
+            toolbarController?.synchronize()
+        }
+
+        private func commitDraggedSplitState() {
+            guard !applyingState,
+                  hasAppliedInitialLayout,
+                  splitView.bounds.width >= Self.minimumReadyWidth,
+                  let model else { return }
+            let views = splitView.arrangedSubviews
+            guard views.count == 3 else { return }
+            if !hasSettledFullWidthLayout {
+                userAdjustedWhileNarrow = true
+            }
+            let leftCollapsed = splitViewItems[0].isCollapsed
+            let rightCollapsed = splitViewItems[2].isCollapsed
+            let leftWidth = min(max(views[0].frame.width, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
+            let rightWidth = min(max(views[2].frame.width, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
+            let leftRestore = dragStartWidths[.left]
+            let rightRestore = dragStartWidths[.right]
+            let leftMoved = activeDragDividerIndex == 0
+                || leftCollapsed
+                || abs((dragStartRenderedWidths[.left] ?? leftWidth) - leftWidth) > 0.5
+            let rightMoved = activeDragDividerIndex == 1
+                || rightCollapsed
+                || abs((dragStartRenderedWidths[.right] ?? rightWidth) - rightWidth) > 0.5
+
+            if leftMoved {
+                if leftCollapsed {
+                    if model.isShown(.left) {
+                        if let restore = leftRestore {
+                            model.size[.left] = min(max(restore, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
+                        }
+                        model.visible[.left] = false
+                    }
+                } else {
+                    if !model.isShown(.left), !model.availableGroups(in: .left).isEmpty {
+                        model.visible[.left] = true
+                    }
+                    if abs((model.size[.left] ?? 0) - leftWidth) > 0.5 {
+                        model.size[.left] = leftWidth
+                    }
+                }
+            }
+            if rightMoved {
+                if rightCollapsed {
+                    if model.isShown(.right) {
+                        if let restore = rightRestore {
+                            model.size[.right] = min(max(restore, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
+                        }
+                        model.visible[.right] = false
+                    }
+                } else {
+                    if !model.isShown(.right), !model.availableGroups(in: .right).isEmpty {
+                        model.visible[.right] = true
+                    }
+                    if abs((model.size[.right] ?? 0) - rightWidth) > 0.5 {
+                        model.size[.right] = rightWidth
+                    }
+                }
+            }
         }
 
         override func splitViewWillResizeSubviews(_ notification: Notification) {
-            guard !applyingState, hasAppliedInitialLayout, isInteractiveDividerEvent, let model else { return }
-            if dragStartWidths[.left] == nil, !splitViewItems[0].isCollapsed {
-                dragStartWidths[.left] = model.size[.left] ?? Layout.defaultSidebarWidth
-            }
-            if dragStartWidths[.right] == nil, !splitViewItems[2].isCollapsed {
-                dragStartWidths[.right] = model.size[.right] ?? Layout.defaultSidebarWidth
+            if !isUserDraggingDivider && canBeginInteractiveDividerDrag {
+                beginUserDividerDrag()
             }
         }
 
@@ -311,45 +563,16 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
             if hasAppliedInitialLayout, splitView.bounds.width >= Self.minimumReadyWidth {
                 toolbarController?.synchronize()
             }
-            guard !applyingState,
-                  hasAppliedInitialLayout,
-                  splitView.bounds.width >= Self.minimumReadyWidth,
-                  isInteractiveDividerEvent,
-                  let model else { return }
-            let views = splitView.arrangedSubviews
-            guard views.count == 3 else { return }
-            let eventType = NSApp?.currentEvent?.type
-            let leftCollapsed = splitViewItems[0].isCollapsed
-            let rightCollapsed = splitViewItems[2].isCollapsed
-            let leftWidth = min(max(views[0].frame.width, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
-            let rightWidth = min(max(views[2].frame.width, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
-            let leftRestore = dragStartWidths[.left]
-            let rightRestore = dragStartWidths[.right]
-            if eventType == .leftMouseUp {
-                dragStartWidths.removeAll()
+            guard !applyingState, hasAppliedInitialLayout else { return }
+            if !isUserDraggingDivider && canBeginInteractiveDividerDrag {
+                beginUserDividerDrag()
             }
-            Task { @MainActor [weak self, weak model] in
-                guard let self, let model, !self.applyingState else { return }
-                if leftCollapsed {
-                    if model.isShown(.left) {
-                        if let restore = leftRestore {
-                            model.size[.left] = min(max(restore, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
-                        }
-                        model.visible[.left] = false
-                    }
-                } else if abs((model.size[.left] ?? 0) - leftWidth) > 0.5 {
-                    model.size[.left] = leftWidth
-                }
-                if rightCollapsed {
-                    if model.isShown(.right) {
-                        if let restore = rightRestore {
-                            model.size[.right] = min(max(restore, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
-                        }
-                        model.visible[.right] = false
-                    }
-                } else if abs((model.size[.right] ?? 0) - rightWidth) > 0.5 {
-                    model.size[.right] = rightWidth
-                }
+            guard isUserDraggingDivider else { return }
+            commitDraggedSplitState()
+            if let event = currentDragEvent(),
+               event.window === view.window,
+               event.type == .leftMouseUp || !event.leftMouseButtonPressed {
+                endUserDividerDrag(commitCurrentState: false)
             }
         }
 
@@ -357,9 +580,15 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
                                 ofSubviewAt dividerIndex: Int) -> CGFloat {
             let totalWidth = splitView.bounds.width
             guard totalWidth >= Self.minimumReadyWidth else { return proposedPosition }
+            if !isUserDraggingDivider && canBeginInteractiveDividerDrag {
+                beginUserDividerDrag()
+            }
+            if isUserDraggingDivider {
+                activeDragDividerIndex = dividerIndex
+            }
             let divider = splitView.dividerThickness
             if dividerIndex == 0 {
-                if !applyingState, hasAppliedInitialLayout, isInteractiveDividerEvent,
+                if !applyingState, hasAppliedInitialLayout, isUserDraggingDivider,
                    proposedPosition < SidebarResizePolicy.collapseThreshold {
                     return 0
                 }
@@ -370,7 +599,7 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
                 return min(max(proposedPosition, SidebarResizePolicy.minWidth), upper)
             } else {
                 let proposedRight = totalWidth - proposedPosition - divider
-                if !applyingState, hasAppliedInitialLayout, isInteractiveDividerEvent,
+                if !applyingState, hasAppliedInitialLayout, isUserDraggingDivider,
                    proposedRight < SidebarResizePolicy.collapseThreshold {
                     return totalWidth
                 }
@@ -383,12 +612,24 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
             }
         }
 
-        private func applyState(force: Bool) {
-            guard let model, splitViewItems.count == 3, splitView.bounds.width >= Self.minimumReadyWidth else { return }
+        private func applyState(force: Bool, markSettled: Bool) {
+            guard !applyingState, !isUserDraggingDivider,
+                  let model, splitViewItems.count == 3,
+                  splitView.bounds.width >= Self.minimumReadyWidth else { return }
+            let totalWidth = splitView.bounds.width
+            let divider = splitView.dividerThickness
             let wantLeftCollapsed = !model.isShown(.left)
             let wantRightCollapsed = !model.isShown(.right)
-            let leftTarget = min(max(model.size[.left] ?? Layout.defaultSidebarWidth, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
-            let rightTarget = min(max(model.size[.right] ?? Layout.defaultSidebarWidth, SidebarResizePolicy.minWidth), SidebarResizePolicy.maxWidth)
+            let resolved = Self.resolveSidebarWidths(
+                totalWidth: totalWidth,
+                dividerThickness: divider,
+                leftShown: !wantLeftCollapsed,
+                rightShown: !wantRightCollapsed,
+                requestedLeft: model.size[.left] ?? Layout.defaultSidebarWidth,
+                requestedRight: model.size[.right] ?? Layout.defaultSidebarWidth
+            )
+            let leftTarget = resolved.left
+            let rightTarget = resolved.right
 
             let collapseChanged = splitViewItems[0].isCollapsed != wantLeftCollapsed
                 || splitViewItems[2].isCollapsed != wantRightCollapsed
@@ -399,14 +640,22 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
             let rightDelta = !wantRightCollapsed && abs(currentRight - rightTarget) > 0.5
 
             guard force || collapseChanged || leftDelta || rightDelta else {
-                hasAppliedInitialLayout = true
+                lastAppliedWidth = totalWidth
+                if markSettled {
+                    hasAppliedInitialLayout = true
+                    hasSettledFullWidthLayout = true
+                }
                 return
             }
 
             applyingState = true
             defer {
                 applyingState = false
-                hasAppliedInitialLayout = true
+                lastAppliedWidth = totalWidth
+                if markSettled {
+                    hasAppliedInitialLayout = true
+                    hasSettledFullWidthLayout = true
+                }
             }
             if splitViewItems[0].isCollapsed != wantLeftCollapsed {
                 splitViewItems[0].isCollapsed = wantLeftCollapsed
@@ -414,13 +663,23 @@ struct NativeShellSplitView: NSViewControllerRepresentable {
             if splitViewItems[2].isCollapsed != wantRightCollapsed {
                 splitViewItems[2].isCollapsed = wantRightCollapsed
             }
-            let totalWidth = splitView.bounds.width
-            let divider = splitView.dividerThickness
-            if !wantLeftCollapsed && (force || collapseChanged || leftDelta) {
-                splitView.setPosition(leftTarget, ofDividerAt: 0)
+            let applyLeft = { [self] in
+                if !wantLeftCollapsed && (force || collapseChanged || leftDelta) {
+                    splitView.setPosition(leftTarget, ofDividerAt: 0)
+                }
             }
-            if !wantRightCollapsed && (force || collapseChanged || rightDelta) {
-                splitView.setPosition(totalWidth - rightTarget - divider, ofDividerAt: 1)
+            let applyRight = { [self] in
+                if !wantRightCollapsed && (force || collapseChanged || rightDelta) {
+                    splitView.setPosition(totalWidth - rightTarget - divider, ofDividerAt: 1)
+                }
+            }
+            // 先缩再扩，保证任意中间帧正文列宽均 >= minimumDetailWidth（260 pt），不被另一侧旧宽误夹。
+            if leftTarget < currentLeft {
+                applyLeft()
+                applyRight()
+            } else {
+                applyRight()
+                applyLeft()
             }
         }
     }
@@ -674,8 +933,8 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         if window.titleVisibility != .hidden {
             window.titleVisibility = .hidden
         }
-        if !window.titlebarAppearsTransparent {
-            window.titlebarAppearsTransparent = true
+        if window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = false
         }
         if window.titlebarSeparatorStyle != .none {
             window.titlebarSeparatorStyle = .none
@@ -878,8 +1137,16 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         } else {
             leftShown = layout?.isShown(.left) ?? true
             rightShown = layout?.isShown(.right) ?? true
-            leftWidth = leftShown ? (layout?.size[.left] ?? Layout.defaultSidebarWidth) : 0
-            rightWidth = rightShown ? (layout?.size[.right] ?? Layout.defaultSidebarWidth) : 0
+            let resolved = NativeShellSplitView.Controller.resolveSidebarWidths(
+                totalWidth: windowWidth,
+                dividerThickness: splitViewController?.splitView.dividerThickness ?? 1,
+                leftShown: leftShown,
+                rightShown: rightShown,
+                requestedLeft: layout?.size[.left] ?? Layout.defaultSidebarWidth,
+                requestedRight: layout?.size[.right] ?? Layout.defaultSidebarWidth
+            )
+            leftWidth = resolved.left
+            rightWidth = resolved.right
         }
 
         let leftGroups = leftShown ? (layout?.availableGroups(in: .left) ?? []) : []
@@ -933,7 +1200,8 @@ final class ShellToolbarController: NSObject, NSToolbarDelegate {
         let readEditSlot: CGFloat = showsReadEditToggle
             ? max(44, max(estimatedLabelWidth(L10n.string("Editing")), estimatedLabelWidth(L10n.string("Reading"))) + 8)
             : 0
-        let maxTabsBudget = max(48, floor(centerSpan - sourceSlot - readEditSlot - 16))
+        let availableTabsSpace = floor(centerSpan - sourceSlot - readEditSlot - 16)
+        let maxTabsBudget = max(1, availableTabsSpace)
         let editorTabsWidth = Self.computeEditorTabsWidth(tabs: tabs, maxBudget: maxTabsBudget)
 
         return DesiredState(

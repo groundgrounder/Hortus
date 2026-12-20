@@ -360,7 +360,7 @@ final class ApplicationWorkspace {
         record.lastVisible = visibility(record)
         record.workspace.configure(application: self, core: core, layout: record.layout)
         record.layout.onSizeChange = { [weak self, weak record] in
-            guard let self, let record else { return }
+            guard let self, let record, !self.restoring else { return }
             self.latestSize = record.layout.size
         }
         record.layout.onChange = { [weak self, weak record] in
@@ -600,6 +600,7 @@ final class ApplicationWorkspace {
         let delegate = VaultWindowDelegate(application: self, record: record, forwarding: window.delegate)
         record.delegate = delegate
         window.delegate = delegate
+        window.titlebarAppearsTransparent = false
         window.titlebarSeparatorStyle = .none
         syncToolbarDisplayMode(for: window)
         DispatchQueue.main.async { [weak self, weak window] in
@@ -639,6 +640,7 @@ final class ApplicationWorkspace {
             width: StandaloneToolbarLayout.minimumWindowWidth,
             height: StandaloneToolbarLayout.minimumWindowHeight
         )
+        window.titlebarAppearsTransparent = false
         window.titlebarSeparatorStyle = .none
         syncToolbarDisplayMode(for: window)
         DispatchQueue.main.async { [weak self, weak window] in

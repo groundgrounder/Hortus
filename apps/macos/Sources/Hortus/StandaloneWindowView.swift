@@ -48,7 +48,6 @@ struct StandaloneWindowView: View {
             .ignoresSafeArea()
             .toolbar { toolbarItems }
             .toolbar(removing: .title)
-            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
             .windowToolbarFullScreenVisibility(.onHover)
             .navigationTitle(controller.displayFileName)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
@@ -196,7 +195,7 @@ private struct StandaloneToolbarTitleContent: View {
 }
 
 @MainActor
-private struct StandaloneEditorPane: View {
+struct StandaloneEditorPane: View {
     @Bindable var controller: StandaloneDocumentController
 
     var body: some View {
@@ -332,7 +331,7 @@ private struct StandaloneEditorPane: View {
 }
 
 @MainActor
-private struct StandaloneOutlinePane: View {
+struct StandaloneOutlinePane: View {
     @Bindable var controller: StandaloneDocumentController
 
     var body: some View {
@@ -355,7 +354,7 @@ private struct StandaloneOutlinePane: View {
 }
 
 @MainActor
-private struct StandaloneNativeSplitView: NSViewControllerRepresentable {
+struct StandaloneNativeSplitView: NSViewControllerRepresentable {
     let controller: StandaloneDocumentController
 
     func makeNSViewController(context: Context) -> Host {
@@ -369,6 +368,7 @@ private struct StandaloneNativeSplitView: NSViewControllerRepresentable {
     @MainActor
     final class Host: NSSplitViewController {
         private static let minimumReadyWidth: CGFloat = 320
+        private static let settledInitialWidth: CGFloat = 560
         private static let minimumDetailWidth: CGFloat = 240
 
         private let detailHost: NSHostingController<StandaloneEditorPane>
@@ -376,16 +376,30 @@ private struct StandaloneNativeSplitView: NSViewControllerRepresentable {
         private weak var controller: StandaloneDocumentController?
         private var applyingState = false
         private var hasAppliedInitialLayout = false
+        private var hasSettledFullWidthLayout = false
+        private var userAdjustedWhileNarrow = false
+        private var pendingNarrowFallback = false
+        private var lastAppliedWidth: CGFloat = 0
+        private(set) var isUserDraggingDivider = false
         private var dragStartOutlineWidth: CGFloat?
+        private nonisolated(unsafe) var dragMouseUpMonitor: Any?
+        var currentDividerDragEventProvider: (() -> NativeShellSplitView.Controller.DividerDragEventSnapshot?)?
+
+        var hostingSizingOptions: [NSHostingSizingOptions] {
+            [detailHost.sizingOptions, outlineHost.sizingOptions]
+        }
 
         init(controller: StandaloneDocumentController) {
             detailHost = NSHostingController(rootView: StandaloneEditorPane(controller: controller))
             outlineHost = NSHostingController(rootView: StandaloneOutlinePane(controller: controller))
+            detailHost.sizingOptions = []
+            outlineHost.sizingOptions = []
             self.controller = controller
             super.init(nibName: nil, bundle: nil)
             let detailItem = NSSplitViewItem(viewController: detailHost)
             detailItem.minimumThickness = Self.minimumDetailWidth
             detailItem.automaticallyAdjustsSafeAreaInsets = true
+            detailItem.titlebarSeparatorStyle = .none
             detailItem.holdingPriority = .defaultLow
 
             let inspector = NSSplitViewItem(inspectorWithViewController: outlineHost)
@@ -395,6 +409,7 @@ private struct StandaloneNativeSplitView: NSViewControllerRepresentable {
             inspector.canCollapseFromWindowResize = false
             inspector.allowsFullHeightLayout = true
             inspector.automaticallyAdjustsSafeAreaInsets = true
+            inspector.titlebarSeparatorStyle = .none
             inspector.holdingPriority = .defaultLow + 10
 
             addSplitViewItem(detailItem)
@@ -406,66 +421,217 @@ private struct StandaloneNativeSplitView: NSViewControllerRepresentable {
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
+        deinit {
+            if let monitor = dragMouseUpMonitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+
         func sync(controller: StandaloneDocumentController) {
             self.controller = controller
-            guard splitView.bounds.width >= Self.minimumReadyWidth else { return }
-            applyState(force: !hasAppliedInitialLayout)
+            configureWindowIfNeeded()
+            finishDragIfPointerReleased()
+            guard !isUserDraggingDivider else { return }
+            applyLayoutForCurrentWidth(forceIfUnsettled: true)
+        }
+
+        override func viewWillAppear() {
+            super.viewWillAppear()
+            configureWindowIfNeeded()
         }
 
         override func viewDidLayout() {
             super.viewDidLayout()
-            guard !hasAppliedInitialLayout, splitView.bounds.width >= Self.minimumReadyWidth else { return }
-            applyState(force: true)
-        }
-
-        private var isInteractiveDividerEvent: Bool {
-            guard let event = NSApp?.currentEvent else { return false }
-            let isPointer = event.type == .leftMouseDragged
-                || event.type == .leftMouseDown
-                || event.type == .leftMouseUp
-            return isPointer && !(view.window?.inLiveResize ?? false)
-        }
-
-        override func splitViewWillResizeSubviews(_ notification: Notification) {
-            guard !applyingState, hasAppliedInitialLayout, isInteractiveDividerEvent, let controller else { return }
-            if dragStartOutlineWidth == nil, !splitViewItems[1].isCollapsed {
-                dragStartOutlineWidth = controller.outlineWidth
+            configureWindowIfNeeded()
+            finishDragIfPointerReleased()
+            guard !isUserDraggingDivider else { return }
+            let width = splitView.bounds.width
+            let widthChanged = hasAppliedInitialLayout && abs(width - lastAppliedWidth) > 0.5
+            if !hasSettledFullWidthLayout || widthChanged {
+                applyLayoutForCurrentWidth(forceIfUnsettled: !hasAppliedInitialLayout)
             }
         }
 
-        override func splitViewDidResizeSubviews(_ notification: Notification) {
-            super.splitViewDidResizeSubviews(notification)
+        override func viewDidAppear() {
+            super.viewDidAppear()
+            configureWindowIfNeeded()
+            guard !isUserDraggingDivider else { return }
+            applyLayoutForCurrentWidth(forceIfUnsettled: !hasAppliedInitialLayout)
+        }
+
+        private func configureWindowIfNeeded() {
+            guard let window = view.window else { return }
+            if window.titlebarAppearsTransparent {
+                window.titlebarAppearsTransparent = false
+            }
+            if window.titlebarSeparatorStyle != .none {
+                window.titlebarSeparatorStyle = .none
+            }
+        }
+
+        private func applyLayoutForCurrentWidth(forceIfUnsettled: Bool) {
+            let width = splitView.bounds.width
+            guard width >= Self.minimumReadyWidth else { return }
+            if width >= Self.settledInitialWidth {
+                let needsInitialSettle = !hasSettledFullWidthLayout && !userAdjustedWhileNarrow
+                applyState(force: forceIfUnsettled || needsInitialSettle, markSettled: true)
+            } else {
+                applyState(force: forceIfUnsettled, markSettled: false)
+                scheduleNarrowWindowFallbackIfNeeded()
+            }
+        }
+
+        private func scheduleNarrowWindowFallbackIfNeeded() {
+            guard !hasAppliedInitialLayout, !pendingNarrowFallback else { return }
+            pendingNarrowFallback = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                guard let self else { return }
+                self.pendingNarrowFallback = false
+                let width = self.splitView.bounds.width
+                guard !self.hasAppliedInitialLayout,
+                      width >= Self.minimumReadyWidth else { return }
+                if width >= Self.settledInitialWidth {
+                    self.applyState(force: true, markSettled: true)
+                } else if (self.view.window?.minSize.width ?? 0) < Self.settledInitialWidth {
+                    self.hasAppliedInitialLayout = true
+                }
+            }
+        }
+
+        private func currentDragEvent() -> NativeShellSplitView.Controller.DividerDragEventSnapshot? {
+            if let provider = currentDividerDragEventProvider {
+                return provider()
+            }
+            guard let event = NSApp?.currentEvent else { return nil }
+            return NativeShellSplitView.Controller.DividerDragEventSnapshot(
+                window: event.window,
+                type: event.type,
+                leftMouseButtonPressed: (NSEvent.pressedMouseButtons & 1) != 0
+            )
+        }
+
+        private var canBeginInteractiveDividerDrag: Bool {
             guard !applyingState,
                   hasAppliedInitialLayout,
                   splitView.bounds.width >= Self.minimumReadyWidth,
-                  isInteractiveDividerEvent,
+                  !(view.window?.inLiveResize ?? false),
+                  let hostWindow = view.window,
+                  let event = currentDragEvent() else {
+                return false
+            }
+            guard event.window === hostWindow else { return false }
+            let isPressOrDrag = event.type == .leftMouseDown || event.type == .leftMouseDragged
+            return isPressOrDrag && event.leftMouseButtonPressed
+        }
+
+        private func finishDragIfPointerReleased() {
+            guard isUserDraggingDivider else { return }
+            if let event = currentDragEvent() {
+                if !event.leftMouseButtonPressed || event.type == .leftMouseUp {
+                    endUserDividerDrag(commitCurrentState: true)
+                }
+            } else if currentDividerDragEventProvider == nil && (NSEvent.pressedMouseButtons & 1) == 0 {
+                endUserDividerDrag(commitCurrentState: true)
+            }
+        }
+
+        private func beginUserDividerDrag() {
+            guard !isUserDraggingDivider else { return }
+            isUserDraggingDivider = true
+            if let controller, dragStartOutlineWidth == nil, !splitViewItems[1].isCollapsed {
+                dragStartOutlineWidth = controller.outlineWidth
+            }
+            if currentDividerDragEventProvider == nil {
+                installDragEndSafetyMonitors()
+            }
+        }
+
+        private func installDragEndSafetyMonitors() {
+            if dragMouseUpMonitor == nil {
+                dragMouseUpMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] event in
+                    DispatchQueue.main.async { [weak self] in
+                        self?.endUserDividerDrag(commitCurrentState: true)
+                    }
+                    return event
+                }
+            }
+            RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.isUserDraggingDivider else { return }
+                    if (NSEvent.pressedMouseButtons & 1) == 0 {
+                        self.endUserDividerDrag(commitCurrentState: true)
+                    }
+                }
+            }
+        }
+
+        func endUserDividerDrag(commitCurrentState: Bool = false) {
+            if let monitor = dragMouseUpMonitor {
+                NSEvent.removeMonitor(monitor)
+                dragMouseUpMonitor = nil
+            }
+            guard isUserDraggingDivider else { return }
+            if commitCurrentState {
+                commitDraggedSplitState()
+            }
+            isUserDraggingDivider = false
+            dragStartOutlineWidth = nil
+        }
+
+        private func commitDraggedSplitState() {
+            guard !applyingState,
+                  hasAppliedInitialLayout,
+                  splitView.bounds.width >= Self.minimumReadyWidth,
                   let controller else { return }
             let views = splitView.arrangedSubviews
             guard views.count == 2 else { return }
+            if !hasSettledFullWidthLayout {
+                userAdjustedWhileNarrow = true
+            }
             let collapsed = splitViewItems[1].isCollapsed
             let width = min(
                 max(views[1].frame.width, StandaloneToolbarLayout.minOutlineWidth),
                 StandaloneToolbarLayout.maxOutlineWidth
             )
             let restore = dragStartOutlineWidth
-            if NSApp?.currentEvent?.type == .leftMouseUp {
-                dragStartOutlineWidth = nil
-            }
-            Task { @MainActor [weak self, weak controller] in
-                guard let self, let controller, !self.applyingState else { return }
-                if collapsed {
-                    if controller.outlineVisible {
-                        if let restore {
-                            controller.outlineWidth = min(
-                                max(restore, StandaloneToolbarLayout.minOutlineWidth),
-                                StandaloneToolbarLayout.maxOutlineWidth
-                            )
-                        }
-                        controller.outlineVisible = false
+            if collapsed {
+                if controller.outlineVisible {
+                    if let restore {
+                        controller.outlineWidth = min(
+                            max(restore, StandaloneToolbarLayout.minOutlineWidth),
+                            StandaloneToolbarLayout.maxOutlineWidth
+                        )
                     }
-                } else if abs(controller.outlineWidth - width) > 0.5 {
+                    controller.outlineVisible = false
+                }
+            } else {
+                if !controller.outlineVisible && controller.canToggleOutline {
+                    controller.outlineVisible = true
+                }
+                if abs(controller.outlineWidth - width) > 0.5 {
                     controller.outlineWidth = width
                 }
+            }
+        }
+
+        override func splitViewWillResizeSubviews(_ notification: Notification) {
+            if !isUserDraggingDivider && canBeginInteractiveDividerDrag {
+                beginUserDividerDrag()
+            }
+        }
+
+        override func splitViewDidResizeSubviews(_ notification: Notification) {
+            super.splitViewDidResizeSubviews(notification)
+            guard !applyingState, hasAppliedInitialLayout else { return }
+            if !isUserDraggingDivider && canBeginInteractiveDividerDrag {
+                beginUserDividerDrag()
+            }
+            guard isUserDraggingDivider else { return }
+            commitDraggedSplitState()
+            if let event = currentDragEvent(),
+               event.window === view.window,
+               event.type == .leftMouseUp || !event.leftMouseButtonPressed {
+                endUserDividerDrag(commitCurrentState: false)
             }
         }
 
@@ -473,9 +639,12 @@ private struct StandaloneNativeSplitView: NSViewControllerRepresentable {
                                 ofSubviewAt dividerIndex: Int) -> CGFloat {
             let totalWidth = splitView.bounds.width
             guard totalWidth >= Self.minimumReadyWidth else { return proposedPosition }
+            if !isUserDraggingDivider && canBeginInteractiveDividerDrag {
+                beginUserDividerDrag()
+            }
             let divider = splitView.dividerThickness
             let proposedOutline = totalWidth - proposedPosition - divider
-            if !applyingState, hasAppliedInitialLayout, isInteractiveDividerEvent,
+            if !applyingState, hasAppliedInitialLayout, isUserDraggingDivider,
                proposedOutline < SidebarResizePolicy.collapseThreshold {
                 return totalWidth
             }
@@ -487,32 +656,48 @@ private struct StandaloneNativeSplitView: NSViewControllerRepresentable {
             return totalWidth - clamped - divider
         }
 
-        private func applyState(force: Bool) {
-            guard let controller, splitViewItems.count == 2, splitView.bounds.width >= Self.minimumReadyWidth else { return }
+        private func applyState(force: Bool, markSettled: Bool) {
+            guard !applyingState, !isUserDraggingDivider,
+                  let controller, splitViewItems.count == 2,
+                  splitView.bounds.width >= Self.minimumReadyWidth else { return }
+            let totalWidth = splitView.bounds.width
+            let divider = splitView.dividerThickness
             let wantCollapsed = !controller.outlineVisible || !controller.canToggleOutline
+            let maxOutline = min(
+                StandaloneToolbarLayout.maxOutlineWidth,
+                max(StandaloneToolbarLayout.minOutlineWidth, floor(totalWidth - Self.minimumDetailWidth - divider))
+            )
             let targetWidth = min(
                 max(controller.outlineWidth, StandaloneToolbarLayout.minOutlineWidth),
-                StandaloneToolbarLayout.maxOutlineWidth
+                maxOutline
             )
             let collapseChanged = splitViewItems[1].isCollapsed != wantCollapsed
             let views = splitView.arrangedSubviews
             let currentWidth = views.count == 2 ? views[1].frame.width : 0
             let widthDelta = !wantCollapsed && abs(currentWidth - targetWidth) > 0.5
             guard force || collapseChanged || widthDelta else {
-                hasAppliedInitialLayout = true
+                lastAppliedWidth = totalWidth
+                if markSettled {
+                    hasAppliedInitialLayout = true
+                    hasSettledFullWidthLayout = true
+                }
                 return
             }
             applyingState = true
             defer {
                 applyingState = false
-                hasAppliedInitialLayout = true
+                lastAppliedWidth = totalWidth
+                if markSettled {
+                    hasAppliedInitialLayout = true
+                    hasSettledFullWidthLayout = true
+                }
             }
             if splitViewItems[1].isCollapsed != wantCollapsed {
                 splitViewItems[1].isCollapsed = wantCollapsed
             }
             if !wantCollapsed && (force || collapseChanged || widthDelta) {
                 splitView.setPosition(
-                    splitView.bounds.width - targetWidth - splitView.dividerThickness,
+                    totalWidth - targetWidth - divider,
                     ofDividerAt: 0
                 )
             }

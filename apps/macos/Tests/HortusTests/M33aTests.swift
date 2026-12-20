@@ -240,9 +240,19 @@ struct M33aTests {
                 }
                 ancestor = current.superview
             }
+            let splitController = try #require(
+                walkViews(content).compactMap { $0.nextResponder as? NativeShellSplitView.Controller }.first
+            )
+            let hostingControllers = splitController.splitViewItems.compactMap { $0.viewController as? NSHostingController<AnyView> }
+            #expect(hostingControllers.count == 3)
+            #expect(hostingControllers.allSatisfy { $0.sizingOptions == [] })
+            #expect(splitController.hostingSizingOptions == [[], [], []])
         }
 
         let baseline = M33aInspection.measure(window, layout: layout)
+        #expect(window.titlebarAppearsTransparent == false, "主窗必须保持原生顶栏非透明以启用 NSTitlebarBackgroundView 与 NSScrollPocket 柔边模糊")
+        #expect(baseline["titlebar_appears_transparent"] as? Bool == false)
+        #expect((baseline["visible_titlebar_background_count"] as? Int ?? 0) >= 1)
         #expect(baseline["split_view_controllers"] as? Int == 1)
         #expect(baseline["split_item_behaviors"] as? [String] == ["sidebar", "default", "inspector"])
         #expect((baseline["split_view_shadow_count"] as? Int ?? 0) >= 2)
@@ -259,6 +269,9 @@ struct M33aTests {
             let entry = try #require(items[standaloneID])
             #expect(entry["in_platter"] as? Bool == true, "\(standaloneID) 必须挂载于原生 NSToolbarPlatterView")
             #expect((entry["platter_center_delta"] as? CGFloat ?? 99) <= 1.0)
+            let platter = try #require(entry["platter"] as? [String: CGFloat])
+            #expect(abs((platter["width"] ?? 0) - 36) <= 1.0, "\(standaloneID) platter width=\(platter["width"] ?? 0)")
+            #expect(abs((platter["height"] ?? 0) - 36) <= 1.0, "\(standaloneID) platter height=\(platter["height"] ?? 0)")
             let control = try #require(entry["control"] as? [String: CGFloat])
             #expect(abs((control["height"] ?? 0) - 36) <= 1.0)
             #expect(abs((control["width"] ?? 0) - 36) <= 1.0)
@@ -321,7 +334,23 @@ struct M33aTests {
         try await Task.sleep(for: .milliseconds(320))
         standaloneWindow.layoutIfNeeded()
 
+        if let content = standaloneWindow.contentView {
+            let standaloneSplit = try #require(
+                walkViews(content).compactMap { $0.nextResponder as? StandaloneNativeSplitView.Host }.first
+            )
+            let detailHost = try #require(standaloneSplit.splitViewItems[0].viewController as? NSHostingController<StandaloneEditorPane>)
+            let outlineHost = try #require(standaloneSplit.splitViewItems[1].viewController as? NSHostingController<StandaloneOutlinePane>)
+            #expect(detailHost.sizingOptions == [])
+            #expect(outlineHost.sizingOptions == [])
+            #expect(standaloneSplit.hostingSizingOptions == [[], []])
+            #expect(standaloneSplit.splitViewItems[0].titlebarSeparatorStyle == .none)
+            #expect(standaloneSplit.splitViewItems[1].titlebarSeparatorStyle == .none)
+        }
+
         let standaloneMetrics = M33aInspection.measureStandalone(standaloneWindow, controller: standaloneController)
+        #expect(standaloneWindow.titlebarAppearsTransparent == false, "单文件窗必须保持原生顶栏非透明以启用柔边模糊")
+        #expect(standaloneMetrics["titlebar_appears_transparent"] as? Bool == false)
+        #expect((standaloneMetrics["visible_titlebar_background_count"] as? Int ?? 0) >= 1)
         #expect(standaloneMetrics["split_view_controllers"] as? Int == 1)
         #expect(standaloneMetrics["split_item_behaviors"] as? [String] == ["default", "inspector"])
         #expect((standaloneMetrics["split_divider_count"] as? Int ?? 0) >= 1)
@@ -329,6 +358,14 @@ struct M33aTests {
         #expect(standaloneMetrics["distinct_item_platter_count"] as? Int == 4)
         #expect((standaloneMetrics["center_spread"] as? CGFloat ?? 99) <= 1.0)
         #expect(standaloneMetrics["window_constraints_reported"] as? Int == 0)
+        let standaloneItems = try #require(standaloneMetrics["items"] as? [String: [String: Any]])
+        for standaloneID in ["standalone-open-folder", "standalone-source-mode", "standalone-toggle-view", "standalone-toggle-outline"] {
+            let entry = try #require(standaloneItems[standaloneID])
+            let platter = try #require(entry["platter"] as? [String: CGFloat])
+            let platterWidth = platter["width"] ?? 0
+            #expect(platterWidth >= 35 && platterWidth <= 42, "\(standaloneID) platter width=\(platterWidth)")
+            #expect(abs((platter["height"] ?? 0) - 36) <= 1.0, "\(standaloneID) platter height=\(platter["height"] ?? 0)")
+        }
 
         await standaloneApp.closeStandaloneAfterPromotion(standaloneController)
     }
@@ -390,7 +427,7 @@ struct M33aTests {
         window.styleMask.insert(.fullSizeContentView)
         window.toolbarStyle = .unified
         window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
+        window.titlebarAppearsTransparent = false
         window.isReleasedWhenClosed = false
         window.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 760), display: true)
         application.register(window, record: record)
@@ -406,6 +443,8 @@ struct M33aTests {
         window.layoutIfNeeded()
 
         let metrics = M33aInspection.measure(window, layout: layout)
+        #expect(metrics["titlebar_appears_transparent"] as? Bool == false)
+        #expect((metrics["visible_titlebar_background_count"] as? Int ?? 0) >= 1)
         #expect(metrics["display_mode"] as? UInt == NSToolbar.DisplayMode.iconAndLabel.rawValue)
         #expect((metrics["center_spread"] as? CGFloat ?? 99) <= 1.0)
         #expect((metrics["left_clearance"] as? CGFloat ?? -1) >= 8.0)
@@ -468,10 +507,21 @@ struct M33aTests {
         #expect(!shellSource.contains(".toolbar {"), "ShellView 不得挂载 SwiftUI .toolbar 跨层抢权")
         #expect(!shellSource.contains("ToolbarTrackingSeparatorDelegate"), "ShellView 不得残留 ToolbarTrackingSeparatorDelegate 转发代理")
         #expect(!shellSource.contains("synchronizeSidebarTrackingSeparator"), "ShellView 不得在运行期插删 sidebarTrackingSeparator")
+        #expect(!shellSource.contains("titlebarAppearsTransparent = true"), "ShellView 不得将 titlebarAppearsTransparent 设为 true 压灭原生顶栏模糊")
+        #expect(shellSource.contains("window.titlebarAppearsTransparent = false"))
+        #expect(shellSource.contains("leftHost.sizingOptions = []"))
+        #expect(shellSource.contains("detailHost.sizingOptions = []"))
+        #expect(shellSource.contains("rightHost.sizingOptions = []"))
+        #expect(NativeShellSplitView.Controller.minimumDetailWidth == 260)
         #expect(shellSource.contains("final class ShellToolbarController: NSObject, NSToolbarDelegate"))
         #expect(shellSource.contains("NSTrackingSeparatorToolbarItem("))
         #expect(shellSource.contains("identifier: .sidebarTrackingSeparator"))
         #expect(shellSource.contains("identifier: .inspectorTrackingSeparator"))
+
+        let standaloneSource = try String(contentsOf: sourcesDir.appendingPathComponent("StandaloneWindowView.swift"), encoding: .utf8)
+        #expect(!standaloneSource.contains(".toolbarBackgroundVisibility(.hidden, for: .windowToolbar)"), "StandaloneWindowView 不得隐藏原生顶栏模糊背景")
+        #expect(standaloneSource.contains("detailHost.sizingOptions = []"))
+        #expect(standaloneSource.contains("outlineHost.sizingOptions = []"))
 
         let regionSource = try String(contentsOf: sourcesDir.appendingPathComponent("RegionView.swift"), encoding: .utf8)
         let controlRange = try #require(regionSource.range(of: "struct ToolbarControlButton: View"))
@@ -490,6 +540,116 @@ struct M33aTests {
     @Test func toolbarInactiveWindowDimmingCoversAllCustomControls() async throws {
         TestWindowSupport.ensureBackgroundHost()
 
+        final class SimulatedKeyWindow: NSWindow {
+            var simulatedIsKey = false
+            override var isKeyWindow: Bool { simulatedIsKey }
+
+            func setSimulatedKey(_ key: Bool) {
+                simulatedIsKey = key
+                NotificationCenter.default.post(
+                    name: key ? NSWindow.didBecomeKeyNotification : NSWindow.didResignKeyNotification,
+                    object: self
+                )
+            }
+        }
+
+        func allViews(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(allViews) }
+
+        /// 渲染真实挂载于 `NSHostingView` 的生产组件，并可按子视图探针框精准采样单个子元素（图标、`|`、`▾`、关闭 `×`）的局部对比度。
+        func renderHostedRegions(
+            _ rootView: AnyView,
+            size: CGSize,
+            appearance: NSAppearance.Name,
+            probeIDs: [String]
+        ) async throws -> (overall: Double, byProbe: [String: Double]) {
+            let dark = appearance == .darkAqua
+            let bgColor = dark
+                ? Color(red: 0.14, green: 0.14, blue: 0.16)
+                : Color(red: 0.96, green: 0.96, blue: 0.97)
+            let wrapped = rootView
+                .frame(width: size.width, height: size.height)
+                .background(bgColor)
+                .environment(\.colorScheme, dark ? .dark : .light)
+            let host = NSHostingView(rootView: wrapped)
+            host.frame = NSRect(origin: .zero, size: size)
+            let window = NSWindow(
+                contentRect: NSRect(x: 40, y: 40, width: size.width, height: size.height),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: appearance)
+            window.contentView = host
+            TestWindowSupport.present(window)
+            defer { window.close() }
+            try await Task.sleep(for: .milliseconds(90))
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+
+            let scale: CGFloat = 2.0
+            let pixelW = max(1, Int((host.bounds.width * scale).rounded()))
+            let pixelH = max(1, Int((host.bounds.height * scale).rounded()))
+            let rep = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pixelW,
+                pixelsHigh: pixelH,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ))
+            rep.size = host.bounds.size
+            host.cacheDisplay(in: host.bounds, to: rep)
+
+            func contrastInRect(_ rect: NSRect) -> Double {
+                let minX = max(0, Int(floor(rect.minX * scale)))
+                let maxX = min(rep.pixelsWide - 1, Int(ceil(rect.maxX * scale)))
+                // NSBitmapImageRep 像素坐标系 y=0 在顶部，需相对 host.bounds.height 翻转（当 host 非 flipped 时）。
+                let topY: CGFloat
+                let bottomY: CGFloat
+                if host.isFlipped {
+                    topY = rect.minY
+                    bottomY = rect.maxY
+                } else {
+                    topY = host.bounds.height - rect.maxY
+                    bottomY = host.bounds.height - rect.minY
+                }
+                let minY = max(0, Int(floor(topY * scale)))
+                let maxY = min(rep.pixelsHigh - 1, Int(ceil(bottomY * scale)))
+                guard maxX > minX, maxY > minY else { return 0 }
+                var lumValues: [Double] = []
+                lumValues.reserveCapacity((maxX - minX + 1) * (maxY - minY + 1))
+                for y in minY...maxY {
+                    for x in minX...maxX {
+                        guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                        let lum = 0.2126 * Double(c.redComponent)
+                            + 0.7152 * Double(c.greenComponent)
+                            + 0.0722 * Double(c.blueComponent)
+                        lumValues.append(lum)
+                    }
+                }
+                guard !lumValues.isEmpty else { return 0 }
+                lumValues.sort()
+                let bg = lumValues[lumValues.count / 2]
+                let peak = dark ? lumValues[lumValues.count - 1] : lumValues[0]
+                return abs(peak - bg)
+            }
+
+            let descendants = allViews(host)
+            var byProbe: [String: Double] = [:]
+            for id in probeIDs {
+                let probe = try #require(descendants.first { $0.identifier?.rawValue == id }, "未找到生产子视图探针 \(id)")
+                let rectInHost = probe.convert(probe.bounds, to: host)
+                byProbe[id] = contrastInRect(rectInHost)
+            }
+            let overall = contrastInRect(host.bounds.insetBy(dx: 2, dy: 2))
+            return (overall, byProbe)
+        }
+
         // 1. 令牌契约：活跃态为 1.0，失焦态在浅/深/增强对比度下均明确变暗
         for dark in [false, true] {
             for hc in [false, true] {
@@ -506,21 +666,90 @@ struct M33aTests {
             #expect(ChromePalette.toolbarSelectedPillOpacity(windowActive: false, increasedContrast: false) < 0.65)
         }
 
-        // 2. EditorTabs + TabDragButton：活跃态与失焦态文字着色与不透明度明确切换
-        func renderTabsAndInspectTint(windowActive: Bool, appearance: NSAppearance.Name) async throws -> (CGFloat, CGFloat) {
+        // 2. 生产 ToolbarToolSwitcher（多组真 `|` 分隔线 + `.overflow` 真 `▾` 箭头 + 选中/未选中工具图标）逐项独立活跃 vs 失焦像素断言
+        let appForSwitcher = ApplicationWorkspace()
+        let switcherLayout = appForSwitcher.initial.layout
+        let switcherWorkspace = appForSwitcher.initial.workspace
+        #expect(switcherLayout.splitTool(in: .right, preferredTool: .tool(.changes), usableHeight: 640))
+        let switcherGroups = switcherLayout.availableGroups(in: .right)
+        #expect(switcherGroups.count == 2)
+        let secondGroupID = switcherGroups[1].id
+        // 右侧两组共 4 枚工具：分配 3 枚可见（含选中与未选中）+ 真 `|` 分隔线 + `.overflow` 真 `▾` 箭头
+        let overflowBudget = ToolbarToolSwitcherLayout.overflowWidth(visibleCount: 3, groupCount: 2)
+        let overflowResolution = ToolbarToolSwitcherLayout.resolve(
+            availableWidth: overflowBudget,
+            groupedTools: switcherGroups.map(\.tabs),
+            selections: switcherGroups.map(\.selected),
+            active: switcherGroups[0].selected
+        )
+        #expect(overflowResolution.mode == .overflow)
+        #expect(overflowResolution.visibleTools.count == 3)
+        let selectedToolSet = Set(switcherGroups.map(\.selected))
+        let selectedTool = try #require(overflowResolution.visibleTools.first { selectedToolSet.contains($0) })
+        let unselectedTool = try #require(overflowResolution.visibleTools.first { !selectedToolSet.contains($0) })
+        let dividerProbe = "toolbar-group-divider-" + secondGroupID.uuidString
+        let chevronProbe = "toolbar-right-chevron"
+        let switcherProbes = [selectedTool.probeName, unselectedTool.probeName, dividerProbe, chevronProbe]
+
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            let switcherSize = CGSize(width: overflowResolution.capsuleWidth + 12, height: 44)
+            let activeResult = try await renderHostedRegions(
+                AnyView(
+                    ToolbarToolSwitcher(region: .right, groups: switcherGroups, resolution: overflowResolution)
+                        .environment(\.toolbarWindowActiveOverride, true)
+                        .environment(appForSwitcher)
+                        .environment(switcherLayout)
+                        .environment(switcherWorkspace)
+                ),
+                size: switcherSize,
+                appearance: appearance,
+                probeIDs: switcherProbes
+            )
+            let inactiveResult = try await renderHostedRegions(
+                AnyView(
+                    ToolbarToolSwitcher(region: .right, groups: switcherGroups, resolution: overflowResolution)
+                        .environment(\.toolbarWindowActiveOverride, false)
+                        .environment(appForSwitcher)
+                        .environment(switcherLayout)
+                        .environment(switcherWorkspace)
+                ),
+                size: switcherSize,
+                appearance: appearance,
+                probeIDs: switcherProbes
+            )
+            for probe in switcherProbes {
+                let activeC = try #require(activeResult.byProbe[probe])
+                let inactiveC = try #require(inactiveResult.byProbe[probe])
+                #expect(activeC > 0.03, "生产 ToolbarToolSwitcher 子元素 \(probe) 在活跃态必须可辨识 (\(appearance.rawValue)): \(activeC)")
+                #expect(inactiveC < activeC * 0.72,
+                        "生产 ToolbarToolSwitcher 子元素 \(probe) 在失焦态必须独立变暗 (\(appearance.rawValue): active=\(activeC), inactive=\(inactiveC))")
+            }
+        }
+
+        // 3. 生产 EditorTabs（TabDragButton 文字色 + 真实关闭 `×` 按钮局部像素）独立活跃 vs 失焦断言
+        func inspectProductionEditorTabs(windowActive: Bool, appearance: NSAppearance.Name) async throws -> (selAlpha: CGFloat, unselAlpha: CGFloat, closeContrast: Double) {
+            let dark = appearance == .darkAqua
+            let bgColor = dark
+                ? Color(red: 0.14, green: 0.14, blue: 0.16)
+                : Color(red: 0.96, green: 0.96, blue: 0.97)
             let workspace = Workspace()
             workspace.tabs = [
                 NoteTab(path: "Alpha.md", loading: false),
                 NoteTab(path: "Beta.md", loading: false),
             ]
             workspace.selected = "Beta.md"
+            let size = CGSize(width: 380, height: 48)
             let host = NSHostingView(
                 rootView: EditorTabs(maximumWidth: 360)
                     .environment(workspace)
                     .environment(\.toolbarWindowActiveOverride, windowActive)
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                    .frame(width: size.width, height: size.height)
+                    .background(bgColor)
             )
+            host.frame = NSRect(origin: .zero, size: size)
             let window = NSWindow(
-                contentRect: NSRect(x: 40, y: 40, width: 380, height: 48),
+                contentRect: NSRect(x: 40, y: 40, width: size.width, height: size.height),
                 styleMask: [.borderless],
                 backing: .buffered,
                 defer: false
@@ -530,11 +759,12 @@ struct M33aTests {
             window.contentView = host
             TestWindowSupport.present(window)
             defer { window.close() }
-            try await Task.sleep(for: .milliseconds(80))
+            try await Task.sleep(for: .milliseconds(90))
             host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
 
-            func allViews(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(allViews) }
-            let buttons = allViews(host).compactMap { $0 as? TabDragButton.Button }
+            let descendants = allViews(host)
+            let buttons = descendants.compactMap { $0 as? TabDragButton.Button }
             let activeBtn = try #require(buttons.first { $0.path == "Beta.md" })
             let inactiveBtn = try #require(buttons.first { $0.path == "Alpha.md" })
             #expect(activeBtn.isToolbarWindowActive == windowActive)
@@ -546,17 +776,95 @@ struct M33aTests {
                 activeAlpha = activeBtn.contentTintColor?.usingColorSpace(.sRGB)?.alphaComponent ?? 0
                 inactiveAlpha = inactiveBtn.contentTintColor?.usingColorSpace(.sRGB)?.alphaComponent ?? 0
             }
-            return (activeAlpha, inactiveAlpha)
+
+            let closeProbe = try #require(descendants.first { $0.identifier?.rawValue == "editor-tab-close-Beta.md" })
+            let closeRect = closeProbe.convert(closeProbe.bounds, to: host)
+            let scale: CGFloat = 2.0
+            let rep = try #require(NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: Int(size.width * scale),
+                pixelsHigh: Int(size.height * scale),
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ))
+            rep.size = host.bounds.size
+            host.cacheDisplay(in: host.bounds, to: rep)
+
+            let minX = max(0, Int(floor(closeRect.minX * scale)))
+            let maxX = min(rep.pixelsWide - 1, Int(ceil(closeRect.maxX * scale)))
+            let topY = host.isFlipped ? closeRect.minY : (host.bounds.height - closeRect.maxY)
+            let bottomY = host.isFlipped ? closeRect.maxY : (host.bounds.height - closeRect.minY)
+            let minY = max(0, Int(floor(topY * scale)))
+            let maxY = min(rep.pixelsHigh - 1, Int(ceil(bottomY * scale)))
+            var lumValues: [Double] = []
+            for y in minY...maxY {
+                for x in minX...maxX {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    lumValues.append(0.2126 * Double(c.redComponent) + 0.7152 * Double(c.greenComponent) + 0.0722 * Double(c.blueComponent))
+                }
+            }
+            lumValues.sort()
+            let bg = lumValues[lumValues.count / 2]
+            let peak = dark ? lumValues[lumValues.count - 1] : lumValues[0]
+            return (activeAlpha, inactiveAlpha, abs(peak - bg))
         }
 
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            let (activeSel, activeUnsel) = try await renderTabsAndInspectTint(windowActive: true, appearance: appearance)
-            let (dimSel, dimUnsel) = try await renderTabsAndInspectTint(windowActive: false, appearance: appearance)
-            #expect(dimSel < activeSel * 0.65, "失焦时选中标签文字必须显著变暗：active=\(activeSel), inactive=\(dimSel)")
-            #expect(dimUnsel < activeUnsel * 0.65, "失焦时非选中标签文字必须显著变暗：active=\(activeUnsel), inactive=\(dimUnsel)")
+            let activeTab = try await inspectProductionEditorTabs(windowActive: true, appearance: appearance)
+            let inactiveTab = try await inspectProductionEditorTabs(windowActive: false, appearance: appearance)
+            #expect(inactiveTab.selAlpha < activeTab.selAlpha * 0.65,
+                    "失焦时选中标签文字必须显著变暗：active=\(activeTab.selAlpha), inactive=\(inactiveTab.selAlpha)")
+            #expect(inactiveTab.unselAlpha < activeTab.unselAlpha * 0.65,
+                    "失焦时非选中标签文字必须显著变暗：active=\(activeTab.unselAlpha), inactive=\(inactiveTab.unselAlpha)")
+            #expect(activeTab.closeContrast > 0.04, "生产标签关闭 × 在活跃态必须清晰可见：\(activeTab.closeContrast)")
+            #expect(inactiveTab.closeContrast < activeTab.closeContrast * 0.72,
+                    "生产标签关闭 × 在失焦态必须独立变暗 (\(appearance.rawValue): active=\(activeTab.closeContrast), inactive=\(inactiveTab.closeContrast))")
         }
 
-        // 3. 验证 ToolbarWindowActivityObserverModifier 在真实失焦窗口中自动解析 toolbarWindowActive == false
+        // 4. 生产 StandaloneToolbarTitleView（标题 + 路径 + 未保存圆点）活跃 vs 失焦像素断言
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            let titleSize = CGSize(width: 272, height: 44)
+            let activeTitle = try await renderHostedRegions(
+                AnyView(
+                    StandaloneToolbarTitleView(
+                        fileName: "StandaloneNote.md",
+                        parentDirectory: "~/Documents/Notes",
+                        dirty: true,
+                        maxWidth: 260
+                    )
+                    .environment(\.toolbarWindowActiveOverride, true)
+                    .padding(6)
+                ),
+                size: titleSize,
+                appearance: appearance,
+                probeIDs: []
+            )
+            let inactiveTitle = try await renderHostedRegions(
+                AnyView(
+                    StandaloneToolbarTitleView(
+                        fileName: "StandaloneNote.md",
+                        parentDirectory: "~/Documents/Notes",
+                        dirty: true,
+                        maxWidth: 260
+                    )
+                    .environment(\.toolbarWindowActiveOverride, false)
+                    .padding(6)
+                ),
+                size: titleSize,
+                appearance: appearance,
+                probeIDs: []
+            )
+            #expect(activeTitle.overall > 0.15)
+            #expect(inactiveTitle.overall < activeTitle.overall * 0.65,
+                    "StandaloneToolbarTitleView 失焦态对比度必须显著低于活跃态 (\(appearance.rawValue): active=\(activeTitle.overall), inactive=\(inactiveTitle.overall))")
+        }
+
+        // 5. 真实窗口观测器（ToolbarWindowActivityObserverModifier）验证非 key -> key -> 非 key 双态切换
         var observedWindowActive: Bool?
         struct ActivityCaptureView: View {
             @Environment(\.toolbarWindowActive) private var active
@@ -570,141 +878,118 @@ struct M33aTests {
             rootView: ActivityCaptureView { observedWindowActive = $0 }
                 .modifier(ToolbarWindowActivityObserverModifier())
         )
-        let inactiveWindow = NSWindow(
+        let keyToggleWindow = SimulatedKeyWindow(
             contentRect: NSRect(x: 40, y: 40, width: 120, height: 48),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
-        inactiveWindow.isReleasedWhenClosed = false
-        inactiveWindow.contentView = observerHost
-        TestWindowSupport.present(inactiveWindow)
-        defer { inactiveWindow.close() }
+        keyToggleWindow.isReleasedWhenClosed = false
+        keyToggleWindow.contentView = observerHost
+        TestWindowSupport.present(keyToggleWindow)
+        defer { keyToggleWindow.close() }
         try await Task.sleep(for: .milliseconds(80))
         observerHost.layoutSubtreeIfNeeded()
-        #expect(observedWindowActive == false, "后台非 key 窗口中 ToolbarWindowActivityObserverModifier 必须自动解析为失焦态")
+        #expect(observedWindowActive == false, "后台非 key 窗口初始必须解析为失焦态")
 
-        // 4. 离屏位图峰值对比度核验：工具图标 + 分组竖线 + 窄态 ▾ 与 StandaloneToolbarTitleView（标题 + 未保存圆点）
-        func peakContrastDelta(of rootView: AnyView, size: CGSize, appearance: NSAppearance.Name) throws -> Double {
-            let dark = appearance == .darkAqua
-            let bgColor = dark
-                ? Color(red: 0.14, green: 0.14, blue: 0.16)
-                : Color(red: 0.96, green: 0.96, blue: 0.97)
-            let wrapped = rootView
-                .frame(width: size.width, height: size.height)
-                .background(bgColor)
-                .environment(\.colorScheme, dark ? .dark : .light)
-            let renderer = ImageRenderer(content: wrapped)
-            renderer.scale = 2.0
-            let cgImage = try #require(renderer.cgImage)
-            let rep = NSBitmapImageRep(cgImage: cgImage)
-            var lumValues: [Double] = []
-            lumValues.reserveCapacity(rep.pixelsWide * rep.pixelsHigh / 4)
-            for y in stride(from: 4, to: rep.pixelsHigh - 4, by: 2) {
-                for x in stride(from: 4, to: rep.pixelsWide - 4, by: 2) {
-                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
-                    let lum = 0.2126 * Double(c.redComponent) + 0.7152 * Double(c.greenComponent) + 0.0722 * Double(c.blueComponent)
-                    lumValues.append(lum)
-                }
+        keyToggleWindow.setSimulatedKey(true)
+        try await Task.sleep(for: .milliseconds(60))
+        observerHost.layoutSubtreeIfNeeded()
+        #expect(observedWindowActive == true, "窗口收到 didBecomeKeyNotification 后必须切换为活跃态")
+
+        keyToggleWindow.setSimulatedKey(false)
+        try await Task.sleep(for: .milliseconds(60))
+        observerHost.layoutSubtreeIfNeeded()
+        #expect(observedWindowActive == false, "窗口收到 didResignKeyNotification 后必须切回失焦态")
+
+        // 6. 真实挂载主窗下 ShellToolbarController.activityState 与实挂载 source-mode NSButton.contentTintColor 活跃 ↔ 失焦双态切换
+        let fixture = try CloseTests.Fixture()
+        defer { fixture.cleanup() }
+        let liveApp = ApplicationWorkspace()
+        liveApp.core = fixture.core
+        liveApp.configure(liveApp.initial)
+        let liveRecord = liveApp.initial
+        let liveLayout = liveRecord.layout
+        let liveWorkspace = liveRecord.workspace
+        try "# Live Dimming\n\nBody.\n".write(
+            to: fixture.vault.appendingPathComponent("Live.md"), atomically: true, encoding: .utf8
+        )
+        let liveContext = VaultContext(handle: try fixture.core.openVault(path: fixture.vault.path))
+        liveApp.contexts[liveContext.root] = liveContext
+        await liveWorkspace.attach(liveContext, state: nil)
+        for _ in 0..<100 where liveWorkspace.scanning {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        liveWorkspace.openNote("Live.md")
+        for _ in 0..<100 where liveWorkspace.current?.document == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        liveWorkspace.toggleSourceMode()
+        for _ in 0..<50 where liveWorkspace.current?.document?.sourceMode != true {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(liveWorkspace.current?.document?.sourceMode == true)
+
+        let liveRoot = ShellView()
+            .environment(liveApp)
+            .environment(liveLayout)
+            .environment(liveWorkspace)
+            .frame(minWidth: 900, minHeight: 560)
+        let liveHost = NSHostingController(rootView: liveRoot)
+        let liveWindow = SimulatedKeyWindow(contentViewController: liveHost)
+        liveWindow.isReleasedWhenClosed = false
+        liveWindow.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 760), display: true)
+        liveApp.register(liveWindow, record: liveRecord)
+        TestWindowSupport.present(liveWindow)
+        defer { liveWindow.close() }
+        try await Task.sleep(for: .milliseconds(300))
+        liveWindow.layoutIfNeeded()
+
+        let toolbarController = try #require(liveWindow.toolbar?.delegate as? ShellToolbarController)
+        let sourceBtn = try #require(liveWindow.toolbar?.items.first { $0.itemIdentifier.rawValue == "source-mode" }?.view as? NSButton)
+        let tabsHostView = try #require(liveWindow.toolbar?.items.first { $0.itemIdentifier.rawValue == "editor-tabs" }?.view)
+        let liveTabBtn = try #require(allViews(tabsHostView).compactMap { $0 as? TabDragButton.Button }.first)
+
+        func resolvedAlpha(of button: NSButton, in window: NSWindow) -> CGFloat {
+            var alpha: CGFloat = 0
+            window.effectiveAppearance.performAsCurrentDrawingAppearance {
+                alpha = button.contentTintColor?.usingColorSpace(.sRGB)?.alphaComponent ?? 0
             }
-            lumValues.sort()
-            let bg = lumValues[lumValues.count / 2]
-            let peak = dark ? lumValues[Int(Double(lumValues.count) * 0.995)] : lumValues[Int(Double(lumValues.count) * 0.005)]
-            return abs(peak - bg)
+            return alpha
         }
 
-        struct ToolCapsuleVisualSample: View {
-            @Environment(\.colorScheme) private var colorScheme
-            @Environment(\.toolbarWindowActive) private var windowActive
-            var body: some View {
-                let dark = colorScheme == .dark
-                HStack(spacing: 4) {
-                    ToolbarToolSymbol(symbol: "folder", selected: true)
-                    Rectangle()
-                        .fill(.separator)
-                        .opacity(ChromePalette.toolbarDividerOpacity(windowActive: windowActive, increasedContrast: false))
-                        .frame(width: 1, height: 16)
-                    ToolbarToolSymbol(symbol: "magnifyingglass", selected: false, terminalOrdinal: 2)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .opacity(ChromePalette.toolbarIconOpacity(windowActive: windowActive, dark: dark, increasedContrast: false))
-                }
-            }
-        }
+        // 失焦初始态
+        #expect(toolbarController.activityState.isActive == false)
+        #expect(liveTabBtn.isToolbarWindowActive == false)
+        let inactiveSourceAlpha = resolvedAlpha(of: sourceBtn, in: liveWindow)
+        #expect(inactiveSourceAlpha > 0.20 && inactiveSourceAlpha < 0.60, "实挂载 source-mode 失焦态应柔和变暗：\(inactiveSourceAlpha)")
 
-        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            let activeToolsContrast = try peakContrastDelta(
-                of: AnyView(
-                    ToolCapsuleVisualSample()
-                        .modifier(ToolbarWindowActivityObserverModifier())
-                        .environment(\.toolbarWindowActiveOverride, true)
-                ),
-                size: CGSize(width: 110, height: 36),
-                appearance: appearance
-            )
-            let inactiveToolsContrast = try peakContrastDelta(
-                of: AnyView(
-                    ToolCapsuleVisualSample()
-                        .modifier(ToolbarWindowActivityObserverModifier())
-                        .environment(\.toolbarWindowActiveOverride, false)
-                ),
-                size: CGSize(width: 110, height: 36),
-                appearance: appearance
-            )
-            #expect(inactiveToolsContrast < activeToolsContrast * 0.65,
-                    "ToolbarToolSwitcher 失焦态对比度必须显著低于活跃态 (\(appearance.rawValue): active=\(activeToolsContrast), inactive=\(inactiveToolsContrast))")
+        // 切换至活跃态
+        liveWindow.setSimulatedKey(true)
+        try await Task.sleep(for: .milliseconds(80))
+        liveWindow.layoutIfNeeded()
+        #expect(toolbarController.activityState.isActive == true)
+        #expect(liveTabBtn.isToolbarWindowActive == true)
+        let activeSourceAlpha = resolvedAlpha(of: sourceBtn, in: liveWindow)
+        #expect(activeSourceAlpha >= 0.99, "实挂载 source-mode 活跃态应恢复完整强调色：\(activeSourceAlpha)")
+        #expect(inactiveSourceAlpha < activeSourceAlpha * 0.60)
 
-            let activeTitleContrast = try peakContrastDelta(
-                of: AnyView(
-                    StandaloneToolbarTitleView(
-                        fileName: "StandaloneNote.md",
-                        parentDirectory: "~/Documents/Notes",
-                        dirty: true,
-                        maxWidth: 260
-                    )
-                    .environment(\.toolbarWindowActiveOverride, true)
-                    .padding(6)
-                ),
-                size: CGSize(width: 272, height: 44),
-                appearance: appearance
-            )
-            let inactiveTitleContrast = try peakContrastDelta(
-                of: AnyView(
-                    StandaloneToolbarTitleView(
-                        fileName: "StandaloneNote.md",
-                        parentDirectory: "~/Documents/Notes",
-                        dirty: true,
-                        maxWidth: 260
-                    )
-                    .environment(\.toolbarWindowActiveOverride, false)
-                    .padding(6)
-                ),
-                size: CGSize(width: 272, height: 44),
-                appearance: appearance
-            )
-            #expect(inactiveTitleContrast < activeTitleContrast * 0.65,
-                    "StandaloneToolbarTitleView 失焦态对比度必须显著低于活跃态 (\(appearance.rawValue): active=\(activeTitleContrast), inactive=\(inactiveTitleContrast))")
-        }
+        // 再次切回失焦态
+        liveWindow.setSimulatedKey(false)
+        try await Task.sleep(for: .milliseconds(80))
+        liveWindow.layoutIfNeeded()
+        #expect(toolbarController.activityState.isActive == false)
+        #expect(liveTabBtn.isToolbarWindowActive == false)
+        let reInactiveSourceAlpha = resolvedAlpha(of: sourceBtn, in: liveWindow)
+        #expect(reInactiveSourceAlpha < activeSourceAlpha * 0.60, "实挂载 source-mode 再次失焦必须回落变暗：\(reInactiveSourceAlpha)")
 
-        // 5. 激活态 source-mode 按钮：失焦时强调色柔和变暗，非激活时交回原生模板着色（nil）
-        let inactiveSourceTint = try #require(ChromePalette.nsToolbarActiveAccentTint(
-            active: true, windowActive: false, increasedContrast: false
-        ))
-        let activeSourceTint = try #require(ChromePalette.nsToolbarActiveAccentTint(
-            active: true, windowActive: true, increasedContrast: false
-        ))
-        #expect(ChromePalette.nsToolbarActiveAccentTint(active: false, windowActive: true, increasedContrast: false) == nil)
-        #expect(ChromePalette.nsToolbarActiveAccentTint(active: false, windowActive: false, increasedContrast: false) == nil)
-        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            var activeA: CGFloat = 0
-            var inactiveA: CGFloat = 0
-            NSAppearance(named: appearance)?.performAsCurrentDrawingAppearance {
-                activeA = activeSourceTint.usingColorSpace(.sRGB)?.alphaComponent ?? 0
-                inactiveA = inactiveSourceTint.usingColorSpace(.sRGB)?.alphaComponent ?? 0
-            }
-            #expect(inactiveA < activeA * 0.60, "激活态 source-mode 失焦必须柔和变暗：active=\(activeA), inactive=\(inactiveA)")
-        }
+        // 关闭源码模式时交回原生模板着色（nil）
+        liveWorkspace.toggleSourceMode()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(sourceBtn.contentTintColor == nil)
+
+        await liveWorkspace.releaseDocuments()
+        await liveContext.close()
     }
 
     @Test func liveContinuousSidebarResizeNeverJumpsToolbarAcrossSeams() async throws {
@@ -804,16 +1089,16 @@ struct M33aTests {
             #expect(metrics["first_responder_in_toolbar"] as? Bool == false, "\(tag): first_responder_in_toolbar")
             #expect(metrics["window_constraints_reported"] as? Int == 0, "\(tag): window_constraints_reported")
 
-            // 1. 左侧栏内所有可见 left-* 项严格留在左侧栏（maxX <= leftWidth - 8.0）
+            // 1. 左侧栏内所有可见 left-* 项严格留在左侧栏（maxX <= leftWidth - 8.0，零放宽）
             if leftShown {
                 for id in ["left-panel", "left-tools", "left-add"] {
                     if let entry = items[id], let control = entry["control"] as? [String: CGFloat],
                        let container = entry["container"] as? [String: CGFloat] {
                         let controlMaxX = (control["x"] ?? 0) + (control["width"] ?? 0)
                         let containerMaxX = (container["x"] ?? 0) + (container["width"] ?? 0)
-                        #expect(controlMaxX <= expectedLeftWidth - 8.0 + 0.5,
+                        #expect(controlMaxX <= expectedLeftWidth - 8.0,
                                 "\(tag): \(id) controlMaxX=\(controlMaxX) crossed left seam \(expectedLeftWidth - 8.0)")
-                        #expect(containerMaxX <= expectedLeftWidth - 8.0 + 0.5,
+                        #expect(containerMaxX <= expectedLeftWidth - 8.0,
                                 "\(tag): \(id) containerMaxX=\(containerMaxX) crossed left seam \(expectedLeftWidth - 8.0)")
                     }
                 }
@@ -821,42 +1106,42 @@ struct M33aTests {
                 #expect(metrics["left_panel_visible"] as? Bool == true, "\(tag): left-panel must stay visible when collapsed")
             }
 
-            // 2. 中间正文列项严格留在中间正文列内
+            // 2. 中间正文列项严格留在中间正文列内（零放宽）
             if leftShown {
                 if let source = items["source-mode"]?["control"] as? [String: CGFloat] {
                     let minX = source["x"] ?? 0
-                    #expect(minX >= expectedLeftWidth + 4.0 - 0.5,
+                    #expect(minX >= expectedLeftWidth + 4.0,
                             "\(tag): source-mode minX=\(minX) < leftWidth+4 (\(expectedLeftWidth + 4.0))")
                 }
                 if let tabs = items["editor-tabs"]?["control"] as? [String: CGFloat] {
                     let minX = tabs["x"] ?? 0
-                    #expect(minX >= expectedLeftWidth + 4.0 - 0.5,
+                    #expect(minX >= expectedLeftWidth + 4.0,
                             "\(tag): editor-tabs minX=\(minX) < leftWidth+4 (\(expectedLeftWidth + 4.0))")
                 }
             }
             if rightShown {
                 if let readEdit = items["read-edit-toggle"]?["control"] as? [String: CGFloat] {
                     let maxX = (readEdit["x"] ?? 0) + (readEdit["width"] ?? 0)
-                    #expect(maxX <= windowWidth - expectedRightWidth - 4.0 + 0.5,
+                    #expect(maxX <= windowWidth - expectedRightWidth - 4.0,
                             "\(tag): read-edit-toggle maxX=\(maxX) > rightEdge-4 (\(windowWidth - expectedRightWidth - 4.0))")
                 }
                 if let tabs = items["editor-tabs"]?["control"] as? [String: CGFloat] {
                     let maxX = (tabs["x"] ?? 0) + (tabs["width"] ?? 0)
-                    #expect(maxX <= windowWidth - expectedRightWidth - 4.0 + 0.5,
+                    #expect(maxX <= windowWidth - expectedRightWidth - 4.0,
                             "\(tag): editor-tabs maxX=\(maxX) > rightEdge-4 (\(windowWidth - expectedRightWidth - 4.0))")
                 }
             }
 
-            // 3. 右侧栏内所有可见 right-* 项严格留在右侧栏（minX >= windowWidth - rightWidth + 8.0）
+            // 3. 右侧栏内所有可见 right-* 项严格留在右侧栏（minX >= windowWidth - rightWidth + 8.0，零放宽）
             if rightShown {
                 for id in ["right-add", "right-tools", "right-panel"] {
                     if let entry = items[id], let control = entry["control"] as? [String: CGFloat],
                        let container = entry["container"] as? [String: CGFloat] {
                         let controlMinX = control["x"] ?? 0
                         let containerMinX = container["x"] ?? 0
-                        #expect(controlMinX >= windowWidth - expectedRightWidth + 8.0 - 0.5,
+                        #expect(controlMinX >= windowWidth - expectedRightWidth + 8.0,
                                 "\(tag): \(id) controlMinX=\(controlMinX) crossed right seam \(windowWidth - expectedRightWidth + 8.0)")
-                        #expect(containerMinX >= windowWidth - expectedRightWidth + 8.0 - 0.5,
+                        #expect(containerMinX >= windowWidth - expectedRightWidth + 8.0,
                                 "\(tag): \(id) containerMinX=\(containerMinX) crossed right seam \(windowWidth - expectedRightWidth + 8.0)")
                     }
                 }
@@ -864,7 +1149,7 @@ struct M33aTests {
                 #expect(metrics["right_panel_visible"] as? Bool == true, "\(tag): right-panel must stay visible when collapsed")
             }
 
-            // 4. 所有可见独立圆钮保持各自独立 36×36 pt 原生 NSToolbarPlatterView
+            // 4. 所有可见独立圆钮保持各自独立 36×36 pt 原生 NSToolbarPlatterView（同时直检 platter 自身宽高）
             let standaloneIDs = ["left-panel", "left-add", "source-mode", "read-edit-toggle", "right-add", "right-panel"]
             var visibleStandaloneCount = 0
             for id in standaloneIDs {
@@ -872,6 +1157,9 @@ struct M33aTests {
                     visibleStandaloneCount += 1
                     #expect(entry["in_platter"] as? Bool == true, "\(tag): \(id) missing NSToolbarPlatterView")
                     #expect((entry["platter_center_delta"] as? CGFloat ?? 99) <= 1.0, "\(tag): \(id) platter center delta")
+                    let platter = try #require(entry["platter"] as? [String: CGFloat], "\(tag): \(id) missing platter rect")
+                    #expect(abs((platter["width"] ?? 0) - 36) <= 1.0, "\(tag): \(id) platter width=\(platter["width"] ?? 0)")
+                    #expect(abs((platter["height"] ?? 0) - 36) <= 1.0, "\(tag): \(id) platter height=\(platter["height"] ?? 0)")
                     let control = try #require(entry["control"] as? [String: CGFloat])
                     #expect(abs((control["width"] ?? 0) - 36) <= 1.0, "\(tag): \(id) width=\(control["width"] ?? 0)")
                     #expect(abs((control["height"] ?? 0) - 36) <= 1.0, "\(tag): \(id) height=\(control["height"] ?? 0)")
@@ -880,6 +1168,40 @@ struct M33aTests {
             #expect(metrics["distinct_item_platter_count"] as? Int == visibleStandaloneCount,
                     "\(tag): standalone buttons must never merge platters (\(metrics["distinct_item_platter_count"] ?? -1) vs \(visibleStandaloneCount))")
         }
+
+        // 0. 900 pt 窄窗 + 双侧请求 390 / 390 + 2 份 Markdown：正文列须保持 >= 260 pt，零系统 » 溢出
+        window.setFrame(NSRect(x: 60, y: 60, width: 900, height: 740), display: true)
+        layout.size = [.left: 390, .right: 390]
+        try await settle(220)
+        let narrowLeftWidth = splitView.arrangedSubviews[0].frame.width
+        let narrowRightWidth = splitView.arrangedSubviews[2].frame.width
+        let narrowDetailWidth = window.frame.width - narrowLeftWidth - narrowRightWidth
+        #expect(narrowDetailWidth >= 260.0, "900 pt 窗请求 390/390 侧栏时正文列必须保持 >= 260 pt，实测 \(narrowDetailWidth)")
+        let narrowMetrics = M33aInspection.measure(window, layout: layout)
+        #expect((narrowMetrics["detail_width"] as? CGFloat ?? 0) >= 260.0)
+        #expect(narrowMetrics["toolbar_overflow_button_visible"] as? Bool == false, "900 pt 窗请求 390/390 侧栏时不得出现系统 » 溢出")
+        let narrowItems = try #require(narrowMetrics["items"] as? [String: [String: Any]])
+        for requiredCenterID in ["source-mode", "editor-tabs", "read-edit-toggle"] {
+            #expect(narrowItems[requiredCenterID] != nil, "900 pt 窄窗下 \(requiredCenterID) 必须直接可见，不得退入溢出菜单")
+            let visibleItem = toolbar.visibleItems?.first { $0.itemIdentifier.rawValue == requiredCenterID }
+            #expect(visibleItem?.view?.window === window, "900 pt 窄窗下 \(requiredCenterID) 视图必须挂载在当前窗口")
+        }
+        try assertStepInvariants(
+            tag: "narrow-900-req390",
+            expectedLeftWidth: narrowLeftWidth,
+            expectedRightWidth: narrowRightWidth,
+            leftShown: true,
+            rightShown: true
+        )
+        #expect(layout.size == [.left: 390, .right: 390], "窄窗受限夹紧不得破坏用户已设偏好的 390/390 宽度")
+
+        // 恢复 1320 pt 窗宽后，左右侧栏自动回展至 390 / 390，随后切回 304 进入连续改宽压测
+        window.setFrame(NSRect(x: 60, y: 60, width: 1320, height: 760), display: true)
+        try await settle(180)
+        #expect(abs(splitView.arrangedSubviews[0].frame.width - 390) <= 1.0)
+        #expect(abs(splitView.arrangedSubviews[2].frame.width - 390) <= 1.0)
+        layout.size = [.left: 304, .right: 304]
+        try await settle(140)
 
         // 单组 + 多组纵向分屏两轮连续改宽压测（覆盖核心宽序列 + 阈值边界密集往返）
         let primarySweep: [CGFloat] = [304, 285, 260, 220, 215, 180, 215, 260, 285, 304, 360, 420, 304]
@@ -975,5 +1297,240 @@ struct M33aTests {
 
         await workspace.releaseDocuments()
         await context.close()
+    }
+
+    @Test func multiWindowSplitLifecyclePreservesWidthAllowsDraggingAndRestartsCleanly() async throws {
+        TestWindowSupport.ensureBackgroundHost()
+
+        // 1. 纯函数三栏宽度约束核验：900 pt 窗 + 390/390 须对称收紧且严格保持 detail >= 260 pt
+        let clamped900 = NativeShellSplitView.Controller.resolveSidebarWidths(
+            totalWidth: 900, dividerThickness: 1, leftShown: true, rightShown: true,
+            requestedLeft: 390, requestedRight: 390
+        )
+        #expect(clamped900.left == 319 && clamped900.right == 319)
+        #expect(900 - clamped900.left - clamped900.right - 2 >= 260)
+
+        let asym900 = NativeShellSplitView.Controller.resolveSidebarWidths(
+            totalWidth: 900, dividerThickness: 1, leftShown: true, rightShown: true,
+            requestedLeft: 480, requestedRight: 200
+        )
+        #expect(asym900.left >= 180 && asym900.right >= 180)
+        #expect(900 - asym900.left - asym900.right - 2 >= 260)
+
+        let wide1320 = NativeShellSplitView.Controller.resolveSidebarWidths(
+            totalWidth: 1320, dividerThickness: 1, leftShown: true, rightShown: true,
+            requestedLeft: 390, requestedRight: 390
+        )
+        #expect(wide1320.left == 390 && wide1320.right == 390)
+
+        // 2. 模拟「文件 → 打开文件夹…」在已有窗口 1 时打开第二窗口（初始窄过渡帧 + 残留 .leftMouseUp 事件）
+        let fixture = try CloseTests.Fixture()
+        defer { fixture.cleanup() }
+        let vaultA = fixture.vault
+        let vaultB = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hortus-m33a-vaultb-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: vaultB) }
+        try FileManager.default.createDirectory(at: vaultB, withIntermediateDirectories: true)
+        try "# Vault A\n\nBody A.\n".write(to: vaultA.appendingPathComponent("A.md"), atomically: true, encoding: .utf8)
+        try "# Vault B\n\nBody B.\n".write(to: vaultB.appendingPathComponent("B.md"), atomically: true, encoding: .utf8)
+
+        let suite = "hortus.tests.m33a.multiwindow.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let app = ApplicationWorkspace(userDefaults: defaults)
+        await app.start(arguments: [], core: fixture.core)
+        let record1 = try #require(await app.openFolderReturningRecord(vaultA.path))
+        let host1 = NSHostingController(
+            rootView: ShellView()
+                .environment(app)
+                .environment(record1.layout)
+                .environment(record1.workspace)
+                .frame(minWidth: 900, minHeight: 560)
+        )
+        let window1 = NSWindow(contentViewController: host1)
+        window1.isReleasedWhenClosed = false
+        window1.setFrame(NSRect(x: 40, y: 40, width: 1320, height: 760), display: true)
+        app.register(window1, record: record1)
+        TestWindowSupport.present(window1)
+        defer { window1.close() }
+
+        func findSplit(in view: NSView) -> NativeShellSplitView.Controller? {
+            if let hit = view.nextResponder as? NativeShellSplitView.Controller { return hit }
+            for child in view.subviews {
+                if let hit = findSplit(in: child) { return hit }
+            }
+            return nil
+        }
+
+        try await Task.sleep(for: .milliseconds(250))
+        window1.layoutIfNeeded()
+        let split1 = try #require(window1.contentView.flatMap(findSplit))
+        #expect(split1.hostingSizingOptions == [[], [], []])
+        #expect(abs(split1.splitView.arrangedSubviews[0].frame.width - 304) <= 1.0)
+        #expect(abs(split1.splitView.arrangedSubviews[2].frame.width - 304) <= 1.0)
+
+        // 打开第二个文件夹窗口
+        let record2 = try #require(await app.openFolderReturningRecord(vaultB.path))
+        #expect(record2 !== record1)
+        #expect(record2.layout.size == [.left: 304, .right: 304])
+
+        // 模拟 WindowGroup("vault") 首帧窄过渡宽（480 pt），随后在残留 .leftMouseUp 期间撑开至 1320 pt
+        let host2 = NSHostingController(
+            rootView: ShellView()
+                .environment(app)
+                .environment(record2.layout)
+                .environment(record2.workspace)
+        )
+        let window2 = NSWindow(contentViewController: host2)
+        window2.isReleasedWhenClosed = false
+        window2.setFrame(NSRect(x: 80, y: 80, width: 480, height: 560), display: true)
+        TestWindowSupport.present(window2)
+        defer { window2.close() }
+
+        try await Task.sleep(for: .milliseconds(80))
+        window2.layoutIfNeeded()
+        let split2 = try #require(window2.contentView.flatMap(findSplit))
+        #expect(split2.hostingSizingOptions == [[], [], []])
+
+        // 注入来自 NSOpenPanel / 窗口 1 的残留 .leftMouseUp（未按下鼠标左键）
+        var simulatedEvent: NativeShellSplitView.Controller.DividerDragEventSnapshot? = .init(
+            window: window1, type: .leftMouseUp, leftMouseButtonPressed: false
+        )
+        split2.currentDividerDragEventProvider = { simulatedEvent }
+
+        // 即使窄帧下触发布局或收到同窗残留 .leftMouseUp，也绝不得把 180 pt 写回 model.size / latestSize
+        split2.splitView.setPosition(180, ofDividerAt: 0)
+        split2.splitView.setPosition(480 - 180 - split2.splitView.dividerThickness, ofDividerAt: 1)
+        simulatedEvent = .init(window: window2, type: .leftMouseUp, leftMouseButtonPressed: false)
+        split2.splitView.adjustSubviews()
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(record2.layout.size == [.left: 304, .right: 304], "残留 .leftMouseUp 绝不得污染第二窗口 layout.size")
+        #expect(app.latestSize == [.left: 304, .right: 304], "残留 .leftMouseUp 绝不得污染 application.latestSize")
+
+        // 注册窗口并将窗口 2 从窄过渡帧撑开至标准 1320 pt
+        app.register(window2, record: record2)
+        window2.setFrame(NSRect(x: 80, y: 80, width: 1320, height: 760), display: true)
+        try await Task.sleep(for: .milliseconds(260))
+        window2.layoutIfNeeded()
+
+        #expect(abs(split2.splitView.arrangedSubviews[0].frame.width - 304) <= 1.0,
+                "窗口 2 撑开至 1320 后左侧栏必须按模板宽 304 舒展，实测 \(split2.splitView.arrangedSubviews[0].frame.width)")
+        #expect(abs(split2.splitView.arrangedSubviews[2].frame.width - 304) <= 1.0,
+                "窗口 2 撑开至 1320 后右侧栏必须按模板宽 304 舒展，实测 \(split2.splitView.arrangedSubviews[2].frame.width)")
+        #expect(record2.layout.size == [.left: 304, .right: 304])
+        #expect(app.latestSize == [.left: 304, .right: 304])
+
+        // 3. 验证真实交互拖拽双向顺滑改宽且拖拽中 sync 绝不反拉回弹
+        let divider2 = split2.splitView.dividerThickness
+        simulatedEvent = .init(window: window2, type: .leftMouseDragged, leftMouseButtonPressed: true)
+        split2.splitView.setPosition(370, ofDividerAt: 0)
+        #expect(split2.isUserDraggingDivider == true)
+        #expect(abs(split2.splitView.arrangedSubviews[0].frame.width - 370) <= 1.0)
+        // 拖拽途中触发 SwiftUI updateNSViewController -> sync 不得把分栏缝反拉回 304
+        split2.sync(layout: record2.layout)
+        #expect(abs(split2.splitView.arrangedSubviews[0].frame.width - 370) <= 1.0)
+        // 反向拖窄至 240 pt
+        split2.splitView.setPosition(240, ofDividerAt: 0)
+        #expect(abs(split2.splitView.arrangedSubviews[0].frame.width - 240) <= 1.0)
+        simulatedEvent = .init(window: window2, type: .leftMouseUp, leftMouseButtonPressed: false)
+        split2.endUserDividerDrag(commitCurrentState: true)
+        #expect(split2.isUserDraggingDivider == false)
+        #expect(abs((record2.layout.size[.left] ?? 0) - 240) <= 1.0)
+
+        // 右侧分栏缝双向拖动（304 -> 230 -> 350）
+        simulatedEvent = .init(window: window2, type: .leftMouseDragged, leftMouseButtonPressed: true)
+        split2.splitView.setPosition(split2.splitView.bounds.width - 230 - divider2, ofDividerAt: 1)
+        #expect(split2.isUserDraggingDivider == true)
+        #expect(abs(split2.splitView.arrangedSubviews[2].frame.width - 230) <= 1.0)
+        split2.sync(layout: record2.layout)
+        #expect(abs(split2.splitView.arrangedSubviews[2].frame.width - 230) <= 1.0)
+        split2.splitView.setPosition(split2.splitView.bounds.width - 350 - divider2, ofDividerAt: 1)
+        #expect(abs(split2.splitView.arrangedSubviews[2].frame.width - 350) <= 1.0)
+        simulatedEvent = .init(window: window2, type: .leftMouseUp, leftMouseButtonPressed: false)
+        split2.endUserDividerDrag(commitCurrentState: true)
+        #expect(split2.isUserDraggingDivider == false)
+
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(abs((record2.layout.size[.left] ?? 0) - 240) <= 1.0)
+        #expect(abs((record2.layout.size[.right] ?? 0) - 350) <= 1.0)
+        #expect(abs((app.latestSize[.left] ?? 0) - 240) <= 1.0)
+        #expect(abs((app.latestSize[.right] ?? 0) - 350) <= 1.0)
+
+        // 4. 退出并重启后，第二窗口侧栏宽度与模板宽度完整保留（零 180 pt 污损）
+        let record2ID = record2.id
+        await withCheckedContinuation { continuation in
+            app.beginShutdownCleanup { continuation.resume() }
+        }
+
+        let restarted = ApplicationWorkspace(userDefaults: try #require(UserDefaults(suiteName: suite)))
+        await restarted.start(arguments: [], core: fixture.core)
+        let restoredRecord2 = try #require(restarted.records.first { $0.id == record2ID })
+        #expect(abs((restoredRecord2.layout.size[.left] ?? 0) - 240) <= 1.0,
+                "重启后第二窗口左侧栏宽应保留 240 pt，实测 \(restoredRecord2.layout.size[.left] ?? -1)")
+        #expect(abs((restoredRecord2.layout.size[.right] ?? 0) - 350) <= 1.0,
+                "重启后第二窗口右侧栏宽应保留 350 pt，实测 \(restoredRecord2.layout.size[.right] ?? -1)")
+        #expect(abs((restarted.latestSize[.left] ?? 0) - 240) <= 1.0)
+        #expect(abs((restarted.latestSize[.right] ?? 0) - 350) <= 1.0)
+
+        await withCheckedContinuation { continuation in
+            restarted.beginShutdownCleanup { continuation.resume() }
+        }
+
+        // 5. 单文件轻量窗 StandaloneNativeSplitView.Host 同步验证 sizingOptions == []、窄帧过滤与交互拖拽
+        let standaloneFile = vaultA.appendingPathComponent("StandaloneDrag.md")
+        try "# Standalone\n\n## Heading\n\nBody.\n".write(to: standaloneFile, atomically: true, encoding: .utf8)
+        let standaloneApp = ApplicationWorkspace()
+        standaloneApp.core = fixture.core
+        _ = await standaloneApp.openExternalURLs([standaloneFile], presentAlerts: false)
+        let standaloneController = try #require(standaloneApp.standaloneRecords.first)
+        standaloneController.outlineVisible = true
+        standaloneController.outlineWidth = 280
+        let standaloneHost = NSHostingController(rootView: StandaloneWindowView(controller: standaloneController))
+        let standaloneWindow = NSWindow(contentViewController: standaloneHost)
+        standaloneWindow.isReleasedWhenClosed = false
+        standaloneWindow.setFrame(NSRect(x: 90, y: 90, width: 380, height: 520), display: true)
+        TestWindowSupport.present(standaloneWindow)
+        defer { standaloneWindow.close() }
+
+        func findStandaloneSplit(in view: NSView) -> StandaloneNativeSplitView.Host? {
+            if let hit = view.nextResponder as? StandaloneNativeSplitView.Host { return hit }
+            for child in view.subviews {
+                if let hit = findStandaloneSplit(in: child) { return hit }
+            }
+            return nil
+        }
+
+        try await Task.sleep(for: .milliseconds(80))
+        standaloneWindow.layoutIfNeeded()
+        let standaloneSplit = try #require(standaloneWindow.contentView.flatMap(findStandaloneSplit))
+        #expect(standaloneSplit.hostingSizingOptions == [[], []])
+
+        var standaloneEvent: NativeShellSplitView.Controller.DividerDragEventSnapshot? = .init(
+            window: standaloneWindow, type: .leftMouseUp, leftMouseButtonPressed: false
+        )
+        standaloneSplit.currentDividerDragEventProvider = { standaloneEvent }
+        standaloneSplit.splitView.adjustSubviews()
+        #expect(abs(standaloneController.outlineWidth - 280) <= 1.0)
+
+        standaloneApp.registerStandalone(standaloneWindow, controller: standaloneController)
+        standaloneWindow.setFrame(NSRect(x: 90, y: 90, width: 920, height: 640), display: true)
+        try await Task.sleep(for: .milliseconds(220))
+        standaloneWindow.layoutIfNeeded()
+        #expect(abs(standaloneSplit.splitView.arrangedSubviews[1].frame.width - 280) <= 1.0)
+
+        standaloneEvent = .init(window: standaloneWindow, type: .leftMouseDragged, leftMouseButtonPressed: true)
+        let sDiv = standaloneSplit.splitView.dividerThickness
+        standaloneSplit.splitView.setPosition(standaloneSplit.splitView.bounds.width - 220 - sDiv, ofDividerAt: 0)
+        #expect(standaloneSplit.isUserDraggingDivider == true)
+        standaloneSplit.sync(controller: standaloneController)
+        #expect(abs(standaloneSplit.splitView.arrangedSubviews[1].frame.width - 220) <= 1.0)
+        standaloneSplit.splitView.setPosition(standaloneSplit.splitView.bounds.width - 320 - sDiv, ofDividerAt: 0)
+        standaloneEvent = .init(window: standaloneWindow, type: .leftMouseUp, leftMouseButtonPressed: false)
+        standaloneSplit.endUserDividerDrag(commitCurrentState: true)
+        #expect(standaloneSplit.isUserDraggingDivider == false)
+        #expect(abs(standaloneController.outlineWidth - 320) <= 1.0)
+
+        await standaloneApp.closeStandaloneAfterPromotion(standaloneController)
     }
 }

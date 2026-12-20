@@ -246,6 +246,7 @@ private struct EditorSingleTabCapsule: View {
             .opacity(state.showsCloseButton ? 1 : 0)
             .allowsHitTesting(state.showsCloseButton)
             .onHover { closeHovered = $0 }
+            .background(ContentFrameProbe(name: "editor-tab-close-" + tab.path))
             .accessibilityLabel(L10n.string("Close %@", tab.title))
         }
         .padding(.leading, showBalance ? 8 : 10)
@@ -366,6 +367,7 @@ private struct EditorRailTabItem: View {
         }
         .buttonStyle(.plain)
         .onHover { closeHovered = $0 }
+        .background(ContentFrameProbe(name: "editor-tab-close-" + tab.path))
         .accessibilityLabel(L10n.string("Close %@", tab.title))
     }
 

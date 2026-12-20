@@ -473,11 +473,12 @@ struct ToolbarWindowActivityObserverModifier: ViewModifier {
 
     private var effectiveActive: Bool {
         if let overrideActive { return overrideActive }
+        let controlAllowsActive = controlActiveState != .inactive || !(NSApp?.isActive ?? true)
         if let externalState {
-            return externalState.isActive && controlActiveState != .inactive
+            return externalState.isActive && controlAllowsActive
         }
         if let appKitWindowKey {
-            return appKitWindowKey && controlActiveState != .inactive
+            return appKitWindowKey && controlAllowsActive
         }
         return controlActiveState != .inactive
     }

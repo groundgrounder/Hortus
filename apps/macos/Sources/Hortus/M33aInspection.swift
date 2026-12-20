@@ -30,6 +30,17 @@ enum M33aInspection {
         application?.syncAllWindowToolbars()
         let split = arguments.contains("--sidebar-splits")
         let narrow = arguments.contains("--sidebar-narrow")
+        let scrollOffset: CGFloat? = {
+            if let arg = arguments.first(where: { $0.hasPrefix("--sidebar-scroll=") }),
+               let value = Double(arg.dropFirst("--sidebar-scroll=".count)),
+               value > 0 {
+                return CGFloat(value)
+            }
+            if arguments.contains("--sidebar-scroll") {
+                return 160
+            }
+            return nil
+        }()
         let frame = window.frame
         let width: CGFloat = narrow ? 900 : 1320
         window.setFrame(NSRect(x: frame.minX, y: frame.maxY - 740, width: width, height: 740), display: true)
@@ -42,14 +53,29 @@ enum M33aInspection {
             layout.splitTool(in: .right, preferredTool: .tool(.changes), usableHeight: 640)
         }
         try await settle(window)
+        var scrolledCount = 0
+        if let scrollOffset {
+            scrolledCount = scrollScrollViewsDown(in: window, delta: scrollOffset)
+            try await settle(window)
+        }
         let photo = output.deletingPathExtension().appendingPathExtension("png")
         try await AppDelegate.snapshot(to: photo.path, window: window)
-        let capture = measure(window, layout: layout)
+        var capture = measure(window, layout: layout)
+        if let scrollOffset {
+            capture["scroll_requested_delta"] = scrollOffset
+            capture["scrolled_views_count"] = scrolledCount
+        }
         var samples: [[String: Any]] = []
         var collapseSamples: [[String: Any]] = []
         if arguments.contains("--sidebar-matrix") {
             for grouped in [true, false] {
-                if !grouped {
+                if grouped {
+                    layout.mergeGroups(in: .left)
+                    layout.mergeGroups(in: .right)
+                    layout.splitTool(in: .left, preferredTool: .tool(.search), usableHeight: 640)
+                    layout.splitTool(in: .right, preferredTool: .tool(.backlinks), usableHeight: 640)
+                    layout.splitTool(in: .right, preferredTool: .tool(.changes), usableHeight: 640)
+                } else {
                     layout.mergeGroups(in: .left)
                     layout.mergeGroups(in: .right)
                 }
@@ -88,6 +114,39 @@ enum M33aInspection {
             "operating_system": ProcessInfo.processInfo.operatingSystemVersionString,
         ]
         try JSONSerialization.data(withJSONObject: metrics, options: [.prettyPrinted, .sortedKeys]).write(to: output)
+    }
+
+    private static func scrollScrollViewsDown(in window: NSWindow, delta: CGFloat) -> Int {
+        guard let contentView = window.contentView else { return 0 }
+        var scrolled = 0
+        func visit(_ view: NSView) {
+            if let scroll = view as? NSScrollView, let document = scroll.documentView {
+                let clip = scroll.contentView
+                let topInset = scroll.contentInsets.top
+                let bottomInset = scroll.contentInsets.bottom
+                let visibleHeight = clip.bounds.height
+                let docHeight = document.frame.height
+                let maxTravel = max(0, docHeight + topInset + bottomInset - visibleHeight)
+                if maxTravel > 1 {
+                    let travel = min(delta, maxTravel)
+                    let originX = -scroll.contentInsets.left
+                    let targetY: CGFloat
+                    if document.isFlipped {
+                        targetY = -topInset + travel
+                    } else {
+                        targetY = max(0, docHeight - visibleHeight + topInset - travel)
+                    }
+                    clip.scroll(to: NSPoint(x: originX, y: targetY))
+                    scroll.reflectScrolledClipView(clip)
+                    scrolled += 1
+                }
+            }
+            for child in view.subviews {
+                visit(child)
+            }
+        }
+        visit(contentView)
+        return scrolled
     }
 
     private static func settle(_ window: NSWindow) async throws {
@@ -220,6 +279,16 @@ enum M33aInspection {
         }.count
         let totalGlassCount = content.filter { $0 is NSGlassEffectView }.count
         let allPlatters = themeViews.filter { String(describing: type(of: $0)).contains("NSToolbarPlatterView") }
+        let visibleTitlebarBackgroundCount = themeViews.filter {
+            String(describing: type(of: $0)).contains("NSTitlebarBackgroundView") && !$0.isHidden
+        }.count
+        let toolbarOverflowVisible = toolbarViews.contains { view in
+            let typeName = String(describing: type(of: view))
+            guard typeName.contains("ClippedItemsIndicator") || typeName.contains("Overflow") else { return false }
+            guard !view.isHiddenOrHasHiddenAncestor, view.alphaValue > 0.01 else { return false }
+            let rect = geometry(view)
+            return rect.width > 1 && rect.height > 1
+        }
 
         let controls: [String: String?]
         if layout != nil {
@@ -243,7 +312,7 @@ enum M33aInspection {
         var measuredItems: [(id: String, item: NSToolbarItem, control: NSView, container: NSView, platter: NSView?, elements: [NSView], frame: NSRect, containerRect: NSRect)] = []
         for item in visibleToolbarItems {
             let id = item.itemIdentifier.rawValue
-            guard let probeEntry = controls[id], let view = item.view else { continue }
+            guard let probeEntry = controls[id], let view = item.view, view.window != nil else { continue }
             let elements = descendants(view)
             let control: NSView
             if let probeName = probeEntry {
@@ -330,20 +399,30 @@ enum M33aInspection {
             "first_responder_in_toolbar": firstResponderInToolbar,
             "window_constraints_reported": ambiguousCount,
             "window_is_key": window.isKeyWindow,
+            "titlebar_appears_transparent": window.titlebarAppearsTransparent,
+            "visible_titlebar_background_count": visibleTitlebarBackgroundCount,
+            "toolbar_overflow_button_visible": toolbarOverflowVisible,
             "background": InspectionWindowPolicy.isBackground,
             "display_mode": window.toolbar?.displayMode.rawValue ?? -1,
         ]
 
         if let layout {
-            let leftShown = layout.isShown(.left)
-            let rightShown = layout.isShown(.right)
-            let leftEdge = leftShown ? (layout.size[.left] ?? 0) : 0
-            let rightEdge = window.frame.width - (rightShown ? (layout.size[.right] ?? 0) : 0)
+            let liveSplit = splits.first { $0.splitView.arrangedSubviews.count == 3 }
+            let leftShown = liveSplit.map { !$0.splitViewItems[0].isCollapsed } ?? layout.isShown(.left)
+            let rightShown = liveSplit.map { !$0.splitViewItems[2].isCollapsed } ?? layout.isShown(.right)
+            let leftEdge = leftShown
+                ? (liveSplit?.splitView.arrangedSubviews[0].frame.width ?? (layout.size[.left] ?? 0))
+                : 0
+            let rightWidth = rightShown
+                ? (liveSplit?.splitView.arrangedSubviews[2].frame.width ?? (layout.size[.right] ?? 0))
+                : 0
+            let detailWidth = max(0, window.frame.width - leftEdge - rightWidth)
+            let rightEdge = window.frame.width - rightWidth
             let left = frames.filter { $0.key.hasPrefix("left-") }.values.map(\.maxX).max()
             let right = frames.filter { $0.key.hasPrefix("right-") }.values.map(\.minX).min()
             let sourceMinX = frames["source-mode"]?.minX
             let readEditMaxX = frames["read-edit-toggle"]?.maxX
-            let visibleIDs = Set((window.toolbar?.visibleItems ?? []).map(\.itemIdentifier.rawValue))
+            let visibleIDs = Set(visibleToolbarItems.filter { $0.view?.window != nil }.map(\.itemIdentifier.rawValue))
             var joinGaps: [CGFloat] = []
             let sidebars = Dictionary(uniqueKeysWithValues: Region.allCases.map { region -> (String, [String: Any]) in
                 let groups = layout.groups(in: region)
@@ -374,7 +453,8 @@ enum M33aInspection {
             result["left_shown"] = leftShown
             result["right_shown"] = rightShown
             result["left_width"] = leftEdge
-            result["right_width"] = window.frame.width - rightEdge
+            result["detail_width"] = detailWidth
+            result["right_width"] = rightWidth
             result["left_clearance"] = (leftShown ? left.map { leftEdge - $0 } : nil) as Any? ?? NSNull()
             result["right_clearance"] = (rightShown ? right.map { $0 - rightEdge } : nil) as Any? ?? NSNull()
             result["source_mode_left_clearance"] = (leftShown ? sourceMinX.map { $0 - leftEdge } : nil) as Any? ?? NSNull()
