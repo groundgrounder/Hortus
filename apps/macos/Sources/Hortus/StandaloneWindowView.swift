@@ -254,34 +254,31 @@ struct StandaloneWindowView: View {
 
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
         ToolbarItem(id: "standalone-open-folder", placement: .navigation) {
-            Button {
+            ToolbarGlassCircleButton(
+                systemImage: "folder",
+                accessibilityLabel: L10n.string("Open Containing Folder"),
+                help: L10n.string("Open Containing Folder"),
+                accessibilityID: "standalone-open-folder"
+            ) {
                 Task { await controller.openContainingFolder() }
-            } label: {
-                Label(L10n.string("Open Containing Folder"), systemImage: "folder")
             }
-            .help(L10n.string("Open Containing Folder"))
-            .accessibilityIdentifier("standalone-open-folder")
             .disabled(controller.preparingClose || controller.closing)
         }
+        .sharedBackgroundVisibility(.hidden)
 
         if controller.document.isMarkdown {
             ToolbarItem(id: "standalone-source-mode", placement: .navigation) {
-                Toggle(isOn: Binding(
-                    get: { controller.document.sourceMode },
-                    set: { next in
-                        if next != controller.document.sourceMode {
-                            controller.toggleSourceMode()
-                        }
-                    }
-                )) {
-                    Label(L10n.string("Source"), systemImage: "chevron.left.forwardslash.chevron.right")
+                ToolbarGlassCircleButton(
+                    systemImage: "chevron.left.forwardslash.chevron.right",
+                    accessibilityLabel: L10n.string("Source Mode"),
+                    help: L10n.string("Source Mode ⌘/"),
+                    accessibilityID: "standalone-source-mode",
+                    active: controller.document.sourceMode
+                ) {
+                    controller.toggleSourceMode()
                 }
-                .toggleStyle(.button)
-                .tint(controller.document.sourceMode ? .accentColor : nil)
-                .help(L10n.string("Source Mode ⌘/"))
-                .accessibilityLabel(L10n.string("Source Mode"))
-                .accessibilityIdentifier("standalone-source-mode")
             }
+            .sharedBackgroundVisibility(.hidden)
         }
 
         ToolbarItem(id: "standalone-title", placement: .principal) {
@@ -314,29 +311,30 @@ struct StandaloneWindowView: View {
 
         ToolbarItem(id: "standalone-toggle-view", placement: .primaryAction) {
             let reading = controller.document.reading
-            Button {
+            ToolbarGlassCircleButton(
+                systemImage: reading ? "pencil" : "book",
+                accessibilityLabel: reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"),
+                help: reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"),
+                accessibilityID: "standalone-toggle-view"
+            ) {
                 controller.toggleView()
-            } label: {
-                Label(
-                    reading ? L10n.string("Editing") : L10n.string("Reading"),
-                    systemImage: reading ? "pencil" : "book"
-                )
             }
-            .help(reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"))
-            .accessibilityLabel(reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"))
-            .accessibilityIdentifier("standalone-toggle-view")
         }
+        .sharedBackgroundVisibility(.hidden)
 
         if controller.canToggleOutline {
             ToolbarItem(id: "standalone-toggle-outline", placement: .primaryAction) {
-                Button {
+                ToolbarGlassCircleButton(
+                    systemImage: "sidebar.right",
+                    accessibilityLabel: L10n.string("Outline"),
+                    help: L10n.string("Outline ⌥⌘I"),
+                    accessibilityID: "standalone-toggle-outline",
+                    active: controller.outlineVisible
+                ) {
                     withAnimation(.snappy) { controller.toggleOutline() }
-                } label: {
-                    Label(L10n.string("Outline"), systemImage: "sidebar.right")
                 }
-                .help(L10n.string("Outline ⌥⌘I"))
-                .accessibilityIdentifier("standalone-toggle-outline")
             }
+            .sharedBackgroundVisibility(.hidden)
         }
     }
 }

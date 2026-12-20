@@ -283,7 +283,7 @@ struct M28Tests {
         #expect(textField.lineBreakMode == .byTruncatingTail)
         #expect(textField.textColor == .labelColor)
         #expect(textField.contentCompressionResistancePriority(for: .horizontal) == .defaultLow)
-        #expect(fileCell.imageView?.contentTintColor == .controlAccentColor)
+        #expect(fileCell.imageView?.contentTintColor == (outline.selectedRow == outline.row(forItem: fileNode) && outline.selectedRow >= 0 ? .labelColor : .secondaryLabelColor))
         #expect(folderCell.imageView?.contentTintColor == .controlAccentColor)
 
         let trailingConstraint = fileCell.constraints.first { constraint in
@@ -592,8 +592,8 @@ struct M28Tests {
         #expect(toolbar.displayMode == .iconOnly)
         #expect(toolbar.items.contains { $0.itemIdentifier.rawValue == "left-tools" })
         #expect(toolbar.items.contains { $0.itemIdentifier.rawValue == "right-tools" })
-        #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "left-add" })
-        #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "right-add" })
+        #expect(toolbar.items.contains { $0.itemIdentifier.rawValue == "left-add" })
+        #expect(toolbar.items.contains { $0.itemIdentifier.rawValue == "right-add" })
         #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "editor-tabs" })
 
         // 空标签页开启下方文字标签 -> 立即切换 .iconAndLabel
@@ -653,41 +653,33 @@ struct M28Tests {
         // 普通非右键状态下 hitTest 透传给 SwiftUI 按钮
         #expect(bridgeView.hitTest(NSPoint(x: 13, y: 13)) == nil)
 
-        // 1. 原生 NSMenu 结构：移动到（左右 2 区域）、分隔线、关闭「标签」（无「拆成新的一组」）
         let menu = bridgeView.buildContextMenu()
-        #expect(menu.items.count == 3)
-        #expect(menu.items[0].title == L10n.string("Move to"))
-        #expect(menu.items[0].submenu?.items.count == Region.allCases.count)
-        #expect(menu.items[1].isSeparatorItem)
-        #expect(menu.items[2].title == L10n.string("Close %@", StaticTool.tags.title))
+        #expect(menu.items.first?.isSectionHeader == true)
+        #expect(menu.items.allSatisfy { $0.submenu == nil })
+        #expect(menu.items.contains { $0.title == L10n.string("Split") })
+        #expect(menu.items.last?.title == L10n.string("Close %@", StaticTool.tags.title))
 
-        // 2. 执行「移动到 → 右侧栏」
-        let moveSubmenu = try #require(menu.items[0].submenu)
-        let rightIndex = try #require(Region.allCases.firstIndex(of: .right))
-        moveSubmenu.performActionForItem(at: rightIndex)
+        func invoke(_ title: String, in menu: NSMenu) throws {
+            let index = try #require(menu.items.firstIndex { $0.title == title })
+            menu.performActionForItem(at: index)
+        }
+
+        try invoke(L10n.string("Move to Right Sidebar"), in: menu)
         #expect(layout.region(containing: targetTool) == .right)
         #expect(layout.availableGroups(in: .right).count == 1)
-
-        // 3. 执行「移动到 → 左侧栏」，仍保持每侧单组
-        let leftIndex = try #require(Region.allCases.firstIndex(of: .left))
-        moveSubmenu.performActionForItem(at: leftIndex)
+        try invoke(L10n.string("Move to Left Sidebar"), in: bridgeView.buildContextMenu())
         #expect(layout.region(containing: targetTool) == .left)
         #expect(layout.availableGroups(in: .left).count == 1)
 
-        // 4. 执行「关闭 标签」
-        menu.performActionForItem(at: 2)
+        try invoke(L10n.string("Close %@", StaticTool.tags.title), in: bridgeView.buildContextMenu())
         #expect(layout.locateTool(targetTool) == nil)
 
-        // 5. 逐一关闭左侧栏剩余工具直至最后一个 -> 安全收起空侧栏，不崩溃，且 toggleRegion 可干净重建
         for remaining in layout.availableGroups(in: .left).flatMap(\.tabs) {
+            let title = ToolDisplayInfo.title(for: remaining, workspace: workspace)
             let itemView = ToolbarToolContextMenuView(
-                tool: remaining,
-                title: ToolDisplayInfo.title(for: remaining, workspace: workspace),
-                layout: layout,
-                workspace: workspace,
-                application: application
+                tool: remaining, title: title, layout: layout, workspace: workspace, application: application
             )
-            itemView.buildContextMenu().performActionForItem(at: 2)
+            try invoke(L10n.string("Close %@", title), in: itemView.buildContextMenu())
         }
         #expect(!layout.isShown(.left))
         #expect(layout.availableGroups(in: .left).isEmpty)
@@ -702,26 +694,25 @@ struct M28Tests {
     @Test func sidebarUsesUnifiedMaterialNoTabDividerAndLightTerminalPadding() throws {
         _ = NSApplication.shared
 
-        func firstVisualEffectView(in view: NSView) -> NSVisualEffectView? {
-            if let effect = view as? NSVisualEffectView { return effect }
+        func firstVisualEffectView(in view: NSView) -> NSGlassEffectView? {
+            if let effect = view as? NSGlassEffectView { return effect }
             for subview in view.subviews {
                 if let found = firstVisualEffectView(in: subview) { return found }
             }
             return nil
         }
 
-        // 1. EdgeSidebarBackdrop 标准浅/深色使用 .sidebar 原生透底材质
+        // 1. EdgeSidebarBackdrop 标准浅/深色使用原生玻璃材质
         for dark in [false, true] {
             let host = NSHostingView(rootView: EdgeSidebarBackdrop(region: .right, dark: dark, increasedContrast: false))
             host.frame = NSRect(x: 0, y: 0, width: 260, height: 600)
             host.layoutSubtreeIfNeeded()
             let effect = try #require(firstVisualEffectView(in: host))
-            #expect(effect.material == .sidebar)
-            #expect(effect.blendingMode == .behindWindow)
-            #expect(effect.state == .followsWindowActiveState)
+            #expect(effect.style == .regular)
+            #expect(effect.cornerRadius == 0)
         }
 
-        // 2. 增强对比度平滑回退高可读 sidebarSurface（不挂载透底 NSVisualEffectView）
+        // 2. 增强对比度平滑回退高可读 sidebarSurface（不挂载透底 NSGlassEffectView）
         let hcHost = NSHostingView(rootView: EdgeSidebarBackdrop(region: .right, dark: true, increasedContrast: true))
         hcHost.frame = NSRect(x: 0, y: 0, width: 260, height: 600)
         hcHost.layoutSubtreeIfNeeded()

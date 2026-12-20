@@ -121,7 +121,7 @@ struct M32Tests {
         let themeFrame = try #require(window.contentView?.superview)
         let allViews = walkAll(themeFrame)
         let tabButtons = allViews.compactMap { $0 as? TabDragButton.Button }
-        let toolViews = allViews.compactMap { $0 as? ToolbarToolContextMenuView }
+        let toolViews = allViews.compactMap { $0 as? ToolbarToolContextMenuView }.filter(\.isToolbarItem)
 
         let alphaButton = try #require(tabButtons.first { $0.path == "Alpha.md" })
         let betaButton = try #require(tabButtons.first { $0.path == "Beta.md" })
@@ -197,7 +197,7 @@ struct M32Tests {
         // 4. 极窄左侧栏（180 pt 紧凑下拉胶囊）右键同样精确命中且绝不误触笔记标签
         layout.size[.left] = 180
         try await settle(260)
-        let narrowToolViews = walkAll(themeFrame).compactMap { $0 as? ToolbarToolContextMenuView }
+        let narrowToolViews = walkAll(themeFrame).compactMap { $0 as? ToolbarToolContextMenuView }.filter(\.isToolbarItem)
         let leftCompactTool = try #require(narrowToolViews.first { layout.region(containing: $0.tool) == .left })
         let compactRect = frameInWindow(leftCompactTool, targetWindow: window)
         let compactRight = try makeRightClickEvent(at: NSPoint(x: compactRect.midX, y: compactRect.midY), window: window)
@@ -277,7 +277,6 @@ struct M32Tests {
         defer { window.close() }
         record.window = window
 
-        // 1. 顶栏工具右键菜单仅含「移动到」、分隔线、「关闭 <工具名>」，绝不含「拆成新的一组」或「关闭标签页」
         let toolView = ToolbarToolContextMenuView(
             tool: .tool(.tags),
             title: StaticTool.tags.title,
@@ -286,18 +285,13 @@ struct M32Tests {
             application: application
         )
         let menu = toolView.buildContextMenu()
-        #expect(menu.items.count == 3)
-        #expect(menu.items[0].title == L10n.string("Move to"))
-        #expect(menu.items[0].submenu?.items.count == Region.allCases.count)
-        #expect(menu.items[1].isSeparatorItem)
-        #expect(menu.items[2].title == L10n.string("Close %@", StaticTool.tags.title))
-        let allTitles = menu.items.map(\.title)
-        #expect(!allTitles.contains(L10n.string("Close Tab")))
-        #expect(!allTitles.contains("Split into a new group"))
-        #expect(!allTitles.contains("拆成新的一组"))
-
-        // 触发「关闭 标签」只关闭侧栏工具，已开笔记标签数与选中笔记纹丝不动
-        menu.performActionForItem(at: 2)
+        #expect(menu.items.first?.isSectionHeader == true)
+        #expect(menu.items.allSatisfy { $0.submenu == nil })
+        #expect(menu.items.contains { $0.title == L10n.string("Move to Right Sidebar") })
+        #expect(menu.items.contains { $0.title == L10n.string("Split") })
+        #expect(!menu.items.map(\.title).contains(L10n.string("Close Tab")))
+        let closeIndex = try #require(menu.items.firstIndex { $0.title == L10n.string("Close %@", StaticTool.tags.title) })
+        menu.performActionForItem(at: closeIndex)
         #expect(layout.locateTool(.tool(.tags)) == nil)
         #expect(workspace.tabs.map(\.path) == ["First.md", "Second.md"])
         #expect(workspace.selected == "Second.md")
@@ -406,7 +400,7 @@ struct M32Tests {
         #expect(wsLayout.region(containing: .tool(.tags)) == .left)
     }
 
-    @Test func a2LegacyMultiGroupConfigsFlattenLosslesslyAndRoundTripWithWorkspaceCore() throws {
+    @Test func a2LegacyMultiGroupConfigsPreserveSelectionsAndRoundTripWithWorkspaceCore() throws {
         // 1. 两侧各 2 组（模拟 M32 修复前用户已拆分落盘的真实本地配置）
         let leftPrimaryID = UUID()
         let rightPrimaryID = UUID()
@@ -421,16 +415,16 @@ struct M32Tests {
             ], visible: true, size: 300),
             "bottom": .init(groups: [], visible: false, size: 230),
         ])
-        let flattened2 = Layout()
-        flattened2.restore(twoGroupState)
-        #expect(flattened2.availableGroups(in: .left).count == 1)
-        #expect(flattened2.availableGroups(in: .right).count == 1)
-        #expect(flattened2.availableGroups(in: .left)[0].id == leftPrimaryID)
-        #expect(flattened2.availableGroups(in: .left)[0].tabs == [.tool(.files), .tool(.search), .tool(.tags)])
-        #expect(flattened2.availableGroups(in: .left)[0].selected == .tool(.search))
-        #expect(flattened2.availableGroups(in: .right)[0].id == rightPrimaryID)
-        #expect(flattened2.availableGroups(in: .right)[0].tabs == [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)])
-        #expect(flattened2.availableGroups(in: .right)[0].selected == .tool(.backlinks))
+        let restoredTwo = Layout()
+        restoredTwo.restore(twoGroupState)
+        #expect(restoredTwo.availableGroups(in: .left).count == 2)
+        #expect(restoredTwo.availableGroups(in: .right).count == 2)
+        #expect(restoredTwo.availableGroups(in: .left)[0].id == leftPrimaryID)
+        #expect(restoredTwo.availableGroups(in: .left)[0].tabs == [.tool(.files), .tool(.search)])
+        #expect(restoredTwo.availableGroups(in: .left)[0].selected == .tool(.search))
+        #expect(restoredTwo.availableGroups(in: .right)[0].id == rightPrimaryID)
+        #expect(restoredTwo.availableGroups(in: .right)[0].tabs == [.tool(.outline), .tool(.backlinks)])
+        #expect(restoredTwo.availableGroups(in: .right)[0].selected == .tool(.backlinks))
 
         // 2. 两侧各 3 组 + 历史 bottom（含 terminal 与重复静态工具）+ 未来未知工具与无效选中项回退
         let firstValidLeftID = UUID()
@@ -450,22 +444,23 @@ struct M32Tests {
                 .init(id: UUID(), tabs: ["terminal", "backlinks", "agent"], selected: "terminal"),
             ], visible: true, size: 220),
         ])
-        let flattened3 = Layout()
-        flattened3.restore(threeGroupAndBottom)
-        #expect(flattened3.availableGroups(in: .left).count == 1)
-        #expect(flattened3.availableGroups(in: .right).count == 1)
-        #expect(flattened3.availableGroups(in: .left)[0].id == firstValidLeftID)
-        #expect(flattened3.availableGroups(in: .left)[0].tabs == [.tool(.files), .tool(.search), .tool(.tags)])
-        #expect(flattened3.availableGroups(in: .left)[0].selected == .tool(.files))
-        #expect(flattened3.availableGroups(in: .right)[0].id == firstValidRightID)
-        #expect(flattened3.terminalIDs.count == 1)
-        let terminalID = try #require(flattened3.terminalIDs.first)
-        #expect(flattened3.availableGroups(in: .right)[0].tabs == [
-            .tool(.outline), .tool(.changes), .tool(.agent), .terminal(terminalID), .tool(.backlinks),
+        let restoredLegacy = Layout()
+        restoredLegacy.restore(threeGroupAndBottom)
+        #expect(restoredLegacy.availableGroups(in: .left).count == 2)
+        #expect(restoredLegacy.availableGroups(in: .right).count == 3)
+        #expect(restoredLegacy.availableGroups(in: .left)[0].id == firstValidLeftID)
+        #expect(restoredLegacy.availableGroups(in: .left)[0].tabs == [.tool(.files)])
+        #expect(restoredLegacy.availableGroups(in: .left)[0].selected == .tool(.files))
+        #expect(restoredLegacy.availableGroups(in: .right)[0].id == firstValidRightID)
+        #expect(restoredLegacy.terminalIDs.count == 1)
+        let terminalID = try #require(restoredLegacy.terminalIDs.first)
+        #expect(restoredLegacy.availableGroups(in: .right)[0].tabs == [
+            .tool(.outline), .tool(.backlinks),
         ])
-        #expect(flattened3.availableGroups(in: .right)[0].selected == .tool(.outline))
-        #expect(Set(flattened3.staticTools) == Set(StaticTool.allCases))
-        #expect(flattened3.staticTools.count == StaticTool.allCases.count)
+        #expect(restoredLegacy.availableGroups(in: .right).map(\.selected) == [.tool(.outline), .tool(.changes), .tool(.agent)])
+        #expect(restoredLegacy.availableGroups(in: .right)[2].tabs == [.tool(.agent), .terminal(terminalID)])
+        #expect(Set(restoredLegacy.staticTools) == Set(StaticTool.allCases))
+        #expect(restoredLegacy.staticTools.count == StaticTool.allCases.count)
 
         // 3. 真实 WorkspaceCore.saveLayout / layoutJson 落盘与二次加载往返一致，且保持空 bottom 契约
         let temp = FileManager.default.temporaryDirectory
@@ -510,16 +505,16 @@ struct M32Tests {
         let loadedState = try JSONDecoder().decode(LayoutState.self, from: Data(loadedJson.utf8))
         let fromDisk = Layout()
         fromDisk.restore(loadedState)
-        #expect(fromDisk.availableGroups(in: .left).count == 1)
-        #expect(fromDisk.availableGroups(in: .right).count == 1)
-        #expect(fromDisk.availableGroups(in: .left)[0].tabs == [.tool(.files), .tool(.search), .tool(.tags)])
+        #expect(fromDisk.availableGroups(in: .left).count == 2)
+        #expect(fromDisk.availableGroups(in: .right).count == 2)
+        #expect(fromDisk.availableGroups(in: .left)[0].tabs == [.tool(.files), .tool(.search)])
         #expect(fromDisk.availableGroups(in: .left)[0].selected == .tool(.search))
-        #expect(fromDisk.availableGroups(in: .right)[0].tabs == [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)])
+        #expect(fromDisk.availableGroups(in: .right)[0].tabs == [.tool(.outline), .tool(.backlinks)])
         #expect(fromDisk.availableGroups(in: .right)[0].selected == .tool(.backlinks))
 
         let savedPersisted = fromDisk.persistedState
-        #expect(savedPersisted.regions["left"]?.groups.count == 1)
-        #expect(savedPersisted.regions["right"]?.groups.count == 1)
+        #expect(savedPersisted.regions["left"]?.groups.count == 2)
+        #expect(savedPersisted.regions["right"]?.groups.count == 2)
         #expect(savedPersisted.regions["bottom"]?.groups.isEmpty == true)
         #expect(savedPersisted.regions["bottom"]?.size == 230)
 
@@ -527,14 +522,14 @@ struct M32Tests {
         try core.saveLayout(json: encoded)
         let reloadedJson = try #require(try core.layoutJson())
         let reloadedState = try JSONDecoder().decode(LayoutState.self, from: Data(reloadedJson.utf8))
-        #expect(reloadedState.regions["left"]?.groups.count == 1)
-        #expect(reloadedState.regions["right"]?.groups.count == 1)
+        #expect(reloadedState.regions["left"]?.groups.count == 2)
+        #expect(reloadedState.regions["right"]?.groups.count == 2)
         #expect(reloadedState.regions["bottom"]?.groups.isEmpty == true)
         let finalLayout = Layout()
         finalLayout.restore(reloadedState)
         #expect(finalLayout.persistedState == savedPersisted)
 
-        // 4. session.toml 中旧窗口记录携带多组 layout 时，启动恢复同样自动平铺为每侧单组
+        // 4. session.toml 中旧窗口记录携带多组 layout 时，启动恢复保留各分组
         let multiWindowSession = SessionState(
             last_vault: nil,
             recent: [],
@@ -557,13 +552,15 @@ struct M32Tests {
         let savedWindowLayout = try #require(decodedSession.windows?.first?.layout)
         let sessionRestored = Layout()
         sessionRestored.restore(savedWindowLayout)
-        #expect(sessionRestored.availableGroups(in: .left).count == 1)
-        #expect(sessionRestored.availableGroups(in: .right).count == 1)
-        #expect(sessionRestored.availableGroups(in: .left)[0].tabs == [.tool(.files), .tool(.search), .tool(.tags)])
-        #expect(sessionRestored.availableGroups(in: .right)[0].tabs == [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)])
+        #expect(sessionRestored.availableGroups(in: .left).count == 2)
+        #expect(sessionRestored.availableGroups(in: .right).count == 2)
+        #expect(sessionRestored.availableGroups(in: .left)[0].tabs == [.tool(.files), .tool(.search)])
+        #expect(sessionRestored.availableGroups(in: .right)[0].tabs == [.tool(.outline), .tool(.backlinks)])
+        #expect(sessionRestored.availableGroups(in: .left).map(\.selected) == [.tool(.search), .tool(.tags)])
+        #expect(sessionRestored.availableGroups(in: .right).map(\.selected) == [.tool(.backlinks), .tool(.agent)])
     }
 
-    @Test func a2SidebarsRenderZeroInSidebarTabStripAfterFlatteningMultiGroupState() async throws {
+    @Test func a2SidebarsRenderZeroInSidebarTabStripWithMultiGroupState() async throws {
         _ = NSApplication.shared
         #expect(!GroupView.showsHeaderTabStrip(region: .left, isPrimaryGroup: true))
         #expect(!GroupView.showsHeaderTabStrip(region: .left, isPrimaryGroup: false))
@@ -608,7 +605,14 @@ struct M32Tests {
         // 侧栏 contentView 内不得出现任何组内标签条（group-tabs-*）或组内加号按钮（group-add-*）
         #expect(contentIDs.filter { $0.hasPrefix("group-tabs-") }.isEmpty, "侧栏内容区不得渲染组内 TabStrip")
         #expect(contentIDs.filter { $0.hasPrefix("group-add-") }.isEmpty, "侧栏内容区不得渲染组内 + 按钮")
-        // 仅有两个主组内容容器（左 1 + 右 1）
-        #expect(contentIDs.filter { $0.hasPrefix("group-content-") }.count == 2)
+        #expect(contentIDs.filter { $0.hasPrefix("group-content-") }.count == 4)
+        let views = walkAll(contentView)
+        for region in Region.allCases {
+            let lower = try #require(layout.groups(in: region).last)
+            let pane = try #require(views.first { $0.identifier?.rawValue == "group-content-" + lower.id.uuidString })
+            let divider = try #require(views.first { $0.identifier?.rawValue == "group-divider-" + region.rawValue + "-0" })
+            let gap = frameInWindow(divider, targetWindow: window).minY - frameInWindow(pane, targetWindow: window).maxY
+            #expect(abs(gap) <= 0.5)
+        }
     }
 }

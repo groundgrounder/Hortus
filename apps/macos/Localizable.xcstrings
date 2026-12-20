@@ -2337,22 +2337,6 @@
         }
       }
     },
-    "Move to": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Move to"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "移动到"
-          }
-        }
-      }
-    },
     "Move to Trash": {
       "localizations": {
         "en": {
@@ -3697,12 +3681,12 @@
         }
       }
     },
-    "New Shell": {
+    "New Terminal": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New Shell"
+            "value": "New Terminal"
           }
         },
         "zh-Hans": {
@@ -9153,22 +9137,6 @@
         }
       }
     },
-    "Sidebar": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sidebar"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "侧栏"
-          }
-        }
-      }
-    },
     "Tools": {
       "localizations": {
         "en": {
@@ -9181,22 +9149,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "工具"
-          }
-        }
-      }
-    },
-    "Right": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Right"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "右栏"
           }
         }
       }
@@ -9217,18 +9169,162 @@
         }
       }
     },
-    "Manage Current Tool": {
+    "%@ · %@": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Manage Current Tool"
+            "value": "%@ · %@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "管理当前工具"
+            "value": "%@ · %@"
+          }
+        }
+      }
+    },
+    "Split": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Split"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拆分"
+          }
+        }
+      }
+    },
+    "Split “%@”": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Split “%@”"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拆出「%@」"
+          }
+        }
+      }
+    },
+    "This group has only one tool": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This group has only one tool"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前分组仅剩 1 项"
+          }
+        }
+      }
+    },
+    "Not enough height to split": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not enough height to split"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前高度不足，无法继续拆分"
+          }
+        }
+      }
+    },
+    "Group %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Group %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分组 %lld"
+          }
+        }
+      }
+    },
+    "Move to Left Sidebar": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to Left Sidebar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移至左侧栏"
+          }
+        }
+      }
+    },
+    "Move to Right Sidebar": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Move to Right Sidebar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移至右侧栏"
+          }
+        }
+      }
+    },
+    "Merge Groups": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merge Groups"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "合并分组"
+          }
+        }
+      }
+    },
+    "Combine all groups in this sidebar": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Combine all groups in this sidebar"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收拢当前侧栏所有分组"
           }
         }
       }

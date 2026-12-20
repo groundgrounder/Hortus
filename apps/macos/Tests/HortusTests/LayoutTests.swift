@@ -25,17 +25,18 @@ struct LayoutTests {
         #expect(Set(layout.staticTools).count == 7)
     }
 
-    @Test func splitConvergesToSingleGroupAndMovePreservesSelection() {
+    @Test func splitKeepsCurrentSelectionAndMergeRetainsAllTools() {
         let layout = Layout()
         let first = layout.availableGroups(in: .left)[0]
+        layout.sidebarHeights[.left] = 600
         layout.split(.tool(.files), to: .left, after: first.id)
-        #expect(layout.availableGroups(in: .left).count == 1)
-        #expect(layout.availableGroups(in: .left)[0].selected == .tool(.files))
+        #expect(layout.availableGroups(in: .left).map(\.selected) == [.tool(.files), .tool(.search)])
+        #expect(layout.availableGroups(in: .left).map(\.tabs) == [[.tool(.files), .tool(.tags)], [.tool(.search)]])
         layout.moveToRegion(.tool(.files), .right)
-        #expect(layout.availableGroups(in: .left).count == 1)
-        #expect(layout.availableGroups(in: .left)[0].selected == .tool(.search))
-        #expect(layout.availableGroups(in: .right).count == 1)
-        #expect(layout.availableGroups(in: .right)[0].selected == .tool(.files))
+        #expect(layout.availableGroups(in: .left).map(\.selected) == [.tool(.tags), .tool(.search)])
+        #expect(layout.availableGroups(in: .right).first?.selected == .tool(.files))
+        layout.mergeGroups(in: .left)
+        #expect(layout.availableGroups(in: .left).first?.tabs == [.tool(.tags), .tool(.search)])
     }
 
     @Test func movingToHiddenOrEmptyRegionRevealsIt() {
@@ -129,6 +130,7 @@ struct LayoutTests {
 
     @Test func roundTripKeepsStaticLayoutVisibilityAndOneTerminalPlaceholder() throws {
         let original = Layout()
+        original.sidebarHeights[.left] = 600
         original.split(.tool(.files), to: .left)
         let second = UUID()
         original.add(.terminal(second), to: original.availableGroups(in: .right).first?.id)
@@ -169,7 +171,8 @@ struct LayoutTests {
         let migratedTerminal = restored.terminalIDs[0]
         #expect(restored.region(containing: .terminal(migratedTerminal)) == .right)
         #expect(restored.availableGroups(in: .right).map(\.tabs) == [
-            [.tool(.backlinks), .tool(.outline), .tool(.changes), .terminal(migratedTerminal)],
+            [.tool(.backlinks), .terminal(migratedTerminal)],
+            [.tool(.outline), .tool(.changes)],
         ])
         #expect(restored.visible[.left] == false && restored.visible[.right] == true)
         #expect(restored.size[.left] == 300)

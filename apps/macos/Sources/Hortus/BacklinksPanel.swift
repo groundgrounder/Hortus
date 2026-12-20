@@ -117,6 +117,7 @@ struct BacklinksPanel: View {
                 .padding(.top, 6)
                 .padding(.bottom, 4)
                 .accessibilityAddTraits(.isHeader)
+                .modifier(SidebarPanelHeaderMenu())
         }
         .task(id: Query(path: path, version: version, context: workspace.context.map(ObjectIdentifier.init))) {
             guard let path, let handle = workspace.context?.handle else { entries = []; return }

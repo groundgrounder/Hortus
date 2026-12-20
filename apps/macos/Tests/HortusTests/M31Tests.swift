@@ -137,47 +137,19 @@ struct M31Tests {
         ) == .background)
     }
 
-    @Test func sidebarVisualEffectViewPreservesActiveMaterialInBackgroundModeOnly() throws {
+    @Test func sidebarKeepsNativeGlassInBackgroundMode() throws {
         TestWindowSupport.ensureBackgroundHost()
-
-        // 1. 纯策略函数验证
-        #expect(SidebarVisualEffectView.defaultState(for: .interactive) == .followsWindowActiveState)
-        #expect(SidebarVisualEffectView.defaultState(for: .foreground) == .followsWindowActiveState)
-        #expect(SidebarVisualEffectView.defaultState(for: .background) == .active)
-
-        func firstVisualEffectView(in view: NSView) -> NSVisualEffectView? {
-            if let effect = view as? NSVisualEffectView { return effect }
-            for subview in view.subviews {
-                if let found = firstVisualEffectView(in: subview) { return found }
-            }
-            return nil
-        }
-
         defer { InspectionWindowPolicy.modeOverrideForTesting = nil }
-
-        // 2. .interactive 模式：保持 Finder 原生 .followsWindowActiveState
-        InspectionWindowPolicy.modeOverrideForTesting = .interactive
-        let interactiveRepresentable = SidebarVisualEffectView()
-        #expect(interactiveRepresentable.state == .followsWindowActiveState)
-        let interactiveEffect = NSVisualEffectView()
-        SidebarVisualEffectView.configure(interactiveEffect)
-        #expect(interactiveEffect.state == .followsWindowActiveState)
-        let interactiveHost = NSHostingView(rootView: EdgeSidebarBackdrop(region: .left, dark: false, increasedContrast: false))
-        interactiveHost.frame = NSRect(x: 0, y: 0, width: 260, height: 500)
-        interactiveHost.layoutSubtreeIfNeeded()
-        #expect(try #require(firstVisualEffectView(in: interactiveHost)).state == .followsWindowActiveState)
-
-        // 3. .background 模式：默认解析为 .active 防止无焦点后台截屏失活退灰
-        InspectionWindowPolicy.modeOverrideForTesting = .background
-        let backgroundRepresentable = SidebarVisualEffectView()
-        #expect(backgroundRepresentable.state == .active)
-        let backgroundEffect = NSVisualEffectView()
-        SidebarVisualEffectView.configure(backgroundEffect)
-        #expect(backgroundEffect.state == .active)
-        let backgroundHost = NSHostingView(rootView: EdgeSidebarBackdrop(region: .right, dark: true, increasedContrast: false))
-        backgroundHost.frame = NSRect(x: 0, y: 0, width: 260, height: 500)
-        backgroundHost.layoutSubtreeIfNeeded()
-        #expect(try #require(firstVisualEffectView(in: backgroundHost)).state == .active)
+        for mode in [InspectionWindowMode.interactive, .background] {
+            InspectionWindowPolicy.modeOverrideForTesting = mode
+            let host = NSHostingView(rootView: EdgeSidebarBackdrop(region: .left, dark: false, increasedContrast: false))
+            host.frame = NSRect(x: 0, y: 0, width: 304, height: 500)
+            host.layoutSubtreeIfNeeded()
+            func findGlass(_ view: NSView) -> NSGlassEffectView? {
+                (view as? NSGlassEffectView) ?? view.subviews.lazy.compactMap(findGlass).first
+            }
+            #expect(try #require(findGlass(host)).style == .regular)
+        }
     }
 
     @Test func testSourceStaticGuardForbidsDirectWindowRaisingAndAppActivation() throws {

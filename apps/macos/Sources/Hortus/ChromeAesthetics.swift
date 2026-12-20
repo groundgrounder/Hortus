@@ -25,9 +25,11 @@ enum ChromeMetrics {
     nonisolated static let tabItemHeight: CGFloat = 26.0
     /// 顶栏单层液态玻璃全胶囊与圆钮统一高度（对齐 macOS 27 原生 NSToolbar 36 pt 液态玻璃光学高度）。
     nonisolated static let topbarTabHeight: CGFloat = 36.0
-    /// 顶栏纯图标工具切换胶囊内单项按钮宽度与高度（外胶囊 36 pt 内上下各留 4 pt 正圆高亮）。
-    nonisolated static let toolbarSwitcherItemWidth: CGFloat = 28.0
-    nonisolated static let toolbarSwitcherItemHeight: CGFloat = 28.0
+    nonisolated static let toolbarSymbolSize: CGFloat = 16
+    nonisolated static let toolbarSwitcherItemWidth: CGFloat = 34
+    nonisolated static let toolbarSwitcherItemHeight: CGFloat = 30
+    nonisolated static let panelButtonSize: CGFloat = 26
+    nonisolated static let panelSymbolSize: CGFloat = 14
     /// 顶栏单标签居中胶囊最小/最大宽度。
     nonisolated static let topbarSingleTabMinWidth: CGFloat = 180.0
     nonisolated static let topbarSingleTabMaxWidth: CGFloat = 340.0
@@ -552,8 +554,8 @@ struct ChromeIconButton: View {
     @Environment(\.colorSchemeContrast) private var contrast
     let systemImage: String
     let help: String
-    var size: CGFloat = 24
-    var iconSize: CGFloat = 12.5
+    var size: CGFloat = ChromeMetrics.panelButtonSize
+    var iconSize: CGFloat = ChromeMetrics.panelSymbolSize
     var disabled: Bool = false
     let action: () -> Void
     @State private var hovered = false

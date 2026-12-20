@@ -9,12 +9,12 @@ struct M22Tests {
     // MARK: - A2.1 顶栏动态 `+` 与工具栏几何计算测试
 
     @Test func toolbarGeometryIncludesRightAddAndComputesNonOverlappingTabsSpan() throws {
-        // 1. leadingAnchorIdentifiers / rightAnchoredTrailingIdentifiers / resizableItemIdentifiers 契约（方案 A 合单 left-tools / right-tools）
+        // 1. leadingAnchorIdentifiers / rightAnchoredTrailingIdentifiers / resizableItemIdentifiers 契约（左右工具与添加按钮各有独立项）
         #expect(ToolbarGeometry.leadingAnchorIdentifiers.contains("left-panel"))
         #expect(ToolbarGeometry.leadingAnchorIdentifiers.contains("left-tools"))
-        #expect(!ToolbarGeometry.leadingAnchorIdentifiers.contains("left-add"))
+        #expect(ToolbarGeometry.leadingAnchorIdentifiers.contains("left-add"))
         #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("right-tools"))
-        #expect(!ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("right-add"))
+        #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("right-add"))
         #expect(!ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("source-mode"))
         #expect(!ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("bottom-panel"))
         #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers.contains("right-panel"))
@@ -296,8 +296,8 @@ struct M22Tests {
             let hcLine = ChromePalette.nsChromeHairline(dark: dark, increasedContrast: true)
             #expect(hcLine.alphaComponent > normalLine.alphaComponent)
 
-            let normalSel = FileTreeRowView.selectionStyle(dark: dark, increasedContrast: false, rowHeight: 26)
-            let hcSel = FileTreeRowView.selectionStyle(dark: dark, increasedContrast: true, rowHeight: 26)
+            let normalSel = FileTreeRowView.selectionStyle(dark: dark, increasedContrast: false, rowHeight: 30)
+            let hcSel = FileTreeRowView.selectionStyle(dark: dark, increasedContrast: true, rowHeight: 30)
             #expect(normalSel.fill == ChromePalette.nsRowSelectionFill(dark: dark, increasedContrast: false))
             #expect(hcSel.fill == ChromePalette.nsRowSelectionFill(dark: dark, increasedContrast: true))
             #expect(hcSel.fill.alphaComponent > normalSel.fill.alphaComponent)
@@ -321,8 +321,8 @@ struct M22Tests {
             .accessibilityHighContrastAqua,
             .accessibilityHighContrastDarkAqua,
         ]
-        rowView.frame = NSRect(x: 0, y: 0, width: 220, height: 26)
-        let cell = NSTableCellView(frame: rowView.bounds)
+        rowView.frame = NSRect(x: 0, y: 0, width: 220, height: 30)
+        let cell = FileTreeCellView(frame: rowView.bounds)
         let label = NSTextField(labelWithString: "README.md")
         let icon = NSImageView()
         cell.textField = label
@@ -337,11 +337,11 @@ struct M22Tests {
                 rowView.isSelected = selected
                 rowView.isHovered = hovered
                 #expect(label.textColor == .labelColor)
-                #expect(icon.contentTintColor == .controlAccentColor)
+                #expect(icon.contentTintColor == (selected ? .labelColor : .secondaryLabelColor))
                 let rep = try #require(NSBitmapImageRep(
                     bitmapDataPlanes: nil,
                     pixelsWide: 440,
-                    pixelsHigh: 52,
+                    pixelsHigh: 60,
                     bitsPerSample: 8,
                     samplesPerPixel: 4,
                     hasAlpha: true,
@@ -355,48 +355,18 @@ struct M22Tests {
         }
     }
 
-    // MARK: - 左右贴边侧栏 Finder 原生 `.sidebar` 材质封装测试
-
-    @Test func sidebarVisualEffectViewConfiguresFinderSidebarMaterial() throws {
-        _ = NSApplication.shared
-
-        // 1. 默认声明值严格对齐 Finder 原生侧栏材质契约
-        let representable = SidebarVisualEffectView()
-        #expect(representable.material == .sidebar)
-        #expect(representable.blendingMode == .behindWindow)
-        #expect(representable.state == .followsWindowActiveState)
-
-        // 2. configure 方法把任意初始 NSVisualEffectView 归一至 `.sidebar` + `.behindWindow` + `.followsWindowActiveState`
-        let rawEffectView = NSVisualEffectView()
-        rawEffectView.material = .windowBackground
-        rawEffectView.blendingMode = .withinWindow
-        rawEffectView.state = .inactive
-        SidebarVisualEffectView.configure(rawEffectView)
-        #expect(rawEffectView.material == .sidebar)
-        #expect(rawEffectView.blendingMode == .behindWindow)
-        #expect(rawEffectView.state == .followsWindowActiveState)
-
-        // 3. 真实挂载到 NSHostingView 后，子树中的 NSVisualEffectView 保持相同原生属性；增强对比度模式平滑回退不挂载透底视图
-        func firstVisualEffectView(in view: NSView) -> NSVisualEffectView? {
-            if let effect = view as? NSVisualEffectView { return effect }
-            for subview in view.subviews {
-                if let found = firstVisualEffectView(in: subview) { return found }
-            }
-            return nil
+    @Test func sidebarNativeGlassHasSquareCornersAndAHighlightContentView() throws {
+        TestWindowSupport.ensureBackgroundHost()
+        let host = NSHostingView(rootView: SidebarGlassEffectView(dark: false))
+        host.frame = NSRect(x: 0, y: 0, width: 304, height: 600)
+        host.layoutSubtreeIfNeeded()
+        func findGlass(_ view: NSView) -> NSGlassEffectView? {
+            (view as? NSGlassEffectView) ?? view.subviews.lazy.compactMap(findGlass).first
         }
-
-        let standardHost = NSHostingView(rootView: EdgeSidebarBackdrop(region: .left, dark: false, increasedContrast: false))
-        standardHost.frame = NSRect(x: 0, y: 0, width: 260, height: 600)
-        standardHost.layoutSubtreeIfNeeded()
-        let hostedEffect = try #require(firstVisualEffectView(in: standardHost))
-        #expect(hostedEffect.material == .sidebar)
-        #expect(hostedEffect.blendingMode == .behindWindow)
-        #expect(hostedEffect.state == .followsWindowActiveState)
-
-        let hcHost = NSHostingView(rootView: EdgeSidebarBackdrop(region: .right, dark: true, increasedContrast: true))
-        hcHost.frame = NSRect(x: 0, y: 0, width: 250, height: 600)
-        hcHost.layoutSubtreeIfNeeded()
-        #expect(firstVisualEffectView(in: hcHost) == nil, "增强对比度模式应平滑回退至高可读实底而非透底材质")
+        let glass = try #require(findGlass(host))
+        #expect(glass.style == .regular)
+        #expect(glass.cornerRadius == 0)
+        #expect(glass.contentView?.layer is CAGradientLayer)
     }
 
     // MARK: - 顶栏容器尺寸同步与窗口缩放回归测试

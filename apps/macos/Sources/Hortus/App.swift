@@ -583,7 +583,7 @@ private struct HortusCommands: Commands {
             }
             .keyboardShortcut("`", modifiers: .control)
             .disabled(!availability.canShowTerminal)
-            Button(L10n.string("New Shell")) {
+            Button(L10n.string("New Terminal")) {
                 guard standalone == nil else { return }
                 workspace.addShell(to: layout.defaultTerminalGroupID)
             }
@@ -917,7 +917,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         terminalFontInspection = TerminalFontInspection.requested
         sendToTerminalInspection = SendToTerminalInspection.requested
         #endif
-        guard sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || toolTabsInspectionRequested || toolLabelInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || args.contains(where: { $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--about-snapshot=") || $0.hasPrefix("--metrics=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || ($0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top") }) else { return }
+        guard sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || toolTabsInspectionRequested || toolLabelInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || args.contains(where: { $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--about-snapshot=") || $0.hasPrefix("--metrics=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || ($0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top") }) else { return }
         // 自检只设置两次一次性唤醒，其余等待由界面状态变更触发。
         let deadline = DispatchWorkItem { fputs("Hortus 自检超时\n", stderr); exit(2) }
         inspectionDeadline = deadline
@@ -1095,7 +1095,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sendToTerminalInspection = SendToTerminalInspection.requested
         #endif
         let visualInspection = sendToTerminalInspection || terminalFontInspection || agentInspectionRequested || toolTabsInspectionRequested || toolLabelInspectionRequested || fileOpsInspectionRequested || focusInspectionRequested || knowledgeInspectionRequested || embedsInspectionRequested || ProcessInfo.processInfo.arguments.contains {
-            $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix("--quick-open-query=") || $0.hasPrefix("--search-query=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || $0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top"
+            $0.hasPrefix("--reading-inspection=") || $0.hasPrefix("--snapshot=") || $0.hasPrefix("--edit-inspection=") || $0.hasPrefix("--diagram-inspection=") || $0.hasPrefix("--diagram-scroll-stability=") || $0.hasPrefix("--toolbar-inspection=") || $0.hasPrefix(M33aInspection.argument) || $0.hasPrefix("--quick-open-query=") || $0.hasPrefix("--search-query=") || $0.hasPrefix("--search-performance=") || $0.hasPrefix("--terminal-inspection=") || $0.hasPrefix("--terminal-idle=") || $0 == "--inspect-fullscreen" || $0 == "--inspect-fullscreen-top"
         }
         let settled = withObservationTracking {
             ready && !workspace.scanning && !workspace.opening && !workspace.tabs.contains(where: \.loading)
@@ -1279,6 +1279,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: location,
                         mouseButton: .left)?.post(tap: .cghidEventTap)
                 try await Task.sleep(for: .seconds(2))
+            }
+            if let arg = args.first(where: { $0.hasPrefix(M33aInspection.argument) }),
+               let record = application?.records.first(where: { $0.workspace === workspace }) {
+                let path = String(arg.dropFirst(M33aInspection.argument.count))
+                try await M33aInspection.run(record: record, output: URL(fileURLWithPath: path), arguments: args)
+                NSApp.terminate(nil)
+                return
             }
             if let arg = args.first(where: { $0.hasPrefix("--toolbar-inspection=") }),
                let window = NSApp.windows.first(where: \.isVisible) {
@@ -1504,6 +1511,7 @@ private struct VaultWindowRoot: View {
 
     var body: some View {
         ShellView()
+            .environment(\.sidebarContrastOverride, M33aInspection.requestsIncreasedContrast)
             .environment(application)
             .environment(record.layout).environment(record.workspace)
             .frame(minWidth: 900, minHeight: 560)

@@ -1,16 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// 方案 A 顶栏三档动态宽度预算引擎（纯逻辑可单测）：
-/// 严守左右侧栏黑色竖缝，所有档位均至少留 `seamSafetyMargin`（8 pt）安全余量不碰竖缝。
+/// Width budget shared by the toolbar and its AppKit measurements.
 enum ToolbarToolSwitcherLayout {
     enum Mode: Equatable, Sendable {
-        /// 宽栏完整平铺：全部工具纯图标胶囊 + 独立 `+` 圆形玻璃按钮。
-        case full
-        /// 中窄栏动态溢出：前 k >= 1 枚图标（必含当前选中工具）+ 末尾 `···` 菜单按钮。
-        case overflow
-        /// 极窄栏紧凑下拉胶囊：`[当前图标 ▾]`，确保即使 180 pt 最小侧栏也绝不越缝。
-        case compactPicker
+        case full, overflow, compactPicker
     }
 
     struct Resolution: Equatable, Sendable {
@@ -18,6 +12,7 @@ enum ToolbarToolSwitcherLayout {
         let visibleTools: [ToolID]
         let overflowTools: [ToolID]
         let selectedTool: ToolID?
+        let capsuleWidth: CGFloat
         let requiredWidth: CGFloat
         let budget: CGFloat
     }
@@ -29,162 +24,120 @@ enum ToolbarToolSwitcherLayout {
         case compactPicker(ToolID)
     }
 
-    /// 顶栏左右严格镜像对称：右栏 `.full` 为 `[+][工具]`，`.overflow` 为 `[···｜工具]`。
-    nonisolated static func isAddButtonLeading(for region: Region) -> Bool {
-        region == .right
-    }
+    nonisolated static func isAddButtonLeading(for region: Region) -> Bool { region == .right }
 
-    nonisolated static func isOverflowButtonLeading(for region: Region) -> Bool {
-        region == .right
-    }
+    nonisolated static func isOverflowButtonLeading(for region: Region) -> Bool { false }
 
-    nonisolated static func orderedElements(
-        for region: Region,
-        resolution: Resolution
-    ) -> [SlotElement] {
+    nonisolated static func orderedElements(for region: Region, resolution: Resolution) -> [SlotElement] {
+        let tools = resolution.visibleTools.map(SlotElement.tool)
         switch resolution.mode {
-        case .full:
-            let tools = resolution.visibleTools.map(SlotElement.tool)
-            return isAddButtonLeading(for: region) ? [.addButton] + tools : tools + [.addButton]
-        case .overflow:
-            let tools = resolution.visibleTools.map(SlotElement.tool)
-            return isOverflowButtonLeading(for: region) ? [.moreButton] + tools : tools + [.moreButton]
-        case .compactPicker:
-            guard let active = resolution.selectedTool ?? resolution.visibleTools.first else { return [] }
-            return [.compactPicker(active)]
+        case .full: return isAddButtonLeading(for: region) ? [.addButton] + tools : tools + [.addButton]
+        case .overflow: return tools + [.moreButton]
+        case .compactPicker: return resolution.selectedTool.map { [.compactPicker($0)] } ?? []
         }
     }
 
-    /// 左侧栏固定顶栏默认占用（红绿灯 + `left-panel` + 项间系统空隙，macOS 27 实测约 140 pt）。
     nonisolated static let defaultLeftFixedChromeWidth: CGFloat = 140
-    /// 右侧栏固定顶栏默认占用（移除底栏钮后仅剩 `right-panel` 1 枚按钮 + 右沿安全间距，macOS 27 实测约 56–60 pt）。
     nonisolated static let defaultRightFixedChromeWidth: CGFloat = 60
-    /// 工具控件相对黑色竖缝内侧的最小安全余量（硬约束 >= 8 pt）。
     nonisolated static let seamSafetyMargin: CGFloat = 8
-
-    nonisolated static let segmentWidth: CGFloat = ChromeMetrics.toolbarSwitcherItemWidth
+    nonisolated static let segmentWidth = ChromeMetrics.toolbarSwitcherItemWidth
     nonisolated static let segmentSpacing: CGFloat = 1
-    nonisolated static let capsuleHorizontalPadding: CGFloat = 4
-    nonisolated static let addButtonWidth: CGFloat = ChromeMetrics.topbarTabHeight
-    nonisolated static let capsuleToAddSpacing: CGFloat = 6
+    nonisolated static let capsuleHorizontalPadding: CGFloat = 3
+    nonisolated static let addButtonWidth = ChromeMetrics.topbarTabHeight
+    nonisolated static let capsuleToAddSpacing: CGFloat = 4
+    nonisolated static let separatorWidth: CGFloat = 7
+    nonisolated static let separatorHeight: CGFloat = 16
+    nonisolated static let chevronWidth: CGFloat = 22
     nonisolated static let compactPickerPreferredWidth: CGFloat = 44
 
-    nonisolated static func capsuleWidth(segmentCount: Int) -> CGFloat {
+    nonisolated static func capsuleWidth(segmentCount: Int, groupCount: Int = 1) -> CGFloat {
         guard segmentCount > 0 else { return 0 }
-        return capsuleHorizontalPadding * 2
-            + CGFloat(segmentCount) * segmentWidth
-            + CGFloat(max(0, segmentCount - 1)) * segmentSpacing
+        return capsuleHorizontalPadding * 2 + CGFloat(segmentCount) * segmentWidth
+            + CGFloat(segmentCount - 1) * segmentSpacing
+            + CGFloat(max(0, groupCount - 1)) * (separatorWidth + segmentSpacing)
     }
 
     nonisolated static func fullWidth(toolCount: Int) -> CGFloat {
         capsuleWidth(segmentCount: max(1, toolCount)) + capsuleToAddSpacing + addButtonWidth
     }
 
-    nonisolated static func overflowWidth(visibleCount: Int) -> CGFloat {
-        capsuleWidth(segmentCount: max(1, visibleCount) + 1)
+    nonisolated static func overflowWidth(visibleCount: Int, groupCount: Int = 1) -> CGFloat {
+        capsuleWidth(segmentCount: visibleCount, groupCount: groupCount) + segmentSpacing + chevronWidth
     }
 
-    nonisolated static func compactPickerWidth(forBudget budget: CGFloat) -> CGFloat {
-        min(compactPickerPreferredWidth, max(0, floor(budget)))
-    }
-
-    /// 计算侧栏顶栏工具控件在竖缝内侧的可用宽度预算（已扣除固定顶栏项与 >= 8 pt 竖缝安全余量）。
     nonisolated static func availableWidth(
-        for region: Region,
-        sidebarWidth: CGFloat,
-        fixedChromeWidth: CGFloat? = nil,
+        for region: Region, sidebarWidth: CGFloat, fixedChromeWidth: CGFloat? = nil,
         safetyMargin: CGFloat = seamSafetyMargin
     ) -> CGFloat {
         let fixed = fixedChromeWidth ?? (region == .left ? defaultLeftFixedChromeWidth : defaultRightFixedChromeWidth)
         return max(0, sidebarWidth - fixed - max(0, safetyMargin))
     }
 
-    /// 根据可用预算、本组工具列表与当前选中工具，确定性解析三档排布结果。
+    nonisolated static func resolve(availableWidth: CGFloat, tools: [ToolID], selected: ToolID?) -> Resolution {
+        let selections = selected.flatMap { tools.contains($0) ? $0 : nil } ?? tools.first
+        return resolve(availableWidth: availableWidth, groupedTools: [tools],
+                       selections: [selections].compactMap { $0 }, active: selections)
+    }
+
     nonisolated static func resolve(
-        availableWidth: CGFloat,
-        tools: [ToolID],
-        selected: ToolID?
+        availableWidth: CGFloat, groupedTools: [[ToolID]], selections: [ToolID], active: ToolID?,
+        addReservation: CGFloat = addButtonWidth + capsuleToAddSpacing
     ) -> Resolution {
         let budget = max(0, availableWidth)
-        guard !tools.isEmpty else {
-            return Resolution(
-                mode: .compactPicker,
-                visibleTools: [],
-                overflowTools: [],
-                selectedTool: nil,
-                requiredWidth: compactPickerWidth(forBudget: budget),
-                budget: budget
-            )
+        let tools = groupedTools.flatMap { $0 }
+        let active = active.flatMap { selections.contains($0) ? $0 : nil } ?? selections.first ?? tools.first
+        let allCapsule = capsuleWidth(segmentCount: tools.count, groupCount: groupedTools.count)
+        if !tools.isEmpty, allCapsule + addReservation <= budget {
+            return Resolution(mode: .full, visibleTools: tools, overflowTools: [], selectedTool: active,
+                              capsuleWidth: allCapsule, requiredWidth: allCapsule + addReservation, budget: budget)
         }
 
-        let active: ToolID = {
-            if let selected, tools.contains(selected) { return selected }
-            return tools[0]
-        }()
-
-        // 1. 宽栏完整平铺：全部图标胶囊 + 独立 `+` 均落在预算内
-        let neededFull = fullWidth(toolCount: tools.count)
-        if budget + 1e-6 >= neededFull {
-            return Resolution(
-                mode: .full,
-                visibleTools: tools,
-                overflowTools: [],
-                selectedTool: active,
-                requiredWidth: neededFull,
-                budget: budget
-            )
-        }
-
-        // 2. 中窄栏动态溢出：计算可容纳的最大图标数 k >= 1（再加末尾 `···` 按钮），强制保证当前选中工具可见
-        let step = segmentWidth + segmentSpacing
-        let rawSegments = Int(floor((budget - capsuleHorizontalPadding * 2 + segmentSpacing + 1e-6) / step))
-        let maxIconsWithMore = min(tools.count, rawSegments - 1)
-        if maxIconsWithMore >= 1 {
-            var visible = Array(tools.prefix(maxIconsWithMore))
-            if !visible.contains(active) {
-                visible[visible.count - 1] = active
+        let groupByTool = Dictionary(groupedTools.enumerated().flatMap { index, group in
+            group.map { ($0, index) }
+        }, uniquingKeysWith: { first, _ in first })
+        let selected = Set(selections)
+        let priorities = [active].compactMap { $0 } + tools.filter { $0 != active && selected.contains($0) }
+            + tools.filter { $0 != active && !selected.contains($0) }
+        var visible = Set<ToolID>()
+        var visibleGroups = Set<Int>()
+        var width: CGFloat = 0
+        for tool in priorities {
+            guard let group = groupByTool[tool] else { continue }
+            let groupCount = visibleGroups.count + (visibleGroups.contains(group) ? 0 : 1)
+            let nextWidth = overflowWidth(visibleCount: visible.count + 1, groupCount: groupCount)
+            if nextWidth <= budget {
+                visible.insert(tool)
+                visibleGroups.insert(group)
+                width = nextWidth
             }
-            let visibleSet = Set(visible)
-            let overflow = tools.filter { !visibleSet.contains($0) }
-            let required = overflowWidth(visibleCount: visible.count)
-            return Resolution(
-                mode: .overflow,
-                visibleTools: visible,
-                overflowTools: overflow,
-                selectedTool: active,
-                requiredWidth: required,
-                budget: budget
-            )
+        }
+        if !visible.isEmpty {
+            return Resolution(mode: .overflow, visibleTools: tools.filter(visible.contains),
+                              overflowTools: tools.filter { !visible.contains($0) }, selectedTool: active,
+                              capsuleWidth: width, requiredWidth: width, budget: budget)
         }
 
-        // 3. 极窄栏紧凑下拉胶囊 `[当前图标 ▾]`
-        return Resolution(
-            mode: .compactPicker,
-            visibleTools: [active],
-            overflowTools: tools.filter { $0 != active },
-            selectedTool: active,
-            requiredWidth: compactPickerWidth(forBudget: budget),
-            budget: budget
-        )
+        width = min(compactPickerPreferredWidth, floor(budget))
+        return Resolution(mode: .compactPicker, visibleTools: [active].compactMap { $0 },
+                          overflowTools: tools.filter { $0 != active }, selectedTool: active,
+                          capsuleWidth: width, requiredWidth: width, budget: budget)
     }
 }
 
 @Observable @MainActor
 final class ToolbarGeometry {
     /// 停靠在窗口右侧边缘的工具栏项（用于右侧实时安全边界测算；`source-mode` 与 `read-edit-toggle` 属于中间正文列）。
-    nonisolated static let rightAnchoredTrailingIdentifiers: Set<String> = ["right-tools", "right-panel"]
+    nonisolated static let rightAnchoredTrailingIdentifiers: Set<String> = ["right-add", "right-tools", "right-panel"]
     /// 右侧与正文右缘交互项全集（供 `computeTrailingClearance` 兼容既有契约测试）。
-    nonisolated static let trailingItemIdentifiers: Set<String> = ["source-mode", "read-edit-toggle", "right-tools", "right-panel"]
-    nonisolated static let leadingAnchorIdentifiers: Set<String> = ["left-panel", "left-tools"]
-    nonisolated static let resizableItemIdentifiers: [String] = ["left-tools", "editor-alignment", "editor-tabs", "right-tools"]
+    nonisolated static let trailingItemIdentifiers: Set<String> = ["source-mode", "read-edit-toggle", "right-add", "right-tools", "right-panel"]
+    nonisolated static let leadingAnchorIdentifiers: Set<String> = ["left-panel", "left-tools", "left-add"]
+    nonisolated static let resizableItemIdentifiers: [String] = ["left-tools", "left-add", "editor-alignment", "editor-tabs", "right-add", "right-tools"]
     /// AppKit `NSToolbarItemViewer` 的最小容器宽度（macOS 27 实测 36 pt）；
     /// 仅当所需对齐偏移 >= 36 pt 时才挂载 `editor-alignment`，彻底消除窄左栏强塞 36 pt 假空洞的问题。
     nonisolated static let minimumAlignmentSpacerWidth: CGFloat = 36
     /// AppKit `NSToolbarItemViewer` 在不同 macOS 版本上可能包裹对称水平系统内边距
     /// （macOS 27.3 实测 0 pt，macOS 27.0.1 / 26 实测合计 8 pt）。
     nonisolated static let maxContainerHorizontalPadding: CGFloat = 16
-    /// ShellView 为工具切换器在两侧各留 3 pt。
-    nonisolated static let toolSwitcherHorizontalPadding: CGFloat = 6
     /// 首次实测提交前的保守安全起点，避免冷启动时双侧栏收起或左右工具切换胶囊尚未完成测量导致工具栏溢出折叠。
     nonisolated static let defaultAlignedOrigin: CGFloat = 240
     nonisolated static let defaultCompactOrigin: CGFloat = 152
@@ -202,6 +155,8 @@ final class ToolbarGeometry {
     var collapsedTrailingClearance: CGFloat = defaultCollapsedTrailingClearance
     var leftFixedChromeWidth: CGFloat = ToolbarToolSwitcherLayout.defaultLeftFixedChromeWidth
     var rightFixedChromeWidth: CGFloat = ToolbarToolSwitcherLayout.defaultRightFixedChromeWidth
+    var leftAddReservation: CGFloat = ToolbarToolSwitcherLayout.addButtonWidth + ToolbarToolSwitcherLayout.capsuleToAddSpacing
+    var rightAddReservation: CGFloat = ToolbarToolSwitcherLayout.addButtonWidth + ToolbarToolSwitcherLayout.capsuleToAddSpacing
     var alignmentItemGap: CGFloat = 0
     var sourceModeReservation: CGFloat = defaultSourceModeReservation
     var readEditToggleReservation: CGFloat = defaultReadEditToggleReservation
@@ -294,7 +249,7 @@ final class ToolbarGeometry {
         let viewerPadding = measuredContainerHorizontalPadding(tools)
             ?? measuredContainerHorizontalPadding(panel)
             ?? 0
-        return panelClearance + gap + toolSwitcherHorizontalPadding + viewerPadding
+        return panelClearance + gap + viewerPadding
     }
 
     /// 基于真实 `NSToolbarItemViewer` 容器与内容坐标校验并计算对齐起点；当宿主视图相对容器溢出或尚未收敛时返回 `nil` 拒绝写入。
@@ -430,7 +385,7 @@ final class ToolbarGeometry {
     /// 按当前左侧展开态与工具控件宽返回即时起点，防止左栏变窄或工具关闭后沿用旧宽缓存。
     func effectiveAlignedOrigin(leftShown: Bool, leftToolsWidth: CGFloat) -> CGFloat {
         guard leftShown else { return compactOrigin }
-        let estimated = leftFixedChromeWidth + max(0, leftToolsWidth - Self.toolSwitcherHorizontalPadding)
+        let estimated = leftFixedChromeWidth + max(0, leftToolsWidth)
             + Self.defaultInterItemGap
         return max(estimated - 4, min(alignedOrigin, estimated + 16))
     }
@@ -451,7 +406,7 @@ final class ToolbarGeometry {
         rightToolsWidth: CGFloat
     ) {
         if leftShown {
-            alignedOrigin = leftFixedChromeWidth + max(0, leftToolsWidth - Self.toolSwitcherHorizontalPadding)
+            alignedOrigin = leftFixedChromeWidth + max(0, leftToolsWidth)
                 + Self.defaultInterItemGap
         }
         if rightShown {
@@ -864,7 +819,24 @@ struct ToolbarProbe: NSViewRepresentable {
                 needsFollowUp = true
             }
 
+            if let leftTools, let leftAdd = itemFrames("left-add") {
+                let width = leftAdd.container.maxX - leftTools.container.maxX
+                if width >= ToolbarToolSwitcherLayout.addButtonWidth,
+                   abs(geometry.leftAddReservation - width) > 0.5 {
+                    geometry.leftAddReservation = width
+                    needsFollowUp = true
+                }
+            }
+
             let rightTools = itemFrames("right-tools")
+            if let rightTools, let rightAdd = itemFrames("right-add") {
+                let width = rightTools.container.minX - rightAdd.container.minX
+                if width >= ToolbarToolSwitcherLayout.addButtonWidth,
+                   abs(geometry.rightAddReservation - width) > 0.5 {
+                    geometry.rightAddReservation = width
+                    needsFollowUp = true
+                }
+            }
             if let rightPanel = itemFrames("right-panel"),
                let collapsedClearance = ToolbarGeometry.computeValidatedTrailingClearance(
                    windowWidth: activeWindow.frame.width,

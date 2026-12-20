@@ -17,8 +17,8 @@ struct M30Tests {
         #expect(layout.availableGroups(in: .right).map(\.tabs) == [[.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)]])
         #expect(layout.availableGroups(in: .right).first?.selected == .tool(.outline))
         #expect(layout.terminalIDs.isEmpty)
-        #expect(layout.size[.left] == 260)
-        #expect(layout.size[.right] == 250)
+        #expect(layout.size[.left] == 304)
+        #expect(layout.size[.right] == 304)
 
         // 2. 序列化写出合法空 "bottom" 占位并通过真实 WorkspaceCore.saveLayout / loadLayout 往返
         let temp = FileManager.default.temporaryDirectory
@@ -134,7 +134,7 @@ struct M30Tests {
             let fixed = ToolbarGeometry.computeFixedChromeWidth(
                 panelClearance: panelClearance, gap: 8, tools: tools, panel: panel
             )
-            let physicalFixedWidth = panelClearance + 8 + 2 * 3 + padding
+            let physicalFixedWidth = panelClearance + 8 + padding
             #expect(fixed == physicalFixedWidth)
             var minimumMargin = CGFloat.infinity
             for width in widths {
@@ -164,7 +164,7 @@ struct M30Tests {
         for tools in [nil, staleTools] {
             #expect(ToolbarGeometry.computeFixedChromeWidth(
                 panelClearance: 134, gap: 8, tools: tools, panel: panel
-            ) == 156)
+            ) == 150)
         }
         for (measured, clamped): (CGFloat, CGFloat) in [(-0.5, 0), (16.5, 16)] {
             let tools = ToolbarGeometry.ItemFrames(
@@ -178,11 +178,11 @@ struct M30Tests {
     @Test func a2RightToolbarSwitcherMirrorsLeftAndPreservesSeamMarginAcrossWidths() async throws {
         _ = NSApplication.shared
 
-        // 1. 逻辑镜像契约：左栏 [Tools][+] / [Tools|···]，右栏 [+][Tools] / [···|Tools]
+        // 1. 逻辑镜像契约：左栏 [Tools][+] / [Tools ▾]，右栏 [+][Tools] / [Tools ▾]
         #expect(!ToolbarToolSwitcherLayout.isAddButtonLeading(for: .left))
         #expect(ToolbarToolSwitcherLayout.isAddButtonLeading(for: .right))
         #expect(!ToolbarToolSwitcherLayout.isOverflowButtonLeading(for: .left))
-        #expect(ToolbarToolSwitcherLayout.isOverflowButtonLeading(for: .right))
+        #expect(!ToolbarToolSwitcherLayout.isOverflowButtonLeading(for: .right))
 
         let leftTools: [ToolID] = [.tool(.files), .tool(.search), .tool(.tags)]
         let leftFull = ToolbarToolSwitcherLayout.resolve(
@@ -205,7 +205,7 @@ struct M30Tests {
         let leftOverflowOrder = ToolbarToolSwitcherLayout.orderedElements(for: .left, resolution: rightOverflow)
         let rightOverflowOrder = ToolbarToolSwitcherLayout.orderedElements(for: .right, resolution: rightOverflow)
         #expect(leftOverflowOrder.last == .moreButton)
-        #expect(rightOverflowOrder.first == .moreButton)
+        #expect(rightOverflowOrder.last == .moreButton)
 
         let compact = ToolbarToolSwitcherLayout.resolve(
             availableWidth: 44,
@@ -219,7 +219,7 @@ struct M30Tests {
         // 2. 右侧仅剩单 right-panel 按钮后的固定占位与 180–480 pt 竖缝安全余量
         #expect(ToolbarToolSwitcherLayout.defaultRightFixedChromeWidth == 60)
         #expect(ToolbarGeometry.defaultCollapsedTrailingClearance == 72)
-        #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers == ["right-tools", "right-panel"])
+        #expect(ToolbarGeometry.rightAnchoredTrailingIdentifiers == ["right-add", "right-tools", "right-panel"])
 
         let widths: [CGFloat] = [180, 200, 215, 225, 245, 260, 295, 360, 480]
         let rightTools: [ToolID] = [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)]
@@ -252,56 +252,6 @@ struct M30Tests {
         ) - tightSpan.alignmentWidth
         #expect(abs(forcedTabsWidth - max(1, tightSpan.availableWidth - extraSpacer)) < 0.01)
 
-        // 4. 真实挂载左右 ToolbarToolSwitcher 视图，验证右栏 '+' 按钮 X 坐标严格在工具胶囊左侧
-        let layout = Layout()
-        layout.size[.left] = 320
-        layout.size[.right] = 320
-        let app = ApplicationWorkspace()
-        let workspace = Workspace()
-
-        func measureAddButtonMidX(region: Region) async throws -> (addMidX: CGFloat, hostWidth: CGFloat) {
-            let group = try #require(layout.availableGroups(in: region).first)
-            let tabs = layout.availableTabs(group)
-            let resolution = ToolbarToolSwitcherLayout.resolve(
-                availableWidth: 200,
-                tools: tabs,
-                selected: group.selected
-            )
-            let host = NSHostingView(
-                rootView: ToolbarToolSwitcher(region: region, group: group, resolution: resolution)
-                    .environment(app)
-                    .environment(layout)
-                    .environment(workspace)
-            )
-            let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 220, height: 36),
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
-            )
-            window.isReleasedWhenClosed = false
-            window.contentView = host
-            TestWindowSupport.present(window)
-            defer { window.close() }
-            try await Task.sleep(for: .milliseconds(80))
-            host.layoutSubtreeIfNeeded()
-            let probeID = "group-add-" + group.id.uuidString
-            func findProbe(in view: NSView) -> NSView? {
-                if view.identifier?.rawValue == probeID { return view }
-                for child in view.subviews {
-                    if let hit = findProbe(in: child) { return hit }
-                }
-                return nil
-            }
-            let addView = try #require(findProbe(in: host))
-            let localRect = addView.convert(addView.bounds, to: host)
-            return (localRect.midX, host.bounds.width)
-        }
-
-        let leftMetrics = try await measureAddButtonMidX(region: .left)
-        let rightMetrics = try await measureAddButtonMidX(region: .right)
-        #expect(leftMetrics.addMidX > leftMetrics.hostWidth * 0.5, "左栏 '+' 应位于工具胶囊右侧")
-        #expect(rightMetrics.addMidX < rightMetrics.hostWidth * 0.5, "右栏 '+' 应镜像位于工具胶囊左侧")
     }
 
     // MARK: - A3: 自动变窄玻璃标签轨道、阅读态只读源码与独立窗对称
@@ -960,22 +910,22 @@ struct M30Tests {
     @Test func r2TopbarControlsUniform36PtAndMidYAlignedWithLabelModeAndStandaloneParity() async throws {
         _ = NSApplication.shared
 
-        // 1. 统一 36 pt 光学高度与胶囊内边距令牌校验 + 默认右栏 250 pt（4 工具）走 .full
+        // 1. 统一 36 pt 光学高度与胶囊内边距令牌校验 + 默认右栏 304 pt（4 工具）走 .full
         #expect(ChromeMetrics.topbarTabHeight == 36.0)
         #expect(ChromeMetrics.topbarRailTabHeight == 30.0)
-        #expect(ChromeMetrics.toolbarSwitcherItemWidth == 28.0)
-        #expect(ChromeMetrics.toolbarSwitcherItemHeight == 28.0)
-        #expect(ToolbarToolSwitcherLayout.capsuleHorizontalPadding == 4.0)
+        #expect(ChromeMetrics.toolbarSwitcherItemWidth == 34.0)
+        #expect(ChromeMetrics.toolbarSwitcherItemHeight == 30.0)
+        #expect(ToolbarToolSwitcherLayout.capsuleHorizontalPadding == 3.0)
         #expect(ToolbarToolSwitcherLayout.addButtonWidth == 36.0)
 
         let defaultRight4: [ToolID] = [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)]
-        let right250 = ToolbarToolSwitcherLayout.resolve(
-            availableWidth: ToolbarToolSwitcherLayout.availableWidth(for: .right, sidebarWidth: 250),
+        let right304 = ToolbarToolSwitcherLayout.resolve(
+            availableWidth: ToolbarToolSwitcherLayout.availableWidth(for: .right, sidebarWidth: 304),
             tools: defaultRight4,
             selected: .tool(.outline)
         )
-        #expect(right250.mode == .full, "默认右栏 250 pt（4 工具）必须完整展示 .full")
-        #expect(ToolbarToolSwitcherLayout.defaultRightFixedChromeWidth + right250.requiredWidth <= 250 - 8 + 0.001)
+        #expect(right304.mode == .full, "默认右栏 304 pt（4 工具）必须完整展示 .full")
+        #expect(ToolbarToolSwitcherLayout.defaultRightFixedChromeWidth + right304.requiredWidth <= 304 - 8 + 0.001)
 
         // 2. 真实挂载主窗 ShellView + 3 篇 Markdown 笔记，测量全部 9 项顶栏控件实际渲染外框
         let temp = FileManager.default.temporaryDirectory
@@ -1073,19 +1023,18 @@ struct M30Tests {
 
         try await settle(350)
 
-        let leftGroupID = try #require(layout.availableGroups(in: .left).first?.id.uuidString)
-        let rightGroupID = try #require(layout.availableGroups(in: .right).first?.id.uuidString)
-
         func checkFullToolbar() throws {
             let leftPanel = try measureControl("left-panel", probeID: "toolbar-left-panel")
             let leftTools = try measureControl("left-tools", probeID: "toolbar-left-tools-capsule")
-            let leftAdd = try measureControl("left-tools", probeID: "group-add-\(leftGroupID)")
+            let leftAdd = try measureControl("left-add", probeID: "toolbar-left-add")
             let sourceMode = try measureControl("source-mode", probeID: "toolbar-source-mode")
             let editorTabs = try measureControl("editor-tabs", probeID: "editor-tabs-capsule")
             let readEdit = try measureControl("read-edit-toggle", probeID: "toolbar-read-edit-toggle")
-            let rightAdd = try measureControl("right-tools", probeID: "group-add-\(rightGroupID)")
+            let rightAdd = try measureControl("right-add", probeID: "toolbar-right-add")
             let rightTools = try measureControl("right-tools", probeID: "toolbar-right-tools-capsule")
             let rightPanel = try measureControl("right-panel", probeID: "toolbar-right-panel")
+            #expect(leftTools.maxX <= leftAdd.minX)
+            #expect(rightAdd.maxX <= rightTools.minX)
 
             let circles: [(String, CGRect)] = [
                 ("left-panel", leftPanel),
@@ -1119,8 +1068,9 @@ struct M30Tests {
         }
 
         func checkSeamMargins(leftWidth: CGFloat, rightWidth: CGFloat) throws {
-            let leftToolsContainer = try measureContainer("left-tools")
-            let rightToolsContainer = try measureContainer("right-tools")
+            let visible = Set(window.toolbar?.visibleItems?.map(\.itemIdentifier.rawValue) ?? [])
+            let leftToolsContainer = try measureContainer(visible.contains("left-add") ? "left-add" : "left-tools")
+            let rightToolsContainer = try measureContainer(visible.contains("right-add") ? "right-add" : "right-tools")
             let leftMargin = leftWidth - leftToolsContainer.maxX
             let rightMargin = rightToolsContainer.minX - (window.frame.width - rightWidth)
             #expect(leftMargin >= 8.0, "左栏 \(leftWidth) pt 竖缝余量必须 >= 8 pt，实测 \(leftMargin)")
@@ -1158,25 +1108,35 @@ struct M30Tests {
         #expect(abs(narrowLeftCap.height - 36) <= 1.0 && abs(narrowRightCap.height - 36) <= 1.0)
 
         // 2d. 开启「显示工具栏文字标签（.iconAndLabel）」：全部文字标签齐全且 6 圆钮保持 36 × 36 pt
-        layout.size[.left] = 310
-        layout.size[.right] = 315
+        layout.size[.left] = 340
+        layout.size[.right] = 340
         application.applyShowToolbarLabels(true)
         try await settle(280)
         #expect(toolbar.displayMode == .iconAndLabel)
         let expectedLabels: [String: String] = [
-            "left-panel": L10n.string("Sidebar"),
+            "left-panel": L10n.string("Left Sidebar"),
             "left-tools": L10n.string("Tools"),
+            "left-add": L10n.string("Add"),
             "source-mode": L10n.string("Source"),
             "read-edit-toggle": L10n.string("Editing"),
+            "right-add": L10n.string("Add"),
             "right-tools": L10n.string("Tools"),
-            "right-panel": L10n.string("Right"),
+            "right-panel": L10n.string("Right Sidebar"),
         ]
         for (itemID, expectedLabel) in expectedLabels {
             let item = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == itemID })
             #expect(item.label == expectedLabel, "\(itemID) 文字标签应为 \(expectedLabel)，实测 \(item.label)")
+            let probe = switch itemID {
+            case "left-tools": "toolbar-left-tools-capsule"
+            case "right-tools": "toolbar-right-tools-capsule"
+            default: "toolbar-" + itemID
+            }
+            let control = try measureControl(itemID, probeID: probe)
+            let container = try measureContainer(itemID)
+            #expect(abs(container.midX - control.midX) <= 1)
         }
         try checkFullToolbar()
-        try checkSeamMargins(leftWidth: 310, rightWidth: 315)
+        try checkSeamMargins(leftWidth: 340, rightWidth: 340)
         application.applyShowToolbarLabels(false)
 
         await workspace.releaseDocuments()

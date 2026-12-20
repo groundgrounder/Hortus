@@ -13,7 +13,7 @@ struct PanelContent: View {
         case .tool(.files):
             files
         case .tool(.search):
-            SearchPanel()
+            SearchPanel(isTopGroup: isInPrimarySidebar)
         case .tool(.tags):
             TagsPanel()
         case .tool(.backlinks):
@@ -23,7 +23,7 @@ struct PanelContent: View {
         case .tool(.changes):
             ChangesPanel()
         case .tool(.agent):
-            AgentPanelView(model: workspace.agentPanel)
+            AgentPanelView(model: workspace.agentPanel, isTopGroup: isInPrimarySidebar)
         case .terminal(let id):
             if let tab = workspace.terminals.tab(id) {
                 TerminalPanel(tab: tab, fontSize: workspace.fontSize, isInPrimarySidebar: isInPrimarySidebar)
@@ -36,7 +36,7 @@ struct PanelContent: View {
     private var files: some View {
         let dark = colorScheme == .dark
         let increased = contrast == .increased
-        let headerHeight: CGFloat = 30
+        let headerHeight: CGFloat = 34
         return Group {
             if let root = workspace.root {
                 if isInPrimarySidebar {
@@ -100,17 +100,13 @@ struct PanelContent: View {
             Spacer(minLength: 4)
             ChromeIconButton(
                 systemImage: "square.and.pencil",
-                help: L10n.string("New Note"),
-                size: 22,
-                iconSize: 12
+                help: L10n.string("New Note")
             ) {
                 workspace.requestNewNote()
             }
             ChromeIconButton(
                 systemImage: "folder.badge.plus",
-                help: L10n.string("New Folder"),
-                size: 22,
-                iconSize: 12
+                help: L10n.string("New Folder")
             ) {
                 workspace.requestNewFolder()
             }
@@ -124,6 +120,7 @@ struct PanelContent: View {
         .padding(.leading, 14)
         .padding(.trailing, 8)
         .frame(height: height)
+        .modifier(SidebarPanelHeaderMenu())
     }
 
     private var terminalEmptyState: some View {

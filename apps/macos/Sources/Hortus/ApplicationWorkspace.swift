@@ -66,7 +66,7 @@ final class ApplicationWorkspace {
     }
     @ObservationIgnored var openSettingsHandler: (() -> Void)?
     var defaultVisible: [String: Bool] = ["left": true, "right": true]
-    var latestSize: [Region: CGFloat] = [.left: 260, .right: 250]
+    var latestSize: [Region: CGFloat] = [.left: Layout.defaultSidebarWidth, .right: Layout.defaultSidebarWidth]
     @ObservationIgnored var core: WorkspaceCore?
     /// 主窗展示请求发出后即视为存活，直到关窗。
     @ObservationIgnored var mainWindowPresented = false
@@ -102,7 +102,7 @@ final class ApplicationWorkspace {
         } else {
             showFormatToolbar = userDefaults.bool(forKey: Self.showFormatToolbarDefaultsKey)
         }
-        records = [WindowRecord(layout: Layout(), userDefaults: userDefaults)]
+        records = [WindowRecord(layout: Layout(userDefaults: userDefaults), userDefaults: userDefaults)]
         activeID = records[0].id
         bootstrapID = records[0].id
     }
@@ -371,11 +371,11 @@ final class ApplicationWorkspace {
 
     /// 新窗口从最新模板开始；恢复窗口优先自己的布局，旧会话使用迁移后的模板。
     func makeLayout(saved: LayoutState? = nil) -> Layout {
-        let layout = Layout()
+        let layout = Layout(userDefaults: userDefaults)
         if let saved {
             layout.restore(saved)
         } else {
-            if let layoutTemplate { layout.restore(layoutTemplate) }
+            if let layoutTemplate { layout.restore(layoutTemplate, copyingTemplate: true) }
             layout.size = latestSize
             for region in Region.allCases {
                 layout.visible[region] = defaultVisible[region.rawValue] ?? true
@@ -778,13 +778,16 @@ final class ApplicationWorkspace {
 
     static func syncToolbarItemLabels(in toolbar: NSToolbar, isReading: Bool? = nil) {
         var labels: [String: String] = [
-            "left-panel": L10n.string("Sidebar"),
+            "left-panel": L10n.string("Left Sidebar"),
             "left-tools": L10n.string("Tools"),
+            "left-add": L10n.string("Add"),
             "editor-alignment": "",
             "editor-tabs": "",
             "source-mode": L10n.string("Source"),
+            "right-add": L10n.string("Add"),
             "right-tools": L10n.string("Tools"),
-            "right-panel": L10n.string("Right"),
+            "right-panel": L10n.string("Right Sidebar"),
+            "standalone-open-folder": L10n.string("Open Containing Folder"),
             "standalone-source-mode": L10n.string("Source"),
             "standalone-toggle-outline": L10n.string("Outline"),
         ]
@@ -879,7 +882,9 @@ final class ApplicationWorkspace {
         // 最近改动的窗口成为新窗口的默认模板；尺寸仍取应用最新的窗口尺寸。
         var template = record.layout.persistedState
         for region in Region.allCases {
-            template.regions[region.rawValue]?.size = Double(latestSize[region] ?? record.layout.size[region] ?? 250)
+            template.regions[region.rawValue]?.size = Double(
+                latestSize[region] ?? record.layout.size[region] ?? Layout.defaultSidebarWidth
+            )
         }
         layoutTemplate = template
         remember(record, visibleWrite: changed)

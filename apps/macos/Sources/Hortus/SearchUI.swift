@@ -152,6 +152,7 @@ struct SearchPanel: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var inputFocused = false
+    var isTopGroup = true
 
     var body: some View {
         let dark = colorScheme == .dark
@@ -267,25 +268,30 @@ struct SearchPanel: View {
             .padding(.horizontal, 10)
             .padding(.top, 6)
             .padding(.bottom, 6)
+            .modifier(SidebarPanelHeaderMenu())
             .background {
-                Rectangle()
-                    .fill(increased ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.regularMaterial))
-                    .padding(.bottom, -14)
-                    .ignoresSafeArea(edges: .top)
-                    .mask(
-                        LinearGradient(
-                            stops: [
-                                .init(color: .black, location: 0.0),
-                                .init(color: .black.opacity(0.96), location: 0.72),
-                                .init(color: .clear, location: 1.0),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
+                if isTopGroup {
+                    Rectangle()
+                        .fill(increased ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.regularMaterial))
                         .padding(.bottom, -14)
                         .ignoresSafeArea(edges: .top)
-                    )
-                    .allowsHitTesting(false)
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .black, location: 0.0),
+                                    .init(color: .black.opacity(0.96), location: 0.72),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .padding(.bottom, -14)
+                            .ignoresSafeArea(edges: .top)
+                        )
+                        .allowsHitTesting(false)
+                } else {
+                    ChromePalette.sidebarSurface(dark: dark, increasedContrast: increased)
+                }
             }
         }
     }

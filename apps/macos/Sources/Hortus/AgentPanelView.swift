@@ -224,6 +224,7 @@ struct AgentPanelView: View {
     @Bindable var model: AgentPanelModel
 
     private let externalHistoryPresented: Binding<Bool>?
+    private let isTopGroup: Bool
     @State private var localHistoryPresented = false
     @State private var escapeRouter = AgentPanelEscapeRouter()
     @State private var composerFocused = false
@@ -239,9 +240,10 @@ struct AgentPanelView: View {
     @State private var attachButtonHovered = false
     @State private var permissionButtonHovered = false
 
-    init(model: AgentPanelModel, historyPresented: Binding<Bool>? = nil) {
+    init(model: AgentPanelModel, historyPresented: Binding<Bool>? = nil, isTopGroup: Bool = true) {
         self.model = model
         self.externalHistoryPresented = historyPresented
+        self.isTopGroup = isTopGroup
     }
 
     private var historyPresented: Bool {
@@ -275,26 +277,30 @@ struct AgentPanelView: View {
                     }
                 }
                 .background {
-                    // 完整保留 M28 顶栏柔边穿透：原生磨砂材质配底部柔边渐隐遮罩，
-                    // 无硬分隔线、与 .sidebar 材质自然融合，且在子顶栏高度内保持充分遮挡、仅在下方 16 pt 柔边渐隐，避免滚入文字与配置档标题重叠。
-                    Rectangle()
-                        .fill(increasedContrast ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.thickMaterial))
-                        .padding(.bottom, -16)
-                        .ignoresSafeArea(edges: .top)
-                        .mask(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .black, location: 0.0),
-                                    .init(color: .black, location: 0.84),
-                                    .init(color: .clear, location: 1.0),
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
+                    if isTopGroup {
+                        // 完整保留 M28 顶栏柔边穿透：原生磨砂材质配底部柔边渐隐遮罩，
+                        // 无硬分隔线、与 .sidebar 材质自然融合，且在子顶栏高度内保持充分遮挡、仅在下方 16 pt 柔边渐隐，避免滚入文字与配置档标题重叠。
+                        Rectangle()
+                            .fill(increasedContrast ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.thickMaterial))
                             .padding(.bottom, -16)
                             .ignoresSafeArea(edges: .top)
-                        )
-                        .allowsHitTesting(false)
+                            .mask(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: .black, location: 0.0),
+                                        .init(color: .black, location: 0.84),
+                                        .init(color: .clear, location: 1.0),
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .padding(.bottom, -16)
+                                .ignoresSafeArea(edges: .top)
+                            )
+                            .allowsHitTesting(false)
+                    } else {
+                        ChromePalette.sidebarSurface(dark: dark, increasedContrast: increasedContrast)
+                    }
                 }
             }
 
@@ -309,7 +315,7 @@ struct AgentPanelView: View {
                 workspace: workspace,
                 popupPresented: historyPresented
             )
-            .ignoresSafeArea(edges: .top)
+            .ignoresSafeArea(edges: isTopGroup ? .top : [])
         }
         .onAppear {
             model.setPanelVisible(true)
@@ -371,6 +377,7 @@ struct AgentPanelView: View {
         .padding(.leading, 10)
         .padding(.trailing, 8)
         .frame(height: 38)
+        .modifier(SidebarPanelHeaderMenu())
     }
 
     @ViewBuilder
@@ -466,9 +473,9 @@ struct AgentPanelView: View {
             }
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.system(size: ChromeMetrics.panelSymbolSize, weight: .regular))
                 .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
+                .frame(width: ChromeMetrics.panelButtonSize, height: ChromeMetrics.panelButtonSize)
                 .contentShape(.rect)
         }
         .menuStyle(.button)

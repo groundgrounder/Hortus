@@ -9,6 +9,7 @@ struct ShellView: View {
     @Environment(Workspace.self) private var workspace
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
     @State private var toolbarWidth: CGFloat = 1320
     @State private var geometry = ToolbarGeometry()
 
@@ -55,8 +56,8 @@ struct ShellView: View {
                 expectsAlignmentSpacer: mountsAlignmentSpacer,
                 expectedTabsWidth: workspace.tabs.isEmpty ? 0 : totalTabsItemWidth,
                 expectedAlignmentWidth: mountsAlignmentSpacer ? alignmentSpacerWidth : 0,
-                expectedLeftToolsWidth: leftToolsResolution.map { $0.requiredWidth + 6 } ?? 0,
-                expectedRightToolsWidth: rightToolsResolution.map { $0.requiredWidth + 6 } ?? 0,
+                expectedLeftToolsWidth: leftToolsResolution.map { $0.capsuleWidth } ?? 0,
+                expectedRightToolsWidth: rightToolsResolution.map { $0.capsuleWidth } ?? 0,
                 trigger: toolbarLayoutTrigger,
                 showToolbarLabels: application.showToolbarLabels,
                 isReading: workspace.current?.document?.reading
@@ -72,9 +73,9 @@ struct ShellView: View {
         .onChange(of: sidebarTopologyTrigger) { _, _ in
             geometry.reconcileForSidebarState(
                 leftShown: layout.isShown(.left),
-                leftToolsWidth: leftToolsResolution.map { $0.requiredWidth + 6 } ?? 0,
+                leftToolsWidth: leftToolsResolution.map { $0.requiredWidth } ?? 0,
                 rightShown: layout.isShown(.right),
-                rightToolsWidth: rightToolsResolution.map { $0.requiredWidth + 6 } ?? 0
+                rightToolsWidth: rightToolsResolution.map { $0.requiredWidth } ?? 0
             )
             scheduleToolbarSync()
         }
@@ -123,7 +124,7 @@ struct ShellView: View {
 
     private var panels: some View {
         let dark = colorScheme == .dark
-        let increased = contrast == .increased
+        let increased = (contrast == .increased || contrastOverride)
         return HStack(alignment: .top, spacing: 0) {
             if layout.isShown(.left) {
                 RegionView(region: .left)
@@ -189,31 +190,19 @@ struct ShellView: View {
         workspace.current?.document != nil
     }
 
-    private var leftToolsResolution: ToolbarToolSwitcherLayout.Resolution? {
-        guard layout.isShown(.left), let group = primaryGroup(in: .left) else { return nil }
-        let budget = ToolbarToolSwitcherLayout.availableWidth(
-            for: .left,
-            sidebarWidth: layout.size[.left] ?? 260,
-            fixedChromeWidth: geometry.leftFixedChromeWidth
-        )
-        return ToolbarToolSwitcherLayout.resolve(
-            availableWidth: budget,
-            tools: group.tabs,
-            selected: group.selected
-        )
-    }
+    private var leftToolsResolution: ToolbarToolSwitcherLayout.Resolution? { toolsResolution(in: .left) }
+    private var rightToolsResolution: ToolbarToolSwitcherLayout.Resolution? { toolsResolution(in: .right) }
 
-    private var rightToolsResolution: ToolbarToolSwitcherLayout.Resolution? {
-        guard layout.isShown(.right), let group = primaryGroup(in: .right) else { return nil }
+    private func toolsResolution(in region: Region) -> ToolbarToolSwitcherLayout.Resolution? {
+        guard layout.isShown(region) else { return nil }
+        let groups = layout.availableGroups(in: region)
         let budget = ToolbarToolSwitcherLayout.availableWidth(
-            for: .right,
-            sidebarWidth: layout.size[.right] ?? 250,
-            fixedChromeWidth: geometry.rightFixedChromeWidth
+            for: region, sidebarWidth: layout.size[region] ?? Layout.defaultSidebarWidth,
+            fixedChromeWidth: region == .left ? geometry.leftFixedChromeWidth : geometry.rightFixedChromeWidth
         )
         return ToolbarToolSwitcherLayout.resolve(
-            availableWidth: budget,
-            tools: group.tabs,
-            selected: group.selected
+            availableWidth: budget, groupedTools: groups.map(\.tabs), selections: groups.map(\.selected),
+            active: layout.lastSelectedTool, addReservation: region == .left ? geometry.leftAddReservation : geometry.rightAddReservation
         )
     }
 
@@ -223,8 +212,12 @@ struct ShellView: View {
         hasher.combine(layout.isShown(.right))
         hasher.combine(Int((leftToolsResolution?.requiredWidth ?? 0).rounded()))
         hasher.combine(Int((rightToolsResolution?.requiredWidth ?? 0).rounded()))
-        hasher.combine(primaryGroup(in: .left)?.tabs ?? [])
-        hasher.combine(primaryGroup(in: .right)?.tabs ?? [])
+        for region in Region.allCases {
+            for group in layout.availableGroups(in: region) {
+                hasher.combine(group.id)
+                hasher.combine(group.tabs)
+            }
+        }
         return hasher.finalize()
     }
 
@@ -234,8 +227,8 @@ struct ShellView: View {
         hasher.combine(sidebarTopologyTrigger)
         hasher.combine(Int((layout.size[.left] ?? 0).rounded()))
         hasher.combine(Int((layout.size[.right] ?? 0).rounded()))
-        hasher.combine(primaryGroup(in: .left)?.selected)
-        hasher.combine(primaryGroup(in: .right)?.selected)
+        hasher.combine(layout.availableGroups(in: .left).map(\.selected))
+        hasher.combine(layout.availableGroups(in: .right).map(\.selected))
         hasher.combine(workspace.tabs.isEmpty)
         hasher.combine(Int(toolbarWidth.rounded()))
         hasher.combine(Int(span.availableWidth.rounded()))
@@ -249,8 +242,8 @@ struct ShellView: View {
     }
 
     private var tabsSpan: ToolbarGeometry.TabsSpan {
-        let leftToolsWidth = leftToolsResolution.map { $0.requiredWidth + 6 } ?? 0
-        let rightToolsWidth = rightToolsResolution.map { $0.requiredWidth + 6 } ?? 0
+        let leftToolsWidth = leftToolsResolution.map { $0.requiredWidth } ?? 0
+        let rightToolsWidth = rightToolsResolution.map { $0.requiredWidth } ?? 0
         return ToolbarGeometry.computeTabsSpan(
             toolbarWidth: toolbarWidth,
             leftShown: layout.isShown(.left),
@@ -271,10 +264,6 @@ struct ShellView: View {
         )
     }
 
-    private func primaryGroup(in region: Region) -> PanelGroup? {
-        layout.availableGroups(in: region).first
-    }
-
     private func scheduleToolbarSync() {
         application.syncAllWindowToolbars()
         DispatchQueue.main.async {
@@ -288,12 +277,17 @@ struct ShellView: View {
                 .padding(.horizontal, 3)
         }
         .sharedBackgroundVisibility(.hidden)
-        if layout.isShown(.left), let leftGroup = primaryGroup(in: .left), let resolution = leftToolsResolution {
+        if let resolution = leftToolsResolution {
             ToolbarItem(id: "left-tools", placement: .navigation) {
-                ToolbarToolSwitcher(region: .left, group: leftGroup, resolution: resolution)
-                    .padding(.horizontal, 3)
+                ToolbarToolSwitcher(region: .left, groups: layout.availableGroups(in: .left), resolution: resolution)
             }
             .sharedBackgroundVisibility(.hidden)
+            if resolution.mode == .full {
+                ToolbarItem(id: "left-add", placement: .navigation) {
+                    ToolbarSidebarMenuButton(region: .left, kind: .add)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
         }
         if !workspace.tabs.isEmpty {
             let span = tabsSpan
@@ -369,10 +363,15 @@ struct ShellView: View {
         }
         // 去掉标题后中间没有弹性空间了，要显式撑开，面板按钮才会回到右上角
         ToolbarSpacer(.flexible)
-        if layout.isShown(.right), let rightGroup = primaryGroup(in: .right), let resolution = rightToolsResolution {
+        if let resolution = rightToolsResolution {
+            if resolution.mode == .full {
+                ToolbarItem(id: "right-add", placement: .primaryAction) {
+                    ToolbarSidebarMenuButton(region: .right, kind: .add)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
             ToolbarItem(id: "right-tools", placement: .primaryAction) {
-                ToolbarToolSwitcher(region: .right, group: rightGroup, resolution: resolution)
-                    .padding(.horizontal, 3)
+                ToolbarToolSwitcher(region: .right, groups: layout.availableGroups(in: .right), resolution: resolution)
             }
             .sharedBackgroundVisibility(.hidden)
         }
@@ -403,62 +402,69 @@ struct ShellView: View {
     }
 }
 
-/// 左右贴边侧栏的 Finder 同款原生 `.sidebar` 透底材质封装。
-struct SidebarVisualEffectView: NSViewRepresentable {
-    var material: NSVisualEffectView.Material = .sidebar
-    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
-    var state: NSVisualEffectView.State = SidebarVisualEffectView.defaultState()
+struct SidebarGlassEffectView: NSViewRepresentable {
+    let dark: Bool
 
-    @MainActor static func defaultState(
-        for mode: InspectionWindowMode? = nil
-    ) -> NSVisualEffectView.State {
-        if let mode {
-            return InspectionWindowPolicy.sidebarEffectState(for: mode)
-        }
-        return InspectionWindowPolicy.defaultSidebarEffectState
-    }
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        Self.configure(view, material: material, blendingMode: blendingMode, state: state)
+    func makeNSView(context: Context) -> NSGlassEffectView {
+        let view = NSGlassEffectView()
+        view.style = .regular
+        view.cornerRadius = 0
+        let highlight = NSView()
+        highlight.layer = CAGradientLayer()
+        highlight.wantsLayer = true
+        view.contentView = highlight
+        updateNSView(view, context: context)
         return view
     }
 
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        Self.configure(nsView, material: material, blendingMode: blendingMode, state: state)
-    }
-
-    static func configure(
-        _ view: NSVisualEffectView,
-        material: NSVisualEffectView.Material = .sidebar,
-        blendingMode: NSVisualEffectView.BlendingMode = .behindWindow,
-        state: NSVisualEffectView.State = SidebarVisualEffectView.defaultState()
-    ) {
-        if view.material != material { view.material = material }
-        if view.blendingMode != blendingMode { view.blendingMode = blendingMode }
-        if view.state != state { view.state = state }
+    func updateNSView(_ view: NSGlassEffectView, context: Context) {
+        view.tintColor = dark ? ChromePalette.nsSidebarSurface(dark: true, increasedContrast: false) : nil
+        guard let layer = view.contentView?.layer as? CAGradientLayer else { return }
+        layer.colors = [
+            NSColor.white.withAlphaComponent(dark ? 0.04 : 0.16).cgColor,
+            NSColor.clear.cgColor,
+        ]
+        layer.locations = [0, 0.25]
+        layer.startPoint = CGPoint(x: 0.5, y: 1)
+        layer.endPoint = CGPoint(x: 0.5, y: 0)
     }
 }
 
-/// 左右贴边贯通侧栏背景（标准态采用 Finder 同款原生 `.sidebar` 透底材质，增强对比度平滑回退高可读实底）与边缘分隔线。
 struct EdgeSidebarBackdrop: View {
+    static let depth: CGFloat = 12
+
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let region: Region
     let dark: Bool
     let increasedContrast: Bool
 
     var body: some View {
+        let solid = increasedContrast || (contrast == .increased || contrastOverride) || reduceTransparency
         Group {
-            if increasedContrast {
+            if solid {
                 ChromePalette.sidebarSurface(dark: dark, increasedContrast: true)
             } else {
-                SidebarVisualEffectView()
+                SidebarGlassEffectView(dark: dark)
             }
         }
         .overlay(alignment: region == .left ? .trailing : .leading) {
+            if !solid {
+                LinearGradient(
+                    colors: [.black.opacity(dark ? 0.19 : 0.09), .clear],
+                    startPoint: region == .left ? .leading : .trailing,
+                    endPoint: region == .left ? .trailing : .leading
+                )
+                .frame(width: Self.depth)
+                .background(ContentFrameProbe(name: "sidebar-depth-" + region.rawValue))
+                .offset(x: region == .left ? Self.depth : -Self.depth)
+            }
             Rectangle()
-                .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: increasedContrast))
-                .frame(width: ChromeMetrics.paneSeamWidth(dark: dark, increasedContrast: increasedContrast))
+                .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: solid))
+                .frame(width: solid ? 1 : ChromeMetrics.paneSeamWidth(dark: dark, increasedContrast: false))
         }
+        .allowsHitTesting(false)
     }
 }
 

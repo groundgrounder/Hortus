@@ -9,11 +9,11 @@ enum InspectionWindowMode: Equatable, Sendable {
     case foreground
 }
 
-/// 统一管理 macOS 窗口呈现、应用激活与后台材质保活策略的单一真源。
+/// 统一管理 macOS 窗口呈现、应用激活与后台窗口层级策略的单一真源。
 ///
-/// - `.interactive`：正常用户交互启动，保持 `.regular` 激活策略、正常前抬激活与系统活跃态材质。
+/// - `.interactive`：正常用户交互启动，保持 `.regular` 激活策略、正常前抬激活。
 /// - `.background`：单元测试宿主及自动化截屏/非硬件事件自检默认启用，收敛至 `.accessory`、
-///   低层级 `orderBack(nil)` 与活跃侧栏材质，绝不调用 `NSApp.activate(...)` 或抢占前台焦点。
+///   低层级 `orderBack(nil)` ，绝不调用 `NSApp.activate(...)` 或抢占前台焦点。
 /// - `.foreground`：显式 `--inspect-foreground` / `HORTUS_INSPECT_FOREGROUND=1` 或确需真实前台
 ///   WindowServer / 硬件 `CGEvent` 坐标的自检入口。
 enum InspectionWindowPolicy {
@@ -128,6 +128,7 @@ enum InspectionWindowPolicy {
                 || arg.hasPrefix("--diagram-inspection=")
                 || arg.hasPrefix("--diagram-scroll-stability=")
                 || arg.hasPrefix("--toolbar-inspection=")
+                || arg.hasPrefix(M33aInspection.argument)
                 || arg.hasPrefix("--terminal-inspection=")
                 || arg.hasPrefix("--terminal-idle=")
                 || arg.hasPrefix("--multi-window-inspection=")
@@ -162,25 +163,6 @@ enum InspectionWindowPolicy {
         case .background:
             return .accessory
         }
-    }
-
-    nonisolated static func sidebarEffectState(for mode: InspectionWindowMode) -> NSVisualEffectView.State {
-        switch mode {
-        case .interactive, .foreground:
-            return .followsWindowActiveState
-        case .background:
-            return .active
-        }
-    }
-
-    /// 供 `SidebarVisualEffectView` 使用的默认材质状态：
-    /// 后台自检/截屏进程中保活为 `.active`；正常交互与常规单测（未显式覆写且非截屏自检）保持 `.followsWindowActiveState`。
-    @MainActor static var defaultSidebarEffectState: NSVisualEffectView.State {
-        if let override = modeOverrideForTesting {
-            return sidebarEffectState(for: override)
-        }
-        let nonTestMode = resolve(isTestHost: false)
-        return sidebarEffectState(for: nonTestMode)
     }
 
     @MainActor static func configureApplication(_ app: NSApplication = .shared) {

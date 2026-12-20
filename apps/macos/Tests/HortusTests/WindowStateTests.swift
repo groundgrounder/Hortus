@@ -216,7 +216,7 @@ struct WindowStateTests {
         a.visible[.left] = false
         a.size[.left] = 350
         #expect(b.visible[.left] == true)
-        #expect(b.size[.left] == 260)
+        #expect(b.size[.left] == 304)
         let c = Layout()
         c.restore(a.persistedState)
         #expect(c.size[.left] == 350)

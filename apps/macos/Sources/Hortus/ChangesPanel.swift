@@ -105,6 +105,7 @@ struct ChangesPanel: View {
                     }
                 }
             }
+            .modifier(SidebarPanelHeaderMenu())
             if model.sessions.isEmpty {
                 Text(L10n.string("No reviewable sessions"))
                     .font(.caption)

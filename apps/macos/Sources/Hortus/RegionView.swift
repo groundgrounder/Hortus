@@ -1,45 +1,153 @@
 import AppKit
-import ObjectiveC
 import SwiftUI
 
-/// 一个侧栏停靠区域：左右每侧仅承载单一工具组，工具切换统一收进顶栏悬浮玻璃胶囊。
 struct RegionView: View {
     @Environment(Layout.self) private var layout
+    @GestureState private var adjustment: Adjustment?
     let region: Region
 
+    private struct Adjustment {
+        let upperIndex: Int
+        let deltaY: CGFloat
+    }
+
     var body: some View {
-        if let group = layout.availableGroups(in: region).first {
-            GroupView(region: region, group: group)
+        GeometryReader { proxy in
+            let groups = layout.availableGroups(in: region)
+            let totalHeight = SidebarSplitPolicy.contentHeight(proxy.size.height, groupCount: groups.count)
+            let minimum = CGFloat(groups.count) * SidebarSplitPolicy.minGroupHeight
+            if totalHeight < minimum {
+                ScrollView {
+                    groupStack(groups, totalHeight: minimum)
+                }
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
+            } else {
+                groupStack(groups, totalHeight: totalHeight)
+            }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            layout.sidebarHeights[region] = height
+        }
+    }
+
+    private func groupStack(_ groups: [PanelGroup], totalHeight: CGFloat) -> some View {
+        let groupHeights = heights(for: groups, totalHeight: totalHeight)
+        return VStack(spacing: 0) {
+            ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                GroupView(region: region, group: group, isTopGroup: index == 0, groupCount: groups.count)
+                    .frame(height: groupHeights[index])
+                if index < groups.count - 1 {
+                    divider(after: index, totalHeight: totalHeight)
+                }
+            }
+        }
+    }
+
+    private func heights(for groups: [PanelGroup], totalHeight: CGFloat) -> [CGFloat] {
+        var result = SidebarSplitPolicy.heights(ratios: groups.map(\.ratio), totalHeight: totalHeight)
+        if let adjustment {
+            SidebarSplitPolicy.resize(heights: &result, upperIndex: adjustment.upperIndex, deltaY: adjustment.deltaY)
+        }
+        return result
+    }
+
+    private func divider(after index: Int, totalHeight: CGFloat) -> some View {
+        Rectangle()
+            .fill(.separator)
+            .frame(height: 1)
+            .frame(height: SidebarSplitPolicy.dividerHeight)
+            .contentShape(.rect)
+            .background(ContentFrameProbe(name: "group-divider-\(region.rawValue)-\(index)"))
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .updating($adjustment) { value, state, _ in
+                        state = Adjustment(upperIndex: index, deltaY: value.translation.height)
+                    }
+                    .onEnded { value in
+                        layout.resizeAdjacentGroups(in: region, upperIndex: index,
+                                                    deltaY: value.translation.height, totalHeight: totalHeight)
+                    }
+            )
+            .pointerStyle(.rowResize)
+            .accessibilityHidden(true)
     }
 }
 
 struct GroupView: View {
     @Environment(Layout.self) private var layout
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
     let region: Region
     let group: PanelGroup
-    var isPrimaryGroup: Bool = true
-    var isTrailingGroup: Bool = true
+    var isTopGroup = true
+    var groupCount = 1
 
-    /// 左右侧栏均收敛为单组工具并由顶栏悬浮胶囊切换，侧栏内部不再渲染组内标签栏。
     nonisolated static func showsHeaderTabStrip(region: Region, isPrimaryGroup: Bool) -> Bool {
-        _ = (region, isPrimaryGroup)
-        return false
+        false
     }
 
-    /// macOS 27 统一轻量化设计：侧栏顶部不画全宽硬横线。
     nonisolated static let showsHeaderDivider = false
 
     var body: some View {
-        PanelContent(tool: group.selected, isInPrimarySidebar: true)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(ContentFrameProbe(name: "group-content-" + group.id.uuidString))
-            // 拖到内容区：并入目标侧栏唯一工具组。
-            .modifier(DropZone(name: "merge-body:" + group.id.uuidString,
-                               enabled: layout.canMerge(layout.dragging, into: group),
-                               shape: .rect(cornerRadius: 10)) {
-                layout.move($0, into: group.id)
-            })
+        VStack(spacing: 0) {
+            if groupCount > 1 && usesCompactTitle {
+                Text(group.selected.staticTool?.title ?? L10n.string("Terminal"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .frame(height: 24)
+                    .accessibilityAddTraits(.isHeader)
+                    .modifier(SidebarPanelHeaderMenu())
+            }
+            PanelContent(tool: group.selected, isInPrimarySidebar: isTopGroup)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .environment(\.sidebarHeaderTool, group.selected)
+        .overlay(alignment: .top) {
+            if isTopGroup && group.selected != .tool(.files) {
+                SoftScrollEdgeTopOverlay(
+                    surfaceColor: ChromePalette.sidebarSurface(
+                        dark: colorScheme == .dark, increasedContrast: (contrast == .increased || contrastOverride)
+                    )
+                )
+            }
+        }
+        .background(ContentFrameProbe(name: "group-content-" + group.id.uuidString))
+        .modifier(DropZone(name: "merge-body:" + group.id.uuidString,
+                           enabled: layout.canMerge(layout.dragging, into: group),
+                           shape: .rect(cornerRadius: 10)) {
+            layout.move($0, into: group.id)
+        })
+    }
+
+    private var usesCompactTitle: Bool {
+        switch group.selected {
+        case .tool(.outline), .tool(.tags), .terminal: true
+        default: false
+        }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var sidebarHeaderTool: ToolID?
+}
+
+struct SidebarPanelHeaderMenu: ViewModifier {
+    @Environment(\.sidebarHeaderTool) private var tool
+    @Environment(Layout.self) private var layout: Layout?
+    @Environment(Workspace.self) private var workspace
+
+    func body(content: Content) -> some View {
+        content.background {
+            if let tool, let layout {
+                ToolbarToolContextMenuBridge(
+                    tool: tool, title: ToolDisplayInfo.title(for: tool, workspace: workspace),
+                    layout: layout, workspace: workspace, application: workspace.application, isToolbarItem: false
+                )
+            }
+        }
     }
 }
 
@@ -114,12 +222,13 @@ struct DropZone<S: Shape>: ViewModifier {
 struct ToolbarGlassCapsuleModifier: ViewModifier {
     let dark: Bool
     let increasedContrast: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
         content.background {
-            if increasedContrast {
+            if increasedContrast || reduceTransparency {
                 Capsule()
-                    .fill(ChromePalette.topbarActiveTabFill(dark: dark, increasedContrast: true))
+                    .fill(ChromePalette.sidebarSurface(dark: dark, increasedContrast: true))
                     .overlay {
                         Capsule()
                             .strokeBorder(
@@ -129,7 +238,7 @@ struct ToolbarGlassCapsuleModifier: ViewModifier {
                     }
             } else {
                 Color.clear
-                    .glassEffect(.regular, in: .capsule)
+                    .glassEffect(.regular.tint(dark ? .black.opacity(0.32) : nil).interactive(), in: .capsule)
             }
         }
     }
@@ -140,6 +249,7 @@ struct ToolbarGlassCircleModifier: ViewModifier {
     let increasedContrast: Bool
     var active: Bool = false
     var hovered: Bool = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
         content
@@ -155,9 +265,9 @@ struct ToolbarGlassCircleModifier: ViewModifier {
                 }
             }
             .background {
-                if increasedContrast {
+                if increasedContrast || reduceTransparency {
                     Circle()
-                        .fill(ChromePalette.topbarActiveTabFill(dark: dark, increasedContrast: true))
+                        .fill(ChromePalette.sidebarSurface(dark: dark, increasedContrast: true))
                         .overlay {
                             Circle()
                                 .strokeBorder(
@@ -169,7 +279,7 @@ struct ToolbarGlassCircleModifier: ViewModifier {
                         }
                 } else {
                     Color.clear
-                        .glassEffect(.regular, in: .circle)
+                        .glassEffect(.regular.tint(dark ? .black.opacity(0.32) : nil).interactive(), in: .circle)
                 }
             }
     }
@@ -203,19 +313,20 @@ private struct OptionalContentFrameProbe: ViewModifier {
 struct ToolbarGlassCircleButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
     let systemImage: String
     let accessibilityLabel: String
     let help: String
     var accessibilityID: String? = nil
     var probeName: String? = nil
     var active: Bool = false
-    var iconSize: CGFloat = 13.5
+    var iconSize: CGFloat = ChromeMetrics.toolbarSymbolSize
     let action: () -> Void
     @State private var hovered = false
 
     var body: some View {
         let dark = colorScheme == .dark
-        let increased = contrast == .increased
+        let increased = (contrast == .increased || contrastOverride)
         let diameter = ChromeMetrics.topbarTabHeight
         Button(action: action) {
             Image(systemName: systemImage)
@@ -261,105 +372,193 @@ enum ToolDisplayInfo {
     }
 }
 
-/// 顶栏管理/添加菜单共用的工具添加菜单项。
-struct AddToolMenuItems: View {
-    @Environment(Workspace.self) private var workspace
-    let groupID: UUID
+@MainActor
+enum SidebarToolMenu {
+    static func context(
+        tool: ToolID, title: String, layout: Layout, workspace: Workspace, synchronize: @escaping () -> Void
+    ) -> NSMenu {
+        let menu = makeMenu()
+        guard let (region, index) = layout.locateTool(tool) else { return menu }
+        let groups = layout.availableGroups(in: region)
+        let other: Region = region == .left ? .right : .left
+        let otherGroups = layout.availableGroups(in: other)
 
-    var body: some View {
-        ForEach(StaticTool.allCases) { tool in
-            Button(tool.title) { workspace.addStaticTool(tool, to: groupID) }
-        }
-        Divider()
-        Button(L10n.string("New Shell")) { workspace.addShell(to: groupID) }
-            .disabled(workspace.root == nil)
-    }
-}
+        menu.addItem(.sectionHeader(title: L10n.string("%@ · %@", title, region.title)))
+        addSplit(to: menu, in: region, groupIndex: index, tool: tool, layout: layout,
+                 workspace: workspace, synchronize: synchronize)
 
-/// 顶栏 `···`、`[当前图标 ▾]` 与宽态 `+` 菜单共用的「管理当前工具 + 添加工具」双通道显式菜单内容，
-/// 确保不依赖右键也能移动或关闭当前工具。
-struct ToolbarToolManageAndAddMenuContent: View {
-    @Environment(Layout.self) private var layout
-    @Environment(Workspace.self) private var workspace
-    @Environment(ApplicationWorkspace.self) private var application
-    let group: PanelGroup
-    let overflowTools: [ToolID]
-    let allTools: [ToolID]?
-
-    var body: some View {
-        if let allTools, !allTools.isEmpty {
-            Section(L10n.string("Tools")) {
-                Picker("", selection: Binding(
-                    get: { group.selected },
-                    set: { layout.select($0, in: group.id) }
-                )) {
-                    ForEach(allTools) { tool in
-                        Label(
-                            ToolDisplayInfo.title(for: tool, workspace: workspace),
-                            systemImage: ToolDisplayInfo.symbol(for: tool)
-                        )
-                        .tag(tool)
-                    }
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
+        if groups.count > 1 {
+            menu.addItem(.separator())
+            for (groupIndex, group) in groups.enumerated() {
+                addGroup(group, index: groupIndex, current: groupIndex == index, tool: tool,
+                         to: menu, layout: layout, workspace: workspace, synchronize: synchronize)
             }
-            Divider()
-        } else if !overflowTools.isEmpty {
-            Section(L10n.string("More Tools")) {
-                ForEach(overflowTools) { tool in
-                    Button {
+        }
+
+        menu.addItem(.separator())
+        let moveTitle = other == .left ? L10n.string("Move to Left Sidebar") : L10n.string("Move to Right Sidebar")
+        if otherGroups.count > 1 {
+            menu.addItem(.sectionHeader(title: moveTitle))
+            for (groupIndex, group) in otherGroups.enumerated() {
+                addGroup(group, index: groupIndex, current: false, tool: tool,
+                         to: menu, layout: layout, workspace: workspace, synchronize: synchronize)
+            }
+        } else {
+            menu.addItem(ActionItem(moveTitle, symbol: other == .left ? "sidebar.left" : "sidebar.right",
+                                    subtitle: otherGroups.first.map { members(of: $0, workspace: workspace) }) {
+                layout.moveToRegion(tool, other)
+                synchronize()
+            })
+        }
+
+        menu.addItem(.separator())
+        addMerge(to: menu, in: region, layout: layout, synchronize: synchronize)
+        menu.addItem(ActionItem(L10n.string("Close %@", title), symbol: "xmark") {
+            workspace.closeTool(tool)
+            synchronize()
+        })
+        return menu
+    }
+
+    static func picker(
+        in region: Region, listsTools: Bool, layout: Layout, workspace: Workspace, synchronize: @escaping () -> Void
+    ) -> NSMenu {
+        let menu = makeMenu()
+        let groups = layout.availableGroups(in: region)
+        if listsTools {
+            for (index, group) in groups.enumerated() {
+                if groups.count > 1 { menu.addItem(.sectionHeader(title: groupTitle(index))) }
+                for tool in group.tabs {
+                    let item = ActionItem(ToolDisplayInfo.title(for: tool, workspace: workspace),
+                                          symbol: ToolDisplayInfo.symbol(for: tool)) {
                         layout.select(tool, in: group.id)
-                    } label: {
-                        Label(
-                            ToolDisplayInfo.title(for: tool, workspace: workspace),
-                            systemImage: ToolDisplayInfo.symbol(for: tool)
-                        )
+                        synchronize()
                     }
+                    item.state = tool == group.selected ? .on : .off
+                    menu.addItem(item)
                 }
             }
-            Divider()
+            if !groups.isEmpty { menu.addItem(.separator()) }
         }
-
-        let currentTool = group.selected
-        let currentTitle = ToolDisplayInfo.title(for: currentTool, workspace: workspace)
-        Section(L10n.string("Manage Current Tool")) {
-            Menu(L10n.string("Move to")) {
-                ForEach(Region.allCases) { targetRegion in
-                    Button(targetRegion.title) {
-                        layout.moveToRegion(currentTool, targetRegion)
-                        scheduleToolbarSync()
-                    }
+        addSplit(to: menu, in: region, layout: layout, workspace: workspace, synchronize: synchronize)
+        addMerge(to: menu, in: region, layout: layout, synchronize: synchronize)
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: L10n.string("Add Tool")))
+        for tool in StaticTool.allCases {
+            menu.addItem(ActionItem(tool.title, symbol: tool.symbol) {
+                if let previous = layout.region(containing: .tool(tool)), previous != region {
+                    layout.moveToRegion(.tool(tool), region)
+                } else {
+                    workspace.showStaticTool(tool, in: region)
                 }
-            }
-            Button(L10n.string("Close %@", currentTitle)) {
-                workspace.closeTool(currentTool)
-                scheduleToolbarSync()
-            }
+                synchronize()
+            })
         }
-        Divider()
-        Section(L10n.string("Add Tool")) {
-            AddToolMenuItems(groupID: group.id)
-        }
+        menu.addItem(.separator())
+        menu.addItem(ActionItem(L10n.string("New Terminal"), symbol: "terminal", enabled: workspace.root != nil) {
+            if let group = groups.last {
+                workspace.addShell(to: group.id)
+            } else {
+                workspace.addShell(in: region)
+            }
+            synchronize()
+        })
+        return menu
     }
 
-    private func scheduleToolbarSync() {
-        application.syncAllWindowToolbars()
-        DispatchQueue.main.async {
-            application.syncAllWindowToolbars()
+    static func synchronize(_ application: ApplicationWorkspace?) {
+        application?.syncAllWindowToolbars()
+        DispatchQueue.main.async { [weak application] in application?.syncAllWindowToolbars() }
+    }
+
+    private static func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        return menu
+    }
+
+    private static func addSplit(
+        to menu: NSMenu, in region: Region, groupIndex: Int? = nil, tool: ToolID? = nil,
+        layout: Layout, workspace: Workspace, synchronize: @escaping () -> Void
+    ) {
+        let height = layout.usableHeightForSplit(in: region)
+        let candidate = layout.resolveSplitCandidate(in: region, preferredGroupIndex: groupIndex, preferredTool: tool)
+        let fits = layout.canAddVerticalSplit(in: region, usableHeight: height)
+        let subtitle: String
+        if let candidate, fits {
+            subtitle = L10n.string("Split “%@”", ToolDisplayInfo.title(for: candidate.tool, workspace: workspace))
+        } else {
+            subtitle = candidate == nil ? L10n.string("This group has only one tool")
+                : L10n.string("Not enough height to split")
         }
+        menu.addItem(ActionItem(L10n.string("Split"), symbol: "rectangle.split.1x2",
+                                subtitle: subtitle, enabled: fits && candidate != nil) {
+            layout.splitTool(in: region, preferredGroupIndex: groupIndex, preferredTool: tool,
+                             usableHeight: layout.usableHeightForSplit(in: region))
+            synchronize()
+        })
+    }
+
+    private static func addMerge(
+        to menu: NSMenu, in region: Region, layout: Layout, synchronize: @escaping () -> Void
+    ) {
+        guard layout.groups(in: region).count > 1 else { return }
+        menu.addItem(ActionItem(L10n.string("Merge Groups"), symbol: "rectangle.compress.vertical",
+                                subtitle: L10n.string("Combine all groups in this sidebar")) {
+            layout.mergeGroups(in: region)
+            synchronize()
+        })
+    }
+
+    private static func addGroup(
+        _ group: PanelGroup, index: Int, current: Bool, tool: ToolID, to menu: NSMenu,
+        layout: Layout, workspace: Workspace, synchronize: @escaping () -> Void
+    ) {
+        let item = ActionItem(groupTitle(index), symbol: "rectangle", subtitle: members(of: group, workspace: workspace),
+                              enabled: !current) {
+            layout.move(tool, into: group.id)
+            synchronize()
+        }
+        item.state = current ? .on : .off
+        menu.addItem(item)
+    }
+
+    private static func groupTitle(_ index: Int) -> String {
+        L10n.string("Group %lld", Int64(index + 1))
+    }
+
+    private static func members(of group: PanelGroup, workspace: Workspace) -> String {
+        group.tabs.map { ToolDisplayInfo.title(for: $0, workspace: workspace) }.joined(separator: " · ")
+    }
+
+    private final class ActionItem: NSMenuItem {
+        let perform: () -> Void
+
+        init(_ title: String, symbol: String, subtitle: String? = nil, enabled: Bool = true, perform: @escaping () -> Void) {
+            self.perform = perform
+            super.init(title: title, action: #selector(invoke), keyEquivalent: "")
+            target = self
+            image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            self.subtitle = subtitle
+            isEnabled = enabled
+        }
+
+        required init(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+        @objc private func invoke() { perform() }
     }
 }
 
 /// AppKit 原生右键拦截桥接：
 /// 解决 macOS `NSToolbarView` 在工具栏区域抢先拦截右键弹出系统「自定工具栏」菜单、吞掉 SwiftUI `.contextMenu` 的问题。
-/// 左键、悬停、提示与拖拽完全透传给下层 SwiftUI 按钮；右键与 Control+左键直接弹出原生「移动到 / 关闭」`NSMenu`。
+/// 左键、悬停与拖拽透传；右键与 Control+左键打开原生菜单。
 struct ToolbarToolContextMenuBridge: NSViewRepresentable {
     let tool: ToolID
     let title: String
     let layout: Layout
     let workspace: Workspace
     let application: ApplicationWorkspace?
+    var isToolbarItem = true
 
     func makeNSView(context: Context) -> ToolbarToolContextMenuView {
         ToolbarToolContextMenuView(
@@ -367,7 +566,8 @@ struct ToolbarToolContextMenuBridge: NSViewRepresentable {
             title: title,
             layout: layout,
             workspace: workspace,
-            application: application
+            application: application,
+            isToolbarItem: isToolbarItem
         )
     }
 
@@ -382,12 +582,14 @@ struct ToolbarToolContextMenuBridge: NSViewRepresentable {
 
 @MainActor
 final class ToolbarToolContextMenuView: NSView {
-    private static var menuTargetAssociationKey: UInt8 = 0
     private static let registeredViews = NSHashTable<ToolbarToolContextMenuView>.weakObjects()
     private static let rightClickMonitor: Any? = NSEvent.addLocalMonitorForEvents(
         matching: [.rightMouseDown, .leftMouseDown]
     ) { event in
-        guard let matched = targetView(for: event) else { return event }
+        guard let eventWindow = event.window, isSecondaryClickEvent(event),
+              let matched = targetView(for: event) ?? registeredViews.allObjects.first(where: {
+                  !$0.isToolbarItem && $0.matchesSecondaryClick(at: event.locationInWindow, in: eventWindow)
+              }) else { return event }
         matched.rightMouseDown(with: event)
         return nil
     }
@@ -402,7 +604,7 @@ final class ToolbarToolContextMenuView: NSView {
     static func targetView(for event: NSEvent) -> ToolbarToolContextMenuView? {
         guard isSecondaryClickEvent(event), let eventWindow = event.window else { return nil }
         return registeredViews.allObjects.first {
-            $0.matchesSecondaryClick(at: event.locationInWindow, in: eventWindow)
+            $0.isToolbarItem && $0.matchesSecondaryClick(at: event.locationInWindow, in: eventWindow)
         }
     }
 
@@ -444,6 +646,7 @@ final class ToolbarToolContextMenuView: NSView {
 
     var tool: ToolID
     var toolTitle: String
+    let isToolbarItem: Bool
     weak var layoutModel: Layout?
     weak var workspace: Workspace?
     weak var application: ApplicationWorkspace?
@@ -453,9 +656,11 @@ final class ToolbarToolContextMenuView: NSView {
         title: String,
         layout: Layout,
         workspace: Workspace,
-        application: ApplicationWorkspace? = nil
+        application: ApplicationWorkspace? = nil,
+        isToolbarItem: Bool = true
     ) {
         self.tool = tool
+        self.isToolbarItem = isToolbarItem
         self.toolTitle = title
         self.layoutModel = layout
         self.workspace = workspace
@@ -491,82 +696,11 @@ final class ToolbarToolContextMenuView: NSView {
         return (!hitRect.isEmpty && hitRect.contains(local)) ? self : nil
     }
 
-    @MainActor
-    private final class MenuActionTarget: NSObject {
-        let tool: ToolID
-        weak var layoutModel: Layout?
-        weak var workspace: Workspace?
-        weak var application: ApplicationWorkspace?
-
-        init(tool: ToolID, layout: Layout?, workspace: Workspace?, application: ApplicationWorkspace?) {
-            self.tool = tool
-            self.layoutModel = layout
-            self.workspace = workspace
-            self.application = application
-        }
-
-        @objc func moveToRegion(_ sender: NSMenuItem) {
-            guard let raw = sender.representedObject as? String,
-                  let region = Region(rawValue: raw) else { return }
-            layoutModel?.moveToRegion(tool, region)
-            syncToolbars()
-        }
-
-        @objc func closeTool(_ sender: NSMenuItem) {
-            workspace?.closeTool(tool)
-            syncToolbars()
-        }
-
-        private func syncToolbars() {
-            application?.syncAllWindowToolbars()
-            DispatchQueue.main.async { [weak application] in
-                application?.syncAllWindowToolbars()
-            }
-        }
-    }
-
     func buildContextMenu() -> NSMenu {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        let target = MenuActionTarget(
-            tool: tool,
-            layout: layoutModel,
-            workspace: workspace,
-            application: application
-        )
-        objc_setAssociatedObject(
-            menu,
-            &Self.menuTargetAssociationKey,
-            target,
-            .OBJC_ASSOCIATION_RETAIN_NONATOMIC
-        )
-
-        let moveParent = NSMenuItem(title: L10n.string("Move to"), action: nil, keyEquivalent: "")
-        let moveSubmenu = NSMenu()
-        moveSubmenu.autoenablesItems = false
-        for targetRegion in Region.allCases {
-            let item = NSMenuItem(
-                title: targetRegion.title,
-                action: #selector(MenuActionTarget.moveToRegion(_:)),
-                keyEquivalent: ""
-            )
-            item.target = target
-            item.representedObject = targetRegion.rawValue
-            moveSubmenu.addItem(item)
+        guard let layoutModel, let workspace else { return NSMenu() }
+        return SidebarToolMenu.context(tool: tool, title: toolTitle, layout: layoutModel, workspace: workspace) {
+            [weak application] in SidebarToolMenu.synchronize(application)
         }
-        moveParent.submenu = moveSubmenu
-        menu.addItem(moveParent)
-
-        menu.addItem(.separator())
-
-        let closeItem = NSMenuItem(
-            title: L10n.string("Close %@", toolTitle),
-            action: #selector(MenuActionTarget.closeTool(_:)),
-            keyEquivalent: ""
-        )
-        closeItem.target = target
-        menu.addItem(closeItem)
-        return menu
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -578,216 +712,222 @@ final class ToolbarToolContextMenuView: NSView {
     }
 }
 
-/// 方案 A 单一宽度受控顶栏工具切换项（合单 `left-tools` / `right-tools`）：
-/// 依据 `ToolbarToolSwitcherLayout.Resolution` 在宽栏完整平铺（胶囊 + 独立 `+`）、
-/// 中窄栏动态溢出（可见图标必含当前项 + `···`）与极窄栏紧凑下拉胶囊（`[当前图标 ▾]`）三档间平滑切换，
-/// 零 `NSToolbarItem` 增删，且严格停留在各自侧栏竖缝内侧。
 struct ToolbarToolSwitcher: View {
+    @Environment(Layout.self) private var layout
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
+    let region: Region
+    let groups: [PanelGroup]
+    let resolution: ToolbarToolSwitcherLayout.Resolution
+
+    private var visibleGroups: [PanelGroup] {
+        groups.filter { group in group.tabs.contains(where: resolution.visibleTools.contains) }
+    }
+
+    private var terminalOrdinals: [ToolID: Int] {
+        let terminals = groups.flatMap(\.tabs).filter { $0.terminalID != nil }
+        guard terminals.count > 1 else { return [:] }
+        return Dictionary(uniqueKeysWithValues: terminals.enumerated().map { ($1, $0 + 1) })
+    }
+
+    var body: some View {
+        let visible = visibleGroups
+        let ordinals = terminalOrdinals
+        HStack(spacing: ToolbarToolSwitcherLayout.segmentSpacing) {
+            ForEach(visible) { group in
+                if group.id != visible.first?.id {
+                    Rectangle()
+                        .fill(.separator)
+                        .frame(width: 1, height: ToolbarToolSwitcherLayout.separatorHeight)
+                        .frame(width: ToolbarToolSwitcherLayout.separatorWidth)
+                        .background(ContentFrameProbe(name: "toolbar-group-divider-" + group.id.uuidString))
+                        .accessibilityHidden(true)
+                }
+                HStack(spacing: ToolbarToolSwitcherLayout.segmentSpacing) {
+                    ForEach(group.tabs.filter(resolution.visibleTools.contains)) { tool in
+                        if resolution.mode == .compactPicker {
+                            ToolbarSidebarMenuButton(region: region, kind: .compact(tool, ordinal: ordinals[tool]),
+                                                     compactWidth: resolution.capsuleWidth)
+                        } else {
+                            ToolbarToolSegmentButton(
+                                tool: tool, title: ToolDisplayInfo.title(for: tool, workspace: workspace),
+                                symbol: ToolDisplayInfo.symbol(for: tool), selected: tool == group.selected,
+                                groupID: group.id, terminalOrdinal: ordinals[tool]
+                            )
+                        }
+                    }
+                }
+                .background(ContentFrameProbe(name: "group-tabs-" + group.id.uuidString))
+                .modifier(DropZone(name: "merge:" + group.id.uuidString,
+                                   enabled: layout.canMerge(layout.dragging, into: group), shape: .capsule) {
+                    layout.move($0, into: group.id)
+                })
+            }
+            if resolution.mode == .overflow {
+                ToolbarSidebarMenuButton(region: region, kind: .overflow)
+            }
+        }
+        .padding(.horizontal, resolution.mode == .compactPicker ? 0 : ToolbarToolSwitcherLayout.capsuleHorizontalPadding)
+        .frame(width: max(1, resolution.capsuleWidth), height: ChromeMetrics.topbarTabHeight)
+        .modifier(ToolbarGlassCapsuleModifier(dark: colorScheme == .dark, increasedContrast: (contrast == .increased || contrastOverride)))
+        .background(ContentFrameProbe(name: "toolbar-\(region.rawValue)-tools-capsule"))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L10n.string("Tools"))
+    }
+}
+
+@MainActor
+private final class ToolbarMenuAnchor {
+    weak var view: NSView?
+}
+
+private struct ToolbarMenuAnchorView: NSViewRepresentable {
+    let anchor: ToolbarMenuAnchor
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        anchor.view = view
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) { anchor.view = nsView }
+}
+
+struct ToolbarSidebarMenuButton: View {
+    enum Kind {
+        case add, overflow, compact(ToolID, ordinal: Int?)
+    }
+
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
     @Environment(ApplicationWorkspace.self) private var application
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
+    @State private var anchor = ToolbarMenuAnchor()
+    @State private var hovered = false
     let region: Region
-    let group: PanelGroup
-    let resolution: ToolbarToolSwitcherLayout.Resolution
+    let kind: Kind
+    var compactWidth: CGFloat = ToolbarToolSwitcherLayout.compactPickerPreferredWidth
+
+    private var label: String {
+        switch kind {
+        case .add: L10n.string("Add")
+        case .overflow: L10n.string("More Tools")
+        case let .compact(tool, _): ToolDisplayInfo.title(for: tool, workspace: workspace)
+        }
+    }
+
+    private var isAdd: Bool {
+        if case .add = kind { return true }
+        return false
+    }
 
     var body: some View {
-        let dark = colorScheme == .dark
-        let increased = contrast == .increased
-        Group {
-            switch resolution.mode {
-            case .full:
-                fullLayout(dark: dark, increasedContrast: increased)
-            case .overflow:
-                overflowLayout(dark: dark, increasedContrast: increased)
-            case .compactPicker:
-                compactPickerLayout(dark: dark, increasedContrast: increased)
+        Button { [weak application] in
+            guard let view = anchor.view else { return }
+            let menu = SidebarToolMenu.picker(in: region, listsTools: !isAdd, layout: layout, workspace: workspace) {
+                SidebarToolMenu.synchronize(application)
             }
-        }
-        .frame(width: resolution.requiredWidth, height: ChromeMetrics.topbarTabHeight)
-        .background(ContentFrameProbe(name: "group-tabs-" + group.id.uuidString))
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(L10n.string("Tools"))
-    }
-
-    private func fullLayout(dark: Bool, increasedContrast: Bool) -> some View {
-        let mirrored = ToolbarToolSwitcherLayout.isAddButtonLeading(for: region)
-        let toolsCapsule = HStack(spacing: ToolbarToolSwitcherLayout.segmentSpacing) {
-            ForEach(resolution.visibleTools) { tool in
-                ToolbarToolSegmentButton(
-                    tool: tool,
-                    title: ToolDisplayInfo.title(for: tool, workspace: workspace),
-                    symbol: ToolDisplayInfo.symbol(for: tool),
-                    selected: tool == group.selected,
-                    groupID: group.id
-                )
-            }
-        }
-        .padding(.horizontal, ToolbarToolSwitcherLayout.capsuleHorizontalPadding)
-        .frame(height: ChromeMetrics.topbarTabHeight)
-        .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increasedContrast))
-        .background(ContentFrameProbe(name: "toolbar-\(region.rawValue)-tools-capsule"))
-        .modifier(DropZone(name: "merge:" + group.id.uuidString,
-                           enabled: layout.canMerge(layout.dragging, into: group),
-                           shape: .capsule) {
-            layout.move($0, into: group.id)
-        })
-
-        let addButton = ToolbarToolAddButton(
-            group: group,
-            dark: dark,
-            increasedContrast: increasedContrast
-        )
-
-        return HStack(spacing: ToolbarToolSwitcherLayout.capsuleToAddSpacing) {
-            if mirrored {
-                addButton
-                toolsCapsule
-            } else {
-                toolsCapsule
-                addButton
-            }
-        }
-    }
-
-    private func overflowLayout(dark: Bool, increasedContrast: Bool) -> some View {
-        let mirrored = ToolbarToolSwitcherLayout.isOverflowButtonLeading(for: region)
-        let moreButton = Menu {
-            ToolbarToolManageAndAddMenuContent(
-                group: group,
-                overflowTools: resolution.overflowTools,
-                allTools: nil
-            )
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.isFlipped ? view.bounds.maxY : view.bounds.minY), in: view)
         } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(
-                    width: ToolbarToolSwitcherLayout.segmentWidth,
-                    height: ChromeMetrics.toolbarSwitcherItemHeight
-                )
+            icon
                 .contentShape(.capsule)
         }
-        .menuStyle(.button)
         .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .help(L10n.string("More Tools"))
-        .accessibilityLabel(L10n.string("More Tools"))
-        .accessibilityIdentifier("group-add-button")
-        .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
-
-        return HStack(spacing: ToolbarToolSwitcherLayout.segmentSpacing) {
-            if mirrored {
-                moreButton
+        .onHover { hovered = $0 }
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(isAdd ? "group-add-button" : "toolbar-\(region.rawValue)-more-tools")
+        .background(ToolbarMenuAnchorView(anchor: anchor))
+        .background(ContentFrameProbe(name: isAdd ? "toolbar-\(region.rawValue)-add" : "toolbar-\(region.rawValue)-chevron"))
+        .background {
+            if let group = layout.availableGroups(in: region).first {
+                ContentFrameProbe(name: "group-add-" + group.id.uuidString)
             }
-            ForEach(resolution.visibleTools) { tool in
-                ToolbarToolSegmentButton(
-                    tool: tool,
-                    title: ToolDisplayInfo.title(for: tool, workspace: workspace),
-                    symbol: ToolDisplayInfo.symbol(for: tool),
-                    selected: tool == group.selected,
-                    groupID: group.id
+        }
+        .overlay {
+            if case let .compact(tool, _) = kind {
+                ToolbarToolContextMenuBridge(
+                    tool: tool, title: label, layout: layout, workspace: workspace, application: application
                 )
             }
-            if !mirrored {
-                moreButton
-            }
         }
-        .padding(.horizontal, ToolbarToolSwitcherLayout.capsuleHorizontalPadding)
-        .frame(height: ChromeMetrics.topbarTabHeight)
-        .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increasedContrast))
-        .background(ContentFrameProbe(name: "toolbar-\(region.rawValue)-tools-capsule"))
-        .modifier(DropZone(name: "merge:" + group.id.uuidString,
-                           enabled: layout.canMerge(layout.dragging, into: group),
-                           shape: .capsule) {
-            layout.move($0, into: group.id)
-        })
     }
 
-    private func compactPickerLayout(dark: Bool, increasedContrast: Bool) -> some View {
-        let activeTool = resolution.selectedTool ?? group.selected
-        let activeTitle = ToolDisplayInfo.title(for: activeTool, workspace: workspace)
-        let tight = resolution.requiredWidth < 38
-        return Menu {
-            ToolbarToolManageAndAddMenuContent(
-                group: group,
-                overflowTools: [],
-                allTools: group.tabs
-            )
-        } label: {
-            HStack(spacing: tight ? 1.5 : 3) {
-                Image(systemName: ToolDisplayInfo.symbol(for: activeTool))
-                    .font(.system(size: tight ? 12.5 : 13.5, weight: .medium))
-                    .foregroundStyle(.primary)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.secondary)
+    @ViewBuilder private var icon: some View {
+        switch kind {
+        case .add:
+            Image(systemName: "plus")
+                .font(.system(size: ChromeMetrics.toolbarSymbolSize, weight: .medium))
+                .foregroundStyle(.primary)
+                .frame(width: ToolbarToolSwitcherLayout.addButtonWidth, height: ChromeMetrics.topbarTabHeight)
+                .modifier(ToolbarGlassCircleModifier(dark: colorScheme == .dark,
+                                                     increasedContrast: (contrast == .increased || contrastOverride), hovered: hovered))
+        case .overflow:
+            chevron.frame(width: ToolbarToolSwitcherLayout.chevronWidth, height: ChromeMetrics.toolbarSwitcherItemHeight)
+        case .compact(let tool, let ordinal):
+            HStack(spacing: 2) {
+                ToolbarToolSymbol(symbol: ToolDisplayInfo.symbol(for: tool), selected: true, terminalOrdinal: ordinal)
+                    .modifier(ToolbarToolDrag(tool: tool))
+                chevron
             }
-            .frame(width: resolution.requiredWidth, height: ChromeMetrics.topbarTabHeight)
-            .modifier(ToolbarGlassCapsuleModifier(dark: dark, increasedContrast: increasedContrast))
-            .background(ContentFrameProbe(name: "toolbar-\(region.rawValue)-tools-capsule"))
-            .contentShape(.capsule)
+            .fixedSize()
+            .frame(width: max(1, compactWidth), height: ChromeMetrics.toolbarSwitcherItemHeight)
         }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .overlay {
-            ToolbarToolContextMenuBridge(
-                tool: activeTool,
-                title: activeTitle,
-                layout: layout,
-                workspace: workspace,
-                application: application
-            )
-        }
-        .help(activeTitle)
-        .accessibilityLabel(activeTitle)
-        .accessibilityIdentifier("group-add-button")
-        .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
-        .modifier(DropZone(name: "merge:" + group.id.uuidString,
-                           enabled: layout.canMerge(layout.dragging, into: group),
-                           shape: .capsule) {
-            layout.move($0, into: group.id)
-        })
+    }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.down")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(.primary)
     }
 }
 
-private struct ToolbarToolAddButton: View {
-    let group: PanelGroup
-    let dark: Bool
-    let increasedContrast: Bool
-    @State private var hovered = false
+private struct ToolbarToolDrag: ViewModifier {
+    @Environment(Layout.self) private var layout
+    let tool: ToolID
+
+    func body(content: Content) -> some View {
+        content
+            .draggable(tool.token)
+            .onDragSessionUpdated { session in
+                #if DEBUG
+                let before = layout.dragging
+                #endif
+                switch session.phase {
+                case .initial, .active: layout.dragging = tool
+                default: layout.dragging = nil
+                }
+                #if DEBUG
+                if let group = layout.group(containing: tool) {
+                    DragInspection.recordDrag(session, tool: tool, groupID: group.id, before: before, after: layout.dragging)
+                }
+                #endif
+            }
+    }
+}
+
+private struct ToolbarToolSymbol: View {
+    let symbol: String
+    let selected: Bool
+    var terminalOrdinal: Int?
 
     var body: some View {
-        Menu {
-            ToolbarToolManageAndAddMenuContent(
-                group: group,
-                overflowTools: [],
-                allTools: nil
-            )
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(.primary)
-                .frame(width: ToolbarToolSwitcherLayout.addButtonWidth, height: ChromeMetrics.topbarTabHeight)
-                .modifier(ToolbarGlassCircleModifier(
-                    dark: dark,
-                    increasedContrast: increasedContrast,
-                    hovered: hovered
-                ))
-                .background(ContentFrameProbe(name: "group-add-" + group.id.uuidString))
-                .contentShape(.circle)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .frame(width: ToolbarToolSwitcherLayout.addButtonWidth, height: ChromeMetrics.topbarTabHeight)
-        .onHover { hovered = $0 }
-        .help(L10n.string("Add Tool"))
-        .accessibilityLabel(L10n.string("Add Tool"))
-        .accessibilityIdentifier("group-add-button")
-        .animation(.easeOut(duration: 0.12), value: hovered)
+        Image(systemName: symbol)
+            .font(.system(size: ChromeMetrics.toolbarSymbolSize, weight: selected ? .medium : .regular))
+            .foregroundStyle(.primary)
+            .overlay(alignment: .bottomTrailing) {
+                if let terminalOrdinal {
+                    Text(verbatim: "\(terminalOrdinal)")
+                        .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 1)
+                        .background(.background, in: .capsule)
+                        .offset(x: 4, y: 3)
+                        .accessibilityHidden(true)
+                }
+            }
     }
 }
 
@@ -797,22 +937,22 @@ private struct ToolbarToolSegmentButton: View {
     @Environment(ApplicationWorkspace.self) private var application
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.sidebarContrastOverride) private var contrastOverride
     let tool: ToolID
     let title: String
     let symbol: String
     let selected: Bool
     let groupID: UUID
+    var terminalOrdinal: Int?
     @State private var hovered = false
 
     var body: some View {
         let dark = colorScheme == .dark
-        let increased = contrast == .increased
+        let increased = (contrast == .increased || contrastOverride)
         Button {
             layout.select(tool, in: groupID)
         } label: {
-            Image(systemName: symbol)
-                .font(.system(size: 13.5, weight: selected ? .medium : .regular))
-                .foregroundStyle(selected || hovered ? .primary : .secondary)
+            ToolbarToolSymbol(symbol: symbol, selected: selected, terminalOrdinal: terminalOrdinal)
                 .frame(width: ChromeMetrics.toolbarSwitcherItemWidth, height: ChromeMetrics.toolbarSwitcherItemHeight)
                 .background {
                     if selected {
@@ -836,20 +976,7 @@ private struct ToolbarToolSegmentButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .draggable(tool.token)
-        .onDragSessionUpdated { session in
-            #if DEBUG
-            let before = layout.dragging
-            #endif
-            switch session.phase {
-            case .initial, .active: layout.dragging = tool
-            default: layout.dragging = nil
-            }
-            #if DEBUG
-            DragInspection.recordDrag(session, tool: tool, groupID: groupID,
-                                      before: before, after: layout.dragging)
-            #endif
-        }
+        .modifier(ToolbarToolDrag(tool: tool))
         .overlay {
             ToolbarToolContextMenuBridge(
                 tool: tool,

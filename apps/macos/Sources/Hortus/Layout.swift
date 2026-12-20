@@ -96,6 +96,48 @@ struct PanelGroup: Identifiable {
     var id = UUID()
     var tabs: [ToolID]
     var selected: ToolID
+    var ratio: CGFloat = 1
+}
+
+enum SidebarSplitPolicy {
+    static let minGroupHeight: CGFloat = 96
+    static let dividerHeight: CGFloat = 9
+
+    static func contentHeight(_ height: CGFloat, groupCount: Int) -> CGFloat {
+        max(0, height - CGFloat(max(0, groupCount - 1)) * dividerHeight)
+    }
+
+    /// Redistribute the available height after pinning any undersized groups.
+    static func heights(ratios: [CGFloat], totalHeight: CGFloat) -> [CGFloat] {
+        guard !ratios.isEmpty else { return [] }
+        let totalHeight = max(0, totalHeight)
+        let minimum = min(minGroupHeight, totalHeight / CGFloat(ratios.count))
+        var heights = Array(repeating: minimum, count: ratios.count)
+        var remaining = Array(ratios.indices)
+        var space = totalHeight
+        var weight = ratios.reduce(0, +)
+        while !remaining.isEmpty {
+            let scale = space / weight
+            let next = remaining.filter { ratios[$0] * scale >= minimum }
+            if next == remaining {
+                for index in remaining { heights[index] = ratios[index] * scale }
+                break
+            }
+            space -= CGFloat(remaining.count - next.count) * minimum
+            remaining = next
+            weight = next.reduce(0) { $0 + ratios[$1] }
+        }
+        return heights
+    }
+
+    static func resize(heights: inout [CGFloat], upperIndex: Int, deltaY: CGFloat) {
+        let lowerIndex = upperIndex + 1
+        guard heights.indices.contains(upperIndex), heights.indices.contains(lowerIndex),
+              heights[upperIndex] >= minGroupHeight, heights[lowerIndex] >= minGroupHeight else { return }
+        let delta = min(heights[lowerIndex] - minGroupHeight, max(minGroupHeight - heights[upperIndex], deltaY))
+        heights[upperIndex] += delta
+        heights[lowerIndex] -= delta
+    }
 }
 
 /// 终端在布局里的最后位置；终端全部关闭后仍能记录重启时应创建 Shell 的位置。
@@ -107,6 +149,9 @@ private struct TerminalAnchor {
 
 @Observable @MainActor
 final class Layout {
+    static let defaultSidebarWidth: CGFloat = 304
+    private static let sidebarRatiosKey = "sidebarGroupRatios"
+
     /// 每个窗口独占自己的工具组、顺序和选中状态。
     var groups: [Region: [PanelGroup]] { didSet { onChange?() } }
     var visible: [Region: Bool] = [:] { didSet { onChange?() } }
@@ -115,12 +160,16 @@ final class Layout {
     @ObservationIgnored var onSizeChange: (() -> Void)?
     /// 正在拖动的工具；不为空时显示所有可放置的位置。
     var dragging: ToolID?
+    /// RegionView measures the space below the titlebar, before dividers are deducted.
+    var sidebarHeights: [Region: CGFloat] = [:]
     /// 最近选择过的工具与终端；只影响命令落到哪个终端，不替代组内的选中状态。
     private(set) var lastSelectedTool: ToolID?
     private(set) var lastTerminalID: UUID?
     private var terminalAnchor: TerminalAnchor?
+    @ObservationIgnored private let userDefaults: UserDefaults
 
-    init() {
+    init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
         let rightGroup = PanelGroup(
             tabs: [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)],
             selected: .tool(.outline)
@@ -130,13 +179,14 @@ final class Layout {
             .right: [rightGroup],
         ]
         visible = [.left: true, .right: true]
-        size = [.left: 260, .right: 250]
+        size = [.left: Self.defaultSidebarWidth, .right: Self.defaultSidebarWidth]
         lastSelectedTool = .tool(.files)
         lastTerminalID = nil
         terminalAnchor = TerminalAnchor(region: .right, groupID: rightGroup.id, index: rightGroup.tabs.count)
     }
 
     func reset() {
+        let removed = groups.values.flatMap { $0 }
         let rightGroup = PanelGroup(
             tabs: [.tool(.outline), .tool(.backlinks), .tool(.changes), .tool(.agent)],
             selected: .tool(.outline)
@@ -146,11 +196,12 @@ final class Layout {
             .right: [rightGroup],
         ]
         visible = [.left: true, .right: true]
-        size = [.left: 260, .right: 250]
+        size = [.left: Self.defaultSidebarWidth, .right: Self.defaultSidebarWidth]
         dragging = nil
         lastSelectedTool = .tool(.files)
         lastTerminalID = nil
         terminalAnchor = TerminalAnchor(region: .right, groupID: rightGroup.id, index: rightGroup.tabs.count)
+        saveRatios(removing: removed.map(\.id))
     }
 
     func groups(in region: Region) -> [PanelGroup] { groups[region] ?? [] }
@@ -162,7 +213,9 @@ final class Layout {
         groups(in: region).compactMap { group in
             let tabs = availableTabs(group)
             guard let first = tabs.first else { return nil }
-            return PanelGroup(id: group.id, tabs: tabs, selected: tabs.contains(group.selected) ? group.selected : first)
+            return PanelGroup(
+                id: group.id, tabs: tabs, selected: tabs.contains(group.selected) ? group.selected : first, ratio: group.ratio
+            )
         }
     }
 
@@ -271,10 +324,90 @@ final class Layout {
         return !availableTabs(group).isEmpty && !group.tabs.contains(tool)
     }
 
-    /// 左右侧栏单组架构下不支持组内多组拆分，恒返回 `false`。
+    func usableHeightForSplit(in region: Region) -> CGFloat {
+        SidebarSplitPolicy.contentHeight(sidebarHeights[region] ?? 0, groupCount: groups(in: region).count + 1)
+    }
+
+    func canAddVerticalSplit(in region: Region, usableHeight: CGFloat) -> Bool {
+        usableHeight / CGFloat(groups(in: region).count + 1) >= SidebarSplitPolicy.minGroupHeight
+    }
+
+    func resolveSplitCandidate(
+        in region: Region, preferredGroupIndex: Int? = nil, preferredTool: ToolID? = nil
+    ) -> (groupIndex: Int, tool: ToolID)? {
+        let groups = groups(in: region)
+        let preferred = preferredGroupIndex ?? preferredTool.flatMap { tool in
+            groups.firstIndex { $0.tabs.contains(tool) }
+        }
+        let index = preferred ?? groups.firstIndex { $0.tabs.count > 1 }
+        guard let index, groups.indices.contains(index),
+              let firstUnselected = groups[index].tabs.first(where: { $0 != groups[index].selected }) else { return nil }
+        let group = groups[index]
+        if let preferredTool, preferredTool != group.selected, group.tabs.contains(preferredTool) {
+            return (index, preferredTool)
+        }
+        return (index, firstUnselected)
+    }
+
     func canSplit(_ tool: ToolID?, after group: PanelGroup) -> Bool {
-        _ = (tool, group)
-        return false
+        guard let (region, index) = locate(groupID: group.id),
+              let tool, group.tabs.contains(tool) else { return false }
+        return canAddVerticalSplit(in: region, usableHeight: usableHeightForSplit(in: region))
+            && resolveSplitCandidate(in: region, preferredGroupIndex: index, preferredTool: tool) != nil
+    }
+
+    @discardableResult
+    func splitTool(
+        in region: Region, preferredGroupIndex: Int? = nil, preferredTool: ToolID? = nil, usableHeight: CGFloat
+    ) -> Bool {
+        guard canAddVerticalSplit(in: region, usableHeight: usableHeight),
+              let candidate = resolveSplitCandidate(
+                  in: region, preferredGroupIndex: preferredGroupIndex, preferredTool: preferredTool
+              ) else { return false }
+        var next = groups(in: region)
+        let index = candidate.groupIndex
+        let tool = candidate.tool
+        next[index].tabs.removeAll { $0 == tool }
+        next.insert(PanelGroup(tabs: [tool], selected: tool, ratio: next[index].ratio), at: index + 1)
+        groups[region] = next
+        saveRatios()
+        rememberTerminalPosition()
+        return true
+    }
+
+    func mergeGroups(in region: Region) {
+        let previous = groups(in: region)
+        guard var first = previous.first, previous.count > 1 else { return }
+        first.tabs = previous.flatMap(\.tabs)
+        first.ratio = 1
+        groups[region] = [first]
+        saveRatios(removing: previous.dropFirst().map(\.id))
+        rememberTerminalPosition()
+    }
+
+    func resizeAdjacentGroups(in region: Region, upperIndex: Int, deltaY: CGFloat, totalHeight: CGFloat) {
+        var next = groups(in: region)
+        var heights = SidebarSplitPolicy.heights(ratios: next.map(\.ratio), totalHeight: totalHeight)
+        let previous = heights
+        SidebarSplitPolicy.resize(heights: &heights, upperIndex: upperIndex, deltaY: deltaY)
+        guard heights != previous else { return }
+        for index in next.indices { next[index].ratio = heights[index] / totalHeight }
+        groups[region] = next
+        saveRatios()
+    }
+
+    private func saveRatios(removing removed: [UUID] = []) {
+        let previous = userDefaults.dictionary(forKey: Self.sidebarRatiosKey) as? [String: Double] ?? [:]
+        var saved = previous
+        for id in removed { saved.removeValue(forKey: id.uuidString) }
+        for group in groups.values.flatMap({ $0 }) {
+            if group.ratio == 1 {
+                saved.removeValue(forKey: group.id.uuidString)
+            } else {
+                saved[group.id.uuidString] = Double(group.ratio)
+            }
+        }
+        if saved != previous { userDefaults.set(saved, forKey: Self.sidebarRatiosKey) }
     }
 
     // MARK: 操作
@@ -303,7 +436,7 @@ final class Layout {
         return true
     }
 
-    /// 添加工具到指定侧栏：若该侧已有工具组则直接并入唯一首组，为空时创建唯一组。
+    /// 添加工具到指定侧栏，优先使用首组。
     @discardableResult
     func add(_ tool: ToolID, in region: Region) -> Bool {
         if let staticTool = tool.staticTool, let existing = staticTools.first(where: { $0 == staticTool }) {
@@ -327,30 +460,44 @@ final class Layout {
             noteSelection(tool)
             return
         }
-        detach(tool)
+        var next = groups
         guard let (region, index) = locate(groupID: groupID) else { return }
-        groups[region]![index].tabs.append(tool)
-        groups[region]![index].selected = tool
+        next[region]![index].tabs.append(tool)
+        next[region]![index].selected = tool
+        let removed = detach(tool, from: &next, except: groupID)
+        groups = next
+        visible[region] = true
+        if !removed.isEmpty { saveRatios(removing: removed) }
         noteSelection(tool)
     }
 
-    /// 兼容入口：单组架构下收敛为并入目标侧栏唯一组，绝不在同侧创建第 2 组。
     func split(_ tool: ToolID, to region: Region, after groupID: UUID? = nil) {
-        guard locateTool(tool) != nil else { return }
+        guard let (source, index) = locateTool(tool) else { return }
         if let id = groupID {
-            guard let (targetRegion, _) = locate(groupID: id), targetRegion == region else { return }
+            guard let (targetRegion, targetIndex) = locate(groupID: id),
+                  targetRegion == region, source != region || targetIndex == index else { return }
         }
-        moveToRegion(tool, region)
+        if source == region {
+            splitTool(in: region, preferredGroupIndex: index, preferredTool: tool,
+                      usableHeight: usableHeightForSplit(in: region))
+        } else if let groupID {
+            move(tool, into: groupID)
+        } else {
+            moveToRegion(tool, region)
+        }
     }
 
-    /// "移动到…"菜单及侧栏拖放落点：并入目标区域唯一组；区域为空时创建唯一组。
+    /// 区域级落点并入首组；空侧栏创建首组。
     func moveToRegion(_ tool: ToolID, _ region: Region) {
         guard locateTool(tool) != nil else { return }
         if let primary = availableGroups(in: region).first {
             move(tool, into: primary.id)
         } else {
-            detach(tool)
-            groups[region] = [PanelGroup(tabs: [tool], selected: tool)]
+            var next = groups
+            let removed = detach(tool, from: &next)
+            next[region] = [PanelGroup(tabs: [tool], selected: tool)]
+            groups = next
+            if !removed.isEmpty { saveRatios(removing: removed) }
             noteSelection(tool)
         }
         visible[region] = true
@@ -365,6 +512,7 @@ final class Layout {
         group.tabs.removeAll { $0 == tool }
         if group.tabs.isEmpty {
             groups[region] = groups(in: region).filter { $0.id != group.id }
+            saveRatios(removing: [group.id])
         } else {
             if group.selected == tool { group.selected = group.tabs[min(position, group.tabs.count - 1)] }
             groups[region]![index] = group
@@ -401,17 +549,22 @@ final class Layout {
         remove(.terminal(id))
     }
 
-    private func detach(_ tool: ToolID) {
-        rememberTerminalPosition()
+    private func detach(_ tool: ToolID, from groups: inout [Region: [PanelGroup]], except destination: UUID? = nil) -> [UUID] {
+        var removed: [UUID] = []
         for region in Region.allCases {
-            groups[region] = groups(in: region).compactMap { group in
+            groups[region] = (groups[region] ?? []).compactMap { group in
+                guard group.id != destination, group.tabs.contains(tool) else { return group }
                 var updated = group
                 updated.tabs.removeAll { $0 == tool }
-                if updated.tabs.isEmpty { return nil }
+                if updated.tabs.isEmpty {
+                    removed.append(group.id)
+                    return nil
+                }
                 if updated.selected == tool { updated.selected = updated.tabs[0] }
                 return updated
             }
         }
+        return removed
     }
 
     private func locate(groupID: UUID) -> (Region, Int)? {
@@ -507,11 +660,10 @@ extension Layout {
                 guard !tabs.isEmpty, let selected = encodedSelection(group.selected, in: tabs) else { continue }
                 list.append(LayoutState.Group(id: group.id, tabs: tabs, selected: selected))
             }
-            let fallbackSize: Double = region == .left ? 260 : 250
             encoded[region.rawValue] = LayoutState.RegionState(
                 groups: list,
                 visible: includeVisible ? (visible[region] ?? false) : nil,
-                size: Double(size[region] ?? CGFloat(fallbackSize))
+                size: Double(size[region] ?? Self.defaultSidebarWidth)
             )
         }
         encoded["bottom"] = LayoutState.RegionState(
@@ -528,17 +680,13 @@ extension Layout {
         return tabs.first
     }
 
-    func restore(_ state: LayoutState) {
+    func restore(_ state: LayoutState, copyingTemplate: Bool = false) {
         var restored: [Region: [PanelGroup]] = [:]
         var usedTerminal = false
         var seenStatic = Set<StaticTool>()
+        let savedRatios = userDefaults.dictionary(forKey: Self.sidebarRatiosKey) ?? [:]
         for region in Region.allCases {
             guard let value = state.regions[region.rawValue] else { continue }
-            var mergedTabs: [ToolID] = []
-            var primaryID: UUID?
-            var primarySelectedName: String?
-            // 旧多组配置按组顺序与组内标签顺序无损合并平铺为该侧单一工具组，
-            // 保留首个非空主组的 id 与原选中项（若不在标签内则回退首项）。
             for group in value.groups {
                 var groupTabs: [ToolID] = []
                 for raw in group.tabs {
@@ -551,18 +699,13 @@ extension Layout {
                         }
                     }
                 }
-                guard !groupTabs.isEmpty else { continue }
-                if primaryID == nil {
-                    primaryID = group.id
-                    primarySelectedName = group.selected
-                }
-                mergedTabs.append(contentsOf: groupTabs)
-            }
-            if !mergedTabs.isEmpty, let id = primaryID {
-                let selected = primarySelectedName.flatMap { name in
-                    mergedTabs.first { persistedName($0) == name }
-                } ?? mergedTabs[0]
-                restored[region] = [PanelGroup(id: id, tabs: mergedTabs, selected: selected)]
+                guard let first = groupTabs.first else { continue }
+                let selected = groupTabs.first { persistedName($0) == group.selected } ?? first
+                let savedRatio = savedRatios[group.id.uuidString] as? Double ?? 1
+                let ratio = savedRatio.isFinite && savedRatio > 0 ? CGFloat(savedRatio) : 1
+                restored[region, default: []].append(
+                    PanelGroup(id: copyingTemplate ? UUID() : group.id, tabs: groupTabs, selected: selected, ratio: ratio)
+                )
             }
             if let shown = value.visible { visible[region] = shown }
             size[region] = CGFloat(value.size)
@@ -615,6 +758,7 @@ extension Layout {
         lastSelectedTool = groups(in: .left).first?.selected ?? groups(in: .right).first?.selected
         terminalAnchor = nil
         rememberTerminalPosition()
+        if copyingTemplate { saveRatios() }
     }
 
     private func persistedName(_ tool: ToolID) -> String {

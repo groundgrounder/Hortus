@@ -18,7 +18,7 @@ struct FileTree: NSViewRepresentable {
         outline.addTableColumn(column)
         outline.outlineTableColumn = column
         outline.headerView = nil
-        outline.rowHeight = 27
+        outline.rowHeight = 30
         outline.intercellSpacing = NSSize(width: 0, height: 2)
         outline.indentationPerLevel = 14
         outline.style = .plain
@@ -153,7 +153,7 @@ struct FileTree: NSViewRepresentable {
         func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
             guard let node = item as? Node else { return nil }
             let id = NSUserInterfaceItemIdentifier("file")
-            let cell = outlineView.makeView(withIdentifier: id, owner: self) as? NSTableCellView ?? NSTableCellView()
+            let cell = outlineView.makeView(withIdentifier: id, owner: self) as? FileTreeCellView ?? FileTreeCellView()
             if cell.textField == nil {
                 cell.identifier = id
                 let text = NSTextField(labelWithString: "")
@@ -163,7 +163,6 @@ struct FileTree: NSViewRepresentable {
                 text.translatesAutoresizingMaskIntoConstraints = false
                 let image = NSImageView()
                 image.translatesAutoresizingMaskIntoConstraints = false
-                image.contentTintColor = .controlAccentColor
                 cell.addSubview(image); cell.addSubview(text)
                 cell.textField = text; cell.imageView = image
                 NSLayoutConstraint.activate([
@@ -178,10 +177,9 @@ struct FileTree: NSViewRepresentable {
             let row = outlineView.row(forItem: item)
             let isRowSelected = row >= 0 && outlineView.isRowSelected(row)
             cell.textField?.stringValue = node.entry.name
-            cell.textField?.font = .systemFont(ofSize: 13, weight: isRowSelected ? .medium : .regular)
-            cell.textField?.textColor = .labelColor
             cell.imageView?.image = NSImage(systemSymbolName: HortusFile.symbolName(for: node.entry), accessibilityDescription: nil)
-            cell.imageView?.contentTintColor = .controlAccentColor
+            cell.iconKind = node.entry.directory ? .folder : (HortusFile.isMermaid(node.entry.path) ? .diagram : .document)
+            cell.syncAppearance(selected: isRowSelected)
             cell.setAccessibilityLabel(L10n.string("%@, %@", node.entry.name, HortusFile.accessibilityTypeName(for: node.entry)))
             cell.toolTip = node.entry.path
             return cell
@@ -500,10 +498,7 @@ struct FileTree: NSViewRepresentable {
 
      private func syncCellAppearance() {
          for subview in subviews {
-             guard let cell = subview as? NSTableCellView else { continue }
-             cell.textField?.font = .systemFont(ofSize: 13, weight: isSelected ? .medium : .regular)
-             cell.textField?.textColor = .labelColor
-             cell.imageView?.contentTintColor = .controlAccentColor
+             (subview as? FileTreeCellView)?.syncAppearance(selected: isSelected)
          }
      }
 
@@ -534,4 +529,34 @@ struct FileTree: NSViewRepresentable {
          }
      }
  }
+
+final class FileTreeCellView: NSTableCellView {
+    enum IconKind { case folder, diagram, document }
+
+    var iconKind: IconKind = .document
+
+    private static let diagramTint = NSColor(name: nil) { appearance in
+        let match = appearance.bestMatch(from: [.accessibilityHighContrastDarkAqua, .accessibilityHighContrastAqua, .darkAqua, .aqua])
+        switch match {
+        case .accessibilityHighContrastAqua:
+            return NSColor(srgbRed: 0.02, green: 0.37, blue: 0.34, alpha: 1)
+        case .accessibilityHighContrastDarkAqua:
+            return NSColor(srgbRed: 0.44, green: 0.94, blue: 0.85, alpha: 1)
+        case .darkAqua:
+            return NSColor(srgbRed: 45.0 / 255, green: 212.0 / 255, blue: 191.0 / 255, alpha: 1)
+        default:
+            return NSColor(srgbRed: 13.0 / 255, green: 148.0 / 255, blue: 136.0 / 255, alpha: 1)
+        }
+    }
+
+    func syncAppearance(selected: Bool) {
+        textField?.font = .systemFont(ofSize: 13, weight: selected ? .medium : .regular)
+        textField?.textColor = .labelColor
+        imageView?.contentTintColor = switch iconKind {
+        case .folder: .controlAccentColor
+        case .diagram: Self.diagramTint
+        case .document: selected ? .labelColor : .secondaryLabelColor
+        }
+    }
+}
 
