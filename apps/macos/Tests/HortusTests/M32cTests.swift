@@ -611,9 +611,7 @@ struct M32cTests {
         }
 
         let shellHandle = try sliceStruct("ResizeHandle", in: "ShellView.swift")
-        let standaloneHandle = try sliceStruct("StandaloneOutlineResizeHandle", in: "StandaloneWindowView.swift")
-
-        for (label, snippet) in [("ShellView.ResizeHandle", shellHandle), ("StandaloneOutlineResizeHandle", standaloneHandle)] {
+        for (label, snippet) in [("ShellView.ResizeHandle", shellHandle)] {
             #expect(!snippet.isEmpty)
             #expect(!snippet.contains("Color.accentColor"), "\(label) must not draw blue accentColor resize line")
             #expect(!snippet.contains("Color.orange"), "\(label) must not draw orange resize line")
@@ -622,6 +620,10 @@ struct M32cTests {
             #expect(snippet.contains(".columnResize"), "\(label) must preserve .columnResize cursor style")
             #expect(snippet.contains("SidebarResizePolicy.apply"), "\(label) must preserve SidebarResizePolicy drag-to-collapse")
         }
+
+        let standaloneSource = try String(contentsOf: sourcesDir.appendingPathComponent("StandaloneWindowView.swift"), encoding: .utf8)
+        #expect(standaloneSource.contains("StandaloneNativeSplitView"))
+        #expect(!standaloneSource.contains("StandaloneOutlineResizeHandle"))
 
         // 实挂载 ResizeHandle，确认 8 pt 透明热区不含彩色实体子视图且收回策略仍工作
         let layout = Layout()

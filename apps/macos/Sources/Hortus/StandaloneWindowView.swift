@@ -45,38 +45,13 @@ struct StandaloneWindowView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var windowWidth: CGFloat = StandaloneToolbarLayout.defaultWindowWidth
 
-    private var showsOutlineDrawer: Bool {
-        controller.outlineVisible && controller.canToggleOutline
-    }
-
-    private var trailingInset: CGFloat {
-        showsOutlineDrawer ? controller.outlineWidth : 0
-    }
-
     var body: some View {
-        let dark = colorScheme == .dark
-        let increased = contrast == .increased
-        ZStack {
-            editorBackdrop
-            editorColumn
-                .padding(.trailing, trailingInset)
-            HStack(alignment: .top, spacing: 0) {
-                Spacer(minLength: 0)
-                if showsOutlineDrawer {
-                    standaloneOutlineDrawer(dark: dark, increasedContrast: increased)
-                        .frame(width: controller.outlineWidth)
-                        .background {
-                            EdgeSidebarBackdrop(region: .right, dark: dark, increasedContrast: increased)
-                                .ignoresSafeArea(edges: .top)
-                        }
-                        .overlay(alignment: .leading) {
-                            StandaloneOutlineResizeHandle(controller: controller)
-                                .offset(x: -4)
-                        }
-                        .zIndex(2)
-                }
-            }
-        }
+        StandaloneNativeSplitView(
+            detail: AnyView(editorColumn),
+            outline: AnyView(standaloneOutlineDrawer(dark: colorScheme == .dark,
+                                                     increasedContrast: contrast == .increased)),
+            controller: controller
+        )
         .toolbar { toolbarItems }
         .toolbar(removing: .title)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
@@ -86,14 +61,6 @@ struct StandaloneWindowView: View {
         .onChange(of: controller.document.reading) { _, _ in
             controller.application?.syncAllWindowToolbars()
         }
-    }
-
-    /// 仅覆盖正文列（含顶栏后方）的不透明正文底色，保留右侧贴边大纲的 `.behindWindow` 透底材质。
-    private var editorBackdrop: some View {
-        Color(nsColor: .textBackgroundColor)
-            .padding(.trailing, trailingInset)
-            .ignoresSafeArea(edges: .top)
-            .allowsHitTesting(false)
     }
 
     private var editorColumn: some View {
@@ -184,7 +151,6 @@ struct StandaloneWindowView: View {
                 }
                 if !hasNotice && controller.focusSession == nil {
                     VStack(spacing: 0) {
-                        SoftScrollEdgeTopOverlay(surfaceColor: Color(nsColor: .textBackgroundColor))
                         Spacer(minLength: 0)
                     }
                     .allowsHitTesting(false)
@@ -254,7 +220,7 @@ struct StandaloneWindowView: View {
 
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
         ToolbarItem(id: "standalone-open-folder", placement: .navigation) {
-            ToolbarGlassCircleButton(
+            ToolbarControlButton(
                 systemImage: "folder",
                 accessibilityLabel: L10n.string("Open Containing Folder"),
                 help: L10n.string("Open Containing Folder"),
@@ -264,11 +230,10 @@ struct StandaloneWindowView: View {
             }
             .disabled(controller.preparingClose || controller.closing)
         }
-        .sharedBackgroundVisibility(.hidden)
 
         if controller.document.isMarkdown {
             ToolbarItem(id: "standalone-source-mode", placement: .navigation) {
-                ToolbarGlassCircleButton(
+                ToolbarControlButton(
                     systemImage: "chevron.left.forwardslash.chevron.right",
                     accessibilityLabel: L10n.string("Source Mode"),
                     help: L10n.string("Source Mode ⌘/"),
@@ -278,7 +243,6 @@ struct StandaloneWindowView: View {
                     controller.toggleSourceMode()
                 }
             }
-            .sharedBackgroundVisibility(.hidden)
         }
 
         ToolbarItem(id: "standalone-title", placement: .principal) {
@@ -311,7 +275,7 @@ struct StandaloneWindowView: View {
 
         ToolbarItem(id: "standalone-toggle-view", placement: .primaryAction) {
             let reading = controller.document.reading
-            ToolbarGlassCircleButton(
+            ToolbarControlButton(
                 systemImage: reading ? "pencil" : "book",
                 accessibilityLabel: reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"),
                 help: reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"),
@@ -320,11 +284,10 @@ struct StandaloneWindowView: View {
                 controller.toggleView()
             }
         }
-        .sharedBackgroundVisibility(.hidden)
 
         if controller.canToggleOutline {
             ToolbarItem(id: "standalone-toggle-outline", placement: .primaryAction) {
-                ToolbarGlassCircleButton(
+                ToolbarControlButton(
                     systemImage: "sidebar.right",
                     accessibilityLabel: L10n.string("Outline"),
                     help: L10n.string("Outline ⌥⌘I"),
@@ -334,41 +297,66 @@ struct StandaloneWindowView: View {
                     withAnimation(.snappy) { controller.toggleOutline() }
                 }
             }
-            .sharedBackgroundVisibility(.hidden)
         }
     }
 }
 
-private struct StandaloneOutlineResizeHandle: View {
+@MainActor
+private struct StandaloneNativeSplitView: NSViewControllerRepresentable {
+    let detail: AnyView
+    let outline: AnyView
     let controller: StandaloneDocumentController
-    @State private var start: CGFloat?
-    @State private var collapsedInGesture = false
 
-    var body: some View {
-        Color.clear
-            .frame(width: 8)
-            .contentShape(Rectangle())
-            .pointerStyle(.columnResize)
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                    .onChanged { value in
-                        guard !collapsedInGesture else { return }
-                        let base = start ?? controller.outlineWidth
-                        start = base
-                        let step = SidebarResizePolicy.apply(
-                            to: controller,
-                            startWidth: base,
-                            signedDelta: -value.translation.width
-                        )
-                        if case .collapse = step {
-                            collapsedInGesture = true
-                        }
-                    }
-                    .onEnded { _ in
-                        start = nil
-                        collapsedInGesture = false
-                    }
-            )
-            .accessibilityHidden(true)
+    func makeNSViewController(context: Context) -> Host {
+        Host(detail: detail, outline: outline, controller: controller)
+    }
+
+    func updateNSViewController(_ nsViewController: Host, context: Context) {
+        nsViewController.update(detail: detail, outline: outline, controller: controller)
+    }
+
+    @MainActor
+    final class Host: NSSplitViewController {
+        private let detailHost: NSHostingController<AnyView>
+        private let outlineHost: NSHostingController<AnyView>
+        private weak var controller: StandaloneDocumentController?
+
+        init(detail: AnyView, outline: AnyView, controller: StandaloneDocumentController) {
+            detailHost = NSHostingController(rootView: detail)
+            outlineHost = NSHostingController(rootView: outline)
+            self.controller = controller
+            super.init(nibName: nil, bundle: nil)
+            let detailItem = NSSplitViewItem(viewController: detailHost)
+            detailItem.automaticallyAdjustsSafeAreaInsets = true
+            let inspector = NSSplitViewItem(inspectorWithViewController: outlineHost)
+            inspector.minimumThickness = StandaloneToolbarLayout.minOutlineWidth
+            inspector.maximumThickness = StandaloneToolbarLayout.maxOutlineWidth
+            inspector.allowsFullHeightLayout = true
+            inspector.automaticallyAdjustsSafeAreaInsets = true
+            addSplitViewItem(detailItem)
+            addSplitViewItem(inspector)
+            splitView.isVertical = true
+            splitView.dividerStyle = .thin
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+        func update(detail: AnyView, outline: AnyView, controller: StandaloneDocumentController) {
+            detailHost.rootView = detail
+            outlineHost.rootView = outline
+            self.controller = controller
+            splitViewItems[1].isCollapsed = !controller.outlineVisible || !controller.canToggleOutline
+            view.layoutSubtreeIfNeeded()
+            if !splitViewItems[1].isCollapsed {
+                splitView.setPosition(splitView.bounds.width - controller.outlineWidth - splitView.dividerThickness, ofDividerAt: 0)
+            }
+        }
+
+        override func viewDidLayout() {
+            super.viewDidLayout()
+            guard let controller, !splitViewItems[1].isCollapsed else { return }
+            controller.outlineWidth = splitView.arrangedSubviews.last?.frame.width ?? controller.outlineWidth
+        }
     }
 }

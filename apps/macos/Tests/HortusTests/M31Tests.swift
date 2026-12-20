@@ -137,19 +137,15 @@ struct M31Tests {
         ) == .background)
     }
 
-    @Test func sidebarKeepsNativeGlassInBackgroundMode() throws {
-        TestWindowSupport.ensureBackgroundHost()
-        defer { InspectionWindowPolicy.modeOverrideForTesting = nil }
+    @Test func nativeSplitControllerIsIndependentOfInspectionActivationMode() throws {
         for mode in [InspectionWindowMode.interactive, .background] {
             InspectionWindowPolicy.modeOverrideForTesting = mode
-            let host = NSHostingView(rootView: EdgeSidebarBackdrop(region: .left, dark: false, increasedContrast: false))
-            host.frame = NSRect(x: 0, y: 0, width: 304, height: 500)
-            host.layoutSubtreeIfNeeded()
-            func findGlass(_ view: NSView) -> NSGlassEffectView? {
-                (view as? NSGlassEffectView) ?? view.subviews.lazy.compactMap(findGlass).first
-            }
-            #expect(try #require(findGlass(host)).style == .regular)
+            let controller = NativeShellSplitView.Controller(
+                left: AnyView(Color.clear), detail: AnyView(Color.clear), right: AnyView(Color.clear), layout: Layout()
+            )
+            #expect(controller.splitViewItems.count == 3)
         }
+        InspectionWindowPolicy.modeOverrideForTesting = nil
     }
 
     @Test func testSourceStaticGuardForbidsDirectWindowRaisingAndAppActivation() throws {

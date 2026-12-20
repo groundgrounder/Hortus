@@ -2,8 +2,6 @@ import SwiftUI
 
 struct PanelContent: View {
     @Environment(Workspace.self) private var workspace
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
     @State private var fileTreeScrollOffset: CGFloat = 0
     let tool: ToolID
     var isInPrimarySidebar: Bool = false
@@ -34,8 +32,6 @@ struct PanelContent: View {
     }
 
     private var files: some View {
-        let dark = colorScheme == .dark
-        let increased = contrast == .increased
         let headerHeight: CGFloat = 34
         return Group {
             if let root = workspace.root {
@@ -59,13 +55,6 @@ struct PanelContent: View {
                             .opacity(max(0, 1.0 - Double(fileTreeScrollOffset) / 22.0))
                             .allowsHitTesting(fileTreeScrollOffset < 10)
 
-                        // 柔边顶部淡出蒙层：仅在顶栏区域柔化滚入顶栏背后的文件树行，保留 .sidebar 原生透底层次。
-                        SoftScrollEdgeTopOverlay(
-                            surfaceColor: ChromePalette.sidebarSurface(dark: dark, increasedContrast: increased),
-                            extraHeight: 16,
-                            surfaceOpacityTop: increased ? 0.90 : 0.44,
-                            surfaceOpacityMid: increased ? 0.58 : 0.22
-                        )
                     }
                     .onChange(of: root) { _, _ in
                         fileTreeScrollOffset = 0

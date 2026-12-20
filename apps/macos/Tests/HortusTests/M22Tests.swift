@@ -355,18 +355,15 @@ struct M22Tests {
         }
     }
 
-    @Test func sidebarNativeGlassHasSquareCornersAndAHighlightContentView() throws {
-        TestWindowSupport.ensureBackgroundHost()
-        let host = NSHostingView(rootView: SidebarGlassEffectView(dark: false))
-        host.frame = NSRect(x: 0, y: 0, width: 304, height: 600)
-        host.layoutSubtreeIfNeeded()
-        func findGlass(_ view: NSView) -> NSGlassEffectView? {
-            (view as? NSGlassEffectView) ?? view.subviews.lazy.compactMap(findGlass).first
-        }
-        let glass = try #require(findGlass(host))
-        #expect(glass.style == .regular)
-        #expect(glass.cornerRadius == 0)
-        #expect(glass.contentView?.layer is CAGradientLayer)
+    @Test func shellUsesNativeSidebarAndInspectorSplitItems() throws {
+        let layout = Layout()
+        let controller = NativeShellSplitView.Controller(
+            left: AnyView(Color.clear), detail: AnyView(Color.clear), right: AnyView(Color.clear), layout: layout
+        )
+        #expect(controller.splitViewItems.count == 3)
+        #expect(controller.splitViewItems[0].behavior == .sidebar)
+        #expect(controller.splitViewItems[2].behavior == .inspector)
+        #expect(controller.splitViewItems.allSatisfy { $0.automaticallyAdjustsSafeAreaInsets })
     }
 
     // MARK: - 顶栏容器尺寸同步与窗口缩放回归测试

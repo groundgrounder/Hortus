@@ -689,34 +689,18 @@ struct M28Tests {
         #expect(!layout.availableGroups(in: .left).isEmpty)
     }
 
-    // MARK: - M28 v2 A4: 侧栏材质、无硬横线与轻量终端内边距
+    // MARK: - M28 v2 A4: 原生分栏、无硬横线与轻量终端内边距
 
     @Test func sidebarUsesUnifiedMaterialNoTabDividerAndLightTerminalPadding() throws {
         _ = NSApplication.shared
 
-        func firstVisualEffectView(in view: NSView) -> NSGlassEffectView? {
-            if let effect = view as? NSGlassEffectView { return effect }
-            for subview in view.subviews {
-                if let found = firstVisualEffectView(in: subview) { return found }
-            }
-            return nil
-        }
-
-        // 1. EdgeSidebarBackdrop 标准浅/深色使用原生玻璃材质
-        for dark in [false, true] {
-            let host = NSHostingView(rootView: EdgeSidebarBackdrop(region: .right, dark: dark, increasedContrast: false))
-            host.frame = NSRect(x: 0, y: 0, width: 260, height: 600)
-            host.layoutSubtreeIfNeeded()
-            let effect = try #require(firstVisualEffectView(in: host))
-            #expect(effect.style == .regular)
-            #expect(effect.cornerRadius == 0)
-        }
-
-        // 2. 增强对比度平滑回退高可读 sidebarSurface（不挂载透底 NSGlassEffectView）
-        let hcHost = NSHostingView(rootView: EdgeSidebarBackdrop(region: .right, dark: true, increasedContrast: true))
-        hcHost.frame = NSRect(x: 0, y: 0, width: 260, height: 600)
-        hcHost.layoutSubtreeIfNeeded()
-        #expect(firstVisualEffectView(in: hcHost) == nil)
+        let layout = Layout()
+        let controller = NativeShellSplitView.Controller(
+            left: AnyView(Color.clear), detail: AnyView(Color.clear), right: AnyView(Color.clear), layout: layout
+        )
+        #expect(controller.splitViewItems.count == 3)
+        #expect(controller.splitViewItems[0].behavior == .sidebar)
+        #expect(controller.splitViewItems[2].behavior == .inspector)
 
         // 3. GroupView 去硬横线 + TerminalPanel 收敛极轻内边距
         #expect(!GroupView.showsHeaderDivider)

@@ -7,9 +7,6 @@ struct ShellView: View {
     @Environment(ApplicationWorkspace.self) private var application
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.sidebarContrastOverride) private var contrastOverride
     @State private var toolbarWidth: CGFloat = 1320
     @State private var geometry = ToolbarGeometry()
 
@@ -41,9 +38,14 @@ struct ShellView: View {
         )
         let totalTabsItemWidth = residualLeadingInset + effectiveTabsWidth
         ZStack {
-            editorBackdrop
-            EditorView(insets: editorInsets)
-            panels
+            NativeShellSplitView(
+                left: AnyView(RegionView(region: .left)
+                    .background(ContentFrameProbe(name: "left-panel"))),
+                detail: AnyView(EditorView(insets: .init())
+                    .background(Color(nsColor: .textBackgroundColor))),
+                right: AnyView(RegionView(region: .right)),
+                layout: layout
+            )
             edgeDropZones
             QuickOpenOverlay()
         }
@@ -105,58 +107,6 @@ struct ShellView: View {
             rightShown: layout.isShown(.right),
             rightWidth: layout.size[.right] ?? 0
         )
-    }
-
-    /// 正文列紧贴已展开的左右侧栏，无多余外边距裸缝。
-    private var editorInsets: EdgeInsets {
-        Self.editorInsets(for: layout)
-    }
-
-    /// 仅覆盖中间正文列（含其顶栏后方区域）的不透明正文背景，避免遮挡左右侧栏的 `.behindWindow` 采样；
-    /// 当左右侧栏收起时，`editorInsets.leading` / `.trailing` 归零，窗口仍被完整铺满且无透明漏底。
-    private var editorBackdrop: some View {
-        Color(nsColor: .textBackgroundColor)
-            .padding(.leading, editorInsets.leading)
-            .padding(.trailing, editorInsets.trailing)
-            .ignoresSafeArea(edges: .top)
-            .allowsHitTesting(false)
-    }
-
-    private var panels: some View {
-        let dark = colorScheme == .dark
-        let increased = (contrast == .increased || contrastOverride)
-        return HStack(alignment: .top, spacing: 0) {
-            if layout.isShown(.left) {
-                RegionView(region: .left)
-                    .frame(width: layout.size[.left])
-                    .background {
-                        EdgeSidebarBackdrop(region: .left, dark: dark, increasedContrast: increased)
-                            .ignoresSafeArea(edges: .top)
-                    }
-                    .background(ContentFrameProbe(name: "left-panel"))
-                    .overlay(alignment: .trailing) {
-                        ResizeHandle(region: .left, axis: .horizontal, sign: 1)
-                            .offset(x: 4)
-                    }
-                    .zIndex(2)
-            }
-            Spacer(minLength: 0)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .allowsHitTesting(false)
-            if layout.isShown(.right) {
-                RegionView(region: .right)
-                    .frame(width: layout.size[.right])
-                    .background {
-                        EdgeSidebarBackdrop(region: .right, dark: dark, increasedContrast: increased)
-                            .ignoresSafeArea(edges: .top)
-                    }
-                    .overlay(alignment: .leading) {
-                        ResizeHandle(region: .right, axis: .horizontal, sign: -1)
-                            .offset(x: -4)
-                    }
-                    .zIndex(2)
-            }
-        }
     }
 
     /// 拖动时，隐藏或空着的区域在窗口边缘显示落点
@@ -274,9 +224,7 @@ struct ShellView: View {
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
         ToolbarItem(id: "left-panel", placement: .navigation) {
             toggle(.left, symbol: "sidebar.left", help: "Left Sidebar ⌃⌘S")
-                .padding(.horizontal, 3)
         }
-        .sharedBackgroundVisibility(.hidden)
         if let resolution = leftToolsResolution {
             ToolbarItem(id: "left-tools", placement: .navigation) {
                 ToolbarToolSwitcher(region: .left, groups: layout.availableGroups(in: .left), resolution: resolution)
@@ -286,7 +234,6 @@ struct ShellView: View {
                 ToolbarItem(id: "left-add", placement: .navigation) {
                     ToolbarSidebarMenuButton(region: .left, kind: .add)
                 }
-                .sharedBackgroundVisibility(.hidden)
             }
         }
         if !workspace.tabs.isEmpty {
@@ -319,11 +266,10 @@ struct ShellView: View {
                 ToolbarItem(id: "editor-alignment") {
                     Color.clear.frame(width: alignmentSpacerWidth, height: 1)
                 }
-                .sharedBackgroundVisibility(.hidden)
             }
             if let document = workspace.current?.document, document.isMarkdown {
                 ToolbarItem(id: "source-mode") {
-                    ToolbarGlassCircleButton(
+                    ToolbarControlButton(
                         systemImage: "chevron.left.forwardslash.chevron.right",
                         accessibilityLabel: L10n.string("Source Mode"),
                         help: L10n.string("Source Mode ⌘/"),
@@ -333,9 +279,7 @@ struct ShellView: View {
                     ) {
                         workspace.toggleSourceMode()
                     }
-                    .padding(.horizontal, 3)
                 }
-                .sharedBackgroundVisibility(.hidden)
             }
             ToolbarItem(id: "editor-tabs") {
                 EditorTabs(maximumWidth: effectiveTabsWidth)
@@ -346,7 +290,7 @@ struct ShellView: View {
             if let document = workspace.current?.document {
                 ToolbarItem(id: "read-edit-toggle") {
                     let reading = document.reading
-                    ToolbarGlassCircleButton(
+                    ToolbarControlButton(
                         systemImage: reading ? "pencil" : "book",
                         accessibilityLabel: reading ? L10n.string("Switch to Editing") : L10n.string("Switch to Reading"),
                         help: reading ? L10n.string("Switch to Editing ⌘E") : L10n.string("Switch to Reading ⌘E"),
@@ -356,9 +300,7 @@ struct ShellView: View {
                         workspace.toggleView()
                         scheduleToolbarSync()
                     }
-                    .padding(.horizontal, 3)
                 }
-                .sharedBackgroundVisibility(.hidden)
             }
         }
         // 去掉标题后中间没有弹性空间了，要显式撑开，面板按钮才会回到右上角
@@ -368,7 +310,6 @@ struct ShellView: View {
                 ToolbarItem(id: "right-add", placement: .primaryAction) {
                     ToolbarSidebarMenuButton(region: .right, kind: .add)
                 }
-                .sharedBackgroundVisibility(.hidden)
             }
             ToolbarItem(id: "right-tools", placement: .primaryAction) {
                 ToolbarToolSwitcher(region: .right, groups: layout.availableGroups(in: .right), resolution: resolution)
@@ -377,13 +318,11 @@ struct ShellView: View {
         }
         ToolbarItem(id: "right-panel", placement: .primaryAction) {
             toggle(.right, symbol: "sidebar.right", help: "Right Sidebar ⌥⌘I")
-                .padding(.horizontal, 3)
         }
-        .sharedBackgroundVisibility(.hidden)
     }
 
     private func toggle(_ region: Region, symbol: String, help: String) -> some View {
-        ToolbarGlassCircleButton(
+        ToolbarControlButton(
             systemImage: symbol,
             accessibilityLabel: region.title,
             help: L10n.string(help),
@@ -402,69 +341,108 @@ struct ShellView: View {
     }
 }
 
-struct SidebarGlassEffectView: NSViewRepresentable {
-    let dark: Bool
+/// AppKit owns the sidebar and inspector glass, dividers, safe areas and collapse behavior.
+struct NativeShellSplitView: NSViewControllerRepresentable {
+    let left: AnyView
+    let detail: AnyView
+    let right: AnyView
+    let layout: Layout
 
-    func makeNSView(context: Context) -> NSGlassEffectView {
-        let view = NSGlassEffectView()
-        view.style = .regular
-        view.cornerRadius = 0
-        let highlight = NSView()
-        highlight.layer = CAGradientLayer()
-        highlight.wantsLayer = true
-        view.contentView = highlight
-        updateNSView(view, context: context)
-        return view
+    func makeNSViewController(context: Context) -> Controller {
+        Controller(left: left, detail: detail, right: right, layout: layout)
     }
 
-    func updateNSView(_ view: NSGlassEffectView, context: Context) {
-        view.tintColor = dark ? ChromePalette.nsSidebarSurface(dark: true, increasedContrast: false) : nil
-        guard let layer = view.contentView?.layer as? CAGradientLayer else { return }
-        layer.colors = [
-            NSColor.white.withAlphaComponent(dark ? 0.04 : 0.16).cgColor,
-            NSColor.clear.cgColor,
-        ]
-        layer.locations = [0, 0.25]
-        layer.startPoint = CGPoint(x: 0.5, y: 1)
-        layer.endPoint = CGPoint(x: 0.5, y: 0)
+    func updateNSViewController(_ controller: Controller, context: Context) {
+        controller.update(left: left, detail: detail, right: right, layout: layout)
     }
-}
 
-struct EdgeSidebarBackdrop: View {
-    static let depth: CGFloat = 12
+    @MainActor
+    final class Controller: NSSplitViewController {
+        private var leftHost: NSHostingController<AnyView>
+        private var detailHost: NSHostingController<AnyView>
+        private var rightHost: NSHostingController<AnyView>
+        private weak var model: Layout?
+        private var applyingState = false
 
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.sidebarContrastOverride) private var contrastOverride
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    let region: Region
-    let dark: Bool
-    let increasedContrast: Bool
+        init(left: AnyView, detail: AnyView, right: AnyView, layout: Layout) {
+            leftHost = NSHostingController(rootView: left)
+            detailHost = NSHostingController(rootView: detail)
+            rightHost = NSHostingController(rootView: right)
+            model = layout
+            super.init(nibName: nil, bundle: nil)
+            let sidebar = NSSplitViewItem(sidebarWithViewController: leftHost)
+            sidebar.minimumThickness = SidebarResizePolicy.minWidth
+            sidebar.maximumThickness = SidebarResizePolicy.maxWidth
+            sidebar.allowsFullHeightLayout = true
+            sidebar.automaticallyAdjustsSafeAreaInsets = true
+            let detailItem = NSSplitViewItem(viewController: detailHost)
+            detailItem.automaticallyAdjustsSafeAreaInsets = true
+            let inspector = NSSplitViewItem(inspectorWithViewController: rightHost)
+            inspector.minimumThickness = SidebarResizePolicy.minWidth
+            inspector.maximumThickness = SidebarResizePolicy.maxWidth
+            inspector.allowsFullHeightLayout = true
+            inspector.automaticallyAdjustsSafeAreaInsets = true
+            addSplitViewItem(sidebar)
+            addSplitViewItem(detailItem)
+            addSplitViewItem(inspector)
+            splitView.isVertical = true
+            splitView.dividerStyle = .thin
+        }
 
-    var body: some View {
-        let solid = increasedContrast || (contrast == .increased || contrastOverride) || reduceTransparency
-        Group {
-            if solid {
-                ChromePalette.sidebarSurface(dark: dark, increasedContrast: true)
-            } else {
-                SidebarGlassEffectView(dark: dark)
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+        func update(left: AnyView, detail: AnyView, right: AnyView, layout: Layout) {
+            leftHost.rootView = left
+            detailHost.rootView = detail
+            rightHost.rootView = right
+            model = layout
+            applyState()
+        }
+
+        override func viewDidLayout() {
+            super.viewDidLayout()
+            applyState()
+        }
+
+        override func splitViewDidResizeSubviews(_ notification: Notification) {
+            super.splitViewDidResizeSubviews(notification)
+            guard !applyingState, let model else { return }
+            let views = splitView.arrangedSubviews
+            if views.count == 3 {
+                if !splitViewItems[0].isCollapsed { model.size[.left] = views[0].frame.width }
+                if !splitViewItems[2].isCollapsed { model.size[.right] = views[2].frame.width }
             }
         }
-        .overlay(alignment: region == .left ? .trailing : .leading) {
-            if !solid {
-                LinearGradient(
-                    colors: [.black.opacity(dark ? 0.19 : 0.09), .clear],
-                    startPoint: region == .left ? .leading : .trailing,
-                    endPoint: region == .left ? .trailing : .leading
-                )
-                .frame(width: Self.depth)
-                .background(ContentFrameProbe(name: "sidebar-depth-" + region.rawValue))
-                .offset(x: region == .left ? Self.depth : -Self.depth)
+
+        override func splitView(_ splitView: NSSplitView, constrainSplitPosition proposedPosition: CGFloat,
+                                ofSubviewAt dividerIndex: Int) -> CGFloat {
+            let divider = splitView.dividerThickness
+            if dividerIndex == 0 {
+                return min(max(proposedPosition, SidebarResizePolicy.minWidth),
+                           splitView.bounds.width - SidebarResizePolicy.minWidth * 2 - divider)
             }
-            Rectangle()
-                .fill(ChromePalette.chromeHairline(dark: dark, increasedContrast: solid))
-                .frame(width: solid ? 1 : ChromeMetrics.paneSeamWidth(dark: dark, increasedContrast: false))
+            return min(max(proposedPosition, SidebarResizePolicy.minWidth),
+                       splitView.bounds.width - SidebarResizePolicy.minWidth - divider)
         }
-        .allowsHitTesting(false)
+
+        private func applyState() {
+            guard let model, splitViewItems.count == 3 else { return }
+            applyingState = true
+            splitViewItems[0].isCollapsed = !model.isShown(.left)
+            splitViewItems[2].isCollapsed = !model.isShown(.right)
+            view.layoutSubtreeIfNeeded()
+            let leftWidth = model.size[.left] ?? Layout.defaultSidebarWidth
+            let rightWidth = model.size[.right] ?? Layout.defaultSidebarWidth
+            if !splitViewItems[0].isCollapsed {
+                splitView.setPosition(leftWidth, ofDividerAt: 0)
+            }
+            if !splitViewItems[2].isCollapsed {
+                splitView.setPosition(splitView.bounds.width - rightWidth - splitView.dividerThickness,
+                                      ofDividerAt: splitViewItems[1].isCollapsed ? 0 : 1)
+            }
+            applyingState = false
+        }
     }
 }
 

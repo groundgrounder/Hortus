@@ -276,32 +276,7 @@ struct AgentPanelView: View {
                         errorBanner(error)
                     }
                 }
-                .background {
-                    if isTopGroup {
-                        // 完整保留 M28 顶栏柔边穿透：原生磨砂材质配底部柔边渐隐遮罩，
-                        // 无硬分隔线、与 .sidebar 材质自然融合，且在子顶栏高度内保持充分遮挡、仅在下方 16 pt 柔边渐隐，避免滚入文字与配置档标题重叠。
-                        Rectangle()
-                            .fill(increasedContrast ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.thickMaterial))
-                            .padding(.bottom, -16)
-                            .ignoresSafeArea(edges: .top)
-                            .mask(
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: .black, location: 0.0),
-                                        .init(color: .black, location: 0.84),
-                                        .init(color: .clear, location: 1.0),
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .padding(.bottom, -16)
-                                .ignoresSafeArea(edges: .top)
-                            )
-                            .allowsHitTesting(false)
-                    } else {
-                        ChromePalette.sidebarSurface(dark: dark, increasedContrast: increasedContrast)
-                    }
-                }
+                .background(Color.clear)
             }
 
             if showsComposer {

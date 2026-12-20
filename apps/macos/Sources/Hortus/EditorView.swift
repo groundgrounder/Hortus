@@ -456,13 +456,6 @@ struct EditorView: View {
                 .allowsHitTesting(readable != nil)
                 .accessibilityHidden(readable == nil)
                 }
-                if readable != nil && !hasNotice && workspace.focusSession == nil {
-                    VStack(spacing: 0) {
-                        SoftScrollEdgeTopOverlay(surfaceColor: Color(nsColor: .textBackgroundColor))
-                        Spacer(minLength: 0)
-                    }
-                    .allowsHitTesting(false)
-                }
                 if workspace.root == nil && note == nil {
                     EmptyWorkspace()
                 } else if let note {

@@ -75,9 +75,6 @@ struct RegionView: View {
 
 struct GroupView: View {
     @Environment(Layout.self) private var layout
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.sidebarContrastOverride) private var contrastOverride
     let region: Region
     let group: PanelGroup
     var isTopGroup = true
@@ -105,15 +102,6 @@ struct GroupView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .environment(\.sidebarHeaderTool, group.selected)
-        .overlay(alignment: .top) {
-            if isTopGroup && group.selected != .tool(.files) {
-                SoftScrollEdgeTopOverlay(
-                    surfaceColor: ChromePalette.sidebarSurface(
-                        dark: colorScheme == .dark, increasedContrast: (contrast == .increased || contrastOverride)
-                    )
-                )
-            }
-        }
         .background(ContentFrameProbe(name: "group-content-" + group.id.uuidString))
         .modifier(DropZone(name: "merge-body:" + group.id.uuidString,
                            enabled: layout.canMerge(layout.dragging, into: group),
@@ -238,50 +226,9 @@ struct ToolbarGlassCapsuleModifier: ViewModifier {
                     }
             } else {
                 Color.clear
-                    .glassEffect(.regular.tint(dark ? .black.opacity(0.32) : nil).interactive(), in: .capsule)
+                    .glassEffect(.regular.interactive(), in: .capsule)
             }
         }
-    }
-}
-
-struct ToolbarGlassCircleModifier: ViewModifier {
-    let dark: Bool
-    let increasedContrast: Bool
-    var active: Bool = false
-    var hovered: Bool = false
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    func body(content: Content) -> some View {
-        content
-            .background {
-                if active {
-                    Circle()
-                        .fill(Color.accentColor.opacity(dark ? 0.24 : 0.14))
-                        .padding(3)
-                } else if hovered {
-                    Circle()
-                        .fill(ChromePalette.toolbarSegmentHoverFill(dark: dark, increasedContrast: increasedContrast))
-                        .padding(3)
-                }
-            }
-            .background {
-                if increasedContrast || reduceTransparency {
-                    Circle()
-                        .fill(ChromePalette.sidebarSurface(dark: dark, increasedContrast: true))
-                        .overlay {
-                            Circle()
-                                .strokeBorder(
-                                    active
-                                        ? Color.accentColor.opacity(0.85)
-                                        : ChromePalette.topbarActiveTabBorder(dark: dark, increasedContrast: true),
-                                    lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: true)
-                                )
-                        }
-                } else {
-                    Color.clear
-                        .glassEffect(.regular.tint(dark ? .black.opacity(0.32) : nil).interactive(), in: .circle)
-                }
-            }
     }
 }
 
@@ -310,10 +257,7 @@ private struct OptionalContentFrameProbe: ViewModifier {
 }
 
 /// 主窗顶栏统一 36 × 36 pt 液态玻璃单图标圆形按钮（与 `left-add` / `right-add` 同源材质与光学字号）。
-struct ToolbarGlassCircleButton: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.sidebarContrastOverride) private var contrastOverride
+struct ToolbarControlButton: View {
     let systemImage: String
     let accessibilityLabel: String
     let help: String
@@ -322,35 +266,18 @@ struct ToolbarGlassCircleButton: View {
     var active: Bool = false
     var iconSize: CGFloat = ChromeMetrics.toolbarSymbolSize
     let action: () -> Void
-    @State private var hovered = false
-
     var body: some View {
-        let dark = colorScheme == .dark
-        let increased = (contrast == .increased || contrastOverride)
-        let diameter = ChromeMetrics.topbarTabHeight
         Button(action: action) {
-            Image(systemName: systemImage)
+            Label(accessibilityLabel, systemImage: systemImage)
+                .labelStyle(.iconOnly)
                 .font(.system(size: iconSize, weight: .medium))
                 .foregroundStyle(active ? Color.accentColor : Color.primary)
-                .frame(width: diameter, height: diameter)
-                .modifier(ToolbarGlassCircleModifier(
-                    dark: dark,
-                    increasedContrast: increased,
-                    active: active,
-                    hovered: hovered
-                ))
-                .contentShape(.circle)
         }
-        .buttonStyle(.plain)
-        .frame(width: diameter, height: diameter)
-        .onHover { hovered = $0 }
         .help(help)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
         .modifier(OptionalAccessibilityIdentifier(id: accessibilityID))
         .modifier(OptionalContentFrameProbe(name: probeName))
-        .animation(.easeOut(duration: 0.12), value: active)
-        .animation(.easeOut(duration: 0.12), value: hovered)
     }
 }
 
@@ -802,11 +729,7 @@ struct ToolbarSidebarMenuButton: View {
     @Environment(Layout.self) private var layout
     @Environment(Workspace.self) private var workspace
     @Environment(ApplicationWorkspace.self) private var application
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.sidebarContrastOverride) private var contrastOverride
     @State private var anchor = ToolbarMenuAnchor()
-    @State private var hovered = false
     let region: Region
     let kind: Kind
     var compactWidth: CGFloat = ToolbarToolSwitcherLayout.compactPickerPreferredWidth
@@ -835,8 +758,6 @@ struct ToolbarSidebarMenuButton: View {
             icon
                 .contentShape(.capsule)
         }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
         .help(label)
         .accessibilityLabel(label)
         .accessibilityIdentifier(isAdd ? "group-add-button" : "toolbar-\(region.rawValue)-more-tools")
@@ -863,8 +784,6 @@ struct ToolbarSidebarMenuButton: View {
                 .font(.system(size: ChromeMetrics.toolbarSymbolSize, weight: .medium))
                 .foregroundStyle(.primary)
                 .frame(width: ToolbarToolSwitcherLayout.addButtonWidth, height: ChromeMetrics.topbarTabHeight)
-                .modifier(ToolbarGlassCircleModifier(dark: colorScheme == .dark,
-                                                     increasedContrast: (contrast == .increased || contrastOverride), hovered: hovered))
         case .overflow:
             chevron.frame(width: ToolbarToolSwitcherLayout.chevronWidth, height: ChromeMetrics.toolbarSwitcherItemHeight)
         case .compact(let tool, let ordinal):

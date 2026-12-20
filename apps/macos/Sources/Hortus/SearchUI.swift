@@ -269,30 +269,7 @@ struct SearchPanel: View {
             .padding(.top, 6)
             .padding(.bottom, 6)
             .modifier(SidebarPanelHeaderMenu())
-            .background {
-                if isTopGroup {
-                    Rectangle()
-                        .fill(increased ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor)) : AnyShapeStyle(.regularMaterial))
-                        .padding(.bottom, -14)
-                        .ignoresSafeArea(edges: .top)
-                        .mask(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .black, location: 0.0),
-                                    .init(color: .black.opacity(0.96), location: 0.72),
-                                    .init(color: .clear, location: 1.0),
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            .padding(.bottom, -14)
-                            .ignoresSafeArea(edges: .top)
-                        )
-                        .allowsHitTesting(false)
-                } else {
-                    ChromePalette.sidebarSurface(dark: dark, increasedContrast: increased)
-                }
-            }
+            .background(Color.clear)
         }
     }
 
@@ -479,8 +456,6 @@ struct QuickOpenOverlay: View {
                         lineWidth: ChromeMetrics.hairlineBorderWidth(increasedContrast: false)
                     )
                 }
-                .shadow(color: .black.opacity(dark ? 0.36 : 0.14), radius: 24, y: 12)
-                .shadow(color: .black.opacity(dark ? 0.20 : 0.06), radius: 4, y: 1)
         }
     }
 
